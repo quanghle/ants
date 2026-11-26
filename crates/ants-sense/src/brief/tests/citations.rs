@@ -61,7 +61,7 @@ async fn both_brief_routes_recheck_cited_lines_and_keep_warnings_when_memories_s
     let saved = MemoryItem::of(items.get(&id).await.unwrap().unwrap()).unwrap();
     assert_eq!(saved.memory.status, Status::NeedsReview);
     assert_eq!(saved.memory.citation_warnings[0].reason, memory::CitationProblem::Changed);
-    let sections = sections(&*items, &context(THREAD), None).await.unwrap();
+    let sections = sections(&*items, &context(THREAD), None, &[]).await.unwrap();
     let total = fit(sections.clone(), usize::MAX).len();
     let shortened = fit(sections, total - 1);
     assert!(!shortened.contains("A long documented fact."), "{shortened}");

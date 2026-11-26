@@ -1,6 +1,6 @@
 //! Tests of the sense stores a process keeps: the host link and its retries, items opened on first use, identity
-//! records across re-adds, renames and revocations, exports, caches serving while disconnected, and calls sharing a
-//! catch-up ([`sharing`]).
+//! records across re-adds, renames and revocations, exports, caches serving while disconnected, the prompts in flight
+//! on an ant's other threads in its briefs, and calls sharing a catch-up ([`sharing`]).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -392,6 +392,46 @@ async fn an_ant_added_again_after_its_daemon_stopped_keeps_every_prompt() {
     record.ensure().await.unwrap().unwrap();
     let (_sense, _hosting) = serving().await;
     assert_eq!(record.read().await.unwrap().unwrap().prompts, 7, "every prompt kept");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The brief, and sense_brief, of a thread list the prompts the daemon holds in flight on the ant's other threads,
+/// with the plan last reported, not those of its own thread or of other ants, and no longer once they end.
+#[tokio::test]
+async fn a_brief_lists_the_prompts_in_flight_on_the_ant_s_other_threads() {
+    let Some(server) = NatsServer::start() else { return };
+    let home = scratch_dir("sense-in-flight");
+    let sense = crate::sense::Sense::new(crate::provider::wake::Wakers::default());
+    sense.serve(&dev_a(), &home, None);
+    sense.identify(&dev_a(), None);
+    let hosting = sense.stores.hosting();
+    hosting.up(link(&server).await);
+    sense.provider.event(added("id1")).await.unwrap();
+    let request = brief_request();
+    let (asking, other): (ants_proto::ThreadId, ants_proto::ThreadId) =
+        (request.context.thread.clone(), uuid::Uuid::now_v7().to_string().parse().unwrap());
+    let alice: UserId = "alice".parse().unwrap();
+    let sibling = sense.prompting(&dev_a(), &other, &"zelda".parse().unwrap(), "solid-squid-t6gn, now yours");
+    let _own = sense.prompting(&dev_a(), &asking, &alice, "This very thread");
+    let _elsewhere = sense.prompting(&"dev-b".parse().unwrap(), &other, &alice, "Another ant's");
+    sibling.planned(&[ants_proto::PlanStep { content: "Open the PR".into(), status: "in_progress".into() }]);
+    let brief = sense.provider.brief(request.clone()).await.unwrap().text;
+    let line = brief.lines().find(|line| line.starts_with(&format!("- thread {other}, for "))).expect(&brief);
+    assert!(line.ends_with(", from zelda: \"solid-squid-t6gn, now yours\"; at: Open the PR"), "{line}");
+    assert!(!brief.contains("This very thread") && !brief.contains("Another ant's"), "{brief}");
+    let call = ants_proto::provider::ToolCall {
+        name: "brief".into(),
+        arguments: serde_json::Map::new(),
+        context: request.context.clone(),
+        format: ants_proto::provider::Format::Text,
+    };
+    let shown = async || format!("{:?}", sense.provider.call_tool(call.clone()).await.unwrap());
+    assert!(shown().await.contains(&format!("thread {other}")));
+    drop(sibling);
+    let brief = sense.provider.brief(request).await.unwrap().text;
+    assert!(!brief.contains("## Other threads in flight"), "{brief}");
+    assert!(!shown().await.contains(&format!("thread {other}")));
+    drop(hosting);
     std::fs::remove_dir_all(home).unwrap();
 }
 

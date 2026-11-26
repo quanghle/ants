@@ -22,6 +22,7 @@ use crate::tools::Handler;
 mod citations;
 mod cuts;
 mod experience;
+mod in_flight;
 mod persona;
 mod records;
 mod work;
@@ -374,7 +375,7 @@ async fn no_budget_is_ever_exceeded_even_with_multibyte_text() {
     worked(&sense).await;
     let card = identity::card(&*items).await.unwrap();
     for budget in (0..4_000).step_by(97).chain([8_000]) {
-        let brief = compose(&*items, &context(THREAD), card.as_ref(), budget).await.unwrap();
+        let brief = compose(&*items, &context(THREAD), card.as_ref(), &[], budget).await.unwrap();
         assert!(brief.len() <= budget, "{} > {budget}", brief.len());
         if budget >= 1_500 {
             position(&brief, "## Core loop");

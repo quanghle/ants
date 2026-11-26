@@ -52,11 +52,13 @@ struct Taps {
     steer: tokio::sync::mpsc::Sender<crate::harness::Steer>,
 }
 
-/// What a prompt streamed, taken in as it comes: its status, told on the thread, and its tool calls, kept for the
-/// timeline.
+/// What a prompt streamed, taken in as it comes: its status, told on the thread, its tool calls, kept for the
+/// timeline, and its plan, which the briefs of the ant's other threads show.
 struct Streamed<'a> {
     status: Status<'a>,
     calls: crate::monitoring::timeline::Collector<'a>,
+    /// Holds the prompt in flight for the ant's sense, when sense is its provider.
+    in_flight: Option<crate::sense::Prompting>,
     /// Whether a tool call started, so tools may have run; streamed text, such as a harness's error, runs nothing.
     worked: bool,
 }
@@ -64,7 +66,11 @@ struct Streamed<'a> {
 impl Streamed<'_> {
     fn take(&mut self, update: StatusUpdate) {
         self.worked |= matches!(update, StatusUpdate::Tool { .. });
+        let planned = matches!(update, StatusUpdate::Plan { .. });
         self.calls.push(&update, chrono::Utc::now());
+        if planned && let (Some(in_flight), Some(plan)) = (&self.in_flight, self.calls.plan()) {
+            in_flight.planned(plan);
+        }
         self.status.push(update);
     }
 }
@@ -631,9 +637,14 @@ impl Inbox<'_> {
         let Handling { incoming, msg, .. } = handling;
         let envelope = &incoming.envelope;
         let thread = &envelope.thread_id;
+        let in_flight = self
+            .provider
+            .sense
+            .map(|sense| sense.prompting(self.ant, thread, &envelope.from, &self.redactor.redact(&envelope.text)));
         let mut streamed = Streamed {
             status: Status::new(self.client, self.ant, thread, self.redactor),
             calls: crate::monitoring::timeline::Collector::new(self.ant, thread, envelope.id, self.redactor),
+            in_flight,
             worked: false,
         };
         let every = self.pacing.timeline_every;

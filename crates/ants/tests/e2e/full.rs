@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use ants_test_support::{NatsServer, wait_until};
 use async_nats::jetstream;
 
-use super::{Fixture, run};
+use super::{Fixture, run, without_brief};
 
 /// The hub's `max_file_store`.
 const STORE: u64 = 16 << 20;
@@ -177,6 +177,7 @@ fn replies(ants: &impl Fn(&[&str]) -> Command) -> Vec<String> {
 fn answers(replies: &[String]) -> HashMap<String, usize> {
     let mut counts = HashMap::new();
     for text in replies {
+        let text = without_brief(text);
         let mut seen = String::new();
         for (at, _) in text.match_indices("tok-f") {
             let Some(token) = text.get(at..at + 10) else { continue };

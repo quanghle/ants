@@ -1,21 +1,25 @@
-//! The brief (requirements ants-x39hk.8.8, ants-x39hk.8.9 and ants-x39hk.8.6): what an ant reads first in each session, and again on
-//! demand with `sense_brief`. Its sections come in a fixed order (`sections`): warnings when the ant's log is
-//! broken or over its size limit ([`SIZE_LIMIT`]), the identity with the experience counted from the ant's thread
-//! records ([`thread::experience`]), the persona, the self-model, the thread's resume register, the unacknowledged
-//! handoffs, open commitments, fired and upcoming reminders, claimed and ready tasks, the relationship records of the
-//! thread's participants, the core and top memories ([`STARTER_MEMORIES`] of them kept for memories of the human or
-//! ant who started the thread, or of the ant under review on a review), the skills index, and the core loop of tools.
+//! The brief (requirements ants-x39hk.8.11, ants-x39hk.8.12, ants-x39hk.8.9 and ants-x39hk.8.6): what an ant reads
+//! first in each session, and again on demand with `sense_brief`. Its sections come in a fixed order (`sections`):
+//! warnings when the ant's log is broken or over its size limit ([`SIZE_LIMIT`]), the identity with the experience
+//! counted from the ant's thread records ([`thread::experience`]), the persona, the self-model, the thread's resume
+//! register, the unacknowledged handoffs, the ant's other threads with a prompt in flight, as the daemon tells them
+//! ([`crate::Prompts`]), open commitments, fired and upcoming reminders, claimed and ready tasks, the relationship
+//! records of the thread's participants, the core and top memories ([`STARTER_MEMORIES`] of them kept for memories of
+//! the human or ant who started the thread, or of the ant under review on a review), the skills index, and the core
+//! loop of tools.
 //!
 //! The brief stays within its byte budget (`fit`), cutting what other calls show before the ant's identity
-//! (`Order`): memories and skills are shortened to their titles first, then the work sections, memories and skills
-//! are cut, the longest first; then the core loop is shortened to the tool names; and only then are the relationship
-//! records, the self-model and the persona cut. Each cut section ends with a line naming the tool call that shows the
-//! rest, and the shortened core loop points to the tools' descriptions; the warnings and the identity are never cut.
+//! (`Order`): memories and skills are shortened to their titles first, then the work sections (the threads in flight
+//! among them), memories and skills are cut, the longest first; then the core loop is shortened to the tool names;
+//! and only then are the relationship records, the self-model and the persona cut. Each cut section ends with a line
+//! naming the tool call that shows the rest, and the shortened core loop points to the tools' descriptions; the
+//! warnings and the identity are never cut.
 
 use std::fmt::Write as _;
 
-use ants_proto::UserId;
 use ants_proto::provider::{BRIEF_BUDGET, BoxFuture, CallContext, ToolCall};
+use ants_proto::{PlanStep, UserId};
+use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use crate::dream::{self, ReviewTally};
@@ -24,15 +28,18 @@ use crate::items::{Item, ItemId};
 use crate::log::{Break, SIZE_LIMIT, mib};
 use crate::memory::{self, MemoryItem, Ranked, Scope, Status, Trust, framed, participants, snippet, thread_repo};
 use crate::records::{self, RecordItem};
+use crate::sanitize::{Limit, sanitize_title};
 use crate::skill::{self, Skill};
 use crate::store::{Items, StoreError};
 use crate::thread::experience::Experience;
 use crate::thread::record::Plan;
 use crate::thread::{self, Handoff, Register};
-use crate::{Answer, Sense, persona, promise, remind, task};
+use crate::{Answer, IN_FLIGHT_CHARS, InFlight, Sense, persona, promise, remind, task};
 
 /// The most unacknowledged handoffs a brief shows.
 pub const MAX_HANDOFFS: usize = 5;
+/// The most of the ant's other threads in flight a brief shows, the oldest first.
+pub const MAX_IN_FLIGHT: usize = 8;
 /// The most memories past the core ones a brief shows.
 pub const TOP_MEMORIES: usize = 10;
 /// The top memories a brief keeps for memories of the scope of the thread's starter (on a review, the ant under
@@ -68,7 +75,7 @@ const CORE_LOOP: &[(&str, &str)] = &[
     ),
     ("skill", "read a skill; propose a new, changed or removed one, which a later dream confirms"),
     ("handoff", "hand the work over as the thread's last write"),
-    ("brief", "show this brief again"),
+    ("brief", "show this brief again, with the other threads in flight now"),
 ];
 
 /// What a module of work gives its section of the brief: a line for each item, and the tool call showing them all.
@@ -205,15 +212,17 @@ fn fit(mut sections: Vec<Section>, budget: usize) -> String {
     text[..text.floor_char_boundary(budget)].trim_end().to_owned()
 }
 
-/// The brief of the thread of `context` within `budget` bytes, from `items` and `card`, the ant's card. Once it tells
-/// the ant of its return ([`Card::returned`]), the card no longer asks to.
+/// The brief of the thread of `context` within `budget` bytes, from `items`, `card`, the ant's card, and `siblings`,
+/// the prompts in flight on the ant's other threads, the oldest first. Once it tells the ant of its return
+/// ([`Card::returned`]), the card no longer asks to.
 pub async fn compose(
     items: &dyn Items,
     context: &CallContext,
     card: Option<&Card>,
+    siblings: &[InFlight],
     budget: usize,
 ) -> Result<String, StoreError> {
-    let text = fit(sections(items, context, card).await?, budget);
+    let text = fit(sections(items, context, card, siblings).await?, budget);
     if card.is_some_and(Card::returned) && text.lines().any(|line| line.starts_with(RETURNED)) {
         // Failing to note it only tells the ant again in the next brief.
         let _ = identity::returned_told(items, &context.ant).await;
@@ -222,7 +231,12 @@ pub async fn compose(
 }
 
 /// The sections of the brief, in order.
-async fn sections(items: &dyn Items, context: &CallContext, card: Option<&Card>) -> Result<Vec<Section>, StoreError> {
+async fn sections(
+    items: &dyn Items,
+    context: &CallContext,
+    card: Option<&Card>,
+    siblings: &[InFlight],
+) -> Result<Vec<Section>, StoreError> {
     let mut sections = Vec::new();
     sections.extend(items.broken().await.as_ref().map(warning));
     sections.extend(size_warning(items.log_bytes().await));
@@ -243,6 +257,7 @@ async fn sections(items: &dyn Items, context: &CallContext, card: Option<&Card>)
     {
         sections.push(Section::cut_with("## Last handoff", last.text().trim_end().to_owned(), thread::READ));
     }
+    sections.extend(in_flight_section(siblings, context.at));
     sections.extend(work_sections(items, context).await?);
     sections.extend(relationships_section(&records::relationships(items, &participants(context)).await?));
     let episodes: Vec<_> = handoffs.into_iter().filter_map(|handoff| handoff.episode).collect();
@@ -454,6 +469,62 @@ fn handoffs_section(handoffs: &[Handoff], more: bool) -> Option<Section> {
     Some(section)
 }
 
+/// The section of the ant's other threads with a prompt in flight, `siblings`, as of `now`: a line each, with who sent
+/// the message the prompt handles, its start, the prompt's age and the step of the plan the harness last reported.
+fn in_flight_section(siblings: &[InFlight], now: DateTime<Utc>) -> Option<Section> {
+    if siblings.is_empty() {
+        return None;
+    }
+    let lines: Vec<_> = siblings.iter().take(MAX_IN_FLIGHT).map(|prompt| in_flight_line(prompt, now)).collect();
+    let heading = "## Other threads in flight (check before taking up the same work)";
+    let mut section = Section::cut_with(heading, lines.join("\n"), "sense_brief");
+    section.cut = siblings.len() > MAX_IN_FLIGHT;
+    Some(section)
+}
+
+fn in_flight_line(prompt: &InFlight, now: DateTime<Utc>) -> String {
+    let mut line = format!(
+        "- thread {}, for {}, from {}: \"{}\"",
+        prompt.thread,
+        age(now - prompt.started),
+        prompt.from,
+        one_line(&prompt.text, IN_FLIGHT_CHARS)
+    );
+    if let Some(step) = current_step(&prompt.plan) {
+        let mark = if step.status == "completed" { "done" } else { "at" };
+        let _ = write!(line, "; {mark}: {}", one_line(&step.content, ants_proto::MAX_TIMELINE_TITLE));
+    }
+    line
+}
+
+/// The step a plan is at: the first in progress, else the first pending, else the last.
+fn current_step(plan: &[PlanStep]) -> Option<&PlanStep> {
+    let with = |status: &str| plan.iter().find(|step| step.status == status);
+    with("in_progress").or_else(|| with("pending")).or_else(|| plan.last())
+}
+
+/// `text` on one line, sanitized, within `max` characters, an ellipsis ending what was cut.
+fn one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut cut: String = flat.chars().take(max).collect();
+    if cut.len() < flat.len() {
+        cut.pop();
+        cut.push('…');
+    }
+    sanitize_title(&cut, Limit::Chars(max)).map_or(cut, |clean| clean.text)
+}
+
+/// `elapsed` in its largest units: `37s`, `12m`, `2h05m`, `3d4h`.
+fn age(elapsed: chrono::TimeDelta) -> String {
+    let seconds = elapsed.num_seconds().max(0);
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86_400 => format!("{}h{:02}m", seconds / 3600, seconds % 3600 / 60),
+        _ => format!("{}d{}h", seconds / 86_400, seconds % 86_400 / 3600),
+    }
+}
+
 /// The sections of the work: open commitments, fired and upcoming reminders, claimed and ready tasks.
 async fn work_sections(items: &dyn Items, context: &CallContext) -> Result<Vec<Section>, StoreError> {
     let [fired, upcoming] = remind::brief(items, context.at).await?;
@@ -577,7 +648,7 @@ pub fn brief<'a>(sense: &'a Sense, call: &'a ToolCall) -> BoxFuture<'a, Answer> 
             // Files failing to be written are written again at the next brief.
             let _ = crate::skill::materialize_for(sense, &context.ant).await;
             let card = identity::card(&*items).await?;
-            compose(&*items, context, card.as_ref(), BRIEF_BUDGET as usize).await
+            compose(&*items, context, card.as_ref(), &sense.siblings(context), BRIEF_BUDGET as usize).await
         };
         match composed.await {
             Ok(text) => Answer { json: json!({"brief": text}), text, is_error: false },

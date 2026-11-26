@@ -10,12 +10,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use ants_proto::UserId;
 use ants_proto::provider::{
     Ack, AntRef, BoxFuture, Brief, BriefRequest, CallContext, Capabilities, Event, EventKind, Export, Host,
     ImportRequest, Info, InitializeParams, InitializeResult, MemoriesView, PROTOCOL_VERSION, Provider, RpcError,
     ToolCall, ToolList, ToolResult,
 };
+use ants_proto::{PlanStep, ThreadId, UserId};
+use chrono::{DateTime, Utc};
 
 pub(crate) mod brief;
 pub(crate) mod cache;
@@ -65,6 +66,7 @@ pub const CAPABILITIES: Capabilities =
 pub struct Sense {
     stores: Option<Arc<dyn Stores>>,
     workdirs: Option<Arc<dyn Workdirs>>,
+    prompts: Option<Arc<dyn Prompts>>,
     ants: Mutex<HashMap<UserId, Arc<Ant>>>,
 }
 
@@ -85,6 +87,29 @@ pub trait Workdirs: Send + Sync {
     fn workdir(&self, context: &CallContext) -> Option<PathBuf>;
 }
 
+/// The prompts in flight on the threads of the ants served, as the daemon running them knows them: the brief lists
+/// those of the ant's other threads (`brief`), and sense keeps none of them.
+pub trait Prompts: Send + Sync {
+    /// The prompts running on the threads of `ant`.
+    fn in_flight(&self, ant: &UserId) -> Vec<InFlight>;
+}
+
+/// A prompt running on a thread of an ant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFlight {
+    pub thread: ThreadId,
+    /// Who sent the message the prompt handles.
+    pub from: UserId,
+    /// The start of that message: the brief shows at most [`IN_FLIGHT_CHARS`] characters of it.
+    pub text: String,
+    pub started: DateTime<Utc>,
+    /// The plan the harness last reported during the prompt; empty when it reported none.
+    pub plan: Vec<PlanStep>,
+}
+
+/// The most characters of the message a prompt in flight handles that the brief shows.
+pub const IN_FLIGHT_CHARS: usize = 160;
+
 impl Sense {
     /// sense keeping no data: its tools that need some refuse.
     pub fn new() -> Self {
@@ -104,6 +129,22 @@ impl Sense {
 
     pub fn workdir(&self, context: &CallContext) -> Option<PathBuf> {
         self.workdirs.as_ref()?.workdir(context)
+    }
+
+    /// sense listing in each brief the prompts `prompts` tells in flight on the ant's other threads.
+    #[must_use]
+    pub fn with_prompts(mut self, prompts: Arc<dyn Prompts>) -> Self {
+        self.prompts = Some(prompts);
+        self
+    }
+
+    /// The prompts in flight on the threads of the ant of `context` but its own, the oldest first.
+    pub(crate) fn siblings(&self, context: &CallContext) -> Vec<InFlight> {
+        let Some(prompts) = &self.prompts else { return Vec::new() };
+        let mut siblings = prompts.in_flight(&context.ant);
+        siblings.retain(|prompt| prompt.thread != context.thread);
+        siblings.sort_by(|a, b| a.started.cmp(&b.started).then_with(|| a.thread.cmp(&b.thread)));
+        siblings
     }
 
     /// The home of `ant`, where its skill files are kept ([`skill::materialize`]); none when the stores know none.
@@ -273,7 +314,8 @@ impl Sense {
             }
             // Files failing to be written are written again at the next brief.
             let _ = skill::materialize_for(self, &context.ant).await;
-            brief::compose(&*items, context, Some(&card), request.budget as usize).await
+            let siblings = self.siblings(context);
+            brief::compose(&*items, context, Some(&card), &siblings, request.budget as usize).await
         };
         match composed.await {
             Ok(text) => Ok(Brief { text }),

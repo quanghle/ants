@@ -4,7 +4,8 @@
 //! event logs in the hub's stream ([`log`]); each ant's schedule of reminders, memory maintenance and dreams
 //! (`scheduler`), which also imports the ant's harness memories into its sense data once (`imports`); its sage's
 //! answers to the reviews of its dreams; the skills it offers the ant's harness; the workdirs of the ant's threads,
-//! through which it reaches the ant's files (`workdirs`); the ant's dreams as the trails it saves answer them
+//! through which it reaches the ant's files (`workdirs`); the prompts in flight on the ant's threads, which each
+//! brief of its other threads lists (`prompts`); the ant's dreams as the trails it saves answer them
 //! (`dreams`); and what its colony entry shows of it: the profile the ant publishes, or why sense keeps none of its
 //! data (`published`). A home an ant takes over keeps the sense data in it ([`take_over`]).
 
@@ -19,6 +20,7 @@ use anyhow::{Context as _, Result};
 mod dreams;
 mod imports;
 pub mod log;
+mod prompts;
 mod published;
 mod scheduler;
 mod stores;
@@ -28,6 +30,7 @@ pub use ants_sense::home::DIR;
 pub use ants_sense::when;
 pub use ants_sense::{CAPABILITIES, NAME, REMINDERS};
 pub use dreams::{Dreams, Grounded, Refusal};
+pub(crate) use prompts::Prompting;
 pub(crate) use scheduler::{Daemon, Dreaming, Serving, TrailChecks, TriggerCommands, Watching};
 pub use stores::{Hosting, Link, Retrying};
 
@@ -42,6 +45,8 @@ pub struct Sense {
     stores: Arc<SenseStores>,
     provider: Arc<ants_sense::Sense>,
     workdirs: workdirs::Directories,
+    /// The prompts in flight on the threads of its ants.
+    prompts: prompts::Running,
     /// The ants of the process its schedules wake.
     wakers: Wakers,
 }
@@ -49,9 +54,12 @@ pub struct Sense {
 impl Sense {
     /// Sense waking the ants `wakers` lists.
     pub(crate) fn new(wakers: Wakers) -> Self {
-        let (stores, workdirs) = (SenseStores::new(), workdirs::Directories::default());
-        let provider = ants_sense::Sense::with_stores(stores.clone()).with_workdirs(Arc::new(workdirs.clone()));
-        Self { stores, provider: Arc::new(provider), workdirs, wakers }
+        let (stores, workdirs, prompts) =
+            (SenseStores::new(), workdirs::Directories::default(), prompts::Running::default());
+        let provider = ants_sense::Sense::with_stores(stores.clone())
+            .with_workdirs(Arc::new(workdirs.clone()))
+            .with_prompts(Arc::new(prompts.clone()));
+        Self { stores, provider: Arc::new(provider), workdirs, prompts, wakers }
     }
 
     /// Serve the sense data of `ant`, whose home is `home` and whose credentials are at `creds`, if any
@@ -198,6 +206,18 @@ impl Sense {
         crate::harness::Skills { dir: home.skills(), plugin: home.dir().to_owned() }
     }
 
+    /// Hold a prompt of `ant` on `thread`, handling a message from `from` whose text is `text`, in flight until the
+    /// guard drops: the briefs of the ant's other threads list it.
+    pub(crate) fn prompting(
+        &self,
+        ant: &UserId,
+        thread: &ants_proto::ThreadId,
+        from: &UserId,
+        text: &str,
+    ) -> Prompting {
+        self.prompts.start(ant, thread, from, text)
+    }
+
     /// Resolve the file access of `ant` through `dirs`, the workdirs of its threads, until the guard drops.
     pub(crate) fn workdirs(&self, ant: &UserId, dirs: crate::mcp::Directories) -> workdirs::Serving {
         workdirs::serve(&self.workdirs, ant, Arc::new(dirs))
@@ -266,6 +286,11 @@ pub(crate) fn calls_own_tool(title: &str) -> bool {
 
 #[cfg(test)]
 impl Sense {
+    /// The prompts held in flight on the threads of `ant` ([`Self::prompting`]).
+    pub(crate) fn in_flight(&self, ant: &UserId) -> Vec<ants_sense::InFlight> {
+        ants_sense::Prompts::in_flight(&self.prompts, ant)
+    }
+
     /// The record of the review of dream `dream` of `ant` in the sense data of `sage`.
     pub(crate) async fn review_record(
         &self,

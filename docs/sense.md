@@ -22,7 +22,7 @@ scheduling reminders, maintenance and dreams, and making a review's checkouts.
 
     | Tool | Use | Section |
     |---|---|---|
-    | `sense_brief` | Show the thread's brief again. | [Brief](#brief) |
+    | `sense_brief` | Show the thread's brief again, with the ant's other threads in flight now. | [Brief](#brief) |
     | `sense_remember` | Keep a memory. | [Memories](#memories) |
     | `sense_recall` | Search the memories; read one, the self-model or a relationship record in full. | [Memories](#memories) |
     | `sense_vote` | Say whether a memory helped, is stale or is wrong. | [Memories](#memories) |
@@ -1010,25 +1010,32 @@ Sense's brief ([Briefs](architecture.md#briefs)) holds, in order, the sections i
 5. `## This thread`: the thread's resume register, its revision first, or how to start one, then the plan the harness
    last reported on the thread;
 6. `## Unacknowledged handoffs`: the last 5 of any thread, newest first, each with its episode memory's id;
-7. `## Open commitments`: all open commitments across the ant's threads, overdue first;
-8. `## Fired reminders`, then `## Upcoming reminders`;
-9. `## Claimed tasks (this thread)`, with their fencing tokens, then `## Ready tasks`;
-10. `## Relationships`: the records of the human or ant who started the thread, or of the ant under review on a
+7. `## Other threads in flight`: the ant's other threads with a prompt running on the daemon serving the thread, the
+   oldest first and at most 8: each thread's id, how long its prompt has run, who sent the message it handles, the
+   message's first 160 characters, and the step of the plan its harness last reported (the one in progress, else the
+   next pending, else the last; `done:` when that one is completed). The daemon tells sense of
+   its prompts in flight as the brief is composed, and sense keeps none of them; the threads of an ant served by two
+   daemons at once show only on the daemon running them. `sense_brief` shows them as they are when called, so a
+   session can look again before taking up work another thread may already be doing;
+8. `## Open commitments`: all open commitments across the ant's threads, overdue first;
+9. `## Fired reminders`, then `## Upcoming reminders`;
+10. `## Claimed tasks (this thread)`, with their fencing tokens, then `## Ready tasks`;
+11. `## Relationships`: the records of the human or ant who started the thread, or of the ant under review on a
     review, inside the block of recalled memories;
-11. `## Memories`: the live core memories in full, then the 10 best of the other live memories of `self`, the
+12. `## Memories`: the live core memories in full, then the 10 best of the other live memories of `self`, the
     thread's repository and the human or ant who started it (on a review, the ant under review), as `sense_recall`
     ranks them without a query, inside the block of recalled memories, leaving out the episodes of the handoffs above;
     the 2 best memories of the human or ant who started the thread (on a review, the ant under review) are among them
     however the ant's own rank;
-12. `## Skills`: each skill's name and description;
-13. `## Core loop`: the 11 session sense tools (all except `sense_dream`) and when to use each.
+13. `## Skills`: each skill's name and description;
+14. `## Core loop`: the 11 session sense tools (all except `sense_dream`) and when to use each.
 
 The brief stays within the request's budget, 8000 bytes. Over it, the brief gives up what other calls show first and
 the ant's identity last, each step taken only while the brief is still over (`ants_sense::brief`):
 
 1. the memories are shortened to their titles and the skills to their names;
-2. the work sections (the register, handoffs, commitments, reminders and tasks), the memories and the skills are cut,
-   the longest first;
+2. the work sections (the register, handoffs, other threads in flight, commitments, reminders and tasks), the memories
+   and the skills are cut, the longest first;
 3. the core loop is shortened to the tools' names, each tool's description telling when to use it;
 4. the relationship records are shortened to their titles, then cut;
 5. the self-model likewise;

@@ -163,14 +163,14 @@ fn exercise_daemon(custom_tools: bool) {
             "dev-a: stub: [ants role dev-a]\nMaintain the Rust backend.\n\n\
              [ants memory]\nUse the notes tool.\n\n[ants tasks]\nUse the ticket tool.\n\n\
              [ants brief from sense]\n## Identity\ndev-a (sense identity ",
-            "- sense_brief: show this brief again.\n\n\
+            "- sense_brief: show this brief again, with the other threads in flight now.\n\n\
              [ants message from human]\nhello there\ncustom.db; BD_DB=unmanaged.db; BD_REMOTE=\n\
              model=stub-model; effort=high; context=long_context\n",
         ]
     } else {
         [
             "dev-a: stub: [ants brief from sense]\n## Identity\ndev-a (sense identity ",
-            "- sense_brief: show this brief again.\n\n[ants message from human]\nhello there\n",
+            "- sense_brief: show this brief again, with the other threads in flight now.\n\n[ants message from human]\nhello there\n",
         ]
     };
     let [start, end] = expected;
@@ -1134,13 +1134,23 @@ fn count_tokens(
         if from.map_or(matches!(by, None | Some("human")), |from| by != Some(from)) {
             continue;
         }
-        let text = entry["text"].as_str().unwrap_or_default();
+        let text = without_brief(entry["text"].as_str().unwrap_or_default());
         let tokens: HashSet<&str> = text.match_indices("tok-").filter_map(|(at, _)| token_at(&text[at..])).collect();
         for token in tokens {
             *counts.entry(token.to_owned()).or_insert(0) += 1;
         }
     }
     counts
+}
+
+/// `text`, a stub harness's reply echoing its prompt, without the sense brief the first prompt of a session opens
+/// with, which quotes the messages of the ant's other threads in flight.
+fn without_brief(text: &str) -> std::borrow::Cow<'_, str> {
+    let Some(start) = text.find("[ants brief from ") else { return text.into() };
+    match text[start..].find("\n[ants message from ") {
+        Some(end) => format!("{}{}", &text[..start], &text[start + end..]).into(),
+        None => text[..start].into(),
+    }
 }
 
 /// Wait until `answers` counts every one of `tokens`, looking `every` so often for up to `limit`: the counts.
@@ -1175,7 +1185,7 @@ fn get(addr: &str, path: &str) -> (u16, String) {
 /// The text without the sense brief that the first prompt of a session carries, and the header of the message after it.
 fn unbriefed(text: &str) -> String {
     const START: &str = "[ants brief from sense]\n";
-    const END: &str = "- sense_brief: show this brief again.\n\n";
+    const END: &str = "- sense_brief: show this brief again, with the other threads in flight now.\n\n";
     match text.find(START).and_then(|at| text[at..].find(END).map(|len| (at, at + len + END.len()))) {
         Some((start, end)) => {
             // The header opening the message after the brief goes with it.

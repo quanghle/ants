@@ -273,6 +273,9 @@ ants ant memories dev-a --json
 It needs admin device credentials and the ant's daemon online; report a refusal rather than retrying. Reading changes
 nothing: each ant keeps its own memories through its own tools, so to have it remember or forget something, ask it.
 
+An ant with sense taking up handed-over work first checks its brief's `## Other threads in flight` (again with
+`sense_brief`): when another of its threads already works on it, it leaves the work to that thread.
+
 ## Reporting back
 
 Quote the ant's reply with the ant name and thread id so the user can follow up with `ants ask --thread <thread>` or

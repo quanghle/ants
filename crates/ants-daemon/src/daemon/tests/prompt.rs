@@ -268,6 +268,38 @@ async fn a_quoted_reply_is_prompted_after_its_quote() {
     assert_eq!(prompts, ["[ants] In reply to dev-b: \"the build fails on main\"\nwhy?"]);
 }
 
+/// A prompt running is held in flight for the ant's sense, with the plan its harness last reported, until it ends:
+/// what the briefs of the ant's other threads list.
+#[tokio::test]
+async fn a_running_prompt_is_in_flight_for_sense_with_its_plan_until_it_ends() {
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    let _hosting = bus.keep_sense();
+    let (launch, _, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let t1 = ThreadId::generate();
+    bus.send(&t1, "hold plans").await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let in_flight = || bus.sense.as_ref().unwrap().in_flight(&bus.dev);
+        until("the prompt's plan", || in_flight().first().is_some_and(|prompt| !prompt.plan.is_empty())).await;
+        let [prompt] = &in_flight()[..] else { panic!("{:?}", in_flight()) };
+        assert_eq!(
+            (&prompt.thread, &prompt.from, prompt.text.as_str()),
+            (&t1, &ants_test_support::human(), "hold plans")
+        );
+        assert_eq!(
+            prompt.plan.iter().map(|step| step.status.as_str()).collect::<Vec<_>>(),
+            ["completed", "in_progress"]
+        );
+        gate.add_permits(1);
+        next_reply(&mut replies).await;
+        until("the prompt to end", || in_flight().is_empty()).await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+}
+
 #[tokio::test]
 async fn progress_streams_to_the_status_subject() {
     let Some((bus, mut replies)) = Bus::start().await else { return };

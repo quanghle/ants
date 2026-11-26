@@ -251,7 +251,7 @@ async fn work_sections_cut_with_real_read_calls_and_respect_utf8_byte_budgets() 
         call(&sense, task::task, THREAD, json!({"action":"claim","id":id})).await;
         task(&sense, &format!("Ready {i} {}", "日本語🦀".repeat(20)), 2).await;
     }
-    let sections = sections(&*items, &context(THREAD), None).await.unwrap();
+    let sections = sections(&*items, &context(THREAD), None, &[]).await.unwrap();
     for (heading, hint, handler, arguments, key) in [
         (
             "## Open commitments",

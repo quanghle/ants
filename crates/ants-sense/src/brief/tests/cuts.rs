@@ -63,7 +63,7 @@ async fn over_its_budget_the_brief_cuts_the_work_and_keeps_a_full_persona_and_th
 async fn the_brief_cuts_its_work_then_its_core_loop_then_the_relationships_the_self_model_and_the_persona() {
     let (_, items) = crowded().await;
     let card = identity::card(&*items).await.unwrap();
-    let within = async |budget| compose(&*items, &context(THREAD), card.as_ref(), budget).await.unwrap();
+    let within = async |budget| compose(&*items, &context(THREAD), card.as_ref(), &[], budget).await.unwrap();
     let full = within(64_000).await;
     assert_eq!(within(full.len()).await, full, "a brief that fits is unchanged");
     let persona = section(&full, "## Persona").to_owned();

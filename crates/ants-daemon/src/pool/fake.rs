@@ -80,7 +80,8 @@ pub struct Log {
 /// `flaky` fails the first time; one with the word `doomed` waits for a permit too, then fails, every time. Words
 /// in a prompt make it report spend and work: `tools N` starts N tool calls, `cost X` reports X as the session's
 /// cost, `tokens N` reports N tokens in the response, and `stall` replies `partial` and waits for session/cancel.
-/// `overflows` fails as a prompt that outgrew the context window, and so does `overflow` unless the session was
+/// `plans` reports a plan of two steps before anything else, a held prompt's before it waits. `overflows` fails as a
+/// prompt that outgrew the context window, and so does `overflow` unless the session was
 /// rebuilt for it. While [`Knobs::signed_out`] is set, sessions and prompts fail as with a harness that is not signed
 /// in, and a prompt with the word `sign-out` starts its `tools N`, then sets it and fails so; while
 /// [`Knobs::limited`] is, prompts start their `tools N`, then stream its text and fail with it, or end with it as
@@ -300,6 +301,13 @@ impl Fake {
         sender: ConnectionTo<Client>,
     ) -> Result<(), Error> {
         let Fake { log, gate, cancels, running, .. } = self;
+        if text.split_whitespace().any(|word| word == "plans") {
+            let entries =
+                [("Read the code", PlanEntryStatus::Completed), ("Write the fix", PlanEntryStatus::InProgress)]
+                    .map(|(content, status)| PlanEntry::new(content, PlanEntryPriority::Medium, status));
+            let plan = SessionUpdate::Plan(Plan::new(entries.into()));
+            sender.send_notification(SessionNotification::new(session.clone(), plan))?;
+        }
         if text.starts_with("hold") || text.lines().any(|line| line.starts_with("hold:")) {
             gate.acquire().await.unwrap().forget();
         }
@@ -335,13 +343,6 @@ impl Fake {
         for i in 0..arg("tools").map_or(0, |n| n as u64) {
             let call = SessionUpdate::ToolCall(ToolCall::new(format!("call-{i}"), "tool"));
             sender.send_notification(SessionNotification::new(session.clone(), call))?;
-        }
-        if words.contains(&"plans") {
-            let entries =
-                [("Read the code", PlanEntryStatus::Completed), ("Write the fix", PlanEntryStatus::InProgress)]
-                    .map(|(content, status)| PlanEntry::new(content, PlanEntryPriority::Medium, status));
-            let plan = SessionUpdate::Plan(Plan::new(entries.into()));
-            sender.send_notification(SessionNotification::new(session.clone(), plan))?;
         }
         if let Some(total) = arg("cost") {
             let cost = Cost::new(total, "USD");

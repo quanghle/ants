@@ -130,7 +130,8 @@ pub(crate) fn refused_as(error: impl Into<Answer>, kind: &str, name: &str) -> An
 pub const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "brief",
-        description: "Show the brief of this thread again: identity, open work and the memories that matter.",
+        description: "Show the brief of this thread again: identity, open work, the ant's other threads in flight now and the \
+                      memories that matter.",
         schema: || object(&json!({})),
         handler: crate::brief::brief,
         dream: None,
