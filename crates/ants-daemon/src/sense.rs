@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use ants_proto::provider::Provider;
 use ants_proto::{AntIdentity, Envelope, SenseId, UserId};
-use ants_sense::store::{Items, StoreError};
+use ants_sense::store::StoreError;
 use anyhow::{Context as _, Result};
 
 mod dreams;
@@ -27,8 +27,14 @@ mod stores;
 mod workdirs;
 
 pub use ants_sense::home::DIR;
+/// What the daemon's condition checker (`crate::conditions`) takes of sense: the conditions its reminders and watchers
+/// name, and the items a `sense` condition reads.
+pub(crate) use ants_sense::remind;
+pub(crate) use ants_sense::store::Items;
 pub use ants_sense::when;
 pub use ants_sense::{CAPABILITIES, NAME, REMINDERS};
+#[cfg(test)]
+pub(crate) use ants_sense::{log::MemoryLog, testing};
 pub use dreams::{Dreams, Grounded, Refusal};
 pub(crate) use prompts::Prompting;
 pub(crate) use scheduler::{Daemon, Dreaming, Serving, TrailChecks, TriggerCommands, Watching};

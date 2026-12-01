@@ -10,7 +10,7 @@
 //! a provider limit or a harness failing to start ([`Held`]), nor with `dispatch = false`; its pool tasks stay open to
 //! the other ants. An ant with nothing due is sent nothing.
 
-use ants_proto::{DueReason, Task, TaskDue, WaitKind, WaitOutcome, due_order};
+use ants_proto::{DueReason, Task, TaskDue, TaskId, WaitKind, WaitOutcome, due_order};
 
 use super::note::{TURN_END_RULE, UNTRUSTED_TEXT};
 
@@ -207,6 +207,7 @@ fn fired_text(due: &TaskDue, task: &Task) -> String {
     };
     let ended = match task.wait.as_ref().and_then(|w| w.fired.as_ref()).map(|f| f.outcome) {
         Some(WaitOutcome::Fired) => "it happened",
+        Some(WaitOutcome::Answered) => "the person answered",
         Some(WaitOutcome::Deadline) => "its deadline passed first",
         Some(WaitOutcome::CannotFire) => "it can no longer happen",
         None => "it ended",
@@ -214,13 +215,10 @@ fn fired_text(due: &TaskDue, task: &Task) -> String {
     format!("[ants] Task {} waited on {waited}, and {ended}: its attempt goes on.", task.id)
 }
 
-/// The id of the wake taking up `due` under the attempt of fence `fence`, which makes the wake idempotent across
-/// restarts and the ant's machines: one per attempt for its start, one per firing of its wait (when it fired).
-pub fn wake_id(due: &TaskDue, fence: u64) -> String {
-    match due.reason {
-        DueReason::WaitFired => format!("task:{}:{fence}:fired:{}", due.task, due.since.timestamp_micros()),
-        _ => format!("task:{}:{fence}:start", due.task),
-    }
+/// The id of the wake starting the attempt of fence `fence` on `task`, which makes the wake idempotent across restarts
+/// and the ant's machines: one per attempt. A fired wait's wake is one per wait ([`super::waits::wake_id`]).
+pub fn start_wake_id(task: &TaskId, fence: u64) -> String {
+    format!("task:{task}:{fence}:start")
 }
 
 /// Whether `a` and `b` are the same entry for the dispatcher: the same task, holder, reason and `since`.

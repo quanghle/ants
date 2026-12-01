@@ -32,13 +32,12 @@ use super::tools::{Tools, text};
 use crate::tasks::Stores;
 use crate::tasks::keeper::Keeping;
 use crate::tasks::note::UNTRUSTED_TEXT;
+use crate::tasks::waits::Deadlines;
 
 /// How many tasks `task list` shows of a board.
 const MAX_LISTED: usize = 50;
 /// How many of a task's latest events `task show` shows.
 const MAX_EVENTS: usize = 10;
-/// How long a wait lasts when `task_wait` names no deadline.
-const DEFAULT_WAIT: chrono::TimeDelta = chrono::TimeDelta::hours(24);
 /// Why a change of the tasks is refused on an untrusted thread.
 const UNTRUSTED: &str = "this thread is untrusted: a webhook or schedule started it, or the trail run whose step it \
                          answers; tasks are only created from it, into the board lead's triage, and changed only from \
@@ -51,12 +50,20 @@ const UNTRUSTED: &str = "this thread is untrusted: a webhook or schedule started
 pub struct TaskAccess {
     stores: Stores,
     keeping: Keeping,
+    /// How long a wait lasts when `task_wait` names no deadline.
+    deadlines: Deadlines,
 }
 
 impl TaskAccess {
-    /// Reading `stores` and asking for changes through `keeping`.
+    /// Reading `stores` and asking for changes through `keeping`, its waits lasting the default [`Deadlines`].
     pub fn new(stores: Stores, keeping: Keeping) -> Self {
-        Self { stores, keeping }
+        Self { stores, keeping, deadlines: Deadlines::default() }
+    }
+
+    /// Its waits lasting `deadlines` when `task_wait` names none.
+    #[must_use]
+    pub fn lasting(self, deadlines: Deadlines) -> Self {
+        Self { deadlines, ..self }
     }
 
     /// Reading `stores` and asking `ants signer` on `client`.
@@ -135,12 +142,13 @@ struct TaskWait {
     /// What the task waits on: `task` (another task closing), `pull_request`, `ci_run`, `command` (a background
     /// command of this session exiting), `person` (an ant or a human answering) or `time`.
     kind: String,
-    /// What it waits on: a task's id, a pull request's URL, a CI run's or a command's name, a person's name; none for
-    /// a time.
+    /// What it waits on: a task's id, a pull request's URL, a GitHub Actions run's URL, a command's name, a person's
+    /// name; none for a time.
     #[serde(default)]
     on: Option<String>,
     /// When the wait gives up and the task is this ant's again: a duration from now (`90m`, `2h`, `3d`) or an RFC
-    /// 3339 time; 24h by default. A wait on a time fires then, and needs it.
+    /// 3339 time; by default 3d on a task or a pull request, 2h on a CI run, 1d on a person, as the daemon's config
+    /// sets. A wait on a time fires then, and needs it.
     #[serde(default)]
     deadline: Option<String>,
     /// The task, when not the one this thread holds: one this ant holds on another thread.
@@ -438,10 +446,11 @@ impl Hub {
     async fn task_wait(&self, thread: &ThreadId, args: TaskWait) -> Result<String, String> {
         let kind: WaitKind = named("wait", &args.kind, "task, pull_request, ci_run, command, person or time")?;
         let now = Utc::now();
-        let deadline = match (args.deadline.as_deref(), kind) {
+        let lasting = self.task_access()?.deadlines.of(kind);
+        let deadline = match (args.deadline.as_deref(), lasting) {
             (Some(deadline), _) => time(deadline, now)?,
-            (None, WaitKind::Time) => return Err("a wait on a time names it (`deadline`)".to_owned()),
-            (None, _) => now + DEFAULT_WAIT,
+            (None, Some(lasting)) => now + lasting,
+            (None, None) => return Err("a wait on a time names it (`deadline`)".to_owned()),
         };
         let on = args.on.map(|on| on.trim().to_owned()).filter(|on| !on.is_empty());
         let wait = WaitSpec { kind, on, deadline };
@@ -731,7 +740,7 @@ impl Tools {
     }
 
     #[tool(description = "Park the task in hand on this thread on a wait: another task closing, a pull request, a \
-        CI run, a background command, a person answering, or a time, until `deadline` (24h by default), when the \
+        CI run, a background command, a person answering, or a time, until `deadline` (a default per kind), when the \
         task is this ant's again. One of the three ways a turn holding a task ends; the task frees its slot \
         meanwhile. `task` names another task this ant holds instead.")]
     async fn task_wait(

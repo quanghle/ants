@@ -285,12 +285,13 @@ impl Permissions {
     /// Following what is due to an ant and to the teams it is under, by ordered consumers of the task queue, whose every
     /// key is readable anyway; the stream's info, which lists them, opens the bucket. And the info of the task log,
     /// listing its keys, which every user reads anyway, as a human may: a read of the last record of each key matching
-    /// more keys than one direct get may names them.
+    /// more keys than one direct get may names them. And ordered consumers of the task log, whose every record is
+    /// readable anyway, by which the ant's daemon hears the tasks its waits are on change.
     fn task_queue_rights() -> Vec<String> {
-        let queue = kv_stream(TASK_QUEUE_BUCKET);
-        let mut rights =
-            vec![format!("$JS.API.STREAM.INFO.{queue}"), format!("$JS.API.STREAM.INFO.{}", kv_stream(TASKS_BUCKET))];
+        let (queue, log) = (kv_stream(TASK_QUEUE_BUCKET), kv_stream(TASKS_BUCKET));
+        let mut rights = vec![format!("$JS.API.STREAM.INFO.{queue}"), format!("$JS.API.STREAM.INFO.{log}")];
         rights.extend(ordered_consumer_subjects(&queue));
+        rights.extend(ordered_consumer_subjects(&log));
         rights
     }
 

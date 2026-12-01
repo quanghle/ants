@@ -127,12 +127,24 @@ impl OwnWakes {
     /// wake went to. `id` makes it idempotent as a provider's request id does, across restarts and the machines
     /// serving the ant: a repeat within [`WAKE_DEDUP`] sends nothing and names the thread of the first.
     pub async fn wake(&self, id: &str, thread: ThreadId, text: &str) -> Result<ThreadId, RpcError> {
+        self.wake_replacing(id, thread, text, None).await
+    }
+
+    /// [`OwnWakes::wake`], withdrawing first the message of the own wake `replaces`, if any, while it still waits in
+    /// the ant's queue, as a wait's wake replaces its earlier one.
+    pub async fn wake_replacing(
+        &self,
+        id: &str,
+        thread: ThreadId,
+        text: &str,
+        replaces: Option<&str>,
+    ) -> Result<ThreadId, RpcError> {
         let request = WakeRequest {
             ant: self.0.ant.clone(),
             thread: Some(thread),
             text: text.to_owned(),
             id: id.to_owned(),
-            replaces: None,
+            replaces: replaces.map(str::to_owned),
             watcher: None,
         };
         Ok(self.0.wake_as(ANTS, request, false).await?.thread)

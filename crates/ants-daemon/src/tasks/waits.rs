@@ -1,27 +1,123 @@
-//! The waits of the ant's live attempts as its daemon watches them. Today the wait on background commands (kind
-//! `command`): with nothing declared at a turn's end and commands of the turn still running, the daemon parks the task
-//! on them itself, as the ant (requirement ants-r0ilb.11), and has the pool watch them ([`Pool::watch_background`]).
-//! The wait fires as they end: on the turn the harness then runs of its own, whose message carries their exit status
-//! where the harness reports one (Claude Code, Codex), with no wake of its own; else on the pool's eviction tick seeing
-//! them gone, waking the ant on the attempt's thread. A harness stopped while they run (a restart, an eviction, the
-//! daemon gone) fails the wait (`cannot_fire`) and wakes the ant, saying so. The dispatcher leaves the fired waits of
-//! this kind to this module ([`is_watched_here`]).
+//! The waits of the ant's live attempts as its daemon watches them (requirements ants-r0ilb.13 and .14), with no
+//! model, every check by the daemon's condition checker (`crate::conditions`) that sense's reminders and watchers use
+//! too, outside sense's triggers and their bound.
+//!
+//! The wait on background commands (kind `command`): with nothing declared at a turn's end and commands of the turn
+//! still running, the daemon parks the task on them itself, as the ant (requirement ants-r0ilb.11), and has the pool
+//! watch them ([`Pool::watch_background`]). The wait fires as they end: on the turn the harness then runs of its own,
+//! whose message carries their exit status where the harness reports one (Claude Code, Codex), with no wake of its
+//! own; else on the pool's eviction tick seeing them gone, waking the ant on the attempt's thread. A harness stopped
+//! while they run (a restart, an eviction, the daemon gone) fails the wait (`cannot_fire`) and wakes the ant, saying
+//! so. The dispatcher leaves the fired waits of this kind to this module ([`is_watched_here`]).
+//!
+//! The waits the ant declares with `task_wait` on another task closing, on a person, on a CI run and on a time are
+//! watched by one loop for all of them ([`checker::Checker`]), each until its deadline, past which it fires
+//! `deadline` (a wait on a time fires then). A person answering on the attempt's thread fires its wait `answered` as
+//! the answer prompts the ant (`prompted`), no wake following. Every other firing is woken by the dispatcher on the
+//! attempt's thread, a wait that can no longer fire at once; a wait's wake replaces the wake of the wait before it under
+//! the same attempt while that one still waits in the ant's queue ([`wake_id`], [`replaced_wake`]).
 //!
 //! [`Pool::watch_background`]: crate::pool::Pool::watch_background
 
-use ants_proto::{DueReason, TaskChange, TaskDue, ThreadId, WaitKind, WaitOutcome, WaitSpec};
+use std::time::Duration;
+
+use ants_client::tasks::TaskHistory;
+use ants_proto::{
+    DueReason, Task, TaskChange, TaskDue, TaskId, ThreadId, UserId, Wait, WaitKind, WaitOutcome, WaitSpec,
+};
 use chrono::{TimeDelta, Utc};
+use serde::Deserialize;
 
 use super::attempts::{Attempts, Held, fit};
 use super::note::TURN_END_RULE;
 use crate::harness::Background;
 use crate::pool::BackgroundEnd;
 
-// TODO(ants-rb3tm.8): the waits on a task, a pull request, a CI run, a person and a time, watched here through the
-// condition checker (`crate::sense::scheduler::conditions`), with their deadlines.
+pub mod checker;
 
 /// How long a wait on background commands lasts when the pool keeps an idle harness for them as long as they run.
 const COMMAND_WAIT_MAX: TimeDelta = TimeDelta::days(1);
+
+/// How long a wait the ant declares lasts when it names no deadline, by kind: the `[waits]` table of the config file.
+/// A wait on a time names its deadline; one on background commands lasts the ant's `prompt_timeout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Deadlines {
+    /// A wait on another task closing.
+    #[serde(deserialize_with = "ants_proto::duration::deserialize")]
+    pub task: Duration,
+    /// A wait on a pull request.
+    #[serde(deserialize_with = "ants_proto::duration::deserialize")]
+    pub pull_request: Duration,
+    /// A wait on a CI run ending.
+    #[serde(deserialize_with = "ants_proto::duration::deserialize")]
+    pub ci_run: Duration,
+    /// A wait on a person answering.
+    #[serde(deserialize_with = "ants_proto::duration::deserialize")]
+    pub person: Duration,
+}
+
+impl Default for Deadlines {
+    fn default() -> Self {
+        Self {
+            task: Duration::from_hours(72),
+            pull_request: Duration::from_hours(72),
+            ci_run: Duration::from_hours(2),
+            person: Duration::from_hours(24),
+        }
+    }
+}
+
+impl Deadlines {
+    /// How long a wait of `kind` lasts when it names no deadline; None for one that must name it, on a time.
+    pub fn of(&self, kind: WaitKind) -> Option<TimeDelta> {
+        let wait = match kind {
+            WaitKind::Task => self.task,
+            WaitKind::PullRequest => self.pull_request,
+            WaitKind::CiRun => self.ci_run,
+            WaitKind::Person => self.person,
+            WaitKind::Command => super::attempts::COMMAND_WAIT,
+            WaitKind::Time => return None,
+        };
+        TimeDelta::from_std(wait).ok()
+    }
+
+    /// Refuse a table whose wait would be over at once.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let named = [("task", self.task), ("pull_request", self.pull_request), ("ci_run", self.ci_run)];
+        for (key, wait) in named.into_iter().chain([("person", self.person)]) {
+            if wait.is_zero() {
+                anyhow::bail!("[waits] {key} is 0; a wait lasts some time");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The id of the wake of the wait `wait` of `task` under the attempt of fence `fence`: one per wait, whichever part
+/// of the daemon sends it, the same across restarts and machines.
+pub fn wake_id(task: &TaskId, fence: u64, wait: &Wait) -> String {
+    format!("task:{task}:{fence}:wait:{}", wait.set_at.timestamp_micros())
+}
+
+/// The id of the wake of the wait set before the task's current one under the attempt of fence `fence`, which the
+/// current one's wake replaces while it still waits in the ant's queue; none for the attempt's first wait.
+pub fn replaced_wake(history: &TaskHistory, fence: u64) -> Option<String> {
+    let mut set = history.events.iter().rev().filter_map(|(_, event)| match &event.change {
+        TaskChange::WaitSet { wait } if event.fence == Some(fence) => Some((event.at, wait.clone())),
+        _ => None,
+    });
+    let _current = set.next()?;
+    let (at, spec) = set.next()?;
+    let earlier = Wait { kind: spec.kind, on: spec.on, deadline: spec.deadline, fence, set_at: at, fired: None };
+    Some(wake_id(&history.task.id, fence, &earlier))
+}
+
+/// Whether the wait of `task` fired as the person waited on answered, the answer being the ant's prompt: the dispatcher
+/// sends no wake for it.
+pub fn answered(task: &Task) -> bool {
+    task.wait.as_ref().and_then(|w| w.fired.as_ref()).is_some_and(|f| f.outcome == WaitOutcome::Answered)
+}
 
 /// Whether the fired wait of `due` is woken by this module, or by the harness's own turn, not by the dispatcher.
 pub fn is_watched_here(due: &TaskDue) -> bool {
@@ -86,9 +182,28 @@ pub(super) async fn harness_gone(attempts: &Attempts<'_>, held: &Held) {
     }
 }
 
+/// A message from `from` prompts the ant on `thread`: fire the attempt's wait on that person, if armed there, as
+/// answered, with no wake, the message being the ant's prompt.
+pub(super) async fn prompted(attempts: &Attempts<'_>, thread: &ThreadId, from: &UserId) {
+    let Some(held) = attempts.held_on(thread).await else { return };
+    let on_person = held.task().wait.as_ref().is_some_and(|w| {
+        w.is_armed() && w.fence == held.fence && w.kind == WaitKind::Person && w.on.as_deref() == Some(from.as_str())
+    });
+    if !on_person {
+        return;
+    }
+    if attempts.ask(&held, TaskChange::WaitFired { outcome: WaitOutcome::Answered }).await.is_some() {
+        tracing::info!(task = %held.task().id, %thread, %from, "the person waited on answered");
+    }
+}
+
 async fn wake(attempts: &Attempts<'_>, held: &Held, token: u64, text: &str) {
-    let id = format!("task:{}:{}:command:{token}", held.task().id, held.fence);
-    match attempts.wakes.wake(&id, held.thread.clone(), text).await {
+    let task = held.task();
+    let Some(wait) = task.wait.as_ref() else { return };
+    let id = wake_id(&task.id, held.fence, wait);
+    let replaces = replaced_wake(&held.history, held.fence);
+    tracing::debug!(task = %task.id, token, wake = id, "waking the ant: its wait on background commands ended");
+    match attempts.wakes.wake_replacing(&id, held.thread.clone(), text, replaces.as_deref()).await {
         Ok(thread) => {
             tracing::info!(task = %held.task().id, %thread, "woke the ant: its wait on background commands ended");
         }

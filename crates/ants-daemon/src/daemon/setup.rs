@@ -571,7 +571,7 @@ async fn tasks(mcp: &Mcp, bus: Bus<'_>) -> Option<Tasks> {
     } else {
         Keeping::local(client.clone(), js.clone(), domain)
     };
-    mcp.with_tasks(crate::mcp::TaskAccess::new(stores.clone(), keeping.clone()));
+    mcp.with_tasks(crate::mcp::TaskAccess::new(stores.clone(), keeping.clone()).lasting(config.dispatch.deadlines));
     let (events, receiver) = crate::tasks::attempts::Events::channel();
     Some(Tasks { stores, keeping, events, receiver: std::sync::Mutex::new(Some(receiver)) })
 }

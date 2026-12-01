@@ -241,13 +241,20 @@ fn the_wake_names_the_task_why_and_the_turn_end_rule() {
 }
 
 #[test]
-fn wake_ids_are_one_per_attempt_and_one_per_firing() {
-    let ready = entry("a1", DueReason::Ready, 0);
-    assert_eq!(wake_id(&ready, 1), wake_id(&ready.clone(), 1));
-    assert_ne!(wake_id(&ready, 1), wake_id(&ready, 2), "a later attempt is a new wake");
-    let mut fired = entry("a1", DueReason::WaitFired, 0);
-    let first = wake_id(&fired, 1);
-    fired.since = at(200);
-    assert_ne!(first, wake_id(&fired, 1), "a later firing is a new wake");
-    assert_ne!(first, wake_id(&ready, 1));
+fn wake_ids_are_one_per_attempt_and_one_per_wait() {
+    let task = id("a1");
+    assert_eq!(start_wake_id(&task, 1), start_wake_id(&task.clone(), 1));
+    assert_ne!(start_wake_id(&task, 1), start_wake_id(&task, 2), "a later attempt is a new wake");
+    let mut wait = Wait {
+        kind: WaitKind::Time,
+        on: None,
+        deadline: at(60),
+        fence: 1,
+        set_at: at(1),
+        fired: Some(WaitFiring { outcome: WaitOutcome::Fired, at: at(60) }),
+    };
+    let first = crate::tasks::waits::wake_id(&task, 1, &wait);
+    wait.set_at = at(2);
+    assert_ne!(first, crate::tasks::waits::wake_id(&task, 1, &wait), "a later wait is a new wake");
+    assert_ne!(first, start_wake_id(&task, 1));
 }

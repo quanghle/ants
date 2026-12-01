@@ -45,6 +45,12 @@ max_harnesses = 1                          # default; per-ant harness cap while 
 [trails]                                   # trail runs the daemon's ants conduct (see Trails)
 workers = 4                                # default; trail workers computing at once across the process (1 to 16)
 
+[waits]                                    # default deadlines of the waits ants declare on their tasks (see Waits)
+task = "3d"                                # default; a wait on another task closing
+pull_request = "3d"                        # default; a wait on a pull request
+ci_run = "2h"                              # default; a wait on a CI run
+person = "1d"                              # default; a wait on a person
+
 [host]                                     # the machine's host connection (docs/auth.md, Machine host credentials)
 creds = "~/.config/ants/auth/host.creds"   # default: that file, else host-<machine>.creds beside it, if either exists
 machine = "dev-vm1"                        # default: the credentials' name, else the top-level machine, else the host name
@@ -263,6 +269,10 @@ A daemon starts the tasks of each ant it serves by itself, with no message from 
 Nothing starts on a [paused board](cli.md#commands) either (`ants board pause`): the keeper refuses each new attempt on it from the first asked after the pause, the queue offers none of its ready tasks within a minute, and a daemon refused once skips that board's new starts, reading the board again every minute; attempts under way, waits and fired waits go on. A task whose attempts ended lost or stalled three times stalls, and starts again only once its board's lead or a human reopens or assigns it. A task of untrusted origin waits in its board lead's triage, due to no one, until the lead or a human accepts or assigns it.
 
 Nothing starts while the ant is [paused](#pausing-an-ant), signed out, waiting out a provider limit, or its harness failing to start; what is due then starts once that ends, the daemon looking again every minute. On a bus without the task queue nothing starts this way. A wake from the daemon counts within the hourly cap of [wake requests](architecture.md#wake-requests), and is named `ants`.
+
+### Waits
+
+An ant parks the task in hand with `task_wait` on another task, a pull request, a CI run, background commands, a person or a time, until a deadline it names, else the default the `[waits]` table gives each kind, for every ant of the daemon: `task` (default `3d`), `pull_request` (`3d`), `ci_run` (`2h`) and `person` (`1d`), each a duration greater than zero; a wait on background commands lasts the ant's `prompt_timeout`, else 24 h, and a wait on a time names its own. The daemon watches them with its condition checker ([architecture.md](architecture.md#waits)): a wait fires as what it waits on happens, `deadline` once its deadline passes, and `cannot_fire` at once when what it names can never happen, such as a task the board does not hold or a CI run that is not a GitHub Actions run; each wakes the ant on the attempt's thread, except a person answering on that thread, whose message is the ant's next prompt. These waits count within no limit of [sense](sense.md)'s reminders.
 
 ## Worktrees
 

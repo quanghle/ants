@@ -411,6 +411,7 @@ fn dispatcher<'a>(
     config: &'a Config,
     tasks: &setup::Tasks,
     wakes: &wake::OwnWakes,
+    entries: tokio::sync::watch::Sender<Vec<ants_proto::TaskDue>>,
 ) -> crate::tasks::dispatch::follow::Dispatcher<'a> {
     crate::tasks::dispatch::follow::Dispatcher {
         ant: &config.ant,
@@ -422,6 +423,7 @@ fn dispatcher<'a>(
         pause: config.pause.clone(),
         wakes: wakes.clone(),
         retry: crate::tasks::dispatch::follow::RETRY,
+        entries: Some(entries),
     }
 }
 
@@ -444,6 +446,22 @@ fn attempts<'a>(
         events: tasks.events.clone(),
         command_wait: config.harness.limits.timeout.unwrap_or(crate::tasks::attempts::COMMAND_WAIT),
         before,
+    }
+}
+
+/// The checker of the waits the ant declares on its tasks, fed the entries the dispatcher reads as `entries`.
+fn waits<'a>(
+    inbox: &Inbox<'a>,
+    config: &'a Config,
+    attempts: &'a crate::tasks::attempts::Attempts<'a>,
+    entries: tokio::sync::watch::Receiver<Vec<ants_proto::TaskDue>>,
+) -> crate::tasks::waits::checker::Checker<'a> {
+    crate::tasks::waits::checker::Checker {
+        attempts,
+        js: inbox.js,
+        entries,
+        workdir: &config.harness.workdir,
+        env: &config.harness.env,
     }
 }
 
@@ -529,9 +547,11 @@ where
             (providers.of(&config.ant).await, identity)
         },
     };
-    let dispatcher = tasks.map(|tasks| dispatcher(inbox, config, tasks, wakes));
+    let (entries, entries_read) = tokio::sync::watch::channel(Vec::new());
+    let dispatcher = tasks.map(|tasks| dispatcher(inbox, config, tasks, wakes, entries));
     let attempts = tasks.map(|tasks| attempts(inbox, config, tasks, wakes, before));
     let attempt_events = tasks.and_then(|tasks| crate::sync::MutexExt::locked(&tasks.receiver).take());
+    let waits = attempts.as_ref().map(|attempts| waits(inbox, config, attempts, entries_read));
     tokio::select! {
         () = inbox.serve(messages, channels, config.pooling.idle_timeout, stop_or_hand_over) => {}
         () = inbox.escalator.deadlines() => {}
@@ -551,8 +571,9 @@ where
         () = events::done::hear(inbox.js, inbox.ant, inbox.provider.lifecycle, async |thread| {
             inbox.pool.has_session(thread).await
         }) => {}
-        () = or_pending(dispatcher.as_ref().map(|d| d.run(|| inbox.task_hold()))) => {}
+        () = or_pending(dispatcher.as_ref().map(|d| Box::pin(d.run(|| inbox.task_hold())))) => {}
         () = or_pending(attempts.as_ref().zip(attempt_events).map(|(a, events)| Box::pin(a.run(events)))) => {}
+        () = or_pending(waits.as_ref().map(|w| Box::pin(w.run()))) => {}
     }
     if let Some(scheduler) = &scheduler {
         scheduler.stop().await;

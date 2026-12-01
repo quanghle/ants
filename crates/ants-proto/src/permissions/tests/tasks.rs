@@ -82,13 +82,16 @@ fn ants_and_humans_ask_the_keeper_each_on_its_own_subject() {
 }
 
 #[test]
-fn an_ant_follows_what_is_due_by_ordered_consumers_of_the_queue() {
+fn an_ant_follows_what_is_due_and_the_tasks_its_waits_are_on_by_ordered_consumers() {
     let ant = Permissions::for_user(&p("dev-a"), Role::Ant);
     let filter = subject::tasks_due(&p("backend"));
     assert!(ant.publishes(&format!("$JS.API.CONSUMER.CREATE.KV_ants_task_queue.next.{filter}")));
     assert!(ant.publishes("$JS.API.CONSUMER.CREATE.KV_ants_task_queue"));
     assert!(ant.publishes("$JS.API.STREAM.INFO.KV_ants_task_queue"));
-    assert!(!ant.publishes("$JS.API.CONSUMER.CREATE.KV_ants_tasks"), "the log is read by direct gets");
+    assert!(ant.publishes("$JS.API.CONSUMER.CREATE.KV_ants_tasks.next.$KV.ants_tasks.sq.a"), "the log, for its waits");
+    assert!(!ant.publishes("$KV.ants_tasks.sq.a"), "which only the keeper writes");
+    let human = Permissions::for_user(&p("alice"), Role::Human);
+    assert!(!human.publishes("$JS.API.CONSUMER.CREATE.KV_ants_tasks"), "a human reads the log by direct gets");
 }
 
 #[test]

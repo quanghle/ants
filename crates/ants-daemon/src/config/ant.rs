@@ -183,6 +183,9 @@ pub struct Ant {
     /// The file's `[trails] workers`.
     #[serde(skip)]
     pub trail_workers: usize,
+    /// The file's `[waits]` table.
+    #[serde(skip)]
+    pub waits: crate::tasks::waits::Deadlines,
     /// The file's `[admin] remote`: false refuses humans' reads of the ant's memories too
     /// ([`ants_proto::MemoriesRequest`]).
     #[serde(skip, default = "super::yes")]
@@ -301,6 +304,7 @@ impl Ant {
             storage: storage::Settings::default(),
             memory_pressure: pressure::Settings::default(),
             trail_workers: crate::trail::DEFAULT_WORKERS,
+            waits: crate::tasks::waits::Deadlines::default(),
             remote_admin: true,
             provider_setting: Setting::Sense,
             timezone: None,
@@ -399,6 +403,7 @@ impl Ant {
                 on: self.dispatch,
                 max_building: self.max_building,
                 max_parked_on_review: self.max_parked_on_review,
+                deadlines: self.waits,
             },
             drift: crate::profile::shared::Drift::default(),
             timezone: self.timezone,

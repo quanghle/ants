@@ -1,13 +1,15 @@
-//! Condition probes use local files and the existing command-line tools, never another network client.
+//! The daemon's condition checker: the probes of sense's reminders and watchers ([`crate::sense`]) and of the waits of
+//! the ant's tasks ([`crate::tasks::waits`]), one checker for both (choice C9 of ants-h38qy). Probes use local files
+//! and the existing command-line tools, never another network client, and each takes at most [`TIMEOUT`].
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 use std::process::Stdio;
 use std::time::Duration;
 
+use crate::sense::Items;
+use crate::sense::remind::{self, Condition, FileEvent, IssueState, PrState};
 use ants_proto::ToolCall;
-use ants_sense::remind::{self, Condition, FileEvent, IssueState, PrState};
-use ants_sense::store::Items;
 use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -17,7 +19,7 @@ use tokio::process::Command;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT: u64 = 64 * 1024;
 
-pub(super) struct Context<'a> {
+pub(crate) struct Context<'a> {
     pub workdir: &'a Path,
     pub env: &'a BTreeMap<String, String>,
     pub allow: &'a [String],
@@ -27,20 +29,32 @@ pub(super) struct Context<'a> {
     pub now: DateTime<Utc>,
 }
 
-impl Context<'_> {
+impl<'a> Context<'a> {
     /// Whether a check may run `command`: unasked, or as the ant's tool allow rules permit.
-    pub(super) fn runs(&self, command: &str) -> bool {
+    pub(crate) fn runs(&self, command: &str) -> bool {
         self.unasked || allowed(command, self.allow)
+    }
+
+    /// Where and with what its checks' programs run.
+    fn run(&self) -> Run<'a> {
+        Run { workdir: self.workdir, env: self.env }
     }
 }
 
-pub(super) struct Observation {
+/// Where a check's program runs, and its environment beside the daemon's.
+#[derive(Clone, Copy)]
+pub(crate) struct Run<'a> {
+    pub workdir: &'a Path,
+    pub env: &'a BTreeMap<String, String>,
+}
+
+pub(crate) struct Observation {
     pub fired: bool,
     pub value: Value,
     pub reason: &'static str,
 }
 
-pub(super) async fn evaluate(
+pub(crate) async fn evaluate(
     condition: &Condition,
     previous: Option<&Value>,
     context: &Context<'_>,
@@ -51,13 +65,13 @@ pub(super) async fn evaluate(
 }
 
 async fn probe(condition: &Condition, previous: Option<&Value>, context: &Context<'_>) -> Result<Observation> {
+    let at = context.run();
     let (fired, value, reason) = match condition {
         Condition::GhPr { repo, number, state } => {
             let repo = arg(repo, "repo")?;
             let number = positive(*number, "number")?.to_string();
             let output =
-                output("gh", &["pr", "view", &number, "--repo", repo, "--json", "state,mergedAt,reviews"], context)
-                    .await?;
+                output("gh", &["pr", "view", &number, "--repo", repo, "--json", "state,mergedAt,reviews"], at).await?;
             let value: Value = serde_json::from_slice(&output).context("reading gh's pull request state")?;
             let fired = match state {
                 PrState::Merged => value["mergedAt"].as_str().is_some_and(|at| !at.is_empty()),
@@ -74,23 +88,19 @@ async fn probe(condition: &Condition, previous: Option<&Value>, context: &Contex
             (fired, json!(fired), "GitHub pull request condition matched")
         }
         Condition::GhWorkflow { repo, run } => {
-            let repo = arg(repo, "repo")?;
-            let run = positive(*run, "run")?.to_string();
-            let output = output("gh", &["run", "view", &run, "--repo", repo, "--json", "status"], context).await?;
-            let value: Value = serde_json::from_slice(&output).context("reading gh's workflow state")?;
-            let fired = value["status"] == "completed";
-            (fired, value["status"].clone(), "GitHub workflow run finished")
+            let status = workflow_status(repo, *run, at).await?;
+            (status == "completed", status, "GitHub workflow run finished")
         }
         Condition::Bd { id, state } => {
             let id = arg(id, "id")?;
             let fired = match state {
                 IssueState::Closed => {
-                    let output = output("bd", &["show", id, "--json"], context).await?;
+                    let output = output("bd", &["show", id, "--json"], at).await?;
                     let value: Value = serde_json::from_slice(&output).context("reading bd's issue state")?;
                     value["status"] == "closed"
                 }
                 IssueState::Ready => {
-                    let output = output("bd", &["ready", "--json"], context).await?;
+                    let output = output("bd", &["ready", "--json"], at).await?;
                     let value: Value = serde_json::from_slice(&output).context("reading bd's ready issues")?;
                     value.as_array().is_some_and(|issues| issues.iter().any(|issue| issue["id"] == id))
                 }
@@ -100,7 +110,7 @@ async fn probe(condition: &Condition, previous: Option<&Value>, context: &Contex
         Condition::Git { commit, reference } => {
             let commit = arg(commit, "commit")?;
             let reference = arg(reference, "reference")?;
-            let fired = status("git", &["merge-base", "--is-ancestor", commit, reference], context).await?;
+            let fired = status("git", &["merge-base", "--is-ancestor", commit, reference], at).await?;
             (fired, json!(fired), "commit reached the git reference")
         }
         Condition::File { path, event } => {
@@ -117,7 +127,7 @@ async fn probe(condition: &Condition, previous: Option<&Value>, context: &Contex
                 bail!("command trigger is outside the ant's tool allow rules");
             }
             let (program, args) = shell(command);
-            let (status, digest) = digested(program, &args, context).await?;
+            let (status, digest) = digested(program, &args, at).await?;
             if status != Some(0) {
                 tracing::debug!(command, ?status, "a condition's command did not exit 0");
             }
@@ -129,6 +139,24 @@ async fn probe(condition: &Condition, previous: Option<&Value>, context: &Contex
         }
     };
     Ok(Observation { fired, value, reason })
+}
+
+/// Whether GitHub Actions run `run` of `repo` has completed, as `gh` tells, run in `at`: a task's wait on a CI run
+/// ([`crate::tasks::waits`]). Takes at most [`TIMEOUT`].
+pub(crate) async fn workflow_completed(repo: &str, run: u64, at: Run<'_>) -> Result<bool> {
+    let status = tokio::time::timeout(TIMEOUT, workflow_status(repo, run, at))
+        .await
+        .context("the CI run's check exceeded 30 seconds")??;
+    Ok(status == "completed")
+}
+
+/// The status of GitHub Actions run `run` of `repo`, as `gh` tells it.
+async fn workflow_status(repo: &str, run: u64, at: Run<'_>) -> Result<Value> {
+    let repo = arg(repo, "repo")?;
+    let run = positive(run, "run")?.to_string();
+    let output = output("gh", &["run", "view", &run, "--repo", repo, "--json", "status"], at).await?;
+    let value: Value = serde_json::from_slice(&output).context("reading gh's workflow state")?;
+    Ok(value["status"].clone())
 }
 
 fn arg<'a>(text: &'a str, field: &str) -> Result<&'a str> {
@@ -146,7 +174,7 @@ fn positive(number: u64, field: &str) -> Result<u64> {
 }
 
 /// Whether the ant's tool allow rules `allow` cover running `command`.
-pub(super) fn allowed(command: &str, allow: &[String]) -> bool {
+pub(crate) fn allowed(command: &str, allow: &[String]) -> bool {
     let tool = ToolCall {
         kind: "execute".into(),
         title: command.into(),
@@ -157,19 +185,19 @@ pub(super) fn allowed(command: &str, allow: &[String]) -> bool {
 }
 
 /// The program and arguments running `command` in the platform's shell.
-pub(super) fn shell(command: &str) -> (&'static str, Vec<&str>) {
+pub(crate) fn shell(command: &str) -> (&'static str, Vec<&str>) {
     #[cfg(unix)]
     return ("sh", vec!["-c", command]);
     #[cfg(windows)]
     return ("cmd.exe", vec!["/D", "/S", "/C", command]);
 }
 
-fn command(program: &str, args: &[&str], context: &Context<'_>, capture: bool) -> Command {
+fn command(program: &str, args: &[&str], at: Run<'_>, capture: bool) -> Command {
     let mut command = Command::new(program);
     command
         .args(args)
-        .current_dir(context.workdir)
-        .envs(context.env)
+        .current_dir(at.workdir)
+        .envs(at.env)
         .stdin(Stdio::null())
         .stdout(if capture { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::null())
@@ -193,15 +221,15 @@ impl Drop for Running {
     }
 }
 
-async fn status(program: &str, args: &[&str], context: &Context<'_>) -> Result<bool> {
-    let mut child = Running(command(program, args, context, false).spawn().context("starting a condition check")?);
+async fn status(program: &str, args: &[&str], at: Run<'_>) -> Result<bool> {
+    let mut child = Running(command(program, args, at, false).spawn().context("starting a condition check")?);
     Ok(crate::process::wait(&mut child.0).await.context("waiting for a condition check")?.success())
 }
 
 /// The exit status of `program` run with `args`, none when a signal ended it, and the observation of a command
 /// condition: the digest of its stdout, read whatever its length, and that status.
-async fn digested(program: &str, args: &[&str], context: &Context<'_>) -> Result<(Option<i32>, Value)> {
-    let mut child = Running(command(program, args, context, true).spawn().context("starting a condition check")?);
+async fn digested(program: &str, args: &[&str], at: Run<'_>) -> Result<(Option<i32>, Value)> {
+    let mut child = Running(command(program, args, at, true).spawn().context("starting a condition check")?);
     let mut stdout = child.0.stdout.take().context("condition stdout missing")?;
     let mut digest = remind::CommandDigest::default();
     let mut buffer = [0; 8192];
@@ -218,9 +246,9 @@ async fn digested(program: &str, args: &[&str], context: &Context<'_>) -> Result
 
 /// The exit status of `program` run with `args` and its stdout, failing past [`MAX_OUTPUT`]; no status when a signal
 /// ended it. Takes at most 30 seconds.
-pub(super) async fn captured(program: &str, args: &[&str], context: &Context<'_>) -> Result<(Option<i32>, Vec<u8>)> {
+pub(crate) async fn captured(program: &str, args: &[&str], context: &Context<'_>) -> Result<(Option<i32>, Vec<u8>)> {
     tokio::time::timeout(TIMEOUT, async {
-        let mut child = Running(command(program, args, context, true).spawn().context("starting the command")?);
+        let mut child = Running(command(program, args, context.run(), true).spawn().context("starting the command")?);
         let mut bytes = Vec::new();
         child
             .0
@@ -239,8 +267,8 @@ pub(super) async fn captured(program: &str, args: &[&str], context: &Context<'_>
     .context("the command took over 30 seconds")?
 }
 
-async fn output(program: &str, args: &[&str], context: &Context<'_>) -> Result<Vec<u8>> {
-    let mut child = Running(command(program, args, context, true).spawn().context("starting a condition check")?);
+async fn output(program: &str, args: &[&str], at: Run<'_>) -> Result<Vec<u8>> {
+    let mut child = Running(command(program, args, at, true).spawn().context("starting a condition check")?);
     let mut bytes = Vec::new();
     child.0.stdout.take().context("condition stdout missing")?.take(MAX_OUTPUT + 1).read_to_end(&mut bytes).await?;
     if bytes.len() as u64 > MAX_OUTPUT {

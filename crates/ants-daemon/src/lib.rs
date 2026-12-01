@@ -28,6 +28,7 @@ pub mod admin;
 pub mod bus;
 pub mod clone;
 pub mod colony;
+mod conditions;
 pub mod files;
 pub mod host;
 pub mod hub;

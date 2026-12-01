@@ -24,7 +24,8 @@ use chrono::{DateTime, Utc};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
-mod conditions;
+use crate::conditions;
+
 mod dreams;
 mod watchers;
 

@@ -45,6 +45,11 @@
 //! [trails]                          # trail runs the ants conduct (crate::trail)
 //! workers = 4                       # trail scripts computing at once across the process, 1 to 16 (the default 4)
 //!
+//! [waits]                           # how long a task's wait lasts naming no deadline (crate::tasks::waits::Deadlines)
+//! task = "3d"                       # on another task closing (the default); pull_request also "3d"
+//! ci_run = "2h"                     # on a CI run ending (the default)
+//! person = "1d"                     # on a person answering (the default)
+//!
 //! [host]                            # this machine's host connection (crate::host); off without credentials
 //! creds = "~/.config/ants/auth/host.creds"  # default: that file, else host-<machine>.creds beside it, if either exists
 //! machine = "laptop"                # default: the name the credentials carry, else the top-level machine if it is
@@ -241,6 +246,9 @@ struct File {
     /// How the ants run trails ([`crate::trail`]).
     #[serde(default)]
     trails: TrailsSection,
+    /// How long the waits of the ants' tasks last naming no deadline ([`crate::tasks::waits::Deadlines`]).
+    #[serde(default)]
+    waits: crate::tasks::waits::Deadlines,
     #[serde(default)]
     cli: CliSection,
     #[serde(default)]

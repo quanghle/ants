@@ -1,8 +1,9 @@
 //! Tests of the dispatcher's loop over a server: a task assigned to an idle ant starts its attempt, the keeper's, and
 //! wakes the ant from ants on the attempt's thread, with no message sent by anyone; of two daemons pulling one pool task
-//! one attempt starts and one ant is woken; an ant with nothing due, or paused, is sent nothing; and a fired wait wakes
-//! the ant again on its attempt's thread, once; and a start refused on a paused board leaves the board's tasks
-//! unstarted until it reads unpaused, within a retry, its queue entry unchanged.
+//! one attempt starts and one ant is woken; an ant with nothing due, or paused, is sent nothing; a fired wait wakes the
+//! ant again on its attempt's thread, once, and one the person waited on answered wakes it not at all; and a start
+//! refused on a paused board leaves the board's tasks unstarted until it reads unpaused, within a retry, its queue entry
+//! unchanged.
 
 use std::sync::{Arc, Mutex};
 
@@ -75,6 +76,7 @@ impl Daemon {
             pause,
             wakes: self.wakes.clone(),
             retry: Duration::from_millis(200),
+            entries: None,
         };
         tokio::select! {
             () = dispatcher.run(|| None) => unreachable!("the dispatcher runs until dropped"),
@@ -243,6 +245,12 @@ async fn a_fired_wait_wakes_the_ant_again_on_its_thread_once() {
             assert!(sent[1].text.contains("Await CI") && sent[1].text.contains(crate::tasks::note::TURN_END_RULE));
             tokio::time::sleep(Duration::from_millis(800)).await;
             assert_eq!(dev_b.sent().len(), 2, "woken once for the firing");
+            // A wait on a person that the person answered: the answer is the ant's prompt, so no wake follows.
+            let wait = WaitSpec { kind: WaitKind::Person, on: Some("human".to_owned()), deadline };
+            make(&keeper, change(TaskChange::WaitSet { wait })).await;
+            make(&keeper, change(TaskChange::WaitFired { outcome: WaitOutcome::Answered })).await;
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert_eq!(dev_b.sent().len(), 2, "no wake for an answer: {:?}", dev_b.sent());
         })
         .await;
 }

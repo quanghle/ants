@@ -6,8 +6,8 @@
 //! The keeper writes the log by compare-and-set on the whole stream's last message, so each change is decided on
 //! every task as the log holds it, and keeps the queue from the log ([`keeper::Keeper`]). The first prompt of each
 //! session of an ant holding a task or with one due tells it so ([`note::work_note`]). The daemon starts its ant's
-//! tasks as they become due ([`dispatch`]), and keeps their attempts alive and ends them ([`attempts`]), watching the
-//! waits it set itself ([`waits`]).
+//! tasks as they become due ([`dispatch`]), and keeps their attempts alive and ends them ([`attempts`]), watching their
+//! waits ([`waits`]).
 
 use ants_client::tasks::{self as reading, BoardTasks, KeyMessage, TaskHistory};
 use ants_proto::{
@@ -76,6 +76,22 @@ impl Stores {
     pub async fn task(&self, id: &TaskId) -> Result<Option<TaskHistory>> {
         let messages = messages(&self.tasks, &id.key()).await.context("reading the task")?;
         Ok(reading::history_of(id, messages)?)
+    }
+
+    /// Task `id` as its last record holds it, None when the log holds no such task.
+    pub async fn last(&self, id: &TaskId) -> Result<Option<ants_proto::Task>> {
+        let lasts = self.tasks.lasts(&id.key()).await.context("reading the task")?;
+        let mut read = reading::board_tasks_of(lasts.messages);
+        if let Some(refusal) = read.unreadable.pop() {
+            anyhow::bail!("reading task {id}: {refusal}");
+        }
+        Ok(read.tasks.into_iter().map(|stored| stored.task).find(|task| task.id == *id))
+    }
+
+    /// The tasks under `id`, its dotted children and theirs, each as its last record holds it.
+    pub async fn descendants(&self, id: &TaskId) -> Result<Vec<ants_proto::Task>> {
+        let lasts = self.tasks.lasts(&format!("{}.>", id.key())).await.context("reading the task's children")?;
+        Ok(reading::board_tasks_of(lasts.messages).tasks.into_iter().map(|stored| stored.task).collect())
     }
 
     /// The tasks of board `board`, each as its last record holds it: the last message of each key alone, read as of

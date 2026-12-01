@@ -2,8 +2,8 @@
 //! .23). An attempt lives while the daemon that started it holds its prompt, a background command of its session or
 //! an armed wait for it; the daemon learns of each end from what it already hears, with no timer per attempt: a turn
 //! ending ([`Event::TurnEnded`]), a message of the thread that can never be answered ([`Event::Gone`]), a turn the
-//! harness runs of its own ([`Event::OwnTurn`]), and the background work a wait is on ending or its harness stopping
-//! ([`Event::Background`], [`super::waits`]).
+//! harness runs of its own ([`Event::OwnTurn`]), a message prompting the ant ([`Event::Prompted`]), and the background
+//! work a wait is on ending or its harness stopping ([`Event::Background`], [`super::waits`]).
 //!
 //! At a turn's end on a thread with a live attempt of the ant, nothing more is needed when
 //! the ant declared during the turn (`task_done`, `task_release`: no live attempt is left; `task_wait`: the task is
@@ -61,6 +61,8 @@ pub enum Event {
     Gone { thread: ThreadId },
     /// The thread's harness started a turn of its own, as when a background command ended.
     OwnTurn { thread: ThreadId },
+    /// A message from `from` prompts the ant on the thread: a wait on that person there is answered.
+    Prompted { thread: ThreadId, from: UserId },
     /// The background work an attempt waits on, watched under `token` (the stream sequence of its wait's record),
     /// ended as `end` says.
     Background { thread: ThreadId, token: u64, end: BackgroundEnd },
@@ -160,6 +162,7 @@ impl Attempts<'_> {
                 }
             }
             Event::OwnTurn { thread } => super::waits::own_turn(self, &thread).await,
+            Event::Prompted { thread, from } => super::waits::prompted(self, &thread, &from).await,
             Event::Background { thread, token, end } => super::waits::background_ended(self, &thread, token, end).await,
         }
     }
@@ -264,7 +267,7 @@ impl Attempts<'_> {
         held
     }
 
-    async fn read_due(&self) -> Option<Vec<TaskDue>> {
+    pub(super) async fn read_due(&self) -> Option<Vec<TaskDue>> {
         match self.stores.due(self.ant).await {
             Ok(due) => Some(due),
             Err(e) => {
@@ -275,7 +278,7 @@ impl Attempts<'_> {
     }
 
     /// The attempt `due` holds, when the log has it live, of the ant, under the entry's fence.
-    async fn held(&self, due: TaskDue) -> Option<Held> {
+    pub(super) async fn held(&self, due: TaskDue) -> Option<Held> {
         let history = match self.stores.task(&due.task).await {
             Ok(history) => history?,
             Err(e) => {

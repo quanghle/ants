@@ -7,8 +7,9 @@
 //! credentials, watches its queue and its team's, starts the attempt of a task a human assigns it and of a pool task
 //! of its area, by the signer's keeper, and wakes the ant in its inbox on each attempt's thread; and the daemon of an
 //! ant, on the ant's credentials, reads the colony entry of the daemon before it, ends as lost an attempt of a daemon
-//! gone and one whose message is never answered, prompts the ant once more and marks a task stalled, and fires a wait
-//! on background commands.
+//! gone and one whose message is never answered, prompts the ant once more and marks a task stalled, fires a wait on
+//! background commands, one on a task as the task closes, heard from the log, and one on the human as the human
+//! answers.
 
 use ants_daemon::pause::Pause;
 use ants_daemon::pool::SessionStore;
@@ -198,6 +199,7 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
         wakes,
         // Never within the test: each start follows a change the watch of the queue saw, under dev-a's credentials.
         retry: Duration::from_hours(1),
+        entries: None,
     };
     let stream = bus::open_stream(&a_js, &dev_a).await.unwrap();
     let mut inbox = bus::inbox_consumer(&stream, &dev_a, WAIT, 5, 2).await.unwrap();
@@ -434,10 +436,92 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
         // A message never answered on its thread: the attempt ends lost.
         events.send(Event::Gone { thread });
         until_task(&stores, &checked, "lost", |t| t.live_attempt().is_none()).await;
+
+        waits_fire(&h_client, &a_client, &stores, &events, &human, &dev_a).await;
     };
     tokio::select! {
         () = kept.run(received) => unreachable!("the attempts are kept until dropped"),
-        () = steps => {}
+        () = checking(&kept, &a_js, &stores, server.dir(), steps) => {}
     }
     serving.abort();
+}
+
+/// Run the checker of the waits of the ant `kept` keeps the attempts of, on `js`, fed what is due as the dispatcher
+/// reads it, while `body` runs.
+async fn checking<T>(
+    kept: &ants_daemon::tasks::attempts::Attempts<'_>,
+    js: &jetstream::Context,
+    stores: &Stores,
+    workdir: &Path,
+    body: impl Future<Output = T>,
+) -> T {
+    let (entries, entries_read) = tokio::sync::watch::channel(Vec::new());
+    let env = std::collections::BTreeMap::new();
+    let checker =
+        ants_daemon::tasks::waits::checker::Checker { attempts: kept, js, entries: entries_read, workdir, env: &env };
+    let feed = async {
+        loop {
+            let due = stores.due(kept.ant).await.unwrap();
+            entries.send_if_modified(|was| std::mem::replace(was, due.clone()) != due);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        () = checker.run() => unreachable!("the waits are checked until dropped"),
+        () = feed => unreachable!("fed until dropped"),
+        out = body => out,
+    }
+}
+
+/// On the credentials of each, the waits of dev-a fire: one on a task as the human closes it, heard by the checker
+/// from the log it follows by an ordered consumer, and one on the human as the human's message prompts dev-a on the
+/// attempt's thread (wait_set, wait_fired).
+async fn waits_fire(
+    h_client: &Client,
+    a_client: &Client,
+    stores: &Stores,
+    events: &ants_daemon::tasks::attempts::Events,
+    human: &UserId,
+    dev_a: &UserId,
+) {
+    let by_human = Requester::Human(human.clone());
+    let assigned = |title: &str| {
+        let mut draft = TaskDraft::new(title, 2);
+        draft.assignee = Some(Assignee::Ant { ant: dev_a.clone() });
+        TaskRequest::new(&by_human, TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft })
+    };
+    let by_ant = Requester::Ant(dev_a.clone());
+    let started = async |task: &TaskId, thread: &ants_proto::ThreadId| {
+        let start =
+            TaskChange::AttemptStarted { ant: dev_a.clone(), thread: thread.clone(), machine: "m1".parse().unwrap() };
+        applied(a_client, &TaskRequest::new(&by_ant, TaskOp::Change { task: task.clone(), change: start })).await.1
+    };
+    let park = async |task: &TaskId, fence: u64, wait: WaitSpec| {
+        let change = TaskChange::WaitSet { wait };
+        let request = TaskRequest {
+            fence: Some(fence),
+            ..TaskRequest::new(&by_ant, TaskOp::Change { task: task.clone(), change })
+        };
+        applied(a_client, &request).await;
+    };
+    let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+    let fired = |t: &ants_proto::Task| t.wait.as_ref().and_then(|w| w.fired.as_ref()).map(|f| f.outcome);
+
+    let (schema, _) = applied(h_client, &assigned("Write the schema")).await;
+    let (using, _) = applied(h_client, &assigned("Use the schema")).await;
+    let fence = started(&using, &ants_proto::ThreadId::generate()).await;
+    park(&using, fence, WaitSpec { kind: WaitKind::Task, on: Some(schema.to_string()), deadline }).await;
+    until_task(stores, &using, "parked", |t| t.state == TaskState::Waiting).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let closed = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned() };
+    applied(h_client, &TaskRequest::new(&by_human, TaskOp::Change { task: schema.clone(), change: closed })).await;
+    until_task(stores, &using, "fired", |t| fired(t).is_some()).await;
+    assert_eq!(fired(&stores.task(&using).await.unwrap().unwrap().task), Some(WaitOutcome::Fired));
+
+    let (asking, _) = applied(h_client, &assigned("Ask the human")).await;
+    let thread = ants_proto::ThreadId::generate();
+    let fence = started(&asking, &thread).await;
+    park(&asking, fence, WaitSpec { kind: WaitKind::Person, on: Some(human.to_string()), deadline }).await;
+    events.send(ants_daemon::tasks::attempts::Event::Prompted { thread, from: human.clone() });
+    until_task(stores, &asking, "answered", |t| fired(t) == Some(WaitOutcome::Answered)).await;
 }

@@ -27,7 +27,7 @@ pub(crate) struct Fixture {
     _server: NatsServer,
     pub(crate) js: jetstream::Context,
     /// The board's lead, a human, making tasks.
-    lead: Asker,
+    pub(crate) lead: Asker,
     pub(crate) stores: Stores,
     pub(crate) keeping: Keeping,
     pub(crate) wakes: OwnWakes,
@@ -222,6 +222,7 @@ async fn an_attempt_whose_daemon_is_gone_ends_lost_and_starts_again_on_its_threa
         pause: crate::pause::Pause::new(false),
         wakes: fx.wakes.clone(),
         retry: Duration::from_millis(200),
+        entries: None,
     };
     let woken = async {
         for _ in 0..200 {

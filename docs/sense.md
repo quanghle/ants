@@ -637,7 +637,9 @@ days after the later of creation or renewal and the commitment's due time, so a 
 firing. A command condition runs as the ant's harness would run it, in its workdir and environment, with a
 thirty-second timeout; stderr is discarded, and of stdout and the exit status only a digest is kept, to tell an
 unchanged check. A command exiting non-zero is a check not yet matching, logged at debug level; a command that cannot
-start or runs past its timeout is logged as a warning. On a harness that runs its tools unasked (a built-in harness or
+start or runs past its timeout is logged as a warning. The same condition checker watches the waits an ant declares
+on its tasks ([architecture.md](architecture.md#waits)), which count within none of these limits. On a harness that
+runs its tools unasked (a built-in harness or
 one of a native protocol, unless `tools = "ask"`, see [config.md](config.md#harnesses)) it runs unasked too, but for a trigger made on a thread narrowed
 to other tool rules or otherwise untrusted, where the ant's tool allow rules decide as under `tools = "ask"`: a command
 outside them is refused, with no approval request raised. A `sense_remind` call creating a command trigger or watcher

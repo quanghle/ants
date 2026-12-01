@@ -543,6 +543,8 @@ impl WaitKind {
 pub enum WaitOutcome {
     /// What it waited on happened.
     Fired,
+    /// The person waited on answered on the attempt's thread: the answer is the ant's prompt, so no wake follows.
+    Answered,
     /// Its deadline passed first.
     Deadline,
     /// It can no longer fire: what it waited on is gone.
