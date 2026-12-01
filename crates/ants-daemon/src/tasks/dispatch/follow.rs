@@ -1,0 +1,299 @@
+//! The dispatcher's loop for one ant: it follows the queue's keys of the ant and of the teams it is under by an ordered
+//! consumer delivering only changes, as a signal, and on each reads what they hold again ([`Stores::due`]), so it keeps
+//! nothing the queue cannot give again; it decides ([`super::next`]), asks the keeper, and wakes. Nothing is decided
+//! here locally of who starts a task: every start is the keeper's `attempt_started`, the first of two daemons winning.
+
+use std::time::Duration;
+
+use ants_proto::{
+    Assignee, Machine, Requester, TASK_QUEUE_BUCKET, Task, TaskChange, TaskDue, TaskOp, TaskOutcome, TaskRefusal,
+    TaskRequest, ThreadId, UserId,
+};
+use anyhow::{Context as _, Result};
+use async_nats::jetstream::{self, kv};
+use futures::{FutureExt as _, StreamExt as _};
+
+use super::{Held, Idle, Next, Settings, next, same, wake_id, wake_text};
+use crate::provider::wake::OwnWakes;
+use crate::tasks::Stores;
+use crate::tasks::keeper::Keeping;
+
+/// How long the dispatcher waits before trying again what failed to start, or what a hold keeps from starting, and
+/// before opening the queue again when its watch failed.
+pub const RETRY: Duration = Duration::from_secs(60);
+
+/// The most the dispatcher takes up in one go, before it waits for the next change.
+const STEPS: usize = 8;
+
+/// The dispatcher of one ant, as its daemon serves it.
+pub struct Dispatcher<'a> {
+    pub ant: &'a UserId,
+    /// The connection the queue is watched on.
+    pub js: &'a jetstream::Context,
+    /// The task stores, of a bus that keeps the task queue ([`Stores::served`]).
+    pub stores: Stores,
+    /// How attempts are asked of the keeper, shared with the task tools.
+    pub keeping: Keeping,
+    /// The machine the attempts it starts name.
+    pub machine: Machine,
+    pub settings: Settings,
+    pub pause: crate::pause::Pause,
+    pub wakes: OwnWakes,
+    /// How long it waits before trying again ([`RETRY`]).
+    pub retry: Duration,
+}
+
+/// What the dispatcher remembers between two reads of the queue, none of which decides a start: the fired waits it
+/// woke the ant for, the entries it passes over, and the wakes of attempts started that it could not send yet.
+#[derive(Default)]
+struct Memory {
+    /// The ids of the wakes sent for the fired waits still due.
+    woken: Vec<String>,
+    /// The entries refused, passed over until they change.
+    passed: Vec<TaskDue>,
+    /// The wakes of attempts the keeper started that are not sent yet.
+    unsent: Vec<Unsent>,
+}
+
+struct Unsent {
+    id: String,
+    thread: ThreadId,
+    text: String,
+}
+
+/// How one step of the dispatcher went.
+enum Step {
+    /// It took something up: read the queue again.
+    Again,
+    /// Nothing more to take up until the queue changes.
+    Done,
+    /// Something due waits on a hold or a failure: try again after [`Dispatcher::retry`].
+    Later,
+}
+
+impl Dispatcher<'_> {
+    /// Follow the queue, taking up what is due as it comes, until dropped; `held` tells what holds the ant's harness
+    /// besides a pause, if anything. A queue that cannot be watched is tried again after [`Dispatcher::retry`].
+    pub async fn run(&self, held: impl Fn() -> Option<Held>) {
+        let mut memory = Memory::default();
+        let mut pause = self.pause.subscribe();
+        loop {
+            match self.follow(&held, &mut memory, &mut pause).await {
+                Ok(()) => tracing::debug!("the ant's teams changed; following the task queue again"),
+                Err(e) => {
+                    tracing::debug!(error = format!("{e:#}"), "following the task queue");
+                    tokio::time::sleep(self.retry).await;
+                }
+            }
+        }
+    }
+
+    /// Follow the queue's keys of the ant and of the teams it is under, until those teams change (Ok) or the watch
+    /// fails.
+    async fn follow(
+        &self,
+        held: &impl Fn() -> Option<Held>,
+        memory: &mut Memory,
+        pause: &mut tokio::sync::watch::Receiver<Option<ants_proto::Paused>>,
+    ) -> Result<()> {
+        let stores = &self.stores;
+        let teams = self.teams(stores).await;
+        let kv = self.js.get_key_value(TASK_QUEUE_BUCKET).await.context("opening the task queue")?;
+        let filters = std::iter::once(self.ant).chain(&teams).map(|holder| format!("{holder}.>"));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a signal to read the queue again by direct gets, its values unread"
+        )]
+        let mut changes = kv.watch_many(filters).await.context("watching the task queue")?;
+        loop {
+            let later = match self.take_up(&teams, held, memory).await {
+                Ok(later) => later,
+                Err(e) => {
+                    tracing::warn!(error = format!("{e:#}"), "taking up the ant's tasks");
+                    true
+                }
+            };
+            if self.teams(stores).await != teams {
+                return Ok(());
+            }
+            let paused = async {
+                if pause.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                change = changes.next() => {
+                    end_of(change)?;
+                    while let Some(change) = changes.next().now_or_never() {
+                        end_of(change)?;
+                    }
+                }
+                () = paused => {}
+                () = tokio::time::sleep(self.retry), if later => {}
+            }
+        }
+    }
+
+    /// The teams the ant is under, whose pools it pulls from: none when the directory cannot be read.
+    async fn teams(&self, stores: &Stores) -> Vec<UserId> {
+        let Some(directory) = crate::teams::read_quickly(&stores.teams).await else { return Vec::new() };
+        directory.ancestors(self.ant).into_iter().map(|team| team.team.clone()).collect()
+    }
+
+    /// Take up what is due, step by step: whether to try again after [`Dispatcher::retry`].
+    async fn take_up(&self, teams: &[UserId], held: &impl Fn() -> Option<Held>, memory: &mut Memory) -> Result<bool> {
+        let stores = &self.stores;
+        let later = !self.send_unsent(memory).await;
+        for _ in 0..STEPS {
+            let own = stores.due(self.ant).await?;
+            let mut pool = Vec::new();
+            for team in teams {
+                pool.extend(stores.due(team).await?);
+            }
+            memory.forget_gone(&own, &pool);
+            let held = if self.pause.get().is_some() { Some(Held::Paused) } else { held() };
+            let woken = |d: &TaskDue| memory.woken.contains(&wake_id(d, d.fence.unwrap_or_default()));
+            let passed = |d: &TaskDue| memory.passed.iter().any(|p| same(p, d));
+            let step = match next(&self.settings, held, &own, &pool, woken, passed) {
+                Next::Nothing(Idle::Held(why)) => {
+                    let due = own.iter().chain(&pool).any(TaskDue::is_due);
+                    tracing::debug!(?why, due, "the ant is held; starting nothing");
+                    if due { Step::Later } else { Step::Done }
+                }
+                Next::Nothing(why) => {
+                    tracing::trace!(?why, "nothing to take up");
+                    Step::Done
+                }
+                Next::Resume(due) => self.resume(due, memory).await?,
+                Next::Start(due) => self.start(due, memory).await?,
+            };
+            match step {
+                Step::Again => {}
+                Step::Done => return Ok(later),
+                Step::Later => return Ok(true),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Wake the ant on the thread of the live attempt of `due`, whose wait fired.
+    async fn resume(&self, due: &TaskDue, memory: &mut Memory) -> Result<Step> {
+        let Some(history) = self.stores.task(&due.task).await? else {
+            memory.passed.push(due.clone());
+            return Ok(Step::Again);
+        };
+        let Some(thread) = due.thread.clone().or_else(|| self.thread_of(&history.task)) else {
+            tracing::warn!(task = %due.task, "a fired wait of an attempt on no thread of the ant; passing it over");
+            memory.passed.push(due.clone());
+            return Ok(Step::Again);
+        };
+        let id = wake_id(due, due.fence.unwrap_or_default());
+        match self.wakes.wake(&id, thread, &wake_text(due, &history.task)).await {
+            Ok(thread) => {
+                tracing::info!(task = %due.task, %thread, "woke the ant: its wait fired");
+                memory.woken.push(id);
+                Ok(Step::Again)
+            }
+            Err(e) => {
+                tracing::warn!(task = %due.task, error = %e, "waking the ant for its fired wait");
+                Ok(Step::Later)
+            }
+        }
+    }
+
+    /// Ask the keeper to start an attempt on `due` as the ant, on the task's thread for it or a new one, then wake
+    /// the ant there: a refusal passes it over for the next, no answer tries again later.
+    async fn start(&self, due: &TaskDue, memory: &mut Memory) -> Result<Step> {
+        if !self.wakes.has_room() {
+            tracing::info!(task = %due.task, "the ant was woken as often as an hour allows; starting the task later");
+            return Ok(Step::Later);
+        }
+        let Some(history) = self.stores.task(&due.task).await? else {
+            memory.passed.push(due.clone());
+            return Ok(Step::Again);
+        };
+        let thread = self.thread_of(&history.task).unwrap_or_else(ThreadId::generate);
+        let change =
+            TaskChange::AttemptStarted { ant: self.ant.clone(), thread: thread.clone(), machine: self.machine.clone() };
+        let request =
+            TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task: due.task.clone(), change });
+        let fence = match self.keeping.ask(&request).await {
+            Ok(Some(TaskOutcome::Applied { last, .. })) => last,
+            Ok(Some(TaskOutcome::Refused { refusal })) if passes(&refusal) => {
+                tracing::debug!(task = %due.task, %refusal, "the keeper refused the attempt; taking the next task");
+                memory.passed.push(due.clone());
+                return Ok(Step::Again);
+            }
+            Ok(Some(TaskOutcome::Refused { refusal })) => {
+                tracing::warn!(task = %due.task, %refusal, "starting an attempt; trying again later");
+                return Ok(Step::Later);
+            }
+            Ok(Some(TaskOutcome::Changed { .. })) => return Ok(Step::Again),
+            Ok(None) => {
+                tracing::warn!(task = %due.task, "no keeper answered starting an attempt; trying again later");
+                return Ok(Step::Later);
+            }
+            Err(e) => {
+                tracing::warn!(task = %due.task, error = format!("{e:#}"), "starting an attempt; trying again later");
+                return Ok(Step::Later);
+            }
+        };
+        tracing::info!(task = %due.task, %thread, fence, "started an attempt");
+        let unsent = Unsent { id: wake_id(due, fence), thread, text: wake_text(due, &history.task) };
+        memory.unsent.push(unsent);
+        Ok(if self.send_unsent(memory).await { Step::Again } else { Step::Later })
+    }
+
+    /// Send the wakes of the attempts started not sent yet: whether all went. They are kept in memory only: an attempt
+    /// whose daemon stopped before its wake went runs on unwoken.
+    // TODO(ants-rb3tm.7): such an attempt is found lost, as one whose session went.
+    async fn send_unsent(&self, memory: &mut Memory) -> bool {
+        let mut kept = Vec::new();
+        for unsent in std::mem::take(&mut memory.unsent) {
+            match self.wakes.wake(&unsent.id, unsent.thread.clone(), &unsent.text).await {
+                Ok(thread) => tracing::info!(%thread, wake = unsent.id, "woke the ant: an attempt started"),
+                Err(e) => {
+                    tracing::warn!(wake = unsent.id, error = %e, "waking the ant for its attempt; trying again later");
+                    kept.push(unsent);
+                }
+            }
+        }
+        memory.unsent = kept;
+        memory.unsent.is_empty()
+    }
+
+    /// The thread of `task` for the ant, from an attempt before.
+    fn thread_of(&self, task: &Task) -> Option<ThreadId> {
+        task.thread_for(&Assignee::Ant { ant: self.ant.clone() }).cloned()
+    }
+}
+
+impl Memory {
+    /// Forget the wakes and passes of entries no longer in `own` or `pool` as they were.
+    fn forget_gone(&mut self, own: &[TaskDue], pool: &[TaskDue]) {
+        let present = || own.iter().chain(pool);
+        self.passed.retain(|p| present().any(|d| same(p, d)));
+        self.woken.retain(|id| present().any(|d| *id == wake_id(d, d.fence.unwrap_or_default())));
+    }
+}
+
+/// Whether a refusal of an attempt passes its entry over for the next: the task is not the ant's to start now, not
+/// that the keeper could not decide.
+fn passes(refusal: &TaskRefusal) -> bool {
+    !matches!(
+        refusal,
+        TaskRefusal::Busy { .. } | TaskRefusal::Expired | TaskRefusal::NoLog | TaskRefusal::Unreadable { .. }
+    )
+}
+
+/// Fail on the end of the watch, or its error.
+fn end_of(change: Option<Result<kv::Entry, kv::WatcherError>>) -> Result<()> {
+    match change {
+        Some(Ok(_)) => Ok(()),
+        Some(Err(e)) => Err(e).context("watching the task queue"),
+        None => anyhow::bail!("the watch of the task queue ended"),
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -15,6 +15,10 @@ pub const SENSE: &str = "sense";
 /// The setting of an ant served by no provider, its harness's own tools serving its memory and tasks.
 pub const NONE: &str = "none";
 
+/// The name ants's own wakes carry, as a provider's carry its name: the dispatcher's start of a task's attempt
+/// ([`crate::tasks::dispatch`]). No provider of the config takes it.
+pub const ANTS: &str = "ants";
+
 /// What an external provider's command speaks on stdio.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -106,13 +110,13 @@ pub fn define(
         .collect()
 }
 
-/// Check `name` can name a provider of the config: a provider name, neither [`SENSE`] nor [`NONE`], and no prefix of
+/// Check `name` can name a provider of the config: a provider name, neither [`SENSE`], [`NONE`] nor [`ANTS`], and no prefix of
 /// the tools ants serves itself, which its tools' names would mix with.
 fn check_name(name: &str) -> Result<()> {
     if !valid_provider_name(name) {
         bail!("provider name {name:?}: use 1-32 of a-z, 0-9 and '-', starting with a letter");
     }
-    if name == SENSE || name == NONE {
+    if name == SENSE || name == NONE || name == ANTS {
         bail!("provider name {name:?} is reserved");
     }
     if let Some(tool) = crate::mcp::own_names().iter().filter(|tool| tool.split('_').next() == Some(name)).min() {
@@ -145,7 +149,7 @@ mod tests {
         assert_eq!(defined["memo"].name, "memo");
         assert_eq!(defined["memo"].command, Path::new("/base/bin/memo"));
         assert_eq!(define_one("memo", definition("memo")).unwrap()["memo"].command, Path::new("memo"));
-        for bad in ["Memo", "my_memo", "notes", "sense", "none", "send", "read", ""] {
+        for bad in ["Memo", "my_memo", "notes", "sense", "none", "ants", "send", "read", ""] {
             assert!(define_one(bad, definition("memo")).is_err(), "{bad}");
         }
         assert!(define_one("memo", definition("")).is_err());

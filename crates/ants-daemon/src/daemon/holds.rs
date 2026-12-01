@@ -212,6 +212,21 @@ impl Inbox<'_> {
         }
     }
 
+    /// What holds the ant's harness from a task now, besides a pause, so that the dispatcher starts none
+    /// ([`crate::tasks::dispatch`]): signed out, a provider limit not yet over, or failing to start.
+    pub(super) fn task_hold(&self) -> Option<crate::tasks::dispatch::Held> {
+        use crate::tasks::dispatch::Held;
+        if self.holds.sign_in.is_out() {
+            Some(Held::SignedOut)
+        } else if self.holds.throttle.until().is_some_and(|at| at > tokio::time::Instant::now()) {
+            Some(Held::Limited)
+        } else if self.holds.breaker.is_open() {
+            Some(Held::Failing)
+        } else {
+            None
+        }
+    }
+
     /// Why the ant's own harness cannot answer now, if it cannot: messages go to a fallback meanwhile, if one is up.
     pub(super) fn outage(&self) -> Option<&'static str> {
         if self.holds.sign_in.is_out() {

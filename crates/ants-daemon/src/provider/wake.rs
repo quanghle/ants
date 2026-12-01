@@ -17,6 +17,7 @@ use async_nats::jetstream;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::definition::ANTS;
 use crate::mcp::Outbox;
 use crate::pool::SessionStore;
 use crate::records::direct_kv::{DirectKv, Lookup};
@@ -66,15 +67,25 @@ impl Host for Ants {
     }
 }
 
-/// While it lives, the ant's daemon takes wake requests from the ant's provider ([`serve`]).
+/// While it lives, the ant's daemon takes wake requests from the ant's provider, if it has one, and wakes the ant
+/// itself ([`serve`]).
 pub struct Serving {
-    served: Wakers,
+    /// Where the waker is registered for the ant's provider; None for an ant with no provider.
+    served: Option<Wakers>,
     waker: Arc<Waker>,
+}
+
+impl Serving {
+    /// What ants wakes the ant with itself, within the same hourly cap as its provider's wakes.
+    pub fn own(&self) -> OwnWakes {
+        OwnWakes(self.waker.clone())
+    }
 }
 
 impl Drop for Serving {
     fn drop(&mut self) {
-        let mut served = self.served.0.locked();
+        let Some(served) = &self.served else { return };
+        let mut served = served.0.locked();
         if served.get(&self.waker.ant).is_some_and(|w| Arc::ptr_eq(w, &self.waker)) {
             served.remove(&self.waker.ant);
         }
@@ -82,7 +93,8 @@ impl Drop for Serving {
 }
 
 /// Take the wake requests of `ant`'s provider among `providers`, if it has one, with what its daemon serves it with: the
-/// outbox it sends as the ant through, its sessions, and `marks`, its keys of [`ants_proto::ATTEMPTS_BUCKET`].
+/// outbox it sends as the ant through, its sessions, and `marks`, its keys of [`ants_proto::ATTEMPTS_BUCKET`]; and
+/// wake the ant as ants itself ([`Serving::own`]), provider or none.
 pub async fn serve(
     providers: &super::Providers,
     ant: &UserId,
@@ -90,23 +102,59 @@ pub async fn serve(
     outbox: Outbox,
     sessions: SessionStore,
     marks: DirectKv,
-) -> Option<Serving> {
-    let provider = providers.of(ant).await?;
-    let waker = Waker::new(ant.clone(), provider.name(), outbox, sessions, marks, Owners::new(js.clone()));
-    Some(register(providers.wakers(), waker))
+) -> Serving {
+    let provider = providers.of(ant).await;
+    let name = provider.as_ref().map(ants_proto::provider::Connected::name);
+    let waker = Arc::new(Waker::new(ant.clone(), name, outbox, sessions, marks, Owners::new(js.clone())));
+    if provider.is_none() {
+        return Serving { served: None, waker };
+    }
+    register(providers.wakers(), waker)
 }
 
-fn register(served: &Wakers, waker: Waker) -> Serving {
-    let waker = Arc::new(waker);
+fn register(served: &Wakers, waker: Arc<Waker>) -> Serving {
     served.0.locked().insert(waker.ant.clone(), waker.clone());
-    Serving { served: served.clone(), waker }
+    Serving { served: Some(served.clone()), waker }
+}
+
+/// What ants wakes an ant with itself: a message from the ant to itself named `ants` ([`Envelope::provider`]), with
+/// a fresh turn budget, counted in the same hourly cap as its provider's wakes; clones share it.
+#[derive(Clone)]
+pub struct OwnWakes(Arc<Waker>);
+
+impl OwnWakes {
+    /// Wake the ant with `text` on `thread`, which may be one it holds no session of yet, a new one: the thread the
+    /// wake went to. `id` makes it idempotent as a provider's request id does, across restarts and the machines
+    /// serving the ant: a repeat within [`WAKE_DEDUP`] sends nothing and names the thread of the first.
+    pub async fn wake(&self, id: &str, thread: ThreadId, text: &str) -> Result<ThreadId, RpcError> {
+        let request = WakeRequest {
+            ant: self.0.ant.clone(),
+            thread: Some(thread),
+            text: text.to_owned(),
+            id: id.to_owned(),
+            replaces: None,
+            watcher: None,
+        };
+        Ok(self.0.wake_as(ANTS, request, false).await?.thread)
+    }
+
+    /// Whether a new wake would be within [`WAKES_PER_HOUR`] now.
+    pub fn has_room(&self) -> bool {
+        self.0.has_room()
+    }
+
+    /// The own wakes of `ant` apart from a daemon's [`Serving`], as a test of crate `ants` makes them: sending through
+    /// `outbox`, its sessions in `sessions` and its marks in `marks`.
+    pub fn of(ant: &UserId, js: &jetstream::Context, outbox: Outbox, sessions: SessionStore, marks: DirectKv) -> Self {
+        Self(Arc::new(Waker::new(ant.clone(), None, outbox, sessions, marks, Owners::new(js.clone()))))
+    }
 }
 
 /// What wakes one ant.
 struct Waker {
     ant: UserId,
-    /// The name of the ant's provider, the one provider that wakes it.
-    provider: String,
+    /// The name of the ant's provider, the one provider that wakes it; None for an ant with no provider.
+    provider: Option<String>,
     outbox: Outbox,
     sessions: SessionStore,
     marks: DirectKv,
@@ -140,22 +188,29 @@ enum Replaced {
 }
 
 impl Waker {
-    fn new(
+    fn new<'a>(
         ant: UserId,
-        provider: &str,
+        provider: impl Into<Option<&'a str>>,
         outbox: Outbox,
         sessions: SessionStore,
         marks: DirectKv,
         owners: Owners,
     ) -> Self {
-        Self { ant, provider: provider.to_owned(), outbox, sessions, marks, owners, woken: Mutex::default() }
+        let provider = provider.into().map(str::to_owned);
+        Self { ant, provider, outbox, sessions, marks, owners, woken: Mutex::default() }
     }
 
     /// Wake the ant as `provider` asks with `request`.
     async fn wake(&self, provider: &str, request: WakeRequest) -> Result<Woken, RpcError> {
-        if provider != self.provider {
+        if self.provider.as_deref() != Some(provider) {
             return Err(invalid(&format!("ant {} has another provider than {provider}", self.ant)));
         }
+        self.wake_as(provider, request, true).await
+    }
+
+    /// Wake the ant as `by`, a provider or [`ANTS`], with `request`, checking that a thread it names is one the ant
+    /// has a session for when `known_thread`.
+    async fn wake_as(&self, by: &str, request: WakeRequest, known_thread: bool) -> Result<Woken, RpcError> {
         if request.id.is_empty() {
             return Err(invalid("a wake request needs an id"));
         }
@@ -168,14 +223,14 @@ impl Waker {
         if let Some(watcher) = &request.watcher {
             check_watcher(watcher)?;
         }
-        let key = mark_key(&self.ant, provider, &request.id);
+        let key = mark_key(&self.ant, by, &request.id);
         // A second try finds the mark of a request with the same id that took the key meanwhile.
         for _ in 0..2 {
             let (mark, last) = self.mark(&key).await?;
             if let Some(mark) = mark {
-                return self.send(&key, mark, &request).await;
+                return self.send(by, &key, mark, &request).await;
             }
-            if let Some(thread) = &request.thread {
+            if let Some(thread) = request.thread.as_ref().filter(|_| known_thread) {
                 self.check_thread(thread).await?;
             }
             self.count()?;
@@ -183,7 +238,7 @@ impl Waker {
             let mark = Mark { thread, message: Uuid::now_v7(), sent: false, replaced: None };
             let value = serde_json::to_vec(&mark).map_err(|e| RpcError::internal(&e.to_string()))?;
             if self.marks.update(&key, value, last).await.map_err(storing)? {
-                return self.send(&key, mark, &request).await;
+                return self.send(by, &key, mark, &request).await;
             }
         }
         Err(unavailable("the request's record kept changing"))
@@ -213,6 +268,12 @@ impl Waker {
         }
     }
 
+    /// Whether a new wake would be within [`WAKES_PER_HOUR`] now.
+    fn has_room(&self) -> bool {
+        let now = Instant::now();
+        self.woken.locked().iter().filter(|at| now.duration_since(**at) < HOUR).count() < WAKES_PER_HOUR
+    }
+
     /// Count a wake against [`WAKES_PER_HOUR`], refusing it past them.
     fn count(&self) -> Result<(), RpcError> {
         let now = Instant::now();
@@ -227,16 +288,16 @@ impl Waker {
         Ok(())
     }
 
-    /// Send the message of `mark`, the request's under `key`, unless it was sent, and record it sent: after
+    /// Send the message of `mark`, the request's of `by` under `key`, unless it was sent, and record it sent: after
     /// withdrawing the message of the request it replaces, unless a try before did, the outcome recorded with it.
-    async fn send(&self, key: &str, mut mark: Mark, request: &WakeRequest) -> Result<Woken, RpcError> {
+    async fn send(&self, by: &str, key: &str, mut mark: Mark, request: &WakeRequest) -> Result<Woken, RpcError> {
         let thread = mark.thread.clone();
         if mark.sent {
             return Ok(Woken { thread });
         }
         let mut replaced = mark.replaced;
         if let (None, Some(earlier)) = (replaced, &request.replaces) {
-            replaced = self.withdraw(earlier).await;
+            replaced = self.withdraw(by, earlier).await;
             if replaced.is_some() {
                 mark.replaced = replaced;
                 if let Err(e) = self.put_mark(key, &mark).await {
@@ -260,12 +321,12 @@ impl Waker {
         };
         let envelope = Envelope::on_thread(thread.clone(), self.ant.clone(), self.ant.clone(), request.text.clone())
             .with_owner(owner)
-            .woken_by(&self.provider)
+            .woken_by(by)
             .watching(watcher);
         // Under the mark's id, the stream drops it as a duplicate if an earlier try stored it.
         let envelope = Envelope { id: mark.message, ..envelope };
         (self.outbox)(envelope).await.map_err(|e| unavailable(&format!("sending the wake: {e:#}")))?;
-        tracing::info!(%thread, provider = self.provider, id = request.id, "woke the ant");
+        tracing::info!(%thread, provider = by, id = request.id, "woke the ant");
         crate::monitoring::metrics::ant(&self.ant).woken();
         if let Err(e) = self.put_mark(key, &Mark { sent: true, ..mark }).await {
             tracing::warn!(%thread, error = e.message, "recording the wake sent");
@@ -280,11 +341,11 @@ impl Waker {
 }
 
 impl Waker {
-    /// Withdraw the message of the provider's wake request `id` while it waits in the ant's queue, as a later wake
-    /// replacing it is about to be sent: one taken up already goes on. Withdrawn only when this daemon's mark won
-    /// (or, on a repeat, had won: the mark it put is found); none when it could not tell.
-    async fn withdraw(&self, id: &str) -> Option<Replaced> {
-        let key = mark_key(&self.ant, &self.provider, id);
+    /// Withdraw the message of `by`'s wake request `id` while it waits in the ant's queue, as a later wake replacing
+    /// it is about to be sent: one taken up already goes on. Withdrawn only when this daemon's mark won (or, on a
+    /// repeat, had won: the mark it put is found); none when it could not tell.
+    async fn withdraw(&self, by: &str, id: &str) -> Option<Replaced> {
+        let key = mark_key(&self.ant, by, id);
         let earlier = match self.mark(&key).await {
             Ok((Some(mark), _)) if mark.sent => mark,
             Ok(_) => return Some(Replaced::Kept),

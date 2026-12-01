@@ -1,0 +1,247 @@
+//! Tests of the dispatcher's loop over a server: a task assigned to an idle ant starts its attempt, the keeper's, and
+//! wakes the ant from ants on the attempt's thread, with no message sent by anyone; of two daemons pulling one pool task
+//! one attempt starts and one ant is woken; an ant with nothing due, or paused, is sent nothing; and a fired wait wakes
+//! the ant again on its attempt's thread, once.
+
+use std::sync::{Arc, Mutex};
+
+use ants_proto::{
+    Assignee, DueReason, Envelope, TaskChange, TaskId, TaskOp, TaskRequest, WaitKind, WaitOutcome, WaitSpec,
+};
+use ants_test_support::{NatsServer, user as p};
+
+use super::*;
+use crate::bus;
+use crate::pool::SessionStore;
+use crate::sync::MutexExt as _;
+use crate::tasks::keeper::Asker;
+use crate::tasks::keeper::tests::{applied, bus_with_board, create, human};
+
+/// What the wakes of one ant sent.
+type Sent = Arc<Mutex<Vec<Envelope>>>;
+
+/// One ant's daemon: its connection, its keeper of its own, its dispatcher's settings, its wakes and what they sent.
+struct Daemon {
+    ant: UserId,
+    js: jetstream::Context,
+    stores: Stores,
+    keeping: Keeping,
+    settings: Settings,
+    wakes: OwnWakes,
+    sent: Sent,
+}
+
+impl Daemon {
+    /// The daemon of `ant` over `server`, with `capabilities`, keeping the log itself.
+    async fn of(server: &NatsServer, ant: &str, capabilities: &[&str]) -> Self {
+        let (client, js) = bus::connect(&server.url, None, None, &p(ant), "test").await.unwrap();
+        let sent = Sent::default();
+        let kept = sent.clone();
+        let outbox: crate::mcp::Outbox = Arc::new(move |envelope: Envelope| {
+            let kept = kept.clone();
+            Box::pin(async move {
+                kept.locked().push(envelope);
+                Ok(())
+            })
+        });
+        let marks = bus::ensure_attempts(&js, None, &p(ant)).await.unwrap();
+        let wakes = OwnWakes::of(&p(ant), &js, outbox, SessionStore::memory(), marks);
+        let capabilities = capabilities.iter().map(|c| (*c).to_owned()).collect();
+        let stores = Stores::served(&js, None, &p(ant)).await.expect("a bus keeping the task queue");
+        let keeping = Keeping::local(client, js.clone(), None);
+        let settings = Settings { capabilities, ..Settings::default() };
+        Self { ant: p(ant), js, stores, keeping, settings, wakes, sent }
+    }
+
+    /// Run its dispatcher, paused or not as `pause` says, while `body` runs.
+    fn running<'a, T>(
+        &'a self,
+        pause: &crate::pause::Pause,
+        body: impl Future<Output = T> + 'a,
+    ) -> std::pin::Pin<Box<dyn Future<Output = T> + 'a>> {
+        let pause = pause.clone();
+        Box::pin(async move { self.run_while(pause, body).await })
+    }
+
+    async fn run_while<T>(&self, pause: crate::pause::Pause, body: impl Future<Output = T>) -> T {
+        let dispatcher = Dispatcher {
+            ant: &self.ant,
+            js: &self.js,
+            stores: self.stores.clone(),
+            keeping: self.keeping.clone(),
+            machine: "m1".parse().unwrap(),
+            settings: self.settings.clone(),
+            pause,
+            wakes: self.wakes.clone(),
+            retry: Duration::from_millis(200),
+        };
+        tokio::select! {
+            () = dispatcher.run(|| None) => unreachable!("the dispatcher runs until dropped"),
+            out = body => out,
+        }
+    }
+
+    fn sent(&self) -> Vec<Envelope> {
+        self.sent.locked().clone()
+    }
+
+    /// Wait up to 10 s for its wakes to have sent `n` envelopes.
+    async fn until_sent(&self, n: usize) -> Vec<Envelope> {
+        for _ in 0..200 {
+            let sent = self.sent();
+            if sent.len() >= n {
+                return sent;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{} wakes sent rather than {n}", self.sent().len());
+    }
+}
+
+/// Ask `asker` to make `ask`: the task it changed.
+async fn make(asker: &Asker, ask: TaskRequest) -> TaskId {
+    applied(asker.ask(&ask).await.unwrap()).0
+}
+
+fn assigned_to(ant: &str, title: &str) -> TaskRequest {
+    create(&human(), title, |d| d.assignee = Some(Assignee::Ant { ant: p(ant) }))
+}
+
+fn running() -> crate::pause::Pause {
+    crate::pause::Pause::new(false)
+}
+
+#[tokio::test]
+async fn an_assignment_to_an_idle_ant_starts_its_attempt_and_wakes_it() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &[]).await;
+
+    let task = dev_b
+        .running(&running(), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!dev_b.keeping.is_open(), "nothing due, no keeper of its own opened");
+            let task = make(&keeper, assigned_to("dev-b", "Port the slider")).await;
+            dev_b.until_sent(1).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            task
+        })
+        .await;
+
+    assert!(dev_b.keeping.is_open(), "opened by the first start");
+    let sent = dev_b.sent();
+    assert_eq!(sent.len(), 1, "one wake: {sent:?}");
+    let wake = &sent[0];
+    assert_eq!((&wake.from, &wake.to, wake.wake_provider()), (&p("dev-b"), &p("dev-b"), Some("ants")));
+    assert!(wake.text.contains(task.as_str()) && wake.text.contains("Port the slider"), "{}", wake.text);
+    assert!(wake.text.contains(crate::tasks::note::TURN_END_RULE));
+    assert_eq!(wake.turn_budget, ants_proto::DEFAULT_TURN_BUDGET, "a fresh turn budget");
+    let history = stores.task(&task).await.unwrap().unwrap();
+    let attempt = history.task.live_attempt().expect("a live attempt");
+    assert_eq!((&attempt.ant, &attempt.thread), (&p("dev-b"), &wake.thread_id), "the wake is on the attempt's thread");
+    assert_eq!(history.task.attempts, 1);
+    let held: Vec<_> = stores.due(&p("dev-b")).await.unwrap().into_iter().map(|d| d.reason).collect();
+    assert_eq!(held, vec![DueReason::Running]);
+}
+
+#[tokio::test]
+async fn two_daemons_pulling_one_pool_task_start_one_attempt() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let teams = crate::teams::open(&js, None).await.unwrap();
+    let (mut directory, last) = crate::teams::read_checked(&teams).await.unwrap();
+    directory.add(&p("backend"), &p("dev-c")).unwrap();
+    assert!(crate::teams::write(&teams, &directory, last).await.unwrap());
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &["rust"]).await;
+    let dev_c = Daemon::of(&server, "dev-c", &["Rust"]).await;
+
+    let pulled = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let task = make(&keeper, create(&human(), "Pool work", |d| d.area = Some("rust".to_owned()))).await;
+        for _ in 0..200 {
+            if dev_b.sent().len() + dev_c.sent().len() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        task
+    };
+    let task = dev_b.running(&running(), dev_c.running(&running(), pulled)).await;
+
+    let (b, c) = (dev_b.sent().len(), dev_c.sent().len());
+    assert_eq!(b + c, 1, "one ant woken: dev-b {b}, dev-c {c}");
+    let history = stores.task(&task).await.unwrap().unwrap();
+    assert_eq!(history.task.attempts, 1, "one attempt");
+    let winner = if b == 1 { "dev-b" } else { "dev-c" };
+    assert_eq!(history.task.live_attempt().unwrap().ant, p(winner));
+}
+
+#[tokio::test]
+async fn an_ant_with_nothing_due_or_paused_is_sent_nothing() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &["rust"]).await;
+
+    let mine = dev_b
+        .running(&crate::pause::Pause::new(true), async {
+            // Another ant's task, and pool tasks of an area dev-b lacks or of none: nothing for dev-b.
+            make(&keeper, assigned_to("dev-a", "Not mine")).await;
+            make(&keeper, create(&human(), "Go work", |d| d.area = Some("go".to_owned()))).await;
+            make(&keeper, create(&human(), "No area", |_| {})).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(dev_b.sent().is_empty(), "nothing due, nothing sent: {:?}", dev_b.sent());
+            // Its own task, while paused: nothing either.
+            let mine = make(&keeper, assigned_to("dev-b", "Mine")).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            mine
+        })
+        .await;
+    assert!(dev_b.sent().is_empty(), "nothing sent while paused: {:?}", dev_b.sent());
+    assert_eq!(stores.task(&mine).await.unwrap().unwrap().task.attempts, 0);
+
+    // Resumed, it starts its own task, and only that.
+    let sent = dev_b.running(&running(), dev_b.until_sent(1)).await;
+    assert!(sent[0].text.contains(mine.as_str()), "{}", sent[0].text);
+}
+
+#[tokio::test]
+async fn a_fired_wait_wakes_the_ant_again_on_its_thread_once() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &[]).await;
+
+    dev_b
+        .running(&running(), async {
+            let task = make(&keeper, assigned_to("dev-b", "Await CI")).await;
+            let started = dev_b.until_sent(1).await;
+            let fence = stores.task(&task).await.unwrap().unwrap().task.live_attempt().unwrap().fence;
+            let change = |change: TaskChange| {
+                let mut ask =
+                    TaskRequest::new(&Requester::Ant(p("dev-b")), TaskOp::Change { task: task.clone(), change });
+                ask.fence = Some(fence);
+                ask
+            };
+            let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+            let wait = WaitSpec { kind: WaitKind::CiRun, on: Some("ci-7".to_owned()), deadline };
+            make(&keeper, change(TaskChange::WaitSet { wait })).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(dev_b.sent().len(), 1, "parked, nothing to wake");
+            make(&keeper, change(TaskChange::WaitFired { outcome: WaitOutcome::Fired })).await;
+            let sent = dev_b.until_sent(2).await;
+            assert_eq!(sent[1].thread_id, started[0].thread_id, "on the attempt's thread");
+            assert!(sent[1].text.contains("ci run ci-7") && sent[1].text.contains("it happened"), "{}", sent[1].text);
+            assert!(sent[1].text.contains("Await CI") && sent[1].text.contains(crate::tasks::note::TURN_END_RULE));
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert_eq!(dev_b.sent().len(), 2, "woken once for the firing");
+        })
+        .await;
+}

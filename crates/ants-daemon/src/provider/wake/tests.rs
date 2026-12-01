@@ -1,6 +1,6 @@
 //! Tests of providers' wake requests: messages on the ant's threads or a new one, repeats sent once, retries under the
-//! same id, refusals, the hourly cap, only ants served here woken, and a wake replacing another withdrawing it, a
-//! watcher's wake naming the wake it withdrew only when it did.
+//! same id, refusals, the hourly cap, ants' own wakes on a new thread within that cap, only ants served here woken,
+//! and a wake replacing another withdrawing it, a watcher's wake naming the wake it withdrew only when it did.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -174,6 +174,26 @@ async fn an_ant_is_woken_at_most_so_often_an_hour() {
     assert_eq!(setup.sent().len(), WAKES_PER_HOUR);
 }
 
+#[tokio::test]
+async fn ants_wakes_an_ant_on_a_new_thread_of_its_naming_within_the_cap_it_shares() {
+    let Some(setup) = Setup::start().await else { return };
+    let ant = p("wake-own");
+    let waker = Arc::new(setup.waker(&ant).await);
+    let own = OwnWakes(waker.clone());
+    let fresh = ThreadId::generate();
+    assert_eq!(own.wake("task:sq-a:1:start", fresh.clone(), "start the task").await.unwrap(), fresh);
+    assert_eq!(own.wake("task:sq-a:1:start", fresh.clone(), "start the task").await.unwrap(), fresh, "a repeat");
+    let [sent] = setup.sent().try_into().unwrap();
+    assert_eq!((&sent.from, &sent.to, &sent.thread_id), (&ant, &ant, &fresh));
+    assert_eq!((sent.wake_provider(), sent.turn_budget), (Some(ANTS), DEFAULT_TURN_BUDGET));
+    for n in 1..WAKES_PER_HOUR {
+        waker.wake("clock", request(&ant, None, &n.to_string())).await.unwrap();
+    }
+    assert!(!own.has_room(), "the provider's wakes and ants' count together");
+    let refused = own.wake("task:sq-b:1:start", ThreadId::generate(), "start").await.unwrap_err();
+    assert_eq!(refused.code, RpcError::UNAVAILABLE);
+}
+
 /// A provider that keeps the host ants hands it, and uses wake.
 #[derive(Default)]
 struct Clock {
@@ -203,7 +223,7 @@ async fn a_provider_wakes_only_the_ants_served_here() {
     let ant = p("wake-served");
     let unserved = host.wake(request(&ant, None, "r1")).await.unwrap_err();
     assert_eq!(unserved.code, RpcError::UNAVAILABLE);
-    let serving = register(&served, setup.waker(&ant).await);
+    let serving = register(&served, Arc::new(setup.waker(&ant).await));
     let woken = host.wake(request(&ant, None, "r1")).await.unwrap();
     assert_eq!(setup.sent()[0].thread_id, woken.thread);
     drop(serving);

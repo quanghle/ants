@@ -1,0 +1,208 @@
+//! The dispatcher: what a daemon starts for its ant from the task queue, with no model. It follows the entries of its
+//! ant and of the pools of the teams the ant is under ([`follow`]), rebuilt from the queue alone on start and whenever
+//! the watch of it starts again, and decides from them what to take up next ([`next`]): a fired wait first, woken on its
+//! attempt's thread; else, while a slot is free, a new attempt on the task due first, asked of the keeper
+//! (`attempt_started`) and started as a wake from ants on the task's thread ([`crate::provider::wake::OwnWakes`]).
+//!
+//! The slots ([`Settings`]): at most [`Settings::max_building`] tasks being built (running), fired waits and reviews
+//! beside them within `max_harnesses`, a parked task holding none; and no new attempt while
+//! [`Settings::max_parked_on_review`] tasks are parked on review. Nothing starts for an ant paused, signed out, held by
+//! a provider limit or a harness failing to start ([`Held`]), nor with `dispatch = false`; its pool tasks stay open to
+//! the other ants. An ant with nothing due is sent nothing.
+
+use ants_proto::{DueReason, Task, TaskDue, WaitKind, WaitOutcome, due_order};
+
+use super::note::TURN_END_RULE;
+
+pub mod follow;
+
+/// How the dispatcher of one ant starts its tasks: the ant's `dispatch`, `max_harnesses`, `max_building` and
+/// `max_parked_on_review` keys, and its capabilities, which name the areas of the pool tasks it pulls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// Whether the dispatcher starts anything: `dispatch = false` keeps the ant to messages.
+    pub on: bool,
+    /// The most tasks worked on at once, built, and their fired waits taken up beside them.
+    pub max_harnesses: usize,
+    /// The most tasks built at once (running): a new attempt starts only below it.
+    pub max_building: usize,
+    /// No new attempt starts while this many tasks or more are parked on review ([`parked_on_review`]).
+    pub max_parked_on_review: usize,
+    /// The ant's capabilities: a pool task is pulled only when one names its area ([`pulls`]).
+    pub capabilities: Vec<String>,
+}
+
+/// The default of `max_building`: one task built at a time.
+pub const DEFAULT_MAX_BUILDING: usize = 1;
+/// The default of `max_parked_on_review`.
+pub const DEFAULT_MAX_PARKED_ON_REVIEW: usize = 3;
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            on: true,
+            max_harnesses: crate::config::DEFAULT_MAX_HARNESSES,
+            max_building: DEFAULT_MAX_BUILDING,
+            max_parked_on_review: DEFAULT_MAX_PARKED_ON_REVIEW,
+            capabilities: Vec::new(),
+        }
+    }
+}
+
+/// What holds an ant, so that the dispatcher starts nothing for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    Paused,
+    /// Its harness is signed out.
+    SignedOut,
+    /// A provider limit holds its prompts.
+    Limited,
+    /// Its harness keeps failing to start.
+    Failing,
+}
+
+/// What the dispatcher takes up next for its ant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next<'a> {
+    /// Wake the ant on the thread of this live attempt, whose wait fired.
+    Resume(&'a TaskDue),
+    /// Start an attempt on this task, due to the ant or in a pool it pulls from.
+    Start(&'a TaskDue),
+    /// Nothing, for this reason.
+    Nothing(Idle),
+}
+
+/// Why the dispatcher takes nothing up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Idle {
+    /// `dispatch = false`.
+    Off,
+    Held(Held),
+    /// As many tasks are worked on as `max_harnesses` allows.
+    Full,
+    /// As many tasks are built as `max_building` allows.
+    Building,
+    /// As many tasks are parked on review as `max_parked_on_review` allows.
+    Reviews,
+    /// Nothing is due that the ant takes.
+    Empty,
+}
+
+/// What to take up next for an ant with `settings`, held by `held` if anything: from `own`, the entries under the ant
+/// (due to it, or held by its live attempts), and `pool`, those of the pools of the teams it is under. `woken` tells a
+/// fired wait the ant was woken for already, which is worked on beside the tasks built; `passed` an entry to pass
+/// over for now, refused or failed to start.
+///
+/// Fired waits come first, each taking a slot within `max_harnesses`; then, below `max_building` tasks running and
+/// `max_parked_on_review` parked on review, the entry due first ([`due_order`]): ready for the ant, or in a pool, its
+/// area named by the ant's capabilities.
+pub fn next<'a>(
+    settings: &Settings,
+    held: Option<Held>,
+    own: &'a [TaskDue],
+    pool: &'a [TaskDue],
+    woken: impl Fn(&TaskDue) -> bool,
+    passed: impl Fn(&TaskDue) -> bool,
+) -> Next<'a> {
+    if !settings.on {
+        return Next::Nothing(Idle::Off);
+    }
+    if let Some(held) = held {
+        return Next::Nothing(Idle::Held(held));
+    }
+    let building = own.iter().filter(|d| d.reason == DueReason::Running).count();
+    let fired = || own.iter().filter(|d| d.reason == DueReason::WaitFired);
+    let beside = fired().filter(|d| woken(d)).count();
+    if building + beside >= settings.max_harnesses {
+        return Next::Nothing(Idle::Full);
+    }
+    if let Some(due) = first(fired().filter(|d| !woken(d) && !passed(d))) {
+        return Next::Resume(due);
+    }
+    if building >= settings.max_building {
+        return Next::Nothing(Idle::Building);
+    }
+    if parked_on_review(own) >= settings.max_parked_on_review {
+        return Next::Nothing(Idle::Reviews);
+    }
+    let ready = own.iter().filter(|d| d.reason == DueReason::Ready);
+    let pulled = pool.iter().filter(|d| d.reason == DueReason::Pool && pulls(&settings.capabilities, d));
+    match first(ready.chain(pulled).filter(|d| !passed(d))) {
+        Some(due) => Next::Start(due),
+        None => Next::Nothing(Idle::Empty),
+    }
+}
+
+/// The entry of `entries` due first.
+fn first<'a>(entries: impl Iterator<Item = &'a TaskDue>) -> Option<&'a TaskDue> {
+    entries.min_by(|a, b| due_order(a, b))
+}
+
+/// How many of `own`, the entries under an ant, are parked on review: parked on a wait on another task.
+// TODO(ants-rb3tm.10): parked on review as the review tasks define it, a wait on a task of kind review.
+pub fn parked_on_review(own: &[TaskDue]) -> usize {
+    own.iter()
+        .filter(|d| d.reason == DueReason::Parked && d.wait.as_ref().is_some_and(|w| w.kind == WaitKind::Task))
+        .count()
+}
+
+/// Whether an ant of `capabilities` pulls the pool task of `due`: one of them names its area, trimmed and ignoring
+/// ASCII case, as `route` matches a capability. A task with no area is pulled by none.
+pub fn pulls(capabilities: &[String], due: &TaskDue) -> bool {
+    let Some(area) = due.area.as_deref() else { return false };
+    capabilities.iter().any(|c| c.trim().eq_ignore_ascii_case(area))
+}
+
+/// The text of the wake taking up `due` for `task`, as the task's log has it: the task, why it is due, and the
+/// turn-end rule ([`TURN_END_RULE`]). It stands on its own on a thread whose session already exists.
+pub fn wake_text(due: &TaskDue, task: &Task) -> String {
+    let why = match due.reason {
+        DueReason::WaitFired => fired_text(due, task),
+        DueReason::Pool => format!(
+            "[ants] Task {} pulled from the pool of {} by its area {}: an attempt starts now.",
+            task.id,
+            due.holder.user(),
+            due.area.as_deref().unwrap_or("-")
+        ),
+        _ => format!("[ants] Task {} is assigned to this ant and ready: an attempt starts now.", task.id),
+    };
+    format!(
+        "{why}\n\nTask {} (P{}): {}\nThe `task` tool shows its body and acceptance (show).\n\n{TURN_END_RULE}",
+        task.id, task.priority, task.title
+    )
+}
+
+/// Why `due`, a fired wait of `task`, is taken up again: what the attempt waited on and how the wait ended.
+fn fired_text(due: &TaskDue, task: &Task) -> String {
+    let waited = match due.wait.as_ref() {
+        Some(wait) => match &wait.on {
+            Some(on) => format!("the {} {on}", wait.kind.as_str().replace('_', " ")),
+            None => format!("the time {}", wait.deadline.to_rfc3339()),
+        },
+        None => "its wait".to_owned(),
+    };
+    let ended = match task.wait.as_ref().and_then(|w| w.fired.as_ref()).map(|f| f.outcome) {
+        Some(WaitOutcome::Fired) => "it happened",
+        Some(WaitOutcome::Deadline) => "its deadline passed first",
+        Some(WaitOutcome::CannotFire) => "it can no longer happen",
+        None => "it ended",
+    };
+    format!("[ants] Task {} waited on {waited}, and {ended}: its attempt goes on.", task.id)
+}
+
+/// The id of the wake taking up `due` under the attempt of fence `fence`, which makes the wake idempotent across
+/// restarts and the ant's machines: one per attempt for its start, one per firing of its wait (when it fired).
+pub fn wake_id(due: &TaskDue, fence: u64) -> String {
+    match due.reason {
+        DueReason::WaitFired => format!("task:{}:{fence}:fired:{}", due.task, due.since.timestamp_micros()),
+        _ => format!("task:{}:{fence}:start", due.task),
+    }
+}
+
+/// Whether `a` and `b` are the same entry for the dispatcher: the same task, holder, reason and `since`.
+pub fn same(a: &TaskDue, b: &TaskDue) -> bool {
+    a.task == b.task && a.holder == b.holder && a.reason == b.reason && a.since == b.since
+}
+
+#[cfg(test)]
+mod tests;

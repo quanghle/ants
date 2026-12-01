@@ -1,6 +1,6 @@
 //! The work note: what the first prompt of each session of an ant adds after its team note about the task board
 //! ([`work_note`]): the task in hand on the session's thread, the rest of what the ant holds and what is due to it up to
-//! a bound, the turn-end rule ([`TURN_END_RULE`]) and, for an ant whose provider is sense, that `sense_task` is its
+//! a bound, the turn-end rule ([`TURN_END_RULE`], [`UNDECLARED`]) and, for an ant whose provider is sense, that `sense_task` is its
 //! private list while the board holds the work others assign. Made of what [`super::Stores::due`] returned alone, read
 //! only as a session starts, is loaded or is rebuilt ([`Work`]); an ant holding nothing with nothing due gets none.
 
@@ -13,15 +13,18 @@ use super::Stores;
 /// How many tasks the work note lists besides the one in hand.
 pub const WORK_NOTE_BOUND: usize = 8;
 
-/// The turn-end rule as the ant is told it: how a turn on a thread holding a task ends (requirements ants-r0ilb.11 and
-/// ants-r0ilb.12).
-// TODO(ants-rb3tm.7): one statement of the rule, shared with the wake that starts an attempt (ants-rb3tm.6).
+/// The turn-end rule: the three declarations a turn on a thread holding a task ends by (requirement ants-r0ilb.11),
+/// its one statement, which the work note and each wake starting or resuming an attempt
+/// ([`super::dispatch::wake_text`]) give.
 pub const TURN_END_RULE: &str = "A turn on a thread holding a task ends by declaring where the task stands: \
     task_done when it is done or failed, with the reason; task_wait when it waits on something named (another task, a \
     pull request, a CI run, a background command, a person or a time) until a deadline; task_release when this ant \
-    cannot or should not finish it, with the reason. A turn ending with none of them leaves the task parked on the \
-    turn's background commands still running; with none running, the ant is prompted once more, then the task is \
-    marked stalled and the lead told.";
+    cannot or should not finish it, with the reason.";
+
+/// What the work note says after [`TURN_END_RULE`]: what becomes of a turn declaring none (requirement ants-r0ilb.12).
+pub const UNDECLARED: &str = "A turn ending with none of them leaves the task parked on the turn's background \
+    commands still running; with none running, the ant is prompted once more, then the task is marked stalled and the \
+    lead told.";
 
 /// What tells a session of `ant` on `thread` its work note, read as the session starts ([`Work::text`]).
 #[derive(Clone)]
@@ -77,7 +80,7 @@ pub fn work_note(due: &[TaskDue], thread: &ThreadId, bound: usize, sense: bool) 
             let _ = write!(note, "\n- and {} more: `task list` lists them", others.len() - bound);
         }
     }
-    let _ = write!(note, "\n\n{TURN_END_RULE}");
+    let _ = write!(note, "\n\n{TURN_END_RULE} {UNDECLARED}");
     if sense {
         note.push_str(
             "\n\nsense_task keeps this ant's private list; the board holds the work others assign to it, and work for \
@@ -180,7 +183,7 @@ mod tests {
             ),
             "{note}"
         );
-        assert!(note.ends_with(TURN_END_RULE), "no sense, no sense_task line: {note}");
+        assert!(note.ends_with(&format!("{TURN_END_RULE} {UNDECLARED}")), "no sense, no sense_task line: {note}");
     }
 
     #[test]

@@ -280,6 +280,8 @@ pub(super) struct Services {
     pub(super) mcp_sign_ins: mcp_sign_in::Untold,
     /// The turns of their own the harnesses' sessions run.
     pub(super) own_turns: own_turn::OwnTurns,
+    /// The task board, None on a bus without it.
+    pub(super) tasks: Option<Tasks>,
 }
 
 impl Services {
@@ -334,7 +336,7 @@ pub(super) async fn services(bus: Bus<'_>, allow: Allowlist, machine: &str) -> R
         Some(escalator.clone()),
     )
     .await?;
-    connect_mcp(&mut mcp, bus, &redactor).await?;
+    let tasks = connect_mcp(&mut mcp, bus, &redactor).await?;
     if let Some(sense) = sense {
         mcp.with_dreams(sense.dreams());
         mcp.with_triggers(crate::sense::TriggerCommands::of(config));
@@ -368,6 +370,7 @@ pub(super) async fn services(bus: Bus<'_>, allow: Allowlist, machine: &str) -> R
         mcp,
         mcp_sign_ins,
         own_turns,
+        tasks,
     };
     Ok((services, launch))
 }
@@ -491,7 +494,7 @@ fn escalator(
 
 /// Give the ant's MCP server its live inbox, its ways to the bus and its provider among `providers`, and an
 /// assistant's the human it acts for.
-async fn connect_mcp(mcp: &mut Mcp, bus: Bus<'_>, redactor: &std::sync::Arc<Redactor>) -> Result<()> {
+async fn connect_mcp(mcp: &mut Mcp, bus: Bus<'_>, redactor: &std::sync::Arc<Redactor>) -> Result<Option<Tasks>> {
     let Bus { config, client, js, providers, .. } = bus;
     mcp.listen(bus::live_inbox(client, &config.ant).await?);
     let channels = crate::mcp::jetstream_channels(js.clone(), config.connection.js_domain.clone());
@@ -510,13 +513,13 @@ async fn connect_mcp(mcp: &mut Mcp, bus: Bus<'_>, redactor: &std::sync::Arc<Reda
     }
     mcp.manage_channels(crate::chanadm::nats_admin(client.clone(), js.clone()));
     teams(mcp, bus).await;
-    tasks(mcp, bus).await;
+    let tasks = tasks(mcp, bus).await;
     providers.assign(&config.ant, &config.provider);
     if let Some(provider) = providers.of(&config.ant).await {
         mcp.with_provider(provider);
     }
     assist(mcp, bus).await;
-    Ok(())
+    Ok(tasks)
 }
 
 /// Serve the team tools on `mcp`, changing teams through `ants signer` when the daemon connected with credentials, else
@@ -543,18 +546,28 @@ async fn teams(mcp: &Mcp, bus: Bus<'_>) {
     mcp.with_teams(crate::mcp::nats_teams(changer, config.ant.clone()));
 }
 
+/// The task board as the ant's daemon serves it: its stores, and the one way its tools and its dispatcher ask for
+/// changes.
+pub(super) struct Tasks {
+    pub(super) stores: crate::tasks::Stores,
+    pub(super) keeping: crate::tasks::keeper::Keeping,
+}
+
 /// Serve the task tools on `mcp`, asking the keeper in `ants signer` for changes when the daemon connected with
 /// credentials, else keeping the task log itself from the first change asked; none on a bus without the task board
-/// ([`crate::tasks::Stores::served`]).
-async fn tasks(mcp: &Mcp, bus: Bus<'_>) {
+/// ([`crate::tasks::Stores::served`]). Returns the board, which the dispatcher shares.
+async fn tasks(mcp: &Mcp, bus: Bus<'_>) -> Option<Tasks> {
+    use crate::tasks::keeper::Keeping;
     let Bus { config, client, js, .. } = bus;
     let domain = config.connection.js_domain.clone();
-    let Some(stores) = crate::tasks::Stores::served(js, domain.as_ref(), &config.ant).await else { return };
-    mcp.with_tasks(if config.connection.creds.is_some() {
-        crate::mcp::TaskAccess::signer(stores, client.clone())
+    let stores = crate::tasks::Stores::served(js, domain.as_ref(), &config.ant).await?;
+    let keeping = if config.connection.creds.is_some() {
+        Keeping::signer(client.clone())
     } else {
-        crate::mcp::TaskAccess::local(stores, client.clone(), js.clone(), domain)
-    });
+        Keeping::local(client.clone(), js.clone(), domain)
+    };
+    mcp.with_tasks(crate::mcp::TaskAccess::new(stores.clone(), keeping.clone()));
+    Some(Tasks { stores, keeping })
 }
 
 /// How the ant's harnesses start.

@@ -476,5 +476,55 @@ impl Asker {
     }
 }
 
+/// The one way a daemon's task tools and dispatcher ask for changes, shared by both: of `ants signer` with credentials,
+/// else of one keeper of the daemon's own ([`Asker::local`]), opened at the first change either asks, so an idle
+/// daemon keeps none; clones share it.
+#[derive(Clone)]
+pub struct Keeping(Way);
+
+#[derive(Clone)]
+enum Way {
+    Signer(Asker),
+    Local(Arc<LocalKeeping>),
+}
+
+/// A keeper of the daemon's own, opened at the first change asked.
+struct LocalKeeping {
+    client: async_nats::Client,
+    js: jetstream::Context,
+    js_domain: Option<JsDomain>,
+    asker: tokio::sync::OnceCell<Asker>,
+}
+
+impl Keeping {
+    /// Asking `ants signer` on `client`.
+    pub fn signer(client: async_nats::Client) -> Self {
+        Self(Way::Signer(Asker::signer(client)))
+    }
+
+    /// Keeping the log of `js` itself, as a daemon without credentials does, from the first change asked.
+    pub fn local(client: async_nats::Client, js: jetstream::Context, js_domain: Option<JsDomain>) -> Self {
+        let asker = tokio::sync::OnceCell::new();
+        Self(Way::Local(Arc::new(LocalKeeping { client, js, js_domain, asker })))
+    }
+
+    /// The keeper's answer to `request`, None when none answered within [`TASKADM_WAIT`].
+    pub async fn ask(&self, request: &TaskRequest) -> Result<Option<TaskOutcome>> {
+        let asker = match &self.0 {
+            Way::Signer(asker) => asker,
+            Way::Local(local) => {
+                let LocalKeeping { client, js, js_domain, asker } = &**local;
+                asker.get_or_try_init(|| Asker::local(client.clone(), js, js_domain.as_ref())).await?
+            }
+        };
+        asker.ask(request).await
+    }
+
+    /// Whether the local keeper is open: false asking `ants signer`, or before the first change asked.
+    pub fn is_open(&self) -> bool {
+        matches!(&self.0, Way::Local(local) if local.asker.initialized())
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

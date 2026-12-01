@@ -64,7 +64,7 @@ pub(crate) async fn with_board(js: &jetstream::Context) {
     boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
 }
 
-fn human() -> Requester {
+pub(crate) fn human() -> Requester {
     Requester::Human(ants_test_support::human())
 }
 
@@ -72,7 +72,7 @@ fn ant(name: &str) -> Requester {
     Requester::Ant(p(name))
 }
 
-fn create(by: &Requester, title: &str, edit: impl FnOnce(&mut TaskDraft)) -> TaskRequest {
+pub(crate) fn create(by: &Requester, title: &str, edit: impl FnOnce(&mut TaskDraft)) -> TaskRequest {
     let mut draft = TaskDraft::new(title, 2);
     edit(&mut draft);
     TaskRequest::new(by, TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft })
@@ -82,7 +82,7 @@ fn change(by: &Requester, task: &TaskId, change: TaskChange) -> TaskRequest {
     TaskRequest::new(by, TaskOp::Change { task: task.clone(), change })
 }
 
-fn applied(outcome: Option<TaskOutcome>) -> (TaskId, u64) {
+pub(crate) fn applied(outcome: Option<TaskOutcome>) -> (TaskId, u64) {
     match outcome {
         Some(TaskOutcome::Applied { task, last }) => (task, last),
         other => panic!("{other:?} rather than applied"),

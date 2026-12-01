@@ -15,7 +15,7 @@ use crate::limits::caps::{Members, Pool};
 use crate::profile::template::{AntTemplate, REQUEST_KEYS, Request};
 
 /// The keys of an `[[ant]]` entry added from a template besides those of a [`Request`].
-const TEMPLATED_KEYS: [&str; 7] = ["name", "template", "added_by", "creds", "nats", "js_domain", "paused"];
+const TEMPLATED_KEYS: [&str; 8] = ["name", "template", "added_by", "creds", "nats", "js_domain", "paused", "dispatch"];
 
 impl Loaded {
     /// Check that `manager` may add an ant named `name` from `template` as `request` asks: the template exists and
@@ -131,7 +131,14 @@ pub(super) fn from_template(
     let mut request: Request = toml::Value::Table(chosen).try_into().with_context(|| format!("ant {name}"))?;
     request.workdir = request.workdir.map(|dir| resolve(&dir, base, home));
     let resolved = t.resolve(manager, name, &request).with_context(|| format!("ant {name}"))?;
-    Ok(Ant { creds: ant.creds, nats: ant.nats, js_domain: ant.js_domain, paused: ant.paused, ..resolved })
+    Ok(Ant {
+        creds: ant.creds,
+        nats: ant.nats,
+        js_domain: ant.js_domain,
+        paused: ant.paused,
+        dispatch: ant.dispatch,
+        ..resolved
+    })
 }
 
 /// Check the ants added from templates against what the templates allow together: no more of a template's than its

@@ -1,0 +1,251 @@
+//! Tests of the dispatcher's decision, without a server: one per rule. Fired waits are taken up first, then what is due
+//! in priority and age; one task is built at a time and fired waits are worked beside it within `max_harnesses`; no
+//! new attempt starts while enough tasks are parked on review; nothing starts for a held ant or one with
+//! `dispatch = false`; a pool task is pulled only by an ant whose capabilities name its area, never one with no area;
+//! a refused entry is passed over for the next; and the wake text names the task, why it is due and the turn-end rule.
+
+use ants_proto::{
+    Assignee, DueReason, Task, TaskDraft, TaskDue, TaskId, TaskState, Wait, WaitFiring, WaitKind, WaitOutcome, WaitSpec,
+};
+use ants_test_support::user as p;
+use chrono::{DateTime, Duration, TimeZone, Utc};
+
+use super::*;
+
+fn at(minute: i64) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap() + Duration::minutes(minute)
+}
+
+fn id(base: &str) -> TaskId {
+    format!("sq-{base}").parse().unwrap()
+}
+
+/// An entry of task `base` under dev-a for `reason`, of priority 2, created at minute `age`.
+fn entry(base: &str, reason: DueReason, age: i64) -> TaskDue {
+    let live = !matches!(reason, DueReason::Ready | DueReason::Pool);
+    TaskDue {
+        task: id(base),
+        holder: Assignee::Ant { ant: p("dev-a") },
+        reason,
+        priority: 2,
+        created_at: at(age),
+        area: None,
+        thread: None,
+        since: at(100),
+        fence: live.then_some(1),
+        wait: None,
+    }
+}
+
+/// A pool entry of team backend for area `area`.
+fn pooled(base: &str, area: Option<&str>, age: i64) -> TaskDue {
+    TaskDue {
+        holder: Assignee::Team { team: p("backend") },
+        area: area.map(str::to_owned),
+        ..entry(base, DueReason::Pool, age)
+    }
+}
+
+/// A parked entry waiting on `kind`.
+fn parked(base: &str, kind: WaitKind) -> TaskDue {
+    let on = (kind != WaitKind::Time).then(|| "sq-other".to_owned());
+    TaskDue { wait: Some(WaitSpec { kind, on, deadline: at(500) }), ..entry(base, DueReason::Parked, 0) }
+}
+
+fn settings() -> Settings {
+    Settings { capabilities: vec!["rust".to_owned()], ..Settings::default() }
+}
+
+fn none(_: &TaskDue) -> bool {
+    false
+}
+
+fn decide<'a>(settings: &Settings, own: &'a [TaskDue], pool: &'a [TaskDue]) -> Next<'a> {
+    next(settings, None, own, pool, none, none)
+}
+
+fn started(next: Next<'_>) -> TaskId {
+    match next {
+        Next::Start(due) => due.task.clone(),
+        other => panic!("expected a start, got {other:?}"),
+    }
+}
+
+#[test]
+fn fired_waits_come_first_then_priority_then_age() {
+    let mut urgent = entry("urgent", DueReason::Ready, 5);
+    urgent.priority = 0;
+    let own = [entry("old", DueReason::Ready, 1), urgent, entry("fired", DueReason::WaitFired, 9)];
+    let Next::Resume(due) = decide(&settings(), &own, &[]) else { panic!("the fired wait is taken up first") };
+    assert_eq!(due.task, id("fired"));
+
+    let own = &own[..2];
+    assert_eq!(started(decide(&settings(), own, &[])), id("urgent"), "priority before age");
+    let own = [entry("young", DueReason::Ready, 3), entry("old", DueReason::Ready, 1)];
+    assert_eq!(started(decide(&settings(), &own, &[])), id("old"), "older first at one priority");
+}
+
+#[test]
+fn one_task_is_built_at_a_time_with_fired_waits_beside_it() {
+    let own = [entry("built", DueReason::Running, 0), entry("next", DueReason::Ready, 1)];
+    assert_eq!(decide(&settings(), &own, &[]), Next::Nothing(Idle::Building));
+
+    let own = [entry("built", DueReason::Running, 0), entry("fired", DueReason::WaitFired, 1)];
+    assert!(
+        matches!(decide(&settings(), &own, &[]), Next::Resume(d) if d.task == id("fired")),
+        "a fired wait beside it"
+    );
+
+    let two = Settings { max_building: 2, ..settings() };
+    let own = [entry("built", DueReason::Running, 0), entry("next", DueReason::Ready, 1)];
+    assert_eq!(started(decide(&two, &own, &[])), id("next"), "max_building raises it");
+}
+
+#[test]
+fn max_harnesses_bounds_what_is_built_and_resumed() {
+    let small = Settings { max_harnesses: 2, ..settings() };
+    let own = [
+        entry("built", DueReason::Running, 0),
+        entry("woken", DueReason::WaitFired, 1),
+        entry("fired", DueReason::WaitFired, 2),
+    ];
+    let woken = |d: &TaskDue| d.task == id("woken");
+    assert_eq!(next(&small, None, &own, &[], woken, none), Next::Nothing(Idle::Full));
+    let roomy = Settings { max_harnesses: 3, ..settings() };
+    assert!(matches!(next(&roomy, None, &own, &[], woken, none), Next::Resume(d) if d.task == id("fired")));
+}
+
+#[test]
+fn enough_tasks_parked_on_review_start_no_new_one() {
+    let mut own = vec![
+        parked("r1", WaitKind::Task),
+        parked("r2", WaitKind::Task),
+        parked("ci", WaitKind::CiRun),
+        entry("next", DueReason::Ready, 1),
+    ];
+    assert_eq!(parked_on_review(&own), 2, "a wait on anything but a task is no review");
+    assert_eq!(started(decide(&settings(), &own, &[])), id("next"));
+    own.push(parked("r3", WaitKind::Task));
+    assert_eq!(decide(&settings(), &own, &[]), Next::Nothing(Idle::Reviews));
+    own.push(entry("fired", DueReason::WaitFired, 2));
+    assert!(matches!(decide(&settings(), &own, &[]), Next::Resume(_)), "a fired wait is still taken up");
+}
+
+#[test]
+fn a_held_ant_starts_nothing() {
+    let own = [entry("fired", DueReason::WaitFired, 0), entry("next", DueReason::Ready, 1)];
+    for held in [Held::Paused, Held::SignedOut, Held::Limited, Held::Failing] {
+        assert_eq!(next(&settings(), Some(held), &own, &[], none, none), Next::Nothing(Idle::Held(held)));
+    }
+}
+
+#[test]
+fn dispatch_off_starts_nothing() {
+    let off = Settings { on: false, ..settings() };
+    let own = [entry("fired", DueReason::WaitFired, 0), entry("next", DueReason::Ready, 1)];
+    assert_eq!(decide(&off, &own, &[pooled("pool", Some("rust"), 0)]), Next::Nothing(Idle::Off));
+}
+
+#[test]
+fn a_pool_task_is_pulled_by_its_area() {
+    let pool = [pooled("go", Some("go"), 0), pooled("bare", None, 0), pooled("rust", Some("rust"), 5)];
+    assert_eq!(started(decide(&settings(), &[], &pool)), id("rust"));
+    let spaced = Settings { capabilities: vec![" Rust ".to_owned()], ..settings() };
+    assert_eq!(started(decide(&spaced, &[], &pool)), id("rust"), "trimmed, any ASCII case");
+    let none_named = Settings { capabilities: Vec::new(), ..settings() };
+    assert_eq!(decide(&none_named, &[], &pool), Next::Nothing(Idle::Empty));
+    assert_eq!(decide(&settings(), &[], &pool[..2]), Next::Nothing(Idle::Empty), "no area, pulled by none");
+}
+
+#[test]
+fn own_and_pool_tasks_share_one_order() {
+    let mut urgent = pooled("urgent", Some("rust"), 9);
+    urgent.priority = 0;
+    let own = [entry("mine", DueReason::Ready, 0)];
+    assert_eq!(started(decide(&settings(), &own, std::slice::from_ref(&urgent))), id("urgent"));
+}
+
+#[test]
+fn a_passed_entry_gives_way_to_the_next() {
+    let own = [entry("refused", DueReason::Ready, 0)];
+    let pool = [pooled("next", Some("rust"), 1)];
+    let passed = |d: &TaskDue| d.task == id("refused");
+    assert_eq!(started(next(&settings(), None, &own, &pool, none, passed)), id("next"));
+    let all = |_: &TaskDue| true;
+    assert_eq!(next(&settings(), None, &own, &pool, none, all), Next::Nothing(Idle::Empty));
+}
+
+#[test]
+fn nothing_due_is_nothing_to_do() {
+    let own = [parked("p", WaitKind::CiRun)];
+    assert_eq!(decide(&settings(), &own, &[]), Next::Nothing(Idle::Empty));
+    assert_eq!(decide(&settings(), &[], &[]), Next::Nothing(Idle::Empty));
+}
+
+fn task(base: &str) -> Task {
+    let draft = TaskDraft::new("Port the slider", 1);
+    Task {
+        id: id(base),
+        title: draft.title,
+        body: String::new(),
+        acceptance: String::new(),
+        kind: Default::default(),
+        priority: 1,
+        area: None,
+        assignee: None,
+        deps: Vec::new(),
+        state: TaskState::Open,
+        defer_until: None,
+        reason: None,
+        threads: Vec::new(),
+        links: Vec::new(),
+        attempt: None,
+        attempts: 0,
+        misses: 0,
+        wait: None,
+        origin: None,
+        created_by: p("boss"),
+        created_at: at(0),
+        updated_at: at(0),
+    }
+}
+
+#[test]
+fn the_wake_names_the_task_why_and_the_turn_end_rule() {
+    let ready = wake_text(&entry("a1", DueReason::Ready, 0), &task("a1"));
+    assert!(ready.contains("sq-a1") && ready.contains("Port the slider") && ready.contains("ready"), "{ready}");
+    assert!(ready.ends_with(TURN_END_RULE), "{ready}");
+
+    let pool = wake_text(&pooled("a1", Some("rust"), 0), &task("a1"));
+    assert!(pool.contains("pool of backend") && pool.contains("rust"), "{pool}");
+
+    let mut fired = TaskDue {
+        wait: Some(WaitSpec { kind: WaitKind::CiRun, on: Some("ci-7".to_owned()), deadline: at(9) }),
+        ..entry("a1", DueReason::WaitFired, 0)
+    };
+    fired.fence = Some(2);
+    let mut waited = task("a1");
+    waited.wait = Some(Wait {
+        kind: WaitKind::CiRun,
+        on: Some("ci-7".to_owned()),
+        deadline: at(9),
+        fence: 2,
+        set_at: at(1),
+        fired: Some(WaitFiring { outcome: WaitOutcome::Deadline, at: at(9) }),
+    });
+    let text = wake_text(&fired, &waited);
+    assert!(text.contains("ci run ci-7") && text.contains("deadline passed"), "{text}");
+    assert!(text.contains(TURN_END_RULE));
+}
+
+#[test]
+fn wake_ids_are_one_per_attempt_and_one_per_firing() {
+    let ready = entry("a1", DueReason::Ready, 0);
+    assert_eq!(wake_id(&ready, 1), wake_id(&ready.clone(), 1));
+    assert_ne!(wake_id(&ready, 1), wake_id(&ready, 2), "a later attempt is a new wake");
+    let mut fired = entry("a1", DueReason::WaitFired, 0);
+    let first = wake_id(&fired, 1);
+    fired.since = at(200);
+    assert_ne!(first, wake_id(&fired, 1), "a later firing is a new wake");
+    assert_ne!(first, wake_id(&ready, 1));
+}

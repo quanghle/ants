@@ -63,7 +63,7 @@ use control::Cancels;
 use incoming::{Handling, InHand, Incoming, Posted, Steered};
 use prompt::Unnarrowed;
 pub use settings::{
-    Config, Connection, HarnessSettings, Policy, Pooling, Presence, Spending, Storage, WorktreeSettings,
+    Config, Connection, Dispatch, HarnessSettings, Policy, Pooling, Presence, Spending, Storage, WorktreeSettings,
 };
 use setup::{
     Bus, Services, connect, delivery_marks, end_runs_if_retired, enter_colony, forget_if_retired, growth, harness_pool,
@@ -286,7 +286,7 @@ async fn serve(
     let storage = storage_watcher(config, &js, sessions_kv);
     let sessions = SessionStore::kv(sessions_kv.clone(), config.ant.clone());
     let (outbox, attempts_kv) = (services.outbox.clone(), services.attempts_kv.clone());
-    let _waking = wake::serve(providers, &config.ant, &js, outbox, sessions.clone(), attempts_kv.clone()).await;
+    let waking = wake::serve(providers, &config.ant, &js, outbox, sessions.clone(), attempts_kv.clone()).await;
     let marks = delivery_marks(attempts_kv, &config.ant, &config.storage.home).await;
     let pool = harness_pool(config, launch, sessions, &workload).await.with_lifecycle(lifecycle.clone());
     if let Some(worktrees) = pool.shared_worktrees() {
@@ -333,9 +333,12 @@ async fn serve(
         provider,
         trails: trails(shared, &services).await,
         teams: crate::teams::open(&js, config.connection.js_domain.as_ref()).await.ok(),
-        tasks: crate::tasks::Stores::served(&js, config.connection.js_domain.as_ref(), &config.ant).await,
+        tasks: services.tasks.as_ref().map(|tasks| tasks.stores.clone()),
     };
-    let beside = Beside { config, stop, registration: &registration, storage: &storage, providers };
+    let wakes = waking.own();
+    let tasks = services.tasks.as_ref();
+    let beside =
+        Beside { config, stop, registration: &registration, storage: &storage, providers, wakes: &wakes, tasks };
     let served = Box::pin(serve_inbox(&inbox, messages, channels, beside)).await?;
     end_runs_if_retired(&served, config, inbox.trails.as_ref(), retired_before).await;
     forget_if_retired(&served, config, &js, retired_before).await;
@@ -390,6 +393,27 @@ fn watching(inbox: &Inbox<'_>) -> crate::sense::Watching {
     crate::sense::Watching { trails, redactor: inbox.redactor.clone() }
 }
 
+/// The dispatcher of the ant's tasks, starting them by itself as they become due, with the board `tasks` its tools
+/// use.
+fn dispatcher<'a>(
+    inbox: &Inbox<'a>,
+    config: &'a Config,
+    tasks: &setup::Tasks,
+    wakes: &wake::OwnWakes,
+) -> crate::tasks::dispatch::follow::Dispatcher<'a> {
+    crate::tasks::dispatch::follow::Dispatcher {
+        ant: &config.ant,
+        js: inbox.js,
+        stores: tasks.stores.clone(),
+        keeping: tasks.keeping.clone(),
+        machine: inbox.machine.parse().unwrap_or_else(|_| ants_proto::Machine::from_hostname(inbox.machine)),
+        settings: config.dispatching(),
+        pause: config.pause.clone(),
+        wakes: wakes.clone(),
+        retry: crate::tasks::dispatch::follow::RETRY,
+    }
+}
+
 /// What the ant's inbox is served beside, as [`serve`] has it.
 #[derive(Clone, Copy)]
 struct Beside<'a> {
@@ -401,6 +425,10 @@ struct Beside<'a> {
     storage: &'a crate::monitoring::storage::Watcher,
     /// The providers of the process, among which the ant's.
     providers: &'a Providers,
+    /// The wakes ants sends the ant itself, starting its tasks ([`crate::tasks::dispatch`]).
+    wakes: &'a wake::OwnWakes,
+    /// The task board, None on a bus without it, where nothing is dispatched.
+    tasks: Option<&'a setup::Tasks>,
 }
 
 /// Serve the inbox, and the ant's watches beside it, until a stop, the hand-over or the move: which one ended it. A
@@ -410,7 +438,7 @@ where
     S: Stream<Item = Result<jetstream::Message, E>> + Unpin,
     E: Display,
 {
-    let Beside { config, stop, registration, storage, providers } = beside;
+    let Beside { config, stop, registration, storage, providers, wakes, tasks } = beside;
     log_serving(config);
     let mut unserved = unserved::Watch::new(
         inbox.js,
@@ -466,6 +494,7 @@ where
             (providers.of(&config.ant).await, identity)
         },
     };
+    let dispatcher = tasks.map(|tasks| dispatcher(inbox, config, tasks, wakes));
     tokio::select! {
         () = inbox.serve(messages, channels, config.pooling.idle_timeout, stop_or_hand_over) => {}
         () = inbox.escalator.deadlines() => {}
@@ -485,6 +514,7 @@ where
         () = events::done::hear(inbox.js, inbox.ant, inbox.provider.lifecycle, async |thread| {
             inbox.pool.has_session(thread).await
         }) => {}
+        () = or_pending(dispatcher.as_ref().map(|d| d.run(|| inbox.task_hold()))) => {}
     }
     if let Some(scheduler) = &scheduler {
         scheduler.stop().await;

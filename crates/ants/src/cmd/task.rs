@@ -1,6 +1,7 @@
 //! `ants task`: create, show, list and change the tasks of the boards as a human, each change asked of the keeper in
 //! `ants signer` ([`crate::tasks::asker`]); which tasks are ready and why the others are not read from the task log
-//! with [`ants_proto::TaskSet`], the rule every reader shares.
+//! with [`ants_proto::TaskSet`], the rule every reader shares. Nothing here starts an attempt: an ant's daemon starts
+//! the tasks due to it ([`ants_daemon::tasks::dispatch`]).
 
 use ants_daemon::tasks::Stores;
 use ants_proto::{
@@ -15,7 +16,6 @@ use crate::connection::Nats;
 use crate::people::humans;
 use crate::tasks::{self, Who, parse_kind, parse_state, parse_time};
 
-// TODO(ants-rb3tm.6): the dispatcher hands ready tasks to idle ants; these commands only read and change them.
 #[derive(Subcommand, Debug)]
 pub(crate) enum TaskCommand {
     /// Create a task on a board, or as the next child of --parent, which then waits for it; the keeper picks its id.

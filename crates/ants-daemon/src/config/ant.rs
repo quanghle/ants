@@ -17,7 +17,7 @@ use super::{
     DEFAULT_MAX_HARNESSES, DEFAULT_MAX_TOOL_CALLS, DEFAULT_PROMPT_TIMEOUT, DEFAULT_SPEND_WARN_PERCENT, home_dir,
 };
 use crate::daemon::{
-    Config, Connection, HarnessSettings, Policy, Pooling, Presence, Spending, Storage, WorktreeSettings,
+    Config, Connection, Dispatch, HarnessSettings, Policy, Pooling, Presence, Spending, Storage, WorktreeSettings,
 };
 use crate::escalation::Chain;
 use crate::harness::{self, Harness, Harnesses, ModelSettings, PromptLimits, Reported, Tools};
@@ -146,6 +146,16 @@ pub struct Ant {
     /// until this is unset again (`ants ant resume`). Changing it alone restarts no harness.
     #[serde(default)]
     pub paused: bool,
+    /// Whether the daemon starts the ant's tasks by itself as they become due ([`crate::tasks::dispatch`]); false
+    /// leaves the ant to messages, its team's pool to the other ants.
+    #[serde(default = "super::yes")]
+    pub dispatch: bool,
+    /// Tasks the ant builds at once, each its attempt running; its fired waits are taken up beside them.
+    #[serde(default = "default_max_building")]
+    pub max_building: usize,
+    /// Tasks parked on review at which the ant starts no new one.
+    #[serde(default = "default_max_parked_on_review")]
+    pub max_parked_on_review: usize,
     /// The built-in messenger or sage, served only while no other daemon lists an ant of its name in the colony.
     #[serde(skip)]
     pub builtin: Option<BuiltinAnt>,
@@ -187,6 +197,14 @@ pub struct Ant {
 
 fn default_max_harnesses() -> usize {
     DEFAULT_MAX_HARNESSES
+}
+
+fn default_max_building() -> usize {
+    crate::tasks::dispatch::DEFAULT_MAX_BUILDING
+}
+
+fn default_max_parked_on_review() -> usize {
+    crate::tasks::dispatch::DEFAULT_MAX_PARKED_ON_REVIEW
 }
 
 fn default_idle_timeout() -> Duration {
@@ -271,6 +289,9 @@ impl Ant {
             publish: Publish::Off,
             sage: None,
             paused: false,
+            dispatch: true,
+            max_building: crate::tasks::dispatch::DEFAULT_MAX_BUILDING,
+            max_parked_on_review: crate::tasks::dispatch::DEFAULT_MAX_PARKED_ON_REVIEW,
             builtin: None,
             file_sage: Sage::default(),
             is_sage: false,
@@ -374,6 +395,11 @@ impl Ant {
             provider: self.provider_setting,
             requester: crate::mcp::Requester::default(),
             pause: crate::pause::Pause::new(self.paused),
+            dispatch: Dispatch {
+                on: self.dispatch,
+                max_building: self.max_building,
+                max_parked_on_review: self.max_parked_on_review,
+            },
             drift: crate::profile::shared::Drift::default(),
             timezone: self.timezone,
         })

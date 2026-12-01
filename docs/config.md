@@ -105,6 +105,9 @@ escalate_after = "30m"                     # default; "0" waits indefinitely; al
 escalation_reminder = "4h"                 # default; first human reminder delay, then 1d and 3d later (3 at most); "0" disables
 stand_in = "bob"                           # optional human relayed this ant's requests and escalations while their human is away
 paused = true                              # optional; takes no new prompt, messages wait queued (see Pausing an ant)
+dispatch = true                            # default; false starts none of its tasks by itself (see Starting tasks)
+max_building = 1                           # default; tasks built at once (see Starting tasks)
+max_parked_on_review = 3                   # default; parked on review at which no new task starts
 
 [[ant_template]]
 name = "worker"
@@ -207,7 +210,7 @@ provider = "none"                          # the harness's own tools alone
 memory = "Use the notes MCP server for durable memory."
 ```
 
-A provider name is 1-32 characters of `a-z`, `0-9` and `-`, starting with a letter; `sense` and `none` are reserved, and so is the first word of an ants tool (`send`, `read`, `notes`, …), as ants serves each provider tool as `<provider>_<tool>`. The command, when a path, resolves like other paths; `env` values stay literal. Naming an undefined provider fails config loading.
+A provider name is 1-32 characters of `a-z`, `0-9` and `-`, starting with a letter; `sense`, `none` and `ants` (the name the [dispatcher](architecture.md#dispatcher)'s wakes carry) are reserved, and so is the first word of an ants tool (`send`, `read`, `notes`, …), as ants serves each provider tool as `<provider>_<tool>`. The command, when a path, resolves like other paths; `env` values stay literal. Naming an undefined provider fails config loading.
 
 A daemon process starts each external provider an ant names once, for all the ants naming it, in the daemon's directory, and logs its standard error. When it exits, or fails to start or initialize, the daemon starts it again after 1 s, doubling the wait up to 60 s; a run that lasted a minute resets the wait to 1 s. Its tools are offered only while it is up; a call meanwhile fails with an `[ants]` line saying why, such as `memo is down: exited with exit status: 1; restarting in 4 s`. MCP server tool names are lowercased, other characters than `a-z`, `0-9` and `_` becoming `_`; a tool whose name still does not fit is skipped.
 
@@ -215,7 +218,7 @@ The `provider` setting and `[providers]` are this machine's: not shared settings
 
 ## Shared settings
 
-An ant's role settings and core memories are the ant's, the same on whichever machine serves it: `whoami`, `memory`, `capabilities`, `model`, `reasoning_effort`, `context`, `fallback`, `allow`, `escalate_to` and `sage`. They live in one record on the bus, `<ant>.settings` in `ants_identities`, which admins change with `set` orders (`ants ant set ANT model=o3`, [auth.md](auth.md#admin-orders)). Everything else stays the machine's own, in its `config.toml`: `workdir`, `env`, `harness` and the `[harnesses]` tables, `tasks` (the task database), `creds`, `nats`, caps and limits, worktrees, `paused`. An ant added from a template shares only the settings a request chooses (`whoami`, `memory`, `capabilities`, `model`, `reasoning_effort`, `context`): its `fallback`, `allow` and `escalate_to` follow the template (with its `allow_sets` and `added_by`), and its `sage` the file's top-level one, as the file loads, so a change of the template reaches the ant on the next reload: its record holds none of them, and its daemon ignores any it finds there.
+An ant's role settings and core memories are the ant's, the same on whichever machine serves it: `whoami`, `memory`, `capabilities`, `model`, `reasoning_effort`, `context`, `fallback`, `allow`, `escalate_to` and `sage`. They live in one record on the bus, `<ant>.settings` in `ants_identities`, which admins change with `set` orders (`ants ant set ANT model=o3`, [auth.md](auth.md#admin-orders)). Everything else stays the machine's own, in its `config.toml`: `workdir`, `env`, `harness` and the `[harnesses]` tables, `tasks` (the task database), `creds`, `nats`, caps and limits, worktrees, `paused`, `dispatch`, `max_building` and `max_parked_on_review`. An ant added from a template shares only the settings a request chooses (`whoami`, `memory`, `capabilities`, `model`, `reasoning_effort`, `context`): its `fallback`, `allow` and `escalate_to` follow the template (with its `allow_sets` and `added_by`), and its `sage` the file's top-level one, as the file loads, so a change of the template reaches the ant on the next reload: its record holds none of them, and its daemon ignores any it finds there.
 
 - Seeding: a daemon serving the whole file with host credentials reads the shared settings of its ants at start (waiting up to 5 s for them before starting the ants) and every 10 s. An ant with no record yet gets one created from the fields its `[[ant]]` table sets, by create-only write signed with the ant's credentials, so the first machine to serve it wins and the others read that record. A record not signed with the ant's credentials, signed with revoked ones, put back by a host after it was replaced (stored at another stream sequence than the one it was signed for), or written in an earlier incarnation of the bucket (before `ants init --identities-restored`) is ignored and written anew in the same way, a record put back or of an earlier incarnation with the settings the daemon kept before it ([auth.md](auth.md#wire-acls-and-verification-invariants)); a machine without the ant's credentials leaves it to one that has them. In an `ants_identities` bucket without the incarnation marker `ants init` writes (`_incarnation`), as one created by `nats kv add`, no record is applied or written, and each daemon logs that `ants init` writes the marker.
 - Serving: once an ant has a record, its daemon serves the record's values for these fields, a field the record leaves out taking its default, and ignores its table's; a change of the record reloads the daemon, restarting the ant as any change of its settings does; a change that only adds or removes drift restarts nothing, the colony entry telling the new drift. Shared settings the machine cannot serve (such as a `fallback` naming a harness it lacks) are logged, and the table's are served instead. A standby daemon taking the ant over serves the same record, so the ant answers alike on every machine; `ants ant memories` reads `whoami` and `memory` from it.
@@ -248,6 +251,16 @@ A sage has no sage of its own: neither the built-in sage, nor the built-in messe
 What would wake a paused ant waits at its source instead of piling up in its queue: sense fires none of its reminders, watchers or dreams, as for a dormant ant, and each one due meanwhile fires once on resuming ([sense.md](sense.md#work-and-reminders)); as a conductor it starts no trail run, `ants trail run` and `run_trail` refused with `ANT is paused and starts no trail run: 'ants resume ANT' resumes it`, and the runs it conducts send no step until it resumes, their wall time running on ([trails.md](trails.md)); a `[[schedule]]` firing for it is skipped, or with `catch_up` held, a later one held in its place, and sent late once it resumes ([Schedules](#schedules)).
 
 `ants ant pause ANT [--machine M] [--wait DUR]` and `ants ant resume ANT` send the admin order (`pause`, `resume`) that has the daemon of the ant's machine set `paused = true`, or remove it, and reload at once ([auth.md](auth.md#admin-orders)); `p` in the ant view of `ants chat` sends the one that flips it.
+
+## Starting tasks
+
+A daemon starts the tasks of each ant it serves by itself, with no message from anyone ([architecture.md](architecture.md#dispatcher)): as a task becomes due to the ant (assigned to it and ready, or ready in the pool of a team it is under with an area one of its `capabilities` names, trimmed and in any ASCII case), the daemon asks the task keeper to start an attempt and wakes the ant on the task's thread, a new thread on the first attempt. A fired wait wakes the ant again on its attempt's thread. A pool task with no area is started by no ant this way.
+
+- `max_building` (default 1): tasks built at once, each with its attempt running; a new attempt starts only below it. Fired waits are taken up beside them, all within `max_harnesses`, while a task parked on a wait takes no room.
+- `max_parked_on_review` (default 3): with as many tasks parked on a wait for another task, the daemon starts no new one; fired waits are still taken up.
+- `dispatch = false` starts none of the ant's tasks: the ant works on tasks only as messages ask, and the pools it could pull from stay to the other ants. Templated ants may set it too.
+
+Nothing starts while the ant is [paused](#pausing-an-ant), signed out, waiting out a provider limit, or its harness failing to start; what is due then starts once that ends, the daemon looking again every minute. On a bus without the task queue nothing starts this way. A wake from the daemon counts within the hourly cap of [wake requests](architecture.md#wake-requests), and is named `ants`.
 
 ## Worktrees
 
@@ -301,7 +314,7 @@ Allowed per-ant overrides within template bounds:
 
 - `workdir` (in `workdirs`), `harness` (in `harnesses`), `context` (in `contexts`), `allow_sets` (keys of `allow_sets`, appended to `allow`).
 - `model` (required when `models` is non-empty, forbidden when empty) and `reasoning_effort` (`low` < `medium` < `high` < `xhigh` < `max`, at most the model's ceiling).
-- `whoami`, `memory`, `tasks`, `capabilities`, `paused`.
+- `whoami`, `memory`, `tasks`, `capabilities`, `paused`, `dispatch` (set in the added ant's `[[ant]]` table, as `paused`).
 - `max_thread_tokens`, `max_thread_cost`, `max_daily_tokens`, `max_daily_cost`, `max_harnesses`, `prompt_timeout`, `max_tool_calls` — each at most the template ceiling (unset caps have no ceiling; `0` for `prompt_timeout` or `max_tool_calls` is allowed only when the template's is `0`).
 
 A template's `fallback` list ([Fallbacks](#fallbacks)) is the fallback list of every ant added from it: a request cannot set or change it, and the template's `harnesses` and `models` bound what a manager picks, not the fallbacks. Its entries must name a known harness, name a model after a colon and appear once; anything else fails config loading. Each ant leaves out an entry naming the harness and model it runs (such as `":claude-haiku-4-5"` for an ant whose manager picked that model) or a fallback an earlier entry names for its harness, and keeps the rest in order.

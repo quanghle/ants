@@ -38,6 +38,8 @@ pub struct Config {
     /// Whether the ant is paused, and since when and by whom; equal to any other, so that pausing or resuming alone
     /// restarts no harness ([`crate::pause::Pause::replace`]).
     pub pause: crate::pause::Pause,
+    /// How the daemon starts the ant's tasks by itself.
+    pub dispatch: Dispatch,
     /// The ant's settings this machine's config sets otherwise than its shared settings, which the ant runs with
     /// ([`crate::profile::shared`]), as its colony entry reports them; equal to any other, so that a change of drift alone
     /// restarts no harness ([`crate::profile::shared::Drift::replace`]).
@@ -45,6 +47,28 @@ pub struct Config {
     /// The zone the times of day of the ant's sense reminders are read in: the config file's `timezone`; UTC when
     /// None.
     pub timezone: Option<jiff::tz::TimeZone>,
+}
+
+/// How the daemon starts the ant's tasks by itself ([`crate::tasks::dispatch`]): the ant's `dispatch`, `max_building`
+/// and `max_parked_on_review` keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dispatch {
+    pub on: bool,
+    pub max_building: usize,
+    pub max_parked_on_review: usize,
+}
+
+impl Config {
+    /// What the dispatcher of the ant starts by ([`crate::tasks::dispatch::Settings`]).
+    pub fn dispatching(&self) -> crate::tasks::dispatch::Settings {
+        crate::tasks::dispatch::Settings {
+            on: self.dispatch.on,
+            max_harnesses: self.pooling.max_harnesses,
+            max_building: self.dispatch.max_building,
+            max_parked_on_review: self.dispatch.max_parked_on_review,
+            capabilities: self.presence.capabilities.clone(),
+        }
+    }
 }
 
 /// How the daemon reaches the bus.

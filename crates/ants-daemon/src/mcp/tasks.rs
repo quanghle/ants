@@ -1,7 +1,7 @@
 //! The task tools: `task` lists, shows, creates, assigns, notes and explains the tasks of the boards
 //! ([`ants_proto::Task`]), and `task_wait`, `task_done` and `task_release` declare where the task in hand stands, the
 //! three ways a turn on a thread holding a task ends (requirement ants-r0ilb.11, [`TURN_END_RULE`]). Each change is a
-//! [`TaskRequest`] asked of the keeper as the ant ([`Asker`]), which decides who may make it; a refusal, or no keeper
+//! [`TaskRequest`] asked of the keeper as the ant ([`Keeping`]), which decides who may make it; a refusal, or no keeper
 //! answering, reaches the model as a sentence saying what to do next ([`refused`]). Writes are refused on an untrusted
 //! thread, as the other tools refuse theirs.
 //!
@@ -12,7 +12,6 @@
 //! [`TURN_END_RULE`]: crate::tasks::note::TURN_END_RULE
 
 use std::fmt::Write as _;
-use std::sync::Arc;
 
 use ants_client::tasks::TaskHistory;
 use ants_proto::{
@@ -31,7 +30,7 @@ use serde::Deserialize;
 use super::Hub;
 use super::tools::{Tools, text};
 use crate::tasks::Stores;
-use crate::tasks::keeper::Asker;
+use crate::tasks::keeper::Keeping;
 
 /// How many tasks `task list` shows of a board.
 const MAX_LISTED: usize = 50;
@@ -45,55 +44,38 @@ const UNTRUSTED: &str = "this thread is untrusted: a webhook or schedule started
                          answers; tasks are changed only from trusted threads, and read from any";
 
 /// Where the task tools read the tasks and ask for their changes: the keeper in `ants signer` for a daemon with
-/// credentials, else a keeper of the daemon's own, opened at the first change asked ([`Asker::local`]).
+/// credentials, else the daemon's own keeper, opened at the first change asked and shared with its dispatcher
+/// ([`Keeping`]).
 #[derive(Clone)]
 pub struct TaskAccess {
     stores: Stores,
-    asking: Asking,
-}
-
-#[derive(Clone)]
-enum Asking {
-    Signer(Asker),
-    Local(Arc<Local>),
-}
-
-/// A keeper of the daemon's own, opened at the first change asked.
-struct Local {
-    client: async_nats::Client,
-    js: async_nats::jetstream::Context,
-    js_domain: Option<ants_proto::JsDomain>,
-    asker: tokio::sync::OnceCell<Asker>,
+    keeping: Keeping,
 }
 
 impl TaskAccess {
+    /// Reading `stores` and asking for changes through `keeping`.
+    pub fn new(stores: Stores, keeping: Keeping) -> Self {
+        Self { stores, keeping }
+    }
+
     /// Reading `stores` and asking `ants signer` on `client`.
     pub fn signer(stores: Stores, client: async_nats::Client) -> Self {
-        Self { stores, asking: Asking::Signer(Asker::signer(client)) }
+        Self::new(stores, Keeping::signer(client))
     }
 
     /// Reading `stores` and keeping the log of `js` itself, as a daemon without credentials does.
-    // TODO(ants-rb3tm.6): one local keeper for the dispatcher and the tools of a daemon.
     pub fn local(
         stores: Stores,
         client: async_nats::Client,
         js: async_nats::jetstream::Context,
         js_domain: Option<ants_proto::JsDomain>,
     ) -> Self {
-        let asker = tokio::sync::OnceCell::new();
-        Self { stores, asking: Asking::Local(Arc::new(Local { client, js, js_domain, asker })) }
+        Self::new(stores, Keeping::local(client, js, js_domain))
     }
 
     /// The keeper's answer to `request`, None when none answered within [`TASKADM_WAIT`].
     async fn ask(&self, request: &TaskRequest) -> Result<Option<TaskOutcome>> {
-        let asker = match &self.asking {
-            Asking::Signer(asker) => asker,
-            Asking::Local(local) => {
-                let Local { client, js, js_domain, asker } = &**local;
-                asker.get_or_try_init(|| Asker::local(client.clone(), js, js_domain.as_ref())).await?
-            }
-        };
-        asker.ask(request).await
+        self.keeping.ask(request).await
     }
 }
 

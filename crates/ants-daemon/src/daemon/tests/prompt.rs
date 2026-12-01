@@ -971,7 +971,7 @@ async fn a_session_of_an_ant_with_a_task_due_starts_with_its_work_note_after_its
     let work = answered[0].find("[ants] Task board: ").expect("the work note");
     assert!(team < work, "{}", answered[0]);
     let listed = format!("\n\nThis ant holds, or has due:\n- {task} (priority 1): ready, not started\n\n");
-    let rule = crate::tasks::note::TURN_END_RULE;
+    let rule = format!("{} {}", crate::tasks::note::TURN_END_RULE, crate::tasks::note::UNDECLARED);
     assert!(answered[0].contains(&format!("{listed}{rule}\n\n")), "{}", answered[0]);
     assert!(answered[0].ends_with("hello"), "{}", answered[0]);
     assert!(!answered[1].contains("Task board"), "{}", answered[1]);
