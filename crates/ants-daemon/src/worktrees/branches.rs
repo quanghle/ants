@@ -103,6 +103,27 @@ impl Worktrees {
         Ok(Branch { thread: thread.clone(), name, commits, upstream })
     }
 
+    /// The thread's branch as an attempt at a task records it: its name, and whether it holds commits its remote
+    /// lacks, in none of the default remote's branches as last fetched (with no remote, commits not in the
+    /// repository's `HEAD`). None when the thread has no branch, or git fails.
+    pub async fn attempt_branch(&self, thread: &ThreadId) -> Option<ants_proto::Branch> {
+        let name = self.branch(thread);
+        let tip = format!("refs/heads/{name}");
+        git(&self.repo, ["rev-parse", "--verify", "--quiet", &tip]).await.ok()?;
+        let not = match self.remote().await {
+            Some(remote) => format!("--remotes={remote}"),
+            None => "HEAD".to_owned(),
+        };
+        let counted = git(&self.repo, ["rev-list", "--count", &tip, "--not", &not]).await;
+        match counted.context("counting commits").and_then(|c| c.trim().parse::<usize>().context("counting commits")) {
+            Ok(commits) => Some(ants_proto::Branch { name, unpushed: commits > 0 }),
+            Err(e) => {
+                tracing::debug!(%thread, error = format!("{e:#}"), "counting the commits the thread's remote lacks");
+                None
+            }
+        }
+    }
+
     /// The repository's default remote: the remote of the current branch's upstream, else `origin` when there is one.
     pub async fn remote(&self) -> Option<String> {
         if let Ok(current) = git(&self.repo, ["symbolic-ref", "--quiet", "--short", "HEAD"]).await

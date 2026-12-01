@@ -5,7 +5,9 @@
 //! ([`keeper::request`]), or made by a daemon without credentials itself, with the same checks ([`keeper::Asker`]).
 //! The keeper writes the log by compare-and-set on the whole stream's last message, so each change is decided on
 //! every task as the log holds it, and keeps the queue from the log ([`keeper::Keeper`]). The first prompt of each
-//! session of an ant holding a task or with one due tells it so ([`note::work_note`]).
+//! session of an ant holding a task or with one due tells it so ([`note::work_note`]). The daemon starts its ant's
+//! tasks as they become due ([`dispatch`]), and keeps their attempts alive and ends them ([`attempts`]), watching the
+//! waits it set itself ([`waits`]).
 
 use ants_client::tasks::{self as reading, BoardTasks, KeyMessage, TaskHistory};
 use ants_proto::{
@@ -17,6 +19,7 @@ use async_nats::jetstream;
 
 use crate::records::direct_kv::{DirectKv, Entry, Lookup};
 
+pub mod attempts;
 pub mod dispatch;
 pub mod keeper;
 pub mod note;
@@ -24,6 +27,7 @@ mod queue;
 #[cfg(test)]
 mod tests;
 mod view;
+pub mod waits;
 
 /// The stores of the tasks, and those the keeper checks a change against: the team directory, the ants' identity
 /// records and the humans' entries.

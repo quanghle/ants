@@ -5,6 +5,8 @@
 //! (`crate::limits::pressure`) idle harnesses stop at once and the cap is lowered. An idle harness whose last turn left
 //! work running in the background ([`Session::background`]), such as a long check its agent waits on, is kept past the
 //! idle timeout while that runs, up to [`Pool::keeping_background_for`], and is the last stopped to stay within the cap.
+//! That work can be watched for an attempt parked on it ([`Pool::watch_background`]): told as it ends, or as its harness
+//! stops first.
 //!
 //! With more threads busy than the cap, the idle harness of a thread with more messages in hand
 //! ([`Pool::set_in_hand`]) is kept for its next one, up to [`BURST`] prompts back to back and for [`KEEP_FOR`] after
@@ -136,6 +138,9 @@ impl SessionStore {
 }
 
 struct Live {
+    /// The watch of its last turn's background work, for an attempt parked on it ([`Pool::watch_background`]). First,
+    /// so that it is dropped before the session, while the work it watches still runs.
+    watch: Option<background::Watch>,
     session: Arc<Session>,
     /// The directory its harness works in.
     cwd: PathBuf,
@@ -370,6 +375,12 @@ impl Pool {
         self.worktrees()?.ahead(thread).await
     }
 
+    /// The thread's branch as an attempt at a task records it ([`Worktrees::attempt_branch`]), if threads work in
+    /// worktrees of their own.
+    pub async fn attempt_branch(&self, thread: &ThreadId) -> Option<ants_proto::Branch> {
+        self.worktrees()?.attempt_branch(thread).await
+    }
+
     /// The worktrees threads work in, if each works in its own.
     pub fn worktrees(&self) -> Option<&Worktrees> {
         self.worktrees.as_deref().filter(|_| self.isolate)
@@ -422,8 +433,10 @@ impl Pool {
 
     /// Stop harnesses idle since before `now - idle_after`, or while memory is low every one with no prompt in flight,
     /// least recently used first. One whose last turn left work running in the background is kept while that runs, up
-    /// to [`Pool::keeping_background_for`] after its last prompt, unless memory is low. Returns how many stopped.
+    /// to [`Pool::keeping_background_for`] after its last prompt, unless memory is low. Returns how many stopped. Tells
+    /// first the watches of background work that ended ([`Pool::watch_background`]).
     pub fn evict_idle(&self, now: Instant) -> usize {
+        self.check_background();
         let low = self.check_memory();
         let idle_after = if low { Duration::ZERO } else { self.idle_after };
         let mut slots = self.slots();
@@ -745,6 +758,7 @@ impl Pool {
         let session = Arc::new(session);
         let (running, last_used) = (session.clone(), Instant::now());
         let live = Live {
+            watch: None,
             session: running,
             cwd: cwd.clone(),
             fallback,
@@ -867,6 +881,9 @@ impl Drop for Starting<'_> {
         self.pool.changed.notify_waiters();
     }
 }
+
+mod background;
+pub use background::{BackgroundEnd, BackgroundTell};
 
 #[cfg(test)]
 pub(crate) mod fake;

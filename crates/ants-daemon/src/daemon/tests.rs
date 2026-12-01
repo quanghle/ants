@@ -35,6 +35,8 @@ use crate::sync::MutexExt as _;
 use crate::worktrees::Worktrees;
 
 mod admission;
+#[cfg(unix)]
+mod attempts;
 mod control;
 mod delivery;
 mod escalations;
@@ -95,6 +97,8 @@ struct Bus {
     trails: Option<crate::trail::Trails>,
     /// The turns of their own dev-a's harnesses run, sent through [`Bus::own_turns_sink`].
     own_turns: super::own_turn::OwnTurns,
+    /// Where the ends of dev-a's turns and sessions are told, for its attempts; none: dropped.
+    attempts: crate::tasks::attempts::Events,
 }
 
 impl Bus {
@@ -154,6 +158,7 @@ impl Bus {
             builtin: None,
             trails: None,
             own_turns: super::own_turn::OwnTurns::default(),
+            attempts: crate::tasks::attempts::Events::default(),
         };
         (bus, replies)
     }
@@ -206,7 +211,8 @@ impl Bus {
     /// Where a launch's sessions hand the turns they run of their own, sent as dev-a on their thread.
     fn own_turns_sink(&self) -> crate::harness::OwnTurns {
         let owners = crate::records::owners::Owners::new(self.js.clone());
-        self.own_turns.sink(self.dev.clone(), crate::mcp::jetstream_outbox(self.js.clone()), owners)
+        let outbox = crate::mcp::jetstream_outbox(self.js.clone());
+        self.own_turns.sink(self.dev.clone(), outbox, owners, self.attempts.clone())
     }
 
     /// Send `text` from the human, returning the envelope and its stream sequence.
@@ -334,6 +340,7 @@ impl Bus {
             trails: self.trails.clone(),
             teams: crate::teams::open(&self.js, None).await.ok(),
             tasks: crate::tasks::Stores::served(&self.js, None, &self.dev).await,
+            attempts: self.attempts.clone(),
         };
         let stop = || {
             let ctrl_c = ctrl_c.clone();

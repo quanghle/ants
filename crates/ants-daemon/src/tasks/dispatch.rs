@@ -153,8 +153,8 @@ pub fn pulls(capabilities: &[String], due: &TaskDue) -> bool {
     capabilities.iter().any(|c| c.trim().eq_ignore_ascii_case(area))
 }
 
-/// The text of the wake taking up `due` for `task`, as the task's log has it: the task, why it is due, and the
-/// turn-end rule ([`TURN_END_RULE`]). It stands on its own on a thread whose session already exists.
+/// The text of the wake taking up `due` for `task`, as the task's log has it: the task, why it is due, the branch the
+/// attempt before worked on for a new attempt, and the turn-end rule ([`TURN_END_RULE`]). It stands on its own on a thread whose session already exists.
 pub fn wake_text(due: &TaskDue, task: &Task) -> String {
     let why = match due.reason {
         DueReason::WaitFired => fired_text(due, task),
@@ -166,8 +166,13 @@ pub fn wake_text(due: &TaskDue, task: &Task) -> String {
         ),
         _ => format!("[ants] Task {} is assigned to this ant and ready: an attempt starts now.", task.id),
     };
+    let before = match due.reason {
+        DueReason::WaitFired => None,
+        _ => branch_before(task),
+    };
     format!(
-        "{why}\n\nTask {} (P{}): {}\nThe `task` tool shows its body and acceptance (show).{}\n\n{TURN_END_RULE}",
+        "{why}{}\n\nTask {} (P{}): {}\nThe `task` tool shows its body and acceptance (show).{}\n\n{TURN_END_RULE}",
+        before.map_or_else(String::new, |line| format!("\n{line}")),
         task.id,
         task.priority,
         task.title,
@@ -178,6 +183,17 @@ pub fn wake_text(due: &TaskDue, task: &Task) -> String {
 /// What the wake adds for a task of untrusted origin, whose text came from outside trust: that it is data.
 fn untrusted_text(task: &Task) -> String {
     if task.untrusted { format!("\n{}", UNTRUSTED_TEXT) } else { String::new() }
+}
+
+/// The line naming the branch the attempt before worked on, as its end recorded it, and whether it holds commits
+/// its remote lacks (requirement ants-r0ilb.23); none when no attempt before recorded one.
+fn branch_before(task: &Task) -> Option<String> {
+    let branch = task.attempt.as_ref().filter(|a| !a.is_live())?.branch.as_ref()?;
+    Some(if branch.unpushed {
+        format!("[ants] The attempt before worked on branch {}, which holds commits its remote lacks.", branch.name)
+    } else {
+        format!("[ants] The attempt before worked on branch {}, its commits all on its remote.", branch.name)
+    })
 }
 
 /// Why `due`, a fired wait of `task`, is taken up again: what the attempt waited on and how the wait ended.

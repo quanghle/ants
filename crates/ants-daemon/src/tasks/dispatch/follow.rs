@@ -19,6 +19,7 @@ use super::{Held, Idle, Next, Settings, next, same, wake_id, wake_text};
 use crate::provider::wake::OwnWakes;
 use crate::tasks::Stores;
 use crate::tasks::keeper::Keeping;
+use crate::tasks::waits;
 
 /// How long the dispatcher waits before trying again what failed to start, or what a hold keeps from starting, and
 /// before opening the queue again when its watch failed.
@@ -160,7 +161,10 @@ impl Dispatcher<'_> {
             memory.skip_paused(&mut pool);
             let later = later || !memory.paused.is_empty();
             let held = if self.pause.get().is_some() { Some(Held::Paused) } else { held() };
-            let woken = |d: &TaskDue| memory.woken.contains(&wake_id(d, d.fence.unwrap_or_default()));
+            // A fired wait on background commands is the ant's prompt already, or woken by the attempts' events.
+            let woken = |d: &TaskDue| {
+                memory.woken.contains(&wake_id(d, d.fence.unwrap_or_default())) || waits::is_watched_here(d)
+            };
             let passed = |d: &TaskDue| memory.passed.iter().any(|p| same(p, d));
             let step = match next(&self.settings, held, &own, &pool, woken, passed) {
                 Next::Nothing(Idle::Held(why)) => {
@@ -258,8 +262,8 @@ impl Dispatcher<'_> {
     }
 
     /// Send the wakes of the attempts started not sent yet: whether all went. They are kept in memory only: an attempt
-    /// whose daemon stopped before its wake went runs on unwoken.
-    // TODO(ants-rb3tm.7): such an attempt is found lost, as one whose session went.
+    /// whose daemon stopped before its wake went is found lost by the daemon serving the ant next
+    /// ([`crate::tasks::attempts::lost`]), and started again on its thread.
     async fn send_unsent(&self, memory: &mut Memory) -> bool {
         let mut kept = Vec::new();
         for unsent in std::mem::take(&mut memory.unsent) {

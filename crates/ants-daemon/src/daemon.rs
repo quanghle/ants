@@ -295,6 +295,8 @@ async fn serve(
     let publisher = publisher(config, &js, redactor, &pool).await;
     let (messages, channels, window) = inbox_messages(&js, &stream, config).await?;
     let provider = services.provider(providers.sense_of(&config.provider));
+    // Read before entering the colony: whether another daemon served the ant, holding its attempts.
+    let before = Box::pin(crate::tasks::attempts::lost::Before::read(&js, &entry)).await;
     let registration = {
         let open = config.connection.creds.is_none();
         enter_colony(&js, &config.connection.nats_url, entry.clone(), claimed, &workload, provider.sense, open).await?
@@ -334,11 +336,20 @@ async fn serve(
         trails: trails(shared, &services).await,
         teams: crate::teams::open(&js, config.connection.js_domain.as_ref()).await.ok(),
         tasks: services.tasks.as_ref().map(|tasks| tasks.stores.clone()),
+        attempts: services.tasks.as_ref().map_or_else(Default::default, |tasks| tasks.events.clone()),
     };
     let wakes = waking.own();
     let tasks = services.tasks.as_ref();
-    let beside =
-        Beside { config, stop, registration: &registration, storage: &storage, providers, wakes: &wakes, tasks };
+    let beside = Beside {
+        config,
+        stop,
+        registration: &registration,
+        storage: &storage,
+        providers,
+        wakes: &wakes,
+        tasks,
+        before: &before,
+    };
     let served = Box::pin(serve_inbox(&inbox, messages, channels, beside)).await?;
     end_runs_if_retired(&served, config, inbox.trails.as_ref(), retired_before).await;
     forget_if_retired(&served, config, &js, retired_before).await;
@@ -414,6 +425,28 @@ fn dispatcher<'a>(
     }
 }
 
+/// The attempts of the ant's tasks, kept alive and ended by the events of its turns and sessions, with the board
+/// `tasks` its tools use.
+fn attempts<'a>(
+    inbox: &Inbox<'a>,
+    config: &'a Config,
+    tasks: &setup::Tasks,
+    wakes: &wake::OwnWakes,
+    before: &'a crate::tasks::attempts::lost::Before,
+) -> crate::tasks::attempts::Attempts<'a> {
+    crate::tasks::attempts::Attempts {
+        ant: &config.ant,
+        stores: tasks.stores.clone(),
+        keeping: tasks.keeping.clone(),
+        machine: inbox.machine.parse().unwrap_or_else(|_| ants_proto::Machine::from_hostname(inbox.machine)),
+        wakes: wakes.clone(),
+        pool: inbox.pool,
+        events: tasks.events.clone(),
+        command_wait: config.harness.limits.timeout.unwrap_or(crate::tasks::attempts::COMMAND_WAIT),
+        before,
+    }
+}
+
 /// What the ant's inbox is served beside, as [`serve`] has it.
 #[derive(Clone, Copy)]
 struct Beside<'a> {
@@ -429,6 +462,8 @@ struct Beside<'a> {
     wakes: &'a wake::OwnWakes,
     /// The task board, None on a bus without it, where nothing is dispatched.
     tasks: Option<&'a setup::Tasks>,
+    /// Who served the ant before, as the colony said when this daemon started, for the attempts it held.
+    before: &'a crate::tasks::attempts::lost::Before,
 }
 
 /// Serve the inbox, and the ant's watches beside it, until a stop, the hand-over or the move: which one ended it. A
@@ -438,7 +473,7 @@ where
     S: Stream<Item = Result<jetstream::Message, E>> + Unpin,
     E: Display,
 {
-    let Beside { config, stop, registration, storage, providers, wakes, tasks } = beside;
+    let Beside { config, stop, registration, storage, providers, wakes, tasks, before } = beside;
     log_serving(config);
     let mut unserved = unserved::Watch::new(
         inbox.js,
@@ -495,6 +530,8 @@ where
         },
     };
     let dispatcher = tasks.map(|tasks| dispatcher(inbox, config, tasks, wakes));
+    let attempts = tasks.map(|tasks| attempts(inbox, config, tasks, wakes, before));
+    let attempt_events = tasks.and_then(|tasks| crate::sync::MutexExt::locked(&tasks.receiver).take());
     tokio::select! {
         () = inbox.serve(messages, channels, config.pooling.idle_timeout, stop_or_hand_over) => {}
         () = inbox.escalator.deadlines() => {}
@@ -515,6 +552,7 @@ where
             inbox.pool.has_session(thread).await
         }) => {}
         () = or_pending(dispatcher.as_ref().map(|d| d.run(|| inbox.task_hold()))) => {}
+        () = or_pending(attempts.as_ref().zip(attempt_events).map(|(a, events)| Box::pin(a.run(events)))) => {}
     }
     if let Some(scheduler) = &scheduler {
         scheduler.stop().await;
@@ -721,6 +759,8 @@ struct Inbox<'a> {
     teams: Option<crate::records::direct_kv::DirectKv>,
     /// The stores of the tasks, whose queue the work note of the first prompt of each session is made of.
     tasks: Option<crate::tasks::Stores>,
+    /// Where the ends of the ant's turns and sessions are told, for the attempts at tasks they hold.
+    attempts: crate::tasks::attempts::Events,
 }
 
 impl Inbox<'_> {

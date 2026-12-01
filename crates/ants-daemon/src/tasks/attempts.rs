@@ -1,0 +1,330 @@
+//! The attempts of a daemon's ant as the daemon keeps them alive and ends them (requirements ants-r0ilb.9 to .12 and
+//! .23). An attempt lives while the daemon that started it holds its prompt, a background command of its session or
+//! an armed wait for it; the daemon learns of each end from what it already hears, with no timer per attempt: a turn
+//! ending ([`Event::TurnEnded`]), a message of the thread that can never be answered ([`Event::Gone`]), a turn the
+//! harness runs of its own ([`Event::OwnTurn`]), and the background work a wait is on ending or its harness stopping
+//! ([`Event::Background`], [`super::waits`]).
+//!
+//! At a turn's end on a thread with a live attempt of the ant, nothing more is needed when
+//! the ant declared during the turn (`task_done`, `task_release`: no live attempt is left; `task_wait`: the task is
+//! parked). With nothing declared, the daemon records the thread's branch, then parks the task on the background
+//! commands the turn left running, as the ant ([`super::waits`]); with none running, it prompts the ant once more,
+//! naming the task, the rule and the three tools, and a second such ending marks the task stalled (choice C3 of
+//! ants-h38qy). The one more prompt is noted in the task's log under the attempt's fence ([`REMINDED`]), so it is one
+//! per attempt across restarts.
+//!
+//! An attempt whose daemon or session is gone ends as lost, and the task is due again to the same ant on its thread
+//! ([`lost`]): on the daemon's start and on taking the ant over from another daemon, never one another live daemon
+//! holds. Each end the daemon makes records the thread's branch first, and whether it holds commits its remote lacks,
+//! which the next attempt's wake names ([`super::dispatch::wake_text`]).
+//!
+//! Every change is asked of the keeper as the ant through [`Keeping`], under the attempt's fence: a refusal (`Stale`,
+//! `NoLiveAttempt`) or a change meanwhile means the attempt ended elsewhere, and is dropped quietly, never asked again.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ants_client::tasks::TaskHistory;
+use ants_proto::{
+    DueReason, MAX_TASK_FIELD, Machine, Requester, Task, TaskChange, TaskDue, TaskOp, TaskOutcome, TaskRefusal,
+    TaskRequest, ThreadId, UserId,
+};
+use tokio::sync::mpsc;
+
+use super::Stores;
+use super::keeper::Keeping;
+use super::note::TURN_END_RULE;
+use crate::pool::{BackgroundEnd, BackgroundTell, Pool};
+use crate::provider::wake::OwnWakes;
+
+pub mod lost;
+
+/// The note the daemon leaves in a task's log, under the attempt's fence, as it prompts the ant once more for a
+/// declaration: a second turn ending with nothing declared under that attempt marks the task stalled.
+pub const REMINDED: &str = "[ants] prompted once more for a declaration: the turn ended with nothing declared and \
+    nothing running in the background";
+
+/// The reason a task is marked stalled for, the one more prompt having ended with nothing declared either.
+pub const STALLED: &str = "a turn ended with nothing declared and nothing running in the background, after one more \
+    prompt for a declaration";
+
+/// How long the daemon's wait on background commands lasts with no prompt time limit set.
+pub const COMMAND_WAIT: Duration = Duration::from_hours(24);
+
+/// What the daemon hears of its ant's turns and sessions, for the attempts they hold.
+#[derive(Debug)]
+pub enum Event {
+    /// A turn on the thread ended, as `end` says.
+    TurnEnded { thread: ThreadId, end: TurnEnd },
+    /// The thread's message can never be answered (a dead letter, a context window no session holds): its attempt,
+    /// if any, is lost.
+    Gone { thread: ThreadId },
+    /// The thread's harness started a turn of its own, as when a background command ended.
+    OwnTurn { thread: ThreadId },
+    /// The background work an attempt waits on, watched under `token` (the stream sequence of its wait's record),
+    /// ended as `end` says.
+    Background { thread: ThreadId, token: u64, end: BackgroundEnd },
+}
+
+/// How a turn ended, for the attempt on its thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnEnd {
+    /// It ran to its end, or a restart cut it.
+    Ended,
+    /// A message steering it cut it: the turn of that message goes on, and its end decides.
+    Steered,
+    /// A human cancelled it: the human acts next, and the attempt stays as it is.
+    Cancelled,
+    /// A limit or cap cut it, for this reason: the task is marked stalled with it.
+    Capped(String),
+}
+
+/// Where the daemon's parts send the [`Event`]s of the ant's attempts; none on a bus without the task board, where
+/// sending drops them.
+#[derive(Debug, Clone, Default)]
+pub struct Events(Option<mpsc::UnboundedSender<Event>>);
+
+impl Events {
+    /// The events and where they arrive, for [`Attempts::run`].
+    pub fn channel() -> (Self, mpsc::UnboundedReceiver<Event>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (Self(Some(sender)), receiver)
+    }
+
+    pub fn send(&self, event: Event) {
+        if let Some(sender) = &self.0 {
+            let _ = sender.send(event);
+        }
+    }
+
+    /// What the pool tells of the background work it watches ([`Pool::watch_background`]), sent as
+    /// [`Event::Background`].
+    pub fn background_tell(&self) -> BackgroundTell {
+        let events = self.clone();
+        Arc::new(move |thread: &ThreadId, token, end| {
+            events.send(Event::Background { thread: thread.clone(), token, end });
+        })
+    }
+}
+
+/// The attempts of one ant, as its daemon serves it.
+pub struct Attempts<'a> {
+    pub ant: &'a UserId,
+    pub stores: Stores,
+    pub keeping: Keeping,
+    /// The machine this daemon runs on.
+    pub machine: Machine,
+    pub wakes: OwnWakes,
+    pub pool: &'a Pool,
+    /// Where the pool tells of the background work it watches.
+    pub events: Events,
+    /// How long the daemon's wait on background commands lasts: the longest an idle harness is kept for them.
+    pub command_wait: Duration,
+    /// Who served the ant before this daemon, as the colony said when it started.
+    pub before: &'a lost::Before,
+}
+
+/// A live attempt of the ant, as the queue and the task's log hold it.
+pub(super) struct Held {
+    pub(super) due: TaskDue,
+    pub(super) history: TaskHistory,
+    pub(super) fence: u64,
+    pub(super) thread: ThreadId,
+}
+
+impl Held {
+    pub(super) fn task(&self) -> &Task {
+        &self.history.task
+    }
+}
+
+impl Attempts<'_> {
+    /// End as lost the attempts no daemon holds any more ([`lost`]), then follow `events` until dropped.
+    pub async fn run(&self, mut events: mpsc::UnboundedReceiver<Event>) {
+        let follow = async {
+            while let Some(event) = events.recv().await {
+                self.handle(event).await;
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::join!(self.settle_held(), follow);
+    }
+
+    async fn handle(&self, event: Event) {
+        tracing::debug!(?event, "an event of the ant's attempts");
+        match event {
+            Event::TurnEnded { thread, end } => self.turn_ended(&thread, end).await,
+            Event::Gone { thread } => {
+                if let Some(held) = self.held_on(&thread).await {
+                    self.end_lost(&held).await;
+                }
+            }
+            Event::OwnTurn { thread } => super::waits::own_turn(self, &thread).await,
+            Event::Background { thread, token, end } => super::waits::background_ended(self, &thread, token, end).await,
+        }
+    }
+
+    /// Apply the turn-end rule to the live attempt on `thread`, if any, the turn having ended as `end` says.
+    pub(super) async fn turn_ended(&self, thread: &ThreadId, end: TurnEnd) {
+        let Some(held) = self.held_on(thread).await else { return };
+        // Parked: the ant declared a wait during the turn, or the turn ran while the task waited.
+        if held.due.reason == DueReason::Parked {
+            return;
+        }
+        match end {
+            TurnEnd::Steered | TurnEnd::Cancelled => return,
+            TurnEnd::Capped(why) => {
+                self.record_branch(&held).await;
+                let reason = fit(&format!("the turn was cut: {why}"));
+                self.ask(&held, TaskChange::Stalled { reason }).await;
+                return;
+            }
+            TurnEnd::Ended => {}
+        }
+        self.record_branch(&held).await;
+        let background = self.pool.background_of(thread);
+        if !background.is_empty() {
+            super::waits::park(self, &held, &background).await;
+        } else if reminded(&held) {
+            tracing::info!(task = %held.task().id, %thread, "a second turn ended with nothing declared; stalled");
+            self.ask(&held, TaskChange::Stalled { reason: STALLED.to_owned() }).await;
+        } else {
+            self.remind(&held).await;
+        }
+    }
+
+    /// Prompt the ant once more for a declaration, noted in the log first so it is the attempt's only one.
+    async fn remind(&self, held: &Held) {
+        if self.ask(held, TaskChange::Noted { note: REMINDED.to_owned() }).await.is_none() {
+            return;
+        }
+        let task = held.task();
+        let id = format!("task:{}:{}:remind", task.id, held.fence);
+        match self.wakes.wake(&id, held.thread.clone(), &remind_text(task)).await {
+            Ok(thread) => tracing::info!(task = %task.id, %thread, "prompted the ant once more for a declaration"),
+            Err(e) => tracing::warn!(task = %task.id, error = %e, "prompting the ant once more for a declaration"),
+        }
+    }
+
+    /// End `held` as lost, its branch recorded first: the task is due again to the ant, on its thread.
+    pub(super) async fn end_lost(&self, held: &Held) {
+        self.record_branch(held).await;
+        if self.ask(held, TaskChange::AttemptLost).await.is_some() {
+            tracing::info!(task = %held.task().id, thread = %held.thread, fence = held.fence, "the attempt is lost");
+        }
+    }
+
+    /// Record the branch of the thread of `held`, and whether it holds commits its remote lacks, when it changed.
+    pub(super) async fn record_branch(&self, held: &Held) {
+        let Some(branch) = self.pool.attempt_branch(&held.thread).await else { return };
+        let recorded = held.task().live_attempt().and_then(|a| a.branch.as_ref());
+        if recorded != Some(&branch) {
+            self.ask(held, TaskChange::AttemptBranch { branch }).await;
+        }
+    }
+
+    /// Ask the keeper for `change` of the attempt `held`, as the ant under its fence: the stream sequence of its record,
+    /// None when it was not made. A refusal saying the attempt ended, or a change meanwhile, is dropped quietly.
+    pub(super) async fn ask(&self, held: &Held, change: TaskChange) -> Option<u64> {
+        let (task, name) = (held.task().id.clone(), change.name());
+        let mut request = TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task, change });
+        request.fence = Some(held.fence);
+        request.thread_id = Some(held.thread.clone());
+        let task = &held.task().id;
+        match self.keeping.ask(&request).await {
+            Ok(Some(TaskOutcome::Applied { last, .. })) => return Some(last),
+            Ok(Some(TaskOutcome::Refused { refusal })) if ended(&refusal) => {
+                tracing::debug!(%task, change = name, %refusal, "the attempt ended elsewhere; dropping the change");
+            }
+            Ok(Some(TaskOutcome::Refused { refusal })) => {
+                tracing::warn!(%task, change = name, %refusal, "the keeper refused a change of the attempt");
+            }
+            Ok(Some(TaskOutcome::Changed { .. })) => {
+                tracing::debug!(%task, change = name, "the task changed meanwhile; dropping the change");
+            }
+            Ok(None) => tracing::warn!(%task, change = name, "no keeper answered a change of the attempt"),
+            Err(e) => tracing::warn!(%task, change = name, error = format!("{e:#}"), "asking a change of the attempt"),
+        }
+        None
+    }
+
+    /// The live attempt of the ant on `thread`, if any.
+    pub(super) async fn held_on(&self, thread: &ThreadId) -> Option<Held> {
+        let due = self.read_due().await?;
+        let entry = due.into_iter().find(|d| d.fence.is_some() && d.thread.as_ref() == Some(thread))?;
+        self.held(entry).await
+    }
+
+    /// The live attempts of the ant.
+    pub(super) async fn held_all(&self) -> Vec<Held> {
+        let mut held = Vec::new();
+        for entry in self.read_due().await.unwrap_or_default().into_iter().filter(|d| d.fence.is_some()) {
+            held.extend(self.held(entry).await);
+        }
+        held
+    }
+
+    async fn read_due(&self) -> Option<Vec<TaskDue>> {
+        match self.stores.due(self.ant).await {
+            Ok(due) => Some(due),
+            Err(e) => {
+                tracing::warn!(error = format!("{e:#}"), "reading the ant's tasks");
+                None
+            }
+        }
+    }
+
+    /// The attempt `due` holds, when the log has it live, of the ant, under the entry's fence.
+    async fn held(&self, due: TaskDue) -> Option<Held> {
+        let history = match self.stores.task(&due.task).await {
+            Ok(history) => history?,
+            Err(e) => {
+                tracing::warn!(task = %due.task, error = format!("{e:#}"), "reading the task");
+                return None;
+            }
+        };
+        let attempt = history.task.live_attempt()?;
+        if Some(attempt.fence) != due.fence || attempt.ant != *self.ant {
+            return None;
+        }
+        let (fence, thread) = (attempt.fence, attempt.thread.clone());
+        Some(Held { due, history, fence, thread })
+    }
+}
+
+/// Whether the attempt of `held` was prompted once more for a declaration already ([`REMINDED`]).
+fn reminded(held: &Held) -> bool {
+    held.history.events.iter().any(|(_, event)| {
+        event.fence == Some(held.fence) && matches!(&event.change, TaskChange::Noted { note } if note == REMINDED)
+    })
+}
+
+/// Whether `refusal` says the attempt ended elsewhere, or no longer takes the change.
+fn ended(refusal: &TaskRefusal) -> bool {
+    matches!(refusal, TaskRefusal::Stale { .. } | TaskRefusal::NoLiveAttempt { .. } | TaskRefusal::WrongState { .. })
+}
+
+/// `text` in one line of at most [`MAX_TASK_FIELD`] characters, as a reason or what a wait is on takes it: each
+/// character not shown in a line made a space, the end cut with `…` when longer.
+pub(super) fn fit(text: &str) -> String {
+    let line: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if line.chars().count() <= MAX_TASK_FIELD {
+        return line;
+    }
+    let mut cut: String = line.chars().take(MAX_TASK_FIELD - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// The one more prompt for a declaration on `task`.
+pub fn remind_text(task: &Task) -> String {
+    format!(
+        "[ants] The turn on task {} ended with nothing declared and nothing running in the background. Declare where \
+         the task stands now: task_done, task_wait or task_release. A second turn ending with none of them marks the \
+         task stalled.\n\nTask {} (P{}): {}\n\n{TURN_END_RULE}",
+        task.id, task.id, task.priority, task.title
+    )
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

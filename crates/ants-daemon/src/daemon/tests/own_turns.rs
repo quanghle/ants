@@ -38,11 +38,11 @@ fn result(total: f64) -> String {
 }
 
 /// The lines of a stub Claude Code 2.1.332 as it was seen to run a background command: the prompt's turn starts one,
-/// running until file `done` in `dir` exists, and answers `Started the checks.`; once the command ended, Claude Code
-/// tells so and runs a turn of its own answering `The checks passed.`.
-fn backgrounding(dir: &Path) -> Vec<Vec<String>> {
-    let (done, ended) = (dir.join("done"), dir.join("ended"));
-    let (done, ended) = (done.display(), ended.display());
+/// running until file `done` in `dir` exists, and answers `Started the checks.`; once the command ended with exit code
+/// `code`, Claude Code tells so and runs a turn of its own answering `The checks passed.`.
+pub(super) fn backgrounding(dir: &Path, code: i32) -> Vec<Vec<String>> {
+    let (done, ended, pid) = (dir.join("done"), dir.join("ended"), dir.join("check.pid"));
+    let (done, ended, pid) = (done.display(), ended.display(), pid.display());
     let signed_in = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "ants-1",
         "response": { "account": { "email": "a@example.com", "apiProvider": "firstParty" } } } });
     let bash = json!({ "type": "tool_use", "id": "toolu_1", "name": "Bash",
@@ -52,12 +52,18 @@ fn backgrounding(dir: &Path) -> Vec<Vec<String>> {
         "content": "Command running in background with ID: b1. You will be notified when it completes." }]);
     let notice = json!({ "type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": "toolu_1",
         "status": "completed", "output_file": "/tmp/b1.output",
-        "summary": "Background command \"Run the checks\" completed (exit code 0)" });
+        "summary": format!("Background command \"Run the checks\" completed (exit code {code})") });
     let turn = vec![
         state("running"),
         init(),
         event(started),
-        format!("!bg while [ ! -f '{done}' ]; do sleep 0.05; done; : > '{ended}'"),
+        // In a session of its own, as Claude Code runs a background command: what the turn leaves running, once it
+        // wrote its pid.
+        format!(
+            "!bg perl -MPOSIX -e 'POSIX::setsid() or die; exec @ARGV' sh -c \"echo \\$\\$ > '{pid}'; while [ ! -f \
+             '{done}' ]; do sleep 0.05; done; : > '{ended}'\""
+        ),
+        format!("!sh while [ ! -s '{pid}' ]; do sleep 0.05; done"),
         event(json!({ "type": "user", "message": { "role": "user", "content": running } })),
         say("m2", "Started the checks."),
         result(0.1),
@@ -92,7 +98,7 @@ fn looping(dir: &Path, turns: usize) -> Vec<Vec<String>> {
 
 /// A pool of dev-a's sessions run by `cli` as a claude harness in `dir`, the turns they run of their own going to
 /// `bus`.
-fn pool(bus: &Bus, cli: &StubCli, dir: &Path) -> Pool {
+pub(super) fn pool(bus: &Bus, cli: &StubCli, dir: &Path) -> Pool {
     let table = format!("[harnesses.claude-native]\nprotocol = \"claude\"\ncommand = {:?}", cli.path());
     let harness = Harnesses::builtin().define(parse_definitions(&table).unwrap()).unwrap().get("claude-native");
     let config = dir.display().to_string();
@@ -109,7 +115,7 @@ async fn an_ant_whose_turn_left_a_command_running_is_prompted_on_its_thread_once
     let Some((bus, mut replies)) = Bus::start().await else { return };
     let dir = ants_test_support::scratch_dir("own-turns").canonicalize().unwrap();
     let cli = StubCli::new(&dir, "claude");
-    cli.script(None, &backgrounding(&dir));
+    cli.script(None, &backgrounding(&dir, 0));
     let pool = pool(&bus, &cli, &dir);
     let mut to_itself = bus.client.subscribe(subject::inbox(&bus.dev, &bus.dev)).await.unwrap();
     bus.client.flush().await.unwrap();

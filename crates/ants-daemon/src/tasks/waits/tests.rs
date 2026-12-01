@@ -1,0 +1,90 @@
+//! Tests of the daemon's wait on background commands: it fires on the harness's own turn with no wake, the turn being
+//! the ant's prompt; their end seen by the pool fires it and wakes the ant; a harness stopped while they run fails it
+//! and wakes the ant saying so; the end of an earlier wait's commands fires nothing; and the dispatcher leaves such
+//! fired waits alone.
+
+use ants_proto::{TaskId, TaskState, WaitOutcome};
+
+use super::*;
+use crate::tasks::attempts::tests::Fixture;
+
+/// A task of dev-b parked by its daemon on background commands: the task, the fence, the thread and the wait's token.
+async fn parked(fx: &Fixture) -> (TaskId, u64, ThreadId, u64) {
+    let (task, fence, thread) = fx.started("Run the checks", "m1").await;
+    let deadline = Utc::now() + TimeDelta::hours(1);
+    let wait = WaitSpec { kind: WaitKind::Command, on: Some("scripts/check.sh (pid 7)".to_owned()), deadline };
+    let token = match fx.ask(&task, fence, TaskChange::WaitSet { wait }).await {
+        Some(ants_proto::TaskOutcome::Applied { last, .. }) => last,
+        other => panic!("{other:?} rather than applied"),
+    };
+    (task, fence, thread, token)
+}
+
+fn fired(fx_task: &ants_proto::Task) -> Option<WaitOutcome> {
+    fx_task.wait.as_ref().and_then(|w| w.fired.as_ref()).map(|f| f.outcome)
+}
+
+#[tokio::test]
+async fn the_harness_own_turn_fires_the_wait_with_no_wake() {
+    let Some(fx) = Fixture::start().await else { return };
+    let (task, _, thread, _) = parked(&fx).await;
+
+    own_turn(&fx.attempts(), &thread).await;
+
+    let task = fx.task(&task).await.task;
+    assert_eq!((task.state, fired(&task)), (TaskState::Active, Some(WaitOutcome::Fired)));
+    assert!(fx.sent().is_empty(), "the own turn is the prompt: {:?}", fx.sent());
+}
+
+#[tokio::test]
+async fn commands_ended_fire_the_wait_and_wake_the_ant() {
+    let Some(fx) = Fixture::start().await else { return };
+    let (task, _, thread, token) = parked(&fx).await;
+
+    background_ended(&fx.attempts(), &thread, token, BackgroundEnd::Ended).await;
+
+    assert_eq!(fired(&fx.task(&task).await.task), Some(WaitOutcome::Fired));
+    let sent = fx.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].thread_id, thread);
+    assert!(sent[0].text.contains("scripts/check.sh (pid 7)") && sent[0].text.contains("ended"), "{}", sent[0].text);
+}
+
+#[tokio::test]
+async fn a_harness_stopped_while_the_commands_run_fails_the_wait_and_wakes_the_ant_saying_so() {
+    let Some(fx) = Fixture::start().await else { return };
+    let (task, _, thread, token) = parked(&fx).await;
+
+    // The end of the commands of an earlier wait fires nothing.
+    background_ended(&fx.attempts(), &thread, token - 1, BackgroundEnd::Stopped).await;
+    assert_eq!(fx.task(&task).await.task.state, TaskState::Waiting);
+
+    background_ended(&fx.attempts(), &thread, token, BackgroundEnd::Stopped).await;
+    // Told twice, as a pool tick and a stop may: one firing, one wake.
+    background_ended(&fx.attempts(), &thread, token, BackgroundEnd::Stopped).await;
+
+    let task = fx.task(&task).await.task;
+    assert_eq!((task.state, fired(&task)), (TaskState::Active, Some(WaitOutcome::CannotFire)));
+    let sent = fx.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].text.contains("was stopped while they ran"), "{}", sent[0].text);
+}
+
+#[test]
+fn only_a_fired_wait_on_commands_is_left_to_this_module() {
+    let due = |reason, kind| TaskDue {
+        task: "sq-1".parse().unwrap(),
+        holder: ants_proto::Assignee::Ant { ant: ants_test_support::user("dev-b") },
+        reason,
+        priority: 2,
+        created_at: Utc::now(),
+        area: None,
+        thread: None,
+        since: Utc::now(),
+        fence: Some(3),
+        wait: Some(WaitSpec { kind, on: None, deadline: Utc::now() }),
+    };
+    assert!(is_watched_here(&due(DueReason::WaitFired, WaitKind::Command)));
+    assert!(!is_watched_here(&due(DueReason::WaitFired, WaitKind::Person)));
+    assert!(!is_watched_here(&due(DueReason::Parked, WaitKind::Command)));
+}

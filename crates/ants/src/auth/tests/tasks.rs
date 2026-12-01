@@ -5,7 +5,10 @@
 //! the queue with their own, a board of more tasks than one direct get of last messages may name among them, from the
 //! keys the log's stream info lists, as the keeper starts its view; and the dispatcher of an ant, on the ant's
 //! credentials, watches its queue and its team's, starts the attempt of a task a human assigns it and of a pool task
-//! of its area, by the signer's keeper, and wakes the ant in its inbox on each attempt's thread.
+//! of its area, by the signer's keeper, and wakes the ant in its inbox on each attempt's thread; and the daemon of an
+//! ant, on the ant's credentials, reads the colony entry of the daemon before it, ends as lost an attempt of a daemon
+//! gone and one whose message is never answered, prompts the ant once more and marks a task stalled, and fires a wait
+//! on background commands.
 
 use ants_daemon::pause::Pause;
 use ants_daemon::pool::SessionStore;
@@ -312,4 +315,129 @@ async fn a_board_of_more_tasks_than_one_get_may_is_read_by_its_last_records_unde
     let messages = received(&approver.client) - before;
     // One record of each task, then every record, all of them stored in the last minutes, for the requests they name.
     assert!(messages <= 3 * tasks as u64 + 20, "{messages} messages read to start");
+}
+
+/// Until `check` holds of task `task` as `stores` read it, within 10 s.
+async fn until_task(stores: &Stores, task: &TaskId, what: &str, check: impl Fn(&ants_proto::Task) -> bool) {
+    for _ in 0..200 {
+        if check(&stores.task(task).await.unwrap().unwrap().task) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("task {task}: {what}");
+}
+
+#[tokio::test]
+async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credentials() {
+    use ants_daemon::tasks::attempts::{self, Attempts, Event, Events, TurnEnd};
+    use ants_proto::{AttemptEnd, Branch};
+
+    let Some(server) = Server::start() else { return };
+    let (human, dev_a) = (ants_test_support::human(), p("dev-a"));
+    let (h_client, h_js) = server.connect(&human).await;
+    let (a_client, a_js) = server.connect(&dev_a).await;
+    with_board(&h_js, &human, (&a_js, &dev_a), Team::new(p("backend"), dev_a.clone(), human.clone())).await;
+    bus::ensure_stream(&h_js).await.unwrap();
+    bus::init_own_buckets(&h_js).await.unwrap();
+    let serving = signer_keeper(&server).await;
+
+    let by_human = Requester::Human(human.clone());
+    let assigned = |title: &str| {
+        let mut draft = TaskDraft::new(title, 2);
+        draft.assignee = Some(Assignee::Ant { ant: dev_a.clone() });
+        TaskRequest::new(&by_human, TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft })
+    };
+    let by_ant = Requester::Ant(dev_a.clone());
+    let change = |task: &TaskId, change: TaskChange, fence: Option<u64>| TaskRequest {
+        fence,
+        ..TaskRequest::new(&by_ant, TaskOp::Change { task: task.clone(), change })
+    };
+    let start = |task: &TaskId, thread: &ants_proto::ThreadId| {
+        let machine = "m1".parse().unwrap();
+        change(task, TaskChange::AttemptStarted { ant: dev_a.clone(), thread: thread.clone(), machine }, None)
+    };
+
+    // An attempt dev-a's daemon on m1 started, with its branch, before the daemon was killed.
+    let (lost, _) = applied(&h_client, &assigned("Port the fields")).await;
+    let lost_thread = ants_proto::ThreadId::generate();
+    let (_, fence) = applied(&a_client, &start(&lost, &lost_thread)).await;
+    let branch = Branch { name: "ants/dev-a/fields".to_owned(), unpushed: true };
+    applied(&a_client, &change(&lost, TaskChange::AttemptBranch { branch }, Some(fence))).await;
+
+    // dev-a's daemon on m1 again, with dev-a's credentials and the signer keeping the log.
+    let stores = Stores::served(&a_js, None, &dev_a).await.expect("a bus keeping the task queue");
+    let marks = bus::ensure_attempts(&a_js, None, &dev_a).await.unwrap();
+    let outbox = ants_daemon::mcp::jetstream_outbox(a_js.clone());
+    let wakes = OwnWakes::of(&dev_a, &a_js, outbox, SessionStore::memory(), marks);
+    // A pool whose harness never starts: no prompt runs here.
+    let harnesses = ants_daemon::harness::Harnesses::builtin();
+    let harness = harnesses.get(harnesses.names().next().unwrap()).unwrap();
+    let policy = ants_daemon::permission::PermissionPolicy::reject_all();
+    let launch =
+        ants_daemon::harness::Launch::new(harness, server.dir().to_path_buf(), Vec::new(), policy, Default::default());
+    let pool = ants_daemon::pool::Pool::new(launch, SessionStore::memory(), 1, Duration::from_hours(1));
+    let (events, received) = Events::channel();
+    // What the colony says of the daemon before, read with dev-a's credentials: the entry of another run.
+    bus::ensure_colony(&h_js, ants_proto::COLONY_TTL).await.unwrap();
+    let mut theirs = ants_test_support::colony_entry("dev-a", "m2");
+    let a_colony = bus::ensure_colony(&a_js, ants_proto::COLONY_TTL).await.unwrap();
+    a_colony.put(theirs.key(), serde_json::to_vec(&theirs).unwrap().into()).await.unwrap();
+    theirs.instance = "run-2".to_owned();
+    let read = attempts::lost::Before::read(&a_js, &theirs).await;
+    assert!(read.colony.is_some(), "the colony opened");
+    assert_eq!(read.entry.map(|e| (e.machine, e.instance)), Some(("m2".to_owned(), "run-1".to_owned())));
+    let before = attempts::lost::Before::none("run-2");
+    let kept = Attempts {
+        ant: &dev_a,
+        stores: stores.clone(),
+        keeping: keeper::Keeping::signer(a_client.clone()),
+        machine: "m1".parse().unwrap(),
+        wakes,
+        pool: &pool,
+        events: events.clone(),
+        command_wait: attempts::COMMAND_WAIT,
+        before: &before,
+    };
+    let stream = bus::open_stream(&a_js, &dev_a).await.unwrap();
+    let mut inbox = bus::inbox_consumer(&stream, &dev_a, WAIT, 5, 2).await.unwrap();
+
+    let steps = async {
+        // The attempt of the daemon gone ends lost as the daemon starts (attempt_lost), the task open to dev-a again.
+        until_task(&stores, &lost, "lost", |t| t.attempt.as_ref().and_then(|a| a.ended.as_ref()).is_some()).await;
+        let task = stores.task(&lost).await.unwrap().unwrap().task;
+        assert_eq!(task.attempt.unwrap().ended.unwrap().end, AttemptEnd::Lost);
+        assert_eq!(reason(&stores, &dev_a, &lost).await, Some(DueReason::Ready));
+
+        // A turn ends with nothing declared and nothing running: dev-a is prompted once more (noted), then stalled.
+        let (stalled, _) = applied(&h_client, &assigned("Port the sliders")).await;
+        let thread = ants_proto::ThreadId::generate();
+        applied(&a_client, &start(&stalled, &thread)).await;
+        events.send(Event::TurnEnded { thread: thread.clone(), end: TurnEnd::Ended });
+        let wake = next_in_inbox(&mut inbox).await;
+        assert_eq!((&wake.thread_id, wake.wake_provider()), (&thread, Some("ants")));
+        assert!(wake.text.contains("ended with nothing declared"), "{}", wake.text);
+        events.send(Event::TurnEnded { thread, end: TurnEnd::Ended });
+        until_task(&stores, &stalled, "stalled", |t| t.state == TaskState::Stalled).await;
+
+        // A wait on background commands asked as the daemon asks it (wait_set), fired by the harness's own turn
+        // (wait_fired).
+        let (checked, _) = applied(&h_client, &assigned("Run the checks")).await;
+        let thread = ants_proto::ThreadId::generate();
+        let (_, fence) = applied(&a_client, &start(&checked, &thread)).await;
+        let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+        let wait = WaitSpec { kind: WaitKind::Command, on: Some("scripts/check.sh (pid 7)".to_owned()), deadline };
+        applied(&a_client, &change(&checked, TaskChange::WaitSet { wait }, Some(fence))).await;
+        events.send(Event::OwnTurn { thread: thread.clone() });
+        until_task(&stores, &checked, "fired", |t| t.wait.as_ref().is_some_and(|w| w.fired.is_some())).await;
+
+        // A message never answered on its thread: the attempt ends lost.
+        events.send(Event::Gone { thread });
+        until_task(&stores, &checked, "lost", |t| t.live_attempt().is_none()).await;
+    };
+    tokio::select! {
+        () = kept.run(received) => unreachable!("the attempts are kept until dropped"),
+        () = steps => {}
+    }
+    serving.abort();
 }

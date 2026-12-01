@@ -47,8 +47,15 @@ impl OwnTurns {
     }
 
     /// Where a launch's sessions hand the turns they start of their own: sent as `ant` through `outbox`, to the
-    /// thread's owner as `owners` records it, unless past the cap, the turn then refused.
-    pub(super) fn sink(&self, ant: UserId, outbox: Outbox, owners: Owners) -> crate::harness::OwnTurns {
+    /// thread's owner as `owners` records it, unless past the cap, the turn then refused. Each turn taken is told to
+    /// `attempts`, for a wait on background commands of an attempt on the thread.
+    pub(super) fn sink(
+        &self,
+        ant: UserId,
+        outbox: Outbox,
+        owners: Owners,
+        attempts: crate::tasks::attempts::Events,
+    ) -> crate::harness::OwnTurns {
         let (own, owners) = (self.clone(), Arc::new(owners));
         Arc::new(move |thread: &ThreadId, turn: OwnTurn| {
             if !own.count() {
@@ -60,6 +67,7 @@ impl OwnTurns {
                 );
                 return false;
             }
+            attempts.send(crate::tasks::attempts::Event::OwnTurn { thread: thread.clone() });
             let (own, ant, outbox, owners, thread) =
                 (own.clone(), ant.clone(), outbox.clone(), owners.clone(), thread.clone());
             tokio::spawn(async move { own.send(&ant, &outbox, &owners, thread, turn).await });

@@ -347,10 +347,11 @@ pub(super) async fn services(bus: Bus<'_>, allow: Allowlist, machine: &str) -> R
     }
     let mcp_sign_ins = mcp_sign_in::Untold::default();
     let own_turns = own_turn::OwnTurns::default();
+    let attempt_events = tasks.as_ref().map_or_else(Default::default, |tasks| tasks.events.clone());
     let owners = crate::records::owners::Owners::new(js.clone());
     let mut launch = launch(&config.harness, policy, &mcp)
         .with_mcp_sign_ins(mcp_sign_ins.sink())
-        .with_own_turns(own_turns.sink(config.ant.clone(), outbox.clone(), owners));
+        .with_own_turns(own_turns.sink(config.ant.clone(), outbox.clone(), owners, attempt_events));
     if let Some(sense) = sense {
         launch = launch.with_skills(sense.skills(&config.storage.home));
     }
@@ -551,6 +552,10 @@ async fn teams(mcp: &Mcp, bus: Bus<'_>) {
 pub(super) struct Tasks {
     pub(super) stores: crate::tasks::Stores,
     pub(super) keeping: crate::tasks::keeper::Keeping,
+    /// Where the ends of the ant's turns and sessions are told, for its attempts ([`crate::tasks::attempts`]).
+    pub(super) events: crate::tasks::attempts::Events,
+    /// Where they arrive, taken once by the attempts' loop.
+    pub(super) receiver: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<crate::tasks::attempts::Event>>>,
 }
 
 /// Serve the task tools on `mcp`, asking the keeper in `ants signer` for changes when the daemon connected with
@@ -567,7 +572,8 @@ async fn tasks(mcp: &Mcp, bus: Bus<'_>) -> Option<Tasks> {
         Keeping::local(client.clone(), js.clone(), domain)
     };
     mcp.with_tasks(crate::mcp::TaskAccess::new(stores.clone(), keeping.clone()));
-    Some(Tasks { stores, keeping })
+    let (events, receiver) = crate::tasks::attempts::Events::channel();
+    Some(Tasks { stores, keeping, events, receiver: std::sync::Mutex::new(Some(receiver)) })
 }
 
 /// How the ant's harnesses start.

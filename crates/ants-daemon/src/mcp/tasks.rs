@@ -242,6 +242,18 @@ impl Hub {
         }
     }
 
+    /// Record the branch of the thread `held`'s attempt works on, and whether it holds commits its remote lacks,
+    /// before a declaration ends or parks the attempt (requirement ants-r0ilb.23); a failure only logs, refusing no
+    /// declaration.
+    async fn record_branch(&self, held: &TaskDue) {
+        let (Some(worktrees), Some(thread)) = (self.worktrees.get(), held.thread.as_ref()) else { return };
+        let Some(branch) = worktrees.attempt_branch(thread).await else { return };
+        let op = TaskOp::Change { task: held.task.clone(), change: TaskChange::AttemptBranch { branch } };
+        if let Err(e) = self.ask_task(thread, op, held.fence).await {
+            tracing::debug!(task = %held.task, %thread, error = e, "recording the branch of the attempt");
+        }
+    }
+
     /// Whom `name` names: `me` this ant; `ant:`, `team:` or `human:` say which; else a human of the bus, a team of
     /// the directory, or an ant.
     async fn assignee(&self, name: &str) -> Result<Assignee, String> {
@@ -435,6 +447,7 @@ impl Hub {
         let wait = WaitSpec { kind, on, deadline };
         self.may_write(thread).await?;
         let held = self.in_hand(thread, args.task.as_deref()).await?;
+        self.record_branch(&held).await;
         let shown = waited(&wait);
         let change = TaskChange::WaitSet { wait };
         let task = self.ask_task(thread, TaskOp::Change { task: held.task, change }, held.fence).await?;
@@ -449,6 +462,7 @@ impl Hub {
         };
         self.may_write(thread).await?;
         let held = self.in_hand(thread, args.task.as_deref()).await?;
+        self.record_branch(&held).await;
         let change = TaskChange::Closed { resolution, reason: args.reason };
         let task = self.ask_task(thread, TaskOp::Change { task: held.task, change }, held.fence).await?;
         Ok(format!("Task {task} is closed as {}; its attempt has ended.", resolution.as_str()))
@@ -463,6 +477,7 @@ impl Hub {
             Some(name) => Some(self.assignee(name).await?),
             None => self.release_target(&held.task).await,
         };
+        self.record_branch(&held).await;
         let change = TaskChange::Released { reason: args.reason, to: to.clone() };
         let task = self.ask_task(thread, TaskOp::Change { task: held.task, change }, held.fence).await?;
         Ok(match to {

@@ -278,6 +278,8 @@ impl Inbox<'_> {
         let limit = limit_of(reply.cut.filter(|_| !cut_by_cancel), reached);
         let unanswered = unanswered(completed, asked, own, self.unowned_wake(incoming));
         self.note_end(thread, &measured, end_of(cancelled_by.as_ref(), &limit, &unanswered), reply.rebuilt).await;
+        let end = turn_end(cancelled_by.as_ref(), limit.as_ref());
+        self.attempts.send(crate::tasks::attempts::Event::TurnEnded { thread: thread.clone(), end });
         let limit_notice =
             limit.as_ref().map(|l| format!("[ants] {l}{}", if cut { "; the prompt was cancelled." } else { "." }));
         let [branch_notice, publish_notice] = self.branch_notices(envelope, msg, cancelled_by.is_some()).await;
@@ -471,6 +473,7 @@ impl Inbox<'_> {
         }
         // Not even a new session holds the prompt: no further attempt can, so the owner decides.
         if e.is::<ContextOverflow>() {
+            self.attempts.send(crate::tasks::attempts::Event::Gone { thread: envelope.thread_id.clone() });
             self.escalate(incoming, &e.to_string(), EscalationReason::ContextWindow, seq, None).await?;
             bus::double_ack(self.client, msg).await?;
             self.marks.attempts.forget(seq).await;
@@ -820,6 +823,18 @@ fn end_of<T, U>(cancelled_by: Option<&Cancel>, limit: &Option<T>, unanswered: &O
         PromptEnd::NoReply
     } else {
         PromptEnd::Replied
+    }
+}
+
+/// How a turn that ran to its end ended, for the attempt on its thread: cancelled by a human, cut by a steering message,
+/// cut by a limit or cap, else ended (a restart's cut included, which the turn-end rule takes as any other end).
+fn turn_end(cancelled_by: Option<&Cancel>, limit: Option<&Limit>) -> crate::tasks::attempts::TurnEnd {
+    use crate::tasks::attempts::TurnEnd;
+    match (cancelled_by.map(|cancel| &cancel.why), limit) {
+        (Some(Why::Cancel | Why::CancelFor(_)), _) => TurnEnd::Cancelled,
+        (Some(Why::Steer), _) => TurnEnd::Steered,
+        (_, Some(limit)) => TurnEnd::Capped(limit.to_string()),
+        (Some(Why::Restart) | None, None) => TurnEnd::Ended,
     }
 }
 
