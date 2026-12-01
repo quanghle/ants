@@ -343,6 +343,8 @@ The signer also saves and removes ants' trails (MCP `save_trail` and `remove_tra
 
 The signer also changes teams for their leads (MCP `manage_team`) in queue group `teamadm`: the team directory is one entry of `ants_teams`, which no subject ties to a team, so ant credentials write nothing of it, and the signer writes for an ant only what a lead may change of the team it leads and the teams beneath it (members, description, lead named or cleared, sub-teams created or deleted, a new one's name refused when an ant, a human or a reserved name holds it; never a team's owner, nor a team above), on the directory as the ant read it. With authentication, `manage_team` therefore needs a running `ants signer`; a daemon without credentials writes itself, with the same checks.
 
+The signer also keeps the task log for ants and humans in queue group `taskadm`, answering requests on `ants.taskadm.<ant>` and `ants.taskadm.<human>.person`: no subject ties a task to its assignee or creator, so neither ant nor human credentials write `ants_tasks`, and the signer appends a change only once it checked who may make it, its dependencies and the one live attempt, allotting a new task its id, then writes what each ant, team and human is due in `ants_task_queue`, the whole queue again on start and every minute. Several signers may answer at once: each appends only on the whole log as it last read it. With authentication, task changes therefore need a running `ants signer`, which `ants doctor` checks for each ant; a daemon without credentials writes the log itself, with the same checks ([architecture.md](architecture.md#tasks)).
+
 ### Retiring an added ant
 
 Managers also get `retire_ant(name)` (`other:retire_ant`) for ants whose `added_by` matches them:

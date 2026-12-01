@@ -72,6 +72,23 @@ struct Put {
     time: SystemTime,
 }
 
+/// A message of a bucket's stream, as [`DirectKv::entries_after`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    /// What a writer put under `key`, None for a delete.
+    Put { seq: u64, key: String, value: Option<Vec<u8>> },
+    /// A message a stream relayed, which no reader takes.
+    Relayed { seq: u64 },
+}
+
+impl Entry {
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Put { seq, .. } | Self::Relayed { seq } => *seq,
+        }
+    }
+}
+
 /// What a direct get of a key found.
 pub enum Lookup {
     Value(Vec<u8>),
@@ -425,6 +442,30 @@ impl DirectKv {
         Ok(())
     }
 
+    /// Store `value` under `key` only as the next message of the whole stream after the one at `stream_last`, and while
+    /// the key's last message is still the one at `key_last` (0: none): it is stored at `stream_last + 1` or not at
+    /// all, so a writer deciding on everything stored up to `stream_last` stores nothing once another message came.
+    /// Whether it stored the value.
+    pub async fn append(
+        &self,
+        key: impl AsRef<str>,
+        value: impl Into<Vec<u8>>,
+        stream_last: u64,
+        key_last: u64,
+    ) -> Result<bool> {
+        let key = key.as_ref();
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECTED_LAST_SEQUENCE, stream_last.to_string().as_str());
+        headers.insert(EXPECTED_LAST_SUBJECT_SEQUENCE, key_last.to_string().as_str());
+        let stored =
+            async { self.js.publish_with_headers(self.put_subject(key), headers, value.into().into()).await?.await };
+        match stored.await {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == PublishErrorKind::WrongLastSequence => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("storing {key}")),
+        }
+    }
+
     /// Delete `key`, leaving a delete marker, as `kv::Store::delete` does.
     pub async fn delete(&self, key: impl AsRef<str>) -> Result<()> {
         let key = key.as_ref();
@@ -506,11 +547,40 @@ impl DirectKv {
         Ok(())
     }
 
+    /// Every message stored after stream sequence `after` under the keys matching `filter`, oldest first: a writer's
+    /// put or delete with its key, or a message a stream relayed, which only moves the sequence on. Batched direct gets
+    /// naming no subject ([`DirectKv::whole`]). Fails when the bucket does not exist.
+    pub async fn entries_after(&self, filter: &str, after: u64) -> Result<Vec<Entry>> {
+        let prefix = self.subject("");
+        let mut entries = Vec::new();
+        self.each_stored_from(filter, Position::from_seq(after + 1), |got| match got {
+            Got::Stored(stored) => {
+                let Some(key) = stored.subject.strip_prefix(prefix.as_str()) else { return };
+                let operation = stored.headers.iter().find(|(name, _)| name == KV_OPERATION);
+                let deleted = operation.is_some_and(|(_, op)| DELETED.contains(&op.as_str()));
+                let value = (!deleted).then_some(stored.payload);
+                entries.push(Entry::Put { seq: stored.seq, key: key.to_owned(), value });
+            }
+            Got::Relayed { seq, subject } => {
+                tracing::warn!(%subject, "skipping an entry a stream relayed");
+                entries.push(Entry::Relayed { seq });
+            }
+            Got::More | Got::End => {}
+        })
+        .await?;
+        Ok(entries)
+    }
+
     /// Hand `each` every message stored under the keys matching `filter`, oldest first, those a stream relayed
     /// among them: batched direct gets naming no subject ([`DirectKv::whole`]).
-    async fn each_stored(&self, filter: &str, mut each: impl FnMut(Got)) -> Result<()> {
+    async fn each_stored(&self, filter: &str, each: impl FnMut(Got)) -> Result<()> {
+        self.each_stored_from(filter, Position::all(), each).await
+    }
+
+    /// [`DirectKv::each_stored`] from `at` on.
+    async fn each_stored_from(&self, filter: &str, at: Position, mut each: impl FnMut(Got)) -> Result<()> {
         let bucket = &self.bucket;
-        let mut gets = Gets::open(&self.js, &subject::kv_stream(bucket), self.subject(filter), Position::all()).await?;
+        let mut gets = Gets::open(&self.js, &subject::kv_stream(bucket), self.subject(filter), at).await?;
         loop {
             match gets.next().await {
                 Ok(Got::End) => return Ok(()),

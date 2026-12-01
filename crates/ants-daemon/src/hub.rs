@@ -35,10 +35,11 @@ use async_nats::jetstream::{self, ErrorCode, kv, stream};
 use crate::records::direct_kv::DirectKv;
 
 pub use configs::{
-    MAX_CONSUMERS, boards_config, chains_config, channels_config, colony_config, devices_config, files_config,
-    humans_config, identities_config, kept_config, machines_config, notify_config, owners_config, presence_config,
-    reactions_config, read_config, stored_inbox, stream_config, task_queue_config, tasks_config, teams_config,
-    threads_config, trail_ratings_config, trail_runs_config, trail_tips_config, trails_config, webhooks_config,
+    MAX_CONSUMERS, TASK_QUEUE_HISTORY, boards_config, chains_config, channels_config, colony_config, devices_config,
+    files_config, humans_config, identities_config, kept_config, machines_config, notify_config, owners_config,
+    presence_config, reactions_config, read_config, stored_inbox, stream_config, task_queue_config, tasks_config,
+    teams_config, threads_config, trail_ratings_config, trail_runs_config, trail_tips_config, trails_config,
+    webhooks_config,
 };
 
 /// A JetStream object `ants init` sets up.

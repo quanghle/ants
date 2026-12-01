@@ -151,8 +151,8 @@ struct Waiting {
 
 /// `ants signer`: answer the ant requests of manager ants ([`AntRequest`]) over the server at `url`, signing with the
 /// account key in the auth directory `dir`, ants' reactions requests ([`reactions::serve`]), trail saves
-/// ([`keeper::serve`]) and team changes ([`teams::keeper::serve`]), until `stop`
-/// completes. Each run connects afresh every
+/// ([`keeper::serve`]), team changes ([`teams::keeper::serve`]) and task changes
+/// ([`ants_daemon::tasks::keeper::serve`]), until `stop` completes. Each run connects afresh every
 /// [`Options::reconnect`], with credentials it issues itself, and reads the revocations again; the templates are read
 /// for each request. Calls `report` with what it did with each request.
 pub async fn serve(
@@ -196,6 +196,13 @@ pub async fn serve(
         let _teams = AbortOnDrop(tokio::spawn(async move {
             if let Err(e) = teams.await {
                 tracing::warn!("answering team changes until the next reconnect: {e:#}");
+            }
+        }));
+        let tasks =
+            ants_daemon::tasks::keeper::serve(approver.client.clone(), approver.hub().clone(), js_domain.cloned());
+        let _tasks = AbortOnDrop(tokio::spawn(async move {
+            if let Err(e) = tasks.await {
+                tracing::warn!("answering task changes until the next reconnect: {e:#}");
             }
         }));
         let _buckets = AbortOnDrop(tokio::spawn(keep_in_memory(approver.hub().clone(), options.tick * BUCKET_TICKS)));

@@ -29,7 +29,7 @@ fn machine() -> Machine {
 }
 
 fn event(task: &str, by: &str, minute: u32, change: TaskChange) -> TaskEvent {
-    TaskEvent { task: tid(task), by: p(by), at: at(minute), fence: None, change }
+    TaskEvent { task: tid(task), by: p(by), at: at(minute), fence: None, request: None, change }
 }
 
 /// Task `id`, open, created by `by` at minute `minute` at priority `priority`, assigned as given.

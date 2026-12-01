@@ -7,6 +7,7 @@ expression: value
   "by": "dev-a",
   "at": "2025-01-01T12:05:00Z",
   "fence": 12,
+  "request": "019a7d2e-0000-7000-8000-000000000001",
   "change": {
     "op": "wait_set",
     "wait": {

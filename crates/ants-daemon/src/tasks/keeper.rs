@@ -1,0 +1,456 @@
+//! The keeper of the task log ([`Keeper`]): it checks each change ants and humans ask for ([`TaskRequest`]) and
+//! appends it to the log, then keeps what is due to whom from the log. `ants signer` serves it to every requester
+//! ([`serve`]), in the queue group [`QUEUE`]; an ant, the CLI or a daemon asks it ([`request`], [`Asker`]), and a
+//! daemon without credentials keeps the log itself, with the same checks ([`Asker::local`]).
+//!
+//! For each request it checks the subject, the op and the expiry; reads the board and the team directory; checks who
+//! may make the change ([`Rights`]), what it does to the other tasks ([`TaskSet::check_write`]), the attempt it is
+//! made under and the one live attempt ([`Task::apply`]), and that an attempt starts only on a ready task; allots a new
+//! task its id; and appends the record expecting both the task's last message and the whole log's last message as its
+//! view holds them ([`DirectKv::append`]). A record is so stored only on every task as the log holds it, whichever
+//! keepers write: one that lost the race catches up and decides again, or answers [`TaskOutcome::Changed`] to a
+//! request naming the task's last record. Each record names its request, so a repeat, to any keeper, is answered from
+//! the log with its first answer and stored once.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ants_proto::{
+    Assignee, Board, BoardPrefix, JsDomain, Rights, TASKADM_REPEAT, TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskChange,
+    TaskEvent, TaskId, TaskOp, TaskOutcome, TaskRecord, TaskRefusal, TaskReply, TaskRequest, TaskSet, TeamDirectory,
+    UserId, Uuid, subject,
+};
+use anyhow::{Context as _, Result, bail};
+use async_nats::jetstream;
+use chrono::{DateTime, Utc};
+use futures::StreamExt as _;
+use tokio::sync::Mutex;
+
+use super::view::{Moved, View};
+use super::{Stores, queue};
+use crate::bus::relayed;
+#[cfg(doc)]
+use crate::records::direct_kv::DirectKv;
+use crate::records::direct_kv::Lookup;
+
+/// Queue group of the processes answering task changes: one of them takes each request.
+pub const QUEUE: &str = "taskadm";
+/// How often `ants signer` writes the queue again from the log: what a lost write left wrong is repaired, and a
+/// deferred task whose time came is due.
+// TODO(ants-rb3tm.11): a deferred task due at its time, not at the next repair.
+pub const REPAIR: Duration = Duration::from_secs(60);
+/// Answers remembered for requests repeated with the same id; the oldest are forgotten first.
+const MAX_ANSWERED: usize = 1024;
+/// How often a change is decided again while other changes are stored before it.
+const TRIES: usize = 10;
+/// How often the queue is written again while other changes are stored meanwhile.
+const QUEUE_TRIES: usize = 3;
+/// Shortest base of a task id the keeper allots; a longer one when it is taken.
+const SHORTEST_BASE: usize = 3;
+
+/// The keeper of the task log of [`Stores`], one view of the log for every request it answers.
+pub struct Keeper {
+    stores: Stores,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    view: View,
+    answered: VecDeque<(Uuid, UserId, TaskOutcome)>,
+}
+
+/// What a change is checked against besides the log.
+struct Context {
+    board: Board,
+    directory: TeamDirectory,
+}
+
+/// A record to append, under `key` expecting its last message at `key_last`.
+struct Write {
+    key: String,
+    key_last: u64,
+    record: TaskRecord,
+}
+
+impl Keeper {
+    pub fn new(stores: Stores) -> Self {
+        Self { stores, state: Mutex::default() }
+    }
+
+    /// The keeper of the stores of `js` ([`Stores::open`]).
+    pub async fn open(js: &jetstream::Context, js_domain: Option<&JsDomain>) -> Result<Self> {
+        Ok(Self::new(Stores::open(js, js_domain).await?))
+    }
+
+    pub fn stores(&self) -> &Stores {
+        &self.stores
+    }
+
+    /// Read what the log stored since and write the whole queue from it: how many entries were put or deleted.
+    pub async fn repair(&self) -> Result<usize> {
+        let mut state = self.state.lock().await;
+        self.catch_up(&mut state.view).await?.map_err(anyhow::Error::from)?;
+        queue::rebuild(&self.stores, &state.view.set, Utc::now()).await
+    }
+
+    /// The answer to `request`, whose subject was checked ([`TaskRequest::check_subject`]): its first answer when it
+    /// is a repeat; else the change stored, refused with why, or [`TaskOutcome::Changed`] when the task's last record
+    /// is no longer the one the request names. Fails only when a store is unreachable, for the requester to ask again.
+    pub async fn answer(&self, request: &TaskRequest) -> Result<TaskOutcome> {
+        let mut state = self.state.lock().await;
+        let first = state.answered.iter().find(|(id, by, _)| *id == request.id && *by == request.by);
+        if let Some((.., outcome)) = first {
+            return Ok(outcome.clone());
+        }
+        let outcome = self.settle(&mut state.view, request).await?;
+        if state.answered.len() == MAX_ANSWERED {
+            state.answered.pop_front();
+        }
+        state.answered.push_back((request.id, request.by.clone(), outcome.clone()));
+        Ok(outcome)
+    }
+
+    async fn settle(&self, view: &mut View, request: &TaskRequest) -> Result<TaskOutcome> {
+        let refused = |refusal: TaskRefusal| Ok(TaskOutcome::Refused { refusal });
+        if let Err(refusal) = self.catch_up(view).await? {
+            return refused(refusal);
+        }
+        if let Some(stored) = view.stored(&request.id, &request.by) {
+            return Ok(TaskOutcome::Applied { task: stored.task.clone(), last: stored.seq });
+        }
+        if request.is_expired(Utc::now()) {
+            return refused(TaskRefusal::Expired);
+        }
+        if let Err(refusal) = request.check_op() {
+            return refused(refusal);
+        }
+        let context = match self.context(request).await? {
+            Ok(context) => context,
+            Err(refusal) => return refused(refusal),
+        };
+        let mut busy = request.task().cloned();
+        for _ in 0..TRIES {
+            let write = match decide(view, &context, request, Utc::now()) {
+                Ok(write) => write,
+                Err(outcome) => return Ok(outcome),
+            };
+            let task = write.record.task.id.clone();
+            let upto = view.upto;
+            let payload = serde_json::to_vec(&write.record)?;
+            if self.stores.tasks.append(&write.key, payload, upto, write.key_last).await? {
+                if let Ok(moved) = self.catch_up(view).await? {
+                    self.write_queue(view, moved).await;
+                }
+                return Ok(TaskOutcome::Applied { task, last: upto + 1 });
+            }
+            if let Err(refusal) = self.catch_up(view).await? {
+                return refused(refusal);
+            }
+            if let (Some(id), Some(last)) = (request.task(), request.last)
+                && view.last(id) != last
+            {
+                return Ok(TaskOutcome::Changed { task: id.clone() });
+            }
+            busy = Some(task);
+        }
+        let task = busy.expect("a task decided on");
+        refused(TaskRefusal::Busy { task })
+    }
+
+    /// Take what the log stored since the view last did: the tasks it changed, or [`TaskRefusal::NoLog`] on a bus
+    /// keeping no [`ants_proto::TASKS_BUCKET`].
+    async fn catch_up(&self, view: &mut View) -> Result<Result<Vec<Moved>, TaskRefusal>> {
+        match view.catch_up(&self.stores.tasks).await {
+            Ok(moved) => Ok(Ok(moved)),
+            Err(e) => match self.stores.tasks.lookup("probe.none").await {
+                Ok(Lookup::NoBucket) => Ok(Err(TaskRefusal::NoLog)),
+                _ => Err(e.context("reading the task log")),
+            },
+        }
+    }
+
+    /// Write the queue entries of the tasks `moved` touched, again while other changes are stored meanwhile, which
+    /// their keepers write too: best effort, as [`Keeper::repair`] writes it whole again.
+    async fn write_queue(&self, view: &mut View, mut moved: Vec<Moved>) {
+        let mut touched = BTreeSet::new();
+        for _ in 0..QUEUE_TRIES {
+            touched.extend(view.touched(&moved));
+            if let Err(e) = queue::sync(&self.stores, &view.set, &touched, Utc::now()).await {
+                tracing::warn!(error = format!("{e:#}"), "writing what is due");
+                return;
+            }
+            moved = match self.catch_up(view).await {
+                Ok(Ok(moved)) if !moved.is_empty() => moved,
+                _ => return,
+            };
+        }
+    }
+
+    /// The board of the task `request` changes or creates, the team directory, and that the assignee it names is an
+    /// ant, a team or a human of the bus.
+    async fn context(&self, request: &TaskRequest) -> Result<Result<Context, TaskRefusal>> {
+        let (prefix, assignee) = match &request.op {
+            TaskOp::Create { board, draft, .. } => (board.clone(), draft.assignee.as_ref()),
+            TaskOp::Change { task, change } => {
+                let to = match change {
+                    TaskChange::Assigned { to } | TaskChange::Released { to, .. } => to.as_ref(),
+                    _ => None,
+                };
+                (task.board(), to)
+            }
+        };
+        let Some(board) = self.stores.board(&prefix).await? else {
+            return Ok(Err(TaskRefusal::NoSuchBoard { board: prefix }));
+        };
+        let directory = match crate::teams::read(&self.stores.teams).await? {
+            None => TeamDirectory::default(),
+            Some(read) => match read.directory {
+                Ok(directory) => directory,
+                Err(refusal) => {
+                    let why = refusal.to_string();
+                    return Ok(Err(TaskRefusal::Unreadable { key: TEAM_DIRECTORY_KEY.to_owned(), why }));
+                }
+            },
+        };
+        let unknown = match assignee {
+            Some(Assignee::Ant { ant }) if !self.stores.is_ant(ant).await? => Some(format!("no ant {ant} on the bus")),
+            Some(Assignee::Team { team }) if !directory.is_team(team) => Some(format!("no team {team}")),
+            Some(Assignee::Human { human }) if !self.stores.is_human(human).await? => {
+                Some(format!("no human {human} on the bus"))
+            }
+            _ => None,
+        };
+        if let Some(why) = unknown {
+            return Ok(Err(TaskRefusal::Invalid { why }));
+        }
+        Ok(Ok(Context { board, directory }))
+    }
+}
+
+/// The record `request` appends to the log as `view` holds it at `now`, or the answer it gets without one.
+fn decide(view: &View, context: &Context, request: &TaskRequest, now: DateTime<Utc>) -> Result<Write, TaskOutcome> {
+    let refused = |refusal: TaskRefusal| TaskOutcome::Refused { refusal };
+    let by = request.requester();
+    let rights = Rights { board: &context.board, directory: &context.directory };
+    let event = |task: &TaskId, change: TaskChange| TaskEvent {
+        task: task.clone(),
+        by: request.by.clone(),
+        at: now,
+        fence: request.fence,
+        request: Some(request.id),
+        change,
+    };
+    match &request.op {
+        TaskOp::Create { board, parent, draft } => {
+            let parent_task = match parent {
+                Some(parent) if parent.board() != *board => {
+                    let why = format!("{parent} is not on board {board}");
+                    return Err(refused(TaskRefusal::Invalid { why }));
+                }
+                Some(parent) => Some(view.task(parent).map_err(refused)?),
+                None => None,
+            };
+            rights.may_create(&by, draft, parent_task).map_err(refused)?;
+            let id = match parent {
+                Some(parent) => {
+                    let invalid = |e: ants_proto::Error| TaskRefusal::Invalid { why: e.to_string() };
+                    parent.child(view.last_child(parent) + 1).map_err(invalid).map_err(refused)?
+                }
+                None => allot(view, board, &request.id).map_err(refused)?,
+            };
+            let event = event(&id, TaskChange::Created { draft: draft.clone() });
+            let task = Task::apply(None, &event).map_err(refused)?;
+            view.set.check_write(&task).map_err(refused)?;
+            Ok(Write { key: id.key(), key_last: 0, record: TaskRecord { event, task } })
+        }
+        TaskOp::Change { task: id, change } => {
+            let task = view.task(id).map_err(refused)?;
+            let last = view.last(id);
+            if request.last.is_some_and(|asked| asked != last) {
+                return Err(TaskOutcome::Changed { task: id.clone() });
+            }
+            rights.may_change(&by, task, change).map_err(refused)?;
+            let event = event(id, change.clone());
+            let changed = Task::apply(Some(task), &event).map_err(refused)?;
+            if matches!(change, TaskChange::AttemptStarted { .. }) {
+                check_ready(&view.set, task, now).map_err(refused)?;
+            }
+            if changed.deps != task.deps {
+                view.set.check_write(&changed).map_err(refused)?;
+            }
+            Ok(Write { key: id.key(), key_last: last, record: TaskRecord { event, task: changed } })
+        }
+    }
+}
+
+/// Refuse an attempt started on `task` while it is not ready at `now`: blocked, or waiting for a child.
+fn check_ready(set: &TaskSet, task: &Task, now: DateTime<Utc>) -> Result<(), TaskRefusal> {
+    let reasons = set.why(task, now);
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    Err(TaskRefusal::NotReady { task: task.id.clone(), reasons })
+}
+
+/// The id of a new top-level task of `board` created for request `request`: the request's random bits in base 36,
+/// [`SHORTEST_BASE`] digits, or more while the id is taken. Any keeper allots the same id to the same request on the
+/// same log.
+fn allot(view: &View, board: &BoardPrefix, request: &Uuid) -> Result<TaskId, TaskRefusal> {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    // The last 62 bits of a version 7 id are random.
+    let mut bits = request.as_u64_pair().1 & ((1 << 62) - 1);
+    let mut base = String::new();
+    while base.len() < 12 {
+        base.push(char::from(DIGITS[usize::try_from(bits % 36).expect("a digit")]));
+        bits /= 36;
+    }
+    for len in SHORTEST_BASE..=base.len() {
+        let id = TaskId::new(board, &base[..len]).map_err(|e| TaskRefusal::Invalid { why: e.to_string() })?;
+        if !view.holds(&id) {
+            return Ok(id);
+        }
+    }
+    Err(TaskRefusal::Invalid { why: format!("no free id on board {board} for the request") })
+}
+
+/// Answer the task changes of ants and humans on `client`, in the queue group [`QUEUE`] of every process that does,
+/// until the subscriptions end, writing the whole queue from the log first and every [`REPAIR`]: `ants signer`, with
+/// the credentials of [`Permissions::for_task_keeper`]. Each answer goes to the requester's
+/// [`subject::taskadm_reply`] only, and a request on another's subject goes unanswered.
+///
+/// [`Permissions::for_task_keeper`]: ants_proto::Permissions::for_task_keeper
+pub async fn serve(client: async_nats::Client, js: jetstream::Context, js_domain: Option<JsDomain>) -> Result<()> {
+    let keeper = Keeper::open(&js, js_domain.as_ref()).await?;
+    let ants = relayed::queue_subscribe(&client, subject::ALL_TASKADM_REQUESTS, QUEUE.to_owned());
+    let humans = relayed::queue_subscribe(&client, subject::ALL_HUMAN_TASKADM_REQUESTS, QUEUE.to_owned());
+    let mut requests = futures::stream::select(
+        ants.await.context("subscribing to task changes")?,
+        humans.await.context("subscribing to task changes")?,
+    );
+    let mut repairs = tokio::time::interval(REPAIR);
+    repairs.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            msg = requests.next() => {
+                let Some(msg) = msg else { break };
+                respond(&client, &keeper, msg).await;
+            }
+            _ = repairs.tick() => match keeper.repair().await {
+                Ok(0) => {}
+                Ok(written) => tracing::info!(written, "wrote what is due from the task log"),
+                Err(e) => tracing::warn!(error = format!("{e:#}"), "writing what is due from the task log"),
+            },
+        }
+    }
+    bail!("the subscriptions to task changes ended")
+}
+
+async fn respond(client: &async_nats::Client, keeper: &Keeper, msg: async_nats::Message) {
+    if relayed::heard_relayed(&msg) {
+        tracing::warn!(subject = %msg.subject, "dropping a task change a stream relayed");
+        return;
+    }
+    let request = serde_json::from_slice::<TaskRequest>(&msg.payload)
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.check_subject(&msg.subject).map(|()| r).map_err(|e| e.to_string()));
+    let request = match request {
+        Ok(request) => request,
+        Err(error) => {
+            tracing::warn!(subject = %msg.subject, error, "dropping a task change");
+            return;
+        }
+    };
+    let outcome = match keeper.answer(&request).await {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            // No answer: the requester repeats the request, and a later one may get through.
+            tracing::warn!(by = %request.by, error = format!("{e:#}"), "changing a task");
+            return;
+        }
+    };
+    match &outcome {
+        TaskOutcome::Applied { task, last } => tracing::info!(by = %request.by, %task, last, "changed a task"),
+        TaskOutcome::Changed { task } => tracing::info!(by = %request.by, %task, "a task changed meanwhile"),
+        TaskOutcome::Refused { refusal } => tracing::info!(by = %request.by, %refusal, "refusing a task change"),
+    }
+    let reply = TaskReply { request_id: request.id, by: request.by, outcome };
+    let payload = serde_json::to_vec(&reply).expect("an answer");
+    if let Err(e) = client.publish(reply.subject(), payload.into()).await {
+        tracing::warn!(error = %e, "answering a task change");
+    }
+}
+
+/// Make `request` on `client`, as its requester, repeating it every [`TASKADM_REPEAT`]: the answer, None when
+/// nothing answered within [`TASKADM_WAIT`].
+pub async fn request(client: &async_nats::Client, request: &TaskRequest) -> Result<Option<TaskOutcome>> {
+    request_within(client, request, TASKADM_WAIT).await
+}
+
+/// Make `request` as [`request`] does, waiting at most `wait`.
+pub async fn request_within(
+    client: &async_nats::Client,
+    request: &TaskRequest,
+    wait: Duration,
+) -> Result<Option<TaskOutcome>> {
+    let mut replies =
+        relayed::subscribe(client, request.reply_subject()).await.context("subscribing to the answers")?;
+    let payload = serde_json::to_vec(request)?;
+    let deadline = tokio::time::Instant::now() + wait;
+    while tokio::time::Instant::now() < deadline {
+        client.publish(request.subject(), payload.clone().into()).await.context("asking to change a task")?;
+        let next = (tokio::time::Instant::now() + TASKADM_REPEAT).min(deadline);
+        while let Ok(msg) = tokio::time::timeout_at(next, replies.next()).await {
+            let msg = msg.context("the answers ended")?;
+            match serde_json::from_slice::<TaskReply>(&msg.payload) {
+                Ok(reply) if reply.request_id == request.id && reply.check_subject(&msg.subject).is_ok() => {
+                    return Ok(Some(reply.outcome));
+                }
+                Ok(_) => tracing::debug!("ignoring an answer to another task change"),
+                Err(e) => tracing::warn!(error = %e, "ignoring a malformed task change answer"),
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Where an ant's daemon, or the CLI, asks for a change of the tasks: of `ants signer` on its connection, or of a
+/// keeper of its own, which checks as the signer does, as a daemon without credentials does.
+#[derive(Clone)]
+pub struct Asker {
+    client: async_nats::Client,
+    local: Option<Arc<Keeper>>,
+}
+
+impl Asker {
+    /// Asking `ants signer` on `client`: credentials write nothing of the task log.
+    pub fn signer(client: async_nats::Client) -> Self {
+        Self { client, local: None }
+    }
+
+    /// Keeping the log of `js` itself, for a connection without credentials, which may write it: the queue is written
+    /// from the log first, best effort.
+    pub async fn local(
+        client: async_nats::Client,
+        js: &jetstream::Context,
+        js_domain: Option<&JsDomain>,
+    ) -> Result<Self> {
+        let keeper = Keeper::open(js, js_domain).await?;
+        if let Err(e) = keeper.repair().await {
+            tracing::warn!(error = format!("{e:#}"), "writing what is due from the task log");
+        }
+        Ok(Self { client, local: Some(Arc::new(keeper)) })
+    }
+
+    /// The answer to `request`, None when no signer answered within [`TASKADM_WAIT`].
+    pub async fn ask(&self, request: &TaskRequest) -> Result<Option<TaskOutcome>> {
+        match &self.local {
+            Some(keeper) => Ok(Some(keeper.answer(request).await?)),
+            None => self::request(&self.client, request).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

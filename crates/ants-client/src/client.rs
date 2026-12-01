@@ -459,6 +459,7 @@ impl InboxFeed {
     }
 }
 
+pub mod tasks;
 pub mod teams;
 
 #[cfg(test)]

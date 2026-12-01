@@ -1,0 +1,98 @@
+//! Tests of how a reader takes the tasks from the stores: a task's history and its last record, a board's tasks with
+//! those it cannot read, the boards, and what is due in the order a daemon takes it up.
+
+use ants_proto::{Assignee, BoardPrefix, DueReason, TaskChange, TaskDraft, TaskEvent, TaskRecord};
+use chrono::{DateTime, Utc};
+
+use super::*;
+use crate::p;
+
+fn at(minute: u32) -> DateTime<Utc> {
+    format!("2026-12-01T12:{minute:02}:00Z").parse().unwrap()
+}
+
+fn tid(s: &str) -> TaskId {
+    s.parse().unwrap()
+}
+
+/// The record of `change` of task `id` at minute `minute`, after `prev`.
+fn record(prev: Option<&ants_proto::Task>, id: &str, minute: u32, change: TaskChange) -> TaskRecord {
+    let event = TaskEvent { task: tid(id), by: p("alice"), at: at(minute), fence: None, request: None, change };
+    TaskRecord { task: ants_proto::Task::apply(prev, &event).unwrap(), event }
+}
+
+fn message(seq: u64, key: &str, value: Option<Vec<u8>>) -> KeyMessage {
+    KeyMessage { seq, key: key.to_owned(), value }
+}
+
+fn stored(seq: u64, record: &TaskRecord) -> KeyMessage {
+    message(seq, &record.task.id.key(), Some(serde_json::to_vec(record).unwrap()))
+}
+
+#[test]
+fn a_task_s_history_is_its_key_s_records_and_its_state_the_last() {
+    let created = record(None, "sq-a", 1, TaskChange::Created { draft: TaskDraft::new("A", 2) });
+    let other = record(None, "sq-b", 2, TaskChange::Created { draft: TaskDraft::new("B", 2) });
+    let raised = record(Some(&created.task), "sq-a", 3, TaskChange::Prioritized { priority: 0 });
+    let messages = vec![stored(1, &created), stored(2, &other), stored(3, &raised)];
+
+    let history = history_of(&tid("sq-a"), messages.clone()).unwrap().unwrap();
+    assert_eq!((history.task.priority, history.last), (0, 3));
+    assert_eq!(history.events.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [1, 3]);
+    assert_eq!(history_of(&tid("sq-c"), messages).unwrap(), None);
+
+    let broken = vec![stored(1, &created), message(4, "sq.a", Some(b"{".to_vec()))];
+    assert!(matches!(history_of(&tid("sq-a"), broken), Err(TaskRefusal::Unreadable { .. })));
+}
+
+#[test]
+fn a_board_s_tasks_are_the_last_records_of_its_keys_by_id() {
+    let a = record(None, "sq-a", 1, TaskChange::Created { draft: TaskDraft::new("A", 2) });
+    let child = record(None, "sq-a.10", 2, TaskChange::Created { draft: TaskDraft::new("A10", 2) });
+    let second = record(None, "sq-a.2", 3, TaskChange::Created { draft: TaskDraft::new("A2", 2) });
+    let done = record(
+        Some(&a.task),
+        "sq-a",
+        4,
+        TaskChange::Closed { resolution: ants_proto::Resolution::Done, reason: "done".to_owned() },
+    );
+    let messages =
+        vec![stored(1, &a), stored(2, &child), stored(3, &second), stored(4, &done), message(5, "sq.z", None)];
+    let read = board_tasks_of(messages);
+    let ids: Vec<_> = read.tasks.iter().map(|t| (t.task.id.to_string(), t.last)).collect();
+    assert_eq!(ids, [("sq-a".to_owned(), 4), ("sq-a.2".to_owned(), 3), ("sq-a.10".to_owned(), 2)]);
+    assert_eq!(read.unreadable, [TaskRefusal::Unreadable { key: "sq.z".to_owned(), why: "deleted".to_owned() }]);
+}
+
+#[test]
+fn boards_and_what_is_due_leave_out_entries_not_of_their_own_key() {
+    let board = Board {
+        prefix: "sq".parse::<BoardPrefix>().unwrap(),
+        title: "Squid".to_owned(),
+        description: None,
+        team: p("backend"),
+        owner: p("alice"),
+        created_by: p("alice"),
+        created_at: at(0),
+    };
+    let bytes = serde_json::to_vec(&board).unwrap();
+    let boards = boards_of(vec![message(1, "sq", Some(bytes.clone())), message(2, "zz", Some(bytes))]);
+    assert_eq!(boards, [board]);
+
+    let due = |task: &str, reason: DueReason, priority: u8| TaskDue {
+        task: tid(task),
+        holder: Assignee::Ant { ant: p("dev-a") },
+        reason,
+        priority,
+        created_at: at(1),
+        area: None,
+        thread: None,
+        since: at(2),
+    };
+    let entry = |d: &TaskDue| message(1, &d.key(), Some(serde_json::to_vec(d).unwrap()));
+    let (ready, fired, gone) =
+        (due("sq-a", DueReason::Ready, 0), due("sq-b", DueReason::WaitFired, 3), due("sq-c", DueReason::Ready, 1));
+    let foreign = message(4, "dev-b.sq.a", Some(serde_json::to_vec(&ready).unwrap()));
+    let messages = vec![entry(&ready), entry(&fired), entry(&gone), message(5, &gone.key(), None), foreign];
+    assert_eq!(due_of(messages), [fired, ready], "fired waits first, then priority");
+}

@@ -30,6 +30,7 @@ use self::schedules::check_schedules;
 use self::server::{check_resolver, check_storage, check_store_account, reach};
 use self::services::{check_services, check_webhook_trails, check_webhooks};
 use self::summaries::check_summary_tokens;
+use self::tasks::check_task_changes;
 use self::teams::{check_team_changes, check_teams};
 pub use self::trails::trail_worker;
 use self::trails::{check_runs, check_worker};
@@ -51,6 +52,7 @@ mod schedules;
 mod server;
 mod services;
 mod summaries;
+mod tasks;
 mod teams;
 mod trails;
 mod transports;
@@ -148,9 +150,18 @@ pub struct Setup {
     pub worker: Option<PathBuf>,
 }
 
+/// Whether `ants signer` answers each ant's team changes and task changes, asked at once.
+async fn check_changes(ants: &[config::Ant], setup: &Setup) -> Vec<Check> {
+    let (teams, tasks) = tokio::join!(
+        check_team_changes(ants, setup, NETWORK_TIMEOUT),
+        check_task_changes(ants, setup, NETWORK_TIMEOUT)
+    );
+    [teams, tasks].concat()
+}
+
 /// Run every check, in order: the config file, the CLI's credentials, the server, JetStream, the hub's stream and
 /// buckets, the versions of ants running across the colony, the JetStream storage, each ant's credentials, harness,
-/// workdir, reactions responder, trail saves and team changes, the trail worker and the runs of trails stuck, the team
+/// workdir, reactions responder, trail saves, team changes and task changes, the trail worker and the runs of trails stuck, the team
 /// directory, the channels, the humans the config file names, the hub's account resolver and store account, the
 /// account keys' backup, the leaf node and outbox, the installed services, the WebSocket listeners' origins, the
 /// version of the page `ants web export` last wrote, the
@@ -179,7 +190,7 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
     let resolver = check_resolver(setup, through_leaf);
     let reactions = check_reactions(ants, setup, NETWORK_TIMEOUT);
     let trail_saves = check_trail_saves(ants, setup, NETWORK_TIMEOUT);
-    let team_changes = check_team_changes(ants, setup, NETWORK_TIMEOUT);
+    let changes = check_changes(ants, setup);
     let auto_update = loaded.as_ref().map_or_default(|l| l.auto_update);
     let latest = latest_release(auto_update);
     let worker = async {
@@ -192,8 +203,8 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
             (Some(_), Some(program)) => check_worker(program, ants_trail::GRACE).await,
         }
     };
-    let ((reached, connected), ants_checked, resolver, reactions, trail_saves, team_changes, latest, worker) =
-        tokio::join!(reach, ants_checked, resolver, reactions, trail_saves, team_changes, latest, worker);
+    let ((reached, connected), ants_checked, resolver, reactions, trail_saves, changes, latest, worker) =
+        tokio::join!(reach, ants_checked, resolver, reactions, trail_saves, changes, latest, worker);
     checks.extend(check_update(auto_update, latest, connected.as_ref()).await);
     checks.extend(reached);
     let settings = loaded.as_ref().map_or_default(|l| l.storage);
@@ -223,7 +234,7 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
     checks.extend(check_turn_budgets(ants));
     checks.extend(reactions);
     checks.extend(trail_saves);
-    checks.extend(team_changes);
+    checks.extend(changes);
     let webhooks = setup.webhooks.exists().then(|| webhook::Config::read(&setup.webhooks).ok()).flatten();
     let webhooks = webhooks.as_ref().map_or_default(|c| c.webhooks.as_slice());
     if let Some(loaded) = &loaded {

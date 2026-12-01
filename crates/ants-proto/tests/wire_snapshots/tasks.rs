@@ -133,6 +133,7 @@ fn task_events_and_every_change() {
         by: user("dev-a"),
         at: at(5),
         fence: Some(12),
+        request: Some(id(1)),
         change: TaskChange::WaitSet { wait: wait_spec() },
     };
     snap("task_event", &event);

@@ -37,6 +37,9 @@ pub fn stream_config() -> stream::Config {
 /// stream without a limit of its own 1000 (its `default_max_consumers`), and -1 does not lift that default.
 pub const MAX_CONSUMERS: i32 = 10_000;
 
+/// How many messages each key of [`TASK_QUEUE_BUCKET`] keeps: its entry and room for messages a stream relays onto it.
+pub const TASK_QUEUE_HISTORY: i64 = 8;
+
 /// How the `ANTS` stream republishes the inbox messages it stores, so a waiter hears those it sourced from a leaf's
 /// outbox too.
 pub fn stored_inbox() -> stream::Republish {
@@ -185,10 +188,14 @@ pub fn boards_config() -> stream::Config {
 }
 
 /// What is due to each ant and pool ([`TASK_QUEUE_BUCKET`]), the keeper's index of the task log, which every daemon
-/// follows by ordered consumers: room for [`MAX_CONSUMERS`].
+/// follows by ordered consumers: room for [`MAX_CONSUMERS`]. Each key keeps its last [`TASK_QUEUE_HISTORY`]
+/// messages, so a reader still finds the entry the keeper put past messages a stream relayed onto the key, while a
+/// task due and done again and again grows its key no further; the keys grow with the tasks and their holders, as the
+/// log does.
 pub fn task_queue_config() -> stream::Config {
     stream::Config {
         max_consumers: MAX_CONSUMERS,
+        max_messages_per_subject: TASK_QUEUE_HISTORY,
         ..trails_bucket_config(
             TASK_QUEUE_BUCKET,
             "What is due to each ant and pool, written by ants signer from the task log",

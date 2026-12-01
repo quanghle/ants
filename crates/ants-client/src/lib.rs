@@ -5,7 +5,8 @@
 //!   their attachments ([`attachments`]) and what a sealed one shows as ([`sealed`]), the messages a stream relayed,
 //!   which a reader refuses ([`relayed`]), the human's inbox with what its read marker tells unread ([`inbox`]), what
 //!   the entries tell of each thread ([`facts`]) and what waits on the human, its home ([`home`]), the teams with
-//!   the changes a human makes of them ([`teams`]), and a message's markdown as a tree safe to show ([`markdown`]);
+//!   the changes a human makes of them ([`teams`]), the tasks as read from their stores ([`tasks`]), and a message's
+//!   markdown as a tree safe to show ([`markdown`]);
 //! - what a human sends ([`sending`]), and the requests of its reads and writes with the reading of their answers
 //!   ([`requests`]);
 //! - those reads and writes themselves ([`client`]), over a transport of four calls that names no runtime
@@ -34,6 +35,7 @@ pub mod requests;
 pub mod sealed;
 pub mod sending;
 pub mod site;
+pub mod tasks;
 pub mod teams;
 pub mod text;
 pub mod transport;

@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::{
     Assignee, Attempt, AttemptEnd, Branch, Dependency, Ending, Link, MAX_TASK_ACCEPTANCE, MAX_TASK_BODY,
@@ -263,6 +264,10 @@ pub struct TaskEvent {
     /// The attempt the change was made under, which must be the live one ([`Task::check_fence`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fence: Option<u64>,
+    /// The request the keeper stored it for ([`crate::TaskRequest::id`]): a repeat of the request, to whichever keeper,
+    /// is answered with this record rather than stored again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Uuid>,
     pub change: TaskChange,
 }
 

@@ -1,0 +1,101 @@
+//! The tasks as daemons, the CLI and `ants signer` read and change them: the task log ([`TASKS_BUCKET`]), the boards
+//! ([`BOARDS_BUCKET`]) and what is due to whom ([`TASK_QUEUE_BUCKET`]), each read by batched direct gets naming no
+//! subject past the messages a stream relayed ([`Stores`]); a change asked of the keeper in `ants signer`
+//! ([`keeper::request`]), or made by a daemon without credentials itself, with the same checks ([`keeper::Asker`]).
+//! The keeper writes the log by compare-and-set on the whole stream's last message, so each change is decided on
+//! every task as the log holds it, and keeps the queue from the log ([`keeper::Keeper`]).
+
+use ants_client::tasks::{self as reading, BoardTasks, KeyMessage, TaskHistory};
+use ants_proto::{
+    BOARDS_BUCKET, Board, BoardPrefix, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, TASK_QUEUE_BUCKET, TASKS_BUCKET,
+    TaskDue, TaskId, UserId,
+};
+use anyhow::{Context as _, Result};
+use async_nats::jetstream;
+
+use crate::records::direct_kv::{DirectKv, Entry, Lookup};
+
+pub mod keeper;
+mod queue;
+mod view;
+
+/// The stores of the tasks, and those the keeper checks a change against: the team directory, the ants' identity
+/// records and the humans' entries.
+#[derive(Clone)]
+pub struct Stores {
+    pub tasks: DirectKv,
+    pub boards: DirectKv,
+    pub queue: DirectKv,
+    pub teams: DirectKv,
+    pub identities: DirectKv,
+    pub humans: DirectKv,
+}
+
+impl Stores {
+    /// The stores of `js`, as credentials reading them by direct gets naming no subject reach them, the humans'
+    /// entries by direct gets naming their key.
+    pub async fn open(js: &jetstream::Context, js_domain: Option<&JsDomain>) -> Result<Self> {
+        Ok(Self {
+            tasks: DirectKv::whole(js, js_domain, TASKS_BUCKET).await?.past_relays(),
+            boards: DirectKv::whole(js, js_domain, BOARDS_BUCKET).await?.past_relays(),
+            queue: DirectKv::whole(js, js_domain, TASK_QUEUE_BUCKET).await?.past_relays(),
+            teams: crate::teams::open(js, js_domain).await?,
+            identities: DirectKv::whole(js, js_domain, IDENTITIES_BUCKET).await?,
+            humans: DirectKv::new(js, js_domain, HUMANS_BUCKET).await?,
+        })
+    }
+
+    /// Task `id` with its history, None when the log holds no such task; a last record that cannot be read fails.
+    pub async fn task(&self, id: &TaskId) -> Result<Option<TaskHistory>> {
+        let messages = messages(&self.tasks, &id.key()).await.context("reading the task")?;
+        Ok(reading::history_of(id, messages)?)
+    }
+
+    /// The tasks of board `board`, each as its last record holds it.
+    pub async fn board_tasks(&self, board: &BoardPrefix) -> Result<BoardTasks> {
+        let messages = messages(&self.tasks, &format!("{board}.>")).await.context("reading the board's tasks")?;
+        Ok(reading::board_tasks_of(messages))
+    }
+
+    /// Board `prefix`, None when there is none, it breaks the rules or the bus keeps no [`BOARDS_BUCKET`].
+    pub async fn board(&self, prefix: &BoardPrefix) -> Result<Option<Board>> {
+        let value = match self.boards.lookup(prefix.as_str()).await.context("reading the board")? {
+            Lookup::Value(value) => value,
+            Lookup::NoValue | Lookup::NoBucket => return Ok(None),
+        };
+        Ok(reading::board_of(prefix.as_str(), Some(&value)))
+    }
+
+    /// The boards, by prefix.
+    pub async fn boards(&self) -> Result<Vec<Board>> {
+        Ok(reading::boards_of(messages(&self.boards, ">").await.context("reading the boards")?))
+    }
+
+    /// What is due to `holder`, an ant, a team or a human, in the order a daemon takes it up.
+    pub async fn due(&self, holder: &UserId) -> Result<Vec<TaskDue>> {
+        let messages = messages(&self.queue, &format!("{holder}.>")).await.context("reading what is due")?;
+        Ok(reading::due_of(messages))
+    }
+
+    /// Whether `ant` is an ant of the bus: it has an identity record.
+    async fn is_ant(&self, ant: &UserId) -> Result<bool> {
+        Ok(matches!(self.identities.lookup(ant.as_str()).await?, Lookup::Value(_)))
+    }
+
+    /// Whether `human` is a human of the bus: it has an entry.
+    async fn is_human(&self, human: &UserId) -> Result<bool> {
+        Ok(matches!(self.humans.lookup(human.as_str()).await?, Lookup::Value(_)))
+    }
+}
+
+/// Every message its writer put under the keys of `kv` matching `filter`, oldest first.
+async fn messages(kv: &DirectKv, filter: &str) -> Result<Vec<KeyMessage>> {
+    let entries = kv.entries_after(filter, 0).await?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Entry::Put { seq, key, value } => Some(KeyMessage { seq, key, value }),
+            Entry::Relayed { .. } => None,
+        })
+        .collect())
+}

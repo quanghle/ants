@@ -1,0 +1,114 @@
+//! The tasks as a human's client reads and changes them ([`crate::tasks`]): a task with its history, a board's tasks,
+//! the boards and what is due to a holder, each read by batched direct gets naming no subject, past the messages a
+//! stream relayed ([`Client::task`], [`Client::board_tasks`], [`Client::boards`], [`Client::due`]); and a change asked
+//! of the keeper in `ants signer` as the client's human, repeated while no answer comes ([`Client::ask_task`]).
+
+use ants_proto::{
+    BOARDS_BUCKET, Board, BoardPrefix, Requester, TASK_QUEUE_BUCKET, TASKADM_REPEAT, TASKADM_WAIT, TASKS_BUCKET,
+    TaskDue, TaskId, TaskOp, TaskOutcome, TaskReply, TaskRequest, UserId, Uuid, subject,
+};
+
+use super::Client;
+use crate::error::Error;
+use crate::requests::{self, Got, Position, REQUEST_WAIT};
+use crate::tasks::{self, BoardTasks, KeyMessage, TaskHistory};
+use crate::transport::{Message, TransportError};
+
+impl Client {
+    /// A request of the client's human to make `op`, expiring [`ants_proto::TASKADM_TTL`] from now; the caller sets
+    /// its `last` to ask for the change only while the task's last record is still the one read.
+    pub fn task_request(&self, op: TaskOp) -> TaskRequest {
+        TaskRequest::new(&Requester::Human(self.session.human.clone()), op)
+    }
+
+    /// Ask the keeper in `ants signer` for `request`, a request of the client's human ([`Client::task_request`]),
+    /// repeating it every [`TASKADM_REPEAT`] while no answer comes: the answer, None when nothing answered within
+    /// [`TASKADM_WAIT`].
+    pub async fn ask_task(&self, request: &TaskRequest) -> Result<Option<TaskOutcome>, Error> {
+        const WHAT: &str = "asking to change the tasks";
+        let mut answers = self.subscribe(WHAT, request.reply_subject()).await?;
+        let payload = serde_json::to_vec(request).map_err(|e| Error::invalid(WHAT, e))?;
+        let rounds = TASKADM_WAIT.as_millis().div_ceil(TASKADM_REPEAT.as_millis()).max(1);
+        for _ in 0..rounds {
+            let message = Message::new(request.subject(), payload.clone());
+            self.transport.publish(message).await.map_err(|e| Error::transport(WHAT, e))?;
+            loop {
+                let answer = match answers.next(Some(TASKADM_REPEAT)).await {
+                    Ok(answer) => answer,
+                    Err(TransportError::TimedOut) => break,
+                    Err(e) => return Err(Error::transport(WHAT, e)),
+                };
+                if crate::relayed::heard_relayed(answer.reply.as_deref(), answer.header_names()) {
+                    continue;
+                }
+                let Ok(reply) = serde_json::from_slice::<TaskReply>(&answer.payload) else { continue };
+                if reply.request_id == request.id && reply.check_subject(&answer.subject).is_ok() {
+                    return Ok(Some(reply.outcome));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Task `id` with its history, None when the log holds no such task. Refused as
+    /// [`ants_proto::TaskRefusal::Unreadable`], in [`crate::error::ErrorKind::Invalid`], when its last record cannot be
+    /// read.
+    pub async fn task(&self, id: &TaskId) -> Result<Option<TaskHistory>, Error> {
+        const WHAT: &str = "reading the task";
+        let messages = self.messages(WHAT, TASKS_BUCKET, &id.key()).await?;
+        tasks::history_of(id, messages).map_err(|e| Error::invalid(WHAT, e))
+    }
+
+    /// The tasks of board `board`, each as its last record holds it.
+    pub async fn board_tasks(&self, board: &BoardPrefix) -> Result<BoardTasks, Error> {
+        let messages = self.messages("reading the board's tasks", TASKS_BUCKET, &format!("{board}.>")).await?;
+        Ok(tasks::board_tasks_of(messages))
+    }
+
+    /// The boards, by prefix.
+    pub async fn boards(&self) -> Result<Vec<Board>, Error> {
+        Ok(tasks::boards_of(self.messages("reading the boards", BOARDS_BUCKET, ">").await?))
+    }
+
+    /// What is due to `holder`, an ant, a team or a human, in the order a daemon takes it up.
+    pub async fn due(&self, holder: &UserId) -> Result<Vec<TaskDue>, Error> {
+        let filter = format!("{holder}.>");
+        Ok(tasks::due_of(self.messages("reading what is due", TASK_QUEUE_BUCKET, &filter).await?))
+    }
+
+    /// Every message its writer put under the keys of `bucket` matching `filter`, oldest first, past those a stream
+    /// relayed, read by batched direct gets naming no subject.
+    async fn messages(&self, what: &str, bucket: &str, filter: &str) -> Result<Vec<KeyMessage>, Error> {
+        let reply = format!("{}.{}", ants_proto::inbox_prefix(&self.session.human), Uuid::now_v7().simple());
+        let mut answers = self.subscribe(what, reply.clone()).await?;
+        let (stream, prefix) = (subject::kv_stream(bucket), subject::kv(bucket, ""));
+        let filter = subject::kv(bucket, filter);
+        let (mut at, mut messages) = (Position::all(), Vec::new());
+        loop {
+            let get = requests::batch_get_of(self.domain(), &stream, &filter, &at, reply.clone());
+            self.transport.publish(get).await.map_err(|e| Error::transport(what, e))?;
+            let mut got = 0;
+            let more = loop {
+                let answer = answers.next(Some(REQUEST_WAIT)).await.map_err(|e| Error::transport(what, e))?;
+                match requests::batch_answer(answer)? {
+                    Got::Stored(stored) => {
+                        got += 1;
+                        at.after(stored.seq);
+                        let Some(key) = stored.subject.strip_prefix(&prefix) else { continue };
+                        let value = (!requests::kv_deleted(&stored)).then_some(stored.payload.clone());
+                        messages.push(KeyMessage { seq: stored.seq, key: key.to_owned(), value });
+                    }
+                    Got::Relayed(seq) => {
+                        got += 1;
+                        at.after(seq);
+                    }
+                    Got::End { pending } => break got > 0 && pending != Some(0),
+                    Got::Nothing => break false,
+                }
+            };
+            if !more {
+                return Ok(messages);
+            }
+        }
+    }
+}
