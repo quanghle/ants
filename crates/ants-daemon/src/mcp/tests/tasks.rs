@@ -1,0 +1,131 @@
+//! The task tools against a keeper of the daemon's own on a throwaway bus: `task` creates, lists and shows tasks,
+//! `task_wait` parks the task in hand on the session's thread and `task_done` closes it once its wait fired, a thread
+//! holding no task has nothing to declare, `task_release` sends a task another ant asked for to the requester's lead,
+//! and an untrusted thread reads the tasks but changes none.
+
+use ants_proto::{
+    Assignee, DueReason, Requester, TaskChange, TaskDraft, TaskDue, TaskId, TaskOp, TaskOutcome, TaskRequest,
+    WaitOutcome,
+};
+use ants_test_support::NatsServer;
+
+use super::*;
+use crate::tasks::Stores;
+use crate::tasks::keeper::Asker;
+use crate::tasks::keeper::tests::bus_with_board;
+
+/// An MCP server for `ant` serving the task tools on `server`'s bus, with an asker of its own for the test, and the
+/// stores.
+async fn serving(home: &Path, ant: &str, server: &NatsServer) -> (Mcp, Asker, Stores) {
+    let (client, js) = bus_with_board(server).await;
+    let outbox: Outbox = Arc::new(|_| Box::pin(async { Ok(()) }));
+    let colony: Colony = Arc::new(|| Box::pin(async { Ok(Vec::new()) }));
+    let humans = Registry::new(ants_test_support::human());
+    let mcp = Mcp::start(user(ant), home, outbox, colony, Arc::<MemoryNotes>::default(), humans, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    mcp.with_tasks(TaskAccess::local(stores.clone(), client.clone(), js.clone(), None));
+    let asker = Asker::local(client, &js, None).await.unwrap();
+    (mcp, asker, stores)
+}
+
+fn applied(outcome: Option<TaskOutcome>) -> (TaskId, u64) {
+    match outcome {
+        Some(TaskOutcome::Applied { task, last }) => (task, last),
+        other => panic!("{other:?} rather than applied"),
+    }
+}
+
+/// `ant`'s live attempt at `task` on `thread`, started as its daemon would.
+async fn start_attempt(asker: &Asker, ant: &str, task: &TaskId, thread: &ThreadId) {
+    let started = TaskChange::AttemptStarted { ant: user(ant), thread: thread.clone(), machine: "m1".parse().unwrap() };
+    let request = TaskRequest::new(&Requester::Ant(user(ant)), TaskOp::Change { task: task.clone(), change: started });
+    applied(asker.ask(&request).await.unwrap());
+}
+
+async fn entry(stores: &Stores, holder: &str, task: &TaskId) -> Option<TaskDue> {
+    stores.due(&user(holder)).await.unwrap().into_iter().find(|d| d.task == *task)
+}
+
+#[tokio::test]
+async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
+    let Some(server) = NatsServer::start() else { return };
+    let home = home("tasks-hand");
+    let (mcp, asker, stores) = serving(&home, "dev-a", &server).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+
+    let args = serde_json::json!({"action": "create", "board": "sq", "title": "Parse dates", "assignee": "me"});
+    let (ok, text) = call(&client, "task", args).await;
+    assert!(ok && text.starts_with("Created task sq-") && text.ends_with(", assigned to dev-a."), "{text}");
+    let task: TaskId = text["Created task ".len()..text.find(',').unwrap()].parse().unwrap();
+    let (ok, text) = call(&client, "task", serde_json::json!({"action": "list"})).await;
+    assert!(ok && text.contains(&format!("- {task} (priority 2): ready")) && text.contains("- sq: Squid"), "{text}");
+
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "done"})).await;
+    assert!(!ok && text.starts_with("no task is in hand on this thread"), "{text}");
+
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let pr = "https://forge.example/pr/7";
+    let args = serde_json::json!({"kind": "pull_request", "on": pr, "deadline": "2h"});
+    let (ok, text) = call(&client, "task_wait", args).await;
+    assert!(ok && text.starts_with(&format!("Task {task} is parked, waiting on pull request {pr} until")), "{text}");
+    let parked = entry(&stores, "dev-a", &task).await.unwrap();
+    assert_eq!(parked.reason, DueReason::Parked);
+
+    let fired = TaskChange::WaitFired { outcome: WaitOutcome::Fired };
+    let mut request =
+        TaskRequest::new(&Requester::Ant(user("dev-a")), TaskOp::Change { task: task.clone(), change: fired });
+    request.fence = parked.fence;
+    applied(asker.ask(&request).await.unwrap());
+    assert_eq!(entry(&stores, "dev-a", &task).await.unwrap().reason, DueReason::WaitFired);
+
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "merged as #7"})).await;
+    assert_eq!((ok, text), (true, format!("Task {task} is closed as done; its attempt has ended.")));
+    assert!(entry(&stores, "dev-a", &task).await.is_none(), "nothing held or due");
+    let (ok, text) = call(&client, "task", serde_json::json!({"action": "show", "task": task.to_string()})).await;
+    assert!(ok && text.contains("reason: merged as #7") && text.contains("closed done: merged as #7"), "{text}");
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "again", "task": task.to_string()})).await;
+    assert!(!ok && text.starts_with(&format!("dev-a holds no live attempt at task {task}")), "{text}");
+}
+
+#[tokio::test]
+async fn a_task_another_ant_asked_for_is_released_to_its_lead() {
+    let Some(server) = NatsServer::start() else { return };
+    let home = home("tasks-release");
+    let (mcp, asker, stores) = serving(&home, "dev-c", &server).await;
+    let mut draft = TaskDraft::new("Review the parser", 2);
+    draft.assignee = Some(Assignee::Ant { ant: user("dev-c") });
+    let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
+    let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
+    let current = Envelope::new(ants_test_support::human(), user("dev-c"), "go");
+    let _turn = mcp.begin(&current);
+    start_attempt(&asker, "dev-c", &task, &current.thread_id).await;
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+
+    let (ok, text) = call(&client, "task_release", serde_json::json!({"reason": "no time this week"})).await;
+    assert_eq!((ok, text), (true, format!("Task {task} is released to dev-a; its attempt has ended.")));
+    assert!(entry(&stores, "dev-c", &task).await.is_none());
+    assert_eq!(entry(&stores, "dev-a", &task).await.unwrap().reason, DueReason::Ready, "due to dev-b's lead");
+}
+
+#[tokio::test]
+async fn an_untrusted_thread_reads_the_tasks_and_changes_none() {
+    let Some(server) = NatsServer::start() else { return };
+    let home = home("tasks-untrusted");
+    let (mcp, _asker, _stores) = serving(&home, "dev-a", &server).await;
+    let hooked = Envelope::new(user("github"), user("dev-a"), "go").from_webhook();
+    let _turn = mcp.begin(&hooked);
+    let (url, token) = http_server(&mcp, &hooked.thread_id);
+    let client = http_client(&url, &token).await;
+
+    let (ok, text) = call(&client, "task", serde_json::json!({"action": "list", "board": "sq"})).await;
+    assert_eq!((ok, text.as_str()), (true, "Board sq has no open task."));
+    let args = serde_json::json!({"action": "create", "board": "sq", "title": "Injected"});
+    let (ok, text) = call(&client, "task", args).await;
+    assert!(!ok && text.starts_with("this thread is untrusted"), "{text}");
+    let (ok, text) = call(&client, "task_release", serde_json::json!({"reason": "?"})).await;
+    assert!(!ok && text.starts_with("this thread is untrusted"), "{text}");
+}

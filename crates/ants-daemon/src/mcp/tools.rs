@@ -53,6 +53,9 @@ impl Tools {
             tool_router.merge(Self::saving_router());
             tool_router.merge(Self::ratings_router());
         }
+        if hub.tasks.get().is_some() {
+            tool_router.merge(Self::tasks_router());
+        }
         Self { hub, caller, tool_router }
     }
 
@@ -103,7 +106,8 @@ pub fn own_names() -> &'static HashSet<String> {
             + Tools::trails_router()
             + Tools::tips_router()
             + Tools::saving_router()
-            + Tools::ratings_router();
+            + Tools::ratings_router()
+            + Tools::tasks_router();
         all.list_all().into_iter().map(|tool| tool.name.into_owned()).collect()
     });
     &NAMES
@@ -230,6 +234,14 @@ fn instructions(ant: &UserId, hub: &Hub, assisting: Option<&UserId>, provider: O
              (remove_trail) only the trails it saved. Before trail-shaped work, find_trails finds the saved trails \
              for the task, ranked by their ratings; after a run ends, rate_trail rates it for the ants choosing \
              trails after.",
+        );
+    }
+    if hub.tasks.get().is_some() {
+        text.push_str(
+            " task reads and changes the task board, the tasks assigned to ants, teams and humans that the daemons \
+             start: list, show, create, assign, note, and why one is not ready. A turn on a thread holding a task \
+             ends by declaring where it stands: task_done, task_wait on something named until a deadline, or \
+             task_release with the reason.",
         );
     }
     if hub.requester.get().is_some() {

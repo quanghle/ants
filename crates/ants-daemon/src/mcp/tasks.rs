@@ -1,0 +1,799 @@
+//! The task tools: `task` lists, shows, creates, assigns, notes and explains the tasks of the boards
+//! ([`ants_proto::Task`]), and `task_wait`, `task_done` and `task_release` declare where the task in hand stands, the
+//! three ways a turn on a thread holding a task ends (requirement ants-r0ilb.11, [`TURN_END_RULE`]). Each change is a
+//! [`TaskRequest`] asked of the keeper as the ant ([`Asker`]), which decides who may make it; a refusal, or no keeper
+//! answering, reaches the model as a sentence saying what to do next ([`refused`]). Writes are refused on an untrusted
+//! thread, as the other tools refuse theirs.
+//!
+//! The task in hand is the one whose live attempt works on the calling session's thread, as the queue tells
+//! ([`Stores::due`]): its entry names the attempt's fence, which the declaration names. A declaration may name another
+//! task the ant holds, parked or running on another thread, by its id: the fence is then that task's entry's.
+//!
+//! [`TURN_END_RULE`]: crate::tasks::note::TURN_END_RULE
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use ants_client::tasks::TaskHistory;
+use ants_proto::{
+    Assignee, BoardPrefix, DepKind, Dependency, DueReason, NotReady, Requester, Resolution, Rights, TASKADM_WAIT, Task,
+    TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRefusal, TaskRequest,
+    TaskSet, ThreadId, UserId, WaitKind, WaitSpec,
+};
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::CallToolResult;
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, schemars, tool, tool_router};
+use serde::Deserialize;
+
+use super::Hub;
+use super::tools::{Tools, text};
+use crate::tasks::Stores;
+use crate::tasks::keeper::Asker;
+
+/// How many tasks `task list` shows of a board.
+const MAX_LISTED: usize = 50;
+/// How many of a task's latest events `task show` shows.
+const MAX_EVENTS: usize = 10;
+/// How long a wait lasts when `task_wait` names no deadline.
+const DEFAULT_WAIT: chrono::TimeDelta = chrono::TimeDelta::hours(24);
+/// Why a change of the tasks is refused on an untrusted thread.
+// TODO(ants-rb3tm.12): a task created on an untrusted thread goes to the lead's triage rather than being refused.
+const UNTRUSTED: &str = "this thread is untrusted: a webhook or schedule started it, or the trail run whose step it \
+                         answers; tasks are changed only from trusted threads, and read from any";
+
+/// Where the task tools read the tasks and ask for their changes: the keeper in `ants signer` for a daemon with
+/// credentials, else a keeper of the daemon's own, opened at the first change asked ([`Asker::local`]).
+#[derive(Clone)]
+pub struct TaskAccess {
+    stores: Stores,
+    asking: Asking,
+}
+
+#[derive(Clone)]
+enum Asking {
+    Signer(Asker),
+    Local(Arc<Local>),
+}
+
+/// A keeper of the daemon's own, opened at the first change asked.
+struct Local {
+    client: async_nats::Client,
+    js: async_nats::jetstream::Context,
+    js_domain: Option<ants_proto::JsDomain>,
+    asker: tokio::sync::OnceCell<Asker>,
+}
+
+impl TaskAccess {
+    /// Reading `stores` and asking `ants signer` on `client`.
+    pub fn signer(stores: Stores, client: async_nats::Client) -> Self {
+        Self { stores, asking: Asking::Signer(Asker::signer(client)) }
+    }
+
+    /// Reading `stores` and keeping the log of `js` itself, as a daemon without credentials does.
+    // TODO(ants-rb3tm.6): one local keeper for the dispatcher and the tools of a daemon.
+    pub fn local(
+        stores: Stores,
+        client: async_nats::Client,
+        js: async_nats::jetstream::Context,
+        js_domain: Option<ants_proto::JsDomain>,
+    ) -> Self {
+        let asker = tokio::sync::OnceCell::new();
+        Self { stores, asking: Asking::Local(Arc::new(Local { client, js, js_domain, asker })) }
+    }
+
+    /// The keeper's answer to `request`, None when none answered within [`TASKADM_WAIT`].
+    async fn ask(&self, request: &TaskRequest) -> Result<Option<TaskOutcome>> {
+        let asker = match &self.asking {
+            Asking::Signer(asker) => asker,
+            Asking::Local(local) => {
+                let Local { client, js, js_domain, asker } = &**local;
+                asker.get_or_try_init(|| Asker::local(client.clone(), js, js_domain.as_ref())).await?
+            }
+        };
+        asker.ask(request).await
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TaskArgs {
+    /// `list` (without `board`, what this ant holds and what is due to it, and the boards; with `board`, its tasks),
+    /// `show` a task with its latest events, `create` one, `assign` one, `note` on one, or `why` one is not ready.
+    action: String,
+    /// The task, such as `sq-1rm.2`: for show, assign, note and why.
+    #[serde(default)]
+    task: Option<String>,
+    /// The board, by its prefix such as `sq`: for list, and for create without `parent`.
+    #[serde(default)]
+    board: Option<String>,
+    /// list: also the closed tasks.
+    #[serde(default)]
+    all: bool,
+    /// create: one line.
+    #[serde(default)]
+    title: Option<String>,
+    /// create: what the work is.
+    #[serde(default)]
+    body: Option<String>,
+    /// create: what must hold for the task to be done.
+    #[serde(default)]
+    acceptance: Option<String>,
+    /// create: `task` (the default), `bug`, `review`, `decision` or `epic`.
+    #[serde(default)]
+    kind: Option<String>,
+    /// create: 0 (the highest) to 4; 2 by default.
+    #[serde(default)]
+    priority: Option<u8>,
+    /// create: the area of work, which the capabilities of the ants pulling it from a pool name.
+    #[serde(default)]
+    area: Option<String>,
+    /// create and assign: an ant, a team or a human by name (`me` for this ant; `ant:`, `team:` or `human:` say
+    /// which). Omitted, a new task is unassigned and an assigned one goes back to its board's pool.
+    #[serde(default)]
+    assignee: Option<String>,
+    /// create: the task the new one is a child of, on its board.
+    #[serde(default)]
+    parent: Option<String>,
+    /// create: the tasks that block the new one until they close.
+    #[serde(default)]
+    blocked_by: Vec<String>,
+    /// create: the task whose work turned the new one up.
+    #[serde(default)]
+    discovered_from: Option<String>,
+    /// note: the note, kept in the task's log.
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TaskWait {
+    /// What the task waits on: `task` (another task closing), `pull_request`, `ci_run`, `command` (a background
+    /// command of this session exiting), `person` (an ant or a human answering) or `time`.
+    kind: String,
+    /// What it waits on: a task's id, a pull request's URL, a CI run's or a command's name, a person's name; none for
+    /// a time.
+    #[serde(default)]
+    on: Option<String>,
+    /// When the wait gives up and the task is this ant's again: a duration from now (`90m`, `2h`, `3d`) or an RFC
+    /// 3339 time; 24h by default. A wait on a time fires then, and needs it.
+    #[serde(default)]
+    deadline: Option<String>,
+    /// The task, when not the one this thread holds: one this ant holds on another thread.
+    #[serde(default)]
+    task: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TaskDone {
+    /// Why the task is done, or why it failed: what was done, and where (a branch, a pull request).
+    reason: String,
+    /// `done` (the default) or `failed`.
+    #[serde(default)]
+    resolution: Option<String>,
+    /// The task, when not the one this thread holds: one this ant holds on another thread.
+    #[serde(default)]
+    task: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TaskRelease {
+    /// Why this ant leaves the task: what stands in the way, and what was done so far.
+    reason: String,
+    /// Whom to release it to: by default the requester's lead for a task another ant asked of this one, else none,
+    /// back to the board's pool.
+    #[serde(default)]
+    to: Option<String>,
+    /// The task, when not the one this thread holds: one this ant holds on another thread.
+    #[serde(default)]
+    task: Option<String>,
+}
+
+/// A task's id as the tools take it.
+fn task_id(id: &str) -> Result<TaskId, String> {
+    id.trim().parse().map_err(|e| format!("{e}"))
+}
+
+/// A value named by its wire name, such as a task's kind or a wait's.
+fn named<T: serde::de::DeserializeOwned>(what: &str, value: &str, names: &str) -> Result<T, String> {
+    serde_json::from_value(serde_json::Value::String(value.trim().to_owned()))
+        .map_err(|_| format!("{value}: a {what} is {names}"))
+}
+
+/// A time as the tools take it: a duration from `now`, or an RFC 3339 time.
+fn time(text: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+    let text = text.trim();
+    if let Ok(duration) = ants_proto::duration::parse(text) {
+        return chrono::TimeDelta::from_std(duration).map(|d| now + d).map_err(|e| format!("{text}: {e}"));
+    }
+    DateTime::parse_from_rfc3339(text)
+        .map(|t| t.with_timezone(&Utc))
+        .map_err(|_| format!("{text}: give a duration from now, such as 2h or 3d, or an RFC 3339 time"))
+}
+
+impl Hub {
+    fn task_access(&self) -> Result<&TaskAccess, String> {
+        self.tasks.get().ok_or_else(|| "this daemon serves no task board".to_owned())
+    }
+
+    /// Refuse a change of the tasks from `thread` unless it handles a message and is trusted.
+    async fn may_write(&self, thread: &ThreadId) -> Result<(), String> {
+        let current = self
+            .handling(thread)
+            .ok_or("no message is being handled on this thread; tasks are changed only while one is")?;
+        if !self.trusted(thread, &current).await? {
+            return Err(UNTRUSTED.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Ask the keeper for `op` as the ant from `thread`, under the attempt of `fence` if given: the task changed, or
+    /// a sentence saying why not and what to do.
+    async fn ask_task(&self, thread: &ThreadId, op: TaskOp, fence: Option<u64>) -> Result<TaskId, String> {
+        let access = self.task_access()?;
+        let subject = match &op {
+            TaskOp::Create { .. } => None,
+            TaskOp::Change { task, .. } => Some(task.clone()),
+        };
+        let mut request = TaskRequest::new(&Requester::Ant(self.ant.clone()), op);
+        request.fence = fence;
+        request.thread_id = Some(thread.clone());
+        let outcome = access.ask(&request).await.map_err(|e| format!("the change was not asked: {e:#}"))?;
+        match outcome {
+            Some(TaskOutcome::Applied { task, .. }) => Ok(task),
+            Some(TaskOutcome::Changed { task }) => {
+                Err(format!("task {task} changed meanwhile, so nothing changed: `task show {task}`, then call again"))
+            }
+            Some(TaskOutcome::Refused { refusal }) => Err(refused(&refusal, fence.is_some())),
+            None => Err(silent(subject.as_ref())),
+        }
+    }
+
+    /// Whom `name` names: `me` this ant; `ant:`, `team:` or `human:` say which; else a human of the bus, a team of
+    /// the directory, or an ant.
+    async fn assignee(&self, name: &str) -> Result<Assignee, String> {
+        let user = |name: &str| -> Result<UserId, String> {
+            name.trim().trim_start_matches('@').parse().map_err(|e| format!("{e}"))
+        };
+        let name = name.trim();
+        if name == "me" {
+            return Ok(Assignee::Ant { ant: self.ant.clone() });
+        }
+        match name.split_once(':') {
+            Some(("ant", ant)) => return Ok(Assignee::Ant { ant: user(ant)? }),
+            Some(("team", team)) => return Ok(Assignee::Team { team: user(team)? }),
+            Some(("human", human)) => return Ok(Assignee::Human { human: user(human)? }),
+            Some((kind, _)) => return Err(format!("{kind}: name an ant:, team: or human:")),
+            None => {}
+        }
+        let id = user(name)?;
+        if id == self.ant {
+            return Ok(Assignee::Ant { ant: id });
+        }
+        if self.humans.is_human(&id) {
+            return Ok(Assignee::Human { human: id });
+        }
+        let directory = crate::teams::read_quickly(&self.task_access()?.stores.teams).await;
+        if directory.is_some_and(|d| d.is_team(&id)) {
+            return Ok(Assignee::Team { team: id });
+        }
+        Ok(Assignee::Ant { ant: id })
+    }
+
+    /// The entry of the task the ant holds that a declaration acts on: `task` when named, else the one whose live
+    /// attempt works on `thread`.
+    async fn in_hand(&self, thread: &ThreadId, task: Option<&str>) -> Result<TaskDue, String> {
+        let access = self.task_access()?;
+        let due = access.stores.due(&self.ant).await.map_err(|e| format!("cannot read this ant's tasks: {e:#}"))?;
+        let held = |d: &&TaskDue| d.fence.is_some();
+        match task {
+            Some(id) => {
+                let id = task_id(id)?;
+                due.iter().filter(held).find(|d| d.task == id).cloned().ok_or_else(|| {
+                    format!(
+                        "{} holds no live attempt at task {id}, so there is nothing to declare for it: `task list` \
+                         lists what this ant holds",
+                        self.ant
+                    )
+                })
+            }
+            None => due.iter().filter(held).find(|d| d.thread.as_ref() == Some(thread)).cloned().ok_or_else(|| {
+                "no task is in hand on this thread: no live attempt of this ant works here, so there is nothing to \
+                 declare; `task` names one this ant holds on another thread (`task list` lists them)"
+                    .to_owned()
+            }),
+        }
+    }
+
+    /// What `task` does: `action` read or changed.
+    async fn task(&self, thread: &ThreadId, args: TaskArgs) -> Result<String, String> {
+        let access = self.task_access()?;
+        let action = args.action.trim().to_owned();
+        let needed = || args.task.as_deref().ok_or(format!("{action} names the task (`task`)")).and_then(task_id);
+        match action.as_str() {
+            "list" => match args.board.as_deref() {
+                None => self.held_and_due(access).await,
+                Some(board) => {
+                    let board: BoardPrefix = board.trim().parse().map_err(|e| format!("{e}"))?;
+                    list_board(access, &board, args.all).await
+                }
+            },
+            "show" => {
+                let id = needed()?;
+                let history = read_task(access, &id).await?;
+                Ok(show(&history))
+            }
+            "why" => {
+                let id = needed()?;
+                why(access, &id).await
+            }
+            "create" => {
+                self.may_write(thread).await?;
+                self.create(thread, args).await
+            }
+            "assign" => {
+                let id = needed()?;
+                self.may_write(thread).await?;
+                let to = match args.assignee.as_deref() {
+                    Some(name) => Some(self.assignee(name).await?),
+                    None => None,
+                };
+                let change = TaskChange::Assigned { to: to.clone() };
+                let task = self.ask_task(thread, TaskOp::Change { task: id, change }, None).await?;
+                Ok(match to {
+                    Some(to) => format!("Task {task} is assigned to {to}."),
+                    None => format!("Task {task} is assigned to none: it is back in its board's pool."),
+                })
+            }
+            "note" => {
+                let id = needed()?;
+                let note = args.note.filter(|n| !n.trim().is_empty()).ok_or("note takes the note (`note`)")?;
+                self.may_write(thread).await?;
+                let task = self.ask_task(thread, TaskOp::Change { task: id, change: TaskChange::Noted { note } }, None);
+                Ok(format!("Noted on task {}.", task.await?))
+            }
+            other => Err(format!("{other}: the action is list, show, create, assign, note or why")),
+        }
+    }
+
+    /// `task create`.
+    async fn create(&self, thread: &ThreadId, args: TaskArgs) -> Result<String, String> {
+        let title = args.title.filter(|t| !t.trim().is_empty()).ok_or("create takes a title (`title`)")?;
+        let parent = args.parent.as_deref().map(task_id).transpose()?;
+        let board: BoardPrefix = match (args.board.as_deref(), &parent) {
+            (Some(board), Some(parent)) if board.trim() != parent.board().as_str() => {
+                return Err(format!("the parent {parent} is on board {}, not {}", parent.board(), board.trim()));
+            }
+            (_, Some(parent)) => parent.board(),
+            (Some(board), None) => board.trim().parse().map_err(|e| format!("{e}"))?,
+            (None, None) => return Err("create names the board (`board`) or the parent (`parent`)".to_owned()),
+        };
+        let mut draft = TaskDraft::new(title, args.priority.unwrap_or(2));
+        draft.body = args.body.unwrap_or_default();
+        draft.acceptance = args.acceptance.unwrap_or_default();
+        if let Some(kind) = &args.kind {
+            draft.kind = named::<TaskKind>("kind", kind, "task, bug, review, decision or epic")?;
+        }
+        draft.area = args.area.filter(|a| !a.trim().is_empty());
+        if let Some(name) = &args.assignee {
+            draft.assignee = Some(self.assignee(name).await?);
+        }
+        for blocker in &args.blocked_by {
+            draft.deps.push(Dependency { kind: DepKind::Blocks, on: task_id(blocker)? });
+        }
+        if let Some(from) = &args.discovered_from {
+            draft.deps.push(Dependency { kind: DepKind::DiscoveredFrom, on: task_id(from)? });
+        }
+        draft.origin = Some(thread.clone());
+        let assignee = draft.assignee.clone();
+        let op = TaskOp::Create { board: board.clone(), parent, draft };
+        let task = self.ask_task(thread, op, None).await?;
+        Ok(match assignee {
+            Some(to) => format!("Created task {task}, assigned to {to}."),
+            None => format!("Created task {task}, unassigned: in the pool of board {board}'s team."),
+        })
+    }
+
+    /// `task list` without a board: what the ant holds and what is due to it, then the boards.
+    async fn held_and_due(&self, access: &TaskAccess) -> Result<String, String> {
+        let due = access.stores.due(&self.ant).await.map_err(|e| format!("cannot read this ant's tasks: {e:#}"))?;
+        let boards = access.stores.boards().await.map_err(|e| format!("cannot read the boards: {e:#}"))?;
+        let mut text = if due.is_empty() {
+            format!("{} holds no task, and none is due to it.", self.ant)
+        } else {
+            let mut text = format!("{} holds, or has due:", self.ant);
+            for entry in &due {
+                let _ = write!(text, "\n- {}", queued(entry));
+            }
+            text
+        };
+        if boards.is_empty() {
+            text.push_str("\nNo board is on the bus; a human makes one with `ants board create`.");
+        } else {
+            text.push_str("\nBoards (`task list` with `board` lists one's tasks):");
+            for board in &boards {
+                let _ = write!(text, "\n- {}: {} (team {})", board.prefix, board.title, board.team);
+            }
+        }
+        Ok(text)
+    }
+
+    /// `task_wait`.
+    async fn task_wait(&self, thread: &ThreadId, args: TaskWait) -> Result<String, String> {
+        let kind: WaitKind = named("wait", &args.kind, "task, pull_request, ci_run, command, person or time")?;
+        let now = Utc::now();
+        let deadline = match (args.deadline.as_deref(), kind) {
+            (Some(deadline), _) => time(deadline, now)?,
+            (None, WaitKind::Time) => return Err("a wait on a time names it (`deadline`)".to_owned()),
+            (None, _) => now + DEFAULT_WAIT,
+        };
+        let on = args.on.map(|on| on.trim().to_owned()).filter(|on| !on.is_empty());
+        let wait = WaitSpec { kind, on, deadline };
+        self.may_write(thread).await?;
+        let held = self.in_hand(thread, args.task.as_deref()).await?;
+        let shown = waited(&wait);
+        let change = TaskChange::WaitSet { wait };
+        let task = self.ask_task(thread, TaskOp::Change { task: held.task, change }, held.fence).await?;
+        Ok(format!("Task {task} is parked, waiting on {shown}; it holds no slot of this ant meanwhile."))
+    }
+
+    /// `task_done`.
+    async fn task_done(&self, thread: &ThreadId, args: TaskDone) -> Result<String, String> {
+        let resolution = match args.resolution.as_deref() {
+            Some(resolution) => named::<Resolution>("resolution", resolution, "done or failed")?,
+            None => Resolution::Done,
+        };
+        self.may_write(thread).await?;
+        let held = self.in_hand(thread, args.task.as_deref()).await?;
+        let change = TaskChange::Closed { resolution, reason: args.reason };
+        let task = self.ask_task(thread, TaskOp::Change { task: held.task, change }, held.fence).await?;
+        Ok(format!("Task {task} is closed as {}; its attempt has ended.", resolution.as_str()))
+    }
+
+    /// `task_release`: to `to`, else where [`Rights::release_target`] sends it, read from the task, its board and
+    /// the team directory.
+    async fn task_release(&self, thread: &ThreadId, args: TaskRelease) -> Result<String, String> {
+        self.may_write(thread).await?;
+        let held = self.in_hand(thread, args.task.as_deref()).await?;
+        let to = match args.to.as_deref() {
+            Some(name) => Some(self.assignee(name).await?),
+            None => self.release_target(&held.task).await,
+        };
+        let change = TaskChange::Released { reason: args.reason, to: to.clone() };
+        let task = self.ask_task(thread, TaskOp::Change { task: held.task, change }, held.fence).await?;
+        Ok(match to {
+            Some(to) => format!("Task {task} is released to {to}; its attempt has ended."),
+            None => format!("Task {task} is released to none, back to its board's pool; its attempt has ended."),
+        })
+    }
+
+    /// Where the ant releases `task` by default ([`Rights::release_target`]); none when the task, its board or the
+    /// directory cannot be read, the keeper then refusing a release it does not allow.
+    async fn release_target(&self, id: &TaskId) -> Option<Assignee> {
+        let stores = &self.task_access().ok()?.stores;
+        let task = stores.task(id).await.ok()??.task;
+        let board = stores.board(&id.board()).await.ok()??;
+        let directory = crate::teams::read_quickly(&stores.teams).await.unwrap_or_default();
+        Rights { board: &board, directory: &directory }.release_target(&task, &self.ant)
+    }
+}
+
+/// Task `id` with its history, or why it cannot be read.
+async fn read_task(access: &TaskAccess, id: &TaskId) -> Result<TaskHistory, String> {
+    match access.stores.task(id).await {
+        Ok(Some(history)) => Ok(history),
+        Ok(None) => Err(format!("there is no task {id}: `task list` with its board lists them")),
+        Err(e) => Err(format!("cannot read task {id}: {e:#}")),
+    }
+}
+
+/// `task list` of `board`: its open tasks, all with `all`, in id order.
+async fn list_board(access: &TaskAccess, board: &BoardPrefix, all: bool) -> Result<String, String> {
+    let read = access.stores.board_tasks(board).await.map_err(|e| format!("cannot read board {board}: {e:#}"))?;
+    if read.tasks.is_empty() && access.stores.board(board).await.ok().flatten().is_none() {
+        return Err(format!("there is no board {board}: `task list` without a board lists them"));
+    }
+    let set = TaskSet::new(read.tasks.iter().map(|s| s.task.clone()));
+    let now = Utc::now();
+    let mut shown: Vec<&Task> = set.tasks().filter(|t| all || !t.state.is_closed()).collect();
+    shown.sort_by(|a, b| a.id.cmp(&b.id));
+    if shown.is_empty() {
+        return Ok(format!("Board {board} has no {}task.", if all { "" } else { "open " }));
+    }
+    let mut text = format!("Board {board}, {} {}tasks:", shown.len(), if all { "" } else { "open " });
+    for task in shown.iter().take(MAX_LISTED) {
+        let status = match task.state {
+            ants_proto::TaskState::Open if set.is_ready(task, now) => "ready",
+            ants_proto::TaskState::Open => "blocked",
+            state => state.as_str(),
+        };
+        let assignee = task.assignee.as_ref().map_or_else(|| "unassigned".to_owned(), ToString::to_string);
+        let _ = write!(text, "\n- {} [{status}] P{} {assignee}: {}", task.id, task.priority, task.title);
+    }
+    if shown.len() > MAX_LISTED {
+        let _ = write!(text, "\n- and {} more", shown.len() - MAX_LISTED);
+    }
+    for unreadable in &read.unreadable {
+        let _ = write!(text, "\n- unreadable: {unreadable}");
+    }
+    Ok(text)
+}
+
+/// `task why`: every reason task `id` is not ready, its blockers read on whichever board they are.
+async fn why(access: &TaskAccess, id: &TaskId) -> Result<String, String> {
+    let history = read_task(access, id).await?;
+    let board = access.stores.board_tasks(&id.board()).await.map_err(|e| format!("cannot read its board: {e:#}"))?;
+    let mut set = TaskSet::new(board.tasks.into_iter().map(|s| s.task));
+    for blocker in history.task.blockers().filter(|b| b.board() != id.board()) {
+        if let Ok(Some(other)) = access.stores.task(blocker).await {
+            set.insert(other.task);
+        }
+    }
+    let reasons: Vec<NotReady> = set.why(&history.task, Utc::now());
+    if reasons.is_empty() {
+        return Ok(format!("Task {id} is ready."));
+    }
+    let lines: Vec<String> = reasons.iter().map(|r| format!("- {r}")).collect();
+    Ok(format!("Task {id} is not ready:\n{}", lines.join("\n")))
+}
+
+/// A task with its latest events, as `task show` shows it.
+fn show(history: &TaskHistory) -> String {
+    let task = &history.task;
+    let mut text = format!("Task {}: {}\n", task.id, task.title);
+    let assignee = task.assignee.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string);
+    let _ = writeln!(
+        text,
+        "{} {}, priority {}, assigned to {assignee}, created by {}",
+        task.state.as_str(),
+        task.kind.as_str(),
+        task.priority,
+        task.created_by
+    );
+    if let Some(area) = &task.area {
+        let _ = writeln!(text, "area: {area}");
+    }
+    if let Some(reason) = &task.reason {
+        let _ = writeln!(text, "reason: {reason}");
+    }
+    if let Some(until) = task.defer_until {
+        let _ = writeln!(text, "deferred until {}", until.to_rfc3339());
+    }
+    for dep in &task.deps {
+        let _ = writeln!(text, "{}: {}", dep.kind.as_str(), dep.on);
+    }
+    for link in &task.links {
+        let _ = writeln!(text, "link: {}", serde_json::to_string(link).unwrap_or_default());
+    }
+    if let Some(attempt) = &task.attempt {
+        let ended = attempt.ended.as_ref().map_or_else(|| "live".to_owned(), |e| format!("ended {}", e.end.as_str()));
+        let _ = writeln!(
+            text,
+            "attempt {} of {}: {} on thread {}, {ended}",
+            task.attempts, attempt.ant, attempt.machine, attempt.thread
+        );
+        if let Some(branch) = &attempt.branch {
+            let unpushed = if branch.unpushed { ", with commits not pushed" } else { "" };
+            let _ = writeln!(text, "branch: {}{unpushed}", branch.name);
+        }
+    }
+    if let Some(wait) = &task.wait {
+        let spec = WaitSpec { kind: wait.kind, on: wait.on.clone(), deadline: wait.deadline };
+        let state =
+            wait.fired.as_ref().map_or_else(|| "armed".to_owned(), |f| format!("{:?}", f.outcome).to_lowercase());
+        let _ = writeln!(text, "wait: {} ({state})", waited(&spec));
+    }
+    if !task.body.is_empty() {
+        let _ = writeln!(text, "\n{}", task.body);
+    }
+    if !task.acceptance.is_empty() {
+        let _ = writeln!(text, "\nAcceptance: {}", task.acceptance);
+    }
+    let skipped = history.events.len().saturating_sub(MAX_EVENTS);
+    text.push_str(if skipped > 0 { "\nLatest events:" } else { "\nEvents:" });
+    for (_, event) in &history.events[skipped..] {
+        let _ = write!(text, "\n- {}", event_line(event));
+    }
+    text
+}
+
+/// One event of a task's log, as `task show` lists it.
+fn event_line(event: &TaskEvent) -> String {
+    let at = event.at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let detail = match &event.change {
+        TaskChange::Assigned { to: Some(to) } => format!(" to {to}"),
+        TaskChange::Assigned { to: None } | TaskChange::Released { to: None, .. } => " to none".to_owned(),
+        TaskChange::AttemptStarted { thread, .. } => format!(" on thread {thread}"),
+        TaskChange::WaitSet { wait } => format!(": {}", waited(wait)),
+        TaskChange::Noted { note } => format!(": {note}"),
+        TaskChange::Closed { resolution, reason } => format!(" {}: {reason}", resolution.as_str()),
+        TaskChange::Released { reason, to: Some(to) } => format!(" to {to}: {reason}"),
+        TaskChange::Stalled { reason } => format!(": {reason}"),
+        _ => String::new(),
+    };
+    format!("{at} {} {}{detail}", event.by, event.change.name())
+}
+
+/// An entry of the ant's queue, as `task list` lists it.
+fn queued(entry: &TaskDue) -> String {
+    let on = entry.thread.as_ref().map_or_default(|t| format!(" on thread {t}"));
+    let state = match entry.reason {
+        DueReason::Ready => "ready".to_owned(),
+        DueReason::Pool => "ready in a pool".to_owned(),
+        DueReason::Running => format!("being built{on}"),
+        DueReason::Parked => {
+            let wait = entry.wait.as_ref().map_or_else(|| "something".to_owned(), waited);
+            format!("parked{on}, waiting on {wait}")
+        }
+        DueReason::WaitFired => format!("its wait is over{on}"),
+    };
+    format!("{} (priority {}): {state}", entry.task, entry.priority)
+}
+
+/// What a wait waits on, and until when.
+fn waited(wait: &WaitSpec) -> String {
+    let until = wait.deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    match &wait.on {
+        Some(on) => format!("{} {on} until {until}", wait.kind.as_str().replace('_', " ")),
+        None => format!("the time {until}"),
+    }
+}
+
+/// `refusal`, the keeper's answer to a change asked under an attempt when `declared`, as a sentence saying what to do.
+fn refused(refusal: &TaskRefusal, declared: bool) -> String {
+    match refusal {
+        TaskRefusal::Stale { task, .. } | TaskRefusal::NoLiveAttempt { task } if declared => format!(
+            "the attempt at task {task} this call acted under has ended meanwhile (lost, or the task closed, \
+             released or stalled elsewhere), so nothing was declared, and there is nothing to retry: `task show \
+             {task}` shows where the task stands"
+        ),
+        TaskRefusal::NoSuchTask { .. } => format!("{refusal}: `task list` with its board lists the tasks"),
+        TaskRefusal::NoSuchBoard { .. } => format!("{refusal}: `task list` without a board lists the boards"),
+        TaskRefusal::TaskExists { task } => format!("{refusal}: `task show {task}` shows it"),
+        TaskRefusal::NotAllowed { .. } => format!(
+            "{refusal}: a human, or the lead of the board's team or of a team above it, makes that change; ask the \
+             lead with send_message or ask_ant"
+        ),
+        TaskRefusal::WrongState { task, .. } => format!("{refusal}; `task show {task}` shows where it stands"),
+        TaskRefusal::Cycle { .. } => format!("{refusal}: leave out a dependency that closes it"),
+        TaskRefusal::LiveAttempt { task, .. } => format!("{refusal}: `task show {task}` shows whose"),
+        TaskRefusal::NoLiveAttempt { task } | TaskRefusal::Stale { task, .. } => {
+            format!("{refusal}: `task show {task}` shows where it stands")
+        }
+        TaskRefusal::NotReady { task, .. } => format!("{refusal}: `task why {task}` lists what holds it"),
+        TaskRefusal::NoLog => format!("{refusal}; until a human does, the board cannot be used"),
+        TaskRefusal::Unreadable { .. } => format!("{refusal}: a human repairs it; tell the thread's owner"),
+        TaskRefusal::Busy { .. } => refusal.to_string(),
+        TaskRefusal::Expired => "the request expired before the keeper took it: the clocks of this machine and of the \
+                                 one running `ants signer` disagree; tell the thread's owner"
+            .to_owned(),
+        TaskRefusal::Invalid { .. } => format!("{refusal}; correct it and call again"),
+    }
+}
+
+/// What a change of `task` (none for a creation) left unanswered within [`TASKADM_WAIT`] tells.
+fn silent(task: Option<&TaskId>) -> String {
+    let check = task.map_or_else(
+        || "`task list` with the board tells whether it was".to_owned(),
+        |task| format!("`task show {task}` tells whether it was"),
+    );
+    format!(
+        "no keeper answered within {}s (the keeper runs in `ants signer`), so the change may not have been made: \
+         {check}; while none answers, tell the thread's owner",
+        TASKADM_WAIT.as_secs()
+    )
+}
+
+#[tool_router(router = tasks_router, vis = "pub(super)")]
+impl Tools {
+    #[tool(description = "The task board: tasks of a project's board, assigned to ants, teams or humans and started \
+        by the daemons. `action` is `list` (without `board`, what this ant holds and what is due to it, and the \
+        boards; with `board`, its open tasks, `all` for the closed too), `show` (a task, its attempt, wait and latest \
+        events), `why` (every reason a task is not ready), `create` (on `board`, or as a child of `parent`: `title`, \
+        `body`, `acceptance`, `kind`, `priority`, `area`, `assignee`, `blocked_by`, `discovered_from`), `assign` \
+        (`assignee`, or none back to the board's pool) or `note` (a `note` kept in the task's log). The keeper \
+        decides each change: this ant changes its own tasks, creates tasks unassigned, for itself or as a request to \
+        another ant, and a lead those of its team's boards. Changes are refused on a thread a webhook or schedule \
+        started.")]
+    async fn task(
+        &self,
+        Parameters(args): Parameters<TaskArgs>,
+        cx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let thread = self.thread(&cx)?;
+        Ok(text(self.hub.task(&thread, args).await))
+    }
+
+    #[tool(description = "Park the task in hand on this thread on a wait: another task closing, a pull request, a \
+        CI run, a background command, a person answering, or a time, until `deadline` (24h by default), when the \
+        task is this ant's again. One of the three ways a turn holding a task ends; the task frees its slot \
+        meanwhile. `task` names another task this ant holds instead.")]
+    async fn task_wait(
+        &self,
+        Parameters(args): Parameters<TaskWait>,
+        cx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let thread = self.thread(&cx)?;
+        Ok(text(self.hub.task_wait(&thread, args).await))
+    }
+
+    #[tool(description = "Close the task in hand on this thread as done, or as failed, with the reason: what was \
+        done and where. One of the three ways a turn holding a task ends. `task` names another task this ant holds \
+        instead.")]
+    async fn task_done(
+        &self,
+        Parameters(args): Parameters<TaskDone>,
+        cx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let thread = self.thread(&cx)?;
+        Ok(text(self.hub.task_done(&thread, args).await))
+    }
+
+    #[tool(description = "Release the task in hand on this thread with the reason, when this ant cannot or should \
+        not finish it: by default to the lead of the ant that asked for it, else back to the board's pool; `to` \
+        names whom when this ant may choose. One of the three ways a turn holding a task ends. `task` names another \
+        task this ant holds instead.")]
+    async fn task_release(
+        &self,
+        Parameters(args): Parameters<TaskRelease>,
+        cx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let thread = self.thread(&cx)?;
+        Ok(text(self.hub.task_release(&thread, args).await))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id() -> TaskId {
+        "sq-a1".parse().unwrap()
+    }
+
+    #[test]
+    fn a_stale_declaration_reads_as_an_ended_attempt_not_an_error_to_retry() {
+        let stale = TaskRefusal::Stale { task: id(), fence: 7, live: None };
+        let said = refused(&stale, true);
+        assert!(said.starts_with("the attempt at task sq-a1 this call acted under has ended meanwhile"), "{said}");
+        assert!(said.contains("nothing to retry") && !said.contains("try again"), "{said}");
+        assert_eq!(refused(&TaskRefusal::NoLiveAttempt { task: id() }, true), said);
+    }
+
+    #[test]
+    fn every_refusal_and_a_silent_keeper_say_what_to_do() {
+        let refusals = [
+            TaskRefusal::NoSuchTask { task: id() },
+            TaskRefusal::NoSuchBoard { board: "sq".parse().unwrap() },
+            TaskRefusal::TaskExists { task: id() },
+            TaskRefusal::NotAllowed { by: "dev-a".parse().unwrap(), what: "assign sq-a1".to_owned() },
+            TaskRefusal::WrongState { task: id(), state: ants_proto::TaskState::Done, why: "closed".to_owned() },
+            TaskRefusal::Cycle { path: vec![id(), id()] },
+            TaskRefusal::LiveAttempt { task: id(), fence: 3 },
+            TaskRefusal::NoLiveAttempt { task: id() },
+            TaskRefusal::Stale { task: id(), fence: 3, live: Some(9) },
+            TaskRefusal::NotReady { task: id(), reasons: Vec::new() },
+            TaskRefusal::NoLog,
+            TaskRefusal::Unreadable { key: "sq.a1".to_owned(), why: "bad".to_owned() },
+            TaskRefusal::Busy { task: id() },
+            TaskRefusal::Expired,
+            TaskRefusal::Invalid { why: "no title".to_owned() },
+        ];
+        for refusal in &refusals {
+            let said = refused(refusal, false);
+            let tells = ["`task", "lead", "human", "correct it", "try again", "owner", "leave out"];
+            assert!(tells.iter().any(|t| said.contains(t)), "{refusal:?} tells nothing to do: {said}");
+        }
+        let said = silent(Some(&id()));
+        assert!(said.starts_with("no keeper answered within 10s") && said.contains("`task show sq-a1`"), "{said}");
+    }
+
+    #[test]
+    fn times_are_durations_from_now_or_rfc3339() {
+        let now = Utc::now();
+        assert_eq!(time("2h", now).unwrap(), now + chrono::TimeDelta::hours(2));
+        assert_eq!(time("2026-12-02T09:00:00Z", now).unwrap().to_rfc3339(), "2026-12-02T09:00:00+00:00");
+        assert!(time("soon", now).unwrap_err().contains("RFC 3339"));
+    }
+}

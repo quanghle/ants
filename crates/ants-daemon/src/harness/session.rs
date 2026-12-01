@@ -81,6 +81,9 @@ pub struct Prompt {
     /// The note of the ant's team, read and added to the prompt only when it is the first of a session, as the brief
     /// is, before the channel's description: a session keeps the note it started with.
     pub team: Option<crate::teams::Note>,
+    /// What tells the ant its work note, read and added to the prompt only when it is the first of a session, after the
+    /// team note: the task in hand on the thread, the rest of the ant's queue and the turn-end rule.
+    pub work: Option<Box<crate::tasks::note::Work>>,
     /// Receives when the prompt got its thread's harness, once any wait for a free one is over: before the harness
     /// starts, when it must.
     pub began: Option<oneshot::Sender<tokio::time::Instant>>,
@@ -119,6 +122,7 @@ impl Prompt {
             brief: None,
             channel: None,
             team: None,
+            work: None,
             began: None,
             own_turn: None,
         }

@@ -14,7 +14,7 @@ use super::*;
 use crate::bus;
 
 /// eng (lead `boss`) holding backend (lead `dev-a`, with dev-b).
-fn forest() -> TeamDirectory {
+pub(crate) fn forest() -> TeamDirectory {
     let mut directory = TeamDirectory::default();
     directory.create(Team::new(p("eng"), p("boss"), ants_test_support::human()), None).unwrap();
     let mut backend = Team::new(p("backend"), p("dev-a"), ants_test_support::human());
@@ -25,8 +25,14 @@ fn forest() -> TeamDirectory {
 
 /// A bus with the stores of the tasks, board `sq` of team backend, the teams of [`forest`], the ants boss, dev-a,
 /// dev-b and dev-c, and the human `human`.
-async fn bus_with_board(server: &NatsServer) -> (async_nats::Client, jetstream::Context) {
+pub(crate) async fn bus_with_board(server: &NatsServer) -> (async_nats::Client, jetstream::Context) {
     let (client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+    with_board(&js).await;
+    (client, js)
+}
+
+/// Make the stores and records of [`bus_with_board`] on `js`.
+pub(crate) async fn with_board(js: &jetstream::Context) {
     for config in [
         crate::hub::tasks_config(),
         crate::hub::boards_config(),
@@ -43,7 +49,7 @@ async fn bus_with_board(server: &NatsServer) -> (async_nats::Client, jetstream::
         let record = AntIdentity::new(p(ant), format!("{ant}-id"), Utc::now());
         identities.put(ant, serde_json::to_vec(&record).unwrap().into()).await.unwrap();
     }
-    let teams = crate::teams::open(&js, None).await.unwrap();
+    let teams = crate::teams::open(js, None).await.unwrap();
     assert!(crate::teams::write(&teams, &forest(), 0).await.unwrap());
     let board = Board {
         prefix: "sq".parse().unwrap(),
@@ -54,9 +60,8 @@ async fn bus_with_board(server: &NatsServer) -> (async_nats::Client, jetstream::
         created_by: ants_test_support::human(),
         created_at: Utc::now(),
     };
-    let boards = Stores::open(&js, None).await.unwrap().boards;
+    let boards = Stores::open(js, None).await.unwrap().boards;
     boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
-    (client, js)
 }
 
 fn human() -> Requester {

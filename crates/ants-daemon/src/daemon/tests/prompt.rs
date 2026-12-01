@@ -937,6 +937,46 @@ async fn a_member_s_session_starts_with_its_team_note_and_a_message_to_its_team_
     assert!(!later.contains("member of team") && !later.contains("sent this message to team"), "{later}");
 }
 
+/// The first prompt of a session of an ant with a task due goes on after its team note with its work note, which lists
+/// the task and states the turn-end rule; a later prompt of the session has none.
+#[tokio::test]
+async fn a_session_of_an_ant_with_a_task_due_starts_with_its_work_note_after_its_team_note() {
+    let Some((bus, mut to_human)) = Bus::start().await else { return };
+    crate::tasks::keeper::tests::with_board(&bus.js).await;
+    let asker = crate::tasks::keeper::Asker::local(bus.client.clone(), &bus.js, None).await.unwrap();
+    let mut draft = ants_proto::TaskDraft::new("Parse dates", 1);
+    draft.assignee = Some(ants_proto::Assignee::Ant { ant: bus.dev.clone() });
+    let create = ants_proto::TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
+    let human = ants_proto::Requester::Human(ants_test_support::human());
+    let Some(ants_proto::TaskOutcome::Applied { task, .. }) =
+        asker.ask(&ants_proto::TaskRequest::new(&human, create)).await.unwrap()
+    else {
+        panic!("created")
+    };
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let thread = ThreadId::generate();
+    bus.send(&thread, "hello").await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        next_envelope(&mut to_human).await;
+        bus.send(&thread, "and now?").await;
+        next_envelope(&mut to_human).await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    let answered = log.locked().answered.clone();
+    let team = answered[0].find("[ants] You are a member of team backend").expect("the team note");
+    let work = answered[0].find("[ants] Task board: ").expect("the work note");
+    assert!(team < work, "{}", answered[0]);
+    let listed = format!("\n\nThis ant holds, or has due:\n- {task} (priority 1): ready, not started\n\n");
+    let rule = crate::tasks::note::TURN_END_RULE;
+    assert!(answered[0].contains(&format!("{listed}{rule}\n\n")), "{}", answered[0]);
+    assert!(answered[0].ends_with("hello"), "{}", answered[0]);
+    assert!(!answered[1].contains("Task board"), "{}", answered[1]);
+}
+
 #[tokio::test]
 async fn an_answer_mentioning_several_users_is_prompted_again_and_sent_once() {
     let Some((bus, mut replies)) = Bus::start().await else { return };

@@ -3,7 +3,8 @@
 //! subject past the messages a stream relayed ([`Stores`]); a change asked of the keeper in `ants signer`
 //! ([`keeper::request`]), or made by a daemon without credentials itself, with the same checks ([`keeper::Asker`]).
 //! The keeper writes the log by compare-and-set on the whole stream's last message, so each change is decided on
-//! every task as the log holds it, and keeps the queue from the log ([`keeper::Keeper`]).
+//! every task as the log holds it, and keeps the queue from the log ([`keeper::Keeper`]). The first prompt of each
+//! session of an ant holding a task or with one due tells it so ([`note::work_note`]).
 
 use ants_client::tasks::{self as reading, BoardTasks, KeyMessage, TaskHistory};
 use ants_proto::{
@@ -16,6 +17,7 @@ use async_nats::jetstream;
 use crate::records::direct_kv::{DirectKv, Entry, Lookup};
 
 pub mod keeper;
+pub mod note;
 mod queue;
 mod view;
 
@@ -43,6 +45,23 @@ impl Stores {
             identities: DirectKv::whole(js, js_domain, IDENTITIES_BUCKET).await?,
             humans: DirectKv::new(js, js_domain, HUMANS_BUCKET).await?,
         })
+    }
+
+    /// The stores of `js` for `ant`'s daemon, None when they cannot be named or the bus keeps no
+    /// [`TASK_QUEUE_BUCKET`] (`ants init` makes it), so a daemon on a bus without the task board neither offers the task
+    /// tools nor reads a work note; kept when the hub is out of reach, to read once it is back.
+    pub async fn served(js: &jetstream::Context, js_domain: Option<&JsDomain>, ant: &UserId) -> Option<Self> {
+        let stores = match Self::open(js, js_domain).await {
+            Ok(stores) => stores,
+            Err(e) => {
+                tracing::debug!(error = format!("{e:#}"), "no task stores");
+                return None;
+            }
+        };
+        match stores.queue.exists(ant).await {
+            Ok(false) => None,
+            Ok(true) | Err(_) => Some(stores),
+        }
     }
 
     /// Task `id` with its history, None when the log holds no such task; a last record that cannot be read fails.

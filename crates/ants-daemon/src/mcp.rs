@@ -14,6 +14,9 @@
 //! `list_teams` shows the teams, and `manage_team` changes a team the ant manages through `ants signer` (see
 //! [`crate::teams::keeper`]); `send_message` and `ask_ant` to a team reach its lead, and `list_ants` and `route` keep
 //! to a team's ants when given one (see `teams`).
+//! `task` lists, shows, creates, assigns, notes and explains the tasks of the boards, and `task_wait`, `task_done` and
+//! `task_release` declare where the task in hand on the thread stands, each change asked of the task keeper (see
+//! `tasks` and [`crate::tasks::keeper`]); they are offered once the daemon serves the boards ([`Mcp::with_tasks`]).
 //! `react` adds or removes the ant's reaction to a message, by default the one being handled, and `list_reactions`
 //! lists the reactions to a message the ant reads (see [`crate::records::reactions`]).
 //! `suggest_thread_title` has the turn's reply on the thread suggest a title for it ([`Envelope::title`],
@@ -79,6 +82,7 @@ mod reactions;
 mod routing;
 mod saving;
 mod serve;
+mod tasks;
 mod teams;
 mod tips;
 mod tools;
@@ -101,6 +105,7 @@ pub use reactions::{ReactionAsker, local_reaction_asker, nats_reaction_asker};
 pub(crate) use routing::why_unserved;
 pub use routing::{Colony, ColonyLookup, jetstream_colony, jetstream_lookup};
 pub use serve::bridge_stdio;
+pub use tasks::TaskAccess;
 pub use teams::{TeamAccess, nats_teams};
 pub use tools::own_names;
 pub use turn::{Completed, Turn};
@@ -176,6 +181,7 @@ impl Mcp {
             escalator,
             channels: OnceLock::new(),
             teams: OnceLock::new(),
+            tasks: OnceLock::new(),
             thread_posts: OnceLock::new(),
             lookup: OnceLock::new(),
             admin: OnceLock::new(),
@@ -224,6 +230,12 @@ impl Mcp {
     /// refused.
     pub fn with_teams(&self, teams: TeamAccess) {
         let _ = self.hub.teams.set(teams);
+    }
+
+    /// Read the tasks and ask the keeper for their changes through `tasks`, for `task`, `task_wait`, `task_done` and
+    /// `task_release`; without it they are not offered.
+    pub fn with_tasks(&self, tasks: TaskAccess) {
+        let _ = self.hub.tasks.set(tasks);
     }
 
     /// Serve `post_channel`'s `on_thread` through `poster`, which stores a post on the channel thread a turn handles;
@@ -489,6 +501,8 @@ struct Hub {
     escalator: Option<Arc<Escalator>>,
     channels: OnceLock<ChannelAccess>,
     teams: OnceLock<TeamAccess>,
+    /// What the task tools read and ask through ([`Mcp::with_tasks`]).
+    tasks: OnceLock<TaskAccess>,
     /// What stores the posts `post_channel` makes on the channel thread a turn handles ([`Mcp::with_thread_posts`]).
     thread_posts: OnceLock<ThreadPoster>,
     lookup: OnceLock<ColonyLookup>,

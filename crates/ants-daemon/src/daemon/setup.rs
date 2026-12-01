@@ -510,6 +510,7 @@ async fn connect_mcp(mcp: &mut Mcp, bus: Bus<'_>, redactor: &std::sync::Arc<Reda
     }
     mcp.manage_channels(crate::chanadm::nats_admin(client.clone(), js.clone()));
     teams(mcp, bus).await;
+    tasks(mcp, bus).await;
     providers.assign(&config.ant, &config.provider);
     if let Some(provider) = providers.of(&config.ant).await {
         mcp.with_provider(provider);
@@ -540,6 +541,20 @@ async fn teams(mcp: &Mcp, bus: Bus<'_>) {
     };
     let changer = crate::teams::keeper::Changer { client: client.clone(), kv, identities, humans, signer };
     mcp.with_teams(crate::mcp::nats_teams(changer, config.ant.clone()));
+}
+
+/// Serve the task tools on `mcp`, asking the keeper in `ants signer` for changes when the daemon connected with
+/// credentials, else keeping the task log itself from the first change asked; none on a bus without the task board
+/// ([`crate::tasks::Stores::served`]).
+async fn tasks(mcp: &Mcp, bus: Bus<'_>) {
+    let Bus { config, client, js, .. } = bus;
+    let domain = config.connection.js_domain.clone();
+    let Some(stores) = crate::tasks::Stores::served(js, domain.as_ref(), &config.ant).await else { return };
+    mcp.with_tasks(if config.connection.creds.is_some() {
+        crate::mcp::TaskAccess::signer(stores, client.clone())
+    } else {
+        crate::mcp::TaskAccess::local(stores, client.clone(), js.clone(), domain)
+    });
 }
 
 /// How the ant's harnesses start.

@@ -624,6 +624,14 @@ impl Inbox<'_> {
             brief,
             channel,
             team: self.teams.clone().map(|kv| crate::teams::Note { kv, ant: self.ant.clone() }),
+            work: self.tasks.clone().map(|stores| {
+                Box::new(crate::tasks::note::Work {
+                    stores,
+                    ant: self.ant.clone(),
+                    thread: envelope.thread_id.clone(),
+                    sense: self.provider.sense.is_some(),
+                })
+            }),
             began: Some(began),
             own_turn: self.holds.own_turns.take(envelope, self.ant),
         };

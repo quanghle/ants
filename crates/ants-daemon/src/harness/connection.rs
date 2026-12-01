@@ -165,10 +165,12 @@ async fn attached(attachments: Option<Attached>, images: bool) -> (String, Vec<C
     (shown.lines, images.map(ContentBlock::Image).collect())
 }
 
-/// What the first prompt of a session adds after the brief: the note of the ant's team and the channel's description.
+/// What the first prompt of a session adds after the brief: the note of the ant's team, its work note and the
+/// channel's description.
 struct Notes<'a> {
     channel: Option<&'a str>,
     team: Option<&'a crate::teams::Note>,
+    work: Option<&'a crate::tasks::note::Work>,
 }
 
 /// What [`serve`] runs prompts with once the harness is connected.
@@ -226,10 +228,11 @@ impl Connected<'_> {
             brief,
             channel,
             team,
+            work,
             began: _,
             own_turn,
         } = prompt;
-        let notes = Notes { channel: channel.as_deref(), team: team.as_ref() };
+        let notes = Notes { channel: channel.as_deref(), team: team.as_ref(), work: work.as_deref() };
         let ((lines, images), mut briefed) =
             tokio::join!(attached(attachments, self.images), self.brief(brief.as_ref(), &notes, opened));
         // Without steering by the agent, the steering is dropped unready: steers stop the prompt instead.
@@ -300,8 +303,8 @@ impl Connected<'_> {
         too_many
     }
 
-    /// The part of a prompt `brief` and the `notes`, of the ant's team and of the channel's description, add when the
-    /// prompt is the first of a session that opened for `reason`.
+    /// The part of a prompt `brief` and the `notes`, of the ant's team, of its work and of the channel's description,
+    /// add when the prompt is the first of a session that opened for `reason`.
     async fn brief(&self, brief: Option<&Briefing>, notes: &Notes<'_>, reason: Option<BriefReason>) -> String {
         let Some(reason) = reason else { return String::new() };
         let briefing = async {
@@ -319,8 +322,14 @@ impl Connected<'_> {
                 None => String::new(),
             }
         };
-        let (briefed, team) = tokio::join!(briefing, team);
-        [briefed.as_str(), team.as_str(), notes.channel.unwrap_or_default()]
+        let work = async {
+            match notes.work {
+                Some(work) => work.text().await.unwrap_or_default(),
+                None => String::new(),
+            }
+        };
+        let (briefed, team, work) = tokio::join!(briefing, team, work);
+        [briefed.as_str(), team.as_str(), work.as_str(), notes.channel.unwrap_or_default()]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()

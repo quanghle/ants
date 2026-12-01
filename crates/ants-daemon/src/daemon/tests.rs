@@ -333,6 +333,7 @@ impl Bus {
             },
             trails: self.trails.clone(),
             teams: crate::teams::open(&self.js, None).await.ok(),
+            tasks: crate::tasks::Stores::served(&self.js, None, &self.dev).await,
         };
         let stop = || {
             let ctrl_c = ctrl_c.clone();

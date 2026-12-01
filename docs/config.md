@@ -980,7 +980,7 @@ Tool calls a harness asks about are checked against `allow` (the [built-in harne
 | `edit:src/*` | Relative paths inside `<workdir>/src` (or the thread's worktree; never outside it) |
 | `edit:/srv/notes/*` | Absolute path glob |
 | `fetch:https://docs.rs/*` | URL glob (falls back to title) |
-| `other:send_message` / `other:bd-*` | MCP and `other` tools by title, or by `<tool>` in `mcp__<server>__<tool>` (Claude), `mcp.<server>.<tool>` (Codex) and `<server>/<tool>` (Copilot SDK) |
+| `other:send_message` / `other:bd-*` | MCP and `other` tools by title, or by `<tool>` in `mcp__<server>__<tool>` (Claude), `mcp.<server>.<tool>` (Codex) and `<server>/<tool>` (Copilot SDK); `other:task*` matches the task tools `task`, `task_wait`, `task_done` and `task_release` |
 
 Matched calls auto-approve (`allow_once`). Unmatched calls publish an `ApprovalRequest` on `ants.approvals.<ant>` and wait `approval_timeout` (default `5m`) for `allow_once`, `allow_always` or `reject`. The request carries the harness's names of the options it offers (`labels`: one line of up to 200 characters each, redacted as the input is), so cards, `ants tools show`, `ants dash`, notices and chain notices say what `allow_always` allows from then on, such as Claude Code's `Yes, and don't ask again for git push commands in /path`; the answer still picks the harness's option by kind, never by name:
 

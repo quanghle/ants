@@ -333,6 +333,7 @@ async fn serve(
         provider,
         trails: trails(shared, &services).await,
         teams: crate::teams::open(&js, config.connection.js_domain.as_ref()).await.ok(),
+        tasks: crate::tasks::Stores::served(&js, config.connection.js_domain.as_ref(), &config.ant).await,
     };
     let beside = Beside { config, stop, registration: &registration, storage: &storage, providers };
     let served = Box::pin(serve_inbox(&inbox, messages, channels, beside)).await?;
@@ -688,6 +689,8 @@ struct Inbox<'a> {
     trails: Option<Trails>,
     /// The team directory, whose note of the ant's team opens the first prompt of each session.
     teams: Option<crate::records::direct_kv::DirectKv>,
+    /// The stores of the tasks, whose queue the work note of the first prompt of each session is made of.
+    tasks: Option<crate::tasks::Stores>,
 }
 
 impl Inbox<'_> {
