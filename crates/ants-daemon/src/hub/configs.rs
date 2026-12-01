@@ -187,7 +187,7 @@ pub fn boards_config() -> stream::Config {
     trails_bucket_config(BOARDS_BUCKET, "Task boards, each under its prefix, written by humans", Duration::ZERO)
 }
 
-/// What is due to each ant and pool ([`TASK_QUEUE_BUCKET`]), the keeper's index of the task log, which every daemon
+/// What is due to each ant and pool, and what each ant holds ([`TASK_QUEUE_BUCKET`]), the keeper's index of the task log, which every daemon
 /// follows by ordered consumers: room for [`MAX_CONSUMERS`]. Each key keeps its last [`TASK_QUEUE_HISTORY`]
 /// messages, so a reader still finds the entry the keeper put past messages a stream relayed onto the key, while a
 /// task due and done again and again grows its key no further; the keys grow with the tasks and their holders, as the
@@ -198,7 +198,7 @@ pub fn task_queue_config() -> stream::Config {
         max_messages_per_subject: TASK_QUEUE_HISTORY,
         ..trails_bucket_config(
             TASK_QUEUE_BUCKET,
-            "What is due to each ant and pool, written by ants signer from the task log",
+            "What is due to each ant and pool and what each ant holds, written by ants signer from the task log",
             Duration::ZERO,
         )
     }

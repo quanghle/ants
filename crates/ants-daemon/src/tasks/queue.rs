@@ -1,23 +1,24 @@
-//! What is due to whom ([`TASK_QUEUE_BUCKET`]), as the keeper keeps it from the task log: for each task, the entry it
-//! should have ([`due`]), put where it lacks it and deleted where it should have none, for the tasks a change touched
-//! ([`sync`]) or for every task, on start and when repairing ([`rebuild`]).
+//! What is due to whom, and what each ant holds ([`TASK_QUEUE_BUCKET`]), as the keeper keeps it from the task log: for
+//! each task, the entry it should have ([`due`]), put where it lacks it and deleted where it should have none, for the
+//! tasks a change touched ([`sync`]) or for every task, on start and when repairing ([`rebuild`]).
 //!
-//! A task is due to one holder at most: its live attempt's ant when the attempt's wait fired; else, when it is ready
-//! ([`TaskSet::why`]), the ant or human assigned, or the pool of the team assigned, or of its board's team when it is
-//! assigned to none.
+//! A task has one entry at most. A task with a live attempt is under the attempt's ant: due to it when the attempt's
+//! wait fired, else held by it, parked while a wait of the attempt is armed and running otherwise. A task with none is
+//! due, when it is ready ([`TaskSet::why`]), to the ant or human assigned, or to the pool of the team assigned, or of
+//! its board's team when it is assigned to none.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[cfg(doc)]
 use ants_proto::TASK_QUEUE_BUCKET;
-use ants_proto::{Assignee, BoardPrefix, DueReason, Task, TaskDue, TaskId, TaskSet, UserId};
+use ants_proto::{Assignee, BoardPrefix, DueReason, Task, TaskDue, TaskId, TaskSet, UserId, WaitSpec};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
 use super::Stores;
 
 /// The entry `task` should have in the queue at `now`, with the tasks of `set`, its board's team `team` (None for a
-/// board not found): None when it is due to no one. Its `since` is `now`.
+/// board not found): None when it is due to no one and held by none. Its `since` is `now`.
 pub(super) fn due(set: &TaskSet, task: &Task, team: Option<&UserId>, now: DateTime<Utc>) -> Option<TaskDue> {
     let entry = |holder: Assignee, reason: DueReason| TaskDue {
         task: task.id.clone(),
@@ -28,10 +29,19 @@ pub(super) fn due(set: &TaskSet, task: &Task, team: Option<&UserId>, now: DateTi
         created_at: task.created_at,
         area: task.area.clone(),
         since: now,
+        fence: None,
+        wait: None,
     };
     if let Some(attempt) = task.live_attempt() {
-        let fired = task.wait.as_ref().is_some_and(|w| w.fired.is_some() && w.fence == attempt.fence);
-        return fired.then(|| entry(Assignee::Ant { ant: attempt.ant.clone() }, DueReason::WaitFired));
+        let wait = task.wait.as_ref().filter(|w| w.fence == attempt.fence);
+        let reason = match wait {
+            Some(w) if w.is_armed() => DueReason::Parked,
+            Some(_) => DueReason::WaitFired,
+            None => DueReason::Running,
+        };
+        let spec = wait.map(|w| WaitSpec { kind: w.kind, on: w.on.clone(), deadline: w.deadline });
+        let held = entry(Assignee::Ant { ant: attempt.ant.clone() }, reason);
+        return Some(TaskDue { thread: Some(attempt.thread.clone()), fence: Some(attempt.fence), wait: spec, ..held });
     }
     if !set.is_ready(task, now) {
         return None;

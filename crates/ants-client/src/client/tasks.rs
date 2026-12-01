@@ -70,7 +70,8 @@ impl Client {
         Ok(tasks::boards_of(self.messages("reading the boards", BOARDS_BUCKET, ">").await?))
     }
 
-    /// What is due to `holder`, an ant, a team or a human, in the order a daemon takes it up.
+    /// What is due to `holder`, an ant, a team or a human, in the order a daemon takes it up, then what it holds, an
+    /// ant's live attempts running or parked ([`TaskDue::is_due`] tells them apart).
     pub async fn due(&self, holder: &UserId) -> Result<Vec<TaskDue>, Error> {
         let filter = format!("{holder}.>");
         Ok(tasks::due_of(self.messages("reading what is due", TASK_QUEUE_BUCKET, &filter).await?))

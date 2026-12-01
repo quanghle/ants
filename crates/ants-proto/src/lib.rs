@@ -304,11 +304,12 @@ pub const TASKS_BUCKET: &str = "ants_tasks";
 /// ant, assistant and human reads it, by direct gets naming no subject. It keeps every message of a key, as
 /// [`TASKS_BUCKET`] does, and entries never expire.
 pub const BOARDS_BUCKET: &str = "ants_boards";
-/// KV bucket of what is due to each holder, an ant, a team or a human: one [`TaskDue`] per task due, keyed by
-/// [`task_due_key`] (`<holder>.<task key>`), put and deleted by the keeper in `ants signer` alone. A daemon follows the
-/// keys of its ant and of the teams it is under by ordered consumers, so it has room for those of every daemon, as
-/// the other buckets every daemon watches; every ant, assistant and human reads it, by direct gets naming no subject.
-/// It keeps every message of a key, and entries never expire.
+/// KV bucket of what is due to each holder, an ant, a team or a human, and of what each ant holds: one [`TaskDue`] per
+/// task due or held by a live attempt, keyed by [`task_due_key`] (`<holder>.<task key>`), put and deleted by the
+/// keeper alone (in `ants signer`, or in a daemon keeping the task log itself). A daemon follows the keys of its ant and
+/// of the teams it is under by ordered consumers, so it has room for those of every daemon, as the other buckets every
+/// daemon watches; every ant, assistant and human reads it, by direct gets naming no subject. Each key keeps its last
+/// few messages, and entries never expire.
 pub const TASK_QUEUE_BUCKET: &str = "ants_task_queue";
 /// How long a [`TaskRequest`] stays valid after it is made.
 pub const TASKADM_TTL: Duration = Duration::from_secs(60);

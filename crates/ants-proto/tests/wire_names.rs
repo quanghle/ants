@@ -26,7 +26,7 @@ fn every_wire_enum_s_as_str_is_the_name_serde_writes() {
     named_as_on_the_wire!(ChannelNotify: All, Humans, Mentions);
     named_as_on_the_wire!(DecidedBy: Human, Chain, Expiry, Cancelled);
     named_as_on_the_wire!(DepKind: Blocks, ParentChild, DiscoveredFrom, Related);
-    named_as_on_the_wire!(DueReason: Ready, Pool, WaitFired);
+    named_as_on_the_wire!(DueReason: Ready, Pool, WaitFired, Running, Parked);
     named_as_on_the_wire!(EscalationReason:
         TurnBudget, Cap, Notes, DeadLetter, Approval, Asked, ContextWindow, Harness, Storage, Question, Unknown
     );

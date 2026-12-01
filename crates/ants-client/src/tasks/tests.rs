@@ -1,5 +1,5 @@
 //! Tests of how a reader takes the tasks from the stores: a task's history and its last record, a board's tasks with
-//! those it cannot read, the boards, and what is due in the order a daemon takes it up.
+//! those it cannot read, the boards, and what is due in the order a daemon takes it up, what is held after it.
 
 use ants_proto::{Assignee, BoardPrefix, DueReason, TaskChange, TaskDraft, TaskEvent, TaskRecord};
 use chrono::{DateTime, Utc};
@@ -88,11 +88,17 @@ fn boards_and_what_is_due_leave_out_entries_not_of_their_own_key() {
         area: None,
         thread: None,
         since: at(2),
+        fence: None,
+        wait: None,
     };
     let entry = |d: &TaskDue| message(1, &d.key(), Some(serde_json::to_vec(d).unwrap()));
     let (ready, fired, gone) =
         (due("sq-a", DueReason::Ready, 0), due("sq-b", DueReason::WaitFired, 3), due("sq-c", DueReason::Ready, 1));
     let foreign = message(4, "dev-b.sq.a", Some(serde_json::to_vec(&ready).unwrap()));
-    let messages = vec![entry(&ready), entry(&fired), entry(&gone), message(5, &gone.key(), None), foreign];
-    assert_eq!(due_of(messages), [fired, ready], "fired waits first, then priority");
+    let running = TaskDue { fence: Some(3), ..due("sq-r", DueReason::Running, 0) };
+    let messages =
+        vec![entry(&running), entry(&ready), entry(&fired), entry(&gone), message(5, &gone.key(), None), foreign];
+    let read = due_of(messages);
+    assert_eq!(read, [fired, ready, running], "fired waits first, then priority, what is held last");
+    assert_eq!(read.iter().filter(|d| d.is_due()).count(), 2);
 }

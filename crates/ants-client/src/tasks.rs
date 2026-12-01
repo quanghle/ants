@@ -1,7 +1,7 @@
 //! The tasks as every reader takes them from the stores, with no I/O: a task's record and history from the messages of
 //! its key in [`TASKS_BUCKET`] ([`history_of`]), a board's tasks from the last message of each key
 //! ([`board_tasks_of`]), the boards of [`BOARDS_BUCKET`] ([`boards_of`]) and what is due to a holder in
-//! [`TASK_QUEUE_BUCKET`] ([`due_of`]). The reads themselves are [`crate::client::Client`]'s for a human, and the
+//! [`TASK_QUEUE_BUCKET`], with what each ant holds ([`due_of`]). The reads themselves are [`crate::client::Client`]'s for a human, and the
 //! daemon's (`ants_daemon::tasks`) for an ant, the CLI and `ants signer`, both by batched direct gets naming no
 //! subject, skipping the messages a stream relayed.
 
@@ -105,8 +105,9 @@ pub fn board_of(key: &str, value: Option<&[u8]>) -> Option<Board> {
     board.check(key).is_ok().then_some(board)
 }
 
-/// What is due, as the last messages of the keys of [`TASK_QUEUE_BUCKET`] in `messages` hold it, in the order a daemon
-/// takes it up ([`due_order`]): an entry deleted, or not of its own key, left out.
+/// What is due and what is held, as the last messages of the keys of [`TASK_QUEUE_BUCKET`] in `messages` hold it, in
+/// the order a daemon takes it up ([`due_order`]): what is due first, what is held ([`TaskDue::is_due`] false) after;
+/// an entry deleted, or not of its own key, left out.
 pub fn due_of(messages: impl IntoIterator<Item = KeyMessage>) -> Vec<TaskDue> {
     let mut last = std::collections::BTreeMap::new();
     for message in messages {

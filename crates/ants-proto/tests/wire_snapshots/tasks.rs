@@ -203,13 +203,22 @@ fn what_is_due() {
         area: Some("navigation".to_owned()),
         thread: Some(thread()),
         since: at(6),
+        fence: None,
+        wait: None,
+    };
+    let held = |reason: DueReason, wait: Option<WaitSpec>| TaskDue {
+        fence: Some(12),
+        wait,
+        ..due(reason, Assignee::Ant { ant: user("dev-a") })
     };
     snap(
         "task_due",
         &vec![
             due(DueReason::Ready, Assignee::Ant { ant: user("dev-a") }),
             due(DueReason::Pool, Assignee::Team { team: user("backend") }),
-            due(DueReason::WaitFired, Assignee::Ant { ant: user("dev-a") }),
+            held(DueReason::WaitFired, Some(wait_spec())),
+            held(DueReason::Running, None),
+            held(DueReason::Parked, Some(wait_spec())),
         ],
     );
 }

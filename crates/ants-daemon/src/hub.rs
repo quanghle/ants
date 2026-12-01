@@ -72,7 +72,7 @@ pub enum Object {
     /// The task log ([`TASKS_BUCKET`]).
     Tasks,
     Boards,
-    /// What is due to each ant and pool ([`TASK_QUEUE_BUCKET`]).
+    /// What is due to each ant and pool, and what each ant holds ([`TASK_QUEUE_BUCKET`]).
     TaskQueue,
     /// The attachments' store ([`FILES_BUCKET`]).
     Files,

@@ -43,7 +43,7 @@ fn malformed_requests_are_refused() {
 }
 
 #[test]
-fn what_is_due_is_keyed_by_holder_then_task_and_fired_waits_come_first() {
+fn what_is_due_is_keyed_by_holder_then_task_and_fired_waits_come_first_and_what_is_held_last() {
     let due = |task: &str, reason: DueReason, priority: u8, minute: u32| TaskDue {
         task: tid(task),
         holder: ant("dev-a"),
@@ -53,6 +53,8 @@ fn what_is_due_is_keyed_by_holder_then_task_and_fired_waits_come_first() {
         area: None,
         thread: None,
         since: at(30),
+        fence: None,
+        wait: None,
     };
     let entry = due("sq-1rm.2", DueReason::Ready, 1, 1);
     assert_eq!(entry.key(), "dev-a.sq.1rm.2");
@@ -64,8 +66,12 @@ fn what_is_due_is_keyed_by_holder_then_task_and_fired_waits_come_first() {
         due("sq-b", DueReason::Ready, 1, 5),
         due("sq-a", DueReason::Ready, 1, 2),
         due("sq-w", DueReason::WaitFired, 4, 9),
+        due("sq-p", DueReason::Parked, 0, 1),
+        due("sq-r", DueReason::Running, 0, 0),
     ];
     all.sort_by(due_order);
     let order: Vec<&str> = all.iter().map(|d| d.task.as_str()).collect();
-    assert_eq!(order, ["sq-w", "sq-a", "sq-b", "sq-c"]);
+    assert_eq!(order, ["sq-w", "sq-a", "sq-b", "sq-c", "sq-r", "sq-p"]);
+    let held: Vec<&str> = all.iter().filter(|d| !d.is_due()).map(|d| d.task.as_str()).collect();
+    assert_eq!(held, ["sq-r", "sq-p"], "running and parked are held, not due");
 }

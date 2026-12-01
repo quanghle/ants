@@ -337,14 +337,19 @@ pub async fn serve(client: async_nats::Client, js: jetstream::Context, js_domain
                 let Some(msg) = msg else { break };
                 respond(&client, &keeper, msg).await;
             }
-            _ = repairs.tick() => match keeper.repair().await {
-                Ok(0) => {}
-                Ok(written) => tracing::info!(written, "wrote what is due from the task log"),
-                Err(e) => tracing::warn!(error = format!("{e:#}"), "writing what is due from the task log"),
-            },
+            _ = repairs.tick() => repair(&keeper).await,
         }
     }
     bail!("the subscriptions to task changes ended")
+}
+
+/// Write the whole queue of `keeper` from the log, telling what it wrote or why it could not.
+async fn repair(keeper: &Keeper) {
+    match keeper.repair().await {
+        Ok(0) => {}
+        Ok(written) => tracing::info!(written, "wrote what is due from the task log"),
+        Err(e) => tracing::warn!(error = format!("{e:#}"), "writing what is due from the task log"),
+    }
 }
 
 async fn respond(client: &async_nats::Client, keeper: &Keeper, msg: async_nats::Message) {
@@ -430,17 +435,36 @@ impl Asker {
     }
 
     /// Keeping the log of `js` itself, for a connection without credentials, which may write it: the queue is written
-    /// from the log first, best effort.
+    /// from the log first, then every [`REPAIR`] as `ants signer` writes it, by a task of the runtime that ends with the
+    /// last clone of the asker, each best effort.
     pub async fn local(
         client: async_nats::Client,
         js: &jetstream::Context,
         js_domain: Option<&JsDomain>,
     ) -> Result<Self> {
-        let keeper = Keeper::open(js, js_domain).await?;
-        if let Err(e) = keeper.repair().await {
-            tracing::warn!(error = format!("{e:#}"), "writing what is due from the task log");
-        }
-        Ok(Self { client, local: Some(Arc::new(keeper)) })
+        Self::local_every(client, js, js_domain, REPAIR).await
+    }
+
+    /// [`Asker::local`], writing the queue every `every`.
+    pub(crate) async fn local_every(
+        client: async_nats::Client,
+        js: &jetstream::Context,
+        js_domain: Option<&JsDomain>,
+        every: Duration,
+    ) -> Result<Self> {
+        let keeper = Arc::new(Keeper::open(js, js_domain).await?);
+        repair(&keeper).await;
+        let kept = Arc::downgrade(&keeper);
+        tokio::spawn(async move {
+            let mut repairs = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+            repairs.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                repairs.tick().await;
+                let Some(keeper) = kept.upgrade() else { break };
+                repair(&keeper).await;
+            }
+        });
+        Ok(Self { client, local: Some(keeper) })
     }
 
     /// The answer to `request`, None when no signer answered within [`TASKADM_WAIT`].

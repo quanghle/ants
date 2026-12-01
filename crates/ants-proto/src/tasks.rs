@@ -10,7 +10,8 @@
 //! ([`TaskSet::why`], [`TaskSet::ready`]).
 //!
 //! What is due to a daemon's ant, its ready assigned tasks, the tasks whose wait fired and the ready tasks of its team's
-//! pool, the keeper keeps in [`TASK_QUEUE_BUCKET`] ([`TaskDue`]), keyed by assignee then task, which a daemon follows.
+//! pool, and what it holds, the tasks of its live attempts, running or parked on a wait, the keeper keeps in
+//! [`TASK_QUEUE_BUCKET`] ([`TaskDue`]), keyed by holder then task, which a daemon follows.
 
 use std::cmp::Ordering;
 use std::fmt;

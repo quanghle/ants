@@ -1,12 +1,12 @@
 //! Tests of the task keeper: it allots ids and stores a change only once it checked who may make it, its dependencies
 //! and the one live attempt, on every task as the log holds it, so of two changes of one task made at once through two
 //! keepers one is stored and the other answered `changed` or decided again; it answers a repeat with its first answer
-//! and stores it once, drops a request on another's subject, keeps what is due to whom from the log, and a daemon
-//! without credentials keeps the log itself with the same checks.
+//! and stores it once, drops a request on another's subject, keeps what is due to whom and what each ant holds from the log, and a daemon
+//! without credentials keeps the log itself with the same checks, writing the queue again from it as the signer does.
 
 use ants_proto::{
-    AntIdentity, DepKind, Dependency, DueReason, HumanEntry, NotReady, Requester, Resolution, TaskDraft, TaskState,
-    Team,
+    AntIdentity, DepKind, Dependency, DueReason, HumanEntry, NotReady, Requester, Resolution, TaskDraft, TaskDue,
+    TaskState, Team,
 };
 use ants_test_support::{NatsServer, user as p};
 
@@ -92,17 +92,22 @@ fn refusal(outcome: Option<TaskOutcome>) -> TaskRefusal {
 }
 
 fn started(ant: &str) -> TaskChange {
-    TaskChange::AttemptStarted {
-        ant: p(ant),
-        thread: "019a7d2c-0000-7000-8000-000000000001".parse().unwrap(),
-        machine: "m1".parse().unwrap(),
-    }
+    TaskChange::AttemptStarted { ant: p(ant), thread: thread(), machine: "m1".parse().unwrap() }
 }
 
-/// Why task `task` is due to `holder`, None when it is not.
-async fn due_of(stores: &Stores, holder: &str, task: &TaskId) -> Option<DueReason> {
+/// The entry of task `task` under `holder`, None when it has none.
+async fn entry_of(stores: &Stores, holder: &str, task: &TaskId) -> Option<TaskDue> {
     let due = stores.due(&p(holder)).await.unwrap();
-    due.into_iter().find(|d| d.task == *task).map(|d| d.reason)
+    due.into_iter().find(|d| d.task == *task)
+}
+
+/// Why task `task` is under `holder`, due or held, None when it is not.
+async fn due_of(stores: &Stores, holder: &str, task: &TaskId) -> Option<DueReason> {
+    entry_of(stores, holder, task).await.map(|d| d.reason)
+}
+
+fn thread() -> ants_proto::ThreadId {
+    "019a7d2c-0000-7000-8000-000000000001".parse().unwrap()
 }
 
 #[tokio::test]
@@ -216,7 +221,7 @@ async fn two_keepers_store_one_of_two_changes_of_a_task_made_at_once() {
 }
 
 #[tokio::test]
-async fn the_queue_holds_what_is_due_to_whom_as_the_log_tells() {
+async fn the_queue_holds_what_is_due_to_whom_and_what_each_ant_holds_as_the_log_tells() {
     let Some(server) = NatsServer::start() else { return };
     let (client, js) = bus_with_board(&server).await;
     let asker = Asker::local(client, &js, None).await.unwrap();
@@ -239,35 +244,114 @@ async fn the_queue_holds_what_is_due_to_whom_as_the_log_tells() {
     assert_eq!(due_of(&stores, "dev-a", &blocker).await, None);
     assert_eq!(due_of(&stores, "backend", &pooled).await, Some(DueReason::Pool));
 
-    // An attempt started takes it out of the pool; a wait fired makes it due to the attempt's ant.
+    // An attempt started takes it out of the pool: its ant holds it, running, under the attempt's fence and thread.
     let (_, fence) = ask(change(&ant("dev-b"), &pooled, started("dev-b"))).await;
     assert_eq!(due_of(&stores, "backend", &pooled).await, None);
+    let running = entry_of(&stores, "dev-b", &pooled).await.unwrap();
+    assert_eq!((running.reason, running.fence, running.wait.as_ref()), (DueReason::Running, Some(fence), None));
+    assert_eq!(running.thread, Some(thread()));
+    assert!(!running.is_due(), "held, not due");
+
+    // A wait set parks it, carrying what it waits on; the wait fired makes it due to the attempt's ant again.
     let wait = ants_proto::WaitSpec {
-        kind: ants_proto::WaitKind::Time,
-        on: None,
+        kind: ants_proto::WaitKind::PullRequest,
+        on: Some("udp/solid-squid#7".to_owned()),
         deadline: Utc::now() + chrono::TimeDelta::hours(1),
     };
-    let mut park = change(&ant("dev-b"), &pooled, TaskChange::WaitSet { wait });
+    let mut park = change(&ant("dev-b"), &pooled, TaskChange::WaitSet { wait: wait.clone() });
     park.fence = Some(fence);
     ask(park).await;
-    assert_eq!(due_of(&stores, "dev-b", &pooled).await, None);
+    let parked = entry_of(&stores, "dev-b", &pooled).await.unwrap();
+    assert_eq!((parked.reason, parked.fence, parked.wait.as_ref()), (DueReason::Parked, Some(fence), Some(&wait)));
     let fired = TaskChange::WaitFired { outcome: ants_proto::WaitOutcome::Deadline };
     let mut fire = change(&ant("dev-b"), &pooled, fired);
     fire.fence = Some(fence);
     ask(fire).await;
-    assert_eq!(due_of(&stores, "dev-b", &pooled).await, Some(DueReason::WaitFired));
+    let woken = entry_of(&stores, "dev-b", &pooled).await.unwrap();
+    assert_eq!((woken.reason, woken.wait.as_ref()), (DueReason::WaitFired, Some(&wait)));
+    assert!(woken.is_due());
 
-    // A queue entry lost or left behind is written again from the log.
-    let entry = stores.due(&p("dev-b")).await.unwrap().remove(0);
-    stores.queue.delete(entry.key()).await.unwrap();
-    let mut ghost = entry.clone();
+    // Lost or stale entries of every kind are written again from the log: a running and a parked one beside the fired.
+    let (run, _) = ask(create(&human(), "Run", |d| d.assignee = Some(Assignee::Ant { ant: p("dev-b") }))).await;
+    let (_, run_fence) = ask(change(&ant("dev-b"), &run, started("dev-b"))).await;
+    let (wait_on, _) = ask(create(&human(), "Wait", |d| d.assignee = Some(Assignee::Ant { ant: p("dev-b") }))).await;
+    let (_, wait_fence) = ask(change(&ant("dev-b"), &wait_on, started("dev-b"))).await;
+    let mut park = change(&ant("dev-b"), &wait_on, TaskChange::WaitSet { wait: wait.clone() });
+    park.fence = Some(wait_fence);
+    ask(park).await;
+    let held = stores.due(&p("dev-b")).await.unwrap();
+    let reasons: Vec<_> = held.iter().map(|d| (d.task.clone(), d.reason)).collect();
+    let mut kept = held.clone();
+    kept.sort_by(ants_proto::due_order);
+    assert_eq!(held, kept, "read in the order a daemon takes them, what is held last");
+    assert_eq!(held[0].task, pooled, "{reasons:?}");
+    assert_eq!(held.iter().filter(|d| d.is_due()).count(), 1, "{reasons:?}");
+    for entry in &held {
+        stores.queue.delete(entry.key()).await.unwrap();
+    }
+    let mut ghost = held[0].clone();
     ghost.holder = Assignee::Ant { ant: p("dev-c") };
     stores.queue.put(ghost.key(), serde_json::to_vec(&ghost).unwrap()).await.unwrap();
     let keeper = Keeper::open(&js, None).await.unwrap();
-    assert_eq!(keeper.repair().await.unwrap(), 2);
+    assert_eq!(keeper.repair().await.unwrap(), 4);
+    assert_eq!(stores.due(&p("dev-b")).await.unwrap().len(), 3);
     assert_eq!(due_of(&stores, "dev-b", &pooled).await, Some(DueReason::WaitFired));
+    assert_eq!(
+        entry_of(&stores, "dev-b", &run).await.map(|d| (d.reason, d.fence)),
+        Some((DueReason::Running, Some(run_fence)))
+    );
+    assert_eq!(due_of(&stores, "dev-b", &wait_on).await, Some(DueReason::Parked));
     assert_eq!(due_of(&stores, "dev-c", &pooled).await, None);
     assert_eq!(keeper.repair().await.unwrap(), 0, "nothing more to write");
+}
+
+/// A task assigned to dev-b, which starts an attempt on it: the task and the attempt's fence.
+async fn started_on(asker: &Asker, stores: &Stores, title: &str) -> (TaskId, u64) {
+    let assigned = create(&human(), title, |d| d.assignee = Some(Assignee::Ant { ant: p("dev-b") }));
+    let (task, _) = applied(asker.ask(&assigned).await.unwrap());
+    let (_, fence) = applied(asker.ask(&change(&ant("dev-b"), &task, started("dev-b"))).await.unwrap());
+    assert_eq!(due_of(stores, "dev-b", &task).await, Some(DueReason::Running));
+    (task, fence)
+}
+
+#[tokio::test]
+async fn an_attempt_ended_leaves_the_task_to_whom_it_is_due_or_to_none() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let asker = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let ask = |request: TaskRequest| {
+        let asker = asker.clone();
+        async move { applied(asker.ask(&request).await.unwrap()) }
+    };
+    let under = |task: &TaskId, end: TaskChange, fence: u64| {
+        let mut request = change(&ant("dev-b"), task, end);
+        request.fence = Some(fence);
+        request
+    };
+
+    // Closed: due to none.
+    let (closed, fence) = started_on(&asker, &stores, "Closed").await;
+    ask(under(&closed, TaskChange::Closed { resolution: Resolution::Done, reason: "done".to_owned() }, fence)).await;
+    assert!(entry_of(&stores, "dev-b", &closed).await.is_none());
+
+    // Released to none: back to the board's team's pool.
+    let (released, fence) = started_on(&asker, &stores, "Released").await;
+    ask(under(&released, TaskChange::Released { reason: "elsewhere".to_owned(), to: None }, fence)).await;
+    assert!(entry_of(&stores, "dev-b", &released).await.is_none());
+    assert_eq!(due_of(&stores, "backend", &released).await, Some(DueReason::Pool));
+
+    // Lost: open again with its assignee kept, so due to the ant once more.
+    let (lost, fence) = started_on(&asker, &stores, "Lost").await;
+    ask(under(&lost, TaskChange::AttemptLost, fence)).await;
+    let again = entry_of(&stores, "dev-b", &lost).await.unwrap();
+    assert_eq!((again.reason, again.fence), (DueReason::Ready, None));
+
+    // Stalled: not ready, due to none.
+    let (stalled, fence) = started_on(&asker, &stores, "Stalled").await;
+    ask(under(&stalled, TaskChange::Stalled { reason: "nothing moves".to_owned() }, fence)).await;
+    assert!(entry_of(&stores, "dev-b", &stalled).await.is_none());
+    assert_eq!(due_of(&stores, "backend", &stalled).await, None);
 }
 
 #[tokio::test]
@@ -293,4 +377,32 @@ async fn a_daemon_without_credentials_keeps_the_log_with_the_same_checks() {
         refusal(asker.ask(&elsewhere).await.unwrap()),
         TaskRefusal::NoSuchBoard { board: "zz".parse().unwrap() }
     );
+}
+
+#[tokio::test]
+async fn a_daemon_keeping_the_log_writes_the_queue_again_as_the_signer_does() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let every = Duration::from_millis(200);
+    let asker = Asker::local_every(client, &js, None, every).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let until = Utc::now() + chrono::TimeDelta::milliseconds(600);
+    let deferred = create(&human(), "Later", |d| {
+        d.assignee = Some(Assignee::Ant { ant: p("dev-a") });
+        d.defer_until = Some(until);
+    });
+    let (later, _) = applied(asker.ask(&deferred).await.unwrap());
+    let (now, _) = applied(asker.ask(&create(&human(), "Now", |_| {})).await.unwrap());
+    assert_eq!(due_of(&stores, "dev-a", &later).await, None, "deferred");
+    let pooled = entry_of(&stores, "backend", &now).await.unwrap();
+    stores.queue.delete(pooled.key()).await.unwrap();
+
+    // With no change asked for, the deferred task's time coming makes it due and the lost entry is written again.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while due_of(&stores, "dev-a", &later).await.is_none() || due_of(&stores, "backend", &now).await.is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "the queue was not written again");
+        tokio::time::sleep(every / 4).await;
+    }
+    assert_eq!(due_of(&stores, "dev-a", &later).await, Some(DueReason::Ready));
+    assert_eq!(due_of(&stores, "backend", &now).await, Some(DueReason::Pool));
 }

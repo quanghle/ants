@@ -40,6 +40,45 @@ expression: value
     "created_at": "2025-01-01T12:01:00Z",
     "area": "navigation",
     "thread": "019a7d2c-0000-7000-8000-000000000001",
-    "since": "2025-01-01T12:06:00Z"
+    "since": "2025-01-01T12:06:00Z",
+    "fence": 12,
+    "wait": {
+      "kind": "pull_request",
+      "on": "udp/solid-squid#7",
+      "deadline": "2025-01-01T12:50:00Z"
+    }
+  },
+  {
+    "task": "sq-1rm.2",
+    "holder": {
+      "kind": "ant",
+      "ant": "dev-a"
+    },
+    "reason": "running",
+    "priority": 1,
+    "created_at": "2025-01-01T12:01:00Z",
+    "area": "navigation",
+    "thread": "019a7d2c-0000-7000-8000-000000000001",
+    "since": "2025-01-01T12:06:00Z",
+    "fence": 12
+  },
+  {
+    "task": "sq-1rm.2",
+    "holder": {
+      "kind": "ant",
+      "ant": "dev-a"
+    },
+    "reason": "parked",
+    "priority": 1,
+    "created_at": "2025-01-01T12:01:00Z",
+    "area": "navigation",
+    "thread": "019a7d2c-0000-7000-8000-000000000001",
+    "since": "2025-01-01T12:06:00Z",
+    "fence": 12,
+    "wait": {
+      "kind": "pull_request",
+      "on": "udp/solid-squid#7",
+      "deadline": "2025-01-01T12:50:00Z"
+    }
   }
 ]

@@ -71,7 +71,8 @@ impl Stores {
         Ok(reading::boards_of(messages(&self.boards, ">").await.context("reading the boards")?))
     }
 
-    /// What is due to `holder`, an ant, a team or a human, in the order a daemon takes it up.
+    /// What is due to `holder`, an ant, a team or a human, in the order a daemon takes it up, then what it holds, an
+    /// ant's live attempts running or parked ([`TaskDue::is_due`] tells them apart).
     pub async fn due(&self, holder: &UserId) -> Result<Vec<TaskDue>> {
         let messages = messages(&self.queue, &format!("{holder}.>")).await.context("reading what is due")?;
         Ok(reading::due_of(messages))

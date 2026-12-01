@@ -1,5 +1,5 @@
-//! What ants and humans ask the keeper in `ants signer` ([`TaskRequest`]), and what is due to a daemon's ant
-//! ([`TaskDue`], in [`TASK_QUEUE_BUCKET`]).
+//! What ants and humans ask the keeper in `ants signer` ([`TaskRequest`]), and what is due to a daemon's ant or held
+//! by it ([`TaskDue`], in [`TASK_QUEUE_BUCKET`]).
 
 use std::cmp::Ordering;
 
@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Assignee, BoardPrefix, Requester, TaskChange, TaskDraft, TaskId, TaskRefusal};
+use super::{Assignee, BoardPrefix, Requester, TaskChange, TaskDraft, TaskId, TaskRefusal, WaitSpec};
 use crate::{Error, TASKADM_TTL, ThreadId, UserId, subject};
 #[cfg(doc)]
 use crate::{TASK_QUEUE_BUCKET, TASKADM_REPEAT, TASKS_BUCKET};
@@ -165,7 +165,8 @@ pub enum TaskOutcome {
     },
 }
 
-/// Why a task is due to its holder.
+/// Why a task is under its holder in [`TASK_QUEUE_BUCKET`]: due to it ([`DueReason::is_due`]: ready, in a pool, its
+/// wait fired), or held by its ant's live attempt (running, parked), which is not due.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DueReason {
@@ -176,6 +177,10 @@ pub enum DueReason {
     Pool,
     /// Its live attempt's wait fired: its ant takes it up again.
     WaitFired,
+    /// Held by its live attempt, which waits on nothing: its ant is building it.
+    Running,
+    /// Held by its live attempt, which waits on [`TaskDue::wait`], not fired yet.
+    Parked,
 }
 
 impl DueReason {
@@ -184,13 +189,21 @@ impl DueReason {
             Self::Ready => "ready",
             Self::Pool => "pool",
             Self::WaitFired => "wait_fired",
+            Self::Running => "running",
+            Self::Parked => "parked",
         }
+    }
+
+    /// Whether the task is due to its holder, to take up: not when its ant holds it, running or parked.
+    pub fn is_due(self) -> bool {
+        !matches!(self, Self::Running | Self::Parked)
     }
 }
 
-/// A task due to `holder`, an ant, a team (for its pool) or a human: the entry of [`task_due_key`] in
-/// [`TASK_QUEUE_BUCKET`], which the keeper puts as a task becomes due and deletes as it stops being due. A daemon
-/// follows the keys of its ant and of the teams it is under; the queue comes from the task log alone, so the keeper
+/// A task due to `holder`, an ant, a team (for its pool) or a human, or held by the ant of its live attempt: the
+/// entry of [`task_due_key`] in [`TASK_QUEUE_BUCKET`], which the keeper puts as a task becomes due or held and deletes
+/// as it stops being either. A task has one entry at most. A daemon follows the keys of its ant and of the teams it is
+/// under, so it reads what its ant holds with what is due to it; the queue comes from the task log alone, so the keeper
 /// can write it again from the log.
 ///
 /// Readers should treat unknown fields as additions, not errors.
@@ -207,11 +220,23 @@ pub struct TaskDue {
     /// The task's thread for the holder, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<ThreadId>,
-    /// When the task became due.
+    /// When the task became due, or held for this reason.
     pub since: DateTime<Utc>,
+    /// The fence of the live attempt that holds the task, or whose wait fired, which a change made under it names
+    /// ([`TaskRequest::fence`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<u64>,
+    /// What the live attempt waits on, parked, or waited on, its wait fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<WaitSpec>,
 }
 
 impl TaskDue {
+    /// Whether the task is due to its holder, not held ([`DueReason::is_due`]).
+    pub fn is_due(&self) -> bool {
+        self.reason.is_due()
+    }
+
     pub fn key(&self) -> String {
         task_due_key(self.holder.user(), &self.task)
     }
@@ -231,8 +256,11 @@ pub fn task_due_key(holder: &UserId, task: &TaskId) -> String {
     format!("{holder}.{}", task.key())
 }
 
-/// The order a daemon takes up what is due: fired waits first, then priority, then age, then id.
+/// The order a daemon takes up what is due: fired waits first, then priority, then age, then id; what is held, not
+/// due, after all of it, in the same order.
 pub fn due_order(a: &TaskDue, b: &TaskDue) -> Ordering {
-    let fired = |d: &TaskDue| d.reason != DueReason::WaitFired;
-    (fired(a), a.priority, a.created_at, &a.task).cmp(&(fired(b), b.priority, b.created_at, &b.task))
+    fn rank(d: &TaskDue) -> (bool, bool, u8, DateTime<Utc>, &TaskId) {
+        (!d.is_due(), d.reason != DueReason::WaitFired, d.priority, d.created_at, &d.task)
+    }
+    rank(a).cmp(&rank(b))
 }
