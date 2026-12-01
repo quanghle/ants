@@ -6,7 +6,8 @@
 //! A thread is stuck ([`stuck`]) on an escalation to a human, a daemon's notice holding it or a dead letter that no
 //! human, nor an assistant for one, said anything after, or on a notice of an ant's harness unable to serve that
 //! neither a human nor that ant said anything after; finished ([`finished`]) when an ant answered the human on a
-//! thread the human owns and no ant is left to answer on it.
+//! thread the human owns and no ant is left to answer on it. A daemon's notice of a task board ([`task`]) is listed
+//! while unread.
 
 use std::collections::HashMap;
 
@@ -82,6 +83,9 @@ pub enum Why {
     Question,
     /// Stuck on the human ([`stuck`]).
     Stuck,
+    /// An unread notice of a task board ([`task`]): a task assigned to the human, a stall that climbed to it, a board
+    /// running empty.
+    Task,
     /// An unread message from another human.
     Message,
     /// An unread post @mentioning the human.
@@ -94,14 +98,23 @@ pub enum Why {
 
 impl Why {
     /// Every reason, in the order home lists them.
-    pub const ALL: [Self; 7] =
-        [Self::Approval, Self::Question, Self::Stuck, Self::Message, Self::Mention, Self::Reminder, Self::Finished];
+    pub const ALL: [Self; 8] = [
+        Self::Approval,
+        Self::Question,
+        Self::Stuck,
+        Self::Task,
+        Self::Message,
+        Self::Mention,
+        Self::Reminder,
+        Self::Finished,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Approval => "approve",
             Self::Question => "question",
             Self::Stuck => "stuck",
+            Self::Task => "task",
             Self::Message => "message",
             Self::Mention => "mention",
             Self::Reminder => "reminder",
@@ -301,6 +314,12 @@ pub fn reasons<H: Source>(source: &H, now: DateTime<Utc>) -> Vec<Item<H::Settled
                 ..Item::new(Why::Stuck, thread, alert.at, alert.text.clone(), None)
             });
         }
+        if let Some((_, alert)) = task(source, thread) {
+            items.push(Item {
+                seq: Some(alert.seq),
+                ..Item::new(Why::Task, thread, alert.at, alert.text.clone(), None)
+            });
+        }
         let messages: Vec<&Inboxed> = unread_on(source, thread)
             .filter(|i| i.kind == Kind::Message && i.speaker() != me && source.is_human(i.speaker()))
             .collect();
@@ -353,6 +372,11 @@ pub fn stuck<'a>(source: &'a impl Source, thread: &ThreadId) -> Option<&'a Alert
     let cleared = |a: &Alert| a.dead.is_some_and(|seq| source.cleared(seq));
     let held = escalated.chain(&fact.dead).filter(|a| !cleared(a));
     held.chain(waiting.map(|(_, (_, a))| a)).filter(|a| a.seq > after).max_by_key(|a| a.seq)
+}
+
+/// The latest notice of a task board to the human on the thread, while unread: what kind, and what it says.
+pub fn task<'a>(source: &'a impl Source, thread: &ThreadId) -> Option<&'a (ants_proto::NoticeKind, Alert)> {
+    source.facts().get(thread)?.task.as_ref().filter(|(_, a)| source.unread(a.seq))
 }
 
 /// The latest dead letter read on the thread, unless replayed or dropped ([`Source::cleared`]).

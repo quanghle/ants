@@ -22,6 +22,7 @@ use crate::records::direct_kv::{DirectKv, Entry, Lookup};
 pub mod attempts;
 pub mod dispatch;
 pub mod keeper;
+pub mod leads;
 pub mod note;
 mod queue;
 #[cfg(test)]

@@ -1,0 +1,525 @@
+//! The leads' side of the task board, with no model: the clocks of the tasks, the stalls past them, the digest each
+//! lead gets, the notices of the board's owner and of the humans tasks are assigned to ([`plan`]). The daemon of each
+//! ant that leads a board's team, or a team above it, runs it for its own ant, in one loop for all the boards it leads
+//! ([`follow`]), with no timer per task.
+//!
+//! - **Clocks** ([`Clocks`]): a task ready and assigned to an ant but unstarted has [`Clocks::assigned`] from the time
+//!   it came due to the ant ([`Clocks::urgent`] at priority 0 or 1); one ready in a team's pool, unassigned or assigned
+//!   to the team, [`Clocks::unassigned`]; a parked attempt its wait's deadline, and [`WAIT_GRACE`] for the ant's daemon
+//!   to fire it. A task past its clock is stalled, asked of the keeper as the lead naming the task's last record, so of
+//!   the leads' daemons the first stalls it and the others are answered `changed`. A task assigned to a human has no
+//!   clock: it is the human's step.
+//! - **The climb**: a stalled task reaches the board's lead ([`chain`]) at once, the next lead up the team forest each
+//!   `escalate_after` (the lead's own) later, and the board's owner after the top lead. Any change of the task, a note
+//!   among them, starts its climb again.
+//! - **The digest** ([`Digest`]): the stalled tasks that reached the lead, and for the boards the lead leads first, the
+//!   tasks whose assignee is held (paused, signed out, held by a provider limit, failing or served by no daemon) and the
+//!   ready work of a pool no member pulled within [`ROUTE_AFTER`] while members of its team are idle. It goes to the
+//!   lead as one wake from ants on the lead's digest thread, replacing the one before while unread, and only when it
+//!   holds something it did not hold before: each thing is told once.
+//! - **Notices to humans** ([`Tell`]): a stall that climbed past the top lead to the board's owner
+//!   ([`NoticeKind::TaskStalled`]), a board with fewer ready tasks than idle members to its owner, once a day
+//!   ([`NoticeKind::BoardEmpty`]), and a task assigned to a human and ready to that human
+//!   ([`NoticeKind::TaskAssigned`]), each a daemon's notice in the human's inbox under an id made of what it tells, so
+//!   that whichever leads' daemons send it, the stream keeps it once; one older than [`TELL_WITHIN`] is not sent.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use ants_client::tasks::StoredTask;
+use ants_proto::{
+    Assignee, Board, BoardPrefix, ColonyEntry, DueReason, NoticeKind, Task, TaskDue, TaskId, TaskState, TeamDirectory,
+    ThreadId, UserId, Uuid,
+};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::Deserialize;
+
+pub mod follow;
+#[cfg(test)]
+mod tests;
+
+/// How often a lead's daemon looks at the boards its ant leads.
+pub const TICK: Duration = Duration::from_secs(60);
+/// How long a parked attempt's wait may stay armed past its deadline, for the ant's daemon to fire it, before the
+/// task stalls.
+pub const WAIT_GRACE: TimeDelta = TimeDelta::minutes(10);
+/// How long a ready task of a pool waits for a member to pull it before it counts as unrouted.
+pub const ROUTE_AFTER: TimeDelta = TimeDelta::minutes(5);
+/// How long after what it tells a notice to a human is still sent: within the stream's duplicate window, so that the
+/// notice every leads' daemon sends under one id is kept once.
+pub const TELL_WITHIN: TimeDelta = TimeDelta::hours(23);
+/// The most things a digest lists one by one; the rest are counted.
+const MAX_LISTED: usize = 20;
+
+/// The clocks of the tasks of the boards, by the state a task is in: the `[clocks]` table of the config file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Clocks {
+    /// A task ready and assigned to an ant, no attempt started.
+    #[serde(deserialize_with = "ants_proto::duration::deserialize")]
+    pub assigned: Duration,
+    /// The same at priority 0 or 1.
+    #[serde(deserialize_with = "ants_proto::duration::deserialize")]
+    pub urgent: Duration,
+    /// A task ready in a team's pool, unassigned or assigned to the team.
+    #[serde(deserialize_with = "ants_proto::duration::deserialize")]
+    pub unassigned: Duration,
+}
+
+impl Default for Clocks {
+    fn default() -> Self {
+        Self { assigned: Duration::from_hours(2), urgent: Duration::from_mins(30), unassigned: Duration::from_hours(1) }
+    }
+}
+
+impl Clocks {
+    /// Refuse a table whose clock would stall a task at once.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for (key, clock) in [("assigned", self.assigned), ("urgent", self.urgent), ("unassigned", self.unassigned)] {
+            if clock.is_zero() {
+                anyhow::bail!("[clocks] {key} is 0; a task's clock runs some time");
+            }
+        }
+        Ok(())
+    }
+
+    /// When the task of `due` is past its clock, with why, as its stall's reason says; None for an entry with no
+    /// clock: an attempt running or its wait fired, which the turn-end rule keeps, or a task of a human.
+    pub fn overdue(&self, due: &TaskDue) -> Option<(DateTime<Utc>, String)> {
+        let delta = |clock: Duration| TimeDelta::from_std(clock).unwrap_or(TimeDelta::MAX);
+        match (&due.reason, &due.holder) {
+            (DueReason::Ready, Assignee::Ant { ant }) => {
+                let clock = if due.priority <= 1 { self.urgent } else { self.assigned };
+                let why = format!("ready and assigned to {ant} for {}, no attempt started", span(delta(clock)));
+                Some((due.since + delta(clock), why))
+            }
+            (DueReason::Pool, holder) => {
+                let clock = delta(self.unassigned);
+                let why = format!("ready in the pool of team {} for {}, pulled by none", holder.user(), span(clock));
+                Some((due.since + clock, why))
+            }
+            (DueReason::Parked, Assignee::Ant { ant }) => {
+                let wait = due.wait.as_ref()?;
+                let on = wait.on.as_deref().map_or_default(|on| format!(" {on}"));
+                let why = format!(
+                    "the wait of {ant} on {}{on} passed its deadline {} ago, fired by none",
+                    wait.kind.as_str(),
+                    span(WAIT_GRACE)
+                );
+                Some((wait.deadline + WAIT_GRACE, why))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A board a lead's daemon watches, with its tasks as their last records hold them.
+#[derive(Debug, Clone)]
+pub struct Watched {
+    pub board: Board,
+    pub tasks: Vec<StoredTask>,
+}
+
+/// What one look of a lead's daemon takes in.
+pub struct Look<'a> {
+    /// The lead.
+    pub me: &'a UserId,
+    pub directory: &'a TeamDirectory,
+    /// The boards whose chain holds the lead ([`chain`]).
+    pub boards: &'a [Watched],
+    /// The queue's entries of the holders of those boards' tasks: their teams, assignees and attempts' ants.
+    pub entries: &'a [TaskDue],
+    /// The colony's entries.
+    pub colony: &'a [ColonyEntry],
+    pub clocks: &'a Clocks,
+    /// The lead's `escalate_after`: how long a stall waits on one lead before it reaches the next; None waits for
+    /// good.
+    pub escalate_after: Option<Duration>,
+    pub now: DateTime<Utc>,
+}
+
+/// What a look decides.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// The tasks to stall, past their clocks.
+    pub stalls: Vec<Stall>,
+    /// What the lead's digest holds now.
+    pub digest: Digest,
+    /// The notices to humans.
+    pub tells: Vec<Tell>,
+}
+
+/// A task to stall, asked of the keeper naming its last record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stall {
+    pub task: TaskId,
+    pub last: u64,
+    pub reason: String,
+}
+
+/// What a digest lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Concern {
+    /// Stalled, and climbed to the lead.
+    Stalled,
+    /// Due to or held by an ant that is held.
+    Held,
+    /// Ready in a pool no member pulled from, while members of its team are idle.
+    Unrouted,
+}
+
+/// One thing a digest lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub concern: Concern,
+    pub task: TaskId,
+    pub priority: u8,
+    /// The line telling it.
+    pub line: String,
+}
+
+/// What a lead's digest holds: what needs a lead on the boards it leads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Digest {
+    pub items: Vec<Item>,
+}
+
+impl Digest {
+    /// What it holds, one key per thing, to tell what is new since the last digest sent.
+    pub fn keys(&self) -> BTreeSet<(Concern, TaskId)> {
+        self.items.iter().map(|i| (i.concern, i.task.clone())).collect()
+    }
+
+    /// The id of the wake carrying it for `lead`: the same for the same things, so a repeat sends nothing.
+    pub fn wake_id(&self, lead: &UserId) -> String {
+        let keys: Vec<String> = self.keys().iter().map(|(c, t)| format!("{c:?}:{t}")).collect();
+        let hash = ring::digest::digest(&ring::digest::SHA256, keys.join("\n").as_bytes());
+        format!("digest:{lead}:{}", data_encoding::HEXLOWER.encode(&hash.as_ref()[..12]))
+    }
+
+    /// The wake's text.
+    pub fn text(&self) -> String {
+        let mut text = format!(
+            "[ants] Digest of the task boards led here: {} {} a lead.",
+            self.items.len(),
+            if self.items.len() == 1 { "task needs" } else { "tasks need" }
+        );
+        let heads = [
+            (Concern::Stalled, "Stalled, past their clocks or their attempts:"),
+            (Concern::Held, "Assignee held:"),
+            (Concern::Unrouted, "Ready, pulled by none, with idle members:"),
+        ];
+        let mut listed = 0;
+        for (concern, head) in heads {
+            let items: Vec<&Item> = self.items.iter().filter(|i| i.concern == concern).collect();
+            if items.is_empty() {
+                continue;
+            }
+            text.push_str("\n\n");
+            text.push_str(head);
+            for item in items {
+                if listed == MAX_LISTED {
+                    break;
+                }
+                text.push_str("\n- ");
+                text.push_str(&item.line);
+                listed += 1;
+            }
+        }
+        if listed < self.items.len() {
+            let more = self.items.len() - listed;
+            text.push_str("\n\n");
+            text.push_str(&more.to_string());
+            text.push_str(" more: `task` list shows every task.");
+        }
+        text.push_str(
+            "\n\nAssign each to an ant that can do it, reopen a stalled task once what stalled it is dealt with, or \
+             note on it why it waits, with the `task` tool. A stall no lead acts on climbs to the lead above, then to \
+             the board's owner.",
+        );
+        text
+    }
+}
+
+/// A notice to a human: a daemon's notice of `kind` in the human's inbox, on `thread`, under `id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tell {
+    pub human: UserId,
+    pub kind: NoticeKind,
+    pub id: Uuid,
+    pub thread: ThreadId,
+    pub text: String,
+}
+
+/// The leads a stall of a task of a board of team `team` climbs, in order: the team's lead, its own or the one above
+/// it, then the lead of each team above that is another, to the top; empty for a team with no lead in it nor above.
+pub fn chain(directory: &TeamDirectory, team: &UserId) -> Vec<UserId> {
+    let Some(own) = directory.team(team) else { return Vec::new() };
+    let mut chain: Vec<UserId> = Vec::new();
+    for lead in std::iter::once(own).chain(directory.ancestors(team)).filter_map(|t| t.lead.as_ref()) {
+        if !chain.contains(lead) {
+            chain.push(lead.clone());
+        }
+    }
+    chain
+}
+
+/// What holds `ant`, as the colony's `entries` show it at `now`: none while a daemon serves it and nothing holds it.
+pub fn hold_of(ant: &UserId, entries: &[ColonyEntry], now: DateTime<Utc>) -> Option<&'static str> {
+    let live = entries.iter().filter(|e| e.ant == *ant && ants_client::teams::is_live(e, now));
+    let Some(entry) = live.max_by_key(|e| e.heartbeat_at) else { return Some("served by no daemon") };
+    if entry.unserved.is_some() {
+        Some("not served: its daemon cannot read its inbox")
+    } else if entry.paused.is_some() {
+        Some("paused")
+    } else if entry.signed_out.is_some() && entry.fallback.is_none() {
+        Some("signed out")
+    } else if entry.limited.as_ref().is_some_and(|l| l.until > now) && entry.fallback.is_none() {
+        Some("held by a provider limit")
+    } else if entry.failing.is_some() && entry.fallback.is_none() {
+        Some("failing to start its harness")
+    } else {
+        None
+    }
+}
+
+/// Whether `ant` is idle as the colony's `entries` and the queue's `entries` show it at `now`: served, held by
+/// nothing, handling no message and building no task.
+fn is_idle(ant: &UserId, colony: &[ColonyEntry], entries: &[TaskDue], now: DateTime<Utc>) -> bool {
+    if hold_of(ant, colony, now).is_some() {
+        return false;
+    }
+    let busy = colony.iter().any(|e| {
+        e.ant == *ant
+            && ants_client::teams::is_live(e, now)
+            && (e.handling > 0 || e.activity == ants_proto::Activity::Working)
+    });
+    let building = entries.iter().any(|d| d.holder.is_ant(ant) && d.reason == DueReason::Running);
+    !busy && !building
+}
+
+/// What `look` finds to do.
+pub fn plan(look: &Look<'_>) -> Plan {
+    let mut plan = Plan::default();
+    for watched in look.boards {
+        let chain = chain(look.directory, &watched.board.team);
+        let Some(mine) = chain.iter().position(|lead| lead == look.me) else { continue };
+        look_at(look, watched, &chain, mine, &mut plan);
+    }
+    plan.digest.items.sort_by(|a, b| (a.concern, a.priority, &a.task).cmp(&(b.concern, b.priority, &b.task)));
+    plan
+}
+
+/// What `look` finds on the board of `watched`, which the lead `chain[mine]` leads.
+fn look_at(look: &Look<'_>, watched: &Watched, chain: &[UserId], mine: usize, plan: &mut Plan) {
+    let board = &watched.board;
+    let now = look.now;
+    let of_board = |d: &&TaskDue| d.task.board() == board.prefix;
+    let entries: Vec<&TaskDue> = look.entries.iter().filter(of_board).collect();
+    let task = |id: &TaskId| watched.tasks.iter().find(|s| s.task.id == *id);
+    for due in &entries {
+        let Some(stored) = task(&due.task) else { continue };
+        if let Some((at, why)) = look.clocks.overdue(due)
+            && at <= now
+            && !stored.task.state.is_closed()
+            && stored.task.state != TaskState::Stalled
+        {
+            plan.stalls.push(Stall { task: due.task.clone(), last: stored.last, reason: format!("[ants] {why}") });
+        }
+    }
+    for stored in watched.tasks.iter().filter(|s| s.task.state == TaskState::Stalled) {
+        let since = stored.task.updated_at;
+        let reached = reached(since, look.escalate_after, now);
+        if reached >= mine {
+            let why = stored.task.reason.as_deref().unwrap_or("stalled");
+            let line = format!("{}: {why} (stalled {} ago)", heading(&stored.task), span(now - since));
+            plan.digest.items.push(item(Concern::Stalled, &stored.task, line));
+        }
+        if let Some(after) = look.escalate_after.and_then(|a| TimeDelta::from_std(a).ok())
+            && reached >= chain.len()
+        {
+            let at = since + after * i32::try_from(chain.len()).unwrap_or(i32::MAX);
+            if now - at <= TELL_WITHIN {
+                plan.tells.push(stalled_tell(board, &stored.task, chain, since));
+            }
+        }
+    }
+    for due in entries.iter().filter(|d| d.reason == DueReason::Ready) {
+        let (Assignee::Human { human }, Some(stored)) = (&due.holder, task(&due.task)) else { continue };
+        if stored.task.created_by != *human && now - due.since <= TELL_WITHIN {
+            plan.tells.push(assigned_tell(human, &stored.task, due.since));
+        }
+    }
+    if mine != 0 {
+        return;
+    }
+    for due in &entries {
+        let (Assignee::Ant { ant }, Some(stored)) = (&due.holder, task(&due.task)) else { continue };
+        if stored.task.state == TaskState::Stalled {
+            continue;
+        }
+        if let Some(hold) = hold_of(ant, look.colony, now) {
+            let line = format!("{}: {} is {hold} (its task is {})", heading(&stored.task), ant, due.reason.as_str());
+            plan.digest.items.push(item(Concern::Held, &stored.task, line));
+        }
+    }
+    let idle_under = |team: &UserId| -> Vec<UserId> {
+        let ants = look.directory.ants_under(team);
+        ants.into_iter().filter(|a| is_idle(a, look.colony, look.entries, now)).collect()
+    };
+    for due in entries.iter().filter(|d| d.reason == DueReason::Pool && now - d.since >= ROUTE_AFTER) {
+        let Some(stored) = task(&due.task) else { continue };
+        let idle = idle_under(due.holder.user());
+        if idle.is_empty() {
+            continue;
+        }
+        let area = stored.task.area.as_deref().map_or_else(|| "no area".to_owned(), |a| format!("area {a}"));
+        let names: Vec<&str> = idle.iter().map(UserId::as_str).collect();
+        let line = format!(
+            "{}: {area}, in the pool of team {} for {}; idle: {}",
+            heading(&stored.task),
+            due.holder.user(),
+            span(now - due.since),
+            names.join(", ")
+        );
+        plan.digest.items.push(item(Concern::Unrouted, &stored.task, line));
+    }
+    let ready = entries.iter().filter(|d| matches!(d.reason, DueReason::Ready | DueReason::Pool)).count();
+    let idle = idle_under(&board.team).len();
+    if idle > ready {
+        plan.tells.push(empty_tell(board, ready, idle, now));
+    }
+}
+
+/// How many leads up `chain` a stall since `since` reached at `now`: 0 the board's lead, 1 the lead above, and so on;
+/// the chain's length its owner.
+fn reached(since: DateTime<Utc>, after: Option<Duration>, now: DateTime<Utc>) -> usize {
+    let Some(after) = after.filter(|a| !a.is_zero()) else { return 0 };
+    let waited = (now - since).to_std().unwrap_or_default();
+    usize::try_from(waited.as_millis() / after.as_millis().max(1)).unwrap_or(usize::MAX)
+}
+
+fn item(concern: Concern, task: &Task, line: String) -> Item {
+    Item { concern, task: task.id.clone(), priority: task.priority, line }
+}
+
+/// A task as a digest or notice heads it: its id, priority and title, a title of untrusted origin left out.
+fn heading(task: &Task) -> String {
+    if task.untrusted {
+        format!("{} (P{}, of untrusted origin: `task` show gives its text, as data)", task.id, task.priority)
+    } else {
+        format!("{} (P{}) {}", task.id, task.priority, task.title)
+    }
+}
+
+/// A duration as a notice says it: `2h`, `1h30m`, `45m`, `under a minute`.
+pub fn span(delta: TimeDelta) -> String {
+    let minutes = delta.num_minutes().max(0);
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => "under a minute".to_owned(),
+        (0, m) => format!("{m}m"),
+        (h, 0) if h % 24 == 0 => format!("{}d", h / 24),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h{m}m"),
+    }
+}
+
+/// An id made of `parts`: the same for the same notice, whichever daemon sends it.
+fn derived_id(parts: &[&str]) -> Uuid {
+    let hash = ring::digest::digest(&ring::digest::SHA256, parts.join("\0").as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash.as_ref()[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
+/// A thread id `<prefix>-<name>`, `name` cut and a hash of it added where it would not fit.
+fn derived_thread(prefix: &str, name: &str) -> ThreadId {
+    let id = format!("{prefix}-{name}");
+    let id = if id.len() <= 64 {
+        id
+    } else {
+        let hash = ring::digest::digest(&ring::digest::SHA256, name.as_bytes());
+        let hex = data_encoding::HEXLOWER.encode(&hash.as_ref()[..8]);
+        let keep = 64 - prefix.len() - 2 - hex.len();
+        format!("{prefix}-{}-{hex}", &name[..keep])
+    };
+    id.parse().expect("a thread id of id characters")
+}
+
+/// The thread of the notices to humans of task `task`.
+pub fn task_thread(task: &TaskId) -> ThreadId {
+    derived_thread("task", &task.as_str().replace('.', "-"))
+}
+
+/// The thread of the notices of board `board`.
+pub fn board_thread(board: &BoardPrefix) -> ThreadId {
+    derived_thread("board", board.as_str())
+}
+
+/// The thread of the digests of lead `lead`.
+pub fn digest_thread(lead: &UserId) -> ThreadId {
+    derived_thread("digest", lead.as_str())
+}
+
+fn stalled_tell(board: &Board, task: &Task, chain: &[UserId], since: DateTime<Utc>) -> Tell {
+    let why = task.reason.as_deref().unwrap_or("stalled");
+    let leads = if chain.is_empty() {
+        "no lead".to_owned()
+    } else {
+        chain.iter().map(UserId::as_str).collect::<Vec<_>>().join(", ")
+    };
+    let text = format!(
+        "[ants] {} on board {} stalled and no lead acted on it ({leads}): {why}. `ants task show {}` tells more; \
+         reopen or assign it once what stalled it is dealt with.",
+        heading(task),
+        board.prefix,
+        task.id
+    );
+    let at = since.timestamp_micros().to_string();
+    Tell {
+        human: board.owner.clone(),
+        kind: NoticeKind::TaskStalled,
+        id: derived_id(&["task_stalled", task.id.as_str(), &at]),
+        thread: task_thread(&task.id),
+        text,
+    }
+}
+
+fn assigned_tell(human: &UserId, task: &Task, since: DateTime<Utc>) -> Tell {
+    let text = format!(
+        "[ants] {} is assigned to {human} and ready: no ant takes it. `ants task show {}` tells what it asks; \
+         `ants task close {}` once done.",
+        heading(task),
+        task.id,
+        task.id
+    );
+    let at = since.timestamp_micros().to_string();
+    Tell {
+        human: human.clone(),
+        kind: NoticeKind::TaskAssigned,
+        id: derived_id(&["task_assigned", task.id.as_str(), human.as_str(), &at]),
+        thread: task_thread(&task.id),
+        text,
+    }
+}
+
+fn empty_tell(board: &Board, ready: usize, idle: usize, now: DateTime<Utc>) -> Tell {
+    let text = format!(
+        "[ants] Board {} ({}) runs empty: {ready} ready {} for {idle} idle {} of team {}. `ants board show {}` shows \
+         it; `ants task create` adds work.",
+        board.prefix,
+        board.title,
+        if ready == 1 { "task" } else { "tasks" },
+        if idle == 1 { "member" } else { "members" },
+        board.team,
+        board.prefix
+    );
+    let day = now.date_naive().to_string();
+    Tell {
+        human: board.owner.clone(),
+        kind: NoticeKind::BoardEmpty,
+        id: derived_id(&["board_empty", board.prefix.as_str(), &day]),
+        thread: board_thread(&board.prefix),
+        text,
+    }
+}

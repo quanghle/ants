@@ -1,5 +1,6 @@
 //! Tests of what waits on a human, its home: the reasons a thread is on it and their order, what makes a thread stuck
-//! or finished, the messages listed, threads marked done, snoozes and groups of tool requests.
+//! or finished, the task boards' notices, the messages listed, threads marked done, snoozes and groups of tool
+//! requests.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -209,6 +210,24 @@ fn a_thread_is_stuck_on_an_escalation_a_dead_letter_or_an_ant_unable_to_serve_un
     assert_eq!(stuck(&home), std::slice::from_ref(&dead));
     home.say(&dead, "bob", "dev-b", "retry");
     assert!(stuck(&home).is_empty(), "bob is human");
+}
+
+#[test]
+fn a_task_boards_notice_is_listed_while_unread_and_holds_no_thread() {
+    let mut home = Home::new();
+    let thread: ThreadId = "task-sq-given".parse().unwrap();
+    let notice = Envelope::on_thread(thread.clone(), p("zelda"), p("alice"), "[ants] sq-given is assigned to alice")
+        .as_notice(NoticeKind::TaskAssigned);
+    let seq = home.message(&notice);
+    let found = items(&home, at(10));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].why, found[0].seq), (Why::Task, Some(seq)));
+    assert!(super::stuck(&home, &thread).is_none(), "a task's notice holds no thread");
+    let to_bob =
+        Envelope::on_thread(thread, p("zelda"), p("bob"), "[ants] board empty").as_notice(NoticeKind::BoardEmpty);
+    home.message(&to_bob);
+    home.marker.mark(seq);
+    assert!(home.whys(at(10)).is_empty(), "read, it leaves; bob's is not alice's");
 }
 
 #[test]

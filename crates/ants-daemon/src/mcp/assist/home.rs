@@ -362,6 +362,11 @@ impl Hub {
                      serve, with no human's word since:",
                     of.len()
                 ),
+                Why::Task => format!(
+                    "Unread notices of the task boards to {human} ({}): a task assigned to {human}, a stalled task, a \
+                     board running empty:",
+                    of.len()
+                ),
                 Why::Message => format!("Unread messages to {human} from other humans ({}):", of.len()),
                 Why::Mention => format!("Unread mentions of {human} ({}):", of.len()),
                 Why::Reminder => format!("Due reminders ({}):", of.len()),

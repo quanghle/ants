@@ -45,6 +45,11 @@
 //! [trails]                          # trail runs the ants conduct (crate::trail)
 //! workers = 4                       # trail scripts computing at once across the process, 1 to 16 (the default 4)
 //!
+//! [clocks]                          # how long a board's task waits in a state before it stalls (crate::tasks::leads::Clocks)
+//! assigned = "2h"                    # ready and assigned to an ant, no attempt started (the default)
+//! urgent = "30m"                     # the same at priority 0 or 1 (the default)
+//! unassigned = "1h"                  # ready in a team's pool (the default)
+//!
 //! [waits]                           # how long a task's wait lasts naming no deadline (crate::tasks::waits::Deadlines)
 //! task = "3d"                       # on another task closing (the default); pull_request also "3d"
 //! ci_run = "2h"                     # on a CI run ending (the default)
@@ -249,6 +254,9 @@ struct File {
     /// How long the waits of the ants' tasks last naming no deadline ([`crate::tasks::waits::Deadlines`]).
     #[serde(default)]
     waits: crate::tasks::waits::Deadlines,
+    /// How long the tasks of the boards the ants lead wait in a state before they stall ([`crate::tasks::leads::Clocks`]).
+    #[serde(default)]
+    clocks: crate::tasks::leads::Clocks,
     #[serde(default)]
     cli: CliSection,
     #[serde(default)]

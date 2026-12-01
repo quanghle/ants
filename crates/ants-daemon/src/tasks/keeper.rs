@@ -36,9 +36,8 @@ use crate::records::direct_kv::Lookup;
 
 /// Queue group of the processes answering task changes: one of them takes each request.
 pub const QUEUE: &str = "taskadm";
-/// How often `ants signer` writes the queue again from the log: what a lost write left wrong is repaired, and a
-/// deferred task whose time came is due.
-// TODO(ants-rb3tm.11): a deferred task due at its time, not at the next repair.
+/// How often `ants signer` writes the queue again from the log: what a lost write left wrong is repaired. A task
+/// deferred to a time is made due at that time, by a repair then ([`Keeper::next_undeferred`]).
 pub const REPAIR: Duration = Duration::from_secs(60);
 /// Answers remembered for requests repeated with the same id; the oldest are forgotten first.
 const MAX_ANSWERED: usize = 1024;
@@ -93,6 +92,15 @@ impl Keeper {
         let mut state = self.state.lock().await;
         self.catch_up(&mut state.view).await?.map_err(anyhow::Error::from)?;
         queue::rebuild(&self.stores, &state.view.set, Utc::now()).await
+    }
+
+    /// The next time, after now, a task deferred to a time becomes ready, as the view last read the log: the queue is
+    /// written again then, so the task is due at its time rather than at the next [`REPAIR`].
+    pub async fn next_undeferred(&self) -> Option<DateTime<Utc>> {
+        let state = self.state.lock().await;
+        let now = Utc::now();
+        let deferred = state.view.set.tasks().filter(|t| t.state == ants_proto::TaskState::Deferred);
+        deferred.filter_map(|t| t.defer_until).filter(|until| *until > now).min()
     }
 
     /// The answer to `request`, whose subject was checked ([`TaskRequest::check_subject`]): its first answer when it
@@ -346,18 +354,31 @@ pub async fn serve(client: async_nats::Client, js: jetstream::Context, js_domain
         humans.await.context("subscribing to task changes")?,
         webhooks.await.context("subscribing to task changes")?,
     ]);
-    let mut repairs = tokio::time::interval(REPAIR);
-    repairs.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut next_repair = tokio::time::Instant::now();
     loop {
+        let wake = repair_at(&keeper, next_repair).await;
         tokio::select! {
             msg = requests.next() => {
                 let Some(msg) = msg else { break };
                 respond(&client, &keeper, msg).await;
             }
-            _ = repairs.tick() => repair(&keeper).await,
+            () = tokio::time::sleep_until(wake) => {
+                repair(&keeper).await;
+                let now = tokio::time::Instant::now();
+                if now >= next_repair {
+                    next_repair = now + REPAIR;
+                }
+            }
         }
     }
     bail!("the subscriptions to task changes ended")
+}
+
+/// When `keeper` writes the queue again: at `next_repair`, or earlier as a task deferred to a time becomes ready.
+async fn repair_at(keeper: &Keeper, next_repair: tokio::time::Instant) -> tokio::time::Instant {
+    let Some(until) = keeper.next_undeferred().await else { return next_repair };
+    let wait = (until - Utc::now()).to_std().unwrap_or_default();
+    next_repair.min(tokio::time::Instant::now() + wait)
 }
 
 /// Write the whole queue of `keeper` from the log, telling what it wrote or why it could not.
@@ -452,7 +473,7 @@ impl Asker {
     }
 
     /// Keeping the log of `js` itself, for a connection without credentials, which may write it: the queue is written
-    /// from the log first, then every [`REPAIR`] as `ants signer` writes it, by a task of the runtime that ends with the
+    /// from the log first, then every [`REPAIR`] and as a deferred task's time comes, as `ants signer` writes it, by a task of the runtime that ends with the
     /// last clone of the asker, each best effort.
     pub async fn local(
         client: async_nats::Client,
@@ -473,12 +494,19 @@ impl Asker {
         repair(&keeper).await;
         let kept = Arc::downgrade(&keeper);
         tokio::spawn(async move {
-            let mut repairs = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-            repairs.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut next_repair = tokio::time::Instant::now() + every;
             loop {
-                repairs.tick().await;
+                let wake = match kept.upgrade() {
+                    Some(keeper) => repair_at(&keeper, next_repair).await,
+                    None => break,
+                };
+                tokio::time::sleep_until(wake).await;
                 let Some(keeper) = kept.upgrade() else { break };
                 repair(&keeper).await;
+                let now = tokio::time::Instant::now();
+                if now >= next_repair {
+                    next_repair = now + every;
+                }
             }
         });
         Ok(Self { client, local: Some(keeper) })

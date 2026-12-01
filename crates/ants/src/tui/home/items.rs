@@ -33,6 +33,7 @@ impl Shown for Why {
             Self::Approval => Color::Yellow,
             Self::Question => Color::Cyan,
             Self::Stuck => Color::Red,
+            Self::Task => Color::LightYellow,
             Self::Message => Color::Blue,
             Self::Mention => Color::Magenta,
             Self::Reminder => Color::LightCyan,
@@ -48,6 +49,7 @@ impl Shown for Why {
             Self::Message | Self::Mention => "r reply · d done · z snooze",
             Self::Finished => "r follow up · d mark done · z snooze",
             Self::Reminder => "d done · b remind again",
+            Self::Task => "d done · z snooze",
         }
     }
 
@@ -56,7 +58,7 @@ impl Shown for Why {
             Self::Approval => "Enter details",
             Self::Finished => "Enter review",
             Self::Question => "Enter choose",
-            Self::Stuck | Self::Message | Self::Mention | Self::Reminder => "Enter open",
+            Self::Stuck | Self::Task | Self::Message | Self::Mention | Self::Reminder => "Enter open",
         }
     }
 }

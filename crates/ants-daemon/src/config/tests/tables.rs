@@ -1,4 +1,5 @@
-//! The tables reaching every ant: storage, memory pressure and trails, and the schedules.
+//! The tables reaching every ant: storage, memory pressure, trails and the clocks of the boards' tasks, and the
+//! schedules.
 
 use super::*;
 
@@ -47,6 +48,20 @@ fn the_trails_table_caps_the_workers_of_every_ant() {
     assert!(err("[trails]\nworkers = 0").contains("[trails] workers is 0; it takes 1 to 16"));
     assert!(err("[trails]\nworkers = 17").contains("[trails] workers is 17; it takes 1 to 16"));
     assert!(err("[trails]\nthreads = 2").contains("unknown field `threads`"));
+}
+
+#[test]
+fn the_clocks_table_reaches_every_ant() {
+    let loaded = parse_all("[clocks]\nurgent = \"15m\"\n[[ant]]\nname = \"dev-a\"\nworkdir = \".\"").unwrap();
+    let clocks = crate::tasks::leads::Clocks {
+        urgent: std::time::Duration::from_mins(15),
+        ..crate::tasks::leads::Clocks::default()
+    };
+    assert!(loaded.ants.iter().all(|ant| ant.clocks == clocks));
+    assert_eq!(config(loaded.ants[0].clone()).unwrap().dispatch.clocks, clocks);
+    let err = |text: &str| format!("{:#}", parse_here(text).unwrap_err());
+    assert!(err("[clocks]\nassigned = \"0s\"").contains("[clocks] assigned is 0"));
+    assert!(err("[clocks]\nparked = \"1h\"").contains("unknown field `parked`"));
 }
 
 #[test]

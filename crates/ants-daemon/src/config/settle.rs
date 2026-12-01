@@ -15,7 +15,7 @@ use crate::provider::{Definition, Setting};
 use crate::schedule::{self, Schedule};
 
 /// Check the top-level settings of the config `file` at `path`: its `harness` among the `harnesses`, its `provider`
-/// among the `providers`, its `[cli]`, `[storage]`, `[memory_pressure]`, `[trails]`, `[waits]` and `machine`.
+/// among the `providers`, its `[cli]`, `[storage]`, `[memory_pressure]`, `[trails]`, `[waits]`, `[clocks]` and `machine`.
 pub(super) fn check_top_level(
     file: &File,
     harnesses: &Harnesses,
@@ -36,6 +36,7 @@ pub(super) fn check_top_level(
     file.memory_pressure.validate().with_context(|| format!("config {}", path.display()))?;
     file.trails.validate().with_context(|| format!("config {}", path.display()))?;
     file.waits.validate().with_context(|| format!("config {}", path.display()))?;
+    file.clocks.validate().with_context(|| format!("config {}", path.display()))?;
     if file.turn_budget == Some(0) {
         bail!("config {}: turn_budget must be at least 1", path.display());
     }
@@ -100,6 +101,7 @@ pub(super) fn settle_ant(
     ant.memory_pressure = file.memory_pressure;
     ant.trail_workers = file.trails.workers;
     ant.waits = file.waits;
+    ant.clocks = file.clocks;
     ant.remote_admin = file.admin.remote;
     Ok(ant)
 }

@@ -80,6 +80,9 @@ pub struct Fact {
     pub(crate) answered: HashMap<UserId, u64>,
     /// The last message given up on.
     pub(crate) dead: Option<Alert>,
+    /// The last daemon's notice of a task board to the human ([`NoticeKind::is_task`]): a task assigned to it, a stall
+    /// that climbed to it, a board running empty.
+    pub(crate) task: Option<(NoticeKind, Alert)>,
     /// The questions to the human no answer was read to yet.
     pub(crate) questions: Vec<Asked>,
     /// Each sender and recipient a message or escalation on it went between.
@@ -137,6 +140,13 @@ impl Facts {
                 channel: entry.channel.clone(),
                 text: sealed::unopened_text(entry.sealed).map_or_else(|| entry.text.clone(), str::to_owned),
             });
+        }
+        if let Some(notice) = entry.notice
+            && notice.is_task()
+            && inbox::inboxed(entry, me)
+        {
+            fact.task = Some((notice, alert(None)));
+            return;
         }
         if let Some(notice) = entry.notice {
             // A daemon's notice answers nothing: only one a human has to act on reaches the inbox, and only one holding

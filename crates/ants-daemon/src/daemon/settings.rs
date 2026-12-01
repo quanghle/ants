@@ -50,13 +50,15 @@ pub struct Config {
 }
 
 /// How the daemon starts the ant's tasks by itself ([`crate::tasks::dispatch`]): the ant's `dispatch`, `max_building`
-/// and `max_parked_on_review` keys; and how long their waits last naming no deadline, the file's `[waits]`.
+/// and `max_parked_on_review` keys; and how long their waits last naming no deadline, the file's `[waits]`; and the clocks of the tasks of the boards the ant leads, the file's
+/// `[clocks]` ([`crate::tasks::leads`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dispatch {
     pub on: bool,
     pub max_building: usize,
     pub max_parked_on_review: usize,
     pub deadlines: crate::tasks::waits::Deadlines,
+    pub clocks: crate::tasks::leads::Clocks,
 }
 
 impl Config {

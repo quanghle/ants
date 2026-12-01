@@ -752,7 +752,7 @@ impl Task {
 /// owner. The entry of its prefix in [`BOARDS_BUCKET`], which humans write by compare-and-set.
 ///
 /// Readers should treat unknown fields as additions, not errors.
-// TODO(ants-rb3tm.10): the board's review policy. TODO(ants-rb3tm.11): its clocks.
+// TODO(ants-rb3tm.10): the board's review policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Board {
     pub prefix: BoardPrefix,

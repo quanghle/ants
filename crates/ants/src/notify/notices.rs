@@ -608,7 +608,7 @@ pub(super) fn completion_notice(envelope: &Envelope) -> Option<Notice> {
 }
 
 /// The notice of the daemon's notice `envelope`, if a human has to act on it ([`NoticeKind::needs_action`]): an ant
-/// signed out or out of quota, say. Other daemon's notices tell of what needs nothing done, and push nothing.
+/// signed out or out of quota, a task assigned to the human, say. Other daemon's notices tell of what needs nothing done, and push nothing.
 pub(super) fn action_notice(envelope: &Envelope) -> Option<Notice> {
     let kind = envelope.notice.filter(|kind| kind.needs_action())?;
     let thread = &envelope.thread_id;
@@ -618,12 +618,17 @@ pub(super) fn action_notice(envelope: &Envelope) -> Option<Notice> {
         NoticeKind::Failing => "failing",
         NoticeKind::NoFallback => "no fallback left",
         NoticeKind::McpSignIn => "MCP sign-in needed",
+        NoticeKind::TaskAssigned => "task assigned",
+        NoticeKind::TaskStalled => "task stalled",
+        NoticeKind::BoardEmpty => "board running empty",
         _ => "gave up",
     };
+    // A task board's notice tells of a board, not of the ant whose daemon sent it.
+    let title = if kind.is_task() { what.to_owned() } else { format!("{}: {what}", envelope.from) };
     Some(Notice {
         about: About::Notice { id: envelope.id, from: envelope.from.clone(), thread: thread.clone(), kind },
         human: envelope.to.clone(),
-        title: format!("{}: {what}", envelope.from),
+        title,
         text: format!("{}\n\nthread {thread}", notice_text(envelope, MAX_TEXT)),
         buttons: Vec::new(),
         urgent: false,

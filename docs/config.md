@@ -51,6 +51,11 @@ pull_request = "3d"                        # default; a wait on a pull request
 ci_run = "2h"                              # default; a wait on a CI run
 person = "1d"                              # default; a wait on a person
 
+[clocks]                                   # how long a board's task waits in a state before it stalls (see Clocks)
+assigned = "2h"                            # default; ready and assigned to an ant, no attempt started
+urgent = "30m"                             # default; the same at priority 0 or 1
+unassigned = "1h"                          # default; ready in a team's pool
+
 [host]                                     # the machine's host connection (docs/auth.md, Machine host credentials)
 creds = "~/.config/ants/auth/host.creds"   # default: that file, else host-<machine>.creds beside it, if either exists
 machine = "dev-vm1"                        # default: the credentials' name, else the top-level machine, else the host name
@@ -273,6 +278,10 @@ Nothing starts while the ant is [paused](#pausing-an-ant), signed out, waiting o
 ### Waits
 
 An ant parks the task in hand with `task_wait` on another task, a pull request, a CI run, background commands, a person or a time, until a deadline it names, else the default the `[waits]` table gives each kind, for every ant of the daemon: `task` (default `3d`), `pull_request` (`3d`), `ci_run` (`2h`) and `person` (`1d`), each a duration greater than zero; a wait on background commands lasts the ant's `prompt_timeout`, else 24 h, and a wait on a time names its own. The daemon watches them with its condition checker ([architecture.md](architecture.md#waits)): a wait fires as what it waits on happens, `deadline` once its deadline passes, and `cannot_fire` at once when what it names can never happen, such as a task the board does not hold or a CI run that is not a GitHub Actions run; each wakes the ant on the attempt's thread, except a person answering on that thread, whose message is the ant's next prompt. These waits count within no limit of [sense](sense.md)'s reminders.
+
+### Clocks
+
+The daemon of an ant that leads a board's team, or a team above it, watches the clocks of the board's tasks ([architecture.md](architecture.md#leads-clocks)), with the `[clocks]` table, for every ant of the daemon: a task ready and assigned to an ant with no attempt started stalls after `assigned` (default `2h`), or `urgent` (`30m`) at priority 0 or 1; one ready in a team's pool, unassigned or assigned to the team, after `unassigned` (`1h`); an attempt parked on a wait 10 minutes past the wait's deadline. Each is a duration greater than zero. A task assigned to a human has no clock. A stalled task is listed in the lead's digest, then climbs to the lead above each `escalate_after` of the lead's ant, and past the top lead is told to the board's owner; a board whose team has no lead, its own or above, has no clocks.
 
 ## Worktrees
 

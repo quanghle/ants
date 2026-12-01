@@ -138,7 +138,7 @@ ants webhook add triage --to dev-a --preset github --trail triage
 
 ## Notifications
 
-`[[human]]` entries in `webhooks.toml` push pending tool requests, inbox escalations (including reminders, expired approvals, and unserved-ant notices), questions ants ask the human (`ask_human`), daemon notices a human has to act on (an ant signed out, out of quota, failing, out of fallbacks, or giving up on a message: kind `notice`, gated by `escalations`), messages from other humans, channel posts that @mention the human, the ends of trail runs told to the human, and optional reply completions:
+`[[human]]` entries in `webhooks.toml` push pending tool requests, inbox escalations (including reminders, expired approvals, and unserved-ant notices), questions ants ask the human (`ask_human`), daemon notices a human has to act on (an ant signed out, out of quota, failing, out of fallbacks, or giving up on a message, and the task boards' notices: a task assigned to the human, a stalled task that climbed to the board's owner, a board running empty; kind `notice`, gated by `escalations`), messages from other humans, channel posts that @mention the human, the ends of trail runs told to the human, and optional reply completions:
 
 ```toml
 public_url = "https://hub.example/hooks"      # enables signed approve/reject links at <public_url>/_approval
@@ -229,7 +229,7 @@ With `public_url` and `action_secret_*`, approval notices include `<public_url>/
 | `run`, `trail`, `state` | `run` | The run's ID, the saved trail it started on (`null` for an inline script), and `done`, `failed` or `stopped` |
 | `run` | `question` | On a trail run's `human()` step only: the run asking |
 | `replies` | `completion` | How many replies on the thread the notice folds (the latest is `id`) |
-| `notice` | `notice` | The daemon notice's kind: `signed_out`, `quota`, `failing`, `no_fallback`, `gave_up` or `mcp_sign_in` |
+| `notice` | `notice` | The daemon notice's kind: `signed_out`, `quota`, `failing`, `no_fallback`, `gave_up` or `mcp_sign_in`; or a task board's: `task_assigned` (a task assigned to the human is ready), `task_stalled` (a stalled task no lead acted on, to the board's owner) or `board_empty` (fewer ready tasks than idle members, to the board's owner, at most once a day), titled `task assigned`, `task stalled` and `board running empty` ([architecture.md](architecture.md#leads-clocks)) |
 | `request`, `seq`, `tool`, `options`, `labels`, `expires_at` | `approval` | `<ant>/<id>`, `ANTS` sequence, `{kind, title, locations?, input?}`, verdicts offered, the harness's names of the offered verdicts it names (`{verdict: label}`, redacted, possibly empty; the notice's text gives the `allow-always` one), RFC 3339 expiry |
 | `reason`, `stuck`, `level` | `escalation` | Escalation reason, stuck ant, chain level (`0` = direct) |
 | `stand_in_for` | `escalation` | Present on a [stand-in](#stand-in) relay: the human away; `ant` is then the ant to answer |

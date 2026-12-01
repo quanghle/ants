@@ -449,6 +449,26 @@ fn attempts<'a>(
     }
 }
 
+/// The leads' loop of the ant: the clocks, stalls, digest and notices of the boards it leads ([`crate::tasks::leads`]).
+fn leads<'a>(
+    inbox: &Inbox<'a>,
+    config: &'a Config,
+    tasks: &setup::Tasks,
+    wakes: &wake::OwnWakes,
+) -> crate::tasks::leads::follow::Leads<'a> {
+    crate::tasks::leads::follow::Leads {
+        me: &config.ant,
+        js: inbox.js,
+        stores: tasks.stores.clone(),
+        keeping: tasks.keeping.clone(),
+        wakes: wakes.clone(),
+        colony: inbox.colony.clone(),
+        clocks: config.dispatch.clocks,
+        escalate_after: config.policy.escalation.after,
+        tick: crate::tasks::leads::TICK,
+    }
+}
+
 /// The checker of the waits the ant declares on its tasks, fed the entries the dispatcher reads as `entries`.
 fn waits<'a>(
     inbox: &Inbox<'a>,
@@ -561,6 +581,7 @@ where
     let attempts = tasks.map(|tasks| attempts(inbox, config, tasks, wakes, before));
     let attempt_events = tasks.and_then(|tasks| crate::sync::MutexExt::locked(&tasks.receiver).take());
     let waits = attempts.as_ref().map(|attempts| waits(inbox, config, attempts, entries_read));
+    let leads = tasks.map(|tasks| leads(inbox, config, tasks, wakes));
     tokio::select! {
         () = inbox.serve(messages, channels, config.pooling.idle_timeout, stop_or_hand_over) => {}
         () = inbox.escalator.deadlines() => {}
@@ -583,6 +604,7 @@ where
         () = or_pending(dispatcher.as_ref().map(|d| Box::pin(d.run(|| inbox.task_hold())))) => {}
         () = or_pending(attempts.as_ref().zip(attempt_events).map(|(a, events)| Box::pin(a.run(events)))) => {}
         () = or_pending(waits.as_ref().map(|w| Box::pin(w.run()))) => {}
+        () = or_pending(leads.as_ref().map(|l| Box::pin(l.run()))) => {}
     }
     if let Some(scheduler) = &scheduler {
         scheduler.stop().await;

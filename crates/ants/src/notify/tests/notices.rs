@@ -32,6 +32,14 @@ fn a_reply_is_a_completion_and_nothing_else_is() {
     assert!(completion_notice(&spent).is_none() && action_notice(&spent).is_none(), "a notice is no reply");
     let mcp = done.clone().as_notice(ants_proto::NoticeKind::McpSignIn);
     assert_eq!(action_notice(&mcp).unwrap().title, "dev-a: MCP sign-in needed");
+    let stalled = action_notice(&done.clone().as_notice(ants_proto::NoticeKind::TaskStalled)).unwrap();
+    assert_eq!(stalled.title, "task stalled", "a board's notice, not the sending ant's");
+    let json = notice_json(&stalled, at("2026-03-10T12:00:00Z"));
+    assert_eq!((&json["kind"], &json["notice"]), (&json!("notice"), &json!("task_stalled")));
+    let assigned = action_notice(&done.clone().as_notice(ants_proto::NoticeKind::TaskAssigned)).unwrap();
+    assert_eq!(assigned.title, "task assigned");
+    let empty = action_notice(&done.clone().as_notice(ants_proto::NoticeKind::BoardEmpty)).unwrap();
+    assert_eq!(empty.title, "board running empty");
     let signed_out = done.as_notice(ants_proto::NoticeKind::SignedOut);
     let notice = action_notice(&signed_out).unwrap();
     assert_eq!(notice.title, "dev-a: signed out");

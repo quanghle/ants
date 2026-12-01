@@ -166,6 +166,9 @@ that level; `assistant_of`, when present, names the human whose assistant leads 
 names the sending ant's stand-in on one sent to a human. Direct notices that emit no `StatusEvent` here: the
 `dead_letter` notice `ants dead watch` sends with human credentials (observed via `ants.dead.<ant>`), the `harness`
 notice of a harness failing to start (observed via `failing` in `ants_colony`), and the `storage` capacity warning.
+The task boards' notices to humans (`task_assigned`, `task_stalled`, `board_empty`) travel in the humans' inboxes
+and the leads' digests in the leads' own inboxes, neither in the feed; the stalls themselves are task events in
+`ants_tasks` ([architecture.md](architecture.md#leads-clocks)).
 
 #### Questions
 
