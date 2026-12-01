@@ -19,8 +19,7 @@ use crate::teams::parse_name;
 const TRIES: usize = 10;
 
 // TODO(ants-rb3tm.12): `ants board pause` and `resume`. TODO(ants-rb3tm.13): the board live in `ants board show
-// --watch` and in ants chat. TODO(ants-rb3tm.15): `ants board import` of a bd workspace. TODO(ants-rb3tm.16): a page
-// docs/tasks.md the help of these commands names.
+// --watch` and in ants chat. TODO(ants-rb3tm.16): a page docs/tasks.md the help of these commands names.
 #[derive(Subcommand, Debug)]
 pub(crate) enum BoardCommand {
     /// Create a board: the tasks of one project, under PREFIX, belonging to a team whose lead triages it, with a human
