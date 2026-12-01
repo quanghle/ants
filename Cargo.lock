@@ -282,6 +282,7 @@ dependencies = [
  "chrono",
  "data-encoding",
  "jiff",
+ "libc",
  "nkeys",
  "regex",
  "rusqlite",

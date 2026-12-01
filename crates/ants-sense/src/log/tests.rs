@@ -288,31 +288,113 @@ async fn the_status_is_written_again_only_once_changed_or_stale() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// Longest wait for one step of a test opening a FIFO.
+#[cfg(unix)]
+const FIFO_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits for `waited` up to [`FIFO_BOUND`], failing with what was waited for past it.
+#[cfg(unix)]
+async fn within<T>(what: &str, waited: impl Future<Output = T>) -> T {
+    tokio::time::timeout(FIFO_BOUND, waited).await.unwrap_or_else(|_| panic!("waited {FIFO_BOUND:?} for {what}"))
+}
+
+/// While held, frees any thread of this process blocked opening one of its FIFOs, past twice [`FIFO_BOUND`] and
+/// again as it drops, a failing step's unwinding included, by opening each one's ends without blocking: a thread
+/// blocked so for good would hold the runtime, whose end waits for its blocking pool, and so the test, forever.
+#[cfg(unix)]
+struct FreeingFifos {
+    fifos: Vec<std::path::PathBuf>,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    timer: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl FreeingFifos {
+    fn new(fifos: Vec<std::path::PathBuf>) -> Self {
+        use std::sync::atomic::Ordering;
+        let done = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let timer = {
+            let (fifos, done) = (fifos.clone(), done.clone());
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                while !done.load(Ordering::Relaxed) {
+                    if started.elapsed() > 2 * FIFO_BOUND {
+                        Self::free(&fifos);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            })
+        };
+        Self { fifos, done, timer: Some(timer) }
+    }
+
+    fn free(fifos: &[std::path::PathBuf]) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        for fifo in fifos {
+            // The read end lets a writer blocked opening the FIFO open it; the write end, a reader.
+            let read = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(fifo);
+            let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(fifo);
+            drop(read);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FreeingFifos {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        Self::free(&self.fifos);
+        if let Some(timer) = self.timer.take() {
+            let _ = timer.join();
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn the_status_is_written_off_the_caller_s_thread_the_latest_only() {
+    use std::os::unix::fs::FileTypeExt as _;
+
     let (team, log, sense) = (Team::new(), MemoryLog::default(), SenseId::new());
     let home = ants_test_support::scratch_dir("sense-status-blocked");
     let file = crate::home::Home::new(&home).status();
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     let mut beside = file.clone().into_os_string();
     beside.push(".new");
-    // Opening a FIFO to write blocks until it is read, as a slow disk would block the write.
+    let beside = std::path::PathBuf::from(beside);
+    // Opening a FIFO to write blocks until it is read, as a slow disk would block the write. Written, it is renamed
+    // to the status file, until the next status written replaces it.
     assert!(std::process::Command::new("mkfifo").arg(&beside).status().unwrap().success());
+    let freeing = FreeingFifos::new(vec![beside.clone(), file.clone()]);
     let mut writer = ant_log(&log, team.signer("dev-a"), team.verifier(), &sense, Some(&home));
-    let appending = async {
-        for n in 1..=3 {
-            writer.append("note", json!(n)).await.unwrap();
+    let appending = std::time::Instant::now();
+    writer.append("note", json!(1)).await.unwrap();
+    assert!(appending.elapsed() < FIFO_BOUND, "appended without waiting for the status to be written");
+    // Taken, the first status is the one the writer blocks on: the next two are kept while it waits.
+    within("the writer to take the first status", async {
+        while !super::status::taken(&home) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(10), appending).await.expect("appended without waiting");
+    })
+    .await;
+    let appending = std::time::Instant::now();
+    for n in 2..=3 {
+        writer.append("note", json!(n)).await.unwrap();
+    }
+    assert!(appending.elapsed() < FIFO_BOUND, "appended without waiting for the blocked write");
     assert_eq!(read_status(&home).unwrap().unwrap().events, 3, "the latest, while unwritten");
-    let first = tokio::task::spawn_blocking(move || std::fs::read(beside).unwrap()).await.unwrap();
+    let reading = tokio::task::spawn_blocking({
+        let beside = beside.clone();
+        move || std::fs::read(beside)
+    });
+    let first = within("the first status, read from the FIFO", reading).await.unwrap().unwrap();
     let first: ChainStatus = serde_json::from_slice(&first).unwrap();
-    status_written(&home).await;
-    assert!((1..=3).contains(&first.events), "{first:?}");
+    assert_eq!(first.events, 1, "the status taken is the one written: {first:?}");
+    within("the latest status to be written", status_written(&home)).await;
+    assert!(!std::fs::metadata(&file).unwrap().file_type().is_fifo(), "the latest status replaced the FIFO");
     let written: ChainStatus = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(written.events, 3, "then the latest");
+    drop(freeing);
     std::fs::remove_dir_all(&home).unwrap();
 }
 

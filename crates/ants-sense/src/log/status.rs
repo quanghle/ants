@@ -159,6 +159,12 @@ pub async fn status_written(home: &Path) {
     }
 }
 
+/// Whether the writer of the status in `home` has taken the latest kept there to write, none newer waiting.
+#[cfg(test)]
+pub(super) fn taken(home: &Path) -> bool {
+    writes().get(&Home::new(home).status()).is_some_and(|keeping| !keeping.unwritten)
+}
+
 fn write(file: &Path, status: &ChainStatus) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(status).map_err(io::Error::other)?;
     crate::home::write_unsynced(file, &bytes)
