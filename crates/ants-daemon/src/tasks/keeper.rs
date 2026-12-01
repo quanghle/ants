@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use ants_proto::{
     Assignee, Board, BoardPrefix, JsDomain, Rights, TASKADM_REPEAT, TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskChange,
-    TaskEvent, TaskId, TaskOp, TaskOutcome, TaskRecord, TaskRefusal, TaskReply, TaskRequest, TaskSet, TeamDirectory,
-    UserId, Uuid, subject,
+    TaskDraft, TaskEvent, TaskId, TaskOp, TaskOutcome, TaskRecord, TaskRefusal, TaskReply, TaskRequest, TaskSet,
+    TeamDirectory, UserId, Uuid, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -244,6 +244,9 @@ fn decide(view: &View, context: &Context, request: &TaskRequest, now: DateTime<U
     };
     match &request.op {
         TaskOp::Create { board, parent, draft } => {
+            // What a webhook creates comes from outside trust, whatever its draft says.
+            let webhook = TaskDraft { untrusted: true, ..draft.clone() };
+            let draft = if request.webhook { &webhook } else { draft };
             let parent_task = match parent {
                 Some(parent) if parent.board() != *board => {
                     let why = format!("{parent} is not on board {board}");
@@ -275,12 +278,24 @@ fn decide(view: &View, context: &Context, request: &TaskRequest, now: DateTime<U
             let event = event(id, change.clone());
             let changed = Task::apply(Some(task), &event).map_err(refused)?;
             if matches!(change, TaskChange::AttemptStarted { .. }) {
+                check_unpaused(&context.board).map_err(refused)?;
                 check_ready(&view.set, task, now).map_err(refused)?;
             }
             if changed.deps != task.deps {
                 view.set.check_write(&changed).map_err(refused)?;
             }
             Ok(Write { key: id.key(), key_last: last, record: TaskRecord { event, task: changed } })
+        }
+    }
+}
+
+/// Refuse an attempt started on a task of `board` while the board is paused, as the keeper reads the board at each
+/// request: a pause holds from the first request after its write, whether the daemon asking has heard of it or not.
+fn check_unpaused(board: &Board) -> Result<(), TaskRefusal> {
+    match &board.paused {
+        None => Ok(()),
+        Some(pause) => {
+            Err(TaskRefusal::BoardPaused { board: board.prefix.clone(), by: pause.by.clone(), since: pause.at })
         }
     }
 }
@@ -315,7 +330,7 @@ fn allot(view: &View, board: &BoardPrefix, request: &Uuid) -> Result<TaskId, Tas
     Err(TaskRefusal::Invalid { why: format!("no free id on board {board} for the request") })
 }
 
-/// Answer the task changes of ants and humans on `client`, in the queue group [`QUEUE`] of every process that does,
+/// Answer the task changes of ants, humans and webhooks on `client`, in the queue group [`QUEUE`] of every process that does,
 /// until the subscriptions end, writing the whole queue from the log first and every [`REPAIR`]: `ants signer`, with
 /// the credentials of [`Permissions::for_task_keeper`]. Each answer goes to the requester's
 /// [`subject::taskadm_reply`] only, and a request on another's subject goes unanswered.
@@ -325,10 +340,12 @@ pub async fn serve(client: async_nats::Client, js: jetstream::Context, js_domain
     let keeper = Keeper::open(&js, js_domain.as_ref()).await?;
     let ants = relayed::queue_subscribe(&client, subject::ALL_TASKADM_REQUESTS, QUEUE.to_owned());
     let humans = relayed::queue_subscribe(&client, subject::ALL_HUMAN_TASKADM_REQUESTS, QUEUE.to_owned());
-    let mut requests = futures::stream::select(
+    let webhooks = relayed::queue_subscribe(&client, subject::ALL_WEBHOOK_TASKADM_REQUESTS, QUEUE.to_owned());
+    let mut requests = futures::stream::select_all([
         ants.await.context("subscribing to task changes")?,
         humans.await.context("subscribing to task changes")?,
-    );
+        webhooks.await.context("subscribing to task changes")?,
+    ]);
     let mut repairs = tokio::time::interval(REPAIR);
     repairs.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {

@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ants_proto::{
-    BuiltinAnt, ChannelId, Destination, DeviceKey, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, Machine, Permissions,
-    UserId,
+    BoardPrefix, BuiltinAnt, ChannelId, Destination, DeviceKey, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, Machine,
+    Permissions, UserId,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::Subcommand;
@@ -267,7 +267,7 @@ pub(crate) enum AuthCommand {
 
 /// `ants auth user`.
 #[derive(clap::Args, Debug)]
-#[command(group = clap::ArgGroup::new("targets").args(["to", "channels"]).multiple(true))]
+#[command(group = clap::ArgGroup::new("targets").args(["to", "channels", "boards"]).multiple(true))]
 pub(crate) struct UserArgs {
     /// The ant, with --human the human, with --webhook the webhook, or with --observer the observer.
     user: UserId,
@@ -285,8 +285,9 @@ pub(crate) struct UserArgs {
     /// publishes nothing.
     #[arg(long, conflicts_with_all = ["human", "webhook", "label"])]
     observer: bool,
-    /// Issue a webhook's credentials: it may only message the ants of --to and post to the channels of
-    /// --channel, as itself, and record the events it delivered.
+    /// Issue a webhook's credentials: it may only message the ants of --to, post to the channels of --channel and
+    /// ask the keeper for tasks of untrusted origin on the boards of --board, as itself, and record the events it
+    /// delivered.
     #[arg(long, requires = "targets")]
     webhook: bool,
     /// With --webhook: an ant the webhook may message (repeatable).
@@ -295,6 +296,10 @@ pub(crate) struct UserArgs {
     /// With --webhook: a channel the webhook may post to (repeatable).
     #[arg(long = "channel", value_name = "CHANNEL", value_parser = channel::parse_channel, requires = "webhook")]
     channels: Vec<ChannelId>,
+    /// With --webhook: a board the webhook may create tasks on, each of untrusted origin in its lead's triage
+    /// (repeatable).
+    #[arg(long = "board", value_name = "BOARD", requires = "webhook")]
+    boards: Vec<BoardPrefix>,
     /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
     #[arg(long, env = "ANTS_AUTH_DIR")]
     dir: Option<PathBuf>,
@@ -502,6 +507,7 @@ async fn issue_user(args: UserArgs, conn: &Connection<'_>) -> Result<()> {
         webhook,
         to,
         channels,
+        boards,
         dir,
         out,
         public_key,
@@ -526,7 +532,8 @@ async fn issue_user(args: UserArgs, conn: &Connection<'_>) -> Result<()> {
         auth::check_assistant(&dir, &user, human)?;
     }
     let kind = Kind { human, web, observer, webhook, assistant_of: assistant_of.as_ref() };
-    let (kind, permissions) = user_rights(&user, kind, to, channels, domain)?;
+    let destinations = webhook_destinations(to, channels, boards);
+    let (kind, permissions) = user_rights(&user, kind, &destinations, domain)?;
     check_name_free(&dir, &user, kind, conn).await?;
     let github = match github {
         Some(login) => Some(github_binding(&dir, &user, &login, config).await?),
@@ -654,8 +661,7 @@ struct Kind<'a> {
 fn user_rights(
     user: &UserId,
     asked: Kind<'_>,
-    to: Vec<UserId>,
-    channels: Vec<ChannelId>,
+    destinations: &[Destination],
     domain: Option<&JsDomain>,
 ) -> Result<(issued::Kind, Permissions)> {
     let Kind { human, web, observer, webhook, assistant_of } = asked;
@@ -669,11 +675,7 @@ fn user_rights(
     };
     let permissions = match (webhook, observer) {
         (_, true) => Permissions::for_observer(user),
-        (true, _) => {
-            let to = to.into_iter().map(Destination::Ant);
-            let destinations: Vec<Destination> = to.chain(channels.into_iter().map(Destination::Channel)).collect();
-            Permissions::for_webhook(user, &destinations)
-        }
+        (true, _) => Permissions::for_webhook(user, destinations),
         _ => match auth::role(human) {
             ants_proto::Role::Human => Permissions::for_human_device(user, web),
             role => Permissions::for_user(user, role),
@@ -681,6 +683,17 @@ fn user_rights(
     }
     .with_js_domain(domain);
     Ok((kind, permissions))
+}
+
+/// The destinations of a webhook: the ants of `to`, the channels of `channels`, the boards of `boards`.
+pub(crate) fn webhook_destinations(
+    to: Vec<UserId>,
+    channels: Vec<ChannelId>,
+    boards: Vec<BoardPrefix>,
+) -> Vec<Destination> {
+    let to = to.into_iter().map(Destination::Ant);
+    let channels = channels.into_iter().map(Destination::Channel);
+    to.chain(channels).chain(boards.into_iter().map(Destination::Board)).collect()
 }
 
 /// `ants auth enroll`.

@@ -89,6 +89,11 @@ expression: value
     }
   },
   "origin": "019a7d2c-0000-7000-8000-000000000002",
+  "untrusted": true,
+  "accepted": {
+    "by": "lead",
+    "at": "2025-01-01T12:02:00Z"
+  },
   "created_by": "lead",
   "created_at": "2025-01-01T12:01:00Z",
   "updated_at": "2025-01-01T12:09:00Z"

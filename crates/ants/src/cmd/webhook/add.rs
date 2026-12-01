@@ -6,7 +6,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use ants_daemon::config::toml_string;
-use ants_proto::{ChannelId, Destination, ENROLL_REPEAT, JsDomain, Permissions, TrailName, UserId};
+use ants_proto::{BoardPrefix, ChannelId, Destination, ENROLL_REPEAT, JsDomain, Permissions, TrailName, UserId};
 use anyhow::{Context as _, Result, bail};
 use data_encoding::HEXLOWER;
 use nkeys::KeyPair;
@@ -71,7 +71,7 @@ impl Settings {
 }
 
 #[derive(clap::Args, Debug)]
-#[command(group = clap::ArgGroup::new("destination").args(["to", "channel"]).required(true))]
+#[command(group = clap::ArgGroup::new("destination").args(["to", "channel", "board"]).required(true))]
 pub struct AddArgs {
     /// The webhook: lowercase letters, digits and '-'. Requests go to `<path>/<name>`.
     pub name: UserId,
@@ -81,6 +81,10 @@ pub struct AddArgs {
     /// The channel the webhook's events are posted to.
     #[arg(long, value_name = "CHANNEL", value_parser = crate::channel::parse_channel)]
     pub channel: Option<ChannelId>,
+    /// The board each event creates a task on, of untrusted origin, waiting in its lead's triage: the event's text
+    /// its body, the first line of the preset's text (or `title` in the entry) its title.
+    #[arg(long, value_name = "BOARD")]
+    pub board: Option<BoardPrefix>,
     /// Set the webhook up for this sender: its signature or token header, event id and text. Without it, requests
     /// carry `Authorization: Bearer <secret>`.
     #[arg(long, value_enum)]
@@ -125,10 +129,11 @@ pub struct AddArgs {
 pub async fn add(args: AddArgs, nats: &str, js_domain: Option<&JsDomain>) -> Result<()> {
     let name = &args.name;
     auth::check_not_reserved(name)?;
-    let destination = match (&args.to, &args.channel) {
-        (Some(ant), None) => Destination::Ant(ant.clone()),
-        (None, Some(channel)) => Destination::Channel(channel.clone()),
-        _ => bail!("give one of --to and --channel"),
+    let destination = match (&args.to, &args.channel, &args.board) {
+        (Some(ant), None, None) => Destination::Ant(ant.clone()),
+        (None, Some(channel), None) => Destination::Channel(channel.clone()),
+        (None, None, Some(board)) => Destination::Board(board.clone()),
+        _ => bail!("give one of --to, --channel and --board"),
     };
     let path = std::path::absolute(match &args.config {
         Some(path) => path.clone(),
@@ -315,7 +320,12 @@ fn entry(
     lines.push(match destination {
         Destination::Ant(ant) => format!("ant = {}", toml_string(ant.as_str())),
         Destination::Channel(channel) => format!("channel = {}", toml_string(channel.as_str())),
+        Destination::Board(board) => format!("board = {}", toml_string(board.as_str())),
     });
+    if let (Destination::Board(_), Some(text)) = (destination, settings.text) {
+        let title = text.lines().next().unwrap_or(text);
+        lines.push(format!("title = {}", toml_string(title)));
+    }
     if let Some(text) = settings.text {
         lines.push(format!("text = {}", toml_string(text)));
     }
@@ -351,6 +361,7 @@ fn destination_flag(destination: &Destination) -> String {
     match destination {
         Destination::Ant(ant) => format!("--to {ant}"),
         Destination::Channel(channel) => format!("--channel {channel}"),
+        Destination::Board(board) => format!("--board {board}"),
     }
 }
 
@@ -489,6 +500,7 @@ mod tests {
             name: name.parse().unwrap(),
             to: Some("dev-a".parse().unwrap()),
             channel: None,
+            board: None,
             preset: Some(Preset::Github),
             signing_token: false,
             secret_file: None,

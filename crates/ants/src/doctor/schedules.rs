@@ -48,6 +48,7 @@ fn check_schedule(schedule: &Schedule, colony: Option<&[ColonyEntry]>, now: Date
             }
         }
         Destination::Channel(channel) => Check::ok(check, format!("{}, next {next}, to #{channel}", schedule.when)),
+        Destination::Board(board) => Check::ok(check, format!("{}, next {next}, to board {board}", schedule.when)),
     }
 }
 

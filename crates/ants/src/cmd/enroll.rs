@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use ants_proto::{ChannelId, Destination, UserId};
+use ants_proto::{BoardPrefix, ChannelId, UserId};
 use anyhow::{Context as _, Result};
 use clap::Subcommand;
 
@@ -28,7 +28,7 @@ pub(crate) enum EnrollCommand {
     /// it has one, and send them to the asking machine, with the machine's host credentials when it asks for them too
     /// (`ants add --enroll` on a machine without any) and nothing tells they are another machine's. With --webhook,
     /// those of a webhook asking with `ants webhook add --enroll`.
-    #[command(group = clap::ArgGroup::new("targets").args(["to", "channels"]).multiple(true))]
+    #[command(group = clap::ArgGroup::new("targets").args(["to", "channels", "boards"]).multiple(true))]
     Approve {
         /// The ant, or with --webhook the webhook.
         ant: UserId,
@@ -39,7 +39,8 @@ pub(crate) enum EnrollCommand {
         #[arg(long, conflicts_with = "webhook")]
         no_host: bool,
         /// Sign a webhook's credentials, with the rights `ants auth user --webhook` gives: it may only message the
-        /// ants of --to and post to the channels of --channel.
+        /// ants of --to, post to the channels of --channel and create tasks of untrusted origin on the boards of
+        /// --board.
         #[arg(long, requires = "targets")]
         webhook: bool,
         /// With --webhook: an ant the webhook may message (repeatable).
@@ -48,6 +49,9 @@ pub(crate) enum EnrollCommand {
         /// With --webhook: a channel the webhook may post to (repeatable).
         #[arg(long = "channel", value_name = "CHANNEL", value_parser = channel::parse_channel, requires = "webhook")]
         channels: Vec<ChannelId>,
+        /// With --webhook: a board the webhook may create tasks on (repeatable).
+        #[arg(long = "board", value_name = "BOARD", requires = "webhook")]
+        boards: Vec<BoardPrefix>,
         /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
         #[arg(long, env = "ANTS_AUTH_DIR")]
         dir: Option<PathBuf>,
@@ -102,11 +106,10 @@ pub(crate) async fn run(conn: &Connection<'_>, command: EnrollCommand) -> Result
         EnrollCommand::List { dir: d, json } => {
             approver::Approver::connect(conn.nats, &dir(d)?, domain, approver::LISTEN).await?.list(json).await
         }
-        EnrollCommand::Approve { ant, public_key, webhook: true, to, channels, dir: d, .. } => {
+        EnrollCommand::Approve { ant, public_key, webhook: true, to, channels, boards, dir: d, .. } => {
             let dir = dir(d)?;
             let approver = approver::Approver::connect(conn.nats, &dir, domain, approver::LISTEN).await?;
-            let destinations: Vec<Destination> =
-                to.into_iter().map(Destination::Ant).chain(channels.into_iter().map(Destination::Channel)).collect();
+            let destinations = crate::cmd::auth::webhook_destinations(to, channels, boards);
             let key = approver.approve_webhook(&dir, &ant, &destinations, public_key.as_deref()).await?;
             println!("webhook {ant} approved for {key}");
             Ok(())

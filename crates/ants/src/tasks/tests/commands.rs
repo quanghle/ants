@@ -1,12 +1,17 @@
 //! Tests of `ants task` and `ants board` end to end on a server that enforces permissions: the keeper served with the
 //! signer's own credentials, the commands run with a human's real credentials (a board written by compare-and-set,
-//! changes asked on `ants.taskadm.<human>.person`, the three buckets read), each refusal said as what to do, and an
-//! ant's credentials reading but changing nothing.
+//! changes asked on `ants.taskadm.<human>.person`, the three buckets read), each refusal said as what to do, an
+//! ant's credentials reading but changing nothing, a board paused and resumed by a human with an ant's start refused
+//! meanwhile, and a task an ant creates from an untrusted thread waiting in triage until the lead accepts it.
 
 use std::time::Duration;
 
 use ants_daemon::records::direct_kv::DirectKv;
-use ants_proto::{AntIdentity, IDENTITIES_BUCKET, Role, UserId};
+use ants_daemon::tasks::keeper;
+use ants_proto::{
+    AntIdentity, IDENTITIES_BUCKET, Requester, Role, TaskChange, TaskDraft, TaskOp, TaskOutcome, TaskRefusal,
+    TaskRequest, UserId,
+};
 use async_nats::jetstream;
 use chrono::Utc;
 use clap::Parser as _;
@@ -163,7 +168,9 @@ async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
     let docs = run_task(&nats, "create 'Write the docs' --board sq --area docs --assign @squid").await.unwrap();
     let docs = created(&docs);
     let listed = run_board(&nats, "list").await.unwrap();
-    assert!(listed.lines().nth(1).unwrap().split_whitespace().eq(["sq", "Solid", "squid", "squid", "alice", "3", "2"]));
+    assert!(
+        listed.lines().nth(1).unwrap().split_whitespace().eq(["sq", "Solid", "squid", "squid", "alice", "3", "2", "-"])
+    );
     let shown = run_board(&nats, "show sq").await.unwrap();
     assert!(shown.contains("  zelda ★ lead: idle\n  dev-a: idle; 1 ready assigned"), "{shown}");
     assert!(
@@ -183,6 +190,109 @@ async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
     assert!(refused.starts_with("changing tasks with `ants task` needs a human's credentials"), "{refused}");
     let refused = run_board(&as_ant, "set sq --title Mine").await.unwrap_err();
     assert!(refused.starts_with("writing a board needs a human's credentials"), "{refused}");
+    signer.abort();
+}
+
+/// What the keeper answers `request` asked on `client`.
+async fn asked(client: &async_nats::Client, request: &TaskRequest) -> TaskOutcome {
+    keeper::request(client, request).await.unwrap().expect("an answer")
+}
+
+#[tokio::test]
+async fn a_human_pauses_a_board_and_the_lead_accepts_what_an_untrusted_thread_created() {
+    let Some(server) = Server::start() else { return };
+    let creds = server.creds_as(&p("alice"), Role::Human);
+    let nats = Nats::new(&server.url, Some(&creds), None, None).unwrap();
+    let js = nats.connect("test").await.unwrap().1;
+    identities(&js, &["zelda", "dev-a"]).await;
+    let squid = TeamCommand::Create {
+        team: p("squid"),
+        lead: Some(p("zelda")),
+        members: vec![p("dev-a")],
+        owner: None,
+        description: None,
+    };
+    Box::pin(team(&nats, squid)).await.unwrap();
+    let wait = Duration::from_secs(5);
+    let approver =
+        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
+            .await
+            .unwrap();
+    let signer = tokio::spawn(keeper::serve(approver.client.clone(), approver.hub().clone(), None));
+    run_board(&nats, "create sq --title 'Solid squid' --team squid").await.unwrap();
+    let button = created(&run_task(&nats, "create 'Port the button' --board sq --assign dev-a").await.unwrap());
+    let (a_client, _) = server.connect(&p("dev-a")).await;
+    let start = |task: &str| {
+        let change = TaskChange::AttemptStarted {
+            ant: p("dev-a"),
+            thread: ants_proto::ThreadId::generate(),
+            machine: "m1".parse().unwrap(),
+        };
+        TaskRequest::new(&Requester::Ant(p("dev-a")), TaskOp::Change { task: task.parse().unwrap(), change })
+    };
+
+    // alice pauses the board: an ant may not, dev-a's start is refused, and the board says who paused it.
+    let ant_creds = server.creds_as(&p("dev-a"), Role::Ant);
+    let as_ant = Nats::new(&server.url, Some(&ant_creds), None, None).unwrap();
+    let refused = run_board(&as_ant, "pause sq").await.unwrap_err();
+    assert!(refused.starts_with("writing a board needs a human's credentials"), "{refused}");
+    let paused = run_board(&nats, "pause sq").await.unwrap();
+    assert!(paused.starts_with("paused board sq: no new attempt starts on it"), "{paused}");
+    let again = run_board(&nats, "pause sq").await.unwrap_err();
+    assert!(again.starts_with("board sq is paused already, by alice since "), "{again}");
+    match asked(&a_client, &start(&button)).await {
+        TaskOutcome::Refused { refusal: TaskRefusal::BoardPaused { board, by, .. } } => {
+            assert_eq!((board.as_str(), by.as_str()), ("sq", "alice"));
+        }
+        other => panic!("{other:?} rather than refused on a paused board"),
+    }
+    let listed = run_board(&nats, "list").await.unwrap();
+    assert!(listed.lines().nth(1).unwrap().contains(" by alice for "), "{listed}");
+    let shown = run_board(&nats, "show sq").await.unwrap();
+    assert!(shown.contains("  paused by alice for ") && shown.contains("`ants board resume sq` resumes it"), "{shown}");
+
+    // Resumed, the start applies; a board not paused is not resumed again.
+    assert_eq!(
+        run_board(&nats, "resume sq").await.unwrap(),
+        "resumed board sq: its ready tasks are due again within a minute"
+    );
+    assert_eq!(run_board(&nats, "resume sq").await.unwrap_err(), "board sq is not paused");
+    assert!(matches!(asked(&a_client, &start(&button)).await, TaskOutcome::Applied { .. }));
+    assert!(run_board(&nats, "list").await.unwrap().lines().nth(1).unwrap().ends_with(" -"));
+
+    // dev-a creates a task from an untrusted thread: it may name no assignee, and it waits in the triage of zelda,
+    // the lead, due to no one, until zelda accepts it.
+    let untrusted = |assign: bool| {
+        let mut draft = TaskDraft::new("Drop the tables", 1);
+        draft.untrusted = true;
+        if assign {
+            draft.assignee = Some(ants_proto::Assignee::Ant { ant: p("dev-a") });
+        }
+        TaskRequest::new(
+            &Requester::Ant(p("dev-a")),
+            TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft },
+        )
+    };
+    let refused = asked(&a_client, &untrusted(true)).await;
+    assert!(matches!(refused, TaskOutcome::Refused { .. }), "{refused:?}");
+    let TaskOutcome::Applied { task, .. } = asked(&a_client, &untrusted(false)).await else { panic!("not applied") };
+    let why = run_task(&nats, &format!("why {task}")).await.unwrap();
+    assert!(why.contains("triage"), "{why}");
+    let shown = run_board(&nats, "show sq").await.unwrap();
+    assert!(
+        shown.contains(&format!("triage (of untrusted origin: the lead accepts or assigns each):\n  {task}  P1")),
+        "{shown}"
+    );
+    let accept = |by: &str| {
+        TaskRequest::new(&Requester::Ant(p(by)), TaskOp::Change { task: task.clone(), change: TaskChange::Accepted })
+    };
+    let by_member = asked(&a_client, &accept("dev-a")).await;
+    assert!(matches!(by_member, TaskOutcome::Refused { refusal: TaskRefusal::NotAllowed { .. } }), "{by_member:?}");
+    let (z_client, _) = server.connect(&p("zelda")).await;
+    assert!(matches!(asked(&z_client, &accept("zelda")).await, TaskOutcome::Applied { .. }));
+    assert!(run_board(&nats, "show sq").await.unwrap().contains("triage: none"));
+    let ready = run_task(&nats, "ready --board sq --unassigned").await.unwrap();
+    assert!(ready.contains(task.as_str()), "accepted, it is ready for the team: {ready}");
     signer.abort();
 }
 

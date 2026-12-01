@@ -1,5 +1,5 @@
 //! `ants webhook serve`: take events from outside services over HTTP and deliver each to the ant or channel its
-//! webhook names.
+//! webhook names, or create a task of untrusted origin for each on its board.
 //!
 //! Each `[[webhook]]` of the config file ([`Config`]) is its own NATS user, with credentials from
 //! `ants auth user NAME --webhook --to ANT` or `--channel CHANNEL` ([`ants_proto::Permissions::for_webhook`]), or
@@ -10,8 +10,10 @@
 //!   (401);
 //! - is identified by an id from a header, a JSON field or the body's hash; an event already delivered answers
 //!   200 with `"duplicate": true` and delivers nothing ([`WEBHOOKS_BUCKET`], and the stream's `Nats-Msg-Id`);
+//! - is skipped, answering 204, when its JSON does not hold each field the entry's `when` names as given;
 //! - becomes the text of a message to the ant, or of a channel post, on a new thread, with the mentions the config
-//!   names, never taken from the event;
+//!   names, never taken from the event; or the title and body of a task the keeper creates on the board, of untrusted
+//!   origin, waiting in the lead's triage (422 with why when the keeper refuses it);
 //! - answers 202 once the hub's stream stored it, else 503 with `Retry-After`: nothing is kept here.
 //!
 //! Each `[[human]]` is notified of tool requests and escalations through its sinks, with approve and reject links
@@ -32,7 +34,7 @@ use std::time::{Duration, Instant};
 use ants_daemon::bus;
 use ants_daemon::monitoring::metrics::{self, Exposition, Kind};
 use ants_daemon::sync::{MutexExt as _, RwLockExt as _};
-use ants_proto::{JsDomain, ThreadId, UserId, webhook_seen_key};
+use ants_proto::{JsDomain, UserId, webhook_seen_key};
 use anyhow::Result;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Bytes, Incoming};
@@ -50,7 +52,7 @@ use crate::serve::Ended;
 
 pub use self::config::{Config, SecretSource, Webhook, outline};
 pub(crate) use self::config::{Listing, check_creds, read_secret, signing_key};
-pub(crate) use self::delivery::{Bus, Delivered, Delivery};
+pub(crate) use self::delivery::{Bus, Delivered, Delivery, NewTask};
 
 mod config;
 mod delivery;
@@ -60,6 +62,10 @@ mod requests;
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8424";
 const DEFAULT_PATH: &str = "/hooks";
 const DEFAULT_TEXT: &str = "[webhook {webhook}] {id}\n\n{body}";
+/// The title of the task a webhook delivering to a board creates, unless its entry's `title` says otherwise.
+const DEFAULT_TITLE: &str = "Event {id} of webhook {webhook}";
+/// The priority of the task a webhook delivering to a board creates, unless its entry's `priority` says otherwise.
+const DEFAULT_PRIORITY: u8 = 2;
 const DEFAULT_SIGNATURE_HEADER: &str = "x-hub-signature-256";
 /// How far a Standard Webhooks timestamp may be from now, unless the entry's `tolerance` says otherwise.
 const DEFAULT_TOLERANCE: Duration = Duration::from_mins(5);
@@ -108,6 +114,7 @@ struct Hook {
 struct Outcomes {
     delivered: AtomicU64,
     duplicate: AtomicU64,
+    skipped: AtomicU64,
     refused: AtomicU64,
     failed: AtomicU64,
 }
@@ -503,13 +510,15 @@ impl metrics::Source for Server {
         out.family(
             "ants_webhook_events_total",
             Kind::Counter,
-            "Requests to a webhook: delivered, duplicate (delivered before), refused (4xx) or failed (503).",
+            "Requests to a webhook: delivered, duplicate (delivered before), skipped (not matching its `when`), refused \
+             (4xx) or failed (503).",
         );
         for hook in &hooks {
             let o = &hook.outcomes;
             for (outcome, n) in [
                 ("delivered", &o.delivered),
                 ("duplicate", &o.duplicate),
+                ("skipped", &o.skipped),
                 ("refused", &o.refused),
                 ("failed", &o.failed),
             ] {
@@ -524,6 +533,8 @@ impl Outcomes {
     fn count(&self, outcome: &Result<Response<Full<Bytes>>, Refusal>) {
         let counter = match outcome {
             Ok(response) if response.status() == StatusCode::OK => &self.duplicate,
+            Ok(response) if response.status() == StatusCode::NO_CONTENT => &self.skipped,
+            Ok(response) if response.status().is_client_error() => &self.refused,
             Ok(_) => &self.delivered,
             Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, _)) => &self.failed,
             Err(_) => &self.refused,
@@ -566,7 +577,9 @@ impl Hook {
             self.warn_rejected();
             return refuse(StatusCode::UNAUTHORIZED, "missing or wrong signature");
         }
-        let event = self.config.event(&parts.headers, &body)?;
+        let Some(event) = self.config.event(&parts.headers, &body)? else {
+            return Ok(reply(StatusCode::NO_CONTENT, ""));
+        };
         let Some(bus) = self.bus.get() else { return refuse(StatusCode::SERVICE_UNAVAILABLE, "not connected yet") };
         if !metrics::connected(&bus.client) {
             return refuse(StatusCode::SERVICE_UNAVAILABLE, "the hub is not reachable");
@@ -636,15 +649,24 @@ impl Hook {
                 message_id: format!("webhook.{}.{}", hook.name, event.hash),
                 text,
                 trail: trail.as_ref(),
+                task: hook.task.as_ref().map(|task| NewTask {
+                    title: event.title.clone().unwrap_or_default(),
+                    priority: task.priority,
+                    area: task.area.as_deref(),
+                }),
             })
             .await?;
+        if let Some(why) = &delivered.refused {
+            tracing::warn!(webhook = %hook.name, refusal = why, "the keeper refused the event's task");
+            return Ok(reply(StatusCode::UNPROCESSABLE_ENTITY, &format!("the keeper refused the task: {why}")));
+        }
         if delivered.duplicate {
-            return Ok(accepted(StatusCode::OK, delivered.thread.as_ref(), delivered.duplicate));
+            return Ok(accepted(StatusCode::OK, &delivered));
         }
         if let Some(thread) = &delivered.thread {
-            tracing::info!(webhook = %hook.name, %thread, "event delivered");
+            tracing::info!(webhook = %hook.name, %thread, task = ?delivered.task, "event delivered");
         }
-        Ok(accepted(StatusCode::ACCEPTED, delivered.thread.as_ref(), delivered.duplicate))
+        Ok(accepted(StatusCode::ACCEPTED, &delivered))
     }
 
     fn warn_rejected(&self) {
@@ -656,11 +678,14 @@ impl Hook {
     }
 }
 
-fn accepted(status: StatusCode, thread: Option<&ThreadId>, duplicate: bool) -> Response<Full<Bytes>> {
-    let body = match thread {
-        Some(thread) => json!({ "thread": thread, "duplicate": duplicate }),
-        None => json!({ "duplicate": duplicate }),
-    };
+fn accepted(status: StatusCode, delivered: &Delivered) -> Response<Full<Bytes>> {
+    let mut body = json!({ "duplicate": delivered.duplicate });
+    if let Some(thread) = &delivered.thread {
+        body["thread"] = json!(thread);
+    }
+    if let Some(task) = &delivered.task {
+        body["task"] = json!(task);
+    }
     let mut response = reply(status, &body.to_string());
     response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     response

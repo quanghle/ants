@@ -44,6 +44,12 @@ expression: value
     "task": "sq-a"
   },
   {
+    "refusal": "board_paused",
+    "board": "sq",
+    "by": "alice",
+    "since": "2025-01-01T12:04:00Z"
+  },
+  {
     "refusal": "stale",
     "task": "sq-a",
     "fence": 9,
@@ -74,6 +80,14 @@ expression: value
         "reason": "open_child",
         "task": "sq-a.1",
         "state": "deferred"
+      },
+      {
+        "reason": "stalled",
+        "misses": 3,
+        "why": "3 attempts ended lost or stalled"
+      },
+      {
+        "reason": "triage"
       }
     ]
   },

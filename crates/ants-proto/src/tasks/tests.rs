@@ -1,5 +1,6 @@
 //! Tasks: ids and keys, the fold of a task's events with its fence and one live attempt, the ready rule, its order and
-//! its reasons, dependency cycles, the rights over tasks, and the requests and queue entries on the wire.
+//! its reasons, dependency cycles, the rights over tasks, the requests and queue entries on the wire, and the guards:
+//! the stall after three missed attempts and the triage of tasks of untrusted origin.
 
 use chrono::{DateTime, Utc};
 
@@ -7,6 +8,7 @@ use super::*;
 use crate::{Team, TeamDirectory, p};
 
 mod fold;
+mod guards;
 mod ids;
 mod ready;
 mod requests;
@@ -65,5 +67,6 @@ fn board() -> Board {
         owner: p("alice"),
         created_by: p("alice"),
         created_at: at(0),
+        paused: None,
     }
 }

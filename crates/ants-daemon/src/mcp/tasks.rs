@@ -31,6 +31,7 @@ use super::Hub;
 use super::tools::{Tools, text};
 use crate::tasks::Stores;
 use crate::tasks::keeper::Keeping;
+use crate::tasks::note::UNTRUSTED_TEXT;
 
 /// How many tasks `task list` shows of a board.
 const MAX_LISTED: usize = 50;
@@ -39,9 +40,9 @@ const MAX_EVENTS: usize = 10;
 /// How long a wait lasts when `task_wait` names no deadline.
 const DEFAULT_WAIT: chrono::TimeDelta = chrono::TimeDelta::hours(24);
 /// Why a change of the tasks is refused on an untrusted thread.
-// TODO(ants-rb3tm.12): a task created on an untrusted thread goes to the lead's triage rather than being refused.
 const UNTRUSTED: &str = "this thread is untrusted: a webhook or schedule started it, or the trail run whose step it \
-                         answers; tasks are changed only from trusted threads, and read from any";
+                         answers; tasks are only created from it, into the board lead's triage, and changed only from \
+                         trusted threads, and read from any";
 
 /// Where the task tools read the tasks and ask for their changes: the keeper in `ants signer` for a daemon with
 /// credentials, else the daemon's own keeper, opened at the first change asked and shared with its dispatcher
@@ -210,6 +211,15 @@ impl Hub {
         Ok(())
     }
 
+    /// Whether a task created from `thread` is of untrusted origin: refused unless the thread handles a message, and
+    /// untrusted when the thread is, the task then going to the board lead's triage.
+    async fn may_create(&self, thread: &ThreadId) -> Result<bool, String> {
+        let current = self
+            .handling(thread)
+            .ok_or("no message is being handled on this thread; tasks are created only while one is")?;
+        Ok(!self.trusted(thread, &current).await?)
+    }
+
     /// Ask the keeper for `op` as the ant from `thread`, under the attempt of `fence` if given: the task changed, or
     /// a sentence saying why not and what to do.
     async fn ask_task(&self, thread: &ThreadId, op: TaskOp, fence: Option<u64>) -> Result<TaskId, String> {
@@ -311,8 +321,8 @@ impl Hub {
                 why(access, &id).await
             }
             "create" => {
-                self.may_write(thread).await?;
-                self.create(thread, args).await
+                let untrusted = self.may_create(thread).await?;
+                self.create(thread, args, untrusted).await
             }
             "assign" => {
                 let id = needed()?;
@@ -339,8 +349,14 @@ impl Hub {
         }
     }
 
-    /// `task create`.
-    async fn create(&self, thread: &ThreadId, args: TaskArgs) -> Result<String, String> {
+    /// `task create`, of untrusted origin when `untrusted`: it then names no assignee and no parent, and goes to the
+    /// board lead's triage ([`ants_proto::UNTRUSTED_CREATE`]).
+    async fn create(&self, thread: &ThreadId, args: TaskArgs, untrusted: bool) -> Result<String, String> {
+        if untrusted && (args.assignee.is_some() || args.parent.is_some()) {
+            return Err("this thread is untrusted, so a task created from it goes to the board lead's triage: leave \
+                        out `assignee` and `parent`, the lead assigns it from there"
+                .to_owned());
+        }
         let title = args.title.filter(|t| !t.trim().is_empty()).ok_or("create takes a title (`title`)")?;
         let parent = args.parent.as_deref().map(task_id).transpose()?;
         let board: BoardPrefix = match (args.board.as_deref(), &parent) {
@@ -368,10 +384,15 @@ impl Hub {
             draft.deps.push(Dependency { kind: DepKind::DiscoveredFrom, on: task_id(from)? });
         }
         draft.origin = Some(thread.clone());
+        draft.untrusted = untrusted;
         let assignee = draft.assignee.clone();
         let op = TaskOp::Create { board: board.clone(), parent, draft };
         let task = self.ask_task(thread, op, None).await?;
         Ok(match assignee {
+            _ if untrusted => format!(
+                "Created task {task} of untrusted origin: it waits in the triage of board {board}'s lead, due to no \
+                 one until the lead or a human accepts it."
+            ),
             Some(to) => format!("Created task {task}, assigned to {to}."),
             None => format!("Created task {task}, unassigned: in the pool of board {board}'s team."),
         })
@@ -524,6 +545,10 @@ async fn why(access: &TaskAccess, id: &TaskId) -> Result<String, String> {
 fn show(history: &TaskHistory) -> String {
     let task = &history.task;
     let mut text = format!("Task {}: {}\n", task.id, task.title);
+    if task.untrusted {
+        let triage = if task.in_triage() { " It waits in the board lead's triage." } else { "" };
+        let _ = writeln!(text, "{UNTRUSTED_TEXT}{triage}");
+    }
     let assignee = task.assignee.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string);
     let _ = writeln!(
         text,
@@ -651,6 +676,9 @@ fn refused(refusal: &TaskRefusal, declared: bool) -> String {
                                  one running `ants signer` disagree; tell the thread's owner"
             .to_owned(),
         TaskRefusal::Invalid { .. } => format!("{refusal}; correct it and call again"),
+        TaskRefusal::BoardPaused { board, .. } => {
+            format!("{refusal}: a human resumes it with `ants board resume {board}`; tell the thread's owner")
+        }
     }
 }
 
@@ -676,8 +704,8 @@ impl Tools {
         `body`, `acceptance`, `kind`, `priority`, `area`, `assignee`, `blocked_by`, `discovered_from`), `assign` \
         (`assignee`, or none back to the board's pool) or `note` (a `note` kept in the task's log). The keeper \
         decides each change: this ant changes its own tasks, creates tasks unassigned, for itself or as a request to \
-        another ant, and a lead those of its team's boards. Changes are refused on a thread a webhook or schedule \
-        started.")]
+        another ant, and a lead those of its team's boards. On a thread a webhook or schedule started, a task created \
+        goes to the board lead's triage, and other changes are refused.")]
     async fn task(
         &self,
         Parameters(args): Parameters<TaskArgs>,
@@ -761,6 +789,7 @@ mod tests {
             TaskRefusal::Busy { task: id() },
             TaskRefusal::Expired,
             TaskRefusal::Invalid { why: "no title".to_owned() },
+            TaskRefusal::BoardPaused { board: "sq".parse().unwrap(), by: "quang".parse().unwrap(), since: Utc::now() },
         ];
         for refusal in &refusals {
             let said = refused(refusal, false);

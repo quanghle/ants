@@ -258,7 +258,9 @@ A daemon starts the tasks of each ant it serves by itself, with no message from 
 
 - `max_building` (default 1): tasks built at once, each with its attempt running; a new attempt starts only below it. Fired waits are taken up beside them, all within `max_harnesses`, while a task parked on a wait takes no room.
 - `max_parked_on_review` (default 3): with as many tasks parked on a wait for another task, the daemon starts no new one; fired waits are still taken up.
-- `dispatch = false` starts none of the ant's tasks: the ant works on tasks only as messages ask, and the pools it could pull from stay to the other ants. Templated ants may set it too.
+- `dispatch = false` starts none of the ant's tasks: the ant works on tasks only as messages ask, and the pools it could pull from stay to the other ants. An `[[ant_template]]` sets it for every ant added from it (default `true`), and an added ant's own `dispatch` in its `[[ant]]` table wins over the template's.
+
+Nothing starts on a [paused board](cli.md#commands) either (`ants board pause`): the keeper refuses each new attempt on it from the first asked after the pause, the queue offers none of its ready tasks within a minute, and a daemon refused once skips that board's new starts, reading the board again every minute; attempts under way, waits and fired waits go on. A task whose attempts ended lost or stalled three times stalls, and starts again only once its board's lead or a human reopens or assigns it. A task of untrusted origin waits in its board lead's triage, due to no one, until the lead or a human accepts or assigns it.
 
 Nothing starts while the ant is [paused](#pausing-an-ant), signed out, waiting out a provider limit, or its harness failing to start; what is due then starts once that ends, the daemon looking again every minute. On a bus without the task queue nothing starts this way. A wake from the daemon counts within the hourly cap of [wake requests](architecture.md#wake-requests), and is named `ants`.
 
@@ -304,6 +306,7 @@ allow_sets = { build = ["execute:cargo build*", "execute:cargo test*"] } # named
 pool_daily_cost = 25.0                     # optional shared UTC daily cap across template ants; also pool_daily_tokens
 whoami = "Implement what the manager assigns." # overridable defaults: whoami, memory, tasks, capabilities
 capabilities = ["rust"]
+dispatch = true                            # default; false: its ants start no task by themselves, unless an [[ant]] says otherwise
 env = { CARGO_TARGET_DIR = "target" }      # fixed on template: env, worktrees (unset: the ant default),
 worktrees = true                           # worktree_base, publish, idle_timeout, approval_timeout,
                                            # spend_warn_percent, fallback
@@ -314,7 +317,7 @@ Allowed per-ant overrides within template bounds:
 
 - `workdir` (in `workdirs`), `harness` (in `harnesses`), `context` (in `contexts`), `allow_sets` (keys of `allow_sets`, appended to `allow`).
 - `model` (required when `models` is non-empty, forbidden when empty) and `reasoning_effort` (`low` < `medium` < `high` < `xhigh` < `max`, at most the model's ceiling).
-- `whoami`, `memory`, `tasks`, `capabilities`, `paused`, `dispatch` (set in the added ant's `[[ant]]` table, as `paused`).
+- `whoami`, `memory`, `tasks`, `capabilities`, `paused`, `dispatch` (set in the added ant's `[[ant]]` table, as `paused`; without it, `dispatch` is the template's).
 - `max_thread_tokens`, `max_thread_cost`, `max_daily_tokens`, `max_daily_cost`, `max_harnesses`, `prompt_timeout`, `max_tool_calls` — each at most the template ceiling (unset caps have no ceiling; `0` for `prompt_timeout` or `max_tool_calls` is allowed only when the template's is `0`).
 
 A template's `fallback` list ([Fallbacks](#fallbacks)) is the fallback list of every ant added from it: a request cannot set or change it, and the template's `harnesses` and `models` bound what a manager picks, not the fallbacks. Its entries must name a known harness, name a model after a colon and appear once; anything else fails config loading. Each ant leaves out an entry naming the harness and model it runs (such as `":claude-haiku-4-5"` for an ant whose manager picked that model) or a fallback an earlier entry names for its harness, and keeps the rest in order.

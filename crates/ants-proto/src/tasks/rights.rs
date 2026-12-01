@@ -12,12 +12,14 @@ pub enum Requester {
     Human(UserId),
     /// An ant, or a human's assistant, which asks as the ant it is.
     Ant(UserId),
+    /// A webhook, creating tasks of untrusted origin on the boards its credentials name, and changing none.
+    Webhook(UserId),
 }
 
 impl Requester {
     pub fn id(&self) -> &UserId {
         match self {
-            Self::Human(id) | Self::Ant(id) => id,
+            Self::Human(id) | Self::Ant(id) | Self::Webhook(id) => id,
         }
     }
 
@@ -29,7 +31,7 @@ impl Requester {
     fn ant(&self) -> Option<&UserId> {
         match self {
             Self::Ant(ant) => Some(ant),
-            Self::Human(_) => None,
+            Self::Human(_) | Self::Webhook(_) => None,
         }
     }
 }
@@ -47,6 +49,7 @@ impl Rights<'_> {
         match by {
             Requester::Human(_) => true,
             Requester::Ant(ant) => self.directory.manages(ant, &self.board.team),
+            Requester::Webhook(_) => false,
         }
     }
 
@@ -76,7 +79,11 @@ impl Rights<'_> {
 
     /// Whether `by` may create `draft` on the board, as a child of `parent` if given: one who manages the board any;
     /// an ant one unassigned, assigned to itself or a request to another ant, and a child only of a task it may change.
+    /// A webhook creates only drafts of untrusted origin, which go to triage.
     pub fn may_create(&self, by: &Requester, draft: &TaskDraft, parent: Option<&Task>) -> Result<(), TaskRefusal> {
+        if matches!(by, Requester::Webhook(_)) && !draft.untrusted {
+            return Err(not_allowed(by.id(), "create a task but of untrusted origin, as a webhook"));
+        }
         if self.manages(by) {
             return Ok(());
         }
@@ -97,9 +104,15 @@ impl Rights<'_> {
     /// branch, its waits), but one who manages the board may also end it as lost. Otherwise one who manages the board
     /// may make any change; an ant only of a task assigned to it or its own, assigning only one of its own, to none or
     /// an ant, and releasing a request of another ant only to the requester's lead ([`Rights::release_target`]).
+    ///
+    /// Only one who manages the board takes a task out of triage (accepting or assigning it) or out of a stall
+    /// (reopening or assigning it); of a task in triage, others only note. A webhook changes no task.
     pub fn may_change(&self, by: &Requester, task: &Task, change: &TaskChange) -> Result<(), TaskRefusal> {
         let id = by.id();
         let live_ant = task.live_attempt().map(|a| &a.ant);
+        if matches!(by, Requester::Webhook(_)) {
+            return Err(not_allowed(id, "change a task, as a webhook, which only creates them"));
+        }
         match change {
             TaskChange::Created { .. } => return Err(TaskRefusal::TaskExists { task: task.id.clone() }),
             TaskChange::AttemptStarted { ant, .. } => {
@@ -125,6 +138,18 @@ impl Rights<'_> {
         }
         if self.manages(by) {
             return Ok(());
+        }
+        let lead = "the board's lead or a human does";
+        match change {
+            TaskChange::Accepted => return Err(not_allowed(id, &format!("accept {} out of triage; {lead}", task.id))),
+            TaskChange::Noted { .. } => {}
+            _ if task.in_triage() => {
+                return Err(not_allowed(id, &format!("change {}, in triage, but by a note; {lead}", task.id)));
+            }
+            TaskChange::Assigned { .. } | TaskChange::Reopened { .. } if task.state == super::TaskState::Stalled => {
+                return Err(not_allowed(id, &format!("reopen or assign {}, stalled; {lead}", task.id)));
+            }
+            _ => {}
         }
         match change {
             TaskChange::Assigned { to } | TaskChange::Released { to, .. } if task.created_by == *id => {

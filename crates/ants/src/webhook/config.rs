@@ -1,5 +1,6 @@
-//! The webhooks' config file: each `[[webhook]]` checked and resolved into a [`Webhook`], with its secret, id source
-//! and text template, and the outline `ants doctor` reads of it.
+//! The webhooks' config file: each `[[webhook]]` checked and resolved into a [`Webhook`], with its secret, id source,
+//! text template, the task it creates for a board and the fields its events must match, and the outline `ants doctor`
+//! reads of it.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -7,13 +8,16 @@ use std::time::Duration;
 
 use ants_daemon::bus;
 use ants_daemon::schedule::Mentions;
-use ants_proto::{ChannelId, Destination, JsDomain, TrailName, TrailStart, UserId};
+use ants_proto::{BoardPrefix, ChannelId, Destination, JsDomain, TrailName, TrailStart, UserId};
 use anyhow::{Context as _, Result, anyhow, bail};
 use data_encoding::BASE64;
 use hyper::http::HeaderName;
 use serde::Deserialize;
 
-use super::{DEFAULT_PATH, DEFAULT_SIGNATURE_HEADER, DEFAULT_TEXT, DEFAULT_TOLERANCE, MAX_TOLERANCE, WEBHOOK_ID};
+use super::{
+    DEFAULT_PATH, DEFAULT_PRIORITY, DEFAULT_SIGNATURE_HEADER, DEFAULT_TEXT, DEFAULT_TITLE, DEFAULT_TOLERANCE,
+    MAX_TOLERANCE, WEBHOOK_ID,
+};
 use crate::notify;
 
 #[derive(Deserialize)]
@@ -52,6 +56,12 @@ pub(super) struct Entry {
     id: Option<String>,
     ant: Option<UserId>,
     channel: Option<ChannelId>,
+    board: Option<BoardPrefix>,
+    title: Option<String>,
+    priority: Option<u8>,
+    area: Option<String>,
+    #[serde(default)]
+    when: std::collections::BTreeMap<String, String>,
     mention: Option<Vec<UserId>>,
     #[serde(default)]
     broadcast: bool,
@@ -104,6 +114,54 @@ pub struct Webhook {
     /// The saved trail each event starts, with the ant as its conductor, under the limits the entry gives and with
     /// its args, to which the event's text is added as `text`; None to prompt the ant with the text.
     pub trail: Option<TrailStart>,
+    /// The task each event creates, for a board: its title template, priority and area; the text is its body.
+    pub(super) task: Option<TaskTemplate>,
+    /// The JSON fields an event must hold, by pointer, each as the text given, to be delivered; others answer 204.
+    pub(super) when: Vec<(String, String)>,
+}
+
+/// What a webhook delivering to a board makes of an event: a task of untrusted origin.
+#[derive(Debug, PartialEq)]
+pub(super) struct TaskTemplate {
+    pub(super) title: Vec<Piece>,
+    pub(super) priority: u8,
+    pub(super) area: Option<String>,
+}
+
+/// A field of `when`: its JSON pointer, which starts with `/`, and the text it must hold.
+fn when_field((pointer, value): (String, String)) -> Result<(String, String)> {
+    if !pointer.starts_with('/') {
+        bail!("when {pointer:?}: a JSON pointer starts with /");
+    }
+    Ok((pointer, value))
+}
+
+impl TaskTemplate {
+    /// The task `entry` makes of each event for `destination`, a board; None for an ant or a channel, which take
+    /// none of the task's keys, nor a board the keys of an ant's or a channel's.
+    fn of(entry: &Entry, destination: &Destination) -> Result<Option<Self>> {
+        if !matches!(destination, Destination::Board(_)) {
+            if entry.title.is_some() || entry.priority.is_some() || entry.area.is_some() {
+                bail!("title, priority and area go with a board only");
+            }
+            return Ok(None);
+        }
+        if entry.mention.is_some() || entry.broadcast || entry.owner.is_some() || entry.allow.is_some() {
+            bail!("mention, broadcast, owner and allow go with an ant or a channel, not a board");
+        }
+        if entry.trail.is_some() {
+            bail!("a webhook starting a trail names the ant conducting its runs, not a board");
+        }
+        let priority = entry.priority.unwrap_or(DEFAULT_PRIORITY);
+        if priority > ants_proto::MAX_PRIORITY {
+            bail!("priority {priority}: 0 (the highest) to {}", ants_proto::MAX_PRIORITY);
+        }
+        if let Some(area) = &entry.area {
+            ants_proto::check_area(area).map_err(|e| anyhow!("area {area:?}: {e}"))?;
+        }
+        let title = template(entry.title.as_deref().unwrap_or(DEFAULT_TITLE)).context("title")?;
+        Ok(Some(Self { title, priority, area: entry.area.clone() }))
+    }
 }
 
 #[derive(PartialEq)]
@@ -310,7 +368,7 @@ impl Listing {
 
 impl Webhook {
     fn from_entry(
-        entry: Entry,
+        mut entry: Entry,
         resolve: &impl Fn(&Path) -> PathBuf,
         env: &impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
@@ -369,11 +427,14 @@ impl Webhook {
                 _ => bail!("id {id:?}: expected header:NAME, json:/POINTER or body-sha256"),
             },
         };
-        let destination = match (entry.ant, entry.channel) {
-            (Some(ant), None) => Destination::Ant(ant),
-            (None, Some(channel)) => Destination::Channel(channel),
-            _ => bail!("give exactly one of ant and channel"),
+        let destination = match (entry.ant.take(), entry.channel.take(), entry.board.take()) {
+            (Some(ant), None, None) => Destination::Ant(ant),
+            (None, Some(channel), None) => Destination::Channel(channel),
+            (None, None, Some(board)) => Destination::Board(board),
+            _ => bail!("give exactly one of ant, channel and board"),
         };
+        let task = TaskTemplate::of(&entry, &destination)?;
+        let when = std::mem::take(&mut entry.when).into_iter().map(when_field).collect::<Result<_>>()?;
         let mentions = match (entry.mention, entry.broadcast) {
             (Some(_), true) => bail!("mention and broadcast exclude each other"),
             (None, false) => Mentions::Nobody,
@@ -408,7 +469,7 @@ impl Webhook {
             }
         };
         let (owner, allow) = (entry.owner, entry.allow);
-        Ok(Self { name: entry.name, creds, auth, id, destination, mentions, owner, text, allow, trail })
+        Ok(Self { name: entry.name, creds, auth, id, destination, mentions, owner, text, allow, trail, task, when })
     }
 
     fn check_creds(&self) -> Result<()> {
@@ -427,6 +488,7 @@ pub(crate) fn check_creds(kind: &str, name: &UserId, path: Option<&Path>, destin
         let to = match destination {
             Destination::Ant(ant) => format!("--to {ant}"),
             Destination::Channel(channel) => format!("--channel {channel}"),
+            Destination::Board(board) => format!("--board {board}"),
         };
         anyhow!("credentials {} {what}; issue them with `ants auth user {name} --webhook {to}`", path.display())
     };

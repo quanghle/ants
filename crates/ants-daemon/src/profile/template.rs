@@ -146,6 +146,9 @@ pub struct AntTemplate {
     pub tasks: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// The `dispatch` of its ants that set none: false keeps them to messages, the dispatcher starting none of their
+    /// tasks. Unset: true.
+    pub dispatch: Option<bool>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub worktrees: Option<bool>,

@@ -1,4 +1,4 @@
-//! Tests of tasks as humans run them: a board as `ants board show` prints it, who `WHO` names, the tasks' lines and
+//! Tests of tasks as humans run them: a board as `ants board show` prints it, paused or not, with its triage, who `WHO` names, the tasks' lines and
 //! tables, the refusals said as what to do (here); and `ants task` and `ants board` driven end to end on a server that
 //! enforces permissions (`commands`).
 
@@ -48,6 +48,7 @@ fn board() -> Board {
         owner: p("alice"),
         created_by: p("alice"),
         created_at: ago(600),
+        paused: None,
     }
 }
 
@@ -102,8 +103,12 @@ fn tasks() -> TaskSet {
     let mut closed = task("g", "Done long ago", 2, 900);
     closed.state = TaskState::Done;
     let outsider = started(task("h", "Help out", 2, 30), "ext", 5);
+    let mut draft = TaskDraft::new("Red CI on main", 2);
+    draft.untrusted = true;
+    draft.area = Some("ui".to_owned());
+    let untrusted = draft.task(id("sq-j"), &p("ci"), ago(40)).unwrap();
     let other_board = TaskDraft::new("Elsewhere", 0).task(id("ot-x"), &p("alice"), ago(10)).unwrap();
-    TaskSet::new([active, waiting, pool, teamed, assigned, stalled, blocked, closed, outsider, other_board])
+    TaskSet::new([active, waiting, pool, teamed, assigned, stalled, blocked, closed, outsider, untrusted, other_board])
 }
 
 #[test]
@@ -129,6 +134,8 @@ fn a_board_shows_each_member_on_what_then_the_unheld_ready_the_stalled_and_the_i
         "  dev-b: idle; 1 ready assigned: sq-d",
         "  dev-c: idle",
         "  ext (not on team squid): sq-h active for 5m: Help out",
+        "triage (of untrusted origin: the lead accepts or assigns each):",
+        "  sq-j  P2  by ci 40m ago  Red CI on main",
         "unassigned ready:",
         "  sq-c  P1  ui            Style the menu",
         "  sq-i  P3  - (team web)  Write the docs",
@@ -140,6 +147,19 @@ fn a_board_shows_each_member_on_what_then_the_unheld_ready_the_stalled_and_the_i
     let json = serde_json::to_value(&view).unwrap();
     assert_eq!(json["members"][0]["in_hand"][0]["wait"]["kind"], "pull_request");
     assert_eq!(json["unassigned"][0]["task"], "sq-c");
+    assert_eq!(json["triage"][0]["task"], "sq-j", "in triage, not in the unassigned ready though of a pulled area");
+}
+
+#[test]
+fn a_paused_board_says_by_whom_and_for_how_long() {
+    let mut board = board();
+    board.paused = Some(ants_proto::BoardPause { by: p("alice"), at: ago(30) });
+    let text = BoardView::of(&board, &TaskSet::default(), &directory(), now()).text(now());
+    let line = text.lines().nth(2).unwrap();
+    assert_eq!(
+        line,
+        "  paused by alice for 30m: no new attempt starts, the live ones go on; `ants board resume sq` resumes it"
+    );
 }
 
 #[test]
@@ -152,6 +172,7 @@ fn an_empty_board_of_a_team_with_no_ant_says_so() {
         "  team squid (no lead); owner alice",
         "members:",
         "  none: team squid holds no ant",
+        "triage: none",
         "unassigned ready: none",
         "stalled: none",
         "idle members: none",

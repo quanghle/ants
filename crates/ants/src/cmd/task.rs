@@ -97,7 +97,13 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         failed: bool,
     },
-    /// Open a closed task again.
+    /// Accept a task of untrusted origin out of its board lead's triage, as the lead or a human: it is then due as any
+    /// other task. Assigning it accepts it too.
+    Accept {
+        /// The task.
+        id: TaskId,
+    },
+    /// Open a closed or stalled task again; a stalled task's count of attempts ended lost or stalled starts over.
     Reopen {
         /// The task.
         id: TaskId,
@@ -270,6 +276,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
             TaskOp::Change { task: id, change: TaskChange::Closed { resolution, reason } }
         }
         TaskCommand::Reopen { id, reason } => TaskOp::Change { task: id, change: TaskChange::Reopened { reason } },
+        TaskCommand::Accept { id } => TaskOp::Change { task: id, change: TaskChange::Accepted },
     };
     let created = matches!(op, TaskOp::Create { .. });
     let asker = tasks::asker(nats, &client, &js).await?;

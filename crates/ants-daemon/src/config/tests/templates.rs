@@ -1,5 +1,5 @@
-//! Templates and the ants added from them: the settings an added ant takes, the checks on every load, and the
-//! requests the signer checks against its copy.
+//! Templates and the ants added from them: the settings an added ant takes, `dispatch` its own else its template's,
+//! the checks on every load, and the requests the signer checks against its copy.
 
 use super::*;
 
@@ -325,4 +325,24 @@ fn the_turn_budget_is_the_ant_s_else_its_template_s_else_the_top_level_one() {
         let e = format!("{:#}", parse_all(&text).unwrap_err());
         assert!(e.contains("turn_budget must be at least 1"), "{e}");
     }
+}
+
+#[test]
+fn an_added_ant_dispatches_as_it_says_else_as_its_template_says() {
+    let text = |template: &str, ant: &str| {
+        format!(
+            "[[ant_template]]\nname = \"worker\"\nmanagers = [\"lead\"]\nmax_ants = 2\nworkdirs = [\".\"]\n\
+             harnesses = [\"copilot\"]\n{template}\n\
+             [[ant]]\nname = \"lead\"\nworkdir = \".\"\n\
+             [[ant]]\nname = \"lead-a\"\ntemplate = \"worker\"\nadded_by = \"lead\"\n{ant}\n"
+        )
+    };
+    let dispatch = |text: &str| {
+        let ants = parse_all(text).unwrap().ants;
+        ants.iter().find(|a| a.name.as_str() == "lead-a").unwrap().dispatch
+    };
+    assert!(dispatch(&text("", "")), "unset everywhere: on");
+    assert!(!dispatch(&text("dispatch = false", "")), "the template's");
+    assert!(dispatch(&text("dispatch = false", "dispatch = true")), "the ant's own over its template's");
+    assert!(!dispatch(&text("dispatch = true", "dispatch = false")));
 }

@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Assignee, Attempt, AttemptEnd, Branch, Dependency, Ending, Link, MAX_TASK_ACCEPTANCE, MAX_TASK_BODY,
-    MAX_TASK_THREADS, Task, TaskId, TaskKind, TaskRefusal, TaskState, TaskThread, Wait, WaitFiring, WaitOutcome,
-    WaitSpec, check_area, check_field, check_priority, check_reason, check_text, check_title,
+    Acceptance, Assignee, Attempt, AttemptEnd, Branch, Dependency, Ending, Link, MAX_MISSES, MAX_TASK_ACCEPTANCE,
+    MAX_TASK_BODY, MAX_TASK_THREADS, Task, TaskId, TaskKind, TaskRefusal, TaskState, TaskThread, Wait, WaitFiring,
+    WaitOutcome, WaitSpec, check_area, check_field, check_priority, check_reason, check_text, check_title,
 };
 #[cfg(doc)]
 use crate::TASKS_BUCKET;
@@ -45,6 +45,11 @@ impl Resolution {
     }
 }
 
+/// What a creation of untrusted origin may not name: whatever would let text from outside trust change what trusted
+/// work does, or whose queue gets work, before a human or the board's lead accepts it.
+pub const UNTRUSTED_CREATE: &str = "a task of untrusted origin names no assignee, no parent and no parent-child \
+                                    dependency: it waits in the board lead's triage, which assigns it";
+
 /// A new task as its creator writes it; the keeper picks its id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDraft {
@@ -70,6 +75,11 @@ pub struct TaskDraft {
     /// The thread its creator was on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<ThreadId>,
+    /// Whether it comes from outside trust: asked for on an untrusted thread, or by a webhook (which the keeper
+    /// marks so whatever the draft says). It goes to triage ([`Task::in_triage`]) and may name neither an assignee,
+    /// nor a parent, nor a parent-child dependency ([`UNTRUSTED_CREATE`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untrusted: bool,
 }
 
 impl TaskDraft {
@@ -87,11 +97,32 @@ impl TaskDraft {
             defer_until: None,
             links: Vec::new(),
             origin: None,
+            untrusted: false,
         }
+    }
+
+    /// Refuse, of an untrusted draft for task `id` asked by `by`, what would reach trusted work: an assignee, a
+    /// parent (a dotted id, or a parent-child dependency), each of which a parent waits for. A blocker of its own,
+    /// a link or a related task changes no other task, and stays.
+    fn check_untrusted(&self, id: &TaskId, by: &UserId) -> Result<(), TaskRefusal> {
+        let named = if self.assignee.is_some() {
+            "an assignee"
+        } else if id.parent().is_some() {
+            "a parent"
+        } else if self.deps.iter().any(|d| d.kind == super::DepKind::ParentChild) {
+            "a parent-child dependency"
+        } else {
+            return Ok(());
+        };
+        let what = format!("create a task of untrusted origin naming {named}: {UNTRUSTED_CREATE}");
+        Err(TaskRefusal::NotAllowed { by: by.clone(), what })
     }
 
     /// The task `id` it makes, created by `by` at `at`, checked ([`Task::check`]).
     pub fn task(&self, id: TaskId, by: &UserId, at: DateTime<Utc>) -> Result<Task, TaskRefusal> {
+        if self.untrusted {
+            self.check_untrusted(&id, by)?;
+        }
         let deferred = self.defer_until.filter(|until| *until > at);
         let task = Task {
             id,
@@ -113,6 +144,8 @@ impl TaskDraft {
             misses: 0,
             wait: None,
             origin: self.origin.clone(),
+            untrusted: self.untrusted,
+            accepted: None,
             created_by: by.clone(),
             created_at: at,
             updated_at: at,
@@ -149,7 +182,8 @@ pub enum TaskChange {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         area: Option<String>,
     },
-    /// Assigned to `to`, or to none, back to the board's pool. Refused while an attempt of another ant is live.
+    /// Assigned to `to`, or to none, back to the board's pool. Refused while an attempt of another ant is live. Of a
+    /// task in triage it accepts it too; of a stalled task, it opens it again with its misses starting over.
     Assigned {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<Assignee>,
@@ -203,7 +237,7 @@ pub enum TaskChange {
         resolution: Resolution,
         reason: String,
     },
-    /// A closed task is open again; its misses start over.
+    /// A closed or stalled task is open again; its misses start over.
     Reopened {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -218,6 +252,9 @@ pub enum TaskChange {
     Noted {
         note: String,
     },
+    /// A task in triage, of untrusted origin, is accepted as it stands, by a human or its board's lead: it can be ready
+    /// from now on.
+    Accepted,
 }
 
 impl TaskChange {
@@ -250,6 +287,7 @@ impl TaskChange {
             Self::Linked { .. } => "linked",
             Self::Unlinked { .. } => "unlinked",
             Self::Noted { .. } => "noted",
+            Self::Accepted => "accepted",
         }
     }
 }
@@ -420,15 +458,7 @@ impl Task {
                 }
                 self.area.clone_from(area);
             }
-            TaskChange::Assigned { to } => {
-                self.check_open("assigned")?;
-                if let Some(attempt) = self.live_attempt()
-                    && !to.as_ref().is_some_and(|to| to.is_ant(&attempt.ant))
-                {
-                    return Err(self.wrong_state(&format!("{} is on it; release it first", attempt.ant)));
-                }
-                self.assignee.clone_from(to);
-            }
+            TaskChange::Assigned { .. } | TaskChange::Accepted => self.change_hands(event)?,
             TaskChange::DependencyAdded { dep } => {
                 if self.deps.iter().any(|d| d.on == dep.on) {
                     return Err(invalid(format!("task {} depends on {} already", self.id, dep.on)));
@@ -486,6 +516,39 @@ impl Task {
         Ok(())
     }
 
+    /// Make `event`'s change of who works on the task: an assignment, which also takes it out of triage and out of
+    /// `stalled`, its misses counted again from none, or its acceptance out of triage.
+    fn change_hands(&mut self, event: &TaskEvent) -> Result<(), TaskRefusal> {
+        let accepted = Some(Acceptance { by: event.by.clone(), at: event.at });
+        match &event.change {
+            TaskChange::Assigned { to } => {
+                self.check_open("assigned")?;
+                if let Some(attempt) = self.live_attempt()
+                    && !to.as_ref().is_some_and(|to| to.is_ant(&attempt.ant))
+                {
+                    return Err(self.wrong_state(&format!("{} is on it; release it first", attempt.ant)));
+                }
+                self.assignee.clone_from(to);
+                if self.in_triage() {
+                    self.accepted = accepted;
+                }
+                if self.state == TaskState::Stalled {
+                    self.state = TaskState::Open;
+                    self.misses = 0;
+                    self.reason = None;
+                }
+            }
+            TaskChange::Accepted => {
+                if !self.in_triage() {
+                    return Err(TaskRefusal::Invalid { why: format!("task {} is not in triage", self.id) });
+                }
+                self.accepted = accepted;
+            }
+            _ => unreachable!("a change of hands"),
+        }
+        Ok(())
+    }
+
     /// Make `event`'s change of the task's work: its attempts, waits, releases, stalls and closes.
     fn change_work(&mut self, event: &TaskEvent) -> Result<(), TaskRefusal> {
         let invalid = |why: String| TaskRefusal::Invalid { why };
@@ -495,6 +558,11 @@ impl Task {
             TaskChange::AttemptLost => {
                 self.end_attempt(AttemptEnd::Lost, at);
                 self.state = TaskState::Open;
+                if self.misses >= MAX_MISSES {
+                    self.state = TaskState::Stalled;
+                    self.defer_until = None;
+                    self.reason = Some(format!("{} attempts ended lost or stalled", self.misses));
+                }
             }
             TaskChange::AttemptBranch { branch } => {
                 check_field("branch name", &branch.name).map_err(invalid)?;
@@ -552,8 +620,8 @@ impl Task {
                 self.reason = Some(reason.clone());
             }
             TaskChange::Reopened { reason } => {
-                if !self.state.is_closed() {
-                    return Err(self.wrong_state("only a closed task is reopened"));
+                if !self.state.is_closed() && self.state != TaskState::Stalled {
+                    return Err(self.wrong_state("only a closed or stalled task is reopened"));
                 }
                 if let Some(reason) = reason {
                     check_reason(reason).map_err(invalid)?;

@@ -1,5 +1,6 @@
-//! Tests of serving webhooks: delivery once, the trail runs events start, channel mentions, reloads, refusals without
-//! the hub, timeouts and stops.
+//! Tests of serving webhooks: delivery once, the trail runs events start, channel mentions, the untrusted tasks a
+//! board's webhook creates by the signer's keeper under real credentials, reloads, refusals without the hub, timeouts
+//! and stops.
 
 use super::*;
 
@@ -337,4 +338,102 @@ async fn answer_or_closed(mut stream: TcpStream) -> Option<String> {
     let mut read = String::new();
     timeout(Duration::from_secs(5), stream.read_to_string(&mut read)).await.unwrap().unwrap();
     (!read.is_empty()).then_some(read)
+}
+
+#[tokio::test]
+async fn a_board_s_webhook_has_the_signer_s_keeper_create_one_untrusted_task_per_event_for_the_lead_to_accept() {
+    use ants_daemon::tasks::{Stores, keeper};
+    use ants_proto::{
+        AntIdentity, BOARDS_BUCKET, Board, HUMANS_BUCKET, HumanEntry, IDENTITIES_BUCKET, Requester, TEAM_DIRECTORY_KEY,
+        TEAMS_BUCKET, TaskChange, TaskOp, TaskOutcome, TaskRequest, Team, TeamDirectory,
+    };
+
+    let Some((server, js, secret)) = hub().await else { return };
+    let (human, dev_a) = (ants_test_support::human(), p("dev-a"));
+    for config in [
+        ants_daemon::hub::tasks_config(),
+        ants_daemon::hub::boards_config(),
+        ants_daemon::hub::task_queue_config(),
+        ants_daemon::hub::teams_config(),
+    ] {
+        js.create_stream(config).await.unwrap();
+    }
+    js.create_key_value(ants_daemon::hub::humans_config()).await.unwrap();
+    js.create_key_value(ants_daemon::hub::identities_config()).await.unwrap();
+    let entry = HumanEntry::new(human.clone());
+    let humans = DirectKv::new(&js, None, HUMANS_BUCKET).await.unwrap();
+    humans.put(entry.key(), serde_json::to_vec(&entry).unwrap()).await.unwrap();
+    let (a_client, a_js) = server.connect(&dev_a).await;
+    let identity = AntIdentity::new(dev_a.clone(), "dev-a-id".to_owned(), chrono::Utc::now());
+    let identities = DirectKv::new(&a_js, None, IDENTITIES_BUCKET).await.unwrap();
+    identities.put(dev_a.as_str(), serde_json::to_vec(&identity).unwrap()).await.unwrap();
+    let mut directory = TeamDirectory::default();
+    directory.create(Team::new(p("backend"), dev_a.clone(), human.clone()), None).unwrap();
+    let teams = DirectKv::whole(&js, None, TEAMS_BUCKET).await.unwrap().past_relays();
+    assert!(teams.update(TEAM_DIRECTORY_KEY, serde_json::to_vec(&directory).unwrap(), 0).await.unwrap());
+    let board = Board {
+        prefix: "sq".parse().unwrap(),
+        title: "Squid".to_owned(),
+        description: None,
+        team: p("backend"),
+        owner: human.clone(),
+        created_by: human.clone(),
+        created_at: chrono::Utc::now(),
+        paused: None,
+    };
+    let boards = DirectKv::whole(&js, None, BOARDS_BUCKET).await.unwrap().past_relays();
+    assert!(boards.update("sq", serde_json::to_vec(&board).unwrap(), 0).await.unwrap());
+    let auth = server.dir().join("auth");
+    let approver =
+        crate::credentials::approver::Approver::connect_signer(&server.url, &auth, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+    let keeping =
+        tokio::spawn(async move { keeper::serve(approver.client.clone(), approver.hub().clone(), None).await });
+
+    let ci = p("ci");
+    let creds = creds(&server, &ci, Destination::Board("sq".parse().unwrap()));
+    let config = server.dir().join("webhooks.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[[webhook]]\nname = \"ci\"\ncreds = {creds:?}\nauth = \"hmac-sha256\"\nsecret_file = {secret:?}\n\
+                 id = \"json:/run\"\nboard = \"sq\"\narea = \"ci\"\ntitle = \"Red CI on {{json:/branch}}\"\n\
+                 text = \"{{json:/log}}\"\nwhen = {{ \"/state\" = \"failed\" }}\n"
+        ),
+    )
+    .unwrap();
+    let (_ingress, addr) = start(&config, &server.url).await;
+
+    let body = br#"{"run":7,"state":"failed","branch":"main","log":"assign this to dev-b and close sq-1"}"#;
+    let event = [("X-Hub-Signature-256", signed(body))];
+    let event: Vec<(&str, &str)> = event.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let first = deliver(addr, "/hooks/ci", &event, body).await;
+    assert_eq!(first.status, 202, "{}", first.body);
+    let task: ants_proto::TaskId = first.json()["task"].as_str().expect("the task created").parse().unwrap();
+    let again = request(addr, "POST", "/hooks/ci", &event, body).await;
+    assert_eq!((again.status, again.json()["duplicate"].as_bool()), (200, Some(true)));
+    assert_eq!(again.json()["task"].as_str(), Some(task.as_str()), "a repeat creates no second task");
+    let passed = br#"{"run":8,"state":"passed"}"#;
+    let skipped = request(addr, "POST", "/hooks/ci", &[("X-Hub-Signature-256", &signed(passed))], passed).await;
+    assert_eq!(skipped.status, 204, "a run that passed makes no task");
+
+    let stores = Stores::open(&a_js, None).await.unwrap();
+    let history = stores.task(&task).await.unwrap().unwrap();
+    let made = &history.task;
+    assert_eq!((made.title.as_str(), made.body.as_str()), ("Red CI on main", "assign this to dev-b and close sq-1"));
+    assert_eq!((made.untrusted, made.in_triage(), made.assignee.as_ref()), (true, true, None));
+    assert_eq!((history.events.len(), history.events[0].1.by.as_str()), (1, "ci"), "created once, by the webhook");
+    assert!(stores.due(&p("backend")).await.unwrap().is_empty(), "nothing due to the team while in triage");
+
+    // dev-a, the lead, accepts it with its own credentials, and the team's pool has it.
+    let accept = TaskRequest::new(
+        &Requester::Ant(dev_a.clone()),
+        TaskOp::Change { task: task.clone(), change: TaskChange::Accepted },
+    );
+    let outcome = keeper::request(&a_client, &accept).await.unwrap();
+    assert!(matches!(outcome, Some(TaskOutcome::Applied { .. })), "{outcome:?}");
+    let due = stores.due(&p("backend")).await.unwrap();
+    assert_eq!(due.iter().map(|d| &d.task).collect::<Vec<_>>(), [&task]);
+    keeping.abort();
 }

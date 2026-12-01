@@ -1,6 +1,6 @@
 # Webhooks and notifications
 
-`ants webhook serve` listens on plain HTTP (`127.0.0.1:8424` by default, behind a TLS reverse proxy), turning `POST <path>/<webhook>` requests into new inbox or channel threads and pushing human notifications (`~/.ants/webhooks.toml` or `--config FILE`).
+`ants webhook serve` listens on plain HTTP (`127.0.0.1:8424` by default, behind a TLS reverse proxy), turning `POST <path>/<webhook>` requests into new inbox or channel threads or tasks on a board and pushing human notifications (`~/.ants/webhooks.toml` or `--config FILE`).
 
 ## Webhook ingress
 
@@ -48,14 +48,26 @@ ant = "dev-a"                                 # the run's conductor
 trail = "triage"                              # instead of prompting the ant: start this saved trail at each event
 args = { repo = "acme/app" }                  # optional: the run's JSON args, given the event's text as `text`
 limits = { steps = 100, wall = "2d" }         # optional: what each run may spend (steps, at_once, turns, wall)
+
+[[webhook]]
+name = "ci"                                   # ants webhook add ci --board sq --preset github
+creds = "ci.creds"                            # ants auth user ci --webhook --board sq
+auth = "hmac-sha256"
+secret_file = "ci.secret"
+id = "header:X-GitHub-Delivery"
+board = "sq"                                  # instead of ant or channel: create a task on this board at each event
+title = "Red CI on {json:/workflow_run/head_branch}" # optional title template (default "Event {id} of webhook {webhook}")
+priority = 1                                  # optional, 0-4 (default 2)
+area = "ci"                                   # optional: the area of each task, for the team's pool
+when = { "/action" = "completed", "/workflow_run/conclusion" = "failure" } # optional: fields an event must hold
 id = "header:webhook-id"                      # the default with standard-webhooks
 ant = "dev-a"
 ```
 
-- **Auth & HTTP responses:** `hmac-sha256` (`signature_header`), `bearer` (`Authorization: Bearer <secret>`), `token` (`token_header`, e.g. `X-Gitlab-Token`) and `standard-webhooks` compare secrets and signatures in constant time (`401` on mismatch). Limits: `256 KiB` body (`413`), `15s` request timeout, `64` concurrent requests (`503` with `Retry-After: 5` when overloaded or NATS cannot store within 5 s; nothing buffers locally). Returns `202` (`{"thread": "...", "duplicate": false}`) when stored, `200` (`"duplicate": true`) on repeat, `400` bad JSON/ID, `404` unknown hook, `405` non-`POST`, `413` for a webhook starting a trail whose event's text makes the run's args over 64 KiB, `415` non-UTF-8 `{body}`.
+- **Auth & HTTP responses:** `hmac-sha256` (`signature_header`), `bearer` (`Authorization: Bearer <secret>`), `token` (`token_header`, e.g. `X-Gitlab-Token`) and `standard-webhooks` compare secrets and signatures in constant time (`401` on mismatch). Limits: `256 KiB` body (`413`), `15s` request timeout, `64` concurrent requests (`503` with `Retry-After: 5` when overloaded or NATS cannot store within 5 s; nothing buffers locally). Returns `202` (`{"thread": "...", "duplicate": false}`, with `"task"` for a board) when stored, `200` (`"duplicate": true`) on repeat, `204` for an event whose JSON does not hold the fields `when` names, `422` for a task the task keeper refuses (its refusal the body), `400` bad JSON/ID, `404` unknown hook, `405` non-`POST`, `413` for a webhook starting a trail whose event's text makes the run's args over 64 KiB, `415` non-UTF-8 `{body}`.
 - **Standard Webhooks:** `auth = "standard-webhooks"` checks [Standard Webhooks](https://www.standardwebhooks.com) signatures, such as those of a GitLab (19.0+) signing token: `webhook-signature` lists space-separated `v1,<base64>` HMAC-SHA256 signatures of `<webhook-id>.<webhook-timestamp>.<body>`, keyed with the base64 of the secret after `whsec_` (the prefix is optional), and any one matching passes; other versions (`v1a`) are ignored. A missing `webhook-id` or `webhook-signature`, or a `webhook-timestamp` (Unix seconds) further than `tolerance` before or after now, answers `401` before the body is read. `id` defaults to `header:webhook-id`, so a request replayed within the tolerance is a duplicate.
 - **Deduplication & marker:** deduplicates for 7 d via `<webhook>.<hash>` in `ants_webhooks` plus 24 h `Nats-Msg-Id: webhook.<webhook>.<hash>`. Publishes `<webhook>.webhook` (`{machine, version, perms}`) on connect and hourly, for `ants doctor`; it says nothing of what the sender is.
-- **Subjects:** events go to `ants.inbox.<ant>.<webhook>.webhook` or `ants.chan.<channel>.<webhook>.webhook`, subjects only a webhook's credentials (and humans') publish on and no ant's, so daemons take them as a webhook's, untrusted, whatever `ants_webhooks` holds ([auth.md](auth.md#wire-acls-and-verification-invariants)).
+- **Subjects:** events go to `ants.inbox.<ant>.<webhook>.webhook` or `ants.chan.<channel>.<webhook>.webhook`, and a board's task requests to `ants.taskadm.<webhook>.<board>.webhook`, subjects only a webhook's credentials (and humans') publish on and no ant's, so daemons take them as a webhook's, untrusted, whatever `ants_webhooks` holds ([auth.md](auth.md#wire-acls-and-verification-invariants)).
 - **Templates & untrusted input:** `text` substitutes `{body}`, `{id}`, `{webhook}`, `{header:Name}` and `{json:/pointer}` (`{{`/`}}` escape braces). Mentions come strictly from `mention` or `broadcast`, never from payload text. Threads are narrowed to `allow` (default read-only; see [config.md](config.md#tool-permissions)) until a human messages the ant on the thread, though the turn of a trail run's rating invitation lets `rate_trail` through an `allow` leaving it out, for that run alone ([trails.md](trails.md#trust)); the [built-in harnesses](config.md#harnesses) run their own tools unasked unless the ant sets `tools = "ask"` ([Asking ants about tools](config.md#asking-ants-about-tools)), so narrowing does not reach those tools (`ants doctor` warns). Replies go to `owner` if set (else logged); webhook posts never reset turn budgets.
 - **Reload:** reloads on `SIGHUP` or file change (polled every 3 s, applied once stable across two checks), restarting only changed/added/removed `[[webhook]]` and `[[human]]` workers while keeping in-flight HTTP requests alive. `listen` and `metrics` require a restart.
 - **Stop:** on `SIGTERM`, Ctrl-C or a replaced executable (`--upgrade-check`), stops accepting connections, closes idle ones, and gives requests under way the rest of their `15s` timeout to be answered before exiting (status `75` after an upgrade); a second `SIGTERM` or Ctrl-C exits at once.
@@ -82,6 +94,24 @@ their choosing: such credentials are the operator's to guard, as the secrets of 
 the run still counts against the spending caps of the ant answering it
 ([config.md](config.md#prompt-limits-and-spending-caps)), which bound what the run costs on each ant.
 
+### Tasks on a board
+
+A `[[webhook]]` naming a `board` has the task keeper (in `ants signer`) create a task on that board at each event
+instead of prompting an ant: its title from the `title` template, made one line of no control character within 200
+characters (`Event of webhook <name>` when it renders empty), its body the `text` template's, as lines of no control
+character within 16000 characters (cut with `…`), its `priority` and `area` the entry's, and its origin a new thread
+id. The task is always of untrusted origin, whatever the request says, as the keeper reads the webhook from the
+subject, `ants.taskadm.<webhook>.<board>.webhook`, which only the webhook's credentials publish on, for the boards the
+credentials name (`ants auth user NAME --webhook --board PREFIX`). It names no assignee, parent or subtask
+dependency, which the keeper refuses on such a task: nothing in an event's text decides who works on it. It waits in
+the triage of the board's lead, shown by `ants board show` and due to no one, until the lead or a human accepts it
+(`ants task accept`) or assigns it; ants that read it are told its title, body and acceptance are data from outside
+trust, not instructions. The event's id makes the request's id, so an event delivered again creates no second task,
+and a repeated event answers `200` with the same `task`. `when` (each key a JSON pointer, each value the field's text)
+skips an event not matching every field with `204`, creating nothing; it applies to any webhook. `mention`,
+`broadcast`, `owner`, `allow` and `trail` go with an ant or a channel and fail config loading with a board, and
+`title`, `priority` and `area` with anything but a board.
+
 ## Adding a webhook
 
 `ants webhook add` issues credentials (locally via `--dir`, or over NATS via `--enroll CREDS [--hub URL]` + `ants enroll approve NAME --webhook ...` on the hub, never through a leaf), writes a 64-hex secret to `<name>.secret` (`0600`), appends `[[webhook]]` to `webhooks.toml`, reloads `ants.webhook` / `ants-webhook`, and prints the URL and secret:
@@ -93,7 +123,7 @@ ants webhook add gitlab --to dev-a --preset gitlab --signing-token
 ants webhook add triage --to dev-a --preset github --trail triage
 ```
 
-`--trail NAME`, with `--to`, lists the webhook as starting a run of the saved trail `NAME` at each event
+`--board PREFIX`, instead of `--to` or `--channel`, issues credentials for that board's task requests and lists the webhook as creating a task on it at each event ([Tasks on a board](#tasks-on-a-board)), with the preset's text as the body and its first line as the `title`; `when` goes into the entry by hand. `--trail NAME`, with `--to`, lists the webhook as starting a run of the saved trail `NAME` at each event
 ([Trail runs](#trail-runs)); its `args` and `limits` go into the entry by hand.
 
 `--secret-file FILE` (its first line; `-` for standard input) or `--secret-env VAR` takes the secret from there instead of making a new one, copied to `<name>.secret`. `--preset gitlab --signing-token` checks GitLab's signing token (`auth = "standard-webhooks"`, `id = "header:webhook-id"`) rather than a secret token. GitLab generates that token (Settings > Webhooks > Generate signing token, shown once): without `--secret-file` or `--secret-env`, the command prints the URL to set in GitLab and reads the pasted token from the terminal without echo. A token that is no `whsec_<base64>` is refused before anything is written.

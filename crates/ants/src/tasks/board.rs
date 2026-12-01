@@ -1,6 +1,7 @@
-//! A board as `ants board show` prints it ([`BoardView`]): each member of the board's team with the tasks in its hand,
-//! their state, what each waits on and for how long; then the ready tasks nobody holds, the stalled tasks and the idle
-//! members. A pure function of the board, the tasks as the log holds them and the team directory.
+//! A board as `ants board show` prints it ([`BoardView`]): whether it is paused, each member of the board's team with
+//! the tasks in its hand, their state, what each waits on and for how long; then the tasks of untrusted origin in the
+//! lead's triage, the ready tasks nobody holds, the stalled tasks and the idle members. A pure function of the board,
+//! the tasks as the log holds them and the team directory.
 
 use std::fmt::Write as _;
 
@@ -21,6 +22,8 @@ pub struct BoardView {
     /// The ants under the board's team, depth first in the order of members, then any other ant holding a task of the
     /// board.
     pub members: Vec<MemberView>,
+    /// The open tasks of untrusted origin no one accepted yet, oldest first: the lead's to accept or assign.
+    pub triage: Vec<TriageBrief>,
     /// The ready tasks unassigned or assigned to a team, in the ready order: any idle member may take them.
     pub unassigned: Vec<TaskBrief>,
     pub stalled: Vec<TaskBrief>,
@@ -82,6 +85,32 @@ pub struct TaskBrief {
     pub since: DateTime<Utc>,
 }
 
+/// A task in the lead's triage: who created it and when, its title data from outside trust.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TriageBrief {
+    pub task: TaskId,
+    pub title: String,
+    pub priority: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
+    /// The ant, human or webhook that created it.
+    pub created_by: UserId,
+    pub created_at: DateTime<Utc>,
+}
+
+impl TriageBrief {
+    fn of(task: &Task) -> Self {
+        Self {
+            task: task.id.clone(),
+            title: task.title.clone(),
+            priority: task.priority,
+            area: task.area.clone(),
+            created_by: task.created_by.clone(),
+            created_at: task.created_at,
+        }
+    }
+}
+
 impl TaskBrief {
     fn of(task: &Task) -> Self {
         let since = task.attempt.as_ref().and_then(|a| a.ended.as_ref()).map_or(task.updated_at, |e| e.at);
@@ -131,6 +160,9 @@ impl BoardView {
                 MemberView { lead: lead.as_ref() == Some(&ant), on_team: at < team_size, ant, in_hand, ready }
             })
             .collect();
+        let mut triage: Vec<TriageBrief> =
+            tasks.iter().filter(|t| t.in_triage() && !t.state.is_closed()).map(|t| TriageBrief::of(t)).collect();
+        triage.sort_by(|a, b| (a.created_at, &a.task).cmp(&(b.created_at, &b.task)));
         let unassigned = ready
             .iter()
             .filter(|t| matches!(t.assignee, None | Some(Assignee::Team { .. })))
@@ -140,7 +172,7 @@ impl BoardView {
             tasks.iter().filter(|t| t.state == TaskState::Stalled).map(|t| TaskBrief::of(t)).collect();
         stalled.sort_by(|a, b| (a.priority, a.since, &a.task).cmp(&(b.priority, b.since, &b.task)));
         let idle = members.iter().filter(|m| m.on_team && m.in_hand.is_empty()).map(|m| m.ant.clone()).collect();
-        Self { board: board.clone(), lead, members, unassigned, stalled, idle }
+        Self { board: board.clone(), lead, members, triage, unassigned, stalled, idle }
     }
 
     /// The view as text at `now`.
@@ -153,6 +185,14 @@ impl BoardView {
         ];
         if let Some(description) = &board.description {
             lines.push(format!("  description:{}", crate::text::after_colon(description)));
+        }
+        if let Some(pause) = &board.paused {
+            lines.push(format!(
+                "  paused by {} for {}: no new attempt starts, the live ones go on; `ants board resume {}` resumes it",
+                pause.by,
+                short(since(pause.at, now)),
+                board.prefix
+            ));
         }
         lines.push("members:".to_owned());
         if self.members.is_empty() {
@@ -193,6 +233,13 @@ impl BoardView {
             let rows: Vec<Vec<String>> = briefs.iter().map(|b| brief_row(b, stalled, now)).collect();
             lines.extend(columns(&rows).lines().map(|l| format!("  {l}")));
         };
+        if self.triage.is_empty() {
+            lines.push("triage: none".to_owned());
+        } else {
+            lines.push("triage (of untrusted origin: the lead accepts or assigns each):".to_owned());
+            let rows: Vec<Vec<String>> = self.triage.iter().map(|b| triage_row(b, now)).collect();
+            lines.extend(columns(&rows).lines().map(|l| format!("  {l}")));
+        }
         list(&mut lines, "unassigned ready", &self.unassigned, false);
         list(&mut lines, "stalled", &self.stalled, true);
         let idle = if self.idle.is_empty() {
@@ -250,4 +297,14 @@ fn brief_row(brief: &TaskBrief, stalled: bool, now: DateTime<Utc>) -> Vec<String
     }
     row.push(excerpt(&brief.title, TITLE_WIDTH));
     row
+}
+
+/// A row of the triage: id, priority, who created it and how long ago, and its title, data from outside trust.
+fn triage_row(brief: &TriageBrief, now: DateTime<Utc>) -> Vec<String> {
+    vec![
+        brief.task.to_string(),
+        format!("P{}", brief.priority),
+        format!("by {} {} ago", brief.created_by, short(since(brief.created_at, now))),
+        excerpt(&brief.title, TITLE_WIDTH),
+    ]
 }

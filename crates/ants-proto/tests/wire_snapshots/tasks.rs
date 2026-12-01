@@ -20,6 +20,7 @@ fn draft() -> TaskDraft {
         defer_until: Some(at(30)),
         links: vec![Link::Branch { name: "nav/tab-bar".to_owned() }],
         origin: Some(thread()),
+        untrusted: false,
     }
 }
 
@@ -73,6 +74,8 @@ fn a_task_as_folded_from_its_log() {
             fired: Some(WaitFiring { outcome: WaitOutcome::Deadline, at: at(50) }),
         }),
         origin: Some(other_thread()),
+        untrusted: true,
+        accepted: Some(Acceptance { by: user("lead"), at: at(2) }),
         created_by: user("lead"),
         created_at: at(1),
         updated_at: at(9),
@@ -92,6 +95,7 @@ fn a_task_as_folded_from_its_log() {
         owner: user("alice"),
         created_by: user("alice"),
         created_at: at(0),
+        paused: Some(BoardPause { by: user("alice"), at: at(4) }),
     };
     snap("task_board", &board);
 }
@@ -126,6 +130,7 @@ fn task_events_and_every_change() {
         TaskChange::Linked { link: Link::Branch { name: "nav/tab-bar".to_owned() } },
         TaskChange::Unlinked { link: Link::Branch { name: "nav/old".to_owned() } },
         TaskChange::Noted { note: "found the cause".to_owned() },
+        TaskChange::Accepted,
     ];
     snap("task_changes", &changes);
     let event = TaskEvent {
@@ -145,6 +150,7 @@ fn task_requests_and_answers() {
         id: id(1),
         by: user("alice"),
         human: true,
+        webhook: false,
         op: TaskOp::Change { task: tid("sq-a"), change: TaskChange::AttemptLost },
         fence: Some(12),
         last: Some(40),
@@ -153,6 +159,12 @@ fn task_requests_and_answers() {
         expires_at: at(2),
     };
     snap("task_request", &request);
+    let untrusted = TaskDraft { untrusted: true, assignee: None, ..draft() };
+    let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft: untrusted };
+    snap(
+        "task_request_webhook",
+        &TaskRequest { human: false, webhook: true, by: user("ci"), op: create, fence: None, last: None, ..request },
+    );
     let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: Some(tid("sq-1rm")), draft: draft() };
     snap("task_op_create", &create);
     let outcomes = vec![
@@ -172,6 +184,7 @@ fn task_requests_and_answers() {
         TaskRefusal::Cycle { path: vec![tid("sq-a"), tid("sq-b"), tid("sq-a")] },
         TaskRefusal::LiveAttempt { task: tid("sq-a"), fence: 12 },
         TaskRefusal::NoLiveAttempt { task: tid("sq-a") },
+        TaskRefusal::BoardPaused { board: "sq".parse().unwrap(), by: user("alice"), since: at(4) },
         TaskRefusal::Stale { task: tid("sq-a"), fence: 9, live: Some(12) },
         TaskRefusal::NotReady {
             task: tid("sq-a"),
@@ -181,6 +194,8 @@ fn task_requests_and_answers() {
                 NotReady::BlockedBy { task: tid("sq-b"), state: TaskState::Stalled },
                 NotReady::MissingBlocker { task: tid("sq-zz") },
                 NotReady::OpenChild { task: tid("sq-a.1"), state: TaskState::Deferred },
+                NotReady::Stalled { misses: 3, why: Some("3 attempts ended lost or stalled".to_owned()) },
+                NotReady::Triage,
             ],
         },
         TaskRefusal::NoLog,

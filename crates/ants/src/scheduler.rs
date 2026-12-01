@@ -159,12 +159,12 @@ async fn send(bus: &Bus, schedule: &Schedule, due: DateTime<Utc>) {
     loop {
         let late = Utc::now() - due > grace;
         match fire(bus, schedule, due, late).await {
-            Ok(Delivered { thread, duplicate: false }) => {
+            Ok(Delivered { thread, duplicate: false, .. }) => {
                 tracing::info!(schedule = %name, %due, late, thread = ?thread, "schedule fired");
                 metrics::fired(name, Firing::Sent);
                 return;
             }
-            Ok(Delivered { thread, duplicate: true }) => {
+            Ok(Delivered { thread, duplicate: true, .. }) => {
                 tracing::info!(schedule = %name, %due, thread = ?thread, "already fired");
                 return;
             }
@@ -202,6 +202,7 @@ async fn fire(bus: &Bus, schedule: &Schedule, due: DateTime<Utc>, late: bool) ->
         message_id: format!("schedule.{}.{at}", schedule.name),
         text,
         trail: schedule.trail.as_ref(),
+        task: None,
     })
     .await
 }

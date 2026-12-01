@@ -1,6 +1,7 @@
 //! Tasks: every user reads the task log, the boards and the queue; only the keeper in `ants signer` writes the log and
 //! the queue, asked by each ant on its own subject and by each human on its own a token longer, which no ant's or
-//! assistant's credentials carry; humans create the buckets and write the boards; an ant follows the queue.
+//! assistant's credentials carry, and by a webhook delivering to a board on a subject naming the board; humans create
+//! the buckets and write the boards; an ant follows the queue.
 
 use super::*;
 
@@ -88,4 +89,25 @@ fn an_ant_follows_what_is_due_by_ordered_consumers_of_the_queue() {
     assert!(ant.publishes("$JS.API.CONSUMER.CREATE.KV_ants_task_queue"));
     assert!(ant.publishes("$JS.API.STREAM.INFO.KV_ants_task_queue"));
     assert!(!ant.publishes("$JS.API.CONSUMER.CREATE.KV_ants_tasks"), "the log is read by direct gets");
+}
+
+#[test]
+fn a_webhook_delivering_to_a_board_asks_the_keeper_only_on_that_board_s_subject() {
+    let board: crate::BoardPrefix = "sq".parse().unwrap();
+    let hook = Permissions::for_webhook(&p("ci"), &[Destination::Board(board)]);
+    assert!(hook.publishes("ants.taskadm.ci.sq.webhook"));
+    for s in
+        ["ants.taskadm.ci.other.webhook", "ants.taskadm.ci", "ants.taskadm.ci.person", "ants.taskadm.dev-a.sq.webhook"]
+    {
+        assert!(!hook.publishes(s), "{s}");
+    }
+    assert!(hook.hears("_INBOX.ci.taskadm"), "the keeper's answer");
+    assert!(!hook.publishes("$JS.API.DIRECT.GET.KV_ants_tasks"), "it reads no task");
+    assert!(!hook.publishes("$KV.ants_tasks.sq.a") && !hook.publishes("$KV.ants_boards.sq"));
+    assert!(Permissions::for_task_keeper().hears("ants.taskadm.ci.sq.webhook"));
+    for perms in [Permissions::for_user(&p("dev-a"), Role::Ant), Permissions::for_assistant(&p("pa"), &p("alice"))] {
+        assert!(!perms.publishes("ants.taskadm.dev-a.sq.webhook") && !perms.publishes("ants.taskadm.pa.sq.webhook"));
+    }
+    let human = Permissions::for_user(&p("alice"), Role::Human);
+    assert!(!human.publishes("ants.taskadm.alice.sq.webhook"), "a human asks as itself");
 }

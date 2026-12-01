@@ -165,9 +165,8 @@ fn renewed_rights(
         CredsKind::Assistant { of } => {
             (Permissions::for_assistant(&user()?, of), json!({ "tags": [AssistantOf::tag(of)] }))
         }
-        CredsKind::Webhook { to, channels } => {
-            let to = to.iter().cloned().map(Destination::Ant);
-            let destinations: Vec<Destination> = to.chain(channels.iter().cloned().map(Destination::Channel)).collect();
+        CredsKind::Webhook { to, channels, boards } => {
+            let destinations = crate::cmd::auth::webhook_destinations(to.clone(), channels.clone(), boards.clone());
             (Permissions::for_webhook(&user()?, &destinations), json!({}))
         }
         CredsKind::Observer => (Permissions::for_observer(&user()?), json!({})),
@@ -186,7 +185,9 @@ fn renewed_rights(
                 let to = to.filter(|(_, from)| from == webhook).map(|(to, _)| Destination::Ant(to));
                 let channels = publish.iter().filter_map(|s| ants_proto::subject::parse_chan(s));
                 let channels = channels.filter(|(_, from)| from == webhook).map(|(c, _)| Destination::Channel(c));
-                let destinations: Vec<Destination> = to.chain(channels).collect();
+                let boards = publish.iter().filter_map(|s| ants_proto::subject::parse_taskadm_webhook(s));
+                let boards = boards.filter(|(from, _)| from == webhook).map(|(_, board)| Destination::Board(board));
+                let destinations: Vec<Destination> = to.chain(channels).chain(boards).collect();
                 merge(&mut permissions, Permissions::for_webhook(webhook, &destinations));
             }
             if *enroll_approver {

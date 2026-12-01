@@ -1,9 +1,10 @@
-//! `ants board`: create, change, list and show the boards, a board's entry in `ants_boards` written by a human by
-//! compare-and-set; `show` prints who on the board's team is on what ([`crate::tasks::board::BoardView`]).
+//! `ants board`: create, change, pause, resume, list and show the boards, a board's entry in `ants_boards` written by
+//! a human by compare-and-set; `show` prints who on the board's team is on what
+//! ([`crate::tasks::board::BoardView`]).
 
 use ants_daemon::records::direct_kv::Lookup;
 use ants_daemon::tasks::Stores;
-use ants_proto::{Board, BoardPrefix, TaskRefusal, TeamDirectory, UserId};
+use ants_proto::{Board, BoardPause, BoardPrefix, TaskRefusal, TeamDirectory, UserId};
 use anyhow::{Context as _, Result, bail};
 use chrono::Utc;
 use clap::Subcommand;
@@ -18,8 +19,8 @@ use crate::teams::parse_name;
 /// How often a board is written again while another writer changes it meanwhile.
 const TRIES: usize = 10;
 
-// TODO(ants-rb3tm.12): `ants board pause` and `resume`. TODO(ants-rb3tm.13): the board live in `ants board show
-// --watch` and in ants chat. TODO(ants-rb3tm.16): a page docs/tasks.md the help of these commands names.
+// TODO(ants-rb3tm.13): the board live in `ants board show --watch` and in ants chat. TODO(ants-rb3tm.16): a page
+// docs/tasks.md the help of these commands names.
 #[derive(Subcommand, Debug)]
 pub(crate) enum BoardCommand {
     /// Create a board: the tasks of one project, under PREFIX, belonging to a team whose lead triages it, with a human
@@ -60,7 +61,20 @@ pub(crate) enum BoardCommand {
         #[arg(long)]
         no_description: bool,
     },
-    /// List the boards: prefix, title, team, owner, and how many of their tasks are open and ready.
+    /// Pause a board: no new attempt starts on its tasks, the keeper refusing each from the first asked after the pause
+    /// and the queue offering them to no daemon within a minute; attempts already live go on to their end, their fired
+    /// waits taken up.
+    Pause {
+        /// The board's prefix.
+        prefix: BoardPrefix,
+    },
+    /// Resume a paused board: its ready tasks are due again within a minute.
+    Resume {
+        /// The board's prefix.
+        prefix: BoardPrefix,
+    },
+    /// List the boards: prefix, title, team, owner, how many of their tasks are open and ready, and who paused one
+    /// paused.
     List {
         /// One JSON object per board.
         #[arg(long)]
@@ -100,7 +114,8 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
                 return Ok(vec!["no boards".to_owned()]);
             }
             let ready = read.set.ready(now);
-            let mut rows = vec![["BOARD", "TITLE", "TEAM", "OWNER", "OPEN", "READY"].map(str::to_owned).to_vec()];
+            let mut rows =
+                vec![["BOARD", "TITLE", "TEAM", "OWNER", "OPEN", "READY", "PAUSED"].map(str::to_owned).to_vec()];
             for board in &boards {
                 let on = |t: &ants_proto::Task| t.id.board() == board.prefix;
                 let open = read.set.tasks().filter(|t| on(t) && !t.state.is_closed()).count();
@@ -111,6 +126,10 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
                     board.owner.to_string(),
                     open.to_string(),
                     ready.iter().filter(|t| on(t)).count().to_string(),
+                    board.paused.as_ref().map_or_else(
+                        || "-".to_owned(),
+                        |p| format!("by {} for {}", p.by, crate::text::short(crate::text::since(p.at, now))),
+                    ),
                 ]);
             }
             Ok(vec![crate::text::columns(&rows)])
@@ -132,8 +151,16 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
                 Some(owner) => owner,
                 None => nats.me.id.clone(),
             };
-            let board =
-                Board { prefix, title, description, team, owner, created_by: nats.me.id.clone(), created_at: now };
+            let board = Board {
+                prefix,
+                title,
+                description,
+                team,
+                owner,
+                created_by: nats.me.id.clone(),
+                created_at: now,
+                paused: None,
+            };
             check(nats, &js, &stores, &board).await?;
             let value = serde_json::to_vec(&board)?;
             if !stores.boards.create(board.prefix.as_str(), value).await.context("writing the board")? {
@@ -150,13 +177,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
                 bail!("nothing to change: give --title, --team, --owner, --description or --no-description");
             }
             for _ in 0..TRIES {
-                let (found, last) = stores.boards.lookup_last(prefix.as_str()).await.context("reading the board")?;
-                let Lookup::Value(value) = found else {
-                    bail!(tasks::refusal(&TaskRefusal::NoSuchBoard { board: prefix }))
-                };
-                let mut board: Board = serde_json::from_slice(&value).with_context(|| {
-                    format!("board {prefix} is no board this ants reads; `ants board create` cannot replace it")
-                })?;
+                let (mut board, last) = read_last(&stores, &prefix).await?;
                 board.title = title.clone().unwrap_or(board.title);
                 board.team = team.clone().unwrap_or(board.team);
                 board.owner = owner.clone().unwrap_or(board.owner);
@@ -171,7 +192,71 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
             }
             bail!("board {prefix} kept changing meanwhile; try again")
         }
+        BoardCommand::Pause { prefix } => pause_or_resume(nats, &stores, prefix, true, now).await,
+        BoardCommand::Resume { prefix } => pause_or_resume(nats, &stores, prefix, false, now).await,
     }
+}
+
+/// Pause board `prefix` (`pause`) or resume it, by the CLI's human, saying what that does.
+async fn pause_or_resume(
+    nats: &Nats<'_>,
+    stores: &Stores,
+    prefix: BoardPrefix,
+    pause: bool,
+    now: chrono::DateTime<Utc>,
+) -> Result<Vec<String>> {
+    must_be_human(nats)?;
+    if !pause {
+        write_pause(stores, &prefix, |board| match board.paused.take() {
+            Some(_) => Ok(()),
+            None => bail!("board {prefix} is not paused"),
+        })
+        .await?;
+        return Ok(vec![format!("resumed board {prefix}: its ready tasks are due again within a minute")]);
+    }
+    let me = nats.me.id.clone();
+    write_pause(stores, &prefix, |board| {
+        if let Some(pause) = &board.paused {
+            bail!("board {prefix} is paused already, by {} since {}", pause.by, pause.at.to_rfc3339());
+        }
+        board.paused = Some(BoardPause { by: me.clone(), at: now });
+        Ok(())
+    })
+    .await?;
+    Ok(vec![format!(
+        "paused board {prefix}: no new attempt starts on it (the keeper refuses each from now, the queue offers none \
+         within a minute); live attempts go on"
+    )])
+}
+
+/// Board `prefix` as written, with the sequence of its last write.
+async fn read_last(stores: &Stores, prefix: &BoardPrefix) -> Result<(Board, u64)> {
+    let (found, last) = stores.boards.lookup_last(prefix.as_str()).await.context("reading the board")?;
+    let Lookup::Value(value) = found else {
+        bail!(tasks::refusal(&TaskRefusal::NoSuchBoard { board: prefix.clone() }))
+    };
+    let board = serde_json::from_slice(&value).with_context(|| {
+        format!("board {prefix} is no board this ants reads; `ants board create` cannot replace it")
+    })?;
+    Ok((board, last))
+}
+
+/// Pause or resume board `prefix` by `edit`, writing it by compare-and-set, read and edited again while another
+/// writer changes it meanwhile.
+async fn write_pause(
+    stores: &Stores,
+    prefix: &BoardPrefix,
+    mut edit: impl FnMut(&mut Board) -> Result<()>,
+) -> Result<()> {
+    for _ in 0..TRIES {
+        let (mut board, last) = read_last(stores, prefix).await?;
+        edit(&mut board)?;
+        let value = serde_json::to_vec(&board)?;
+        if stores.boards.update(prefix.as_str(), value, last).await.context("writing the board")? {
+            return Ok(());
+        }
+    }
+    bail!("board {prefix} kept changing meanwhile; try again")
 }
 
 /// Refuse the credentials of an ant: only humans write the boards.

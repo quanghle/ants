@@ -12,7 +12,7 @@
 
 use ants_proto::{DueReason, Task, TaskDue, WaitKind, WaitOutcome, due_order};
 
-use super::note::TURN_END_RULE;
+use super::note::{TURN_END_RULE, UNTRUSTED_TEXT};
 
 pub mod follow;
 
@@ -167,9 +167,17 @@ pub fn wake_text(due: &TaskDue, task: &Task) -> String {
         _ => format!("[ants] Task {} is assigned to this ant and ready: an attempt starts now.", task.id),
     };
     format!(
-        "{why}\n\nTask {} (P{}): {}\nThe `task` tool shows its body and acceptance (show).\n\n{TURN_END_RULE}",
-        task.id, task.priority, task.title
+        "{why}\n\nTask {} (P{}): {}\nThe `task` tool shows its body and acceptance (show).{}\n\n{TURN_END_RULE}",
+        task.id,
+        task.priority,
+        task.title,
+        untrusted_text(task)
     )
+}
+
+/// What the wake adds for a task of untrusted origin, whose text came from outside trust: that it is data.
+fn untrusted_text(task: &Task) -> String {
+    if task.untrusted { format!("\n{}", UNTRUSTED_TEXT) } else { String::new() }
 }
 
 /// Why `due`, a fired wait of `task`, is taken up again: what the attempt waited on and how the wait ended.

@@ -153,8 +153,9 @@ impl Permissions {
     }
 
     /// What `ants signer` also allows itself, on the machine holding the account key, to keep the task log for ants and
-    /// humans ([`TaskRequest`]): hearing every such request, an ant's ([`subject::ALL_TASKADM_REQUESTS`]) and a
-    /// human's ([`subject::ALL_HUMAN_TASKADM_REQUESTS`]); reading the task log, the boards, the queue, the team
+    /// humans ([`TaskRequest`]): hearing every such request, an ant's ([`subject::ALL_TASKADM_REQUESTS`]), a
+    /// human's ([`subject::ALL_HUMAN_TASKADM_REQUESTS`]) and a webhook's creating a task
+    /// ([`subject::ALL_WEBHOOK_TASKADM_REQUESTS`]); reading the task log, the boards, the queue, the team
     /// directory and the ants' identity records by direct gets naming no subject, as every user does, the log's
     /// stream info, which lists its keys, to start its view from the last record of each, and the humans' entries by
     /// direct gets naming their key, to check who may make a change and that an assignee is an ant, a team
@@ -178,6 +179,7 @@ impl Permissions {
             subscribe: vec![
                 subject::ALL_TASKADM_REQUESTS.to_owned(),
                 subject::ALL_HUMAN_TASKADM_REQUESTS.to_owned(),
+                subject::ALL_WEBHOOK_TASKADM_REQUESTS.to_owned(),
                 format!("{ENROLL_INBOX}.>"),
             ],
         }

@@ -1,4 +1,6 @@
-//! One webhook's requests: whether they are authorized, and the [`Event`] each one makes, with its id and text.
+//! One webhook's requests: whether they are authorized, and the [`Event`] each one makes, with its id and text, and
+//! for a board the title of its task, both bounded and cleaned as text from outside trust; or none, when its JSON
+//! does not hold the fields the webhook's `when` names.
 
 use std::time::{Duration, SystemTime};
 
@@ -8,6 +10,8 @@ use data_encoding::{BASE64, HEXLOWER, HEXLOWER_PERMISSIVE};
 use hyper::http::{HeaderMap, HeaderName, StatusCode, header};
 use ring::{digest, hmac};
 use serde_json::Value;
+
+use ants_proto::{MAX_TASK_BODY, MAX_TASK_TITLE};
 
 use super::config::{Auth, IdSource, Piece, Webhook};
 use super::{ID_HASH_LEN, WEBHOOK_ID, WEBHOOK_SIGNATURE, WEBHOOK_TIMESTAMP};
@@ -23,7 +27,10 @@ pub(super) fn refuse<T>(status: StatusCode, why: impl Into<String>) -> Result<T,
 pub(super) struct Event {
     /// Hash of its id, in its key and `Nats-Msg-Id`.
     pub(super) hash: String,
+    /// For a board, the body of its task: lines of no control character, within [`MAX_TASK_BODY`].
     pub(super) text: String,
+    /// For a board, the title of its task: one line within [`MAX_TASK_TITLE`].
+    pub(super) title: Option<String>,
 }
 
 #[cfg(test)]
@@ -35,8 +42,14 @@ impl Webhook {
 
     /// The hash of the id and the text of the event in an authenticated request.
     pub(crate) fn event_of(&self, headers: &HeaderMap, body: &[u8]) -> (String, String) {
-        let event = self.event(headers, body).ok().expect("an event");
+        let event = self.event(headers, body).ok().flatten().expect("an event");
         (event.hash, event.text)
+    }
+
+    /// The title and the text of the task made of the event in an authenticated request, None when it is skipped.
+    pub(crate) fn task_of(&self, headers: &HeaderMap, body: &[u8]) -> Option<(String, String)> {
+        let event = self.event(headers, body).ok().expect("no refusal")?;
+        Some((event.title.expect("a webhook delivering to a board"), event.text))
     }
 }
 
@@ -99,9 +112,14 @@ impl Webhook {
         }
     }
 
-    /// The event in an authenticated request: its id and its text from the template.
-    pub(super) fn event(&self, headers: &HeaderMap, body: &[u8]) -> Result<Event, Refusal> {
-        let wants_json = matches!(self.id, IdSource::Json(_)) || self.text.iter().any(|p| matches!(p, Piece::Json(_)));
+    /// The event in an authenticated request: its id and its text from the template, and its task's title for a
+    /// board; None when its JSON does not hold each field `when` names as the text given.
+    pub(super) fn event(&self, headers: &HeaderMap, body: &[u8]) -> Result<Option<Event>, Refusal> {
+        let json_piece = |pieces: &[Piece]| pieces.iter().any(|p| matches!(p, Piece::Json(_)));
+        let wants_json = matches!(self.id, IdSource::Json(_))
+            || json_piece(&self.text)
+            || self.task.as_ref().is_some_and(|t| json_piece(&t.title))
+            || !self.when.is_empty();
         let parsed = if wants_json {
             match serde_json::from_slice::<Value>(body) {
                 Ok(value) => Some(value),
@@ -110,6 +128,10 @@ impl Webhook {
         } else {
             None
         };
+        let field = |pointer: &str| parsed.as_ref().and_then(|v| v.pointer(pointer)).map_or_default(json_text);
+        if self.when.iter().any(|(pointer, value)| field(pointer) != *value) {
+            return Ok(None);
+        }
         let id = match &self.id {
             IdSource::BodySha256 => HEXLOWER.encode(digest::digest(&digest::SHA256, body).as_ref()),
             IdSource::Header(name) => header_text(headers, name),
@@ -118,25 +140,45 @@ impl Webhook {
         if id.is_empty() {
             return refuse(StatusCode::BAD_REQUEST, "the event has no id");
         }
-        let mut text = String::new();
-        for piece in &self.text {
-            match piece {
-                Piece::Text(s) => text.push_str(s),
-                Piece::Body => match std::str::from_utf8(body) {
-                    Ok(body) => text.push_str(body),
-                    Err(_) => return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "the body is no UTF-8 text"),
-                },
-                Piece::Id => text.push_str(&id),
-                Piece::Webhook => text.push_str(self.name.as_str()),
-                Piece::Header(name) => text.push_str(&header_text(headers, name)),
-                Piece::Json(pointer) => {
-                    text.push_str(&parsed.as_ref().and_then(|v| v.pointer(pointer)).map_or_default(json_text));
+        let render = |pieces: &[Piece]| -> Result<String, Refusal> {
+            let mut text = String::new();
+            for piece in pieces {
+                match piece {
+                    Piece::Text(s) => text.push_str(s),
+                    Piece::Body => match std::str::from_utf8(body) {
+                        Ok(body) => text.push_str(body),
+                        Err(_) => return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "the body is no UTF-8 text"),
+                    },
+                    Piece::Id => text.push_str(&id),
+                    Piece::Webhook => text.push_str(self.name.as_str()),
+                    Piece::Header(name) => text.push_str(&header_text(headers, name)),
+                    Piece::Json(pointer) => text.push_str(&field(pointer)),
                 }
             }
-        }
+            Ok(text)
+        };
+        let mut text = render(&self.text)?;
+        let title = match &self.task {
+            None => None,
+            Some(task) => {
+                text = bounded(&ants_proto::text::lines(&text), MAX_TASK_BODY);
+                let title = ants_proto::text::one_line(&render(&task.title)?, MAX_TASK_TITLE - 1);
+                Some(if title.is_empty() { format!("Event of webhook {}", self.name) } else { title })
+            }
+        };
         let hash = HEXLOWER.encode(digest::digest(&digest::SHA256, id.as_bytes()).as_ref())[..ID_HASH_LEN].to_owned();
-        Ok(Event { hash, text })
+        Ok(Some(Event { hash, text, title }))
     }
+}
+
+/// `text` cut to `max` characters, `…` ending it where cut.
+fn bounded(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(max - 1).collect();
+    cut.push('…');
+    cut
 }
 
 /// Whether `webhook-timestamp`, in Unix seconds, is within `tolerance` of `now`, before or after it.

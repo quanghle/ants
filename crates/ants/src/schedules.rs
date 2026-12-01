@@ -108,6 +108,7 @@ fn destination(to: &Destination) -> String {
     match to {
         Destination::Ant(ant) => format!("ant {ant}"),
         Destination::Channel(channel) => format!("channel #{channel}"),
+        Destination::Board(board) => format!("board {board}"),
     }
 }
 
@@ -146,6 +147,7 @@ pub fn json_line(schedule: &Listed) -> Value {
     let (to_kind, to) = match &schedule.to {
         Destination::Ant(ant) => ("ant", ant.to_string()),
         Destination::Channel(channel) => ("channel", channel.to_string()),
+        Destination::Board(board) => ("board", board.to_string()),
     };
     json!({
         "kind": "schedule",

@@ -572,7 +572,21 @@ pub fn taskadm_human(human: &UserId) -> String {
     format!("ants.taskadm.{human}.{HUMAN}")
 }
 
-/// Where the answer to a task request of `user`, an ant or a human, goes ([`TaskReply`](super::TaskReply); core
+/// Where `webhook` asks the keeper to create a task on `board` ([`TaskRequest::webhook`](super::TaskRequest)): the
+/// board in the subject, so a webhook's credentials pin the boards it creates on, and ending in [`WEBHOOK`], which no
+/// ant's or human's own subject does.
+pub fn taskadm_webhook(webhook: &UserId, board: &super::BoardPrefix) -> String {
+    format!("ants.taskadm.{webhook}.{board}.{WEBHOOK}")
+}
+
+/// The webhook and the board of a [`taskadm_webhook`] subject.
+pub fn parse_taskadm_webhook(subject: &str) -> Option<(UserId, super::BoardPrefix)> {
+    let rest = subject.strip_prefix("ants.taskadm.")?.strip_suffix(WEBHOOK)?.strip_suffix('.')?;
+    let (webhook, board) = rest.split_once('.')?;
+    Some((webhook.parse().ok()?, board.parse().ok()?))
+}
+
+/// Where the answer to a task request of `user`, an ant, a human or a webhook, goes ([`TaskReply`](super::TaskReply); core
 /// NATS): under its reply inboxes ([`inbox_prefix`](super::inbox_prefix)), which only it reads. Only the keeper
 /// answers.
 pub fn taskadm_reply(user: &UserId) -> String {
@@ -583,6 +597,8 @@ pub fn taskadm_reply(user: &UserId) -> String {
 pub const ALL_TASKADM_REQUESTS: &str = "ants.taskadm.*";
 /// Every task request of a human ([`taskadm_human`]).
 pub const ALL_HUMAN_TASKADM_REQUESTS: &str = "ants.taskadm.*.person";
+/// Every task request of a webhook ([`taskadm_webhook`]).
+pub const ALL_WEBHOOK_TASKADM_REQUESTS: &str = "ants.taskadm.*.*.webhook";
 /// Every answer to a task request.
 pub const ALL_TASKADM_REPLIES: &str = "_INBOX.*.taskadm";
 

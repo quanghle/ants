@@ -60,6 +60,7 @@ pub(crate) async fn with_board(js: &jetstream::Context) {
         owner: ants_test_support::human(),
         created_by: ants_test_support::human(),
         created_at: Utc::now(),
+        paused: None,
     };
     let boards = Stores::open(js, None).await.unwrap().boards;
     boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
@@ -444,3 +445,5 @@ async fn a_keeper_started_on_a_log_answers_repeats_from_it_and_decides_on_every_
     lower.last = Some(last);
     let Ok(TaskOutcome::Applied { .. }) = first.answer(&lower).await else { panic!() };
 }
+
+pub(crate) mod guards;

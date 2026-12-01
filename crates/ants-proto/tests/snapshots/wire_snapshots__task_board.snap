@@ -9,5 +9,9 @@ expression: value
   "team": "backend",
   "owner": "alice",
   "created_by": "alice",
-  "created_at": "2025-01-01T12:00:00Z"
+  "created_at": "2025-01-01T12:00:00Z",
+  "paused": {
+    "by": "alice",
+    "at": "2025-01-01T12:04:00Z"
+  }
 }

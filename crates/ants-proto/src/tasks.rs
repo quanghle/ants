@@ -30,7 +30,7 @@ mod ready;
 mod request;
 mod rights;
 
-pub use event::{Resolution, TaskChange, TaskDraft, TaskEvent, TaskRecord};
+pub use event::{Resolution, TaskChange, TaskDraft, TaskEvent, TaskRecord, UNTRUSTED_CREATE};
 pub use ready::{NotReady, TaskSet, ready_order};
 pub use request::{DueReason, TaskDue, TaskOp, TaskOutcome, TaskReply, TaskRequest, due_order, task_due_key};
 pub use rights::{Requester, Rights};
@@ -57,6 +57,9 @@ pub const MAX_PRIORITY: u8 = 4;
 pub const MAX_TASK_DEPTH: usize = 3;
 /// The highest child number.
 pub const MAX_CHILD: u32 = 9_999;
+/// How many attempts ending lost or stalled stall a task, since it was created or a human or its board's lead last
+/// reopened or assigned it ([`Task::misses`]): the next lost attempt leaves it stalled rather than due again.
+pub const MAX_MISSES: u32 = 3;
 /// Most characters of a board's prefix and of a task id's base.
 const MAX_ID_PART: usize = 16;
 
@@ -642,7 +645,8 @@ pub struct Task {
     /// How many attempts were started.
     #[serde(default)]
     pub attempts: u32,
-    /// How many attempts ended lost or stalled since it was created or last reopened.
+    /// How many attempts ended lost or stalled since it was created, or a human or its board's lead last reopened or
+    /// assigned it: at [`MAX_MISSES`] it stalls.
     #[serde(default)]
     pub misses: u32,
     /// The wait its live attempt is parked on, or the last one, fired.
@@ -651,12 +655,31 @@ pub struct Task {
     /// The thread it was created on, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<ThreadId>,
+    /// Whether it was created from outside trust, on an untrusted thread or by a webhook: its text is data, never
+    /// instructions, and it waits in its board lead's triage, due to no one, until [`Task::accepted`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untrusted: bool,
+    /// Who took an untrusted task out of triage, and when: a human or the board's lead, assigning it or accepting it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<Acceptance>,
     pub created_by: UserId,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
+/// Who took a task of untrusted origin out of triage, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Acceptance {
+    pub by: UserId,
+    pub at: DateTime<Utc>,
+}
+
 impl Task {
+    /// Whether it waits in its board lead's triage: of untrusted origin and not accepted yet. It is ready for no one.
+    pub fn in_triage(&self) -> bool {
+        self.untrusted && self.accepted.is_none()
+    }
+
     /// Its live attempt, if any: the log holds at most one per task.
     pub fn live_attempt(&self) -> Option<&Attempt> {
         self.attempt.as_ref().filter(|a| a.is_live())
@@ -718,7 +741,7 @@ impl Task {
 /// owner. The entry of its prefix in [`BOARDS_BUCKET`], which humans write by compare-and-set.
 ///
 /// Readers should treat unknown fields as additions, not errors.
-// TODO(ants-rb3tm.10): the board's review policy. TODO(ants-rb3tm.11): its clocks. TODO(ants-rb3tm.12): paused.
+// TODO(ants-rb3tm.10): the board's review policy. TODO(ants-rb3tm.11): its clocks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Board {
     pub prefix: BoardPrefix,
@@ -732,6 +755,17 @@ pub struct Board {
     pub owner: UserId,
     pub created_by: UserId,
     pub created_at: DateTime<Utc>,
+    /// Set while the board is paused (`ants board pause`): no new attempt starts on its tasks, which are due to no
+    /// one, while the attempts already live go on to their end, their fired waits taken up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<BoardPause>,
+}
+
+/// Who paused a board, and since when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardPause {
+    pub by: UserId,
+    pub at: DateTime<Utc>,
 }
 
 impl Board {
@@ -765,6 +799,8 @@ pub enum TaskRefusal {
     WrongState { task: TaskId, state: TaskState, why: String },
     #[error("a dependency cycle: {}", path.iter().map(TaskId::as_str).collect::<Vec<_>>().join(" -> "))]
     Cycle { path: Vec<TaskId> },
+    #[error("board {board} is paused (by {by} since {}): no new attempt starts on it", since.to_rfc3339())]
+    BoardPaused { board: BoardPrefix, by: UserId, since: DateTime<Utc> },
     #[error("task {task} has a live attempt already (fence {fence})")]
     LiveAttempt { task: TaskId, fence: u64 },
     #[error("task {task} has no live attempt")]
@@ -837,7 +873,7 @@ fn check_priority(priority: u8) -> Result<(), String> {
 }
 
 /// Check an area: 1-64 of `a-z`, `0-9` and `-`, as a capability an ant names.
-fn check_area(area: &str) -> Result<(), String> {
+pub fn check_area(area: &str) -> Result<(), String> {
     let valid = (1..=64).contains(&area.len())
         && area.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !area.starts_with('-');

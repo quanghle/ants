@@ -14,8 +14,17 @@ use super::{Task, TaskId, TaskRefusal, TaskState};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum NotReady {
-    /// The task is not open: active, waiting, stalled or closed.
+    /// The task is not open: active, waiting or closed.
     State { state: TaskState },
+    /// The task is stalled, as `why` says (such as [`crate::MAX_MISSES`] attempts ending lost or stalled), after
+    /// `misses` of them: a human or the board's lead reopens or assigns it.
+    Stalled {
+        misses: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
+    /// The task is of untrusted origin and waits in the board lead's triage, until a human or the lead accepts it.
+    Triage,
     /// The task is deferred until `until`, which has not come.
     Deferred { until: DateTime<Utc> },
     /// The open task `task` blocks it.
@@ -30,6 +39,20 @@ impl fmt::Display for NotReady {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::State { state } => write!(f, "it is {}", state.as_str()),
+            Self::Stalled { misses, why } => {
+                write!(f, "it is stalled")?;
+                match why {
+                    Some(why) => write!(f, " ({})", crate::text::one_line(why, 120))?,
+                    None if *misses > 0 => write!(f, " ({misses} attempts ended lost or stalled)")?,
+                    None => {}
+                }
+                write!(f, ": a human or the board's lead reopens or assigns it")
+            }
+            Self::Triage => write!(
+                f,
+                "it is of untrusted origin and waits in the board lead's triage: a human or the lead accepts or \
+                 assigns it"
+            ),
             Self::Deferred { until } => write!(f, "it is deferred until {}", until.to_rfc3339()),
             Self::BlockedBy { task, state } => write!(f, "{task} blocks it ({})", state.as_str()),
             Self::MissingBlocker { task } => write!(f, "{task}, which blocks it, is no task"),
@@ -99,8 +122,8 @@ impl TaskSet {
         self.children.get(id).into_iter().flatten()
     }
 
-    /// Every reason `task` is not ready at `now`, none when it is: it is open (or deferred to a time that came), no
-    /// task it is blocked by is open or missing, and none of its children is open. Only blocks and parent-child
+    /// Every reason `task` is not ready at `now`, none when it is: it is open (or deferred to a time that came), out of
+    /// triage ([`Task::in_triage`]), no task it is blocked by is open or missing, and none of its children is open. Only blocks and parent-child
     /// dependencies count; a closed task, done or failed, blocks nothing.
     pub fn why(&self, task: &Task, now: DateTime<Utc>) -> Vec<NotReady> {
         let mut reasons = Vec::new();
@@ -108,7 +131,13 @@ impl TaskSet {
             (TaskState::Open, _) | (TaskState::Deferred, None) => {}
             (TaskState::Deferred, Some(until)) if until <= now => {}
             (TaskState::Deferred, Some(until)) => reasons.push(NotReady::Deferred { until }),
+            (TaskState::Stalled, _) => {
+                reasons.push(NotReady::Stalled { misses: task.misses, why: task.reason.clone() });
+            }
             (state, _) => reasons.push(NotReady::State { state }),
+        }
+        if task.in_triage() {
+            reasons.push(NotReady::Triage);
         }
         for blocker in task.blockers() {
             match self.tasks.get(blocker) {

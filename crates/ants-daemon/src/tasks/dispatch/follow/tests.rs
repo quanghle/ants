@@ -1,7 +1,8 @@
 //! Tests of the dispatcher's loop over a server: a task assigned to an idle ant starts its attempt, the keeper's, and
 //! wakes the ant from ants on the attempt's thread, with no message sent by anyone; of two daemons pulling one pool task
 //! one attempt starts and one ant is woken; an ant with nothing due, or paused, is sent nothing; and a fired wait wakes
-//! the ant again on its attempt's thread, once.
+//! the ant again on its attempt's thread, once; and a start refused on a paused board leaves the board's tasks
+//! unstarted until it reads unpaused, within a retry, its queue entry unchanged.
 
 use std::sync::{Arc, Mutex};
 
@@ -244,4 +245,35 @@ async fn a_fired_wait_wakes_the_ant_again_on_its_thread_once() {
             assert_eq!(dev_b.sent().len(), 2, "woken once for the firing");
         })
         .await;
+}
+
+#[tokio::test]
+async fn a_paused_board_starts_nothing_until_resumed_with_its_entry_unchanged() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &[]).await;
+    let mine = make(&keeper, assigned_to("dev-b", "Mine")).await;
+    // Open dev-b's keeper now, so that its first repair of the queue comes before the pause, leaving the entry due.
+    let nothing = TaskRequest::new(
+        &Requester::Ant(p("dev-b")),
+        TaskOp::Change { task: "sq-zzz".parse().unwrap(), change: TaskChange::Noted { note: "-".to_owned() } },
+    );
+    dev_b.keeping.ask(&nothing).await.unwrap();
+    crate::tasks::keeper::tests::guards::set_paused(&stores, true).await;
+
+    let unchanged = dev_b
+        .running(&running(), async {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert!(dev_b.sent().is_empty(), "nothing started on a paused board: {:?}", dev_b.sent());
+            let entry = stores.due(&p("dev-b")).await.unwrap();
+            // Resumed, with nothing in the queue changing, the board read again within a retry starts the task.
+            crate::tasks::keeper::tests::guards::set_paused(&stores, false).await;
+            dev_b.until_sent(1).await;
+            entry
+        })
+        .await;
+    assert_eq!(unchanged.iter().map(|d| (&d.task, d.reason)).collect::<Vec<_>>(), vec![(&mine, DueReason::Ready)]);
+    assert_eq!(stores.task(&mine).await.unwrap().unwrap().task.attempts, 1);
 }

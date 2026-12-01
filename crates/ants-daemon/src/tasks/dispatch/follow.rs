@@ -2,12 +2,14 @@
 //! consumer delivering only changes, as a signal, and on each reads what they hold again ([`Stores::due`]), so it keeps
 //! nothing the queue cannot give again; it decides ([`super::next`]), asks the keeper, and wakes. Nothing is decided
 //! here locally of who starts a task: every start is the keeper's `attempt_started`, the first of two daemons winning.
+//! A start the keeper refuses because the task's board is paused leaves that board's tasks unstarted, its live attempts
+//! going on, until the board reads unpaused, read again every [`RETRY`] and at each change of the queue.
 
 use std::time::Duration;
 
 use ants_proto::{
-    Assignee, Machine, Requester, TASK_QUEUE_BUCKET, Task, TaskChange, TaskDue, TaskOp, TaskOutcome, TaskRefusal,
-    TaskRequest, ThreadId, UserId,
+    Assignee, BoardPrefix, DueReason, Machine, Requester, TASK_QUEUE_BUCKET, Task, TaskChange, TaskDue, TaskOp,
+    TaskOutcome, TaskRefusal, TaskRequest, ThreadId, UserId,
 };
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::{self, kv};
@@ -53,6 +55,8 @@ struct Memory {
     passed: Vec<TaskDue>,
     /// The wakes of attempts the keeper started that are not sent yet.
     unsent: Vec<Unsent>,
+    /// The boards the keeper refused an attempt on as paused, whose tasks start nothing until read unpaused.
+    paused: Vec<BoardPrefix>,
 }
 
 struct Unsent {
@@ -144,13 +148,17 @@ impl Dispatcher<'_> {
     async fn take_up(&self, teams: &[UserId], held: &impl Fn() -> Option<Held>, memory: &mut Memory) -> Result<bool> {
         let stores = &self.stores;
         let later = !self.send_unsent(memory).await;
+        self.forget_resumed(memory).await;
         for _ in 0..STEPS {
-            let own = stores.due(self.ant).await?;
+            let mut own = stores.due(self.ant).await?;
             let mut pool = Vec::new();
             for team in teams {
                 pool.extend(stores.due(team).await?);
             }
             memory.forget_gone(&own, &pool);
+            memory.skip_paused(&mut own);
+            memory.skip_paused(&mut pool);
+            let later = later || !memory.paused.is_empty();
             let held = if self.pause.get().is_some() { Some(Held::Paused) } else { held() };
             let woken = |d: &TaskDue| memory.woken.contains(&wake_id(d, d.fence.unwrap_or_default()));
             let passed = |d: &TaskDue| memory.passed.iter().any(|p| same(p, d));
@@ -219,6 +227,11 @@ impl Dispatcher<'_> {
             TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task: due.task.clone(), change });
         let fence = match self.keeping.ask(&request).await {
             Ok(Some(TaskOutcome::Applied { last, .. })) => last,
+            Ok(Some(TaskOutcome::Refused { refusal: TaskRefusal::BoardPaused { board, .. } })) => {
+                tracing::info!(%board, task = %due.task, "the board is paused; starting none of its tasks until resumed");
+                memory.paused.push(board);
+                return Ok(Step::Again);
+            }
             Ok(Some(TaskOutcome::Refused { refusal })) if passes(&refusal) => {
                 tracing::debug!(task = %due.task, %refusal, "the keeper refused the attempt; taking the next task");
                 memory.passed.push(due.clone());
@@ -262,6 +275,19 @@ impl Dispatcher<'_> {
         memory.unsent.is_empty()
     }
 
+    /// Forget the boards remembered paused that read unpaused now, or gone; one that cannot be read stays paused.
+    async fn forget_resumed(&self, memory: &mut Memory) {
+        let mut paused = Vec::new();
+        for board in std::mem::take(&mut memory.paused) {
+            match self.stores.board(&board).await {
+                Ok(Some(read)) if read.paused.is_some() => paused.push(board),
+                Ok(_) => tracing::info!(%board, "the board is no longer paused; starting its tasks again"),
+                Err(_) => paused.push(board),
+            }
+        }
+        memory.paused = paused;
+    }
+
     /// The thread of `task` for the ant, from an attempt before.
     fn thread_of(&self, task: &Task) -> Option<ThreadId> {
         task.thread_for(&Assignee::Ant { ant: self.ant.clone() }).cloned()
@@ -274,6 +300,13 @@ impl Memory {
         let present = || own.iter().chain(pool);
         self.passed.retain(|p| present().any(|d| same(p, d)));
         self.woken.retain(|id| present().any(|d| *id == wake_id(d, d.fence.unwrap_or_default())));
+    }
+
+    /// Leave out of `entries` the tasks due for a new attempt on a board remembered paused: the live attempts there,
+    /// their fired waits among them, go on.
+    fn skip_paused(&self, entries: &mut Vec<TaskDue>) {
+        let new = |d: &TaskDue| matches!(d.reason, DueReason::Ready | DueReason::Pool);
+        entries.retain(|d| !(new(d) && self.paused.contains(&d.task.board())));
     }
 }
 

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ants_proto::{
-    AssistantOf, ChannelId, DeviceId, DeviceKey, ENROLL_INBOX, JsDomain, Machine, PERMISSIONS_VERSION,
+    AssistantOf, BoardPrefix, ChannelId, DeviceId, DeviceKey, ENROLL_INBOX, JsDomain, Machine, PERMISSIONS_VERSION,
     PermissionsVersion, UserId, WEBHOOKS_BUCKET, inbox_prefix, is_admin, is_web, subject, tagged_registered,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -39,10 +39,13 @@ pub enum Kind {
     Assistant {
         of: UserId,
     },
-    /// A webhook of `ants webhook serve`, delivering to the ants of `to` and the channels of `channels`.
+    /// A webhook of `ants webhook serve`, delivering to the ants of `to` and the channels of `channels`, and creating
+    /// tasks on the boards of `boards`.
     Webhook {
         to: Vec<UserId>,
         channels: Vec<ChannelId>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        boards: Vec<BoardPrefix>,
     },
     ChannelManager,
     /// Read-only credentials of a hook observing the bus's events ([`ants_proto::Permissions::for_observer`]).
@@ -257,9 +260,10 @@ impl Finding {
                 vec![format!("ants auth user {} --human{admin}{domain}", self.name)]
             }
             Kind::Assistant { of } => vec![format!("ants auth user {} --assistant-of {of}{domain}", self.name)],
-            Kind::Webhook { to, channels } => {
+            Kind::Webhook { to, channels, boards } => {
                 let channels: String = channels.iter().map(|c| format!(" --channel {c}")).collect();
-                vec![format!("ants auth user {} --webhook{}{channels}{domain}", self.name, flags("to", to))]
+                let boards: String = boards.iter().map(|b| format!(" --board {b}")).collect();
+                vec![format!("ants auth user {} --webhook{}{channels}{boards}{domain}", self.name, flags("to", to))]
             }
             Kind::ChannelManager => vec![format!("ants auth channel-manager{domain}")],
             Kind::Observer => vec![format!("ants auth user {} --observer{domain}", self.name)],
@@ -290,9 +294,10 @@ impl Finding {
         fn sorted(kind: &Kind) -> Kind {
             let mut kind = kind.clone();
             match &mut kind {
-                Kind::Webhook { to, channels } => {
+                Kind::Webhook { to, channels, boards } => {
                     to.sort();
                     channels.sort();
+                    boards.sort();
                 }
                 Kind::Leaf { ants, humans, webhooks, .. } => {
                     ants.sort();
@@ -573,7 +578,12 @@ fn kind(name: &str, publish: &[String], subscribe: &[String], leaf_only: bool) -
     if has(subscribe, &inbox) && subscribe.iter().all(|s| *s == inbox || *s == renewal) {
         let to = publish.iter().filter_map(|s| subject::parse_inbox(s).filter(|(_, from)| *from == user));
         let channels = publish.iter().filter_map(|s| subject::parse_chan(s).filter(|(_, from)| *from == user));
-        return Ok(Kind::Webhook { to: to.map(|(to, _)| to).collect(), channels: channels.map(|(c, _)| c).collect() });
+        let boards = publish.iter().filter_map(|s| subject::parse_taskadm_webhook(s).filter(|(from, _)| *from == user));
+        return Ok(Kind::Webhook {
+            to: to.map(|(to, _)| to).collect(),
+            channels: channels.map(|(c, _)| c).collect(),
+            boards: boards.map(|(_, board)| board).collect(),
+        });
     }
     Ok(Kind::Ant)
 }
@@ -802,7 +812,7 @@ mod tests {
         let webhook = Permissions::for_webhook(&hook, &destinations);
         let tags = [PERMISSIONS_VERSION.tag()];
         let finding = Finding::from_claims(&claims("github", &webhook, &tags, None)).unwrap();
-        assert_eq!(finding.kind, Kind::Webhook { to: vec![p("dev-a")], channels: vec![] });
+        assert_eq!(finding.kind, Kind::Webhook { to: vec![p("dev-a")], channels: vec![], boards: vec![] });
         let ant = Permissions::for_user(&hook, Role::Ant);
         assert_eq!(Finding::from_claims(&claims("github", &ant, &tags, None)).unwrap().kind, Kind::Ant);
     }

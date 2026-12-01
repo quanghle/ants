@@ -135,6 +135,7 @@ pub fn refusal(refusal: &TaskRefusal) -> String {
                                  and of the one running `ants signer` agree, then ask again"
             .to_owned(),
         TaskRefusal::Invalid { .. } => format!("{refusal}; correct it and ask again"),
+        TaskRefusal::BoardPaused { board, .. } => format!("{refusal}: `ants board resume {board}` resumes it"),
     }
 }
 

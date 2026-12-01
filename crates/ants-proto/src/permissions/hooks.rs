@@ -6,16 +6,18 @@ use super::{Permissions, ack_subjects, kv_stream, ordered_consumer_subjects};
 #[cfg(doc)]
 use crate::StatusUpdate;
 use crate::{
-    CHANNELS_BUCKET, COLONY_BUCKET, ChannelId, Feed, OWNERS_BUCKET, STREAM, UserId, WEBHOOKS_BUCKET, inbox_consumer,
-    inbox_prefix, subject,
+    BoardPrefix, CHANNELS_BUCKET, COLONY_BUCKET, ChannelId, Feed, OWNERS_BUCKET, STREAM, UserId, WEBHOOKS_BUCKET,
+    inbox_consumer, inbox_prefix, subject,
 };
 
-/// Where a webhook delivers its events: an ant's inbox, or a channel.
+/// Where a webhook delivers its events: an ant's inbox, a channel, or a board, as tasks of untrusted origin.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Destination {
     Ant(UserId),
     Channel(ChannelId),
+    /// A board: each event a task created on it by the keeper, in its lead's triage.
+    Board(BoardPrefix),
 }
 
 impl Destination {
@@ -25,6 +27,7 @@ impl Destination {
         match self {
             Self::Ant(ant) => subject::webhook_inbox(ant, webhook),
             Self::Channel(channel) => subject::webhook_chan(channel, webhook),
+            Self::Board(board) => subject::taskadm_webhook(webhook, board),
         }
     }
 }
@@ -32,7 +35,8 @@ impl Destination {
 impl Permissions {
     /// What the credentials of `webhook` allow: delivering its events to `destinations` only, as itself and as
     /// a webhook, on [`Destination::subject`], never on a subject an ant or a human sends on, so it never passes for
-    /// one; remembering the events it delivered, under its own keys of [`WEBHOOKS_BUCKET`]
+    /// one (for a board, asking the keeper to create a task there, whose answer comes under its reply inboxes);
+    /// remembering the events it delivered, under its own keys of [`WEBHOOKS_BUCKET`]
     /// only, and recording the owner its config names for each thread it starts in an ant's inbox ([`OWNERS_BUCKET`],
     /// under that ant's keys only). It reads the entry of each channel among `destinations`, for the members a
     /// broadcast mentions, and the colony entry of each ant among them ([`COLONY_BUCKET`]), for whether the ant is
@@ -56,6 +60,7 @@ impl Permissions {
                     publish.push(format!("$JS.API.DIRECT.GET.{channels}.{}", subject::channel_entry(channel)));
                 }
                 Destination::Ant(ant) => publish.push(subject::kv_get(COLONY_BUCKET, ant)),
+                Destination::Board(_) => {}
             }
         }
         publish.extend([
@@ -68,7 +73,7 @@ impl Permissions {
         ]);
         let ants = destinations.iter().filter_map(|d| match d {
             Destination::Ant(ant) => Some(ant),
-            Destination::Channel(_) => None,
+            Destination::Channel(_) | Destination::Board(_) => None,
         });
         // Recording the owner of the threads it starts in an ant's inbox, under that ant's keys, where no record is.
         publish.extend(ants.map(|ant| subject::kv(OWNERS_BUCKET, format_args!("*.{ant}"))));

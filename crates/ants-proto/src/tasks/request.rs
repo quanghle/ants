@@ -41,6 +41,10 @@ pub struct TaskRequest {
     /// Whether `by` asks as a human, on [`subject::taskadm_human`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub human: bool,
+    /// Whether `by` asks as a webhook, on [`subject::taskadm_webhook`] for the board it creates on: it only creates,
+    /// and what it creates is of untrusted origin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub webhook: bool,
     pub op: TaskOp,
     /// The attempt the change is made under, which must be the task's live one: a daemon's changes of its attempt,
     /// and the ant's own declarations on the attempt's thread.
@@ -65,6 +69,7 @@ impl TaskRequest {
             id: Uuid::now_v7(),
             by: by.id().clone(),
             human: by.is_human(),
+            webhook: matches!(by, Requester::Webhook(_)),
             op,
             fence: None,
             last: None,
@@ -75,7 +80,19 @@ impl TaskRequest {
     }
 
     pub fn requester(&self) -> Requester {
-        if self.human { Requester::Human(self.by.clone()) } else { Requester::Ant(self.by.clone()) }
+        match (self.human, self.webhook) {
+            (true, _) => Requester::Human(self.by.clone()),
+            (false, true) => Requester::Webhook(self.by.clone()),
+            (false, false) => Requester::Ant(self.by.clone()),
+        }
+    }
+
+    /// The board the request creates on or changes a task of.
+    pub fn board(&self) -> BoardPrefix {
+        match &self.op {
+            TaskOp::Create { board, .. } => board.clone(),
+            TaskOp::Change { task, .. } => task.board(),
+        }
     }
 
     /// The task the request changes, None for a creation.
@@ -87,16 +104,21 @@ impl TaskRequest {
     }
 
     pub fn subject(&self) -> String {
-        if self.human { subject::taskadm_human(&self.by) } else { subject::taskadm(&self.by) }
+        match (self.human, self.webhook) {
+            (true, _) => subject::taskadm_human(&self.by),
+            (false, true) => subject::taskadm_webhook(&self.by, &self.board()),
+            (false, false) => subject::taskadm(&self.by),
+        }
     }
 
     pub fn reply_subject(&self) -> String {
         subject::taskadm_reply(&self.by)
     }
 
-    /// Check that the request arrived on its own [`TaskRequest::subject`]. Credentials pin each user to its own, and
-    /// only a human's carry [`subject::taskadm_human`], while the body is whatever the publisher wrote, so a request
-    /// naming another user, or a human asked for on an ant's subject, is forged.
+    /// Check that the request arrived on its own [`TaskRequest::subject`]. Credentials pin each user to its own, only a
+    /// human's carry [`subject::taskadm_human`] and only a webhook's [`subject::taskadm_webhook`], for the boards it
+    /// creates on, while the body is whatever the publisher wrote, so a request naming another user, a human asked for
+    /// on an ant's subject, or a board other than the subject's, is forged.
     pub fn check_subject(&self, subject: &str) -> Result<(), Error> {
         if subject == self.subject() {
             return Ok(());

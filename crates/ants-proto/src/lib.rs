@@ -51,7 +51,7 @@ mod tasks;
 mod teams;
 #[cfg(test)]
 mod test_support;
-mod text;
+pub mod text;
 mod threads;
 mod timeline;
 mod trails;
@@ -170,12 +170,12 @@ pub use status::{
     TeamChange, TrailEnd,
 };
 pub use tasks::{
-    Assignee, Attempt, AttemptEnd, Board, BoardPrefix, Branch, DepKind, Dependency, DueReason, Ending, Link, MAX_CHILD,
-    MAX_PRIORITY, MAX_TASK_ACCEPTANCE, MAX_TASK_BODY, MAX_TASK_DEPS, MAX_TASK_DEPTH, MAX_TASK_FIELD, MAX_TASK_LINKS,
-    MAX_TASK_REASON, MAX_TASK_THREADS, MAX_TASK_TITLE, NotReady, Requester, Resolution, Rights, Task, TaskChange,
-    TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRecord, TaskRefusal, TaskReply,
-    TaskRequest, TaskSet, TaskState, TaskThread, Wait, WaitFiring, WaitKind, WaitOutcome, WaitSpec, due_order,
-    ready_order, task_due_key,
+    Acceptance, Assignee, Attempt, AttemptEnd, Board, BoardPause, BoardPrefix, Branch, DepKind, Dependency, DueReason,
+    Ending, Link, MAX_CHILD, MAX_MISSES, MAX_PRIORITY, MAX_TASK_ACCEPTANCE, MAX_TASK_BODY, MAX_TASK_DEPS,
+    MAX_TASK_DEPTH, MAX_TASK_FIELD, MAX_TASK_LINKS, MAX_TASK_REASON, MAX_TASK_THREADS, MAX_TASK_TITLE, NotReady,
+    Requester, Resolution, Rights, Task, TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp,
+    TaskOutcome, TaskRecord, TaskRefusal, TaskReply, TaskRequest, TaskSet, TaskState, TaskThread, UNTRUSTED_CREATE,
+    Wait, WaitFiring, WaitKind, WaitOutcome, WaitSpec, check_area, due_order, ready_order, task_due_key,
 };
 pub use teams::{
     TEAM_DIRECTORY_KEY, Team, TeamAdminOutcome, TeamAdminReply, TeamAdminRequest, TeamDirectory, TeamOp, TeamRefusal,

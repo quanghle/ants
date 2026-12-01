@@ -3,8 +3,9 @@
 //! tasks a change touched ([`sync`]) or for every task, on start and when repairing ([`rebuild`]).
 //!
 //! A task has one entry at most. A task with a live attempt is under the attempt's ant: due to it when the attempt's
-//! wait fired, else held by it, parked while a wait of the attempt is armed and running otherwise. A task with none is
-//! due, when it is ready ([`TaskSet::why`]), to the ant or human assigned, or to the pool of the team assigned, or of
+//! wait fired, else held by it, parked while a wait of the attempt is armed and running otherwise, a paused board
+//! changing none of it, as attempts already live go on. A task with none is due, when it is ready ([`TaskSet::why`],
+//! so out of triage) and its board not paused, to the ant or human assigned, or to the pool of the team assigned, or of
 //! its board's team when it is assigned to none.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -17,9 +18,17 @@ use chrono::{DateTime, Utc};
 
 use super::Stores;
 
-/// The entry `task` should have in the queue at `now`, with the tasks of `set`, its board's team `team` (None for a
-/// board not found): None when it is due to no one and held by none. Its `since` is `now`.
-pub(super) fn due(set: &TaskSet, task: &Task, team: Option<&UserId>, now: DateTime<Utc>) -> Option<TaskDue> {
+/// What the queue takes of a task's board: its team, whose pool gets its unassigned tasks, and whether it is paused.
+#[derive(Debug, Clone, Default)]
+pub(super) struct OfBoard {
+    /// None for a board not found.
+    pub team: Option<UserId>,
+    pub paused: bool,
+}
+
+/// The entry `task` should have in the queue at `now`, with the tasks of `set`, and its board as `board` says: None
+/// when it is due to no one and held by none. Its `since` is `now`.
+pub(super) fn due(set: &TaskSet, task: &Task, board: &OfBoard, now: DateTime<Utc>) -> Option<TaskDue> {
     let entry = |holder: Assignee, reason: DueReason| TaskDue {
         task: task.id.clone(),
         thread: task.thread_for(&holder).cloned(),
@@ -43,31 +52,33 @@ pub(super) fn due(set: &TaskSet, task: &Task, team: Option<&UserId>, now: DateTi
         let held = entry(Assignee::Ant { ant: attempt.ant.clone() }, reason);
         return Some(TaskDue { thread: Some(attempt.thread.clone()), fence: Some(attempt.fence), wait: spec, ..held });
     }
-    if !set.is_ready(task, now) {
+    if board.paused || !set.is_ready(task, now) {
         return None;
     }
     Some(match &task.assignee {
         Some(holder @ (Assignee::Ant { .. } | Assignee::Human { .. })) => entry(holder.clone(), DueReason::Ready),
         Some(team @ Assignee::Team { .. }) => entry(team.clone(), DueReason::Pool),
-        None => entry(Assignee::Team { team: team?.clone() }, DueReason::Pool),
+        None => entry(Assignee::Team { team: board.team.clone()? }, DueReason::Pool),
     })
 }
 
-/// The teams of the boards, read once each.
+/// The boards of the tasks, read once each per write of the queue.
 #[derive(Default)]
-struct Teams(HashMap<BoardPrefix, Option<UserId>>);
+struct Boards(HashMap<BoardPrefix, OfBoard>);
 
-impl Teams {
-    async fn of(&mut self, stores: &Stores, board: BoardPrefix) -> Result<Option<UserId>> {
-        if let Some(team) = self.0.get(&board) {
-            return Ok(team.clone());
+impl Boards {
+    async fn of(&mut self, stores: &Stores, prefix: BoardPrefix) -> Result<OfBoard> {
+        if let Some(board) = self.0.get(&prefix) {
+            return Ok(board.clone());
         }
-        let team = stores.board(&board).await?.map(|b| b.team);
-        if team.is_none() {
-            tracing::warn!(%board, "no board for tasks on it: their pool entries wait for it");
+        let board = stores.board(&prefix).await?;
+        if board.is_none() {
+            tracing::warn!(board = %prefix, "no board for tasks on it: their pool entries wait for it");
         }
-        self.0.insert(board, team.clone());
-        Ok(team)
+        let board =
+            OfBoard { team: board.as_ref().map(|b| b.team.clone()), paused: board.is_some_and(|b| b.paused.is_some()) };
+        self.0.insert(prefix, board.clone());
+        Ok(board)
     }
 }
 
@@ -79,7 +90,7 @@ pub(super) async fn sync(
     touched: &BTreeSet<TaskId>,
     now: DateTime<Utc>,
 ) -> Result<usize> {
-    let mut teams = Teams::default();
+    let mut boards = Boards::default();
     let mut written = 0;
     for id in touched {
         let mut have = BTreeMap::new();
@@ -90,7 +101,7 @@ pub(super) async fn sync(
             })
             .await?;
         let should = match set.get(id) {
-            Some(task) => due(set, task, teams.of(stores, id.board()).await?.as_ref(), now),
+            Some(task) => due(set, task, &boards.of(stores, id.board()).await?, now),
             None => None,
         };
         written += write(stores, have, should.into_iter().collect()).await?;
@@ -108,10 +119,10 @@ pub(super) async fn rebuild(stores: &Stores, set: &TaskSet, now: DateTime<Utc>) 
             have.insert(key.to_owned(), serde_json::from_slice::<TaskDue>(value).ok());
         })
         .await?;
-    let mut teams = Teams::default();
+    let mut boards = Boards::default();
     let mut should = Vec::new();
     for task in set.tasks() {
-        should.extend(due(set, task, teams.of(stores, task.id.board()).await?.as_ref(), now));
+        should.extend(due(set, task, &boards.of(stores, task.id.board()).await?, now));
     }
     write(stores, have, should).await
 }

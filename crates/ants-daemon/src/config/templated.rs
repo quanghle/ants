@@ -136,7 +136,7 @@ pub(super) fn from_template(
         nats: ant.nats,
         js_domain: ant.js_domain,
         paused: ant.paused,
-        dispatch: ant.dispatch,
+        dispatch: if table.contains_key("dispatch") { ant.dispatch } else { t.dispatch.unwrap_or(true) },
         ..resolved
     })
 }
