@@ -1,0 +1,387 @@
+//! Tasks as humans run them from the command line (`ants task`, `ants board`): the tasks read from the log and the
+//! boards ([`ants_daemon::tasks::Stores`]), which tasks are ready and why the others are not computed with
+//! [`TaskSet`], the one rule every reader shares; a change asked of the keeper in `ants signer` with a human's
+//! credentials, or kept by the CLI itself on an open server ([`asker`]); each refusal the keeper answers said as a
+//! sentence telling what to do ([`refusal`]); and the tasks printed as lines and tables. The board as `ants board show`
+//! prints it is [`board::BoardView`].
+
+use std::str::FromStr;
+
+use ants_client::tasks::StoredTask;
+use ants_daemon::tasks::Stores;
+use ants_daemon::tasks::keeper::Asker;
+use ants_proto::{
+    Assignee, Board, Humans, Requester, TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskChange, TaskEvent, TaskId,
+    TaskKind, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskSet, TaskState, TeamDirectory, UserId, WaitKind,
+};
+use anyhow::{Context as _, Result, bail};
+use chrono::{DateTime, Utc};
+
+use crate::connection::Nats;
+use crate::text::{columns, excerpt, short, since};
+
+pub mod board;
+
+/// How many characters of a title a table shows.
+const TITLE_WIDTH: usize = 60;
+/// How many characters of a reason or a note a line shows.
+const REASON_WIDTH: usize = 200;
+
+/// Every task of every board, each as its key's last record holds it, by board then id; the set of them that ready and
+/// why are computed on; and why the last record of any other key cannot be read.
+#[derive(Debug, Default)]
+pub struct Tasks {
+    pub tasks: Vec<StoredTask>,
+    pub set: TaskSet,
+    pub unreadable: Vec<TaskRefusal>,
+}
+
+impl Tasks {
+    /// The tasks of `stored`, and those `unreadable`.
+    pub fn new(stored: Vec<StoredTask>, unreadable: Vec<TaskRefusal>) -> Self {
+        let set = TaskSet::new(stored.iter().map(|s| s.task.clone()));
+        Self { tasks: stored, set, unreadable }
+    }
+
+    /// The task `id` with the stream sequence of its last record.
+    pub fn get(&self, id: &TaskId) -> Option<&StoredTask> {
+        self.tasks.iter().find(|s| s.task.id == *id)
+    }
+}
+
+/// The boards of `stores`, and every task of them: a task blocked by or a child of a task of another board is ready or
+/// not by that task as the log holds it, as for every reader.
+pub async fn read_all(stores: &Stores) -> Result<(Vec<Board>, Tasks)> {
+    let boards = stores.boards().await?;
+    let (mut stored, mut unreadable) = (Vec::new(), Vec::new());
+    for board in &boards {
+        let read = stores.board_tasks(&board.prefix).await?;
+        stored.extend(read.tasks);
+        unreadable.extend(read.unreadable);
+    }
+    Ok((boards, Tasks::new(stored, unreadable)))
+}
+
+/// Where the CLI asks for a change of the tasks: of `ants signer` with a human's credentials, which write nothing of
+/// the log; on an open server, without credentials, of a keeper of its own, which checks as the signer does. Refused
+/// with an ant's credentials.
+// TODO(ants-rb3tm.5): name the MCP task tools through which an ant changes tasks.
+pub async fn asker(nats: &Nats<'_>, client: &async_nats::Client, js: &async_nats::jetstream::Context) -> Result<Asker> {
+    if !nats.me.role.is_human() {
+        bail!(
+            "changing tasks with `ants task` needs a human's credentials; those of {} are an ant's, which ask the keeper \
+             in `ants signer` as that ant",
+            nats.me.id
+        );
+    }
+    if nats.creds.is_none() {
+        return Asker::local(client.clone(), js, nats.domain).await;
+    }
+    Ok(Asker::signer(client.clone()))
+}
+
+/// Ask `asker` for `op` as the human `me`: the task changed and the stream sequence of its record, or why not, said as
+/// [`outcome`] says it.
+pub async fn ask(asker: &Asker, me: &UserId, op: TaskOp) -> Result<(TaskId, u64)> {
+    let request = TaskRequest::new(&Requester::Human(me.clone()), op);
+    outcome(asker.ask(&request).await.context("asking to change the tasks")?)
+}
+
+/// The task an answer of the keeper changed and the stream sequence of its record, or a sentence saying why nothing
+/// changed and what to do: None is no keeper answering.
+pub fn outcome(outcome: Option<TaskOutcome>) -> Result<(TaskId, u64)> {
+    match outcome {
+        Some(TaskOutcome::Applied { task, last }) => Ok((task, last)),
+        Some(TaskOutcome::Changed { task }) => {
+            bail!("task {task} changed meanwhile: `ants task show {task}` reads it again; then ask again")
+        }
+        Some(TaskOutcome::Refused { refusal: r }) => bail!(refusal(&r)),
+        None => bail!(
+            "nothing answered within {}: the keeper in `ants signer` changes the tasks, and `ants doctor` checks \
+             whether it answers",
+            short(TASKADM_WAIT)
+        ),
+    }
+}
+
+/// `refusal`, an answer of the keeper or a record read, as a sentence saying what to do.
+pub fn refusal(refusal: &TaskRefusal) -> String {
+    match refusal {
+        TaskRefusal::NoSuchTask { .. } => format!("{refusal}: `ants task list` lists the tasks"),
+        TaskRefusal::NoSuchBoard { board } => format!(
+            "{refusal}: `ants board list` lists the boards, and `ants board create {board} --title TITLE --team TEAM` \
+             makes it"
+        ),
+        TaskRefusal::TaskExists { task } => format!("{refusal}: `ants task show {task}` shows it"),
+        TaskRefusal::NotAllowed { .. } => {
+            format!("{refusal}: a human, or the lead of the board's team or of a team above it, makes that change")
+        }
+        TaskRefusal::WrongState { task, .. } => format!("{refusal} (`ants task show {task}` shows it)"),
+        TaskRefusal::Cycle { .. } => format!("{refusal}: leave out a dependency that closes it"),
+        TaskRefusal::LiveAttempt { task, .. } | TaskRefusal::NoLiveAttempt { task } => {
+            format!("{refusal}: `ants task show {task}` shows its attempt")
+        }
+        TaskRefusal::Stale { task, .. } => format!("{refusal}: `ants task show {task}` reads it again"),
+        TaskRefusal::NotReady { task, .. } => format!("{refusal}: `ants task why {task}` lists what holds it"),
+        TaskRefusal::NoLog => refusal.to_string(),
+        TaskRefusal::Unreadable { key, why } if key == TEAM_DIRECTORY_KEY => {
+            format!("the team directory breaks the rules ({why}): `ants team repair` shows and repairs it")
+        }
+        TaskRefusal::Unreadable { .. } => {
+            format!("{refusal}: a task whose last record is broken changes no more; `ants task list` lists the others")
+        }
+        TaskRefusal::Busy { .. } => refusal.to_string(),
+        TaskRefusal::Expired => "the request expired before the keeper took it: check that the clocks of this machine \
+                                 and of the one running `ants signer` agree, then ask again"
+            .to_owned(),
+        TaskRefusal::Invalid { .. } => format!("{refusal}; correct it and ask again"),
+    }
+}
+
+/// Who a task is assigned to as the command line names it: `NAME` or `@NAME`, a team when a team holds the name, a
+/// human when a human does, else an ant; or `ant:NAME`, `team:NAME`, `human:NAME`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Who {
+    Named(UserId),
+    Is(Assignee),
+}
+
+impl FromStr for Who {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let name = |s: &str| crate::teams::parse_name(s).map_err(|e| e.to_string());
+        Ok(match s.split_once(':') {
+            Some(("ant", ant)) => Self::Is(Assignee::Ant { ant: name(ant)? }),
+            Some(("team", team)) => Self::Is(Assignee::Team { team: name(team)? }),
+            Some(("human", human)) => Self::Is(Assignee::Human { human: name(human)? }),
+            Some((kind, _)) => return Err(format!("{kind}: name an ant:, team: or human:, or none")),
+            None => Self::Named(name(s)?),
+        })
+    }
+}
+
+impl Who {
+    /// The assignee named, a bare name taken as a team of `directory`, a human of `humans`, else an ant.
+    pub fn resolve(self, directory: &TeamDirectory, humans: &Humans) -> Assignee {
+        match self {
+            Self::Is(assignee) => assignee,
+            Self::Named(team) if directory.is_team(&team) => Assignee::Team { team },
+            Self::Named(human) if humans.contains(&human) => Assignee::Human { human },
+            Self::Named(ant) => Assignee::Ant { ant },
+        }
+    }
+}
+
+/// A task's kind as the command line names it: task, bug, review, decision or epic.
+pub fn parse_kind(s: &str) -> Result<TaskKind, String> {
+    serde_json::from_value(serde_json::Value::String(s.to_owned()))
+        .map_err(|_| format!("{s}: a kind is task, bug, review, decision or epic"))
+}
+
+/// A task's state as the command line names it.
+pub fn parse_state(s: &str) -> Result<TaskState, String> {
+    serde_json::from_value(serde_json::Value::String(s.to_owned()))
+        .map_err(|_| format!("{s}: a state is open, active, waiting, stalled, deferred, done or failed"))
+}
+
+/// A time as the command line names it: a duration from now (`90m`, `2h`, `3d`), or an RFC 3339 time.
+pub fn parse_time(s: &str) -> Result<DateTime<Utc>, String> {
+    if let Ok(duration) = ants_proto::duration::parse(s) {
+        let delta = chrono::TimeDelta::from_std(duration).map_err(|e| format!("{s}: {e}"))?;
+        return Ok(Utc::now() + delta);
+    }
+    DateTime::parse_from_rfc3339(s)
+        .map(|t| t.with_timezone(&Utc))
+        .map_err(|_| format!("{s}: give a duration from now, such as 2h or 3d, or an RFC 3339 time"))
+}
+
+/// A task's state as a reader sees it at `now`: `ready` for an open task ready, `blocked` for an open one that is not,
+/// else its state.
+pub fn status(set: &TaskSet, task: &Task, now: DateTime<Utc>) -> &'static str {
+    match task.state {
+        TaskState::Open | TaskState::Deferred if set.is_ready(task, now) => "ready",
+        TaskState::Open => "blocked",
+        state => state.as_str(),
+    }
+}
+
+/// Who a task is assigned to, `-` for none.
+pub fn assignee_label(task: &Task) -> String {
+    task.assignee.as_ref().map_or_else(|| "-".to_owned(), ToString::to_string)
+}
+
+/// `tasks` as a table: id, priority, state at `now`, assignee, area and title.
+pub fn table<'a>(set: &TaskSet, tasks: impl IntoIterator<Item = &'a Task>, now: DateTime<Utc>) -> String {
+    let mut rows = vec![["ID", "P", "STATE", "ASSIGNEE", "AREA", "TITLE"].map(str::to_owned).to_vec()];
+    for task in tasks {
+        rows.push(vec![
+            task.id.to_string(),
+            task.priority.to_string(),
+            status(set, task, now).to_owned(),
+            assignee_label(task),
+            task.area.clone().unwrap_or_else(|| "-".to_owned()),
+            excerpt(&task.title, TITLE_WIDTH),
+        ]);
+    }
+    columns(&rows)
+}
+
+/// A task in one line, as a change prints it: `sq-1rm [open] P2 dev-a: title`.
+pub fn line(task: &Task) -> String {
+    let assignee = task.assignee.as_ref().map_or_else(|| "unassigned".to_owned(), ToString::to_string);
+    format!("{} [{}] P{} {assignee}: {}", task.id, task.state.as_str(), task.priority, task.title)
+}
+
+/// Why `task` is not ready at `now`, a line each, or that it is ready; for a task neither open nor deferred, its state.
+pub fn why_lines(set: &TaskSet, task: &Task, now: DateTime<Utc>) -> Vec<String> {
+    let reasons = set.why(task, now);
+    if reasons.is_empty() {
+        return vec![format!("{} is ready", task.id)];
+    }
+    let mut lines = vec![format!("{} is not ready:", task.id)];
+    lines.extend(reasons.iter().map(|r| format!("  {r}")));
+    lines
+}
+
+/// Task `task`, its last record at stream sequence `last`, as `ants task show` prints it at `now`.
+pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> Vec<String> {
+    let mut lines = vec![format!("{} {}: {}", task.kind.as_str(), task.id, task.title)];
+    let mut field = |label: &str, value: String| lines.push(format!("  {label}: {value}"));
+    field("state", format!("{} (record {last})", status(set, task, now)));
+    field("priority", task.priority.to_string());
+    field("assignee", task.assignee.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string));
+    if let Some(area) = &task.area {
+        field("area", area.clone());
+    }
+    if let Some(until) = task.defer_until {
+        field("deferred until", until.to_rfc3339());
+    }
+    if let Some(reason) = &task.reason {
+        field("reason", crate::text::one_line(reason, REASON_WIDTH));
+    }
+    for dep in &task.deps {
+        let state = set.get(&dep.on).map_or("missing", |t| t.state.as_str());
+        field(dep.kind.as_str(), format!("{} ({state})", dep.on));
+    }
+    let children: Vec<String> = set
+        .children(&task.id)
+        .filter_map(|id| set.get(id))
+        .map(|child| format!("{} ({})", child.id, child.state.as_str()))
+        .collect();
+    if !children.is_empty() {
+        field("children", children.join(", "));
+    }
+    if let Some(attempt) = &task.attempt {
+        let ended = attempt.ended.as_ref().map_or_else(
+            || format!("live for {}", short(since(attempt.started_at, now))),
+            |e| format!("ended {} {} ago", e.end.as_str(), short(since(e.at, now))),
+        );
+        let branch = attempt.branch.as_ref().map_or_default(|b| {
+            format!(", branch {}{}", b.name, if b.unpushed { " (commits not pushed)" } else { "" })
+        });
+        field(
+            "attempt",
+            format!(
+                "{} by {} on {} from {}, {ended}{branch}",
+                attempt.fence, attempt.ant, attempt.thread, attempt.machine
+            ),
+        );
+    }
+    if let Some(wait) = &task.wait {
+        field("wait", wait_text(wait, now));
+    }
+    if task.attempts > 0 {
+        field("attempts", format!("{} ({} missed)", task.attempts, task.misses));
+    }
+    for link in &task.links {
+        field("link", link_text(link));
+    }
+    field("created", format!("{} by {}", task.created_at.to_rfc3339(), task.created_by));
+    let body =
+        |label: &str, text: &str| (!text.is_empty()).then(|| format!("{label}:{}", crate::text::after_colon(text)));
+    lines.extend(body("body", &task.body));
+    lines.extend(body("acceptance", &task.acceptance));
+    if task.state == TaskState::Open || task.state == TaskState::Deferred {
+        let reasons = set.why(task, now);
+        if !reasons.is_empty() {
+            lines.push("not ready:".to_owned());
+            lines.extend(reasons.iter().map(|r| format!("  {r}")));
+        }
+    }
+    lines
+}
+
+/// What a wait waits on: `pull_request https://…`, or `time`.
+pub fn waits_on(kind: WaitKind, on: Option<&str>) -> String {
+    match on {
+        Some(on) => format!("{} {on}", kind.as_str()),
+        None => kind.as_str().to_owned(),
+    }
+}
+
+fn wait_text(wait: &ants_proto::Wait, now: DateTime<Utc>) -> String {
+    let what = waits_on(wait.kind, wait.on.as_deref());
+    match &wait.fired {
+        Some(fired) => format!("{what}, fired ({:?}) {} ago", fired.outcome, short(since(fired.at, now))),
+        None => format!(
+            "{what}, for {}, deadline {}",
+            short(since(wait.set_at, now)),
+            crate::text::left(wait.deadline, now)
+        ),
+    }
+}
+
+fn link_text(link: &ants_proto::Link) -> String {
+    match link {
+        ants_proto::Link::Branch { name } => format!("branch {name}"),
+        ants_proto::Link::PullRequest { url, .. } => format!("pull request {url}"),
+        ants_proto::Link::External { system, id, url } => {
+            format!("{system} {id}{}", url.as_ref().map_or_default(|u| format!(" {u}")))
+        }
+    }
+}
+
+/// An event of a task's log, at stream sequence `seq`, as `ants task history` prints it.
+pub fn event_line(seq: u64, event: &TaskEvent) -> String {
+    let what = match &event.change {
+        TaskChange::Created { draft } => format!("created: {}", draft.title),
+        TaskChange::Assigned { to } => {
+            format!("assigned to {}", to.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string))
+        }
+        TaskChange::Released { reason, to } => format!(
+            "released to {}: {}",
+            to.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string),
+            crate::text::one_line(reason, REASON_WIDTH)
+        ),
+        TaskChange::Deferred { until } => format!("deferred until {}", until.to_rfc3339()),
+        TaskChange::Prioritized { priority } => format!("prioritized P{priority}"),
+        TaskChange::AreaSet { area } => format!("area set to {}", area.as_deref().unwrap_or("none")),
+        TaskChange::DependencyAdded { dep } => format!("dependency added: {} {}", dep.kind.as_str(), dep.on),
+        TaskChange::DependencyRemoved { dep } => format!("dependency removed: {} {}", dep.kind.as_str(), dep.on),
+        TaskChange::AttemptStarted { ant, thread, machine } => {
+            format!("attempt started by {ant} on {thread} from {machine}")
+        }
+        TaskChange::AttemptBranch { branch } => format!("attempt on branch {}", branch.name),
+        TaskChange::WaitSet { wait } => {
+            format!("waits on {} until {}", waits_on(wait.kind, wait.on.as_deref()), wait.deadline.to_rfc3339())
+        }
+        TaskChange::WaitFired { outcome } => format!("wait fired ({outcome:?})"),
+        TaskChange::Stalled { reason } => format!("stalled: {}", crate::text::one_line(reason, REASON_WIDTH)),
+        TaskChange::Closed { resolution, reason } => {
+            format!("closed {}: {}", resolution.as_str(), crate::text::one_line(reason, REASON_WIDTH))
+        }
+        TaskChange::Reopened { reason } => match reason {
+            Some(reason) => format!("reopened: {}", crate::text::one_line(reason, REASON_WIDTH)),
+            None => "reopened".to_owned(),
+        },
+        TaskChange::Linked { link } => format!("linked {}", link_text(link)),
+        TaskChange::Unlinked { link } => format!("unlinked {}", link_text(link)),
+        TaskChange::Noted { note } => format!("note: {}", crate::text::one_line(note, REASON_WIDTH)),
+        change => change.name().replace('_', " "),
+    };
+    let fence = event.fence.map_or_default(|f| format!(" (attempt {f})"));
+    format!("{seq:>6}  {}  {}{fence}: {what}", event.at.to_rfc3339(), event.by)
+}
+
+#[cfg(test)]
+mod tests;

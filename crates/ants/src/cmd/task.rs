@@ -1,0 +1,352 @@
+//! `ants task`: create, show, list and change the tasks of the boards as a human, each change asked of the keeper in
+//! `ants signer` ([`crate::tasks::asker`]); which tasks are ready and why the others are not read from the task log
+//! with [`ants_proto::TaskSet`], the rule every reader shares.
+
+use ants_daemon::tasks::Stores;
+use ants_proto::{
+    BoardPrefix, DepKind, Dependency, Resolution, TaskChange, TaskDraft, TaskId, TaskKind, TaskOp, TaskRefusal,
+    TaskState, TeamDirectory, UserId,
+};
+use anyhow::{Result, bail};
+use chrono::{DateTime, Utc};
+use clap::Subcommand;
+
+use crate::connection::Nats;
+use crate::people::humans;
+use crate::tasks::{self, Who, parse_kind, parse_state, parse_time};
+
+// TODO(ants-rb3tm.6): the dispatcher hands ready tasks to idle ants; these commands only read and change them.
+#[derive(Subcommand, Debug)]
+pub(crate) enum TaskCommand {
+    /// Create a task on a board, or as the next child of --parent, which then waits for it; the keeper picks its id.
+    Create(Box<CreateArgs>),
+    /// Show a task: its fields, dependencies, children, attempt, wait and links, and why it is not ready.
+    Show {
+        /// The task: `sq-1rm`, `sq-1rm.2`.
+        id: TaskId,
+        /// One JSON object: the task, the stream sequence of its last record as `last`, and why it is not ready as
+        /// `why`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the tasks of every board, or of --board, by id: those not closed, or with --all every one.
+    List {
+        #[command(flatten)]
+        filter: Filter,
+        /// Closed tasks too.
+        #[arg(long, conflicts_with = "state")]
+        all: bool,
+        /// Only the tasks in this state: open, active, waiting, stalled, deferred, done or failed.
+        #[arg(long, value_name = "STATE", value_parser = parse_state)]
+        state: Option<TaskState>,
+        /// One JSON object per task, with the stream sequence of its last record as `last`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the ready tasks, in the ready order every reader shares: priority, then age, then id. A task is ready
+    /// when it is open, not deferred, with no open blocker and no open child.
+    Ready {
+        #[command(flatten)]
+        filter: Filter,
+        /// One JSON object per task, in the ready order.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Say every reason a task is not ready, or that it is.
+    Why {
+        /// The task.
+        id: TaskId,
+        /// One JSON object: the task's `id`, whether it is `ready`, and the `reasons` it is not.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Assign a task to an ant, a team (any of its ants may pull it) or a human, or with --no-assignee to none, back
+    /// to its board's pool.
+    Assign {
+        /// The task.
+        id: TaskId,
+        /// Who: `NAME` (a team when a team holds the name, a human when a human does, else an ant), or `ant:NAME`,
+        /// `team:NAME`, `human:NAME`.
+        #[arg(value_name = "WHO", required_unless_present = "no_assignee")]
+        who: Option<Who>,
+        /// Leave the task unassigned, in its board's pool.
+        #[arg(long, conflicts_with = "who")]
+        no_assignee: bool,
+    },
+    /// Leave an open or stalled task until a time: no daemon starts it before.
+    Defer {
+        /// The task.
+        id: TaskId,
+        /// Until when: a duration from now (`2h`, `3d`) or an RFC 3339 time.
+        #[arg(value_name = "UNTIL", value_parser = parse_time)]
+        until: DateTime<Utc>,
+    },
+    /// Make a deferred task open again now.
+    Undefer {
+        /// The task.
+        id: TaskId,
+    },
+    /// Close a task as done, or with --failed as failed, with a reason; any live attempt ends so.
+    Close {
+        /// The task.
+        id: TaskId,
+        /// Why it is closed, up to 2000 characters.
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Close it as failed rather than done; a failed blocker blocks nothing.
+        #[arg(long)]
+        failed: bool,
+    },
+    /// Open a closed task again.
+    Reopen {
+        /// The task.
+        id: TaskId,
+        /// Why, up to 2000 characters.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+    },
+    /// Show every change of a task, oldest first: who made it, when, and under which attempt.
+    History {
+        /// The task.
+        id: TaskId,
+        /// One JSON object per change: the stream sequence of its record as `seq`, and the `event`.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Which tasks a listing shows.
+#[derive(clap::Args, Debug, Default)]
+pub(crate) struct Filter {
+    /// Only the tasks of this board.
+    #[arg(long, value_name = "BOARD")]
+    board: Option<BoardPrefix>,
+    /// Only the tasks assigned to this ant, team or human.
+    #[arg(long, value_name = "NAME", value_parser = crate::teams::parse_name, conflicts_with = "unassigned")]
+    assignee: Option<UserId>,
+    /// Only the tasks assigned to none.
+    #[arg(long)]
+    unassigned: bool,
+}
+
+impl Filter {
+    fn keeps(&self, task: &ants_proto::Task) -> bool {
+        self.board.as_ref().is_none_or(|b| task.id.board() == *b)
+            && self.assignee.as_ref().is_none_or(|a| task.assignee.as_ref().is_some_and(|t| t.user() == a))
+            && (!self.unassigned || task.assignee.is_none())
+    }
+}
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct CreateArgs {
+    /// One line of up to 200 characters.
+    title: String,
+    /// The board: its prefix, such as `sq`. Needed without --parent.
+    #[arg(long, value_name = "BOARD", required_unless_present = "parent")]
+    board: Option<BoardPrefix>,
+    /// Create it as the next child of this task, `sq-1rm.N`, which waits for it.
+    #[arg(long, value_name = "ID")]
+    parent: Option<TaskId>,
+    /// What the work is, up to 16000 characters.
+    #[arg(long, value_name = "TEXT")]
+    body: Option<String>,
+    /// What must hold for it to be done, up to 4000 characters.
+    #[arg(long, value_name = "TEXT")]
+    acceptance: Option<String>,
+    /// task, bug, review, decision or epic.
+    #[arg(long, value_name = "KIND", value_parser = parse_kind, default_value = "task")]
+    kind: TaskKind,
+    /// 0 (the highest) to 4.
+    #[arg(long, short = 'p', value_name = "N", default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=4))]
+    priority: u8,
+    /// The area of work, which an ant's capabilities name to pull it from its team's pool: 1-64 of a-z, 0-9 and '-'.
+    #[arg(long, value_name = "AREA")]
+    area: Option<String>,
+    /// Who works on it, as `ants task assign` names it; none leaves it in its board's pool.
+    #[arg(long, value_name = "WHO")]
+    assign: Option<Who>,
+    /// A task that blocks it: it is not ready while that one is open (repeatable, or comma-separated).
+    #[arg(long = "blocked-by", value_name = "ID", value_delimiter = ',')]
+    blocked_by: Vec<TaskId>,
+    /// The task it was found while working on, which informs only.
+    #[arg(long = "discovered-from", value_name = "ID")]
+    discovered_from: Option<TaskId>,
+    /// A related task, which informs only (repeatable, or comma-separated).
+    #[arg(long, value_name = "ID", value_delimiter = ',')]
+    related: Vec<TaskId>,
+    /// Create it deferred until then: a duration from now (`2h`, `3d`) or an RFC 3339 time.
+    #[arg(long, value_name = "UNTIL", value_parser = parse_time)]
+    defer_until: Option<DateTime<Utc>>,
+}
+
+pub(crate) async fn run(nats: &Nats<'_>, command: TaskCommand) -> Result<()> {
+    for line in exec(nats, command).await? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// What `command` prints, a line each.
+pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<String>> {
+    let (client, js) = nats.connect("ants-cli").await?;
+    let stores = Stores::open(&js, nats.domain).await?;
+    let now = Utc::now();
+    let op = match command {
+        TaskCommand::Show { id, json } => return show(&stores, &id, json, now).await,
+        TaskCommand::List { filter, all, state, json } => {
+            let (_, read) = tasks::read_all(&stores).await?;
+            let shown: Vec<_> = read
+                .tasks
+                .iter()
+                .filter(|s| filter.keeps(&s.task))
+                .filter(|s| match state {
+                    Some(state) => s.task.state == state,
+                    None => all || !s.task.state.is_closed(),
+                })
+                .collect();
+            let mut lines = unreadable(&read);
+            if json {
+                for stored in shown {
+                    lines.push(serde_json::to_string(stored)?);
+                }
+            } else if shown.is_empty() {
+                lines.push("no tasks".to_owned());
+            } else {
+                lines.push(tasks::table(&read.set, shown.iter().map(|s| &s.task), now));
+            }
+            return Ok(lines);
+        }
+        TaskCommand::Ready { filter, json } => {
+            let (_, read) = tasks::read_all(&stores).await?;
+            let ready: Vec<_> = read.set.ready(now).into_iter().filter(|t| filter.keeps(t)).collect();
+            let mut lines = unreadable(&read);
+            if json {
+                for task in ready {
+                    lines.push(serde_json::to_string(task)?);
+                }
+            } else if ready.is_empty() {
+                lines.push("no ready tasks".to_owned());
+            } else {
+                lines.push(tasks::table(&read.set, ready, now));
+            }
+            return Ok(lines);
+        }
+        TaskCommand::Why { id, json } => {
+            let (_, read) = tasks::read_all(&stores).await?;
+            let task = known(&stores, &read, &id).await?;
+            if json {
+                let reasons = read.set.why(&task, now);
+                let why = serde_json::json!({ "id": id, "ready": reasons.is_empty(), "reasons": reasons });
+                return Ok(vec![why.to_string()]);
+            }
+            return Ok(tasks::why_lines(&read.set, &task, now));
+        }
+        TaskCommand::History { id, json } => {
+            let Some(history) = stores.task(&id).await? else {
+                bail!(tasks::refusal(&TaskRefusal::NoSuchTask { task: id }))
+            };
+            let mut lines = Vec::new();
+            for (seq, event) in &history.events {
+                lines.push(if json {
+                    serde_json::json!({ "seq": seq, "event": event }).to_string()
+                } else {
+                    tasks::event_line(*seq, event)
+                });
+            }
+            return Ok(lines);
+        }
+        TaskCommand::Create(args) => create_op(nats, &js, &stores, *args).await?,
+        TaskCommand::Assign { id, who, no_assignee: _ } => {
+            let to = match who {
+                Some(who) => Some(who.resolve(&directory(&stores).await?, &humans::load(&js, &nats.me).await)),
+                None => None,
+            };
+            TaskOp::Change { task: id, change: TaskChange::Assigned { to } }
+        }
+        TaskCommand::Defer { id, until } => TaskOp::Change { task: id, change: TaskChange::Deferred { until } },
+        TaskCommand::Undefer { id } => TaskOp::Change { task: id, change: TaskChange::Undeferred },
+        TaskCommand::Close { id, reason, failed } => {
+            let resolution = if failed { Resolution::Failed } else { Resolution::Done };
+            TaskOp::Change { task: id, change: TaskChange::Closed { resolution, reason } }
+        }
+        TaskCommand::Reopen { id, reason } => TaskOp::Change { task: id, change: TaskChange::Reopened { reason } },
+    };
+    let created = matches!(op, TaskOp::Create { .. });
+    let asker = tasks::asker(nats, &client, &js).await?;
+    let (id, _) = tasks::ask(&asker, &nats.me.id, op).await?;
+    let line = match stores.task(&id).await? {
+        Some(history) => tasks::line(&history.task),
+        None => id.to_string(),
+    };
+    Ok(vec![if created { format!("created {line}") } else { line }])
+}
+
+/// The lines saying which task records cannot be read, ahead of a listing.
+fn unreadable(read: &tasks::Tasks) -> Vec<String> {
+    read.unreadable.iter().map(|r| format!("warning: {}", tasks::refusal(r))).collect()
+}
+
+/// Task `id` as `read` holds it, else as the log holds it (a task of a board no longer listed), else refused.
+async fn known(stores: &Stores, read: &tasks::Tasks, id: &TaskId) -> Result<ants_proto::Task> {
+    if let Some(stored) = read.get(id) {
+        return Ok(stored.task.clone());
+    }
+    match stores.task(id).await? {
+        Some(history) => Ok(history.task),
+        None => bail!(tasks::refusal(&TaskRefusal::NoSuchTask { task: id.clone() })),
+    }
+}
+
+async fn show(stores: &Stores, id: &TaskId, json: bool, now: DateTime<Utc>) -> Result<Vec<String>> {
+    let (_, read) = tasks::read_all(stores).await?;
+    let Some(history) = stores.task(id).await? else {
+        bail!(tasks::refusal(&TaskRefusal::NoSuchTask { task: id.clone() }))
+    };
+    if json {
+        let why = read.set.why(&history.task, now);
+        let shown = serde_json::json!({ "task": history.task, "last": history.last, "why": why });
+        return Ok(vec![shown.to_string()]);
+    }
+    Ok(tasks::show_lines(&read.set, &history.task, history.last, now))
+}
+
+/// The team directory of `stores`, empty when the bus keeps none.
+async fn directory(stores: &Stores) -> Result<TeamDirectory> {
+    Ok(crate::teams::read(&stores.teams).await?.unwrap_or_default())
+}
+
+/// The creation `args` ask for, its assignee resolved against the teams and humans of the bus.
+async fn create_op(
+    nats: &Nats<'_>,
+    js: &async_nats::jetstream::Context,
+    stores: &Stores,
+    args: CreateArgs,
+) -> Result<TaskOp> {
+    let board = match (&args.board, &args.parent) {
+        (Some(board), Some(parent)) if parent.board() != *board => {
+            bail!("{parent} is not on board {board}: give --parent alone, or a parent of board {board}")
+        }
+        (Some(board), _) => board.clone(),
+        (None, Some(parent)) => parent.board(),
+        (None, None) => unreachable!("clap asks for --board without --parent"),
+    };
+    let assignee = match args.assign {
+        Some(who) => Some(who.resolve(&directory(stores).await?, &humans::load(js, &nats.me).await)),
+        None => None,
+    };
+    let dep = |kind, on: &TaskId| Dependency { kind, on: on.clone() };
+    let mut deps: Vec<Dependency> = args.blocked_by.iter().map(|on| dep(DepKind::Blocks, on)).collect();
+    deps.extend(args.discovered_from.iter().map(|on| dep(DepKind::DiscoveredFrom, on)));
+    deps.extend(args.related.iter().map(|on| dep(DepKind::Related, on)));
+    let draft = TaskDraft {
+        body: args.body.unwrap_or_default(),
+        acceptance: args.acceptance.unwrap_or_default(),
+        kind: args.kind,
+        area: args.area,
+        assignee,
+        deps,
+        defer_until: args.defer_until,
+        ..TaskDraft::new(args.title, args.priority)
+    };
+    Ok(TaskOp::Create { board, parent: args.parent, draft })
+}

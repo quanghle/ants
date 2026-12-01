@@ -28,6 +28,7 @@ pub(crate) mod ant;
 pub(crate) mod assistant;
 pub(crate) mod attachment;
 pub(crate) mod auth;
+pub(crate) mod board;
 pub(crate) mod bridge;
 pub(crate) mod cancel;
 pub(crate) mod channel;
@@ -52,6 +53,7 @@ pub(crate) mod send;
 pub(crate) mod setup;
 pub(crate) mod signer;
 pub(crate) mod spend;
+pub(crate) mod task;
 pub(crate) mod team;
 pub(crate) mod thread;
 pub(crate) mod tools;
@@ -94,6 +96,8 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
         Command::Post(args) => send::post(&nats()?, args).await,
         Command::Channel(command) => channel::run(&conn, command).await,
         Command::Team(command) => team::run(&nats()?, command).await,
+        Command::Task(command) => Box::pin(task::run(&nats()?, command)).await,
+        Command::Board(command) => Box::pin(board::run(&nats()?, command)).await,
         Command::Notes { thread, attach, text, json } => send::notes(&nats()?, thread, attach, text, json).await,
         Command::React { message, reaction, remove } => send::react(&nats()?, message, reaction, remove).await,
         Command::Answer { message, answer } => send::answer(&nats()?, message, answer).await,

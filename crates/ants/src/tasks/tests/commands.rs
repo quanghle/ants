@@ -1,0 +1,201 @@
+//! Tests of `ants task` and `ants board` end to end on a server that enforces permissions: the keeper served with the
+//! signer's own credentials, the commands run with a human's real credentials (a board written by compare-and-set,
+//! changes asked on `ants.taskadm.<human>.person`, the three buckets read), each refusal said as what to do, and an
+//! ant's credentials reading but changing nothing.
+
+use std::time::Duration;
+
+use ants_daemon::records::direct_kv::DirectKv;
+use ants_proto::{AntIdentity, IDENTITIES_BUCKET, Role, UserId};
+use async_nats::jetstream;
+use chrono::Utc;
+use clap::Parser as _;
+
+use crate::cli::{Cli, Command};
+use crate::cmd::board::{BoardCommand, exec as board};
+use crate::cmd::task::{TaskCommand, exec as task};
+use crate::cmd::team::{TeamCommand, run as team};
+use crate::connection::Nats;
+use crate::test_support::Server;
+
+fn p(id: &str) -> UserId {
+    id.parse().unwrap()
+}
+
+fn parse(args: &str) -> Command {
+    let words = shell_words(args);
+    let cli = Cli::try_parse_from(std::iter::once("ants".to_owned()).chain(words)).unwrap();
+    cli.command.unwrap()
+}
+
+/// `args` split on spaces, a part in single quotes kept whole.
+fn shell_words(args: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for (i, part) in args.split('\'').enumerate() {
+        if i % 2 == 1 {
+            words.push(part.to_owned());
+        } else {
+            words.extend(part.split_whitespace().map(str::to_owned));
+        }
+    }
+    words
+}
+
+fn task_command(args: &str) -> TaskCommand {
+    let Command::Task(command) = parse(&format!("task {args}")) else { panic!("{args}") };
+    command
+}
+
+fn board_command(args: &str) -> BoardCommand {
+    let Command::Board(command) = parse(&format!("board {args}")) else { panic!("{args}") };
+    command
+}
+
+/// What `ants task ARGS` prints, joined, or why it failed.
+async fn run_task(nats: &Nats<'_>, args: &str) -> Result<String, String> {
+    Box::pin(task(nats, task_command(args))).await.map(|lines| lines.join("\n")).map_err(|e| format!("{e:#}"))
+}
+
+async fn run_board(nats: &Nats<'_>, args: &str) -> Result<String, String> {
+    Box::pin(board(nats, board_command(args))).await.map(|lines| lines.join("\n")).map_err(|e| format!("{e:#}"))
+}
+
+/// The id a `created …` line names.
+fn created(line: &str) -> String {
+    line.strip_prefix("created ").unwrap().split(' ').next().unwrap().to_owned()
+}
+
+/// Keep the hub's identities and team directory, with an identity record for each of `ants`.
+async fn identities(js: &jetstream::Context, ants: &[&str]) {
+    ants_daemon::hub::create_identities(js).await.unwrap();
+    ants_daemon::hub::ensure_bucket(js, ants_daemon::hub::Object::Teams).await.unwrap();
+    let kv = DirectKv::whole(js, None, IDENTITIES_BUCKET).await.unwrap();
+    for ant in ants {
+        let record = AntIdentity::new(p(ant), format!("{ant}-id"), Utc::now());
+        kv.put(ant, serde_json::to_vec(&record).unwrap()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
+    let Some(server) = Server::start() else { return };
+    let creds = server.creds_as(&p("alice"), Role::Human);
+    let nats = Nats::new(&server.url, Some(&creds), None, None).unwrap();
+    let js = nats.connect("test").await.unwrap().1;
+    identities(&js, &["zelda", "dev-a"]).await;
+    let squid = TeamCommand::Create {
+        team: p("squid"),
+        lead: Some(p("zelda")),
+        members: vec![p("dev-a")],
+        owner: None,
+        description: None,
+    };
+    Box::pin(team(&nats, squid)).await.unwrap();
+    let wait = Duration::from_secs(5);
+    let approver =
+        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
+            .await
+            .unwrap();
+    let signer = tokio::spawn(ants_daemon::tasks::keeper::serve(approver.client.clone(), approver.hub().clone(), None));
+
+    // A board first: the keeper refuses a task of none, saying how to make it.
+    let refused = run_task(&nats, "create 'Port the button' --board sq").await.unwrap_err();
+    assert!(refused.contains("`ants board create sq --title TITLE --team TEAM`"), "{refused}");
+    let no_team = run_board(&nats, "create sq --title 'Solid squid' --team crew").await.unwrap_err();
+    assert!(no_team.starts_with("no team crew: `ants team list`"), "{no_team}");
+    let no_human = run_board(&nats, "create sq --title 'Solid squid' --team squid --owner dev-a").await.unwrap_err();
+    assert!(no_human.starts_with("no human dev-a on the bus"), "{no_human}");
+    let made = run_board(&nats, "create sq --title 'Solid squid' --team squid").await.unwrap();
+    assert_eq!(made, "created board sq: Solid squid; team squid, owner alice");
+    let again = run_board(&nats, "create sq --title Other --team squid").await.unwrap_err();
+    assert!(again.starts_with("a board sq exists already"), "{again}");
+    let set = run_board(&nats, "set sq --description 'the port to Solid'").await.unwrap();
+    assert_eq!(set, "board sq: Solid squid; team squid, owner alice");
+
+    // Tasks, each change asked of the keeper as alice.
+    let button = run_task(&nats, "create 'Port the button' --board sq -p 1 --assign dev-a --area ui").await.unwrap();
+    assert!(button.ends_with("[open] P1 dev-a: Port the button"), "{button}");
+    let button = created(&button);
+    let ship = created(&run_task(&nats, &format!("create 'Ship it' --board sq --blocked-by {button}")).await.unwrap());
+    let child = run_task(&nats, &format!("create 'Style it' --parent {button} --kind bug")).await.unwrap();
+    let child = created(&child);
+    assert_eq!(child, format!("{button}.1"));
+    let unknown = run_task(&nats, &format!("assign {ship} dev-z")).await.unwrap_err();
+    assert!(unknown.contains("no ant dev-z on the bus; correct it and ask again"), "{unknown}");
+
+    let ready = run_task(&nats, "ready").await.unwrap();
+    let ready: Vec<&str> = ready.lines().skip(1).map(|l| l.split(' ').next().unwrap()).collect();
+    assert_eq!(ready, [child.as_str()], "the parent waits for its child, its blocker for it");
+    let why = run_task(&nats, &format!("why {ship}")).await.unwrap();
+    assert_eq!(why, format!("{ship} is not ready:\n  {button} blocks it (open)"));
+    let why = run_task(&nats, &format!("why {button} --json")).await.unwrap();
+    let why: serde_json::Value = serde_json::from_str(&why).unwrap();
+    assert_eq!((why["ready"].as_bool(), why["reasons"][0]["reason"].as_str()), (Some(false), Some("open_child")));
+
+    assert!(run_task(&nats, &format!("assign {ship} @squid")).await.unwrap().ends_with("team squid: Ship it"));
+    assert!(run_task(&nats, &format!("assign {ship} --no-assignee")).await.unwrap().contains("unassigned"));
+    assert!(run_task(&nats, &format!("defer {child} 2h")).await.unwrap().contains("[deferred]"));
+    assert_eq!(run_task(&nats, "ready").await.unwrap(), "no ready tasks");
+    assert!(run_task(&nats, &format!("undefer {child}")).await.unwrap().contains("[open]"));
+    run_task(&nats, &format!("close {child} --reason styled")).await.unwrap();
+    let wrong = run_task(&nats, &format!("close {child} --reason again")).await.unwrap_err();
+    assert!(wrong.contains("reopen it first") && wrong.contains(&format!("`ants task show {child}`")), "{wrong}");
+    run_task(&nats, &format!("close {button} --failed --reason 'not needed'")).await.unwrap();
+    let ready = run_task(&nats, "ready --board sq --unassigned").await.unwrap();
+    assert!(ready.lines().nth(1).unwrap().starts_with(&format!("{ship} ")), "a failed blocker blocks nothing: {ready}");
+    assert!(run_task(&nats, &format!("reopen {button} --reason 'needed after all'")).await.unwrap().contains("[open]"));
+
+    let history = run_task(&nats, &format!("history {button}")).await.unwrap();
+    let changes: Vec<&str> = history.lines().map(|l| l.split(": ").nth(1).unwrap()).collect();
+    assert_eq!(changes, ["created", "closed failed", "reopened"], "{history}");
+    let shown = run_task(&nats, &format!("show {button} --json")).await.unwrap();
+    let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!((shown["task"]["state"].as_str(), shown["task"]["area"].as_str()), (Some("open"), Some("ui")));
+    let shown = run_task(&nats, &format!("show {button}")).await.unwrap();
+    assert!(shown.contains(&format!("  children: {child} (done)")), "{shown}");
+    let listed = run_task(&nats, "list").await.unwrap();
+    assert_eq!(listed.lines().count(), 3, "the header, the button and ship; the child is closed: {listed}");
+    assert_eq!(run_task(&nats, "list --all --json").await.unwrap().lines().count(), 3);
+    let done = run_task(&nats, "list --state done").await.unwrap();
+    assert!(done.lines().nth(1).unwrap().starts_with(&format!("{child} ")), "{done}");
+    assert_eq!(run_task(&nats, "list --assignee zelda").await.unwrap(), "no tasks");
+
+    let docs = run_task(&nats, "create 'Write the docs' --board sq --area docs --assign @squid").await.unwrap();
+    let docs = created(&docs);
+    let listed = run_board(&nats, "list").await.unwrap();
+    assert!(listed.lines().nth(1).unwrap().split_whitespace().eq(["sq", "Solid", "squid", "squid", "alice", "3", "2"]));
+    let shown = run_board(&nats, "show sq").await.unwrap();
+    assert!(shown.contains("  zelda ★ lead: idle\n  dev-a: idle; 1 ready assigned"), "{shown}");
+    assert!(
+        shown.contains(&format!("unassigned ready:\n  {docs}  P2  docs (team squid)  Write the docs\nstalled: none")),
+        "{shown}"
+    );
+    assert!(shown.ends_with("idle members: zelda, dev-a"), "{shown}");
+    let absent = run_board(&nats, "show xx").await.unwrap_err();
+    assert!(absent.starts_with("no board xx: `ants board list`"), "{absent}");
+
+    // An ant's credentials read the tasks and the boards, and change none.
+    let ant = server.creds_as(&p("dev-a"), Role::Ant);
+    let as_ant = Nats::new(&server.url, Some(&ant), None, None).unwrap();
+    assert!(run_task(&as_ant, "ready").await.unwrap().contains(&docs));
+    assert!(run_board(&as_ant, "show sq").await.unwrap().starts_with("board sq: Solid squid"));
+    let refused = run_task(&as_ant, &format!("close {ship} --reason mine")).await.unwrap_err();
+    assert!(refused.starts_with("changing tasks with `ants task` needs a human's credentials"), "{refused}");
+    let refused = run_board(&as_ant, "set sq --title Mine").await.unwrap_err();
+    assert!(refused.starts_with("writing a board needs a human's credentials"), "{refused}");
+    signer.abort();
+}
+
+#[tokio::test]
+async fn on_an_open_server_the_cli_keeps_the_task_log_itself() {
+    let Some(server) = ants_test_support::NatsServer::start() else { return };
+    let human = p("alice");
+    let nats = Nats::new(&server.url, None, None, Some(&human)).unwrap();
+    let js = nats.connect("test").await.unwrap().1;
+    identities(&js, &["dev-a"]).await;
+    crate::test_support::put_team(&js, "crew").await;
+    run_board(&nats, "create op --title Ops --team crew").await.unwrap();
+    let made = run_task(&nats, "create 'Rotate the keys' --board op --assign dev-a").await.unwrap();
+    let id = created(&made);
+    assert!(run_task(&nats, &format!("close {id} --reason rotated")).await.unwrap().contains("[done]"));
+}

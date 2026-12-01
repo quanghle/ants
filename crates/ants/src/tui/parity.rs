@@ -28,7 +28,6 @@ enum Chat {
     /// Why ants chat has none.
     Exempt(&'static str),
     /// A gap to close: the bd issue tracking it.
-    #[expect(dead_code, reason = "no gap is open now: drop this once a row names one")]
     Missing(&'static str),
 }
 
@@ -86,6 +85,21 @@ const CLI: &[(&str, Chat)] = &[
     ("team repair", Exempt("repairs a stored team directory breaking the rules, which ants chat cannot read to show")),
     ("team list", Shown("the nav's teams, as a forest, each with how many ants it holds")),
     ("team show", Shown("a team's view, which a team of the nav opens: its header and members tree")),
+    ("task create", Missing("ants-rb3tm.13")),
+    ("task show", Missing("ants-rb3tm.13")),
+    ("task list", Missing("ants-rb3tm.13")),
+    ("task ready", Missing("ants-rb3tm.13")),
+    ("task why", Missing("ants-rb3tm.13")),
+    ("task assign", Missing("ants-rb3tm.13")),
+    ("task defer", Missing("ants-rb3tm.13")),
+    ("task undefer", Missing("ants-rb3tm.13")),
+    ("task close", Missing("ants-rb3tm.13")),
+    ("task reopen", Missing("ants-rb3tm.13")),
+    ("task history", Missing("ants-rb3tm.13")),
+    ("board create", Missing("ants-rb3tm.13")),
+    ("board set", Missing("ants-rb3tm.13")),
+    ("board list", Missing("ants-rb3tm.13")),
+    ("board show", Missing("ants-rb3tm.13")),
     ("notes", Slash("notes")),
     ("react", Slash("react")),
     ("answer", Slash("answer")),

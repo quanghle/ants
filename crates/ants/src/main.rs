@@ -19,8 +19,9 @@ mod files;
 mod http;
 mod text;
 
-// Channels, teams and tool requests.
+// Channels, teams, tasks and tool requests.
 mod channel;
+mod tasks;
 mod teams;
 mod tools;
 

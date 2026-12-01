@@ -1,0 +1,241 @@
+//! Tests of tasks as humans run them: a board as `ants board show` prints it, who `WHO` names, the tasks' lines and
+//! tables, the refusals said as what to do (here); and `ants task` and `ants board` driven end to end on a server that
+//! enforces permissions (`commands`).
+
+mod commands;
+
+use ants_proto::{
+    Assignee, Attempt, Board, Branch, DepKind, Dependency, Humans, NotReady, Task, TaskDraft, TaskId, TaskKind,
+    TaskOutcome, TaskRefusal, TaskSet, TaskState, Team, TeamDirectory, UserId, Wait, WaitKind,
+};
+use chrono::{DateTime, TimeDelta, Utc};
+
+use super::board::BoardView;
+use super::*;
+
+fn p(id: &str) -> UserId {
+    id.parse().unwrap()
+}
+
+fn id(id: &str) -> TaskId {
+    id.parse().unwrap()
+}
+
+fn now() -> DateTime<Utc> {
+    "2026-12-01T12:00:00Z".parse().unwrap()
+}
+
+fn ago(minutes: i64) -> DateTime<Utc> {
+    now() - TimeDelta::minutes(minutes)
+}
+
+/// squid (lead zelda): zelda, dev-a, dev-b, team web; web (lead dev-c): dev-c.
+fn directory() -> TeamDirectory {
+    let mut directory = TeamDirectory::default();
+    let mut squid = Team::new(p("squid"), p("zelda"), p("alice"));
+    squid.members.extend([p("dev-a"), p("dev-b")]);
+    directory.create(squid, None).unwrap();
+    directory.create(Team::new(p("web"), p("dev-c"), p("alice")), Some(&p("squid"))).unwrap();
+    directory
+}
+
+fn board() -> Board {
+    Board {
+        prefix: "sq".parse().unwrap(),
+        title: "Solid squid".to_owned(),
+        description: None,
+        team: p("squid"),
+        owner: p("alice"),
+        created_by: p("alice"),
+        created_at: ago(600),
+    }
+}
+
+/// A task `sq-<base>` at priority `priority`, created `age` minutes ago.
+fn task(base: &str, title: &str, priority: u8, age: i64) -> Task {
+    TaskDraft::new(title, priority).task(id(&format!("sq-{base}")), &p("alice"), ago(age)).unwrap()
+}
+
+/// `task` assigned to `ant`, with a live attempt of it started `minutes` ago.
+fn started(mut task: Task, ant: &str, minutes: i64) -> Task {
+    task.assignee = Some(Assignee::Ant { ant: p(ant) });
+    task.state = TaskState::Active;
+    task.attempt = Some(Attempt {
+        fence: 7,
+        ant: p(ant),
+        thread: "t-1".parse().unwrap(),
+        machine: "mac".parse().unwrap(),
+        started_at: ago(minutes),
+        branch: None,
+        ended: None,
+    });
+    task.attempts = 1;
+    task
+}
+
+fn tasks() -> TaskSet {
+    let active = started(task("a", "Port the button", 2, 300), "dev-a", 12);
+    let mut waiting = started(task("b", "Port the field", 1, 300), "zelda", 90);
+    waiting.state = TaskState::Waiting;
+    waiting.wait = Some(Wait {
+        kind: WaitKind::PullRequest,
+        on: Some("https://forge/pr/7".to_owned()),
+        deadline: now() + TimeDelta::hours(3),
+        fence: 7,
+        set_at: ago(60),
+        fired: None,
+    });
+    waiting.attempt.as_mut().unwrap().branch = Some(Branch { name: "fields/port".to_owned(), unpushed: true });
+    let mut pool = task("c", "Style the menu", 1, 200);
+    pool.area = Some("ui".to_owned());
+    let mut teamed = task("i", "Write the docs", 3, 100);
+    teamed.assignee = Some(Assignee::Team { team: p("web") });
+    let mut assigned = task("d", "Fix the tab bar", 2, 100);
+    assigned.assignee = Some(Assignee::Ant { ant: p("dev-b") });
+    let mut stalled = task("e", "Review the split view", 2, 100);
+    stalled.assignee = Some(Assignee::Ant { ant: p("dev-c") });
+    stalled.state = TaskState::Stalled;
+    stalled.reason = Some("no declaration\ntwice".to_owned());
+    stalled.updated_at = ago(120);
+    let mut blocked = task("f", "Ship it", 0, 50);
+    blocked.deps.push(Dependency { kind: DepKind::Blocks, on: id("sq-a") });
+    let mut closed = task("g", "Done long ago", 2, 900);
+    closed.state = TaskState::Done;
+    let outsider = started(task("h", "Help out", 2, 30), "ext", 5);
+    let other_board = TaskDraft::new("Elsewhere", 0).task(id("ot-x"), &p("alice"), ago(10)).unwrap();
+    TaskSet::new([active, waiting, pool, teamed, assigned, stalled, blocked, closed, outsider, other_board])
+}
+
+#[test]
+fn a_board_shows_each_member_on_what_then_the_unheld_ready_the_stalled_and_the_idle() {
+    let view = BoardView::of(&board(), &tasks(), &directory(), now());
+    assert_eq!(view.lead, Some(p("zelda")));
+    let members: Vec<(&str, bool, usize)> =
+        view.members.iter().map(|m| (m.ant.as_str(), m.on_team, m.in_hand.len())).collect();
+    assert_eq!(
+        members,
+        [("zelda", true, 1), ("dev-a", true, 1), ("dev-b", true, 0), ("dev-c", true, 0), ("ext", false, 1)],
+        "the ants under the team, depth first, then an ant elsewhere holding a task of the board"
+    );
+    assert_eq!(view.idle, [p("dev-b"), p("dev-c")]);
+    let text = view.text(now());
+    let expected = [
+        "board sq: Solid squid",
+        "  team squid (lead zelda); owner alice",
+        "members:",
+        "  zelda ★ lead: sq-b waiting for 1h on pull_request https://forge/pr/7 (deadline in 3h00m) [fields/port not \
+         pushed]: Port the field",
+        "  dev-a: sq-a active for 12m: Port the button",
+        "  dev-b: idle; 1 ready assigned: sq-d",
+        "  dev-c: idle",
+        "  ext (not on team squid): sq-h active for 5m: Help out",
+        "unassigned ready:",
+        "  sq-c  P1  ui            Style the menu",
+        "  sq-i  P3  - (team web)  Write the docs",
+        "stalled:",
+        "  sq-e  P2  dev-c  for 2h: no declaration twice  Review the split view",
+        "idle members: dev-b, dev-c",
+    ];
+    assert_eq!(text.lines().collect::<Vec<_>>(), expected, "{text}");
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["members"][0]["in_hand"][0]["wait"]["kind"], "pull_request");
+    assert_eq!(json["unassigned"][0]["task"], "sq-c");
+}
+
+#[test]
+fn an_empty_board_of_a_team_with_no_ant_says_so() {
+    let mut directory = TeamDirectory::default();
+    directory.create(Team::unled(p("squid"), p("alice")), None).unwrap();
+    let text = BoardView::of(&board(), &TaskSet::default(), &directory, now()).text(now());
+    let expected = [
+        "board sq: Solid squid",
+        "  team squid (no lead); owner alice",
+        "members:",
+        "  none: team squid holds no ant",
+        "unassigned ready: none",
+        "stalled: none",
+        "idle members: none",
+    ];
+    assert_eq!(text.lines().collect::<Vec<_>>(), expected, "{text}");
+}
+
+#[test]
+fn a_name_is_a_team_a_human_or_an_ant_unless_its_kind_is_given() {
+    let humans = Humans::of([p("alice")]);
+    let resolve = |s: &str| s.parse::<Who>().unwrap().resolve(&directory(), &humans);
+    assert_eq!(resolve("@web"), Assignee::Team { team: p("web") });
+    assert_eq!(resolve("alice"), Assignee::Human { human: p("alice") });
+    assert_eq!(resolve("dev-a"), Assignee::Ant { ant: p("dev-a") });
+    assert_eq!(resolve("ant:web"), Assignee::Ant { ant: p("web") });
+    assert_eq!(resolve("human:bob"), Assignee::Human { human: p("bob") });
+    assert!("crew:web".parse::<Who>().unwrap_err().contains("ant:, team: or human:"));
+    assert_eq!(parse_kind("review"), Ok(TaskKind::Review));
+    assert!(parse_kind("chore").is_err());
+    assert_eq!(parse_state("stalled"), Ok(TaskState::Stalled));
+    assert!(parse_time("2h").unwrap() > Utc::now() + TimeDelta::minutes(119));
+    let christmas: DateTime<Utc> = "2026-12-24T08:00:00Z".parse().unwrap();
+    assert_eq!(parse_time("2026-12-24T08:00:00Z"), Ok(christmas));
+    assert!(parse_time("tomorrow").is_err());
+}
+
+#[test]
+fn tasks_print_with_their_state_as_a_reader_sees_it_and_why_they_are_not_ready() {
+    let set = tasks();
+    let get = |s: &str| set.get(&id(s)).unwrap();
+    let (ready, blocked, stalled) = (get("sq-c"), get("sq-f"), get("sq-e"));
+    let states = [ready, blocked, stalled].map(|t| status(&set, t, now()));
+    assert_eq!(states, ["ready", "blocked", "stalled"]);
+    let table = table(&set, [ready, blocked], now());
+    assert_eq!(
+        table.lines().collect::<Vec<_>>(),
+        [
+            "ID    P  STATE    ASSIGNEE  AREA  TITLE",
+            "sq-c  1  ready    -         ui    Style the menu",
+            "sq-f  0  blocked  -         -     Ship it"
+        ]
+    );
+    assert_eq!(line(stalled), "sq-e [stalled] P2 dev-c: Review the split view");
+    assert_eq!(why_lines(&set, ready, now()), ["sq-c is ready"]);
+    assert_eq!(why_lines(&set, blocked, now()), ["sq-f is not ready:", "  sq-a blocks it (active)"]);
+    let shown = show_lines(&set, blocked, 12, now());
+    assert_eq!(shown[..3], ["task sq-f: Ship it", "  state: blocked (record 12)", "  priority: 0"]);
+    assert!(shown.contains(&"  blocks: sq-a (active)".to_owned()), "{shown:?}");
+    assert_eq!(shown.last().unwrap(), "  sq-a blocks it (active)");
+    let waiting = show_lines(&set, get("sq-b"), 3, now());
+    assert!(waiting.iter().any(|l| l.starts_with("  wait: pull_request https://forge/pr/7, for 1h")), "{waiting:?}");
+    assert!(waiting.iter().any(|l| l.contains("branch fields/port (commits not pushed)")), "{waiting:?}");
+}
+
+#[test]
+fn every_refusal_and_a_silent_keeper_say_what_to_do() {
+    let task = id("sq-a");
+    let refusals = [
+        TaskRefusal::NoSuchTask { task: task.clone() },
+        TaskRefusal::NoSuchBoard { board: "sq".parse().unwrap() },
+        TaskRefusal::TaskExists { task: task.clone() },
+        TaskRefusal::NotAllowed { by: p("dev-a"), what: "assign sq-a".to_owned() },
+        TaskRefusal::WrongState { task: task.clone(), state: TaskState::Done, why: "closed".to_owned() },
+        TaskRefusal::Cycle { path: vec![task.clone(), id("sq-b"), task.clone()] },
+        TaskRefusal::LiveAttempt { task: task.clone(), fence: 3 },
+        TaskRefusal::NoLiveAttempt { task: task.clone() },
+        TaskRefusal::Stale { task: task.clone(), fence: 3, live: None },
+        TaskRefusal::NotReady { task: task.clone(), reasons: vec![NotReady::State { state: TaskState::Active }] },
+        TaskRefusal::NoLog,
+        TaskRefusal::Unreadable { key: "sq.a".to_owned(), why: "eof".to_owned() },
+        TaskRefusal::Unreadable { key: ants_proto::TEAM_DIRECTORY_KEY.to_owned(), why: "a cycle".to_owned() },
+        TaskRefusal::Busy { task: task.clone() },
+        TaskRefusal::Expired,
+        TaskRefusal::Invalid { why: "no ant dev-z on the bus".to_owned() },
+    ];
+    let fixes = ["`ants ", "ask again", "try again", "leave out", "a human, or the lead"];
+    for refused in &refusals {
+        let said = refusal(refused);
+        assert!(fixes.iter().any(|c| said.contains(c)), "{refused:?} says what to do: {said}");
+    }
+    assert!(refusal(&refusals[12]).contains("`ants team repair`"));
+    let refused = |answer| outcome(answer).unwrap_err().to_string();
+    assert!(refused(None).contains("`ants doctor`"));
+    assert!(refused(Some(TaskOutcome::Changed { task: task.clone() })).contains("`ants task show sq-a`"));
+    assert!(refused(Some(TaskOutcome::Refused { refusal: TaskRefusal::NoLog })).contains("`ants init`"));
+    assert_eq!(outcome(Some(TaskOutcome::Applied { task: task.clone(), last: 4 })).unwrap(), (task, 4));
+}

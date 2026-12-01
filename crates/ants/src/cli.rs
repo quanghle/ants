@@ -11,11 +11,11 @@ use futures::StreamExt as _;
 
 use crate::cmd::{
     ant::AntCommand, assistant::AssistantCommand, attachment::AttachmentCommand, auth::AuthCommand,
-    bridge::BridgeCommand, channel::ChannelCommand, dead::DeadCommand, doctor, enroll::EnrollCommand,
-    harness::HarnessCommand, hook::HookCommand, inbox, keys::KeysCommand, leaf::LeafCommand, login,
-    notify::NotifyCommand, remind::RemindCommand, renew, schedule::ScheduleCommand, send, setup, signer,
-    spend::SpendArgs, team::TeamCommand, thread::ThreadCommand, tools::ToolsCommand, trail::TrailCommand, web,
-    webhook::WebhookCommand,
+    board::BoardCommand, bridge::BridgeCommand, channel::ChannelCommand, dead::DeadCommand, doctor,
+    enroll::EnrollCommand, harness::HarnessCommand, hook::HookCommand, inbox, keys::KeysCommand, leaf::LeafCommand,
+    login, notify::NotifyCommand, remind::RemindCommand, renew, schedule::ScheduleCommand, send, setup, signer,
+    spend::SpendArgs, task::TaskCommand, team::TeamCommand, thread::ThreadCommand, tools::ToolsCommand,
+    trail::TrailCommand, web, webhook::WebhookCommand,
 };
 use crate::messages::{attachments, progress};
 use crate::release::update;
@@ -120,6 +120,15 @@ pub(crate) enum Command {
     /// @TEAM`). Each ant and each team is on one team at most, so teams form a forest.
     #[command(subcommand)]
     Team(TeamCommand),
+    /// Tasks: the work of a board, each assigned to an ant, a team, a human or none, changed through the keeper in
+    /// `ants signer` with a human's credentials. Which tasks are ready, and why the others are not, is read from the task
+    /// log, the same for every reader.
+    #[command(subcommand)]
+    Task(TaskCommand),
+    /// Boards: the tasks of one project under a prefix, each belonging to a team whose lead triages it, with a human
+    /// owner; `show` prints who is on what.
+    #[command(subcommand)]
+    Board(BoardCommand),
     /// Show the notes of a thread, or post TEXT to them as the CLI's human, which gives them a fresh turn budget.
     /// Thread notes are a passive board, one per thread: a post wakes nobody, and ants read the notes with
     /// read_notes. They are distinct from the execution plan an ant reports, which `ants watch <ant>` shows.
