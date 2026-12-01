@@ -62,6 +62,7 @@ fn every_domain_form_is_that_of_a_plain_right() {
         ("enroll approver", Permissions::for_enroll_approver()),
         ("reactions responder", Permissions::for_reactions_responder()),
         ("trail keeper", Permissions::for_trail_keeper()),
+        ("task keeper", Permissions::for_task_keeper()),
         ("device revoker", Permissions::for_device_revoker()),
         ("bootstrap", Permissions::for_bootstrap()),
         ("registrar", Permissions::for_registrar()),

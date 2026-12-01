@@ -1,0 +1,13 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "prefix": "sq",
+  "title": "solid-squid",
+  "description": "The Solid port of squid.",
+  "team": "backend",
+  "owner": "alice",
+  "created_by": "alice",
+  "created_at": "2025-01-01T12:00:00Z"
+}

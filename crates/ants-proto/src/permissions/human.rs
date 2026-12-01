@@ -3,11 +3,11 @@
 
 use super::{ack_subjects, kv_stream, ordered_consumer_subjects};
 use crate::{
-    ATTEMPTS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, DEVICES_BUCKET, HUMANS_BUCKET, IDENTITIES_BUCKET,
-    INTAKE_STREAM, LINKS_BUCKET, MACHINES_BUCKET, NOTIFY_BUCKET, OUTBOX_CONSUMER, OUTBOX_STREAM, OWNERS_BUCKET,
-    PRESENCE_BUCKET, REACTIONS_BUCKET, READ_BUCKET, SESSIONS_BUCKET, STREAM, TEAM_DIRECTORY_KEY, TEAMS_BUCKET,
-    THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, UserId, WEBHOOKS_BUCKET,
-    notify_consumer, subject,
+    ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, DEVICES_BUCKET, HUMANS_BUCKET,
+    IDENTITIES_BUCKET, INTAKE_STREAM, LINKS_BUCKET, MACHINES_BUCKET, NOTIFY_BUCKET, OUTBOX_CONSUMER, OUTBOX_STREAM,
+    OWNERS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET, READ_BUCKET, SESSIONS_BUCKET, STREAM, TASK_QUEUE_BUCKET,
+    TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET,
+    TRAIL_TIPS_BUCKET, TRAILS_BUCKET, UserId, WEBHOOKS_BUCKET, notify_consumer, subject,
 };
 #[cfg(doc)]
 use {
@@ -80,6 +80,25 @@ pub(super) fn team_rights(human: &UserId) -> [String; 4] {
         format!("$JS.API.STREAM.INFO.{teams}"),
         subject::kv(TEAMS_BUCKET, TEAM_DIRECTORY_KEY),
         subject::status_of(human),
+    ]
+}
+
+/// What a human's credentials need of the tasks: creating [`TASKS_BUCKET`], [`BOARDS_BUCKET`] and
+/// [`TASK_QUEUE_BUCKET`] and looking them up; putting the boards, by compare-and-set on each key; and asking the keeper
+/// in `ants signer` for a change of the tasks as a human ([`subject::taskadm_human`]). Every user reads the three by
+/// direct gets naming no subject, batched to list a board; no consumer, as a human's JWT has little room left. Only
+/// the keeper writes the task log and the queue.
+pub(super) fn task_rights(human: &UserId) -> [String; 8] {
+    let (tasks, boards, queue) = (kv_stream(TASKS_BUCKET), kv_stream(BOARDS_BUCKET), kv_stream(TASK_QUEUE_BUCKET));
+    [
+        format!("$JS.API.STREAM.CREATE.{tasks}"),
+        format!("$JS.API.STREAM.INFO.{tasks}"),
+        format!("$JS.API.STREAM.CREATE.{boards}"),
+        format!("$JS.API.STREAM.INFO.{boards}"),
+        format!("$JS.API.STREAM.CREATE.{queue}"),
+        format!("$JS.API.STREAM.INFO.{queue}"),
+        subject::kv(BOARDS_BUCKET, "*"),
+        subject::taskadm_human(human),
     ]
 }
 

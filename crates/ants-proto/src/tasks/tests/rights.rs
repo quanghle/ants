@@ -1,0 +1,114 @@
+//! Who may change a task: a human any; the lead of the board's team, or of a team above, any of the board's; an ant its
+//! own tasks, those it created and a request to another ant, which that ant releases only to the requester's lead;
+//! attempts only by their ant, a pool task by an ant under the pool's team.
+
+use super::*;
+
+fn human() -> Requester {
+    Requester::Human(p("alice"))
+}
+
+fn by(ant: &str) -> Requester {
+    Requester::Ant(p(ant))
+}
+
+fn allowed(result: Result<(), TaskRefusal>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(TaskRefusal::NotAllowed { .. }) => false,
+        Err(other) => panic!("refused otherwise: {other}"),
+    }
+}
+
+#[test]
+fn a_human_and_the_leads_above_the_board_s_team_change_any_of_its_tasks() {
+    let (board, directory) = (board(), forest());
+    let rights = Rights { board: &board, directory: &directory };
+    let task = task("sq-a", "dev-c", 1, 1, Some(ant("dev-d")));
+    let assign = TaskChange::Assigned { to: Some(Assignee::Team { team: p("web") }) };
+    for who in [human(), by("dev-a"), by("boss")] {
+        assert!(rights.manages(&who), "{who:?} manages the board");
+        assert!(allowed(rights.may_change(&who, &task, &assign)), "{who:?} assigns");
+        let draft = TaskDraft { assignee: Some(Assignee::Human { human: p("bob") }), ..TaskDraft::new("Decide", 0) };
+        assert!(allowed(rights.may_create(&who, &draft, None)));
+    }
+    assert!(!rights.manages(&by("dev-c")), "the lead of another team");
+    assert!(!rights.manages(&by("dev-b")), "a member");
+    assert!(!allowed(rights.may_change(&by("dev-b"), &task, &assign)));
+}
+
+#[test]
+fn an_ant_changes_its_own_tasks_and_those_it_created() {
+    let (board, directory) = (board(), forest());
+    let rights = Rights { board: &board, directory: &directory };
+    let note = TaskChange::Noted { note: "found the cause".into() };
+    let theirs = task("sq-a", "dev-c", 1, 1, Some(ant("dev-d")));
+    assert!(allowed(rights.may_change(&by("dev-d"), &theirs, &note)), "assigned to it");
+    assert!(allowed(rights.may_change(&by("dev-c"), &theirs, &note)), "created by it");
+    assert!(!allowed(rights.may_change(&by("dev-b"), &theirs, &note)), "neither");
+    let to_b = TaskChange::Assigned { to: Some(ant("dev-b")) };
+    assert!(allowed(rights.may_change(&by("dev-c"), &theirs, &to_b)), "its creator reassigns it to an ant");
+    assert!(!allowed(rights.may_change(&by("dev-d"), &theirs, &to_b)), "its assignee only releases it");
+    let to_team = TaskChange::Assigned { to: Some(Assignee::Team { team: p("web") }) };
+    assert!(!allowed(rights.may_change(&by("dev-c"), &theirs, &to_team)), "a team is the lead's to assign");
+    // Creating: unassigned, its own, or a request to another ant; a child only of a task it may change.
+    for assignee in [None, Some(ant("dev-c")), Some(ant("dev-b"))] {
+        let draft = TaskDraft { assignee, ..TaskDraft::new("Port", 2) };
+        assert!(allowed(rights.may_create(&by("dev-c"), &draft, None)));
+    }
+    let to_human = TaskDraft { assignee: Some(Assignee::Human { human: p("bob") }), ..TaskDraft::new("Decide", 2) };
+    assert!(!allowed(rights.may_create(&by("dev-c"), &to_human, None)));
+    let draft = TaskDraft::new("Part", 2);
+    assert!(allowed(rights.may_create(&by("dev-d"), &draft, Some(&theirs))));
+    assert!(!allowed(rights.may_create(&by("dev-b"), &draft, Some(&theirs))));
+}
+
+#[test]
+fn a_request_to_another_ant_is_released_only_back_to_the_requester_s_lead() {
+    let (board, directory) = (board(), forest());
+    let rights = Rights { board: &board, directory: &directory };
+    let request = task("sq-a", "dev-d", 1, 1, Some(ant("dev-b")));
+    assert_eq!(rights.release_target(&request, &p("dev-b")), Some(ant("dev-c")), "dev-d's lead");
+    let release = |to: Option<Assignee>| TaskChange::Released { reason: "not mine".into(), to };
+    assert!(allowed(rights.may_change(&by("dev-b"), &request, &release(Some(ant("dev-c"))))));
+    assert!(!allowed(rights.may_change(&by("dev-b"), &request, &release(None))));
+    assert!(!allowed(rights.may_change(&by("dev-b"), &request, &release(Some(ant("dev-d"))))));
+    assert!(allowed(rights.may_change(&by("dev-d"), &request, &release(None))), "its requester");
+    // From a lead's own request, or a human's, the release goes back to the board's pool.
+    let from_lead = task("sq-b", "dev-c", 1, 1, Some(ant("dev-b")));
+    assert_eq!(rights.release_target(&from_lead, &p("dev-b")), Some(ant("boss")), "the lead's own lead");
+    let from_human = task("sq-c", "alice", 1, 1, Some(ant("dev-b")));
+    assert_eq!(rights.release_target(&from_human, &p("dev-b")), None);
+    assert!(allowed(rights.may_change(&by("dev-b"), &from_human, &release(None))));
+}
+
+#[test]
+fn attempts_are_their_ant_s_and_a_pool_task_is_pulled_by_an_ant_under_its_team() {
+    let (board, directory) = (board(), forest());
+    let rights = Rights { board: &board, directory: &directory };
+    let start = |ant: &str| TaskChange::AttemptStarted { ant: p(ant), thread: thread(), machine: machine() };
+    let pool = task("sq-a", "alice", 1, 1, None);
+    assert!(allowed(rights.may_change(&by("dev-b"), &pool, &start("dev-b"))), "on the board's team");
+    assert!(!allowed(rights.may_change(&by("dev-c"), &pool, &start("dev-c"))), "on another team");
+    assert!(!allowed(rights.may_change(&by("dev-a"), &pool, &start("dev-b"))), "for another ant, even as its lead");
+    assert!(!allowed(rights.may_change(&human(), &pool, &start("dev-b"))), "a human starts nothing");
+    let web = task("sq-w", "alice", 1, 1, Some(Assignee::Team { team: p("web") }));
+    assert!(allowed(rights.may_change(&by("dev-d"), &web, &start("dev-d"))), "under the assigned team");
+    assert!(!allowed(rights.may_change(&by("dev-b"), &web, &start("dev-b"))));
+    let mine = task("sq-m", "alice", 1, 1, Some(ant("dev-c")));
+    assert!(allowed(rights.may_change(&by("dev-c"), &mine, &start("dev-c"))), "assigned, on whatever team");
+    assert!(!allowed(rights.may_change(&by("dev-b"), &mine, &start("dev-b"))));
+    let asked = task("sq-h", "alice", 1, 1, Some(Assignee::Human { human: p("bob") }));
+    assert!(!allowed(rights.may_change(&by("dev-b"), &asked, &start("dev-b"))));
+
+    let mut active = Task::apply(Some(&mine), &event("sq-m", "dev-c", 2, start("dev-c"))).unwrap();
+    active.attempt.as_mut().unwrap().fence = 9;
+    let branch = TaskChange::AttemptBranch { branch: Branch { name: "tabs".into(), unpushed: false } };
+    assert!(allowed(rights.may_change(&by("dev-c"), &active, &branch)));
+    assert!(!allowed(rights.may_change(&by("dev-a"), &active, &branch)), "not even the lead");
+    assert!(!allowed(rights.may_change(&human(), &active, &branch)));
+    assert!(allowed(rights.may_change(&by("dev-c"), &active, &TaskChange::AttemptLost)));
+    assert!(allowed(rights.may_change(&by("dev-a"), &active, &TaskChange::AttemptLost)), "the lead ends it as lost");
+    assert!(!allowed(rights.may_change(&by("dev-b"), &active, &TaskChange::AttemptLost)));
+    assert_eq!(rights.may_change(&by("dev-c"), &mine, &branch), Err(TaskRefusal::NoLiveAttempt { task: tid("sq-m") }));
+}

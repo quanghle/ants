@@ -1,0 +1,95 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "id": "sq-1rm.2",
+  "title": "Port the tab bar",
+  "body": "Port it from squid.",
+  "acceptance": "Its tests pass in Chromium and WebKit.",
+  "kind": "bug",
+  "priority": 1,
+  "area": "navigation",
+  "assignee": {
+    "kind": "ant",
+    "ant": "dev-a"
+  },
+  "deps": [
+    {
+      "kind": "blocks",
+      "on": "sq-1rm.1"
+    },
+    {
+      "kind": "parent_child",
+      "on": "sq-epic"
+    },
+    {
+      "kind": "discovered_from",
+      "on": "sq-x"
+    },
+    {
+      "kind": "related",
+      "on": "sq-y"
+    }
+  ],
+  "state": "waiting",
+  "defer_until": "2025-01-01T12:30:00Z",
+  "reason": "waits for review",
+  "threads": [
+    {
+      "assignee": {
+        "kind": "ant",
+        "ant": "dev-a"
+      },
+      "thread": "019a7d2c-0000-7000-8000-000000000001"
+    }
+  ],
+  "links": [
+    {
+      "kind": "branch",
+      "name": "nav/tab-bar"
+    },
+    {
+      "kind": "pull_request",
+      "url": "https://dev.quangle.net/udp/solid-squid/pulls/7",
+      "number": 7
+    },
+    {
+      "kind": "external",
+      "system": "bd",
+      "id": "solid-squid-zrno.93"
+    }
+  ],
+  "attempt": {
+    "fence": 12,
+    "ant": "dev-a",
+    "thread": "019a7d2c-0000-7000-8000-000000000001",
+    "machine": "studio",
+    "started_at": "2025-01-01T12:03:00Z",
+    "branch": {
+      "name": "nav/tab-bar",
+      "unpushed": true
+    },
+    "ended": {
+      "end": "stalled",
+      "at": "2025-01-01T12:09:00Z"
+    }
+  },
+  "attempts": 2,
+  "misses": 1,
+  "wait": {
+    "kind": "pull_request",
+    "on": "udp/solid-squid#7",
+    "deadline": "2025-01-01T12:50:00Z",
+    "fence": 12,
+    "set_at": "2025-01-01T12:05:00Z",
+    "fired": {
+      "outcome": "deadline",
+      "at": "2025-01-01T12:50:00Z"
+    }
+  },
+  "origin": "019a7d2c-0000-7000-8000-000000000002",
+  "created_by": "lead",
+  "created_at": "2025-01-01T12:01:00Z",
+  "updated_at": "2025-01-01T12:09:00Z"
+}

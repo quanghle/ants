@@ -47,6 +47,7 @@ mod sense;
 mod shared;
 mod status;
 pub mod subject;
+mod tasks;
 mod teams;
 #[cfg(test)]
 mod test_support;
@@ -168,6 +169,14 @@ pub use status::{
     DecidedBy, MAX_RUN_ERROR, MAX_TOOL_PATHS, PlanStep, RunEnd, State, StatusEvent, StatusUpdate, StepStage,
     TeamChange, TrailEnd,
 };
+pub use tasks::{
+    Assignee, Attempt, AttemptEnd, Board, BoardPrefix, Branch, DepKind, Dependency, DueReason, Ending, Link, MAX_CHILD,
+    MAX_PRIORITY, MAX_TASK_ACCEPTANCE, MAX_TASK_BODY, MAX_TASK_DEPS, MAX_TASK_DEPTH, MAX_TASK_FIELD, MAX_TASK_LINKS,
+    MAX_TASK_REASON, MAX_TASK_THREADS, MAX_TASK_TITLE, NotReady, Requester, Resolution, Rights, Task, TaskChange,
+    TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRecord, TaskRefusal, TaskReply,
+    TaskRequest, TaskSet, TaskState, TaskThread, Wait, WaitFiring, WaitKind, WaitOutcome, WaitSpec, due_order,
+    ready_order, task_due_key,
+};
 pub use teams::{
     TEAM_DIRECTORY_KEY, Team, TeamAdminOutcome, TeamAdminReply, TeamAdminRequest, TeamDirectory, TeamOp, TeamRefusal,
 };
@@ -283,6 +292,30 @@ pub const TEAMADM_WAIT: Duration = Duration::from_secs(10);
 pub const MAX_TEAM_OPS: usize = 32;
 /// Most characters a team's description ([`Team::description`]) has.
 pub const MAX_TEAM_DESCRIPTION: usize = 1000;
+/// KV bucket of the task log: one key per task ([`TaskId::key`]), each message a [`TaskRecord`], an event and the
+/// task as it left it, the last one the task's state. Every message of a key is kept, without expiry, and the stream
+/// denies deletes and purges. Only the keeper in `ants signer` writes it, by compare-and-set on the key's last message
+/// once it checked the change ([`TaskRequest`], [`Permissions::for_task_keeper`]): a task's key names neither its
+/// assignee nor its creator, so no subject could hold an ant to the tasks it may change. Every ant, assistant and
+/// human reads it, by direct gets naming no subject, past messages a stream relayed onto a key
+/// ([`Permissions::for_user`]).
+pub const TASKS_BUCKET: &str = "ants_tasks";
+/// KV bucket of the boards: one [`Board`] per board, keyed by its prefix. Humans write it by compare-and-set; every
+/// ant, assistant and human reads it, by direct gets naming no subject. It keeps every message of a key, as
+/// [`TASKS_BUCKET`] does, and entries never expire.
+pub const BOARDS_BUCKET: &str = "ants_boards";
+/// KV bucket of what is due to each holder, an ant, a team or a human: one [`TaskDue`] per task due, keyed by
+/// [`task_due_key`] (`<holder>.<task key>`), put and deleted by the keeper in `ants signer` alone. A daemon follows the
+/// keys of its ant and of the teams it is under by ordered consumers, so it has room for those of every daemon, as
+/// the other buckets every daemon watches; every ant, assistant and human reads it, by direct gets naming no subject.
+/// It keeps every message of a key, and entries never expire.
+pub const TASK_QUEUE_BUCKET: &str = "ants_task_queue";
+/// How long a [`TaskRequest`] stays valid after it is made.
+pub const TASKADM_TTL: Duration = Duration::from_secs(60);
+/// How often a requester repeats a [`TaskRequest`] while no answer arrives, and for how long in all. Requests are
+/// core NATS, so one sent while no keeper listens is lost.
+pub const TASKADM_REPEAT: Duration = Duration::from_secs(2);
+pub const TASKADM_WAIT: Duration = Duration::from_secs(10);
 /// KV bucket of the humans: one [`HumanEntry`] per human, keyed by its user id. Only humans write it; ants read
 /// it.
 pub const HUMANS_BUCKET: &str = "ants_humans";

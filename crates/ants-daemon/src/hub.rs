@@ -19,11 +19,11 @@ use std::fmt;
 use std::time::Duration;
 
 use ants_proto::{
-    ATTEMPTS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, COLONY_TTL, DEVICES_BUCKET, FILES_BUCKET,
-    FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET, INCARNATION_KEY, JsDomain, LINKS_BUCKET, MACHINES_BUCKET,
-    NOTIFY_BUCKET, OWNERS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET, READ_BUCKET, SESSIONS_BUCKET, STREAM,
-    TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET,
-    WEBHOOKS_BUCKET, subject,
+    ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, COLONY_TTL, DEVICES_BUCKET,
+    FILES_BUCKET, FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET, INCARNATION_KEY, JsDomain, LINKS_BUCKET,
+    MACHINES_BUCKET, NOTIFY_BUCKET, OWNERS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET, READ_BUCKET, SESSIONS_BUCKET,
+    STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET,
+    TRAIL_TIPS_BUCKET, TRAILS_BUCKET, WEBHOOKS_BUCKET, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::context::{
@@ -35,10 +35,10 @@ use async_nats::jetstream::{self, ErrorCode, kv, stream};
 use crate::records::direct_kv::DirectKv;
 
 pub use configs::{
-    MAX_CONSUMERS, chains_config, channels_config, colony_config, devices_config, files_config, humans_config,
-    identities_config, kept_config, machines_config, notify_config, owners_config, presence_config, reactions_config,
-    read_config, stored_inbox, stream_config, teams_config, threads_config, trail_ratings_config, trail_runs_config,
-    trail_tips_config, trails_config, webhooks_config,
+    MAX_CONSUMERS, boards_config, chains_config, channels_config, colony_config, devices_config, files_config,
+    humans_config, identities_config, kept_config, machines_config, notify_config, owners_config, presence_config,
+    reactions_config, read_config, stored_inbox, stream_config, task_queue_config, tasks_config, teams_config,
+    threads_config, trail_ratings_config, trail_runs_config, trail_tips_config, trails_config, webhooks_config,
 };
 
 /// A JetStream object `ants init` sets up.
@@ -68,13 +68,18 @@ pub enum Object {
     TrailTips,
     TrailRatings,
     Teams,
+    /// The task log ([`TASKS_BUCKET`]).
+    Tasks,
+    Boards,
+    /// What is due to each ant and pool ([`TASK_QUEUE_BUCKET`]).
+    TaskQueue,
     /// The attachments' store ([`FILES_BUCKET`]).
     Files,
 }
 
 impl Object {
     /// Every object, the stream first.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 27] = [
         Self::Stream,
         Self::Colony,
         Self::Sessions,
@@ -98,6 +103,9 @@ impl Object {
         Self::TrailTips,
         Self::TrailRatings,
         Self::Teams,
+        Self::Tasks,
+        Self::Boards,
+        Self::TaskQueue,
         Self::Files,
     ];
 
@@ -127,6 +135,9 @@ impl Object {
             Self::TrailTips => TRAIL_TIPS_BUCKET,
             Self::TrailRatings => TRAIL_RATINGS_BUCKET,
             Self::Teams => TEAMS_BUCKET,
+            Self::Tasks => TASKS_BUCKET,
+            Self::Boards => BOARDS_BUCKET,
+            Self::TaskQueue => TASK_QUEUE_BUCKET,
         })
     }
 
@@ -170,15 +181,18 @@ impl Object {
             Self::TrailTips => Spec::Stream(Box::new(trail_tips_config())),
             Self::TrailRatings => Spec::Stream(Box::new(trail_ratings_config())),
             Self::Teams => Spec::Stream(Box::new(teams_config())),
+            Self::Tasks => Spec::Stream(Box::new(tasks_config())),
+            Self::Boards => Spec::Stream(Box::new(boards_config())),
+            Self::TaskQueue => Spec::Stream(Box::new(task_queue_config())),
         }
     }
 
     /// Whether a bucket is watched by every daemon, channel manager or standby daemon, each watch an ordered consumer of
     /// its stream: the colony (each standby daemon's entry), the channels and the humans; or, the threads, read by
-    /// every ant's durable consumer of the done states ([`ants_proto::done_reader`]). Such a bucket needs room for
-    /// [`MAX_CONSUMERS`] too.
+    /// every ant's durable consumer of the done states ([`ants_proto::done_reader`]); or the task queue, which every
+    /// daemon follows for what is due to its ants. Such a bucket needs room for [`MAX_CONSUMERS`] too.
     pub fn watched(self) -> bool {
-        matches!(self, Self::Colony | Self::Channels | Self::Humans | Self::Threads)
+        matches!(self, Self::Colony | Self::Channels | Self::Humans | Self::Threads | Self::TaskQueue)
     }
 
     async fn check(self, js: &jetstream::Context) -> Option<Problem> {
@@ -502,6 +516,9 @@ mod tests {
             Object::TrailTips,
             Object::TrailRatings,
             Object::Teams,
+            Object::Tasks,
+            Object::Boards,
+            Object::TaskQueue,
             Object::Files,
         ];
         assert_eq!(problems(&check(&js, |_| true).await), left, "the rest is created");
@@ -519,6 +536,9 @@ mod tests {
                 Object::TrailTips,
                 Object::TrailRatings,
                 Object::Teams,
+                Object::Tasks,
+                Object::Boards,
+                Object::TaskQueue,
                 Object::Files
             ]
         );

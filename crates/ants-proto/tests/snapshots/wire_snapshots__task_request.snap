@@ -1,0 +1,21 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "id": "019a7d2e-0000-7000-8000-000000000001",
+  "by": "alice",
+  "human": true,
+  "op": {
+    "kind": "change",
+    "task": "sq-a",
+    "change": {
+      "op": "attempt_lost"
+    }
+  },
+  "fence": 12,
+  "last": 40,
+  "thread_id": "019a7d2c-0000-7000-8000-000000000001",
+  "requested_at": "2025-01-01T12:01:00Z",
+  "expires_at": "2025-01-01T12:02:00Z"
+}

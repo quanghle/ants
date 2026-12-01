@@ -5,13 +5,14 @@
 use super::{Permissions, kv_stream, ordered_consumer_subjects};
 #[cfg(doc)]
 use crate::{
-    AntRequest, MACHINES_BUCKET, ReactionsRequest, SaveTrailRequest, TeamAdminRequest, channel_manager_serving_key,
+    AntRequest, MACHINES_BUCKET, ReactionsRequest, SaveTrailRequest, TaskRequest, TeamAdminRequest,
+    channel_manager_serving_key,
 };
 use crate::{
-    CHANNELS_BUCKET, COLONY_BUCKET, DEVICES_BUCKET, ENROLL_INBOX, FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET,
-    INTAKE_STREAM, LINKS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET, STREAM, TEAM_DIRECTORY_KEY, TEAMS_BUCKET,
-    THREADS_BUCKET, TRAIL_RUNS_BUCKET, TRAILS_BUCKET, UserId, chan_consumer, done_reader, inbox_consumer, inbox_prefix,
-    subject,
+    BOARDS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, DEVICES_BUCKET, ENROLL_INBOX, FILES_STREAM, HUMANS_BUCKET,
+    IDENTITIES_BUCKET, INTAKE_STREAM, LINKS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET, STREAM, TASK_QUEUE_BUCKET,
+    TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RUNS_BUCKET, TRAILS_BUCKET, UserId,
+    chan_consumer, done_reader, inbox_consumer, inbox_prefix, subject,
 };
 
 impl Permissions {
@@ -148,6 +149,35 @@ impl Permissions {
                 subject::ALL_TEAMADM_REPLIES.to_owned(),
             ],
             subscribe: vec![subject::ALL_TEAMADM_REQUESTS.to_owned(), format!("{ENROLL_INBOX}.>")],
+        }
+    }
+
+    /// What `ants signer` also allows itself, on the machine holding the account key, to keep the task log for ants and
+    /// humans ([`TaskRequest`]): hearing every such request, an ant's ([`subject::ALL_TASKADM_REQUESTS`]) and a
+    /// human's ([`subject::ALL_HUMAN_TASKADM_REQUESTS`]); reading the task log, the boards, the queue, the team
+    /// directory and the ants' identity records by direct gets naming no subject, as every user does, and the humans'
+    /// entries by direct gets naming their key, to check who may make a change and that an assignee is an ant, a team
+    /// or a human; putting the records of the task log and the queue's entries, which only it does, once it checked
+    /// the change; and answering on the asker's own [`subject::taskadm_reply`]. The replies of its JetStream requests
+    /// come under [`ENROLL_INBOX`], as those of [`Permissions::for_enroll_approver`], with which it is issued.
+    pub fn for_task_keeper() -> Self {
+        Self {
+            publish: vec![
+                format!("$JS.API.DIRECT.GET.{}", kv_stream(TASKS_BUCKET)),
+                format!("$JS.API.DIRECT.GET.{}", kv_stream(BOARDS_BUCKET)),
+                format!("$JS.API.DIRECT.GET.{}", kv_stream(TASK_QUEUE_BUCKET)),
+                format!("$JS.API.DIRECT.GET.{}", kv_stream(TEAMS_BUCKET)),
+                format!("$JS.API.DIRECT.GET.{}", kv_stream(IDENTITIES_BUCKET)),
+                subject::kv_get(HUMANS_BUCKET, "*"),
+                subject::kv_all(TASKS_BUCKET),
+                subject::kv_all(TASK_QUEUE_BUCKET),
+                subject::ALL_TASKADM_REPLIES.to_owned(),
+            ],
+            subscribe: vec![
+                subject::ALL_TASKADM_REQUESTS.to_owned(),
+                subject::ALL_HUMAN_TASKADM_REQUESTS.to_owned(),
+                format!("{ENROLL_INBOX}.>"),
+            ],
         }
     }
 

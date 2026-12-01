@@ -1,0 +1,34 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+[
+  {
+    "request_id": "019a7d2e-0000-7000-8000-000000000001",
+    "by": "alice",
+    "outcome": {
+      "outcome": "applied",
+      "task": "sq-1rm.3",
+      "last": 41
+    }
+  },
+  {
+    "request_id": "019a7d2e-0000-7000-8000-000000000001",
+    "by": "alice",
+    "outcome": {
+      "outcome": "changed",
+      "task": "sq-a"
+    }
+  },
+  {
+    "request_id": "019a7d2e-0000-7000-8000-000000000001",
+    "by": "alice",
+    "outcome": {
+      "outcome": "refused",
+      "refusal": {
+        "refusal": "busy",
+        "task": "sq-a"
+      }
+    }
+  }
+]
