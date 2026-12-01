@@ -213,12 +213,12 @@ impl Inbox<'_> {
         // The harness answered an earlier attempt, whose reply a later step failed to make or record.
         if let Some(given) = self.marks.answered.given(envelope).await {
             tracing::info!(%thread, "sending the answer the harness gave an earlier attempt");
-            return Box::pin(self.send_given(h, read, given, true)).await;
+            return crate::sync::boxed(|| self.send_given(h, read, given, true)).await;
         }
         // Answered with no reply, so it spends no turn.
         let own = self.replies_to_own(incoming, read.as_ref());
         let spent = self.turns_spent(incoming, read.as_ref(), &humans);
-        if self.out_of_turns(h, spent && !own).await? {
+        if crate::sync::boxed(|| self.out_of_turns(h, spent && !own)).await? {
             return Ok(());
         }
         self.settle_origin(incoming).await?;
@@ -227,7 +227,7 @@ impl Inbox<'_> {
             self.marks.attempts.start(seq, envelope).await?;
         }
         if let Some(why) = self.unheld_review(incoming) {
-            return Box::pin(self.decline_review(h, read, &why)).await;
+            return crate::sync::boxed(|| self.decline_review(h, read, &why)).await;
         }
 
         tracing::info!(%thread, from = %envelope.from, cut_off, own, "prompting");
@@ -241,8 +241,10 @@ impl Inbox<'_> {
         let _narrowed = self.narrow_turn(envelope, joining);
         let _turn = self.mcp.filter(|_| !joining).map(|mcp| begin_turn(mcp, incoming, msg, seq));
         let _asking = self.approvals.filter(|_| !joining).map(|approvals| approvals.begin(envelope));
-        let text = self.prompt_for(incoming, read.as_ref(), &humans, cut_off, own.then_some(spent)).await;
-        let (text, _checkouts) = self.review_checkouts(incoming, msg, joining, text).await;
+        let text =
+            crate::sync::boxed(|| self.prompt_for(incoming, read.as_ref(), &humans, cut_off, own.then_some(spent)))
+                .await;
+        let (text, _checkouts) = crate::sync::boxed(|| self.review_checkouts(incoming, msg, joining, text)).await;
         // The answer of a prompt a message joined is sent while the turn of the one it started with lasts.
         let mut _answering = None;
         let (ran, mentions_notice) = if joining {
@@ -254,10 +256,10 @@ impl Inbox<'_> {
         } else {
             let flush =
                 tokio::time::interval_at(tokio::time::Instant::now() + status::FLUSH_EVERY, status::FLUSH_EVERY);
-            let ran = Box::pin(self.run_prompt(h, text, flush)).await;
-            let (ran, notice) = Box::pin(self.one_recipient(h, own, ran)).await;
+            let ran = crate::sync::boxed(|| self.run_prompt(h, text, flush)).await;
+            let (ran, notice) = crate::sync::boxed(|| self.one_recipient(h, own, ran)).await;
             if !ran.joined.is_empty() {
-                return Box::pin(self.hand_on(h, own, ran, cut_off)).await;
+                return crate::sync::boxed(|| self.hand_on(h, own, ran, cut_off)).await;
             }
             (ran, notice)
         };
@@ -279,7 +281,7 @@ impl Inbox<'_> {
         };
         self.count_prompt().await;
         let fallback_notice = self.served_by(fallback);
-        self.record_ended(envelope, spend, &mut reached, &mut measured).await;
+        crate::sync::boxed(|| self.record_ended(envelope, spend, &mut reached, &mut measured)).await;
 
         // A human's cancel is no limit: the reply tells of it, and nothing is escalated for it.
         let cut = reply.cut.is_some() && !cut_by_cancel;
@@ -290,7 +292,8 @@ impl Inbox<'_> {
         self.attempts.send(crate::tasks::attempts::Event::TurnEnded { thread: thread.clone(), end });
         let limit_notice =
             limit.as_ref().map(|l| format!("[ants] {l}{}", if cut { "; the prompt was cancelled." } else { "." }));
-        let [branch_notice, publish_notice] = self.branch_notices(envelope, msg, cancelled_by.is_some()).await;
+        let [branch_notice, publish_notice] =
+            crate::sync::boxed(|| self.branch_notices(envelope, msg, cancelled_by.is_some())).await;
         let cancel_notice = cancelled_by.map(|cancel| cancel.notice(self.ant));
         let notice = [fallback_notice, limit_notice, cancel_notice, branch_notice, publish_notice, mentions_notice];
         let notice = notice.into_iter().flatten().collect::<Vec<_>>().join("\n");
@@ -301,7 +304,7 @@ impl Inbox<'_> {
         let files = self.mcp.and_then(|mcp| mcp.take_reply_files(thread));
         let files = files.map(|(dir, paths)| GivenFiles { dir, paths, stored: None });
         let given = Given { text, limit, unanswered, tokens: measured.tokens, title, files };
-        Box::pin(self.send_given(h, read, given, false)).await
+        crate::sync::boxed(|| self.send_given(h, read, given, false)).await
     }
 
     /// Answer `incoming` with `given`, the answer its harness gave, `kept` on the machine by an earlier attempt or not:
@@ -318,7 +321,7 @@ impl Inbox<'_> {
     ) -> Result<()> {
         let envelope = &incoming.envelope;
         let files = given.files.clone();
-        let reply = match Box::pin(self.reply_of(h, read, &mut given)).await {
+        let reply = match crate::sync::boxed(|| self.reply_of(h, read, &mut given)).await {
             Ok(reply) => reply,
             Err(e) => {
                 if (!kept || given.files != files)
@@ -371,7 +374,7 @@ impl Inbox<'_> {
             return Ok(None);
         }
         let Some(mut reply) =
-            Box::pin(self.reply_for(h, read, (text, title), &mut given.files, limit.as_ref())).await?
+            crate::sync::boxed(|| self.reply_for(h, read, (text, title), &mut given.files, limit.as_ref())).await?
         else {
             return Ok(None);
         };

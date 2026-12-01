@@ -209,6 +209,7 @@ impl Bus {
     }
 
     /// Where a launch's sessions hand the turns they run of their own, sent as dev-a on their thread.
+    #[cfg(unix)]
     fn own_turns_sink(&self) -> crate::harness::OwnTurns {
         let owners = crate::records::owners::Owners::new(self.js.clone());
         let outbox = crate::mcp::jetstream_outbox(self.js.clone());

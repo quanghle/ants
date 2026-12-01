@@ -215,7 +215,7 @@ impl Inbox<'_> {
                 () = std::future::ready(()), if junk_waits => waits.start(self, Wait::Hub),
                 () = &mut waits.stalling => {
                     // The hub is tried again: so are the burials of the messages never to be answered held for it.
-                    Box::pin(self.bury_held_junk()).await;
+                    crate::sync::boxed(|| self.bury_held_junk()).await;
                     ready = Ready::All;
                 }
                 Ok(()) = paused.changed() => ready = Ready::All,
@@ -238,7 +238,7 @@ impl Inbox<'_> {
                     None => break,
                     Some(Err(e)) => tracing::warn!(error = %e, "inbox stream"),
                     Some(Ok(msg)) => {
-                        let taken = Box::pin(self.take_in(msg, &mut channels, &mut threads)).await;
+                        let taken = crate::sync::boxed(|| self.take_in(msg, &mut channels, &mut threads)).await;
                         let Some(thread) = taken else { continue };
                         ready = Ready::Thread(thread);
                     }
@@ -317,8 +317,11 @@ impl Inbox<'_> {
         channels: &mut Channels,
         threads: &mut HashMap<ThreadId, Thread>,
     ) -> Option<ThreadId> {
-        let incoming =
-            if is_post(&msg) { self.admit_post(&msg, channels).await } else { Box::pin(self.admit(&msg)).await };
+        let incoming = if is_post(&msg) {
+            self.admit_post(&msg, channels).await
+        } else {
+            crate::sync::boxed(|| self.admit(&msg)).await
+        };
         let incoming = incoming?;
         let thread = incoming.envelope.thread_id.clone();
         let t = threads.entry(thread.clone()).or_default();

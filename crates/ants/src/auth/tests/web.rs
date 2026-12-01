@@ -292,15 +292,16 @@ async fn read(client: &ants_client::client::Client, window: Window) -> Vec<(u64,
 }
 
 /// The memories of `dev_a`, which `client` asks of the daemon serving it, here answered with the ant's own credentials
-/// (`d_client`) as its daemon does, on the ant's reply subject.
+/// (`d_js`) as its daemon does, on the ant's reply subject.
 async fn the_ant_s_memories_are_read(
     client: &ants_client::client::Client,
-    d_client: &async_nats::Client,
+    d_js: &async_nats::jetstream::Context,
     dev_a: &UserId,
     alice: &UserId,
 ) {
+    let d_client = d_js.client();
     let mut asked = d_client.subscribe(subject::memories(dev_a)).await.unwrap();
-    d_client.flush().await.unwrap();
+    subscribed(d_js, dev_a).await;
     let shown = ants_proto::MemoriesShown {
         core: ants_proto::CoreMemories { whoami: Some("a tester".into()), ..Default::default() },
         ..Default::default()
@@ -420,7 +421,7 @@ async fn the_client_s_reads_and_writes_pass(server: &Server, domain: Option<&JsD
     assert!(entry.stored_at > chrono::Utc::now() - chrono::Duration::hours(1), "{}", entry.stored_at);
 
     Box::pin(the_teams_pass(&client, &h_js, domain)).await;
-    the_ant_s_memories_are_read(&client, &d_client, &dev_a, &alice).await;
+    the_ant_s_memories_are_read(&client, &d_js, &dev_a, &alice).await;
 
     // The server answers a connection in order: the refusal of this publish is the first it sent, so it refused
     // nothing the client did.

@@ -40,8 +40,7 @@ async fn threads_run_concurrently_up_to_the_cap() {
     let (t1, t2) = (thread(1), thread(2));
     let (a, b) = (pool.prompt(&t1, "hold a"), pool.prompt(&t2, "hold b"));
     let release = async {
-        settle().await;
-        assert_eq!(log.locked().starts, 2, "both threads started before either finished");
+        started(&log, 2, "both threads started before either finished").await;
         gate.add_permits(2);
     };
     let (a, b, ()) = tokio::join!(a, b, release);
@@ -58,7 +57,7 @@ async fn a_busy_harness_is_never_stopped() {
     let (t1, t2) = (thread(1), thread(2));
     let busy = pool.prompt(&t1, "hold a");
     let others = async {
-        settle().await;
+        started(&log, 1, "the busy thread's harness started").await;
         assert_eq!(pool.evict_idle(Instant::now() + IDLE * 2), 0, "idle eviction skips a busy harness");
         let waiting = pool.prompt(&t2, "b");
         let release = async {

@@ -160,7 +160,7 @@ pub async fn status_written(home: &Path) {
 }
 
 /// Whether the writer of the status in `home` has taken the latest kept there to write, none newer waiting.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn taken(home: &Path) -> bool {
     writes().get(&Home::new(home).status()).is_some_and(|keeping| !keeping.unwritten)
 }

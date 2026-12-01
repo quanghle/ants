@@ -31,6 +31,15 @@ fn thread(n: u8) -> ThreadId {
     format!("t{n}").parse().unwrap()
 }
 
+/// Wait until `n` harnesses started. They start on blocking-pool threads, which a loaded machine can leave unscheduled
+/// past any number of yields of [`settle`].
+async fn started(log: &Mutex<fake::Log>, n: usize, what: &str) {
+    ants_test_support::eventually_every(Duration::from_millis(5), Duration::from_secs(30), what, async || {
+        log.locked().starts == n
+    })
+    .await;
+}
+
 /// Let spawned harness tasks run until they block.
 async fn settle() {
     for _ in 0..50 {

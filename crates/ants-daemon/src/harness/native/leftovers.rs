@@ -250,6 +250,13 @@ pub(crate) fn runs(pid: i32, start: u64) -> bool {
     }
 }
 
+/// Whether process `pid` ended: it is gone, or a zombie its parent has not reaped yet, as dash leaves a background
+/// job until it next waits for a command.
+#[cfg(all(test, unix))]
+pub(crate) fn ended(pid: i32) -> bool {
+    unix::os::process(pid).is_none()
+}
+
 /// `command` cut to its first [`COMMAND_HEAD`] characters.
 #[cfg(any(unix, windows))]
 fn head(mut command: String) -> String {

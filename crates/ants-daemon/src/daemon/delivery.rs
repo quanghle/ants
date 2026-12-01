@@ -220,7 +220,7 @@ impl Inbox<'_> {
         Ok(Some(match reply {
             Reply::Message(mut message) => {
                 if let Some(mcp) = self.mcp {
-                    message.trail_spent = Box::pin(mcp.trail_spent(envelope, &message)).await;
+                    message.trail_spent = crate::sync::boxed(|| mcp.trail_spent(envelope, &message)).await;
                 }
                 let (attachments, left_out) = self.reply_files(thread, files, |id| message.attachment_handle(id)).await;
                 let text = with_left_out(message.text, left_out);
@@ -228,7 +228,7 @@ impl Inbox<'_> {
             }
             Reply::Post(post) => {
                 let entry = incoming.post.as_ref().and_then(|posted| posted.triage.as_ref());
-                let post = Box::pin(self.through_teams(*post, entry)).await;
+                let post = crate::sync::boxed(|| self.through_teams(*post, entry)).await;
                 let (attachments, left_out) = self.reply_files(thread, files, |id| post.attachment_handle(id)).await;
                 let text = with_left_out(post.text, left_out);
                 Reply::Post(Box::new(ChannelPost { title, text, attachments, ..post }))
