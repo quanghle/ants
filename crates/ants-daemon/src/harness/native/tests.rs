@@ -135,11 +135,12 @@ pub(super) async fn written_pid(dir: &Path, file: &str) -> rustix::process::Pid 
     rustix::process::Pid::from_raw(pid.unwrap()).unwrap()
 }
 
-/// Wait for process `pid` to be gone, within the grace period of what a session left running and a second.
+/// Wait for process `pid` to end ([`leftovers::ended`]), within the grace period of what a session left running and a
+/// second.
 pub(super) async fn gone(pid: rustix::process::Pid, what: &str) {
     let limit = leftovers::GRACE + Duration::from_secs(1);
     ants_test_support::eventually_every(Duration::from_millis(20), limit, what, async || {
-        rustix::process::test_kill_process(pid).is_err()
+        leftovers::ended(pid.as_raw_nonzero().get())
     })
     .await;
 }

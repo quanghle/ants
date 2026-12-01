@@ -32,3 +32,10 @@ impl<T: ?Sized> RwLockExt<T> for RwLock<T> {
         self.write().unwrap_or_else(PoisonError::into_inner)
     }
 }
+
+/// The future `make` makes, boxed. Made here, in a stack frame of its own, rather than where it is awaited: a debug
+/// build keeps room for every future an async fn makes in that fn's frame for as long as the fn is polled, so a large
+/// one made inline makes every poll of its caller's chain deeper.
+pub(crate) fn boxed<'a, F: Future + 'a>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}

@@ -69,7 +69,7 @@ impl Inbox<'_> {
     /// Returns its thread, and how handling ended.
     pub(super) async fn handle(&self, incoming: Incoming, msg: jetstream::Message) -> (ThreadId, Handled) {
         let seq = msg.info().map(|info| info.stream_sequence);
-        let handled = Box::pin(self.handle_delivery(incoming, msg)).await;
+        let handled = crate::sync::boxed(|| self.handle_delivery(incoming, msg)).await;
         if let (Ok(seq), Handled::Done) = (seq, &handled.1) {
             self.holds.uncounted.forget(seq);
         }
@@ -89,15 +89,15 @@ impl Inbox<'_> {
                 return (thread, Handled::Done);
             }
         };
-        self.thread_origin(&mut incoming, seq).await;
-        self.sender_claims(&mut incoming, seq).await;
-        self.owner_landed(&incoming, &msg).await;
-        match self.settled_before(Handling { incoming: &incoming, msg: &msg, seq }).await {
+        crate::sync::boxed(|| self.thread_origin(&mut incoming, seq)).await;
+        crate::sync::boxed(|| self.sender_claims(&mut incoming, seq)).await;
+        crate::sync::boxed(|| self.owner_landed(&incoming, &msg)).await;
+        match crate::sync::boxed(|| self.settled_before(Handling { incoming: &incoming, msg: &msg, seq })).await {
             Ok(true) => return (thread, Handled::Done),
             Ok(false) => {}
             Err(e) => return self.stall(&arrived, msg, &e).await,
         }
-        if self.late_taken(Handling { incoming: &incoming, msg: &msg, seq }).await {
+        if crate::sync::boxed(|| self.late_taken(Handling { incoming: &incoming, msg: &msg, seq })).await {
             return (thread, Handled::Done);
         }
         let envelope = &incoming.envelope;
@@ -105,9 +105,9 @@ impl Inbox<'_> {
         let (counted, delivered) = self.holds.uncounted.standing(seq, delivered);
         let attempt = Attempt::of(counted.max(delivered - (MAX_DELIVER - MAX_ATTEMPTS)), MAX_ATTEMPTS);
         // Taken up before anything is done for it, unless a human withdrew it first (`ants withdraw`).
-        let result = match self.take_up(envelope).await {
+        let result = match crate::sync::boxed(|| self.take_up(envelope)).await {
             Ok(Some(withdrawal)) => self.withdrawn(Handling { incoming: &incoming, msg: &msg, seq }, &withdrawal).await,
-            Ok(None) => Box::pin(self.take(&mut incoming, &msg, seq, attempt)).await,
+            Ok(None) => crate::sync::boxed(|| self.take(&mut incoming, &msg, seq, attempt)).await,
             Err(e) => Err(e),
         };
         let Err(e) = result else {
@@ -276,17 +276,17 @@ impl Inbox<'_> {
             }
             return Ok(());
         }
-        let arrival = self.arrived(incoming).await?;
+        let arrival = crate::sync::boxed(|| self.arrived(incoming)).await?;
         let h = Handling { incoming, msg, seq };
         match arrival {
             Arrival::Prompt => {
                 self.thread_started(incoming).await;
-                Box::pin(self.answer(h, marker)).await?;
+                crate::sync::boxed(|| self.answer(h, marker)).await?;
             }
             Arrival::Quiet => self.done(msg, seq).await?,
             Arrival::DeclineReview => match marker {
                 Some(Marker::Replied(reply)) => self.deliver(h, &reply).await?,
-                _ => Box::pin(self.decline_review(h, None, "a sage is reviewed by no one")).await?,
+                _ => crate::sync::boxed(|| self.decline_review(h, None, "a sage is reviewed by no one")).await?,
             },
         }
         self.marks.attempts.finish(&incoming.envelope).await;
@@ -489,7 +489,7 @@ impl Inbox<'_> {
     async fn narrow(&self, incoming: &mut Incoming, sender: Role) -> Result<()> {
         let envelope = &mut incoming.envelope;
         if envelope.rating_of.is_some()
-            && !matches!(&self.trails, Some(trails) if Box::pin(trails.invites(envelope)).await)
+            && !matches!(&self.trails, Some(trails) if crate::sync::boxed(|| trails.invites(envelope)).await)
         {
             envelope.rating_of = None;
         }

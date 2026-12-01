@@ -19,7 +19,6 @@ async fn memories(items: &dyn Items) -> Vec<ants_sense::memory::Memory> {
     found
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn the_memory_files_and_bd_memories_are_imported_once_with_the_scope_of_where_they_lie() {
     let root = ants_test_support::scratch_dir("sense-imports").canonicalize().unwrap();

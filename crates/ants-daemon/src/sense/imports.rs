@@ -50,7 +50,7 @@ impl HarnessMemories {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn new(globs: &[&str], workdir: &Path, home: &Path, bd: (&Path, Option<&str>)) -> Self {
         let env = MemoriesEnv { home: home.to_owned(), bd: bd.0.into(), bd_db: None };
         Self {
@@ -122,5 +122,6 @@ fn source(file: MemoryFile, from: &HarnessMemories, shared: &Scope) -> Source {
     Source { from: Imported::File { path }, scope, text: file.text }
 }
 
-#[cfg(test)]
+// Its test fakes bd with a shell script.
+#[cfg(all(test, unix))]
 mod tests;

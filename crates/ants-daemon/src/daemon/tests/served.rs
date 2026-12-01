@@ -154,8 +154,7 @@ async fn a_harness_asking_an_ant_mid_prompt_gets_its_reply_through_the_daemon() 
     client.flush().await.unwrap();
 
     let (stop, restarts, providers) = (Stop::default(), Restarts::default(), crate::provider::Providers::default());
-    let daemon = run_until(config, &stop, &restarts, &providers);
-    tokio::pin!(daemon);
+    let mut daemon = crate::sync::boxed(|| run_until(config, &stop, &restarts, &providers));
     let stream = bus::open_stream(&js, &dev_a).await.unwrap();
     let talk = async {
         // Until the daemon reads its inbox.
@@ -228,8 +227,7 @@ async fn an_ant_started_while_the_stream_is_full_is_served_once_consumers_are_fr
     let mut replies = client.subscribe(subject::inbox_of(&ants_test_support::human())).await.unwrap();
     client.flush().await.unwrap();
     let (stop, restarts, providers) = (Stop::default(), Restarts::default(), crate::provider::Providers::default());
-    let daemon = run_until(config, &stop, &restarts, &providers);
-    tokio::pin!(daemon);
+    let mut daemon = crate::sync::boxed(|| run_until(config, &stop, &restarts, &providers));
     let message = Envelope::new(ants_test_support::human(), dev_a.clone(), "hello");
     let talk = async {
         tokio::time::sleep(RETRY_FIRST.saturating_mul(2)).await;
@@ -248,7 +246,7 @@ async fn an_ant_started_while_the_stream_is_full_is_served_once_consumers_are_fr
     };
     let answer = tokio::select! {
         served = &mut daemon => panic!("the daemon stopped: {served:?}"),
-        talked = timeout(WAIT, talk) => talked.expect("the ant answers once consumers are freed"),
+        talked = timeout(WAIT, Box::pin(talk)) => talked.expect("the ant answers once consumers are freed"),
     };
     assert_eq!(answer.thread_id, message.thread_id);
     assert!(answer.text.ends_with("echo: hello"), "{}", answer.text);
@@ -273,8 +271,7 @@ async fn a_daemon_stopped_while_its_ant_waits_to_be_served_leaves_the_colony() {
     let [config] = <[Config; 1]>::try_from(configs(&server.url, fake.name(), server.dir(), &["dev-a"]))
         .unwrap_or_else(|_| panic!("one ant"));
     let (stop, restarts, providers) = (Stop::default(), Restarts::default(), crate::provider::Providers::default());
-    let daemon = run_until(config, &stop, &restarts, &providers);
-    tokio::pin!(daemon);
+    let mut daemon = crate::sync::boxed(|| run_until(config, &stop, &restarts, &providers));
     let listed = async {
         loop {
             if colony_entry(&js, &dev_a).await.is_some_and(|e| e.unserved.is_some()) {

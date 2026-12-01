@@ -4,6 +4,7 @@
 //! harness from the pool.
 
 use std::fmt::Display;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ants_proto::{BuiltinAnt, Envelope, Role, TIMELINE_EVERY, UserId, subject};
@@ -35,6 +36,7 @@ use crate::publish::Publisher;
 use crate::secrets::redact::Redactor;
 use crate::stream::notes::NotesStore;
 use crate::stream::reading::Reading;
+use crate::sync::boxed;
 use crate::trail::Trails;
 use crate::worktrees::Branch;
 use crate::{bus, colony};
@@ -160,7 +162,7 @@ pub async fn run_until(config: Config, stop: &Stop, restarts: &Restarts, provide
     loop {
         let started = tokio::time::Instant::now();
         let mut connected = None;
-        match Box::pin(serve(&config, stop, restarts, providers, &mut connected)).await {
+        match boxed(|| serve(&config, stop, restarts, providers, &mut connected)).await {
             Ok(Served::Stopped) => return Ok(()),
             Ok(Served::HandedOver) => tracing::info!("another daemon serves the ant; waiting for it to stop"),
             Ok(Served::Moved) => tracing::info!("the ant moved to another bus; waiting for `ants ant unseal`"),
@@ -258,28 +260,27 @@ async fn serve(
     let allow = Allowlist::parse(&config.policy.allow).context(Misconfigured("the ant's `allow` rules"))?;
     // A mark left by an earlier retirement the ant was served again after, which a provider taking no events keeps.
     let retired_before = events::retirement(&config.storage.home).await;
-    let Some((client, js)) = connect(&config.connection, &config.ant, stop).await? else {
+    let Some((client, js)) = boxed(|| connect(&config.connection, &config.ant, stop)).await? else {
         tracing::info!("stopped before connecting");
         return Ok(Served::Stopped);
     };
     *connected = Some(js.clone());
-    if !unsealed(config, &js, stop).await {
+    if !boxed(|| unsealed(config, &js, stop)).await {
         return Ok(Served::Stopped);
     }
     let (metrics, workload) = (crate::monitoring::metrics::ant(&config.ant), workload(config));
     let _connected = metrics.connected(client.clone(), workload.clone());
-    let Some((entry, claimed)) = take_turn(config, &js, stop).await? else {
+    let Some((entry, claimed)) = boxed(|| take_turn(config, &js, stop)).await? else {
         return Ok(Served::Stopped);
     };
     let account = || crate::people::humans::account(config.connection.creds.as_deref());
     let humans = Registry::new(config.policy.human.clone()).verifying_grants(account());
     let _watching = humans.watch(js.clone(), crate::people::humans::RETRY);
     let shared = Bus { config, client: &client, js: &js, humans: &humans, providers };
-    let (services, launch) = services(shared, allow, &entry.machine).await?;
+    let (services, launch) = boxed(|| services(shared, allow, &entry.machine)).await?;
     let Services { redactor, reading, sessions_kv, lifecycle, .. } = &services;
-    let stream = bus::open_stream(&js, &config.ant).await?;
-    let threads =
-        std::sync::Arc::new(Threads::new(js.clone(), config.ant.clone(), sessions_kv.clone()).reading(*reading));
+    let stream = boxed(|| bus::open_stream(&js, &config.ant)).await?;
+    let threads = Arc::new(Threads::new(js.clone(), config.ant.clone(), sessions_kv.clone()).reading(*reading));
     let turn_budget = services.escalator.turn_budget();
     let poster = delivery::thread_poster(js.clone(), threads.clone(), humans.clone(), turn_budget, redactor.clone());
     services.mcp.with_thread_posts(poster);
@@ -288,19 +289,19 @@ async fn serve(
     let (outbox, attempts_kv) = (services.outbox.clone(), services.attempts_kv.clone());
     let waking = wake::serve(providers, &config.ant, &js, outbox, sessions.clone(), attempts_kv.clone()).await;
     let marks = delivery_marks(attempts_kv, &config.ant, &config.storage.home).await;
-    let pool = harness_pool(config, launch, sessions, &workload).await.with_lifecycle(lifecycle.clone());
+    let pool = boxed(|| harness_pool(config, launch, sessions, &workload)).await.with_lifecycle(lifecycle.clone());
     if let Some(worktrees) = pool.shared_worktrees() {
         services.mcp.with_worktrees(worktrees);
     }
     let publisher = publisher(config, &js, redactor, &pool).await;
-    let (messages, channels, window) = inbox_messages(&js, &stream, config).await?;
+    let (messages, channels, window) = boxed(|| inbox_messages(&js, &stream, config)).await?;
     let provider = services.provider(providers.sense_of(&config.provider));
     // Read before entering the colony: whether another daemon served the ant, holding its attempts.
-    let before = Box::pin(crate::tasks::attempts::lost::Before::read(&js, &entry)).await;
-    let registration = {
-        let open = config.connection.creds.is_none();
-        enter_colony(&js, &config.connection.nats_url, entry.clone(), claimed, &workload, provider.sense, open).await?
-    };
+    let before = boxed(|| crate::tasks::attempts::lost::Before::read(&js, &entry)).await;
+    let open = config.connection.creds.is_none();
+    let enter =
+        || enter_colony(&js, &config.connection.nats_url, entry.clone(), claimed, &workload, provider.sense, open);
+    let registration = boxed(enter).await?;
     let inbox = Inbox {
         client: &client,
         js: &js,
@@ -333,7 +334,7 @@ async fn serve(
             ..holds::Holds::default()
         },
         provider,
-        trails: trails(shared, &services).await,
+        trails: boxed(|| trails(shared, &services)).await,
         teams: crate::teams::open(&js, config.connection.js_domain.as_ref()).await.ok(),
         tasks: services.tasks.as_ref().map(|tasks| tasks.stores.clone()),
         attempts: services.tasks.as_ref().map_or_else(Default::default, |tasks| tasks.events.clone()),
@@ -350,10 +351,11 @@ async fn serve(
         tasks,
         before: &before,
     };
-    let served = Box::pin(serve_inbox(&inbox, messages, channels, beside)).await?;
+    let served = boxed(|| serve_inbox(&inbox, messages, channels, beside)).await?;
     end_runs_if_retired(&served, config, inbox.trails.as_ref(), retired_before).await;
     forget_if_retired(&served, config, &js, retired_before).await;
-    wind_down(&served, registration, pool, lifecycle.as_ref(), growth(config, provider.identity, providers)).await;
+    boxed(|| wind_down(&served, registration, pool, lifecycle.as_ref(), growth(config, provider.identity, providers)))
+        .await;
     Ok(served)
 }
 
@@ -583,20 +585,20 @@ where
     let waits = attempts.as_ref().map(|attempts| waits(inbox, config, attempts, entries_read));
     let leads = tasks.map(|tasks| leads(inbox, config, tasks, wakes));
     tokio::select! {
-        () = inbox.serve(messages, channels, config.pooling.idle_timeout, stop_or_hand_over) => {}
-        () = inbox.escalator.deadlines() => {}
-        () = inbox.pool.prune_worktrees_every(PRUNE_WORKTREES_EVERY, async |kept| {
+        () = boxed(|| inbox.serve(messages, channels, config.pooling.idle_timeout, stop_or_hand_over)) => {}
+        () = boxed(|| inbox.escalator.deadlines()) => {}
+        () = boxed(|| inbox.pool.prune_worktrees_every(PRUNE_WORKTREES_EVERY, async |kept| {
             tell_kept_branches(inbox.js, inbox.threads, inbox.humans, &config.ant, kept).await;
-        }) => {}
-        () = inbox.hear_cancels() => {}
+        })) => {}
+        () = boxed(|| inbox.hear_cancels()) => {}
         () = inbox.hear_restarts() => {}
-        () = inbox.hear_clones() => {}
+        () = boxed(|| inbox.hear_clones()) => {}
         () = inbox.hear_mcp() => {}
-        () = inbox.conduct_trails() => {}
+        () = boxed(|| inbox.conduct_trails()) => {}
         () = memories.hear() => {}
         () = or_pending(inbox.provider.sense.map(|sense| sense.publish(&config.ant, inbox.workload))) => {}
         () = crate::secrets::creds::recheck(config.connection.creds.as_deref()) => {}
-        () = storage.watch(crate::monitoring::storage::CHECK_EVERY) => {}
+        () = boxed(|| storage.watch(crate::monitoring::storage::CHECK_EVERY)) => {}
         () = tell_unserved(inbox.js, inbox.humans, &mut unserved) => {}
         () = events::done::hear(inbox.js, inbox.ant, inbox.provider.lifecycle, async |thread| {
             inbox.pool.has_session(thread).await

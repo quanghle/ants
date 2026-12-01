@@ -89,9 +89,11 @@ impl ConnectTo<Client> for Acp {
 }
 
 /// The JSON-RPC lines of a harness's stdio, its `turns` followed, and those of its `own`, if it reports them, the
-/// prompts held for them written as its output is read ([`own_turns::next`]). The end of its output waits, up to
-/// [`SETTLE_LIMIT`], until `settling` tells that its exit, if it exited, was told: a harness failing at its start then
-/// fails its connection with why, before the client sees only its output closed.
+/// prompts held for them written as its output is read ([`own_turns::next`]). The end of its output, and a write to its
+/// input failing, wait, up to [`SETTLE_LIMIT`], until `settling` tells that its exit, if it exited, was told: a harness
+/// failing at its start then fails its connection with why, before the client sees only its output closed. A write
+/// fails so when the harness exited before the client's first line reached it, and its exit is told later, as on a
+/// loaded Linux machine.
 fn lines(
     stdin: ChildStdin,
     stdout: ChildStdout,
@@ -103,7 +105,8 @@ fn lines(
     impl futures::Stream<Item = io::Result<String>> + Send + 'static,
 > {
     let stdin = Stdin(Arc::new(tokio::sync::Mutex::new(stdin)));
-    let state = (BufReader::new(stdout).lines(), turns.clone(), own.clone(), None, stdin.clone(), settling);
+    let settling = futures::FutureExt::shared(settling);
+    let state = (BufReader::new(stdout).lines(), turns.clone(), own.clone(), None, stdin.clone(), settling.clone());
     let incoming = futures::stream::unfold(state, |(mut lines, turns, own, mut writing, stdin, settling)| async move {
         let line = match own_turns::next(own.as_deref(), &mut lines, &mut writing, &stdin, &turns).await.transpose() {
             Some(Ok(line)) => Ok(turns.received(line).await),
@@ -115,15 +118,19 @@ fn lines(
         };
         Some((line, (lines, turns, own, writing, stdin, settling)))
     });
-    let outgoing = futures::sink::unfold((stdin, turns, own), |(stdin, turns, own), line: String| async move {
+    let state = (stdin, turns, own, settling);
+    let outgoing = futures::sink::unfold(state, |(stdin, turns, own, settling), line: String| async move {
         let sent = own.as_ref().map_or(Sent::Harness, |own| own.sent(&line));
         if sent != Sent::Later {
             turns.sent(&line);
         }
-        if sent == Sent::Harness {
-            stdin.write(line).await?;
+        if sent == Sent::Harness
+            && let Err(e) = stdin.write(line).await
+        {
+            let _ = tokio::time::timeout(SETTLE_LIMIT, settling).await;
+            return Err(e);
         }
-        Ok::<_, io::Error>((stdin, turns, own))
+        Ok::<_, io::Error>((stdin, turns, own, settling))
     });
     Lines::new(Box::pin(outgoing), Box::pin(incoming))
 }
@@ -285,8 +292,8 @@ mod tests {
     use rustix::process::{Pid, Signal, kill_process, test_kill_process};
     use serde_json::Value;
 
-    use super::super::leftovers::{GRACE, TAG};
-    use super::super::tests::{define, launch};
+    use super::super::leftovers::TAG;
+    use super::super::tests::{define, gone, launch};
     use super::super::{Cli, Process, Protocol};
     use super::Turns;
     use crate::harness::{ModelSettings, Readiness, handshake};
@@ -320,17 +327,6 @@ mod tests {
         })
         .await;
         Killed(Pid::from_raw(pid.unwrap()).unwrap())
-    }
-
-    /// Wait for process `pid` to be gone, within the grace period of what a harness left running and a second.
-    async fn gone(pid: Pid, what: &str) {
-        ants_test_support::eventually_every(
-            Duration::from_millis(20),
-            GRACE + Duration::from_secs(1),
-            what,
-            async || test_kill_process(pid).is_err(),
-        )
-        .await;
     }
 
     #[tokio::test]
