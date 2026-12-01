@@ -2,11 +2,16 @@
 //! each key's last message and of the whole stream's, the keys whose last record cannot be read, and the requests the
 //! log holds records for. It catches up on what the log stored since ([`View::catch_up`]) before each decision, so a
 //! change is decided, and appended expecting [`View::upto`], on every task as the log holds it.
+//!
+//! The log keeps every record, so the view starts from the last record of each key alone, every one as of one stream
+//! sequence, and the records of the requests a repeat may still name, read from when they were stored
+//! ([`View::start`]); it catches up from that sequence on.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use ants_client::requests::Position;
 use ants_client::tasks::{KeyMessage, read_record};
-use ants_proto::{TASKADM_TTL, Task, TaskId, TaskRefusal, TaskSet, UserId, Uuid};
+use ants_proto::{TASKADM_TTL, Task, TaskId, TaskRecord, TaskRefusal, TaskSet, UserId, Uuid};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
@@ -14,6 +19,9 @@ use crate::records::direct_kv::{DirectKv, Entry};
 
 /// How long the record of a request is remembered for a repeat of it: twice as long as a request lives.
 const REMEMBERED: std::time::Duration = TASKADM_TTL.saturating_mul(2);
+/// How far apart the clocks of a keeper and of the server may be: the view starts with the records stored this much
+/// before [`REMEMBERED`] too, which [`View::forget`] forgets by the keeper's clock.
+const SKEW: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The record the log holds for a request: the task it changed, at which stream sequence, for whom.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,13 +50,19 @@ pub(super) struct View {
     requests: HashMap<Uuid, Stored>,
     /// The requests in [`View::requests`], oldest first, by when their records were made.
     recent: VecDeque<(DateTime<Utc>, Uuid)>,
+    /// Whether the view took the log once ([`View::start`]).
+    started: bool,
 }
 
 impl View {
-    /// Take every message the log stored after [`View::upto`]: the tasks it changed.
+    /// Take every message the log stored after [`View::upto`]: the tasks it changed. The first time, start the view
+    /// from the log as it stands ([`View::start`]).
     pub async fn catch_up(&mut self, tasks: &DirectKv) -> Result<Vec<Moved>> {
-        let entries = tasks.entries_after(">", self.upto).await?;
         let mut moved = Vec::new();
+        if !self.started {
+            moved = self.start(tasks).await?;
+        }
+        let entries = tasks.entries_after(">", self.upto).await?;
         for entry in entries {
             self.upto = self.upto.max(entry.seq());
             if let Entry::Put { seq, key, value } = entry {
@@ -59,8 +73,66 @@ impl View {
         Ok(moved)
     }
 
-    /// Take `message`, a message of the log, as its key's last.
+    /// Start the view from the log as it stands, without reading every record it keeps: the last record of each key,
+    /// every one as of one stream sequence, which [`View::upto`] becomes ([`DirectKv::lasts`]), and the requests
+    /// named by the records stored up to it in the last [`REMEMBERED`], read from when they were stored. The tasks
+    /// taken.
+    pub async fn start(&mut self, tasks: &DirectKv) -> Result<Vec<Moved>> {
+        let since = Utc::now() - chrono::TimeDelta::from_std(REMEMBERED + SKEW).expect("a short duration");
+        self.start_since(tasks, since).await
+    }
+
+    /// [`View::start`], reading the records stored from `since` on for the requests they name.
+    pub(super) async fn start_since(&mut self, tasks: &DirectKv, since: DateTime<Utc>) -> Result<Vec<Moved>> {
+        let now = Utc::now();
+        let lasts = tasks.lasts(">").await?;
+        let mut moved = Vec::new();
+        for message in &lasts.messages {
+            moved.extend(self.take_task(message));
+        }
+        self.upto = lasts.upto;
+        // A task whose last record cannot be read stays as its last record that can, as when every record is taken.
+        let unreadable: Vec<String> = self.unreadable.keys().cloned().collect();
+        for key in unreadable {
+            let mut earlier = tasks.entries_after(&key, 0).await?.into_iter().filter_map(|entry| match entry {
+                Entry::Put { seq, key, value } if seq <= self.upto => read_record(&KeyMessage { seq, key, value }).ok(),
+                _ => None,
+            });
+            if let Some(record) = earlier.next_back() {
+                moved.push(self.take_task_of(record));
+            }
+        }
+        for entry in tasks.entries_from(">", Position::since(since)).await? {
+            // What was stored after the last records were read is taken by catching up.
+            if entry.seq() > self.upto {
+                break;
+            }
+            if let Entry::Put { seq, key, value } = entry
+                && let Ok(record) = read_record(&KeyMessage { seq, key, value })
+            {
+                self.remember(&record, seq);
+            }
+        }
+        self.forget(now);
+        self.started = true;
+        Ok(moved)
+    }
+
+    /// Take `message`, a message of the log, as its key's last, remembering the request its record names.
     fn take(&mut self, message: &KeyMessage) -> Option<Moved> {
+        let record = self.take_record(message)?;
+        self.remember(&record, message.seq);
+        Some(self.take_task_of(record))
+    }
+
+    /// [`View::take`], leaving the request its record names to be remembered otherwise.
+    fn take_task(&mut self, message: &KeyMessage) -> Option<Moved> {
+        let record = self.take_record(message)?;
+        Some(self.take_task_of(record))
+    }
+
+    /// The record of `message`, taken as its key's last message: None, the key unreadable, when it cannot be read.
+    fn take_record(&mut self, message: &KeyMessage) -> Option<TaskRecord> {
         self.last.insert(message.key.clone(), message.seq);
         let record = match read_record(message) {
             Ok(record) => record,
@@ -75,14 +147,23 @@ impl View {
             }
         };
         self.unreadable.remove(&message.key);
+        Some(record)
+    }
+
+    /// Take the task of `record` as its record holds it.
+    fn take_task_of(&mut self, record: TaskRecord) -> Moved {
+        let task = record.task.id.clone();
+        let parents_before = self.set.insert(record.task).map_or_default(|old| old.parents());
+        Moved { task, parents_before }
+    }
+
+    /// Remember the request `record`, stored at `seq`, names, for a repeat of it.
+    fn remember(&mut self, record: &TaskRecord, seq: u64) {
         if let Some(request) = record.event.request {
-            let stored = Stored { by: record.event.by.clone(), task: record.task.id.clone(), seq: message.seq };
+            let stored = Stored { by: record.event.by.clone(), task: record.task.id.clone(), seq };
             self.requests.insert(request, stored);
             self.recent.push_back((record.event.at, request));
         }
-        let task = record.task.id.clone();
-        let parents_before = self.set.insert(record.task).map_or_default(|old| old.parents());
-        Some(Moved { task, parents_before })
     }
 
     /// Forget the requests whose records are older than [`REMEMBERED`] at `now`: a repeat of them is expired.
@@ -148,3 +229,6 @@ impl View {
         touched
     }
 }
+
+#[cfg(test)]
+mod tests;

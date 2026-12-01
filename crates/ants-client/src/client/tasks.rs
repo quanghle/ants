@@ -10,6 +10,7 @@ use ants_proto::{
 
 use super::Client;
 use crate::error::Error;
+use crate::lasts::{self, LastGot, Lasts};
 use crate::requests::{self, Got, Position, REQUEST_WAIT};
 use crate::tasks::{self, BoardTasks, KeyMessage, TaskHistory};
 use crate::transport::{Message, TransportError};
@@ -59,9 +60,10 @@ impl Client {
         tasks::history_of(id, messages).map_err(|e| Error::invalid(WHAT, e))
     }
 
-    /// The tasks of board `board`, each as its last record holds it.
+    /// The tasks of board `board`, each as its last record holds it, read as the last message of each key
+    /// ([`crate::lasts`]).
     pub async fn board_tasks(&self, board: &BoardPrefix) -> Result<BoardTasks, Error> {
-        let messages = self.messages("reading the board's tasks", TASKS_BUCKET, &format!("{board}.>")).await?;
+        let messages = self.lasts("reading the board's tasks", TASKS_BUCKET, &format!("{board}.>")).await?;
         Ok(tasks::board_tasks_of(messages))
     }
 
@@ -75,6 +77,67 @@ impl Client {
     pub async fn due(&self, holder: &UserId) -> Result<Vec<TaskDue>, Error> {
         let filter = format!("{holder}.>");
         Ok(tasks::due_of(self.messages("reading what is due", TASK_QUEUE_BUCKET, &filter).await?))
+    }
+
+    /// The last message its writer put under each key of `bucket` matching `filter`, every one as of one stream
+    /// sequence, by batched direct gets of each key's last message ([`Lasts`]), the keys listed from the stream's info
+    /// first when more match than one get may. A key whose last message a stream relayed reads as the last its writer
+    /// put before, from the key's earlier messages.
+    async fn lasts(&self, what: &str, bucket: &str, filter: &str) -> Result<Vec<KeyMessage>, Error> {
+        let reply = format!("{}.{}", ants_proto::inbox_prefix(&self.session.human), Uuid::now_v7().simple());
+        let mut answers = self.subscribe(what, reply.clone()).await?;
+        let (stream, prefix) = (subject::kv_stream(bucket), subject::kv(bucket, ""));
+        let mut read = Lasts::new(subject::kv(bucket, filter));
+        let (mut messages, mut relayed) = (Vec::new(), Vec::new());
+        while let Some(get) = read.message(self.domain(), &stream, reply.clone()) {
+            self.transport.publish(get).await.map_err(|e| Error::transport(what, e))?;
+            loop {
+                let answer = answers.next(Some(REQUEST_WAIT)).await.map_err(|e| Error::transport(what, e))?;
+                match read.take(answer)? {
+                    LastGot::Stored(stored) => {
+                        let Some(key) = stored.subject.strip_prefix(&prefix) else { continue };
+                        let value = (!requests::kv_deleted(&stored)).then_some(stored.payload.clone());
+                        messages.push(KeyMessage { seq: stored.seq, key: key.to_owned(), value });
+                    }
+                    LastGot::Relayed { subject, .. } => {
+                        relayed.extend(subject.strip_prefix(&prefix).map(str::to_owned));
+                    }
+                    LastGot::Ended => break,
+                    LastGot::TooMany => {
+                        let (subjects, upto) = self.subjects(what, &stream, &subject::kv(bucket, filter)).await?;
+                        read.listed(subjects, upto);
+                        break;
+                    }
+                }
+            }
+        }
+        let upto = read.upto().unwrap_or(u64::MAX);
+        for key in relayed {
+            let mut earlier =
+                self.messages(what, bucket, &key).await?.into_iter().filter(|m| m.key == key && m.seq <= upto);
+            messages.extend(earlier.next_back());
+        }
+        messages.sort_by_key(|m| m.seq);
+        Ok(messages)
+    }
+
+    /// The subjects of `stream` matching `filter` that hold a message, from the stream's info, with the stream's last
+    /// sequence they were listed at.
+    async fn subjects(&self, what: &str, stream: &str, filter: &str) -> Result<(Vec<String>, u64), Error> {
+        let (mut subjects, mut upto) = (Vec::new(), None);
+        loop {
+            let answer =
+                self.request(what, lasts::subjects_info(self.domain(), stream, filter, subjects.len())).await?;
+            let page = lasts::subjects_listed(what, &answer)?;
+            let total = page.total;
+            upto = upto.or(Some(page.state.last_seq));
+            let listed = page.subjects();
+            let more = !listed.is_empty();
+            subjects.extend(listed);
+            if !more || subjects.len() >= total {
+                return Ok((subjects, upto.unwrap_or_default()));
+            }
+        }
     }
 
     /// Every message its writer put under the keys of `bucket` matching `filter`, oldest first, past those a stream

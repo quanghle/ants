@@ -2,9 +2,10 @@
 //! asks to start, park and close an attempt, and the keeper in `ants signer`, with the signer's own credentials,
 //! checks and appends each change, reading the team directory, the identities and the humans' entries, writes and
 //! deletes the queue's entries, and answers each on its requester's inbox; the ant and the human read the tasks and
-//! the queue with their own; and the dispatcher of an ant, on the ant's credentials, watches its queue and its team's,
-//! starts the attempt of a task a human assigns it and of a pool task of its area, by the signer's keeper, and wakes
-//! the ant in its inbox on each attempt's thread.
+//! the queue with their own, a board of more tasks than one direct get of last messages may name among them, from the
+//! keys the log's stream info lists, as the keeper starts its view; and the dispatcher of an ant, on the ant's
+//! credentials, watches its queue and its team's, starts the attempt of a task a human assigns it and of a pool task
+//! of its area, by the signer's keeper, and wakes the ant in its inbox on each attempt's thread.
 
 use ants_daemon::pause::Pause;
 use ants_daemon::pool::SessionStore;
@@ -226,4 +227,88 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
         () = steps => {}
     }
     serving.abort();
+}
+
+/// What `client` received so far, in messages.
+fn received(client: &Client) -> u64 {
+    client.statistics().in_messages.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[tokio::test]
+async fn a_board_of_more_tasks_than_one_get_may_is_read_by_its_last_records_under_every_reader_s_credentials() {
+    let Some(server) = Server::start() else { return };
+    let (human, dev_a) = (ants_test_support::human(), p("dev-a"));
+    let (h_client, h_js) = server.connect(&human).await;
+    let (a_client, a_js) = server.connect(&dev_a).await;
+    with_board(&h_js, &human, (&a_js, &dev_a), Team::new(p("backend"), dev_a.clone(), human.clone())).await;
+    let approver =
+        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
+            .await
+            .unwrap();
+
+    // Two records of each of more tasks than one get of last messages may name, stored with the signer's credentials,
+    // which alone write the log.
+    let tasks = ants_client::lasts::MULTI_LAST_MAX + 30;
+    let by_human = Requester::Human(human.clone());
+    let mut acks = Vec::new();
+    let mut last_request = None;
+    for round in 0..2 {
+        for n in 0..tasks {
+            let id = TaskId::new(&"sq".parse().unwrap(), &format!("t{n:05}")).unwrap();
+            let request =
+                TaskRequest::new(&by_human, TaskOp::Change { task: id.clone(), change: TaskChange::Undeferred });
+            let change = match round {
+                0 => TaskChange::Created { draft: TaskDraft::new(format!("task {n}"), 2) },
+                _ => TaskChange::Prioritized { priority: 1 },
+            };
+            let event = ants_proto::TaskEvent {
+                task: id.clone(),
+                by: human.clone(),
+                at: chrono::Utc::now(),
+                fence: None,
+                request: Some(request.id),
+                change,
+            };
+            let before = (round > 0).then(|| {
+                ants_proto::Task::apply(
+                    None,
+                    &ants_proto::TaskEvent {
+                        change: TaskChange::Created { draft: TaskDraft::new(format!("task {n}"), 2) },
+                        ..event.clone()
+                    },
+                )
+                .unwrap()
+            });
+            let task = ants_proto::Task::apply(before.as_ref(), &event).unwrap();
+            let payload = serde_json::to_vec(&ants_proto::TaskRecord { event, task }).unwrap();
+            let subject = ants_proto::subject::kv(ants_proto::TASKS_BUCKET, id.key());
+            acks.push(approver.hub().publish(subject, payload.into()).await.unwrap());
+            last_request = Some((request, id));
+        }
+    }
+    for ack in acks {
+        ack.await.unwrap();
+    }
+
+    // The ant and the human list the board from one record of each task: the keys are listed from the log's info.
+    for (client, js) in [(&a_client, &a_js), (&h_client, &h_js)] {
+        let stores = Stores::open(js, None).await.unwrap();
+        let before = received(client);
+        let read = stores.board_tasks(&"sq".parse().unwrap()).await.unwrap();
+        let messages = received(client) - before;
+        assert_eq!(read.tasks.len(), tasks);
+        assert!(read.tasks.iter().all(|t| t.task.priority == 1), "each task as its last record holds it");
+        assert!(messages <= tasks as u64 + 10, "{messages} messages read for {tasks} tasks of 2 records");
+    }
+
+    // The keeper, with the signer's credentials, starts its view the same way, and answers a repeat of a request a
+    // record of the second share names from it.
+    let keeper = keeper::Keeper::open(approver.hub(), None).await.unwrap();
+    let (request, id) = last_request.unwrap();
+    let before = received(&approver.client);
+    let outcome = keeper.answer(&request).await.unwrap();
+    assert!(matches!(&outcome, TaskOutcome::Applied { task, .. } if *task == id), "{outcome:?}");
+    let messages = received(&approver.client) - before;
+    // One record of each task, then every record, all of them stored in the last minutes, for the requests they name.
+    assert!(messages <= 3 * tasks as u64 + 20, "{messages} messages read to start");
 }

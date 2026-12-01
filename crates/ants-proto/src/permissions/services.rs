@@ -155,8 +155,9 @@ impl Permissions {
     /// What `ants signer` also allows itself, on the machine holding the account key, to keep the task log for ants and
     /// humans ([`TaskRequest`]): hearing every such request, an ant's ([`subject::ALL_TASKADM_REQUESTS`]) and a
     /// human's ([`subject::ALL_HUMAN_TASKADM_REQUESTS`]); reading the task log, the boards, the queue, the team
-    /// directory and the ants' identity records by direct gets naming no subject, as every user does, and the humans'
-    /// entries by direct gets naming their key, to check who may make a change and that an assignee is an ant, a team
+    /// directory and the ants' identity records by direct gets naming no subject, as every user does, the log's
+    /// stream info, which lists its keys, to start its view from the last record of each, and the humans' entries by
+    /// direct gets naming their key, to check who may make a change and that an assignee is an ant, a team
     /// or a human; putting the records of the task log and the queue's entries, which only it does, once it checked
     /// the change; and answering on the asker's own [`subject::taskadm_reply`]. The replies of its JetStream requests
     /// come under [`ENROLL_INBOX`], as those of [`Permissions::for_enroll_approver`], with which it is issued.
@@ -164,6 +165,7 @@ impl Permissions {
         Self {
             publish: vec![
                 format!("$JS.API.DIRECT.GET.{}", kv_stream(TASKS_BUCKET)),
+                format!("$JS.API.STREAM.INFO.{}", kv_stream(TASKS_BUCKET)),
                 format!("$JS.API.DIRECT.GET.{}", kv_stream(BOARDS_BUCKET)),
                 format!("$JS.API.DIRECT.GET.{}", kv_stream(TASK_QUEUE_BUCKET)),
                 format!("$JS.API.DIRECT.GET.{}", kv_stream(TEAMS_BUCKET)),

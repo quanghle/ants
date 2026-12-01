@@ -1,8 +1,9 @@
 //! Tests of the task keeper: it allots ids and stores a change only once it checked who may make it, its dependencies
 //! and the one live attempt, on every task as the log holds it, so of two changes of one task made at once through two
 //! keepers one is stored and the other answered `changed` or decided again; it answers a repeat with its first answer
-//! and stores it once, drops a request on another's subject, keeps what is due to whom and what each ant holds from the log, and a daemon
-//! without credentials keeps the log itself with the same checks, writing the queue again from it as the signer does.
+//! and stores it once, a keeper started on a log too, drops a request on another's subject, keeps what is due to whom
+//! and what each ant holds from the log, and a daemon without credentials keeps the log itself with the same checks,
+//! writing the queue again from it as the signer does.
 
 use ants_proto::{
     AntIdentity, DepKind, Dependency, DueReason, HumanEntry, NotReady, Requester, Resolution, TaskDraft, TaskDue,
@@ -410,4 +411,36 @@ async fn a_daemon_keeping_the_log_writes_the_queue_again_as_the_signer_does() {
     }
     assert_eq!(due_of(&stores, "dev-a", &later).await, Some(DueReason::Ready));
     assert_eq!(due_of(&stores, "backend", &now).await, Some(DueReason::Pool));
+}
+
+#[tokio::test]
+async fn a_keeper_started_on_a_log_answers_repeats_from_it_and_decides_on_every_task() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_client, js) = bus_with_board(&server).await;
+    let first = Keeper::open(&js, None).await.unwrap();
+    let ask = create(&human(), "Epic", |_| {});
+    let Ok(TaskOutcome::Applied { task: epic, .. }) = first.answer(&ask).await else { panic!() };
+    let mut child = create(&human(), "Child", |_| {});
+    let TaskOp::Create { parent, .. } = &mut child.op else { unreachable!() };
+    *parent = Some(epic.clone());
+    let Ok(TaskOutcome::Applied { task: one, .. }) = first.answer(&child).await else { panic!() };
+    let raise = change(&human(), &epic, TaskChange::Prioritized { priority: 0 });
+    let Ok(TaskOutcome::Applied { last, .. }) = first.answer(&raise).await else { panic!() };
+
+    // A keeper started afterwards, as `ants signer` does on reconnecting, holds the log from its last records.
+    let second = Keeper::open(&js, None).await.unwrap();
+    assert_eq!(second.answer(&raise).await.unwrap(), TaskOutcome::Applied { task: epic.clone(), last }, "a repeat");
+    assert_eq!(second.stores().task(&epic).await.unwrap().unwrap().events.len(), 2, "stored once");
+    let mut stale = change(&human(), &epic, TaskChange::Prioritized { priority: 3 });
+    stale.last = Some(last - 1);
+    assert_eq!(second.answer(&stale).await.unwrap(), TaskOutcome::Changed { task: epic.clone() });
+    let mut another = create(&human(), "Another child", |_| {});
+    let TaskOp::Create { parent, .. } = &mut another.op else { unreachable!() };
+    *parent = Some(epic.clone());
+    let Ok(TaskOutcome::Applied { task: two, .. }) = second.answer(&another).await else { panic!() };
+    assert_eq!((one.to_string(), two.to_string()), (format!("{epic}.1"), format!("{epic}.2")), "numbered on");
+    // The first keeper, behind by a change, catches up before deciding.
+    let mut lower = change(&human(), &epic, TaskChange::Prioritized { priority: 4 });
+    lower.last = Some(last);
+    let Ok(TaskOutcome::Applied { .. }) = first.answer(&lower).await else { panic!() };
 }

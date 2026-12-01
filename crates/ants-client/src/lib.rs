@@ -8,7 +8,7 @@
 //!   the changes a human makes of them ([`teams`]), the tasks as read from their stores ([`tasks`]), and a message's
 //!   markdown as a tree safe to show ([`markdown`]);
 //! - what a human sends ([`sending`]), and the requests of its reads and writes with the reading of their answers
-//!   ([`requests`]);
+//!   ([`requests`]), the last message of each key of a bucket among them ([`lasts`]);
 //! - those reads and writes themselves ([`client`]), over a transport of four calls that names no runtime
 //!   ([`transport`]), and why one failed ([`error`]).
 //!
@@ -28,6 +28,7 @@ pub mod error;
 pub mod facts;
 pub mod home;
 pub mod inbox;
+pub mod lasts;
 pub mod markdown;
 pub mod parser;
 pub mod relayed;

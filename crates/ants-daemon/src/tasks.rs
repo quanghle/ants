@@ -1,6 +1,7 @@
 //! The tasks as daemons, the CLI and `ants signer` read and change them: the task log ([`TASKS_BUCKET`]), the boards
 //! ([`BOARDS_BUCKET`]) and what is due to whom ([`TASK_QUEUE_BUCKET`]), each read by batched direct gets naming no
-//! subject past the messages a stream relayed ([`Stores`]); a change asked of the keeper in `ants signer`
+//! subject past the messages a stream relayed ([`Stores`]), a board's tasks and the keeper's first view of the log by
+//! the last message of each key alone, as the log keeps every record; a change asked of the keeper in `ants signer`
 //! ([`keeper::request`]), or made by a daemon without credentials itself, with the same checks ([`keeper::Asker`]).
 //! The keeper writes the log by compare-and-set on the whole stream's last message, so each change is decided on
 //! every task as the log holds it, and keeps the queue from the log ([`keeper::Keeper`]). The first prompt of each
@@ -20,6 +21,8 @@ pub mod dispatch;
 pub mod keeper;
 pub mod note;
 mod queue;
+#[cfg(test)]
+mod tests;
 mod view;
 
 /// The stores of the tasks, and those the keeper checks a change against: the team directory, the ants' identity
@@ -71,10 +74,11 @@ impl Stores {
         Ok(reading::history_of(id, messages)?)
     }
 
-    /// The tasks of board `board`, each as its last record holds it.
+    /// The tasks of board `board`, each as its last record holds it: the last message of each key alone, read as of
+    /// one stream sequence ([`DirectKv::lasts`]), whatever history the log keeps of each task.
     pub async fn board_tasks(&self, board: &BoardPrefix) -> Result<BoardTasks> {
-        let messages = messages(&self.tasks, &format!("{board}.>")).await.context("reading the board's tasks")?;
-        Ok(reading::board_tasks_of(messages))
+        let lasts = self.tasks.lasts(&format!("{board}.>")).await.context("reading the board's tasks")?;
+        Ok(reading::board_tasks_of(lasts.messages))
     }
 
     /// Board `prefix`, None when there is none, it breaks the rules or the bus keeps no [`BOARDS_BUCKET`].

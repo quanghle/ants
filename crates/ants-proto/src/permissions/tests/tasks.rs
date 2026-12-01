@@ -31,14 +31,20 @@ fn every_user_reads_the_tasks_and_only_the_keeper_writes_the_log() {
         assert!(!ant.publishes(s) && !assistant.publishes(s), "{s} is no ant's");
         assert!(!keeper.publishes(s), "{s} is no keeper's");
     }
-    // An assistant reads a stream's info as the human it serves does; an ant only the queue's, which it follows.
+    // Every reader of the log reads its stream's info, which lists its keys, to read the last record of each.
+    for perms in [&human, &ant, &assistant, &keeper] {
+        assert!(perms.publishes("$JS.API.STREAM.INFO.KV_ants_tasks"));
+    }
+    // An assistant reads the other streams' info as the human it serves does; an ant only the queue's, which it
+    // follows.
     assert!(
-        human.publishes("$JS.API.STREAM.INFO.KV_ants_tasks")
-            && assistant.publishes("$JS.API.STREAM.INFO.KV_ants_tasks")
+        human.publishes("$JS.API.STREAM.INFO.KV_ants_boards")
+            && assistant.publishes("$JS.API.STREAM.INFO.KV_ants_boards")
     );
     assert!(
-        !ant.publishes("$JS.API.STREAM.INFO.KV_ants_tasks") && ant.publishes("$JS.API.STREAM.INFO.KV_ants_task_queue")
+        !ant.publishes("$JS.API.STREAM.INFO.KV_ants_boards") && ant.publishes("$JS.API.STREAM.INFO.KV_ants_task_queue")
     );
+    assert!(!keeper.publishes("$JS.API.STREAM.INFO.KV_ants_task_queue"));
     assert!(!human.publishes("$KV.ants_boards.sq.a"), "a board is one key");
     assert!(!keeper.publishes("$KV.ants_boards.sq"), "the keeper writes no board");
 }
@@ -82,5 +88,4 @@ fn an_ant_follows_what_is_due_by_ordered_consumers_of_the_queue() {
     assert!(ant.publishes("$JS.API.CONSUMER.CREATE.KV_ants_task_queue"));
     assert!(ant.publishes("$JS.API.STREAM.INFO.KV_ants_task_queue"));
     assert!(!ant.publishes("$JS.API.CONSUMER.CREATE.KV_ants_tasks"), "the log is read by direct gets");
-    assert!(!ant.publishes("$JS.API.STREAM.INFO.KV_ants_tasks"));
 }

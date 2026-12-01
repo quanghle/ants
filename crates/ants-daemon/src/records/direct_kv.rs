@@ -13,11 +13,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use ants_client::requests::{DIRECT_BATCH, Position, Stored};
+#[cfg(doc)]
+use ants_client::lasts::MULTI_LAST_MAX;
+use ants_client::lasts::{LastGot, Lasts, SubjectsListed};
+use ants_client::requests::{DIRECT_BATCH, Position, REQUEST_WAIT, Stored};
+use ants_client::tasks::KeyMessage;
 use ants_proto::{JsDomain, UserId, subject};
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_nats::jetstream::context::{PublishError, PublishErrorKind};
 use async_nats::jetstream::message::StreamMessage;
+use async_nats::jetstream::response::Response;
 use async_nats::jetstream::stream::{DirectGetError, DirectGetErrorKind, Stream};
 use async_nats::jetstream::{self, consumer};
 use async_nats::{HeaderMap, RequestErrorKind, StatusCode};
@@ -79,6 +84,16 @@ pub enum Entry {
     Put { seq: u64, key: String, value: Option<Vec<u8>> },
     /// A message a stream relayed, which no reader takes.
     Relayed { seq: u64 },
+}
+
+/// The last message its writer put under each key, as [`DirectKv::lasts`] reads them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LastPuts {
+    /// Oldest first; a delete with no value.
+    pub messages: Vec<KeyMessage>,
+    /// The stream sequence they are read as of: each is its key's last message stored up to it, past those a stream
+    /// relayed. 0 when nothing matched.
+    pub upto: u64,
 }
 
 impl Entry {
@@ -551,9 +566,14 @@ impl DirectKv {
     /// put or delete with its key, or a message a stream relayed, which only moves the sequence on. Batched direct gets
     /// naming no subject ([`DirectKv::whole`]). Fails when the bucket does not exist.
     pub async fn entries_after(&self, filter: &str, after: u64) -> Result<Vec<Entry>> {
+        self.entries_from(filter, Position::from_seq(after + 1)).await
+    }
+
+    /// [`DirectKv::entries_after`] from `at` on: from a sequence, or from the first message stored at a time or later.
+    pub async fn entries_from(&self, filter: &str, at: Position) -> Result<Vec<Entry>> {
         let prefix = self.subject("");
         let mut entries = Vec::new();
-        self.each_stored_from(filter, Position::from_seq(after + 1), |got| match got {
+        self.each_stored_from(filter, at, |got| match got {
             Got::Stored(stored) => {
                 let Some(key) = stored.subject.strip_prefix(prefix.as_str()) else { return };
                 let operation = stored.headers.iter().find(|(name, _)| name == KV_OPERATION);
@@ -569,6 +589,128 @@ impl DirectKv {
         })
         .await?;
         Ok(entries)
+    }
+
+    /// The last message its writer put under each key matching `filter`, every one as of one stream sequence: batched
+    /// direct gets of each key's last message (`multi_last`), for credentials allowed them ([`DirectKv::whole`]). A
+    /// filter matching more keys than one such get may ([`MULTI_LAST_MAX`]) has its keys listed from the stream's info
+    /// first (`STREAM.INFO`, which the credentials must allow too). A key whose last message a stream relayed reads as
+    /// the last its writer put before, from that key's earlier messages alone. Fails when the bucket does not exist.
+    ///
+    /// When the server refuses such a get, or the listing of the keys, the read says why in the log and reads every
+    /// message of the keys instead ([`DirectKv::entries_after`]).
+    pub async fn lasts(&self, filter: &str) -> Result<LastPuts> {
+        match self.read_lasts(filter).await? {
+            Ok(read) => Ok(read),
+            Err(why) => {
+                tracing::warn!(
+                    bucket = self.bucket,
+                    filter,
+                    why,
+                    "the last message of each key could not be read alone: reading every message of the keys"
+                );
+                let mut lasts: HashMap<String, KeyMessage> = HashMap::new();
+                let mut upto = 0;
+                for entry in self.entries_after(filter, 0).await? {
+                    upto = upto.max(entry.seq());
+                    if let Entry::Put { seq, key, value } = entry {
+                        lasts.insert(key.clone(), KeyMessage { seq, key, value });
+                    }
+                }
+                let mut messages: Vec<_> = lasts.into_values().collect();
+                messages.sort_unstable_by_key(|m| m.seq);
+                Ok(LastPuts { messages, upto })
+            }
+        }
+    }
+
+    /// [`DirectKv::lasts`] by gets of last messages alone; why not, when the server refused them or the listing of the
+    /// keys.
+    async fn read_lasts(&self, filter: &str) -> Result<Result<LastPuts, String>> {
+        let (bucket, stream, prefix) = (&self.bucket, subject::kv_stream(&self.bucket), self.subject(""));
+        let client = self.js.client();
+        let inbox = client.new_inbox();
+        #[expect(clippy::disallowed_methods, reason = "direct gets' answers, which the stream sends")]
+        let mut replies =
+            client.subscribe(inbox.clone()).await.with_context(|| format!("reading {filter} of {bucket}"))?;
+        let wait = client.timeout().unwrap_or(REQUEST_WAIT);
+        let mut read = Lasts::new(self.subject(filter));
+        let (mut messages, mut relayed) = (Vec::new(), Vec::new());
+        while let Some(request) = read.request() {
+            let payload = serde_json::to_vec(&request)?;
+            let request = async_nats::Request::new().inbox(inbox.clone()).payload(payload.into());
+            let sent = self.js.send_request(format!("DIRECT.GET.{stream}"), request).await;
+            sent.with_context(|| format!("reading {filter} of {bucket}"))?;
+            loop {
+                let Ok(Some(msg)) = tokio::time::timeout(wait, replies.next()).await else {
+                    bail!("no answer reading {filter} of {bucket} (`ants init` creates it)");
+                };
+                let status = msg.status;
+                match read.take(relayed::message(msg)) {
+                    Ok(LastGot::Stored(stored)) => {
+                        let Some(key) = stored.subject.strip_prefix(prefix.as_str()) else { continue };
+                        let operation = stored.headers.iter().find(|(name, _)| name == KV_OPERATION);
+                        let deleted = operation.is_some_and(|(_, op)| DELETED.contains(&op.as_str()));
+                        let value = (!deleted).then_some(stored.payload);
+                        messages.push(KeyMessage { seq: stored.seq, key: key.to_owned(), value });
+                    }
+                    Ok(LastGot::Relayed { subject, .. }) => {
+                        tracing::warn!(%subject, "reading past a last message a stream relayed onto the key");
+                        relayed.extend(subject.strip_prefix(prefix.as_str()).map(str::to_owned));
+                    }
+                    Ok(LastGot::Ended) => break,
+                    Ok(LastGot::TooMany) => {
+                        match self.subjects(filter).await {
+                            Ok((subjects, upto)) => read.listed(subjects, upto),
+                            Err(e) => return Ok(Err(format!("listing the keys: {e:#}"))),
+                        }
+                        break;
+                    }
+                    Err(_) if status == Some(StatusCode::NO_RESPONDERS) => {
+                        bail!("there is no bucket {bucket}: `ants init` creates it")
+                    }
+                    Err(e) => return Ok(Err(e.to_string())),
+                }
+            }
+        }
+        let upto = read.upto().unwrap_or_default();
+        for key in relayed {
+            let mut last = None;
+            self.each_stored(&key, |got| {
+                if let Got::Stored(stored) = got
+                    && stored.seq <= upto
+                {
+                    let value = (!is_deleted(&headers_of(&stored))).then_some(stored.payload);
+                    last = Some(KeyMessage { seq: stored.seq, key: key.clone(), value });
+                }
+            })
+            .await?;
+            messages.extend(last);
+        }
+        messages.sort_unstable_by_key(|m| m.seq);
+        Ok(Ok(LastPuts { messages, upto }))
+    }
+
+    /// The keys' subjects of the stream matching `filter` that hold a message, from the stream's info, with the
+    /// stream's last sequence they were listed at.
+    async fn subjects(&self, filter: &str) -> Result<(Vec<String>, u64)> {
+        let info = format!("STREAM.INFO.{}", subject::kv_stream(&self.bucket));
+        let (mut subjects, mut upto) = (Vec::new(), None);
+        loop {
+            let request = serde_json::json!({ "subjects_filter": self.subject(filter), "offset": subjects.len() });
+            let page = match self.js.request::<_, _, Response<SubjectsListed>>(info.clone(), &request).await? {
+                Response::Ok(page) => page,
+                Response::Err { error } => bail!("{error}"),
+            };
+            let total = page.total;
+            upto = upto.or(Some(page.state.last_seq));
+            let listed = page.subjects();
+            let more = !listed.is_empty();
+            subjects.extend(listed);
+            if !more || subjects.len() >= total {
+                return Ok((subjects, upto.unwrap_or_default()));
+            }
+        }
     }
 
     /// Hand `each` every message stored under the keys matching `filter`, oldest first, those a stream relayed
