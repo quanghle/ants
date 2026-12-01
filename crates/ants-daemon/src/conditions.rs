@@ -25,7 +25,9 @@ pub(crate) struct Context<'a> {
     pub allow: &'a [String],
     /// Whether a command runs unasked, as the ant's harness runs its tools, its allow rules not deciding.
     pub unasked: bool,
-    pub items: &'a dyn Items,
+    /// The ant's sense items, which a `sense` condition and a watcher's thread() read; none outside sense, as for a
+    /// task's wait ([`crate::tasks::waits`]).
+    pub items: Option<&'a dyn Items>,
     pub now: DateTime<Utc>,
 }
 
@@ -134,7 +136,8 @@ async fn probe(condition: &Condition, previous: Option<&Value>, context: &Contex
             (status == Some(0), digest, "command exited successfully")
         }
         Condition::Sense { event, id } => {
-            let fired = remind::sense_condition(context.items, *event, id.as_ref(), context.now).await?;
+            let items = context.items.context("a sense condition is checked by sense alone")?;
+            let fired = remind::sense_condition(items, *event, id.as_ref(), context.now).await?;
             (fired, json!(fired), "sense event condition matched")
         }
     };

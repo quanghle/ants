@@ -22,7 +22,9 @@ the ant's workdir and returns `{"status": exit status, "stdout": text}`, and ret
 ([A watcher's reads](../ants-trails/SKILL.md#a-watchers-reads)). The ant wakes whenever `output` differs from the last
 check's, so `output` names only what an ant acts on: what blocks the merge, in a fixed order, with no times, counts of
 running checks or other text that changes on its own. `done` is true once the pull request is merged or closed, which
-wakes the ant a last time and retires the watcher.
+wakes the ant a last time and retires the watcher. The trail also returns the pull request's `state` (`open`,
+`merged` or `closed`) and, once merged, its merge `commit`, which a task's wait on the pull request reads
+([architecture.md](../../../docs/architecture.md#waits)).
 
 This trail reads a GitHub pull request through `gh`, or a Forgejo one through its API with `curl` when its args name
 the API:
@@ -36,7 +38,7 @@ meta = {
 
 import json
 
-GH_FIELDS = "state,isDraft,mergeStateStatus,reviewDecision,reviews,statusCheckRollup"
+GH_FIELDS = "state,isDraft,mergeStateStatus,reviewDecision,reviews,statusCheckRollup,mergeCommit"
 FAILED = ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"]
 MERGE_STATES = {
     "BEHIND": "the base branch moved on: rebase onto it",
@@ -63,7 +65,7 @@ def checks_line(failing, running):
 async def github(pr, repo):
     view = await read(f"gh pr view {pr} --repo {repo} --json {GH_FIELDS}")
     if view["state"] != "OPEN":
-        return view["state"].lower(), []
+        return view["state"].lower(), [], (view.get("mergeCommit") or {}).get("oid")
     failing, running = [], False
     for check in view["statusCheckRollup"] or []:
         name = check.get("name") or check.get("context")
@@ -82,7 +84,7 @@ async def github(pr, repo):
     elif view["reviewDecision"] == "REVIEW_REQUIRED":
         blockers.append(f"waiting for a review ({reviews} reviews)")
     blockers.append(MERGE_STATES.get(view["mergeStateStatus"]))
-    return "open", [b for b in blockers if b]
+    return "open", [b for b in blockers if b], None
 
 
 async def forgejo(pr, repo, api, token_env):
@@ -90,9 +92,9 @@ async def forgejo(pr, repo, api, token_env):
     base = f"curl -sf {auth}{api}/repos/{repo}"
     pull = await read(f"{base}/pulls/{pr}")
     if pull["merged"]:
-        return "merged", []
+        return "merged", [], pull.get("merge_commit_sha")
     if pull["state"] != "open":
-        return "closed", []
+        return "closed", [], None
     status = await read(f"{base}/commits/{pull['head']['sha']}/status")
     reviews = await read(f"{base}/pulls/{pr}/reviews")
     statuses = status["statuses"] or []
@@ -112,21 +114,21 @@ async def forgejo(pr, repo, api, token_env):
         blockers.append(f"waiting for a review ({len(reviews)} reviews)")
     if not pull["mergeable"]:
         blockers.append("conflicts with the base branch")
-    return "open", [b for b in blockers if b]
+    return "open", [b for b in blockers if b], None
 
 
 pr, repo = args["pr"], args["repo"]
 if args.get("api"):
-    state, blockers = await forgejo(pr, repo, args["api"], args.get("token_env"))
+    state, blockers, commit = await forgejo(pr, repo, args["api"], args.get("token_env"))
 else:
-    state, blockers = await github(pr, repo)
+    state, blockers, commit = await github(pr, repo)
 if state != "open":
     output = f"{repo}#{pr} is {state}"
 elif blockers:
     output = f"{repo}#{pr} is blocked:\n" + "\n".join(f"- {b}" for b in blockers)
 else:
     output = f"{repo}#{pr} is ready to merge"
-{"output": output, "done": state != "open"}
+{"output": output, "done": state != "open", "state": state, "commit": commit}
 ```
 
 Args, for GitHub:

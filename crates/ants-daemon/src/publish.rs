@@ -119,11 +119,18 @@ impl Publisher {
     }
 
     /// Push `branch` and open its draft pull request, unless the remote has it as it is, asking `policy` first. What
-    /// happened, for the reply.
-    pub async fn publish(&self, worktrees: &Worktrees, branch: &Branch, policy: &PermissionPolicy) -> Option<String> {
+    /// happened, for the reply, and the pull request's URL, which the thread's task links as its result
+    /// ([`crate::tasks::attempts::Event::Published`]).
+    pub async fn publish(
+        &self,
+        worktrees: &Worktrees,
+        branch: &Branch,
+        policy: &PermissionPolicy,
+    ) -> Option<(String, Option<String>)> {
+        let notice = |text: String| Some((text, None));
         let (name, thread) = (&branch.name, &branch.thread);
         let Some(remote) = worktrees.remote().await else {
-            return Some(format!("[ants] Branch {name} was not pushed: the repository has no remote."));
+            return notice(format!("[ants] Branch {name} was not pushed: the repository has no remote."));
         };
         if worktrees.pushed(branch, &remote).await {
             return None;
@@ -135,7 +142,7 @@ impl Publisher {
             .raw_input(json!({ "command": command }));
         if policy.decide(&fields, thread, worktrees.repo()).await == Verdict::Reject {
             tracing::info!(%thread, branch = %name, "the push was rejected");
-            return Some(format!(
+            return notice(format!(
                 "[ants] Branch {name} was not pushed: `{command}` was rejected. An allow rule such as \
                  `execute:git push {remote} ants/{}/*` lets it run unasked.",
                 self.ant
@@ -143,23 +150,24 @@ impl Publisher {
         }
         if let Err(e) = worktrees.push(branch, &remote, self.push_timeout).await {
             tracing::warn!(%thread, branch = %name, error = format!("{e:#}"), "pushing the thread's branch");
-            return Some(format!("[ants] Pushing branch {name} to {remote} failed: {}", shortened(&e)));
+            return notice(format!("[ants] Pushing branch {name} to {remote} failed: {}", shortened(&e)));
         }
         Some(match self.pull_request(worktrees, branch).await {
             Ok(PullRequest::Opened(url)) => {
                 tracing::info!(%thread, branch = %name, %url, "opened a draft pull request");
-                format!("[ants] Branch {name} was pushed to {remote}, with draft pull request {url}.")
+                (format!("[ants] Branch {name} was pushed to {remote}, with draft pull request {url}."), Some(url))
             }
             Ok(PullRequest::Open(url)) => {
                 tracing::info!(%thread, branch = %name, %url, "updated the pull request");
-                format!("[ants] Branch {name} was pushed to {remote}, updating pull request {url}.")
+                (format!("[ants] Branch {name} was pushed to {remote}, updating pull request {url}."), Some(url))
             }
             Err(e) => {
                 tracing::warn!(%thread, branch = %name, error = format!("{e:#}"), "opening a draft pull request");
-                format!(
+                let text = format!(
                     "[ants] Branch {name} was pushed to {remote}, but opening a draft pull request failed: {}",
                     shortened(&e)
-                )
+                );
+                (text, None)
             }
         })
     }

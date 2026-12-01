@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use super::{
     Acceptance, Assignee, Attempt, AttemptEnd, Branch, Dependency, Ending, Link, MAX_MISSES, MAX_TASK_ACCEPTANCE,
-    MAX_TASK_BODY, MAX_TASK_THREADS, Task, TaskId, TaskKind, TaskRefusal, TaskState, TaskThread, Wait, WaitFiring,
-    WaitOutcome, WaitSpec, check_area, check_field, check_priority, check_reason, check_text, check_title,
+    MAX_TASK_BODY, MAX_TASK_REASON, MAX_TASK_THREADS, Task, TaskId, TaskKind, TaskRefusal, TaskState, TaskThread, Wait,
+    WaitFiring, WaitOutcome, WaitSpec, check_area, check_field, check_priority, check_reason, check_text, check_title,
 };
 #[cfg(doc)]
 use crate::TASKS_BUCKET;
@@ -218,9 +218,12 @@ pub enum TaskChange {
     WaitSet {
         wait: WaitSpec,
     },
-    /// The wait fired: the task is active again under the same attempt.
+    /// The wait fired: the task is active again under the same attempt. `output` is what the check that fired it
+    /// saw, for the ant ([`WaitFiring::output`]).
     WaitFired {
         outcome: WaitOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
     /// The task is released to `to`, or to none, with a reason: any live attempt ends released and the task is open.
     Released {
@@ -588,10 +591,13 @@ impl Task {
                 });
                 self.state = TaskState::Waiting;
             }
-            TaskChange::WaitFired { outcome } => {
+            TaskChange::WaitFired { outcome, output } => {
+                if let Some(output) = output {
+                    check_text("wait's output", output, MAX_TASK_REASON).map_err(invalid)?;
+                }
                 let armed = self.wait.as_mut().filter(|w| w.is_armed() && self.state == TaskState::Waiting);
                 let Some(wait) = armed else { return Err(self.wrong_state("no wait is armed")) };
-                wait.fired = Some(WaitFiring { outcome: *outcome, at });
+                wait.fired = Some(WaitFiring { outcome: *outcome, at, output: output.clone() });
                 self.state = TaskState::Active;
             }
             TaskChange::Released { reason, to } => {

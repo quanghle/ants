@@ -33,6 +33,7 @@ use crate::tasks::Stores;
 use crate::tasks::keeper::Keeping;
 use crate::tasks::note::UNTRUSTED_TEXT;
 use crate::tasks::waits::Deadlines;
+use crate::tasks::waits::checker::pull_request::{PullRef, is_result, link};
 
 /// How many tasks `task list` shows of a board.
 const MAX_LISTED: usize = 50;
@@ -142,10 +143,15 @@ struct TaskWait {
     /// What the task waits on: `task` (another task closing), `pull_request`, `ci_run`, `command` (a background
     /// command of this session exiting), `person` (an ant or a human answering) or `time`.
     kind: String,
-    /// What it waits on: a task's id, a pull request's URL, a GitHub Actions run's URL, a command's name, a person's
-    /// name; none for a time.
+    /// What it waits on: a task's id, a pull request's URL (GitHub or Forgejo), a GitHub Actions run's URL, a
+    /// command's name, a person's name; none for a time, or for the task's own pull request: the latest linked as its
+    /// result, as the daemon links the draft pull request it opens at the turn's end with `publish = "draft-pr"`.
     #[serde(default)]
     on: Option<String>,
+    /// On a pull request named by `on`: whether it is the task's result, linked to the task, whose merge then closes
+    /// the task as done with no turn, unless its acceptance asks for work after the merge.
+    #[serde(default)]
+    result: bool,
     /// When the wait gives up and the task is this ant's again: a duration from now (`90m`, `2h`, `3d`) or an RFC
     /// 3339 time; by default 3d on a task or a pull request, 2h on a CI run, 1d on a person, as the daemon's config
     /// sets. A wait on a time fires then, and needs it.
@@ -458,9 +464,31 @@ impl Hub {
         let held = self.in_hand(thread, args.task.as_deref()).await?;
         self.record_branch(&held).await;
         let shown = waited(&wait);
+        if kind == WaitKind::PullRequest && args.result {
+            let Some(url) = wait.on.as_deref() else {
+                return Err("`result` names a pull request by its URL (`on`)".to_owned());
+            };
+            self.link_result(thread, &held, url).await?;
+        }
         let change = TaskChange::WaitSet { wait };
         let task = self.ask_task(thread, TaskOp::Change { task: held.task, change }, held.fence).await?;
         Ok(format!("Task {task} is parked, waiting on {shown}; it holds no slot of this ant meanwhile."))
+    }
+
+    /// Link the pull request at `url` to the task of `held` as its result, unless it is already.
+    async fn link_result(&self, thread: &ThreadId, held: &TaskDue, url: &str) -> Result<(), String> {
+        if PullRef::parse(url).is_none() {
+            return Err(format!(
+                "{url} is no pull request of GitHub (https://github.com/OWNER/REPO/pull/N) or Forgejo \
+                 (https://HOST/OWNER/REPO/pulls/N), so it cannot be the task's result"
+            ));
+        }
+        let history = read_task(self.task_access()?, &held.task).await?;
+        if is_result(&history.task, url) {
+            return Ok(());
+        }
+        let change = TaskChange::Linked { link: link(url) };
+        self.ask_task(thread, TaskOp::Change { task: held.task.clone(), change }, held.fence).await.map(drop)
     }
 
     /// `task_done`.
@@ -667,6 +695,7 @@ fn waited(wait: &WaitSpec) -> String {
     let until = wait.deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     match &wait.on {
         Some(on) => format!("{} {on} until {until}", wait.kind.as_str().replace('_', " ")),
+        None if wait.kind == WaitKind::PullRequest => format!("its own pull request until {until}"),
         None => format!("the time {until}"),
     }
 }
@@ -741,7 +770,9 @@ impl Tools {
 
     #[tool(description = "Park the task in hand on this thread on a wait: another task closing, a pull request, a \
         CI run, a background command, a person answering, or a time, until `deadline` (a default per kind), when the \
-        task is this ant's again. One of the three ways a turn holding a task ends; the task frees its slot \
+        task is this ant's again. A pull request wakes the ant as what blocks it changes and as it closes; one that is \
+        the task's result (`result`, or the task's own named by no `on`) closes the task as done once merged, unless \
+        its acceptance asks for work after the merge. One of the three ways a turn holding a task ends; the task frees its slot \
         meanwhile. `task` names another task this ant holds instead.")]
     async fn task_wait(
         &self,

@@ -152,7 +152,13 @@ impl Inbox<'_> {
         let publish_notice = match (publishing, &branch) {
             (Some((publisher, worktrees)), Some(branch)) if !cancelled => {
                 let policy = self.pool.launch().policy();
-                self.acking(msg, publisher.publish(worktrees, branch, policy)).await
+                let published = self.acking(msg, publisher.publish(worktrees, branch, policy)).await;
+                published.map(|(notice, url)| {
+                    if let Some(url) = url {
+                        self.attempts.send(crate::tasks::attempts::Event::Published { thread: thread.clone(), url });
+                    }
+                    notice
+                })
             }
             _ => None,
         };

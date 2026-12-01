@@ -515,6 +515,8 @@ async fn a_thread_branch_with_new_commits_is_pushed_with_a_draft_pull_request() 
     bus.js.create_stream(crate::hub::threads_config()).await.unwrap();
     let titles = crate::records::direct_kv::DirectKv::new(&bus.js, None, ants_proto::THREADS_BUCKET).await.unwrap();
     bus.publisher = Some(crate::publish::Publisher::new(bus.dev.clone()).with_gh(fake_gh(&dir)).with_titles(titles));
+    let (events, mut heard) = crate::tasks::attempts::Events::channel();
+    bus.attempts = events;
     let home = dir.join("home");
     let (t1, t2) = (ThreadId::generate(), ThreadId::generate());
     let mut title = ants_proto::ThreadTitle::new(t1.clone(), "Lunch plans", ants_test_support::human()).unwrap();
@@ -546,6 +548,14 @@ async fn a_thread_branch_with_new_commits_is_pushed_with_a_draft_pull_request() 
         let titled = log.contains("[--title][Fix the build][--body]");
         assert!(log.contains("[--draft][--head]") && titled, "the opening line, as the title is sealed: {log}");
         assert!(log.contains(&format!("thread {t1}, which `ants thread show {t1}` shows")), "{log}");
+        let published = loop {
+            match heard.try_recv() {
+                Ok(crate::tasks::attempts::Event::Published { thread, url }) => break (thread, url),
+                Ok(_) => {}
+                Err(error) => panic!("the pull request opened reaches the task's attempts: {error}"),
+            }
+        };
+        assert_eq!(published, (t1.clone(), "https://github.test/o/r/pull/7".to_owned()), "the task's result");
 
         bus.send(&t1, "nothing new").await;
         let text = next_envelope(&mut replies).await.text;

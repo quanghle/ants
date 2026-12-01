@@ -1,0 +1,265 @@
+//! Tests of the wait on a pull request: over a server with the task board and dev-b's daemon, with a stand-in for the
+//! trail pr-blocked, the merge of the task's own pull request closes the task as done with the merged commit and no
+//! wake, the pull request the daemon opens being linked first; a merge the acceptance asks work after, the merge of a
+//! pull request not the task's result and a close without a merge fire the wait with what the check saw; a URL of no
+//! forge or a daemon running no trails can never fire it. Then the parts: what each check decides (the first sets what
+//! later ones are compared with, a change fires), the reading of a pull request's URL and the trail's args, of the
+//! trail's result, of an acceptance asking for work after the merge, and the output made fit for the log.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use ants_client::tasks::TaskHistory;
+use ants_proto::{Link, TaskDraft, TaskId, TaskOp, TaskRequest, TaskState, TrailFunction, WaitKind};
+use ants_test_support::user as p;
+use chrono::TimeDelta;
+use futures::future::BoxFuture;
+use serde_json::{Value, json};
+
+use super::super::tests::{checked_with, fired, park, wait};
+use super::*;
+use crate::sync::MutexExt as _;
+use crate::tasks::attempts::tests::Fixture;
+use crate::tasks::keeper::tests::{applied, human};
+
+/// The trail's stand-in: answers each check with the result kept for its args' pull request, after a read of its own
+/// through the check's reads, and keeps the args it was given.
+#[derive(Default)]
+struct Forge {
+    results: Mutex<BTreeMap<String, Value>>,
+    asked: Mutex<Vec<Value>>,
+}
+
+impl Forge {
+    fn answer(&self, repo_pr: &str, result: Value) {
+        self.results.locked().insert(repo_pr.to_owned(), result);
+    }
+}
+
+impl TrailChecks for Forge {
+    fn check<'a>(
+        &'a self,
+        name: &'a str,
+        args: Value,
+        reads: &'a crate::sense::Reads<'a>,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move {
+            assert_eq!(name, TRAIL);
+            let read = reads.read(TrailFunction::Command, json!({"command": "echo read"})).await;
+            assert!(matches!(&read, ants_proto::CallAnswer::Ok(v) if v["status"] == 0), "{read:?}");
+            self.asked.locked().push(args.clone());
+            let key = format!("{}#{}", args["repo"].as_str().unwrap_or_default(), args["pr"]);
+            self.results.locked().get(&key).cloned().ok_or_else(|| format!("no pull request {key}"))
+        })
+    }
+}
+
+fn merged(commit: &str) -> Value {
+    json!({"output": "o/r#7 is merged", "done": true, "state": "merged", "commit": commit})
+}
+
+/// The waits on pull requests answered by `forge`, their reads running unasked.
+fn through(forge: &Arc<Forge>) -> PullRequests<'static> {
+    PullRequests { trails: Some(forge.clone()), allow: &[], unasked: true, redactor: Redactor::default() }
+}
+
+async fn edit_acceptance(fx: &Fixture, task: &TaskId, acceptance: &str) {
+    let change = TaskChange::Edited { title: None, body: None, acceptance: Some(acceptance.to_owned()), kind: None };
+    applied(fx.lead.ask(&TaskRequest::new(&human(), TaskOp::Change { task: task.clone(), change })).await.unwrap());
+}
+
+#[tokio::test]
+async fn the_merge_of_the_task_s_own_pull_request_closes_it_done_with_the_commit_and_no_wake() {
+    let Some(fx) = Fixture::start().await else { return };
+    let forge = Arc::new(Forge::default());
+    forge.answer("o/r#7", merged("f00dcafe"));
+    let none = BTreeMap::new();
+    let (task, fence, thread) = fx.started("Ship it", "m1").await;
+    park(&fx, &task, fence, wait(WaitKind::PullRequest, None, TimeDelta::days(3))).await;
+
+    let linking = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(fx.task(&task).await.task.state, TaskState::Waiting, "no pull request linked yet");
+        crate::tasks::waits::published(&fx.attempts(), &thread, "https://github.com/o/r/pull/7").await;
+    };
+    let closed = |h: &TaskHistory| h.task.state.is_closed();
+    let (history, ()) = tokio::join!(checked_with(&fx, &task, &none, through(&forge), closed), linking);
+    let task = history.expect("closed by the merge").task;
+    assert_eq!(task.state, TaskState::Done);
+    assert_eq!(task.reason.as_deref(), Some("pull request https://github.com/o/r/pull/7 merged as commit f00dcafe"));
+    assert_eq!(task.links, vec![Link::PullRequest { url: "https://github.com/o/r/pull/7".into(), number: Some(7) }]);
+    assert_eq!(forge.asked.locked().first(), Some(&json!({"pr": 7, "repo": "o/r"})));
+    assert!(fx.sent().is_empty(), "no turn");
+}
+
+#[tokio::test]
+async fn a_merge_with_work_after_it_one_not_the_task_s_result_and_a_close_fire_the_wait_with_what_was_seen() {
+    let Some(fx) = Fixture::start().await else { return };
+    let forge = Arc::new(Forge::default());
+    forge.answer("o/r#7", merged("f00d"));
+    forge.answer("o/r#8", json!({"output": "o/r#8 is closed", "done": true, "state": "closed", "commit": null}));
+    let none = BTreeMap::new();
+    let fired_now = |h: &TaskHistory| fired(h).is_some();
+    let output = |h: &TaskHistory| h.task.wait.as_ref().and_then(|w| w.fired.clone()).and_then(|f| f.output);
+
+    let (task, fence, _) = fx.started("Ship, then deploy", "m1").await;
+    edit_acceptance(&fx, &task, "Deployed to staging after the merge.").await;
+    let url = "https://github.com/o/r/pull/7";
+    applied(fx.ask(&task, fence, TaskChange::Linked { link: link(url) }).await);
+    park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(url), TimeDelta::days(3))).await;
+    let history = checked_with(&fx, &task, &none, through(&forge), fired_now).await.unwrap();
+    assert_eq!((history.task.state, fired(&history)), (TaskState::Active, Some(WaitOutcome::Fired)));
+    assert_eq!(output(&history).as_deref(), Some("o/r#7 is merged"));
+
+    let (task, fence, _) = fx.started("Wait for theirs", "m1").await;
+    park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(url), TimeDelta::days(3))).await;
+    let history = checked_with(&fx, &task, &none, through(&forge), fired_now).await.unwrap();
+    assert_eq!(fired(&history), Some(WaitOutcome::Fired), "not the task's result: the ant closes it");
+
+    let (task, fence, _) = fx.started("Closed unmerged", "m1").await;
+    park(&fx, &task, fence, wait(WaitKind::PullRequest, Some("https://github.com/o/r/pull/8"), TimeDelta::days(3)))
+        .await;
+    let history = checked_with(&fx, &task, &none, through(&forge), fired_now).await.unwrap();
+    assert_eq!((fired(&history), output(&history).as_deref()), (Some(WaitOutcome::Fired), Some("o/r#8 is closed")));
+}
+
+#[tokio::test]
+async fn a_url_of_no_forge_or_a_daemon_running_no_trails_can_never_fire_the_wait() {
+    let Some(fx) = Fixture::start().await else { return };
+    let forge = Arc::new(Forge::default());
+    let none = BTreeMap::new();
+    let fired_now = |h: &TaskHistory| fired(h).is_some();
+    let (task, fence, _) = fx.started("A merge request", "m1").await;
+    let gitlab = "https://gitlab.com/o/r/-/merge_requests/7";
+    park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(gitlab), TimeDelta::days(3))).await;
+    let history = checked_with(&fx, &task, &none, through(&forge), fired_now).await.unwrap();
+    assert_eq!(fired(&history), Some(WaitOutcome::CannotFire));
+
+    let (task, fence, _) = fx.started("No trails", "m1").await;
+    let url = "https://dev.example.net/o/r/pulls/7";
+    park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(url), TimeDelta::days(3))).await;
+    let history = checked_with(&fx, &task, &none, PullRequests::default(), fired_now).await.unwrap();
+    assert_eq!(fired(&history), Some(WaitOutcome::CannotFire));
+    assert!(forge.asked.locked().is_empty());
+}
+
+fn watched(task: &Task, on: Option<&str>) -> Watched {
+    let spec = ants_proto::WaitSpec { kind: WaitKind::PullRequest, on: on.map(str::to_owned), deadline: Utc::now() };
+    Watched { task: task.id.clone(), fence: 1, wait: spec }
+}
+
+fn task(acceptance: &str, links: &[&str]) -> Task {
+    let mut draft = TaskDraft::new("Ship it", 2);
+    draft.acceptance = acceptance.to_owned();
+    draft.links = links.iter().map(|url| link(url)).collect();
+    draft.task("sq-1".parse().unwrap(), &p("dev-b"), Utc::now()).unwrap()
+}
+
+fn open(output: &str) -> Seen {
+    Seen { output: output.to_owned(), state: State::Open, commit: None }
+}
+
+#[test]
+fn the_first_check_sets_what_later_ones_are_compared_with_and_a_change_fires() {
+    let (url, redactor) = ("https://github.com/o/r/pull/7", Redactor::default());
+    let task = task("", &[url]);
+    let wait = watched(&task, None);
+    let mut last = Vec::new();
+    let blocked = "o/r#7 is blocked:\n- checks running";
+    assert_eq!(decide(&wait, &task, url, open(blocked), &mut last, &redactor), None, "the first sets it");
+    assert_eq!(decide(&wait, &task, url, open(blocked), &mut last, &redactor), None, "unchanged");
+    let ready = "o/r#7 is ready to merge";
+    let fires = decide(&wait, &task, url, open(ready), &mut last, &redactor);
+    assert_eq!(fires, Some(Look::Tell(WaitOutcome::Fired, ready.to_owned())));
+    let other = "https://github.com/o/r/pull/8";
+    assert_eq!(
+        decide(&wait, &task, other, open(ready), &mut last, &redactor),
+        None,
+        "another pull request starts over"
+    );
+
+    let merged = |commit: Option<&str>| Seen {
+        output: "o/r#7 is merged".to_owned(),
+        state: State::Merged,
+        commit: commit.map(str::to_owned),
+    };
+    let closes = decide(&wait, &task, url, merged(Some("abc")), &mut last, &redactor);
+    assert_eq!(closes, Some(Look::Close(format!("pull request {url} merged as commit abc"))));
+    let fires = decide(&wait, &task, other, merged(None), &mut last, &redactor);
+    assert_eq!(fires, Some(Look::Tell(WaitOutcome::Fired, "o/r#7 is merged".to_owned())), "not the task's result");
+    let by_other_url = decide(&wait, &task, "https://GitHub.com/o/r/pull/7/files", merged(None), &mut last, &redactor);
+    assert!(matches!(by_other_url, Some(Look::Close(_))), "the same pull request, whatever its URL's form");
+    let after = self::task("Release notes written after merging.", &[url]);
+    let fires = decide(&wait, &after, url, merged(Some("abc")), &mut last, &redactor);
+    assert_eq!(fires, Some(Look::Tell(WaitOutcome::Fired, "o/r#7 is merged".to_owned())));
+}
+
+#[test]
+fn a_pull_request_is_read_from_its_github_or_forgejo_url_into_the_trail_s_args() {
+    let gh = PullRef::parse("https://github.com/o/r/pull/7/files?w=1").unwrap();
+    assert_eq!(gh.args(true), json!({"pr": 7, "repo": "o/r"}));
+    let fj = PullRef::parse(" https://Dev.Example.net:3000/udp/solid-squid/pulls/42#issuecomment-1 ").unwrap();
+    assert_eq!(
+        fj.args(false),
+        json!({"pr": 42, "repo": "udp/solid-squid", "api": "https://dev.example.net:3000/api/v1"})
+    );
+    assert_eq!(fj.args(true)["token_env"], TOKEN_ENV);
+    for wrong in [
+        "https://github.com/o/r/pulls/7",
+        "https://dev.example.net/o/r/pull/7",
+        "https://gitlab.com/o/r/-/merge_requests/7",
+        "https://github.com/o/r/pull/0",
+        "https://github.com/-o/r/pull/7",
+        "https://github.com/o;rm/r/pull/7",
+        "https://github.com/o/$(x)/pull/7",
+        "https://dev.example.net$(x)/o/r/pulls/7",
+        "ftp://github.com/o/r/pull/7",
+        "github.com/o/r/pull/7",
+        "",
+    ] {
+        assert_eq!(PullRef::parse(wrong), None, "{wrong}");
+    }
+}
+
+#[test]
+fn the_trail_s_result_is_read_and_one_saved_before_it_told_its_state_from_its_output() {
+    let seen = Seen::read(&merged("F00D")).unwrap();
+    assert_eq!((seen.state, seen.commit.as_deref()), (State::Merged, Some("F00D")));
+    let open = Seen::read(&json!({"output": "o/r#7 is ready to merge\n", "done": false})).unwrap();
+    assert_eq!((open.output.as_str(), open.state), ("o/r#7 is ready to merge", State::Open));
+    let old = Seen::read(&json!({"output": "o/r#7 is merged", "done": true})).unwrap();
+    assert_eq!((old.state, old.commit), (State::Merged, None));
+    let closed = Seen::read(&json!({"output": "o/r#7 is closed", "done": true})).unwrap();
+    assert_eq!(closed.state, State::Closed);
+    let odd = Seen::read(&json!({"output": "x", "done": true, "state": "merged", "commit": "; rm -rf"})).unwrap();
+    assert_eq!(odd.commit, None, "a commit is hex");
+    assert!(Seen::read(&json!({"output": "x", "state": "draft"})).is_err());
+    assert!(Seen::read(&json!({"done": true})).is_err());
+}
+
+#[test]
+fn an_acceptance_asks_for_work_after_the_merge_in_so_many_words() {
+    assert!(after_merge("Deployed after the merge"));
+    assert!(after_merge("AFTER MERGING, tag the release"));
+    assert!(after_merge("post-merge: update the docs site"));
+    assert!(!after_merge("The tests pass and the pull request is merged"));
+    assert!(!after_merge(""));
+}
+
+#[test]
+fn the_output_is_redacted_and_cut_for_the_task_s_log() {
+    let redactor = Redactor::default().with_env([("FORGEJO_TOKEN", "s3cret-token-value")]);
+    assert_eq!(fit("a\tb s3cret-token-value\nc", &redactor), "a b [redacted]\nc");
+    let long = fit(&"x".repeat(MAX_TASK_REASON + 5), &redactor);
+    assert!(long.chars().count() == MAX_TASK_REASON && long.ends_with('…'));
+}
+
+#[test]
+fn the_task_s_own_pull_request_is_the_latest_linked() {
+    let task = task("", &["https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2"]);
+    assert_eq!(waited_on(&task, None).as_deref(), Some("https://github.com/o/r/pull/2"));
+    assert_eq!(waited_on(&task, Some("https://x/pulls/3")).as_deref(), Some("https://x/pulls/3"));
+    assert_eq!(waited_on(&self::task("", &[]), None), None);
+    assert!(is_result(&task, "https://github.com/o/r/pull/1/"));
+    assert!(!is_result(&task, "https://github.com/o/r/pull/3"));
+}

@@ -2,8 +2,9 @@
 //! .23). An attempt lives while the daemon that started it holds its prompt, a background command of its session or
 //! an armed wait for it; the daemon learns of each end from what it already hears, with no timer per attempt: a turn
 //! ending ([`Event::TurnEnded`]), a message of the thread that can never be answered ([`Event::Gone`]), a turn the
-//! harness runs of its own ([`Event::OwnTurn`]), a message prompting the ant ([`Event::Prompted`]), and the background
-//! work a wait is on ending or its harness stopping ([`Event::Background`], [`super::waits`]).
+//! harness runs of its own ([`Event::OwnTurn`]), a message prompting the ant ([`Event::Prompted`]), the background
+//! work a wait is on ending or its harness stopping ([`Event::Background`], [`super::waits`]), and the pull request the
+//! daemon opens for the thread's branch ([`Event::Published`]), linked as the task's result.
 //!
 //! At a turn's end on a thread with a live attempt of the ant, nothing more is needed when
 //! the ant declared during the turn (`task_done`, `task_release`: no live attempt is left; `task_wait`: the task is
@@ -66,6 +67,9 @@ pub enum Event {
     /// The background work an attempt waits on, watched under `token` (the stream sequence of its wait's record),
     /// ended as `end` says.
     Background { thread: ThreadId, token: u64, end: BackgroundEnd },
+    /// With `publish = "draft-pr"`, the daemon opened or updated the pull request at `url` of the thread's branch:
+    /// the task of the attempt there links it as its result.
+    Published { thread: ThreadId, url: String },
 }
 
 /// How a turn ended, for the attempt on its thread.
@@ -164,6 +168,7 @@ impl Attempts<'_> {
             Event::OwnTurn { thread } => super::waits::own_turn(self, &thread).await,
             Event::Prompted { thread, from } => super::waits::prompted(self, &thread, &from).await,
             Event::Background { thread, token, end } => super::waits::background_ended(self, &thread, token, end).await,
+            Event::Published { thread, url } => super::waits::published(self, &thread, &url).await,
         }
     }
 

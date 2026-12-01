@@ -34,9 +34,9 @@ impl TrailChecks for crate::trail::Trails {
 
 /// What a trail watcher's script reads, answered for its check.
 pub(crate) struct Reads<'a> {
-    pub(super) context: Context<'a>,
+    pub(crate) context: Context<'a>,
     /// The watcher's thread, which thread() reads without an id.
-    pub(super) thread: Option<ThreadId>,
+    pub(crate) thread: Option<ThreadId>,
 }
 
 impl Reads<'_> {
@@ -106,7 +106,8 @@ impl Reads<'_> {
             Some(id) => id.parse().map_err(|e| anyhow::anyhow!("thread() names no thread as {id:?}: {e}"))?,
             None => self.thread.clone().context("the watcher has no thread: name one")?,
         };
-        Ok(watch::thread_state(self.context.items, &thread).await?)
+        let items = self.context.items.context("thread() is a read of sense's watchers alone")?;
+        Ok(watch::thread_state(items, &thread).await?)
     }
 }
 
@@ -149,17 +150,31 @@ pub(super) async fn run(check: &WatchCheck, reads: &Reads<'_>, trails: Option<&d
             let limit = check.watch.trail_limit().unwrap_or_default();
             match trails {
                 None => Err(anyhow::anyhow!("this daemon runs no trails")),
-                Some(trails) => match tokio::time::timeout(limit, trails.check(name, args.clone(), reads)).await {
-                    Err(_) => Err(anyhow::anyhow!("trail {name} took over {} seconds", limit.as_secs())),
-                    Ok(Err(e)) => Err(anyhow::anyhow!("trail {name} failed: {e}")),
-                    Ok(Ok(result)) => trail_result(&result),
-                },
+                Some(trails) => {
+                    check_trail(trails, name, args.clone(), limit, reads).await.and_then(|result| trail_result(&result))
+                }
             }
         }
     };
     match result {
         Ok((checked, output)) => Seen { checked, output: Some(output) },
         Err(e) => Seen { checked: Checked::Failed(format!("{e:#}")), output: None },
+    }
+}
+
+/// Run the saved trail `name` with `args` as a watcher's check, its reads in `reads`, within `limit`: the script's
+/// result, as a watcher reads it ([`trail_result`]) or a task's wait on a pull request does ([`crate::tasks::waits`]).
+pub(crate) async fn check_trail(
+    trails: &dyn TrailChecks,
+    name: &str,
+    args: Value,
+    limit: std::time::Duration,
+    reads: &Reads<'_>,
+) -> Result<Value> {
+    match tokio::time::timeout(limit, trails.check(name, args, reads)).await {
+        Err(_) => Err(anyhow::anyhow!("trail {name} took over {} seconds", limit.as_secs())),
+        Ok(Err(e)) => Err(anyhow::anyhow!("trail {name} failed: {e}")),
+        Ok(Ok(result)) => Ok(result),
     }
 }
 

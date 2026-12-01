@@ -37,7 +37,7 @@ pub use ants_sense::{CAPABILITIES, NAME, REMINDERS};
 pub(crate) use ants_sense::{log::MemoryLog, testing};
 pub use dreams::{Dreams, Grounded, Refusal};
 pub(crate) use prompts::Prompting;
-pub(crate) use scheduler::{Daemon, Dreaming, Serving, TrailChecks, TriggerCommands, Watching};
+pub(crate) use scheduler::{Daemon, Dreaming, Reads, Serving, TrailChecks, TriggerCommands, Watching, check_trail};
 pub use stores::{Hosting, Link, Retrying};
 
 use crate::daemon::Config;

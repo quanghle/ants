@@ -10,8 +10,8 @@
 //! while they run (a restart, an eviction, the daemon gone) fails the wait (`cannot_fire`) and wakes the ant, saying
 //! so. The dispatcher leaves the fired waits of this kind to this module ([`is_watched_here`]).
 //!
-//! The waits the ant declares with `task_wait` on another task closing, on a person, on a CI run and on a time are
-//! watched by one loop for all of them ([`checker::Checker`]), each until its deadline, past which it fires
+//! The waits the ant declares with `task_wait` on another task closing, on a pull request, on a person, on a CI run and
+//! on a time are watched by one loop for all of them ([`checker::Checker`]), each until its deadline, past which it fires
 //! `deadline` (a wait on a time fires then). A person answering on the attempt's thread fires its wait `answered` as
 //! the answer prompts the ant (`prompted`), no wake following. Every other firing is woken by the dispatcher on the
 //! attempt's thread, a wait that can no longer fire at once; a wait's wake replaces the wake of the wait before it under
@@ -148,7 +148,7 @@ pub(super) async fn own_turn(attempts: &Attempts<'_>, thread: &ThreadId) {
     if armed_on_commands(&held).is_none() {
         return;
     }
-    if attempts.ask(&held, TaskChange::WaitFired { outcome: WaitOutcome::Fired }).await.is_some() {
+    if attempts.ask(&held, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None }).await.is_some() {
         tracing::info!(task = %held.task().id, %thread, "the background commands waited on ended: a turn of the harness's own");
     }
 }
@@ -164,7 +164,7 @@ pub(super) async fn background_ended(attempts: &Attempts<'_>, thread: &ThreadId,
         BackgroundEnd::Ended => WaitOutcome::Fired,
         BackgroundEnd::Stopped => WaitOutcome::CannotFire,
     };
-    if attempts.ask(&held, TaskChange::WaitFired { outcome }).await.is_none() {
+    if attempts.ask(&held, TaskChange::WaitFired { outcome, output: None }).await.is_none() {
         return;
     }
     let text = match end {
@@ -177,7 +177,7 @@ pub(super) async fn background_ended(attempts: &Attempts<'_>, thread: &ThreadId,
 /// The daemon running the harness of `held`'s wait on background commands is gone: fail the wait and wake the ant.
 pub(super) async fn harness_gone(attempts: &Attempts<'_>, held: &Held) {
     let Some(token) = armed_on_commands(held) else { return };
-    if attempts.ask(held, TaskChange::WaitFired { outcome: WaitOutcome::CannotFire }).await.is_some() {
+    if attempts.ask(held, TaskChange::WaitFired { outcome: WaitOutcome::CannotFire, output: None }).await.is_some() {
         wake(attempts, held, token, &stopped_text(held)).await;
     }
 }
@@ -192,8 +192,22 @@ pub(super) async fn prompted(attempts: &Attempts<'_>, thread: &ThreadId, from: &
     if !on_person {
         return;
     }
-    if attempts.ask(&held, TaskChange::WaitFired { outcome: WaitOutcome::Answered }).await.is_some() {
+    if attempts.ask(&held, TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None }).await.is_some() {
         tracing::info!(task = %held.task().id, %thread, %from, "the person waited on answered");
+    }
+}
+
+/// With `publish = "draft-pr"`, the daemon opened or updated the pull request at `url` of `thread`'s branch: link it to
+/// the task of the live attempt there as its result, unless it is already, so a wait on the task's own pull request
+/// checks it and its merge closes the task ([`checker::pull_request`]).
+pub(super) async fn published(attempts: &Attempts<'_>, thread: &ThreadId, url: &str) {
+    let Some(held) = attempts.held_on(thread).await else { return };
+    if checker::pull_request::is_result(held.task(), url) {
+        return;
+    }
+    let link = checker::pull_request::link(url);
+    if attempts.ask(&held, TaskChange::Linked { link }).await.is_some() {
+        tracing::info!(task = %held.task().id, %thread, url, "linked the pull request opened as the task's result");
     }
 }
 

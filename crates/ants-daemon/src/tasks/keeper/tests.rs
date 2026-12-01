@@ -270,7 +270,7 @@ async fn the_queue_holds_what_is_due_to_whom_and_what_each_ant_holds_as_the_log_
     ask(park).await;
     let parked = entry_of(&stores, "dev-b", &pooled).await.unwrap();
     assert_eq!((parked.reason, parked.fence, parked.wait.as_ref()), (DueReason::Parked, Some(fence), Some(&wait)));
-    let fired = TaskChange::WaitFired { outcome: ants_proto::WaitOutcome::Deadline };
+    let fired = TaskChange::WaitFired { outcome: ants_proto::WaitOutcome::Deadline, output: None };
     let mut fire = change(&ant("dev-b"), &pooled, fired);
     fire.fence = Some(fence);
     ask(fire).await;

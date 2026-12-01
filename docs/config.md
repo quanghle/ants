@@ -282,7 +282,7 @@ A thread's worktree on a new branch is registered with the repository as `git wo
 
 - Unset `worktrees` turns them on when the workdir is inside a git work tree (a `.git` directory or file in it or above it) that does not ignore it (`git check-ignore`, as for a directory in `target/`) and `max_harnesses > 1`, logging so at daemon start; otherwise threads share the workdir.
 - `worktrees = true` (`--worktrees`) turns them on; `worktrees = false` (`--no-worktrees`) keeps every thread in the shared workdir, with a warning at daemon start and in `ants doctor` when `max_harnesses > 1` and the workdir is a git work tree, as threads running at once may clobber each other's edits.
-- `worktree_base = "upstream"` starts each new branch from the fetched default branch of the default remote instead of `HEAD`, and `publish = "draft-pr"` pushes a branch with new commits and opens a draft pull request ([architecture.md](architecture.md#pool-worktrees-and-at-least-once-retries)); both apply whenever worktrees are on, set or by default.
+- `worktree_base = "upstream"` starts each new branch from the fetched default branch of the default remote instead of `HEAD`, and `publish = "draft-pr"` pushes a branch with new commits and opens a draft pull request ([architecture.md](architecture.md#pool-worktrees-and-at-least-once-retries)), linked as the result of the task the thread works on; both apply whenever worktrees are on, set or by default. A task's wait on a Forgejo pull request reads it with the token in `FORGEJO_TOKEN` of the ant's `env`, else of the daemon's environment ([architecture.md](architecture.md#waits)).
 
 Trade-offs of worktrees:
 

@@ -1,6 +1,7 @@
 //! The task tools against a keeper of the daemon's own on a throwaway bus: `task` creates, lists and shows tasks,
 //! `task_wait` parks the task in hand on the session's thread and `task_done` closes it once its wait fired, a thread
-//! holding no task has nothing to declare, `task_release` sends a task another ant asked for to the requester's lead,
+//! holding no task has nothing to declare, a pull request wait links the pull request named as the task's result or
+//! waits on the task's own when it names none, `task_release` sends a task another ant asked for to the requester's lead,
 //! and an untrusted thread reads the tasks and changes none, a task it creates going to the lead's triage marked of
 //! untrusted origin, which `task show` and `task why` say.
 
@@ -75,7 +76,7 @@ async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
     let parked = entry(&stores, "dev-a", &task).await.unwrap();
     assert_eq!(parked.reason, DueReason::Parked);
 
-    let fired = TaskChange::WaitFired { outcome: WaitOutcome::Fired };
+    let fired = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
     let mut request =
         TaskRequest::new(&Requester::Ant(user("dev-a")), TaskOp::Change { task: task.clone(), change: fired });
     request.fence = parked.fence;
@@ -89,6 +90,48 @@ async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
     assert!(ok && text.contains("reason: merged as #7") && text.contains("closed done: merged as #7"), "{text}");
     let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "again", "task": task.to_string()})).await;
     assert!(!ok && text.starts_with(&format!("dev-a holds no live attempt at task {task}")), "{text}");
+}
+
+#[tokio::test]
+async fn a_pull_request_named_as_the_result_is_linked_and_one_named_by_none_is_the_task_s_own() {
+    let Some(server) = NatsServer::start() else { return };
+    let home = home("tasks-result");
+    let (mcp, asker, stores) = serving(&home, "dev-a", &server).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let args = serde_json::json!({"action": "create", "board": "sq", "title": "Parse dates", "assignee": "me"});
+    let (_, text) = call(&client, "task", args).await;
+    let task: TaskId = text["Created task ".len()..text.find(',').unwrap()].parse().unwrap();
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+
+    let args = serde_json::json!({"kind": "pull_request", "result": true, "deadline": "2h"});
+    let (ok, text) = call(&client, "task_wait", args).await;
+    assert!(!ok && text.starts_with("`result` names a pull request by its URL"), "{text}");
+    let args =
+        serde_json::json!({"kind": "pull_request", "on": "https://gitlab.com/o/r/-/merge_requests/3", "result": true});
+    let (ok, text) = call(&client, "task_wait", args).await;
+    assert!(!ok && text.ends_with("so it cannot be the task's result"), "{text}");
+
+    let pr = "https://dev.forge.test/o/r/pulls/7";
+    let args = serde_json::json!({"kind": "pull_request", "on": pr, "result": true, "deadline": "2h"});
+    let (ok, text) = call(&client, "task_wait", args).await;
+    assert!(ok && text.starts_with(&format!("Task {task} is parked, waiting on pull request {pr} until")), "{text}");
+    let links = stores.task(&task).await.unwrap().unwrap().task.links;
+    assert!(links.iter().any(|l| matches!(l, ants_proto::Link::PullRequest { url, .. } if url == pr)), "{links:?}");
+
+    let parked = entry(&stores, "dev-a", &task).await.unwrap();
+    let fired = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some("CI failed".to_owned()) };
+    let mut request =
+        TaskRequest::new(&Requester::Ant(user("dev-a")), TaskOp::Change { task: task.clone(), change: fired });
+    request.fence = parked.fence;
+    applied(asker.ask(&request).await.unwrap());
+    let args = serde_json::json!({"kind": "pull_request", "deadline": "2h"});
+    let (ok, text) = call(&client, "task_wait", args).await;
+    assert!(ok && text.starts_with(&format!("Task {task} is parked, waiting on its own pull request until")), "{text}");
+    let links = stores.task(&task).await.unwrap().unwrap().task.links;
+    assert_eq!(links.len(), 1, "linked once: {links:?}");
 }
 
 #[tokio::test]

@@ -137,7 +137,8 @@ async fn the_signer_keeps_the_task_log_ants_and_humans_ask_it_to_change() {
     };
     applied(&a_client, &change(TaskChange::WaitSet { wait }, Some(fence))).await;
     assert_eq!(reason(&a_stores, &dev_a, &task).await, Some(DueReason::Parked));
-    applied(&a_client, &change(TaskChange::WaitFired { outcome: WaitOutcome::Deadline }, Some(fence))).await;
+    applied(&a_client, &change(TaskChange::WaitFired { outcome: WaitOutcome::Deadline, output: None }, Some(fence)))
+        .await;
     assert_eq!(reason(&h_stores, &dev_a, &task).await, Some(DueReason::WaitFired));
     let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned() };
     applied(&a_client, &change(close, Some(fence))).await;
@@ -457,8 +458,14 @@ async fn checking<T>(
 ) -> T {
     let (entries, entries_read) = tokio::sync::watch::channel(Vec::new());
     let env = std::collections::BTreeMap::new();
-    let checker =
-        ants_daemon::tasks::waits::checker::Checker { attempts: kept, js, entries: entries_read, workdir, env: &env };
+    let checker = ants_daemon::tasks::waits::checker::Checker {
+        attempts: kept,
+        js,
+        entries: entries_read,
+        workdir,
+        env: &env,
+        pull_requests: Default::default(),
+    };
     let feed = async {
         loop {
             let due = stores.due(kept.ant).await.unwrap();
@@ -467,7 +474,7 @@ async fn checking<T>(
         }
     };
     tokio::select! {
-        () = checker.run() => unreachable!("the waits are checked until dropped"),
+        () = Box::pin(checker.run()) => unreachable!("the waits are checked until dropped"),
         () = feed => unreachable!("fed until dropped"),
         out = body => out,
     }

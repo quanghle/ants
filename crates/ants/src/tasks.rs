@@ -366,7 +366,7 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         TaskChange::WaitSet { wait } => {
             format!("waits on {} until {}", waits_on(wait.kind, wait.on.as_deref()), wait.deadline.to_rfc3339())
         }
-        TaskChange::WaitFired { outcome } => format!("wait fired ({outcome:?})"),
+        TaskChange::WaitFired { outcome, .. } => format!("wait fired ({outcome:?})"),
         TaskChange::Stalled { reason } => format!("stalled: {}", crate::text::one_line(reason, REASON_WIDTH)),
         TaskChange::Closed { resolution, reason } => {
             format!("closed {}: {}", resolution.as_str(), crate::text::one_line(reason, REASON_WIDTH))

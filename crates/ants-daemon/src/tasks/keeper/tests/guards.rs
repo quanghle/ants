@@ -57,7 +57,8 @@ async fn a_paused_board_starts_no_new_attempt_while_its_live_attempts_go_on() {
     })
     .await;
     assert_eq!(due_of(&stores, "dev-b", &running).await, Some(DueReason::Running));
-    let mut fired = change(&ant("dev-b"), &waiting, TaskChange::WaitFired { outcome: WaitOutcome::Fired });
+    let mut fired =
+        change(&ant("dev-b"), &waiting, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None });
     fired.fence = Some(fence);
     applied(asker.ask(&fired).await.unwrap());
     assert_eq!(due_of(&stores, "dev-b", &waiting).await, Some(DueReason::WaitFired));

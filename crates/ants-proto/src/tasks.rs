@@ -512,7 +512,8 @@ impl Attempt {
 pub enum WaitKind {
     /// Another task closing; the reference is its id.
     Task,
-    /// A pull request: what blocks it changing, its merge or its close; the reference is its url.
+    /// A pull request: what blocks it changing, its merge or its close; the reference is its url, or none for the
+    /// task's own, the latest pull request linked as its result ([`Link::PullRequest`]).
     PullRequest,
     /// A CI run ending; the reference names it.
     CiRun,
@@ -555,7 +556,7 @@ pub enum WaitOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitSpec {
     pub kind: WaitKind,
-    /// What it waits on, as [`WaitKind`] says; None only for a time.
+    /// What it waits on, as [`WaitKind`] says; None only for a time, or the task's own pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<String>,
     /// When the wait gives up, waking its owner; a time's wait fires then.
@@ -567,6 +568,7 @@ impl WaitSpec {
         match (self.kind, self.on.as_deref()) {
             (WaitKind::Time, None) => Ok(()),
             (WaitKind::Time, Some(_)) => Err("a wait on a time names nothing to wait on".to_owned()),
+            (WaitKind::PullRequest, None) => Ok(()),
             (kind, None) => Err(format!("a wait on a {} names what it waits on", kind.as_str())),
             (WaitKind::Task, Some(on)) => on.parse::<TaskId>().map(drop).map_err(|e| e.to_string()),
             (WaitKind::Person, Some(on)) => on.parse::<UserId>().map(drop).map_err(|e| e.to_string()),
@@ -601,6 +603,10 @@ impl Wait {
 pub struct WaitFiring {
     pub outcome: WaitOutcome,
     pub at: DateTime<Utc>,
+    /// What the check that fired it saw, as the daemon tells the ant: a pull request's state, from the saved trail
+    /// `pr-blocked`. Data from the check, not instructions; at most [`MAX_TASK_REASON`] characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
 }
 
 /// A task: one piece of a project's work, the last [`TaskRecord`] of its key in [`TASKS_BUCKET`] and the fold of its
@@ -734,6 +740,9 @@ impl Task {
         self.links.iter().try_for_each(Link::check).map_err(invalid)?;
         if self.threads.len() > MAX_TASK_THREADS {
             return Err(invalid(format!("{} threads; at most {MAX_TASK_THREADS}", self.threads.len())));
+        }
+        if let Some(output) = self.wait.as_ref().and_then(|w| w.fired.as_ref()).and_then(|f| f.output.as_ref()) {
+            check_text("wait's output", output, MAX_TASK_REASON).map_err(invalid)?;
         }
         Ok(())
     }

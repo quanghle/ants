@@ -238,7 +238,7 @@ async fn a_fired_wait_wakes_the_ant_again_on_its_thread_once() {
             make(&keeper, change(TaskChange::WaitSet { wait })).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(dev_b.sent().len(), 1, "parked, nothing to wake");
-            make(&keeper, change(TaskChange::WaitFired { outcome: WaitOutcome::Fired })).await;
+            make(&keeper, change(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None })).await;
             let sent = dev_b.until_sent(2).await;
             assert_eq!(sent[1].thread_id, started[0].thread_id, "on the attempt's thread");
             assert!(sent[1].text.contains("ci run ci-7") && sent[1].text.contains("it happened"), "{}", sent[1].text);
@@ -248,7 +248,7 @@ async fn a_fired_wait_wakes_the_ant_again_on_its_thread_once() {
             // A wait on a person that the person answered: the answer is the ant's prompt, so no wake follows.
             let wait = WaitSpec { kind: WaitKind::Person, on: Some("human".to_owned()), deadline };
             make(&keeper, change(TaskChange::WaitSet { wait })).await;
-            make(&keeper, change(TaskChange::WaitFired { outcome: WaitOutcome::Answered })).await;
+            make(&keeper, change(TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None })).await;
             tokio::time::sleep(Duration::from_millis(800)).await;
             assert_eq!(dev_b.sent().len(), 2, "no wake for an answer: {:?}", dev_b.sent());
         })

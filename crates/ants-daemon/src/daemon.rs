@@ -462,6 +462,15 @@ fn waits<'a>(
         entries,
         workdir: &config.harness.workdir,
         env: &config.harness.env,
+        pull_requests: crate::tasks::waits::checker::PullRequests {
+            trails: inbox
+                .trails
+                .clone()
+                .map(|trails| std::sync::Arc::new(trails) as std::sync::Arc<dyn crate::sense::TrailChecks>),
+            allow: &config.policy.allow,
+            unasked: config.harness.harness.bypasses_permissions(),
+            redactor: inbox.redactor.clone(),
+        },
     }
 }
 

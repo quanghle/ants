@@ -30,7 +30,7 @@ mod dreams;
 mod watchers;
 
 pub(crate) use dreams::{Daemon, Dreaming, review_answer, review_given, review_received};
-pub(crate) use watchers::TrailChecks;
+pub(crate) use watchers::{Reads, TrailChecks, check_trail};
 
 const RETRY: Duration = Duration::from_secs(60);
 
@@ -294,7 +294,7 @@ async fn probe(
         env: &settings.env,
         allow: &settings.allow,
         unasked: unasked(settings, check.source.as_ref()),
-        items,
+        items: Some(items),
         now: check.at,
     };
     let started = tokio::time::Instant::now();
@@ -322,7 +322,7 @@ async fn watch(sense: &Sense, items: &dyn Items, settings: &Settings, check: &Wa
         env: &settings.env,
         allow: &settings.allow,
         unasked: unasked(settings, check.source.as_ref()),
-        items,
+        items: Some(items),
         now: check.at,
     };
     let reads = watchers::Reads { context, thread: check.source.as_ref().map(|source| source.thread.clone()) };

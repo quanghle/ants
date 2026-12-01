@@ -12,7 +12,9 @@
 //! - **On a CI run:** a GitHub Actions run named by its URL, checked by the condition checker's `gh` probe
 //!   (`crate::conditions`) as sense checks a remote condition, every [`CI_EVERY`], [`CI_SLOWER`] after
 //!   [`CI_UNCHANGED`] checks finding it running; it can no longer fire when its reference names no such run.
-//! - **On a pull request:** only its deadline, for now.
+//! - **On a pull request:** the saved trail `pr-blocked` run as a watcher runs it, firing as what blocks the pull
+//!   request changes, as it closes, and as it merges, but for the task's own, whose merge closes the task
+//!   ([`pull_request`]).
 //!
 //! A firing is asked of the keeper as the ant under the attempt's fence (`Attempts::ask`), which the dispatcher then
 //! wakes on the attempt's thread. A firing the keeper did not take is asked again after [`RETRY`].
@@ -30,6 +32,10 @@ use tokio::sync::watch;
 
 use crate::conditions;
 use crate::tasks::attempts::Attempts;
+
+pub mod pull_request;
+
+pub use pull_request::PullRequests;
 
 /// How often a CI run waited on is checked while it runs, as sense checks a remote condition.
 pub const CI_EVERY: Duration = Duration::from_mins(5);
@@ -50,6 +56,8 @@ pub struct Checker<'a> {
     /// Where the checks' programs run, and their environment: the ant's workdir and `env`.
     pub workdir: &'a Path,
     pub env: &'a BTreeMap<String, String>,
+    /// What the waits on pull requests take of the daemon.
+    pub pull_requests: PullRequests<'a>,
 }
 
 /// A wait the loop watches: its attempt's task and fence, and the wait as the queue names it.
@@ -74,8 +82,10 @@ impl Watched {
 struct Memory {
     /// The firings asked, not asked again before the time each names.
     asked: Vec<(Watched, DateTime<Utc>)>,
-    /// The CI runs checked: when next, and how many checks found each running.
+    /// The CI runs and pull requests checked: when next, and how many checks found each unchanged.
     probes: Vec<(Watched, DateTime<Utc>, u32)>,
+    /// The output of the last check of each pull request waited on, by its URL.
+    seen: Vec<(Watched, String, String)>,
 }
 
 /// What one pass decided.
@@ -94,9 +104,14 @@ impl Pass {
 }
 
 /// How one wait stands after a look at it.
+#[derive(Debug, PartialEq, Eq)]
 enum Look {
     /// It fires so.
     Fire(WaitOutcome),
+    /// It fires so, with what the check saw.
+    Tell(WaitOutcome, String),
+    /// The task's pull request merged: the task closes as done, for this reason.
+    Close(String),
     /// It waits on.
     Waits,
 }
@@ -161,6 +176,7 @@ impl Checker<'_> {
         let now = Utc::now();
         memory.asked.retain(|(w, _)| watched.contains(w));
         memory.probes.retain(|(w, _, _)| watched.contains(w));
+        memory.seen.retain(|(w, _, _)| watched.contains(w));
         let mut pass = Pass::default();
         for wait in watched {
             if let Some((_, again)) = memory.asked.iter().find(|(w, _)| w == wait) {
@@ -175,15 +191,19 @@ impl Checker<'_> {
                     Look::Waits
                 }
             };
-            match look {
-                Look::Fire(outcome) => {
-                    self.fire(wait, outcome).await;
-                    let again = now + RETRY;
-                    memory.asked.push((wait.clone(), again));
-                    pass.at(again);
+            let change = match look {
+                Look::Fire(outcome) => TaskChange::WaitFired { outcome, output: None },
+                Look::Tell(outcome, output) => TaskChange::WaitFired { outcome, output: Some(output) },
+                Look::Close(reason) => pull_request::closed(reason),
+                Look::Waits => {
+                    pass.at(wait.wait.deadline);
+                    continue;
                 }
-                Look::Waits => pass.at(wait.wait.deadline),
-            }
+            };
+            self.fire(wait, change).await;
+            let again = now + RETRY;
+            memory.asked.push((wait.clone(), again));
+            pass.at(again);
         }
         pass
     }
@@ -200,8 +220,7 @@ impl Checker<'_> {
             WaitKind::Task => self.on_task(wait, on, pass).await,
             WaitKind::Person => self.on_person(wait, on, pass).await,
             WaitKind::CiRun => Ok(self.on_ci_run(wait, on, now, memory, pass).await),
-            // TODO(ants-rb3tm.9): the wait on a pull request, through the saved trail pr-blocked as a watcher runs it.
-            WaitKind::PullRequest => Ok(Look::Waits),
+            WaitKind::PullRequest => Box::pin(self.on_pull_request(wait, now, memory, pass)).await,
         }
     }
 
@@ -278,8 +297,9 @@ impl Checker<'_> {
         Look::Waits
     }
 
-    /// Fire `wait` as `outcome`, as the ant under its attempt's fence, if it is still the attempt's armed wait.
-    async fn fire(&self, wait: &Watched, outcome: WaitOutcome) {
+    /// Ask `change` of the attempt of `wait`, its firing or the task's close, as the ant under its attempt's fence, if
+    /// it is still the attempt's armed wait.
+    async fn fire(&self, wait: &Watched, change: TaskChange) {
         let attempts = self.attempts;
         let Some(due) =
             attempts.read_due().await.and_then(|due| due.into_iter().find(|d| Watched::of(d).as_ref() == Some(wait)))
@@ -288,8 +308,9 @@ impl Checker<'_> {
         };
         let Some(held) = attempts.held(due).await else { return };
         let armed = held.task().wait.as_ref().is_some_and(|w| w.is_armed() && w.fence == held.fence);
-        if armed && attempts.ask(&held, TaskChange::WaitFired { outcome }).await.is_some() {
-            tracing::info!(task = %wait.task, kind = wait.wait.kind.as_str(), ?outcome, "a wait fired");
+        let name = change.name();
+        if armed && attempts.ask(&held, change).await.is_some() {
+            tracing::info!(task = %wait.task, kind = wait.wait.kind.as_str(), change = name, "a wait fired");
         }
     }
 

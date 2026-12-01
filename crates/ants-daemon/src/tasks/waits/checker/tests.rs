@@ -23,7 +23,7 @@ use crate::tasks::waits::{Deadlines, prompted, replaced_wake, wake_id};
 use ants_client::tasks::TaskHistory;
 
 /// A wait of `kind` on `on`, its deadline `after` from now.
-fn wait(kind: WaitKind, on: Option<&str>, after: TimeDelta) -> WaitSpec {
+pub(super) fn wait(kind: WaitKind, on: Option<&str>, after: TimeDelta) -> WaitSpec {
     WaitSpec { kind, on: on.map(str::to_owned), deadline: Utc::now() + after }
 }
 
@@ -44,17 +44,31 @@ async fn close(fx: &Fixture, task: &TaskId) {
 }
 
 /// How the wait of `task` fired, if it did.
-fn fired(history: &TaskHistory) -> Option<WaitOutcome> {
+pub(super) fn fired(history: &TaskHistory) -> Option<WaitOutcome> {
     history.task.wait.as_ref().and_then(|w| w.fired.as_ref()).map(|f| f.outcome)
 }
 
 /// Run dev-b's checker, fed what is due as the dispatcher reads it, until the wait of `task` fired or 10 seconds
 /// passed, with `env` for its programs.
 async fn checked(fx: &Fixture, task: &TaskId, env: &BTreeMap<String, String>) -> Option<WaitOutcome> {
+    checked_with(fx, task, env, PullRequests::default(), |history| fired(history).is_some())
+        .await
+        .and_then(|h| fired(&h))
+}
+
+/// Run dev-b's checker as [`checked`] does, its waits on pull requests taking `pull_requests`, until the history of
+/// `task` is `done` or 10 seconds passed: the history then.
+pub(super) async fn checked_with(
+    fx: &Fixture,
+    task: &TaskId,
+    env: &BTreeMap<String, String>,
+    pull_requests: PullRequests<'_>,
+    done: impl Fn(&TaskHistory) -> bool,
+) -> Option<TaskHistory> {
     let attempts = fx.attempts();
     let (entries, receiver) = watch::channel(Vec::<TaskDue>::new());
     let workdir = std::env::temp_dir();
-    let checker = Checker { attempts: &attempts, js: &fx.js, entries: receiver, workdir: &workdir, env };
+    let checker = Checker { attempts: &attempts, js: &fx.js, entries: receiver, workdir: &workdir, env, pull_requests };
     let feed = async {
         loop {
             let due = fx.stores.due(&p("dev-b")).await.unwrap();
@@ -69,22 +83,23 @@ async fn checked(fx: &Fixture, task: &TaskId, env: &BTreeMap<String, String>) ->
     let outcome = async {
         let until = tokio::time::Instant::now() + Duration::from_secs(10);
         while tokio::time::Instant::now() < until {
-            if let Some(outcome) = fired(&fx.task(task).await) {
-                return Some(outcome);
+            let history = fx.task(task).await;
+            if done(&history) {
+                return Some(history);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         None
     };
     tokio::select! {
-        () = checker.run() => unreachable!("the checker runs until dropped"),
+        () = Box::pin(checker.run()) => unreachable!("the checker runs until dropped"),
         () = feed => unreachable!("fed until dropped"),
         outcome = outcome => outcome,
     }
 }
 
 /// Park the attempt of `task` on `spec`.
-async fn park(fx: &Fixture, task: &TaskId, fence: u64, spec: WaitSpec) {
+pub(super) async fn park(fx: &Fixture, task: &TaskId, fence: u64, spec: WaitSpec) {
     applied(fx.ask(task, fence, TaskChange::WaitSet { wait: spec }).await);
 }
 
@@ -207,7 +222,7 @@ async fn a_new_wait_replaces_the_wake_of_the_one_before_it_under_the_same_attemp
     let first_id = wake_id(&task, fence, first.task.wait.as_ref().unwrap());
     assert!(first_id.starts_with(&format!("task:{task}:{fence}:wait:")), "{first_id}");
 
-    applied(fx.ask(&task, fence, TaskChange::WaitFired { outcome: WaitOutcome::Fired }).await);
+    applied(fx.ask(&task, fence, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None }).await);
     park(&fx, &task, fence, wait(WaitKind::Time, None, TimeDelta::hours(2))).await;
     let second = fx.task(&task).await;
     assert_eq!(replaced_wake(&second, fence).as_deref(), Some(first_id.as_str()));

@@ -24,7 +24,7 @@ fn an_attempt_waits_wakes_and_closes_the_task_its_fence_the_sequence_of_its_star
         created("sq-a", "dev-a", None),
         started("dev-b", 2),
         fenced(event("sq-a", "dev-b", 3, TaskChange::WaitSet { wait }), 12),
-        fenced(event("sq-a", "dev-b", 4, TaskChange::WaitFired { outcome: WaitOutcome::Fired }), 12),
+        fenced(event("sq-a", "dev-b", 4, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None }), 12),
         fenced(
             event("sq-a", "dev-b", 5, TaskChange::Closed { resolution: Resolution::Done, reason: "merged".into() }),
             12,
@@ -145,7 +145,8 @@ fn each_change_takes_only_the_states_it_is_for() {
     };
     assert!(wrong(&open, TaskChange::Undeferred));
     assert!(wrong(&open, TaskChange::Reopened { reason: None }));
-    let fire = fenced(event("sq-a", "dev-b", 9, TaskChange::WaitFired { outcome: WaitOutcome::Deadline }), 1);
+    let fire =
+        fenced(event("sq-a", "dev-b", 9, TaskChange::WaitFired { outcome: WaitOutcome::Deadline, output: None }), 1);
     assert!(matches!(Task::apply(Some(&open), &fire), Err(TaskRefusal::Stale { .. })));
     let deferred =
         Task::apply(Some(&open), &event("sq-a", "alice", 2, TaskChange::Deferred { until: at(30) })).unwrap();
