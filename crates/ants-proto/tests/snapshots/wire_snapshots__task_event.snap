@@ -1,0 +1,18 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "task": "sq-1rm.2",
+  "by": "dev-a",
+  "at": "2025-01-01T12:05:00Z",
+  "fence": 12,
+  "change": {
+    "op": "wait_set",
+    "wait": {
+      "kind": "pull_request",
+      "on": "udp/solid-squid#7",
+      "deadline": "2025-01-01T12:50:00Z"
+    }
+  }
+}

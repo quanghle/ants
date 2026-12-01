@@ -1,0 +1,238 @@
+//! What ants and humans ask the keeper in `ants signer` ([`TaskRequest`]), and what is due to a daemon's ant
+//! ([`TaskDue`], in [`TASK_QUEUE_BUCKET`]).
+
+use std::cmp::Ordering;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{Assignee, BoardPrefix, Requester, TaskChange, TaskDraft, TaskId, TaskRefusal};
+use crate::{Error, TASKADM_TTL, ThreadId, UserId, subject};
+#[cfg(doc)]
+use crate::{TASK_QUEUE_BUCKET, TASKADM_REPEAT, TASKS_BUCKET};
+
+/// What a [`TaskRequest`] asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskOp {
+    /// Create `draft` on board `board`, as the next child of `parent` when given, else under a base the keeper picks.
+    Create {
+        board: BoardPrefix,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<TaskId>,
+        draft: TaskDraft,
+    },
+    /// Make `change` of task `task`; never [`TaskChange::Created`].
+    Change { task: TaskId, change: TaskChange },
+}
+
+/// An ant's or a human's request to change the tasks, on [`subject::taskadm`] (an ant's, an assistant's too) or
+/// [`subject::taskadm_human`]: core NATS, not stored. Only the keeper in `ants signer` answers, on
+/// [`subject::taskadm_reply`], which only the requester reads, and writes [`TASKS_BUCKET`] for it once it checked the
+/// change; when `last` is given, only while the task's last record is still at that stream sequence, else it answers
+/// [`TaskOutcome::Changed`]. The requester repeats the request with the same id while no answer arrives
+/// ([`TASKADM_REPEAT`]); the keeper answers a repeat with its first answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRequest {
+    pub id: Uuid,
+    /// The ant or human asking.
+    pub by: UserId,
+    /// Whether `by` asks as a human, on [`subject::taskadm_human`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub human: bool,
+    pub op: TaskOp,
+    /// The attempt the change is made under, which must be the task's live one: a daemon's changes of its attempt,
+    /// and the ant's own declarations on the attempt's thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<u64>,
+    /// The stream sequence of the task's last record as the requester read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<u64>,
+    /// The thread the requester was handling when it asked, for the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    pub requested_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl TaskRequest {
+    /// A request of `by` expiring [`TASKADM_TTL`] from now.
+    pub fn new(by: &Requester, op: TaskOp) -> Self {
+        let requested_at = Utc::now();
+        let expires_at = requested_at + chrono::TimeDelta::from_std(TASKADM_TTL).expect("a short duration");
+        Self {
+            id: Uuid::now_v7(),
+            by: by.id().clone(),
+            human: by.is_human(),
+            op,
+            fence: None,
+            last: None,
+            thread_id: None,
+            requested_at,
+            expires_at,
+        }
+    }
+
+    pub fn requester(&self) -> Requester {
+        if self.human { Requester::Human(self.by.clone()) } else { Requester::Ant(self.by.clone()) }
+    }
+
+    /// The task the request changes, None for a creation.
+    pub fn task(&self) -> Option<&TaskId> {
+        match &self.op {
+            TaskOp::Create { .. } => None,
+            TaskOp::Change { task, .. } => Some(task),
+        }
+    }
+
+    pub fn subject(&self) -> String {
+        if self.human { subject::taskadm_human(&self.by) } else { subject::taskadm(&self.by) }
+    }
+
+    pub fn reply_subject(&self) -> String {
+        subject::taskadm_reply(&self.by)
+    }
+
+    /// Check that the request arrived on its own [`TaskRequest::subject`]. Credentials pin each user to its own, and
+    /// only a human's carry [`subject::taskadm_human`], while the body is whatever the publisher wrote, so a request
+    /// naming another user, or a human asked for on an ant's subject, is forged.
+    pub fn check_subject(&self, subject: &str) -> Result<(), Error> {
+        if subject == self.subject() {
+            return Ok(());
+        }
+        Err(Error::ForeignUser { kind: "task request", user: self.by.clone(), at: subject.to_owned() })
+    }
+
+    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
+        now >= self.expires_at
+    }
+
+    /// Why the request is malformed, if it is: a creation asked for as a change, a fence on a creation, or a change of
+    /// the live attempt without its fence.
+    pub fn check_op(&self) -> Result<(), TaskRefusal> {
+        let invalid = |why: &str| Err(TaskRefusal::Invalid { why: why.to_owned() });
+        match &self.op {
+            TaskOp::Create { .. } if self.fence.is_some() || self.last.is_some() => {
+                invalid("a creation names no attempt and no last record")
+            }
+            TaskOp::Change { change: TaskChange::Created { .. }, .. } => invalid("a task is created by a creation"),
+            TaskOp::Change { change, .. } if change.needs_fence() && self.fence.is_none() => {
+                invalid("a change of the live attempt names its fence")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The answer to a [`TaskRequest`], on [`subject::taskadm_reply`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReply {
+    pub request_id: Uuid,
+    pub by: UserId,
+    pub outcome: TaskOutcome,
+}
+
+impl TaskReply {
+    pub fn subject(&self) -> String {
+        subject::taskadm_reply(&self.by)
+    }
+
+    /// Check that the answer arrived on its own [`TaskReply::subject`].
+    pub fn check_subject(&self, subject: &str) -> Result<(), Error> {
+        if subject == self.subject() {
+            return Ok(());
+        }
+        Err(Error::ForeignUser { kind: "task answer", user: self.by.clone(), at: subject.to_owned() })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum TaskOutcome {
+    /// The change is stored as task `task`'s record at stream sequence `last`: an attempt started has that fence.
+    Applied {
+        task: TaskId,
+        last: u64,
+    },
+    /// The task's last record is no longer at the requester's `last`: nothing changed, and the requester reads the
+    /// task again.
+    Changed {
+        task: TaskId,
+    },
+    Refused {
+        refusal: TaskRefusal,
+    },
+}
+
+/// Why a task is due to its holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DueReason {
+    /// Assigned to the ant, or the human, and ready.
+    Ready,
+    /// Ready in the pool of a team, unassigned on the team's board or assigned to the team: any ant under it whose
+    /// capabilities name the task's area may pull it.
+    Pool,
+    /// Its live attempt's wait fired: its ant takes it up again.
+    WaitFired,
+}
+
+impl DueReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Pool => "pool",
+            Self::WaitFired => "wait_fired",
+        }
+    }
+}
+
+/// A task due to `holder`, an ant, a team (for its pool) or a human: the entry of [`task_due_key`] in
+/// [`TASK_QUEUE_BUCKET`], which the keeper puts as a task becomes due and deletes as it stops being due. A daemon
+/// follows the keys of its ant and of the teams it is under; the queue comes from the task log alone, so the keeper
+/// can write it again from the log.
+///
+/// Readers should treat unknown fields as additions, not errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDue {
+    pub task: TaskId,
+    pub holder: Assignee,
+    pub reason: DueReason,
+    /// The task's priority and creation, for the order of what is due ([`due_order`]).
+    pub priority: u8,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
+    /// The task's thread for the holder, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadId>,
+    /// When the task became due.
+    pub since: DateTime<Utc>,
+}
+
+impl TaskDue {
+    pub fn key(&self) -> String {
+        task_due_key(self.holder.user(), &self.task)
+    }
+
+    /// Check that the entry found under key `key` of [`TASK_QUEUE_BUCKET`] is its own.
+    pub fn check_key(&self, key: &str) -> Result<(), Error> {
+        if key == self.key() {
+            return Ok(());
+        }
+        Err(Error::ForeignTask { kind: "task due", key: self.key(), at: key.to_owned() })
+    }
+}
+
+/// The key in [`TASK_QUEUE_BUCKET`] of task `task` due to `holder`: `<holder>.<task key>` ([`TaskId::key`]), so
+/// what is due to an ant, a team or a human is `<holder>.>`.
+pub fn task_due_key(holder: &UserId, task: &TaskId) -> String {
+    format!("{holder}.{}", task.key())
+}
+
+/// The order a daemon takes up what is due: fired waits first, then priority, then age, then id.
+pub fn due_order(a: &TaskDue, b: &TaskDue) -> Ordering {
+    let fired = |d: &TaskDue| d.reason != DueReason::WaitFired;
+    (fired(a), a.priority, a.created_at, &a.task).cmp(&(fired(b), b.priority, b.created_at, &b.task))
+}

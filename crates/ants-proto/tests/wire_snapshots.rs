@@ -27,6 +27,8 @@ mod reading;
 mod records;
 #[path = "wire_snapshots/status.rs"]
 mod status;
+#[path = "wire_snapshots/tasks.rs"]
+mod tasks;
 #[path = "wire_snapshots/trails.rs"]
 mod trails;
 

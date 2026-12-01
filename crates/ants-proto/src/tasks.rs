@@ -1,0 +1,866 @@
+//! Tasks: the work of a project, on its [`Board`], each [`Task`] assigned to an ant, a team, a human or none, started
+//! by the daemons without a model.
+//!
+//! Every change of a task is a [`TaskEvent`] in the task log, [`TASKS_BUCKET`], one key per task
+//! ([`TaskId::key`]), each message a [`TaskRecord`] holding the event and the task as it left it, so a task's state is
+//! the fold of its events ([`Task::fold`]) and its last record. Only the keeper in `ants signer` writes the log, by
+//! compare-and-set on the key's last message, once it checked the change ([`TaskRequest`]): who may make it
+//! ([`Rights`]), its dependencies ([`TaskSet::check_write`]) and at most one live [`Attempt`] ([`Task::apply`]). Which
+//! tasks are ready, in which order, and why the others are not, is the same pure rule for every reader
+//! ([`TaskSet::why`], [`TaskSet::ready`]).
+//!
+//! What is due to a daemon's ant, its ready assigned tasks, the tasks whose wait fired and the ready tasks of its team's
+//! pool, the keeper keeps in [`TASK_QUEUE_BUCKET`] ([`TaskDue`]), keyed by assignee then task, which a daemon follows.
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::text::{shown_in_line, shown_in_lines};
+#[cfg(doc)]
+use crate::{BOARDS_BUCKET, TASK_QUEUE_BUCKET, TASKS_BUCKET};
+use crate::{Error, Machine, ThreadId, UserId};
+
+mod event;
+mod ready;
+mod request;
+mod rights;
+
+pub use event::{Resolution, TaskChange, TaskDraft, TaskEvent, TaskRecord};
+pub use ready::{NotReady, TaskSet, ready_order};
+pub use request::{DueReason, TaskDue, TaskOp, TaskOutcome, TaskReply, TaskRequest, due_order, task_due_key};
+pub use rights::{Requester, Rights};
+
+/// Most characters a task's title has: one line.
+pub const MAX_TASK_TITLE: usize = 200;
+/// Most characters a task's body has.
+pub const MAX_TASK_BODY: usize = 16_000;
+/// Most characters a task's acceptance has: what must hold for the task to be done.
+pub const MAX_TASK_ACCEPTANCE: usize = 4_000;
+/// Most characters of a reason (a close, a release, a stall, a reopening) or of a note on a task.
+pub const MAX_TASK_REASON: usize = 2_000;
+/// Most characters of a short field of a task: an area, a link's parts, a wait's reference, a branch's name.
+pub const MAX_TASK_FIELD: usize = 500;
+/// Most dependencies a task has.
+pub const MAX_TASK_DEPS: usize = 64;
+/// Most links a task has.
+pub const MAX_TASK_LINKS: usize = 32;
+/// Most threads a task keeps, one per assignee it had.
+pub const MAX_TASK_THREADS: usize = 32;
+/// The lowest priority, 0 being the highest.
+pub const MAX_PRIORITY: u8 = 4;
+/// Most child numbers a task id has: `sq-1rm.2.1.3` is as deep as tasks go.
+pub const MAX_TASK_DEPTH: usize = 3;
+/// The highest child number.
+pub const MAX_CHILD: u32 = 9_999;
+/// Most characters of a board's prefix and of a task id's base.
+const MAX_ID_PART: usize = 16;
+
+/// Whether `s` is a board prefix: 1-16 of `a-z` and `0-9`, starting with a letter.
+fn valid_prefix(s: &str) -> bool {
+    (1..=MAX_ID_PART).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+}
+
+/// Whether `s` is a task id's base: 1-16 of `a-z` and `0-9`.
+fn valid_base(s: &str) -> bool {
+    (1..=MAX_ID_PART).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// The child number `s` is: 1 to [`MAX_CHILD`] in decimal, no leading zero.
+fn child_number(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 4 || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok().filter(|n| (1..=MAX_CHILD).contains(n))
+}
+
+/// The prefix of a [`Board`] and of the ids of its tasks, such as `sq`: 1-16 of `a-z` and `0-9`, starting with a
+/// letter, so it holds no `-` and a task id's first `-` ends it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BoardPrefix(String);
+
+impl BoardPrefix {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for BoardPrefix {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        if valid_prefix(s) { Ok(Self(s.to_owned())) } else { Err(Error::InvalidBoardPrefix(s.to_owned())) }
+    }
+}
+
+impl TryFrom<String> for BoardPrefix {
+    type Error = Error;
+    fn try_from(s: String) -> Result<Self, Error> {
+        s.parse()
+    }
+}
+
+impl From<BoardPrefix> for String {
+    fn from(prefix: BoardPrefix) -> String {
+        prefix.0
+    }
+}
+
+impl fmt::Display for BoardPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A task's id: its board's prefix, `-`, a base of 1-16 of `a-z` and `0-9` the keeper picks, then up to
+/// [`MAX_TASK_DEPTH`] child numbers, each `.` and 1 to [`MAX_CHILD`]: `sq-1rm`, its child `sq-1rm.2`. A dotted id is a
+/// child of the id without its last number, which waits for it ([`TaskSet::why`]).
+///
+/// Ids order by board, then base, then child numbers compared as numbers, so `sq-a.2` comes before `sq-a.10`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TaskId(String);
+
+impl TaskId {
+    /// The id of the task `base` of board `board`.
+    pub fn new(board: &BoardPrefix, base: &str) -> Result<Self, Error> {
+        format!("{board}-{base}").parse()
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The prefix of its board.
+    pub fn board(&self) -> BoardPrefix {
+        BoardPrefix(self.parts().0.to_owned())
+    }
+
+    /// Its base, without the board's prefix and the child numbers.
+    pub fn base(&self) -> &str {
+        self.parts().1
+    }
+
+    /// Its child numbers, none for a top-level task.
+    pub fn path(&self) -> Vec<u32> {
+        self.parts().2.split('.').filter(|n| !n.is_empty()).filter_map(child_number).collect()
+    }
+
+    /// Its depth: how many child numbers it has.
+    pub fn depth(&self) -> usize {
+        self.parts().2.matches('.').count()
+    }
+
+    /// The id it is a child of, None for a top-level task.
+    pub fn parent(&self) -> Option<Self> {
+        let (head, _) = self.0.rsplit_once('.')?;
+        Some(Self(head.to_owned()))
+    }
+
+    /// The id of its child `n`.
+    pub fn child(&self, n: u32) -> Result<Self, Error> {
+        format!("{self}.{n}").parse()
+    }
+
+    /// Whether it is `other` or beneath it, down the dotted ids.
+    pub fn is_under(&self, other: &Self) -> bool {
+        self == other || self.0.strip_prefix(other.as_str()).is_some_and(|rest| rest.starts_with('.'))
+    }
+
+    /// Its key in [`TASKS_BUCKET`]: the id with its first `-` a `.`, so `sq-1rm.2` is `sq.1rm.2`, the keys of a
+    /// board are `sq.>` and those beneath a task `sq.1rm.>`.
+    pub fn key(&self) -> String {
+        self.0.replacen('-', ".", 1)
+    }
+
+    /// The id whose key is `key` ([`TaskId::key`]).
+    pub fn from_key(key: &str) -> Result<Self, Error> {
+        let Some((board, rest)) = key.split_once('.') else { return Err(Error::InvalidTaskId(key.to_owned())) };
+        format!("{board}-{rest}").parse()
+    }
+
+    /// The prefix, the base and the child numbers with their dots.
+    fn parts(&self) -> (&str, &str, &str) {
+        let (board, rest) = self.0.split_once('-').expect("a checked task id");
+        let at = rest.find('.').unwrap_or(rest.len());
+        (board, &rest[..at], &rest[at..])
+    }
+}
+
+impl FromStr for TaskId {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        let invalid = || Error::InvalidTaskId(s.to_owned());
+        let (board, rest) = s.split_once('-').ok_or_else(invalid)?;
+        let mut parts = rest.split('.');
+        let base = parts.next().unwrap_or_default();
+        let path: Vec<&str> = parts.collect();
+        let valid = valid_prefix(board)
+            && valid_base(base)
+            && path.len() <= MAX_TASK_DEPTH
+            && path.iter().all(|n| child_number(n).is_some());
+        if valid { Ok(Self(s.to_owned())) } else { Err(invalid()) }
+    }
+}
+
+impl TryFrom<String> for TaskId {
+    type Error = Error;
+    fn try_from(s: String) -> Result<Self, Error> {
+        s.parse()
+    }
+}
+
+impl From<TaskId> for String {
+    fn from(id: TaskId) -> String {
+        id.0
+    }
+}
+
+impl fmt::Display for TaskId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Ord for TaskId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (board, base, _) = self.parts();
+        let (other_board, other_base, _) = other.parts();
+        (board, base, self.path()).cmp(&(other_board, other_base, other.path()))
+    }
+}
+
+impl PartialOrd for TaskId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// What kind of work a task is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    #[default]
+    Task,
+    Bug,
+    /// A review of another task's work, a child of the task it reviews.
+    Review,
+    /// A ruling only its assignee may make.
+    Decision,
+    /// A task whose work is its children.
+    Epic,
+}
+
+impl TaskKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Bug => "bug",
+            Self::Review => "review",
+            Self::Decision => "decision",
+            Self::Epic => "epic",
+        }
+    }
+}
+
+/// Where a task stands, each state naming who acts next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    /// Waiting to be started: ready once nothing blocks it ([`TaskSet::why`]).
+    Open,
+    /// An attempt is live and working on it.
+    Active,
+    /// Its live attempt is parked on a [`Wait`].
+    Waiting,
+    /// Nothing moves it: its assignee's lead, then the team forest, then the board's owner is told.
+    Stalled,
+    /// Left until a time ([`Task::defer_until`]), then ready again.
+    Deferred,
+    Done,
+    Failed,
+}
+
+impl TaskState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Active => "active",
+            Self::Waiting => "waiting",
+            Self::Stalled => "stalled",
+            Self::Deferred => "deferred",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Whether the task is closed, done or failed: a closed task blocks nothing and holds no parent back.
+    pub fn is_closed(self) -> bool {
+        matches!(self, Self::Done | Self::Failed)
+    }
+}
+
+/// Who a task is assigned to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Assignee {
+    Ant {
+        ant: UserId,
+    },
+    /// A team: any of the ants under it may pull the task, the first to start an attempt taking it.
+    Team {
+        team: UserId,
+    },
+    /// A human: the task enters no ant's queue.
+    Human {
+        human: UserId,
+    },
+}
+
+impl Assignee {
+    /// The ant, team or human assigned.
+    pub fn user(&self) -> &UserId {
+        match self {
+            Self::Ant { ant } => ant,
+            Self::Team { team } => team,
+            Self::Human { human } => human,
+        }
+    }
+
+    pub fn is_ant(&self, id: &UserId) -> bool {
+        matches!(self, Self::Ant { ant } if ant == id)
+    }
+}
+
+impl fmt::Display for Assignee {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ant { ant } => write!(f, "{ant}"),
+            Self::Team { team } => write!(f, "team {team}"),
+            Self::Human { human } => write!(f, "human {human}"),
+        }
+    }
+}
+
+/// How a task depends on another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DepKind {
+    /// The other task blocks this one: this one is not ready while the other is open.
+    Blocks,
+    /// The other task is this one's parent, which waits for it, as a dotted id's parent does.
+    ParentChild,
+    /// This task was found while working on the other: informs only.
+    DiscoveredFrom,
+    /// Informs only.
+    Related,
+}
+
+impl DepKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocks => "blocks",
+            Self::ParentChild => "parent_child",
+            Self::DiscoveredFrom => "discovered_from",
+            Self::Related => "related",
+        }
+    }
+
+    /// Whether the dependency gates readiness: only blocks and parent-child do.
+    pub fn gates(self) -> bool {
+        matches!(self, Self::Blocks | Self::ParentChild)
+    }
+}
+
+/// A typed dependency of a task on the task `on`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Dependency {
+    pub kind: DepKind,
+    pub on: TaskId,
+}
+
+/// Where a task's work or its references are.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Link {
+    Branch {
+        name: String,
+    },
+    /// A pull request named as the task's result.
+    PullRequest {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<u64>,
+    },
+    /// A reference in another system, such as a bd issue or spec requirement: `{system: "bd", id: "ants-r0ilb.3"}`.
+    External {
+        system: String,
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
+}
+
+impl Link {
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Branch { name } => check_field("branch name", name),
+            Self::PullRequest { url, .. } => check_field("pull request url", url),
+            Self::External { system, id, url } => {
+                check_field("external system", system)?;
+                check_field("external id", id)?;
+                url.as_deref().map_or(Ok(()), |url| check_field("external url", url))
+            }
+        }
+    }
+}
+
+/// The thread a task's work goes to for one assignee: every attempt, wake and notice of the task for that assignee.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskThread {
+    pub assignee: Assignee,
+    pub thread: ThreadId,
+}
+
+/// How an attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptEnd {
+    /// The task was closed as done.
+    Done,
+    /// The task was closed as failed.
+    Failed,
+    /// The task was released, to its next assignee or none.
+    Released,
+    /// The daemon or the session holding it went: the task is open again, its assignee kept.
+    Lost,
+    /// The task stalled under it.
+    Stalled,
+}
+
+impl AttemptEnd {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Released => "released",
+            Self::Lost => "lost",
+            Self::Stalled => "stalled",
+        }
+    }
+
+    /// Whether the end counts as a miss towards the attempts that stall a task: lost or stalled.
+    pub fn is_miss(self) -> bool {
+        matches!(self, Self::Lost | Self::Stalled)
+    }
+}
+
+/// When and how an attempt ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ending {
+    pub end: AttemptEnd,
+    pub at: DateTime<Utc>,
+}
+
+/// A branch an attempt works on, and whether it holds commits its remote lacks, as the daemon saw at a turn's end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Branch {
+    pub name: String,
+    #[serde(default)]
+    pub unpushed: bool,
+}
+
+/// One attempt at a task: an ant's work on it, started and ended by the daemon serving the ant. Its fencing number is
+/// the stream sequence of its start in the log, which the record of the start cannot hold itself: a reader settles it
+/// ([`TaskRecord::settle`]). A change made under an attempt names its fence; one naming an attempt no longer live is
+/// refused ([`Task::check_fence`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attempt {
+    /// The stream sequence of the attempt's start in [`TASKS_BUCKET`]; 0 only in the record of the start itself.
+    pub fence: u64,
+    pub ant: UserId,
+    /// The thread the attempt works on, the task's thread for the ant.
+    pub thread: ThreadId,
+    /// The machine whose daemon started it and holds it.
+    pub machine: Machine,
+    pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<Branch>,
+    /// How it ended; None while it is live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Ending>,
+}
+
+impl Attempt {
+    pub fn is_live(&self) -> bool {
+        self.ended.is_none()
+    }
+}
+
+/// What a task waits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitKind {
+    /// Another task closing; the reference is its id.
+    Task,
+    /// A pull request: what blocks it changing, its merge or its close; the reference is its url.
+    PullRequest,
+    /// A CI run ending; the reference names it.
+    CiRun,
+    /// A background command of the attempt's session exiting; the reference names it.
+    Command,
+    /// A person answering; the reference is the human's or ant's id.
+    Person,
+    /// A time: the wait fires at its deadline, and has no reference.
+    Time,
+}
+
+impl WaitKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::PullRequest => "pull_request",
+            Self::CiRun => "ci_run",
+            Self::Command => "command",
+            Self::Person => "person",
+            Self::Time => "time",
+        }
+    }
+}
+
+/// How a wait fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitOutcome {
+    /// What it waited on happened.
+    Fired,
+    /// Its deadline passed first.
+    Deadline,
+    /// It can no longer fire: what it waited on is gone.
+    CannotFire,
+}
+
+/// A wait as the ant names it: what it waits on and until when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitSpec {
+    pub kind: WaitKind,
+    /// What it waits on, as [`WaitKind`] says; None only for a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// When the wait gives up, waking its owner; a time's wait fires then.
+    pub deadline: DateTime<Utc>,
+}
+
+impl WaitSpec {
+    fn check(&self) -> Result<(), String> {
+        match (self.kind, self.on.as_deref()) {
+            (WaitKind::Time, None) => Ok(()),
+            (WaitKind::Time, Some(_)) => Err("a wait on a time names nothing to wait on".to_owned()),
+            (kind, None) => Err(format!("a wait on a {} names what it waits on", kind.as_str())),
+            (WaitKind::Task, Some(on)) => on.parse::<TaskId>().map(drop).map_err(|e| e.to_string()),
+            (WaitKind::Person, Some(on)) => on.parse::<UserId>().map(drop).map_err(|e| e.to_string()),
+            (_, Some(on)) => check_field("wait reference", on),
+        }
+    }
+}
+
+/// The wait a task's live attempt is parked on, kept once fired until the next one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wait {
+    pub kind: WaitKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    pub deadline: DateTime<Utc>,
+    /// The attempt it was set under.
+    pub fence: u64,
+    pub set_at: DateTime<Utc>,
+    /// When and how it fired; None while it is armed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fired: Option<WaitFiring>,
+}
+
+impl Wait {
+    pub fn is_armed(&self) -> bool {
+        self.fired.is_none()
+    }
+}
+
+/// When and how a wait fired.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitFiring {
+    pub outcome: WaitOutcome,
+    pub at: DateTime<Utc>,
+}
+
+/// A task: one piece of a project's work, the last [`TaskRecord`] of its key in [`TASKS_BUCKET`] and the fold of its
+/// [`TaskEvent`]s.
+///
+/// Readers should treat unknown fields as additions, not errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: TaskId,
+    /// One line of 1 to [`MAX_TASK_TITLE`] characters.
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    /// What must hold for the task to be done.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub acceptance: String,
+    #[serde(default)]
+    pub kind: TaskKind,
+    /// 0 (the highest) to [`MAX_PRIORITY`].
+    pub priority: u8,
+    /// The area of work, which an ant's capabilities name to pull it from its team's pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
+    /// Who works on it; None leaves it in its board's pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<Assignee>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps: Vec<Dependency>,
+    pub state: TaskState,
+    /// Until when a deferred task is left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_until: Option<DateTime<Utc>>,
+    /// Why it is in its state, when a close, a release, a stall or a reopening said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Its thread for each assignee it had, the latest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<TaskThread>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    /// Its latest attempt, live while it has not ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<Attempt>,
+    /// How many attempts were started.
+    #[serde(default)]
+    pub attempts: u32,
+    /// How many attempts ended lost or stalled since it was created or last reopened.
+    #[serde(default)]
+    pub misses: u32,
+    /// The wait its live attempt is parked on, or the last one, fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<Wait>,
+    /// The thread it was created on, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ThreadId>,
+    pub created_by: UserId,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Task {
+    /// Its live attempt, if any: the log holds at most one per task.
+    pub fn live_attempt(&self) -> Option<&Attempt> {
+        self.attempt.as_ref().filter(|a| a.is_live())
+    }
+
+    /// Check that a change made under the attempt of fence `fence`, if any, is made under the live attempt.
+    pub fn check_fence(&self, fence: Option<u64>) -> Result<(), TaskRefusal> {
+        let Some(fence) = fence else { return Ok(()) };
+        let live = self.live_attempt().map(|a| a.fence);
+        if live == Some(fence) {
+            return Ok(());
+        }
+        Err(TaskRefusal::Stale { task: self.id.clone(), fence, live })
+    }
+
+    /// The thread of the task for `assignee`, if it has one.
+    pub fn thread_for(&self, assignee: &Assignee) -> Option<&ThreadId> {
+        self.threads.iter().rev().find(|t| t.assignee == *assignee).map(|t| &t.thread)
+    }
+
+    /// The tasks it is blocked by.
+    pub fn blockers(&self) -> impl Iterator<Item = &TaskId> {
+        self.deps.iter().filter(|d| d.kind == DepKind::Blocks).map(|d| &d.on)
+    }
+
+    /// Its parents: the id it is a dotted child of, and those a parent-child dependency names.
+    pub fn parents(&self) -> Vec<TaskId> {
+        let named = self.deps.iter().filter(|d| d.kind == DepKind::ParentChild).map(|d| d.on.clone());
+        self.id.parent().into_iter().chain(named).collect()
+    }
+
+    /// Check what any writer must keep: its fields in bounds, as [`TaskDraft`] says, and its threads and links within
+    /// their caps.
+    pub fn check(&self) -> Result<(), TaskRefusal> {
+        let invalid = |why: String| TaskRefusal::Invalid { why };
+        check_title(&self.title).map_err(invalid)?;
+        check_text("body", &self.body, MAX_TASK_BODY).map_err(invalid)?;
+        check_text("acceptance", &self.acceptance, MAX_TASK_ACCEPTANCE).map_err(invalid)?;
+        check_priority(self.priority).map_err(invalid)?;
+        if let Some(area) = &self.area {
+            check_area(area).map_err(invalid)?;
+        }
+        check_deps(&self.id, &self.deps).map_err(invalid)?;
+        if let Some(reason) = &self.reason {
+            check_text("reason", reason, MAX_TASK_REASON).map_err(invalid)?;
+        }
+        if self.links.len() > MAX_TASK_LINKS {
+            return Err(invalid(format!("{} links; at most {MAX_TASK_LINKS}", self.links.len())));
+        }
+        self.links.iter().try_for_each(Link::check).map_err(invalid)?;
+        if self.threads.len() > MAX_TASK_THREADS {
+            return Err(invalid(format!("{} threads; at most {MAX_TASK_THREADS}", self.threads.len())));
+        }
+        Ok(())
+    }
+}
+
+/// A board: the tasks of one project, under its prefix, belonging to a team whose lead triages it, with a human
+/// owner. The entry of its prefix in [`BOARDS_BUCKET`], which humans write by compare-and-set.
+///
+/// Readers should treat unknown fields as additions, not errors.
+// TODO(ants-rb3tm.10): the board's review policy. TODO(ants-rb3tm.11): its clocks. TODO(ants-rb3tm.12): paused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Board {
+    pub prefix: BoardPrefix,
+    /// One line of 1 to [`MAX_TASK_TITLE`] characters.
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The team it belongs to: its lead, and the leads above it, manage its tasks ([`Rights`]).
+    pub team: UserId,
+    /// The human it answers to.
+    pub owner: UserId,
+    pub created_by: UserId,
+    pub created_at: DateTime<Utc>,
+}
+
+impl Board {
+    /// Check the board found under key `key` of [`BOARDS_BUCKET`]: its own prefix, a title and a description in
+    /// bounds.
+    pub fn check(&self, key: &str) -> Result<(), Error> {
+        if key != self.prefix.as_str() {
+            return Err(Error::ForeignTask { kind: "board", key: self.prefix.to_string(), at: key.to_owned() });
+        }
+        check_title(&self.title).map_err(Error::InvalidBoard)?;
+        if let Some(description) = &self.description {
+            check_text("description", description, MAX_TASK_ACCEPTANCE).map_err(Error::InvalidBoard)?;
+        }
+        Ok(())
+    }
+}
+
+/// Why a change of a task is refused, or a record read is broken.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "refusal", rename_all = "snake_case")]
+pub enum TaskRefusal {
+    #[error("no task {task}")]
+    NoSuchTask { task: TaskId },
+    #[error("no board {board}")]
+    NoSuchBoard { board: BoardPrefix },
+    #[error("task {task} exists already")]
+    TaskExists { task: TaskId },
+    #[error("{by} may not {what}")]
+    NotAllowed { by: UserId, what: String },
+    #[error("task {task} is {state}: {why}", state = state.as_str())]
+    WrongState { task: TaskId, state: TaskState, why: String },
+    #[error("a dependency cycle: {}", path.iter().map(TaskId::as_str).collect::<Vec<_>>().join(" -> "))]
+    Cycle { path: Vec<TaskId> },
+    #[error("task {task} has a live attempt already (fence {fence})")]
+    LiveAttempt { task: TaskId, fence: u64 },
+    #[error("task {task} has no live attempt")]
+    NoLiveAttempt { task: TaskId },
+    #[error("the attempt of fence {fence} at task {task} is no longer live{}", live.map_or_else(String::new, |f| format!(" (live: {f})")))]
+    Stale {
+        task: TaskId,
+        fence: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live: Option<u64>,
+    },
+    #[error("task {task} is not ready: {}", reasons.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    NotReady { task: TaskId, reasons: Vec<NotReady> },
+    #[error("the bus keeps no ants_tasks (`ants init` creates it)")]
+    NoLog,
+    #[error("the task record at {key} is unreadable: {why}")]
+    Unreadable { key: String, why: String },
+    #[error("task {task} kept changing meanwhile; try again")]
+    Busy { task: TaskId },
+    #[error("the request expired")]
+    Expired,
+    #[error("invalid request: {why}")]
+    Invalid { why: String },
+}
+
+/// Check a title: one line of 1 to [`MAX_TASK_TITLE`] characters, nothing a terminal or a reader would take for
+/// something else.
+fn check_title(title: &str) -> Result<(), String> {
+    let len = title.chars().count();
+    if title.trim().is_empty() || len > MAX_TASK_TITLE || !title.chars().all(shown_in_line) {
+        return Err(format!("a title is one line of 1-{MAX_TASK_TITLE} characters, without control characters"));
+    }
+    Ok(())
+}
+
+/// Check `text`, the field `what`: at most `max` characters, lines of no control character.
+fn check_text(what: &str, text: &str, max: usize) -> Result<(), String> {
+    let len = text.chars().count();
+    if len > max {
+        return Err(format!("a {what} of {len} characters; at most {max}"));
+    }
+    if !text.chars().all(shown_in_lines) {
+        return Err(format!("a {what} holds control characters"));
+    }
+    Ok(())
+}
+
+/// Check a short field: one line of 1 to [`MAX_TASK_FIELD`] characters.
+fn check_field(what: &str, text: &str) -> Result<(), String> {
+    let len = text.chars().count();
+    if text.trim().is_empty() || len > MAX_TASK_FIELD || !text.chars().all(shown_in_line) {
+        return Err(format!("a {what} is one line of 1-{MAX_TASK_FIELD} characters"));
+    }
+    Ok(())
+}
+
+/// Check a reason someone must give: 1 to [`MAX_TASK_REASON`] characters.
+fn check_reason(reason: &str) -> Result<(), String> {
+    if reason.trim().is_empty() {
+        return Err("a reason is needed".to_owned());
+    }
+    check_text("reason", reason, MAX_TASK_REASON)
+}
+
+fn check_priority(priority: u8) -> Result<(), String> {
+    if priority > MAX_PRIORITY {
+        return Err(format!("priority {priority}; use 0 (the highest) to {MAX_PRIORITY}"));
+    }
+    Ok(())
+}
+
+/// Check an area: 1-64 of `a-z`, `0-9` and `-`, as a capability an ant names.
+fn check_area(area: &str) -> Result<(), String> {
+    let valid = (1..=64).contains(&area.len())
+        && area.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !area.starts_with('-');
+    if !valid {
+        return Err(format!("invalid area {area:?}: use 1-64 of a-z, 0-9 and '-'"));
+    }
+    Ok(())
+}
+
+/// Check the dependencies of task `id`: none on itself, none twice, within [`MAX_TASK_DEPS`].
+fn check_deps(id: &TaskId, deps: &[Dependency]) -> Result<(), String> {
+    if deps.len() > MAX_TASK_DEPS {
+        return Err(format!("{} dependencies; at most {MAX_TASK_DEPS}", deps.len()));
+    }
+    for (i, dep) in deps.iter().enumerate() {
+        if dep.on == *id {
+            return Err(format!("task {id} depends on itself"));
+        }
+        if deps[..i].iter().any(|d| d.on == dep.on) {
+            return Err(format!("task {id} depends on {} twice", dep.on));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

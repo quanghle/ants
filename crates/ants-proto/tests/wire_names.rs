@@ -2,8 +2,8 @@
 //! cannot drift from the wire.
 
 use ants_proto::{
-    Activity, ChannelNotify, DecidedBy, EscalationReason, Following, NoticeKind, OrderState, PromptEnd, RatingOutcome,
-    State, StepStage, TipVerdict, Verdict,
+    Activity, AttemptEnd, ChannelNotify, DecidedBy, DepKind, DueReason, EscalationReason, Following, NoticeKind,
+    OrderState, PromptEnd, RatingOutcome, State, StepStage, TaskKind, TaskState, TipVerdict, Verdict, WaitKind,
 };
 
 /// Asserts that `as_str` of each variant listed is what serde writes for it. A variant missing from the list fails to
@@ -22,8 +22,11 @@ macro_rules! named_as_on_the_wire {
 #[test]
 fn every_wire_enum_s_as_str_is_the_name_serde_writes() {
     named_as_on_the_wire!(Activity: Idle, Working, Unknown);
+    named_as_on_the_wire!(AttemptEnd: Done, Failed, Released, Lost, Stalled);
     named_as_on_the_wire!(ChannelNotify: All, Humans, Mentions);
     named_as_on_the_wire!(DecidedBy: Human, Chain, Expiry, Cancelled);
+    named_as_on_the_wire!(DepKind: Blocks, ParentChild, DiscoveredFrom, Related);
+    named_as_on_the_wire!(DueReason: Ready, Pool, WaitFired);
     named_as_on_the_wire!(EscalationReason:
         TurnBudget, Cap, Notes, DeadLetter, Approval, Asked, ContextWindow, Harness, Storage, Question, Unknown
     );
@@ -37,6 +40,9 @@ fn every_wire_enum_s_as_str_is_the_name_serde_writes() {
     named_as_on_the_wire!(RatingOutcome: Worked, Partly, Failed);
     named_as_on_the_wire!(State: Working, WaitingApproval, Idle, Failed, SignedOut);
     named_as_on_the_wire!(StepStage: Started, Asked, Answered, Failed, Dropped);
+    named_as_on_the_wire!(TaskKind: Task, Bug, Review, Decision, Epic);
+    named_as_on_the_wire!(TaskState: Open, Active, Waiting, Stalled, Deferred, Done, Failed);
     named_as_on_the_wire!(TipVerdict: Helpful, Stale, Wrong);
     named_as_on_the_wire!(Verdict: AllowOnce, AllowAlways, Reject);
+    named_as_on_the_wire!(WaitKind: Task, PullRequest, CiRun, Command, Person, Time);
 }

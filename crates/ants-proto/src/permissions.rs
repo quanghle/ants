@@ -100,7 +100,7 @@ impl Permissions {
 /// [`Permissions::for_webhook`], [`Permissions::for_channel_manager`], [`Permissions::for_host`],
 /// [`Permissions::for_enrollment`],
 /// [`Permissions::for_enroll_approver`], [`Permissions::for_reactions_responder`], [`Permissions::for_trail_keeper`],
-/// [`Permissions::for_team_keeper`], [`Permissions::for_account_holder`],
+/// [`Permissions::for_team_keeper`], [`Permissions::for_task_keeper`], [`Permissions::for_account_holder`],
 /// [`Permissions::for_device_revoker`]
 /// or [`Permissions::with_js_domain`], or
 /// the other claims `ants auth` puts in a

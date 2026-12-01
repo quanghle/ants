@@ -1,0 +1,99 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+[
+  {
+    "refusal": "no_such_task",
+    "task": "sq-a"
+  },
+  {
+    "refusal": "no_such_board",
+    "board": "zz"
+  },
+  {
+    "refusal": "task_exists",
+    "task": "sq-a"
+  },
+  {
+    "refusal": "not_allowed",
+    "by": "dev-b",
+    "what": "change sq-a"
+  },
+  {
+    "refusal": "wrong_state",
+    "task": "sq-a",
+    "state": "done",
+    "why": "it is closed"
+  },
+  {
+    "refusal": "cycle",
+    "path": [
+      "sq-a",
+      "sq-b",
+      "sq-a"
+    ]
+  },
+  {
+    "refusal": "live_attempt",
+    "task": "sq-a",
+    "fence": 12
+  },
+  {
+    "refusal": "no_live_attempt",
+    "task": "sq-a"
+  },
+  {
+    "refusal": "stale",
+    "task": "sq-a",
+    "fence": 9,
+    "live": 12
+  },
+  {
+    "refusal": "not_ready",
+    "task": "sq-a",
+    "reasons": [
+      {
+        "reason": "state",
+        "state": "active"
+      },
+      {
+        "reason": "deferred",
+        "until": "2025-01-01T12:30:00Z"
+      },
+      {
+        "reason": "blocked_by",
+        "task": "sq-b",
+        "state": "stalled"
+      },
+      {
+        "reason": "missing_blocker",
+        "task": "sq-zz"
+      },
+      {
+        "reason": "open_child",
+        "task": "sq-a.1",
+        "state": "deferred"
+      }
+    ]
+  },
+  {
+    "refusal": "no_log"
+  },
+  {
+    "refusal": "unreadable",
+    "key": "sq.a",
+    "why": "no JSON"
+  },
+  {
+    "refusal": "busy",
+    "task": "sq-a"
+  },
+  {
+    "refusal": "expired"
+  },
+  {
+    "refusal": "invalid",
+    "why": "a title of 300 characters"
+  }
+]

@@ -1,0 +1,18 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+[
+  {
+    "kind": "ant",
+    "ant": "dev-a"
+  },
+  {
+    "kind": "team",
+    "team": "backend"
+  },
+  {
+    "kind": "human",
+    "human": "alice"
+  }
+]

@@ -20,6 +20,7 @@ mod humans;
 mod leaves;
 mod stores;
 mod streams;
+mod tasks;
 mod teams;
 mod trails;
 mod webhooks;

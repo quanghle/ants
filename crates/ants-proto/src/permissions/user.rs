@@ -4,15 +4,16 @@
 use super::human::{
     device_directory_rights, human_notify_rights, human_reaction_rights, human_store_rights, identity_rights,
     machine_record_rights, notify_prefs_rights, outbox_setup_rights, presence_rights, read_marker_rights,
-    rollup_denial_rights, team_rights, thread_rights, trail_rights,
+    rollup_denial_rights, task_rights, team_rights, thread_rights, trail_rights,
 };
 use super::{Permissions, ack_subjects, kv_stream, ordered_consumer_subjects};
 use crate::{
-    ATTEMPTS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, DEVICES_BUCKET, FILES_BUCKET, FILES_STREAM,
-    HUMANS_BUCKET, IDENTITIES_BUCKET, LINKS_BUCKET, NOTIFY_BUCKET, OWNERS_BUCKET, READ_BUCKET, Role, SESSIONS_BUCKET,
-    STORAGE_WARNING_PREFIX, STREAM, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET,
-    TRAIL_TIPS_BUCKET, TRAILS_BUCKET, UserId, chan_consumer, chan_reader, dead_reader, done_reader, inbox_consumer,
-    inbox_prefix, notes_consumer, sent_reader, spare_readers, subject, trail_runs_reader,
+    ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, DEVICES_BUCKET, FILES_BUCKET,
+    FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET, LINKS_BUCKET, NOTIFY_BUCKET, OWNERS_BUCKET, READ_BUCKET, Role,
+    SESSIONS_BUCKET, STORAGE_WARNING_PREFIX, STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAMS_BUCKET, THREADS_BUCKET,
+    TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, UserId, chan_consumer, chan_reader,
+    dead_reader, done_reader, inbox_consumer, inbox_prefix, notes_consumer, sent_reader, spare_readers, subject,
+    trail_runs_reader,
 };
 #[cfg(doc)]
 use crate::{
@@ -54,14 +55,15 @@ fn attachment_rights(user: &UserId, role: Role) -> Vec<String> {
 
 /// What an ant asks `ants signer` for, each on a subject naming it: an ant added from a template, should it manage one;
 /// the reactions to a message it reads, and adding or removing its own; saving a trail as its own or removing one it
-/// saved; and changing a team it manages.
-fn signer_requests(user: &UserId) -> [String; 5] {
+/// saved; changing a team it manages; and changing the tasks, which the keeper in `ants signer` checks.
+fn signer_requests(user: &UserId) -> [String; 6] {
     [
         subject::antreq(user),
         subject::reactions(user),
         subject::react(user),
         subject::save_trail(user),
         subject::teamadm(user),
+        subject::taskadm(user),
     ]
 }
 
@@ -149,6 +151,14 @@ impl Permissions {
     /// every team, so no subject can hold an ant to the teams it manages: an ant writes none of it, but asks
     /// `ants signer` to change a team it manages ([`crate::TeamAdminRequest`], on [`subject::teamadm`],
     /// [`Permissions::for_team_keeper`]).
+    ///
+    /// Every ant and human reads the task log ([`TASKS_BUCKET`]), the boards ([`BOARDS_BUCKET`]) and what is due to
+    /// whom ([`TASK_QUEUE_BUCKET`]) by direct gets naming no subject. No subject ties a task to its assignee or creator,
+    /// so neither writes the log: an ant asks the keeper in `ants signer` on its own subject ([`subject::taskadm`]), a
+    /// human on its own a token longer ([`subject::taskadm_human`]), which no ant's credentials carry, and the keeper
+    /// writes once it checked who may make the change ([`crate::TaskRequest`], [`Permissions::for_task_keeper`]). An
+    /// ant follows the queue by ordered consumers, for what is due to it and to its teams. A human also creates the
+    /// three buckets and puts the boards by compare-and-set (`task_rights`).
     ///
     /// Each inbox, notes and channel subject an ant may publish, and its own dead letter and timeline subjects, it may
     /// also publish in its outbox form ([`subject::outbox`]), which only a leaf node's outbox keeps, and so the links it passes on
@@ -243,6 +253,10 @@ impl Permissions {
             format!("$JS.API.DIRECT.GET.{}", kv_stream(TRAIL_RATINGS_BUCKET)),
             // And the team directory, the same way, past a message a stream relayed onto its key.
             format!("$JS.API.DIRECT.GET.{}", kv_stream(TEAMS_BUCKET)),
+            // And the task log, the boards and what is due to whom, the same way.
+            format!("$JS.API.DIRECT.GET.{}", kv_stream(TASKS_BUCKET)),
+            format!("$JS.API.DIRECT.GET.{}", kv_stream(BOARDS_BUCKET)),
+            format!("$JS.API.DIRECT.GET.{}", kv_stream(TASK_QUEUE_BUCKET)),
         ]);
         publish.extend(attachment_rights(user, role));
         publish
@@ -263,8 +277,18 @@ impl Permissions {
         publish.extend(device_directory_rights(user));
         publish.extend(trail_rights());
         publish.extend(team_rights(user));
+        publish.extend(task_rights(user));
         publish.extend(rollup_denial_rights());
         subscribe.extend([subject::ALL.to_owned(), subject::max_deliveries_advisories()]);
+    }
+
+    /// Following what is due to an ant and to the teams it is under, by ordered consumers of the task queue, whose every
+    /// key is readable anyway; the stream's info, which lists them, opens the bucket.
+    fn task_queue_rights() -> Vec<String> {
+        let queue = kv_stream(TASK_QUEUE_BUCKET);
+        let mut rights = vec![format!("$JS.API.STREAM.INFO.{queue}")];
+        rights.extend(ordered_consumer_subjects(&queue));
+        rights
     }
 
     /// What an ant may do besides.
@@ -369,6 +393,7 @@ impl Permissions {
             format!("$JS.API.CONSUMER.MSG.NEXT.{threads}.{done}"),
         ]);
         publish.extend(ack_subjects(&threads, &done));
+        publish.extend(Self::task_queue_rights());
         publish.extend(signer_requests(user));
         // Deleting that consumer and its channel consumer as its retirement stops it, so neither keeps piling up; and
         // where the channel consumer stands, as `ants queue` lists it.

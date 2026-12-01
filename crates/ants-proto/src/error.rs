@@ -80,4 +80,16 @@ pub enum Error {
     ForeignRating { key: String, at: String },
     #[error("invalid rating: {0}")]
     InvalidRating(String),
+    #[error("invalid board prefix {0:?}: use 1-16 of a-z and 0-9, starting with a letter")]
+    InvalidBoardPrefix(String),
+    #[error(
+        "invalid task id {0:?}: use <board>-<base>, the base 1-16 of a-z and 0-9, then up to 3 child numbers \
+         .1 to .9999"
+    )]
+    InvalidTaskId(String),
+    #[error("invalid board: {0}")]
+    InvalidBoard(String),
+    /// A task record, a board or a task due found under another key than its own.
+    #[error("{kind} {key} found at {at}")]
+    ForeignTask { kind: &'static str, key: String, at: String },
 }

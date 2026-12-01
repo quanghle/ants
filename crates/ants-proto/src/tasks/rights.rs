@@ -1,0 +1,161 @@
+//! Who may make which change of a task ([`Rights`]): a human any; a team's lead the tasks of the boards of its team and
+//! of the teams beneath it; an ant its own tasks, a task it creates, and a request to another ant, which that ant may
+//! release with a reason, back to the requester's lead. Attempts are their ant's alone, started by the daemon serving
+//! it.
+
+use super::{Assignee, Board, Task, TaskChange, TaskDraft, TaskRefusal};
+use crate::{TeamDirectory, UserId};
+
+/// Who asks for a change of a task, as the subject of the request tells ([`crate::TaskRequest::check_subject`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Requester {
+    Human(UserId),
+    /// An ant, or a human's assistant, which asks as the ant it is.
+    Ant(UserId),
+}
+
+impl Requester {
+    pub fn id(&self) -> &UserId {
+        match self {
+            Self::Human(id) | Self::Ant(id) => id,
+        }
+    }
+
+    pub fn is_human(&self) -> bool {
+        matches!(self, Self::Human(_))
+    }
+
+    /// The ant asking, None for a human.
+    fn ant(&self) -> Option<&UserId> {
+        match self {
+            Self::Ant(ant) => Some(ant),
+            Self::Human(_) => None,
+        }
+    }
+}
+
+/// The rights over the tasks of `board`, with the teams of `directory`.
+#[derive(Debug, Clone, Copy)]
+pub struct Rights<'a> {
+    pub board: &'a Board,
+    pub directory: &'a TeamDirectory,
+}
+
+impl Rights<'_> {
+    /// Whether `by` manages every task of the board: a human, or the lead of the board's team or of a team above it.
+    pub fn manages(&self, by: &Requester) -> bool {
+        match by {
+            Requester::Human(_) => true,
+            Requester::Ant(ant) => self.directory.manages(ant, &self.board.team),
+        }
+    }
+
+    /// Whether `ant` may pull `task` from a pool: unassigned, it is of the board's team or a team beneath; assigned to
+    /// a team, of that team or one beneath. Whether its capabilities name the task's area is its daemon's to tell.
+    pub fn may_pull(&self, ant: &UserId, task: &Task) -> bool {
+        let team = match &task.assignee {
+            None => &self.board.team,
+            Some(Assignee::Team { team }) => team,
+            Some(Assignee::Ant { .. } | Assignee::Human { .. }) => return false,
+        };
+        self.directory.ants_under(team).contains(ant)
+    }
+
+    /// Where `ant` releases `task`, a request of another ant assigned to it: to the requester's lead, the lead of its
+    /// team or, for a lead, of the nearest team above with another lead; else, for a human's task, a requester on no
+    /// team or a release by that lead itself, to none, back to the board's pool, which its lead triages.
+    pub fn release_target(&self, task: &Task, ant: &UserId) -> Option<Assignee> {
+        if task.created_by == *ant {
+            return None;
+        }
+        let teams = self.directory.ancestors(&task.created_by);
+        let lead =
+            teams.iter().filter_map(|t| self.directory.lead_of(&t.team).ok()).find(|l| **l != task.created_by)?;
+        (lead != ant).then(|| Assignee::Ant { ant: lead.clone() })
+    }
+
+    /// Whether `by` may create `draft` on the board, as a child of `parent` if given: one who manages the board any;
+    /// an ant one unassigned, assigned to itself or a request to another ant, and a child only of a task it may change.
+    pub fn may_create(&self, by: &Requester, draft: &TaskDraft, parent: Option<&Task>) -> Result<(), TaskRefusal> {
+        if self.manages(by) {
+            return Ok(());
+        }
+        let ant = by.id();
+        if matches!(draft.assignee, Some(Assignee::Team { .. } | Assignee::Human { .. })) {
+            return Err(not_allowed(ant, "assign a new task to a team or a human; the board's lead does"));
+        }
+        if let Some(parent) = parent
+            && !owns(ant, parent)
+        {
+            return Err(not_allowed(ant, &format!("add a child to {}, neither assigned to it nor its own", parent.id)));
+        }
+        Ok(())
+    }
+
+    /// Whether `by` may make `change` of `task`, a task of the board. Attempts are the ant's: only the ant assigned,
+    /// or one that may pull the task from its pool, starts one, and only the live attempt's ant changes it (its
+    /// branch, its waits), but one who manages the board may also end it as lost. Otherwise one who manages the board
+    /// may make any change; an ant only of a task assigned to it or its own, assigning only one of its own, to none or
+    /// an ant, and releasing a request of another ant only to the requester's lead ([`Rights::release_target`]).
+    pub fn may_change(&self, by: &Requester, task: &Task, change: &TaskChange) -> Result<(), TaskRefusal> {
+        let id = by.id();
+        let live_ant = task.live_attempt().map(|a| &a.ant);
+        match change {
+            TaskChange::Created { .. } => return Err(TaskRefusal::TaskExists { task: task.id.clone() }),
+            TaskChange::AttemptStarted { ant, .. } => {
+                if by.ant() != Some(ant) {
+                    return Err(not_allowed(id, "start an attempt for another ant"));
+                }
+                return match &task.assignee {
+                    Some(Assignee::Ant { ant: assigned }) if assigned == ant => Ok(()),
+                    None | Some(Assignee::Team { .. }) if self.may_pull(ant, task) => Ok(()),
+                    Some(Assignee::Human { .. }) => Err(not_allowed(id, "start a task assigned to a human")),
+                    _ => Err(not_allowed(id, &format!("start {}, neither assigned to it nor in its pools", task.id))),
+                };
+            }
+            TaskChange::AttemptBranch { .. } | TaskChange::WaitSet { .. } | TaskChange::WaitFired { .. } => {
+                let Some(live) = live_ant else { return Err(TaskRefusal::NoLiveAttempt { task: task.id.clone() }) };
+                if by.ant() == Some(live) {
+                    return Ok(());
+                }
+                return Err(not_allowed(id, &format!("change the attempt of {live}")));
+            }
+            TaskChange::AttemptLost if by.ant().is_some() && by.ant() == live_ant => return Ok(()),
+            _ => {}
+        }
+        if self.manages(by) {
+            return Ok(());
+        }
+        match change {
+            TaskChange::Assigned { to } | TaskChange::Released { to, .. } if task.created_by == *id => {
+                if matches!(to, Some(Assignee::Team { .. } | Assignee::Human { .. })) {
+                    return Err(not_allowed(id, "assign a task to a team or a human; the board's lead does"));
+                }
+                Ok(())
+            }
+            TaskChange::Assigned { .. } => {
+                Err(not_allowed(id, &format!("assign {}, which it did not create", task.id)))
+            }
+            TaskChange::Released { to, .. } if task.assignee.as_ref().is_some_and(|a| a.is_ant(id)) => {
+                let target = self.release_target(task, id);
+                if *to == target {
+                    return Ok(());
+                }
+                let target = target.map_or_else(|| "none".to_owned(), |t| t.to_string());
+                Err(not_allowed(id, &format!("release {} but to {target}", task.id)))
+            }
+            TaskChange::AttemptLost => Err(not_allowed(id, "end the attempt of another ant")),
+            _ if owns(id, task) => Ok(()),
+            _ => Err(not_allowed(id, &format!("change {}, neither assigned to it nor its own", task.id))),
+        }
+    }
+}
+
+/// Whether `ant` may change `task` as its own: assigned to it, or created by it.
+fn owns(ant: &UserId, task: &Task) -> bool {
+    task.created_by == *ant || task.assignee.as_ref().is_some_and(|a| a.is_ant(ant))
+}
+
+fn not_allowed(by: &UserId, what: &str) -> TaskRefusal {
+    TaskRefusal::NotAllowed { by: by.clone(), what: what.to_owned() }
+}

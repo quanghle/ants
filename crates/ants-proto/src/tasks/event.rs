@@ -1,0 +1,614 @@
+//! The task log: each change of a task a [`TaskEvent`], stored as a [`TaskRecord`] with the task as the event left it,
+//! and the fold that makes a task's state of its events ([`Task::apply`], [`Task::fold`]).
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Assignee, Attempt, AttemptEnd, Branch, Dependency, Ending, Link, MAX_TASK_ACCEPTANCE, MAX_TASK_BODY,
+    MAX_TASK_THREADS, Task, TaskId, TaskKind, TaskRefusal, TaskState, TaskThread, Wait, WaitFiring, WaitOutcome,
+    WaitSpec, check_area, check_field, check_priority, check_reason, check_text, check_title,
+};
+#[cfg(doc)]
+use crate::TASKS_BUCKET;
+use crate::{Machine, ThreadId, UserId};
+
+/// How a task is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolution {
+    Done,
+    Failed,
+}
+
+impl Resolution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn state(self) -> TaskState {
+        match self {
+            Self::Done => TaskState::Done,
+            Self::Failed => TaskState::Failed,
+        }
+    }
+
+    fn end(self) -> AttemptEnd {
+        match self {
+            Self::Done => AttemptEnd::Done,
+            Self::Failed => AttemptEnd::Failed,
+        }
+    }
+}
+
+/// A new task as its creator writes it; the keeper picks its id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDraft {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub acceptance: String,
+    #[serde(default)]
+    pub kind: TaskKind,
+    pub priority: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<Assignee>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps: Vec<Dependency>,
+    /// Created deferred until then, when later than its creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    /// The thread its creator was on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ThreadId>,
+}
+
+impl TaskDraft {
+    /// A task of `title` at priority `priority`, and nothing else.
+    pub fn new(title: impl Into<String>, priority: u8) -> Self {
+        Self {
+            title: title.into(),
+            body: String::new(),
+            acceptance: String::new(),
+            kind: TaskKind::Task,
+            priority,
+            area: None,
+            assignee: None,
+            deps: Vec::new(),
+            defer_until: None,
+            links: Vec::new(),
+            origin: None,
+        }
+    }
+
+    /// The task `id` it makes, created by `by` at `at`, checked ([`Task::check`]).
+    pub fn task(&self, id: TaskId, by: &UserId, at: DateTime<Utc>) -> Result<Task, TaskRefusal> {
+        let deferred = self.defer_until.filter(|until| *until > at);
+        let task = Task {
+            id,
+            title: self.title.clone(),
+            body: self.body.clone(),
+            acceptance: self.acceptance.clone(),
+            kind: self.kind,
+            priority: self.priority,
+            area: self.area.clone(),
+            assignee: self.assignee.clone(),
+            deps: self.deps.clone(),
+            state: if deferred.is_some() { TaskState::Deferred } else { TaskState::Open },
+            defer_until: deferred,
+            reason: None,
+            threads: Vec::new(),
+            links: self.links.clone(),
+            attempt: None,
+            attempts: 0,
+            misses: 0,
+            wait: None,
+            origin: self.origin.clone(),
+            created_by: by.clone(),
+            created_at: at,
+            updated_at: at,
+        };
+        task.check()?;
+        Ok(task)
+    }
+}
+
+/// One change of a task, as a [`TaskEvent`] carries it and a [`crate::TaskRequest`] asks for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum TaskChange {
+    /// The task is created as `draft` says, under the id the event names.
+    Created {
+        draft: TaskDraft,
+    },
+    /// The fields given change; at least one is.
+    Edited {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acceptance: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<TaskKind>,
+    },
+    Prioritized {
+        priority: u8,
+    },
+    /// The area set, or cleared with none.
+    AreaSet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        area: Option<String>,
+    },
+    /// Assigned to `to`, or to none, back to the board's pool. Refused while an attempt of another ant is live.
+    Assigned {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<Assignee>,
+    },
+    DependencyAdded {
+        dep: Dependency,
+    },
+    DependencyRemoved {
+        dep: Dependency,
+    },
+    /// Left until `until`, of an open or stalled task.
+    Deferred {
+        until: DateTime<Utc>,
+    },
+    Undeferred,
+    /// The daemon serving `ant` started an attempt on `thread`: the task is active, assigned to the ant when it was
+    /// in a pool, and `thread` is its thread for the ant. The attempt's fence is the stream sequence of this event's
+    /// record ([`TaskRecord::settle`]).
+    AttemptStarted {
+        ant: UserId,
+        thread: ThreadId,
+        machine: Machine,
+    },
+    /// The live attempt's daemon or session went: the attempt ends lost, the task is open again with its assignee
+    /// kept, and counts a miss.
+    AttemptLost,
+    /// The live attempt's branch, and whether it holds commits its remote lacks.
+    AttemptBranch {
+        branch: Branch,
+    },
+    /// The live attempt parks on a wait: the task is waiting, the attempt staying live.
+    WaitSet {
+        wait: WaitSpec,
+    },
+    /// The wait fired: the task is active again under the same attempt.
+    WaitFired {
+        outcome: WaitOutcome,
+    },
+    /// The task is released to `to`, or to none, with a reason: any live attempt ends released and the task is open.
+    Released {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<Assignee>,
+    },
+    /// Nothing moves the task: any live attempt ends stalled, counting a miss.
+    Stalled {
+        reason: String,
+    },
+    /// The task is closed as done or failed, with a reason; any live attempt ends so.
+    Closed {
+        resolution: Resolution,
+        reason: String,
+    },
+    /// A closed task is open again; its misses start over.
+    Reopened {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Linked {
+        link: Link,
+    },
+    Unlinked {
+        link: Link,
+    },
+    /// A note on the task, kept in its log only.
+    Noted {
+        note: String,
+    },
+}
+
+impl TaskChange {
+    /// Whether the change is made only under the live attempt, by its daemon, and so names its fence.
+    pub fn needs_fence(&self) -> bool {
+        matches!(self, Self::AttemptLost | Self::AttemptBranch { .. } | Self::WaitSet { .. } | Self::WaitFired { .. })
+    }
+
+    /// The change's name on the wire.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Created { .. } => "created",
+            Self::Edited { .. } => "edited",
+            Self::Prioritized { .. } => "prioritized",
+            Self::AreaSet { .. } => "area_set",
+            Self::Assigned { .. } => "assigned",
+            Self::DependencyAdded { .. } => "dependency_added",
+            Self::DependencyRemoved { .. } => "dependency_removed",
+            Self::Deferred { .. } => "deferred",
+            Self::Undeferred => "undeferred",
+            Self::AttemptStarted { .. } => "attempt_started",
+            Self::AttemptLost => "attempt_lost",
+            Self::AttemptBranch { .. } => "attempt_branch",
+            Self::WaitSet { .. } => "wait_set",
+            Self::WaitFired { .. } => "wait_fired",
+            Self::Released { .. } => "released",
+            Self::Stalled { .. } => "stalled",
+            Self::Closed { .. } => "closed",
+            Self::Reopened { .. } => "reopened",
+            Self::Linked { .. } => "linked",
+            Self::Unlinked { .. } => "unlinked",
+            Self::Noted { .. } => "noted",
+        }
+    }
+}
+
+/// One change of task `task`, made by `by` at `at`, under the attempt of fence `fence` when it names one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskEvent {
+    pub task: TaskId,
+    /// Who asked for the change: the ant, or the human, the keeper checked.
+    pub by: UserId,
+    pub at: DateTime<Utc>,
+    /// The attempt the change was made under, which must be the live one ([`Task::check_fence`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<u64>,
+    pub change: TaskChange,
+}
+
+/// One message of a task's key in [`TASKS_BUCKET`]: an event, and the task as it left it. The last record of a key
+/// is the task's state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub event: TaskEvent,
+    pub task: Task,
+}
+
+impl TaskRecord {
+    /// The record `bytes` hold, found at stream sequence `seq` under key `key`: of the task the key names, its fields
+    /// in bounds, and its attempt's fence settled ([`TaskRecord::settle`]).
+    pub fn read(bytes: &[u8], key: &str, seq: u64) -> Result<Self, TaskRefusal> {
+        let unreadable = |why: String| TaskRefusal::Unreadable { key: key.to_owned(), why };
+        let mut record: Self = serde_json::from_slice(bytes).map_err(|e| unreadable(e.to_string()))?;
+        record.check_key(key).map_err(|e| unreadable(e.to_string()))?;
+        record.task.check().map_err(|e| unreadable(e.to_string()))?;
+        record.settle(seq);
+        Ok(record)
+    }
+
+    /// Check that the record, its event and its task, are of the task key `key` names.
+    pub fn check_key(&self, key: &str) -> Result<(), crate::Error> {
+        for id in [&self.event.task, &self.task.id] {
+            if id.key() != key {
+                return Err(crate::Error::ForeignTask { kind: "task record", key: id.to_string(), at: key.to_owned() });
+            }
+        }
+        Ok(())
+    }
+
+    /// Give the attempt the record starts its fencing number, `seq`, the stream sequence of the record, which the
+    /// record cannot hold itself; any other record is left as it is.
+    pub fn settle(&mut self, seq: u64) {
+        if !matches!(self.event.change, TaskChange::AttemptStarted { .. }) {
+            return;
+        }
+        if let Some(attempt) = self.task.attempt.as_mut().filter(|a| a.fence == 0) {
+            attempt.fence = seq;
+        }
+    }
+}
+
+impl Task {
+    /// The task as `event` leaves `prev`, the task before it (None before its creation), or why the change cannot be
+    /// made of it: a task created twice or changed before its creation, a change under an attempt no longer live, a
+    /// second live attempt, a change its state does not take, or one leaving a field out of bounds. An attempt
+    /// started has fence 0 until its record is stored ([`TaskRecord::settle`]). Who may make the change, and what it
+    /// does to other tasks (dependencies, readiness), are the keeper's to check ([`super::Rights`],
+    /// [`super::TaskSet::check_write`]).
+    pub fn apply(prev: Option<&Task>, event: &TaskEvent) -> Result<Task, TaskRefusal> {
+        let invalid = |why: &str| TaskRefusal::Invalid { why: why.to_owned() };
+        let Some(prev) = prev else {
+            let TaskChange::Created { draft } = &event.change else {
+                return Err(TaskRefusal::NoSuchTask { task: event.task.clone() });
+            };
+            if event.fence.is_some() {
+                return Err(invalid("a task is created under no attempt"));
+            }
+            return draft.task(event.task.clone(), &event.by, event.at);
+        };
+        if prev.id != event.task {
+            return Err(invalid("the event is of another task"));
+        }
+        if matches!(event.change, TaskChange::Created { .. }) {
+            return Err(TaskRefusal::TaskExists { task: prev.id.clone() });
+        }
+        prev.check_fence(event.fence)?;
+        if event.change.needs_fence() && event.fence.is_none() {
+            return Err(invalid("a change of the live attempt names its fence"));
+        }
+        let mut task = prev.clone();
+        task.updated_at = event.at;
+        task.change(event)?;
+        task.check()?;
+        Ok(task)
+    }
+
+    /// The task its events make, each with the stream sequence of its record: None for no event.
+    pub fn fold<'a>(events: impl IntoIterator<Item = (u64, &'a TaskEvent)>) -> Result<Option<Task>, TaskRefusal> {
+        let mut task: Option<Task> = None;
+        for (seq, event) in events {
+            let mut record = TaskRecord { event: event.clone(), task: Task::apply(task.as_ref(), event)? };
+            record.settle(seq);
+            task = Some(record.task);
+        }
+        Ok(task)
+    }
+
+    fn wrong_state(&self, why: &str) -> TaskRefusal {
+        TaskRefusal::WrongState { task: self.id.clone(), state: self.state, why: why.to_owned() }
+    }
+
+    /// Refuse a change of a closed task.
+    fn check_open(&self, what: &str) -> Result<(), TaskRefusal> {
+        if self.state.is_closed() {
+            return Err(self.wrong_state(&format!("a closed task cannot be {what}; reopen it first")));
+        }
+        Ok(())
+    }
+
+    /// End the live attempt, if any, as `end` at `at`, counting a miss for a lost or stalled one, and drop a wait
+    /// still armed.
+    fn end_attempt(&mut self, end: AttemptEnd, at: DateTime<Utc>) {
+        if let Some(attempt) = self.attempt.as_mut().filter(|a| a.is_live()) {
+            attempt.ended = Some(Ending { end, at });
+            if end.is_miss() {
+                self.misses += 1;
+            }
+        }
+        if self.wait.as_ref().is_some_and(Wait::is_armed) {
+            self.wait = None;
+        }
+    }
+
+    fn change(&mut self, event: &TaskEvent) -> Result<(), TaskRefusal> {
+        let invalid = |why: String| TaskRefusal::Invalid { why };
+        let at = event.at;
+        match &event.change {
+            TaskChange::Created { .. } => unreachable!("refused above"),
+            TaskChange::Edited { title, body, acceptance, kind } => {
+                if title.is_none() && body.is_none() && acceptance.is_none() && kind.is_none() {
+                    return Err(invalid("no field to edit".to_owned()));
+                }
+                if let Some(title) = title {
+                    check_title(title).map_err(invalid)?;
+                    self.title.clone_from(title);
+                }
+                if let Some(body) = body {
+                    check_text("body", body, MAX_TASK_BODY).map_err(invalid)?;
+                    self.body.clone_from(body);
+                }
+                if let Some(acceptance) = acceptance {
+                    check_text("acceptance", acceptance, MAX_TASK_ACCEPTANCE).map_err(invalid)?;
+                    self.acceptance.clone_from(acceptance);
+                }
+                if let Some(kind) = kind {
+                    self.kind = *kind;
+                }
+            }
+            TaskChange::Prioritized { priority } => {
+                check_priority(*priority).map_err(invalid)?;
+                self.priority = *priority;
+            }
+            TaskChange::AreaSet { area } => {
+                if let Some(area) = area {
+                    check_area(area).map_err(invalid)?;
+                }
+                self.area.clone_from(area);
+            }
+            TaskChange::Assigned { to } => {
+                self.check_open("assigned")?;
+                if let Some(attempt) = self.live_attempt()
+                    && !to.as_ref().is_some_and(|to| to.is_ant(&attempt.ant))
+                {
+                    return Err(self.wrong_state(&format!("{} is on it; release it first", attempt.ant)));
+                }
+                self.assignee.clone_from(to);
+            }
+            TaskChange::DependencyAdded { dep } => {
+                if self.deps.iter().any(|d| d.on == dep.on) {
+                    return Err(invalid(format!("task {} depends on {} already", self.id, dep.on)));
+                }
+                self.deps.push(dep.clone());
+            }
+            TaskChange::DependencyRemoved { dep } => {
+                let before = self.deps.len();
+                self.deps.retain(|d| d != dep);
+                if self.deps.len() == before {
+                    return Err(invalid(format!("task {} has no such dependency on {}", self.id, dep.on)));
+                }
+            }
+            TaskChange::Deferred { until } => {
+                if !matches!(self.state, TaskState::Open | TaskState::Stalled | TaskState::Deferred) {
+                    return Err(self.wrong_state("only an open, stalled or deferred task is deferred"));
+                }
+                if *until <= at {
+                    return Err(invalid("a task is deferred until a later time".to_owned()));
+                }
+                self.state = TaskState::Deferred;
+                self.defer_until = Some(*until);
+            }
+            TaskChange::Undeferred => {
+                if self.state != TaskState::Deferred {
+                    return Err(self.wrong_state("only a deferred task is undeferred"));
+                }
+                self.state = TaskState::Open;
+                self.defer_until = None;
+            }
+            TaskChange::AttemptStarted { .. }
+            | TaskChange::AttemptLost
+            | TaskChange::AttemptBranch { .. }
+            | TaskChange::WaitSet { .. }
+            | TaskChange::WaitFired { .. }
+            | TaskChange::Released { .. }
+            | TaskChange::Stalled { .. }
+            | TaskChange::Closed { .. }
+            | TaskChange::Reopened { .. } => self.change_work(event)?,
+            TaskChange::Linked { link } => {
+                if self.links.contains(link) {
+                    return Err(invalid("the task has that link already".to_owned()));
+                }
+                self.links.push(link.clone());
+            }
+            TaskChange::Unlinked { link } => {
+                let before = self.links.len();
+                self.links.retain(|l| l != link);
+                if self.links.len() == before {
+                    return Err(invalid("the task has no such link".to_owned()));
+                }
+            }
+            TaskChange::Noted { note } => check_reason(note).map_err(invalid)?,
+        }
+        Ok(())
+    }
+
+    /// Make `event`'s change of the task's work: its attempts, waits, releases, stalls and closes.
+    fn change_work(&mut self, event: &TaskEvent) -> Result<(), TaskRefusal> {
+        let invalid = |why: String| TaskRefusal::Invalid { why };
+        let at = event.at;
+        match &event.change {
+            TaskChange::AttemptStarted { ant, thread, machine } => self.start(ant, thread, machine, at)?,
+            TaskChange::AttemptLost => {
+                self.end_attempt(AttemptEnd::Lost, at);
+                self.state = TaskState::Open;
+            }
+            TaskChange::AttemptBranch { branch } => {
+                check_field("branch name", &branch.name).map_err(invalid)?;
+                let attempt = self.attempt.as_mut().expect("a live attempt: its fence was checked");
+                attempt.branch = Some(branch.clone());
+            }
+            TaskChange::WaitSet { wait } => {
+                if self.state != TaskState::Active {
+                    return Err(self.wrong_state("only an active task parks on a wait"));
+                }
+                wait.check().map_err(invalid)?;
+                if wait.deadline <= at {
+                    return Err(invalid("a wait's deadline is later than its start".to_owned()));
+                }
+                let fence = event.fence.expect("a change of the live attempt names its fence");
+                self.wait = Some(Wait {
+                    kind: wait.kind,
+                    on: wait.on.clone(),
+                    deadline: wait.deadline,
+                    fence,
+                    set_at: at,
+                    fired: None,
+                });
+                self.state = TaskState::Waiting;
+            }
+            TaskChange::WaitFired { outcome } => {
+                let armed = self.wait.as_mut().filter(|w| w.is_armed() && self.state == TaskState::Waiting);
+                let Some(wait) = armed else { return Err(self.wrong_state("no wait is armed")) };
+                wait.fired = Some(WaitFiring { outcome: *outcome, at });
+                self.state = TaskState::Active;
+            }
+            TaskChange::Released { reason, to } => {
+                self.check_open("released")?;
+                check_reason(reason).map_err(invalid)?;
+                self.end_attempt(AttemptEnd::Released, at);
+                self.assignee.clone_from(to);
+                self.state = TaskState::Open;
+                self.defer_until = None;
+                self.reason = Some(reason.clone());
+            }
+            TaskChange::Stalled { reason } => {
+                self.check_open("stalled")?;
+                check_reason(reason).map_err(invalid)?;
+                self.end_attempt(AttemptEnd::Stalled, at);
+                self.state = TaskState::Stalled;
+                self.defer_until = None;
+                self.reason = Some(reason.clone());
+            }
+            TaskChange::Closed { resolution, reason } => {
+                self.check_open("closed")?;
+                check_reason(reason).map_err(invalid)?;
+                self.end_attempt(resolution.end(), at);
+                self.state = resolution.state();
+                self.defer_until = None;
+                self.reason = Some(reason.clone());
+            }
+            TaskChange::Reopened { reason } => {
+                if !self.state.is_closed() {
+                    return Err(self.wrong_state("only a closed task is reopened"));
+                }
+                if let Some(reason) = reason {
+                    check_reason(reason).map_err(invalid)?;
+                }
+                self.state = TaskState::Open;
+                self.misses = 0;
+                self.reason.clone_from(reason);
+            }
+            _ => unreachable!("a change of the task's fields"),
+        }
+        Ok(())
+    }
+
+    /// Start an attempt of `ant` on `thread`, from `machine`'s daemon, of an open task or a deferred one whose time
+    /// came: one assigned to the ant, or in a pool (none or a team), which the ant takes.
+    fn start(
+        &mut self,
+        ant: &UserId,
+        thread: &ThreadId,
+        machine: &Machine,
+        at: DateTime<Utc>,
+    ) -> Result<(), TaskRefusal> {
+        if let Some(live) = self.live_attempt() {
+            return Err(TaskRefusal::LiveAttempt { task: self.id.clone(), fence: live.fence });
+        }
+        let due = match self.state {
+            TaskState::Open => true,
+            TaskState::Deferred => self.defer_until.is_none_or(|until| until <= at),
+            _ => false,
+        };
+        if !due {
+            return Err(self.wrong_state("only an open task, or a deferred one whose time came, is started"));
+        }
+        match &self.assignee {
+            None | Some(Assignee::Team { .. }) => self.assignee = Some(Assignee::Ant { ant: ant.clone() }),
+            Some(Assignee::Ant { ant: assigned }) if assigned == ant => {}
+            Some(other) => return Err(self.wrong_state(&format!("it is assigned to {other}, not {ant}"))),
+        }
+        let assignee = Assignee::Ant { ant: ant.clone() };
+        if self.thread_for(&assignee) != Some(thread) {
+            self.threads.retain(|t| t.assignee != assignee);
+            self.threads.push(TaskThread { assignee, thread: thread.clone() });
+            if self.threads.len() > MAX_TASK_THREADS {
+                self.threads.remove(0);
+            }
+        }
+        self.attempt = Some(Attempt {
+            fence: 0,
+            ant: ant.clone(),
+            thread: thread.clone(),
+            machine: machine.clone(),
+            started_at: at,
+            branch: None,
+            ended: None,
+        });
+        self.attempts += 1;
+        self.state = TaskState::Active;
+        self.defer_until = None;
+        self.reason = None;
+        self.wait = None;
+        Ok(())
+    }
+}

@@ -556,6 +556,47 @@ pub const ALL_TEAMADM_REQUESTS: &str = "ants.teamadm.*";
 /// Every answer to a team change request.
 pub const ALL_TEAMADM_REPLIES: &str = "_INBOX.*.teamadm";
 
+/// Last token of the subject a human asks the keeper for a change of the tasks on ([`taskadm_human`]).
+pub const HUMAN: &str = "person";
+
+/// Where `ant`, or a human's assistant, asks the keeper in `ants signer` for a change of the tasks
+/// ([`TaskRequest`](super::TaskRequest); core NATS, not stored). Only the ant publishes here, and only the keeper
+/// answers: no ant writes the task log itself.
+pub fn taskadm(ant: &UserId) -> String {
+    format!("ants.taskadm.{ant}")
+}
+
+/// Where `human` asks the keeper for a change of the tasks, as a human ([`TaskRequest::human`](super::TaskRequest)):
+/// one token longer than an ant's, so an ant's credentials, which name its own [`taskadm`] only, never carry it.
+pub fn taskadm_human(human: &UserId) -> String {
+    format!("ants.taskadm.{human}.{HUMAN}")
+}
+
+/// Where the answer to a task request of `user`, an ant or a human, goes ([`TaskReply`](super::TaskReply); core
+/// NATS): under its reply inboxes ([`inbox_prefix`](super::inbox_prefix)), which only it reads. Only the keeper
+/// answers.
+pub fn taskadm_reply(user: &UserId) -> String {
+    format!("{}.taskadm", super::inbox_prefix(user))
+}
+
+/// Every task request of an ant ([`taskadm`]).
+pub const ALL_TASKADM_REQUESTS: &str = "ants.taskadm.*";
+/// Every task request of a human ([`taskadm_human`]).
+pub const ALL_HUMAN_TASKADM_REQUESTS: &str = "ants.taskadm.*.person";
+/// Every answer to a task request.
+pub const ALL_TASKADM_REPLIES: &str = "_INBOX.*.taskadm";
+
+/// The record subject of task `task` in [`TASKS_BUCKET`](super::TASKS_BUCKET).
+pub fn task_record(task: &super::TaskId) -> String {
+    kv(super::TASKS_BUCKET, task.key())
+}
+
+/// What is due to `holder`, an ant, a team or a human, in [`TASK_QUEUE_BUCKET`](super::TASK_QUEUE_BUCKET): the filter
+/// a daemon follows for each holder it serves.
+pub fn tasks_due(holder: &UserId) -> String {
+    kv(super::TASK_QUEUE_BUCKET, format_args!("{holder}.>"))
+}
+
 /// Where the daemon of `ant` answers a trail request ([`TrailReply`](super::TrailReply); core NATS).
 pub fn trailed(ant: &UserId) -> String {
     format!("ants.trailed.{ant}")

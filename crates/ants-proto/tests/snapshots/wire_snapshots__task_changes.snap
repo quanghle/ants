@@ -1,0 +1,150 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+[
+  {
+    "op": "created",
+    "draft": {
+      "title": "Port the tab bar",
+      "body": "Port it from squid.",
+      "acceptance": "Its tests pass in Chromium and WebKit.",
+      "kind": "task",
+      "priority": 1,
+      "area": "navigation",
+      "assignee": {
+        "kind": "ant",
+        "ant": "dev-a"
+      },
+      "deps": [
+        {
+          "kind": "blocks",
+          "on": "sq-1rm"
+        }
+      ],
+      "defer_until": "2025-01-01T12:30:00Z",
+      "links": [
+        {
+          "kind": "branch",
+          "name": "nav/tab-bar"
+        }
+      ],
+      "origin": "019a7d2c-0000-7000-8000-000000000001"
+    }
+  },
+  {
+    "op": "edited",
+    "title": "Port the tab bar again",
+    "body": "Again.",
+    "acceptance": "It passes.",
+    "kind": "review"
+  },
+  {
+    "op": "prioritized",
+    "priority": 0
+  },
+  {
+    "op": "area_set",
+    "area": "layout"
+  },
+  {
+    "op": "assigned",
+    "to": {
+      "kind": "team",
+      "team": "backend"
+    }
+  },
+  {
+    "op": "dependency_added",
+    "dep": {
+      "kind": "blocks",
+      "on": "sq-b"
+    }
+  },
+  {
+    "op": "dependency_removed",
+    "dep": {
+      "kind": "related",
+      "on": "sq-c"
+    }
+  },
+  {
+    "op": "deferred",
+    "until": "2025-01-01T12:40:00Z"
+  },
+  {
+    "op": "undeferred"
+  },
+  {
+    "op": "attempt_started",
+    "ant": "dev-a",
+    "thread": "019a7d2c-0000-7000-8000-000000000001",
+    "machine": "studio"
+  },
+  {
+    "op": "attempt_lost"
+  },
+  {
+    "op": "attempt_branch",
+    "branch": {
+      "name": "nav/tab-bar",
+      "unpushed": false
+    }
+  },
+  {
+    "op": "wait_set",
+    "wait": {
+      "kind": "pull_request",
+      "on": "udp/solid-squid#7",
+      "deadline": "2025-01-01T12:50:00Z"
+    }
+  },
+  {
+    "op": "wait_fired",
+    "outcome": "fired"
+  },
+  {
+    "op": "released",
+    "reason": "not my area",
+    "to": {
+      "kind": "ant",
+      "ant": "lead"
+    }
+  },
+  {
+    "op": "stalled",
+    "reason": "the build hangs"
+  },
+  {
+    "op": "closed",
+    "resolution": "done",
+    "reason": "merged as #7"
+  },
+  {
+    "op": "closed",
+    "resolution": "failed",
+    "reason": "cannot be done"
+  },
+  {
+    "op": "reopened",
+    "reason": "it regressed"
+  },
+  {
+    "op": "linked",
+    "link": {
+      "kind": "branch",
+      "name": "nav/tab-bar"
+    }
+  },
+  {
+    "op": "unlinked",
+    "link": {
+      "kind": "branch",
+      "name": "nav/old"
+    }
+  },
+  {
+    "op": "noted",
+    "note": "found the cause"
+  }
+]

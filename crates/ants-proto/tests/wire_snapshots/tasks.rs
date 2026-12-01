@@ -1,0 +1,214 @@
+//! Snapshots of tasks: a task as folded from its log, its events and every change, the boards, the requests to the
+//! keeper and its answers, every refusal, the queue's entries and why a task is not ready.
+
+use super::*;
+
+fn tid(id: &str) -> TaskId {
+    id.parse().unwrap()
+}
+
+fn draft() -> TaskDraft {
+    TaskDraft {
+        title: "Port the tab bar".to_owned(),
+        body: "Port it from squid.".to_owned(),
+        acceptance: "Its tests pass in Chromium and WebKit.".to_owned(),
+        kind: TaskKind::Task,
+        priority: 1,
+        area: Some("navigation".to_owned()),
+        assignee: Some(Assignee::Ant { ant: user("dev-a") }),
+        deps: vec![Dependency { kind: DepKind::Blocks, on: tid("sq-1rm") }],
+        defer_until: Some(at(30)),
+        links: vec![Link::Branch { name: "nav/tab-bar".to_owned() }],
+        origin: Some(thread()),
+    }
+}
+
+fn wait_spec() -> WaitSpec {
+    WaitSpec { kind: WaitKind::PullRequest, on: Some("udp/solid-squid#7".to_owned()), deadline: at(50) }
+}
+
+#[test]
+fn a_task_as_folded_from_its_log() {
+    let task = Task {
+        id: tid("sq-1rm.2"),
+        title: "Port the tab bar".to_owned(),
+        body: "Port it from squid.".to_owned(),
+        acceptance: "Its tests pass in Chromium and WebKit.".to_owned(),
+        kind: TaskKind::Bug,
+        priority: 1,
+        area: Some("navigation".to_owned()),
+        assignee: Some(Assignee::Ant { ant: user("dev-a") }),
+        deps: vec![
+            Dependency { kind: DepKind::Blocks, on: tid("sq-1rm.1") },
+            Dependency { kind: DepKind::ParentChild, on: tid("sq-epic") },
+            Dependency { kind: DepKind::DiscoveredFrom, on: tid("sq-x") },
+            Dependency { kind: DepKind::Related, on: tid("sq-y") },
+        ],
+        state: TaskState::Waiting,
+        defer_until: Some(at(30)),
+        reason: Some("waits for review".to_owned()),
+        threads: vec![TaskThread { assignee: Assignee::Ant { ant: user("dev-a") }, thread: thread() }],
+        links: vec![
+            Link::Branch { name: "nav/tab-bar".to_owned() },
+            Link::PullRequest { url: "https://dev.quangle.net/udp/solid-squid/pulls/7".to_owned(), number: Some(7) },
+            Link::External { system: "bd".to_owned(), id: "solid-squid-zrno.93".to_owned(), url: None },
+        ],
+        attempt: Some(Attempt {
+            fence: 12,
+            ant: user("dev-a"),
+            thread: thread(),
+            machine: machine(),
+            started_at: at(3),
+            branch: Some(Branch { name: "nav/tab-bar".to_owned(), unpushed: true }),
+            ended: Some(Ending { end: AttemptEnd::Stalled, at: at(9) }),
+        }),
+        attempts: 2,
+        misses: 1,
+        wait: Some(Wait {
+            kind: WaitKind::PullRequest,
+            on: Some("udp/solid-squid#7".to_owned()),
+            deadline: at(50),
+            fence: 12,
+            set_at: at(5),
+            fired: Some(WaitFiring { outcome: WaitOutcome::Deadline, at: at(50) }),
+        }),
+        origin: Some(other_thread()),
+        created_by: user("lead"),
+        created_at: at(1),
+        updated_at: at(9),
+    };
+    snap("task", &task);
+    let assignees = [
+        Assignee::Ant { ant: user("dev-a") },
+        Assignee::Team { team: user("backend") },
+        Assignee::Human { human: user("alice") },
+    ];
+    snap("task_assignees", &assignees.to_vec());
+    let board = Board {
+        prefix: "sq".parse().unwrap(),
+        title: "solid-squid".to_owned(),
+        description: Some("The Solid port of squid.".to_owned()),
+        team: user("backend"),
+        owner: user("alice"),
+        created_by: user("alice"),
+        created_at: at(0),
+    };
+    snap("task_board", &board);
+}
+
+#[test]
+fn task_events_and_every_change() {
+    let changes = vec![
+        TaskChange::Created { draft: draft() },
+        TaskChange::Edited {
+            title: Some("Port the tab bar again".to_owned()),
+            body: Some("Again.".to_owned()),
+            acceptance: Some("It passes.".to_owned()),
+            kind: Some(TaskKind::Review),
+        },
+        TaskChange::Prioritized { priority: 0 },
+        TaskChange::AreaSet { area: Some("layout".to_owned()) },
+        TaskChange::Assigned { to: Some(Assignee::Team { team: user("backend") }) },
+        TaskChange::DependencyAdded { dep: Dependency { kind: DepKind::Blocks, on: tid("sq-b") } },
+        TaskChange::DependencyRemoved { dep: Dependency { kind: DepKind::Related, on: tid("sq-c") } },
+        TaskChange::Deferred { until: at(40) },
+        TaskChange::Undeferred,
+        TaskChange::AttemptStarted { ant: user("dev-a"), thread: thread(), machine: machine() },
+        TaskChange::AttemptLost,
+        TaskChange::AttemptBranch { branch: Branch { name: "nav/tab-bar".to_owned(), unpushed: false } },
+        TaskChange::WaitSet { wait: wait_spec() },
+        TaskChange::WaitFired { outcome: WaitOutcome::Fired },
+        TaskChange::Released { reason: "not my area".to_owned(), to: Some(Assignee::Ant { ant: user("lead") }) },
+        TaskChange::Stalled { reason: "the build hangs".to_owned() },
+        TaskChange::Closed { resolution: Resolution::Done, reason: "merged as #7".to_owned() },
+        TaskChange::Closed { resolution: Resolution::Failed, reason: "cannot be done".to_owned() },
+        TaskChange::Reopened { reason: Some("it regressed".to_owned()) },
+        TaskChange::Linked { link: Link::Branch { name: "nav/tab-bar".to_owned() } },
+        TaskChange::Unlinked { link: Link::Branch { name: "nav/old".to_owned() } },
+        TaskChange::Noted { note: "found the cause".to_owned() },
+    ];
+    snap("task_changes", &changes);
+    let event = TaskEvent {
+        task: tid("sq-1rm.2"),
+        by: user("dev-a"),
+        at: at(5),
+        fence: Some(12),
+        change: TaskChange::WaitSet { wait: wait_spec() },
+    };
+    snap("task_event", &event);
+}
+
+#[test]
+fn task_requests_and_answers() {
+    let request = TaskRequest {
+        id: id(1),
+        by: user("alice"),
+        human: true,
+        op: TaskOp::Change { task: tid("sq-a"), change: TaskChange::AttemptLost },
+        fence: Some(12),
+        last: Some(40),
+        thread_id: Some(thread()),
+        requested_at: at(1),
+        expires_at: at(2),
+    };
+    snap("task_request", &request);
+    let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: Some(tid("sq-1rm")), draft: draft() };
+    snap("task_op_create", &create);
+    let outcomes = vec![
+        TaskOutcome::Applied { task: tid("sq-1rm.3"), last: 41 },
+        TaskOutcome::Changed { task: tid("sq-a") },
+        TaskOutcome::Refused { refusal: TaskRefusal::Busy { task: tid("sq-a") } },
+    ];
+    let replies: Vec<TaskReply> =
+        outcomes.into_iter().map(|outcome| TaskReply { request_id: id(1), by: user("alice"), outcome }).collect();
+    snap("task_replies", &replies);
+    let refusals = vec![
+        TaskRefusal::NoSuchTask { task: tid("sq-a") },
+        TaskRefusal::NoSuchBoard { board: "zz".parse().unwrap() },
+        TaskRefusal::TaskExists { task: tid("sq-a") },
+        TaskRefusal::NotAllowed { by: user("dev-b"), what: "change sq-a".to_owned() },
+        TaskRefusal::WrongState { task: tid("sq-a"), state: TaskState::Done, why: "it is closed".to_owned() },
+        TaskRefusal::Cycle { path: vec![tid("sq-a"), tid("sq-b"), tid("sq-a")] },
+        TaskRefusal::LiveAttempt { task: tid("sq-a"), fence: 12 },
+        TaskRefusal::NoLiveAttempt { task: tid("sq-a") },
+        TaskRefusal::Stale { task: tid("sq-a"), fence: 9, live: Some(12) },
+        TaskRefusal::NotReady {
+            task: tid("sq-a"),
+            reasons: vec![
+                NotReady::State { state: TaskState::Active },
+                NotReady::Deferred { until: at(30) },
+                NotReady::BlockedBy { task: tid("sq-b"), state: TaskState::Stalled },
+                NotReady::MissingBlocker { task: tid("sq-zz") },
+                NotReady::OpenChild { task: tid("sq-a.1"), state: TaskState::Deferred },
+            ],
+        },
+        TaskRefusal::NoLog,
+        TaskRefusal::Unreadable { key: "sq.a".to_owned(), why: "no JSON".to_owned() },
+        TaskRefusal::Busy { task: tid("sq-a") },
+        TaskRefusal::Expired,
+        TaskRefusal::Invalid { why: "a title of 300 characters".to_owned() },
+    ];
+    snap("task_refusals", &refusals);
+}
+
+#[test]
+fn what_is_due() {
+    let due = |reason: DueReason, holder: Assignee| TaskDue {
+        task: tid("sq-1rm.2"),
+        holder,
+        reason,
+        priority: 1,
+        created_at: at(1),
+        area: Some("navigation".to_owned()),
+        thread: Some(thread()),
+        since: at(6),
+    };
+    snap(
+        "task_due",
+        &vec![
+            due(DueReason::Ready, Assignee::Ant { ant: user("dev-a") }),
+            due(DueReason::Pool, Assignee::Team { team: user("backend") }),
+            due(DueReason::WaitFired, Assignee::Ant { ant: user("dev-a") }),
+        ],
+    );
+}
