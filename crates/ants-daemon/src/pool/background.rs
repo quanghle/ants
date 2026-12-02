@@ -1,7 +1,8 @@
 //! The watch of the work a thread's last turn left running in the background ([`Pool::watch_background`]), for an
 //! attempt parked on it (`crate::tasks::waits`): told once, when the work ends ([`BackgroundEnd::Ended`]), seen at the
 //! pool's eviction tick ([`Pool::check_background`]), or when the harness running it stops first, however it stops
-//! ([`BackgroundEnd::Stopped`]). No timer of its own: the tick and the harness's slot leaving the pool tell it.
+//! ([`BackgroundEnd::Stopped`]). No timer of its own: the tick and the harness's slot leaving the pool tell it. The work
+//! is read and its watch kept in one step, under the pool's lock, so no stop of the harness falls between them.
 
 use std::sync::Arc;
 
@@ -19,14 +20,12 @@ pub enum BackgroundEnd {
     Stopped,
 }
 
-/// What is told how watched background work of a thread ended, with the token it was watched under.
-pub type BackgroundTell = Arc<dyn Fn(&ThreadId, u64, BackgroundEnd) + Send + Sync>;
+/// What is told how watched background work ended.
+pub type BackgroundTell = Arc<dyn Fn(BackgroundEnd) + Send + Sync>;
 
 /// The watch of one live harness's background work, kept beside it: dropped with it, it tells how the work ended
 /// unless it told already.
 pub(super) struct Watch {
-    thread: ThreadId,
-    token: u64,
     left: Vec<Background>,
     tell: BackgroundTell,
     told: bool,
@@ -40,7 +39,7 @@ impl Watch {
             return false;
         }
         self.told = true;
-        (self.tell)(&self.thread, self.token, BackgroundEnd::Ended);
+        (self.tell)(BackgroundEnd::Ended);
         true
     }
 }
@@ -52,35 +51,26 @@ impl Drop for Watch {
         }
         self.left.retain(Background::runs);
         let end = if self.left.is_empty() { BackgroundEnd::Ended } else { BackgroundEnd::Stopped };
-        (self.tell)(&self.thread, self.token, end);
+        (self.tell)(end);
     }
 }
 
 impl Pool {
-    /// The work the last turn of the thread's live harness left running in the background, none without a live
-    /// harness.
-    pub fn background_of(&self, thread: &ThreadId) -> Vec<Background> {
-        match self.slots().get(thread) {
-            Some(Slot::Ready(live)) => live.session.background(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Watch the work the last turn of the thread's live harness left running in the background, telling `tell` with
-    /// `token` once it ends or the harness stops first: whether some still runs to watch. A watch of the thread
-    /// already kept is replaced, untold.
-    pub fn watch_background(&self, thread: &ThreadId, token: u64, tell: BackgroundTell) -> bool {
+    /// Watch the work the last turn of the thread's live harness left running in the background, telling `tell` once
+    /// it ends or the harness stops first: the work watched, none (and no watch kept) when none runs or no harness is
+    /// live. A watch of the thread already kept is replaced, untold.
+    pub fn watch_background(&self, thread: &ThreadId, tell: BackgroundTell) -> Vec<Background> {
         let mut slots = self.slots();
-        let Some(Slot::Ready(live)) = slots.get_mut(thread) else { return false };
+        let Some(Slot::Ready(live)) = slots.get_mut(thread) else { return Vec::new() };
         let left = live.session.background();
         if left.is_empty() {
-            return false;
+            return left;
         }
         if let Some(mut before) = live.watch.take() {
             before.told = true;
         }
-        live.watch = Some(Watch { thread: thread.clone(), token, left, tell, told: false });
-        true
+        live.watch = Some(Watch { left: left.clone(), tell, told: false });
+        left
     }
 
     /// Tell each watch whose background work ended, at the eviction tick.

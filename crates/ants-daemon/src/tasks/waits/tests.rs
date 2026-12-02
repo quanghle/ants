@@ -1,7 +1,7 @@
 //! Tests of the daemon's wait on background commands: it fires on the harness's own turn with no wake, the turn being
 //! the ant's prompt; their end seen by the pool fires it and wakes the ant; a harness stopped while they run fails it
-//! and wakes the ant saying so; the end of an earlier wait's commands fires nothing; and the dispatcher leaves such
-//! fired waits alone.
+//! and wakes the ant saying so; the end of an earlier wait's commands fires nothing; an end told by the pool before the
+//! wait is recorded is held for it, not lost or taken for another; and the dispatcher leaves such fired waits alone.
 
 use ants_proto::{TaskId, TaskState, WaitOutcome};
 
@@ -68,6 +68,27 @@ async fn a_harness_stopped_while_the_commands_run_fails_the_wait_and_wakes_the_a
     let sent = fx.sent();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(sent[0].text.contains("was stopped while they ran"), "{}", sent[0].text);
+}
+
+#[test]
+fn an_end_told_before_the_wait_is_recorded_is_held_for_it_and_one_told_after_is_sent_under_its_token() {
+    let thread = ThreadId::generate();
+    let (events, mut received) = Events::channel();
+
+    // The harness stopped while the wait was being recorded: the stop is held, and a later end told does not hide it.
+    let (early, tell) = watching(&events, &thread);
+    tell(BackgroundEnd::Stopped);
+    tell(BackgroundEnd::Ended);
+    assert_eq!(early.arm(7), Some(BackgroundEnd::Stopped));
+    assert!(received.try_recv().is_err(), "nothing sent before the wait has its token");
+
+    let (late, tell) = watching(&events, &thread);
+    assert_eq!(late.arm(8), None);
+    tell(BackgroundEnd::Stopped);
+    match received.try_recv() {
+        Ok(Event::Background { thread: told, token: 8, end: BackgroundEnd::Stopped }) => assert_eq!(told, thread),
+        other => panic!("{other:?} rather than the stop under token 8"),
+    }
 }
 
 #[test]

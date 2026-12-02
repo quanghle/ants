@@ -8,7 +8,10 @@
 //! whose message carries their exit status where the harness reports one (Claude Code, Codex), with no wake of its
 //! own; else on the pool's eviction tick seeing them gone, waking the ant on the attempt's thread. A harness stopped
 //! while they run (a restart, an eviction, the daemon gone) fails the wait (`cannot_fire`) and wakes the ant, saying
-//! so. The dispatcher leaves the fired waits of this kind to this module ([`is_watched_here`]).
+//! so. The pool watches the commands from the moment the daemon reads them at the turn's end (`watch`), before the
+//! wait is recorded: how they end, told before the wait's record exists, is held and fires the wait once it does
+//! (`Watching::arm`), so a stop meanwhile is never taken for their end. The dispatcher leaves the fired waits of this
+//! kind to this module ([`is_watched_here`]).
 //!
 //! The waits the ant declares with `task_wait` on another task closing, on a pull request, on a person, on a CI run and
 //! on a time are watched by one loop for all of them ([`checker::Checker`]), each until its deadline, past which it fires
@@ -19,6 +22,7 @@
 //!
 //! [`Pool::watch_background`]: crate::pool::Pool::watch_background
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ants_client::tasks::TaskHistory;
@@ -28,10 +32,11 @@ use ants_proto::{
 use chrono::{TimeDelta, Utc};
 use serde::Deserialize;
 
-use super::attempts::{Attempts, Held, fit};
+use super::attempts::{Attempts, Event, Events, Held, fit};
 use super::note::TURN_END_RULE;
 use crate::harness::Background;
-use crate::pool::BackgroundEnd;
+use crate::pool::{BackgroundEnd, BackgroundTell};
+use crate::sync::MutexExt as _;
 
 pub mod checker;
 
@@ -124,19 +129,63 @@ pub fn is_watched_here(due: &TaskDue) -> bool {
     due.reason == DueReason::WaitFired && due.wait.as_ref().is_some_and(|w| w.kind == WaitKind::Command)
 }
 
-/// Park `held` on `background`, the commands its turn left running, and have the pool watch them.
-pub(super) async fn park(attempts: &Attempts<'_>, held: &Held, background: &[Background]) {
+/// The pool's watch of the background commands a turn of `thread` left running, kept before the wait on them is
+/// recorded: how they end, as the pool tells it, is held until [`Watching::arm`] gives the wait's token.
+pub(super) struct Watching(Arc<Mutex<Arming>>);
+
+/// Where a [`Watching`] stands.
+enum Arming {
+    /// The wait is not recorded yet; how the commands ended, if the pool told it already.
+    Unarmed(Option<BackgroundEnd>),
+    /// The wait's record has this token (the stream sequence of its record): ends are sent as
+    /// [`Event::Background`].
+    Armed(u64),
+}
+
+impl Watching {
+    /// The wait on the commands is recorded under `token`: how they ended, if the pool told it meanwhile.
+    fn arm(&self, token: u64) -> Option<BackgroundEnd> {
+        let mut arming = self.0.locked();
+        match *arming {
+            Arming::Unarmed(Some(end)) => Some(end),
+            _ => {
+                *arming = Arming::Armed(token);
+                None
+            }
+        }
+    }
+}
+
+/// Have the pool watch the background commands the last turn of `thread` left running: those it watches, with their
+/// watch, none when none runs or the harness is gone.
+pub(super) fn watch(attempts: &Attempts<'_>, thread: &ThreadId) -> (Vec<Background>, Watching) {
+    let (watching, tell) = watching(&attempts.events, thread);
+    (attempts.pool.watch_background(thread, tell), watching)
+}
+
+/// A watch of the background commands of `thread` not yet armed, and what the pool tells of their end: held until
+/// armed, then sent to `events` under the wait's token.
+fn watching(events: &Events, thread: &ThreadId) -> (Watching, BackgroundTell) {
+    let arming = Arc::new(Mutex::new(Arming::Unarmed(None)));
+    let (kept, events, thread) = (arming.clone(), events.clone(), thread.clone());
+    let tell: BackgroundTell = Arc::new(move |end| {
+        let mut arming = kept.locked();
+        match *arming {
+            Arming::Armed(token) => events.send(Event::Background { thread: thread.clone(), token, end }),
+            Arming::Unarmed(ref mut told) => *told = told.or(Some(end)),
+        }
+    });
+    (Watching(arming), tell)
+}
+
+/// Park `held` on `background`, the commands its turn left running, which the pool watches as `watching`.
+pub(super) async fn park(attempts: &Attempts<'_>, held: &Held, background: &[Background], watching: Watching) {
     let wait_for = TimeDelta::from_std(attempts.command_wait).unwrap_or(COMMAND_WAIT_MAX).min(COMMAND_WAIT_MAX);
     let wait = WaitSpec { kind: WaitKind::Command, on: Some(on_text(background)), deadline: Utc::now() + wait_for };
     let Some(token) = attempts.ask(held, TaskChange::WaitSet { wait }).await else { return };
     tracing::info!(task = %held.task().id, thread = %held.thread, "nothing declared: parked on the turn's background commands");
-    if !attempts.pool.watch_background(&held.thread, token, attempts.events.background_tell()) {
-        // They ended, or the harness stopped, between the read and the watch.
-        let end = if attempts.pool.background_of(&held.thread).is_empty() {
-            BackgroundEnd::Ended
-        } else {
-            BackgroundEnd::Stopped
-        };
+    // They ended, or the harness stopped, while the wait was being recorded.
+    if let Some(end) = watching.arm(token) {
         background_ended(attempts, &held.thread, token, end).await;
     }
 }

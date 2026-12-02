@@ -22,7 +22,6 @@
 //! Every change is asked of the keeper as the ant through [`Keeping`], under the attempt's fence: a refusal (`Stale`,
 //! `NoLiveAttempt`) or a change meanwhile means the attempt ended elsewhere, and is dropped quietly, never asked again.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use ants_client::tasks::TaskHistory;
@@ -35,7 +34,7 @@ use tokio::sync::mpsc;
 use super::Stores;
 use super::keeper::Keeping;
 use super::note::TURN_END_RULE;
-use crate::pool::{BackgroundEnd, BackgroundTell, Pool};
+use crate::pool::{BackgroundEnd, Pool};
 use crate::provider::wake::OwnWakes;
 
 pub mod lost;
@@ -101,15 +100,6 @@ impl Events {
         if let Some(sender) = &self.0 {
             let _ = sender.send(event);
         }
-    }
-
-    /// What the pool tells of the background work it watches ([`Pool::watch_background`]), sent as
-    /// [`Event::Background`].
-    pub fn background_tell(&self) -> BackgroundTell {
-        let events = self.clone();
-        Arc::new(move |thread: &ThreadId, token, end| {
-            events.send(Event::Background { thread: thread.clone(), token, end });
-        })
     }
 }
 
@@ -189,10 +179,11 @@ impl Attempts<'_> {
             }
             TurnEnd::Ended => {}
         }
+        // Watched before anything else is awaited, so a stop of the harness from here on is seen as one.
+        let (background, watching) = super::waits::watch(self, thread);
         self.record_branch(&held).await;
-        let background = self.pool.background_of(thread);
         if !background.is_empty() {
-            super::waits::park(self, &held, &background).await;
+            super::waits::park(self, &held, &background, watching).await;
         } else if reminded(&held) {
             tracing::info!(task = %held.task().id, %thread, "a second turn ended with nothing declared; stalled");
             self.ask(&held, TaskChange::Stalled { reason: STALLED.to_owned() }).await;

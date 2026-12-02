@@ -5,7 +5,7 @@
 //! naming the branch the lost attempt recorded; an attempt of another daemon still live is left to it; a message never
 //! answered ends the attempt on its thread lost.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use ants_proto::{AttemptEnd, Branch, COLONY_TTL, Envelope, TaskId, TaskState, WaitKind, WaitSpec};
 use ants_test_support::{NatsServer, user as p};
