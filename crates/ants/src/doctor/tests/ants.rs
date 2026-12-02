@@ -338,7 +338,8 @@ fn a_break_in_an_ant_s_sense_chain_fails_and_a_log_over_its_size_limit_warns() {
 
 #[test]
 fn a_watcher_failing_its_checks_warns_naming_why() {
-    use ants_sense::remind::watch::{WatcherState, WatcherStatus, write_status};
+    use ants_sense::remind::checks::write_status;
+    use ants_sense::remind::{CheckState, CheckStatus};
 
     let dir = ants_test_support::scratch_dir("doctor-watchers").canonicalize().unwrap();
     let config = dir.join("config.toml");
@@ -350,21 +351,27 @@ fn a_watcher_failing_its_checks_warns_naming_why() {
     )
     .unwrap();
     let loaded = config::load(&config).unwrap();
-    let watcher = WatcherState {
+    let checked_at = "2026-01-02T03:04:05Z".parse().unwrap();
+    let watcher = CheckState {
         id: "01M876XB7HEVCSRA95C0ACNJPH".parse().unwrap(),
+        watcher: true,
         title: "PR 7".into(),
-        runs: "gh pr checks 7".into(),
+        what: "gh pr checks 7".into(),
+        revision: 2,
+        next_due: checked_at,
+        unchanged_checks: 2,
         failed_checks: 2,
         error: None,
+        observation: None,
     };
-    let status = WatcherStatus { checked_at: "2026-01-02T03:04:05Z".parse().unwrap(), watchers: vec![watcher.clone()] };
+    let status = CheckStatus { checked_at, checks: vec![watcher.clone()] };
     write_status(&dir.join("dev-a"), &status).unwrap();
-    let failing = WatcherState {
+    let failing = CheckState {
         failed_checks: 3,
         error: Some("the command is outside the ant's tool allow rules".into()),
         ..watcher
     };
-    write_status(&dir.join("dev-b"), &WatcherStatus { watchers: vec![failing], ..status }).unwrap();
+    write_status(&dir.join("dev-b"), &CheckStatus { checks: vec![failing], ..status }).unwrap();
 
     let checks = check_watchers(&loaded.ants);
     assert_eq!(

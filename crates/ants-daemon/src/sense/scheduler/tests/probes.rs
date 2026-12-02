@@ -1,5 +1,5 @@
-//! Tests of condition probes as the scheduler runs them: source threads and workdirs, sense events, reservations on
-//! takeover, command and gh checks, and cancelling a probe with its child process.
+//! Tests of condition probes as the scheduler runs them: source threads and workdirs, sense events, probes overlapping
+//! on a takeover, command and gh checks, and cancelling a probe with its child process.
 
 use ants_sense::Workdirs;
 #[cfg(unix)]
@@ -113,10 +113,12 @@ async fn wait_file(root: &std::path::Path, name: &str) {
     .expect("probe started");
 }
 
+/// Probes of the same revision of a condition overlapping on a takeover fire it once: the first result applied wins,
+/// the other refused as the reminder changed.
 #[cfg(unix)]
 #[tokio::test]
-async fn persisted_reservations_prevent_overlapping_checks_on_takeover() {
-    let root = ants_test_support::scratch_dir("scheduler-probe-reservation");
+async fn probes_overlapping_on_a_takeover_fire_the_condition_once() {
+    let root = ants_test_support::scratch_dir("scheduler-probe-takeover");
     script(&root, "probe", "printf x >> runs\nsleep 1\nexit 0");
     let log = SharedLog::default();
     let identity = SenseId::new();
@@ -131,14 +133,11 @@ async fn persisted_reservations_prevent_overlapping_checks_on_takeover() {
     });
     wait_file(&root, "runs").await;
     let takeover = open(log, identity).await;
-    let next = cycle(&sense, &*takeover, &*host, &config, Utc::now()).await.unwrap().unwrap();
-    assert!(next >= Utc::now() + chrono::Duration::seconds(58));
-    assert_eq!(std::fs::read_to_string(root.join("runs")).unwrap(), "x");
-    assert!(host.requests.locked().is_empty());
+    let standby = Sense::with_stores(Arc::new(One::new(takeover.clone())));
+    cycle(&standby, &*takeover, &*host, &config, Utc::now()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("runs")).unwrap(), "xx", "checked at once on the takeover");
     first.await.unwrap().unwrap();
-    assert_eq!(host.requests.locked().len(), 1);
-    assert_eq!(host.requests.locked()[0].id, format!("{id}:1"));
-    assert_eq!(std::fs::read_to_string(root.join("runs")).unwrap(), "x");
+    assert_eq!(host.requests.locked().iter().map(|r| r.id.clone()).collect::<Vec<_>>(), [format!("{id}:1")]);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -163,12 +162,13 @@ async fn command_checks_use_current_policy_and_environment_without_storing_outpu
     assert_eq!(host.requests.locked().len(), 1);
     assert_eq!(host.requests.locked()[0].id, format!("{id}:1"));
     let item = stores.items.get(&id).await.unwrap().unwrap();
-    let observation = remind::Reminder::of(&item).unwrap().observation.unwrap();
-    assert_eq!(observation.as_object().unwrap().keys().collect::<Vec<_>>(), ["digest"], "{observation}");
     assert!(!serde_json::to_string(&item).unwrap().contains("private command output"));
-    let denied = reminder(&*stores.items, &denied).await;
-    assert_eq!(denied.unchanged_checks, Some(1));
-    assert!(denied.next_due.unwrap() >= at + chrono::Duration::minutes(1));
+    assert!(remind::Reminder::of(&item).unwrap().observation.is_none(), "kept out of the log");
+    let denied = checks(&*stores.items, &denied).await;
+    assert_eq!(denied.unchanged_checks, 1);
+    assert!(denied.next_due >= at + chrono::Duration::minutes(1));
+    let observation = denied.observation;
+    assert_eq!(observation, None, "a refused check sees nothing");
     assert!(!root.join("forbidden").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -205,7 +205,11 @@ printf '%s' '{"state":"OPEN","mergedAt":null,"reviews":[]}'"#,
         assert_eq!(std::fs::read_to_string(root.join("runs")).unwrap().len(), check + 1);
         at = next;
     }
-    assert_eq!(reminder(&*stores.items, &id).await.unchanged_checks, Some(10));
+    let checked = checks(&*stores.items, &id).await;
+    assert_eq!(checked.unchanged_checks, 10);
+    let observation = checked.observation.unwrap();
+    assert_eq!(observation, json!(false), "{observation}");
+    assert_eq!(stores.items.get(&id).await.unwrap().unwrap().revision, 1, "nothing written to the log");
     assert!(host.requests.locked().is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -249,8 +253,7 @@ async fn cancels_probe(explicit_stop: bool) {
     }
     assert!(host.requests.locked().is_empty());
     assert!(remind::pending_work(&*stores.items).await.unwrap().is_empty());
-    let reserved = reminder(&*stores.items, &id).await;
-    assert!(reserved.check_started.is_some(), "reservation survives interruption");
-    assert!(reserved.next_due.unwrap() > Utc::now());
+    let reserved = checks(&*stores.items, &id).await;
+    assert!(reserved.next_due > Utc::now(), "the reservation survives the interruption");
     std::fs::remove_dir_all(root).unwrap();
 }

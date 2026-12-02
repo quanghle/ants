@@ -14,6 +14,7 @@ use crate::cache::Hit;
 use crate::dream::ReviewTally;
 use crate::items::{Item, ItemId, Revision, Values};
 use crate::log::{Break, Stored};
+use crate::remind::checks::Checks;
 use crate::thread::calls::Calls;
 use crate::thread::experience::Experience;
 
@@ -107,4 +108,6 @@ pub trait Items: Send + Sync {
     fn earlier_names(&self) -> BoxFuture<'_, Vec<UserId>>;
     /// [`Store::messages`].
     fn messages(&self) -> BoxFuture<'_, Result<Vec<Stored>, StoreError>>;
+    /// The schedule of the checks of the ant's conditions and watchers, kept beside its items and out of its log.
+    fn checks(&self) -> &Checks;
 }

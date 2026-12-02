@@ -66,8 +66,9 @@ async fn a_command_watcher_wakes_on_each_change_with_its_output_and_retires_once
     let mut at = Utc::now();
     cycle(&sense, items, &host, &config, at).await.unwrap();
     assert!(host.requests.locked().is_empty(), "the first check sets the baseline");
-    let status = remind::watch::read_status(&home).unwrap().unwrap();
-    assert_eq!((status.watchers.len(), status.watchers[0].failed_checks), (1, 0), "{status:?}");
+    let status = remind::checks::read_status(&home).unwrap().unwrap();
+    assert_eq!(status.checks.len(), 1, "{status:?}");
+    assert_eq!((status.checks[0].watcher, status.checks[0].failed_checks), (true, 0), "{status:?}");
 
     at += chrono::Duration::seconds(61);
     cycle(&sense, items, &host, &config, at).await.unwrap();
@@ -115,9 +116,9 @@ async fn a_watcher_outside_the_allow_rules_fails_its_checks_without_waking() {
     let id = create(&sense, command_watcher()).await;
     cycle(&sense, &*stores.items, &host, &config, Utc::now()).await.unwrap();
     assert!(host.requests.locked().is_empty());
-    let reminder = reminder(&*stores.items, &id).await;
-    assert_eq!(reminder.failed_checks, Some(1));
-    assert!(reminder.check_error.unwrap().contains("outside the ant's tool allow rules"));
+    let checked = checks(&*stores.items, &id).await;
+    assert_eq!(checked.failed_checks, 1);
+    assert!(checked.error.unwrap().contains("outside the ant's tool allow rules"));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -138,7 +139,8 @@ async fn a_watcher_on_a_harness_running_its_tools_unasked_runs_its_command_unask
     let id = create(&sense, command_watcher()).await;
     cycle(&sense, items, &host, &config, Utc::now()).await.unwrap();
     let checked = reminder(items, &id).await;
-    assert_eq!((checked.failed_checks, checked.check_error.as_deref()), (None, None), "checked unasked");
+    let state = checks(items, &id).await;
+    assert_eq!((state.failed_checks, state.error.as_deref()), (0, None), "checked unasked");
     assert!(checked.digest().is_some());
 
     let source = checked.source_context.clone().unwrap();
@@ -153,8 +155,8 @@ async fn a_watcher_on_a_harness_running_its_tools_unasked_runs_its_command_unask
     let change = Write::Change { id: id.clone(), values, expected: Some(item.revision) };
     items.write(&[change], "test").await.unwrap();
     cycle(&sense, items, &host, &config, Utc::now() + chrono::Duration::seconds(61)).await.unwrap();
-    let refused = reminder(items, &id).await;
-    assert!(refused.check_error.unwrap().contains("outside the ant's tool allow rules"), "an untrusted source");
+    let refused = checks(items, &id).await;
+    assert!(refused.error.unwrap().contains("outside the ant's tool allow rules"), "an untrusted source");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -189,7 +191,7 @@ async fn a_trail_watcher_reads_through_its_check_and_a_daemon_without_trails_fai
     let without = Settings { workdir: root.clone(), ..settings() };
     let mut at = Utc::now();
     cycle(&sense, items, &host, &without, at).await.unwrap();
-    assert!(reminder(items, &id).await.check_error.unwrap().contains("this daemon runs no trails"));
+    assert!(checks(items, &id).await.error.unwrap().contains("this daemon runs no trails"));
 
     let config = Settings { workdir: root.clone(), trails: Some(Arc::new(CatTrail)), ..settings() };
     at += chrono::Duration::seconds(61);

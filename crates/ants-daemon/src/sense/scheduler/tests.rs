@@ -79,6 +79,12 @@ async fn reminder(items: &dyn Items, id: &ItemId) -> remind::Reminder {
     remind::Reminder::of(&items.get(id).await.unwrap().unwrap()).unwrap()
 }
 
+/// The schedule of the checks of the condition or watcher `id`, as the daemon keeps it out of the log.
+async fn checks(items: &dyn Items, id: &ItemId) -> remind::CheckState {
+    let status = remind::check_status(items, Utc::now()).await.unwrap();
+    status.checks.into_iter().find(|checks| checks.id == *id).expect("a condition or watcher to check")
+}
+
 async fn create(sense: &Sense, trigger: Value) -> ItemId {
     let result = sense.call_tool(call(json!({"title":"scheduled work","trigger":trigger}))).await.unwrap();
     assert!(!result.is_error, "{result:?}");

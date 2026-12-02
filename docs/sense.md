@@ -59,7 +59,8 @@ a thread whose origin is of a kind this version of sense does not know.
   ([Stores and subjects](architecture.md#stores-and-subjects)), reachable by machine hosts only. Nothing trims it.
 - **The ant's home:** `.sense/id` (the sense id), `.sense/names` (earlier names), `.sense/cache.db` (the cache of its
   items), `.sense/chain.json` (the log as last verified: written again when that changes, else at most every 10
-  minutes), `.sense/skills/` (the confirmed skills), and, on a sage, `reviews/` (the checkouts of the reviews
+  minutes), `.sense/checks.json` (the schedule of the checks of its conditions and watchers, written after each
+  cycle of checks), `.sense/skills/` (the confirmed skills), and, on a sage, `reviews/` (the checkouts of the reviews
   running).
 - **The memories view:** `ants ant memories` and the memories pane of the ant view in `ants chat` show, under
   `memories of provider sense`, who the ant has become, read from its cache without noting a session or writing
@@ -620,7 +621,8 @@ time to fire at, or a reminder time out of the range of times, as a commitment d
 representable, is refused with `invalid_trigger`.
 
 The active daemon fires reminders; a standby fires none until it takes the ant over, then goes on with the stored
-schedule and any firing pending. Between firings the schedule sleeps until the next is due or a call to sense changes
+schedule and any firing pending, checking its conditions and watchers as their schedule kept on its machine says, or at
+once. Between firings the schedule sleeps until the next is due or a call to sense changes
 the ant's items: a call only reading them, or changing another ant's, leaves it asleep. While the ant's identity is
 dormant, or the ant is paused ([config.md](config.md#pausing-an-ant)), nothing fires: no reminder, watcher check or
 dream, nor a firing left pending; each one due meanwhile fires once on its revival or resuming, its refires counting
@@ -645,7 +647,16 @@ Condition triggers use the following objects:
 Checks run no more than once a minute, or once every five minutes for `gh` and `bd`; ten unchanged checks increase the
 interval to thirty minutes, and the first check seeing a change brings it back. A command check is unchanged when the
 command's stdout and exit status are those of the last check; a failed check, such as a command not starting or past
-its timeout, counts as unchanged. An ant holds at most fifty active triggers, including automatic promise reminders: a
+its timeout, counts as unchanged. A check changing nothing a firing depends on writes nothing to the ant's log: the
+daemon keeps the schedule of the checks of conditions and watchers (each one's next check, its checks in a row unchanged
+and failed, why the latest failed, and what a condition's last check saw) in memory and in `.sense/checks.json` in the
+ant's home, written whole and unsynced after each cycle of checks and read again as the ant's items open. The log keeps
+a reminder's creation and the ant's changes, a `changed` file condition's baseline as it changes, a watcher's digest
+as it changes, each firing and each expiry. A schedule holds for the revision of the reminder it was kept at: once the
+reminder changes, or with no schedule kept, as on a standby taking the ant over, its checks start again from the
+reminder's own next time, so a condition is checked once at once after a takeover. A check's result applies only to the
+revision it was reserved at, so of two daemons checking the same revision during a takeover, the first result to fire
+or change the reminder wins and the other is dropped: a condition fires once. An ant holds at most fifty active triggers, including automatic promise reminders: a
 `sense_remind` or `sense_promise` call that would make more active is refused with `too_many`.
 Ordinary reminders expire after thirty days unless renewed; automatic commitment reminders remain valid until thirty
 days after the later of creation or renewal and the commitment's due time, so a distant due date cannot expire before

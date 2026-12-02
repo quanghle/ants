@@ -2,17 +2,12 @@
 //! keeps the digest of each check's result, never the result itself, and fires on each change of it
 //! ([`super::complete_watch`]).
 
-use std::io;
-use std::path::Path;
-
-use chrono::{DateTime, Duration, Utc};
+use chrono::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use ants_proto::ThreadId;
 
-use crate::home::Home;
-use crate::items::ItemId;
 use crate::store::{Items, StoreError};
 
 use super::condition::MAX_CONDITION_BYTES;
@@ -160,29 +155,6 @@ pub(super) fn schema() -> Value {
     })
 }
 
-/// The ant's active watchers as the daemon serving it last checked them, kept in its home for `ants doctor`, whose
-/// credentials do not reach sense data.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WatcherStatus {
-    pub checked_at: DateTime<Utc>,
-    pub watchers: Vec<WatcherState>,
-}
-
-/// One active watcher in a [`WatcherStatus`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WatcherState {
-    pub id: ItemId,
-    pub title: String,
-    /// What it runs: its command, or `trail NAME`.
-    pub runs: String,
-    /// Its checks in a row that failed.
-    #[serde(default)]
-    pub failed_checks: u64,
-    /// Why the latest of them failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
 impl Watched {
     /// What it runs, in a line: its command, or `trail NAME`.
     pub fn runs(&self) -> String {
@@ -191,22 +163,6 @@ impl Watched {
             Self::Trail { name, .. } => format!("trail {name}"),
         }
     }
-}
-
-/// The [`WatcherStatus`] kept in `home`; none when there is none.
-pub fn read_status(home: &Path) -> io::Result<Option<WatcherStatus>> {
-    let text = match std::fs::read(Home::new(home).watchers()) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    serde_json::from_slice(&text).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-/// Keep `status` in `home`, replacing the file whole, unsynced: it is written again after each check.
-pub fn write_status(home: &Path, status: &WatcherStatus) -> io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(status).map_err(io::Error::other)?;
-    crate::home::write_unsynced(&Home::new(home).watchers(), &bytes)
 }
 
 /// What a trail watcher's `thread()` reads of `thread`: its resume register, as its last checkpoint left it, and its

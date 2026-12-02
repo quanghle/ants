@@ -93,6 +93,12 @@ impl Condition {
     pub(crate) fn remote(&self) -> bool {
         matches!(self, Self::GhPr { .. } | Self::GhWorkflow { .. } | Self::Bd { .. })
     }
+
+    /// Whether it fires depends on what an earlier check saw, its baseline, which the log therefore keeps: a
+    /// file's change. What the checks of another see only slows them, kept out of the log with their schedule.
+    pub fn baseline(&self) -> bool {
+        matches!(self, Self::File { event: FileEvent::Changed, .. })
+    }
 }
 
 /// The digest of a command condition's check, of its stdout as it is read and then its exit status: all its

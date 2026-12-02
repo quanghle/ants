@@ -71,7 +71,7 @@ pub(super) async fn handle(sense: &Sense, call: &ToolCall) -> Result<Answer, Ans
         let text = if reminders.is_empty() {
             "No active reminders.".into()
         } else {
-            reminders.iter().map(|(item, reminder)| line(item, reminder)).collect::<Vec<_>>().join("\n")
+            reminders.iter().map(|(item, reminder)| line(&*items, item, reminder)).collect::<Vec<_>>().join("\n")
         };
         let reminders: Vec<_> = reminders.into_iter().map(|(item, _)| item).collect();
         return Ok(Answer { text, json: json!({"reminders":reminders}), is_error: false });
@@ -88,16 +88,16 @@ pub(super) async fn handle(sense: &Sense, call: &ToolCall) -> Result<Answer, Ans
     }
     let reminder = Reminder::of(&item).map_err(refused)?;
     if action == Action::Show {
-        return answer(item);
+        return answer(&*items, item);
     }
     deny_untrusted_command(call, &reminder.trigger)?;
     if action == Action::Ack && reminder.status == Status::Acknowledged {
-        return answer(item);
+        return answer(&*items, item);
     }
     let zone = sense.timezone(&call.context.ant);
     let changed = mutation(reminder, call, &request, action, &zone)?;
     let writes = [change_to(&item, &changed).map_err(refused)?];
-    answer(write_creations(&*items, &writes, by, now).await.map_err(refused)?.remove(0))
+    answer(&*items, write_creations(&*items, &writes, by, now).await.map_err(refused)?.remove(0))
 }
 
 async fn create(sense: &Sense, items: &dyn Items, call: &ToolCall, request: Request) -> Result<Answer, Answer> {
@@ -120,7 +120,7 @@ async fn create(sense: &Sense, items: &dyn Items, call: &ToolCall, request: Requ
     let thread = call.context.thread.clone();
     let reminder = Reminder::new(title.text, thread, trigger, at, expires, &call.context, workdir.as_deref());
     let writes = [Write::Create { id: ItemId::new(), kind: KIND.into(), values: reminder.values() }];
-    answer(write_creations(items, &writes, by, now).await.map_err(refused)?.remove(0))
+    answer(items, write_creations(items, &writes, by, now).await.map_err(refused)?.remove(0))
 }
 
 fn mutation(
@@ -186,12 +186,8 @@ fn mutation(
                 };
                 reminder.status = Status::Active;
                 reminder.next_due = Some(next);
-                reminder.unchanged_checks = Some(0);
                 reminder.occurrence_firings = 0;
                 reminder.snoozed = false;
-                reminder.check_started = None;
-                reminder.failed_checks = None;
-                reminder.check_error = None;
             }
         }
         Action::Create | Action::List | Action::Show => return Err(Answer::invalid("No change of a reminder.")),
@@ -199,18 +195,20 @@ fn mutation(
     Ok(reminder)
 }
 
-fn line(item: &Item, reminder: &Reminder) -> String {
+/// The line of `reminder`, held by `item`: next due as its schedule of checks has it, if any ([`checked`]).
+fn line(items: &dyn Items, item: &Item, reminder: &Reminder) -> String {
+    let next = checked(items, item, reminder).map(|checks| checks.next_due).or(reminder.next_due);
     format!(
         "{} [{}] {}{}",
         item.id,
         reminder.status.name(),
         reminder.title,
-        reminder.next_due.map_or_default(|at| format!(" — next {at}"))
+        next.map_or_default(|at| format!(" — next {at}"))
     )
 }
 
-fn answer(item: Item) -> Result<Answer, Answer> {
-    let text = line(&item, &Reminder::of(&item).map_err(refused)?);
+fn answer(items: &dyn Items, item: Item) -> Result<Answer, Answer> {
+    let text = line(items, &item, &Reminder::of(&item).map_err(refused)?);
     Ok(Answer { text, json: json!({"reminder":item}), is_error: false })
 }
 

@@ -1,6 +1,6 @@
 //! Tests of reminders: pending deliveries across restarts, refires and snoozes, recurring deadlines, condition
-//! reservations, a command condition's backoff on its digest, the active limit, triggers refused, trusted origins,
-//! and stale revisions.
+//! reservations and takeovers, a command condition's backoff on its digest, checks kept out of the log, the active
+//! limit, triggers refused, trusted origins, and stale revisions.
 
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use ants_proto::{SenseId, UserId};
 use super::watch::UNCHANGED_BEFORE_BACKOFF;
 use super::*;
 use crate::items::Values;
-use crate::testing::{self, One, SharedLog, context, fixture, human, store};
+use crate::testing::{self, One, SharedLog, context, events, fixture, human, store};
 
 async fn open_store(log: SharedLog, sense: SenseId) -> Arc<dyn Items> {
     Arc::new(store(log, sense, "dev-a".parse().unwrap()).await)
@@ -18,6 +18,12 @@ async fn open_store(log: SharedLog, sense: SenseId) -> Arc<dyn Items> {
 
 fn now() -> DateTime<Utc> {
     "2025-01-01T12:00:00Z".parse().unwrap()
+}
+
+/// The schedule of the checks of the condition or watcher `id`.
+async fn checks_of(items: &dyn Items, id: &ItemId) -> CheckState {
+    let item = get(items, id).await.unwrap();
+    checked(items, &item, &Reminder::of(&item).unwrap()).expect("a condition or watcher to check")
 }
 
 fn call(at: DateTime<Utc>, arguments: Value) -> ToolCall {
@@ -132,7 +138,7 @@ async fn recurring_utc_deadlines_advance_after_ack_or_exhaustion_and_persist() {
 }
 
 #[tokio::test]
-async fn condition_reservations_fence_probes_and_persist_backoff_and_expiry() {
+async fn condition_reservations_fence_probes_and_back_off_and_expiry_persists() {
     let (sense, items) = fixture(SharedLog::default()).await;
     let id = create(&sense, json!({"kind":"condition","condition":{"kind":"bd","id":"bd-1","state":"closed"}})).await;
     let check = reserve_condition(&*items, &id, now()).await.unwrap().unwrap();
@@ -164,20 +170,20 @@ async fn condition_reservations_fence_probes_and_persist_backoff_and_expiry() {
 }
 
 #[tokio::test]
-async fn condition_reservation_survives_takeover_and_rejects_an_earlier_probe() {
+async fn a_takeover_checks_a_condition_at_once_and_a_revision_takes_one_probe_s_result() {
     let (log, sense_id) = (SharedLog::default(), SenseId::new());
     let first = open_store(log.clone(), sense_id.clone()).await;
     let sense = Sense::with_stores(Arc::new(One::new(first.clone())));
     let id = create(&sense, json!({"kind":"condition","condition":{"kind":"command","command":"true"}})).await;
     let earlier = reserve_condition(&*first, &id, now()).await.unwrap().unwrap();
     let takeover = open_store(log, sense_id).await;
-    assert!(reserve_condition(&*takeover, &id, now()).await.unwrap().is_none());
-    let later = reserve_condition(&*takeover, &id, now() + Duration::minutes(1)).await.unwrap().unwrap();
-    assert!(complete_condition(&*takeover, &earlier, now(), true, "stale", None).await.unwrap().is_none());
+    let later = reserve_condition(&*takeover, &id, now()).await.unwrap().expect("checked at once on a takeover");
+    assert!(reserve_condition(&*takeover, &id, now()).await.unwrap().is_none(), "reserved");
+    assert_eq!(later.revision, earlier.revision);
     let firing = complete_condition(
         &*takeover,
         &later,
-        now() + Duration::minutes(1),
+        now(),
         true,
         "command succeeded",
         Some(json!({"stdout":"never store command output"})),
@@ -186,7 +192,55 @@ async fn condition_reservation_survives_takeover_and_rejects_an_earlier_probe() 
     .unwrap()
     .unwrap();
     assert_eq!(firing.id, format!("{id}:1"));
+    assert!(
+        complete_condition(&*first, &earlier, now(), true, "stale", None).await.unwrap().is_none(),
+        "the revision probed fired already"
+    );
+    first.sync().await.unwrap();
+    assert_eq!(pending_work(&*first).await.unwrap(), [firing]);
     assert!(!get(&*takeover, &id).await.unwrap().values.contains_key("observation"));
+}
+
+#[tokio::test]
+async fn a_condition_or_watcher_checked_unchanged_writes_nothing_to_the_log() {
+    let (sense, items) = fixture(SharedLog::default()).await;
+    let gh = json!({"kind":"condition","condition":{"kind":"gh_pr","repo":"o/r","number":7,"state":"merged"}});
+    let condition = create(&sense, gh).await;
+    let created = events(&items).await.len();
+    for _ in 0..20 {
+        let at = checks_of(&*items, &condition).await.next_due;
+        assert!(
+            condition_observed(&*items, &condition, at, false, "open", Some(json!(false))).await.unwrap().is_none()
+        );
+    }
+    assert_eq!(events(&items).await.len(), created, "no event past its creation");
+    assert_eq!(get(&*items, &condition).await.unwrap().revision, 1);
+    let checks = checks_of(&*items, &condition).await;
+    assert_eq!((checks.unchanged_checks, checks.observation), (19, Some(json!(false))));
+
+    let file = json!({"kind":"condition","condition":{"kind":"file","path":"result","event":"changed"}});
+    let file = create(&sense, file).await;
+    let created = events(&items).await.len();
+    for _ in 0..20 {
+        let at = checks_of(&*items, &file).await.next_due;
+        let seen = Some(json!({"digest":"first"}));
+        assert!(condition_observed(&*items, &file, at, false, "unchanged", seen).await.unwrap().is_none());
+    }
+    assert_eq!(events(&items).await.len(), created + 1, "its baseline alone");
+    assert_eq!(get(&*items, &file).await.unwrap().values["observation"], json!({"digest":"first"}));
+
+    let watcher = create(&sense, watcher(false)).await;
+    let created = events(&items).await.len();
+    for _ in 0..20 {
+        let at = checks_of(&*items, &watcher).await.next_due;
+        assert!(check(&*items, &watcher, at, seen("a", false)).await.is_none());
+    }
+    for _ in 0..3 {
+        let at = checks_of(&*items, &watcher).await.next_due;
+        assert!(check(&*items, &watcher, at, Checked::Failed("gh: not found".into())).await.is_none());
+    }
+    assert_eq!(events(&items).await.len(), created + 1, "the digest its next checks are compared with alone");
+    assert_eq!(checks_of(&*items, &watcher).await.failed_checks, 3);
 }
 
 fn command_digest(stdout: &str, status: i32) -> Value {
@@ -197,10 +251,10 @@ fn command_digest(stdout: &str, status: i32) -> Value {
 
 /// Check command condition `id` when due, seeing `observation`: its unchanged checks then and the wait for the next.
 async fn check_command(items: &dyn Items, id: &ItemId, observation: Option<Value>) -> (u64, Duration) {
-    let at = Reminder::of(&get(items, id).await.unwrap()).unwrap().next_due.unwrap();
+    let at = checks_of(items, id).await.next_due;
     assert!(condition_observed(items, id, at, false, "not yet", observation).await.unwrap().is_none());
-    let reminder = Reminder::of(&get(items, id).await.unwrap()).unwrap();
-    (reminder.unchanged_checks.unwrap(), reminder.next_due.unwrap() - at)
+    let checks = checks_of(items, id).await;
+    (checks.unchanged_checks, checks.next_due - at)
 }
 
 #[tokio::test]
@@ -220,14 +274,13 @@ async fn a_command_condition_backs_off_only_while_its_stdout_and_exit_status_sta
     }
     let backoff = Duration::minutes(30);
     assert_eq!(check_command(&*items, &id, seen("ci: running", 2)).await, (10, backoff), "ten unchanged checks");
-    let reminder = Reminder::of(&get(&*items, &id).await.unwrap()).unwrap();
-    assert_eq!(reminder.observation, seen("ci: running", 2), "only the digest is kept");
+    assert_eq!(checks_of(&*items, &id).await.observation, seen("ci: running", 2), "only the digest is kept");
+    assert!(!get(&*items, &id).await.unwrap().values.contains_key("observation"), "and not in the log");
     assert_eq!(check_command(&*items, &id, seen("ci: failed", 2)).await, (0, minute), "a change");
     assert_eq!(check_command(&*items, &id, None).await, (1, minute), "a failed check sees nothing");
     let output = Some(json!({"digest": "ci: failed"}));
     assert_eq!(check_command(&*items, &id, output).await, (2, minute), "an observation of output is dropped");
-    let reminder = Reminder::of(&get(&*items, &id).await.unwrap()).unwrap();
-    assert_eq!(reminder.observation, seen("ci: failed", 2));
+    assert_eq!(checks_of(&*items, &id).await.observation, seen("ci: failed", 2));
 }
 
 #[tokio::test]
@@ -546,7 +599,7 @@ async fn a_watcher_fires_on_each_change_replacing_its_last_firing_and_retires_on
     assert!(reserve_watch(&*items, &id, now() + Duration::seconds(59)).await.unwrap().is_none());
     let at = now() + Duration::seconds(60);
     assert!(check(&*items, &id, at, seen("a", false)).await.is_none(), "unchanged");
-    assert_eq!(Reminder::of(&get(&*items, &id).await.unwrap()).unwrap().unchanged_checks, Some(1));
+    assert_eq!(checks_of(&*items, &id).await.unchanged_checks, 1);
 
     let at = at + Duration::seconds(60);
     let first = check(&*items, &id, at, seen("b", false)).await.expect("changed");
@@ -593,10 +646,10 @@ async fn a_watcher_s_first_check_fires_when_asked_and_failed_checks_back_off_wit
     for n in 1..=UNCHANGED_BEFORE_BACKOFF {
         at += Duration::seconds(60);
         assert!(check(&*items, &id, at, Checked::Failed("exit 127: gh: not found".into())).await.is_none());
-        assert_eq!(Reminder::of(&get(&*items, &id).await.unwrap()).unwrap().failed_checks, Some(n));
+        assert_eq!(checks_of(&*items, &id).await.failed_checks, n);
     }
-    let reminder = Reminder::of(&get(&*items, &id).await.unwrap()).unwrap();
-    assert_eq!(reminder.next_due, Some(at + Duration::seconds(watch::DEFAULT_MAX_INTERVAL_SECONDS as i64)));
+    let checks = checks_of(&*items, &id).await;
+    assert_eq!(checks.next_due, at + Duration::seconds(watch::DEFAULT_MAX_INTERVAL_SECONDS as i64));
     let [_, upcoming] = brief(&*items, at).await.unwrap();
     assert!(
         upcoming.lines[0].contains("10 checks failed in a row, the latest because exit 127"),
@@ -607,10 +660,10 @@ async fn a_watcher_s_first_check_fires_when_asked_and_failed_checks_back_off_wit
     let row = &upcoming[0].1;
     assert_eq!(row.failing_checks, Some(UNCHANGED_BEFORE_BACKOFF));
     assert_eq!(row.last_error.as_deref(), Some("exit 127: gh: not found"));
-    let at = reminder.next_due.unwrap();
+    let at = checks.next_due;
     assert!(check(&*items, &id, at, seen("a", false)).await.is_none(), "the digest of before the failures");
-    let reminder = Reminder::of(&get(&*items, &id).await.unwrap()).unwrap();
-    assert_eq!((reminder.failed_checks, reminder.check_error), (None, None));
+    let checks = checks_of(&*items, &id).await;
+    assert_eq!((checks.failed_checks, checks.error), (0, None));
 }
 
 #[tokio::test]

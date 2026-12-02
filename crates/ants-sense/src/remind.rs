@@ -3,6 +3,8 @@
 //! Commitment reminders are automatically renewed through their due time: their expiry is 30 days after the later
 //! of creation and the commitment's due time, and explicit renewal never shortens that due-anchored lifetime.
 //! `source_context` and `workdir_machine` preserve creation provenance; `writer` follows the latest tool mutation.
+//! The checks of conditions and watchers are scheduled out of the log ([`checks`]): a check writes to it only what a
+//! later firing depends on, and each firing.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -18,11 +20,13 @@ use crate::items::{Item, ItemId, ItemValues, changed, readable, stamp};
 use crate::store::{Items, StoreError, Write, read_modify_write};
 use crate::{Answer, Sense};
 
+pub mod checks;
 mod condition;
 mod tool;
 mod trigger;
 pub mod watch;
 
+pub use checks::{CheckState, CheckStatus, Checks};
 pub use condition::{CommandDigest, Condition, FileEvent, IssueState, PrState, SenseEvent};
 pub use trigger::Trigger;
 pub use watch::{Watch, Watched};
@@ -96,7 +100,8 @@ pub struct Reminder {
     pub thread: Option<ThreadId>,
     pub trigger: Trigger,
     pub status: Status,
-    /// When it is next due, delivered again or checked; none once it fires no more.
+    /// When it is next due or delivered again; none once it fires no more. A condition or watcher is checked by the
+    /// schedule its daemon keeps out of the log from then on ([`Checks`]).
     pub next_due: Option<DateTime<Utc>>,
     pub first_due: Option<DateTime<Utc>>,
     /// How many times it fired, numbering its firings.
@@ -111,8 +116,6 @@ pub struct Reminder {
     pub source_context: Option<CallContext>,
     /// When it expires unless renewed, a pending firing delivered still.
     pub expires: Option<DateTime<Utc>>,
-    /// The condition checks in a row that saw no change, which slow the checks.
-    pub unchanged_checks: Option<u64>,
     /// The working directory of the thread creating it, on machine `workdir_machine`.
     pub workdir: Option<PathBuf>,
     pub workdir_machine: Option<String>,
@@ -125,14 +128,9 @@ pub struct Reminder {
     /// Whether postponed: its condition is not checked again before it fires.
     #[serde(default, with = "crate::items::flag")]
     pub snoozed: bool,
-    /// What the last check of its condition saw, of a command only the digest of its exit status and stdout.
+    /// What the check a later one fires on saw: a file condition's baseline ([`Condition::baseline`]), or
+    /// `{"digest": hex}` of a watcher's latest successful check.
     pub observation: Option<Value>,
-    /// When the latest condition check was reserved.
-    pub check_started: Option<DateTime<Utc>>,
-    /// A watcher's checks in a row that failed, its command refused or past its time among them.
-    pub failed_checks: Option<u64>,
-    /// Why a watcher's latest check failed, while its checks keep failing.
-    pub check_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,7 +185,6 @@ impl Reminder {
         Self {
             title,
             thread: Some(thread),
-            unchanged_checks: (trigger.condition().is_some() || trigger.watch().is_some()).then_some(0),
             trigger,
             status: Status::Active,
             next_due: Some(first_due),
@@ -205,9 +202,6 @@ impl Reminder {
             acknowledged_at: None,
             snoozed: false,
             observation: None,
-            check_started: None,
-            failed_checks: None,
-            check_error: None,
         }
     }
 
@@ -263,6 +257,36 @@ impl Reminder {
         self.next_due = None;
         self.status = Status::Dropped;
     }
+}
+
+/// The schedule of the checks of the condition or watcher of `reminder`, which `item` holds: the state `items` keep
+/// for its revision ([`Checks`]), else one starting from the reminder's next due time; none when it has nothing to
+/// check.
+fn checked(items: &dyn Items, item: &Item, reminder: &Reminder) -> Option<CheckState> {
+    let (watcher, what) = match (reminder.condition(), reminder.watch()) {
+        (Some(condition), _) => (false, json!(condition).to_string()),
+        (_, Some(watch)) => (true, watch.run.runs()),
+        _ => return None,
+    };
+    let next_due = reminder.next_due?;
+    Some(items.checks().of(item).unwrap_or_else(|| CheckState {
+        id: item.id.clone(),
+        watcher,
+        title: reminder.title.clone(),
+        what,
+        revision: item.revision,
+        next_due,
+        unchanged_checks: 0,
+        failed_checks: 0,
+        error: None,
+        observation: reminder.observation.clone().filter(|_| !watcher),
+    }))
+}
+
+/// `why` a check failed, in a line of at most 500 characters.
+fn failure(why: &str) -> String {
+    crate::sanitize::sanitize(why, crate::sanitize::Lines::Single, crate::sanitize::Limit::Chars(500))
+        .map_or_else(|_| "the check failed".to_owned(), |clean| clean.text)
 }
 
 /// One due trigger. A pending delivery has no condition to re-evaluate.
@@ -369,10 +393,12 @@ pub async fn active(items: &dyn Items, now: DateTime<Utc>) -> Result<Vec<(Item, 
 pub(crate) async fn brief(items: &dyn Items, now: DateTime<Utc>) -> Result<[Listing; 2], StoreError> {
     let (mut fired, mut upcoming) = (Vec::new(), Vec::new());
     for (item, reminder) in active(items, now).await? {
+        let checks = checked(items, &item, &reminder);
         if reminder.occurrence_firings > 0 {
-            fired.push(line(&item, &reminder, &reminder.title));
+            fired.push(line(&item, &reminder, &reminder.title, checks.as_ref()));
         } else {
-            upcoming.push(line(&item, &reminder, &brief::one_line(&reminder.title, brief::UPCOMING_TITLE_CHARS)));
+            let title = brief::one_line(&reminder.title, brief::UPCOMING_TITLE_CHARS);
+            upcoming.push(line(&item, &reminder, &title, checks.as_ref()));
         }
     }
     Ok([Listing { lines: fired, more: LIST }, Listing { lines: upcoming, more: LIST }])
@@ -384,7 +410,8 @@ pub(crate) async fn rows(items: &dyn Items, now: DateTime<Utc>) -> Result<[Vec<(
     let (mut fired, mut upcoming) = (Vec::new(), Vec::new());
     for (item, reminder) in active(items, now).await? {
         let is_fired = reminder.occurrence_firings > 0;
-        let row = (line(&item, &reminder, &reminder.title), row(&item, &reminder));
+        let checks = checked(items, &item, &reminder);
+        let row = (line(&item, &reminder, &reminder.title, checks.as_ref()), row(&item, &reminder, checks.as_ref()));
         if is_fired {
             fired.push(row);
         } else {
@@ -394,8 +421,9 @@ pub(crate) async fn rows(items: &dyn Items, now: DateTime<Utc>) -> Result<[Vec<(
     Ok([fired, upcoming])
 }
 
-/// The line of the active `reminder` its `item` holds, showing `title` as its title.
-fn line(item: &Item, reminder: &Reminder, title: &str) -> String {
+/// The line of the active `reminder` its `item` holds, showing `title` as its title, its condition or watcher checked
+/// as `checks` tells.
+fn line(item: &Item, reminder: &Reminder, title: &str, checks: Option<&CheckState>) -> String {
     let is_fired = reminder.occurrence_firings > 0;
     let mut line = format!(
         "- {} (revision {}, {}): {}",
@@ -411,7 +439,7 @@ fn line(item: &Item, reminder: &Reminder, title: &str) -> String {
         }
         line.push_str(if pending.is_some() { "; delivery pending" } else { "; awaiting acknowledgement" });
     }
-    if let Some(next) = reminder.next_due {
+    if let Some(next) = checks.map(|checks| checks.next_due).or(reminder.next_due) {
         let _ = write!(line, "; next {}", stamp(next));
     }
     if !is_fired {
@@ -421,9 +449,9 @@ fn line(item: &Item, reminder: &Reminder, title: &str) -> String {
         if let Some(delivered) = &reminder.delivered {
             let _ = write!(line, "; last fired {}", stamp(delivered.at));
         }
-        if let Some(failed) = reminder.failed_checks {
-            let why = reminder.check_error.as_deref().unwrap_or("unknown");
-            let _ = write!(line, "; {failed} checks failed in a row, the latest because {why}");
+        if let Some(checks) = checks.filter(|checks| checks.failed_checks > 0) {
+            let why = checks.error.as_deref().unwrap_or("unknown");
+            let _ = write!(line, "; {} checks failed in a row, the latest because {why}", checks.failed_checks);
         }
     }
     let _ = write!(line, "; thread {}", reminder.thread.as_ref().map_or("", ThreadId::as_str));
@@ -433,14 +461,16 @@ fn line(item: &Item, reminder: &Reminder, title: &str) -> String {
     line
 }
 
-/// The memories view's row of the active `reminder` its `item` holds.
-fn row(item: &Item, reminder: &Reminder) -> TriggerRow {
+/// The memories view's row of the active `reminder` its `item` holds, its condition or watcher checked as `checks`
+/// tells.
+fn row(item: &Item, reminder: &Reminder, checks: Option<&CheckState>) -> TriggerRow {
     let status = match (reminder.occurrence_firings > 0, reminder.pending.is_some()) {
         (false, _) => "upcoming",
         (true, true) => "delivery_pending",
         (true, false) => "awaiting_acknowledgement",
     };
     let watcher = reminder.trigger.watch().is_some();
+    let failing = checks.filter(|checks| watcher && checks.failed_checks > 0);
     let last_fired = reminder.pending.as_ref().map(|firing| firing.at).or(reminder.delivered.as_ref().map(|d| d.at));
     TriggerRow {
         id: item.id.to_string(),
@@ -450,31 +480,21 @@ fn row(item: &Item, reminder: &Reminder) -> TriggerRow {
         status: status.to_owned(),
         thread: reminder.thread.clone(),
         trigger: Some(reminder.trigger.summary()),
-        next_due: reminder.next_due,
+        next_due: checks.map(|checks| checks.next_due).or(reminder.next_due),
         last_fired,
         commitment: reminder.promise.as_ref().map(ToString::to_string),
-        failing_checks: reminder.failed_checks.filter(|_| watcher),
-        last_error: reminder.check_error.clone().filter(|_| watcher),
+        failing_checks: failing.map(|checks| checks.failed_checks),
+        last_error: failing.and_then(|checks| checks.error.clone()),
     }
 }
 
-/// The ant's active watchers, as `ants doctor` reads them ([`watch::WatcherStatus`]).
-pub async fn watcher_status(items: &dyn Items, now: DateTime<Utc>) -> Result<watch::WatcherStatus, StoreError> {
-    let watchers = active(items, now)
-        .await?
-        .into_iter()
-        .filter_map(|(item, reminder)| {
-            let runs = reminder.trigger.watch()?.run.runs();
-            Some(watch::WatcherState {
-                id: item.id,
-                title: reminder.title,
-                runs,
-                failed_checks: reminder.failed_checks.unwrap_or_default(),
-                error: reminder.check_error,
-            })
-        })
-        .collect();
-    Ok(watch::WatcherStatus { checked_at: now, watchers })
+/// The schedule of the checks of the ant's active conditions and watchers, to keep in its home ([`checks`]): the
+/// states of others, no longer to check, are dropped.
+pub async fn check_status(items: &dyn Items, now: DateTime<Utc>) -> Result<CheckStatus, StoreError> {
+    let reminders = readable(list_active(items).await?, Reminder::of);
+    let checks: Vec<_> = reminders.iter().filter_map(|(item, reminder)| checked(items, item, reminder)).collect();
+    items.checks().keep_only(&checks);
+    Ok(CheckStatus { checked_at: now, checks })
 }
 
 /// The next scheduler deadline, including condition expiry and a pending delivery left by a previous daemon.
@@ -501,7 +521,8 @@ async fn schedule(items: &dyn Items, now: DateTime<Utc>) -> Result<Vec<Due>, Sto
         let at = if reminder.pending.is_some() {
             Some(now)
         } else {
-            match (reminder.next_due, reminder.expires) {
+            let next = checked(items, &item, &reminder).map(|checks| checks.next_due).or(reminder.next_due);
+            match (next, reminder.expires) {
                 (Some(at), Some(expires)) => Some(at.min(expires)),
                 (at, _) => at,
             }
@@ -602,8 +623,8 @@ pub async fn condition_checked(
     condition_observed(items, id, now, matched, reason, None).await
 }
 
-/// Record a condition check and, when supplied, its next bounded baseline (for file changes, for example).
-/// A command condition's observation is only `{"digest": hex}` of its exit status and stdout
+/// Record a condition check and, when supplied, what it saw, the next check's to compare with (for file changes, for
+/// example). A command condition's observation is only `{"digest": hex}` of its exit status and stdout
 /// ([`CommandDigest`]): any other is discarded, so its output is never kept.
 pub async fn condition_observed(
     items: &dyn Items,
@@ -619,7 +640,9 @@ pub async fn condition_observed(
     complete_condition(items, &check, now, matched, reason, observation).await
 }
 
-/// Fence and reserve one external probe, persisting its next allowed check before any command runs.
+/// Reserve one probe of a due condition, scheduling its next check before any command runs. The reservation is kept
+/// with the ant's items alone ([`Checks`]): the probe's result applies only to the reminder's revision it was reserved
+/// at ([`complete_condition`]).
 pub async fn reserve_condition(
     items: &dyn Items,
     id: &ItemId,
@@ -627,7 +650,7 @@ pub async fn reserve_condition(
 ) -> Result<Option<ConditionCheck>, StoreError> {
     read_modify_write(|| async move {
         let item = get(items, id).await?;
-        let mut reminder = Reminder::of(&item)?;
+        let reminder = Reminder::of(&item)?;
         if reminder.pending.is_some() || reminder.status != Status::Active {
             return Ok(None);
         }
@@ -635,22 +658,23 @@ pub async fn reserve_condition(
             expire(items, &item, reminder).await?;
             return Ok(None);
         }
-        if reminder.next_due.is_none_or(|at| at > now) {
-            return Ok(None);
-        }
-        let Some(condition) = reminder.condition().cloned() else {
+        let (Some(condition), Some(mut checks)) = (reminder.condition().cloned(), checked(items, &item, &reminder))
+        else {
             return Ok(None);
         };
-        reminder.next_due = Some(add(now, interval(&condition, reminder.unchanged_checks.unwrap_or_default()))?);
-        reminder.check_started = Some(now);
-        let reserved = change(items, &item, &reminder).await?;
+        if checks.next_due > now {
+            return Ok(None);
+        }
+        checks.next_due = add(now, interval(&condition, checks.unchanged_checks))?;
+        let observation = checks.observation.clone();
+        items.checks().keep(checks);
         Ok(Some(ConditionCheck {
-            id: reserved.id,
-            revision: reserved.revision,
+            id: item.id,
+            revision: item.revision,
             at: now,
             condition,
             source: reminder.source(),
-            observation: reminder.observation,
+            observation,
             workdir: reminder.workdir,
             workdir_machine: reminder.workdir_machine,
         }))
@@ -658,7 +682,9 @@ pub async fn reserve_condition(
     .await
 }
 
-/// Apply a reserved probe's result. Postponement, acknowledgement or a newer reservation invalidates the probe.
+/// Apply a reserved probe's result: a match fires; else only a file condition's changed baseline is written to the
+/// log ([`Condition::baseline`]), the rest kept in the schedule of checks. Any change of the reminder since the
+/// reservation, such as a postponement, an acknowledgement or another daemon's firing, invalidates the probe.
 pub async fn complete_condition(
     items: &dyn Items,
     check: &ConditionCheck,
@@ -681,7 +707,7 @@ pub async fn complete_condition(
             result => result.map(|_| None),
         };
     }
-    reminder.check_started = None;
+    let Some(mut checks) = checked(items, &item, &reminder) else { return Ok(None) };
     let mut unchanged = true;
     let kept = match &check.condition {
         Condition::Command { .. } => observation.filter(condition::digest_only),
@@ -692,7 +718,10 @@ pub async fn complete_condition(
             return Err(StoreError::Unavailable("condition observation exceeds 4096 bytes".into()));
         }
         unchanged = check.observation.as_ref() == Some(&observation);
-        reminder.observation = Some(observation);
+        if check.condition.baseline() {
+            reminder.observation = Some(observation.clone());
+        }
+        checks.observation = Some(observation);
     }
     if matched {
         return match prepare(items, &item, reminder, now, reason).await {
@@ -700,17 +729,21 @@ pub async fn complete_condition(
             result => result.map(Some),
         };
     }
-    let checks = if unchanged { reminder.unchanged_checks.unwrap_or_default().saturating_add(1) } else { 0 };
-    reminder.unchanged_checks = Some(checks);
-    reminder.next_due = Some(add(check.at, interval(&check.condition, checks))?);
-    match change(items, &item, &reminder).await {
-        Err(StoreError::Conflict { .. }) => Ok(None),
-        result => result.map(|_| None),
+    checks.unchanged_checks = if unchanged { checks.unchanged_checks.saturating_add(1) } else { 0 };
+    checks.next_due = add(check.at, interval(&check.condition, checks.unchanged_checks))?;
+    if !unchanged && check.condition.baseline() {
+        reminder.next_due = Some(checks.next_due);
+        match change(items, &item, &reminder).await {
+            Ok(changed) => checks.revision = changed.revision,
+            Err(StoreError::Conflict { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        }
     }
+    items.checks().keep(checks);
+    Ok(None)
 }
 
-/// Fence and reserve a watcher's check, persisting its next allowed check before it runs, as
-/// [`reserve_condition`] does for a condition.
+/// Reserve a due watcher's check, scheduling its next before it runs, as [`reserve_condition`] does for a condition.
 pub async fn reserve_watch(
     items: &dyn Items,
     id: &ItemId,
@@ -718,21 +751,22 @@ pub async fn reserve_watch(
 ) -> Result<Option<WatchCheck>, StoreError> {
     read_modify_write(|| async move {
         let item = get(items, id).await?;
-        let mut reminder = Reminder::of(&item)?;
+        let reminder = Reminder::of(&item)?;
         if reminder.expired(now) && reminder.status == Status::Active {
             expire(items, &item, reminder).await?;
             return Ok(None);
         }
-        let Some(watch) = reminder.watch().cloned() else { return Ok(None) };
-        if reminder.next_due.is_none_or(|at| at > now) {
+        let (Some(watch), Some(mut checks)) = (reminder.watch().cloned(), checked(items, &item, &reminder)) else {
+            return Ok(None);
+        };
+        if checks.next_due > now {
             return Ok(None);
         }
-        reminder.next_due = Some(add(now, watch.next_check(reminder.unchanged_checks.unwrap_or_default()))?);
-        reminder.check_started = Some(now);
-        let reserved = change(items, &item, &reminder).await?;
+        checks.next_due = add(now, watch.next_check(checks.unchanged_checks))?;
+        items.checks().keep(checks);
         Ok(Some(WatchCheck {
-            id: reserved.id,
-            revision: reserved.revision,
+            id: item.id.clone(),
+            revision: item.revision,
             at: now,
             watch,
             digest: reminder.digest().map(str::to_owned),
@@ -745,13 +779,15 @@ pub async fn reserve_watch(
 }
 
 /// Apply a reserved watcher check's result: a result whose digest differs from the last check's fires, but on the
-/// first check unless the watcher asks for it ([`Watch::first`]); one reporting the watcher done fires a last time
-/// whatever its digest. A failed check fires nothing. A change since the reservation invalidates the check.
+/// first check unless the watcher asks for it ([`Watch::first`]), which only sets the digest the next are compared
+/// with; one reporting the watcher done fires a last time whatever its digest. A failed check fires nothing. Only a
+/// changed digest is written to the log, the rest kept in the schedule of checks. A change since the reservation
+/// invalidates the check.
 pub async fn complete_watch(
     items: &dyn Items,
     check: &WatchCheck,
     now: DateTime<Utc>,
-    checked: Checked,
+    seen: Checked,
 ) -> Result<Option<Firing>, StoreError> {
     let item = get(items, &check.id).await?;
     if item.revision != check.revision {
@@ -767,27 +803,23 @@ pub async fn complete_watch(
             result => result.map(|_| None),
         };
     }
-    reminder.check_started = None;
-    let (fire, changed) = match checked {
+    let Some(mut checks) = checked(items, &item, &reminder) else { return Ok(None) };
+    let (fire, changed) = match seen {
         Checked::Seen { digest, done } => {
-            reminder.failed_checks = None;
-            reminder.check_error = None;
+            checks.failed_checks = 0;
+            checks.error = None;
             let changed = check.digest.as_deref() != Some(digest.as_str());
             let fire = done || (changed && (check.digest.is_some() || check.watch.first));
             reminder.observation = Some(json!({"digest": digest}));
             (fire.then_some(done), changed)
         }
         Checked::Failed(why) => {
-            reminder.failed_checks = Some(reminder.failed_checks.unwrap_or_default().saturating_add(1));
-            let why =
-                crate::sanitize::sanitize(&why, crate::sanitize::Lines::Single, crate::sanitize::Limit::Chars(500))
-                    .map_or_else(|_| "the check failed".to_owned(), |clean| clean.text);
-            reminder.check_error = Some(why);
+            checks.failed_checks = checks.failed_checks.saturating_add(1);
+            checks.error = Some(failure(&why));
             (None, false)
         }
     };
-    let checks = if changed { 0 } else { reminder.unchanged_checks.unwrap_or_default().saturating_add(1) };
-    reminder.unchanged_checks = Some(checks);
+    checks.unchanged_checks = if changed { 0 } else { checks.unchanged_checks.saturating_add(1) };
     if let Some(done) = fire {
         let reason = if done {
             format!("{WATCH_REASON} reported it is done: this is its last firing")
@@ -800,11 +832,17 @@ pub async fn complete_watch(
             result => result.map(Some),
         };
     }
-    reminder.next_due = Some(add(check.at, check.watch.next_check(checks))?);
-    match change(items, &item, &reminder).await {
-        Err(StoreError::Conflict { .. }) => Ok(None),
-        result => result.map(|_| None),
+    checks.next_due = add(check.at, check.watch.next_check(checks.unchanged_checks))?;
+    if changed {
+        reminder.next_due = Some(checks.next_due);
+        match change(items, &item, &reminder).await {
+            Ok(changed) => checks.revision = changed.revision,
+            Err(StoreError::Conflict { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        }
     }
+    items.checks().keep(checks);
+    Ok(None)
 }
 
 fn interval(condition: &Condition, unchanged: u64) -> Duration {

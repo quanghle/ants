@@ -23,6 +23,7 @@ use ants_sense::export::{self, SenseExport};
 use ants_sense::home::Home;
 use ants_sense::identity;
 use ants_sense::log::{AntLog, EventLog, LogErrorKind};
+use ants_sense::remind;
 use ants_sense::store::Cache;
 use ants_sense::store::{Items, Shared, Store, StoreError, Stores, is_offline};
 use anyhow::{Context as _, Result};
@@ -580,7 +581,13 @@ async fn open(
         .with_earlier_names(earlier);
     let store = Store::open(log, cache).await?.with_machine(context.machine);
     store.cache().set_context(&saved_context).await?;
-    Ok(Arc::new(Shared::new(store)))
+    let reading = home.to_owned();
+    let status = tokio::task::spawn_blocking(move || remind::checks::read_status(&reading)).await?;
+    let status = status.unwrap_or_else(|error| {
+        tracing::warn!(ant = %ant, error = %error, "the schedule of the ant's checks starts again from its reminders");
+        None
+    });
+    Ok(Arc::new(Shared::new(store).with_checks(remind::Checks::new(status))))
 }
 
 mod host;

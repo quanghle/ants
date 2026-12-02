@@ -51,7 +51,8 @@ struct Settings {
     trails: Option<Arc<dyn TrailChecks>>,
     /// Hides secrets in a check's output before a wake carries it.
     redactor: crate::secrets::redact::Redactor,
-    /// The ant's home, where the watchers' status is kept for `ants doctor`; none in tests leaving it out.
+    /// The ant's home, where the schedule of the checks of its conditions and watchers is kept for its next start and
+    /// `ants doctor`; none in tests leaving it out.
     home: Option<PathBuf>,
     /// The output of each watcher firing prepared and not delivered yet, by firing id, redacted and cut.
     outputs: std::sync::Mutex<HashMap<String, watchers::Output>>,
@@ -226,11 +227,11 @@ async fn cycle(
         }
     }
     let due = if undelivered.is_none() { remind::due(items, now).await? } else { Vec::new() };
-    let mut watched = false;
+    let mut checked = false;
     for due in due {
         let at = since(now, started);
+        checked |= due.watch.is_some() || due.condition.is_some();
         let firing = if due.watch.is_some() {
-            watched = true;
             match remind::reserve_watch(items, &due.id, at).await? {
                 Some(check) => watch(sense, items, settings, &check).await?,
                 None => None,
@@ -251,10 +252,13 @@ async fn cycle(
         }
     }
     let now = since(now, started);
-    if watched && let Some(home) = &settings.home {
-        let status = remind::watcher_status(items, now).await?;
-        if let Err(error) = remind::watch::write_status(home, &status) {
-            tracing::warn!(ant = %settings.ant, error = %error, "the watchers' status for `ants doctor` is not kept");
+    if checked {
+        let status = remind::check_status(items, now).await?;
+        if let Some(home) = settings.home.clone() {
+            let written = tokio::task::spawn_blocking(move || remind::checks::write_status(&home, &status)).await;
+            if let Err(error) = written.map_err(std::io::Error::other).and_then(|written| written) {
+                tracing::warn!(ant = %settings.ant, error = %error, "the schedule of the ant's checks is not kept");
+            }
         }
     }
     if let Some(run) = memory::maintain(items, Some(&settings.workdir), now).await? {

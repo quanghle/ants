@@ -14,6 +14,7 @@ use crate::cache::{Cache, CacheError, Hit};
 use crate::dream::ReviewTally;
 use crate::items::{Item, ItemId, Revision, Values};
 use crate::log::{Break, EventLog, Signer, Stored, Verifier};
+use crate::remind::checks::Checks;
 use crate::thread::calls::Calls;
 use crate::thread::experience::Experience;
 
@@ -33,6 +34,7 @@ pub struct Shared<L, S, V> {
     cache: Arc<Cache>,
     sense: SenseId,
     seen: std::sync::Mutex<Seen>,
+    checks: Checks,
 }
 
 /// A turn at the log of a [`Shared`] store: what the log told is kept as the turn ends.
@@ -78,7 +80,15 @@ impl<L, S, V> Shared<L, S, V> {
             sense: chain.sense().clone(),
             seen: std::sync::Mutex::new(seen),
             store: tokio::sync::Mutex::new(store),
+            checks: Checks::default(),
         }
+    }
+
+    /// The store, its checks scheduled as `checks` (read from the ant's home, [`crate::remind::checks::read_status`]).
+    #[must_use]
+    pub fn with_checks(mut self, checks: Checks) -> Self {
+        self.checks = checks;
+        self
     }
 
     /// The store, once the turns asked for before have ended.
@@ -249,5 +259,9 @@ where
 
     fn messages(&self) -> BoxFuture<'_, Result<Vec<Stored>, StoreError>> {
         Box::pin(async move { self.lock().await.messages().await })
+    }
+
+    fn checks(&self) -> &Checks {
+        &self.checks
     }
 }

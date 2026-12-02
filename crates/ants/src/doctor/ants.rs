@@ -386,9 +386,8 @@ fn check_sense_chain(ant: &Ant, status: &ChainStatus) -> Check {
 /// The checks in a row a watcher fails before `ants doctor` warns of it.
 const FAILING_CHECKS: u64 = 3;
 
-/// The watchers of each ant, as the daemon serving it last checked them ([`ants_sense::remind::watch::WatcherStatus`]),
-/// kept in the ant's home: warns of those whose checks keep failing. Nothing for an ant that never had a watcher
-/// checked.
+/// The watchers of each ant, as the daemon serving it last checked them ([`ants_sense::remind::CheckStatus`]), kept in
+/// the ant's home: warns of those whose checks keep failing. Nothing for an ant that never had a watcher checked.
 pub(super) fn check_watchers(ants: &[Ant]) -> Vec<Check> {
     ants.iter().filter_map(check_ant_watchers).collect()
 }
@@ -396,17 +395,21 @@ pub(super) fn check_watchers(ants: &[Ant]) -> Vec<Check> {
 fn check_ant_watchers(ant: &Ant) -> Option<Check> {
     let home = ant_home(ant)?;
     let check = format!("ant {} watchers", ant.name);
-    let status = match ants_sense::remind::watch::read_status(&home) {
+    let status = match ants_sense::remind::checks::read_status(&home) {
         Ok(status) => status?,
         Err(e) => {
-            let file = ants_sense::home::Home::new(&home).watchers();
+            let file = ants_sense::home::Home::new(&home).checks();
             return Some(Check::warn(check, format!("{}: {e}", file.display()), Vec::new()));
         }
     };
     let checked = status.checked_at.format("%Y-%m-%d %H:%M:%S UTC");
-    let failing: Vec<_> = status.watchers.iter().filter(|w| w.failed_checks >= FAILING_CHECKS).collect();
+    let watchers: Vec<_> = status.checks.iter().filter(|c| c.watcher).collect();
+    if watchers.is_empty() {
+        return None;
+    }
+    let failing: Vec<_> = watchers.iter().filter(|w| w.failed_checks >= FAILING_CHECKS).collect();
     if failing.is_empty() {
-        let detail = format!("{} active, none failing its checks, as checked at {checked}", status.watchers.len());
+        let detail = format!("{} active, none failing its checks, as checked at {checked}", watchers.len());
         return Some(Check::ok(check, detail));
     }
     let listed = failing
@@ -415,7 +418,7 @@ fn check_ant_watchers(ant: &Ant) -> Option<Check> {
             let why = w.error.as_deref().unwrap_or("unknown");
             format!(
                 "{} ({}, running {}) failed {} checks in a row, the latest because {why}",
-                w.id, w.title, w.runs, w.failed_checks
+                w.id, w.title, w.what, w.failed_checks
             )
         })
         .collect::<Vec<_>>()
