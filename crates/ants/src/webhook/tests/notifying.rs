@@ -131,11 +131,7 @@ async fn a_human_is_notified_of_tool_requests_and_escalations_and_decides_on_a_l
         ants_proto::ApprovalRequest::new(dev_a.clone(), ThreadId::generate(), tool, options, Duration::from_secs(600));
     ant.publish(asked.subject(), serde_json::to_vec(&asked).unwrap().into()).await.unwrap().await.unwrap();
 
-    let mut sent = HashMap::new();
-    for _ in 0..2 {
-        let (path, body) = next(&mut posts).await;
-        sent.insert(path, body);
-    }
+    let sent = both_sinks(&mut posts).await;
     let ntfy = &sent["/"];
     assert_eq!(
         (ntfy["topic"].as_str(), ntfy["title"].as_str()),
@@ -184,13 +180,25 @@ async fn a_human_is_notified_of_tool_requests_and_escalations_and_decides_on_a_l
         ants_proto::Escalation::new(dev_a.clone(), plain.thread_id.clone(), ants_proto::EscalationReason::Asked);
     let escalated = Envelope::new(dev_a.clone(), alice.clone(), "which database?").with_escalation(Some(escalation));
     ant.publish(escalated.subject(), serde_json::to_vec(&escalated).unwrap().into()).await.unwrap().await.unwrap();
-    let (path, body) = next(&mut posts).await;
-    assert_eq!(path, "/", "plain messages, and replies unless completions = true, are not notified");
-    assert_eq!(body["title"], "dev-a escalates: asked on dev-a");
+    let sent = both_sinks(&mut posts).await;
+    let body = &sent["/"];
+    let told = "plain messages, and replies unless completions = true, are not notified";
+    assert_eq!(body["title"], "dev-a escalates: asked on dev-a", "{told}");
     assert!(body["message"].as_str().unwrap().starts_with("which database?"), "{body}");
     assert!(body.get("actions").is_none());
+    assert!(sent.contains_key("/bot123:abc/sendMessage"), "{told}: {sent:?}");
 
     question_is_pushed(&ant, &mut posts, Envelope::asking(plain.thread_id, dev_a, alice, which_database())).await;
+}
+
+/// The next two posts, one to each of the ntfy and telegram sinks, keyed by path: they come in either order.
+async fn both_sinks(posts: &mut mpsc::UnboundedReceiver<(String, Value)>) -> HashMap<String, Value> {
+    let mut sent = HashMap::new();
+    for _ in 0..2 {
+        let (path, body) = next(posts).await;
+        sent.insert(path, body);
+    }
+    sent
 }
 
 fn which_database() -> ants_proto::Question {
