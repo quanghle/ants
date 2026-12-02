@@ -16,8 +16,9 @@
 //!   merge ([`after_merge`]): then, and for a pull request not the task's result, the merge fires the wait.
 //! - **Closed** without a merge fires the wait.
 //!
-//! A check that fails (`gh` signed out, the server unreachable, no trail `pr-blocked` saved) fires nothing, as a
-//! watcher's; the deadline still does. A URL of neither forge, or a daemon that runs no trails, can never fire it.
+//! A check that fails (`gh` signed out, the server unreachable, a result of another shape) fires nothing, as a
+//! watcher's; the deadline still does. A URL of neither forge, a daemon that runs no trails, or a colony with no trail
+//! `pr-blocked` saved, can never fire it.
 
 use ants_proto::{Link, Resolution, Task, TaskChange, WaitOutcome};
 use anyhow::{Result, bail};
@@ -201,8 +202,19 @@ impl Checker<'_> {
             pass.at(*next);
             return Ok(Look::Waits);
         }
-        let checked = self.trail(trails, TRAIL, pull.args(self.token()), task.untrusted, now).await;
-        let look = match checked.and_then(|result| Seen::read(&result)) {
+        let checked = match self.trail(trails, TRAIL, pull.args(self.token()), task.untrusted, now).await {
+            Ok(result) => Seen::read(&result),
+            Err(e) => {
+                if trails.saved(TRAIL).await == Ok(false) {
+                    let why = "no trail pr-blocked is saved in the colony, and a pull request is checked by it: see \
+                               the skill ants-pr-watch"
+                        .to_owned();
+                    return Ok(Look::Tell(WaitOutcome::CannotFire, why));
+                }
+                Err(e)
+            }
+        };
+        let look = match checked {
             Ok(seen) => decide(wait, &task, &url, seen, &mut memory.seen, &self.remote.redactor),
             Err(e) => {
                 tracing::debug!(task = %wait.task, %url, error = format!("{e:#}"), "checking a pull request");

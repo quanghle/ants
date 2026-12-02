@@ -2,7 +2,7 @@
 //! trail pr-blocked, the merge of the task's own pull request closes the task as done with the merged commit and no
 //! wake, the pull request the daemon opens being linked first; a merge the acceptance asks work after, the merge of a
 //! pull request not the task's result and a close without a merge fire the wait with what the check saw; a URL of no
-//! forge or a daemon running no trails can never fire it. Then the parts: what each check decides (the first sets what
+//! forge, a daemon running no trails or a colony with no trail pr-blocked saved can never fire it, saying why. Then the parts: what each check decides (the first sets what
 //! later ones are compared with, a change fires), the reading of a pull request's URL and the trail's args, of the
 //! trail's result, of an acceptance asking for work after the merge, and the output made fit for the log.
 
@@ -24,11 +24,13 @@ use crate::tasks::attempts::tests::Fixture;
 use crate::tasks::keeper::tests::{applied, human};
 
 /// The trail's stand-in: answers each check with the result kept for its args' pull request, after a read of its own
-/// through the check's reads, and keeps the args it was given.
+/// through the check's reads, and keeps the args it was given; with `unsaved`, it tells no trail saved and fails each
+/// check.
 #[derive(Default)]
 struct Forge {
     results: Mutex<BTreeMap<String, Value>>,
     asked: Mutex<Vec<Value>>,
+    unsaved: bool,
 }
 
 impl Forge {
@@ -45,6 +47,9 @@ impl TrailChecks for Forge {
         reads: &'a crate::sense::Reads<'a>,
     ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
+            if self.unsaved {
+                return Err(format!("no trail is saved as {name}"));
+            }
             assert_eq!(name, TRAIL);
             let read = reads.read(TrailFunction::Command, json!({"command": "echo read"})).await;
             assert!(matches!(&read, ants_proto::CallAnswer::Ok(v) if v["status"] == 0), "{read:?}");
@@ -55,7 +60,7 @@ impl TrailChecks for Forge {
     }
 
     fn saved<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool, String>> {
-        Box::pin(async move { Ok(name == TRAIL) })
+        Box::pin(async move { Ok(!self.unsaved && name == TRAIL) })
     }
 }
 
@@ -129,7 +134,7 @@ async fn a_merge_with_work_after_it_one_not_the_task_s_result_and_a_close_fire_t
 }
 
 #[tokio::test]
-async fn a_url_of_no_forge_or_a_daemon_running_no_trails_can_never_fire_the_wait() {
+async fn a_url_of_no_forge_a_daemon_running_no_trails_or_no_trail_saved_can_never_fire_the_wait() {
     let Some(fx) = Fixture::start().await else { return };
     let forge = Arc::new(Forge::default());
     let none = BTreeMap::new();
@@ -146,6 +151,15 @@ async fn a_url_of_no_forge_or_a_daemon_running_no_trails_can_never_fire_the_wait
     let history = checked_with(&fx, &task, &none, Remote::default(), fired_now).await.unwrap();
     assert_eq!(fired(&history), Some(WaitOutcome::CannotFire));
     assert!(forge.asked.locked().is_empty());
+
+    // At once, on the first failed check, not at the deadline three days on.
+    let unsaved = Arc::new(Forge { unsaved: true, ..Forge::default() });
+    let (task, fence, _) = fx.started("No trail saved", "m1").await;
+    park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(url), TimeDelta::days(3))).await;
+    let history = checked_with(&fx, &task, &none, through(&unsaved), fired_now).await.unwrap();
+    let why = history.task.wait.as_ref().and_then(|w| w.fired.clone()).and_then(|f| f.output);
+    assert_eq!(fired(&history), Some(WaitOutcome::CannotFire));
+    assert!(why.as_deref().is_some_and(|why| why.starts_with("no trail pr-blocked is saved")), "{why:?}");
 }
 
 fn watched(task: &Task, on: Option<&str>) -> Watched {

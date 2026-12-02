@@ -181,6 +181,10 @@ the merge commit, with no turn, unless the acceptance asks for work after the me
 `after merging`, `after merge` or `post-merge`). With `publish = "draft-pr"`, the draft pull request the daemon opens at
 a turn's end is linked so, and a `pull_request` wait with no `on` waits on it.
 
+A daemon that runs no trails, or a colony with no trail `pr-blocked` saved, fails every `pull_request` wait at once
+(`cannot_fire`, saying why); a check failing otherwise (`gh` signed out, the forge out of reach) is tried again later,
+until the deadline.
+
 ### CI runs through the trail ci-run
 
 The daemon knows no CI host. A `ci_run` wait hands its `on`, as written, to the colony's saved trail `ci-run`, which
