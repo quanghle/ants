@@ -57,6 +57,8 @@ pub const MAX_PRIORITY: u8 = 4;
 pub const MAX_TASK_DEPTH: usize = 3;
 /// The highest child number.
 pub const MAX_CHILD: u32 = 9_999;
+/// Most rules a board's review policy has ([`Board::reviews`]).
+pub const MAX_REVIEW_RULES: usize = 8;
 /// How many attempts ending lost or stalled stall a task, since it was created or a human or its board's lead last
 /// reopened or assigned it ([`Task::misses`]): the next lost attempt leaves it stalled rather than due again.
 pub const MAX_MISSES: u32 = 3;
@@ -261,6 +263,11 @@ pub enum TaskKind {
 }
 
 impl TaskKind {
+    /// Whether it is the default kind, [`TaskKind::Task`].
+    pub fn is_task(&self) -> bool {
+        *self == Self::Task
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Task => "task",
@@ -523,6 +530,11 @@ pub enum WaitKind {
     Person,
     /// A time: the wait fires at its deadline, and has no reference.
     Time,
+    /// The review tasks its board's review policy names ([`Board::reviews`]), which the keeper creates as the task's
+    /// children, or opens again for a new head, as the wait is set: it fires once each review of this wait is closed,
+    /// or one is closed as failed, asking for changes. The reference is the head under review, a commit; none reopens
+    /// every review closed before.
+    Review,
 }
 
 impl WaitKind {
@@ -534,6 +546,7 @@ impl WaitKind {
             Self::Command => "command",
             Self::Person => "person",
             Self::Time => "time",
+            Self::Review => "review",
         }
     }
 }
@@ -568,7 +581,7 @@ impl WaitSpec {
         match (self.kind, self.on.as_deref()) {
             (WaitKind::Time, None) => Ok(()),
             (WaitKind::Time, Some(_)) => Err("a wait on a time names nothing to wait on".to_owned()),
-            (WaitKind::PullRequest, None) => Ok(()),
+            (WaitKind::PullRequest | WaitKind::Review, None) => Ok(()),
             (kind, None) => Err(format!("a wait on a {} names what it waits on", kind.as_str())),
             (WaitKind::Task, Some(on)) => on.parse::<TaskId>().map(drop).map_err(|e| e.to_string()),
             (WaitKind::Person, Some(on)) => on.parse::<UserId>().map(drop).map_err(|e| e.to_string()),
@@ -670,9 +683,36 @@ pub struct Task {
     /// Who took an untrusted task out of triage, and when: a human or the board's lead, assigning it or accepting it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted: Option<Acceptance>,
+    /// Of a review task, created by the keeper as its board's review policy names it: what it reviews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewOf>,
     pub created_by: UserId,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// What a review task reviews of its parent, the task waiting on review ([`WaitKind::Review`]): the aspect a rule of the
+/// board's review policy names, the head under review, and the wait it answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewOf {
+    /// The aspect of the work it reviews, as the rule names it, such as `architecture` or `code`.
+    pub aspect: String,
+    /// The commit under review, as the parent's wait named it; none when it named none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// When the parent's wait on review it answers was set ([`Wait::set_at`]): a review answers one wait, and a later
+    /// wait asks it again ([`TaskChange::ReviewAsked`]).
+    pub round: DateTime<Utc>,
+}
+
+/// One rule of a board's review policy: who reviews `aspect` of a task waiting on review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRule {
+    /// What is reviewed: 1-64 of `a-z`, `0-9` and `-`, such as `architecture` or `code`.
+    pub aspect: String,
+    /// Who reviews it: a named ant or human; or, for a team, the ant under it with the fewest open reviews, other than
+    /// the author and the task's other reviewers, ties by name.
+    pub by: Assignee,
 }
 
 /// Who took a task of untrusted origin out of triage, and when.
@@ -744,6 +784,9 @@ impl Task {
         if let Some(output) = self.wait.as_ref().and_then(|w| w.fired.as_ref()).and_then(|f| f.output.as_ref()) {
             check_text("wait's output", output, MAX_TASK_REASON).map_err(invalid)?;
         }
+        if let Some(review) = &self.review {
+            check_review(self.kind, review).map_err(invalid)?;
+        }
         Ok(())
     }
 }
@@ -752,7 +795,6 @@ impl Task {
 /// owner. The entry of its prefix in [`BOARDS_BUCKET`], which humans write by compare-and-set.
 ///
 /// Readers should treat unknown fields as additions, not errors.
-// TODO(ants-rb3tm.10): the board's review policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Board {
     pub prefix: BoardPrefix,
@@ -770,6 +812,10 @@ pub struct Board {
     /// one, while the attempts already live go on to their end, their fired waits taken up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<BoardPause>,
+    /// Its review policy, who reviews what: a task of the board waiting on review ([`WaitKind::Review`]) gets a review
+    /// task of each rule, in this order, at most [`MAX_REVIEW_RULES`], each aspect once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<ReviewRule>,
 }
 
 /// Who paused a board, and since when.
@@ -790,8 +836,23 @@ impl Board {
         if let Some(description) = &self.description {
             check_text("description", description, MAX_TASK_ACCEPTANCE).map_err(Error::InvalidBoard)?;
         }
-        Ok(())
+        check_reviews(&self.reviews).map_err(Error::InvalidBoard)
     }
+}
+
+/// Check a review policy: at most [`MAX_REVIEW_RULES`] rules, each aspect named as an area is and once.
+pub fn check_reviews(rules: &[ReviewRule]) -> Result<(), String> {
+    if rules.len() > MAX_REVIEW_RULES {
+        return Err(format!("{} review rules; at most {MAX_REVIEW_RULES}", rules.len()));
+    }
+    for (i, rule) in rules.iter().enumerate() {
+        check_area(&rule.aspect)
+            .map_err(|_| format!("invalid review aspect {:?}: use 1-64 of a-z, 0-9 and '-'", rule.aspect))?;
+        if rules[..i].iter().any(|r| r.aspect == rule.aspect) {
+            return Err(format!("the review aspect {} is named twice", rule.aspect));
+        }
+    }
+    Ok(())
 }
 
 /// Why a change of a task is refused, or a record read is broken.
@@ -874,6 +935,16 @@ fn check_reason(reason: &str) -> Result<(), String> {
         return Err("a reason is needed".to_owned());
     }
     check_text("reason", reason, MAX_TASK_REASON)
+}
+
+/// Check what a task of kind `kind` reviews: only a review task reviews, an aspect as a rule names it, a head as a wait
+/// names it.
+fn check_review(kind: TaskKind, review: &ReviewOf) -> Result<(), String> {
+    if kind != TaskKind::Review {
+        return Err(format!("a task of kind {} reviews nothing", kind.as_str()));
+    }
+    check_area(&review.aspect).map_err(|_| format!("invalid review aspect {:?}", review.aspect))?;
+    review.head.as_deref().map_or(Ok(()), |head| check_field("head under review", head))
 }
 
 fn check_priority(priority: u8) -> Result<(), String> {

@@ -7,8 +7,9 @@ use uuid::Uuid;
 
 use super::{
     Acceptance, Assignee, Attempt, AttemptEnd, Branch, Dependency, Ending, Link, MAX_MISSES, MAX_TASK_ACCEPTANCE,
-    MAX_TASK_BODY, MAX_TASK_REASON, MAX_TASK_THREADS, Task, TaskId, TaskKind, TaskRefusal, TaskState, TaskThread, Wait,
-    WaitFiring, WaitOutcome, WaitSpec, check_area, check_field, check_priority, check_reason, check_text, check_title,
+    MAX_TASK_BODY, MAX_TASK_REASON, MAX_TASK_THREADS, ReviewOf, Task, TaskId, TaskKind, TaskRefusal, TaskState,
+    TaskThread, Wait, WaitFiring, WaitOutcome, WaitSpec, check_area, check_field, check_priority, check_reason,
+    check_text, check_title,
 };
 #[cfg(doc)]
 use crate::TASKS_BUCKET;
@@ -80,6 +81,9 @@ pub struct TaskDraft {
     /// nor a parent, nor a parent-child dependency ([`UNTRUSTED_CREATE`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub untrusted: bool,
+    /// Of a review task the keeper creates from its board's review policy: what it reviews. No requester names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<Box<ReviewOf>>,
 }
 
 impl TaskDraft {
@@ -98,6 +102,7 @@ impl TaskDraft {
             links: Vec::new(),
             origin: None,
             untrusted: false,
+            review: None,
         }
     }
 
@@ -146,6 +151,7 @@ impl TaskDraft {
             origin: self.origin.clone(),
             untrusted: self.untrusted,
             accepted: None,
+            review: self.review.as_deref().cloned(),
             created_by: by.clone(),
             created_at: at,
             updated_at: at,
@@ -258,6 +264,14 @@ pub enum TaskChange {
     /// A task in triage, of untrusted origin, is accepted as it stands, by a human or its board's lead: it can be ready
     /// from now on.
     Accepted,
+    /// A review task is asked again, for the parent's wait on review set at `round`, of the head `head`: closed, it
+    /// opens again with its misses starting over unless it reviewed that same head, named, whose verdict stands. Only
+    /// the keeper makes it, from the board's review policy.
+    ReviewAsked {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<String>,
+        round: DateTime<Utc>,
+    },
 }
 
 impl TaskChange {
@@ -291,6 +305,7 @@ impl TaskChange {
             Self::Unlinked { .. } => "unlinked",
             Self::Noted { .. } => "noted",
             Self::Accepted => "accepted",
+            Self::ReviewAsked { .. } => "review_asked",
         }
     }
 }
@@ -515,6 +530,27 @@ impl Task {
                 }
             }
             TaskChange::Noted { note } => check_reason(note).map_err(invalid)?,
+            TaskChange::ReviewAsked { head, round } => self.ask_review(head.as_ref(), *round)?,
+        }
+        Ok(())
+    }
+
+    /// Ask the review again, for the wait set at `round` on the head `head`: a closed review opens again unless it
+    /// reviewed that same head.
+    fn ask_review(&mut self, head: Option<&String>, round: DateTime<Utc>) -> Result<(), TaskRefusal> {
+        let Some(review) = self.review.as_mut() else {
+            return Err(TaskRefusal::Invalid { why: format!("task {} is no review of the board's policy", self.id) });
+        };
+        let same = head.is_some() && review.head.as_ref() == head;
+        review.head = head.cloned();
+        review.round = round;
+        if self.state.is_closed() && !same {
+            self.state = TaskState::Open;
+            self.misses = 0;
+            self.reason = Some(match head {
+                Some(head) => format!("asked again for the head {head}"),
+                None => "asked again".to_owned(),
+            });
         }
         Ok(())
     }

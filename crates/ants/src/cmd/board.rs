@@ -4,7 +4,7 @@
 
 use ants_daemon::records::direct_kv::Lookup;
 use ants_daemon::tasks::Stores;
-use ants_proto::{Board, BoardPause, BoardPrefix, TaskRefusal, TeamDirectory, UserId};
+use ants_proto::{Assignee, Board, BoardPause, BoardPrefix, ReviewRule, TaskRefusal, TeamDirectory, UserId};
 use anyhow::{Context as _, Result, bail};
 use chrono::Utc;
 use clap::Subcommand;
@@ -40,8 +40,14 @@ pub(crate) enum BoardCommand {
         /// What the board is for, up to 4000 characters.
         #[arg(long, value_name = "TEXT")]
         description: Option<String>,
+        /// A rule of its review policy, once per aspect: `ASPECT=ant:NAME`, `ASPECT=human:NAME`, or `ASPECT=team:NAME`
+        /// for the ant under the team with the fewest open reviews, other than the author. A task waiting on review
+        /// gets a review task of each rule.
+        #[arg(long = "review", value_name = "ASPECT=WHO", value_parser = tasks::parse_review)]
+        reviews: Vec<ReviewRule>,
     },
-    /// Change the title, the team, the owner or the description of a board; what is not given stays.
+    /// Change the title, the team, the owner, the description or the review policy of a board; what is not given
+    /// stays.
     Set {
         /// The board's prefix.
         prefix: BoardPrefix,
@@ -60,6 +66,12 @@ pub(crate) enum BoardCommand {
         /// Leave the board without a description.
         #[arg(long)]
         no_description: bool,
+        /// Its review policy, replacing the one it has: a rule per aspect, as `create --review` takes.
+        #[arg(long = "review", value_name = "ASPECT=WHO", value_parser = tasks::parse_review, conflicts_with = "no_reviews")]
+        reviews: Vec<ReviewRule>,
+        /// Leave the board without a review policy: a wait on review is then refused.
+        #[arg(long)]
+        no_reviews: bool,
     },
     /// Pause a board: no new attempt starts on its tasks, the keeper refusing each from the first asked after the pause
     /// and the queue offering them to no daemon within a minute; attempts already live go on to their end, their fired
@@ -99,41 +111,43 @@ pub(crate) async fn run(nats: &Nats<'_>, command: BoardCommand) -> Result<()> {
     Ok(())
 }
 
+/// The boards, as `ants board list` prints them: a row each, or with `json` a record each.
+async fn list(stores: &Stores, json: bool, now: chrono::DateTime<Utc>) -> Result<Vec<String>> {
+    let (boards, read) = tasks::read_all(stores).await?;
+    if json {
+        return boards.iter().map(|b| Ok(serde_json::to_string(b)?)).collect();
+    }
+    if boards.is_empty() {
+        return Ok(vec!["no boards".to_owned()]);
+    }
+    let ready = read.set.ready(now);
+    let mut rows = vec![["BOARD", "TITLE", "TEAM", "OWNER", "OPEN", "READY", "PAUSED"].map(str::to_owned).to_vec()];
+    for board in &boards {
+        let on = |t: &ants_proto::Task| t.id.board() == board.prefix;
+        let open = read.set.tasks().filter(|t| on(t) && !t.state.is_closed()).count();
+        rows.push(vec![
+            board.prefix.to_string(),
+            crate::text::excerpt(&board.title, 40),
+            board.team.to_string(),
+            board.owner.to_string(),
+            open.to_string(),
+            ready.iter().filter(|t| on(t)).count().to_string(),
+            board.paused.as_ref().map_or_else(
+                || "-".to_owned(),
+                |p| format!("by {} for {}", p.by, crate::text::short(crate::text::since(p.at, now))),
+            ),
+        ]);
+    }
+    Ok(vec![crate::text::columns(&rows)])
+}
+
 /// What `command` prints, a line each.
 pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<String>> {
     let (_client, js) = nats.connect("ants-cli").await?;
     let stores = Stores::open(&js, nats.domain).await?;
     let now = Utc::now();
     match command {
-        BoardCommand::List { json } => {
-            let (boards, read) = tasks::read_all(&stores).await?;
-            if json {
-                return boards.iter().map(|b| Ok(serde_json::to_string(b)?)).collect();
-            }
-            if boards.is_empty() {
-                return Ok(vec!["no boards".to_owned()]);
-            }
-            let ready = read.set.ready(now);
-            let mut rows =
-                vec![["BOARD", "TITLE", "TEAM", "OWNER", "OPEN", "READY", "PAUSED"].map(str::to_owned).to_vec()];
-            for board in &boards {
-                let on = |t: &ants_proto::Task| t.id.board() == board.prefix;
-                let open = read.set.tasks().filter(|t| on(t) && !t.state.is_closed()).count();
-                rows.push(vec![
-                    board.prefix.to_string(),
-                    crate::text::excerpt(&board.title, 40),
-                    board.team.to_string(),
-                    board.owner.to_string(),
-                    open.to_string(),
-                    ready.iter().filter(|t| on(t)).count().to_string(),
-                    board.paused.as_ref().map_or_else(
-                        || "-".to_owned(),
-                        |p| format!("by {} for {}", p.by, crate::text::short(crate::text::since(p.at, now))),
-                    ),
-                ]);
-            }
-            Ok(vec![crate::text::columns(&rows)])
-        }
+        BoardCommand::List { json } => list(&stores, json, now).await,
         BoardCommand::Show { prefix, json } => {
             let Some(board) = stores.board(&prefix).await? else {
                 bail!(tasks::refusal(&TaskRefusal::NoSuchBoard { board: prefix }))
@@ -145,7 +159,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
             }
             Ok(vec![view.text(now)])
         }
-        BoardCommand::Create { prefix, title, team, owner, description } => {
+        BoardCommand::Create { prefix, title, team, owner, description, reviews } => {
             must_be_human(nats)?;
             let owner = match owner {
                 Some(owner) => owner,
@@ -160,6 +174,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
                 created_by: nats.me.id.clone(),
                 created_at: now,
                 paused: None,
+                reviews,
             };
             check(nats, &js, &stores, &board).await?;
             let value = serde_json::to_vec(&board)?;
@@ -171,10 +186,14 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
             }
             Ok(vec![format!("created {}", describe(&board))])
         }
-        BoardCommand::Set { prefix, title, team, owner, description, no_description } => {
+        BoardCommand::Set { prefix, title, team, owner, description, no_description, reviews, no_reviews } => {
             must_be_human(nats)?;
-            if title.is_none() && team.is_none() && owner.is_none() && description.is_none() && !no_description {
-                bail!("nothing to change: give --title, --team, --owner, --description or --no-description");
+            let unchanged = title.is_none() && team.is_none() && owner.is_none() && description.is_none();
+            if unchanged && !no_description && reviews.is_empty() && !no_reviews {
+                bail!(
+                    "nothing to change: give --title, --team, --owner, --description, --no-description, --review or \
+                     --no-reviews"
+                );
             }
             for _ in 0..TRIES {
                 let (mut board, last) = read_last(&stores, &prefix).await?;
@@ -183,6 +202,9 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
                 board.owner = owner.clone().unwrap_or(board.owner);
                 if description.is_some() || no_description {
                     board.description.clone_from(&description);
+                }
+                if !reviews.is_empty() || no_reviews {
+                    board.reviews.clone_from(&reviews);
                 }
                 check(nats, &js, &stores, &board).await?;
                 let value = serde_json::to_vec(&board)?;
@@ -270,8 +292,20 @@ async fn check(nats: &Nats<'_>, js: &async_nats::jetstream::Context, stores: &St
     if !directory(stores).await?.is_team(&board.team) {
         bail!("no team {0}: `ants team list` lists the teams, `ants team create {0}` makes it", board.team);
     }
-    if !humans::load(js, &nats.me).await.contains(&board.owner) {
+    let humans = humans::load(js, &nats.me).await;
+    if !humans.contains(&board.owner) {
         bail!("no human {} on the bus: a board's owner is a human, who signed in once (`ants login`)", board.owner);
+    }
+    let directory = directory(stores).await?;
+    for rule in &board.reviews {
+        let known = match &rule.by {
+            Assignee::Ant { ant } => stores.is_ant(ant).await?,
+            Assignee::Team { team } => directory.is_team(team),
+            Assignee::Human { human } => humans.contains(human),
+        };
+        if !known {
+            bail!("the review of {} names {}, which the bus does not know", rule.aspect, rule.by);
+        }
     }
     Ok(())
 }
@@ -283,5 +317,9 @@ async fn directory(stores: &Stores) -> Result<TeamDirectory> {
 
 /// A board in a line, as a change prints it.
 fn describe(board: &Board) -> String {
-    format!("board {}: {}; team {}, owner {}", board.prefix, board.title, board.team, board.owner)
+    let reviews = match board.reviews.as_slice() {
+        [] => String::new(),
+        rules => format!("; reviews {}", tasks::reviews_text(rules)),
+    };
+    format!("board {}: {}; team {}, owner {}{reviews}", board.prefix, board.title, board.team, board.owner)
 }

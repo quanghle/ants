@@ -43,7 +43,7 @@ const COMMAND_WAIT_MAX: TimeDelta = TimeDelta::days(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Deadlines {
-    /// A wait on another task closing.
+    /// A wait on another task closing, and on the reviews of the board's review policy.
     #[serde(deserialize_with = "ants_proto::duration::deserialize")]
     pub task: Duration,
     /// A wait on a pull request.
@@ -72,7 +72,7 @@ impl Deadlines {
     /// How long a wait of `kind` lasts when it names no deadline; None for one that must name it, on a time.
     pub fn of(&self, kind: WaitKind) -> Option<TimeDelta> {
         let wait = match kind {
-            WaitKind::Task => self.task,
+            WaitKind::Task | WaitKind::Review => self.task,
             WaitKind::PullRequest => self.pull_request,
             WaitKind::CiRun => self.ci_run,
             WaitKind::Person => self.person,

@@ -21,6 +21,7 @@ fn draft() -> TaskDraft {
         links: vec![Link::Branch { name: "nav/tab-bar".to_owned() }],
         origin: Some(thread()),
         untrusted: false,
+        review: None,
     }
 }
 
@@ -76,6 +77,7 @@ fn a_task_as_folded_from_its_log() {
         origin: Some(other_thread()),
         untrusted: true,
         accepted: Some(Acceptance { by: user("lead"), at: at(2) }),
+        review: None,
         created_by: user("lead"),
         created_at: at(1),
         updated_at: at(9),
@@ -96,8 +98,15 @@ fn a_task_as_folded_from_its_log() {
         created_by: user("alice"),
         created_at: at(0),
         paused: Some(BoardPause { by: user("alice"), at: at(4) }),
+        reviews: vec![
+            ReviewRule { aspect: "architecture".to_owned(), by: Assignee::Ant { ant: user("impa") } },
+            ReviewRule { aspect: "code".to_owned(), by: Assignee::Team { team: user("backend") } },
+            ReviewRule { aspect: "design".to_owned(), by: Assignee::Human { human: user("alice") } },
+        ],
     };
     snap("task_board", &board);
+    let review = ReviewOf { aspect: "code".to_owned(), head: Some("4f2a9c1".to_owned()), round: at(5) };
+    snap("task_review", &review);
 }
 
 #[test]
@@ -131,6 +140,7 @@ fn task_events_and_every_change() {
         TaskChange::Unlinked { link: Link::Branch { name: "nav/old".to_owned() } },
         TaskChange::Noted { note: "found the cause".to_owned() },
         TaskChange::Accepted,
+        TaskChange::ReviewAsked { head: Some("4f2a9c1".to_owned()), round: at(5) },
     ];
     snap("task_changes", &changes);
     let event = TaskEvent {
@@ -215,6 +225,7 @@ fn what_is_due() {
         reason,
         priority: 1,
         created_at: at(1),
+        kind: TaskKind::Task,
         area: Some("navigation".to_owned()),
         thread: Some(thread()),
         since: at(6),
@@ -234,6 +245,11 @@ fn what_is_due() {
             held(DueReason::WaitFired, Some(wait_spec())),
             held(DueReason::Running, None),
             held(DueReason::Parked, Some(wait_spec())),
+            TaskDue {
+                kind: TaskKind::Review,
+                wait: Some(WaitSpec { kind: WaitKind::Review, on: Some("4f2a9c1".to_owned()), deadline: at(50) }),
+                ..held(DueReason::Parked, None)
+            },
         ],
     );
 }

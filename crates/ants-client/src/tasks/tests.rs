@@ -75,6 +75,7 @@ fn boards_and_what_is_due_leave_out_entries_not_of_their_own_key() {
         created_by: p("alice"),
         created_at: at(0),
         paused: None,
+        reviews: Vec::new(),
     };
     let bytes = serde_json::to_vec(&board).unwrap();
     let boards = boards_of(vec![message(1, "sq", Some(bytes.clone())), message(2, "zz", Some(bytes))]);
@@ -86,6 +87,7 @@ fn boards_and_what_is_due_leave_out_entries_not_of_their_own_key() {
         reason,
         priority,
         created_at: at(1),
+        kind: Default::default(),
         area: None,
         thread: None,
         since: at(2),

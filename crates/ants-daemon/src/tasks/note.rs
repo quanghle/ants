@@ -18,8 +18,8 @@ pub const WORK_NOTE_BOUND: usize = 8;
 /// ([`super::dispatch::wake_text`]) give.
 pub const TURN_END_RULE: &str = "A turn on a thread holding a task ends by declaring where the task stands: \
     task_done when it is done or failed, with the reason; task_wait when it waits on something named (another task, a \
-    pull request, a CI run, a background command, a person or a time) until a deadline; task_release when this ant \
-    cannot or should not finish it, with the reason.";
+    pull request, a CI run, a background command, a person, a time or its reviews) until a deadline; task_release \
+    when this ant cannot or should not finish it, with the reason.";
 
 /// What the work note says after [`TURN_END_RULE`]: what becomes of a turn declaring none (requirement ants-r0ilb.12).
 pub const UNDECLARED: &str = "A turn ending with none of them leaves the task parked on the turn's background \
@@ -154,6 +154,7 @@ mod tests {
             reason,
             priority: 2,
             created_at: at,
+            kind: Default::default(),
             area: None,
             thread: held_on.map(thread),
             since: at,

@@ -1,0 +1,9 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "aspect": "code",
+  "head": "4f2a9c1",
+  "round": "2025-01-01T12:05:00Z"
+}

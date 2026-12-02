@@ -12,6 +12,8 @@
 //! - **On a CI run:** a GitHub Actions run named by its URL, checked by the condition checker's `gh` probe
 //!   (`crate::conditions`) as sense checks a remote condition, every [`CI_EVERY`], [`CI_SLOWER`] after
 //!   [`CI_UNCHANGED`] checks finding it running; it can no longer fire when its reference names no such run.
+//! - **On review:** the review tasks the keeper made of the board's policy, heard from the log as above, firing once
+//!   each answering this wait is closed, or one is closed as failed, asking for changes, with every verdict.
 //! - **On a pull request:** the saved trail `pr-blocked` run as a watcher runs it, firing as what blocks the pull
 //!   request changes, as it closes, and as it merges, but for the task's own, whose merge closes the task
 //!   ([`pull_request`]).
@@ -221,7 +223,24 @@ impl Checker<'_> {
             WaitKind::Person => self.on_person(wait, on, pass).await,
             WaitKind::CiRun => Ok(self.on_ci_run(wait, on, now, memory, pass).await),
             WaitKind::PullRequest => Box::pin(self.on_pull_request(wait, now, memory, pass)).await,
+            WaitKind::Review => self.on_review(wait, pass).await,
         }
+    }
+
+    /// A wait on the reviews of the waiting task: its review children answering this wait, heard from the log, until
+    /// each is closed or one asks for changes ([`crate::tasks::reviews::verdict`]).
+    async fn on_review(&self, wait: &Watched, pass: &mut Pass) -> Result<Look> {
+        let stores = &self.attempts.stores;
+        let Some(waiting) = stores.last(&wait.task).await? else { return Ok(Look::Waits) };
+        let Some(round) = waiting.wait.as_ref().filter(|w| w.fence == wait.fence).map(|w| w.set_at) else {
+            return Ok(Look::Waits);
+        };
+        let children = stores.descendants(&wait.task).await?;
+        if let Some(output) = crate::tasks::reviews::verdict(&wait.task, &children, round) {
+            return Ok(Look::Tell(WaitOutcome::Fired, output));
+        }
+        pass.follow.insert(format!("{}.>", wait.task.key()));
+        Ok(Look::Waits)
     }
 
     /// A wait on the task `on` closing.

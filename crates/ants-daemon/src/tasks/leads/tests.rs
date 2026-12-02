@@ -48,6 +48,7 @@ fn board(team: &str) -> Board {
         created_by: p("alice"),
         created_at: ago(6000),
         paused: None,
+        reviews: Vec::new(),
     }
 }
 
@@ -73,6 +74,7 @@ fn due(base: &str, holder: Assignee, reason: DueReason, minutes: i64) -> TaskDue
         since: ago(minutes),
         fence: None,
         wait: None,
+        kind: Default::default(),
     }
 }
 

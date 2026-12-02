@@ -25,6 +25,7 @@ pub mod keeper;
 pub mod leads;
 pub mod note;
 mod queue;
+pub mod reviews;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -124,7 +125,7 @@ impl Stores {
     }
 
     /// Whether `ant` is an ant of the bus: it has an identity record.
-    async fn is_ant(&self, ant: &UserId) -> Result<bool> {
+    pub async fn is_ant(&self, ant: &UserId) -> Result<bool> {
         Ok(matches!(self.identities.lookup(ant.as_str()).await?, Lookup::Value(_)))
     }
 

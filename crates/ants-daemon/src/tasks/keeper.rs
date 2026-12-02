@@ -11,8 +11,12 @@
 //! keepers write: one that lost the race catches up and decides again, or answers [`TaskOutcome::Changed`] to a
 //! request naming the task's last record. Each record names its request, so a repeat, to any keeper, is answered from
 //! the log with its first answer and stored once.
+//!
+//! After a change it appends what the board's review policy then needs ([`reviews::follow_up`]): the review tasks of a
+//! task waiting on review, each asked again for a later wait, and the reviews a closed task leaves open closed; and so
+//! again when it repairs, for whatever a keeper stopped between two appends left undone.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +32,7 @@ use futures::StreamExt as _;
 use tokio::sync::Mutex;
 
 use super::view::{Moved, View};
-use super::{Stores, queue};
+use super::{Stores, queue, reviews};
 use crate::bus::relayed;
 #[cfg(doc)]
 use crate::records::direct_kv::DirectKv;
@@ -45,6 +49,8 @@ const MAX_ANSWERED: usize = 1024;
 const TRIES: usize = 10;
 /// How often the queue is written again while other changes are stored meanwhile.
 const QUEUE_TRIES: usize = 3;
+/// Most changes appended for the review policy after one change, or one repair.
+const FOLLOW_UPS: usize = 64;
 /// Shortest base of a task id the keeper allots; a longer one when it is taken.
 const SHORTEST_BASE: usize = 3;
 
@@ -91,6 +97,7 @@ impl Keeper {
     pub async fn repair(&self) -> Result<usize> {
         let mut state = self.state.lock().await;
         self.catch_up(&mut state.view).await?.map_err(anyhow::Error::from)?;
+        self.review_all(&mut state.view).await?;
         queue::rebuild(&self.stores, &state.view.set, Utc::now()).await
     }
 
@@ -151,6 +158,12 @@ impl Keeper {
                 if let Ok(moved) = self.catch_up(view).await? {
                     self.write_queue(view, moved).await;
                 }
+                if !context.board.reviews.is_empty() {
+                    let boards = [(context.board.prefix.clone(), context.board.clone())].into();
+                    if let Err(e) = self.review(view, &boards, &context.directory, std::slice::from_ref(&task)).await {
+                        tracing::warn!(%task, error = format!("{e:#}"), "keeping the reviews of a task");
+                    }
+                }
                 return Ok(TaskOutcome::Applied { task, last: upto + 1 });
             }
             if let Err(refusal) = self.catch_up(view).await? {
@@ -165,6 +178,84 @@ impl Keeper {
         }
         let task = busy.expect("a task decided on");
         refused(TaskRefusal::Busy { task })
+    }
+
+    /// Append, one at a time, what the reviews of the tasks `ids` need ([`reviews::follow_up`]), with the boards
+    /// `boards` and the teams of `directory`, each decided on the log as `view` holds it, and write the queue of what
+    /// each moved. A change refused stops it, logged; the next repair tries again.
+    async fn review(
+        &self,
+        view: &mut View,
+        boards: &BTreeMap<BoardPrefix, Board>,
+        directory: &TeamDirectory,
+        ids: &[TaskId],
+    ) -> Result<()> {
+        for _ in 0..FOLLOW_UPS {
+            let next = ids.iter().find_map(|id| {
+                let task = view.set.get(id)?;
+                let board = boards.get(&id.board())?;
+                reviews::follow_up(&view.set, board, directory, task, view.last_child(id))
+            });
+            let Some(next) = next else { return Ok(()) };
+            let event = TaskEvent {
+                task: next.task.clone(),
+                by: next.by,
+                at: Utc::now(),
+                fence: None,
+                request: None,
+                change: next.change,
+            };
+            let prev = view.set.get(&next.task);
+            let checked = Task::apply(prev, &event).and_then(|task| {
+                if prev.is_none() {
+                    view.set.check_write(&task)?;
+                }
+                Ok(task)
+            });
+            let task = match checked {
+                Ok(task) => task,
+                Err(refusal) => {
+                    tracing::warn!(task = %next.task, %refusal, "a change the review policy needs is refused");
+                    return Ok(());
+                }
+            };
+            let payload = serde_json::to_vec(&TaskRecord { event, task })?;
+            let stored = self.stores.tasks.append(&next.task.key(), payload, view.upto, view.last(&next.task)).await?;
+            if stored {
+                tracing::info!(task = %next.task, "changed a review as the board's review policy needs");
+            }
+            match self.catch_up(view).await? {
+                Ok(moved) => self.write_queue(view, moved).await,
+                Err(refusal) => return Err(refusal.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Keeper::review`] of every task whose reviews may need a change: waiting on review, or closed with a review
+    /// open.
+    async fn review_all(&self, view: &mut View) -> Result<()> {
+        let mut ids: BTreeSet<TaskId> = view
+            .set
+            .tasks()
+            .filter(|t| t.wait.as_ref().is_some_and(|w| w.is_armed() && w.kind == ants_proto::WaitKind::Review))
+            .map(|t| t.id.clone())
+            .collect();
+        let open_reviews = view.set.tasks().filter(|t| t.review.is_some() && !t.state.is_closed());
+        ids.extend(
+            open_reviews.filter_map(|t| t.id.parent()).filter(|p| view.set.get(p).is_some_and(|p| p.state.is_closed())),
+        );
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let boards: BTreeMap<BoardPrefix, Board> =
+            self.stores.boards().await?.into_iter().map(|b| (b.prefix.clone(), b)).collect();
+        let directory = match crate::teams::read(&self.stores.teams).await? {
+            Some(read) => read.directory.map_err(|refusal| anyhow::anyhow!("the team directory: {refusal}"))?,
+            None => TeamDirectory::default(),
+        };
+        let ids: Vec<TaskId> = ids.into_iter().collect();
+        self.review(view, &boards, &directory, &ids).await
     }
 
     /// Take what the log stored since the view last did: the tasks it changed, or [`TaskRefusal::NoLog`] on a bus
@@ -283,6 +374,11 @@ fn decide(view: &View, context: &Context, request: &TaskRequest, now: DateTime<U
                 return Err(TaskOutcome::Changed { task: id.clone() });
             }
             rights.may_change(&by, task, change).map_err(refused)?;
+            if let TaskChange::WaitSet { wait } = change
+                && wait.kind == ants_proto::WaitKind::Review
+            {
+                reviews::check_wait(&context.board, task).map_err(refused)?;
+            }
             let event = event(id, change.clone());
             let changed = Task::apply(Some(task), &event).map_err(refused)?;
             if matches!(change, TaskChange::AttemptStarted { .. }) {

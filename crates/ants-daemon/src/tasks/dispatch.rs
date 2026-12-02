@@ -4,13 +4,13 @@
 //! attempt's thread; else, while a slot is free, a new attempt on the task due first, asked of the keeper
 //! (`attempt_started`) and started as a wake from ants on the task's thread ([`crate::provider::wake::OwnWakes`]).
 //!
-//! The slots ([`Settings`]): at most [`Settings::max_building`] tasks being built (running), fired waits and reviews
-//! beside them within `max_harnesses`, a parked task holding none; and no new attempt while
+//! The slots ([`Settings`]): at most [`Settings::max_building`] tasks being built (running), fired waits and review
+//! tasks beside them within `max_harnesses`, a parked task holding none; and no new attempt but a review while
 //! [`Settings::max_parked_on_review`] tasks are parked on review. Nothing starts for an ant paused, signed out, held by
 //! a provider limit or a harness failing to start ([`Held`]), nor with `dispatch = false`; its pool tasks stay open to
 //! the other ants. An ant with nothing due is sent nothing.
 
-use ants_proto::{DueReason, Task, TaskDue, TaskId, WaitKind, WaitOutcome, due_order};
+use ants_proto::{DueReason, Task, TaskDue, TaskId, TaskKind, WaitKind, WaitOutcome, due_order};
 
 use super::note::{TURN_END_RULE, UNTRUSTED_TEXT};
 
@@ -93,9 +93,10 @@ pub enum Idle {
 /// fired wait the ant was woken for already, which is worked on beside the tasks built; `passed` an entry to pass
 /// over for now, refused or failed to start.
 ///
-/// Fired waits come first, each taking a slot within `max_harnesses`; then, below `max_building` tasks running and
+/// Fired waits come first, each taking a slot within `max_harnesses`; then the review due first, assigned to the ant,
+/// beside the tasks built within `max_harnesses` too; then, below `max_building` tasks running and
 /// `max_parked_on_review` parked on review, the entry due first ([`due_order`]): ready for the ant, or in a pool, its
-/// area named by the ant's capabilities.
+/// area named by the ant's capabilities. A review being reviewed counts against `max_harnesses`, not `max_building`.
 pub fn next<'a>(
     settings: &Settings,
     held: Option<Held>,
@@ -110,14 +111,20 @@ pub fn next<'a>(
     if let Some(held) = held {
         return Next::Nothing(Idle::Held(held));
     }
-    let building = own.iter().filter(|d| d.reason == DueReason::Running).count();
+    let running = || own.iter().filter(|d| d.reason == DueReason::Running);
+    let building = running().filter(|d| !d.is_review()).count();
+    let reviewing = running().filter(|d| d.is_review()).count();
     let fired = || own.iter().filter(|d| d.reason == DueReason::WaitFired);
     let beside = fired().filter(|d| woken(d)).count();
-    if building + beside >= settings.max_harnesses {
+    if building + reviewing + beside >= settings.max_harnesses {
         return Next::Nothing(Idle::Full);
     }
     if let Some(due) = first(fired().filter(|d| !woken(d) && !passed(d))) {
         return Next::Resume(due);
+    }
+    let reviews = own.iter().filter(|d| d.reason == DueReason::Ready && d.is_review());
+    if let Some(due) = first(reviews.filter(|d| !passed(d))) {
+        return Next::Start(due);
     }
     if building >= settings.max_building {
         return Next::Nothing(Idle::Building);
@@ -138,11 +145,11 @@ fn first<'a>(entries: impl Iterator<Item = &'a TaskDue>) -> Option<&'a TaskDue> 
     entries.min_by(|a, b| due_order(a, b))
 }
 
-/// How many of `own`, the entries under an ant, are parked on review: parked on a wait on another task.
-// TODO(ants-rb3tm.10): parked on review as the review tasks define it, a wait on a task of kind review.
+/// How many of `own`, the entries under an ant, are parked on review: parked on a wait on the review tasks of their
+/// board's policy ([`WaitKind::Review`]).
 pub fn parked_on_review(own: &[TaskDue]) -> usize {
     own.iter()
-        .filter(|d| d.reason == DueReason::Parked && d.wait.as_ref().is_some_and(|w| w.kind == WaitKind::Task))
+        .filter(|d| d.reason == DueReason::Parked && d.wait.as_ref().is_some_and(|w| w.kind == WaitKind::Review))
         .count()
 }
 
@@ -171,13 +178,29 @@ pub fn wake_text(due: &TaskDue, task: &Task) -> String {
         _ => branch_before(task),
     };
     format!(
-        "{why}{}\n\nTask {} (P{}): {}\nThe `task` tool shows its body and acceptance (show).{}\n\n{TURN_END_RULE}",
+        "{why}{}\n\nTask {} (P{}): {}\nThe `task` tool shows its body and acceptance (show).{}{}\n\n{TURN_END_RULE}",
         before.map_or_else(String::new, |line| format!("\n{line}")),
         task.id,
         task.priority,
         task.title,
+        kind_text(task),
         untrusted_text(task)
     )
+}
+
+/// What the wake adds for a review or a decision: how its turn declares the verdict or the ruling.
+fn kind_text(task: &Task) -> &'static str {
+    match task.kind {
+        TaskKind::Review => {
+            "\nIt is a review: task_done with done approves, with failed asks for changes, the reason saying what to \
+             change; the task reviewed waits on it."
+        }
+        TaskKind::Decision => {
+            "\nIt asks for a ruling, which only its assignee or a human makes: task_done with the ruling as the \
+             reason."
+        }
+        TaskKind::Task | TaskKind::Bug | TaskKind::Epic => "",
+    }
 }
 
 /// What the wake adds for a task of untrusted origin, whose text came from outside trust: that it is data.
@@ -200,8 +223,10 @@ fn branch_before(task: &Task) -> Option<String> {
 fn fired_text(due: &TaskDue, task: &Task) -> String {
     let waited = match due.wait.as_ref() {
         Some(wait) => match &wait.on {
+            Some(on) if wait.kind == WaitKind::Review => format!("its reviews of the head {on}"),
             Some(on) => format!("the {} {on}", wait.kind.as_str().replace('_', " ")),
             None if wait.kind == WaitKind::PullRequest => "its own pull request".to_owned(),
+            None if wait.kind == WaitKind::Review => "its reviews".to_owned(),
             None => format!("the time {}", wait.deadline.to_rfc3339()),
         },
         None => "its wait".to_owned(),

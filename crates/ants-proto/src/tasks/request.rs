@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Assignee, BoardPrefix, Requester, TaskChange, TaskDraft, TaskId, TaskRefusal, WaitSpec};
+use super::{Assignee, BoardPrefix, Requester, TaskChange, TaskDraft, TaskId, TaskKind, TaskRefusal, WaitSpec};
 use crate::{Error, TASKADM_TTL, ThreadId, UserId, subject};
 #[cfg(doc)]
 use crate::{TASK_QUEUE_BUCKET, TASKADM_REPEAT, TASKS_BUCKET};
@@ -237,6 +237,9 @@ pub struct TaskDue {
     /// The task's priority and creation, for the order of what is due ([`due_order`]).
     pub priority: u8,
     pub created_at: DateTime<Utc>,
+    /// The task's kind: a review is worked on beside the task being built.
+    #[serde(default, skip_serializing_if = "TaskKind::is_task")]
+    pub kind: TaskKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area: Option<String>,
     /// The task's thread for the holder, when it has one.
@@ -257,6 +260,11 @@ impl TaskDue {
     /// Whether the task is due to its holder, not held ([`DueReason::is_due`]).
     pub fn is_due(&self) -> bool {
         self.reason.is_due()
+    }
+
+    /// Whether the task is a review ([`TaskKind::Review`]).
+    pub fn is_review(&self) -> bool {
+        self.kind == TaskKind::Review
     }
 
     pub fn key(&self) -> String {

@@ -179,6 +179,30 @@ pub fn parse_kind(s: &str) -> Result<TaskKind, String> {
         .map_err(|_| format!("{s}: a kind is task, bug, review, decision or epic"))
 }
 
+/// A rule of a board's review policy as the command line names it: `ASPECT=ant:NAME`, `ASPECT=team:NAME` (the ant
+/// under the team with the fewest open reviews) or `ASPECT=human:NAME`.
+pub fn parse_review(s: &str) -> Result<ants_proto::ReviewRule, String> {
+    let usage = || format!("{s}: a review rule is ASPECT=ant:NAME, ASPECT=team:NAME or ASPECT=human:NAME");
+    let (aspect, who) = s.split_once('=').ok_or_else(usage)?;
+    let (kind, name) = who.split_once(':').ok_or_else(usage)?;
+    let name: UserId = name.trim().parse().map_err(|e| format!("{s}: {e}"))?;
+    let by = match kind.trim() {
+        "ant" => Assignee::Ant { ant: name },
+        "team" => Assignee::Team { team: name },
+        "human" => Assignee::Human { human: name },
+        _ => return Err(usage()),
+    };
+    let rule = ants_proto::ReviewRule { aspect: aspect.trim().to_owned(), by };
+    ants_proto::check_reviews(std::slice::from_ref(&rule)).map_err(|e| format!("{s}: {e}"))?;
+    Ok(rule)
+}
+
+/// A board's review policy in a line, as `ants board` prints it.
+pub fn reviews_text(rules: &[ants_proto::ReviewRule]) -> String {
+    let rules: Vec<String> = rules.iter().map(|r| format!("{} by {}", r.aspect, r.by)).collect();
+    rules.join(", ")
+}
+
 /// A task's state as the command line names it.
 pub fn parse_state(s: &str) -> Result<TaskState, String> {
     serde_json::from_value(serde_json::Value::String(s.to_owned()))
@@ -253,6 +277,10 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> 
     field("assignee", task.assignee.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string));
     if let Some(area) = &task.area {
         field("area", area.clone());
+    }
+    if let Some(review) = &task.review {
+        let head = review.head.as_deref().map_or_else(String::new, |h| format!(" at {h}"));
+        field("reviews", format!("{}{head}", review.aspect));
     }
     if let Some(until) = task.defer_until {
         field("deferred until", until.to_rfc3339());

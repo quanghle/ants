@@ -36,6 +36,7 @@ pub(super) fn due(set: &TaskSet, task: &Task, board: &OfBoard, now: DateTime<Utc
         reason,
         priority: task.priority,
         created_at: task.created_at,
+        kind: task.kind,
         area: task.area.clone(),
         since: now,
         fence: None,

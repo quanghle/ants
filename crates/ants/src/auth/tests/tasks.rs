@@ -76,6 +76,7 @@ async fn with_board(
         created_by: human.clone(),
         created_at: chrono::Utc::now(),
         paused: None,
+        reviews: Vec::new(),
     };
     let boards = DirectKv::whole(h_js, None, BOARDS_BUCKET).await.unwrap().past_relays();
     assert!(boards.update("sq", serde_json::to_vec(&board).unwrap(), 0).await.unwrap());

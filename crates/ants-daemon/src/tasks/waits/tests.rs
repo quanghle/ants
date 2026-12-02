@@ -78,6 +78,7 @@ fn only_a_fired_wait_on_commands_is_left_to_this_module() {
         reason,
         priority: 2,
         created_at: Utc::now(),
+        kind: Default::default(),
         area: None,
         thread: None,
         since: Utc::now(),

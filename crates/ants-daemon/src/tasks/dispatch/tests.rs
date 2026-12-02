@@ -29,6 +29,7 @@ fn entry(base: &str, reason: DueReason, age: i64) -> TaskDue {
         reason,
         priority: 2,
         created_at: at(age),
+        kind: Default::default(),
         area: None,
         thread: None,
         since: at(100),
@@ -118,17 +119,33 @@ fn max_harnesses_bounds_what_is_built_and_resumed() {
 #[test]
 fn enough_tasks_parked_on_review_start_no_new_one() {
     let mut own = vec![
-        parked("r1", WaitKind::Task),
-        parked("r2", WaitKind::Task),
+        parked("r1", WaitKind::Review),
+        parked("r2", WaitKind::Review),
+        parked("t", WaitKind::Task),
         parked("ci", WaitKind::CiRun),
         entry("next", DueReason::Ready, 1),
     ];
-    assert_eq!(parked_on_review(&own), 2, "a wait on anything but a task is no review");
+    assert_eq!(parked_on_review(&own), 2, "a wait on anything but review, another task's close too, is no review");
     assert_eq!(started(decide(&settings(), &own, &[])), id("next"));
-    own.push(parked("r3", WaitKind::Task));
+    own.push(parked("r3", WaitKind::Review));
     assert_eq!(decide(&settings(), &own, &[]), Next::Nothing(Idle::Reviews));
+    own.push(TaskDue { kind: TaskKind::Review, ..entry("review", DueReason::Ready, 3) });
+    assert_eq!(started(decide(&settings(), &own, &[])), id("review"), "a review starts past the cap");
     own.push(entry("fired", DueReason::WaitFired, 2));
     assert!(matches!(decide(&settings(), &own, &[]), Next::Resume(_)), "a fired wait is still taken up");
+}
+
+#[test]
+fn reviews_run_beside_the_task_built_within_max_harnesses() {
+    let review = |base: &str, reason| TaskDue { kind: TaskKind::Review, ..entry(base, reason, 1) };
+    let mut own =
+        vec![entry("built", DueReason::Running, 0), review("r1", DueReason::Ready), entry("next", DueReason::Ready, 0)];
+    let roomy = Settings { max_harnesses: 2, ..settings() };
+    assert_eq!(started(decide(&roomy, &own, &[])), id("r1"), "at max_building, a review still starts");
+    own[1] = review("r1", DueReason::Running);
+    assert_eq!(decide(&roomy, &own, &[]), Next::Nothing(Idle::Full), "the review takes a harness");
+    own.remove(0);
+    assert_eq!(started(decide(&roomy, &own, &[])), id("next"), "a review being reviewed is not built");
 }
 
 #[test]
@@ -206,6 +223,7 @@ fn task(base: &str) -> Task {
         origin: None,
         untrusted: false,
         accepted: None,
+        review: None,
         created_by: p("boss"),
         created_at: at(0),
         updated_at: at(0),

@@ -141,11 +141,14 @@ struct TaskArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct TaskWait {
     /// What the task waits on: `task` (another task closing), `pull_request`, `ci_run`, `command` (a background
-    /// command of this session exiting), `person` (an ant or a human answering) or `time`.
+    /// command of this session exiting), `person` (an ant or a human answering), `time`, or `review` (the reviews the
+    /// board's review policy names, which the keeper creates as children of the task and assigns).
     kind: String,
     /// What it waits on: a task's id, a pull request's URL (GitHub or Forgejo), a GitHub Actions run's URL, a
-    /// command's name, a person's name; none for a time, or for the task's own pull request: the latest linked as its
-    /// result, as the daemon links the draft pull request it opens at the turn's end with `publish = "draft-pr"`.
+    /// command's name, a person's name, the commit under review; none for a time, or for the task's own pull request:
+    /// the latest linked as its result, as the daemon links the draft pull request it opens at the turn's end with
+    /// `publish = "draft-pr"`. On review, a new commit asks the reviews closed again, the same commit keeps their
+    /// verdicts, and none asks every closed review again.
     #[serde(default)]
     on: Option<String>,
     /// On a pull request named by `on`: whether it is the task's result, linked to the task, whose merge then closes
@@ -154,7 +157,7 @@ struct TaskWait {
     result: bool,
     /// When the wait gives up and the task is this ant's again: a duration from now (`90m`, `2h`, `3d`) or an RFC
     /// 3339 time; by default 3d on a task or a pull request, 2h on a CI run, 1d on a person, as the daemon's config
-    /// sets. A wait on a time fires then, and needs it.
+    /// sets; on review as on a task. A wait on a time fires then, and needs it.
     #[serde(default)]
     deadline: Option<String>,
     /// The task, when not the one this thread holds: one this ant holds on another thread.
@@ -450,7 +453,7 @@ impl Hub {
 
     /// `task_wait`.
     async fn task_wait(&self, thread: &ThreadId, args: TaskWait) -> Result<String, String> {
-        let kind: WaitKind = named("wait", &args.kind, "task, pull_request, ci_run, command, person or time")?;
+        let kind: WaitKind = named("wait", &args.kind, "task, pull_request, ci_run, command, person, time or review")?;
         let now = Utc::now();
         let lasting = self.task_access()?.deadlines.of(kind);
         let deadline = match (args.deadline.as_deref(), lasting) {
@@ -472,7 +475,13 @@ impl Hub {
         }
         let change = TaskChange::WaitSet { wait };
         let task = self.ask_task(thread, TaskOp::Change { task: held.task, change }, held.fence).await?;
-        Ok(format!("Task {task} is parked, waiting on {shown}; it holds no slot of this ant meanwhile."))
+        let reviews = if kind == WaitKind::Review {
+            " The keeper makes or asks again its reviews as the board's review policy names them, children of the \
+             task (`task show` of each), and the wait fires once each is closed, or one asks for changes."
+        } else {
+            ""
+        };
+        Ok(format!("Task {task} is parked, waiting on {shown}; it holds no slot of this ant meanwhile.{reviews}"))
     }
 
     /// Link the pull request at `url` to the task of `held` as its result, unless it is already.
@@ -613,6 +622,15 @@ fn show(history: &TaskHistory) -> String {
     if let Some(area) = &task.area {
         let _ = writeln!(text, "area: {area}");
     }
+    if let Some(review) = &task.review {
+        let head = review.head.as_deref().map_or_else(String::new, |h| format!(" at the head {h}"));
+        let _ = writeln!(
+            text,
+            "reviews the {} of {}{head}",
+            review.aspect,
+            task.id.parent().map_or_default(|p| p.to_string())
+        );
+    }
     if let Some(reason) = &task.reason {
         let _ = writeln!(text, "reason: {reason}");
     }
@@ -694,8 +712,10 @@ fn queued(entry: &TaskDue) -> String {
 fn waited(wait: &WaitSpec) -> String {
     let until = wait.deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     match &wait.on {
+        Some(on) if wait.kind == WaitKind::Review => format!("its reviews of the head {on} until {until}"),
         Some(on) => format!("{} {on} until {until}", wait.kind.as_str().replace('_', " ")),
         None if wait.kind == WaitKind::PullRequest => format!("its own pull request until {until}"),
+        None if wait.kind == WaitKind::Review => format!("its reviews until {until}"),
         None => format!("the time {until}"),
     }
 }
@@ -769,8 +789,9 @@ impl Tools {
     }
 
     #[tool(description = "Park the task in hand on this thread on a wait: another task closing, a pull request, a \
-        CI run, a background command, a person answering, or a time, until `deadline` (a default per kind), when the \
-        task is this ant's again. A pull request wakes the ant as what blocks it changes and as it closes; one that is \
+        CI run, a background command, a person answering, a time, or its reviews (`review`: the keeper creates the \
+        review tasks the board's review policy names, or asks them again for a new head `on`), until `deadline` (a \
+        default per kind), when the task is this ant's again. A pull request wakes the ant as what blocks it changes and as it closes; one that is \
         the task's result (`result`, or the task's own named by no `on`) closes the task as done once merged, unless \
         its acceptance asks for work after the merge. One of the three ways a turn holding a task ends; the task frees its slot \
         meanwhile. `task` names another task this ant holds instead.")]

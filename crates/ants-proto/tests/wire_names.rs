@@ -45,5 +45,5 @@ fn every_wire_enum_s_as_str_is_the_name_serde_writes() {
     named_as_on_the_wire!(TaskState: Open, Active, Waiting, Stalled, Deferred, Done, Failed);
     named_as_on_the_wire!(TipVerdict: Helpful, Stale, Wrong);
     named_as_on_the_wire!(Verdict: AllowOnce, AllowAlways, Reject);
-    named_as_on_the_wire!(WaitKind: Task, PullRequest, CiRun, Command, Person, Time);
+    named_as_on_the_wire!(WaitKind: Task, PullRequest, CiRun, Command, Person, Time, Review);
 }

@@ -1,9 +1,10 @@
 //! Who may make which change of a task ([`Rights`]): a human any; a team's lead the tasks of the boards of its team and
 //! of the teams beneath it; an ant its own tasks, a task it creates, and a request to another ant, which that ant may
 //! release with a reason, back to the requester's lead. Attempts are their ant's alone, started by the daemon serving
-//! it.
+//! it. A decision assigned to an ant or a human is closed only by its assignee or a human: the ruling is theirs. Review
+//! tasks are the keeper's to create and ask again, from the board's review policy.
 
-use super::{Assignee, Board, Task, TaskChange, TaskDraft, TaskRefusal};
+use super::{Assignee, Board, Task, TaskChange, TaskDraft, TaskKind, TaskRefusal};
 use crate::{TeamDirectory, UserId};
 
 /// Who asks for a change of a task, as the subject of the request tells ([`crate::TaskRequest::check_subject`]).
@@ -84,6 +85,9 @@ impl Rights<'_> {
         if matches!(by, Requester::Webhook(_)) && !draft.untrusted {
             return Err(not_allowed(by.id(), "create a task but of untrusted origin, as a webhook"));
         }
+        if draft.review.is_some() {
+            return Err(not_allowed(by.id(), REVIEWS_KEPT));
+        }
         if self.manages(by) {
             return Ok(());
         }
@@ -134,6 +138,21 @@ impl Rights<'_> {
                 return Err(not_allowed(id, &format!("change the attempt of {live}")));
             }
             TaskChange::AttemptLost if by.ant().is_some() && by.ant() == live_ant => return Ok(()),
+            TaskChange::ReviewAsked { .. } => return Err(not_allowed(id, REVIEWS_KEPT)),
+            TaskChange::Closed { .. } if task.kind == TaskKind::Decision => {
+                let ruler = match &task.assignee {
+                    Some(Assignee::Ant { ant }) => Some(ant),
+                    Some(Assignee::Human { human }) => Some(human),
+                    Some(Assignee::Team { .. }) | None => None,
+                };
+                if let Some(ruler) = ruler {
+                    if by.is_human() || ruler == id {
+                        return Ok(());
+                    }
+                    let what = format!("close {}, a decision only its assignee {ruler} or a human rules on", task.id);
+                    return Err(not_allowed(id, &what));
+                }
+            }
             _ => {}
         }
         if self.manages(by) {
@@ -175,6 +194,10 @@ impl Rights<'_> {
         }
     }
 }
+
+/// Why no requester creates a review task of a board's policy, or asks one again.
+const REVIEWS_KEPT: &str = "create or ask again a review of the board's review policy: the keeper does, as the \
+                            reviewed task waits on review";
 
 /// Whether `ant` may change `task` as its own: assigned to it, or created by it.
 fn owns(ant: &UserId, task: &Task) -> bool {

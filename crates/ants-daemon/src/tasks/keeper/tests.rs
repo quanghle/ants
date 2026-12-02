@@ -3,7 +3,7 @@
 //! keepers one is stored and the other answered `changed` or decided again; it answers a repeat with its first answer
 //! and stores it once, a keeper started on a log too, drops a request on another's subject, keeps what is due to whom
 //! and what each ant holds from the log, and a daemon without credentials keeps the log itself with the same checks,
-//! writing the queue again from it as the signer does.
+//! writing the queue again from it as the signer does; it makes the review tasks a board's policy names.
 
 use ants_proto::{
     AntIdentity, DepKind, Dependency, DueReason, HumanEntry, NotReady, Requester, Resolution, TaskDraft, TaskDue,
@@ -61,6 +61,7 @@ pub(crate) async fn with_board(js: &jetstream::Context) {
         created_by: ants_test_support::human(),
         created_at: Utc::now(),
         paused: None,
+        reviews: Vec::new(),
     };
     let boards = Stores::open(js, None).await.unwrap().boards;
     boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
@@ -447,3 +448,4 @@ async fn a_keeper_started_on_a_log_answers_repeats_from_it_and_decides_on_every_
 }
 
 pub(crate) mod guards;
+mod reviews;

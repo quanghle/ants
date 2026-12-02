@@ -49,6 +49,7 @@ fn board() -> Board {
         created_by: p("alice"),
         created_at: ago(600),
         paused: None,
+        reviews: Vec::new(),
     }
 }
 

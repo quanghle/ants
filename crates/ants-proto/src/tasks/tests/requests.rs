@@ -50,6 +50,7 @@ fn what_is_due_is_keyed_by_holder_then_task_and_fired_waits_come_first_and_what_
         reason,
         priority,
         created_at: at(minute),
+        kind: Default::default(),
         area: None,
         thread: None,
         since: at(30),

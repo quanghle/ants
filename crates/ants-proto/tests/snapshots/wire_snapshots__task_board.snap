@@ -13,5 +13,28 @@ expression: value
   "paused": {
     "by": "alice",
     "at": "2025-01-01T12:04:00Z"
-  }
+  },
+  "reviews": [
+    {
+      "aspect": "architecture",
+      "by": {
+        "kind": "ant",
+        "ant": "impa"
+      }
+    },
+    {
+      "aspect": "code",
+      "by": {
+        "kind": "team",
+        "team": "backend"
+      }
+    },
+    {
+      "aspect": "design",
+      "by": {
+        "kind": "human",
+        "human": "alice"
+      }
+    }
+  ]
 }
