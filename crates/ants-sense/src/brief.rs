@@ -25,7 +25,7 @@ use serde_json::json;
 use crate::dream::{self, ReviewTally};
 use crate::identity::{self, Card};
 use crate::items::{Item, ItemId};
-use crate::log::{Break, SIZE_LIMIT, mib};
+use crate::log::{Break, Contents, SIZE_LIMIT, mib};
 use crate::memory::{self, MemoryItem, Ranked, Scope, Status, Trust, framed, participants, snippet, thread_repo};
 use crate::records::{self, RecordItem};
 use crate::sanitize::{Limit, sanitize_title};
@@ -242,7 +242,7 @@ async fn sections(
 ) -> Result<Vec<Section>, StoreError> {
     let mut sections = Vec::new();
     sections.extend(items.broken().await.as_ref().map(warning));
-    sections.extend(size_warning(items.log_bytes().await));
+    sections.extend(size_warning(items.log_bytes().await, &items.log_contents().await));
     let experience = thread::experience::experience(items, &context.ant, TOP_EXPERIENCE).await?;
     let reviews = dream::review_tally(items, TOP_EXPERIENCE).await?;
     sections.push(identity_section(card, context, experience.as_ref(), reviews.as_ref()));
@@ -280,19 +280,26 @@ fn warning(broken: &Break) -> Section {
     Section::whole(line, String::new())
 }
 
-/// A warning when the log holds over [`SIZE_LIMIT`] bytes.
-fn size_warning(bytes: u64) -> Option<Section> {
+/// A warning when the log holds over [`SIZE_LIMIT`] bytes, saying what fills it, `contents`, and, when the ant can
+/// write less of its largest part, how.
+fn size_warning(bytes: u64, contents: &Contents) -> Option<Section> {
     if bytes <= SIZE_LIMIT {
         return None;
     }
-    let line = format!(
-        "Warning: this ant's sense log holds {}, over the {} MiB limit, and keeps every change for good. Write less: \
-         supersede or vote on memories rather than remembering near duplicates, and checkpoint only when the register \
-         changes. `ants doctor` reports the size.",
+    let mut line = vec![format!(
+        "Warning: this ant's sense log holds {}, over the {} MiB limit, and keeps every event for good.",
         mib(bytes),
         SIZE_LIMIT >> 20
-    );
-    Some(Section::whole(line, String::new()))
+    )];
+    let shares = contents.shares(bytes);
+    if !shares.is_empty() {
+        line.push(format!("Its largest parts: {shares}."));
+    }
+    if let Some(advice) = contents.advice() {
+        line.push(format!("To write less, {advice}."));
+    }
+    line.push("`ants doctor` reports the size.".to_owned());
+    Some(Section::whole(line.join(" "), String::new()))
 }
 
 fn identity_section(

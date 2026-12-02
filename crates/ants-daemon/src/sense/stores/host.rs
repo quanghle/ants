@@ -89,9 +89,14 @@ impl Signer for HostSigner {
 pub(super) struct HostVerifier(pub(super) Route);
 
 impl Verifier for HostVerifier {
-    async fn verify(&self, event: &Event, stored_at: chrono::DateTime<chrono::Utc>) -> Result<(), VerifyError> {
+    async fn verify(
+        &self,
+        event: &Event,
+        credentials: Option<&str>,
+        stored_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), VerifyError> {
         let link = connected(&self.0).map_err(|error| VerifyError::Unavailable(error.to_string()))?;
-        AccountVerifier::new(link.accounts.clone(), HostRevocations(link)).verify(event, stored_at).await
+        AccountVerifier::new(link.accounts.clone(), HostRevocations(link)).verify(event, credentials, stored_at).await
     }
 }
 

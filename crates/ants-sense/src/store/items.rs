@@ -13,7 +13,7 @@ use super::{StoreError, Write};
 use crate::cache::Hit;
 use crate::dream::ReviewTally;
 use crate::items::{Item, ItemId, Revision, Values};
-use crate::log::{Break, Stored};
+use crate::log::{Break, Contents, Stored};
 use crate::remind::checks::Checks;
 use crate::thread::calls::Calls;
 use crate::thread::experience::Experience;
@@ -104,6 +104,8 @@ pub trait Items: Send + Sync {
     fn broken(&self) -> BoxFuture<'_, Option<Break>>;
     /// The bytes of the log read so far ([`crate::log::Chain::bytes`]).
     fn log_bytes(&self) -> BoxFuture<'_, u64>;
+    /// What fills them ([`crate::log::Chain::contents`]).
+    fn log_contents(&self) -> BoxFuture<'_, Contents>;
     /// The ant's earlier names, whose events in the log are its own ([`crate::log::Chain::earlier`]).
     fn earlier_names(&self) -> BoxFuture<'_, Vec<UserId>>;
     /// [`Store::messages`].

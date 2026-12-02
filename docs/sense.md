@@ -56,12 +56,14 @@ a thread whose origin is of a kind this version of sense does not know.
   ant's dreams ([The sage](config.md#the-sage)). Command conditions of reminders run under the ant's `workdir`, `env`
   and `allow` rules.
 - **The bus:** the ant's sense log, every change of its sense data, signed and hash-chained, in stream `ANTS_SENSE`
-  ([Stores and subjects](architecture.md#stores-and-subjects)), reachable by machine hosts only. Nothing trims it.
+  ([Stores and subjects](architecture.md#stores-and-subjects)), reachable by machine hosts only. Nothing trims it. An
+  event names the JWT of the ant's credentials only at the log's first event and where the credentials change, so an
+  event takes about 300 bytes of the log beyond its change.
 - **The ant's home:** `.sense/id` (the sense id), `.sense/names` (earlier names), `.sense/cache.db` (the cache of its
-  items), `.sense/chain.json` (the log as last verified: written again when that changes, else at most every 10
-  minutes), `.sense/checks.json` (the schedule of the checks of its conditions and watchers, written after each
-  cycle of checks), `.sense/skills/` (the confirmed skills), and, on a sage, `reviews/` (the checkouts of the reviews
-  running).
+  items), `.sense/chain.json` (the log as last verified, with its size and what fills it: written again when that
+  changes, else at most every 10 minutes), `.sense/checks.json` (the schedule of the checks of its conditions and
+  watchers, written after each cycle of checks), `.sense/skills/` (the confirmed skills), and, on a sage, `reviews/`
+  (the checkouts of the reviews running).
 - **The memories view:** `ants ant memories` and the memories pane of the ant view in `ants chat` show, under
   `memories of provider sense`, who the ant has become, read from its cache without noting a session or writing
   anything: its identity (card, experience and, for a sage, the tally of its reviews), its growth report, its persona
@@ -117,9 +119,12 @@ a thread whose origin is of a kind this version of sense does not know.
     named;
   - its skills, with their revisions and proposals.
 - **`ants doctor`:** `sense chain` fails at a break in the ant's log, and `sense size` warns past 32 MiB
-  ([cli.md](cli.md)); the ant's brief warns of both too. `ant NAME conditions and watchers` warns of each condition or
-  watcher failing 3 checks in a row or more, naming why the latest failed, from `.sense/checks.json`. `sense data`
-  fails when sense keeps none of the ants' data:
+  ([cli.md](cli.md)), saying what fills the log: its largest parts, of the item events written for the ant's tool
+  calls, those of each of sense's own writers (`sense:scheduler` setting baselines, firing and expiring reminders and
+  watchers, `sense:dream`, `sense:maintenance` and the like), the JWTs its events name, and other events, with how to
+  write less when the largest writer is the ant's tool calls or the scheduler; the ant's brief warns of both too.
+  `ant NAME conditions and watchers` warns of each condition or watcher failing 3 checks in a row or more, naming why
+  the latest failed, from `.sense/checks.json`. `sense data` fails when sense keeps none of the ants' data:
   no host credentials on a server with authentication. It names the fixes: `ants auth host MACHINE`, or
   `provider = "none"` for an ant meant to go without. It fails too for each ant whose live colony entry on the machine
   says why sense keeps none of its data (`sense_unkept`), as one `ants daemon --ant` serves from flags, with no config
@@ -169,7 +174,21 @@ waits for the ant's other calls no further. A log failing other than by being ou
 permission, fails the call. The cache is never the source of truth: a missing cache, or one of another sense identity
 or stream incarnation or built from a message the log no longer holds unchanged, is built again from the log when
 the ant's items open. An unreadable cache or one of another schema is left in place. Migrate or remove that cache
-manually before continuing. Recover any writes not yet appended before removing the cache or its WAL.
+manually before continuing. Recover any writes not yet appended before removing the cache or its WAL. The cache keeps
+how far the log was read: the last message, the events and bytes read and what fills them, the first break and the JWT
+in force, so a catch-up goes on from there. A cache that keeps neither the JWT in force nor what fills the log, as one
+built before it kept them, needs no migration: before its next read or write, sense reads the log again from its start
+up to where the cache was built, once, leaving its items and the writes waiting for the log as they are.
+
+Each event of the log holds its position, the hash of the message before it, when and on which machine it was written,
+the ant's name, its kind and data, and a signature by the key of the ant's credentials. It names the user JWT of those
+credentials only when that is not the JWT in force, the one the last event naming one named: the log's first event
+names it, and so does the first event after each change of credentials, such as a renewal, and the events after are
+signed by its key. A reader carries the JWT in force along the log, from its first event or from where its cache was
+built to, and checks each event against it as against a JWT the event names: signed by the bus's account for the
+ant's name, unexpired and unrevoked when the event was stored. A writer, which reads the log to its end before
+appending, names its own JWT where it differs. An import appends the events it brings as they are and reads them from
+the first, and an anchor after them names the JWT of the credentials on the new bus.
 
 Disk writes stay off the daemon's runtime thread: the cache commits in the background, in order, and in SQLite's WAL
 mode (`cache.db-wal` and `cache.db-shm` beside it) syncs to disk only at checkpoints, so a power loss may lose its last
@@ -1037,8 +1056,10 @@ Refusals: `no_dream`, `not_dream_thread`, `done` (the dream is finished), `not_f
 
 Sense's brief ([Briefs](architecture.md#briefs)) holds, in order, the sections it has something for:
 
-1. a one-line warning when the ant's log is broken, where and why, and one when the log holds over 32 MiB, with how to
-   write less, as nothing trims it (`ants doctor` reports both);
+1. a one-line warning when the ant's log is broken, where and why, and one when the log holds over 32 MiB, as nothing
+   trims it, with its largest parts (the ant's tool calls, each of sense's own writers such as `sense:scheduler`, the
+   JWTs its events name, other events) and how to write less when the ant's tool calls or the scheduler write most
+   (`ants doctor` reports both);
 2. `## Identity`: the card's name, sense id and birth, earlier names, the ant it was cloned from, its harnesses, models
    and machines; the ant's experience, from its thread records: its threads, those done (marked done by a human or
    handed over with `sense_handoff`, and not started again since) and its active days, then

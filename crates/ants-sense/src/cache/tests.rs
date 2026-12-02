@@ -2,6 +2,7 @@
 //! applying nothing new writes nothing, and writes commit off the caller's thread.
 
 use super::*;
+use crate::log::Contents;
 
 #[test]
 fn a_search_is_words_only() {
@@ -70,7 +71,8 @@ async fn applying_nothing_where_the_cache_was_built_to_writes_nothing() {
     let cache = Cache::open(&home).unwrap();
     cache.reset(&SenseId::new(), "one").await.unwrap();
     let tip = crate::log::Mark { index: 1, sha256: "00".into() };
-    let position = Position { sequence: 1, tip, events: 1, bytes: 10, broken: None, ant: None };
+    let (credentials, contents) = (None, Some(Contents::default()));
+    let position = Position { sequence: 1, tip, events: 1, bytes: 10, broken: None, ant: None, credentials, contents };
     cache.apply(&[], Some(&position)).await.unwrap();
     let written = cache.db().total_changes();
     cache.apply(&[], Some(&position)).await.unwrap();
@@ -95,7 +97,8 @@ async fn writes_commit_off_the_caller_s_thread() {
     let sense = SenseId::new();
     cache.reset(&sense, "one").await.unwrap();
     let tip = crate::log::Mark { index: 1, sha256: "00".into() };
-    let position = Position { sequence: 1, tip, events: 1, bytes: 10, broken: None, ant: None };
+    let (credentials, contents) = (None, Some(Contents::default()));
+    let position = Position { sequence: 1, tip, events: 1, bytes: 10, broken: None, ant: None, credentials, contents };
     cache.apply(&[], Some(&position)).await.unwrap();
     cache.set_context(&serde_json::json!({"machine": "m1"})).await.unwrap();
     let change = Change::create("note", serde_json::json!({"title":"local"}).as_object().unwrap().clone(), "t");

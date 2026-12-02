@@ -248,6 +248,67 @@ async fn the_cache_is_built_again_unless_built_from_this_log_where_it_catches_up
 }
 
 #[tokio::test]
+async fn a_cache_kept_before_positions_held_the_jwt_in_force_reads_the_log_again_once() {
+    use crate::log::tests::{KeySigner, Team};
+
+    let (team, log, sense) = (Team::new(), MemoryLog::default(), SenseId::new());
+    let home = ants_test_support::scratch_dir("sense-cache-uncounted");
+    let counted = Counted::new(&log);
+    let signer = team.signer("dev-a");
+    async fn signed<L: EventLog>(
+        log: L,
+        signer: KeySigner,
+        verifier: Verify,
+        sense: &SenseId,
+        cache: Cache,
+    ) -> Store<L, KeySigner, Verify> {
+        let log = AntLog::new(log, signer, verifier, sense.clone(), dev_a(), "m1".parse().unwrap(), None);
+        Store::open(log.unwrap(), cache).await.unwrap()
+    }
+    let open = |log, cache| signed(log, signer.again(), team.verifier(), &sense, cache);
+    let titles = |store: &Store<_, _, _>| {
+        let mut titles: Vec<String> =
+            store.list("note", 100).unwrap().iter().map(|item| item.text("title").to_owned()).collect();
+        titles.sort();
+        titles
+    };
+    let mut store = open(&counted, Cache::open(&home).unwrap()).await;
+    for title in ["one", "two"] {
+        store.create("note", note(title), "t").await.unwrap();
+    }
+    drop(store);
+    // The position as kept before it held the JWT in force and what fills the log.
+    let db = rusqlite::Connection::open(crate::home::Home::new(&home).cache()).unwrap();
+    let kept: String = db.query_row("SELECT value FROM meta WHERE key = 'position'", [], |row| row.get(0)).unwrap();
+    let mut position: Value = serde_json::from_str(&kept).unwrap();
+    let fields = position.as_object_mut().unwrap();
+    assert!(fields.remove("credentials").is_some() && fields.remove("contents").is_some());
+    db.execute("UPDATE meta SET value = ?1 WHERE key = 'position'", [position.to_string()]).unwrap();
+    drop(db);
+    // The same credentials append an event naming no JWT, which only the JWT in force verifies.
+    let other_log = Counted::new(&log);
+    let mut other = open(&other_log, Cache::in_memory().unwrap()).await;
+    other.create("note", note("three"), "t").await.unwrap();
+    let read = log.read_after(&sense, 0, 10).await.unwrap();
+    let named: Vec<bool> = read.iter().map(|m| m.event().unwrap().credentials.is_some()).collect();
+    assert_eq!(named, [true, false, false]);
+
+    counted.read();
+    let store = open(&counted, Cache::open(&home).unwrap()).await;
+    assert_eq!(titles(&store), ["one", "three", "two"]);
+    assert_eq!(store.log().chain().broken(), None);
+    assert_eq!(store.log().chain().credentials(), Some(signer.jwt()));
+    assert_eq!(counted.read(), 1 + 3 + 1, "the message the cache was built from, the log from its start, the new one");
+    let position = store.cache().built().unwrap().unwrap().position.unwrap();
+    assert!(position.whole() && position.credentials.as_deref() == Some(signer.jwt()), "{position:?}");
+    drop(store);
+    let store = open(&counted, Cache::open(&home).unwrap()).await;
+    assert_eq!((titles(&store).len(), counted.read()), (3, 1), "read from the start once");
+    drop(store);
+    ants_test_support::remove_scratch(&home);
+}
+
+#[tokio::test]
 async fn search_finds_items_by_words_the_best_matches_first() {
     let (log, sense) = (MemoryLog::default(), SenseId::new());
     let mut store = open(&log, &sense, None).await;

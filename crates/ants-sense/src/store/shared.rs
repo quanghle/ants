@@ -13,7 +13,7 @@ use super::{Items, Store, StoreError, Write};
 use crate::cache::{Cache, CacheError, Hit};
 use crate::dream::ReviewTally;
 use crate::items::{Item, ItemId, Revision, Values};
-use crate::log::{Break, EventLog, Signer, Stored, Verifier};
+use crate::log::{Break, Contents, EventLog, Signer, Stored, Verifier};
 use crate::remind::checks::Checks;
 use crate::thread::calls::Calls;
 use crate::thread::experience::Experience;
@@ -23,6 +23,7 @@ use crate::thread::experience::Experience;
 struct Seen {
     broken: Option<Break>,
     bytes: u64,
+    contents: Contents,
     earlier: Vec<UserId>,
 }
 
@@ -61,7 +62,10 @@ impl<L, S, V> Drop for Turn<'_, L, S, V> {
     fn drop(&mut self) {
         let chain = self.store.log.chain();
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.bytes = chain.bytes();
+        if seen.bytes != chain.bytes() {
+            seen.bytes = chain.bytes();
+            seen.contents = chain.contents().clone();
+        }
         if seen.broken.as_ref() != chain.broken() {
             seen.broken = chain.broken().cloned();
         }
@@ -74,7 +78,12 @@ impl<L, S, V> Drop for Turn<'_, L, S, V> {
 impl<L, S, V> Shared<L, S, V> {
     pub fn new(store: Store<L, S, V>) -> Self {
         let chain = store.log.chain();
-        let seen = Seen { broken: chain.broken().cloned(), bytes: chain.bytes(), earlier: chain.earlier().to_vec() };
+        let seen = Seen {
+            broken: chain.broken().cloned(),
+            bytes: chain.bytes(),
+            contents: chain.contents().clone(),
+            earlier: chain.earlier().to_vec(),
+        };
         Self {
             cache: store.cache.clone(),
             sense: chain.sense().clone(),
@@ -251,6 +260,10 @@ where
 
     fn log_bytes(&self) -> BoxFuture<'_, u64> {
         Box::pin(std::future::ready(self.seen().bytes))
+    }
+
+    fn log_contents(&self) -> BoxFuture<'_, Contents> {
+        Box::pin(std::future::ready(self.seen().contents.clone()))
     }
 
     fn earlier_names(&self) -> BoxFuture<'_, Vec<UserId>> {

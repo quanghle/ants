@@ -8,7 +8,7 @@ use super::*;
 use crate::cache::Cache;
 use crate::items::Values;
 use crate::log::tests::{KeySigner, Team};
-use crate::log::{AccountVerifier, Break, MemoryLog, RENAMED};
+use crate::log::{AccountVerifier, Break, Contents, MemoryLog, RENAMED};
 use crate::store::Store;
 use ants_test_support::user as ant;
 
@@ -116,6 +116,9 @@ async fn an_import_lands_under_the_same_sense_id_and_verifies_on_the_new_bus() {
     let anchor = b.log.read_after(&sense, 2, 1).await.unwrap()[0].event().unwrap();
     let anchor: Anchor = serde_json::from_value(anchor.data).unwrap();
     assert_eq!(anchor, Anchor { accounts: vec![a.account()], through: manifest.tip.clone().unwrap() });
+    let read = b.log.read_after(&sense, 0, 10).await.unwrap();
+    let named: Vec<bool> = read.iter().map(|m| m.event().unwrap().credentials.is_some()).collect();
+    assert_eq!(named, [true, false, true], "a JWT named by the first event, and by the anchor for this bus's");
 
     // A reader on the new bus, its cache built anew from the log, takes the imported events on the anchor's word.
     let mut store = b.store(&sense, "dev-a", &[]).await;
@@ -255,7 +258,10 @@ async fn only_an_anchor_signed_on_the_bus_for_the_events_imported_vouches_for_th
     let (index, reason) = broken(&store).unwrap();
     assert!(index == 1 && reason.contains("the signing credentials"), "{reason}");
     let anchor = |accounts: Vec<String>, through: Mark| json!(Anchor { accounts, through });
-    let position = Position { sequence, tip: tip.clone(), events: 2, bytes: 0, broken: None, ant: Some(ant("dev-a")) };
+    let (credentials, contents) = (None, Some(Contents::default()));
+    let named = Some(ant("dev-a"));
+    let position =
+        Position { sequence, tip: tip.clone(), events: 2, bytes: 0, broken: None, ant: named, credentials, contents };
     let mut forger =
         AntLog::new(&b.log, a.team.signer("dev-a"), b.team.verifier(), sense.clone(), ant("dev-a"), m1(), None)
             .unwrap();
@@ -280,6 +286,8 @@ async fn only_an_anchor_signed_on_the_bus_for_the_events_imported_vouches_for_th
         bytes: 0,
         broken: None,
         ant: Some(ant("dev-a")),
+        credentials: None,
+        contents: Some(Contents::default()),
     }));
     let other = Mark { index: 2, sha256: "0".repeat(64) };
     log.append(IMPORTED, anchor(vec![a.account()], other)).await.unwrap();

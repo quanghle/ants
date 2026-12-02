@@ -278,7 +278,7 @@ fn an_open_file_limit_below_what_the_ants_need_is_warned() {
 
 #[test]
 fn a_break_in_an_ant_s_sense_chain_fails_and_a_log_over_its_size_limit_warns() {
-    use ants_sense::log::{Break, ChainStatus, SIZE_LIMIT, write_status};
+    use ants_sense::log::{ANT_CALLS, Break, ChainStatus, Contents, SCHEDULER, SIZE_LIMIT, write_status};
 
     let dir = ants_test_support::scratch_dir("doctor-sense-chain").canonicalize().unwrap();
     let config = dir.join("config.toml");
@@ -297,14 +297,17 @@ fn a_break_in_an_ant_s_sense_chain_fails_and_a_log_over_its_size_limit_warns() {
         checked_at,
         events: 2,
         bytes: SIZE_LIMIT,
+        contents: Contents::default(),
         seen: None,
         broken: None,
         ant: None,
     };
     write_status(&dir.join("dev-a"), &status).unwrap();
     let broken = Break { index: 3, sequence: Some(7), reason: "not signed by dev-b's credentials".into() };
-    write_status(&dir.join("dev-b"), &ChainStatus { broken: Some(broken), bytes: SIZE_LIMIT + 1, ..status.clone() })
-        .unwrap();
+    let writers = [(SCHEDULER.to_owned(), SIZE_LIMIT / 4 * 3), (ANT_CALLS.to_owned(), SIZE_LIMIT / 5)];
+    let contents = Contents { credentials: SIZE_LIMIT / 50, writers: writers.into() };
+    let over = ChainStatus { broken: Some(broken), bytes: SIZE_LIMIT + 1, contents, ..status.clone() };
+    write_status(&dir.join("dev-b"), &over).unwrap();
 
     let checks = check_sense_logs(&loaded.ants);
     assert_eq!(
@@ -325,7 +328,8 @@ fn a_break_in_an_ant_s_sense_chain_fails_and_a_log_over_its_size_limit_warns() {
                 "ant dev-b sense size",
                 Status::Warn,
                 &*format!(
-                    "32.0 MiB (33554433 bytes) of sense data in sense identity {}, over the 32 MiB limit",
+                    "32.0 MiB (33554433 bytes) of sense data in 2 events of sense identity {}, over the 32 MiB \
+                     limit; largest parts: `sense:scheduler` 75%, the ant's tool calls 20%, other events 3%",
                     status.sense
                 )
             ),
@@ -333,6 +337,7 @@ fn a_break_in_an_ant_s_sense_chain_fails_and_a_log_over_its_size_limit_warns() {
         "nothing for an ant whose log was never read"
     );
     assert!(checks[3].fix[0].contains("`ants ant memories dev-b`"), "{}", checks[3]);
+    assert!(checks[3].fix[0].contains("drop the reminders and watchers no longer needed"), "{}", checks[3]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

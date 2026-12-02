@@ -252,12 +252,9 @@ pub async fn import<L: EventLog, S: Signer, V: Verifier>(
             ImportError::Refused(format!("appending to the log of sense identity {sense}: {e}; import again to go on"))
         })?;
     }
-    let tip = export.manifest.tip.clone().expect("a tip, as the log is not empty");
-    let bytes = lines.iter().map(|line| line.len() as u64).sum();
-    let events = lines.len() as u64;
-    let position = Position { sequence: last, tip: tip.clone(), events, bytes, broken: None, ant: verified.ant };
-    log.resume(Some(position));
-    let anchor = Anchor { accounts: export.manifest.accounts.clone(), through: tip };
+    let read = verified.read.expect("read, as the log is not empty");
+    let anchor = Anchor { accounts: export.manifest.accounts.clone(), through: read.tip.clone() };
+    log.resume(Some(Position { sequence: last, ..read }));
     log.append(IMPORTED, json!(anchor)).await?;
     Ok(Imported { appended: (lines.len() - held.len()) as u64, skills })
 }
@@ -266,8 +263,8 @@ pub async fn import<L: EventLog, S: Signer, V: Verifier>(
 struct Verified {
     /// The log's messages.
     lines: Vec<Vec<u8>>,
-    /// The name of the ant the log's last event is of.
-    ant: Option<UserId>,
+    /// How far they were read, as stored in the export; none for no messages.
+    read: Option<Position>,
     skills: Vec<(PathBuf, Vec<u8>)>,
 }
 
@@ -334,7 +331,7 @@ async fn verify(export: &SenseExport, chain: &Chain) -> Result<Verified, ImportE
     if checking.tip() != manifest.tip.as_ref() {
         return Err(invalid("its log does not end at the event the manifest tells".into()));
     }
-    Ok(Verified { lines, ant: checking.named().cloned(), skills })
+    Ok(Verified { lines, read: checking.position(), skills })
 }
 
 /// The path under [`SKILLS_DIR`] of the export's file at `path`; none when it lies elsewhere.

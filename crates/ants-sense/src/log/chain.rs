@@ -3,7 +3,7 @@
 use ants_proto::{SenseId, UserId};
 use serde::{Deserialize, Serialize};
 
-use super::{AccountVerifier, Event, NoRevocations, RENAMED, Stored, Verifier, VerifyError};
+use super::{AccountVerifier, Contents, Event, NoRevocations, RENAMED, Stored, Verifier, VerifyError};
 
 /// An event of a log, by its position and the SHA-256 of its message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,8 +57,9 @@ enum Lookahead {
     Off,
 }
 
-/// How far a [`Chain`] was read: the last message read, the events that verified, the bytes read and the first break,
-/// kept with what was built from them (the cache) to go on reading from there later ([`Chain::resume`]).
+/// How far a [`Chain`] was read: the last message read, the events that verified, the bytes read and what fills them,
+/// the first break and the credentials in force, kept with what was built from them (the cache) to go on reading from
+/// there later ([`Chain::resume`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
     /// The stream sequence of the last message read.
@@ -72,6 +73,20 @@ pub struct Position {
     /// The name of the ant whose events the log holds by then: of the last event that verified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ant: Option<UserId>,
+    /// The user JWT in force by then ([`Chain::credentials`]), which the next events that name none are signed with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<String>,
+    /// What fills the bytes read ([`Chain::contents`]); none in a position kept before positions counted it and held
+    /// the JWT in force, from which [`super::AntLog::resume`] reads the log again from its start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contents: Option<Contents>,
+}
+
+impl Position {
+    /// Whether the position tells all a reader needs to go on from it: the JWT in force and what fills the log.
+    pub fn whole(&self) -> bool {
+        self.contents.is_some()
+    }
 }
 
 /// The verified part of a sense identity's log, read in order ([`Chain::check`]): each message must be an event of the
@@ -87,6 +102,11 @@ pub struct Position {
 /// A log imported from another bus holds events its credentials there signed: an [`Anchor`] signed on this bus, after
 /// them, vouches for them. Their signatures verify against the anchor's accounts, as of when each event was made, and
 /// the last of them must be the one the anchor names.
+///
+/// An event names the JWT of the credentials whose key signed it only when it is not the one in force: named by the
+/// last event before naming one ([`Chain::credentials`]), whether that event verified or not, as a JWT vouches for
+/// itself. So a reader carries the JWT in force along the log, from its start or in the [`Position`] it resumes from,
+/// and a writer, which read the log to its end, names its own JWT when it differs.
 #[derive(Debug, Clone)]
 pub struct Chain {
     sense: SenseId,
@@ -100,6 +120,8 @@ pub struct Chain {
     broken: Option<Break>,
     events: u64,
     bytes: u64,
+    contents: Contents,
+    credentials: Option<String>,
     anchor: Option<Anchor>,
     lookahead: Lookahead,
 }
@@ -117,6 +139,8 @@ impl Chain {
             broken: None,
             events: 0,
             bytes: 0,
+            contents: Contents::default(),
+            credentials: None,
             anchor: None,
             lookahead: Lookahead::Ready,
         }
@@ -189,11 +213,23 @@ impl Chain {
         self.bytes
     }
 
+    /// What fills the bytes read ([`Chain::bytes`]).
+    pub fn contents(&self) -> &Contents {
+        &self.contents
+    }
+
+    /// The user JWT in force: named by the last event read naming one, whose key signs the events after that name
+    /// none; none before any, or on a server without authentication.
+    pub fn credentials(&self) -> Option<&str> {
+        self.credentials.as_deref()
+    }
+
     /// How far the chain was read; none before any message.
     pub fn position(&self) -> Option<Position> {
         let (sequence, tip) = self.tip.clone()?;
         let (events, bytes, broken, ant) = (self.events, self.bytes, self.broken.clone(), self.named.clone());
-        Some(Position { sequence, tip, events, bytes, broken, ant })
+        let (credentials, contents) = (self.credentials.clone(), Some(self.contents.clone()));
+        Some(Position { sequence, tip, events, bytes, broken, ant, credentials, contents })
     }
 
     /// Go on reading from `position`, as read before, or with none from the log's start, as if nothing was read. The
@@ -203,8 +239,9 @@ impl Chain {
         if self.lookahead == Lookahead::Done {
             self.lookahead = Lookahead::Ready;
         }
-        let Some(Position { sequence, tip, events, bytes, broken, ant }) = position else {
+        let Some(Position { sequence, tip, events, bytes, broken, ant, credentials, contents }) = position else {
             (self.tip, self.events, self.bytes, self.broken, self.named) = (None, 0, 0, None, None);
+            (self.credentials, self.contents) = (None, Contents::default());
             return;
         };
         if self.seen.as_ref().is_none_or(|seen| seen.index <= tip.index) {
@@ -212,6 +249,7 @@ impl Chain {
         }
         (self.tip, self.events, self.bytes, self.broken, self.named) =
             (Some((sequence, tip)), events, bytes, broken, ant);
+        (self.credentials, self.contents) = (credentials, contents.unwrap_or_default());
     }
 
     /// Go on checking with `anchor`, found ahead in the log after [`Verdict::Unanchored`]; with none, events not signed
@@ -238,12 +276,14 @@ impl Chain {
                 return Ok(Verdict::Broken);
             }
         };
+        let credentials = event.credentials.as_deref().or(self.credentials.as_deref());
         let problem = match self.problem(&event, &mark) {
             Some(problem) => Some(problem),
             None => match self.anchor.clone().filter(|anchor| event.index <= anchor.through.index) {
                 Some(anchor) => {
                     let through = &anchor.through;
-                    match AccountVerifier::new(anchor.accounts, NoRevocations).verify(&event, event.at).await {
+                    let verifier = AccountVerifier::new(anchor.accounts, NoRevocations);
+                    match verifier.verify(&event, credentials, event.at).await {
                         Err(e) => Some(format!("imported: {e}")),
                         Ok(()) if through.index == mark.index && through.sha256 != mark.sha256 => {
                             Some(format!("differs from event {} as imported", through.index))
@@ -251,7 +291,7 @@ impl Chain {
                         Ok(()) => None,
                     }
                 }
-                None => match verifier.verify(&event, stored.stored_at).await {
+                None => match verifier.verify(&event, credentials, stored.stored_at).await {
                     Ok(()) => None,
                     Err(VerifyError::Invalid(_)) if self.lookahead == Lookahead::Ready => {
                         return Ok(Verdict::Unanchored { index: mark.index });
@@ -263,6 +303,7 @@ impl Chain {
         };
         let expected = mark.index;
         let mark = Mark { index: event.index, ..mark };
+        self.moved_past(stored, &event);
         let verdict = match problem {
             Some(reason) => {
                 self.broken.get_or_insert(Break { index: expected, sequence: Some(stored.sequence), reason });
@@ -277,9 +318,17 @@ impl Chain {
                 Verdict::Verified(event)
             }
         };
-        self.bytes += stored.payload.len() as u64;
         self.tip = Some((stored.sequence, mark));
         Ok(verdict)
+    }
+
+    /// Count `stored`, holding `event`, among the bytes read, and take its JWT, if it names one, as in force.
+    fn moved_past(&mut self, stored: &Stored, event: &Event) {
+        self.bytes += stored.payload.len() as u64;
+        self.contents.count(stored.payload.len() as u64, event);
+        if let Some(credentials) = &event.credentials {
+            self.credentials = Some(credentials.clone());
+        }
     }
 
     /// What is wrong with `event`, stored as `mark` says, past its signature.
@@ -346,7 +395,7 @@ impl Chain {
     pub(super) fn appended(&mut self, stored: &Stored, event: &Event) {
         let mark = Mark { index: event.index, sha256: stored.sha256() };
         self.events += 1;
-        self.bytes += stored.payload.len() as u64;
+        self.moved_past(stored, event);
         if self.seen.as_ref().is_none_or(|seen| seen.index <= mark.index) {
             self.seen = Some(mark.clone());
         }

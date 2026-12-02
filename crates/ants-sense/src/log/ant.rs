@@ -37,6 +37,9 @@ pub struct AntLog<L, S, V> {
     home: Option<PathBuf>,
     /// The status last kept in the home.
     kept: Option<ChainStatus>,
+    /// A position resumed from that does not tell the JWT in force nor what fills the log ([`Position::whole`]): the
+    /// log is read again from its start up to it before reading on or appending ([`AntLog::recount`]).
+    uncounted: Option<Position>,
 }
 
 impl<L, S, V> AntLog<L, S, V> {
@@ -70,7 +73,7 @@ impl<L: EventLog, S: Signer, V: Verifier> AntLog<L, S, V> {
         };
         let seen = kept.as_ref().filter(|status| status.sense == sense).and_then(|status| status.seen.clone());
         let chain = Chain::new(sense, ant, seen);
-        Ok(Self { log, signer, verifier, machine, chain, home, kept })
+        Ok(Self { log, signer, verifier, machine, chain, home, kept, uncounted: None })
     }
 
     /// The log of an ant once named `earlier` too, whose events under those names it reads as its own
@@ -102,12 +105,18 @@ impl<L: EventLog, S: Signer, V: Verifier> AntLog<L, S, V> {
     /// or none at the log's end, where the status is kept. On failing, the events of the batch verified before are
     /// lost: [`AntLog::resume`] reads them again.
     pub async fn read_next(&mut self) -> Result<Option<Vec<Checked>>, LogError> {
+        self.recount().await?;
         let read = self.log.read_after(self.chain.sense(), self.chain.last_sequence(), READ_BATCH).await?;
         if read.is_empty() {
             self.chain.end();
             self.keep_status();
             return Ok(None);
         }
+        Ok(Some(self.check_all(read).await?))
+    }
+
+    /// Verify `read`, the messages after the last read, in order: the events that verified.
+    async fn check_all(&mut self, read: Vec<Stored>) -> Result<Vec<Checked>, LogError> {
         let mut checked = Vec::new();
         for stored in read {
             loop {
@@ -123,19 +132,51 @@ impl<L: EventLog, S: Signer, V: Verifier> AntLog<L, S, V> {
                 break;
             }
         }
-        Ok(Some(checked))
+        Ok(checked)
+    }
+
+    /// Read the log again from its start up to the position resumed from, when it did not tell the JWT in force nor
+    /// what fills the log ([`AntLog::uncounted`]), verifying each message as any read does but returning none, as what
+    /// was built from them has them already. On failing, the position stays to resume from, to read again later.
+    async fn recount(&mut self) -> Result<(), LogError> {
+        let Some(position) = self.uncounted.take() else { return Ok(()) };
+        self.chain.resume(None);
+        let recounted = async {
+            while self.chain.last_sequence() < position.sequence {
+                let read = self.log.read_after(self.chain.sense(), self.chain.last_sequence(), READ_BATCH).await?;
+                let read: Vec<Stored> =
+                    read.into_iter().filter(|stored| stored.sequence <= position.sequence).collect();
+                if read.is_empty() {
+                    let message = format!("the log ends before message {}, read before", position.sequence);
+                    return Err(LogError::integrity(message));
+                }
+                self.check_all(read).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = recounted {
+            self.chain.resume(Some(position.clone()));
+            self.uncounted = Some(position);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// The first [`Anchor`] past the last read, signed for the bus by the ant, that vouches for the event at `index`.
     async fn find_anchor(&self, index: u64) -> Result<Option<Anchor>, LogError> {
         let sense = self.chain.sense();
         let mut after = self.chain.last_sequence();
+        let mut credentials = self.chain.credentials().map(str::to_owned);
         loop {
             let read = self.log.read_after(sense, after, READ_BATCH).await?;
             let Some(last) = read.last() else { return Ok(None) };
             after = last.sequence;
             for stored in &read {
                 let Ok(event) = stored.event() else { continue };
+                if let Some(named) = &event.credentials {
+                    credentials = Some(named.clone());
+                }
                 if event.kind != IMPORTED || event.sense != *sense || !self.chain.knows(&event.ant) {
                     continue;
                 }
@@ -143,7 +184,7 @@ impl<L: EventLog, S: Signer, V: Verifier> AntLog<L, S, V> {
                 if anchor.through.index < index || anchor.through.index >= event.index {
                     continue;
                 }
-                match self.verifier.verify(&event, stored.stored_at).await {
+                match self.verifier.verify(&event, credentials.as_deref(), stored.stored_at).await {
                     Ok(()) => return Ok(Some(anchor)),
                     Err(VerifyError::Invalid(_)) => {}
                     Err(e @ VerifyError::Unavailable(_)) => return Err(verifying(e)),
@@ -167,12 +208,17 @@ impl<L: EventLog, S: Signer, V: Verifier> AntLog<L, S, V> {
         Ok(messages)
     }
 
-    /// Go on reading from `position`, as read before, or with none from the log's start ([`Chain::resume`]).
+    /// Go on reading from `position`, as read before, or with none from the log's start ([`Chain::resume`]). A position
+    /// that does not tell the JWT in force nor what fills the log ([`Position::whole`]), as one kept before positions
+    /// held them, is gone on from once the log is read again from its start up to it, as the next read or append does
+    /// first.
     pub fn resume(&mut self, position: Option<Position>) {
+        self.uncounted = position.clone().filter(|position| !position.whole());
         self.chain.resume(position);
     }
 
-    /// Append an event of `kind` holding `data`, after the last event of the log: on finding another writer appended
+    /// Append an event of `kind` holding `data`, after the last event of the log, naming the JWT of the signer's
+    /// credentials only when it is not the one in force ([`Chain::credentials`]): on finding another writer appended
     /// since the last read, read what it appended and try again. Returns the event as stored, with the time it was
     /// stored as this writer saw it, and those read on the way.
     pub async fn append(&mut self, kind: &str, data: Value) -> Result<(Checked, Vec<Checked>), LogError> {
@@ -191,6 +237,7 @@ impl<L: EventLog, S: Signer, V: Verifier> AntLog<L, S, V> {
     /// the log's events are of an earlier name of the ant, it appends the ant's rename ([`RENAMED`]) instead and returns
     /// that as read, for the caller to decide again.
     pub async fn try_append(&mut self, kind: &str, data: Value) -> Result<Result<Checked, Vec<Checked>>, LogError> {
+        self.recount().await?;
         if let Some(from) = self.chain.named().filter(|named| *named != self.chain.ant()) {
             let renamed = json!({ "from": from });
             return Ok(Err(match self.append_once(RENAMED, renamed).await? {
@@ -218,7 +265,9 @@ impl<L: EventLog, S: Signer, V: Verifier> AntLog<L, S, V> {
         if let Some(signature) =
             self.signer.sign(&event.signed()).map_err(|e| LogError::refused(format!("signing: {e}")))?
         {
-            (event.credentials, event.signature) = (Some(signature.credentials), Some(signature.signature));
+            let named = self.chain.credentials() != Some(signature.credentials.as_str());
+            event.credentials = named.then_some(signature.credentials);
+            event.signature = Some(signature.signature);
         }
         let payload = serde_json::to_vec(&event).map_err(|e| LogError::refused(e.to_string()))?;
         match self.log.append(self.chain.sense(), payload.clone(), self.chain.last_sequence()).await {

@@ -35,8 +35,14 @@ impl Signer for Unsigned {
 
 /// What checks that an event was signed by credentials of its ant.
 pub trait Verifier {
-    /// Check `event`, which the store stored at `stored_at`.
-    fn verify(&self, event: &Event, stored_at: DateTime<Utc>) -> impl Future<Output = Result<(), VerifyError>> + Send;
+    /// Check `event`, which the store stored at `stored_at`, signed by the key of `credentials`, the user JWT in force
+    /// at it: its own, or the one the events before last named ([`super::Chain::credentials`]).
+    fn verify(
+        &self,
+        event: &Event,
+        credentials: Option<&str>,
+        stored_at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<(), VerifyError>> + Send;
 }
 
 /// Why an event did not verify.
@@ -82,11 +88,16 @@ impl<R: Revocations> AccountVerifier<R> {
 }
 
 impl<R: Revocations + Sync> Verifier for AccountVerifier<R> {
-    async fn verify(&self, event: &Event, stored_at: DateTime<Utc>) -> Result<(), VerifyError> {
+    async fn verify(
+        &self,
+        event: &Event,
+        credentials: Option<&str>,
+        stored_at: DateTime<Utc>,
+    ) -> Result<(), VerifyError> {
         if self.accounts.is_empty() {
             return Ok(());
         }
-        let (Some(jwt), Some(signature)) = (&event.credentials, &event.signature) else {
+        let (Some(jwt), Some(signature)) = (credentials, &event.signature) else {
             return Err(VerifyError::Invalid("signed by no credentials of the ant".into()));
         };
         let at = u64::try_from(stored_at.timestamp()).unwrap_or_default();

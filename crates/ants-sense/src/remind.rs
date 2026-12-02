@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::brief::{self, Listing};
 use crate::items::{Item, ItemId, ItemValues, changed, readable, stamp};
+use crate::log::SCHEDULER;
 use crate::store::{Items, StoreError, Write, read_modify_write};
 use crate::{Answer, Sense};
 
@@ -49,7 +50,6 @@ pub const KIND: &str = "reminder";
 /// The most reminders active at once, watchers and commitments' included.
 pub const MAX_ACTIVE: usize = 50;
 pub const CONDITION_DAYS: i64 = 30;
-const SCHEDULER: &str = "sense:scheduler";
 /// The tool call listing the reminders, which the brief's sections of them end with when cut.
 const LIST: &str = "sense_remind action=list";
 

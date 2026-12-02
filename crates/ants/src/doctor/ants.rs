@@ -438,7 +438,7 @@ fn check_ant_checks(ant: &Ant) -> Option<Check> {
     Some(Check::warn(check, format!("{listed}, as checked at {checked}"), fix))
 }
 
-/// The bytes of the ant's sense log, warning over [`SIZE_LIMIT`].
+/// The bytes of the ant's sense log, warning over [`SIZE_LIMIT`] with what fills them.
 fn check_sense_size(ant: &Ant, status: &ChainStatus) -> Check {
     let check = format!("ant {} sense size", ant.name);
     let limit = SIZE_LIMIT >> 20;
@@ -446,12 +446,21 @@ fn check_sense_size(ant: &Ant, status: &ChainStatus) -> Check {
     if status.bytes <= SIZE_LIMIT {
         return Check::ok(check, format!("{size} of sense data, within the {limit} MiB limit"));
     }
-    let detail = format!("{size} of sense data in sense identity {}, over the {limit} MiB limit", status.sense);
+    let shares = match status.contents.shares(status.bytes) {
+        shares if shares.is_empty() => shares,
+        shares => format!("; largest parts: {shares}"),
+    };
+    let detail = format!(
+        "{size} of sense data in {} events of sense identity {}, over the {limit} MiB limit{shares}",
+        status.events, status.sense
+    );
+    let advice = match status.contents.advice() {
+        Some(advice) => format!(", and have it write less: {advice}"),
+        None => String::new(),
+    };
     let fix = format!(
-        "nothing trims a sense log, which keeps every change for good: see what the ant keeps writing with `ants ant \
-         memories {}`, and have it write less (superseding or voting on memories rather than remembering near \
-         duplicates, checkpointing only when its register changes); the {} stream grows with it in the hub's JetStream \
-         storage",
+        "nothing trims a sense log, which keeps every event for good: see what the ant keeps writing with `ants ant \
+         memories {}`{advice}; the {} stream grows with it in the hub's JetStream storage",
         ant.name,
         ants_proto::SENSE_STREAM
     );

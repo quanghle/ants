@@ -459,10 +459,33 @@ async fn a_broken_log_is_warned_of_first() {
 }
 
 #[tokio::test]
-async fn a_log_over_its_size_limit_is_warned_of() {
-    assert!(size_warning(SIZE_LIMIT).is_none());
-    let line = size_warning(SIZE_LIMIT + 1).unwrap().render();
-    assert!(line.starts_with("Warning: this ant's sense log holds 32.0 MiB (33554433 bytes), over the 32 MiB limit"));
+async fn a_log_over_its_size_limit_is_warned_of_with_what_fills_it() {
+    use crate::log::{ANT_CALLS, Contents, SCHEDULER};
+
+    assert!(size_warning(SIZE_LIMIT, &Contents::default()).is_none());
+    let line = size_warning(SIZE_LIMIT + 1, &Contents::default()).unwrap().render();
+    assert_eq!(
+        line,
+        "Warning: this ant's sense log holds 32.0 MiB (33554433 bytes), over the 32 MiB limit, and keeps every event \
+         for good. Its largest parts: other events 100%. `ants doctor` reports the size."
+    );
+    let tenth = SIZE_LIMIT / 10;
+    let writers = [(SCHEDULER.to_owned(), 7 * tenth), (ANT_CALLS.to_owned(), 2 * tenth), ("sense:dream".into(), 50)];
+    let scheduler = Contents { credentials: tenth, writers: writers.into() };
+    let line = size_warning(SIZE_LIMIT + 1, &scheduler).unwrap().render();
+    assert!(
+        line.contains(
+            "Its largest parts: `sense:scheduler` 70%, the ant's tool calls 20%, JWTs of the ant's credentials 10%. To \
+             write less, drop the reminders and watchers no longer needed (sense_remind action=drop)"
+        ),
+        "{line}"
+    );
+    let calls = Contents { credentials: 0, writers: [(ANT_CALLS.to_owned(), SIZE_LIMIT)].into() };
+    let line = size_warning(SIZE_LIMIT + 1, &calls).unwrap().render();
+    assert!(line.contains("the ant's tool calls 100%. To write less, supersede or vote on memories"), "{line}");
+    let jwts = Contents { credentials: SIZE_LIMIT, writers: Default::default() };
+    let line = size_warning(SIZE_LIMIT + 1, &jwts).unwrap().render();
+    assert!(line.contains("JWTs of the ant's credentials 100%. `ants doctor`"), "{line}");
 
     let (log, id) = (MemoryLog::default(), SenseId::new());
     let verifier = AccountVerifier::new(vec![], NoRevocations);

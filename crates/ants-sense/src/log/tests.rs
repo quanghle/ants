@@ -1,5 +1,6 @@
 //! Tests of the event log: chained and verified events, stale writers, rewritten or removed events, signing by the
-//! ant's unrevoked credentials, broken logs, the status kept, size, and renamed ants.
+//! ant's unrevoked credentials, each JWT named once where credentials change, broken logs, the status kept, size and
+//! what fills it, and renamed ants.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -29,13 +30,18 @@ impl Team {
     }
 
     pub(crate) fn signer(&self, name: &str) -> KeySigner {
+        self.signer_allowing(name, &[])
+    }
+
+    /// The credentials of `name`, allowed to publish to `subjects`, which make their JWT as long as a real ant's.
+    pub(crate) fn signer_allowing(&self, name: &str, subjects: &[String]) -> KeySigner {
         let key = KeyPair::new_user();
         let body = json!({
             "iss": self.account.public_key(),
             "sub": key.public_key(),
             "name": name,
             "iat": 1_700_000_000,
-            "nats": { "type": "user", "tags": [], "version": 2 },
+            "nats": { "type": "user", "tags": [], "version": 2, "pub": { "allow": subjects } },
         });
         KeySigner(jwt(&self.account, &body), key)
     }
@@ -46,6 +52,17 @@ impl Team {
 }
 
 pub(crate) struct KeySigner(String, KeyPair);
+
+impl KeySigner {
+    /// The same credentials, for another writer.
+    pub(crate) fn again(&self) -> Self {
+        Self(self.0.clone(), KeyPair::from_seed(&self.1.seed().unwrap()).unwrap())
+    }
+
+    pub(crate) fn jwt(&self) -> &str {
+        &self.0
+    }
+}
 
 impl Signer for KeySigner {
     fn sign(&self, bytes: &[u8]) -> Result<Option<Signature>, String> {
@@ -221,6 +238,176 @@ async fn only_the_ant_s_own_unrevoked_credentials_sign_its_events() {
     // Without accounts, on a server without authentication, every event holds.
     let mut open = ant_log(&log, Unsigned, AccountVerifier::new(vec![], NoRevocations), &sense, None);
     assert_eq!(open.catch_up().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_event_names_the_jwt_of_its_credentials_only_where_they_change() {
+    let (team, log, sense) = (Team::new(), MemoryLog::default(), SenseId::new());
+    let (first, renewed) = (team.signer("dev-a"), team.signer("dev-a"));
+    let (first_jwt, renewed_jwt) = (first.0.clone(), renewed.0.clone());
+    let mut writer = ant_log(&log, first, team.verifier(), &sense, None);
+    writer.append("note", json!(1)).await.unwrap();
+    writer.append("note", json!(2)).await.unwrap();
+    let mut early = ant_log(&log, Unsigned, team.verifier(), &sense, None);
+    early.catch_up().await.unwrap();
+    // As the cache keeps it.
+    let position: Position = serde_json::from_str(&serde_json::to_string(&early.chain().position()).unwrap()).unwrap();
+    assert_eq!(position.credentials.as_deref(), Some(first_jwt.as_str()));
+
+    writer.append("note", json!(3)).await.unwrap();
+    let mut renewed = ant_log(&log, renewed, team.verifier(), &sense, None);
+    renewed.append("note", json!(4)).await.unwrap();
+    renewed.append("note", json!(5)).await.unwrap();
+    writer.append("note", json!(6)).await.unwrap();
+    let named: Vec<Option<String>> =
+        log.read_after(&sense, 0, 10).await.unwrap().iter().map(|m| m.event().unwrap().credentials).collect();
+    let (first_jwt, renewed_jwt) = (Some(first_jwt), Some(renewed_jwt));
+    assert_eq!(named, [first_jwt.clone(), None, None, renewed_jwt, None, first_jwt.clone()]);
+
+    let mut reader = ant_log(&log, Unsigned, team.verifier(), &sense, None);
+    assert_eq!(reader.catch_up().await.unwrap().len(), 6);
+    assert_eq!((reader.chain().broken(), reader.chain().credentials()), (None, first_jwt.as_deref()));
+    let mut resumed = ant_log(&log, Unsigned, team.verifier(), &sense, None);
+    resumed.resume(Some(position.clone()));
+    assert_eq!(kinds(&resumed.catch_up().await.unwrap()), [(3, "note"), (4, "note"), (5, "note"), (6, "note")]);
+    assert_eq!(resumed.chain().broken(), None, "the position read from holds the JWT in force");
+    let mut unaware = ant_log(&log, Unsigned, team.verifier(), &sense, None);
+    unaware.resume(Some(Position { credentials: None, ..position }));
+    unaware.catch_up().await.unwrap();
+    let broken = unaware.chain().broken().unwrap();
+    assert_eq!(broken.index, 3);
+    assert!(broken.reason.contains("signed by no credentials"), "{}", broken.reason);
+}
+
+#[tokio::test]
+async fn an_event_naming_no_jwt_is_signed_by_the_key_of_the_one_in_force() {
+    let (team, log, sense) = (Team::new(), MemoryLog::default(), SenseId::new());
+    let signer = team.signer("dev-a");
+    let jwt = signer.0.clone();
+    ant_log(&log, signer, team.verifier(), &sense, None).append("note", json!(1)).await.unwrap();
+    // Another key, claiming the credentials in force, names no JWT.
+    let forger = KeySigner(jwt, KeyPair::new_user());
+    let (forged, _) = ant_log(&log, forger, team.verifier(), &sense, None).append("note", json!(2)).await.unwrap();
+    assert_eq!(forged.event.credentials, None);
+    let mut reader = ant_log(&log, Unsigned, team.verifier(), &sense, None);
+    assert_eq!(kinds(&reader.catch_up().await.unwrap()), [(1, "note")]);
+    let broken = reader.chain().broken().unwrap();
+    assert_eq!(broken.index, 2);
+    assert!(broken.reason.contains("the signing credentials"), "{}", broken.reason);
+
+    // A first event naming none has none in force.
+    let (log, signer) = (MemoryLog::default(), team.signer("dev-a"));
+    let mut writer = ant_log(&log, signer, team.verifier(), &sense, None);
+    let (mut first, _) = writer.append("note", json!(1)).await.unwrap();
+    first.event.credentials = None;
+    log.rewrite(first.stored.sequence, Some(serde_json::to_vec(&first.event).unwrap()));
+    let mut reader = ant_log(&log, Unsigned, team.verifier(), &sense, None);
+    reader.catch_up().await.unwrap();
+    let broken = reader.chain().broken().unwrap();
+    assert!(broken.index == 1 && broken.reason.contains("signed by no credentials"), "{}", broken.reason);
+}
+
+/// An ant's JWT as long as the colony's (15,756 to 18,985 bytes): its permissions name many subjects.
+fn real_size_signer(team: &Team) -> KeySigner {
+    let subjects: Vec<String> = (0..235).map(|n| format!("ants.thread.{n:04}.{}.>", "x".repeat(28))).collect();
+    team.signer_allowing("dev-a", &subjects)
+}
+
+/// A change of a reminder by sense's scheduler, about 400 bytes as on real ants.
+fn scheduler_change(n: u64) -> Value {
+    json!({
+        "id": "01JDQ7Z8M4K2P9X3V6B1N5T0RW",
+        "kind": "reminder",
+        "revision": n + 1,
+        "by": "sense:scheduler",
+        "before": {
+            "checked_at": "2026-11-30T10:00:00Z", "checks": n, "next_due": "2026-11-30T10:05:00Z",
+            "last_check": "unchanged: gh pr view 1234 --json state,mergedAt,reviewDecision"
+        },
+        "after": {
+            "checked_at": "2026-11-30T10:05:00Z", "checks": n + 1, "next_due": "2026-11-30T10:10:00Z",
+            "last_check": "unchanged: gh pr view 1234 --json state,mergedAt,reviewDecision"
+        },
+    })
+}
+
+#[tokio::test]
+async fn an_event_holds_its_change_and_not_the_jwt_s_kilobytes() {
+    const EVENTS: u64 = 100;
+    let (team, log, sense) = (Team::new(), MemoryLog::default(), SenseId::new());
+    let signer = real_size_signer(&team);
+    let jwt = signer.0.clone();
+    assert!((15_756..=18_985).contains(&jwt.len()), "a JWT of {} bytes", jwt.len());
+    let mut writer = ant_log(&log, signer, team.verifier(), &sense, None);
+    for n in 0..EVENTS {
+        writer.append(crate::items::ITEM_EVENT, scheduler_change(n)).await.unwrap();
+    }
+    let stored = log.read_after(&sense, 0, EVENTS as usize).await.unwrap();
+    let after: u64 = stored.iter().map(|m| m.payload.len() as u64).sum();
+    // Each event as it was when it named the JWT.
+    let before: u64 = stored
+        .iter()
+        .map(|m| {
+            let event = Event { credentials: Some(jwt.clone()), ..m.event().unwrap() };
+            serde_json::to_vec(&event).unwrap().len() as u64
+        })
+        .sum();
+    let change = canonical_len(&scheduler_change(EVENTS / 2));
+    let (before, after) = (before / EVENTS, after / EVENTS);
+    let unnamed = stored[1].payload.len();
+    eprintln!(
+        "bytes per event, of {EVENTS} with a change of {change} bytes and a JWT of {} bytes: {before} naming the JWT \
+         in each, {after} naming it once ({unnamed} for an event naming none)",
+        jwt.len()
+    );
+    assert!(before > jwt.len() as u64 && after < 1_000 && unnamed < 800, "{before} before, {after} after");
+
+    let mut reader = ant_log(&log, Unsigned, team.verifier(), &sense, None);
+    assert_eq!(reader.catch_up().await.unwrap().len(), EVENTS as usize);
+    let total = reader.chain().bytes();
+    let contents = reader.chain().contents();
+    assert_eq!(contents.credentials, jwt.len() as u64);
+    assert_eq!(contents.writers, [(SCHEDULER.to_owned(), total - jwt.len() as u64)].into());
+    assert_eq!(contents, writer.chain().contents(), "the writer counts as a reader does");
+}
+
+fn canonical_len(value: &Value) -> usize {
+    ants_proto::canonical_json(value).len()
+}
+
+#[tokio::test]
+async fn what_fills_a_log_is_counted_by_writer_and_kept() {
+    let (team, log, sense) = (Team::new(), MemoryLog::default(), SenseId::new());
+    let home = ants_test_support::scratch_dir("sense-contents");
+    let signer = team.signer("dev-a");
+    let jwt = signer.0.len() as u64;
+    let mut writer = ant_log(&log, signer, team.verifier(), &sense, Some(&home));
+    let change =
+        |by: &str| json!({ "id": "01JDQ7Z8M4K2P9X3V6B1N5T0RW", "kind": "note", "revision": 1, "by": by, "after": {} });
+    let (first, _) = writer.append(crate::items::ITEM_EVENT, change("thread-1")).await.unwrap();
+    let (batch, _) =
+        writer.append(crate::items::ITEMS_EVENT, json!({ "changes": [change("sense:dream")] })).await.unwrap();
+    let (scheduled, _) = writer.append(crate::items::ITEM_EVENT, change(SCHEDULER)).await.unwrap();
+    let (other, _) = writer.append("note", json!({ "by": "sense:dream" })).await.unwrap();
+    let len = |c: &Checked| c.stored.payload.len() as u64;
+    let expected = Contents {
+        credentials: jwt,
+        writers: [
+            (ANT_CALLS.to_owned(), len(&first) - jwt),
+            ("sense:dream".to_owned(), len(&batch)),
+            (SCHEDULER.to_owned(), len(&scheduled)),
+        ]
+        .into(),
+    };
+    assert_eq!(writer.chain().contents(), &expected);
+    assert_eq!(read_status(&home).unwrap().unwrap().contents, expected);
+    let total = writer.chain().bytes();
+    assert_eq!(total, len(&first) + len(&batch) + len(&scheduled) + len(&other));
+    let mut reader = ant_log(&log, Unsigned, team.verifier(), &sense, None);
+    reader.catch_up().await.unwrap();
+    assert_eq!(reader.chain().position().unwrap().contents, Some(expected), "kept with the position read");
+    status_written(&home).await;
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]

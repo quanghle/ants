@@ -1,11 +1,13 @@
 //! An event of a sense identity's log, and the message storing it.
 
-use ants_proto::{Machine, SenseId, UserId, canonical_json, verified_jwt};
+use ants_proto::{Machine, SenseId, UserId, canonical_json};
 use chrono::{DateTime, SecondsFormat, Utc};
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+
+use crate::items::{ITEM_EVENT, ITEMS_EVENT};
 
 /// The first line of what an event's signature signs ([`Event::signed`]), so that no signature over other bytes of the
 /// ant's key passes for an event's.
@@ -37,10 +39,13 @@ pub struct Event {
     pub kind: String,
     #[serde(default)]
     pub data: Value,
-    /// The user JWT of the ant's credentials whose key signed the event; none on a server without authentication.
+    /// The user JWT of the ant's credentials whose key signed the event, when it is not the JWT in force at the event
+    /// before: named by the last event before naming one ([`super::Chain::credentials`]). So the log names a JWT at its
+    /// first event and at each change of credentials, and the events after are signed by its key until the next. None
+    /// as well on a server without authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<String>,
-    /// The signature of [`Event::signed`] by the key of `credentials`, base64url without padding.
+    /// The signature of [`Event::signed`] by the key of the credentials in force, base64url without padding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
 }
@@ -70,9 +75,15 @@ impl Event {
         .into_bytes()
     }
 
-    /// The public key (`U...`) of the credentials that signed, as their JWT says before anything checks it.
-    pub fn signing_key(&self) -> Option<String> {
-        verified_jwt(self.credentials.as_deref()?).ok().map(|(claims, _)| claims.sub)
+    /// Who the event was written for, as its data tells: the `by` of the item change it holds, or of the first of the
+    /// changes it holds ([`crate::items::Change::by`]), such as `sense:scheduler` or a thread; none for other events.
+    pub fn by(&self) -> Option<&str> {
+        let change = match self.kind.as_str() {
+            ITEM_EVENT => &self.data,
+            ITEMS_EVENT => self.data.get("changes")?.get(0)?,
+            _ => return None,
+        };
+        change.get("by")?.as_str()
     }
 }
 
