@@ -25,6 +25,7 @@ use crate::limits::overflow::ContextOverflow;
 use crate::limits::ratelimit::Limited;
 use crate::monitoring::status::{self, Status};
 use crate::sync::MutexExt as _;
+use crate::tasks::attempts::Event;
 use crate::worktrees::{Branch, WorktreeFailed};
 
 use super::control::{Cancel, Why};
@@ -155,7 +156,7 @@ impl Inbox<'_> {
                 let published = self.acking(msg, publisher.publish(worktrees, branch, policy)).await;
                 published.map(|(notice, url)| {
                     if let Some(url) = url {
-                        self.attempts.send(crate::tasks::attempts::Event::Published { thread: thread.clone(), url });
+                        self.attempts.send(Event::Published { thread: thread.clone(), url });
                     }
                     notice
                 })
@@ -231,8 +232,7 @@ impl Inbox<'_> {
         }
 
         tracing::info!(%thread, from = %envelope.from, cut_off, own, "prompting");
-        self.attempts
-            .send(crate::tasks::attempts::Event::Prompted { thread: thread.clone(), from: envelope.from.clone() });
+        self.attempts.send(Event::Prompted { thread: thread.clone(), from: envelope.from.clone() });
         status::state(self.client, self.ant, thread, State::Working);
 
         // A message joining a running prompt takes over the turn of the message it started with.
@@ -289,8 +289,7 @@ impl Inbox<'_> {
         let unanswered = unanswered(completed, asked, own, self.unowned_wake(incoming));
         self.note_end(thread, &measured, end_of(cancelled_by.as_ref(), &limit, &unanswered), reply.rebuilt).await;
         let end = turn_end(cancelled_by.as_ref(), limit.as_ref());
-        let background = reply.background.clone();
-        self.attempts.send(crate::tasks::attempts::Event::TurnEnded { thread: thread.clone(), end, background });
+        self.attempts.send(Event::TurnEnded { thread: thread.clone(), end, background: reply.background.clone() });
         let limit_notice =
             limit.as_ref().map(|l| format!("[ants] {l}{}", if cut { "; the prompt was cancelled." } else { "." }));
         let [branch_notice, publish_notice] =
@@ -485,7 +484,7 @@ impl Inbox<'_> {
         }
         // Not even a new session holds the prompt: no further attempt can, so the owner decides.
         if e.is::<ContextOverflow>() {
-            self.attempts.send(crate::tasks::attempts::Event::Gone { thread: envelope.thread_id.clone() });
+            self.attempts.send(Event::Gone { thread: envelope.thread_id.clone() });
             self.escalate(incoming, &e.to_string(), EscalationReason::ContextWindow, seq, None).await?;
             bus::double_ack(self.client, msg).await?;
             self.marks.attempts.forget(seq).await;
