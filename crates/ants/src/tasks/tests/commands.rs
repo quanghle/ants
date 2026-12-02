@@ -188,6 +188,7 @@ async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
     assert!(run_board(&as_ant, "show sq").await.unwrap().starts_with("board sq: Solid squid"));
     let refused = run_task(&as_ant, &format!("close {ship} --reason mine")).await.unwrap_err();
     assert!(refused.starts_with("changing tasks with `ants task` needs a human's credentials"), "{refused}");
+    assert!(refused.contains("MCP tools `task`, `task_wait`, `task_done` and `task_release`"), "{refused}");
     let refused = run_board(&as_ant, "set sq --title Mine").await.unwrap_err();
     assert!(refused.starts_with("writing a board needs a human's credentials"), "{refused}");
     signer.abort();

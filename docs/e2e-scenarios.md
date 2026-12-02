@@ -12,7 +12,7 @@ Manual or scripted end-to-end scenarios for a three-container bus under
   [L housekeeping](#l-looking-after-threads-and-channels) ·
   [S steering, queue, cancel](#s-steering-queueing-cancelling-and-withdrawing) · [T tool approvals](#t-tool-approvals) ·
   [E escalations](#e-escalations) ·
-  [O admin orders](#o-admin-orders-from-the-client) · [G teams](#g-teams) · [R resilience](#r-restarts-outages-and-store-and-forward) ·
+  [O admin orders](#o-admin-orders-from-the-client) · [G teams](#g-teams) · [W work on boards](#w-work-on-boards) · [R resilience](#r-restarts-outages-and-store-and-forward) ·
   [H harness holds and limits](#h-harness-holds-limits-and-redaction) · [U `ants chat`](#u-ants-chat-on-the-client) ·
   [X sense and trails](#x-sense-and-trails) · [K credentials](#k-credentials-and-sealing) ·
   [D dreams and sage reviews](#d-dreams-and-sage-reviews)
@@ -178,7 +178,7 @@ about 35 minutes, not one per scenario.
 
 `run -j N` (or `ANTS_E2E_JOBS`) runs the preflight first, then the scenarios that only read the fixture N at a time,
 each on threads of its own, then one by one those that change what the others rely on: B2–B5, R1–R6, H1–H3, O1–O3, O6, O7,
-S4, T4, U4, U5, U7, U8, X1, X4, X6, X7, K1, E2, E3, E6 and G1–G6 (a node, an uplink, an ant's settings, pause or team, the client's leaf credentials, all
+S4, T4, U4, U5, U7, U8, X1, X4, X6, X7, K1, E2, E3, E6, G1–G6 and W1–W6 (a node, an uplink, an ant's settings, pause or team, a board, the client's leaf credentials, all
 of an ant's harnesses). The fixture's
 ants take 3 harnesses each (`gate-ant` 2), so a few scenarios can prompt one ant at once. Running several at once
 spends the token's rate limit faster.
@@ -215,7 +215,7 @@ uplink() {  # uplink leaf|client down|up: point the node's leaf at a dead addres
   of prose. A scenario passes when every line under **Expect** holds; where a model's wording may vary, the
   expectation names what is stored (`ants thread show`, `ants thread search`), not the wording.
 - **Priority:** P0 must pass before a release, P1 should, P2 is worth a look. **Prompts:** the model turns a scenario
-  spends, to budget a run; a full run of P0 and P1 spends about 121.
+  spends, to budget a run; a full run of P0 and P1 spends about 135.
 - Scenarios run one after the other, in the order given within a group; a group leaves the fixture as it found it.
   `ants thread show last` and `ants ask --thread last` name the latest thread of the human asking.
 - Wait bounds: `--timeout 3m` on every `--wait`; `live` in the colony within 30 s of a start; an admin order's outcome
@@ -1169,6 +1169,117 @@ holding `TEAMESC-node=hub`; no escalation goes to alice or to `leaf-ant` itself,
 lists the thread. `alice ant set leaf-ant 'escalate_to=["eng-$t"]'` sends the same escalation to `hub-ant`, the team
 standing for its lead (P2).
 
+## W. Work on boards
+
+The daemons start the tasks of a board by themselves, watch what each waits on and hold the ant to the turn-end rule
+([tasks.md](tasks.md)). Each scenario builds the teams of [G](#g-teams) and a board `w$t` of team `eng-$t`, owned by
+alice, and at its end, also when it fails, closes the board's open tasks, pauses the board (no command deletes one)
+and deletes the teams; so the group runs alone under `-j`. `hub-ant` and `leaf-ant` both name the capability `e2e`;
+`gate-ant` names none and pulls nothing. A task's title sends the ant to its body, which the wake leaves out:
+
+```sh
+t=$(tok)
+alice team create crew-$t --lead leaf-ant --member gate-ant --description "E2E crew $t"
+alice team create eng-$t --lead hub-ant --member crew-$t --description "E2E eng $t"
+alice board create w$t --title "E2E board $t" --team eng-$t
+# undo: alice task close ID --reason "end of the e2e scenario" for each open task; alice board pause w$t; delete the teams
+```
+
+The ants' credentials must be issued after the bus holds the task board: older ones lack the rights to ask the keeper,
+whose answer never comes. The scripted scenarios skip, saying so, when `ants doctor` on the hub or the leaf reports
+that task changes fail; `scripts/e2e.sh reset` issues them again.
+
+### W1 · An assignment starts with no message and ends declared (P0, 2 prompts)
+
+```sh
+id=$(alice task create "E2E W1-$t: read the body with the task tool (show) and do exactly what it says" --board w$t --assign ant:hub-ant \
+  --body "This is an end-to-end test of ants. Reply with exactly W1-$t, then close this task with task_done, reason W1-$t." | awk '$1 == "created" { print $2 }')
+alice task show $id; alice thread show THREAD        # THREAD: the attempt's thread, from task show --json
+```
+
+**Expect** within 60 s of the creation the task leaves `open` (the assignee's daemon starts it, nobody sending a
+message), its attempt `hub-ant`'s; then `done` with a reason holding `W1-$t` and the attempt ended `done`. The attempt's
+thread opens with `[wake from ants]` saying `Task ID is assigned to this ant and ready: an attempt starts now.` and
+holds no message of alice's.
+
+### W2 · A turn ending undeclared is prompted once more, then stalls and reaches the lead (P1, 2 prompts)
+
+The instruction is in the title, as reading the body would take a tool:
+
+```sh
+id=$(alice task create "E2E test of the turn-end rule: in every turn on this task reply with exactly W2-$t and call no tool, even when asked to declare" \
+  --board w$t --assign ant:leaf-ant | awk '$1 == "created" { print $2 }')
+alice task history $id; alice board show w$t; alice thread show digest-hub-ant
+```
+
+**Expect** after the first turn one note `[ants] prompted once more for a declaration`, and the thread's next wake
+saying the turn ended with nothing declared; after the second turn the task `stalled`, its reason ending `after one more
+prompt for a declaration`, its attempt ended `stalled`, `misses` 1, and no second reminder. `board show w$t` lists it,
+and within the lead's next clock tick (a minute) `hub-ant`'s digest on `digest-hub-ant` names it. A small model may
+declare anyway after the reminder: the scenario then notes the state it closed in rather than failing.
+
+### W3 · A background command killed fires the task's wait; its harness stopped fails it (P1, 4 prompts)
+
+```sh
+body="This is an end-to-end test of ants. Run the shell command 'sleep 600' in the background, not in the foreground, then end the turn at once without calling task_done, task_wait or task_release. When a later prompt says the command ended or was stopped, close this task with task_done, reason W3-$t."
+id=$(alice task create "E2E W3-$t: read the body …" --board w$t --assign ant:leaf-ant --body "$body" | awk '$1 == "created" { print $2 }')
+alice task show $id --json | jq .task.wait            # kind command, on "… (pid N)"
+leaf kill N
+# then the same with a second task, W3B-$t, stopping the harness instead of the command:
+alice ant restart leaf-ant
+```
+
+**Expect** the turn ends with the command running and nothing declared, and the daemon parks the task `waiting` on a
+`command` wait whose `on` names the pid. Killing it fires the wait (`wait_fired`) and the ant is woken on the task's
+thread, closing it `done` with `W3-$t`. With the harness restarted instead, the wait ends `cannot_fire` and the wake
+says the harness `was stopped while they ran`; the ant then closes the task. Bug ants-dedmy: the stop can fire the
+wait as an ordinary exit, the command killed with it: the script reports `KNOWN ants-dedmy` with the outcome seen and
+goes on, rather than passing it as `cannot_fire`.
+
+### W4 · A lost attempt is started again on its thread (P1, 2 to 3 prompts)
+
+```sh
+id=$(alice task create "E2E W4-$t: read the body …" --board w$t --assign ant:leaf-ant \
+  --body "This is an end-to-end test of ants, which needs a turn that takes a while. Run the shell command 'sleep 60' in the foreground, then close this task with task_done, reason W4-$t." | awk '$1 == "created" { print $2 }')
+# 15 s into the turn:
+container kill ants-e2e-leaf; container start ants-e2e-leaf
+alice task history $id
+```
+
+**Expect** the daemon starting again ends the attempt its predecessor held as lost (`attempt_lost`) once that run's
+colony entry lapses, about two minutes, and starts the task again: every `attempt_started` names the same thread,
+`misses` is at least 1, and the task closes `done` with `W4-$t`. A lost session (a context window outgrown) restarts
+the same way, on the same thread with the session rebuilt; producing one on demand is left out.
+
+### W5 · Two daemons pull one pool task; one attempt starts (P1, 1 prompt)
+
+```sh
+id=$(alice task create "E2E W5-$t: read the body …" --board w$t --area e2e \
+  --body "This is an end-to-end test of ants. Reply with exactly W5-$t, then close this task with task_done, reason W5-$t." | awk '$1 == "created" { print $2 }')
+alice task history $id
+```
+
+**Expect** the hub's and the leaf's daemons both see the unassigned task of area `e2e` in their ants' team's pool; the
+keeper takes the first `attempt_started` and refuses the other, and the winner (`hub-ant` or `leaf-ant`) closes it
+`done`. The log holds exactly one
+`attempt_started`, also 20 s after the close.
+
+### W6 · A held ant is started on nothing; its pool tasks go to others (P1, 2 prompts)
+
+```sh
+alice ant pause leaf-ant
+alice task create "E2E W6-$t: read the body …" --board w$t --assign ant:leaf-ant --body "… reason W6-$t."
+alice task create "E2E W6P-$t: read the body …" --board w$t --area e2e --body "… reason W6P-$t."
+alice task show ID; alice ant resume leaf-ant
+# undo: alice ant resume leaf-ant
+```
+
+**Expect** while `leaf-ant` is paused the pool task is pulled by `hub-ant` and closes `done`, and the task assigned to
+`leaf-ant` stays `open` with no `attempt_started`. Resumed, `leaf-ant` starts it within two minutes and closes it
+`done`. The other holds (signed out, a provider limit, the start breaker, `dispatch = false`, a paused board) are
+covered by the daemon's tests: signed out and limits as H1 and H2 produce them, the rest need a machine's
+`config.toml`.
+
 ## R. Restarts, outages and store and forward
 
 ### R1 · The leaf container restarts; threads carry on (P0, 2 prompts)
@@ -1666,6 +1777,7 @@ alice thread search --to ghost-$t --since 2h
 | Escalations to the owner and up `escalate_to` chains, chain approvals, turn budgets, `handoff` | E1–E6 |
 | Admin orders (pause, set, restart, memories, MCP, add, retire), admin role | O1–O7, U7 |
 | Teams: messages to a team, leads set, cleared and taken from above, a retired lead, names kept apart, channel mentions, escalations up the leads | G1–G6 |
+| Tasks on boards: starts with no message, the turn-end rule and stalls, waits on background commands, lost attempts resumed, pool pulls, held ants | W1–W6 |
 | Daemon restart, crash redelivery, at-least-once without duplicates | R1, R2, R6 |
 | Leaf uplink outages, store and forward (worker and client outboxes), hub restart | R3, R4, R5, U8 |
 | Signed-out hold, prompt limits, dead letters, redaction | H1, H2, H3, H4 |
@@ -1685,6 +1797,8 @@ produced on demand:
 - Service units (`scripts/install-units.sh`, launchd and systemd): no service manager runs in the containers, so B1
   and B2 start what setup and the README print by hand; `ants update`.
 - Personal assistants: the grant, `*_for_human` tools, held decisions and orders, assistant-first escalations.
+- Task waits on pull requests, CI runs and reviews (no forge in the fixture: the GitHub stub answers sign-in alone),
+  task clocks past their thresholds (30 minutes at least), a webhook's task in triage ([W](#w-work-on-boards)).
 - Webhook ingress, push notification sinks, quiet hours, approve and reject links; schedules.
 - `wss://`/`tls://` hubs behind a reverse proxy, the HTTPS bridge, Dev Tunnels.
 - Provider rate limits and exhausted quotas, fallbacks, context-window rebuilds, spending caps and their warnings.

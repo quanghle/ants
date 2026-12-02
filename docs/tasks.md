@@ -1,0 +1,282 @@
+# Tasks and boards
+
+A board holds the tasks of one project. Each task is assigned to an ant, a team, a human or no one, and the daemons
+start the ants' tasks by themselves, with no model and no message from anyone: as a task becomes due to an ant, its
+daemon starts an attempt and wakes the ant on the task's thread. Every turn on that thread ends by declaring where the
+task stands; a task waiting on something is watched by the daemon, which wakes the ant again once it happens. Nothing
+is claimed, renewed or polled by a model: ants holds the state of the work, the model does the work, and whoever must
+act next is told.
+
+This document says what a task is, where it stands, how it starts, what a turn on it must do, what it can wait on,
+how reviews, rulings and stalls reach someone, and the guards. The wire, the stores and the rights are in
+[architecture.md](architecture.md#tasks) and [auth.md](auth.md#wire-acls-and-verification-invariants), every command
+in [cli.md](cli.md#commands) (`ants task`, `ants board`), every setting in [config.md](config.md#starting-tasks). How
+an ant works its tasks, and how a lead triages, is the skill
+[contrib/skills/ants-tasks/SKILL.md](../contrib/skills/ants-tasks/SKILL.md), which stands in a project's
+`AGENTS.md` for tracker, lease and pull request watching rules.
+
+- [The model](#the-model) · [States](#states) · [Who may change what](#who-may-change-what) ·
+  [Starting tasks](#starting-tasks) · [The turn-end rule](#the-turn-end-rule) · [Attempts](#attempts) ·
+  [Waits](#waits) · [Reviews and rulings](#reviews-and-rulings) · [Clocks, stalls and the lead's
+  digest](#clocks-stalls-and-the-leads-digest) · [Tasks for a person](#tasks-for-a-person) · [Guards](#guards) ·
+  [Where it shows](#where-it-shows) · [Limits](#limits)
+
+## The model
+
+- **Board** (`ants board create PREFIX --title TEXT --team TEAM`): the tasks of one project under a prefix (`sq`),
+  belonging to a team whose lead triages it and answering to a human owner. It may carry a review policy and be paused.
+  Humans create and change boards.
+- **Task:** an id under the board's prefix (`sq-1rm`), with up to three levels of dotted children (`sq-1rm.2`), a
+  title, a body, an acceptance (what must hold for it to be done), a kind (`task`, `bug`, `review`, `decision`,
+  `epic`), a priority from 0 (most urgent) to 4, an area (the kind of work, matched against ants' capabilities), an
+  assignee, dependencies and links (a branch, a pull request, an issue elsewhere).
+- **Dependencies:** `blocks` and `parent_child` (a dotted parent counts as one) gate readiness; `discovered_from` and
+  `related` only inform. A change that would make a task wait on itself is refused, naming the cycle.
+- **Ready:** a task is ready when it is open (or deferred to a time that came), no blocker is open or missing, no child
+  is open, it is not in triage and not stalled. A closed blocker, done or failed, blocks nothing. Ready tasks come by
+  priority, then age, then id, the same for every reader; `ants task why ID` (or the tool's `why`) names every reason
+  one is not ready.
+- **The log:** every change of a task is an event in its log on the hub (KV `ants_tasks`), kept without expiry; a task
+  is the fold of its events, so `ants task history ID` shows how it got where it is. No one writes the log directly:
+  each change is asked of the task keeper in `ants signer`, which checks who asks, the dependencies, the state and the
+  attempt before storing it. On an open server, without credentials, each daemon and CLI keeps the log itself through
+  the same checks.
+- **The queue** (KV `ants_task_queue`): what is due to each ant and team and what each ant holds, derived from the log
+  alone by the keeper. A daemon reads its ant's entries and nothing else, so a restart, a lost wake or a dead letter
+  loses no task.
+
+## States
+
+| State | Meaning | Who acts next | What ends it |
+|---|---|---|---|
+| `open` | No attempt is live. Ready or not, as [the model](#the-model) says | The daemon of the assignee, or of a pool's ant, once ready | An attempt starts; a human or lead closes, defers or assigns it |
+| `active` | An attempt is live and working on it | The ant, on the task's thread | The turn's declaration, or the daemon at the turn's end |
+| `waiting` | The live attempt is parked on a wait | The ant's daemon, watching the wait | The wait fires, reaches its deadline or can no longer fire; the task is the ant's again |
+| `stalled` | Nothing moves it: the clock ran out, the ant declared nothing twice, a cap cut the turn, or three attempts missed | The board's lead, then up the team forest, then the owner | The lead or a human assigns or reopens it |
+| `deferred` | Left until a time | No one | The time comes (it is ready again), or `ants task undefer` |
+| `done` / `failed` | Closed, with a reason | No one | `ants task reopen` |
+
+The queue says the same from the holder's side: an entry is `ready` (due to the ant or human assigned), `pool` (due to
+the ants of a team), `wait_fired` (due again to the attempt's ant), `running` or `parked` (held by the attempt's ant).
+
+## Who may change what
+
+- **A human** changes any task, and alone creates, changes, pauses and resumes boards.
+- **The lead** of a board's team, or of a team above it, changes any task of the board: assigning it to anyone (an
+  ant, a team, a human or the pool), taking it out of triage or out of `stalled`.
+- **An ant** changes its own tasks (assigned to it or created by it), creates tasks unassigned, for itself or as a
+  request to another ant, and children only under a task of its own; it assigns to no team or human. The ant a request
+  is assigned to may release it, with a reason, to the requester's lead (for a human's request, back to the pool).
+- **Attempts** are the daemon's: only the attempt's ant starts and changes it (its branch, its waits); a lead may also
+  end it as lost.
+- **A decision** assigned to an ant or a human is closed only by that assignee or a human.
+- **A webhook** naming a board only creates tasks there, always of untrusted origin
+  ([webhooks.md](webhooks.md#tasks-on-a-board)).
+
+Refusals come back as sentences saying what to do (`not_allowed` naming the rule, `cycle` naming the path,
+`board_paused`, `stale` for a change under an attempt that ended).
+
+## Starting tasks
+
+Each ant's daemon follows the queue's keys of its ant and of the teams it is under, as a signal only, and on each
+change reads them again. It starts an attempt when a slot is free and something is due:
+
+1. **A fired wait** first, taking a harness beside the task being built, within `max_harnesses`.
+2. **A review** assigned to the ant, likewise beside it.
+3. **A new task**, while fewer than `max_building` attempts (default 1) are `running` and fewer than
+   `max_parked_on_review` (default 3) are parked on reviews: the entry due first, `ready` for the ant, or `pool` of one
+   of its teams whose area one of its `capabilities` names (trimmed, ASCII case ignored). A pool task with no area is
+   pulled by no one; the lead's digest names it while members are idle.
+
+A parked task frees its slot. Of two daemons pulling one pool task, the keeper takes the first `attempt_started` and
+refuses the other, whose daemon takes its next entry. Nothing starts for an ant that is paused, signed out, waiting
+out a provider limit, failing to start its harness, or set `dispatch = false`, nor on a paused board; its pool tasks
+stay open to the other ants, and what is due to it starts once the hold ends (the daemon looks again every minute
+while something waits on a hold).
+
+The start is a wake from `ants` ([wake requests](architecture.md#wake-requests)) on the task's thread for the ant, a
+new thread on its first attempt, with a fresh turn budget, counted in the ant's hourly wake cap. It says why the task
+is due, gives its id, priority and title, the branch an earlier attempt left and whether that branch holds commits its
+remote lacks, and the turn-end rule. The `task` tool's `show` gives the body and acceptance. The first prompt of every
+session of an ant with something in its queue also carries the work note: the task in hand on the thread, up to 8 more
+of what the ant holds or has due, and the turn-end rule.
+
+## The turn-end rule
+
+A turn on a thread holding a live attempt ends by declaring where the task stands, with one of three tools:
+
+- **`task_done`**: done, or failed (`resolution: failed`), with the reason: what was done and where.
+- **`task_wait`**: parked on something named, until a deadline ([Waits](#waits)). The slot is free meanwhile.
+- **`task_release`**: this ant cannot or should not finish it, with the reason. A request goes back to the
+  requester's lead, anything else to the board's pool, unless `to` names someone the ant may choose.
+
+Each acts on the task whose attempt works on the calling thread, or on another the ant holds when `task` names it.
+A turn ending otherwise is decided by the daemon:
+
+- **Background commands still running** (a build, a test run started in the background): the daemon parks the task on
+  them itself, a wait of kind `command`, and wakes the ant once they end.
+- **Nothing running:** the daemon prompts the ant once more on the thread, noting it in the task's log, so the one
+  reminder outlasts a restart; a second such turn marks the task `stalled`, which the board's lead hears in its next
+  digest.
+- **Cut by a turn, token or spend cap:** stalled at once (`the turn was cut: …`).
+- **Steered or cancelled:** nothing; the next turn's end decides.
+
+A turn on a task whose wait is armed needs no declaration: the task stays parked.
+
+## Attempts
+
+An attempt is the daemon's record of an ant's work on a task, stored at its start and its end. Its fence is the
+stream sequence of its start; every change made under it names that fence, and the keeper refuses a change naming an
+attempt no longer live, so a lost attempt's late writes change nothing (the tools say "the attempt … has ended
+meanwhile; nothing to retry").
+
+- **Live** while the daemon that started it is live and holds its prompt, a background command of its session, or an
+  armed wait for it.
+- **Lost** when its daemon or its session is gone: a message dead-lettered, a session past its context window, or, as
+  a daemon starts, a running attempt it holds whose daemon was gone. The task returns to `open` with its assignee kept,
+  and the dispatcher starts it again on the same thread. An attempt parked on background commands has its wait failed
+  instead (`cannot_fire`), the ant woken saying so; one parked on anything else keeps its wait.
+- **Misses:** attempts ending lost or stalled count; the third stalls the task.
+- **One thread per assignee:** every attempt, wake and wait of the task for that ant goes to its thread, with its
+  session and worktree.
+- **Branches:** with worktrees on, before each end the daemon makes and before each declaration, the attempt records
+  its branch and whether it holds commits on no ref of the default remote. `ants task show` shows it, `ants board show`
+  marks a branch not pushed, and the next attempt's wake names it.
+
+## Waits
+
+`task_wait` names a `kind`, what it waits `on` and a `deadline` (a duration from now or an RFC 3339 time, else the
+default of the `[waits]` table, [config.md](config.md#waits)). The ant's daemon watches every wait with its condition
+checker, the one sense's reminders use, in one loop per ant with no model. Each wait ends one way:
+
+- `fired`: what it waited on happened.
+- `deadline`: its deadline passed first.
+- `cannot_fire`: what it names can never happen. This wakes the ant at once.
+- `answered`: the person waited on wrote on the thread. That message is the ant's next prompt, with no wake.
+
+| Kind | `on` | Default deadline | Fires |
+|---|---|---|---|
+| `task` | a task's id | 3 d | as the task closes, done or failed; `cannot_fire` for a task the log lacks or the waiting task itself |
+| `pull_request` | a GitHub (`…/pull/N`) or Forgejo (`…/pulls/N`) URL; none for the task's own | 3 d | as what blocks it changes, and as it merges or closes, through the saved trail `pr-blocked` ([ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md)) every 5 min (30 min once unchanged ten times) |
+| `ci_run` | a GitHub Actions run's URL | 2 h | as the run completes, checked with `gh run view`; any other CI is `cannot_fire` |
+| `command` | set by the daemon at a turn's end | `prompt_timeout`, else 24 h | as the commands exit, with their exit status where the harness reports it (`claude`, `codex`) |
+| `person` | an ant's or human's name | 1 d | `answered` as the person writes on the thread; `fired` as a task assigned to the person among the task's blockers or children closes |
+| `time` | none | needs one | at its deadline |
+| `review` | the head commit under review, optional | 3 d (`task`'s) | once every review of the round is closed, or one is closed failed ([Reviews](#reviews-and-rulings)) |
+
+Each firing wakes the ant on the attempt's thread with how the wait ended and, for a pull request or reviews, what the
+check saw, as data, not instructions. A wait's wake replaces the wake of the attempt's previous wait while that one
+still waits in the ant's queue.
+
+**A pull request as the task's result.** With `result: true` (or no `on`, waiting on the task's latest linked pull
+request), the pull request is linked to the task as its result; once merged, the daemon closes the task `done` with
+the merge commit, with no turn, unless the acceptance asks for work after the merge (it says `after the merge`,
+`after merging`, `after merge` or `post-merge`). With `publish = "draft-pr"`, the draft pull request the daemon opens at
+a turn's end is linked so, and a `pull_request` wait with no `on` waits on it.
+
+## Reviews and rulings
+
+**Reviews.** A board's review policy (`ants board create|set --review ASPECT=WHO`, up to 8 rules) names who reviews
+each aspect: `ant:NAME`, `human:NAME`, or `team:NAME`, the ant under the team with the fewest open reviews other than
+the author and the task's other reviewers. A `task_wait` of kind `review` has the keeper create one child of kind
+`review` per rule, at the task's priority, assigned by the rule; a later wait on review asks each again, opening a
+closed one unless it closed on the same named head (`on`). The reviewer's daemon starts it beside the task it builds;
+the reviewer closes it with `task_done`, `done` approving and `failed` asking for changes, the reason saying what. The
+author's wait fires once every review of the round is closed, or at the first failed one, its output one line per
+review. A review is the reviewer's task like any other: the turn-end rule holds, and `task_release` sends it to the
+author's lead. A wait on review is refused on a board without a policy. No requester creates a review task; only the
+keeper does.
+
+**Rulings.** A task of kind `decision` asks for a ruling only its assignee or a human makes, closing it with
+`task_done`, the ruling as the reason. An ant creates one assigned to its lead (or unassigned, for the lead to route)
+and waits on it with kind `task`; the lead may assign it to a human. A question needing no record is a message, with a
+`person` wait on whom it asked.
+
+## Clocks, stalls and the lead's digest
+
+The daemon of each ant that leads a board's team, or a team above it, looks at the board's clocks every minute
+([config.md](config.md#clocks)), measured from when the task came under its queue entry:
+
+| Entry | Clock (default) |
+|---|---|
+| `ready`, assigned to an ant, no attempt started | `assigned` 2 h; `urgent` 30 min at priority 0 or 1 |
+| `pool`, unassigned or assigned to a team | `unassigned` 1 h |
+| `parked` on a wait | the wait's deadline plus 10 min, for the ant's daemon to fire it |
+
+A `running` attempt or a fired wait has no clock (the turn-end rule keeps them), nor has a task assigned to a human. A
+task past its clock is stalled, asked of the keeper as the lead: of several leads' daemons the first stalls it. A
+stalled task reaches the board's lead at once, the next lead up the team forest each `escalate_after` of the lead's ant
+later, and past the top lead the board's owner as a notice; a note, an assignment or a reopening starts its climb
+again.
+
+The lead's notice is one digest, an own wake from `ants` on thread `digest-<lead>`, replacing the last one while it
+still waits in the lead's queue, sent only when it holds something new: the stalled tasks that reached the lead, the
+tasks whose assignee is held (served by no daemon, paused, signed out, held by a provider limit or failing to start
+its harness, with no fallback), and the pool tasks no member pulled within 5 min while ants under the pool's team are
+idle. A board whose team has no lead, its own or above, gets no clocks, stalls, digest or notices; `ants doctor` warns
+of it.
+
+## Tasks for a person
+
+A task assigned to a human enters no ant's queue. The human gets a notice (`task_assigned`, thread `task-<id>`) in the
+inbox, listed on Home in `ants chat` and in `ants status`, and closes the task with `ants task close`. The board's owner
+gets `task_stalled` for a stall that climbed past the top lead, and `board_empty`, at most once a UTC day, when the
+board has fewer ready tasks than idle ants under its team. These are daemon notices: they go out through the hooks and
+push sinks as escalations do ([webhooks.md](webhooks.md#notifications)), and a lead's daemon sends them, so they need
+one running.
+
+## Guards
+
+- **Spend:** an attempt runs within the thread's caps (`max_thread_tokens`, `max_thread_cost`, the turn budget); a
+  turn a cap cuts stalls the task.
+- **Misses:** three attempts ending lost or stalled stall the task; only the board's lead or a human assigns or reopens
+  it, which counts again from none.
+- **Slots:** `max_building`, `max_parked_on_review` and `max_harnesses` per ant, and the hourly cap of wakes
+  ([config.md](config.md#starting-tasks)).
+- **Pause:** `ants board pause PREFIX` stops new attempts on a board within a minute; attempts under way, their waits
+  and fired waits go on. `ants board resume PREFIX` makes its ready tasks due again within a minute.
+- **`dispatch = false`** on an `[[ant]]` or `[[ant_template]]` keeps the ant to messages: it starts no task by itself,
+  and its pools stay to the others.
+- **Untrusted origin:** a task created by a webhook, or by an ant on a thread a webhook or schedule started, may name no
+  assignee, parent or `parent_child` dependency, and waits in the triage of its board's lead, due to no one, until the
+  lead or a human accepts it (`ants task accept`, or the tool's `assign` with no assignee) or assigns it. Every prompt
+  showing it marks its title, body and acceptance as data from outside trust.
+
+## Where it shows
+
+- **CLI:** `ants task` creates, shows, lists, assigns, defers, closes, reopens and accepts tasks, says which are ready
+  and why one is not, and prints a task's history; `ants board` creates, sets, pauses and resumes boards, lists them,
+  and shows who on the team holds what, what waits on whom and for how long, the triage, the ready tasks no one holds,
+  the stalled tasks and the idle members, `-f`/`--follow` reading it again every 5 s ([cli.md](cli.md#commands)).
+  Changes need a human's credentials.
+- **MCP tools** of an ant: `task` (`list`, `show`, `why`, `create`, `assign`, `note`), `task_wait`, `task_done` and
+  `task_release` (allowlist rule `other:task*`). A daemon on a bus without the task queue serves none of them and adds
+  no work note.
+- **`ants chat`:** each board under Work, with its open, paused, stalled and triage counts, its view with keys to show,
+  assign and create tasks and pause the board, `/task` and `/board`; Home lists the tasks assigned to the human and, for
+  the boards the human owns, the stalled tasks and whether a board runs empty or is paused
+  ([cli.md](cli.md#terminal-uis-and-reactions)). The web client has no board yet.
+- **`ants doctor`:** whether the keeper answers ants' and the human's task changes, credentials issued before the board
+  (lacking its rights, to renew), boards whose team has no lead, tasks assigned to ants no daemon serves, and stalled and
+  overdue tasks.
+- **Webhooks:** a `[[webhook]]` naming a `board` creates a task per event ([webhooks.md](webhooks.md#tasks-on-a-board)).
+
+## Limits
+
+- A merge is seen only while the task waits on its pull request; one merged while the task is active closes nothing.
+  Only GitHub (github.com) and Forgejo pull requests are read, and only GitHub Actions runs.
+- A new head of a pull request asks reviews again only when the ant names it (`on`) in its wait on review; with no
+  head, every closed review is asked again.
+- A background command's exit status is known only where the harness reports it (Claude Code, Codex); elsewhere the
+  wake says the commands ended and their output tells how.
+- A wait of kind `command` an ant declares itself with `task_wait` fires only on the harness's own turn (Claude Code,
+  Codex) or at its deadline: the pool neither watches those commands nor keeps their harness for them. The wait the
+  daemon sets at a turn's end that declared nothing is watched.
+- A person's answer is heard only as a message on the attempt's thread; whether the person waited on exists is not
+  checked, so only the deadline ends a wait on a misspelt name.
+- What the daemon keeps of waits (baselines of pull requests, the next checks, the firings asked) and the lead's last
+  digest are in memory: after a restart each wait is checked again at once, a pull request's first check is a new
+  baseline, and the digest's items are told once more.
+- A lead's tools cannot close, defer or reopen a task it does not hold: a human does, with `ants task`. A lead takes a
+  task out of triage or out of `stalled` by assigning it.
+- A lost session restarts the task on the same thread, its session rebuilt there; no new thread is started for it.

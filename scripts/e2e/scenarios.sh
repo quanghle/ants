@@ -6,7 +6,7 @@ registry=
 scenario() { registry="$registry$1 $2 $3"$'\n'; }
 # Scenarios that change what the others rely on (a node, an uplink, an ant's settings or pause, the chat's last
 # thread), run one at a time after the rest; the others share the fixture and run side by side with `run -j N`.
-alone=" B2 B3 B4 B5 R1 R2 R3 R4 R5 R6 H1 H2 H3 O1 O2 O3 O6 O7 S4 T4 U4 U5 U7 U8 X1 X4 X6 X7 K1 E2 E3 E6 G1 G2 G3 G4 G5 G6 "
+alone=" B2 B3 B4 B5 R1 R2 R3 R4 R5 R6 H1 H2 H3 O1 O2 O3 O6 O7 S4 T4 U4 U5 U7 U8 X1 X4 X6 X7 K1 E2 E3 E6 G1 G2 G3 G4 G5 G6 W1 W2 W3 W4 W5 W6 "
 is_alone() { case "$alone" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 # --- Helpers on the Mac, as the doc's Conventions give them -----------------------------------------------------------
@@ -1790,6 +1790,207 @@ G6() {
     ! escalated_to "$th" leaf-ant || fail "leaf-ant escalated to itself"
     ! escalated_to "$th" alice || fail "the escalation reached alice"
     ! listed_escalated "$th" >/dev/null || fail "thread list --escalated lists the thread"
+}
+
+# --- W. Work on boards ----------------------------------------------------------------------------------------------
+
+# board_up T: the teams of teams_up and board wT of team eng-T, owned by alice. Skips on a bus without the task board,
+# or where the ants' credentials were issued before it (the keeper never hears their task changes): reset the fixture.
+board_up() {
+    alice board list >/dev/null 2>&1 || skip "the bus keeps no task board: scripts/e2e.sh reset"
+    local out
+    out=$({ hub ants doctor --no-harness; leaf ants --creds "$auth/leaf-ant.creds" doctor --no-harness; } 2>&1) || true
+    ! grep -qE "task changes fail|refuses the ant's task changes" <<<"$out" \
+        || skip "the ants' task changes fail, their credentials older than the task board: scripts/e2e.sh reset"
+    teams_up "$1"
+    alice board create "w$1" --title "E2E board $1" --team "eng-$1" >/dev/null
+}
+# board_down T: for traps: closes the board's open tasks and pauses it (no command deletes a board), then deletes its
+# teams.
+board_down() {
+    local id
+    for id in $(alice task list --board "w$1" --json 2>/dev/null | jq --raw-output '.task.id' 2>/dev/null); do
+        alice task close "$id" --reason "end of the e2e scenario" >/dev/null 2>&1 || true
+    done
+    alice board pause "w$1" >/dev/null 2>&1 || true
+    teams_down "$1"
+}
+# new_task T TITLE [ARGS...]: creates a task on board wT, printing its id.
+new_task() {
+    local t=$1 title=$2
+    shift 2
+    alice task create "$title" --board "w$t" "$@" | awk '$1 == "created" { print $2 }'
+}
+# A title that sends the ant to the task's body, which the wake leaves out.
+read_body() { printf 'E2E %s: read the body with the task tool (show) and do exactly what it says' "$1"; }
+task_field() { alice task show "$1" --json | jq --raw-output ".task | $2"; } # task_field ID JQ
+task_state() { task_field "$1" .state; }
+is_state() { [ "$(task_state "$1")" = "$2" ]; } # is_state ID STATE
+started() { [ "$(task_state "$1")" != open ]; }   # an attempt started (or the task moved on)
+events() { # events ID OP: how many events of the task's log are OP
+    alice task history "$1" --json | jq --slurp --arg op "$2" 'map(select(.event.change.op == $op)) | length'
+}
+has_event() { [ "$(events "$1" "$2")" -ge 1 ]; } # has_event ID OP
+noted() { alice task history "$1" --json | jq --raw-output '.event.change.note // empty' | grep -cF -- "$2" || true; }
+
+scenario W1 P0 "An assignment starts with no message and ends declared"
+W1() {
+    local t id th since
+    t=$(tok)
+    trap "board_down $t" EXIT
+    board_up "$t"
+    id=$(new_task "$t" "$(read_body "W1-$t")" --assign ant:hub-ant \
+        --body "This is an end-to-end test of ants. Reply with exactly W1-$t, then close this task with task_done, reason W1-$t.")
+    [ -n "$id" ] || fail "no task created"
+    since=$SECONDS
+    eventually 60 started "$id"
+    note "the attempt started $((SECONDS - since))s after the assignment"
+    [ "$(task_field "$id" .attempt.ant)" = hub-ant ] || fail "the attempt is not hub-ant's"
+    th=$(task_field "$id" .attempt.thread)
+    eventually 240 is_state "$id" done
+    task_field "$id" .reason | has "W1-$t" "the reason"
+    alice thread show "$th" | has "wake from ants" "the task's thread"
+    alice thread show "$th" | has "Task $id is assigned to this ant and ready" "the wake"
+    [ "$(alice thread show "$th" --json | jq --slurp 'map(select(.from == "alice")) | length')" -eq 0 ] \
+        || fail "alice sent a message on the task's thread"
+    [ "$(task_field "$id" .attempt.ended.end)" = done ] || fail "the attempt did not end done"
+}
+
+scenario W2 P1 "A turn ending undeclared is prompted once more, then stalls and reaches the lead"
+W2() {
+    local t id th
+    t=$(tok)
+    trap "board_down $t" EXIT
+    board_up "$t"
+    # The instruction is in the title: reading the body would take a tool.
+    id=$(new_task "$t" "E2E test of the turn-end rule: in every turn on this task reply with exactly W2-$t and call no tool, even when asked to declare" \
+        --assign ant:leaf-ant)
+    [ -n "$id" ] || fail "no task created"
+    eventually 60 started "$id"
+    th=$(task_field "$id" .attempt.thread)
+    reminded() { [ "$(noted "$id" "prompted once more for a declaration")" -ge 1 ]; }
+    eventually 240 reminded
+    alice thread show "$th" | has "ended with nothing declared" "the one more prompt"
+    settled_task() { [ "$(task_field "$id" '.attempt.ended.end // "live"')" != live ]; }
+    eventually 300 settled_task
+    [ "$(noted "$id" "prompted once more for a declaration")" -eq 1 ] || fail "prompted more than once"
+    case "$(task_state "$id")" in
+    stalled)
+        task_field "$id" .reason | has "after one more prompt" "the stall's reason"
+        [ "$(task_field "$id" .misses)" -eq 1 ] || fail "the stall counted no miss"
+        alice board show "w$t" | has "$id" "board show"
+        lead_told() { alice thread show digest-hub-ant | grep -qF "$id"; }
+        eventually 180 lead_told ;;
+    *) note "the ant declared after the one more prompt: $(task_state "$id")" ;;
+    esac
+}
+
+scenario W3 P1 "A background command killed fires the task's wait; its harness stopped fails it"
+W3() {
+    local t id th pid outcome body
+    t=$(tok)
+    trap "board_down $t" EXIT
+    board_up "$t"
+    body="This is an end-to-end test of ants. Run the shell command '$(slow 600)' in the background, not in the foreground, then end the turn at once without calling task_done, task_wait or task_release. When a later prompt says the command ended or was stopped, close this task with task_done, reason"
+    # The command killed: the wait fires as it exits, on the harness's own turn.
+    id=$(new_task "$t" "$(read_body "W3-$t")" --assign ant:leaf-ant --body "$body W3-$t.")
+    [ -n "$id" ] || fail "no task created"
+    parked() { is_state "$id" waiting && [ "$(task_field "$id" .wait.kind)" = command ]; }
+    eventually 240 parked
+    pid=$(task_field "$id" .wait.on | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\1/p' | head -n 1)
+    [ -n "$pid" ] || fail "the wait names no pid: $(task_field "$id" .wait.on)"
+    leaf kill "$pid"
+    fired() { [ "$(task_field "$id" '.wait.fired.outcome // "armed"')" != armed ] || ! is_state "$id" waiting; }
+    eventually 120 fired
+    has_event "$id" wait_fired || fail "no wait_fired in the log"
+    eventually 240 is_state "$id" done
+    task_field "$id" .reason | has "W3-$t" "the reason"
+    # The harness stopped while the command runs: the wait fails, cannot_fire, and the ant is told so.
+    id=$(new_task "$t" "$(read_body "W3B-$t")" --assign ant:leaf-ant --body "$body W3B-$t.")
+    [ -n "$id" ] || fail "no second task created"
+    eventually 240 parked
+    th=$(task_field "$id" .attempt.thread)
+    alice ant restart leaf-ant | has "restarting leaf-ant"
+    eventually 120 fired
+    outcome=$(alice task history "$id" --json | jq --slurp --raw-output \
+        'map(select(.event.change.op == "wait_fired")) | last | .event.change.outcome')
+    if [ "$outcome" = cannot_fire ]; then
+        alice thread show "$th" | has "was stopped while they ran" "the wake"
+    else
+        known ants-dedmy "the command killed by its harness's stop fired the wait as $outcome, not cannot_fire"
+    fi
+    eventually 240 is_state "$id" done
+}
+
+scenario W4 P1 "A lost attempt is started again on its thread"
+W4() {
+    local t id th
+    t=$(tok)
+    trap "restore_node leaf; board_down $t" EXIT
+    board_up "$t"
+    id=$(new_task "$t" "$(read_body "W4-$t")" --assign ant:leaf-ant \
+        --body "This is an end-to-end test of ants, which needs a turn that takes a while. Run the shell command '$(slow 60)' in the foreground, then close this task with task_done, reason W4-$t.")
+    [ -n "$id" ] || fail "no task created"
+    eventually 60 started "$id"
+    th=$(task_field "$id" .attempt.thread)
+    sleep 15
+    # The daemon goes with its container: as it starts again, the attempt its predecessor held ends lost once the
+    # colony entry of that run lapses, and the dispatcher starts the task again.
+    container kill "$name-leaf" >/dev/null
+    restore_node leaf
+    lost() { has_event "$id" attempt_lost; }
+    eventually 300 lost
+    eventually 400 is_state "$id" done
+    task_field "$id" .reason | has "W4-$t" "the reason"
+    [ "$(events "$id" attempt_started)" -ge 2 ] || fail "the task was not started again"
+    [ "$(alice task history "$id" --json | jq --slurp --raw-output \
+        'map(select(.event.change.op == "attempt_started") | .event.change.thread) | unique | length')" -eq 1 ] \
+        || fail "an attempt started on another thread"
+    [ "$(task_field "$id" .attempt.thread)" = "$th" ] || fail "the last attempt is not on the first thread"
+    [ "$(task_field "$id" .misses)" -ge 1 ] || fail "the lost attempt counted no miss"
+}
+
+scenario W5 P1 "Two daemons pull one pool task; one attempt starts"
+W5() {
+    local t id winner
+    t=$(tok)
+    trap "board_down $t" EXIT
+    board_up "$t"
+    # hub-ant (machine hub) and leaf-ant (machine leaf) are both under eng-T, both naming capability e2e.
+    id=$(new_task "$t" "$(read_body "W5-$t")" --area e2e \
+        --body "This is an end-to-end test of ants. Reply with exactly W5-$t, then close this task with task_done, reason W5-$t.")
+    [ -n "$id" ] || fail "no task created"
+    eventually 90 started "$id"
+    eventually 240 is_state "$id" done
+    winner=$(task_field "$id" .attempt.ant)
+    note "pulled by $winner"
+    case "$winner" in hub-ant | leaf-ant) ;; *) fail "pulled by $winner, under no team of the board" ;; esac
+    sleep 20
+    [ "$(events "$id" attempt_started)" -eq 1 ] || fail "more than one attempt started"
+}
+
+scenario W6 P1 "A held ant is started on nothing; its pool tasks go to others"
+W6() {
+    local t id pool
+    t=$(tok)
+    trap "alice ant resume leaf-ant >/dev/null 2>&1 || true; board_down $t" EXIT
+    board_up "$t"
+    alice ant pause leaf-ant
+    paused() { is_paused leaf-ant; }
+    eventually 30 paused
+    id=$(new_task "$t" "$(read_body "W6-$t")" --assign ant:leaf-ant \
+        --body "This is an end-to-end test of ants. Reply with exactly W6-$t, then close this task with task_done, reason W6-$t.")
+    pool=$(new_task "$t" "$(read_body "W6P-$t")" --area e2e \
+        --body "This is an end-to-end test of ants. Reply with exactly W6P-$t, then close this task with task_done, reason W6P-$t.")
+    [ -n "$id" ] && [ -n "$pool" ] || fail "no task created"
+    eventually 240 is_state "$pool" done
+    [ "$(task_field "$pool" .attempt.ant)" = hub-ant ] || fail "the pool task was not pulled by hub-ant"
+    is_state "$id" open || fail "the paused ant's task moved: $(task_state "$id")"
+    [ "$(events "$id" attempt_started)" -eq 0 ] || fail "an attempt started for the paused ant"
+    alice ant resume leaf-ant
+    eventually 120 started "$id"
+    eventually 240 is_state "$id" done
+    [ "$(task_field "$id" .attempt.ant)" = leaf-ant ] || fail "the task was not leaf-ant's"
 }
 
 # --- R. Restarts, outages and store and forward ---------------------------------------------------------------------

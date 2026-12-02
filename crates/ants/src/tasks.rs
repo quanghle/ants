@@ -64,13 +64,13 @@ pub async fn read_all(stores: &Stores) -> Result<(Vec<Board>, Tasks)> {
 
 /// Where the CLI asks for a change of the tasks: of `ants signer` with a human's credentials, which write nothing of
 /// the log; on an open server, without credentials, of a keeper of its own, which checks as the signer does. Refused
-/// with an ant's credentials.
-// TODO(ants-rb3tm.5): name the MCP task tools through which an ant changes tasks.
+/// with an ant's credentials, naming the MCP tools through which an ant changes tasks.
 pub async fn asker(nats: &Nats<'_>, client: &async_nats::Client, js: &async_nats::jetstream::Context) -> Result<Asker> {
     if !nats.me.role.is_human() {
         bail!(
-            "changing tasks with `ants task` needs a human's credentials; those of {} are an ant's, which ask the keeper \
-             in `ants signer` as that ant",
+            "changing tasks with `ants task` needs a human's credentials; those of {} are an ant's: an ant changes tasks \
+             through the MCP tools `task`, `task_wait`, `task_done` and `task_release`, which ask the keeper in `ants \
+             signer` as the ant",
             nats.me.id
         );
     }

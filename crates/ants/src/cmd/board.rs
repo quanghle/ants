@@ -25,7 +25,6 @@ const FOLLOW_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// How often it draws the board again on a terminal while nothing changed, for the times it shows.
 const REDRAW_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 
-// TODO(ants-rb3tm.16): a page docs/tasks.md the help of these commands names.
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BoardCommand {
     /// Create a board: the tasks of one project, under PREFIX, belonging to a team whose lead triages it, with a human

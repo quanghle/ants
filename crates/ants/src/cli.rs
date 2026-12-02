@@ -122,11 +122,11 @@ pub(crate) enum Command {
     Team(TeamCommand),
     /// Tasks: the work of a board, each assigned to an ant, a team, a human or none, changed through the keeper in
     /// `ants signer` with a human's credentials. Which tasks are ready, and why the others are not, is read from the task
-    /// log, the same for every reader.
+    /// log, the same for every reader. How tasks start, wait and stall: docs/tasks.md.
     #[command(subcommand)]
     Task(TaskCommand),
     /// Boards: the tasks of one project under a prefix, each belonging to a team whose lead triages it, with a human
-    /// owner; `show` prints who is on what.
+    /// owner; `show` prints who is on what. How a board's tasks start, wait and stall: docs/tasks.md.
     #[command(subcommand)]
     Board(BoardCommand),
     /// Show the notes of a thread, or post TEXT to them as the CLI's human, which gives them a fresh turn budget.
