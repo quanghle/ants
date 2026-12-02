@@ -100,6 +100,9 @@ impl Inbox<'_> {
         if crate::sync::boxed(|| self.late_taken(Handling { incoming: &incoming, msg: &msg, seq })).await {
             return (thread, Handled::Done);
         }
+        if crate::sync::boxed(|| self.stale_task_wake(Handling { incoming: &incoming, msg: &msg, seq })).await {
+            return (thread, Handled::Done);
+        }
         let envelope = &incoming.envelope;
         // Deliveries made while a copy was in hand are no attempt, but the server gives none past MAX_DELIVER.
         let (counted, delivered) = self.holds.uncounted.standing(seq, delivered);
@@ -248,6 +251,32 @@ impl Inbox<'_> {
                 false
             }
         }
+    }
+
+    /// Whether `incoming` is ants' own wake of an attempt at a task that is no longer live, now acked unprompted: as the
+    /// start wake of an attempt a stopped daemon held, redelivered once the daemon after it ended that attempt lost and
+    /// started the next one on the same thread, whose own wake starts the ant's work. Its turn would act on the next
+    /// attempt, the task tools finding the task by thread. Failing to tell, it is prompted.
+    async fn stale_task_wake(&self, Handling { incoming, msg, seq }: Handling<'_>) -> bool {
+        let envelope = &incoming.envelope;
+        let Some(stores) = &self.tasks else { return false };
+        let wake = envelope.wake_id().filter(|_| envelope.wake_provider() == Some(crate::provider::ANTS));
+        let Some((task, fence)) = wake.and_then(crate::tasks::dispatch::wake_attempt) else { return false };
+        let thread = &envelope.thread_id;
+        match stores.last(&task).await {
+            Ok(Some(read)) if read.live_attempt().is_some_and(|a| a.fence == fence) => return false,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(%thread, %task, error = format!("{e:#}"), "reading the task of a wake; prompting it");
+                return false;
+            }
+        }
+        tracing::info!(%thread, %task, fence, wake, "the attempt of the wake is no longer live; not prompting it");
+        match self.done(msg, seq).await {
+            Ok(()) => self.marks.attempts.finish(envelope).await,
+            Err(e) => tracing::warn!(%thread, error = format!("{e:#}"), "acking the wake of an attempt that ended"),
+        }
+        true
     }
 
     /// Handle the message at stream sequence `seq`, taken up: answer it, or bury it when overdue, unless an earlier

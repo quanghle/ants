@@ -72,6 +72,7 @@ pub fn as_envelope(post: &ChannelPost, ant: &UserId) -> Envelope {
         webhook: post.webhook,
         provider: None,
         watcher: None,
+        wake: None,
         queue: post.queue,
         allow: post.allow.clone(),
         mention: None,

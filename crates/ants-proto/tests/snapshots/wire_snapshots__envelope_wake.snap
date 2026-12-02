@@ -10,5 +10,6 @@ expression: value
   "text": "fix the build",
   "turn_budget": 8,
   "provider": "sense",
+  "wake": "rem-1",
   "sent_at": "2025-01-01T12:00:00Z"
 }

@@ -252,6 +252,17 @@ pub fn start_wake_id(task: &TaskId, fence: u64) -> String {
     format!("task:{task}:{fence}:start")
 }
 
+/// The task and the fence of the attempt ants' own wake `id` is of: the attempt's start wake ([`start_wake_id`]), the
+/// wake of one of its waits ([`super::waits::wake_id`]) or its one more prompt for a declaration; none for any other.
+pub fn wake_attempt(id: &str) -> Option<(TaskId, u64)> {
+    let (task, rest) = id.strip_prefix("task:")?.split_once(':')?;
+    let (fence, what) = rest.split_once(':')?;
+    if what.is_empty() {
+        return None;
+    }
+    Some((task.parse().ok()?, fence.parse().ok()?))
+}
+
 /// Whether `a` and `b` are the same entry for the dispatcher: the same task, holder, reason and `since`.
 pub fn same(a: &TaskDue, b: &TaskDue) -> bool {
     a.task == b.task && a.holder == b.holder && a.reason == b.reason && a.since == b.since

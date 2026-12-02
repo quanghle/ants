@@ -106,6 +106,13 @@ pub struct Envelope {
     /// copied by [`Envelope::reply`] or [`Envelope::follow_up`]: the ant's daemon sets it with [`Envelope::watching`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watcher: Option<Box<WatchWake>>,
+    /// The id of the wake request the message is ([`crate::provider::WakeRequest::id`]), as its provider, or ants
+    /// itself, gave it. Ants' own wakes of an attempt at a task name the attempt in it, so the ant's daemon drops one
+    /// redelivered after the attempt ended, unprompted. It holds only on a provider's wake ([`Envelope::wake_id`]).
+    /// Never copied by [`Envelope::reply`] or [`Envelope::follow_up`]: the ant's daemon sets it with
+    /// [`Envelope::waking`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<String>,
     /// A message that waits its turn behind the prompt running on its thread rather than steering it, as
     /// `ants ask --queue` and the chat's `/later` send it. Never copied by [`Envelope::reply`] or
     /// [`Envelope::follow_up`].
@@ -282,6 +289,7 @@ impl Envelope {
             webhook: false,
             provider: None,
             watcher: None,
+            wake: None,
             queue: false,
             allow: None,
             mention: None,
@@ -381,6 +389,17 @@ impl Envelope {
     /// The watcher whose wake the envelope is: none unless it is a provider's wake ([`Envelope::wake_provider`]).
     pub fn wake_watcher(&self) -> Option<&WatchWake> {
         self.watcher.as_deref().filter(|_| self.wake_provider().is_some())
+    }
+
+    /// The envelope as the wake request of id `id` ([`Envelope::wake`]).
+    #[must_use]
+    pub fn waking(self, id: impl Into<String>) -> Self {
+        Self { wake: Some(id.into()), ..self }
+    }
+
+    /// The id of the wake request the envelope is: none unless it is a provider's wake ([`Envelope::wake_provider`]).
+    pub fn wake_id(&self) -> Option<&str> {
+        self.wake.as_deref().filter(|_| self.wake_provider().is_some())
     }
 
     /// The role of the sender, given the `humans`: an ant's for a webhook's message, else as `humans` says.
@@ -501,6 +520,7 @@ impl Envelope {
             webhook: false,
             provider: None,
             watcher: None,
+            wake: None,
             queue: false,
             allow: self.allow.clone(),
             mention: None,

@@ -45,7 +45,7 @@ fn envelopes() {
     );
     snap(
         "envelope_wake",
-        &Envelope { from: user("dev-a"), to: user("dev-a"), provider: Some("sense".to_owned()), ..message.clone() },
+        &Envelope { from: user("dev-a"), to: user("dev-a"), ..message.clone() }.woken_by("sense").waking("rem-1"),
     );
     snap(
         "envelope_watcher_wake",

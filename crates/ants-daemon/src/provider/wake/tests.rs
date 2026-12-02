@@ -91,6 +91,7 @@ async fn a_wake_on_a_thread_of_the_ant_is_a_message_to_it_from_its_provider() {
     let [sent] = setup.sent().try_into().unwrap();
     assert_eq!((&sent.from, &sent.to, &sent.thread_id), (&ant, &ant, &setup.thread));
     assert_eq!((sent.wake_provider(), sent.text.as_str()), (Some("clock"), "standup in 5"));
+    assert_eq!(sent.wake_id(), Some("r1"), "the request's id, which names what it wakes for");
     assert_eq!(sent.turn_budget, DEFAULT_TURN_BUDGET, "a fresh budget, none of the thread's");
     assert_eq!(setup.stored().await, 1);
 }
@@ -186,6 +187,7 @@ async fn ants_wakes_an_ant_on_a_new_thread_of_its_naming_within_the_cap_it_share
     let [sent] = setup.sent().try_into().unwrap();
     assert_eq!((&sent.from, &sent.to, &sent.thread_id), (&ant, &ant, &fresh));
     assert_eq!((sent.wake_provider(), sent.turn_budget), (Some(ANTS), DEFAULT_TURN_BUDGET));
+    assert_eq!(sent.wake_id(), Some("task:sq-a:1:start"));
     for n in 1..WAKES_PER_HOUR {
         waker.wake("clock", request(&ant, None, &n.to_string())).await.unwrap();
     }

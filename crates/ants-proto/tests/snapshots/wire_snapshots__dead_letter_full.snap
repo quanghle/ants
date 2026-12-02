@@ -52,6 +52,7 @@ expression: value
       "cut": true,
       "replaces": "019a7d2e-0000-7000-8000-000000000002"
     },
+    "wake": "rem-1",
     "queue": true,
     "allow": [
       "read:*",

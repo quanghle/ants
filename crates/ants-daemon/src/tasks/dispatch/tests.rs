@@ -297,4 +297,11 @@ fn wake_ids_are_one_per_attempt_and_one_per_wait() {
     wait.set_at = at(2);
     assert_ne!(first, crate::tasks::waits::wake_id(&task, 1, &wait), "a later wait is a new wake");
     assert_ne!(first, start_wake_id(&task, 1));
+    // Each names its attempt, and nothing else does.
+    assert_eq!(wake_attempt(&start_wake_id(&task, 7)), Some((task.clone(), 7)));
+    assert_eq!(wake_attempt(&first), Some((task.clone(), 1)));
+    assert_eq!(wake_attempt(&format!("task:{task}:3:remind")), Some((task, 3)));
+    for other in ["digest:boss:00ff", "task:sq-a1:start", "task:sq-a1:x:start", "task:sq-a1:2:", "r1"] {
+        assert_eq!(wake_attempt(other), None, "{other}");
+    }
 }

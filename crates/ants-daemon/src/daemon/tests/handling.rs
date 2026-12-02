@@ -1,5 +1,5 @@
-//! Handling a message: retries, withdrawals before the prompt, and attempts cut off, recorded or leaving the harness's
-//! answer on the machine before a crash.
+//! Handling a message: retries, withdrawals before the prompt, wakes of an attempt at a task that ended dropped before
+//! it, and attempts cut off, recorded or leaving the harness's answer on the machine before a crash.
 
 use super::*;
 
@@ -816,4 +816,56 @@ async fn a_schedule_s_trail_firing_is_never_prompted_and_its_failed_start_is_tol
     };
     tokio::join!(bus.serve(&pool, &ctrl_c), check);
     assert_eq!(log.locked().answered, ["forged"], "the firing prompts nothing");
+}
+
+/// A start wake of an attempt that ended, handed to the daemon again as JetStream redelivers what a stopped daemon held
+/// unacked, after the daemon after it ended that attempt lost and started the next one on the same thread: it is acked
+/// unprompted, so the ant is prompted only with the live attempt's wake.
+#[tokio::test]
+async fn the_wake_of_an_attempt_no_longer_live_is_acked_unprompted() {
+    use ants_proto::{Assignee, Requester, TaskChange, TaskOp, TaskRequest};
+
+    use crate::tasks::keeper::tests::{applied, create, human, with_board};
+
+    let Some((bus, _)) = Bus::start().await else { return };
+    with_board(&bus.js).await;
+    let keeping = crate::tasks::keeper::Keeping::local(bus.client.clone(), bus.js.clone(), None);
+    let assigned = create(&human(), "Fix the build", |d| d.assignee = Some(Assignee::Ant { ant: bus.dev.clone() }));
+    let (task, _) = applied(keeping.ask(&assigned).await.unwrap());
+    let t1 = ThreadId::generate();
+    let as_dev = |change: TaskChange, fence: Option<u64>| {
+        let mut request =
+            TaskRequest::new(&Requester::Ant(bus.dev.clone()), TaskOp::Change { task: task.clone(), change });
+        request.fence = fence;
+        request.thread_id = fence.map(|_| t1.clone());
+        request
+    };
+    let started =
+        || TaskChange::AttemptStarted { ant: bus.dev.clone(), thread: t1.clone(), machine: "m".parse().unwrap() };
+    let (_, lost) = applied(keeping.ask(&as_dev(started(), None)).await.unwrap());
+    applied(keeping.ask(&as_dev(TaskChange::AttemptLost, Some(lost))).await.unwrap());
+    let (_, live) = applied(keeping.ask(&as_dev(started(), None)).await.unwrap());
+    let wake = |fence: u64, text: &str| {
+        Envelope::on_thread(t1.clone(), bus.dev.clone(), bus.dev.clone(), text)
+            .woken_by(crate::provider::ANTS)
+            .waking(crate::tasks::dispatch::start_wake_id(&task, fence))
+    };
+    // The lost attempt's wake comes first, as the redelivery of the stopped daemon's message does.
+    for envelope in [wake(lost, "the lost attempt starts"), wake(live, "the live attempt starts")] {
+        bus::publish_json(&bus.js, envelope.subject(), &envelope, None).await.unwrap();
+    }
+    let last = bus.stream.get_info().await.unwrap().state.last_sequence;
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        bus.until_acked(last).await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    let prompts = log.locked().prompts.clone();
+    assert_eq!(prompts.len(), 1, "the live attempt's wake alone: {prompts:?}");
+    assert!(prompts[0].contains("the live attempt starts"), "{prompts:?}");
+    assert_eq!(bus.unacked().await, 0);
 }

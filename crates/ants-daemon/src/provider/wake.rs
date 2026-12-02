@@ -334,6 +334,7 @@ impl Waker {
         let envelope = Envelope::on_thread(thread.clone(), self.ant.clone(), self.ant.clone(), request.text.clone())
             .with_owner(owner)
             .woken_by(by)
+            .waking(request.id.clone())
             .watching(watcher);
         // Under the mark's id, the stream drops it as a duplicate if an earlier try stored it.
         let envelope = Envelope { id: mark.message, ..envelope };

@@ -735,8 +735,8 @@ fn check_closes(histories: &[History], turns: &[stub::Turn], kills: &[(String, i
     }
 }
 
-/// No two ants work one task at once: every wake starting an attempt reaches the ant whose attempt it starts, and no
-/// two turns of different ants on one task overlap with both declarations applied.
+/// No two ants work one task at once: every wake starting an attempt reaches the ant whose attempt it starts, once,
+/// and no two turns of different ants on one task overlap with both declarations applied.
 fn check_fences(histories: &[History], turns: &[stub::Turn], problems: &mut Vec<String>) {
     let by_id: HashMap<String, &History> = histories.iter().map(|h| (h.task.id.to_string(), h)).collect();
     for turn in turns.iter().filter(|t| t.kind == stub::Kind::Start) {
@@ -750,6 +750,26 @@ fn check_fences(histories: &[History], turns: &[stub::Turn], problems: &mut Vec<
         });
         if !started {
             problems.push(format!("{} was woken to start {:?} with no attempt of its own", turn.ant, turn.task));
+        }
+    }
+    // Each attempt's start wake prompts its ant once: a wake redelivered after a restart, its attempt ended lost and
+    // the next one started, is dropped unprompted.
+    let mut starts: HashMap<(&str, &str), usize> = HashMap::new();
+    for turn in turns.iter().filter(|t| t.kind == stub::Kind::Start) {
+        if let Some(task) = &turn.task {
+            *starts.entry((turn.ant.as_str(), task.as_str())).or_default() += 1;
+        }
+    }
+    for ((ant, task), prompted) in starts {
+        let Some(history) = by_id.get(task) else { continue };
+        let started = history
+            .events
+            .iter()
+            .filter(|(_, e)| matches!(&e.change, TaskChange::AttemptStarted { ant: a, .. } if a.as_str() == ant))
+            .count();
+        if prompted > started {
+            problems
+                .push(format!("{ant} was woken {prompted} times to start {task}, which it started {started} times"));
         }
     }
     let applied = |turn: &stub::Turn| turn.calls.iter().any(|c| c.ok && c.tool != "task");
@@ -811,15 +831,7 @@ fn check_wakes(histories: &[History], turns: &[stub::Turn], kills: &[(String, i6
             let own = next.fence == Some(fence)
                 && next.by.as_str() == ant
                 && !matches!(next.change, TaskChange::AttemptLost | TaskChange::AttemptStarted { .. });
-            // A turn of the ant declared the change: a wake of the attempt before, delivered again after a restart,
-            // can prompt the ant on its thread first, and its new wait replaces the fired one, whose wake is withdrawn.
-            let declared = turns.iter().any(|t| {
-                t.ant == ant
-                    && t.calls.iter().any(|c| {
-                        c.ok && declared_task(&c.text) == Some(task.id.as_str()) && (c.at_ms - until).abs() <= 1500
-                    })
-            });
-            if woken || cut || (own && declared) {
+            if woken || cut {
                 continue;
             }
             if own {

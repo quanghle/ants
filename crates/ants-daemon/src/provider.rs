@@ -23,7 +23,7 @@ mod process;
 mod supervisor;
 pub mod wake;
 
-pub use definition::{Definition, NONE, Protocol, SENSE, Setting, define};
+pub use definition::{ANTS, Definition, NONE, Protocol, SENSE, Setting, define};
 pub use supervisor::Supervised;
 
 use crate::sense::Sense;

@@ -128,10 +128,11 @@ fn classify(text: &str) -> (Kind, Option<String>) {
             return (Kind::Resume, Some(task.to_owned()));
         }
     }
-    // A person's words come as they are, or after the history under `[ants message]`; the rest of `[ants]` is the
-    // daemon's own: the reminder to declare, a lead's digest.
+    // A person's words come as they are, after the history under `[ants message]`, or after the notice that they
+    // steered the turn in flight; the rest of `[ants]` is the daemon's own: the reminder to declare, a lead's digest.
     let text = text.trim_start();
-    if text.starts_with("[ants message") || !text.starts_with("[ants]") {
+    let steered = text.lines().next().is_some_and(|l| l.contains("interrupted the previous prompt on this thread"));
+    if text.starts_with("[ants message") || !text.starts_with("[ants]") || steered {
         return (Kind::Message, None);
     }
     (Kind::Other, None)
