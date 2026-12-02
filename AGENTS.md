@@ -80,8 +80,7 @@ skipped checks.
   private item in plain backticks.
 - Tests needing `nats-server` skip when it is not on PATH; `ANTS_REQUIRE_TOOLS=1` makes them fail instead. The script
   sets it when `nats-server` is on PATH.
-- `ANTS_TEST_JS_ACK_FC_V2=1` runs the test servers with nats-server 2.16's v2 ack and flow control subjects; CI and
-  the script run `cargo test` both ways.
+- Test servers use JetStream v2 ack and flow-control subjects (`js_ack_fc_v2: true`).
 - `ANTS_STRESS=N cargo test -p ants --test e2e -- flood reloads_under flapping storm many_ants task_board` runs the
   stress tests at N times their size (minutes, not run by CI or the script).
 - `cargo deny --locked check` (skipped without cargo-deny). A new license goes into `deny.toml`'s allow-list only if

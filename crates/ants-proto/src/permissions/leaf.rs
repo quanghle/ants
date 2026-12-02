@@ -2,7 +2,7 @@
 //! leaf may do in its role ([`LeafRole`]) and what the machine's host connection may; and what those of its store
 //! uplink allow: the hub's sourcing of the leaf's outbox ([`Permissions::for_leaf_store`]).
 
-use super::{Permissions, flow_control_subjects};
+use super::{Permissions, flow_control_subject};
 #[cfg(doc)]
 use crate::{AssistantOf, EnrollRequest, RenewRequest};
 use crate::{Machine, OUTBOX_CONSUMER, OUTBOX_STREAM, Role, UserId, subject};
@@ -136,7 +136,7 @@ impl Permissions {
             format!("{api}.CONSUMER.RESET.{OUTBOX_STREAM}.{OUTBOX_CONSUMER}"),
         ];
         // The outbox is in the machine's own domain.
-        subscribe.extend(flow_control_subjects(machine.as_str(), OUTBOX_STREAM));
+        subscribe.push(flow_control_subject(machine.as_str(), OUTBOX_STREAM));
         Self { publish, subscribe }
     }
 }

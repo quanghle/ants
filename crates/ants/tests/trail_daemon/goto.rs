@@ -197,7 +197,7 @@ async fn a_leg_goes_on_from_its_pinned_script_after_a_restart_or_a_replay() {
         save(&dir, "second", &[], "await agent(\"changed\", ant=\"ops\")\n");
         if replayed {
             let (stored, mut state) = lead.session(&run).await;
-            state["snapshot"] = json!({"ResolveFutures": {"dump_version": 99}});
+            state["snapshot"] = Value::Null;
             lead.put_session(&run, stored, &state).await;
         }
         drop(lead);

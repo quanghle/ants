@@ -17,10 +17,23 @@ use crate::secrets::keystore::{self, Store};
 /// traffic. Reconnects are unlimited by default.
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 
+/// Refuse a server older than the bundled release that supports v2 JetStream acknowledgments and flow control.
+pub fn check_server_version(version: &str) -> Result<()> {
+    let minimum = (2, 15, 3);
+    let mut parts = version.split(['.', '-', '+']).map(|part| part.parse::<u32>().ok());
+    if matches!((parts.next(), parts.next(), parts.next()),
+        (Some(Some(major)), Some(Some(minor)), Some(Some(patch))) if (major, minor, patch) >= minimum)
+    {
+        return Ok(());
+    }
+    let (major, minor, patch) = minimum;
+    bail!("nats-server {version} is unsupported; use {major}.{minor}.{patch} or later with js_ack_fc_v2 enabled");
+}
+
 /// Connect to NATS as `user`. `url` may be `nats://`, `tls://`, `ws://` or `wss://`, so the same binary works over a
 /// dev tunnel, a reverse proxy or a direct WebSocket endpoint. `creds` is a `.creds` file from `ants auth user`, and
-/// `js_domain` the hub's JetStream domain, if it has one (see [`jetstream()`]). Credentials outdated or expiring soon
-/// get a warning naming the command that renews them ([`crate::secrets::creds::warn`]).
+/// `js_domain` the hub's JetStream domain, if it has one (see [`jetstream()`]). A different permissions version is
+/// refused; credentials expiring soon get a warning naming the command that renews them.
 pub async fn connect(
     url: &str,
     creds: Option<&Path>,
@@ -71,6 +84,7 @@ async fn connect_options(
     js_domain: Option<&JsDomain>,
 ) -> Result<(async_nats::Client, jetstream::Context)> {
     let client = options.connect(url).await.with_context(|| format!("connecting to NATS at {}", redacted(url)))?;
+    check_server_version(&client.server_info().version)?;
     Ok((client.clone(), jetstream(client, js_domain)))
 }
 
@@ -136,6 +150,7 @@ pub async fn connect_retrying_with(
             None => options,
         };
         let client = connect_until_reachable(&options, url, &shown, &reporter).await?;
+        check_server_version(&client.server_info().version)?;
         let js = jetstream(client.clone(), js_domain);
         reach_jetstream_retrying(&js, user, &mut denied, &shown).await?;
         Ok((client, js))
@@ -302,20 +317,32 @@ fn options(creds: Option<&Path>, store: &dyn Store, user: &UserId, name: &str) -
     }
 }
 
-/// `options` authenticating with the credentials file at `path`: its user JWT, and the server's challenge signed with
-/// its key, read once from the file or from `store` ([`crate::secrets::creds::load`]) and kept in memory to sign again on
-/// every reconnect.
+/// `options` authenticating with the current permissions version of the credentials file at `path`.
 pub fn authenticate(
     options: async_nats::ConnectOptions,
     path: &Path,
     store: &dyn Store,
 ) -> Result<async_nats::ConnectOptions> {
+    let (jwt, key) = crate::secrets::creds::load_current(path, store)?;
+    Ok(signing(options, jwt, key))
+}
+
+/// Authenticate for diagnosis or an explicit credential migration, not for normal operation.
+pub fn authenticate_for_maintenance(
+    options: async_nats::ConnectOptions,
+    path: &Path,
+    store: &dyn Store,
+) -> Result<async_nats::ConnectOptions> {
     let (jwt, key) = crate::secrets::creds::load(path, store)?;
+    Ok(signing(options, jwt, key))
+}
+
+fn signing(options: async_nats::ConnectOptions, jwt: String, key: nkeys::KeyPair) -> async_nats::ConnectOptions {
     let key = std::sync::Arc::new(key);
-    Ok(options.jwt(jwt, move |nonce| {
+    options.jwt(jwt, move |nonce| {
         let key = key.clone();
         async move { key.sign(&nonce).map_err(async_nats::AuthError::new) }
-    }))
+    })
 }
 
 fn log_event(event: Event) {

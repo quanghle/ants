@@ -41,13 +41,11 @@ pub(super) async fn reach(
         "connected to {via}{} (server {}, nats-server {}) as {}",
         setup.nats, info.server_name, info.version, me.id
     );
-    let (major, minor) = MIN_NATS_SERVER;
-    let mut checks = vec![if supported_server(&info.version) {
-        Check::ok("server", connected)
-    } else {
-        let detail = format!("{connected}: ants needs nats-server {major}.{minor} or later");
-        Check::fail("server", detail, vec![format!("upgrade nats-server to {major}.{minor} or later")])
-    }];
+    if let Err(error) = bus::check_server_version(&info.version) {
+        let detail = format!("{connected}: {error}");
+        return (vec![Check::fail("server", detail, vec!["upgrade nats-server and restart it".into()])], None);
+    }
+    let mut checks = vec![Check::ok("server", connected)];
     let mut js = bus::jetstream(client, setup.js_domain.as_ref());
     js.set_timeout(NETWORK_TIMEOUT);
     let answered = check_jetstream(setup, identity, &js, leaf, through_leaf.is_some()).await;
@@ -70,18 +68,6 @@ pub(super) async fn reach(
     (checks, Some(Connected { js, rights: identity.rights.clone(), colony }))
 }
 
-/// The oldest nats-server, major and minor version, ants runs on.
-const MIN_NATS_SERVER: (u32, u32) = (2, 15);
-
-/// Whether nats-server `version` is [`MIN_NATS_SERVER`] or later; a version that does not parse passes.
-pub(super) fn supported_server(version: &str) -> bool {
-    let mut parts = version.split(['.', '-']).map(|part| part.parse::<u32>().ok());
-    match (parts.next().flatten(), parts.next().flatten()) {
-        (Some(major), Some(minor)) => (major, minor) >= MIN_NATS_SERVER,
-        _ => true,
-    }
-}
-
 /// Connect to `url` with `creds` as `user`, as the CLI does, within [`NETWORK_TIMEOUT`].
 pub(super) async fn connect(url: &str, creds: Option<&Path>, user: &UserId) -> Result<async_nats::Client, Unreached> {
     bus::check_url(url).map_err(|e| Unreached::Other(format!("{e:#}")))?;
@@ -91,7 +77,8 @@ pub(super) async fn connect(url: &str, creds: Option<&Path>, user: &UserId) -> R
         .custom_inbox_prefix(ants_proto::inbox_prefix(user))
         .event_callback(|_| async {});
     if let Some(path) = creds {
-        options = bus::authenticate(options, path, keystore::os()).map_err(|e| Unreached::NoKey(format!("{e:#}")))?;
+        options = bus::authenticate_for_maintenance(options, path, keystore::os())
+            .map_err(|e| Unreached::NoKey(format!("{e:#}")))?;
     }
     match tokio::time::timeout(NETWORK_TIMEOUT * 2, options.connect(url)).await {
         Ok(Ok(client)) => Ok(client),

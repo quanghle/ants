@@ -308,8 +308,8 @@ with the event's document and a newline on its stdin, until stopped. Its stdout 
 
 ## Versioning
 
-The subjects, consumer names, documents and their fields above stay as they are within a major version of ants.
-Changes that may come in any release, and which hooks must accept:
+The subjects, consumer names and documents above describe this release. An upgrade can change the contract; migrate
+affected hooks and their credentials before restarting. Hooks ignore additive changes:
 
 - new fields in any document, and new values in enumerations (`type` of a status update, `reason`, `state`, `by`,
   `activity`, `tool.kind`): ignore what is not known;

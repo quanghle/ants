@@ -20,6 +20,7 @@ use serde_json::Value;
 mod file;
 
 use self::file::creds_jwt;
+pub(crate) use self::file::load_current;
 pub use self::file::{Seed, jwt, load, load_xkey, seed_of, stored_text, text, xkey_block, xkey_of};
 
 /// Credentials expiring within this long get a warning.
@@ -87,7 +88,7 @@ pub enum Kind {
 #[serde(rename_all = "kebab-case")]
 pub enum VersionStatus {
     Current,
-    /// Issued with an older version: what the role allows since may be refused.
+    /// Issued with an older version; renew or reissue before connecting.
     Outdated,
     /// Issued by a newer ants.
     Newer,
@@ -397,18 +398,6 @@ impl Finding {
         }
     }
 
-    /// When to renew outdated credentials of a service, which other machines may still run an older ants depending on
-    /// rights the renewal withdraws: empty for a human's and enrollment credentials.
-    pub fn renew_when(&self) -> &'static str {
-        match self.kind {
-            Kind::Human | Kind::Enrollment { .. } | Kind::Bootstrap => "",
-            _ => {
-                ", once `ants doctor` run as a human finds every daemon, `ants webhook serve` and `ants channel \
-                 serve` at this permissions version (its `versions` check)"
-            }
-        }
-    }
-
     /// What deserves a warning at `now`: an outdated or newer permissions version, and an expiry passed or within
     /// [`EXPIRY_WARNING`], except for enrollment credentials, short-lived by design, which only expire. One line each,
     /// with the [`Finding::renew_hint`] of credentials at `path`.
@@ -419,9 +408,8 @@ impl Finding {
         match self.version_status() {
             VersionStatus::Outdated => warnings.push(format!(
                 "the credentials of {holder} carry permissions version {version}, older than version \
-                 {PERMISSIONS_VERSION} of this ants: requests their role allows now may be refused; {}{}",
-                self.renew_hint(path, now),
-                self.renew_when()
+                 {PERMISSIONS_VERSION} of this ants: incompatible; {}",
+                self.renew_hint(path, now)
             )),
             VersionStatus::Newer => warnings.push(format!(
                 "the credentials of {holder} carry permissions version {version}, newer than version \
@@ -479,6 +467,25 @@ fn claims(jwt: &str) -> Result<Value> {
         .decode(payload.trim_end_matches('=').as_bytes())
         .map_err(|e| anyhow!("a malformed user JWT: {e}"))?;
     serde_json::from_slice(&payload).context("a malformed user JWT")
+}
+
+/// The normal connection requires the current permissions version even if the server would still accept the JWT.
+fn require_current(jwt: &str) -> Result<()> {
+    let body = claims(jwt)?;
+    let tags = body["nats"]["tags"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let version =
+        PermissionsVersion::from_tags(tags).context("no permissions version; reissue credentials with `ants auth`")?;
+    match version.cmp(&PERMISSIONS_VERSION) {
+        std::cmp::Ordering::Equal => Ok(()),
+        std::cmp::Ordering::Less => {
+            bail!(
+                "permissions version {version} is incompatible (expected {PERMISSIONS_VERSION}); renew or reissue credentials"
+            )
+        }
+        std::cmp::Ordering::Greater => {
+            bail!("permissions version {version} is incompatible (expected {PERMISSIONS_VERSION}); upgrade ants")
+        }
+    }
 }
 
 /// Log a warning for each of [`Finding::warnings`] of the credentials file at `path`; one that cannot be read is
@@ -632,10 +639,7 @@ mod tests {
         assert_eq!(outdated.version_status(), VersionStatus::Outdated);
         let warnings = outdated.warnings(None, 0);
         assert!(warnings.len() == 1 && warnings[0].contains("`ants auth user dev-a --js-domain hub`"), "{warnings:?}");
-        assert!(
-            outdated.warnings(None, 0)[0].ends_with("(its `versions` check)"),
-            "renew once every component allows it"
-        );
+        assert!(warnings[0].contains("incompatible"), "{warnings:?}");
         let human = Permissions::for_user(&p("alice"), Role::Human);
         let tags = [older, DeviceId::generate().tag()];
         let human = Finding::from_claims(&claims("alice", &human, &tags, None)).unwrap();

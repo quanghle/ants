@@ -55,13 +55,15 @@ async fn a_bucket_allowing_rollups_fails_the_hub_check_until_init() {
 }
 
 #[test]
-fn a_server_older_than_nats_server_2_15_is_unsupported() {
-    assert!(supported_server("2.15.0-beta.1"));
-    assert!(supported_server("2.16.1"));
-    assert!(supported_server("3.0.0"));
-    assert!(!supported_server("2.14.9"));
-    assert!(!supported_server("2.10.0"));
-    assert!(supported_server("unknown"));
+fn the_server_must_support_v2_ack_and_flow_control() {
+    let version = ants_daemon::bus::check_server_version;
+    for current in ["2.15.3", "2.16.1", "3.0.0"] {
+        assert!(version(current).is_ok(), "{current}");
+    }
+    for old in ["2.15.0-beta.1", "2.15.2", "2.14.9", "unknown"] {
+        let error = version(old).unwrap_err().to_string();
+        assert!(error.contains("2.15.3 or later with js_ack_fc_v2 enabled"), "{error}");
+    }
 }
 
 #[test]

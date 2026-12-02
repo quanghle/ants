@@ -1,5 +1,5 @@
-//! Tests of the cache: searches are words only, a cache of another schema or unreadable is replaced, pending writes
-//! prevent replacing it, applying nothing new writes nothing, and writes commit off the caller's thread.
+//! Tests of the cache: searches are words only, unreadable caches are preserved, pending writes survive errors,
+//! applying nothing new writes nothing, and writes commit off the caller's thread.
 
 use super::*;
 
@@ -18,7 +18,7 @@ fn a_search_is_words_only() {
 }
 
 #[tokio::test]
-async fn a_cache_of_another_schema_or_unreadable_is_replaced_with_an_empty_one() {
+async fn an_incompatible_cache_is_preserved_and_manually_removed_before_a_rebuild() {
     let home = ants_test_support::scratch_dir("sense-cache-schema");
     let cache = Cache::open(&home).unwrap();
     let sense = SenseId::new();
@@ -27,12 +27,18 @@ async fn a_cache_of_another_schema_or_unreadable_is_replaced_with_an_empty_one()
     let built = Cache::open(&home).unwrap().built().unwrap();
     assert_eq!(built, Some(Built { sense, incarnation: "one".into(), position: None }), "kept");
 
-    Connection::open(Home::new(&home).cache())
-        .unwrap()
-        .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
-        .unwrap();
-    assert_eq!(Cache::open(&home).unwrap().built().unwrap(), None);
-    std::fs::write(Home::new(&home).cache(), vec![0xff; 4096]).unwrap();
+    let file = Home::new(&home).cache();
+    Connection::open(&file).unwrap().pragma_update(None, "user_version", SCHEMA_VERSION - 1).unwrap();
+    let old = std::fs::read(&file).unwrap();
+    let Err(error) = Cache::open(&home) else { panic!("opened another schema") };
+    assert!(error.to_string().contains("migrate or remove the cache manually"), "{error}");
+    assert_eq!(std::fs::read(&file).unwrap(), old);
+
+    let corrupt = vec![0xff; 4096];
+    std::fs::write(&file, &corrupt).unwrap();
+    assert!(Cache::open(&home).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), corrupt);
+    std::fs::remove_file(&file).unwrap();
     assert_eq!(Cache::open(&home).unwrap().built().unwrap(), None);
     ants_test_support::remove_scratch(&home);
 }

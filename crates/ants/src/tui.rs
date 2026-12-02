@@ -177,6 +177,8 @@ pub async fn run(nats: &crate::connection::Nats<'_>, since: Duration, compact: b
     if !nats.me.role.is_human() {
         bail!("the credentials of {me} are an ant's; `ants chat` shows what a human reads and answers");
     }
+    let chat_state = catchup::state_path();
+    let kept = chat_state.as_deref().map_or_else(|_| Ok(catchup::ChatState::default()), catchup::load)?;
     // The connection's log lines would go on the main screen before the full screen takes it.
     let _held = live::HeldLogs::hold();
     let (client, js) = reach(nats).await?;
@@ -222,8 +224,7 @@ pub async fn run(nats: &crate::connection::Nats<'_>, since: Duration, compact: b
     let mut model = Model::new(state, host(nats.url).to_owned());
     model.compact = compact;
     model.data.credentials.holder = Some(holder);
-    let chat_state = catchup::state_path();
-    restore(&mut model, chat_state.as_deref().map_or_default(catchup::load));
+    restore(&mut model, kept, chat_state.as_deref().ok())?;
     model.catchup.ahead = summaries.ahead();
     let cli = appearance(&mut model)?;
     let looks = faces::Io::new(js.clone());
@@ -292,12 +293,13 @@ fn appearance(model: &mut Model) -> Result<ants_daemon::config::CliDefaults> {
     Ok(cli)
 }
 
-/// Set `model` as the previous `ants chat` on the device left it, by what `kept` keeps.
-fn restore(model: &mut Model, kept: catchup::ChatState) {
+/// Set `model` as the previous `ants chat` on the device left it.
+fn restore(model: &mut Model, kept: catchup::ChatState, path: Option<&Path>) -> Result<()> {
     model.catchup.since = kept.ended;
     model.ui.tools = kept.tools;
     model.ui.channel_tabs = kept.channel_tabs;
     model.ui.fold.folds = kept.folds;
+    model.load_history(path.map(|path| path.with_file_name(command::HISTORY_FILE)))
 }
 
 /// The key `key` is to the UI, if any.
@@ -437,10 +439,8 @@ impl Chat {
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Show the UI until it quits, the bar's history and drafts taken from the device and kept there.
+    /// Show the UI until it quits, keeping the bar's history and drafts.
     async fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        let kept = catchup::state_path().ok().map(|path| path.with_file_name(command::HISTORY_FILE));
-        self.model.load_history(kept);
         let ran = self.serve(terminal).await;
         self.model.keep_history(Utc::now());
         ran

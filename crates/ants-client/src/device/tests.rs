@@ -47,7 +47,8 @@ impl Team {
     fn new() -> Self {
         let account = KeyPair::new_account();
         let key = KeyPair::new_user();
-        let jwt = jwt(&account, &key.public_key(), ants_proto::BOOTSTRAP_USER, json!({}), None);
+        let tags = json!({"tags": [PERMISSIONS_VERSION.tag()]});
+        let jwt = jwt(&account, &key.public_key(), ants_proto::BOOTSTRAP_USER, tags, None);
         let creds = format!(
             "-----BEGIN NATS USER JWT-----\n{jwt}\n------END NATS USER JWT------\n\n\
              -----BEGIN USER NKEY SEED-----\n{}\n------END USER NKEY SEED------\n",
@@ -72,14 +73,14 @@ fn the_nkey_of_a_raw_public_key_is_the_one_nkeys_gives() {
 }
 
 #[test]
-fn a_device_connects_only_with_unexpired_web_credentials_of_its_key_of_no_newer_permissions() {
+fn a_device_connects_only_with_unexpired_web_credentials_of_its_key_and_the_current_permissions() {
     let team = Team::new();
     let (key, device) = (KeyPair::new_user(), DeviceId::generate());
     let account = team.account.public_key();
     let good = team.web(&key, device);
 
     let credentials = Credentials::read(&good, &key.public_key(), Some(&account)).unwrap();
-    assert_eq!((&credentials.human, credentials.device, &credentials.domain), (&p("alice"), Some(device), &None));
+    assert_eq!((&credentials.human, credentials.device, &credentials.domain), (&p("alice"), device, &None));
     assert_eq!(credentials.account, account);
     let (issued, expires) = (credentials.issued_at.unwrap(), credentials.expires_at.unwrap());
     assert_eq!(credentials.renew_at(), Some(issued + (expires - issued) * 2 / 3));
@@ -103,6 +104,14 @@ fn a_device_connects_only_with_unexpired_web_credentials_of_its_key_of_no_newer_
     let theirs = PermissionsVersion(ours.0 + 1);
     assert_eq!(refused(&newer, &key.public_key(), &account), Error::NewerPermissions { theirs, ours });
 
+    for tags in
+        [web_tags(device, PermissionsVersion(ours.0 - 1)), json!([WEB_TAG, device.tag()]), json!([WEB_TAG, ours.tag()])]
+    {
+        let older = jwt(&team.account, &key.public_key(), "alice", json!({ "tags": tags }), None);
+        let Error::Credentials(why) = refused(&older, &key.public_key(), &account) else { panic!() };
+        assert!(why.contains("reissue"), "{why}");
+    }
+
     let tags = web_tags(device, PERMISSIONS_VERSION);
     let expired = jwt(&team.account, &key.public_key(), "alice", json!({ "tags": tags }), Some(-1));
     assert!(matches!(refused(&expired, &key.public_key(), &account), Error::Credentials(_)));
@@ -120,11 +129,11 @@ fn without_authentication_a_device_is_the_human_it_names() {
     let session = unauthenticated("alice".parse().unwrap());
     assert_eq!((session.human.as_str(), session.domain, session.account), ("alice", None, None));
     assert_eq!(session.capabilities, Capabilities::all());
-    assert!(session.capabilities.teams_write && !session.capabilities.stale_permissions);
+    assert!(session.capabilities.teams_write);
 }
 
 #[test]
-fn what_credentials_let_a_page_do_is_what_their_rights_allow_whatever_their_version() {
+fn what_current_credentials_let_a_page_do_is_what_their_rights_allow() {
     let team = Team::new();
     let (key, device) = (KeyPair::new_user(), DeviceId::generate());
     let account = team.account.public_key();
@@ -160,13 +169,6 @@ fn what_credentials_let_a_page_do_is_what_their_rights_allow_whatever_their_vers
     let no_identities = read(tagged(rights(&without(&["KV_ants_identities"])), PERMISSIONS_VERSION));
     assert_eq!((no_identities.teams_read, no_identities.teams_write), (true, false));
 
-    let older = read(tagged(rights(&web), PermissionsVersion(0)));
-    assert_eq!((older.permissions_version, older.stale_permissions), (Some(PermissionsVersion(0)), true));
-    assert!(older.teams_write, "rights tell, not the version");
-    let mut unversioned = rights(&web);
-    unversioned["tags"] = json!([WEB_TAG, device.tag()]);
-    let unversioned = read(unversioned);
-    assert_eq!((unversioned.permissions_version, unversioned.stale_permissions), (None, true));
     let listing_none = read(tagged(json!({}), PERMISSIONS_VERSION));
     assert!(listing_none.teams_write && listing_none.memories_read, "a JWT listing no subjects allows them all");
 }
@@ -257,7 +259,7 @@ fn a_registration_shows_only_the_trusted_page_and_takes_only_the_device_s_creden
     let device = DeviceId::generate();
     let signed = |jwt: String| answer(&LoginAnswer::Signed { jwt });
     let Some(Ok(Step::Signed { credentials, .. })) = signed(team.web(&key, device)) else { panic!() };
-    assert_eq!((credentials.device, credentials.human), (Some(device), p("alice")));
+    assert_eq!((credentials.device, credentials.human), (device, p("alice")));
     assert_eq!(signed(team.web(&KeyPair::new_user(), device)), None, "another key's");
     assert_eq!(signed(Team::new().web(&key, device)), None, "another account's");
     let nats = json!({ "tags": web_tags(device, PERMISSIONS_VERSION) });
@@ -295,7 +297,7 @@ fn a_renewal_takes_only_the_new_key_s_credentials_of_the_same_human_and_account(
     };
     let renewed = team.web(&next, device);
     let Some(Ok(Renewed { credentials, .. })) = reply(next.public_key(), renewed.clone(), None) else { panic!() };
-    assert_eq!((credentials.public_key, credentials.device), (next.public_key(), Some(device)));
+    assert_eq!((credentials.public_key, credentials.device), (next.public_key(), device));
     assert_eq!(reply(KeyPair::new_user().public_key(), renewed, None), None, "an answer to another key");
     assert_eq!(reply(next.public_key(), String::new(), Some("revoked")), Some(Err(Error::Refused("revoked".into()))));
     assert_eq!(reply(next.public_key(), Team::new().web(&next, device), None), None, "another account's");

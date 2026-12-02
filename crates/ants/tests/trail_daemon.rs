@@ -29,11 +29,11 @@ use ants_test_support::user as ant;
 use ants_test_support::{NatsServer, eventually, eventually_within, scratch_dir};
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
+use rmcp::RoleClient;
 use rmcp::model::{CallToolRequestParams, ClientConfig};
-use rmcp::service::RunningService;
+use rmcp::service::{ClientLifecycleMode, RunningService, serve_client_with_lifecycle};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::{RoleClient, ServiceExt as _};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -454,7 +454,10 @@ async fn mcp_client(mcp: &Mcp, thread: &ThreadId) -> RunningService<RoleClient, 
     let [McpServer::Http(server)] = &mcp.servers()(&session)[..] else { panic!("one HTTP server") };
     let token = server.headers[0].value.strip_prefix("Bearer ").unwrap();
     let config = StreamableHttpClientTransportConfig::with_uri(server.url.as_str()).auth_header(token);
-    ClientConfig::default().serve(StreamableHttpClientTransport::from_config(config)).await.unwrap()
+    let lifecycle = ClientLifecycleMode::Discover { preferred_versions: vec![ants_daemon::mcp::MCP_VERSION] };
+    serve_client_with_lifecycle(ClientConfig::default(), StreamableHttpClientTransport::from_config(config), lifecycle)
+        .await
+        .unwrap()
 }
 
 /// Call the tool `name` with `args`: whether it succeeded, and its text.

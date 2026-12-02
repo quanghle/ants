@@ -20,6 +20,32 @@ fn dev() -> UserId {
     "dev-a".parse().unwrap()
 }
 
+#[test]
+fn mismatched_credentials_are_for_diagnosis_or_manual_renewal_only() {
+    let dir = ants_test_support::scratch_dir("old-credentials");
+    let path = dir.join("dev-a.creds");
+    let key = nkeys::KeyPair::new_user();
+    let store = keystore::Memory::default();
+    store.set(&key.public_key(), &key.seed().unwrap()).unwrap();
+    let current = ants_proto::PERMISSIONS_VERSION;
+    for (tags, why, identifiable) in [
+        (vec![ants_proto::PermissionsVersion(current.0 - 1).tag()], "renew or reissue credentials", true),
+        (vec![ants_proto::PermissionsVersion(current.0 + 1).tag()], "upgrade ants", true),
+        (vec![], "no permissions version", false),
+    ] {
+        let claims = serde_json::json!({ "name": "dev-a", "sub": key.public_key(), "nats": { "tags": tags } });
+        let jwt = format!("e30.{}.sig", data_encoding::BASE64URL_NOPAD.encode(claims.to_string().as_bytes()));
+        std::fs::write(&path, crate::secrets::creds::stored_text(&jwt, &key.public_key())).unwrap();
+        store.lock();
+        let error = authenticate(async_nats::ConnectOptions::new(), &path, &store).err().unwrap();
+        assert!(format!("{error:#}").contains(why), "{error:#}");
+        store.unlock();
+        let maintenance = authenticate_for_maintenance(async_nats::ConnectOptions::new(), &path, &store).map(|_| ());
+        assert_eq!(maintenance.is_ok(), identifiable, "{maintenance:?}");
+    }
+    ants_test_support::remove_scratch(&dir);
+}
+
 #[tokio::test]
 async fn waits_for_a_server_that_starts_later() {
     if !have("nats-server") {

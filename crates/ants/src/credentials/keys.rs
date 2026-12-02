@@ -286,7 +286,7 @@ async fn write_stored(
 async fn authenticate(url: &str, path: &Path, store: &dyn Store, proof: Proof) -> Result<Proven> {
     bus::check_url(url)?;
     let options = async_nats::ConnectOptions::new().name("ants-keys").event_callback(|_| async {});
-    let client = match bus::authenticate(options, path, store)?.connect(url).await {
+    let client = match bus::authenticate_for_maintenance(options, path, store)?.connect(url).await {
         Ok(client) => client,
         Err(e) if proof == Proof::Optional && bus::worth_retrying(&e) => return Ok(Proven::Unreached),
         Err(e) => return Err(e).with_context(|| format!("authenticating at {url} with the stored key")),

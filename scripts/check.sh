@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the checks of CI's check and deny jobs (.github/workflows/ci.yml) locally: formatting, lints, the build of
 # ants-client for a browser (wasm32-unknown-unknown; `rustup target add wasm32-unknown-unknown` installs the target),
-# rustdoc, the test suite twice (as is and with nats-server 2.16's v2 ack and flow control subjects), cargo-deny and,
+# rustdoc, the test suite with JetStream v2 ack and flow control, cargo-deny and,
 # with --footprint, the release build and the idle footprint check, all with lint and rustdoc warnings fatal.
 #
 #   scripts/check.sh               # every check but the release build and footprint; stops at the first failure
@@ -63,8 +63,7 @@ run cargo fmt --all --check
 run cargo clippy --all-targets
 run cargo check -p ants-client --target wasm32-unknown-unknown
 run env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
-run env ANTS_REQUIRE_TOOLS=$require_tools ANTS_TEST_JS_ACK_FC_V2=0 cargo test
-run env ANTS_REQUIRE_TOOLS=$require_tools ANTS_TEST_JS_ACK_FC_V2=1 cargo test
+run env ANTS_REQUIRE_TOOLS=$require_tools cargo test
 
 if [ $footprint -eq 0 ]; then
     skip "the release build and footprint check (pass --footprint)"

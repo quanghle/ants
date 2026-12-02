@@ -4,8 +4,8 @@
 //! ([`NatsTransport`]) and sample records ([`user`], [`human`], [`colony_entry`], [`trail_run`]).
 //!
 //! A test that needs `nats-server` skips when the tool is not on PATH, unless [`REQUIRE_TOOLS`] is set to `1`
-//! (CI sets it), where it fails instead, so a broken install cannot pass as skipped tests. Under [`JS_ACK_FC_V2`]`=1`
-//! every test nats-server uses the JetStream ack and flow control subjects nats-server 2.16 uses by default.
+//! (CI sets it), where it fails instead, so a broken install cannot pass as skipped tests. Every test nats-server uses
+//! v2 JetStream ack and flow control subjects.
 
 mod colony;
 mod trails;
@@ -24,11 +24,6 @@ pub use transport::NatsTransport;
 
 /// Environment variable that turns a missing tool into a test failure.
 pub const REQUIRE_TOOLS: &str = "ANTS_REQUIRE_TOOLS";
-
-/// Environment variable that, set to `1`, turns on nats-server's feature flag `js_ack_fc_v2` in every test server:
-/// acks and flow control then go to the v2 subjects `$JS.ACK.<domain>.<account hash>.…` and `$JS.FC.<domain>.…`, the
-/// default from nats-server 2.16.
-pub const JS_ACK_FC_V2: &str = "ANTS_TEST_JS_ACK_FC_V2";
 
 /// Whether `tool` runs. When it does not, the caller skips its test, or this panics under [`REQUIRE_TOOLS`]`=1`.
 pub fn have(tool: &str) -> bool {
@@ -161,11 +156,6 @@ pub fn ants_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
-/// Whether [`JS_ACK_FC_V2`] asks for v2 ack and flow control subjects.
-fn ack_fc_v2() -> bool {
-    std::env::var(JS_ACK_FC_V2).as_deref() == Ok("1")
-}
-
 /// `config` with feature flag `js_ack_fc_v2` on, in its `feature_flags` block if it has one: a second block would
 /// replace the first.
 fn with_ack_fc_v2(config: &str) -> String {
@@ -213,7 +203,7 @@ impl NatsServer {
     }
 
     /// A nats-server whose whole configuration, JetStream included, comes from `conf`, which gets the server's
-    /// directory; only the listen address and ports file are added. None when nats-server is not installed.
+    /// directory, adding the listen address, ports file and v2 ack and flow control. None when nats-server is missing.
     pub fn spawn_with(conf: impl FnOnce(&Path) -> String) -> Option<Self> {
         // The server picks its own port and reports it in the ports file, so parallel tests cannot collide.
         Self::spawn("127.0.0.1:-1", conf)
@@ -231,11 +221,8 @@ impl NatsServer {
         }
         let dir = scratch_dir("nats");
         let path = dir.join("nats.conf");
-        let mut config = format!("listen: {listen}\nports_file_dir: {dir:?}\n{}", conf(&dir));
-        if ack_fc_v2() {
-            config = with_ack_fc_v2(&config);
-        }
-        std::fs::write(&path, config).unwrap();
+        let config = format!("listen: {listen}\nports_file_dir: {dir:?}\n{}", conf(&dir));
+        std::fs::write(&path, with_ack_fc_v2(&config)).unwrap();
         let (child, url) = launch(&dir);
         Some(Self { child, dir, url })
     }

@@ -35,6 +35,7 @@ leafnodes {
 }
 feature_flags {
   js_api_reply_v2: true
+  js_ack_fc_v2: true
 }
 include "server.conf"
 resolver { type: full, dir: "/var/lib/ants/jwt" }
@@ -50,7 +51,7 @@ Without `max_file_store` and `max_memory_store` in its `jetstream` block, the hu
 - `leafnodes { no_advertise: true }` stops the hub from advertising `127.0.0.1:7422` to leaves, keeping reconnects on the proxy or tunnel address (likewise set `no_advertise: true` on clustered hubs or client WebSocket blocks).
 - `resolver { type: full, dir: "..." }`, after the include, replaces `server.conf`'s `MEMORY` resolver (kept as `MEMORY` inside `server.conf` so leaf nodes can set their own directory and because `SIGHUP` cannot switch resolver types): the hub persists pushed accounts across restarts and syncs them to reconnecting leaf nodes (see [Revocation](#revocation)). Preloaded JWTs from `server.conf` apply only when newer than the stored JWT. Give an absolute `dir` (relative paths resolve against `nats-server`'s working directory), and restart the hub when first adding it. `ants auth push` and `ants doctor` check whether the hub runs a `full` resolver (`$SYS.REQ.CLAIMS.LIST`).
 - `feature_flags { js_api_reply_v2: true }` scopes JetStream source control replies to `$JSC.R.<machine>.*.ANTS_OUT.>`, required for hub outbox sourcing under scoped leaf credentials.
-- `nats-server` 2.16 enables `js_ack_fc_v2` by default, routing acks and flow control to `$JS.ACK.<domain>.<account_hash>.<stream>.<consumer>.…` and `$JS.FC.<domain>.<account_hash>.<stream>.…` (domain `_` without one). Credentials allow both v1 and v2 forms (including `$JS.FC.<machine>.*.ANTS_OUT.>` on leaf uplinks).
+- Use nats-server 2.15.3 or later with `js_ack_fc_v2: true` on the hub and on every leaf. Credentials allow only `$JS.ACK.<domain>.<account_hash>.<stream>.<consumer>.…` and `$JS.FC.<domain>.<account_hash>.<stream>.…` (domain `_` without one). Leaf uplinks take `$JS.FC.<machine>.*.ANTS_OUT.>` for the outbox. Add the flag manually to existing configurations and restart the servers.
 
 ### Revocation
 

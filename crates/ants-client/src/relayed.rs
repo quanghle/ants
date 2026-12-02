@@ -89,7 +89,7 @@ mod tests {
         assert!(heard_relayed(None, names(&[("Nats-Stream", "KV_ants_trail_runs")])), "a direct get's answer");
         assert!(heard_relayed(None, names(&[("Nats-Subject", "$KV.ants_trail_runs.dev-a.x")])));
         assert!(heard_relayed(None, names(&[("Nats-Sequence", "7")])));
-        assert!(heard_relayed(Some("$JS.ACK.ANTS.notes-dev-a.1.7.7.0.0"), names(&[])), "a consumer's delivery");
+        assert!(heard_relayed(Some("$JS.ACK._.hash.ANTS.notes-dev-a.1.7.7.0.0"), names(&[])), "a consumer's delivery");
     }
 
     fn relayed(pairs: &[(&str, &str)], payload: &str, read: Read) -> bool {

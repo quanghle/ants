@@ -166,7 +166,8 @@ mb() {
 }
 
 mkdir -p "$work/js" "$work/home" "$work/workdir"
-"$nats_server" -js -a 127.0.0.1 -p "$port" -sd "$work/js" >"$work/nats.log" 2>&1 &
+printf 'feature_flags { js_ack_fc_v2: true }\n' >"$work/nats.conf"
+"$nats_server" -c "$work/nats.conf" -js -a 127.0.0.1 -p "$port" -sd "$work/js" >"$work/nats.log" 2>&1 &
 nats_pid=$!
 wait_for "$work/nats.log" "Server is ready" 15 "$nats_pid"
 

@@ -323,6 +323,7 @@ fn render(leaf: &Leaf, dir: &Path) -> Result<String> {
          # Only for the outbox, which keeps what the hub could not take while the uplink was down; clients reach the\n\
          # hub's JetStream through its domain.\n\
          jetstream {{\n  domain: {name}\n  store_dir: {store}\n  max_memory_store: 64MB\n  max_file_store: 1GB\n}}\n\
+         feature_flags {{ js_ack_fc_v2: true }}\n\
          leafnodes {{\n  remotes: [\n{remotes}  ]\n}}\n",
         machine = leaf.machine,
         name = quote(leaf.machine.as_str()),

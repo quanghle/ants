@@ -161,9 +161,10 @@ only to append writes still waiting for it. The calls of one ant take turns at i
 that come while another has its turn share the first catch-up started after them, and a read, served from the cache,
 waits for no turn, so a brief takes a turn to catch up, or none, another when the session changes the ant's card, and
 waits for the ant's other calls no further. A log failing other than by being out of reach, as on a signature or a
-permission, fails the call. The cache is never the source of truth: a cache missing, unreadable, of another schema,
-sense id or incarnation of the stream, or built from a message the log no longer holds unchanged, is built again from
-the log when the ant's items open. One that may hold writes not yet appended is never replaced.
+permission, fails the call. The cache is never the source of truth: a missing cache, or one of another sense identity
+or stream incarnation or built from a message the log no longer holds unchanged, is built again from the log when
+the ant's items open. An unreadable cache or one of another schema is left in place. Migrate or remove that cache
+manually before continuing. Recover any writes not yet appended before removing the cache or its WAL.
 
 Disk writes stay off the daemon's runtime thread: the cache commits in the background, in order, and in SQLite's WAL
 mode (`cache.db-wal` and `cache.db-shm` beside it) syncs to disk only at checkpoints, so a power loss may lose its last

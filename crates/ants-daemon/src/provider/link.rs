@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use ants_proto::provider::BoxFuture;
 use ants_proto::provider::RpcError;
-use ants_proto::provider::jsonrpc::{Message, Notification, Request, RequestId, Response};
+use ants_proto::provider::jsonrpc::{Message, Request, RequestId, Response};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
@@ -75,16 +75,6 @@ impl Link {
                 let why = format!("{} did not answer {method} within {} s", self.name, wait.as_secs());
                 Err(RpcError::unavailable(&why))
             }
-        }
-    }
-
-    /// Send the notification `method` with `params`.
-    pub(super) fn notify(&self, method: &str, params: &impl Serialize) {
-        match Notification::new(method, params) {
-            Ok(notification) => {
-                let _ = self.out.send(Message::Notification(notification).to_line());
-            }
-            Err(e) => tracing::warn!(provider = self.name, error = %e, "not sending {method}"),
         }
     }
 

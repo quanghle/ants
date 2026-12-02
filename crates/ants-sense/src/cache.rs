@@ -2,8 +2,8 @@
 //! titles and bodies ([`Cache::search`]), so reading them reads no log. The cache is never the source of truth: it
 //! holds what was built from the log of one sense identity in one incarnation of its store, up to a position
 //! ([`Built`]). An offline outbox also keeps accepted local writes durably until the log acknowledges them. Its pending
-//! projection is separate from the confirmed projection; a conflicting remote revision never discards a local write. A
-//! pending marker ([`Home::pending`]) prevents replacing an unreadable cache that may hold unacknowledged writes.
+//! projection is separate from the confirmed projection; a conflicting remote revision never discards a local write.
+//! An unreadable cache is left alone. A pending marker ([`Home::pending`]) prevents creating an empty replacement.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ use crate::log::{Checked, Position};
 use crate::thread::calls::{self, Calls};
 use crate::thread::experience::{self, Experience};
 
-/// The schema's version, in `PRAGMA user_version`: a cache of another is built again.
+/// The required schema version, in `PRAGMA user_version`.
 const SCHEMA_VERSION: i64 = 3;
 /// SQLite's page cache, in KiB: the cache is small and read little.
 const PAGE_CACHE_KIB: i64 = 512;
@@ -95,52 +95,46 @@ mod outbox;
 pub(crate) use outbox::Pending;
 
 impl Cache {
-    /// The cache kept in `home`, created empty when missing. Unreadable caches are replaced only when no pending
-    /// marker protects local writes; otherwise opening fails and leaves the files untouched.
+    /// The cache kept in `home`, created empty when missing and no local writes are pending. An unreadable or
+    /// incompatible cache must be migrated or removed manually.
     pub fn open(home: &Path) -> Result<Self, CacheError> {
         let home = Home::new(home);
         let file = home.cache();
-        if !file.exists() && home.has_pending_writes() {
-            return Err(CacheError::Unusable("cache missing while pending sense writes may remain".into()));
-        }
-        std::fs::create_dir_all(home.dir())?;
-        if !file.exists() {
+        let new = !file.try_exists()?;
+        if new {
+            if home.has_pending_writes() {
+                return Err(CacheError::Unusable("cache missing while pending sense writes may remain".into()));
+            }
+            std::fs::create_dir_all(home.dir())?;
             // A write-ahead log left by a cache since removed is of no new one.
             remove(&file, &["-journal", "-wal", "-shm"])?;
         }
-        match Connection::open(&file).map_err(CacheError::from).and_then(Self::ready) {
-            Ok(mut cache) => {
-                cache.pending_file = Some(home.pending());
-                Ok(cache)
-            }
-            Err(error) if home.has_pending_writes() => Err(CacheError::Unusable(format!(
-                "{error}; pending sense writes may remain in {}; cache left untouched",
-                file.display()
-            ))),
-            Err(_) => {
-                remove(&file, &["", "-journal", "-wal", "-shm"])?;
-                let mut cache = Self::ready(Connection::open(&file)?)?;
-                cache.pending_file = Some(home.pending());
-                Ok(cache)
-            }
-        }
+        let mut flags = rusqlite::OpenFlags::default();
+        flags.set(rusqlite::OpenFlags::SQLITE_OPEN_CREATE, new);
+        let mut cache = Connection::open_with_flags(&file, flags)
+            .map_err(CacheError::from)
+            .and_then(|db| Self::ready(db, new))
+            .map_err(|error| {
+                let fix = if home.has_pending_writes() {
+                    "recover pending writes before any manual migration or removal"
+                } else {
+                    "migrate or remove the cache manually"
+                };
+                CacheError::Unusable(format!("opening sense cache {}: {error}; {fix}", file.display()))
+            })?;
+        cache.pending_file = Some(home.pending());
+        Ok(cache)
     }
 
     /// An empty cache in memory, kept nowhere.
     pub fn in_memory() -> Result<Self, CacheError> {
-        Self::ready(Connection::open_in_memory()?)
+        Self::ready(Connection::open_in_memory()?, true)
     }
 
-    fn ready(db: Connection) -> Result<Self, CacheError> {
-        db.pragma_update(None, "cache_size", -PAGE_CACHE_KIB)?;
-        // A commit writes the write-ahead log, synced only with the database as SQLite checkpoints it: a power loss may
-        // lose the last commits, never the cache's consistency, and the log holds them. The outbox alone syncs each
-        // commit ([`Cache::enqueue`]).
-        db.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
-        db.pragma_update(None, "synchronous", "NORMAL")?;
+    fn ready(db: Connection, new: bool) -> Result<Self, CacheError> {
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0 => {
+            0 if new => {
                 db.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
             }
             SCHEMA_VERSION => {
@@ -149,8 +143,14 @@ impl Cache {
                     return Err(CacheError::Unusable(format!("corrupt: {check}")));
                 }
             }
-            other => return Err(CacheError::Unusable(format!("schema version {other}"))),
+            other => return Err(CacheError::Unusable(format!("schema version {other}, expected {SCHEMA_VERSION}"))),
         }
+        db.pragma_update(None, "cache_size", -PAGE_CACHE_KIB)?;
+        // A commit writes the write-ahead log, synced only with the database as SQLite checkpoints it: a power loss may
+        // lose the last commits, never the cache's consistency, and the log holds them. The outbox alone syncs each
+        // commit ([`Cache::enqueue`]).
+        db.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
         Ok(Self { db: Arc::new(Mutex::new(db)), pending_file: None, writes: Arc::default() })
     }
 

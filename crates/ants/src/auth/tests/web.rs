@@ -256,7 +256,7 @@ async fn page(
     let (jwt, key) = read_creds(&out).unwrap();
     let account = account_key(&team).unwrap();
     let credentials = Credentials::read(&jwt, &key.public_key(), Some(&account)).unwrap();
-    assert_eq!((&credentials.human, credentials.device, credentials.domain.as_ref()), (&alice, Some(device), domain));
+    assert_eq!((&credentials.human, credentials.device, credentials.domain.as_ref()), (&alice, device, domain));
     let session = credentials.session();
     assert_eq!(
         session,
@@ -447,7 +447,7 @@ async fn the_teams_pass(
 
     let (dev_a, dev_b) = (p("dev-a"), p("dev-b"));
     let caps = client.capabilities();
-    assert!(caps.teams_read && caps.teams_write && !caps.stale_permissions, "{caps:?}");
+    assert!(caps.teams_read && caps.teams_write, "{caps:?}");
     assert_eq!(client.teams().await.unwrap().directory, TeamDirectory::default(), "no directory yet");
     let identities = DirectKv::whole(h_js, domain, ants_proto::IDENTITIES_BUCKET).await.unwrap();
     for ant in [&dev_a, &dev_b] {

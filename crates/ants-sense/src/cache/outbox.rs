@@ -68,7 +68,7 @@ impl Cache {
     pub(crate) async fn enqueue(&self, entry: &Pending) -> Result<(), CacheError> {
         let entry = entry.clone();
         self.write(move |db, pending_file| {
-            // The marker prevents a corrupt cache from being discarded with acknowledged local writes inside.
+            // The marker prevents creating an empty cache while unappended local writes may remain.
             if let Some(path) = pending_file {
                 let file = std::fs::File::create(path)?;
                 file.sync_all()?;

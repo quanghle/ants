@@ -2,7 +2,7 @@
 # User unit: scripts/install-units.sh fills in the @...@ placeholders and installs it in ~/.config/systemd/user.
 # Reload a new uplink: systemctl --user reload ants-nats
 # Renewed uplink credentials need a restart (ants add does it itself): systemctl --user restart ants-nats
-# On the hub, the configuration needs `feature_flags { js_api_reply_v2: true }` for leaf outboxes (docs/transport.md, "Hub").
+# Enable js_ack_fc_v2 on every server and js_api_reply_v2 on the hub for leaf outboxes (docs/transport.md).
 # Restart=always starts nats-server again after any exit, also a clean one on a SIGTERM systemd did not send; only
 # systemctl --user stop ants-nats keeps it stopped.
 

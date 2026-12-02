@@ -172,10 +172,9 @@ async fn a_worker_crashing_again_and_again_fails_the_run_and_tells_its_owner() {
 }
 
 #[tokio::test]
-async fn a_run_whose_session_the_worker_cannot_restore_is_replayed_from_its_journal() {
+async fn a_missing_snapshot_is_replayed_but_an_incompatible_snapshot_is_preserved() {
     let Some(server) = NatsServer::start() else { return };
     init(&server).await;
-    // A dump of another Monty version, which this one cannot read, and a session lost altogether.
     for snapshot in [json!({"ResolveFutures": {"dump_version": 99}}), Value::Null] {
         let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
         let (run, b) = second_step_stored(&mut lead, TWO_STEPS).await;
@@ -187,8 +186,15 @@ async fn a_run_whose_session_the_worker_cannot_restore_is_replayed_from_its_jour
 
         let mut again = conductor(&server, &ants_binary(), Vec::new()).await;
         assert!(again.reply(&b, "B").await);
-        assert_eq!(again.ended(&run).await, RunState::Done { result: json!("AB") }, "with {snapshot}");
-        assert!(again.sends_no_step(Duration::from_millis(200)).await, "the replay sends no step again");
+        let ended = again.ended(&run).await;
+        if snapshot.is_null() {
+            assert_eq!(ended, RunState::Done { result: json!("AB") });
+        } else {
+            let RunState::Failed { error, limit: None } = ended else { panic!("incompatible snapshot: {ended:?}") };
+            assert!(error.contains("migrate the run's records manually"), "{error}");
+            assert_eq!(again.session(&run).await.1["snapshot"], snapshot);
+        }
+        assert!(again.sends_no_step(Duration::from_millis(200)).await, "no step is sent again");
     }
 }
 
@@ -201,7 +207,7 @@ async fn a_replay_of_a_changed_script_fails_the_run_naming_the_call_that_differs
     let (stored, mut state) = lead.session(&run).await;
     let script = state["script"].as_str().unwrap().replace(r#"agent("a""#, r#"agent("z""#);
     state["script"] = json!(script);
-    state["snapshot"] = json!({"ResolveFutures": {"dump_version": 99}});
+    state["snapshot"] = Value::Null;
     lead.put_session(&run, stored, &state).await;
     drop(lead);
 

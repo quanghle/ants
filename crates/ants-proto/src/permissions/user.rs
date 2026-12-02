@@ -6,7 +6,7 @@ use super::human::{
     machine_record_rights, notify_prefs_rights, outbox_setup_rights, presence_rights, read_marker_rights,
     rollup_denial_rights, task_rights, team_rights, thread_rights, trail_rights,
 };
-use super::{Permissions, ack_subjects, kv_stream, ordered_consumer_subjects};
+use super::{Permissions, ack_subject, kv_stream, ordered_consumer_subjects};
 use crate::{
     ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, DEVICES_BUCKET, FILES_BUCKET,
     FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET, LINKS_BUCKET, NOTIFY_BUCKET, OWNERS_BUCKET, READ_BUCKET, Role,
@@ -201,7 +201,7 @@ impl Permissions {
             format!("$JS.API.CONSUMER.CREATE.{STREAM}.{consumer}.{}", subject::inbox_of(user)),
             format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM}.{consumer}"),
         ]);
-        publish.extend(ack_subjects(STREAM, &consumer));
+        publish.push(ack_subject(STREAM, &consumer));
         publish.extend([
             // Reading thread notes back through its own consumer, which only ever filters notes subjects.
             format!("$JS.API.CONSUMER.CREATE.{STREAM}.{notes}.{}", subject::ALL_NOTES),
@@ -211,7 +211,7 @@ impl Permissions {
             format!("$JS.API.CONSUMER.CREATE.{STREAM}.{chan}.{}", subject::ALL_CHANNELS),
             format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM}.{chan}"),
         ]);
-        publish.extend(ack_subjects(STREAM, &chan));
+        publish.push(ack_subject(STREAM, &chan));
         publish.extend([
             format!("$JS.API.CONSUMER.CREATE.{STREAM}.{chan_read}.{}", subject::ALL_CHANNELS),
             format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM}.{chan_read}"),
@@ -396,7 +396,7 @@ impl Permissions {
             format!("$JS.API.CONSUMER.CREATE.{threads}.{done}.{}", subject::kv(THREADS_BUCKET, "done.*.*")),
             format!("$JS.API.CONSUMER.MSG.NEXT.{threads}.{done}"),
         ]);
-        publish.extend(ack_subjects(&threads, &done));
+        publish.push(ack_subject(&threads, &done));
         publish.extend(Self::task_queue_rights());
         publish.extend(signer_requests(user));
         // Deleting that consumer and its channel consumer as its retirement stops it, so neither keeps piling up; and

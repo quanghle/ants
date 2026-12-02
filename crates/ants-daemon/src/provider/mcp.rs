@@ -1,24 +1,23 @@
-//! An MCP server over its stdio as a provider of tools alone: initialize, then `tools/list` and `tools/call`, each tool
-//! served under a name ants takes ([`tool_name`]).
+//! An MCP server over its stdio as a provider of tools alone: `server/discover`, `tools/list` and `tools/call`, each
+//! tool served under a name ants takes ([`tool_name`]).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ants_proto::provider::jsonrpc::{Request, Response};
 use ants_proto::provider::{
     BoxFuture, Capabilities, Format, Host, Info, InitializeParams, InitializeResult, Output, PROTOCOL_VERSION,
     Provider, RpcError, Tool, ToolCall, ToolList, ToolResult, valid_tool_name,
 };
+use rmcp::model::{ClientCapabilities, DiscoverResult, Implementation, RequestMetaObject};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::external::{CALL_TIMEOUT, INITIALIZE_TIMEOUT};
 use super::link::{Link, Serve};
+use crate::mcp::MCP_VERSION;
 use crate::sync::MutexExt as _;
-
-/// The MCP version ants asks for.
-const MCP_VERSION: &str = "2025-06-18";
 
 /// The most pages of tools read.
 const MAX_PAGES: usize = 100;
@@ -37,28 +36,32 @@ pub(super) fn client(
         Box::pin(std::future::ready(Response::new(request.id, result)))
     });
     let link = Arc::new(Link::new(name, reader, writer, serve));
-    let server = McpServer { name: name.to_owned(), link: link.clone(), names: Mutex::default() };
+    let server =
+        McpServer { name: name.to_owned(), link: link.clone(), meta: OnceLock::new(), names: Mutex::default() };
     (Arc::new(server), link)
 }
 
 struct McpServer {
     name: String,
     link: Arc<Link>,
+    meta: OnceLock<Value>,
     /// The server's name of each tool, by the name ants serves it under.
     names: Mutex<HashMap<String, String>>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Initialized {
-    #[serde(default)]
-    capabilities: Map<String, Value>,
-    server_info: Option<ServerInfo>,
-}
+impl McpServer {
+    fn params(&self, mut params: Value) -> Result<Value, RpcError> {
+        let meta = self
+            .meta
+            .get()
+            .ok_or_else(|| RpcError::unavailable(&format!("{} has not completed MCP discovery", self.name)))?;
+        params["_meta"] = meta.clone();
+        Ok(params)
+    }
 
-#[derive(Deserialize)]
-struct ServerInfo {
-    version: Option<String>,
+    fn unsupported(&self) -> RpcError {
+        RpcError::new(RpcError::UNSUPPORTED_VERSION, format!("provider {} requires MCP {MCP_VERSION}", self.name))
+    }
 }
 
 #[derive(Deserialize)]
@@ -101,17 +104,24 @@ impl Provider for McpServer {
     ) -> BoxFuture<'_, Result<InitializeResult, RpcError>> {
         Box::pin(async move {
             let client = &params.client;
-            let ours = json!({
-                "protocolVersion": MCP_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": client.name, "version": client.version},
-            });
-            let initialized: Initialized = self.link.request("initialize", &ours, INITIALIZE_TIMEOUT).await?;
-            self.link.notify("notifications/initialized", &());
-            let tools = initialized.capabilities.contains_key("tools");
+            let meta = json!(RequestMetaObject::with_client_context(
+                MCP_VERSION,
+                Implementation::new(client.name.as_str(), client.version.as_str()),
+                ClientCapabilities::default(),
+            ));
+            let discovered: DiscoverResult =
+                self.link.request("server/discover", &json!({"_meta": meta}), INITIALIZE_TIMEOUT).await.map_err(
+                    |error| if error.code == RpcError::METHOD_NOT_FOUND { self.unsupported() } else { error },
+                )?;
+            if !discovered.supported_versions.contains(&MCP_VERSION) {
+                return Err(self.unsupported());
+            }
+            let tools = discovered.capabilities.tools.is_some();
             let capabilities = Capabilities { tools, ..Capabilities::NONE };
-            let version = initialized.server_info.and_then(|info| info.version).unwrap_or_default();
-            params.accept(&[PROTOCOL_VERSION], Info { name: self.name.clone(), version }, capabilities)
+            let version = discovered.server_info().map_or_default(|info| info.version);
+            let agreed = params.accept(&[PROTOCOL_VERSION], Info { name: self.name.clone(), version }, capabilities)?;
+            let _ = self.meta.set(meta);
+            Ok(agreed)
         })
     }
 
@@ -122,9 +132,9 @@ impl Provider for McpServer {
             for _ in 0..MAX_PAGES {
                 let params = match &cursor {
                     Some(cursor) => json!({"cursor": cursor}),
-                    None => Value::Null,
+                    None => json!({}),
                 };
-                let page: Page = self.link.request("tools/list", &params, CALL_TIMEOUT).await?;
+                let page: Page = self.link.request("tools/list", &self.params(params)?, CALL_TIMEOUT).await?;
                 listed.extend(page.tools);
                 cursor = page.next_cursor;
                 if cursor.is_none() {
@@ -160,7 +170,7 @@ impl Provider for McpServer {
                 return Err(RpcError::invalid_params(&format!("no tool {} of {}", call.name, self.name)));
             };
             let params = json!({"name": name, "arguments": call.arguments});
-            let called: Called = self.link.request("tools/call", &params, CALL_TIMEOUT).await?;
+            let called: Called = self.link.request("tools/call", &self.params(params)?, CALL_TIMEOUT).await?;
             Ok(result(called, call.format))
         })
     }

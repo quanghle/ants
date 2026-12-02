@@ -118,6 +118,9 @@ pub const TOKEN_ENV: &str = "ANTS_MCP_TOKEN";
 /// Name the harness shows the tools under.
 const SERVER_NAME: &str = "ants";
 
+/// The MCP revision used by the tools server and by MCP providers.
+pub const MCP_VERSION: rmcp::model::ProtocolVersion = rmcp::model::ProtocolVersion::V_2026_07_28;
+
 /// Room a message the tools send leaves for its headers within the server's `max_payload`.
 pub const HEADER_ROOM: usize = 1024;
 

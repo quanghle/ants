@@ -63,7 +63,9 @@ pub async fn connect(url: &str, creds: Option<&Path>, human: &UserId) -> Result<
     if let Some(path) = creds {
         options = ants_daemon::bus::authenticate(options, path, ants_daemon::secrets::keystore::os())?;
     }
-    options.connect(url).await.with_context(|| format!("connecting to NATS at {url}"))
+    let client = options.connect(url).await.with_context(|| format!("connecting to NATS at {url}"))?;
+    ants_daemon::bus::check_server_version(&client.server_info().version)?;
+    Ok(client)
 }
 
 /// Set up store and forward for `machine`, on which `members` run, ants and humans each in its role

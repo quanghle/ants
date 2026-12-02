@@ -2,7 +2,7 @@
 //! to its [`Destination`]s ([`Permissions::for_webhook`]), and an observer's, reading them
 //! ([`Permissions::for_observer`]).
 
-use super::{Permissions, ack_subjects, kv_stream, ordered_consumer_subjects};
+use super::{Permissions, ack_subject, kv_stream, ordered_consumer_subjects};
 #[cfg(doc)]
 use crate::StatusUpdate;
 use crate::{
@@ -107,7 +107,7 @@ impl Permissions {
                 format!("$JS.API.CONSUMER.INFO.{STREAM}.{consumer}"),
                 format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM}.{consumer}"),
             ]);
-            publish.extend(ack_subjects(STREAM, &consumer));
+            publish.push(ack_subject(STREAM, &consumer));
             publish.push(format!("$JS.API.CONSUMER.DELETE.{STREAM}.{consumer}"));
         }
         let colony = kv_stream(COLONY_BUCKET);

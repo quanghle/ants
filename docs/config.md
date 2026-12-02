@@ -195,7 +195,7 @@ An ant's provider holds its identity, memories and work ([architecture.md](archi
 
 - `"sense"` (the default): ants' built-in provider, including private memories, personal tasks and commitments, and daemon-scheduled reminders ([work and reminders](sense.md#work-and-reminders)). Command conditions use the ant's `workdir`, `env` and `allow` rules; no approval request is raised for a disallowed condition. Sense writes the ant's log with the machine's host credentials ([auth.md](auth.md#machine-host-credentials)), over the host connection or, under `ants daemon --ant`, a link of its own. On a server with authentication a machine without them keeps none of its ants' sense data: `ants doctor` fails its `sense data` check naming the fixes, the daemon warns once per ant as it starts, and the ant's colony entry says why (`sense_unkept`), the ant still served without memories, tasks or brief. Issue them (`ants auth host MACHINE`), or set `provider = "none"` (`--provider none` for an ant described by flags) for an ant meant to go without.
 - `"none"`: no provider. The ant gets no provider tools and no brief; its harness's own tools serve memory and tasks, installed and configured through the harness, as its `memory` and `tasks` instructions say.
-- The name of a `[providers.NAME]` table: an external provider. With `protocol = "provider"` (the default) its command speaks the provider protocol; with `protocol = "mcp"` it is an MCP server over stdio, whose tools serve as a provider of tools alone, without brief, events, memories or export.
+- The name of a `[providers.NAME]` table: an external provider. With `protocol = "provider"` (the default) its command speaks the provider protocol; with `protocol = "mcp"` it is an MCP `2026-07-28` server over stdio, whose tools serve as a provider of tools alone, without brief, events, memories or export.
 
 ```toml
 provider = "memo"                          # every ant of the file
@@ -818,6 +818,9 @@ While the ant's own harness cannot serve, each message goes to the first fallbac
 ### Lost sessions and context window
 
 When ACP `session/load` fails, or the stored session was created in a directory that is no longer the thread's ([Worktrees](#worktrees)), the daemon opens a new session and prepends, after the ant's instructions and the provider's [brief](architecture.md#briefs), an `[ants]` notice plus the thread's stored history from `ANTS` (read with the ant's credentials: inbound messages, own outbound messages via `sentread-<ant>`, thread notes, channel posts), truncated to the history budget (each entry's text capped at 1/8 of the budget, followed by one `[ants] Attached:` line per attachment naming its name, type, size and handle for `read_attachment`, and preceded by a summary of omitted counts, senders and time span).
+
+An unreadable record in `ants_sessions` is different from a failed ACP load of a valid record: the daemon refuses to
+start that thread and preserves the record and worktree. Migrate or remove the specific record before continuing.
 
 When a prompt overflows the model's context window (`context_length_exceeded`, `maximum context length`, `prompt is too long`, `exceeds the context window`, or `context_overflow`), the daemon immediately rebuilds the session with **half** the history budget and retries without spending an attempt, closing the overflowed session first (ACP `session/close`) when the harness offers it. If the fresh session also overflows, the daemon escalates `context_window` on the thread and acks the message without dead-lettering.
 

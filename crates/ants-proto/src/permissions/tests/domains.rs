@@ -19,8 +19,6 @@ fn a_js_domain_adds_the_domain_form_of_the_jetstream_api() {
         "$JS.hub.API.DIRECT.GET.KV_ants_chains.>",
         "$JS.hub.API.$KV.ants_colony.dev-a",
         "$JS.hub.API.CONSUMER.MSG.NEXT.ANTS.notes-dev-a",
-        "$JS.ACK.ANTS.inbox-dev-a.>",
-        // The v2 form of nats-server 2.16, whatever the domain.
         "$JS.ACK.*.*.ANTS.inbox-dev-a.>",
         "ants.notes.*.dev-a",
     ] {

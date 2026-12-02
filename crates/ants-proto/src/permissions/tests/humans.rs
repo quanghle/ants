@@ -34,7 +34,6 @@ fn every_human_has_the_human_rights_and_only_humans_write_the_humans_bucket() {
         "$JS.API.STREAM.INFO.KV_ants_humans",
         "$JS.API.DIRECT.GET.KV_ants_humans.>",
         "$JS.API.CONSUMER.CREATE.KV_ants_humans",
-        "$JS.FC.KV_ants_humans.>",
         "$JS.FC.*.*.KV_ants_humans.>",
     ];
     let named_human = Permissions::for_user(&crate::human(), Role::Ant);
@@ -130,7 +129,7 @@ fn humans_set_every_title_tldr_and_done_state_but_only_their_own_pins_and_archiv
         "$JS.API.CONSUMER.CREATE.KV_ants_threads.done-dev-a.$KV.ants_threads.done.*.*".to_owned(),
         "$JS.API.CONSUMER.MSG.NEXT.KV_ants_threads.done-dev-a".to_owned(),
     ]);
-    reads.extend(ack_subjects("KV_ants_threads", "done-dev-a"));
+    reads.push(ack_subject("KV_ants_threads", "done-dev-a"));
     reads.push("$JS.API.CONSUMER.DELETE.KV_ants_threads.done-dev-a".to_owned());
     assert_eq!(
         threads,

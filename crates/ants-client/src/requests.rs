@@ -589,7 +589,7 @@ mod tests {
         let live = Message::new(reply.subject(), payload.clone());
         assert_eq!(heard(&live), Some(reply));
         assert_eq!(heard(&Message::new("ants.inbox.alice.dev-b", payload)), None, "a forged sender");
-        let delivered = Message { reply: Some("$JS.ACK.ANTS.c.1.7.7.0.0".into()), ..live.clone() };
+        let delivered = Message { reply: Some("$JS.ACK._.hash.ANTS.c.1.7.7.0.0".into()), ..live.clone() };
         assert_eq!(heard(&delivered), None, "a consumer's delivery");
         assert_eq!(heard(&Message::new(live.subject, r#"{"stream":"ANTS","seq":2}"#)), None, "no envelope");
     }

@@ -68,10 +68,12 @@ pub enum RunError {
     /// The worker refused the request: unreadable to it, or under limits it does not take.
     #[error("the worker refused the run: {0}")]
     Refused(String),
-    /// The run's session is not one this build restores: dumped by another Monty version, or missing. The run is
-    /// unchanged; [`Run::replay`] rebuilds the session from the journal.
+    /// The snapshot is unreadable to the worker. The run is unchanged.
     #[error("the run's session cannot be restored: {0}")]
     Unrestorable(String),
+    /// The snapshot is absent. The run is unchanged; [`Run::replay`] can rebuild it from the journal.
+    #[error("the run has no stored snapshot")]
+    MissingSnapshot,
     /// Replaying the journal, the script made other calls than the journal holds.
     #[error("the replay diverges from the journal: {0}")]
     Diverged(String),
@@ -368,7 +370,7 @@ impl Run {
             return Ok(progress);
         }
         let Some(snapshot) = state.snapshot.clone() else {
-            return Err(RunError::Unrestorable("the run has no stored session".to_owned()));
+            return Err(RunError::MissingSnapshot);
         };
         let deadline = runner::deadline(state.limits.compute(), answers.len());
         let (limits, seed, steps, watcher) = (state.limits, state.seed, state.steps, state.watcher);

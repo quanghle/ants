@@ -96,8 +96,7 @@ async fn the_error_of_a_dead_letter_is_redacted() {
 #[tokio::test]
 async fn a_suggested_title_is_redacted() {
     use agent_client_protocol::v1::schema::McpServer;
-    use rmcp::ServiceExt as _;
-    use rmcp::model::{CallToolRequestParams, ClientConfig};
+    use rmcp::model::CallToolRequestParams;
     use rmcp::transport::StreamableHttpClientTransport;
     use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 
@@ -122,7 +121,7 @@ async fn a_suggested_title_is_redacted() {
         let [McpServer::Http(server)] = &servers[..] else { panic!("one HTTP server") };
         let token = server.headers[0].value.strip_prefix("Bearer ").unwrap();
         let config = StreamableHttpClientTransportConfig::with_uri(server.url.as_str()).auth_header(token);
-        let client = ClientConfig::default().serve(StreamableHttpClientTransport::from_config(config)).await.unwrap();
+        let client = crate::test_support::mcp_client(StreamableHttpClientTransport::from_config(config)).await.unwrap();
         let serde_json::Value::Object(args) = serde_json::json!({"title": "Rotate d3pl0y-s3cret"}) else {
             unreachable!()
         };

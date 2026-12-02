@@ -105,11 +105,17 @@ fn provider(request: &Request) -> Value {
 /// An MCP server of two pages of tools, one of them named so that ants cannot serve it.
 fn mcp_server(request: &Request) -> Value {
     let params = request.params.clone().unwrap_or_default();
+    let version = &params["_meta"]["io.modelcontextprotocol/protocolVersion"];
+    assert_eq!(version, crate::mcp::MCP_VERSION.as_str());
+    assert!(params["_meta"]["io.modelcontextprotocol/clientCapabilities"].is_object());
     match request.method.as_str() {
-        "initialize" => json!({
-            "protocolVersion": params["protocolVersion"],
+        "server/discover" => json!({
+            "resultType": "complete",
+            "supportedVersions": [version],
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "github", "version": "2.0"},
+            "ttlMs": 0,
+            "cacheScope": "private",
+            "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "github", "version": "2.0"}},
         }),
         "tools/list" if params["cursor"] == "2" => json!({"tools": [{"name": "get"}, {"name": "9lives"}]}),
         "tools/list" => json!({
@@ -120,7 +126,7 @@ fn mcp_server(request: &Request) -> Value {
             let text = format!("{} {}", params["name"], params["arguments"]);
             json!({"content": [{"type": "text", "text": text}]})
         }
-        _ => Value::Null,
+        other => panic!("unexpected MCP method {other}"),
     }
 }
 
@@ -218,6 +224,25 @@ async fn an_mcp_server_serves_its_tools_alone() {
     let result = connected.call_tool(call("search_issues")).await.unwrap();
     assert_eq!(result.output, Output::Text(r#""Search-Issues" {"q":"x"}"#.into()));
     assert_eq!(connected.brief(brief()).await.unwrap_err().code, RpcError::NOT_AGREED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_mcp_provider_that_does_not_advertise_the_current_version_is_refused() {
+    let fake = Fake::new(vec![None], |request| {
+        assert_eq!(request.method, "server/discover");
+        json!({
+            "resultType": "complete",
+            "supportedVersions": ["2025-11-25"],
+            "capabilities": {},
+            "ttlMs": 0,
+            "cacheScope": "private",
+        })
+    });
+    let supervised = Supervised::with_spawn("old-mcp", Protocol::Mcp, fake.spawn());
+    until(&supervised, |state| matches!(state, State::Down { .. })).await;
+    let state = supervised.shared.state.borrow();
+    let State::Down { why, .. } = &*state else { unreachable!() };
+    assert!(why.contains("requires MCP 2026-07-28"), "{why}");
 }
 
 #[cfg(unix)]

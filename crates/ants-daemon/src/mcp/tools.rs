@@ -3,6 +3,7 @@
 //! offered to a manager ant only, and the tools acting for a human only while the human's grant names the ant. The
 //! tools of the ant's provider come after ants' own ([`super::provider`]).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
@@ -12,14 +13,14 @@ use ants_proto::{ThreadId, UserId};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, ServerCapabilities,
-    ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, ProtocolVersion,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, tool_handler};
 
 use super::serve::Caller;
-use super::{Hub, SERVER_NAME};
+use super::{Hub, MCP_VERSION, SERVER_NAME};
 use crate::sync::MutexExt as _;
 
 /// The tools, served to one MCP connection. Over HTTP the caller's thread comes with each request instead.
@@ -127,6 +128,11 @@ impl Tools {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Tools {
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        static SUPPORTED: [ProtocolVersion; 1] = [MCP_VERSION];
+        Cow::Borrowed(&SUPPORTED)
+    }
+
     fn get_info(&self) -> ServerConfig {
         let assisting = self.hub.assisting_now();
         let provider = self.hub.provided.provider.get().filter(|p| p.has(Capability::Tools)).map(Connected::name);
@@ -155,10 +161,9 @@ impl ServerHandler for Tools {
     async fn list_tools(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
-        context: RequestContext<RoleServer>,
+        _context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
         // As the generated one does, but with what is offered now, never to be cached.
-        let hints = context.protocol_version().is_some_and(|v| v >= rmcp::model::ProtocolVersion::V_2026_07_28);
         let mut tools = self.offered();
         tools.extend(self.provider_tools().await);
         Ok(rmcp::model::ListToolsResult {
@@ -166,8 +171,8 @@ impl ServerHandler for Tools {
             tools,
             meta: None,
             next_cursor: None,
-            ttl_ms: hints.then_some(0),
-            cache_scope: hints.then_some(rmcp::model::CacheScope::Public),
+            ttl_ms: Some(0),
+            cache_scope: Some(rmcp::model::CacheScope::Public),
         })
     }
 

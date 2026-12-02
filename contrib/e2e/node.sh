@@ -135,7 +135,7 @@ leafnodes {
   listen: 0.0.0.0:7422
   no_advertise: true
 }
-feature_flags { js_api_reply_v2: true }
+feature_flags { js_api_reply_v2: true, js_ack_fc_v2: true }
 include "home/.config/ants/auth/server.conf"
 resolver { type: full, dir: "/demo/jwt" }
 EOF

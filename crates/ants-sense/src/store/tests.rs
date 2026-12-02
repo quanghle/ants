@@ -240,8 +240,8 @@ async fn the_cache_is_built_again_unless_built_from_this_log_where_it_catches_up
     assert_eq!(titles(&store), Vec::<String>::new());
     drop(store);
 
-    // A corrupt cache file: replaced, built again.
-    std::fs::write(crate::home::Home::new(&home).cache(), b"not a database at all, not even close to one").unwrap();
+    // After manual removal, a new cache can be built from the log.
+    std::fs::remove_file(crate::home::Home::new(&home).cache()).unwrap();
     let store = open(&counted, &sense, Some(&home)).await;
     assert_eq!((titles(&store).len(), counted.read()), (3, 3));
     ants_test_support::remove_scratch(&home);

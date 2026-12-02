@@ -30,7 +30,7 @@ mod members;
 mod tabs;
 
 pub use activity::Activity;
-pub use tabs::{Tab, keep as keep_tab, kept as kept_tabs};
+pub use tabs::{Tab, keep as keep_tab};
 
 /// The most posts of a channel whose reactions are read.
 const WATCHED: usize = 200;

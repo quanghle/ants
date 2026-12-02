@@ -14,7 +14,7 @@ use std::time::Duration;
 use ants_daemon::bus;
 use ants_daemon::config::{Summaries, SummaryConfig};
 use ants_proto::{ChannelId, JsDomain, SummaryRequest, ThreadId, ThreadSummary, UserId};
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use async_nats::jetstream;
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use futures::future::LocalBoxFuture;
@@ -54,12 +54,13 @@ const TLDR_LINES: usize = 3;
 
 /// What [`STATE_FILE`] keeps.
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChatState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<DateTime<Utc>>,
     #[serde(default)]
     pub tools: Tools,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty", deserialize_with = "super::channel::kept_tabs")]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub channel_tabs: HashMap<ChannelId, super::channel::Tab>,
     /// Whether the nav and the thread's side panel show, as last chosen by key.
     #[serde(default)]
@@ -71,18 +72,24 @@ pub fn state_path() -> Result<PathBuf> {
     Ok(crate::defaults::path()?.with_file_name(STATE_FILE))
 }
 
-/// What the file at `path` keeps; the defaults when it keeps nothing readable.
-pub fn load(path: &Path) -> ChatState {
-    let Ok(text) = std::fs::read(path) else { return ChatState::default() };
-    serde_json::from_slice(&text).unwrap_or_else(|e| {
-        tracing::debug!("ignoring {}: {e}", path.display());
-        ChatState::default()
-    })
+/// What the file at `path` keeps; the defaults only when the file is absent.
+pub fn load(path: &Path) -> Result<ChatState> {
+    load_state(path, "chat state")
+}
+
+pub(super) fn load_state<T: Default + serde::de::DeserializeOwned>(path: &Path, what: &str) -> Result<T> {
+    let text = match std::fs::read(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e).with_context(|| format!("reading {what} {}", path.display())),
+    };
+    serde_json::from_slice(&text)
+        .with_context(|| format!("unreadable {what} {}; migrate or remove the file manually", path.display()))
 }
 
 /// Change what the file at `path` keeps by `change`.
 pub fn keep(path: &Path, change: impl FnOnce(&mut ChatState)) -> Result<()> {
-    let mut state = load(path);
+    let mut state = load(path)?;
     change(&mut state);
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
@@ -553,12 +560,16 @@ mod tests {
     fn the_device_keeps_when_ants_chat_ended_and_how_tool_calls_show_each_without_losing_the_other() {
         let dir = ants_test_support::scratch_dir("chat-state");
         let path = dir.join("sub").join(STATE_FILE);
-        assert_eq!((load(&path).ended, load(&path).tools), (None, Tools::Collapsed), "nothing kept yet");
+        let empty = load(&path).unwrap();
+        assert_eq!((empty.ended, empty.tools), (None, Tools::Collapsed), "nothing kept yet");
         keep(&path, |kept| kept.tools = Tools::None).unwrap();
         keep(&path, |kept| kept.ended = Some(at(5))).unwrap();
-        assert_eq!((load(&path).ended, load(&path).tools), (Some(at(5)), Tools::None));
+        let saved = load(&path).unwrap();
+        assert_eq!((saved.ended, saved.tools), (Some(at(5)), Tools::None));
         std::fs::write(&path, "not json").unwrap();
-        assert_eq!(load(&path).tools, Tools::Collapsed, "an unreadable file keeps nothing");
+        assert!(load(&path).unwrap_err().to_string().contains("migrate or remove"));
+        assert!(keep(&path, |kept| kept.tools = Tools::Collapsed).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

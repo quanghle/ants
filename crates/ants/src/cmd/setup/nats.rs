@@ -31,7 +31,7 @@ impl Steps<'_> {
         let store = home.join(".ants/jetstream");
         let text = format!(
             "# The machine's local nats-server for ants, written by `ants setup`: JetStream on, listening on this \
-             machine only.\nlisten: {}\njetstream {{\n  store_dir: {}\n}}\n",
+             machine only.\nlisten: {}\njetstream {{\n  store_dir: {}\n}}\nfeature_flags {{ js_ack_fc_v2: true }}\n",
             quoted(listen),
             quoted(&store.to_string_lossy())
         );

@@ -17,6 +17,17 @@ ants update --version v0.2.0   # install this release, even when not newer
 ants update --pre              # consider pre-releases too
 ```
 
+Binary installation does not migrate state. Before starting an upgraded deployment, stop the services and back up the
+bus, credentials and local homes. Review the release for incompatible formats and migrate or remove the affected
+state manually. For example, an unreadable `ants_sessions` entry, `chat-state.json` or `chat-bar.json` is left in place.
+Recover pending sense writes before replacing a cache. An incompatible trail snapshot is kept and its run fails;
+manually migrate the run's records or start a new run. Do not remove a whole store to repair one record.
+
+On this permissions upgrade, enable `js_ack_fc_v2: true` in the hub and leaf configurations, restart the NATS servers
+on 2.15.3 or later, and [renew or reissue credentials](auth.md#credentials-across-upgrades). Update the harnesses and
+configured MCP providers to MCP `2026-07-28`. Re-export an installed web page with current bootstrap credentials.
+Use `ants doctor` after the migration.
+
 - **What it does:** resolves the release through the GitHub API, downloads the archive for the compiled target (`x86_64`/`aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`; other targets are refused) and the release's `SHA256SUMS`, checks the archive's SHA-256 digest, unpacks it with the system `tar` (Windows 10+ ships one that reads zip), runs the new binary with `--version`, then renames it over the real path of the executable in one step. A failed download, a missing asset, a digest mismatch or a failed `--version` leaves the executable untouched. On Windows the running `ants.exe` is first renamed aside to `ants.exe.old`, deleted by a later run of `ants`.
 - **nats-server:** the [nats-server of the archive](#bundled-nats-server), once its `--version` answers, goes beside the executable first, when none is there or the one there reports an older version; a newer one, or one not telling its version, stays. On Windows a running `nats-server.exe` is renamed aside to `nats-server.exe.old` the same way.
 - **Network:** the requests go through the HTTP CONNECT proxy `HTTPS_PROXY` names (`http://[user:password@]host:port`), except to hosts `NO_PROXY` lists.
@@ -41,6 +52,9 @@ The top-level `auto_update` of `~/.ants/config.toml` ([config.md](config.md)) le
 | `"off"` (default) | No polling. |
 | `"check"` | Logs a warning naming a newer stable release; `ants doctor` reports it as the `update` check (`warn`, fix `ants update`, see below). |
 | `"install"` | Installs a newer stable release as `ants update` does, up to the version the bus runs: the latest release, but none newer than the one `ants signer` runs; the daemon's upgrade check then drains prompts in flight and exits with status `75` for its service to start the new executable (with `--upgrade-check 0` it keeps running the old one until restarted). |
+
+Use `"check"` or stop the services until any manual migration is complete. `"install"` does not migrate state or renew
+credentials.
 
 The first poll comes within 10 minutes of the start, then about every 24 hours (± 1 hour, at random, so a bus's machines do not poll together). Only stable releases count and an older release is never installed. A failed poll or install logs a warning and is retried after 1 hour, doubling up to 24 hours. A change to `auto_update` takes effect on a daemon restart. With `auto_update` on, `ants doctor` asks GitHub for the latest release too, and reports it as the `update` check with the version the bus runs, read with the CLI's credentials (a human's read it), where the machine stands to it (behind, ahead or the same) and, with `"install"`, the release `"install"` would take: it warns of a newer release (fix `ants update`, or, while the machine runs the bus's version, `ants update` on the signer's machine first), of a machine behind the bus (fix `ants update --version VERSION`, the bus's) and of one ahead of it (fix updating the signer's machine to the machine's version).
 

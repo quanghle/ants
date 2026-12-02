@@ -162,16 +162,29 @@ async fn ant_and_tool_instructions_reach_every_prompt_and_resumed_session() {
     pool.shutdown().await;
 }
 
-#[test]
-fn a_stored_session_an_earlier_version_wrote_starts_the_thread_over_and_other_errors_stay() {
-    let written_by_0_3: &[u8] = br#"{"session":"0c1d","harness":"claude-code"}"#;
-    let unreadable = serde_json::from_slice::<Stored>(written_by_0_3).context("reading the session of the thread");
-    let (stored, flagged) = to_start(&thread(1), unreadable.map(Some)).unwrap();
-    assert_eq!((stored, flagged), (None, true));
+#[tokio::test]
+async fn an_incompatible_stored_session_prevents_starting_until_manually_removed() {
+    let Some(server) = ants_test_support::NatsServer::start() else { return };
+    let js = async_nats::jetstream::new(async_nats::connect(&server.url).await.unwrap());
+    let bucket = ants_proto::SESSIONS_BUCKET;
+    js.create_key_value(async_nats::jetstream::kv::Config { bucket: bucket.into(), ..Default::default() })
+        .await
+        .unwrap();
+    let kv = DirectKv::new(&js, None, bucket).await.unwrap();
+    let ant = "dev-a".parse().unwrap();
+    let thread = thread(1);
+    let key = session_key(&ant, &thread);
+    let incompatible = br#"{"session":"0c1d","harness":"claude-code"}"#;
+    kv.put(&key, incompatible.to_vec()).await.unwrap();
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::kv(kv.clone(), ant), 1, IDLE);
 
-    let stored = Stored { session: "s1".into(), harness: "fake".into(), cwd: "/w".into(), cloned: false };
-    assert_eq!(to_start(&thread(1), Ok(Some(stored.clone()))).unwrap(), (Some(stored), false));
-    assert_eq!(to_start(&thread(1), Ok(None)).unwrap(), (None, false));
-    let timed_out = Err(anyhow::anyhow!("timed out")).context("reading the session of the thread");
-    assert!(to_start(&thread(1), timed_out).is_err(), "a store that cannot be read is no fresh start");
+    let error = pool.prompt(&thread, "a").await.unwrap_err();
+    assert!(format!("{error:#}").contains("migrate or remove the record"), "{error:#}");
+    assert_eq!(log.locked().starts, 0);
+    assert_eq!(kv.get(&key).await.unwrap().unwrap().as_slice(), incompatible);
+
+    kv.delete(&key).await.unwrap();
+    assert_eq!(pool.prompt(&thread, "a").await.unwrap(), "s1: a");
+    pool.shutdown().await;
 }

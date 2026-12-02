@@ -67,20 +67,17 @@ fn web_creds(check: &str, path: &Path, finding: &creds::Finding, config: &Path) 
 }
 
 /// The check of credentials at `path`: their holder, permissions version and expiry ([`creds::Finding`]), failing
-/// once expired and warning as [`creds::Finding::warnings`] does, with the commands renewing them.
+/// when incompatible or expired, with the commands renewing them.
 pub(super) fn check_creds(check: &str, path: &Path, finding: &creds::Finding, now: u64) -> Check {
     let version = format!("permissions version {}", finding.version);
     let at = |exp: Option<u64>| exp.map_or_default(creds::time);
     let mut problems = Vec::new();
     match finding.version_status() {
         VersionStatus::Current => {}
-        VersionStatus::Outdated => problems.push(format!(
-            "{version}, older than version {PERMISSIONS_VERSION} of this ants: requests their role allows now may be \
-             refused"
-        )),
+        VersionStatus::Outdated => problems.push(format!("{version}, older than the required {PERMISSIONS_VERSION}")),
         VersionStatus::Newer => {
             let detail = format!("{version}, newer than version {PERMISSIONS_VERSION} of this ants");
-            return Check::warn(
+            return Check::fail(
                 check,
                 format!("{} ({}): {detail}", finding.holder(), path.display()),
                 vec!["upgrade ants".to_owned()],
@@ -103,16 +100,19 @@ pub(super) fn check_creds(check: &str, path: &Path, finding: &creds::Finding, no
         };
         return Check::ok(check, format!("{holder}: {version}, {expires}"));
     }
-    let when = if finding.version_status() == VersionStatus::Outdated { finding.renew_when() } else { "" };
-    let status = if expiry == Expiry::Expired { Status::Fail } else { Status::Warn };
+    let status = if expiry == Expiry::Expired || finding.version_status() == VersionStatus::Outdated {
+        Status::Fail
+    } else {
+        Status::Warn
+    };
     if finding.renewable(now) {
         let detail = format!(
-            "{holder}: {}; renew them over NATS, approved on the machine holding the account key{when}",
+            "{holder}: {}; renew them over NATS, approved on the machine holding the account key",
             problems.join("; ")
         );
         return Check::new(check, status, detail, finding.renew_over_nats(path));
     }
-    let detail = format!("{holder}: {}; renew them on the machine holding the account keys{when}", problems.join("; "));
+    let detail = format!("{holder}: {}; renew them on the machine holding the account keys", problems.join("; "));
     Check::new(check, status, detail, finding.renew())
 }
 

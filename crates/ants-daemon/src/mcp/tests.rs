@@ -11,11 +11,11 @@ use agent_client_protocol::v1::schema::{
     PromptResponse, SessionNotification, SessionUpdate, StopReason, TextContent,
 };
 use agent_client_protocol::{Agent, DynConnectTo};
+use rmcp::RoleClient;
 use rmcp::model::{CallToolRequestParams, ClientConfig};
 use rmcp::service::RunningService;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::{RoleClient, ServiceExt as _};
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc;
 
@@ -139,7 +139,7 @@ fn from_human() -> Envelope {
 
 async fn http_client(url: &str, token: &str) -> Client {
     let config = StreamableHttpClientTransportConfig::with_uri(url).auth_header(token);
-    ClientConfig::default().serve(StreamableHttpClientTransport::from_config(config)).await.unwrap()
+    crate::test_support::mcp_client(StreamableHttpClientTransport::from_config(config)).await.unwrap()
 }
 
 /// The URL and token the sessions of `thread` get over HTTP.

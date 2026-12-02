@@ -8,8 +8,7 @@ use super::*;
 #[tokio::test]
 async fn the_reply_carries_the_title_suggested_during_its_turn() {
     use agent_client_protocol::v1::schema::McpServer;
-    use rmcp::ServiceExt as _;
-    use rmcp::model::{CallToolRequestParams, ClientConfig};
+    use rmcp::model::CallToolRequestParams;
     use rmcp::transport::StreamableHttpClientTransport;
     use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 
@@ -35,7 +34,7 @@ async fn the_reply_carries_the_title_suggested_during_its_turn() {
         let [McpServer::Http(server)] = &servers[..] else { panic!("one HTTP server") };
         let token = server.headers[0].value.strip_prefix("Bearer ").unwrap();
         let config = StreamableHttpClientTransportConfig::with_uri(server.url.as_str()).auth_header(token);
-        let client = ClientConfig::default().serve(StreamableHttpClientTransport::from_config(config)).await.unwrap();
+        let client = crate::test_support::mcp_client(StreamableHttpClientTransport::from_config(config)).await.unwrap();
         let serde_json::Value::Object(args) = serde_json::json!({"title": title}) else { unreachable!() };
         let call = CallToolRequestParams::new("suggest_thread_title").with_arguments(args);
         let result = client.call_tool(call).await.unwrap();
@@ -96,8 +95,7 @@ async fn the_reply_carries_the_title_suggested_during_its_turn() {
 #[tokio::test]
 async fn the_answer_carries_the_files_attached_during_its_turn() {
     use agent_client_protocol::v1::schema::McpServer;
-    use rmcp::ServiceExt as _;
-    use rmcp::model::{CallToolRequestParams, ClientConfig};
+    use rmcp::model::CallToolRequestParams;
     use rmcp::transport::StreamableHttpClientTransport;
     use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 
@@ -124,7 +122,7 @@ async fn the_answer_carries_the_files_attached_during_its_turn() {
         let [McpServer::Http(server)] = &servers[..] else { panic!("one HTTP server") };
         let token = server.headers[0].value.strip_prefix("Bearer ").unwrap();
         let config = StreamableHttpClientTransportConfig::with_uri(server.url.as_str()).auth_header(token);
-        let client = ClientConfig::default().serve(StreamableHttpClientTransport::from_config(config)).await.unwrap();
+        let client = crate::test_support::mcp_client(StreamableHttpClientTransport::from_config(config)).await.unwrap();
         let serde_json::Value::Object(args) = serde_json::json!({"attach": files}) else { unreachable!() };
         let result = client.call_tool(CallToolRequestParams::new("attach_to_reply").with_arguments(args)).await;
         assert_ne!(result.unwrap().is_error, Some(true));

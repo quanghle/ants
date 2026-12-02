@@ -75,7 +75,6 @@ fn leaf_permissions_cover_each_user_once() {
             "$O.ants_files.C._admin.*.m1.>",
             "$JS.API.DIRECT.GET.OBJ_ants_files.$O.ants_files.C._admin.*.m1.>",
             "$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account",
-            "$JS.ACK.ANTS.admin-m1.>",
             "$JS.ACK.*.*.ANTS.admin-m1.>",
             // Asking for any renewal on the machine.
             "ants.renew.*",
@@ -88,14 +87,14 @@ fn leaf_permissions_cover_each_user_once() {
     // The store uplink lets the hub source the outbox of m1, and the leaf deliver it on m1's subjects only.
     let store = Permissions::for_leaf_store(&m1);
     assert_eq!(store.publish, ["$JS.S.m1.>", "$JSC.R.m1.*.ANTS_OUT.>", "_R_.>"]);
-    let extra: Vec<_> = store.subscribe.iter().collect();
-    let fc = ["$JS.FC.ANTS_OUT.>", "$JS.FC.m1.*.ANTS_OUT.>"];
-    assert!(fc.iter().all(|s| extra.contains(&&s.to_string())), "both forms in m1's domain: {extra:?}");
-    assert!(extra.iter().all(|s| s.starts_with("$JS.m1.API.") || fc.contains(&s.as_str())), "{extra:?}");
+    let extra = &store.subscribe;
+    let fc = "$JS.FC.m1.*.ANTS_OUT.>";
+    assert!(extra.iter().any(|s| s == fc), "v2 flow control in m1's domain: {extra:?}");
+    assert!(extra.iter().all(|s| s.starts_with("$JS.m1.API.") || s == fc), "{extra:?}");
     assert!(extra.iter().all(|s| s.contains(".ANTS_OUT")), "{extra:?}");
     for op in ["INFO", "RESET"] {
         let durable = format!("$JS.m1.API.CONSUMER.{op}.ANTS_OUT.ANTS_IN");
-        assert!(extra.contains(&&durable), "the outbox's durable consumer: {extra:?}");
+        assert!(extra.contains(&durable), "the outbox's durable consumer: {extra:?}");
     }
     // Never hearing the requests of other machines, nor answering them, without a human (who watches all).
     assert!(!only_a.subscribe.iter().any(|s| s == subject::ALL_ENROLL_REQUESTS || s == ">" || s == "ants.>"));

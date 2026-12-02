@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use ants_proto::{ChannelId, ThreadId};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::tui::model::Data;
 use crate::tui::style;
@@ -135,19 +135,13 @@ pub fn keep(kept: &mut HashMap<ChannelId, Tab>, channel: ChannelId, tab: Tab) {
     }
 }
 
-/// The tabs kept for each channel, but for those an older or newer `ants chat` kept that this one does not know.
-pub fn kept<'de, D: Deserializer<'de>>(from: D) -> Result<HashMap<ChannelId, Tab>, D::Error> {
-    let kept = HashMap::<String, serde_json::Value>::deserialize(from)?;
-    Ok(kept.into_iter().filter_map(|(c, t)| Some((c.parse().ok()?, serde_json::from_value(t).ok()?))).collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tui::catchup::{STATE_FILE, keep as keep_state, load};
 
     #[test]
-    fn the_device_keeps_the_tab_chosen_in_each_channel_but_for_those_it_does_not_know() {
+    fn the_device_keeps_channel_tabs_and_refuses_an_unknown_tab() {
         let dir = ants_test_support::scratch_dir("channel-tabs");
         let path = dir.join(STATE_FILE);
         let (ops, dev): (ChannelId, ChannelId) = ("ops".parse().unwrap(), "dev".parse().unwrap());
@@ -156,12 +150,10 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains(r#""ops": "waiting-on-me""#), "{text}");
         keep_state(&path, |kept| keep(&mut kept.channel_tabs, dev.clone(), Tab::All)).unwrap();
-        assert_eq!(load(&path).channel_tabs, HashMap::from([(ops.clone(), Tab::WaitingOnMe)]));
-        let kept = r#"{"tools": "none", "channel_tabs": {"ops": "stuck", "dev": "later", "not a channel": "idle"}}"#;
-        std::fs::write(&path, kept).unwrap();
-        let kept = load(&path);
-        assert_eq!(kept.channel_tabs, HashMap::from([(ops, Tab::Stuck)]));
-        assert_eq!(kept.tools, crate::tui::timeline::Tools::None, "the rest kept all the same");
+        assert_eq!(load(&path).unwrap().channel_tabs, HashMap::from([(ops, Tab::WaitingOnMe)]));
+        let incompatible = r#"{"tools": "none", "channel_tabs": {"ops": "stuck", "dev": "later"}}"#;
+        std::fs::write(&path, incompatible).unwrap();
+        assert!(format!("{:#}", load(&path).unwrap_err()).contains("unknown variant `later`"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

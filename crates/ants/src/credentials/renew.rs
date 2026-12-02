@@ -93,11 +93,19 @@ pub async fn request(
 ) -> Result<String> {
     let (current_jwt, current_key) = creds::load(creds, store)?;
     let (current, finding) = renewable(creds, &current_jwt)?;
+    bus::check_url(url)?;
     let (carrier_jwt, _) = creds::load(carrier, store)?;
     let carrier_name = auth::verified(&carrier_jwt).with_context(|| carrier.display().to_string())?.name;
     let carrier_user: UserId =
         carrier_name.parse().with_context(|| format!("{} connect as no client", carrier.display()))?;
-    let (client, _) = bus::connect_with(url, Some(carrier), store, None, &carrier_user, "ants-renew").await?;
+    let options = async_nats::ConnectOptions::new()
+        .name("ants-renew")
+        .custom_inbox_prefix(ants_proto::inbox_prefix(&carrier_user));
+    let client = bus::authenticate_for_maintenance(options, carrier, store)?
+        .connect(url)
+        .await
+        .context("connecting for credential renewal")?;
+    bus::check_server_version(&client.server_info().version)?;
     let mut replies = relayed::subscribe(&client, subject::renew_reply(&finding.name)).await?;
     let public_key = user.public_key();
     let mut request = RenewRequest::new(&finding.name, &public_key, colony::machine().await);
@@ -162,6 +170,9 @@ fn check_renewed(
         bail!("issued to {} ({}), not to {} ({public_key})", claims.name, claims.sub, current.name);
     }
     let renewed = Finding::from_jwt(jwt)?;
+    if renewed.version != ants_proto::PERMISSIONS_VERSION {
+        bail!("renewal carries permissions version {}, expected {}", renewed.version, ants_proto::PERMISSIONS_VERSION);
+    }
     if !finding.same_credentials(&renewed) {
         bail!("would make {} into {}", finding.holder(), renewed.holder());
     }

@@ -18,8 +18,8 @@ use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 
-use super::Hub;
 use super::tools::Tools;
+use super::{Hub, MCP_VERSION};
 use crate::ipc;
 
 /// Bridge stdin and stdout to the MCP socket of a daemon, as `ants mcp` does for harnesses without HTTP MCP. Ends when
@@ -81,6 +81,15 @@ pub(super) async fn serve_http(listener: TcpListener, hub: Arc<Hub>) {
                         *response.status_mut() = StatusCode::UNAUTHORIZED;
                         return Ok(response);
                     };
+                    if request.headers().get("mcp-protocol-version").and_then(|v| v.to_str().ok())
+                        != Some(MCP_VERSION.as_str())
+                    {
+                        let body =
+                            Full::new(Bytes::from(format!("MCP-Protocol-Version {MCP_VERSION} required"))).boxed();
+                        let mut response = Response::new(body);
+                        *response.status_mut() = StatusCode::BAD_REQUEST;
+                        return Ok(response);
+                    }
                     request.extensions_mut().insert(Caller(thread));
                     tower_service::Service::call(&mut service, request).await
                 }

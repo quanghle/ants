@@ -1,6 +1,9 @@
 //! How sessions reach the tools: over HTTP or the socket with a token, or through the stdio bridge.
 
+use rmcp::ServiceExt as _;
+
 use super::*;
+use crate::test_support::mcp_client;
 
 #[tokio::test]
 async fn http_needs_a_known_token() {
@@ -8,8 +11,30 @@ async fn http_needs_a_known_token() {
     let (mcp, _sent) = start(&home).await;
     let (url, _) = http_server(&mcp, &from_human().thread_id);
     let config = StreamableHttpClientTransportConfig::with_uri(url).auth_header("nope");
-    let refused = ClientConfig::default().serve(StreamableHttpClientTransport::from_config(config)).await;
+    let refused = mcp_client(StreamableHttpClientTransport::from_config(config)).await;
     assert!(refused.is_err());
+}
+
+#[tokio::test]
+async fn an_older_mcp_protocol_is_refused_over_http_and_the_socket() {
+    let home = home("old-mcp");
+    let (mcp, _sent) = start(&home).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let old = || ClientConfig::default().with_protocol_version(rmcp::model::ProtocolVersion::V_2025_11_25);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let http = StreamableHttpClientTransportConfig::with_uri(url).auth_header(token);
+    assert!(old().serve(StreamableHttpClientTransport::from_config(http)).await.is_err());
+
+    let [McpServer::Stdio(server)] =
+        &mcp.servers()(&crate::harness::McpSession::test(&current.thread_id, Path::new("/"), false))[..]
+    else {
+        panic!("stdio")
+    };
+    let token = &server.env.iter().find(|e| e.name == TOKEN_ENV).unwrap().value;
+    let mut stream = ipc::connect(Path::new(&server.args[2])).await.unwrap();
+    stream.write_all(format!("{token}\n").as_bytes()).await.unwrap();
+    assert!(old().serve(stream).await.is_err());
 }
 
 #[tokio::test]
@@ -28,14 +53,14 @@ async fn the_socket_serves_the_tools_after_the_token() {
 
     let mut stream = ipc::connect(Path::new(&server.args[2])).await.unwrap();
     stream.write_all(format!("{token}\n").as_bytes()).await.unwrap();
-    let client = ClientConfig::default().serve(stream).await.unwrap();
+    let client = mcp_client(stream).await.unwrap();
     let (ok, text) = call(&client, "send_message", serde_json::json!({"to": "human", "text": "done"})).await;
     assert!(ok, "{text}");
     assert!(sent.recv().await.unwrap().to == ants_test_support::human());
 
     let mut stranger = ipc::connect(Path::new(&server.args[2])).await.unwrap();
     stranger.write_all(b"nope\n").await.unwrap();
-    assert!(ClientConfig::default().serve(stranger).await.is_err());
+    assert!(mcp_client(stranger).await.is_err());
 }
 
 #[cfg(unix)]
@@ -59,7 +84,7 @@ async fn a_home_too_long_for_a_socket_serves_the_tools_from_the_runtime_director
     let token = &server.env.iter().find(|e| e.name == TOKEN_ENV).unwrap().value;
     let mut stream = ipc::connect(socket).await.unwrap();
     stream.write_all(format!("{token}\n").as_bytes()).await.unwrap();
-    let client = ClientConfig::default().serve(stream).await.unwrap();
+    let client = mcp_client(stream).await.unwrap();
     let (ok, text) = call(&client, "send_message", serde_json::json!({"to": "human", "text": "done"})).await;
     assert!(ok, "{text}");
     assert!(sent.recv().await.unwrap().to == ants_test_support::human());

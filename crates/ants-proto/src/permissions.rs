@@ -40,19 +40,15 @@ fn covers(pattern: &str, subject: &str) -> bool {
     subject.next().is_none()
 }
 
-/// What acks the messages `consumer` of `stream` delivers, in both forms of nats-server's ack subjects (ADR-15): v1
-/// `$JS.ACK.<stream>.<consumer>.…` and v2 `$JS.ACK.<domain>.<account hash>.<stream>.<consumer>.…`, the default from
-/// nats-server 2.16 (feature flag `js_ack_fc_v2`). The domain token is the JetStream domain of the server holding the
-/// stream, `_` without one: any is allowed, so credentials issued without a domain still ack on a hub that has one.
-/// So is any account hash: credentials publish only in their own account.
-fn ack_subjects(stream: &str, consumer: &str) -> [String; 2] {
-    [format!("$JS.ACK.{stream}.{consumer}.>"), format!("$JS.ACK.*.*.{stream}.{consumer}.>")]
+/// What acks the messages `consumer` of `stream` delivers, with nats-server's `js_ack_fc_v2`. The domain token
+/// is `_` when the server holding the stream has none; either way credentials publish only in their own account.
+fn ack_subject(stream: &str, consumer: &str) -> String {
+    format!("$JS.ACK.*.*.{stream}.{consumer}.>")
 }
 
-/// What answers the flow control of the consumers of `stream` in JetStream domain `domain` (`*` for any, as in
-/// [`ack_subjects`]), in both forms: v1 `$JS.FC.<stream>.…` and v2 `$JS.FC.<domain>.<account hash>.<stream>.…`.
-fn flow_control_subjects(domain: &str, stream: &str) -> [String; 2] {
-    [format!("$JS.FC.{stream}.>"), format!("$JS.FC.{domain}.*.{stream}.>")]
+/// What answers the v2 flow control of `stream` in JetStream domain `domain` (`*` for any).
+fn flow_control_subject(domain: &str, stream: &str) -> String {
+    format!("$JS.FC.{domain}.*.{stream}.>")
 }
 
 /// What the ordered consumers of `stream` need, behind listing and watching a KV bucket: creating one, first unnamed
@@ -60,14 +56,12 @@ fn flow_control_subjects(domain: &str, stream: &str) -> [String; 2] {
 /// missed heartbeats, deleting the old one by name and creating the next under a name, with its filter when it has
 /// one (`CONSUMER.CREATE.<stream>.<name>[.<filter>]`). The named form also lets the credentials create a durable
 /// consumer of `stream`, which each stream's `max_consumers` bounds.
-fn ordered_consumer_subjects(stream: &str) -> [String; 5] {
-    let [fc, fc_v2] = flow_control_subjects("*", stream);
+fn ordered_consumer_subjects(stream: &str) -> [String; 4] {
     [
         format!("$JS.API.CONSUMER.CREATE.{stream}"),
         format!("$JS.API.CONSUMER.CREATE.{stream}.>"),
         format!("$JS.API.CONSUMER.DELETE.{stream}.*"),
-        fc,
-        fc_v2,
+        flow_control_subject("*", stream),
     ]
 }
 
@@ -92,8 +86,8 @@ impl Permissions {
 
 /// The version of the permissions `ants auth` gives credentials of every kind (ants, humans, webhooks, leaf node
 /// uplinks, the channel manager, enrollment), stamped into each user JWT it issues as the tag
-/// [`PermissionsVersion::tag`]. Credentials carrying an older version were issued before the permissions changed:
-/// ants processes using them warn and name the command that renews them.
+/// [`PermissionsVersion::tag`]. A connection for normal operation requires this version; older
+/// credentials must be manually renewed or reissued.
 ///
 /// Bump it whenever the permissions of any role change: [`Permissions::for_user`], [`Permissions::for_web`],
 /// [`Permissions::for_assistant`], [`Permissions::for_leaf`],
@@ -105,7 +99,7 @@ impl Permissions {
 /// or [`Permissions::with_js_domain`], or
 /// the other claims `ants auth` puts in a
 /// user JWT.
-pub const PERMISSIONS_VERSION: PermissionsVersion = PermissionsVersion(1);
+pub const PERMISSIONS_VERSION: PermissionsVersion = PermissionsVersion(2);
 
 /// A version of the permissions `ants auth` gives ([`PERMISSIONS_VERSION`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

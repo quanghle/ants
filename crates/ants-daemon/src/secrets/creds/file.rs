@@ -103,8 +103,19 @@ pub fn stored_text(jwt: &str, key: &str) -> String {
 /// The user JWT and key of the `.creds` file at `path`, whose seed is in the file or in `store`. A seed stored for
 /// another key than the JWT's, or none, is an error, as is a store that cannot be read; none names the seed.
 pub fn load(path: &Path, store: &dyn Store) -> Result<(String, KeyPair)> {
+    load_pair(path, store, false)
+}
+
+pub(crate) fn load_current(path: &Path, store: &dyn Store) -> Result<(String, KeyPair)> {
+    load_pair(path, store, true)
+}
+
+fn load_pair(path: &Path, store: &dyn Store, current: bool) -> Result<(String, KeyPair)> {
     let text = read(path)?;
     let jwt = creds_jwt(&text).with_context(|| format!("no user JWT in {}", path.display()))?;
+    if current {
+        super::require_current(jwt).with_context(|| format!("credentials {}", path.display()))?;
+    }
     let key = match seed_of(&text) {
         Some(Seed::File(seed)) => {
             KeyPair::from_seed(seed).map_err(|e| anyhow!("the seed in {}: {e}", path.display()))?

@@ -88,7 +88,10 @@ mod tests {
         assert!(!heard_relayed(&message(None, &[("Nats-Msg-Id", "1")])), "a client's publish");
         assert!(!heard_relayed(&message(Some("_INBOX.dev-a.x"), &[])), "a client's request");
         assert!(heard_relayed(&message(None, &[("Nats-Stream", "KV_ants_trail_runs")])), "a direct get's answer");
-        assert!(heard_relayed(&message(Some("$JS.ACK.ANTS.notes-dev-a.1.7.7.0.0"), &[])), "a consumer's delivery");
+        assert!(
+            heard_relayed(&message(Some("$JS.ACK._.hash.ANTS.notes-dev-a.1.7.7.0.0"), &[])),
+            "a consumer's delivery"
+        );
 
         let got =
             [("Nats-Stream", "KV_ants_trails"), ("Nats-Subject", "$KV.ants_trails.deploy"), ("Nats-Sequence", "7")];

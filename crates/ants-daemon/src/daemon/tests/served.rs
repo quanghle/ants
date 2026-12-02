@@ -9,8 +9,7 @@ use agent_client_protocol::v1::schema::{
     PromptResponse, SessionNotification, SessionUpdate, StopReason, TextContent,
 };
 use agent_client_protocol::{Agent, DynConnectTo};
-use rmcp::ServiceExt as _;
-use rmcp::model::{CallToolRequestParams, ClientConfig};
+use rmcp::model::CallToolRequestParams;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 
@@ -67,7 +66,7 @@ fn asking(prompts: Arc<StdMutex<Vec<String>>>) -> Connector {
                         cx.clone().spawn(async move {
                             let config = StreamableHttpClientTransportConfig::with_uri(url).auth_header(token);
                             let transport = StreamableHttpClientTransport::from_config(config);
-                            let client = ClientConfig::default().serve(transport).await.unwrap();
+                            let client = crate::test_support::mcp_client(transport).await.unwrap();
                             let call = CallToolRequestParams::new("ask_ant").with_arguments(args);
                             let result = client.call_tool(call).await.unwrap();
                             let text: String =

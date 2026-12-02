@@ -80,8 +80,7 @@ fn crc16(data: &[u8]) -> u16 {
     })
 }
 
-/// What a device's credentials let a client do, which views it offers: each told by the rights the user JWT lists, not
-/// by its permissions version, so a page keeps working on credentials issued before a view was added, without it.
+/// What a device's credentials let a client do, which views it offers: each told by the rights the user JWT lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     /// Read the team directory ([`crate::client::Client::teams`]).
@@ -90,23 +89,15 @@ pub struct Capabilities {
     pub teams_write: bool,
     /// Read an ant's memories: request them on `ants.memories.*` and hear the answers on `ants.memoried.*`.
     pub memories_read: bool,
-    /// The permissions version the credentials carry, none for credentials carrying none.
+    /// The permissions version the credentials carry, none on a server without authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions_version: Option<PermissionsVersion>,
-    /// Whether they carry an older permissions version than this client's, or none: renewing them may add rights.
-    pub stale_permissions: bool,
 }
 
 impl Capabilities {
     /// Everything, as on a server without authentication.
     pub fn all() -> Self {
-        Self {
-            teams_read: true,
-            teams_write: true,
-            memories_read: true,
-            permissions_version: None,
-            stale_permissions: false,
-        }
+        Self { teams_read: true, teams_write: true, memories_read: true, permissions_version: None }
     }
 
     /// What `rights`, of credentials for the hub's JetStream domain `domain` carrying the permissions version
@@ -126,13 +117,12 @@ impl Capabilities {
             teams_write: teams_read && rights.publishes(&put) && whole(IDENTITIES_BUCKET) && rights.publishes(&humans),
             memories_read: rights.publishes("ants.memories.x") && rights.hears("ants.memoried.x"),
             permissions_version: version,
-            stale_permissions: version.is_none_or(|version| version < PERMISSIONS_VERSION),
         }
     }
 }
 
 /// The credentials of a device: the user JWT of its key, read and checked to be web credentials of a human, issued to
-/// that key and of no newer permissions version than this client's.
+/// that key and of the current permissions version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Credentials {
     pub human: UserId,
@@ -140,9 +130,8 @@ pub struct Credentials {
     pub public_key: String,
     /// The account that issued them, `A...`.
     pub account: String,
-    /// The device they are for, if they name one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device: Option<DeviceId>,
+    /// The device they are for.
+    pub device: DeviceId,
     /// The hub's JetStream domain they were issued for, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<JsDomain>,
@@ -157,7 +146,7 @@ pub struct Credentials {
 impl Credentials {
     /// The credentials `jwt` holds for the key `public_key`, verified to be signed by `account` when given, else by
     /// the issuer the JWT names (the server checks that one); refused when they are expired, of another key, no web
-    /// device's ([`ants_proto::WEB_TAG`]) or of a newer permissions version ([`Error::NewerPermissions`]).
+    /// device's ([`ants_proto::WEB_TAG`]) or of a different permissions version.
     pub fn read(jwt: &str, public_key: &str, account: Option<&str>) -> Result<Self, Error> {
         let refused = |e: JwtError| Error::Credentials(e.to_string());
         let (claims, body) = verified_jwt(jwt).map_err(refused)?;
@@ -182,6 +171,14 @@ impl Credentials {
         if let Some(theirs) = version.filter(|theirs| *theirs > PERMISSIONS_VERSION) {
             return Err(Error::NewerPermissions { theirs, ours: PERMISSIONS_VERSION });
         }
+        let device = DeviceId::from_tags(tags());
+        let Some(device) = device.filter(|_| version == Some(PERMISSIONS_VERSION)) else {
+            return Err(Error::Credentials(format!(
+                "web credentials require a device id and permissions version {PERMISSIONS_VERSION}; reissue with \
+                 `ants auth user {} --human --web --public-key {public_key}`",
+                user.id
+            )));
+        };
         // A user JWT listing no subjects allowed allows them all.
         let allowed = |kind: &str| -> Vec<String> {
             let Some(allow) = body["nats"][kind]["allow"].as_array() else { return vec![">".to_owned()] };
@@ -191,7 +188,7 @@ impl Credentials {
         let domain = js_domain_of(rights.publish.iter().map(String::as_str));
         let time = |secs: Option<u64>| secs.and_then(|s| DateTime::from_timestamp(i64::try_from(s).ok()?, 0));
         Ok(Self {
-            device: DeviceId::from_tags(tags()),
+            device,
             capabilities: Capabilities::of(&rights, domain.as_ref(), version),
             domain,
             human: user.id,
@@ -244,18 +241,24 @@ pub struct Bootstrap {
 
 impl Bootstrap {
     /// The bootstrap credentials of a `.creds` file's text, checked to be signed by their account and named
-    /// [`ants_proto::BOOTSTRAP_USER`].
+    /// [`ants_proto::BOOTSTRAP_USER`], with the current permissions version.
     pub fn read(creds: &str) -> Result<Self, Error> {
         let invalid = |why: &str| Error::Bootstrap(why.to_owned());
         let jwt = creds_block(creds, "BEGIN NATS USER JWT").ok_or_else(|| invalid("no user JWT"))?;
         let seed = creds_block(creds, "BEGIN USER NKEY SEED").ok_or_else(|| invalid("no seed"))?;
         let key = KeyPair::from_seed(seed).map_err(|e| Error::Bootstrap(format!("the seed: {e}")))?;
-        let (claims, _) = verified_jwt(jwt).map_err(|e| Error::Bootstrap(e.to_string()))?;
+        let (claims, body) = verified_jwt(jwt).map_err(|e| Error::Bootstrap(e.to_string()))?;
         if claims.name != ants_proto::BOOTSTRAP_USER {
             return Err(Error::Bootstrap(format!("credentials of {}, not the bus's bootstrap ones", claims.name)));
         }
         if claims.sub != key.public_key() {
             return Err(invalid("a seed of another key than their JWT's"));
+        }
+        let tags = body["nats"]["tags"].as_array().into_iter().flatten().filter_map(|tag| tag.as_str());
+        if PermissionsVersion::from_tags(tags) != Some(PERMISSIONS_VERSION) {
+            return Err(Error::Bootstrap(format!(
+                "credentials require permissions version {PERMISSIONS_VERSION}; reissue and export the page again"
+            )));
         }
         Ok(Self { jwt: jwt.to_owned(), key, account: claims.iss })
     }

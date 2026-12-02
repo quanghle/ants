@@ -55,6 +55,7 @@ struct Search {
 
 /// What [`FILE`] keeps.
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Kept {
     /// The texts, latest first.
     #[serde(default)]
@@ -267,15 +268,9 @@ impl Model {
     }
 
     /// Take the history and the drafts kept in the file at `path`, and keep them there from now on.
-    pub fn load_history(&mut self, path: Option<PathBuf>) {
-        let Some(path) = path else { return };
-        let kept: Kept = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                tracing::debug!("ignoring {}: {e}", path.display());
-                Kept::default()
-            }),
-            Err(_) => Kept::default(),
-        };
+    pub fn load_history(&mut self, path: Option<PathBuf>) -> Result<()> {
+        let Some(path) = path else { return Ok(()) };
+        let kept: Kept = crate::tui::catchup::load_state(&path, "chat history")?;
         let history = &mut self.ui.history;
         history.texts = kept.sent.into_iter().take(KEPT).map(|text| Text { text, private: false }).collect();
         history.file = Some(path);
@@ -290,6 +285,7 @@ impl Model {
             }
         }
         self.follow_drafts();
+        Ok(())
     }
 
     /// Keep the history and the drafts in the file they were taken from, leaving out those [`Self::sealed`].
@@ -418,7 +414,7 @@ mod tests {
         let path = dir.join(FILE);
         let (ours, theirs) = (ThreadId::generate(), ThreadId::generate());
         let mut m = model();
-        m.load_history(Some(path.clone()));
+        m.load_history(Some(path.clone())).unwrap();
         m.stored(
             vec![message(1, &ours, "alice", "dev-a", "deploy"), message(2, &theirs, "alice", "bob", "lunch")],
             at(1),
@@ -448,7 +444,7 @@ mod tests {
         }
 
         let mut m = model();
-        m.load_history(Some(path));
+        m.load_history(Some(path)).unwrap();
         assert_eq!(m.ui.bar.text(), "who owns billing?", "home's draft");
         m.ui.bar.focused = true;
         m.ui.bar.set_text("");
@@ -461,12 +457,25 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_saved_history_is_not_replaced() {
+        let dir = ants_test_support::scratch_dir("old-bar-history");
+        let path = dir.join(FILE);
+        let old = r#"{"history":["kept text"]}"#;
+        std::fs::write(&path, old).unwrap();
+        let mut m = model();
+        assert!(m.load_history(Some(path.clone())).unwrap_err().to_string().contains("migrate or remove"));
+        m.keep_history(at(1));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        ants_test_support::remove_scratch(&dir);
+    }
+
+    #[test]
     fn a_command_for_a_sealed_thread_selected_on_home_stays_out_of_the_file() {
         let dir = ants_test_support::scratch_dir("bar-sealed-command");
         let path = dir.join(FILE);
         let theirs = ThreadId::generate();
         let mut m = model();
-        m.load_history(Some(path.clone()));
+        m.load_history(Some(path.clone())).unwrap();
         m.stored(vec![message(1, &theirs, "bob", "alice", "lunch?")], at(1));
         assert_eq!(m.target(at(1)), Ok(theirs), "home selects the thread between two humans");
         sent(&mut m, "/title Bob surprise party");

@@ -1,7 +1,21 @@
-//! Test helpers shared by the test suites of this crate: git repositories to check out worktrees of.
+//! Shared test helpers for git repositories and MCP clients.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use rmcp::RoleClient;
+use rmcp::model::ClientConfig;
+use rmcp::service::{ClientLifecycleMode, RunningService, serve_client_with_lifecycle};
+use rmcp::transport::IntoTransport;
+
+pub(crate) async fn mcp_client<T, E, A>(transport: T) -> anyhow::Result<RunningService<RoleClient, ClientConfig>>
+where
+    T: IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let lifecycle = ClientLifecycleMode::Discover { preferred_versions: vec![crate::mcp::MCP_VERSION] };
+    Ok(serve_client_with_lifecycle(ClientConfig::default(), transport, lifecycle).await?)
+}
 
 /// A repository with one commit and a `sub` directory, or None when git is missing.
 pub(crate) fn repo(name: &str) -> Option<PathBuf> {

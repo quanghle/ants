@@ -67,7 +67,7 @@ Windows takes `ants-$tag-x86_64-pc-windows-msvc.zip`. Once installed, `ants upda
 
 ## Install from source
 
-Requirements: Rust 1.100+, [nats-server](https://github.com/nats-io/nats-server/releases) 2.15+, and at least one ACP harness CLI (`copilot`, `claude-agent-acp`, `codex-acp`, `agy`, or a custom command) on machines running `ants daemon`. Without a nats-server beside `ants`, in `~/.ants/bin` or on `PATH`, `ants setup` downloads the pinned release into `~/.ants/bin`, checked against its pinned SHA-256 digest.
+Requirements: Rust 1.100+, [nats-server](https://github.com/nats-io/nats-server/releases) 2.15.3+ with [JetStream v2 acknowledgments and flow control](docs/transport.md#hub), and at least one ACP harness CLI (`copilot`, `claude-agent-acp`, `codex-acp`, `agy`, or a custom command) on machines running `ants daemon`. MCP clients and MCP providers must speak `2026-07-28`. Without a nats-server beside `ants`, in `~/.ants/bin` or on `PATH`, `ants setup` downloads the pinned release into `~/.ants/bin`, checked against its pinned SHA-256 digest.
 
 ```sh
 # From GitHub:

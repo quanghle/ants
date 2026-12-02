@@ -259,13 +259,7 @@ impl Mcp {
             }
         });
         let mut mcp = Self { child, stdin, lines, next: 1 };
-        let init = json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": { "name": "stub", "version": "0" },
-        });
-        mcp.request("initialize", init).ok()?;
-        mcp.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).ok()?;
+        mcp.request("server/discover", json!({})).ok()?;
         Some(mcp)
     }
 
@@ -276,9 +270,14 @@ impl Mcp {
     }
 
     /// The result of `method` with `params`, or why there is none.
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    fn request(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
         let id = self.next;
         self.next += 1;
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": ants_daemon::mcp::MCP_VERSION,
+            "io.modelcontextprotocol/clientInfo": { "name": "stub", "version": "0" },
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .map_err(|e| format!("asking {method}: {e}"))?;
         let deadline = Instant::now() + CALL_WAIT;

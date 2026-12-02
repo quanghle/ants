@@ -1,7 +1,7 @@
 //! The rights a human's credentials hold that an ant's do not, by the streams and buckets they reach, which
 //! [`Permissions::for_user`] gives a human and of which [`Permissions::for_assistant`] gives an assistant some.
 
-use super::{ack_subjects, kv_stream, ordered_consumer_subjects};
+use super::{ack_subject, kv_stream, ordered_consumer_subjects};
 use crate::{
     ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, DEVICES_BUCKET, HUMANS_BUCKET,
     IDENTITIES_BUCKET, INTAKE_STREAM, LINKS_BUCKET, MACHINES_BUCKET, NOTIFY_BUCKET, OUTBOX_CONSUMER, OUTBOX_STREAM,
@@ -235,7 +235,7 @@ pub(super) fn human_notify_rights(human: &UserId) -> Vec<String> {
         format!("$JS.API.CONSUMER.INFO.{STREAM}.{notify}"),
         format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM}.{notify}"),
     ];
-    publish.extend(ack_subjects(STREAM, &notify));
+    publish.push(ack_subject(STREAM, &notify));
     publish
 }
 

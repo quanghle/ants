@@ -542,7 +542,7 @@ async fn a_page_registers_and_renews_its_device_with_the_requests_of_ants_client
         );
         assert_eq!((&credentials.human, credentials.public_key.as_str()), (&alice, key.public_key().as_str()));
         assert_eq!((credentials.account.as_str(), &credentials.domain), (bootstrap.account(), &None));
-        let device = credentials.device.expect("a device");
+        let device = credentials.device;
         assert_eq!(credentials.revoke_command(), format!("ants auth revoke --key {}", key.public_key()));
         let record = crate::credentials::issued::issued(&team).unwrap().pop().unwrap();
         assert_eq!((record.web, record.device, record.label.as_deref()), (true, Some(device), Some("browser")));
@@ -562,7 +562,7 @@ async fn a_page_registers_and_renews_its_device_with_the_requests_of_ants_client
         let again = renewed.credentials;
         assert_eq!(
             (&again.human, again.public_key.as_str(), again.device),
-            (&alice, next.public_key().as_str(), Some(device))
+            (&alice, next.public_key().as_str(), device)
         );
         assert!(again.expires_at >= credentials.expires_at);
         let record = crate::credentials::issued::issued(&team).unwrap().pop().unwrap();

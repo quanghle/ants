@@ -400,6 +400,7 @@ async fn connect(host: &Host, machine: &Machine) -> Result<Option<async_nats::je
     loop {
         match options()?.connect(host.nats.as_str()).await {
             Ok(client) => {
+                bus::check_server_version(&client.server_info().version)?;
                 reporter.up();
                 return Ok(Some(bus::jetstream(client, host.js_domain.as_ref())));
             }

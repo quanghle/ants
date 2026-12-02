@@ -195,8 +195,8 @@ impl Trails {
     }
 
     /// Let the script compute in a worker, once one of the daemon's is free: an error leaving the run unchanged is
-    /// returned, for the pass to be tried again, up to [`MAX_CRASHES`] crashes in a row; any other fails the run. A session the worker cannot restore, as
-    /// one another Monty version dumped, is rebuilt from the run's journal ([`Run::replay`]).
+    /// returned, for the pass to be tried again, up to [`MAX_CRASHES`] crashes in a row. A missing snapshot is
+    /// rebuilt from the journal; an unreadable snapshot fails the run and its stored bytes are kept.
     async fn compute(&self, slot: &Slot, engine: &mut Run) -> Result<Progress> {
         let _computing = super::computing().acquire().await?;
         match engine.resume(&self.inner.worker).await {
@@ -205,7 +205,10 @@ impl Trails {
                 Ok(progress)
             }
             Err(RunError::Worker(e)) => retry_or_fail(slot, engine, e, "running the trail's worker"),
-            Err(RunError::Unrestorable(why)) => self.replay(slot, engine, &why).await,
+            Err(RunError::MissingSnapshot) => self.replay(slot, engine).await,
+            Err(e @ RunError::Unrestorable(_)) => {
+                Ok(engine.fail(format!("{e}; migrate the run's records manually or start a new run")))
+            }
             Err(e) => Ok(engine.fail(e.to_string())),
         }
     }
@@ -213,8 +216,8 @@ impl Trails {
     /// Rebuild `engine`'s session by running its script again from its start, with the run's clock and seed, and
     /// answering its calls from its journal, which holds every answered call of the run; a script making a call
     /// otherwise than its journal entry fails the run, naming the call.
-    async fn replay(&self, slot: &Slot, engine: &mut Run, why: &str) -> Result<Progress> {
-        tracing::info!(why, "replaying a trail run's journal to rebuild its session");
+    async fn replay(&self, slot: &Slot, engine: &mut Run) -> Result<Progress> {
+        tracing::info!("replaying the trail run's journal because its snapshot is missing");
         let replayed = Run::replay(engine.state().clone(), engine.journal().to_vec(), &self.inner.worker).await;
         match replayed {
             Ok((replayed, progress)) => {

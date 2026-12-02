@@ -27,7 +27,7 @@ use ants_proto::{Machine, PERMISSIONS_VERSION, Role, STREAM, UserId};
 
 use super::colony::{avatars, drift, harness_versions};
 use super::credentials::{check_key, check_xkey};
-use super::server::{check_store_account, consumer_limit, consumers, storage_check, supported_server};
+use super::server::{check_store_account, consumer_limit, consumers, storage_check};
 use super::transports::leafnode_info;
 use super::*;
 use crate::ants::avatars::{Depth, Faces};

@@ -685,10 +685,10 @@ the longest wall time, so a finished run stays at least 30 days. The full layout
   again while the daemon lives, after 2 s and up to 5 min apart, and at once on a reply to one of its steps or a stop
   of it; until then such a reply is not acked: it is delivered again, as a message whose handling failed is. An ended
   run whose end the daemon could not tell is tried again the same way.
-- **Replay:** a session the worker cannot restore (dumped by another Monty version, or lost) is rebuilt from the
-  journal: the current leg's pinned script starts again at its waypoint with the leg's input, clock and seed, its
-  steps answered from the journal in order. A script whose steps no longer match the journal fails the run, naming
-  the first call that differs.
+- **Replay:** an absent snapshot is rebuilt from the current leg's pinned script, input, clock, seed and journal.
+  The run fails on the first step that differs from the journal. An existing snapshot the worker cannot read
+  (including one from another Monty version) is preserved and the run fails without replay. Migrate the run's
+  records manually or start a new run.
 - **Stop:** `ants trail stop RUN` stops a run and its running child runs: no further step goes out and the replies of
   the steps waited on answer
   nothing. The conductor withdraws the steps sent to itself; the command lists those still in other ants' queues, each

@@ -14,7 +14,6 @@ fn channels_are_readable_by_ants_and_written_by_humans_only() {
         "$JS.API.CONSUMER.CREATE.KV_ants_channels",
         "$JS.API.CONSUMER.CREATE.ANTS.chan-dev-a.ants.chan.>",
         "$JS.API.CONSUMER.CREATE.ANTS.chanread-dev-a.ants.chan.>",
-        "$JS.ACK.ANTS.chan-dev-a.>",
         "$JS.ACK.*.*.ANTS.chan-dev-a.>",
         "$JS.API.CONSUMER.DELETE.ANTS.chan-dev-a",
     ] {
