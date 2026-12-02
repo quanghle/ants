@@ -2,7 +2,8 @@
 //! declared on a running check parks the task on it, and the check's end, told by the CLI's own turn, wakes the ant on
 //! the attempt's thread with its exit status; a harness stopped while the check runs fails the wait and wakes the ant,
 //! saying so. A wait on the check the ant declares during the turn is watched from the turn's end the same way: the
-//! check's end seen by the pool fires it, and a harness stopped meanwhile fails it.
+//! check's end seen by the pool fires it, and a harness stopped meanwhile fails it. A harness stopped after the turn
+//! ended but before its end is handled is told as killing the check, never as nothing running.
 
 use std::sync::Mutex;
 
@@ -312,4 +313,55 @@ async fn until_made(path: &std::path::Path) {
         assert!(tokio::time::Instant::now() < deadline, "{} was not made", path.display());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn a_harness_stopped_before_the_turn_s_end_is_handled_wakes_the_ant_saying_its_check_was_killed() {
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    let (attempted, mut events) = Attempted::on(&mut bus).await;
+    let dir = ants_test_support::scratch_dir("attempt-stopped-early").canonicalize().unwrap();
+    let cli = StubCli::new(&dir, "claude");
+    cli.script(None, &backgrounding_as(&dir, None, None));
+    let pool = pool(&bus, &cli, &dir);
+    let t1 = attempted.thread.clone();
+
+    // The turn's end reaches the attempts only once the pool restarted, its harness idle: stopped before the end is
+    // handled, as a restart during a working turn stops it as the turn's lease drops.
+    let (relay, relayed) = Events::channel();
+    let relaying = async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, Event::TurnEnded { .. }) {
+                assert_eq!(pool.restart().stopped, 1, "the idle harness stopped, its check still running");
+            }
+            relay.send(event);
+        }
+        std::future::pending::<()>().await;
+    };
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        attempted.start(&bus.dev).await;
+        bus.send(&t1, "Run the checks in the background.").await;
+        assert_eq!(next_envelope(&mut replies).await.text, "Started the checks.");
+
+        // The wake follows the wait's firing.
+        let sent = attempted.until_sent(1).await;
+        let fired = attempted.task().await;
+        assert_eq!(fired.state, TaskState::Active);
+        let wait = fired.wait.unwrap();
+        assert_eq!(wait.kind, WaitKind::Command);
+        assert_eq!(wait.fired.unwrap().outcome, WaitOutcome::CannotFire);
+        assert_eq!(sent.len(), 1, "one wake, no prompt for a declaration: {sent:?}");
+        assert_eq!(sent[0].thread_id, t1);
+        assert!(sent[0].text.contains("was stopped while they ran, killing them"), "{}", sent[0].text);
+        assert!(sent[0].text.contains("(pid "), "the killed commands named: {}", sent[0].text);
+        std::fs::write(dir.join("done"), "").unwrap();
+        ctrl_c.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(relayed) => unreachable!("the attempts are kept until dropped"),
+        () = relaying => unreachable!("the relay runs until dropped"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

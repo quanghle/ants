@@ -11,7 +11,9 @@
 //! so. The pool watches the commands from the moment the daemon reads them at the turn's end (`watch`), before the
 //! wait is recorded: how they end, told before the wait's record exists, is held and fires the wait once it does
 //! (`Watching::arm`), so a stop meanwhile is never taken for their end. A wait of this kind the ant declares with
-//! `task_wait` is watched the same way from the end of the turn (`declared`), on the commands its `on` names. The
+//! `task_wait` is watched the same way from the end of the turn (`declared`), on the commands its `on` names. The turn's
+//! end carries what it left running, read while the turn held the harness: a harness stopped before the end is handled
+//! killed those commands, which fails the wait rather than reading as nothing running (`Left::Killed`). The
 //! dispatcher leaves the fired waits of this kind to this module ([`is_watched_here`]).
 //!
 //! The waits the ant declares with `task_wait` on another task closing, on a pull request, on a person, on a CI run and
@@ -157,6 +159,11 @@ enum Arming {
 }
 
 impl Watching {
+    /// A watch already told `end`, for commands whose harness is gone: the wait on them fires so once recorded.
+    pub(super) fn told(end: BackgroundEnd) -> Self {
+        Self(Arc::new(Mutex::new(Arming::Unarmed(Some(end)))))
+    }
+
     /// The wait on the commands is recorded under `token`: how they ended, if the pool told it meanwhile.
     fn arm(&self, token: u64) -> Option<BackgroundEnd> {
         let mut arming = self.0.locked();
@@ -174,18 +181,24 @@ impl Watching {
 pub(super) enum Left {
     /// These commands still run in the thread's live harness, which the pool watches as given.
     Running(Vec<Background>, Watching),
-    /// None runs, or no harness of the thread is live.
+    /// None runs: the turn left none, or they ended.
     Nothing,
+    /// The turn left these running, and its harness was stopped since, killing them.
+    Killed(Vec<Background>),
 }
 
 /// Have the pool watch the background commands the last turn of `thread` left running, those `on` names (all when it
-/// names none of them).
-pub(super) fn watch(attempts: &Attempts<'_>, thread: &ThreadId, on: Option<&str>) -> Left {
+/// names none of them): `turn` is what the turn's end said runs, read while the turn held the harness, which tells
+/// what a harness stopped since killed.
+pub(super) fn watch(attempts: &Attempts<'_>, thread: &ThreadId, turn: &[Background], on: Option<&str>) -> Left {
     let (watching, tell) = watching(&attempts.events, thread);
     match attempts.pool.watch_background(thread, |left| named(on, left), tell) {
-        Some(left) if !left.is_empty() => Left::Running(left, watching),
-        // TODO(ants-rb3tm.22): a harness gone (None) is not yet told from ended work.
-        _ => Left::Nothing,
+        Some(left) if left.is_empty() => Left::Nothing,
+        Some(left) => Left::Running(left, watching),
+        None => match named(on, turn.to_vec()) {
+            killed if killed.is_empty() => Left::Nothing,
+            killed => Left::Killed(killed),
+        },
     }
 }
 
@@ -196,13 +209,14 @@ fn named(on: Option<&str>, background: Vec<Background>) -> Vec<Background> {
     if picked.is_empty() { background } else { picked }
 }
 
-/// The turn on the thread of `held`, parked, ended: when the ant's wait is on background commands, have the pool watch
-/// those it names from now, firing it as they end or their harness stops; at once when none runs any more.
-pub(super) async fn declared(attempts: &Attempts<'_>, held: &Held) {
+/// The turn on the thread of `held`, parked, ended leaving `turn` running: when the ant's wait is on background
+/// commands, have the pool watch those it names from now, firing it as they end or their harness stops; at once when
+/// none runs any more, or the harness was stopped since the turn ended, killing them.
+pub(super) async fn declared(attempts: &Attempts<'_>, held: &Held, turn: &[Background]) {
     let Some(token) = armed_on_commands(held) else { return };
     let on = held.task().wait.as_ref().and_then(|w| w.on.clone());
     let task = &held.task().id;
-    match watch(attempts, &held.thread, on.as_deref()) {
+    match watch(attempts, &held.thread, turn, on.as_deref()) {
         Left::Running(background, watching) => {
             // The wait is recorded already: from now on its ends are sent under its token.
             if let Some(end) = watching.arm(token) {
@@ -213,6 +227,7 @@ pub(super) async fn declared(attempts: &Attempts<'_>, held: &Held) {
             tracing::info!(%task, thread = %held.thread, watched, "watching the background commands of a declared wait");
         }
         Left::Nothing => background_ended(attempts, &held.thread, token, BackgroundEnd::Ended).await,
+        Left::Killed(_) => background_ended(attempts, &held.thread, token, BackgroundEnd::Stopped).await,
     }
 }
 

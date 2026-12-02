@@ -137,6 +137,9 @@ pub struct Reply {
     pub cut: Option<String>,
     /// Whether the thread's session was rebuilt for the prompt: lost, or outgrown and started anew ([`crate::pool`]).
     pub rebuilt: bool,
+    /// What the prompt's turn left running in the background as it ended ([`Background`]), read before the thread's
+    /// harness can be stopped: what a turn's end tells the attempt on its thread (`crate::tasks::attempts`).
+    pub background: Vec<Background>,
 }
 
 pub(super) struct Turn {

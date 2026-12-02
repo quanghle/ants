@@ -117,7 +117,7 @@ async fn a_prompt_that_outgrows_the_context_window_runs_again_in_a_new_session_o
     let reply = pool.run(&thread(1), with_history("overflow")).await.unwrap();
     let seeded = "[ants] The session of this thread outgrew the model's context window, so this one starts over, \
                       its context rebuilt from the thread's history.\n\nHISTORY 32768\n\n[ants message]\noverflow";
-    assert_eq!(reply, Reply { text: format!("s2: {seeded}"), cut: None, rebuilt: true });
+    assert_eq!(reply, Reply { text: format!("s2: {seeded}"), cut: None, rebuilt: true, background: Vec::new() });
     assert_eq!(
         store.get(&thread(1)).await.unwrap().map(|s| s.session),
         Some(SessionId::new("s2")),

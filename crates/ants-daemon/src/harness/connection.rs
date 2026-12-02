@@ -405,7 +405,8 @@ impl Connected<'_> {
         match done {
             Some(Ok(done)) => {
                 tracing::debug!(session = %id, stop_reason = ?done.stop_reason, "prompt finished");
-                *self.background.locked() = background::of(&done);
+                let left = background::of(&done);
+                *self.background.locked() = left.clone();
                 if let (Some(tx), Some(usage)) = (spend, &done.usage) {
                     let _ = tx.send(Spend::Tokens(usage.total_tokens));
                 }
@@ -416,7 +417,7 @@ impl Connected<'_> {
                     .flatten();
                 let _ = reply.send(match limited {
                     Some(limited) => Err(limited.into()),
-                    None => Ok(Reply { text, cut, rebuilt: false }),
+                    None => Ok(Reply { text, cut, rebuilt: false, background: left }),
                 });
             }
             Some(Err(e)) if cut.is_none() => {
@@ -427,7 +428,7 @@ impl Connected<'_> {
             // Cancelled, but the harness failed or did not end the prompt: stop it, the prompt is over.
             _ => {
                 tracing::warn!(session = %id, "{} did not end a cancelled prompt; stopping it", self.launch.harness);
-                let _ = reply.send(Ok(Reply { text, cut, rebuilt: false }));
+                let _ = reply.send(Ok(Reply { text, cut, rebuilt: false, background: Vec::new() }));
                 return Ok(ControlFlow::Break(()));
             }
         }
