@@ -238,7 +238,13 @@ async fn cycle(
             }
         } else if due.condition.is_some() {
             match remind::reserve_condition(items, &due.id, at).await? {
-                Some(check) => probe(sense, items, settings, &check).await?,
+                Some(check) => {
+                    let firing = probe(sense, items, settings, &check).await?;
+                    if firing.is_none() {
+                        tell_failing(items, host, settings, &check.id).await;
+                    }
+                    firing
+                }
                 None => None,
             }
         } else {
@@ -304,14 +310,41 @@ async fn probe(
     let started = tokio::time::Instant::now();
     let result = conditions::evaluate(&check.condition, check.observation.as_ref(), &context).await;
     let now = since(check.at, started);
-    let (matched, reason, observation) = match result {
-        Ok(observed) => (observed.fired, observed.reason, Some(observed.value)),
+    let probed = match result {
+        Ok(observed) => remind::Probed::Seen {
+            matched: observed.fired,
+            reason: observed.reason.into(),
+            observation: Some(observed.value),
+        },
         Err(error) => {
-            tracing::warn!(ant = %settings.ant, reminder = %check.id, error = format!("{error:#}"), "sense condition check failed");
-            (false, "condition check failed", None)
+            let error = format!("{error:#}");
+            tracing::warn!(ant = %settings.ant, reminder = %check.id, error, "sense condition check failed");
+            remind::Probed::Failed(error)
         }
     };
-    Ok(remind::complete_condition(items, check, now, matched, reason, observation).await?)
+    Ok(remind::complete_condition(items, check, now, probed).await?)
+}
+
+/// Wake the ant once a streak of failed checks of condition `id` is long enough ([`remind::failing`]), once a streak:
+/// a wake failing is tried again at the next failed check, under the same id.
+async fn tell_failing(items: &dyn Items, host: &dyn Host, settings: &Settings, id: &ants_sense::items::ItemId) {
+    let told = async {
+        let Some(failing) = remind::failing(items, id).await? else { return anyhow::Ok(()) };
+        let request = WakeRequest {
+            ant: settings.ant.clone(),
+            thread: failing.thread.clone(),
+            text: failing.text.clone(),
+            id: failing.id.clone(),
+            replaces: None,
+            watcher: None,
+        };
+        wake(host, request).await?;
+        remind::told(items, &failing);
+        Ok(())
+    };
+    if let Err(error) = told.await {
+        tracing::warn!(ant = %settings.ant, reminder = %id, error = format!("{error:#}"), "the ant is not told of its condition failing its checks");
+    }
 }
 
 /// Run a reserved watcher check and apply what it found, keeping the output of a firing for its wake.
@@ -399,7 +432,7 @@ async fn deliver(items: &dyn Items, host: &dyn Host, settings: &Settings, firing
             replaces: None,
         });
     }
-    let mut request = WakeRequest {
+    let request = WakeRequest {
         ant: settings.ant.clone(),
         thread: firing.thread.clone(),
         text,
@@ -407,9 +440,17 @@ async fn deliver(items: &dyn Items, host: &dyn Host, settings: &Settings, firing
         replaces: firing.replaces.clone(),
         watcher,
     };
+    wake(host, request).await?;
+    remind::confirm_delivered(items, &firing.reminder, &firing.id, Utc::now()).await?;
+    settings.outputs.lock().expect("unpoisoned").remove(&firing.id);
+    Ok(())
+}
+
+/// Send `request` on its thread, or on a new thread when its thread is gone.
+async fn wake(host: &dyn Host, mut request: WakeRequest) -> Result<()> {
     match host.wake(request.clone()).await {
         Err(error) if request.thread.is_some() && error.code == RpcError::UNKNOWN_THREAD => {
-            // A source session may be absent after a restart. Keep the durable firing identity on the new thread.
+            // A source session may be absent after a restart. Keep the durable wake identity on the new thread.
             request.thread = None;
             host.wake(request).await?;
         }
@@ -417,8 +458,6 @@ async fn deliver(items: &dyn Items, host: &dyn Host, settings: &Settings, firing
             result?;
         }
     }
-    remind::confirm_delivered(items, &firing.reminder, &firing.id, Utc::now()).await?;
-    settings.outputs.lock().expect("unpoisoned").remove(&firing.id);
     Ok(())
 }
 

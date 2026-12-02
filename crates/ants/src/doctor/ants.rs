@@ -383,18 +383,16 @@ fn check_sense_chain(ant: &Ant, status: &ChainStatus) -> Check {
     Check::fail(check, detail, vec![fix])
 }
 
-/// The checks in a row a watcher fails before `ants doctor` warns of it.
-const FAILING_CHECKS: u64 = 3;
-
-/// The watchers of each ant, as the daemon serving it last checked them ([`ants_sense::remind::CheckStatus`]), kept in
-/// the ant's home: warns of those whose checks keep failing. Nothing for an ant that never had a watcher checked.
-pub(super) fn check_watchers(ants: &[Ant]) -> Vec<Check> {
-    ants.iter().filter_map(check_ant_watchers).collect()
+/// The conditions and watchers of each ant, as the daemon serving it last checked them
+/// ([`ants_sense::remind::CheckStatus`]), kept in the ant's home: warns of those failing
+/// [`ants_sense::remind::FAILING_CHECKS`] checks in a row or more. Nothing for an ant that never had one checked.
+pub(super) fn check_conditions_and_watchers(ants: &[Ant]) -> Vec<Check> {
+    ants.iter().filter_map(check_ant_checks).collect()
 }
 
-fn check_ant_watchers(ant: &Ant) -> Option<Check> {
+fn check_ant_checks(ant: &Ant) -> Option<Check> {
     let home = ant_home(ant)?;
-    let check = format!("ant {} watchers", ant.name);
+    let check = format!("ant {} conditions and watchers", ant.name);
     let status = match ants_sense::remind::checks::read_status(&home) {
         Ok(status) => status?,
         Err(e) => {
@@ -402,38 +400,39 @@ fn check_ant_watchers(ant: &Ant) -> Option<Check> {
             return Some(Check::warn(check, format!("{}: {e}", file.display()), Vec::new()));
         }
     };
-    let checked = status.checked_at.format("%Y-%m-%d %H:%M:%S UTC");
-    let watchers: Vec<_> = status.checks.iter().filter(|c| c.watcher).collect();
-    if watchers.is_empty() {
+    if status.checks.is_empty() {
         return None;
     }
-    let failing: Vec<_> = watchers.iter().filter(|w| w.failed_checks >= FAILING_CHECKS).collect();
+    let checked = status.checked_at.format("%Y-%m-%d %H:%M:%S UTC");
+    let failing: Vec<_> =
+        status.checks.iter().filter(|c| c.failed_checks >= ants_sense::remind::FAILING_CHECKS).collect();
     if failing.is_empty() {
-        let detail = format!("{} active, none failing its checks, as checked at {checked}", watchers.len());
+        let detail = format!("{} active, none failing its checks, as checked at {checked}", status.checks.len());
         return Some(Check::ok(check, detail));
     }
     let listed = failing
         .iter()
-        .map(|w| {
-            let why = w.error.as_deref().unwrap_or("unknown");
+        .map(|c| {
+            let why = c.error.as_deref().unwrap_or("unknown");
+            let (kind, verb) = if c.watcher { ("watcher", "running") } else { ("condition", "checking") };
             format!(
-                "{} ({}, running {}) failed {} checks in a row, the latest because {why}",
-                w.id, w.title, w.what, w.failed_checks
+                "{kind} {} ({}, {verb} {}) failed {} checks in a row, the latest because {why}",
+                c.id, c.title, c.what, c.failed_checks
             )
         })
         .collect::<Vec<_>>()
         .join("; ");
     let mut fix = Vec::new();
-    if failing.iter().any(|w| w.error.as_deref().is_some_and(|e| e.contains("allow rules"))) {
+    if failing.iter().any(|c| c.error.as_deref().is_some_and(|e| e.contains("allow rules"))) {
         fix.push(format!(
-            "allow the watcher's command in the `allow` of ant {} in the config, as an `execute:` rule, run the ant's \
-             tools unasked, or drop the watcher",
+            "allow the command in the `allow` of ant {} in the config, as an `execute:` rule, run the ant's tools \
+             unasked, or drop the condition or watcher",
             ant.name
         ));
     }
     fix.push(format!(
-        "`ants ant memories {}` lists the ant's watchers; ask the ant to fix or drop a failing one (sense_remind \
-         action=drop)",
+        "`ants ant memories {}` lists the ant's conditions and watchers; ask the ant to fix or drop a failing one \
+         (sense_remind action=drop)",
         ant.name
     ));
     Some(Check::warn(check, format!("{listed}, as checked at {checked}"), fix))

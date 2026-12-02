@@ -413,10 +413,10 @@ pub struct TriggerRow {
     /// The id of the commitment it reminds of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commitment: Option<String>,
-    /// A watcher's checks in a row that failed.
+    /// A condition's or watcher's checks in a row that failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing_checks: Option<u64>,
-    /// Why a watcher's latest check failed, while its checks keep failing.
+    /// Why a condition's or watcher's latest check failed, while its checks keep failing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }

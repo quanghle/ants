@@ -279,14 +279,28 @@ fn checked(items: &dyn Items, item: &Item, reminder: &Reminder) -> Option<CheckS
         unchanged_checks: 0,
         failed_checks: 0,
         error: None,
+        failing_since: None,
+        told: false,
         observation: reminder.observation.clone().filter(|_| !watcher),
     }))
 }
 
-/// `why` a check failed, in a line of at most 500 characters.
-fn failure(why: &str) -> String {
-    crate::sanitize::sanitize(why, crate::sanitize::Lines::Single, crate::sanitize::Limit::Chars(500))
-        .map_or_else(|_| "the check failed".to_owned(), |clean| clean.text)
+impl CheckState {
+    /// Count a check failing at `at` because of `why`, kept in a line of at most 500 characters.
+    fn failed(&mut self, at: DateTime<Utc>, why: &str) {
+        self.failed_checks = self.failed_checks.saturating_add(1);
+        self.failing_since.get_or_insert(at);
+        let why = crate::sanitize::sanitize(why, crate::sanitize::Lines::Single, crate::sanitize::Limit::Chars(500));
+        self.error = Some(why.map_or_else(|_| "the check failed".to_owned(), |clean| clean.text));
+    }
+
+    /// Count a check that ran, ending a streak of failed ones.
+    fn ran(&mut self) {
+        self.failed_checks = 0;
+        self.error = None;
+        self.failing_since = None;
+        self.told = false;
+    }
 }
 
 /// One due trigger. A pending delivery has no condition to re-evaluate.
@@ -325,6 +339,31 @@ pub enum Checked {
     Seen { digest: String, done: bool },
     /// It could not run or failed, for this reason.
     Failed(String),
+}
+
+/// What a condition's probe found ([`complete_condition`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Probed {
+    /// It ran: whether the condition matched, why it fires if so, and what it saw.
+    Seen { matched: bool, reason: String, observation: Option<Value> },
+    /// It could not run or failed, for this reason.
+    Failed(String),
+}
+
+/// The checks in a row a condition fails before the ant is told ([`failing`]), and before `ants doctor` warns of a
+/// condition or watcher.
+pub const FAILING_CHECKS: u64 = 3;
+
+/// The wake telling the ant of a condition failing [`FAILING_CHECKS`] checks in a row, once a streak of failures: its
+/// id, the same for the streak, keys its delivery.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failing {
+    pub id: String,
+    pub reminder: ItemId,
+    pub thread: Option<ThreadId>,
+    pub text: String,
+    /// When the streak started.
+    since: DateTime<Utc>,
 }
 
 /// A condition probe reserved before running external commands. Results apply only to this revision.
@@ -445,14 +484,14 @@ fn line(item: &Item, reminder: &Reminder, title: &str, checks: Option<&CheckStat
     if !is_fired {
         let _ = write!(line, "; trigger {}", json!(reminder.trigger));
     }
-    if reminder.trigger.watch().is_some() {
-        if let Some(delivered) = &reminder.delivered {
-            let _ = write!(line, "; last fired {}", stamp(delivered.at));
-        }
-        if let Some(checks) = checks.filter(|checks| checks.failed_checks > 0) {
-            let why = checks.error.as_deref().unwrap_or("unknown");
-            let _ = write!(line, "; {} checks failed in a row, the latest because {why}", checks.failed_checks);
-        }
+    if reminder.trigger.watch().is_some()
+        && let Some(delivered) = &reminder.delivered
+    {
+        let _ = write!(line, "; last fired {}", stamp(delivered.at));
+    }
+    if let Some(checks) = checks.filter(|checks| checks.failed_checks > 0) {
+        let why = checks.error.as_deref().unwrap_or("unknown");
+        let _ = write!(line, "; {} checks failed in a row, the latest because {why}", checks.failed_checks);
     }
     let _ = write!(line, "; thread {}", reminder.thread.as_ref().map_or("", ThreadId::as_str));
     if let Some(promise) = &reminder.promise {
@@ -470,7 +509,7 @@ fn row(item: &Item, reminder: &Reminder, checks: Option<&CheckState>) -> Trigger
         (true, false) => "awaiting_acknowledgement",
     };
     let watcher = reminder.trigger.watch().is_some();
-    let failing = checks.filter(|checks| watcher && checks.failed_checks > 0);
+    let failing = checks.filter(|checks| checks.failed_checks > 0);
     let last_fired = reminder.pending.as_ref().map(|firing| firing.at).or(reminder.delivered.as_ref().map(|d| d.at));
     TriggerRow {
         id: item.id.to_string(),
@@ -637,7 +676,8 @@ pub async fn condition_observed(
     let Some(check) = reserve_condition(items, id, now).await? else {
         return Ok(Reminder::of(&get(items, id).await?)?.pending);
     };
-    complete_condition(items, &check, now, matched, reason, observation).await
+    let probed = Probed::Seen { matched, reason: reason.to_owned(), observation };
+    complete_condition(items, &check, now, probed).await
 }
 
 /// Reserve one probe of a due condition, scheduling its next check before any command runs. The reservation is kept
@@ -683,15 +723,14 @@ pub async fn reserve_condition(
 }
 
 /// Apply a reserved probe's result: a match fires; else only a file condition's changed baseline is written to the
-/// log ([`Condition::baseline`]), the rest kept in the schedule of checks. Any change of the reminder since the
-/// reservation, such as a postponement, an acknowledgement or another daemon's firing, invalidates the probe.
+/// log ([`Condition::baseline`]), the rest kept in the schedule of checks, a failed probe counted as unchanged and as
+/// failed ([`failing`]). Any change of the reminder since the reservation, such as a postponement, an acknowledgement
+/// or another daemon's firing, invalidates the probe.
 pub async fn complete_condition(
     items: &dyn Items,
     check: &ConditionCheck,
     now: DateTime<Utc>,
-    matched: bool,
-    reason: &str,
-    observation: Option<Value>,
+    probed: Probed,
 ) -> Result<Option<Firing>, StoreError> {
     let item = get(items, &check.id).await?;
     if item.revision != check.revision {
@@ -708,6 +747,16 @@ pub async fn complete_condition(
         };
     }
     let Some(mut checks) = checked(items, &item, &reminder) else { return Ok(None) };
+    let (matched, reason, observation) = match probed {
+        Probed::Seen { matched, reason, observation } => {
+            checks.ran();
+            (matched, reason, observation)
+        }
+        Probed::Failed(why) => {
+            checks.failed(check.at, &why);
+            (false, String::new(), None)
+        }
+    };
     let mut unchanged = true;
     let kept = match &check.condition {
         Condition::Command { .. } => observation.filter(condition::digest_only),
@@ -724,7 +773,7 @@ pub async fn complete_condition(
         checks.observation = Some(observation);
     }
     if matched {
-        return match prepare(items, &item, reminder, now, reason).await {
+        return match prepare(items, &item, reminder, now, &reason).await {
             Err(StoreError::Conflict { .. }) => Ok(None),
             result => result.map(Some),
         };
@@ -806,16 +855,14 @@ pub async fn complete_watch(
     let Some(mut checks) = checked(items, &item, &reminder) else { return Ok(None) };
     let (fire, changed) = match seen {
         Checked::Seen { digest, done } => {
-            checks.failed_checks = 0;
-            checks.error = None;
+            checks.ran();
             let changed = check.digest.as_deref() != Some(digest.as_str());
             let fire = done || (changed && (check.digest.is_some() || check.watch.first));
             reminder.observation = Some(json!({"digest": digest}));
             (fire.then_some(done), changed)
         }
         Checked::Failed(why) => {
-            checks.failed_checks = checks.failed_checks.saturating_add(1);
-            checks.error = Some(failure(&why));
+            checks.failed(check.at, &why);
             (None, false)
         }
     };
@@ -843,6 +890,36 @@ pub async fn complete_watch(
     }
     items.checks().keep(checks);
     Ok(None)
+}
+
+/// The wake to tell the ant of condition `id` failing its checks: once [`FAILING_CHECKS`] in a row failed, unless told
+/// of them already ([`told`]); none for a watcher, whose failed checks wake no one.
+pub async fn failing(items: &dyn Items, id: &ItemId) -> Result<Option<Failing>, StoreError> {
+    let item = get(items, id).await?;
+    let Some(checks) = items.checks().of(&item) else { return Ok(None) };
+    let Some(since) = checks.failing_since.filter(|_| !checks.watcher && !checks.told) else { return Ok(None) };
+    if checks.failed_checks < FAILING_CHECKS {
+        return Ok(None);
+    }
+    let reminder = Reminder::of(&item)?;
+    let why = checks.error.as_deref().unwrap_or("unknown");
+    let expires = reminder.expires.map_or_else(|| "its expiry".to_owned(), stamp);
+    let text = format!(
+        "{}\n\nThe condition of reminder {id} has failed its last {} checks, since {}, the latest because: {why}. It fires \
+         nothing while its checks fail, and is checked on until {expires}. Fix what fails it, such as a repository gh \
+         cannot reach, a tool missing or a command outside the allow rules, set a trigger that can be checked, or drop \
+         it: sense_remind action=drop id={id}.",
+        reminder.title,
+        checks.failed_checks,
+        stamp(since),
+    );
+    let id = format!("{id}:failing:{}", since.timestamp_millis());
+    Ok(Some(Failing { id, reminder: item.id, thread: reminder.thread, text, since }))
+}
+
+/// Note the ant was told of `failing`, so it is told no more of that streak of failures.
+pub fn told(items: &dyn Items, failing: &Failing) {
+    items.checks().told(&failing.reminder, failing.since);
 }
 
 fn interval(condition: &Condition, unchanged: u64) -> Duration {

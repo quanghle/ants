@@ -85,11 +85,12 @@ a thread whose origin is of a kind this version of sense does not know.
     offers first, then those of a sage's answer given late, which the next dream offers ([Dreams](#dreams)), after a line naming the dream, where it stands and how many it has;
   - `open commitments`: overdue first, each with its promisee, due time and source thread;
   - `active reminders`: the fired ones with their last firing, then the upcoming ones with their trigger, each with
-    its next time, thread and commitment, a watcher with its last firing and failing checks, and a typed row for each
+    its next time, thread and commitment, a watcher with its last firing, a condition or watcher with its failing
+    checks and why the latest failed, and a typed row for each
     in `triggers`, counted within the 32 KiB: its `id`, `revision`, `kind` (`reminder` or `watcher`), `title`,
     `status` (`upcoming`, `delivery_pending` or `awaiting_acknowledgement`), `thread`, `trigger` (as `after 600 s`,
     `daily at 09:00 Europe/London` or `watch command gh pr checks 7, every 60 s`), `next_due`, `last_fired`,
-    `commitment`, and a watcher's `failing_checks` and `last_error`;
+    `commitment`, and a condition's or watcher's `failing_checks` and `last_error`;
   - `open tasks`: those not closed, by priority then age, each with its status, lease and external reference
     ([Work and reminders](#work-and-reminders)).
 - **The growth report:** the view's `growth report` entry counts, from the ant's sense data alone, how its identity
@@ -116,7 +117,9 @@ a thread whose origin is of a kind this version of sense does not know.
     named;
   - its skills, with their revisions and proposals.
 - **`ants doctor`:** `sense chain` fails at a break in the ant's log, and `sense size` warns past 32 MiB
-  ([cli.md](cli.md)); the ant's brief warns of both too. `sense data` fails when sense keeps none of the ants' data:
+  ([cli.md](cli.md)); the ant's brief warns of both too. `ant NAME conditions and watchers` warns of each condition or
+  watcher failing 3 checks in a row or more, naming why the latest failed, from `.sense/checks.json`. `sense data`
+  fails when sense keeps none of the ants' data:
   no host credentials on a server with authentication. It names the fixes: `ants auth host MACHINE`, or
   `provider = "none"` for an ant meant to go without. It fails too for each ant whose live colony entry on the machine
   says why sense keeps none of its data (`sense_unkept`), as one `ants daemon --ant` serves from flags, with no config
@@ -647,7 +650,12 @@ Condition triggers use the following objects:
 Checks run no more than once a minute, or once every five minutes for `gh` and `bd`; ten unchanged checks increase the
 interval to thirty minutes, and the first check seeing a change brings it back. A command check is unchanged when the
 command's stdout and exit status are those of the last check; a failed check, such as a command not starting or past
-its timeout, counts as unchanged. A check changing nothing a firing depends on writes nothing to the ant's log: the
+its timeout, or `gh` or `bd` exiting non-zero (its error the last line it wrote to stderr), counts as unchanged, and as
+failed: the brief's reminder line and the memories view show a condition's checks failed in a row and why the latest
+failed, and `ants doctor` warns of one failing 3 in a row. At its third failed check in a row a condition wakes the ant
+once, on the reminder's thread (or a new one when that is gone), with the reminder's text, why the checks fail, until
+when it is checked on, and how to drop it; a check that runs ends the streak, so a new streak of three wakes it again.
+A wake that fails is sent again at the next failed check, under the same id. A check changing nothing a firing depends on writes nothing to the ant's log: the
 daemon keeps the schedule of the checks of conditions and watchers (each one's next check, its checks in a row unchanged
 and failed, why the latest failed, and what a condition's last check saw) in memory and in `.sense/checks.json` in the
 ant's home, written whole and unsynced after each cycle of checks and read again as the ant's items open. The log keeps
@@ -698,8 +706,9 @@ whether it is the last wake, the output as the text shows it, absent when not ke
 `replaces` names the message of the previous wake only when the daemon withdrew it; `ants chat` hides that wake, and
 keeps any wake the ant took up ([architecture.md](architecture.md#wake-requests)). A command exiting
 with status 3, or a trail returning `"done": true`, reports the watcher done: it wakes the ant a last time, whatever
-the result, and retires as `done`. A check that cannot run, fails, or passes its time wakes no one; the failures count
-toward the backoff, and the memories view and `ants doctor` show a watcher failing its checks.
+the result, and retires as `done`. A check that cannot run, fails, or passes its time wakes no one, as a condition's
+third does; the failures count toward the backoff, and the brief, the memories view and `ants doctor` show a watcher
+failing its checks.
 
 A trail watcher's script prompts no ant, starts no run and writes no note of its thread: it reads alone, through
 `command(cmd)` (run as a command watcher's), `read_file(path)` (a workdir file of at most 64 KiB, or None),

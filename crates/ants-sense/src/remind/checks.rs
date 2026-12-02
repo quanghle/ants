@@ -42,6 +42,12 @@ pub struct CheckState {
     /// Why the latest of them failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// When the first of them was checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_since: Option<DateTime<Utc>>,
+    /// Whether the ant was told of a condition's checks failing since then ([`super::Failing`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
     /// What a condition's last check saw, which the next is compared with: of a command only the digest of its exit
     /// status and stdout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +82,14 @@ impl Checks {
     /// Keep `state`, replacing the one before.
     pub(crate) fn keep(&self, state: CheckState) {
         self.states().insert(state.id.clone(), state);
+    }
+
+    /// Note that the ant was told of the checks of reminder `id` failing since `since`, unless they have not failed
+    /// since then.
+    pub(crate) fn told(&self, id: &ItemId, since: DateTime<Utc>) {
+        if let Some(state) = self.states().get_mut(id).filter(|state| state.failing_since == Some(since)) {
+            state.told = true;
+        }
     }
 
     /// Keep those of `states` alone, by their reminders' ids.

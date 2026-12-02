@@ -1,5 +1,5 @@
 //! Tests of condition probes as the scheduler runs them: source threads and workdirs, sense events, probes overlapping
-//! on a takeover, command and gh checks, and cancelling a probe with its child process.
+//! on a takeover, command and gh checks, a condition failing its checks, and cancelling a probe with its child process.
 
 use ants_sense::Workdirs;
 #[cfg(unix)]
@@ -211,6 +211,55 @@ printf '%s' '{"state":"OPEN","mergedAt":null,"reviews":[]}'"#,
     assert_eq!(observation, json!(false), "{observation}");
     assert_eq!(stores.items.get(&id).await.unwrap().unwrap().revision, 1, "nothing written to the log");
     assert!(host.requests.locked().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A condition whose checks keep failing, as on a repository gh cannot see, wakes the ant once at its third failed
+/// check in a row, saying why and how to drop it, a wake failing tried again at the next; the schedule kept in the
+/// ant's home counts them for `ants doctor`.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_condition_failing_three_checks_in_a_row_wakes_the_ant_once_saying_why() {
+    let root = ants_test_support::scratch_dir("scheduler-probe-failing");
+    let why = "GraphQL: Could not resolve to a Repository with the name 'udp/solid-squid'. (repository)";
+    script(&root, "gh", &format!("echo \"{why}\" >&2\nexit 1"));
+    let (sense, stores) = setup().await;
+    let condition =
+        json!({"kind":"condition","condition":{"kind":"gh_pr","repo":"udp/solid-squid","number":7,"state":"merged"}});
+    let id = create(&sense, condition).await;
+    let host = Wakes::default();
+    let home = root.join("home");
+    let config = Settings {
+        workdir: root.clone(),
+        env: BTreeMap::from([("PATH".into(), root.to_str().unwrap().into())]),
+        home: Some(home.clone()),
+        ..settings()
+    };
+    let mut at = Utc::now();
+    for _ in 0..2 {
+        at = cycle(&sense, &*stores.items, &host, &config, at).await.unwrap().unwrap();
+    }
+    assert!(host.requests.locked().is_empty(), "two failed checks tell nothing yet");
+    host.errors.locked().push_back(RpcError::unavailable("disconnected"));
+    at = cycle(&sense, &*stores.items, &host, &config, at).await.unwrap().unwrap();
+    at = cycle(&sense, &*stores.items, &host, &config, at).await.unwrap().unwrap();
+    cycle(&sense, &*stores.items, &host, &config, at).await.unwrap();
+    let requests = host.requests.locked().clone();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the third check's wake failed, the fourth's went, the fifth sent none: {requests:?}"
+    );
+    assert_eq!(requests[0].id, requests[1].id, "one wake a streak, under one id");
+    assert!(requests[1].id.starts_with(&format!("{id}:failing:")), "{}", requests[1].id);
+    assert_eq!(requests[1].thread.as_ref().map(ants_proto::ThreadId::as_str), Some("scheduler-thread"));
+    let text = &requests[1].text;
+    assert!(text.starts_with("scheduled work\n\n") && text.contains("failed its last 4 checks"), "{text}");
+    assert!(text.contains(&format!("gh answering the condition failed (exit status: 1): {why}")), "{text}");
+    assert!(text.contains(&format!("sense_remind action=drop id={id}")), "{text}");
+    let status = remind::checks::read_status(&home).unwrap().unwrap();
+    assert_eq!((status.checks[0].failed_checks, status.checks[0].told), (5, true), "{status:?}");
+    assert!(remind::pending_work(&*stores.items).await.unwrap().is_empty(), "nothing fired");
     std::fs::remove_dir_all(root).unwrap();
 }
 

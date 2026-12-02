@@ -337,11 +337,11 @@ fn a_break_in_an_ant_s_sense_chain_fails_and_a_log_over_its_size_limit_warns() {
 }
 
 #[test]
-fn a_watcher_failing_its_checks_warns_naming_why() {
+fn a_condition_or_watcher_failing_its_checks_warns_naming_why() {
     use ants_sense::remind::checks::write_status;
     use ants_sense::remind::{CheckState, CheckStatus};
 
-    let dir = ants_test_support::scratch_dir("doctor-watchers").canonicalize().unwrap();
+    let dir = ants_test_support::scratch_dir("doctor-checks").canonicalize().unwrap();
     let config = dir.join("config.toml");
     let ants = ["dev-a", "dev-b", "dev-c"]
         .map(|name| format!("[[ant]]\nname = \"{name}\"\nworkdir = \".\"\nhome = \"{name}\"\n"));
@@ -362,6 +362,8 @@ fn a_watcher_failing_its_checks_warns_naming_why() {
         unchanged_checks: 2,
         failed_checks: 2,
         error: None,
+        failing_since: Some(checked_at),
+        told: false,
         observation: None,
     };
     let status = CheckStatus { checked_at, checks: vec![watcher.clone()] };
@@ -369,27 +371,39 @@ fn a_watcher_failing_its_checks_warns_naming_why() {
     let failing = CheckState {
         failed_checks: 3,
         error: Some("the command is outside the ant's tool allow rules".into()),
+        ..watcher.clone()
+    };
+    let condition = CheckState {
+        id: "01M876XB7HEVCSRA95C0ACNJPJ".parse().unwrap(),
+        watcher: false,
+        title: "Send the links".into(),
+        what: "gh_pr 7 of udp/solid-squid".into(),
+        failed_checks: 431,
+        error: Some("GraphQL: Could not resolve to a Repository".into()),
+        told: true,
         ..watcher
     };
-    write_status(&dir.join("dev-b"), &CheckStatus { checks: vec![failing], ..status }).unwrap();
+    write_status(&dir.join("dev-b"), &CheckStatus { checks: vec![failing, condition], ..status }).unwrap();
 
-    let checks = check_watchers(&loaded.ants);
+    let checks = check_conditions_and_watchers(&loaded.ants);
     assert_eq!(
         checks.iter().map(|c| (c.check.as_str(), c.status, c.detail.as_str())).collect::<Vec<_>>(),
         [
             (
-                "ant dev-a watchers",
+                "ant dev-a conditions and watchers",
                 Status::Ok,
                 "1 active, none failing its checks, as checked at 2026-01-02 03:04:05 UTC"
             ),
             (
-                "ant dev-b watchers",
+                "ant dev-b conditions and watchers",
                 Status::Warn,
-                "01M876XB7HEVCSRA95C0ACNJPH (PR 7, running gh pr checks 7) failed 3 checks in a row, the latest because \
-                 the command is outside the ant's tool allow rules, as checked at 2026-01-02 03:04:05 UTC"
+                "watcher 01M876XB7HEVCSRA95C0ACNJPH (PR 7, running gh pr checks 7) failed 3 checks in a row, the latest \
+                 because the command is outside the ant's tool allow rules; condition 01M876XB7HEVCSRA95C0ACNJPJ (Send \
+                 the links, checking gh_pr 7 of udp/solid-squid) failed 431 checks in a row, the latest because \
+                 GraphQL: Could not resolve to a Repository, as checked at 2026-01-02 03:04:05 UTC"
             ),
         ],
-        "nothing for an ant without watchers checked"
+        "nothing for an ant without conditions or watchers checked"
     );
     assert!(checks[1].fix[0].contains("`execute:` rule"), "{}", checks[1]);
     std::fs::remove_dir_all(&dir).unwrap();

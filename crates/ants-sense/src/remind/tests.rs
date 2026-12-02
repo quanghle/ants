@@ -1,6 +1,6 @@
 //! Tests of reminders: pending deliveries across restarts, refires and snoozes, recurring deadlines, condition
-//! reservations and takeovers, a command condition's backoff on its digest, checks kept out of the log, the active
-//! limit, triggers refused, trusted origins, and stale revisions.
+//! reservations and takeovers, a command condition's backoff on its digest, checks kept out of the log, a condition
+//! failing its checks, the active limit, triggers refused, trusted origins, and stale revisions.
 
 use std::sync::Arc;
 
@@ -24,6 +24,10 @@ fn now() -> DateTime<Utc> {
 async fn checks_of(items: &dyn Items, id: &ItemId) -> CheckState {
     let item = get(items, id).await.unwrap();
     checked(items, &item, &Reminder::of(&item).unwrap()).expect("a condition or watcher to check")
+}
+
+fn probed(matched: bool, reason: &str, observation: Option<Value>) -> Probed {
+    Probed::Seen { matched, reason: reason.into(), observation }
 }
 
 fn call(at: DateTime<Utc>, arguments: Value) -> ToolCall {
@@ -145,7 +149,7 @@ async fn condition_reservations_fence_probes_and_back_off_and_expiry_persists() 
     assert!(matches!(check.condition, Condition::Bd { .. }));
     assert!(reserve_condition(&*items, &id, now()).await.unwrap().is_none());
     assert_eq!(next_due(&*items, now()).await.unwrap(), Some(now() + Duration::minutes(5)));
-    complete_condition(&*items, &check, now(), false, "still open", None).await.unwrap();
+    complete_condition(&*items, &check, now(), probed(false, "still open", None)).await.unwrap();
     for check_number in 1..10 {
         let at = now() + Duration::minutes(check_number * 5);
         assert!(condition_checked(&*items, &id, at, false, "unchanged").await.unwrap().is_none());
@@ -154,7 +158,7 @@ async fn condition_reservations_fence_probes_and_back_off_and_expiry_persists() 
     let stale = reserve_condition(&*items, &id, now() + Duration::minutes(75)).await.unwrap().unwrap();
     assert!(!remind(&sense, &call(now() + Duration::minutes(75), json!({"action":"drop","id":id}))).await.is_error);
     assert!(
-        complete_condition(&*items, &stale, now() + Duration::minutes(75), true, "closed", None)
+        complete_condition(&*items, &stale, now() + Duration::minutes(75), probed(true, "closed", None))
             .await
             .unwrap()
             .is_none()
@@ -180,20 +184,14 @@ async fn a_takeover_checks_a_condition_at_once_and_a_revision_takes_one_probe_s_
     let later = reserve_condition(&*takeover, &id, now()).await.unwrap().expect("checked at once on a takeover");
     assert!(reserve_condition(&*takeover, &id, now()).await.unwrap().is_none(), "reserved");
     assert_eq!(later.revision, earlier.revision);
-    let firing = complete_condition(
-        &*takeover,
-        &later,
-        now(),
-        true,
-        "command succeeded",
-        Some(json!({"stdout":"never store command output"})),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let output = Some(json!({"stdout":"never store command output"}));
+    let firing = complete_condition(&*takeover, &later, now(), probed(true, "command succeeded", output))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(firing.id, format!("{id}:1"));
     assert!(
-        complete_condition(&*first, &earlier, now(), true, "stale", None).await.unwrap().is_none(),
+        complete_condition(&*first, &earlier, now(), probed(true, "stale", None)).await.unwrap().is_none(),
         "the revision probed fired already"
     );
     first.sync().await.unwrap();
@@ -241,6 +239,57 @@ async fn a_condition_or_watcher_checked_unchanged_writes_nothing_to_the_log() {
     }
     assert_eq!(events(&items).await.len(), created + 1, "the digest its next checks are compared with alone");
     assert_eq!(checks_of(&*items, &watcher).await.failed_checks, 3);
+}
+
+/// Check condition `id` when due, failing because of `why`.
+async fn fail_condition(items: &dyn Items, id: &ItemId, why: &str) {
+    let at = checks_of(items, id).await.next_due;
+    let check = reserve_condition(items, id, at).await.unwrap().expect("due");
+    assert!(complete_condition(items, &check, at, Probed::Failed(why.into())).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_condition_failing_its_checks_shows_why_and_tells_the_ant_once_a_streak() {
+    let (sense, items) = fixture(SharedLog::default()).await;
+    let gh =
+        json!({"kind":"condition","condition":{"kind":"gh_pr","repo":"udp/solid-squid","number":7,"state":"merged"}});
+    let id = create(&sense, gh).await;
+    let created = events(&items).await.len();
+    let why = "gh: GraphQL: Could not resolve to a Repository with the name 'udp/solid-squid'. (repository)";
+    let first = checks_of(&*items, &id).await.next_due;
+    for n in 1..FAILING_CHECKS {
+        fail_condition(&*items, &id, why).await;
+        assert_eq!(checks_of(&*items, &id).await.failed_checks, n);
+        assert!(failing(&*items, &id).await.unwrap().is_none(), "{n} failed checks tell nothing yet");
+    }
+    fail_condition(&*items, &id, why).await;
+    let told = failing(&*items, &id).await.unwrap().expect("told at the third failed check");
+    assert_eq!(told.id, format!("{id}:failing:{}", first.timestamp_millis()));
+    assert_eq!(told.thread.as_ref().map(ThreadId::as_str), Some("t1"));
+    assert!(told.text.starts_with("do the work\n\n"), "{}", told.text);
+    assert!(told.text.contains("failed its last 3 checks") && told.text.contains(why), "{}", told.text);
+    assert!(told.text.contains(&format!("sense_remind action=drop id={id}")), "{}", told.text);
+    assert_eq!(failing(&*items, &id).await.unwrap().as_ref(), Some(&told), "until told, the same wake");
+    super::told(&*items, &told);
+    fail_condition(&*items, &id, why).await;
+    assert!(failing(&*items, &id).await.unwrap().is_none(), "once a streak");
+
+    let [_, upcoming] = brief(&*items, now()).await.unwrap();
+    assert!(upcoming.lines[0].contains(&format!("; 4 checks failed in a row, the latest because {why}")));
+    let [_, upcoming] = rows(&*items, now()).await.unwrap();
+    let row = &upcoming[0].1;
+    assert_eq!((row.kind.as_str(), row.failing_checks, row.last_error.as_deref()), ("reminder", Some(4), Some(why)));
+    assert_eq!(events(&items).await.len(), created, "failed checks write nothing to the log");
+
+    let at = checks_of(&*items, &id).await.next_due;
+    assert!(condition_observed(&*items, &id, at, false, "open", Some(json!(false))).await.unwrap().is_none());
+    let checks = checks_of(&*items, &id).await;
+    assert_eq!((checks.failed_checks, checks.error, checks.told), (0, None, false), "a check that ran ends the streak");
+    for _ in 0..FAILING_CHECKS {
+        fail_condition(&*items, &id, why).await;
+    }
+    let again = failing(&*items, &id).await.unwrap().expect("a new streak");
+    assert_ne!(again.id, told.id);
 }
 
 fn command_digest(stdout: &str, status: i32) -> Value {

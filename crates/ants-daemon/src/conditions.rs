@@ -262,16 +262,24 @@ pub(crate) async fn captured(program: &str, args: &[&str], context: &Context<'_>
     .context("the command took over 30 seconds")?
 }
 
+/// The stdout of `program` run with `args`, which must exit 0; failing, it says why in the last line of its stderr.
 async fn output(program: &str, args: &[&str], at: Run<'_>) -> Result<Vec<u8>> {
-    let mut child = Running(command(program, args, at, true).spawn().context("starting a condition check")?);
-    let mut bytes = Vec::new();
-    child.0.stdout.take().context("condition stdout missing")?.take(MAX_OUTPUT + 1).read_to_end(&mut bytes).await?;
+    let mut command = command(program, args, at, true);
+    command.stderr(Stdio::piped());
+    let mut child = Running(command.spawn().context("starting a condition check")?);
+    let mut stdout = child.0.stdout.take().context("condition stdout missing")?.take(MAX_OUTPUT + 1);
+    let mut stderr = child.0.stderr.take().context("condition stderr missing")?.take(MAX_OUTPUT);
+    let (mut bytes, mut said) = (Vec::new(), Vec::new());
+    let (read, _) = tokio::join!(stdout.read_to_end(&mut bytes), stderr.read_to_end(&mut said));
+    read?;
     if bytes.len() as u64 > MAX_OUTPUT {
         bail!("condition response exceeds 64 KiB");
     }
     let status = crate::process::wait(&mut child.0).await?;
     if !status.success() {
-        bail!("{program} answering the condition failed ({status})");
+        let said = String::from_utf8_lossy(&said);
+        let why = said.lines().map(str::trim).rfind(|line| !line.is_empty());
+        bail!("{program} answering the condition failed ({status}){}", why.map_or_default(|why| format!(": {why}")));
     }
     Ok(bytes)
 }
