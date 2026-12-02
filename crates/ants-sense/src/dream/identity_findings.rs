@@ -13,7 +13,7 @@
 //!   threads of its own, and none proposed for it: to write anew as its own, or to keep by rejecting the finding.
 //!
 //! Each names the `sense_identity` or `sense_skill` call answering it. Its count steps coarsely ([`step`]): a rejected
-//! one rests until the count doubles, not at every thread. The numbers are first guesses, to tune on real threads.
+//! one rests until the count doubles, not at every thread. A week of real ants kept the numbers (ants-9vbr0.14).
 
 use std::collections::HashSet;
 

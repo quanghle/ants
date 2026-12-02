@@ -815,8 +815,9 @@ The threads, active days, people and repositories are the experience's ([Identit
 work alone, so a sage's answers make no `no_relationship` finding nor count as someone new for `stale_self_model`. A finding offered again takes the text gathered now and goes once its ground is gone: the
 record written, the persona or skill change proposed. Each rests on a count stepped coarsely, its threads (or, for a
 stale self-model, the people and repositories new) rounded down to the threshold doubled any number of times (5, 10, 20
-and on), so a rejected one comes again when that count doubles, not at each thread. The numbers are first guesses, to
-tune on real threads.
+and on), so a rejected one comes again when that count doubles, not at each thread. A week of real ants
+(2026-11-23 to 11-30) kept the numbers: every identity finding gathered was applied, none rejected, each at the ant's
+first dream after its fifth thread, so the daily dream, not the thresholds, set when one came.
 
 **A sage's own dream:** for an ant that reviewed other ants, the packet lists, after the findings, the reviews it made
 by their records (**The sage's records**, below): those asked, answered or told of since the last dream, the latest
@@ -1020,7 +1021,8 @@ Sense's brief ([Briefs](architecture.md#briefs)) holds, in order, the sections i
    daemons at once show only on the daemon running them. `sense_brief` shows them as they are when called, so a
    session can look again before taking up work another thread may already be doing;
 8. `## Open commitments`: all open commitments across the ant's threads, overdue first;
-9. `## Fired reminders`, then `## Upcoming reminders`;
+9. `## Fired reminders`, then `## Upcoming reminders`, each upcoming reminder's title cut to its first 160 characters
+   (`sense_remind action=list` shows it whole);
 10. `## Claimed tasks (this thread)`, with their fencing tokens, then `## Ready tasks`;
 11. `## Relationships`: the records of the human or ant who started the thread, or of the ant under review on a
     review, inside the block of recalled memories;

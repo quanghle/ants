@@ -13,7 +13,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::brief::Listing;
+use crate::brief::{self, Listing};
 use crate::items::{Item, ItemId, ItemValues, changed, readable, stamp};
 use crate::store::{Items, StoreError, Write, read_modify_write};
 use crate::{Answer, Sense};
@@ -364,11 +364,18 @@ pub async fn active(items: &dyn Items, now: DateTime<Utc>) -> Result<Vec<(Item, 
     Ok(reminders)
 }
 
-/// The brief's lines of the active reminders: those fired, then those upcoming.
+/// The brief's lines of the active reminders: those fired, then those upcoming, an upcoming one's title within
+/// [`brief::UPCOMING_TITLE_CHARS`].
 pub(crate) async fn brief(items: &dyn Items, now: DateTime<Utc>) -> Result<[Listing; 2], StoreError> {
-    let [fired, upcoming] = rows(items, now).await?;
-    let lines = |rows: Vec<(String, TriggerRow)>| rows.into_iter().map(|(line, _)| line).collect();
-    Ok([Listing { lines: lines(fired), more: LIST }, Listing { lines: lines(upcoming), more: LIST }])
+    let (mut fired, mut upcoming) = (Vec::new(), Vec::new());
+    for (item, reminder) in active(items, now).await? {
+        if reminder.occurrence_firings > 0 {
+            fired.push(line(&item, &reminder, &reminder.title));
+        } else {
+            upcoming.push(line(&item, &reminder, &brief::one_line(&reminder.title, brief::UPCOMING_TITLE_CHARS)));
+        }
+    }
+    Ok([Listing { lines: fired, more: LIST }, Listing { lines: upcoming, more: LIST }])
 }
 
 /// The active reminders, those fired then those upcoming, each by its line of the brief and its row of the memories
@@ -377,7 +384,7 @@ pub(crate) async fn rows(items: &dyn Items, now: DateTime<Utc>) -> Result<[Vec<(
     let (mut fired, mut upcoming) = (Vec::new(), Vec::new());
     for (item, reminder) in active(items, now).await? {
         let is_fired = reminder.occurrence_firings > 0;
-        let row = (line(&item, &reminder), row(&item, &reminder));
+        let row = (line(&item, &reminder, &reminder.title), row(&item, &reminder));
         if is_fired {
             fired.push(row);
         } else {
@@ -387,15 +394,15 @@ pub(crate) async fn rows(items: &dyn Items, now: DateTime<Utc>) -> Result<[Vec<(
     Ok([fired, upcoming])
 }
 
-/// The brief's line of the active `reminder` its `item` holds.
-fn line(item: &Item, reminder: &Reminder) -> String {
+/// The line of the active `reminder` its `item` holds, showing `title` as its title.
+fn line(item: &Item, reminder: &Reminder, title: &str) -> String {
     let is_fired = reminder.occurrence_firings > 0;
     let mut line = format!(
         "- {} (revision {}, {}): {}",
         item.id,
         item.revision,
         if is_fired { "fired" } else { "upcoming" },
-        reminder.title
+        title
     );
     if is_fired {
         let pending = reminder.pending.as_ref().map(|firing| (&firing.id, firing.at));

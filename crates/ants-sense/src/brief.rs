@@ -52,6 +52,9 @@ pub const RETURNED: &str = "Returned ";
 
 /// The most people and the most repositories the identity names: those of the ant's most threads.
 pub const TOP_EXPERIENCE: usize = 3;
+/// The most characters of an upcoming reminder's title the brief shows, `sense_remind action=list` showing it whole:
+/// titles holding the whole instruction for a firing filled the work sections on real ants (ants-9vbr0.14).
+pub const UPCOMING_TITLE_CHARS: usize = 160;
 
 /// The most characters of a break's reason in the warning.
 const REASON_CHARS: usize = 160;
@@ -504,7 +507,7 @@ fn current_step(plan: &[PlanStep]) -> Option<&PlanStep> {
 }
 
 /// `text` on one line, sanitized, within `max` characters, an ellipsis ending what was cut.
-fn one_line(text: &str, max: usize) -> String {
+pub(crate) fn one_line(text: &str, max: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut cut: String = flat.chars().take(max).collect();
     if cut.len() < flat.len() {

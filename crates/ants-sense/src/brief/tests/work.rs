@@ -236,6 +236,25 @@ async fn reminder_firings_stay_visible_after_delivery_until_acknowledged_or_post
 }
 
 #[tokio::test]
+async fn an_upcoming_reminder_shows_the_start_of_its_title_and_a_fired_one_all_of_it() {
+    let (sense, items) = sense().await;
+    let long = |what: &str| format!("{what}: {}", "read the log, check the head, then merge. ".repeat(10));
+    let (upcoming_title, fired_title) = (long("Upcoming"), long("Fired"));
+    let upcoming = reminder(&sense, &upcoming_title, json!({"kind":"after","seconds":3600})).await;
+    let fired = reminder(&sense, &fired_title, json!({"kind":"at","at":"2025-01-01T11:00:00Z"})).await;
+    remind::prepare_firing(&*items, &fired, context(THREAD).at, "time due").await.unwrap().unwrap();
+    let brief = session_brief(&sense, 8_000).await;
+    let line = section(&brief, "## Upcoming reminders").lines().find(|line| line.contains(upcoming.as_str())).unwrap();
+    let shown = line.split("upcoming): ").nth(1).unwrap().split("; next ").next().unwrap();
+    assert_eq!(shown.chars().count(), crate::brief::UPCOMING_TITLE_CHARS, "{line}");
+    assert!(shown.ends_with('…') && upcoming_title.starts_with(shown.trim_end_matches('…')), "{line}");
+    position(section(&brief, "## Fired reminders"), &fired_title);
+    let listed = call(&sense, remind::remind, OTHER, json!({"action":"list"})).await;
+    let titles = listed.json["reminders"].as_array().unwrap().iter().map(|r| r["values"]["title"].as_str().unwrap());
+    assert!(titles.collect::<Vec<_>>().contains(&upcoming_title.as_str()), "{listed:?}");
+}
+
+#[tokio::test]
 async fn work_sections_cut_with_real_read_calls_and_respect_utf8_byte_budgets() {
     let (sense, items) = filled().await;
     for i in 0..4 {
