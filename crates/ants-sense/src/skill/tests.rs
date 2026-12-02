@@ -148,7 +148,7 @@ fn the_skill_files_match_the_confirmed_skills() {
     left.sort();
     assert_eq!(left, [Path::new("release").to_owned(), Path::new("release/SKILL.md").to_owned()]);
     assert!(home.exists(), "a link is removed, not followed");
-    std::fs::remove_dir_all(&home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 fn walk(root: &Path) -> Vec<PathBuf> {

@@ -253,7 +253,7 @@ async fn a_log_ending_before_or_differing_from_what_was_verified_is_broken() {
             assert!(broken.reason.contains("ends at event 2; event 3 was verified before"), "{}", broken.reason);
         }
         status_written(&home).await;
-        std::fs::remove_dir_all(&home).unwrap();
+        ants_test_support::remove_scratch(&home);
     }
     assert_eq!(read_status(Path::new("/nonexistent")).unwrap(), None);
 }
@@ -285,7 +285,7 @@ async fn the_status_is_written_again_only_once_changed_or_stale() {
     let refreshed = read_status(&home).unwrap().unwrap();
     assert!(refreshed.checked_at > appended.checked_at, "a status kept {STATUS_REFRESH} ago is kept anew");
     status_written(&home).await;
-    std::fs::remove_dir_all(&home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 /// Longest wait for one step of a test opening a FIFO.
@@ -395,7 +395,7 @@ async fn the_status_is_written_off_the_caller_s_thread_the_latest_only() {
     let written: ChainStatus = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(written.events, 3, "then the latest");
     drop(freeing);
-    std::fs::remove_dir_all(&home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]
@@ -411,7 +411,7 @@ async fn an_unreadable_status_kept_is_taken_as_none_and_kept_anew() {
         assert_eq!(read_status(&home).unwrap().unwrap().events, 1);
     }
     status_written(&home).await;
-    std::fs::remove_dir_all(&home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]
@@ -439,7 +439,7 @@ async fn the_log_s_size_counts_each_message_of_the_identity_read_or_appended() {
     resumed.resume(None);
     assert_eq!(resumed.chain().bytes(), 0);
     status_written(&home).await;
-    std::fs::remove_dir_all(&home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]

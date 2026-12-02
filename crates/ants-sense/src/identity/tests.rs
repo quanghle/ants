@@ -78,7 +78,7 @@ fn the_sense_id_is_minted_once_and_kept_in_the_home() {
     assert_eq!(std::fs::read_dir(home.join(".sense")).unwrap().count(), 1, "nothing left beside it");
     std::fs::write(Home::new(&home).id(), "not an id").unwrap();
     assert!(sense_id(&home).is_err(), "a damaged id is not replaced by another");
-    std::fs::remove_dir_all(&home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]
@@ -304,7 +304,7 @@ async fn a_renamed_ant_keeps_its_card_under_its_new_name_with_its_earlier_one() 
         assert_eq!(new.broken().await, None);
         assert_eq!(new.list(CARD, 5).await.unwrap().len(), 1, "no second card");
     }
-    std::fs::remove_dir_all(&dir).unwrap();
+    ants_test_support::remove_scratch(&dir);
 }
 
 #[tokio::test]
@@ -331,7 +331,7 @@ async fn an_ant_added_under_a_new_name_with_an_old_home_keeps_its_card() {
     assert_eq!(new.broken().await, None);
     drop(new);
     assert_eq!(take_over(&home, &dev_b).unwrap(), None, "its log read under its new name");
-    std::fs::remove_dir_all(&home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]
@@ -345,7 +345,7 @@ async fn a_card_made_anew_starts_with_the_earlier_names_of_the_home() {
     let renamed = EventKind::AntRenamed { from: dev_a() };
     let card = record_event(&*items, &event("dev-b", "id1", "11:00:01", renamed)).await.unwrap();
     assert_eq!((&card.name, &card.earlier_names), (&dev_b, &vec![zeta, dev_a()]));
-    std::fs::remove_dir_all(&home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]

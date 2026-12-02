@@ -21,7 +21,7 @@ impl Repository {
 
 impl Drop for Repository {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        ants_test_support::remove_scratch(&self.0);
     }
 }
 

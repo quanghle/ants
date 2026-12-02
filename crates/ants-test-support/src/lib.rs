@@ -55,6 +55,22 @@ pub fn scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Remove a test's scratch directory, as [`scratch_dir`]'s caller must: a writer the test started may still be
+/// finishing a file in it (a store's cache, a log), which makes the removal fail with the directory not empty, so it
+/// tries again for up to a second before failing.
+pub fn remove_scratch(dir: &Path) {
+    for _ in 0..20 {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            result => return result.unwrap(),
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The ports [`free_port`] hands out: below the ephemeral ports of Linux (from 32768) and macOS (from 49152), which
 /// port-0 binds and nats-servers listening on port -1 take.
 const RESERVED_PORTS: std::ops::Range<u16> = 20_000..32_000;

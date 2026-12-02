@@ -129,7 +129,7 @@ async fn an_import_lands_under_the_same_sense_id_and_verifies_on_the_new_bus() {
     let home = ants_test_support::scratch_dir("sense-import");
     imported.write_skills(&home).unwrap();
     assert_eq!(skill_files(&home).unwrap(), [("review/SKILL.md".to_owned(), b"review well".to_vec())]);
-    std::fs::remove_dir_all(&home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]

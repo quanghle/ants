@@ -244,7 +244,7 @@ async fn the_cache_is_built_again_unless_built_from_this_log_where_it_catches_up
     std::fs::write(crate::home::Home::new(&home).cache(), b"not a database at all, not even close to one").unwrap();
     let store = open(&counted, &sense, Some(&home)).await;
     assert_eq!((titles(&store).len(), counted.read()), (3, 3));
-    std::fs::remove_dir_all(&home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]
@@ -362,5 +362,5 @@ async fn a_write_whose_caller_stopped_waiting_once_appended_is_cached_by_the_nex
     assert_eq!(titles(&store), ["one"]);
     store.create("note", note("two"), "t").await.unwrap();
     assert_eq!(titles(&store), ["one", "two"]);
-    std::fs::remove_dir_all(&home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }

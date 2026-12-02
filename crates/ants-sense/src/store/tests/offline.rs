@@ -100,7 +100,7 @@ async fn offline_batches_keep_order_and_cas_across_restart_then_join_the_verifie
     drop(store);
     let rebuilt = open(&log, &sense, None).await;
     assert_eq!(titles(&rebuilt), ["last", "two"]);
-    std::fs::remove_dir_all(home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]
@@ -121,7 +121,7 @@ async fn an_uncertain_ack_is_recognized_after_restart_without_appending_twice() 
     assert_eq!(store.history(&item.id).unwrap().len(), 2);
     assert_eq!(store.pending().unwrap(), 0);
     drop(store);
-    std::fs::remove_dir_all(home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]
@@ -157,7 +157,7 @@ async fn a_remote_guard_conflict_retains_the_entire_atomic_batch_and_reports_it_
     assert!(store.sync().await.unwrap_err().to_string().contains("local write retained"));
     assert!(store.create("note", note("blocked"), "t").await.is_err());
     drop(store);
-    std::fs::remove_dir_all(home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]

@@ -34,7 +34,7 @@ async fn a_cache_of_another_schema_or_unreadable_is_replaced_with_an_empty_one()
     assert_eq!(Cache::open(&home).unwrap().built().unwrap(), None);
     std::fs::write(Home::new(&home).cache(), vec![0xff; 4096]).unwrap();
     assert_eq!(Cache::open(&home).unwrap().built().unwrap(), None);
-    std::fs::remove_dir_all(&home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]
@@ -55,7 +55,7 @@ async fn pending_writes_prevent_replacing_a_corrupt_missing_or_different_log_cac
     std::fs::remove_file(&file).unwrap();
     assert!(Cache::open(&home).is_err());
     assert!(!file.exists(), "a pending cache is not silently replaced");
-    std::fs::remove_dir_all(home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]
@@ -72,7 +72,7 @@ async fn applying_nothing_where_the_cache_was_built_to_writes_nothing() {
     let further = Position { sequence: 2, ..position };
     cache.apply(&[], Some(&further)).await.unwrap();
     assert_eq!(cache.built().unwrap().unwrap().position, Some(further), "a position moved on is kept");
-    std::fs::remove_dir_all(home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
 
 #[tokio::test]
@@ -99,5 +99,5 @@ async fn writes_commit_off_the_caller_s_thread() {
     assert_eq!(committed.len(), 4, "each write committed");
     assert!(!committed.contains(&std::thread::current().id()), "no write committed on the caller's thread");
     assert_eq!(cache.get(&pending.revisions().unwrap()[0].change.id).unwrap().unwrap().text("title"), "local");
-    std::fs::remove_dir_all(home).unwrap();
+    ants_test_support::remove_scratch(&home);
 }
