@@ -1232,9 +1232,7 @@ alice ant restart leaf-ant
 **Expect** the turn ends with the command running and nothing declared, and the daemon parks the task `waiting` on a
 `command` wait whose `on` names the pid. Killing it fires the wait (`wait_fired`) and the ant is woken on the task's
 thread, closing it `done` with `W3-$t`. With the harness restarted instead, the wait ends `cannot_fire` and the wake
-says the harness `was stopped while they ran`; the ant then closes the task. Bug ants-dedmy: the stop can fire the
-wait as an ordinary exit, the command killed with it: the script reports `KNOWN ants-dedmy` with the outcome seen and
-goes on, rather than passing it as `cannot_fire`.
+says the harness `was stopped while they ran`; the ant then closes the task.
 
 ### W4 · A lost attempt is started again on its thread (P1, 2 to 3 prompts)
 

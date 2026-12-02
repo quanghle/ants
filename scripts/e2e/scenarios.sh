@@ -1914,11 +1914,8 @@ W3() {
     eventually 120 fired
     outcome=$(alice task history "$id" --json | jq --slurp --raw-output \
         'map(select(.event.change.op == "wait_fired")) | last | .event.change.outcome')
-    if [ "$outcome" = cannot_fire ]; then
-        alice thread show "$th" | has "was stopped while they ran" "the wake"
-    else
-        known ants-dedmy "the command killed by its harness's stop fired the wait as $outcome, not cannot_fire"
-    fi
+    [ "$outcome" = cannot_fire ] || fail "the command killed by its harness's stop fired the wait as $outcome, not cannot_fire"
+    alice thread show "$th" | has "was stopped while they ran" "the wake"
     eventually 240 is_state "$id" done
 }
 
