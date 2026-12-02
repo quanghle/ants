@@ -4,11 +4,13 @@
 //!
 //! - The threads of work are those of the records, one per thread sense saw start, but for the threads of dreams and
 //!   reviews: those a dream names, its own and the review thread its sage answered on, those an ant asking a review
-//!   started and those a review record names, of the ant's reviews of others. The done ones, those marked done at
-//!   least once.
-//! - The active days are the UTC days on which a thread started, started again or was marked done. A record keeps
-//!   only the first start and the last start again and done of its thread, so a thread worked over many days counts
-//!   three of them at most; a session expiring is no activity.
+//!   started and those a review record names, of the ant's reviews of others. The done ones, those done as their
+//!   records hold it: marked done by a human or handed over with `sense_handoff`, and not started again since
+//!   ([`super::record`]).
+//! - The active days are the UTC days on which a thread started, started again or was done. A record keeps only the
+//!   first start and the last start again and done of its thread, so a thread worked over many days counts three of
+//!   them at most, and a thread started again after its done counts the day of that start, not of its done; a session
+//!   expiring is no activity.
 //! - The people are the humans and other ants who started its threads: not the ant itself, under any of its names,
 //!   handing work to itself on another thread, nor webhooks and providers.
 //! - The repositories are those of the ant's working directory when each thread first started.
@@ -17,8 +19,7 @@
 //! the most threads come first, then the latest.
 //!
 //! Counted since a time ([`experience_since`]), as a dream's packet counts it, only the activity since then counts: the
-//! threads started, started again or marked done since, the done ones those marked done since, and the days of that
-//! activity alone.
+//! threads started, started again or done since, the done ones those done since, and the days of that activity alone.
 
 use std::collections::HashSet;
 
@@ -40,7 +41,7 @@ use crate::store::{Items, StoreError};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Experience {
     pub threads: u32,
-    /// The threads marked done.
+    /// The threads done, by a human's marking or the ant's handoff.
     pub done: u32,
     pub active_days: u32,
     /// The humans and ants who started its threads, `human:<name>` or `ant:<name>`, the most threads first.
@@ -276,5 +277,33 @@ mod tests {
         assert_eq!(since.unwrap(), expected, "threads 1 and 2 were active before");
         let after = experience_since(&items, &name("dev-a"), day(6, 0), 3).await.unwrap();
         assert_eq!(after, None, "a session expiring is no activity");
+    }
+
+    #[tokio::test]
+    async fn a_handoff_counts_its_thread_done_until_the_thread_starts_again() {
+        let items = crate::testing::store(MemoryLog::default(), SenseId::new(), name("dev-a")).await;
+        let thread: ants_proto::ThreadId = "019a7d2c-0000-7000-8000-000000000001".parse().unwrap();
+        let start = |id, at| Event {
+            id: Uuid::from_u128(id),
+            ant: name("dev-a"),
+            identity: "0f1e".into(),
+            thread: Some(thread.clone()),
+            at,
+            kind: started(Starter::Human { user: name("alice") }, None),
+        };
+        let counts = async || {
+            let experience = experience(&items, &name("dev-a"), 3).await.unwrap().unwrap();
+            (experience.threads, experience.done, experience.active_days)
+        };
+        record_event(&items, &start(1, day(1, 9))).await.unwrap();
+        record::record_handoff(&items, &thread, day(2, 9)).await.unwrap();
+        assert_eq!(counts().await, (1, 1, 2), "done the day of its handoff");
+        let since = experience_since(&items, &name("dev-a"), day(2, 0), 3).await.unwrap().unwrap();
+        assert_eq!((since.threads, since.done, since.active_days), (1, 1, 1));
+
+        record_event(&items, &start(2, day(3, 9))).await.unwrap();
+        assert_eq!(counts().await, (1, 0, 2), "started again: no longer done, its day of done replaced");
+        record::record_handoff(&items, &thread, day(4, 9)).await.unwrap();
+        assert_eq!(counts().await, (1, 1, 3), "done again by its next handoff");
     }
 }

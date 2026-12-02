@@ -178,8 +178,8 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "handoff",
-        description: "Hand the work over as the thread's last write: what was done, is in flight and comes next, \
-                      promises, decisions, files.",
+        description: "Hand the work over as the thread's last write, which counts the thread done: what was done, \
+                      is in flight and comes next, promises, decisions, files.",
         schema: handoff,
         handler: crate::thread::handoff,
         dream: None,

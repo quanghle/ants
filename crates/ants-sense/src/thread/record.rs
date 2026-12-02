@@ -1,12 +1,18 @@
-//! What sense records of each thread of the ant from the thread's lifecycle events, never from what its messages said:
-//! a [`Record`], an item of kind [`KIND`] named after the thread ([`ItemId::named`]), which sense alone writes
-//! ([`BY`]), as it does the card. The thread's start makes it, with who started it, the repository the ant works in
-//! and when; a later start, the thread's session gone, notes only when, and so do the thread marked done and its
-//! session expiring. Each event changes the record once and a repeat nothing, so a thread takes about two events of
-//! the log, its start and its end, and one more for each prompt ending with a plan the harness reported other than
-//! the record's ([`EventKind::ThreadPlanned`]): the plan the brief shows ([`Plan`]), kept here rather than in the
-//! resume register, which the ant replaces by compare-and-set and a write of sense's would refuse. An end, or a plan,
-//! of a thread sense never saw start records nothing.
+//! What sense records of each thread of the ant from the thread's lifecycle events and its handoffs, never from what
+//! its messages said: a [`Record`], an item of kind [`KIND`] named after the thread ([`ItemId::named`]), which sense
+//! alone writes ([`BY`]), as it does the card. The thread's start makes it, with who started it, the repository the ant
+//! works in and when; a later start, the thread's session gone, notes only when, and so does its session expiring.
+//!
+//! The thread is done once a human marks it done ([`EventKind::ThreadDone`]) or the ant hands it over with
+//! `sense_handoff` ([`record_handoff`]), the handoff being the thread's last write: the record keeps when it was last
+//! done, until the thread starts again after, which reopens it, so a thread started again is done only by another
+//! marking or handoff. A marking or handoff from before the thread's last start changes nothing.
+//!
+//! Each event changes the record once and a repeat nothing, so a thread takes about two events of the log, its start
+//! and its end, and one more for each prompt ending with a plan the harness reported other than the record's
+//! ([`EventKind::ThreadPlanned`]): the plan the brief shows ([`Plan`]), kept here rather than in the resume register,
+//! which the ant replaces by compare-and-set and a write of sense's would refuse. An end, a handoff or a plan of a
+//! thread sense never saw start records nothing.
 //!
 //! A clone inherits no record ([`crate::fork::KEPT`]); an export carries them with the rest of the log.
 
@@ -19,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::identity::BY;
-use crate::items::{ItemId, ItemValues};
+use crate::items::{ItemId, ItemValues, changed};
 use crate::sanitize::{Limit, sanitize_title};
 use crate::store::{Items, StoreError, read_modify_write};
 
@@ -44,7 +50,7 @@ pub struct Record {
     /// When it last started again, its session gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restarted: Option<DateTime<Utc>>,
-    /// When it was last marked done.
+    /// When it was last done, marked done by a human or handed over by the ant; none once it started again after.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<DateTime<Utc>>,
     /// When its session last expired.
@@ -126,8 +132,17 @@ impl Record {
             return;
         }
         match &event.kind {
-            EventKind::ThreadStarted { .. } => self.restarted = Some(event.at),
-            EventKind::ThreadDone => self.done = Some(event.at),
+            EventKind::ThreadStarted { .. } => {
+                self.restarted = Some(event.at);
+                if self.done.is_some_and(|done| done <= event.at) {
+                    self.done = None;
+                }
+            }
+            EventKind::ThreadDone => {
+                if !self.finish(event.at) {
+                    return;
+                }
+            }
             EventKind::ThreadExpired => self.expired = Some(event.at),
             EventKind::ThreadPlanned { steps } => {
                 let plan = Plan::of(steps, event.at);
@@ -142,6 +157,16 @@ impl Record {
         self.events.push(event.id);
         let over = self.events.len().saturating_sub(EVENTS_KEPT);
         self.events.drain(..over);
+    }
+
+    /// Mark the thread done at `at`, by a human's marking or a handoff: whether that changed the record, not when it
+    /// started again after `at` or was done at `at` or later already.
+    fn finish(&mut self, at: DateTime<Utc>) -> bool {
+        if at < self.restarted.unwrap_or(self.started) || self.done.is_some_and(|done| done >= at) {
+            return false;
+        }
+        self.done = Some(at);
+        true
     }
 }
 
@@ -166,6 +191,26 @@ pub async fn records(items: &dyn Items, limit: usize) -> Result<Vec<Record>, Sto
     items.list(KIND, limit).await?.iter().map(Record::of).collect()
 }
 
+/// Mark the record of `thread` in `items` done at `at`, the time of a handoff written on it, unless it started again
+/// after or was done later already: the record as it is then; none when sense never saw the thread start.
+pub async fn record_handoff(
+    items: &dyn Items,
+    thread: &ThreadId,
+    at: DateTime<Utc>,
+) -> Result<Option<Record>, StoreError> {
+    let id = ItemId::named(KIND, thread.as_str());
+    read_modify_write(|| async {
+        let Some(item) = items.get(&id).await? else { return Ok(None) };
+        let mut record = Record::of(&item)?;
+        if !record.finish(at) {
+            return Ok(Some(record));
+        }
+        let values = changed(&item.values, record.values());
+        Record::of(&items.put(&id, KIND, values, Some(item.revision), BY).await?).map(Some)
+    })
+    .await
+}
+
 /// Apply the lifecycle event `event` to the record of its thread in `items`, made by the thread's start: the record as
 /// it is then; none when the event is of no thread, or of one sense never saw start.
 pub async fn record_event(items: &dyn Items, event: &Event) -> Result<Option<Record>, StoreError> {
@@ -186,8 +231,10 @@ pub async fn record_event(items: &dyn Items, event: &Event) -> Result<Option<Rec
             (None, EventKind::ThreadStarted { origin, repo }) => Record::started(thread, origin, repo.as_ref(), event),
             (None, _) => return Ok(None),
         };
+        // A value the record no longer holds, as its done once it started again, is removed.
+        let values = item.as_ref().map_or_else(|| record.values(), |item| changed(&item.values, record.values()));
         let expected = item.map_or(0, |item| item.revision);
-        Record::of(&items.put(&id, KIND, record.values(), Some(expected), BY).await?).map(Some)
+        Record::of(&items.put(&id, KIND, values, Some(expected), BY).await?).map(Some)
     })
     .await
 }
@@ -326,6 +373,41 @@ mod tests {
         assert_eq!(plan, Plan { steps: next, at: at(5) });
         let register = items.get(&ItemId::named(super::super::CHECKPOINT, THREAD)).await.unwrap();
         assert_eq!(register, None, "the resume register is the ant's alone");
+    }
+
+    #[tokio::test]
+    async fn a_marking_or_a_handoff_makes_the_thread_done_until_it_starts_again() {
+        let (sense, items) = sense().await;
+        let thread: ThreadId = THREAD.parse().unwrap();
+        let done = async || record(&*items, &thread).await.unwrap().unwrap().done;
+        assert_eq!(record_handoff(&*items, &thread, at(1)).await.unwrap(), None, "no record before its start");
+        assert_eq!(records(&*items, 10).await.unwrap(), []);
+
+        sense.event(started(1, 0, "alice", "github.com/o/r")).await.unwrap();
+        assert_eq!(record_handoff(&*items, &thread, at(5)).await.unwrap().unwrap().done, Some(at(5)));
+        sense.event(event(2, 4, EventKind::ThreadDone)).await.unwrap();
+        assert_eq!(done().await, Some(at(5)), "a marking older than the handoff changes nothing");
+        sense.event(event(3, 6, EventKind::ThreadDone)).await.unwrap();
+        assert_eq!(done().await, Some(at(6)), "the last done kept");
+
+        sense.event(started(4, 10, "bob", "github.com/o/r")).await.unwrap();
+        assert_eq!(done().await, None, "started again, its session gone: reopened");
+        sense.event(event(5, 9, EventKind::ThreadDone)).await.unwrap();
+        record_handoff(&*items, &thread, at(8)).await.unwrap();
+        assert_eq!(done().await, None, "a marking or handoff from before the start again changes nothing");
+        sense.event(event(6, 10, EventKind::ThreadExpired)).await.unwrap();
+        assert_eq!(done().await, None, "an expiry is no end of the work");
+
+        record_handoff(&*items, &thread, at(12)).await.unwrap();
+        assert_eq!(done().await, Some(at(12)), "done again by its next handoff");
+        let revision = items.get(&ItemId::named(KIND, THREAD)).await.unwrap().unwrap().revision;
+        record_handoff(&*items, &thread, at(12)).await.unwrap();
+        assert_eq!(items.get(&ItemId::named(KIND, THREAD)).await.unwrap().unwrap().revision, revision);
+        assert_eq!(items.get(&ItemId::named(KIND, THREAD)).await.unwrap().unwrap().updated.by.as_str(), BY);
+
+        sense.event(started(7, 20, "bob", "github.com/o/r")).await.unwrap();
+        sense.event(event(8, 25, EventKind::ThreadDone)).await.unwrap();
+        assert_eq!(done().await, Some(at(25)), "or by a human's marking");
     }
 
     #[tokio::test]

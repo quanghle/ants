@@ -27,7 +27,7 @@ scheduling reminders, maintenance and dreams, and making a review's checkouts.
     | `sense_recall` | Search the memories; read one, the self-model or a relationship record in full. | [Memories](#memories) |
     | `sense_vote` | Say whether a memory helped, is stale or is wrong. | [Memories](#memories) |
     | `sense_checkpoint` | Replace the thread's resume register; without changes, read it and the unacknowledged handoffs. | [Resume registers and handoffs](#resume-registers-and-handoffs) |
-    | `sense_handoff` | Record what the thread did and leaves, as its last write. | [Resume registers and handoffs](#resume-registers-and-handoffs) |
+    | `sense_handoff` | Record what the thread did and leaves, as its last write, which counts the thread done. | [Resume registers and handoffs](#resume-registers-and-handoffs) |
     | `sense_task` | Keep personal tasks; claim one under a fenced lease. | [Work and reminders](#work-and-reminders) |
     | `sense_promise` | Record a commitment; keep, break, release or renegotiate it. | [Work and reminders](#work-and-reminders) |
     | `sense_remind` | Set a time or condition reminder, or a watcher; acknowledge, postpone, renew or drop it. | [Work and reminders](#work-and-reminders) |
@@ -93,13 +93,14 @@ a thread whose origin is of a kind this version of sense does not know.
     ([Work and reminders](#work-and-reminders)).
 - **The growth report:** the view's `growth report` entry counts, from the ant's sense data alone, how its identity
   grew, to judge the thresholds of the identity findings of dreams and of the brief, which it names last:
-  - its threads of work, as the brief's experience counts them ([Identity](#identity)): done, started again and
-    expired, its active days, who started them (humans, other ants, itself, webhooks, providers), the 10 repositories
-    of the most, and the prompts it completed;
-  - by week, from Monday (UTC), over the last 8: the threads started and done, the active days, the calls of sense's
-    tools that wrote, by tool, and the verdicts given in dreams. Sense keeps no count of calls by tool: a call writing
-    nothing (`sense_brief`, a search, any other read, a call changing nothing) leaves none, `sense_recall` reading a
-    memory in full counts once a day a memory, and `sense_dream` counts as its verdicts;
+  - its threads of work, as the brief's experience counts them ([Identity](#identity)): done (marked done by a human
+    or handed over, and not started again since), started again and expired, its active days, who started them
+    (humans, other ants, itself, webhooks, providers), the 10 repositories of the most, and the prompts it completed;
+  - by week, from Monday (UTC), over the last 8: the threads started and done (each in the week of its last done),
+    the active days, the calls of sense's tools that wrote, by tool, and the verdicts given in dreams. Sense keeps no
+    count of calls by tool: a call writing nothing (`sense_brief`, a search, any other read, a call changing nothing)
+    leaves none, `sense_recall` reading a memory in full counts once a day a memory, and `sense_dream` counts as its
+    verdicts;
   - its memories by kind and status, with their votes and reads in full;
   - its dreams by state, and their findings by kind, each by the last verdict given on it (applied, rejected,
     deferred, or unanswered), with the rejected ones resting, then the vital signs of the periods of the last 5 dreams
@@ -260,13 +261,23 @@ was cloned from, whether it is active, when it retired, returned and moved, its 
 the prompt count of its identity record, as the daemon told sense on opening its data, at each growth stage the ant
 reached and when it stops serving the ant (`growth`). The brief shows it first ([Brief](#brief)).
 
-Each thread of the ant has a record, written by sense alone, as the card is, from the thread's lifecycle events, never
-from what its messages say: who started it and from which channel, the repository of the ant's working directory, when
-it first started and when it last started again, its session gone, and when it was last marked done and its session
-last expired, and the plan its harness last reported ([Resume registers and handoffs](#resume-registers-and-handoffs)).
+Each thread of the ant has a record, written by sense alone, as the card is, from the thread's lifecycle events and
+its handoffs, never from what its messages say: who started it and from which channel, the repository of the ant's
+working directory, when it first started and when it last started again, its session gone, when it was last done and
+its session last expired, and the plan its harness last reported
+([Resume registers and handoffs](#resume-registers-and-handoffs)).
+
+A thread is done when a human marks it done (`ants thread done`, an assistant's `done_for_human`: the `thread_done`
+[lifecycle event](architecture.md#lifecycle-events)) or when the ant writes its `sense_handoff` on it, the thread's last
+write; the record keeps the time of the later. The thread starting again after, its session gone, reopens it: the
+record drops its done, and the thread is done again only by another marking or handoff. A marking or handoff from before
+the thread's last start changes nothing, nor does a session expiring. An ant's `complete` makes no thread done, and an
+explicit `ants thread undone`, or a message on a thread whose session is still held, is no lifecycle event and leaves
+the record as it is.
+
 Each event changes the record once and a repeat nothing, so a thread takes about two changes of the log, its start and
-its end, and one more for each prompt ending with a plan other than the record's. An end, or a plan, of a thread sense
-never saw start records nothing. A clone inherits no thread record; an export carries them with the log.
+its end, and one more for each prompt ending with a plan other than the record's. An end, a handoff or a plan of a
+thread sense never saw start records nothing. A clone inherits no thread record; an export carries them with the log.
 
 The brief's identity counts the ant's experience from the records of its threads of work each time it is composed,
 keeping no counter (`ants_sense::thread::experience`). The threads of dreams and reviews are not work: neither the
@@ -274,17 +285,18 @@ threads a dream names (its own, and the review thread its sage answered on) nor 
 sage (started by an ant asking a review, or named by a review record) count, so a sage shows as no one who started the
 ant's threads. The experience counts:
 
-- the threads, and those marked done;
-- the active days: the UTC days on which a thread started, started again or was marked done. A record keeps only the
-  first start and the last start again and done of its thread, so a thread worked over many days counts three of them
-  at most, and a session expiring counts none;
+- the threads, and those done (marked done by a human or handed over, and not started again since);
+- the active days: the UTC days on which a thread started, started again or was done. A record keeps only the first
+  start and the last start again and done of its thread, so a thread worked over many days counts three of them at
+  most, a thread started again after its done counts the day of that start and not of the done, and a session expiring
+  counts none;
 - the 3 humans or other ants who started the most of its threads, never the ant itself under any of its names, nor a
   webhook, a provider or an ant asking a review; and the 3 repositories the most of its threads started in. Each is
   named by its scope (`human:alice`, `ant:dev-b`, `repo:github.com/o/r`), with its count of threads and the day of
   their last start, start again or done, the latest first among equal counts.
 
 An ant with no thread record shows no experience. A dream's packet counts it the same way over the threads active since
-the dream's start (`experience_since`): a thread counts when it started, started again or was marked done since then,
+the dream's start (`experience_since`): a thread counts when it started, started again or was done since then,
 and only those times count toward its days and tallies. The growth report and a dream's findings on the identity
 ([Dreams](#dreams)) count it the same way.
 
@@ -547,7 +559,9 @@ done, `[>]` in progress and `[ ]` pending.
 tool, which sends work to the ant itself on another thread to run there as its own prompt
 ([MCP tools](architecture.md#mcp-tools)), `sense_handoff` sends nothing: every brief of the ant shows it until a later
 checkpoint on its thread, or a checkpoint on another thread naming it in `acknowledges`, acknowledges it. Handoffs
-named in `acknowledges` must exist (`not_found`, before anything is written).
+named in `acknowledges` must exist (`not_found`, before anything is written). A handoff makes its thread done in the
+thread's record, at the handoff's time, until the thread starts again ([Identity](#identity)): the brief's experience
+and the growth report count it so.
 
 Texts over their limit are refused with `too_long`: 2,000 characters for the goal, the step, the next action and each
 entry of a list, 500 for the branch and each file, 50 entries a list.
@@ -862,7 +876,8 @@ names the ant under review, so its brief shows the sage's relationship record an
 **Vital signs:** as a dream begins, the daemon measures the ant's work on each thread it covers from what it reads for
 the packet, the ant's timeline above all, and hands the measures to sense with the dream's start; the dream keeps their
 sum, one record a day, so sense holds the trend for as long as the log lives and it moves with the ant, with nothing
-written between dreams. They count the threads worked and marked done; the prompts by how they ended (replied, with
+written between dreams. They count the threads worked and marked done by a human (a handoff, which makes a thread
+done for the experience, is none here); the prompts by how they ended (replied, with
 no reply, cancelled by a human, cut by a cap, failed: the `ended` entries of the
 [`Timeline`](hooks.md#timeline-on-antstimelinethreadant)); the tool calls by kind and those failed, as the `ended`
 entries count them, calls past the 200 a timeline keeps of a prompt included; the time in prompts, from when each got
@@ -1005,7 +1020,8 @@ Sense's brief ([Briefs](architecture.md#briefs)) holds, in order, the sections i
 1. a one-line warning when the ant's log is broken, where and why, and one when the log holds over 32 MiB, with how to
    write less, as nothing trims it (`ants doctor` reports both);
 2. `## Identity`: the card's name, sense id and birth, earlier names, the ant it was cloned from, its harnesses, models
-   and machines; the ant's experience, from its thread records: its threads, those done and its active days, then
+   and machines; the ant's experience, from its thread records: its threads, those done (marked done by a human or
+   handed over with `sense_handoff`, and not started again since) and its active days, then
    the people and the repositories of the most threads, and for a sage the tally of its reviews ([Identity](#identity));
    while dormant, since when; after a return, once, when it returned and why, with the ant's last handoff, when acknowledged, in a `## Last handoff`
    section after the unacknowledged handoffs;

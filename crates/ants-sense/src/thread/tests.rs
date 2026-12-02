@@ -1,5 +1,5 @@
-//! Tests of checkpoints and handoffs: the register and its revisions, handoffs and their episode memories,
-//! acknowledgements, the sanitizer and limits, and cuts on character boundaries.
+//! Tests of checkpoints and handoffs: the register and its revisions, handoffs, their episode memories and the thread
+//! done by its handoff, acknowledgements, the sanitizer and limits, and cuts on character boundaries.
 
 use ants_proto::provider::Starter;
 
@@ -99,6 +99,35 @@ async fn a_handoff_keeps_the_work_and_an_episode_memory_written_by_the_call_s_co
 
     let empty = handed_over(&sense, "t1", json!({"done": [" "]})).await;
     assert_eq!(empty.json["error"], "empty");
+}
+
+#[tokio::test]
+async fn a_handoff_makes_its_thread_done_for_the_experience_as_a_human_s_marking_does() {
+    use ants_proto::provider::{Event, EventKind, Origin, Provider as _};
+
+    let (sense, items) = sense().await;
+    let ant: ants_proto::UserId = "dev-a".parse().unwrap();
+    let start = |thread: &str| Event {
+        id: uuid::Uuid::now_v7(),
+        ant: ant.clone(),
+        identity: "0f1e".into(),
+        thread: Some(thread.parse().unwrap()),
+        at: "2025-01-01T09:00:00Z".parse().unwrap(),
+        kind: EventKind::ThreadStarted { origin: Origin { by: human(), channel: None }, repo: None },
+    };
+    for thread in ["t1", "t2"] {
+        sense.event(start(thread)).await.unwrap();
+    }
+    let answer = handed_over(&sense, "t1", json!({"done": ["wrote the parser"]})).await;
+    assert!(!answer.is_error, "{answer:?}");
+    let created = items.get(&answer.json["handoff"]["id"].as_str().unwrap().parse().unwrap()).await.unwrap();
+    let record = record::record(&*items, &thread("t1")).await.unwrap().unwrap();
+    assert_eq!(record.done, Some(created.unwrap().created.at), "done at the handoff's time");
+    let experience = experience::experience(&*items, &ant, 3).await.unwrap().unwrap();
+    assert_eq!((experience.threads, experience.done), (2, 1));
+
+    handed_over(&sense, "t3", json!({"done": ["wrote the lexer"]})).await;
+    assert_eq!(record::record(&*items, &thread("t3")).await.unwrap(), None, "no record of a thread never started");
 }
 
 #[tokio::test]

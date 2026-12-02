@@ -15,9 +15,9 @@
 //!
 //! Every text passes the sanitizer, and each item carries its writer, taken from the call's context, never from text.
 //!
-//! Beside what the ant keeps, sense records each thread from its lifecycle events: who started it, where, when it
-//! started and ended, and the plan the harness last reported on it, which the brief and a checkpoint changing nothing
-//! show after the register ([`record`]); and it counts the ant's experience from those records ([`experience`]) and the calls of
+//! Beside what the ant keeps, sense records each thread from its lifecycle events and handoffs: who started it, where,
+//! when it started, ended and was last done, marked done by a human or handed over, and the plan the harness last
+//! reported on it, which the brief and a checkpoint changing nothing show after the register ([`record`]); and it counts the ant's experience from those records ([`experience`]) and the calls of
 //! its tools from what they wrote ([`calls`]).
 
 use std::fmt::Write as _;
@@ -456,6 +456,10 @@ async fn handoff_call(sense: &Sense, call: &ToolCall) -> Result<Answer, Answer> 
     ];
     let item = items.write(&writes, by).await?.remove(1);
     let handoff = Handoff::of(&item).ok_or_else(|| StoreError::Unavailable("unreadable handoff".into()))?;
+    // The handoff is written: a record left without its done is no reason to have the ant hand over again.
+    if let Err(e) = record::record_handoff(&*items, &context.thread, handoff.created.at).await {
+        tracing::warn!(thread = %context.thread, error = %e, "marking a thread done by its handoff");
+    }
 
     let mut text = format!(
         "Handoff {} recorded, with episode memory {}. Every brief shows the handoff until a checkpoint on this \
