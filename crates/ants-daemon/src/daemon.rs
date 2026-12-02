@@ -338,9 +338,9 @@ async fn serve(
         teams: crate::teams::open(&js, config.connection.js_domain.as_ref()).await.ok(),
         tasks: services.tasks.as_ref().map(|tasks| tasks.stores.clone()),
         attempts: services.tasks.as_ref().map_or_else(Default::default, |tasks| tasks.events.clone()),
+        takeover: services.tasks.as_ref().map_or_else(Default::default, |_| before.settled()),
     };
     let wakes = waking.own();
-    let tasks = services.tasks.as_ref();
     let beside = Beside {
         config,
         stop,
@@ -348,7 +348,7 @@ async fn serve(
         storage: &storage,
         providers,
         wakes: &wakes,
-        tasks,
+        tasks: services.tasks.as_ref(),
         before: &before,
     };
     let served = boxed(|| serve_inbox(&inbox, messages, channels, beside)).await?;
@@ -815,6 +815,8 @@ struct Inbox<'a> {
     tasks: Option<crate::tasks::Stores>,
     /// Where the ends of the ant's turns and sessions are told, for the attempts at tasks they hold.
     attempts: crate::tasks::attempts::Events,
+    /// Whether the attempts held as the daemon started are settled, before which ants' own wakes of attempts wait.
+    takeover: crate::tasks::attempts::lost::Settled,
 }
 
 impl Inbox<'_> {

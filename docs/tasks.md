@@ -141,8 +141,10 @@ meanwhile; nothing to retry").
   a daemon starts, a running attempt it holds whose daemon was gone. The task returns to `open` with its assignee kept,
   and the dispatcher starts it again on the same thread. An attempt parked on background commands has its wait failed
   instead (`cannot_fire`), the ant woken saying so; one parked on anything else keeps its wait. A wake of an attempt
-  that is no longer live, such as the start wake a stopped daemon held, handed to the daemon after it once that daemon
-  ended the attempt lost, is acked without prompting the ant: only the live attempt's wake reaches it.
+  whose turn passed, handed again to the daemon after a stopped one, is acked without prompting the ant: one of an
+  attempt no longer live, such as the start wake of the attempt that daemon held, ended lost as the daemon after it
+  starts (such wakes wait for that), or one the ant already acted on, such as a start wake once it set a wait, or the
+  wake of a wait it set again since.
 - **Misses:** attempts ending lost or stalled count; the third stalls the task.
 - **One thread per assignee:** every attempt, wake and wait of the task for that ant goes to its thread, with its
   session and worktree.

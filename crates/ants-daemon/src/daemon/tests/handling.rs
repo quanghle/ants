@@ -1,5 +1,6 @@
-//! Handling a message: retries, withdrawals before the prompt, wakes of an attempt at a task that ended dropped before
-//! it, and attempts cut off, recorded or leaving the harness's answer on the machine before a crash.
+//! Handling a message: retries, withdrawals before the prompt, wakes of an attempt at a task whose turn passed dropped
+//! before it (the attempt ended, or moved past them, or ended by the takeover they wait for), and attempts cut off,
+//! recorded or leaving the harness's answer on the machine before a crash.
 
 use super::*;
 
@@ -867,5 +868,118 @@ async fn the_wake_of_an_attempt_no_longer_live_is_acked_unprompted() {
     let prompts = log.locked().prompts.clone();
     assert_eq!(prompts.len(), 1, "the live attempt's wake alone: {prompts:?}");
     assert!(prompts[0].contains("the live attempt starts"), "{prompts:?}");
+    assert_eq!(bus.unacked().await, 0);
+}
+
+/// A start wake of an attempt the daemon before held, redelivered to this one before its takeover ended that attempt
+/// lost: it waits for the takeover to settle the attempts held, then is acked unprompted, the attempt having ended.
+#[tokio::test]
+async fn the_wake_of_an_attempt_the_takeover_ends_waits_for_it_and_is_acked_unprompted() {
+    use ants_proto::{Assignee, Requester, TaskChange, TaskOp, TaskRequest};
+
+    use crate::tasks::keeper::tests::{applied, create, human, with_board};
+
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    with_board(&bus.js).await;
+    let keeping = crate::tasks::keeper::Keeping::local(bus.client.clone(), bus.js.clone(), None);
+    let assigned = create(&human(), "Fix the build", |d| d.assignee = Some(Assignee::Ant { ant: bus.dev.clone() }));
+    let (task, _) = applied(keeping.ask(&assigned).await.unwrap());
+    let thread = ThreadId::generate();
+    let as_dev = |change: TaskChange, fence: Option<u64>| {
+        let mut request =
+            TaskRequest::new(&Requester::Ant(bus.dev.clone()), TaskOp::Change { task: task.clone(), change });
+        request.fence = fence;
+        request.thread_id = Some(thread.clone());
+        request
+    };
+    let started =
+        TaskChange::AttemptStarted { ant: bus.dev.clone(), thread: thread.clone(), machine: "m".parse().unwrap() };
+    let (_, held) = applied(keeping.ask(&as_dev(started, None)).await.unwrap());
+    let before = crate::tasks::attempts::lost::Before::none("this-run");
+    bus.takeover = before.settled();
+    let envelope = Envelope::on_thread(thread.clone(), bus.dev.clone(), bus.dev.clone(), "the held attempt starts")
+        .woken_by(crate::provider::ANTS)
+        .waking(crate::tasks::dispatch::start_wake_id(&task, held));
+    bus::publish_json(&bus.js, envelope.subject(), &envelope, None).await.unwrap();
+    let last = bus.stream.get_info().await.unwrap().state.last_sequence;
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(bus.unacked().await, 1, "held back until the takeover settles");
+        // The takeover ends the attempt the daemon before held, then tells the inbox.
+        applied(keeping.ask(&as_dev(TaskChange::AttemptLost, Some(held))).await.unwrap());
+        before.settled.send_replace(true);
+        bus.until_acked(last).await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert!(log.locked().prompts.is_empty(), "{:?}", log.locked().prompts);
+    assert_eq!(bus.unacked().await, 0);
+}
+
+/// Wakes of an attempt still live, redelivered after the ant acted on them, as a daemon stopped before acking them
+/// leaves them: the start wake once the ant set a wait, and the wake of a wait it set again since, are acked
+/// unprompted; the wake of its last wait, fired, prompts the ant.
+#[tokio::test]
+async fn the_wakes_of_a_live_attempt_whose_turn_passed_are_acked_unprompted() {
+    use ants_proto::{Assignee, Requester, TaskChange, TaskOp, TaskRequest, WaitKind, WaitOutcome, WaitSpec};
+
+    use crate::tasks::keeper::tests::{applied, create, human, with_board};
+
+    let Some((bus, _)) = Bus::start().await else { return };
+    with_board(&bus.js).await;
+    let keeping = crate::tasks::keeper::Keeping::local(bus.client.clone(), bus.js.clone(), None);
+    let assigned = create(&human(), "Fix the build", |d| d.assignee = Some(Assignee::Ant { ant: bus.dev.clone() }));
+    let (task, _) = applied(keeping.ask(&assigned).await.unwrap());
+    let thread = ThreadId::generate();
+    let as_dev = |change: TaskChange, fence: Option<u64>| {
+        let mut request =
+            TaskRequest::new(&Requester::Ant(bus.dev.clone()), TaskOp::Change { task: task.clone(), change });
+        request.fence = fence;
+        request.thread_id = Some(thread.clone());
+        request
+    };
+    let started =
+        TaskChange::AttemptStarted { ant: bus.dev.clone(), thread: thread.clone(), machine: "m".parse().unwrap() };
+    let (_, fence) = applied(keeping.ask(&as_dev(started, None)).await.unwrap());
+    let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+    let set = || TaskChange::WaitSet { wait: WaitSpec { kind: WaitKind::Time, on: None, deadline } };
+    let fired = || TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
+    let stores = crate::tasks::Stores::served(&bus.js, None, &bus.dev).await.unwrap();
+    let mut waits = Vec::new();
+    for _ in 0..2 {
+        applied(keeping.ask(&as_dev(set(), Some(fence))).await.unwrap());
+        applied(keeping.ask(&as_dev(fired(), Some(fence))).await.unwrap());
+        waits.push(stores.last(&task).await.unwrap().unwrap().wait.unwrap());
+    }
+    let wake = |id: String, text: &str| {
+        Envelope::on_thread(thread.clone(), bus.dev.clone(), bus.dev.clone(), text)
+            .woken_by(crate::provider::ANTS)
+            .waking(id)
+    };
+    let wakes = [
+        wake(crate::tasks::dispatch::start_wake_id(&task, fence), "the attempt starts"),
+        wake(crate::tasks::waits::wake_id(&task, fence, &waits[0]), "the first wait fired"),
+        wake(crate::tasks::waits::wake_id(&task, fence, &waits[1]), "the last wait fired"),
+    ];
+    for envelope in wakes {
+        bus::publish_json(&bus.js, envelope.subject(), &envelope, None).await.unwrap();
+    }
+    let last = bus.stream.get_info().await.unwrap().state.last_sequence;
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        bus.until_acked(last).await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    let prompts = log.locked().prompts.clone();
+    assert_eq!(prompts.len(), 1, "the last wait's wake alone: {prompts:?}");
+    assert!(prompts[0].contains("the last wait fired"), "{prompts:?}");
     assert_eq!(bus.unacked().await, 0);
 }

@@ -253,28 +253,37 @@ impl Inbox<'_> {
         }
     }
 
-    /// Whether `incoming` is ants' own wake of an attempt at a task that is no longer live, now acked unprompted: as the
-    /// start wake of an attempt a stopped daemon held, redelivered once the daemon after it ended that attempt lost and
-    /// started the next one on the same thread, whose own wake starts the ant's work. Its turn would act on the next
-    /// attempt, the task tools finding the task by thread. Failing to tell, it is prompted.
+    /// Whether `incoming` is ants' own wake of an attempt at a task whose turn passed, now acked unprompted: the
+    /// attempt is no longer live, or moved past what the wake is for ([`crate::tasks::dispatch::wake_is_current`]).
+    /// So goes the start wake of an attempt a stopped daemon held, redelivered once the daemon after it ended that
+    /// attempt lost and started the next one on the same thread, whose own wake starts the ant's work: its turn would
+    /// act on the next attempt, the task tools finding the task by thread. So goes too a wake the stopped daemon took up,
+    /// redelivered with its attempt still live, once the ant acted on it: a start wake or a reminder after the ant set
+    /// a wait, a wait's wake after it set another. The wake is judged once the attempts held as the daemon started are
+    /// settled ([`crate::tasks::attempts::lost`]), as until then an attempt the daemon before held is still live.
+    /// Failing to tell, it is prompted.
     async fn stale_task_wake(&self, Handling { incoming, msg, seq }: Handling<'_>) -> bool {
+        use crate::tasks::attempts::lost::SETTLE_LONGEST;
         let envelope = &incoming.envelope;
         let Some(stores) = &self.tasks else { return false };
         let wake = envelope.wake_id().filter(|_| envelope.wake_provider() == Some(crate::provider::ANTS));
-        let Some((task, fence)) = wake.and_then(crate::tasks::dispatch::wake_attempt) else { return false };
+        let Some((task, fence, what)) = wake.and_then(crate::tasks::dispatch::wake_attempt) else { return false };
         let thread = &envelope.thread_id;
-        match stores.last(&task).await {
-            Ok(Some(read)) if read.live_attempt().is_some_and(|a| a.fence == fence) => return false,
+        if !self.takeover.wait(SETTLE_LONGEST).await {
+            tracing::warn!(%thread, %task, "the attempts held as the daemon started are not settled; judging the wake");
+        }
+        match stores.task(&task).await {
+            Ok(Some(history)) if crate::tasks::dispatch::wake_is_current(&history, fence, what) => return false,
             Ok(_) => {}
             Err(e) => {
                 tracing::warn!(%thread, %task, error = format!("{e:#}"), "reading the task of a wake; prompting it");
                 return false;
             }
         }
-        tracing::info!(%thread, %task, fence, wake, "the attempt of the wake is no longer live; not prompting it");
+        tracing::info!(%thread, %task, fence, wake, "the turn of the wake passed; not prompting it");
         match self.done(msg, seq).await {
             Ok(()) => self.marks.attempts.finish(envelope).await,
-            Err(e) => tracing::warn!(%thread, error = format!("{e:#}"), "acking the wake of an attempt that ended"),
+            Err(e) => tracing::warn!(%thread, error = format!("{e:#}"), "acking the wake of an attempt that moved on"),
         }
         true
     }

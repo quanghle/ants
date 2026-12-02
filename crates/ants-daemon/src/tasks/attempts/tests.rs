@@ -293,8 +293,8 @@ async fn an_attempt_of_a_daemon_still_live_is_left_to_it_and_taken_once_it_is_go
     fx.before = lost::Before {
         colony: Some(colony.clone()),
         entry: Some(theirs.clone()),
-        instance: "run-m1".to_owned(),
         window: Duration::from_millis(800),
+        ..lost::Before::none("run-m1")
     };
 
     // m2's daemon still beats.

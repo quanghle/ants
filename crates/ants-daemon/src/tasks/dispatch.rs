@@ -10,8 +10,10 @@
 //! a provider limit or a harness failing to start ([`Held`]), nor with `dispatch = false`; its pool tasks stay open to
 //! the other ants. An ant with nothing due is sent nothing.
 
-use ants_proto::{DueReason, Task, TaskDue, TaskId, TaskKind, WaitKind, WaitOutcome, due_order};
+use ants_client::tasks::TaskHistory;
+use ants_proto::{DueReason, Task, TaskChange, TaskDue, TaskId, TaskKind, WaitKind, WaitOutcome, due_order};
 
+use super::attempts::REMINDED;
 use super::note::{TURN_END_RULE, UNTRUSTED_TEXT};
 
 pub mod follow;
@@ -252,15 +254,59 @@ pub fn start_wake_id(task: &TaskId, fence: u64) -> String {
     format!("task:{task}:{fence}:start")
 }
 
-/// The task and the fence of the attempt ants' own wake `id` is of: the attempt's start wake ([`start_wake_id`]), the
-/// wake of one of its waits ([`super::waits::wake_id`]) or its one more prompt for a declaration; none for any other.
-pub fn wake_attempt(id: &str) -> Option<(TaskId, u64)> {
+/// The id of the wake prompting the ant once more for a declaration under the attempt of fence `fence` on `task`, one
+/// per attempt ([`super::attempts::REMINDED`]).
+pub fn remind_wake_id(task: &TaskId, fence: u64) -> String {
+    format!("task:{task}:{fence}:remind")
+}
+
+/// What ants' own wake of an attempt at a task is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptWake {
+    /// The attempt's start ([`start_wake_id`]).
+    Start,
+    /// The firing of its wait set at this time, in microseconds ([`super::waits::wake_id`]).
+    Wait { set_at: i64 },
+    /// Its one more prompt for a declaration ([`remind_wake_id`]).
+    Remind,
+}
+
+/// The task, the fence of the attempt and what for ants' own wake `id` is: the attempt's start wake, the wake of one of
+/// its waits or its one more prompt for a declaration; none for any other.
+pub fn wake_attempt(id: &str) -> Option<(TaskId, u64, AttemptWake)> {
     let (task, rest) = id.strip_prefix("task:")?.split_once(':')?;
     let (fence, what) = rest.split_once(':')?;
-    if what.is_empty() {
-        return None;
+    let what = match what {
+        "start" => AttemptWake::Start,
+        "remind" => AttemptWake::Remind,
+        _ => AttemptWake::Wait { set_at: what.strip_prefix("wait:")?.parse().ok()? },
+    };
+    Some((task.parse().ok()?, fence.parse().ok()?, what))
+}
+
+/// Whether ants' own wake of the attempt of fence `fence`, for `what`, still has its turn to come, as the task's log
+/// `history` holds it: the attempt is live and has not moved past what the wake is for. A start wake has its turn
+/// while the attempt has set no wait, a wait's wake while that wait, fired, is the attempt's last, the one more prompt
+/// while the attempt has set no wait since it was noted. One whose turn passed is the redelivery of a wake a stopped
+/// daemon took up, whose turn the ant acted on already, or of the wake of an attempt ended since.
+pub fn wake_is_current(history: &TaskHistory, fence: u64, what: AttemptWake) -> bool {
+    let task = &history.task;
+    if task.live_attempt().is_none_or(|a| a.fence != fence) {
+        return false;
     }
-    Some((task.parse().ok()?, fence.parse().ok()?))
+    let wait = task.wait.as_ref().filter(|w| w.fence == fence);
+    match what {
+        AttemptWake::Start => wait.is_none(),
+        AttemptWake::Wait { set_at } => wait.is_some_and(|w| !w.is_armed() && w.set_at.timestamp_micros() == set_at),
+        AttemptWake::Remind => {
+            let reminded = history.events.iter().rev().find(|(_, e)| {
+                e.fence == Some(fence) && matches!(&e.change, TaskChange::Noted { note } if note == REMINDED)
+            });
+            // Failing to find its note, the wake is taken as current.
+            let Some((_, noted)) = reminded else { return true };
+            wait.is_none_or(|w| w.set_at < noted.at)
+        }
+    }
 }
 
 /// Whether `a` and `b` are the same entry for the dispatcher: the same task, holder, reason and `since`.

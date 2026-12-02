@@ -99,6 +99,8 @@ struct Bus {
     own_turns: super::own_turn::OwnTurns,
     /// Where the ends of dev-a's turns and sessions are told, for its attempts; none: dropped.
     attempts: crate::tasks::attempts::Events,
+    /// Whether the attempts held as dev-a's daemon started are settled; settled from the start by default.
+    takeover: crate::tasks::attempts::lost::Settled,
 }
 
 impl Bus {
@@ -159,6 +161,7 @@ impl Bus {
             trails: None,
             own_turns: super::own_turn::OwnTurns::default(),
             attempts: crate::tasks::attempts::Events::default(),
+            takeover: crate::tasks::attempts::lost::Settled::default(),
         };
         (bus, replies)
     }
@@ -342,6 +345,7 @@ impl Bus {
             teams: crate::teams::open(&self.js, None).await.ok(),
             tasks: crate::tasks::Stores::served(&self.js, None, &self.dev).await,
             attempts: self.attempts.clone(),
+            takeover: self.takeover.clone(),
         };
         let stop = || {
             let ctrl_c = ctrl_c.clone();

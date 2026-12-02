@@ -236,7 +236,7 @@ impl Attempts<'_> {
             return;
         }
         let task = held.task();
-        let id = format!("task:{}:{}:remind", task.id, held.fence);
+        let id = super::dispatch::remind_wake_id(&task.id, held.fence);
         match self.wakes.wake(&id, held.thread.clone(), &remind_text(task)).await {
             Ok(thread) => tracing::info!(task = %task.id, %thread, "prompted the ant once more for a declaration"),
             Err(e) => tracing::warn!(task = %task.id, error = %e, "prompting the ant once more for a declaration"),

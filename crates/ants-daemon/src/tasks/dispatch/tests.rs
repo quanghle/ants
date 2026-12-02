@@ -298,10 +298,92 @@ fn wake_ids_are_one_per_attempt_and_one_per_wait() {
     assert_ne!(first, crate::tasks::waits::wake_id(&task, 1, &wait), "a later wait is a new wake");
     assert_ne!(first, start_wake_id(&task, 1));
     // Each names its attempt, and nothing else does.
-    assert_eq!(wake_attempt(&start_wake_id(&task, 7)), Some((task.clone(), 7)));
-    assert_eq!(wake_attempt(&first), Some((task.clone(), 1)));
-    assert_eq!(wake_attempt(&format!("task:{task}:3:remind")), Some((task, 3)));
-    for other in ["digest:boss:00ff", "task:sq-a1:start", "task:sq-a1:x:start", "task:sq-a1:2:", "r1"] {
+    assert_eq!(wake_attempt(&start_wake_id(&task, 7)), Some((task.clone(), 7, AttemptWake::Start)));
+    let set_at = at(1).timestamp_micros();
+    assert_eq!(wake_attempt(&first), Some((task.clone(), 1, AttemptWake::Wait { set_at })));
+    assert_eq!(wake_attempt(&remind_wake_id(&task, 3)), Some((task, 3, AttemptWake::Remind)));
+    let others = ["digest:boss:00ff", "task:sq-a1:start", "task:sq-a1:x:start", "task:sq-a1:2:", "task:sq-a1:2:wait:x"];
+    for other in others.into_iter().chain(["task:sq-a1:2:other", "r1"]) {
         assert_eq!(wake_attempt(other), None, "{other}");
     }
+}
+
+/// The log of task a1 with the attempt of fence 4 live, and the events of `changes`, each under that fence at its
+/// minute, applied to it as the keeper does.
+fn history(changes: &[(i64, TaskChange)]) -> TaskHistory {
+    let attempt = ants_proto::Attempt {
+        fence: 4,
+        ant: p("dev-a"),
+        thread: ants_proto::ThreadId::generate(),
+        machine: "m1".parse().unwrap(),
+        started_at: at(0),
+        branch: None,
+        ended: None,
+    };
+    let mut task = Task { state: TaskState::Active, attempt: Some(attempt), ..task("a1") };
+    let mut events = Vec::new();
+    for (seq, (minute, change)) in (5..).zip(changes) {
+        let event = ants_proto::TaskEvent {
+            task: task.id.clone(),
+            by: p("dev-a"),
+            at: at(*minute),
+            fence: Some(4),
+            request: None,
+            change: change.clone(),
+        };
+        match change {
+            TaskChange::WaitSet { wait } => {
+                task.wait = Some(Wait {
+                    kind: wait.kind,
+                    on: wait.on.clone(),
+                    deadline: wait.deadline,
+                    fence: 4,
+                    set_at: at(*minute),
+                    fired: None,
+                });
+            }
+            TaskChange::WaitFired { outcome, .. } => {
+                task.wait.as_mut().unwrap().fired =
+                    Some(WaitFiring { outcome: *outcome, at: at(*minute), output: None });
+            }
+            TaskChange::AttemptLost => {
+                let ending = ants_proto::Ending { end: ants_proto::AttemptEnd::Lost, at: at(*minute) };
+                task.attempt.as_mut().unwrap().ended = Some(ending);
+            }
+            _ => {}
+        }
+        events.push((seq, event));
+    }
+    TaskHistory { task, last: 5 + events.len() as u64, events }
+}
+
+#[test]
+fn a_wake_has_its_turn_until_its_attempt_moves_past_what_it_is_for() {
+    let set = || TaskChange::WaitSet { wait: WaitSpec { kind: WaitKind::Time, on: None, deadline: at(500) } };
+    let fired = || TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
+    let noted = || TaskChange::Noted { note: crate::tasks::attempts::REMINDED.to_owned() };
+    let wait = |minute: i64| AttemptWake::Wait { set_at: at(minute).timestamp_micros() };
+    let current =
+        |changes: &[(i64, TaskChange)], fence: u64, what: AttemptWake| wake_is_current(&history(changes), fence, what);
+
+    // Running: the start wake, and no other, for the live attempt alone.
+    assert!(current(&[], 4, AttemptWake::Start));
+    assert!(!current(&[], 3, AttemptWake::Start), "an attempt before");
+    assert!(!current(&[(1, TaskChange::AttemptLost)], 4, AttemptWake::Start), "the attempt ended");
+    assert!(!current(&[], 4, wait(1)), "no wait was set");
+    // Parked, then fired: the start wake's turn passed, the wait's comes once it fired.
+    assert!(!current(&[(1, set())], 4, AttemptWake::Start), "the ant set a wait");
+    assert!(!current(&[(1, set())], 4, wait(1)), "armed still");
+    assert!(current(&[(1, set()), (2, fired())], 4, wait(1)));
+    assert!(!current(&[(1, set()), (2, fired())], 4, AttemptWake::Start));
+    // A wait set again: the earlier one's wake passed.
+    let again = [(1, set()), (2, fired()), (3, set()), (4, fired())];
+    assert!(!current(&again, 4, wait(1)), "a later wait");
+    assert!(current(&again, 4, wait(3)));
+    // The one more prompt: current until the ant sets a wait after its note.
+    assert!(current(&[(1, noted())], 4, AttemptWake::Remind));
+    assert!(current(&[(1, set()), (2, fired()), (3, noted())], 4, AttemptWake::Remind), "a resumed turn reminded");
+    assert!(!current(&[(1, noted()), (2, set())], 4, AttemptWake::Remind), "the ant set a wait after it");
+    assert!(!current(&[(1, noted()), (2, set()), (3, fired())], 4, AttemptWake::Remind));
+    assert!(current(&[], 4, AttemptWake::Remind), "no note found: taken as current");
 }
