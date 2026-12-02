@@ -80,7 +80,10 @@ impl Condition {
                 text("commit", commit)?;
                 text("reference", reference)
             }
-            Self::File { path, .. } => text("path", path),
+            Self::File { path, .. } => {
+                text("path", path)?;
+                within_workdir(path)
+            }
             Self::Command { command } => text("command", command),
             Self::Sense { .. } => Ok(()),
         }
@@ -120,6 +123,18 @@ pub(super) fn digest_only(observation: &Value) -> bool {
                 digest.len() == 64 && digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
             })
     })
+}
+
+/// Whether `path` names a file in the workdir by its path there, as each check reads it: never absolute nor through
+/// `..`, so a condition no check could read is refused when made, not checked in vain until it expires.
+fn within_workdir(path: &str) -> Result<(), String> {
+    use std::path::{Component, Path};
+    let path = Path::new(path);
+    let outside = |part: Component| matches!(part, Component::RootDir | Component::Prefix(_) | Component::ParentDir);
+    if path.is_absolute() || path.components().any(outside) {
+        return Err("condition.path must be a path in the workdir, relative to it, without '..'.".into());
+    }
+    Ok(())
 }
 
 fn validate_repo(repo: &str) -> Result<(), String> {
@@ -169,7 +184,9 @@ pub(super) fn schema() -> Value {
         condition("gh_workflow",json!({"repo":text,"run":{"type":"integer","minimum":1}}),&["repo","run"]),
         condition("bd",json!({"id":text,"state":{"enum":["closed","ready"]}}),&["id","state"]),
         condition("git",json!({"commit":text,"reference":text}),&["commit","reference"]),
-        condition("file",json!({"path":text,"event":{"enum":["appeared","changed"]}}),&["path","event"]),
+        condition("file",json!({"path":{"type":"string","minLength":1,"maxLength":MAX_CONDITION_BYTES,
+            "description":"A path in the workdir, relative to it."},
+            "event":{"enum":["appeared","changed"]}}),&["path","event"]),
         condition("command",json!({"command":text}),&["command"]),
         condition("sense",json!({"event":{"enum":["commitment_overdue","lease_expired"]},"id":text}),&["event"])
     ]})

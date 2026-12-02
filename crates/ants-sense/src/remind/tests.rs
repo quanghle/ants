@@ -369,6 +369,20 @@ async fn bad_triggers_are_refused_with_one_terminal_period() {
     }
 }
 
+/// A file condition no check could read, outside the workdir, is refused when made rather than checked in vain until
+/// it expires, as real ants' file wakes on /tmp were (ants-9vbr0.14).
+#[tokio::test]
+async fn a_file_condition_outside_the_workdir_is_refused_when_made() {
+    let (sense, _) = fixture(SharedLog::default()).await;
+    let file = |path: &str| json!({"kind":"condition","condition":{"kind":"file","path":path,"event":"appeared"}});
+    for path in ["/tmp/check.done", "../check.done", "out/../../check.done"] {
+        let answer = remind(&sense, &call(now(), json!({"title":"check","trigger":file(path)}))).await;
+        assert_eq!(answer.json["error"], "invalid_arguments", "{path}: {answer:?}");
+        assert!(answer.text.contains("condition.path must be a path in the workdir"), "{path}: {answer:?}");
+    }
+    create(&sense, file("out/check.done")).await;
+}
+
 /// Times of day read in the config file's zone, as `[[schedule]]` and `ants remind` read them, each daily or weekly
 /// trigger keeping the zone it was made in.
 #[tokio::test]

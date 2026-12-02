@@ -623,7 +623,7 @@ Condition triggers use the following objects:
 | `gh_workflow` | `repo`, `run` | The workflow run finishes, checked through `gh`. |
 | `bd` | `id`, `state` (`closed`, `ready`) | The tracker issue closes or becomes ready, checked through `bd`. |
 | `git` | `commit`, `reference` | The commit is an ancestor of the local git reference. |
-| `file` | `path`, `event` (`appeared`, `changed`) | A workdir-relative file appears or its fingerprint changes. |
+| `file` | `path`, `event` (`appeared`, `changed`) | A workdir-relative file appears or its fingerprint changes; a path that is absolute or goes through `..` is refused with `invalid_arguments`. |
 | `command` | `command` | The allowed command exits successfully. |
 | `sense` | `event` (`commitment_overdue`, `lease_expired`), optional `id` | A matching commitment becomes overdue or task lease expires. |
 
