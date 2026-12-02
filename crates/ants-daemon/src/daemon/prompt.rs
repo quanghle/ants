@@ -236,7 +236,7 @@ impl Inbox<'_> {
         status::state(self.client, self.ant, thread, State::Working);
 
         // A message joining a running prompt takes over the turn of the message it started with.
-        let joining = incoming.steered == Steered::Joining;
+        let (joining, started) = (incoming.steered == Steered::Joining, std::time::SystemTime::now());
         self.warn_unnarrowed(incoming);
         let _narrowed = self.narrow_turn(envelope, joining);
         let _turn = self.mcp.filter(|_| !joining).map(|mcp| begin_turn(mcp, incoming, msg, seq));
@@ -288,8 +288,8 @@ impl Inbox<'_> {
         let limit = limit_of(reply.cut.filter(|_| !cut_by_cancel), reached);
         let unanswered = unanswered(completed, asked, own, self.unowned_wake(incoming));
         self.note_end(thread, &measured, end_of(cancelled_by.as_ref(), &limit, &unanswered), reply.rebuilt).await;
-        let end = turn_end(cancelled_by.as_ref(), limit.as_ref());
-        self.attempts.send(Event::TurnEnded { thread: thread.clone(), end, background: reply.background.clone() });
+        let (end, background) = (turn_end(cancelled_by.as_ref(), limit.as_ref()), reply.background.clone());
+        self.attempts.send(Event::TurnEnded { thread: thread.clone(), started, end, background });
         let limit_notice =
             limit.as_ref().map(|l| format!("[ants] {l}{}", if cut { "; the prompt was cancelled." } else { "." }));
         let [branch_notice, publish_notice] =

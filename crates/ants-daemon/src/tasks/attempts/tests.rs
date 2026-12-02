@@ -1,6 +1,7 @@
 //! Tests of the attempts as a daemon keeps them, over a server with the task board: a turn ending with nothing
 //! declared prompts the ant once more, then marks the task stalled, once per attempt even across a restart; a turn
-//! that declared, or that a human or a steering message cut, needs nothing; a capped one stalls; an attempt whose
+//! that declared, or that a human or a steering message cut, needs nothing, even when its wait fired before its end
+//! was handled, and neither does one prompted before the live attempt started; a capped one stalls; an attempt whose
 //! daemon is gone ends lost, a change under it is refused, and the dispatcher starts the task again on its thread,
 //! naming the branch the lost attempt recorded; an attempt of another daemon still live is left to it; a message never
 //! answered ends the attempt on its thread lost.
@@ -123,7 +124,7 @@ async fn a_turn_ending_with_nothing_declared_prompts_once_more_then_stalls_even_
     let Some(fx) = Fixture::start().await else { return };
     let (task, fence, thread) = fx.started("Port the slider", "m1").await;
 
-    fx.attempts().turn_ended(&thread, TurnEnd::Ended, &[]).await;
+    fx.attempts().turn_ended(&thread, SystemTime::now(), TurnEnd::Ended, &[]).await;
     let sent = fx.sent();
     assert_eq!(sent.len(), 1, "one more prompt: {sent:?}");
     assert_eq!(sent[0].thread_id, thread, "on the attempt's thread");
@@ -145,7 +146,7 @@ async fn a_turn_ending_with_nothing_declared_prompts_once_more_then_stalls_even_
 
     // A restart between the two endings: a new daemon reads the note, granting no third prompt.
     let restarted = fx.attempts();
-    restarted.turn_ended(&thread, TurnEnd::Ended, &[]).await;
+    restarted.turn_ended(&thread, SystemTime::now(), TurnEnd::Ended, &[]).await;
     assert_eq!(fx.sent().len(), 1, "no third prompt");
     let history = fx.task(&task).await;
     assert_eq!((history.task.state, history.task.misses), (TaskState::Stalled, 1));
@@ -164,10 +165,10 @@ async fn a_turn_that_declared_or_that_a_human_or_a_steering_message_cut_needs_no
     let (running, _, on_running) = fx.started("Running", "m1").await;
 
     let attempts = fx.attempts();
-    attempts.turn_ended(&on_parked, TurnEnd::Ended, &[]).await;
-    attempts.turn_ended(&on_closed, TurnEnd::Ended, &[]).await;
-    attempts.turn_ended(&on_running, TurnEnd::Steered, &[]).await;
-    attempts.turn_ended(&on_running, TurnEnd::Cancelled, &[]).await;
+    attempts.turn_ended(&on_parked, SystemTime::now(), TurnEnd::Ended, &[]).await;
+    attempts.turn_ended(&on_closed, SystemTime::now(), TurnEnd::Ended, &[]).await;
+    attempts.turn_ended(&on_running, SystemTime::now(), TurnEnd::Steered, &[]).await;
+    attempts.turn_ended(&on_running, SystemTime::now(), TurnEnd::Cancelled, &[]).await;
 
     assert!(fx.sent().is_empty(), "no prompt: {:?}", fx.sent());
     assert_eq!(fx.task(&parked).await.task.state, TaskState::Waiting);
@@ -177,11 +178,48 @@ async fn a_turn_that_declared_or_that_a_human_or_a_steering_message_cut_needs_no
 }
 
 #[tokio::test]
+async fn a_turn_whose_declared_wait_fired_before_its_end_was_handled_declared_and_the_next_did_not() {
+    let Some(fx) = Fixture::start().await else { return };
+    let (task, fence, thread) = fx.started("Wait on quang", "m1").await;
+    let started = SystemTime::now() - std::time::Duration::from_millis(5);
+    applied(fx.ask(&task, fence, TaskChange::WaitSet { wait: person_wait() }).await);
+    let answered = TaskChange::WaitFired { outcome: ants_proto::WaitOutcome::Answered, output: None };
+    applied(fx.ask(&task, fence, answered).await);
+
+    // The turn that declared the wait ends only now, its wait answered meanwhile: it declared.
+    fx.attempts().turn_ended(&thread, started, TurnEnd::Ended, &[]).await;
+    assert!(fx.sent().is_empty(), "no prompt for a turn that declared: {:?}", fx.sent());
+
+    // The turn taking the task up again, prompted after the wait was asked for, declares nothing: prompted once more.
+    fx.attempts().turn_ended(&thread, SystemTime::now(), TurnEnd::Ended, &[]).await;
+    let sent = fx.sent();
+    assert_eq!(sent.len(), 1, "one more prompt: {sent:?}");
+    assert!(sent[0].text.contains("ended with nothing declared"), "{}", sent[0].text);
+}
+
+#[tokio::test]
+async fn a_turn_prompted_before_the_live_attempt_started_was_of_the_attempt_before() {
+    let Some(fx) = Fixture::start().await else { return };
+    // The turn's prompt, then, before its end is handled, an attempt that begins meanwhile (released and taken up again
+    // by the same ant, on the same thread, as the dispatcher would).
+    let started = SystemTime::now();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let (task, _, thread) = fx.started("Taken up again", "m1").await;
+
+    fx.attempts().turn_ended(&thread, started, TurnEnd::Ended, &[]).await;
+    assert!(fx.sent().is_empty(), "no prompt for the attempt before: {:?}", fx.sent());
+    let history = fx.task(&task).await;
+    assert_eq!((history.task.state, history.events.len()), (TaskState::Active, 2), "created and started, nothing more");
+}
+
+#[tokio::test]
 async fn a_turn_a_limit_cut_marks_its_task_stalled_with_the_limit() {
     let Some(fx) = Fixture::start().await else { return };
     let (task, _, thread) = fx.started("Long build", "m1").await;
 
-    fx.attempts().turn_ended(&thread, TurnEnd::Capped("Prompt time limit reached (1800s)".to_owned()), &[]).await;
+    fx.attempts()
+        .turn_ended(&thread, SystemTime::now(), TurnEnd::Capped("Prompt time limit reached (1800s)".to_owned()), &[])
+        .await;
 
     let task = fx.task(&task).await.task;
     assert_eq!(task.state, TaskState::Stalled);

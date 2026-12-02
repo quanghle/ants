@@ -8,7 +8,9 @@
 //!
 //! At a turn's end on a thread with a live attempt of the ant, nothing more is needed when the ant declared during the
 //! turn (`task_done`, `task_release`: no live attempt is left; `task_wait`: the task is parked, a wait on background
-//! commands watched from the turn's end). With nothing declared, the daemon records the thread's branch, then parks the
+//! commands watched from the turn's end, or its wait fired already, which the wait's request, made after the turn's
+//! prompt, tells). Nor is anything needed of a turn prompted before the live attempt started, as its request tells:
+//! the turn was of an attempt before, which it ended, and the same ant took the task up again on the same thread. With nothing declared, the daemon records the thread's branch, then parks the
 //! task on the background commands the turn left running, as the ant ([`super::waits`]), failing that wait at once
 //! when their harness was stopped since; with none running, it prompts the ant once more, naming the task, the rule
 //! and the three tools, and a second such ending marks the task stalled (choice C3 of ants-h38qy). The one more prompt
@@ -22,12 +24,12 @@
 //! Every change is asked of the keeper as the ant through [`Keeping`], under the attempt's fence: a refusal (`Stale`,
 //! `NoLiveAttempt`) or a change meanwhile means the attempt ended elsewhere, and is dropped quietly, never asked again.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ants_client::tasks::TaskHistory;
 use ants_proto::{
-    DueReason, MAX_TASK_FIELD, Machine, Requester, Task, TaskChange, TaskDue, TaskOp, TaskOutcome, TaskRefusal,
-    TaskRequest, ThreadId, UserId,
+    DueReason, MAX_TASK_FIELD, Machine, Requester, Task, TaskChange, TaskDue, TaskEvent, TaskOp, TaskOutcome,
+    TaskRefusal, TaskRequest, ThreadId, UserId,
 };
 use tokio::sync::mpsc;
 
@@ -56,9 +58,10 @@ pub const COMMAND_WAIT: Duration = Duration::from_hours(24);
 /// What the daemon hears of its ant's turns and sessions, for the attempts they hold.
 #[derive(Debug)]
 pub enum Event {
-    /// A turn on the thread ended, as `end` says, leaving `background` running as it ended: read while the turn held
-    /// the harness, so a harness stopped before the event is handled still tells what it killed.
-    TurnEnded { thread: ThreadId, end: TurnEnd, background: Vec<Background> },
+    /// A turn on the thread, prompted at `started`, ended, as `end` says, leaving `background` running as it ended:
+    /// read while the turn held the harness, so a harness stopped before the event is handled still tells what it
+    /// killed.
+    TurnEnded { thread: ThreadId, started: SystemTime, end: TurnEnd, background: Vec<Background> },
     /// The thread's message can never be answered (a dead letter, a context window no session holds): its attempt,
     /// if any, is lost.
     Gone { thread: ThreadId },
@@ -152,7 +155,9 @@ impl Attempts<'_> {
     async fn handle(&self, event: Event) {
         tracing::debug!(?event, "an event of the ant's attempts");
         match event {
-            Event::TurnEnded { thread, end, background } => self.turn_ended(&thread, end, &background).await,
+            Event::TurnEnded { thread, started, end, background } => {
+                self.turn_ended(&thread, started, end, &background).await;
+            }
             Event::Gone { thread } => {
                 if let Some(held) = self.held_on(&thread).await {
                     self.end_lost(&held).await;
@@ -165,10 +170,28 @@ impl Attempts<'_> {
         }
     }
 
-    /// Apply the turn-end rule to the live attempt on `thread`, if any, the turn having ended as `end` says, leaving
-    /// `background` running as it ended.
-    pub(super) async fn turn_ended(&self, thread: &ThreadId, end: TurnEnd, background: &[Background]) {
+    /// Apply the turn-end rule to the live attempt on `thread`, if any, the turn prompted at `started` having ended as
+    /// `end` says, leaving `background` running as it ended.
+    pub(super) async fn turn_ended(
+        &self,
+        thread: &ThreadId,
+        started: SystemTime,
+        end: TurnEnd,
+        background: &[Background],
+    ) {
         let Some(held) = self.held_on(thread).await else { return };
+        // The turn was prompted before the attempt started: it was of an attempt before, which it ended (released,
+        // closed, or one a human closed and reopened), and the new attempt's own turns decide.
+        let since = |seq: u64, event: &TaskEvent| seq >= held.fence && asked_since(event, started);
+        if held.history.events.iter().any(|(seq, e)| *seq == held.fence && since(*seq, e)) {
+            return;
+        }
+        // The ant declared a wait during the turn, which fired before the turn's end got here: the wake of its firing
+        // takes the attempt up again, and the turn declared.
+        let waited = |(seq, e): &(u64, TaskEvent)| matches!(e.change, TaskChange::WaitSet { .. }) && since(*seq, e);
+        if held.due.reason == DueReason::WaitFired && held.history.events.iter().any(waited) {
+            return;
+        }
         // Parked: the ant declared a wait during the turn, or the turn ran while the task waited. A wait on background
         // commands is watched from the turn's end, which tells what runs; a steered turn's is told by the turn going on.
         if held.due.reason == DueReason::Parked {
@@ -309,6 +332,17 @@ fn reminded(held: &Held) -> bool {
     held.history.events.iter().any(|(_, event)| {
         event.fence == Some(held.fence) && matches!(&event.change, TaskChange::Noted { note } if note == REMINDED)
     })
+}
+
+/// Whether `event` was asked for at `started` or later: its request, a version 7 UUID made on the ant's daemon, carries
+/// the time it was made by this machine's clock, to the millisecond, as `started` is read.
+fn asked_since(event: &TaskEvent, started: SystemTime) -> bool {
+    let since = started.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let made = event.request.and_then(|id| id.get_timestamp()).map(|at| {
+        let (secs, nanos) = at.to_unix();
+        u128::from(secs) * 1000 + u128::from(nanos / 1_000_000)
+    });
+    made.is_some_and(|made| made >= since)
 }
 
 /// Whether `refusal` says the attempt ended elsewhere, or no longer takes the change.
