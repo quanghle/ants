@@ -417,7 +417,7 @@ impl Connected<'_> {
                     .flatten();
                 let _ = reply.send(match limited {
                     Some(limited) => Err(limited.into()),
-                    None => Ok(Reply { text, cut, rebuilt: false, background: left }),
+                    None => Ok(Reply { text, cut, rebuilt: false, background: left, harness: 0 }),
                 });
             }
             Some(Err(e)) if cut.is_none() => {
@@ -428,7 +428,7 @@ impl Connected<'_> {
             // Cancelled, but the harness failed or did not end the prompt: stop it, the prompt is over.
             _ => {
                 tracing::warn!(session = %id, "{} did not end a cancelled prompt; stopping it", self.launch.harness);
-                let _ = reply.send(Ok(Reply { text, cut, rebuilt: false, background: Vec::new() }));
+                let _ = reply.send(Ok(Reply { text, cut, rebuilt: false, background: Vec::new(), harness: 0 }));
                 return Ok(ControlFlow::Break(()));
             }
         }

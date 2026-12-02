@@ -8,7 +8,10 @@ async fn a_prompt_past_its_time_limit_is_cancelled_and_the_session_goes_on() {
     let limits = PromptLimits { timeout: Some(Duration::from_millis(50)), max_tool_calls: None };
     let reply = pool.run(&thread(1), Prompt { limits, ..Prompt::new("stall") }).await.unwrap();
     let cut = "Prompt time limit reached (50ms)".to_owned();
-    assert_eq!(reply, Reply { text: "partial".to_owned(), cut: Some(cut), rebuilt: false, background: Vec::new() });
+    assert_eq!(
+        reply,
+        Reply { text: "partial".to_owned(), cut: Some(cut), rebuilt: false, background: Vec::new(), harness: 1 }
+    );
     assert_eq!(pool.prompt(&thread(1), "b").await.unwrap(), "s1: b");
     let log = log.locked();
     assert_eq!((log.starts, log.cancelled), (1, 1));

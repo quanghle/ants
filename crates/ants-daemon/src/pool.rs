@@ -155,6 +155,8 @@ struct Live {
     restarts: u64,
     /// Prompts it ran since it started or its thread last had no message in hand.
     turns: usize,
+    /// The number the pool gave it as it started ([`Pool::harnesses`]).
+    number: u64,
     /// Whether it is idle past the idle timeout, kept while its last turn's background work runs.
     kept: bool,
 }
@@ -166,8 +168,8 @@ enum Slot {
 }
 
 enum Claim {
-    /// The session, and the directory its harness works in.
-    Live(Arc<Session>, PathBuf),
+    /// The session, the directory its harness works in, and the harness's number.
+    Live(Arc<Session>, PathBuf, u64),
     Start,
     /// Until a harness frees, starts or stops, or until the time given, when an idle one is no longer kept.
     Wait(Option<Instant>),
@@ -202,6 +204,9 @@ pub struct Pool {
     memory_low: AtomicBool,
     /// How many restarts were asked for ([`Pool::restart`]).
     restarts: AtomicU64,
+    /// How many harnesses started: each takes the next number, which tells it from the thread's harness before and
+    /// after it.
+    harnesses: AtomicU64,
     /// Told of the sessions lost and rebuilt, and of the threads whose session expired.
     lifecycle: Option<Lifecycle>,
 }
@@ -246,6 +251,7 @@ impl Pool {
             pressure: None,
             memory_low: AtomicBool::new(false),
             restarts: AtomicU64::new(0),
+            harnesses: AtomicU64::new(0),
             lifecycle: None,
         }
     }
@@ -416,6 +422,7 @@ impl Pool {
         let after = lease.session.id();
         if let Ok(reply) = &mut reply {
             reply.rebuilt = lease.rebuilt || after != before;
+            reply.harness = lease.harness;
         }
         if after != before {
             tracing::info!(%thread, session = %after, "the harness moved to a new session");
@@ -604,9 +611,9 @@ impl Pool {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
             match self.claim(thread, fallback, review) {
-                Claim::Live(session, cwd) => {
+                Claim::Live(session, cwd, harness) => {
                     tell(began);
-                    return Ok(Lease { pool: self, thread: thread.clone(), session, cwd, rebuilt: false });
+                    return Ok(Lease { pool: self, thread: thread.clone(), session, cwd, rebuilt: false, harness });
                 }
                 Claim::Start => {
                     tell(began);
@@ -633,7 +640,7 @@ impl Pool {
                 live.busy += 1;
                 live.turns += 1;
                 live.kept = false;
-                return Claim::Live(live.session.clone(), live.cwd.clone());
+                return Claim::Live(live.session.clone(), live.cwd.clone(), live.number);
             }
             // A dead harness with a prompt in flight is about to fail it; take over once it has.
             Some(Slot::Ready(Live { busy: 1.., .. }) | Slot::Starting) => return Claim::Wait(None),
@@ -757,6 +764,7 @@ impl Pool {
         }
         let session = Arc::new(session);
         let (running, last_used) = (session.clone(), Instant::now());
+        let number = self.harnesses.fetch_add(1, Ordering::Relaxed) + 1;
         let live = Live {
             watch: None,
             session: running,
@@ -767,11 +775,12 @@ impl Pool {
             busy: 1,
             restarts,
             turns: 1,
+            number,
             kept: false,
         };
         self.slots().insert(thread.clone(), Slot::Ready(live));
         starting.done = true;
-        Ok(Lease { pool: self, thread: thread.clone(), session, cwd, rebuilt: lost })
+        Ok(Lease { pool: self, thread: thread.clone(), session, cwd, rebuilt: lost, harness: number })
     }
 }
 
@@ -843,6 +852,8 @@ struct Lease<'a> {
     cwd: PathBuf,
     /// Whether the session was started anew, the harness having lost the stored one.
     rebuilt: bool,
+    /// The harness's number ([`Pool::harnesses`]).
+    harness: u64,
 }
 
 impl Drop for Lease<'_> {

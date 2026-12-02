@@ -130,7 +130,7 @@ impl Prompt {
 }
 
 /// What a prompt came back with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reply {
     pub text: String,
     /// Why the prompt was cancelled, if it was.
@@ -140,6 +140,9 @@ pub struct Reply {
     /// What the prompt's turn left running in the background as it ended ([`Background`]), read before the thread's
     /// harness can be stopped: what a turn's end tells the attempt on its thread (`crate::tasks::attempts`).
     pub background: Vec<Background>,
+    /// The number the pool gave the harness that ran the prompt, which no other harness of the pool takes
+    /// ([`crate::pool::Pool::watch_background`]); 0 for a prompt run apart from a pool.
+    pub harness: u64,
 }
 
 pub(super) struct Turn {

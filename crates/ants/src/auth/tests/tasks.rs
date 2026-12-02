@@ -418,11 +418,13 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
         let thread = ants_proto::ThreadId::generate();
         applied(&a_client, &start(&stalled, &thread)).await;
         let started = std::time::SystemTime::now();
-        events.send(Event::TurnEnded { thread: thread.clone(), started, end: TurnEnd::Ended, background: Vec::new() });
+        let ended =
+            |thread| Event::TurnEnded { thread, started, end: TurnEnd::Ended, background: Vec::new(), harness: 0 };
+        events.send(ended(thread.clone()));
         let wake = next_in_inbox(&mut inbox).await;
         assert_eq!((&wake.thread_id, wake.wake_provider()), (&thread, Some("ants")));
         assert!(wake.text.contains("ended with nothing declared"), "{}", wake.text);
-        events.send(Event::TurnEnded { thread, started, end: TurnEnd::Ended, background: Vec::new() });
+        events.send(ended(thread));
         until_task(&stores, &stalled, "stalled", |t| t.state == TaskState::Stalled).await;
 
         // A wait on background commands asked as the daemon asks it (wait_set), fired by the harness's own turn

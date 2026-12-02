@@ -95,6 +95,14 @@ pub(super) fn backgrounding_as(dir: &Path, told: Option<i32>, gate: Option<&Path
     vec![vec!["2.1.332 (Claude Code)".to_owned()], vec![signed_in.to_string()], turn]
 }
 
+/// The lines of a stub Claude Code signed in, whose first prompt's turn answers `text`.
+pub(super) fn answering(text: &str) -> Vec<Vec<String>> {
+    let signed_in = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "ants-1",
+        "response": { "account": { "email": "a@example.com", "apiProvider": "firstParty" } } } });
+    let turn = vec![state("running"), init(), say("m1", text), result(0.1), state("idle")];
+    vec![vec!["2.1.332 (Claude Code)".to_owned()], vec![signed_in.to_string()], turn]
+}
+
 /// The lines of a stub Claude Code signed in, whose first prompt's turn answers `Started.`, after which it runs
 /// `turns` turns of its own, turn N once file `go<N>` in `dir` exists, answering `Own turn N.`; a second prompt's turn
 /// answers `Done.`.

@@ -271,7 +271,7 @@ impl Inbox<'_> {
             // What a human cancelled is answered as it stands, never tried again.
             Err(e) if cancelled_by.is_some() => {
                 tracing::warn!(%thread, error = format!("{e:#}"), "cancelled prompt failed");
-                crate::harness::Reply { text: String::new(), cut: None, rebuilt: false, background: Vec::new() }
+                crate::harness::Reply::default()
             }
             Err(e) => {
                 self.note_failed(thread, &measured, &e, worked).await;
@@ -288,8 +288,9 @@ impl Inbox<'_> {
         let limit = limit_of(reply.cut.filter(|_| !cut_by_cancel), reached);
         let unanswered = unanswered(completed, asked, own, self.unowned_wake(incoming));
         self.note_end(thread, &measured, end_of(cancelled_by.as_ref(), &limit, &unanswered), reply.rebuilt).await;
-        let (end, background) = (turn_end(cancelled_by.as_ref(), limit.as_ref()), reply.background.clone());
-        self.attempts.send(Event::TurnEnded { thread: thread.clone(), started, end, background });
+        let (end, background, harness) =
+            (turn_end(cancelled_by.as_ref(), limit.as_ref()), reply.background.clone(), reply.harness);
+        self.attempts.send(Event::TurnEnded { thread: thread.clone(), started, end, background, harness });
         let limit_notice =
             limit.as_ref().map(|l| format!("[ants] {l}{}", if cut { "; the prompt was cancelled." } else { "." }));
         let [branch_notice, publish_notice] =

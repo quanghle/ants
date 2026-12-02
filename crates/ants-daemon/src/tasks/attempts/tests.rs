@@ -124,7 +124,7 @@ async fn a_turn_ending_with_nothing_declared_prompts_once_more_then_stalls_even_
     let Some(fx) = Fixture::start().await else { return };
     let (task, fence, thread) = fx.started("Port the slider", "m1").await;
 
-    fx.attempts().turn_ended(&thread, SystemTime::now(), TurnEnd::Ended, &[]).await;
+    fx.attempts().turn_ended(&thread, SystemTime::now(), TurnEnd::Ended, &[], 0).await;
     let sent = fx.sent();
     assert_eq!(sent.len(), 1, "one more prompt: {sent:?}");
     assert_eq!(sent[0].thread_id, thread, "on the attempt's thread");
@@ -146,7 +146,7 @@ async fn a_turn_ending_with_nothing_declared_prompts_once_more_then_stalls_even_
 
     // A restart between the two endings: a new daemon reads the note, granting no third prompt.
     let restarted = fx.attempts();
-    restarted.turn_ended(&thread, SystemTime::now(), TurnEnd::Ended, &[]).await;
+    restarted.turn_ended(&thread, SystemTime::now(), TurnEnd::Ended, &[], 0).await;
     assert_eq!(fx.sent().len(), 1, "no third prompt");
     let history = fx.task(&task).await;
     assert_eq!((history.task.state, history.task.misses), (TaskState::Stalled, 1));
@@ -165,10 +165,10 @@ async fn a_turn_that_declared_or_that_a_human_or_a_steering_message_cut_needs_no
     let (running, _, on_running) = fx.started("Running", "m1").await;
 
     let attempts = fx.attempts();
-    attempts.turn_ended(&on_parked, SystemTime::now(), TurnEnd::Ended, &[]).await;
-    attempts.turn_ended(&on_closed, SystemTime::now(), TurnEnd::Ended, &[]).await;
-    attempts.turn_ended(&on_running, SystemTime::now(), TurnEnd::Steered, &[]).await;
-    attempts.turn_ended(&on_running, SystemTime::now(), TurnEnd::Cancelled, &[]).await;
+    attempts.turn_ended(&on_parked, SystemTime::now(), TurnEnd::Ended, &[], 0).await;
+    attempts.turn_ended(&on_closed, SystemTime::now(), TurnEnd::Ended, &[], 0).await;
+    attempts.turn_ended(&on_running, SystemTime::now(), TurnEnd::Steered, &[], 0).await;
+    attempts.turn_ended(&on_running, SystemTime::now(), TurnEnd::Cancelled, &[], 0).await;
 
     assert!(fx.sent().is_empty(), "no prompt: {:?}", fx.sent());
     assert_eq!(fx.task(&parked).await.task.state, TaskState::Waiting);
@@ -187,11 +187,11 @@ async fn a_turn_whose_declared_wait_fired_before_its_end_was_handled_declared_an
     applied(fx.ask(&task, fence, answered).await);
 
     // The turn that declared the wait ends only now, its wait answered meanwhile: it declared.
-    fx.attempts().turn_ended(&thread, started, TurnEnd::Ended, &[]).await;
+    fx.attempts().turn_ended(&thread, started, TurnEnd::Ended, &[], 0).await;
     assert!(fx.sent().is_empty(), "no prompt for a turn that declared: {:?}", fx.sent());
 
     // The turn taking the task up again, prompted after the wait was asked for, declares nothing: prompted once more.
-    fx.attempts().turn_ended(&thread, SystemTime::now(), TurnEnd::Ended, &[]).await;
+    fx.attempts().turn_ended(&thread, SystemTime::now(), TurnEnd::Ended, &[], 0).await;
     let sent = fx.sent();
     assert_eq!(sent.len(), 1, "one more prompt: {sent:?}");
     assert!(sent[0].text.contains("ended with nothing declared"), "{}", sent[0].text);
@@ -206,7 +206,7 @@ async fn a_turn_prompted_before_the_live_attempt_started_was_of_the_attempt_befo
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let (task, _, thread) = fx.started("Taken up again", "m1").await;
 
-    fx.attempts().turn_ended(&thread, started, TurnEnd::Ended, &[]).await;
+    fx.attempts().turn_ended(&thread, started, TurnEnd::Ended, &[], 0).await;
     assert!(fx.sent().is_empty(), "no prompt for the attempt before: {:?}", fx.sent());
     let history = fx.task(&task).await;
     assert_eq!((history.task.state, history.events.len()), (TaskState::Active, 2), "created and started, nothing more");
@@ -218,7 +218,7 @@ async fn a_turn_a_limit_cut_marks_its_task_stalled_with_the_limit() {
     let (task, _, thread) = fx.started("Long build", "m1").await;
 
     fx.attempts()
-        .turn_ended(&thread, SystemTime::now(), TurnEnd::Capped("Prompt time limit reached (1800s)".to_owned()), &[])
+        .turn_ended(&thread, SystemTime::now(), TurnEnd::Capped("Prompt time limit reached (1800s)".to_owned()), &[], 0)
         .await;
 
     let task = fx.task(&task).await.task;

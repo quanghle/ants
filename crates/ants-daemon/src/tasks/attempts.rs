@@ -59,9 +59,10 @@ pub const COMMAND_WAIT: Duration = Duration::from_hours(24);
 #[derive(Debug)]
 pub enum Event {
     /// A turn on the thread, prompted at `started`, ended, as `end` says, leaving `background` running as it ended:
-    /// read while the turn held the harness, so a harness stopped before the event is handled still tells what it
+    /// read while the turn held the harness, numbered `harness` by the pool ([`crate::harness::Reply::harness`]), so
+    /// a harness stopped before the event is handled, or replaced by a new one on the thread, still tells what it
     /// killed.
-    TurnEnded { thread: ThreadId, started: SystemTime, end: TurnEnd, background: Vec<Background> },
+    TurnEnded { thread: ThreadId, started: SystemTime, end: TurnEnd, background: Vec<Background>, harness: u64 },
     /// The thread's message can never be answered (a dead letter, a context window no session holds): its attempt,
     /// if any, is lost.
     Gone { thread: ThreadId },
@@ -155,8 +156,8 @@ impl Attempts<'_> {
     async fn handle(&self, event: Event) {
         tracing::debug!(?event, "an event of the ant's attempts");
         match event {
-            Event::TurnEnded { thread, started, end, background } => {
-                self.turn_ended(&thread, started, end, &background).await;
+            Event::TurnEnded { thread, started, end, background, harness } => {
+                self.turn_ended(&thread, started, end, &background, harness).await;
             }
             Event::Gone { thread } => {
                 if let Some(held) = self.held_on(&thread).await {
@@ -171,13 +172,14 @@ impl Attempts<'_> {
     }
 
     /// Apply the turn-end rule to the live attempt on `thread`, if any, the turn prompted at `started` having ended as
-    /// `end` says, leaving `background` running as it ended.
+    /// `end` says, leaving `background` running as it ended in the harness numbered `harness`.
     pub(super) async fn turn_ended(
         &self,
         thread: &ThreadId,
         started: SystemTime,
         end: TurnEnd,
         background: &[Background],
+        harness: u64,
     ) {
         let Some(held) = self.held_on(thread).await else { return };
         // The turn was prompted before the attempt started: it was of an attempt before, which it ended (released,
@@ -196,7 +198,7 @@ impl Attempts<'_> {
         // commands is watched from the turn's end, which tells what runs; a steered turn's is told by the turn going on.
         if held.due.reason == DueReason::Parked {
             if end != TurnEnd::Steered {
-                super::waits::declared(self, &held, background).await;
+                super::waits::declared(self, &held, background, harness).await;
             }
             return;
         }
@@ -211,7 +213,7 @@ impl Attempts<'_> {
             TurnEnd::Ended => {}
         }
         // Watched before anything else is awaited, so a stop of the harness from here on is seen as one.
-        let left = super::waits::watch(self, thread, background, None);
+        let left = super::waits::watch(self, thread, background, harness, None);
         self.record_branch(&held).await;
         match left {
             Left::Running(background, watching) => super::waits::park(self, &held, &background, watching).await,

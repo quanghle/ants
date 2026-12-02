@@ -56,18 +56,23 @@ impl Drop for Watch {
 }
 
 impl Pool {
-    /// Watch the work the last turn of the thread's live harness left running in the background that `pick` keeps of
-    /// it, telling `tell` once that ends or the harness stops first: the work watched, empty (and no watch kept) when
-    /// none of it runs, None when no harness of the thread is live, so a harness gone is never taken for work that
-    /// ended. A watch of the thread already kept is replaced, untold.
+    /// Watch the work the last turn of the thread's live harness numbered `harness` ([`crate::harness::Reply::harness`])
+    /// left running in the background that `pick` keeps of it, telling `tell` once that ends or the harness stops
+    /// first: the work watched, empty (and no watch kept) when none of it runs, None when that harness is no longer
+    /// live, stopped or replaced by a new one on the thread, so a harness gone is never taken for work that ended. A
+    /// watch of the thread already kept is replaced, untold.
     pub fn watch_background(
         &self,
         thread: &ThreadId,
+        harness: u64,
         pick: impl FnOnce(Vec<Background>) -> Vec<Background>,
         tell: BackgroundTell,
     ) -> Option<Vec<Background>> {
         let mut slots = self.slots();
         let Some(Slot::Ready(live)) = slots.get_mut(thread) else { return None };
+        if live.number != harness {
+            return None;
+        }
         let left = pick(live.session.background());
         if left.is_empty() {
             return Some(left);

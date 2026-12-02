@@ -188,11 +188,17 @@ pub(super) enum Left {
 }
 
 /// Have the pool watch the background commands the last turn of `thread` left running, those `on` names (all when it
-/// names none of them): `turn` is what the turn's end said runs, read while the turn held the harness, which tells
-/// what a harness stopped since killed.
-pub(super) fn watch(attempts: &Attempts<'_>, thread: &ThreadId, turn: &[Background], on: Option<&str>) -> Left {
+/// names none of them): `turn` is what the turn's end said runs, read while the turn held the harness numbered
+/// `harness`, which tells what that harness killed when it was stopped since, a new one perhaps started on the thread.
+pub(super) fn watch(
+    attempts: &Attempts<'_>,
+    thread: &ThreadId,
+    turn: &[Background],
+    harness: u64,
+    on: Option<&str>,
+) -> Left {
     let (watching, tell) = watching(&attempts.events, thread);
-    match attempts.pool.watch_background(thread, |left| named(on, left), tell) {
+    match attempts.pool.watch_background(thread, harness, |left| named(on, left), tell) {
         Some(left) if left.is_empty() => Left::Nothing,
         Some(left) => Left::Running(left, watching),
         None => match named(on, turn.to_vec()) {
@@ -209,14 +215,14 @@ fn named(on: Option<&str>, background: Vec<Background>) -> Vec<Background> {
     if picked.is_empty() { background } else { picked }
 }
 
-/// The turn on the thread of `held`, parked, ended leaving `turn` running: when the ant's wait is on background
-/// commands, have the pool watch those it names from now, firing it as they end or their harness stops; at once when
-/// none runs any more, or the harness was stopped since the turn ended, killing them.
-pub(super) async fn declared(attempts: &Attempts<'_>, held: &Held, turn: &[Background]) {
+/// The turn on the thread of `held`, parked, ended leaving `turn` running in the harness numbered `harness`: when the
+/// ant's wait is on background commands, have the pool watch those it names from now, firing it as they end or their
+/// harness stops; at once when none runs any more, or the harness was stopped since the turn ended, killing them.
+pub(super) async fn declared(attempts: &Attempts<'_>, held: &Held, turn: &[Background], harness: u64) {
     let Some(token) = armed_on_commands(held) else { return };
     let on = held.task().wait.as_ref().and_then(|w| w.on.clone());
     let task = &held.task().id;
-    match watch(attempts, &held.thread, turn, on.as_deref()) {
+    match watch(attempts, &held.thread, turn, harness, on.as_deref()) {
         Left::Running(background, watching) => {
             // The wait is recorded already: from now on its ends are sent under its token.
             if let Some(end) = watching.arm(token) {

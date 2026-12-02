@@ -125,8 +125,8 @@ A turn ending otherwise is decided by the daemon:
 A turn on a task whose wait is armed needs no declaration: the task stays parked. A wait of kind `command`, declared or
 set by the daemon, is watched from the end of the turn that left the commands running: it fires as they end, and a
 harness stopped while they run (a restart, an eviction, memory pressure) fails it (`cannot_fire`), the wake saying they
-were killed. A harness stopped before the daemon handled the turn's end counts the same: the commands the turn left
-running were killed with it.
+were killed. A harness stopped before the daemon handled the turn's end counts the same, even once a new harness runs
+on the thread: the commands the turn left running were killed with the harness that ran it.
 
 ## Attempts
 
