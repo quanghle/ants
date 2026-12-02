@@ -1,11 +1,11 @@
 //! The nav: home, the assistant's activity once there is any, work with a count per state (shown while work or a state
-//! is selected), the human's channels with their unread posts and @mentions, the teams as a forest (each indented
+//! is selected), the task boards under it, the human's channels with their unread posts and @mentions, the teams as a forest (each indented
 //! under the team holding it, with how many ants it holds down through its member teams) and `+ new team`, which
 //! shows the form creating one, the ants with their state, and the team's other humans, online or not. Each entry
 //! selects a view.
 
 use ants_client::entry::Kind;
-use ants_proto::{Activity, ChannelId, ColonyEntry, Humans, ThreadId, UserId};
+use ants_proto::{Activity, BoardPrefix, ChannelId, ColonyEntry, Humans, ThreadId, UserId};
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -27,6 +27,8 @@ pub enum Item {
     Activity,
     /// Every thread, or those in a state.
     Work(Option<ThreadState>),
+    /// A task board, under Work: its members on their tasks, its triage, its ready, stalled and idle.
+    Board(BoardPrefix),
     Channel(ChannelId),
     /// A team: its lead, owner and description, and its members as a tree.
     Team(UserId),
@@ -42,7 +44,7 @@ impl Item {
     /// The heading of the section the entry is in, if any.
     fn section(&self) -> Option<&'static str> {
         match self {
-            Self::Home | Self::Activity | Self::Work(_) => None,
+            Self::Home | Self::Activity | Self::Work(_) | Self::Board(_) => None,
             Self::Channel(_) => Some("CHANNELS"),
             Self::Team(_) | Self::NewTeam => Some("TEAMS"),
             Self::Ant(_) => Some("ANTS"),
@@ -61,6 +63,7 @@ pub fn items(data: &Data, selected: &Item, _now: DateTime<Utc>) -> Vec<Item> {
     if matches!(selected, Item::Work(_)) {
         items.extend(ThreadState::ALL.map(|s| Item::Work(Some(s))));
     }
+    items.extend(data.boards.iter().flat_map(|b| &b.boards).map(|b| Item::Board(b.prefix.clone())));
     items.extend(data.channels.iter().map(|c| Item::Channel(c.channel.clone())));
     if let Some(teams) = &data.teams {
         items.extend(crate::teams::forest(teams).into_iter().map(|b| Item::Team(b.team.team)));
@@ -134,6 +137,7 @@ fn line(
             let style = if n == 0 { style::dim() } else { Style::new().fg(state.color()) };
             Line::styled(format!("  {}{}", state.label(), count(n)), style)
         }
+        Item::Board(prefix) => super::board::nav_line(data, prefix, now),
         Item::Channel(channel) => {
             let unread = unread(data, channel);
             let style = if unread.posts > 0 { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() };

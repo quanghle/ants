@@ -1,0 +1,174 @@
+//! Tests of the task boards in `ants chat`: the nav's boards under Work with their open tasks, pause, stalled and
+//! triage; a board's view with its task lines selected and its keys (Enter shows the task, `a`, `c` and `p` write the
+//! slash command in the bar); home's line of the tasks assigned to the human and what is wrong on the boards it owns;
+//! `/task` and `/board` read as `ants task` and `ants board` read their words, a follow refused; and a bus without
+//! boards showing none.
+
+use ants_proto::{Assignee, Board, BoardPause, Task, TaskDraft, TaskSet, TaskState, Team, TeamDirectory};
+
+use super::*;
+use crate::cmd::board::BoardCommand;
+use crate::test_support::live::{at, user};
+use crate::test_support::render::rendered;
+use crate::tui::model::{Action, Focus, Page as View};
+use crate::tui::nav;
+use crate::tui::reads::Read;
+use crate::tui::test_support::{keys, model};
+
+/// squid, lead zelda, owner alice: zelda, dev-a, dev-b.
+fn directory() -> TeamDirectory {
+    let mut directory = TeamDirectory::default();
+    let mut squid = Team::new(user("squid"), user("zelda"), user("alice"));
+    squid.members.extend([user("dev-a"), user("dev-b")]);
+    directory.create(squid, None).unwrap();
+    directory
+}
+
+fn task(id: &str, title: &str) -> Task {
+    TaskDraft::new(title, 2).task(id.parse().unwrap(), &user("alice"), at(-600)).unwrap()
+}
+
+/// Board sq of team squid, which alice owns: sq-a ready in the pool, sq-b stalled on dev-b, sq-c assigned to alice,
+/// sq-t of untrusted origin in the triage, sq-z done.
+fn boards(paused: bool) -> Boards {
+    let board = Board {
+        prefix: "sq".parse().unwrap(),
+        title: "Solid squid".to_owned(),
+        description: None,
+        team: user("squid"),
+        owner: user("alice"),
+        created_by: user("alice"),
+        created_at: at(-3600),
+        paused: paused.then(|| BoardPause { by: user("alice"), at: at(-60) }),
+        reviews: Vec::new(),
+    };
+    let pool = task("sq-a", "Port the button");
+    let mut stalled = task("sq-b", "Port the field");
+    stalled.assignee = Some(Assignee::Ant { ant: user("dev-b") });
+    stalled.state = TaskState::Stalled;
+    stalled.reason = Some("no attempt in 2h".to_owned());
+    let mut mine = task("sq-c", "Review the menu");
+    mine.assignee = Some(Assignee::Human { human: user("alice") });
+    let mut draft = TaskDraft::new("Red CI on main", 2);
+    draft.untrusted = true;
+    let triage = draft.task("sq-t".parse().unwrap(), &user("ci"), at(-300)).unwrap();
+    let mut done = task("sq-z", "Done long ago");
+    done.state = TaskState::Done;
+    Boards { boards: vec![board], set: TaskSet::new([pool, stalled, mine, triage, done]) }
+}
+
+/// Alice's model with the teams and the boards read, showing board sq.
+fn showing(paused: bool) -> Model {
+    let mut m = model();
+    m.read(Read::Teams(Ok(Some(directory()))), at(0));
+    m.read(Read::Boards(boards(paused)), at(0));
+    m.select(nav::Item::Board("sq".parse().unwrap()));
+    m.focus = Focus::View;
+    m
+}
+
+fn screen(m: &Model) -> String {
+    let View::Board(page) = m.page() else { panic!("not a board: {}", m.page().name()) };
+    rendered(110, 24, |f| page.draw(f, f.area(), m, at(1), true))
+}
+
+fn nav_rows(m: &Model) -> Vec<String> {
+    let shown = rendered(60, 30, |f| nav::draw(f, f.area(), &m.data, &m.ui, &m.nav, at(1), false));
+    shown.lines().map(|l| l.trim_matches(|c: char| c == '│' || c == ' ').to_owned()).collect()
+}
+
+#[test]
+fn the_nav_lists_each_board_under_work_with_its_open_paused_stalled_and_triage() {
+    let m = showing(true);
+    let items = nav::items(&m.data, &nav::Item::Home, at(1));
+    assert_eq!(items[1..3], [nav::Item::Work(None), nav::Item::Board("sq".parse().unwrap())]);
+    assert!(nav_rows(&m).iter().any(|r| r == "board sq 4 ‖ paused 1 stalled 1 triage"), "{:?}", nav_rows(&m));
+
+    // A bus without boards, or credentials that may not read them: none, and no line on home.
+    let mut m = model();
+    assert!(!nav::items(&m.data, &nav::Item::Home, at(1)).iter().any(|i| matches!(i, nav::Item::Board(_))));
+    m.read(Read::Teams(Ok(Some(directory()))), at(0));
+    assert_eq!(home_line(&m.data, at(1)), None);
+}
+
+#[test]
+fn the_view_shows_the_board_its_triage_and_stalled_a_task_line_selected() {
+    let m = showing(true);
+    let shown = screen(&m);
+    let lines: Vec<&str> = shown.lines().collect();
+    assert!(lines[0].contains("board sq · paused"), "{shown}");
+    assert!(lines[23].contains("Enter show · a assign · c create · p (un)pause"), "{shown}");
+    assert!(shown.contains("paused by alice for 1m"), "{shown}");
+    assert!(shown.contains("triage (of untrusted origin"), "{shown}");
+    assert!(shown.contains("sq-b") && shown.contains("no attempt in 2h"), "{shown}");
+    assert!(!shown.contains("sq-z"), "a closed task is not on the board: {shown}");
+}
+
+#[test]
+fn enter_shows_the_task_selected_and_a_c_p_write_the_slash_command() {
+    let mut m = showing(false);
+    // The triage's task first, then the unassigned ready, then the stalled.
+    let show = |id: &str| {
+        let id = id.parse().unwrap();
+        Some(Action::Run(Job::Task(TaskCommand::Show { id, json: false }), String::new()))
+    };
+    assert_eq!(keys(&mut m, [Key::Enter]), show("sq-t"));
+    assert_eq!(keys(&mut m, [Key::Down, Key::Down, Key::Enter]), show("sq-b"));
+    assert_eq!(keys(&mut m, [Key::Home, Key::Down, Key::Enter]), show("sq-a"));
+
+    keys(&mut m, [Key::Char('a')]);
+    assert!(m.ui.bar.focused);
+    assert_eq!(m.ui.bar.text(), "/task assign sq-a ");
+    m.ui.bar.clear();
+    m.ui.bar.focused = false;
+    keys(&mut m, [Key::Char('c')]);
+    assert_eq!(m.ui.bar.text(), "/task create --board sq ");
+    m.ui.bar.clear();
+    m.ui.bar.focused = false;
+    keys(&mut m, [Key::Char('p')]);
+    assert_eq!(m.ui.bar.text(), "/board pause sq");
+
+    let mut m = showing(true);
+    keys(&mut m, [Key::Char('p')]);
+    assert_eq!(m.ui.bar.text(), "/board resume sq");
+}
+
+#[test]
+fn home_tells_the_tasks_assigned_to_the_human_and_what_is_wrong_on_its_boards() {
+    let m = showing(true);
+    let line = home_line(&m.data, at(1)).expect("a line");
+    assert_eq!(
+        line.to_string(),
+        "tasks: 1 task assigned to alice (sq-c) · board sq: 1 stalled (sq-b), running empty, 1 ready for 3 idle, \
+         paused · the boards under Work show each"
+    );
+
+    // Another's board: only what is assigned to alice.
+    let mut m = showing(false);
+    let mut theirs = boards(false);
+    theirs.boards[0].owner = user("bob");
+    m.read(Read::Boards(theirs), at(1));
+    assert_eq!(
+        home_line(&m.data, at(1)).unwrap().to_string(),
+        "tasks: 1 task assigned to alice (sq-c) · the boards under Work show each"
+    );
+}
+
+#[test]
+fn task_and_board_run_as_the_cli_reads_their_words_and_a_follow_is_refused() {
+    let mut m = model();
+    let submitted = |m: &mut Model, text: &str| {
+        m.ui.bar.set_text(text);
+        m.submit(text.to_owned(), at(0))
+    };
+    let id = "sq-a".parse().unwrap();
+    let want = Some(Action::Run(Job::Task(TaskCommand::Show { id, json: false }), "/task show sq-a".to_owned()));
+    assert_eq!(submitted(&mut m, "/task show sq-a"), want);
+    let prefix = "sq".parse().unwrap();
+    let want = Some(Action::Run(Job::Board(BoardCommand::Pause { prefix }), "/board pause sq".to_owned()));
+    assert_eq!(submitted(&mut m, "/board pause sq"), want);
+    assert_eq!(submitted(&mut m, "/board show sq --follow"), None);
+    let status = m.ui.bar.status.as_ref().unwrap();
+    assert!(status.text.starts_with("/board show follows no board"), "{}", status.text);
+    assert_eq!(submitted(&mut m, "/task frob"), None);
+}

@@ -149,6 +149,15 @@ fn a_board_shows_each_member_on_what_then_the_unheld_ready_the_stalled_and_the_i
     assert_eq!(json["members"][0]["in_hand"][0]["wait"]["kind"], "pull_request");
     assert_eq!(json["unassigned"][0]["task"], "sq-c");
     assert_eq!(json["triage"][0]["task"], "sq-j", "in triage, not in the unassigned ready though of a pulled area");
+
+    // Each line names its task first, for ants chat to select: a task in hand, an idle member's first ready one, a
+    // row of the triage, of the unassigned ready or of the stalled.
+    let named: Vec<String> = view.lines(now()).into_iter().flat_map(|(id, _)| id).map(|id| id.to_string()).collect();
+    assert_eq!(named, ["sq-b", "sq-a", "sq-d", "sq-h", "sq-j", "sq-c", "sq-i", "sq-e"]);
+    // sq-c, sq-i and dev-b's sq-d for the two idle members: the board does not run empty.
+    assert_eq!((view.ready(), view.running_empty()), (3, false));
+    let empty = BoardView::of(&board(), &TaskSet::default(), &directory(), now());
+    assert_eq!((empty.ready(), empty.running_empty()), (0, true), "four idle members, no ready task");
 }
 
 #[test]

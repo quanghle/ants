@@ -30,7 +30,7 @@ use self::schedules::check_schedules;
 use self::server::{check_resolver, check_storage, check_store_account, reach};
 use self::services::{check_services, check_webhook_trails, check_webhooks};
 use self::summaries::check_summary_tokens;
-use self::tasks::check_task_changes;
+use self::tasks::{check_task_changes, check_tasks};
 use self::teams::{check_team_changes, check_teams};
 pub use self::trails::trail_worker;
 use self::trails::{check_runs, check_worker};
@@ -162,7 +162,8 @@ async fn check_changes(ants: &[config::Ant], setup: &Setup) -> Vec<Check> {
 /// Run every check, in order: the config file, the CLI's credentials, the server, JetStream, the hub's stream and
 /// buckets, the versions of ants running across the colony, the JetStream storage, each ant's credentials, harness,
 /// workdir, reactions responder, trail saves, team changes and task changes, the trail worker and the runs of trails stuck, the team
-/// directory, the channels, the humans the config file names, the hub's account resolver and store account, the
+/// directory, the CLI's human's task changes and the task boards (teams without a lead, tasks assigned to ants no daemon
+/// serves, stalled and overdue tasks), the channels, the humans the config file names, the hub's account resolver and store account, the
 /// account keys' backup, the leaf node and outbox, the installed services, the WebSocket listeners' origins, the
 /// version of the page `ants web export` last wrote, the
 /// webhooks' config file and notification sinks, the config file's schedules (one firing no more or sending to an ant
@@ -250,13 +251,14 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
         checks.extend(check_webhook_trails(webhooks, connected.as_ref(), &local).await);
     }
     checks.extend(check_teams(connected.as_ref(), setup, chrono::Utc::now()).await);
+    let human = identity.as_ref().filter(|i| i.finding.is_some()).map(|i| &i.me).filter(|me| me.role.is_human());
+    checks.extend(check_tasks(connected.as_ref(), human, setup, ants).await);
     checks.extend(check_channels(connected.as_ref(), setup).await);
     checks.extend(check_config_humans(connected.as_ref(), loaded.as_ref(), &setup.config).await);
     checks.push(resolver);
     // After the CLI's connection, which has the hub load the bus's account if no member connected yet.
     checks.push(check_store_account(setup, through_leaf).await);
     checks.extend(check_backup(&setup.team));
-    let human = identity.as_ref().filter(|i| i.finding.is_some()).map(|i| &i.me).filter(|me| me.role.is_human());
     checks.extend(check_leaf(setup, leaf, ants, human, connected.as_ref(), managed, now).await);
     let (services, transports) = {
         let mut services = Services::under(setup.home.clone());

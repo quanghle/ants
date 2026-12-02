@@ -1,18 +1,95 @@
-//! Tasks: whether the keeper in `ants signer` answers each ant's task changes.
+//! Tasks: whether the keeper in `ants signer` answers each ant's task changes and the CLI's human's, whether the
+//! credentials asking carry the task board's rights at all, and what the boards hold that nothing moves: a board whose
+//! team has no lead (so no clocks), tasks assigned to ants no daemon serves, and the stalled and overdue tasks.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::Path;
 use std::time::Duration;
 
+use ants_client::tasks::StoredTask;
 use ants_daemon::config::Ant;
-use ants_daemon::tasks::keeper;
-use ants_proto::{Requester, TASKS_BUCKET, TaskChange, TaskOp, TaskOutcome, TaskRefusal, TaskRequest};
+use ants_daemon::secrets::creds;
+use ants_daemon::tasks::leads::{self, Clocks};
+use ants_daemon::tasks::{Stores, keeper};
+use ants_proto::{
+    Assignee, BOARDS_BUCKET, Board, ColonyEntry, Requester, TASK_QUEUE_BUCKET, TASKS_BUCKET, TaskChange, TaskDue,
+    TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskState, TeamDirectory, UserId, subject,
+};
+use chrono::{DateTime, Utc};
 
 use super::server::{Unreached, connect};
-use super::{Check, Setup};
+use super::{Check, Connected, NETWORK_TIMEOUT, Setup};
+use crate::people::humans::{Me, Rights};
 
-/// Whether the keeper in `ants signer` answers each ant's task changes: asked as the ant, where its daemon connects,
-/// to note on a task of a board no bus has, which the keeper refuses without writing anything (as no such board, or
-/// no log when the bus keeps none). An ant without credentials, on an open server, asks no one: its daemon keeps the
-/// log itself.
+/// How many task ids a finding names; the rest are counted.
+const LISTED: usize = 5;
+
+/// What renews the credentials at `path`, as their own check names it: over NATS when they may be, else on the machine
+/// holding the account keys.
+fn renewal(path: &Path) -> Vec<String> {
+    let now = crate::auth::now().unwrap_or_default();
+    match creds::check(path) {
+        Ok(finding) if finding.renewable(now) => finding.renew_over_nats(path),
+        Ok(finding) => finding.renew(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The warning of credentials at `path`, of `holder`, lacking the right to ask the keeper on `asks`: issued before the
+/// task board, so the server drops each task change they ask, whatever `ants signer` does.
+pub(super) fn lacking(check: String, holder: &str, path: &Path, asks: &str) -> Check {
+    Check::warn(
+        check,
+        format!(
+            "the credentials of {holder} ({}) lack the task board's rights (asking the keeper on {asks}, reading \
+             {TASKS_BUCKET}, {BOARDS_BUCKET} and {TASK_QUEUE_BUCKET}): issued before the board, so the server drops each \
+             task change asked with them, whatever ants signer does; renew the credentials",
+            path.display()
+        ),
+        renewal(path),
+    )
+}
+
+/// The request noting on a task of a board no bus has, as `by`: the keeper refuses it without writing anything (as no
+/// such board, or no log when the bus keeps none).
+fn probe(by: &Requester) -> TaskRequest {
+    let op = TaskOp::Change {
+        task: "doctorprobe-none".parse().expect("a task id"),
+        change: TaskChange::Noted { note: "ants doctor".to_owned() },
+    };
+    TaskRequest::new(by, op)
+}
+
+/// What the keeper's answer to [`probe`] within `wait`, asked for `asker`, tells.
+fn answered(check: String, answer: anyhow::Result<Option<TaskOutcome>>, wait: Duration, asker: &str) -> Check {
+    match answer {
+        Ok(Some(TaskOutcome::Refused { refusal: TaskRefusal::NoLog })) => Check::warn(
+            check,
+            format!("ants signer answers, but the bus keeps no {TASKS_BUCKET}: task changes fail"),
+            vec!["ants init".to_owned()],
+        ),
+        Ok(Some(TaskOutcome::Refused {
+            refusal: refusal @ (TaskRefusal::Expired | TaskRefusal::Unreadable { .. } | TaskRefusal::Invalid { .. }),
+        })) => Check::warn(check, format!("ants signer refuses {asker} task changes: {refusal}"), Vec::new()),
+        Ok(Some(_)) => Check::ok(check, "ants signer answers task changes"),
+        Ok(None) => Check::warn(
+            check,
+            format!("nothing answers {asker} task changes within {}s: task changes fail", wait.as_secs()),
+            vec![
+                "ants signer on the machine holding the account key (scripts/install-units.sh --signer runs it as a \
+                 service)"
+                    .to_owned(),
+            ],
+        ),
+        Err(e) => Check::skip(check, format!("asking: {e:#}")),
+    }
+}
+
+/// Whether the keeper in `ants signer` answers each ant's task changes: asked as the ant, where its daemon connects
+/// ([`probe`]). Credentials lacking the right to ask are told apart, naming their renewal, as the server drops what
+/// they ask whether a keeper runs or not. An ant without credentials, on an open server, asks no one: its daemon keeps
+/// the log itself.
 pub(super) async fn check_task_changes(ants: &[Ant], setup: &Setup, wait: Duration) -> Vec<Check> {
     futures::future::join_all(ants.iter().map(|ant| check_ant_task_changes(ant, setup, wait))).await
 }
@@ -22,6 +99,10 @@ async fn check_ant_task_changes(ant: &Ant, setup: &Setup, wait: Duration) -> Che
     let Some(creds) = &ant.creds else {
         return Check::ok(check, "no credentials, so an open server: the daemon keeps the task log itself");
     };
+    let asks = subject::taskadm(&ant.name);
+    if Rights::from_creds(Some(creds)).is_ok_and(|rights| !rights.may_publish(&asks)) {
+        return lacking(check, &format!("ant {}", ant.name), creds, &asks);
+    }
     let url = ant.nats.as_deref().unwrap_or(&setup.nats);
     let client = match connect(url, Some(creds), &ant.name).await {
         Ok(client) => client,
@@ -29,30 +110,207 @@ async fn check_ant_task_changes(ant: &Ant, setup: &Setup, wait: Duration) -> Che
             return Check::skip(check, format!("not connected to {url} as {}: {e}", ant.name));
         }
     };
-    let op = TaskOp::Change {
-        task: "doctorprobe-none".parse().expect("a task id"),
-        change: TaskChange::Noted { note: "ants doctor".to_owned() },
-    };
-    let probe = TaskRequest::new(&Requester::Ant(ant.name.clone()), op);
-    match keeper::request_within(&client, &probe, wait).await {
-        Ok(Some(TaskOutcome::Refused { refusal: TaskRefusal::NoLog })) => Check::warn(
-            check,
-            format!("ants signer answers, but the bus keeps no {TASKS_BUCKET}: task changes fail"),
-            vec!["ants init".to_owned()],
-        ),
-        Ok(Some(TaskOutcome::Refused {
-            refusal: refusal @ (TaskRefusal::Expired | TaskRefusal::Unreadable { .. } | TaskRefusal::Invalid { .. }),
-        })) => Check::warn(check, format!("ants signer refuses the ant's task changes: {refusal}"), Vec::new()),
-        Ok(Some(_)) => Check::ok(check, "ants signer answers task changes"),
-        Ok(None) => Check::warn(
-            check,
-            format!("nothing answers its task changes within {}s: task changes fail", wait.as_secs()),
-            vec![
-                "ants signer on the machine holding the account key (scripts/install-units.sh --signer runs it as a \
-                 service)"
-                    .to_owned(),
-            ],
-        ),
-        Err(e) => Check::skip(check, format!("asking as {}: {e:#}", ant.name)),
+    let answer = keeper::request_within(&client, &probe(&Requester::Ant(ant.name.clone())), wait).await;
+    answered(check, answer, wait, "the ant's")
+}
+
+/// Whether the CLI's human `me`, with credentials at `creds`, may ask the keeper for task changes and read the task
+/// log, and whether the keeper answers. Nothing to check without credentials: on an open server the CLI keeps the log
+/// itself.
+async fn check_human_task_changes(
+    connected: Option<&Connected>,
+    me: Option<&Me>,
+    creds: Option<&Path>,
+    wait: Duration,
+) -> Vec<Check> {
+    const CHECK: &str = "task changes";
+    let (Some(connected), Some(me), Some(creds)) = (connected, me, creds) else { return Vec::new() };
+    let asks = subject::taskadm_human(&me.id);
+    if !connected.rights.may_publish(&asks) || !connected.rights.may_publish(&read_tasks()) {
+        return vec![lacking(CHECK.to_owned(), &format!("human {}", me.id), creds, &asks)];
     }
+    let answer = keeper::request_within(&connected.js.client(), &probe(&Requester::Human(me.id.clone())), wait).await;
+    vec![answered(CHECK.to_owned(), answer, wait, "the human's")]
+}
+
+/// The subject reading the task log by direct gets, the one way a human's credentials read it.
+fn read_tasks() -> String {
+    format!("$JS.API.DIRECT.GET.{}", subject::kv_stream(TASKS_BUCKET))
+}
+
+/// Whether the CLI's human `me` may ask for task changes and the keeper answers ([`check_human_task_changes`]), and
+/// what the boards hold that nothing moves ([`check_boards`]), by the clocks of a lead's daemon here: every ant of a
+/// config file shares its `[clocks]`.
+pub(super) async fn check_tasks(
+    connected: Option<&Connected>,
+    me: Option<&Me>,
+    setup: &Setup,
+    ants: &[Ant],
+) -> Vec<Check> {
+    let clocks = ants.first().map_or_else(Clocks::default, |ant| ant.clocks);
+    let (human, boards) = tokio::join!(
+        check_human_task_changes(connected, me, setup.creds.as_deref(), NETWORK_TIMEOUT),
+        check_boards(connected, setup, &clocks)
+    );
+    [human, boards].concat()
+}
+
+/// What the boards hold that nothing moves, read with the CLI's credentials ([`findings`]), by the clocks `clocks`.
+async fn check_boards(connected: Option<&Connected>, setup: &Setup, clocks: &Clocks) -> Vec<Check> {
+    const CHECK: &str = "boards";
+    let Some(connected) = connected else { return vec![Check::skip(CHECK, "the hub is not reached")] };
+    if !connected.rights.may_publish(&read_tasks()) {
+        return vec![Check::skip(CHECK, "the credentials may not read the task log")];
+    }
+    let read = async {
+        let stores = Stores::open(&connected.js, setup.js_domain.as_ref()).await?;
+        let (boards, read) = crate::tasks::read_all(&stores).await?;
+        let directory = crate::teams::read(&stores.teams).await?.unwrap_or_default();
+        let entries = entries(&stores, &boards, &read.tasks).await;
+        anyhow::Ok((boards, read.tasks, directory, entries))
+    };
+    match tokio::time::timeout(NETWORK_TIMEOUT * 2, read).await {
+        Ok(Ok((boards, tasks, directory, entries))) => {
+            let colony = connected.colony.as_ref().ok().map(Vec::as_slice);
+            let look = Look { boards: &boards, tasks: &tasks, directory: &directory, entries: &entries, colony };
+            findings(&look, clocks, Utc::now())
+        }
+        Ok(Err(e)) => vec![Check::skip(CHECK, format!("no boards read: {e:#}"))],
+        Err(_) => vec![Check::skip(CHECK, "no boards read within 10s")],
+    }
+}
+
+/// The queue's entries of the holders of the tasks of `boards`, as a lead's daemon reads them for its clocks: their
+/// teams, the assignees of their open tasks and the ants of their live attempts. A holder whose entries cannot be read
+/// is left out.
+async fn entries(stores: &Stores, boards: &[Board], tasks: &[StoredTask]) -> Vec<TaskDue> {
+    let mut holders: BTreeSet<UserId> = boards.iter().map(|b| b.team.clone()).collect();
+    for task in tasks.iter().map(|s| &s.task).filter(|t| !t.state.is_closed()) {
+        holders.extend(task.assignee.as_ref().map(|a| a.user().clone()));
+        holders.extend(task.live_attempt().map(|a| a.ant.clone()));
+    }
+    let mut entries = Vec::new();
+    for holder in holders {
+        match stores.due(&holder).await {
+            Ok(due) => entries.extend(due),
+            Err(e) => tracing::debug!(%holder, "not reading the queue: {e:#}"),
+        }
+    }
+    entries
+}
+
+/// What the doctor reads of the boards.
+pub(super) struct Look<'a> {
+    pub boards: &'a [Board],
+    pub tasks: &'a [StoredTask],
+    pub directory: &'a TeamDirectory,
+    /// The queue's entries of the tasks' holders.
+    pub entries: &'a [TaskDue],
+    /// The colony's entries, when read.
+    pub colony: Option<&'a [ColonyEntry]>,
+}
+
+/// What is wrong with the boards of `look` at `now`, a check per board and finding: a team with no lead, nor any team
+/// above it, whose tasks get no clocks, stalls, digest or owner's notices; open tasks assigned to an ant no daemon
+/// serves, when the colony was read; stalled tasks; and tasks past their clock in `clocks` not stalled yet, which no
+/// lead's daemon stalls. Else one check counting the boards and their open tasks.
+pub(super) fn findings(look: &Look<'_>, clocks: &Clocks, now: DateTime<Utc>) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let mut open = 0;
+    for board in look.boards {
+        let check = format!("board {}", board.prefix);
+        let tasks: Vec<_> = look
+            .tasks
+            .iter()
+            .map(|s| &s.task)
+            .filter(|t| t.id.board() == board.prefix && !t.state.is_closed())
+            .collect();
+        open += tasks.len();
+        if look.directory.lead_of(&board.team).is_err() {
+            checks.push(Check::warn(
+                &check,
+                format!(
+                    "team {} has no lead, nor has any team above it: the board's tasks get no clocks, no stalls, no \
+                     lead's digest and no owner's notices, which only a lead's daemon runs",
+                    board.team
+                ),
+                vec![format!("ants team set {} --lead ANT", board.team)],
+            ));
+        }
+        if let Some(colony) = look.colony {
+            let mut unserved: BTreeMap<&UserId, Vec<&str>> = BTreeMap::new();
+            for task in &tasks {
+                if let Some(Assignee::Ant { ant }) = &task.assignee
+                    && leads::hold_of(ant, colony, now).is_some_and(|hold| hold.contains("served"))
+                {
+                    unserved.entry(ant).or_default().push(task.id.as_str());
+                }
+            }
+            for (ant, ids) in unserved {
+                checks.push(Check::warn(
+                    &check,
+                    format!("{} assigned to {ant}, which no daemon serves, waiting", counted(&ids, "open task")),
+                    vec![format!("serve {ant}, or `ants task assign ID WHO` to another")],
+                ));
+            }
+        }
+        let stalled: Vec<&str> =
+            tasks.iter().filter(|t| t.state == TaskState::Stalled).map(|t| t.id.as_str()).collect();
+        let mut overdue: Vec<&str> = look
+            .entries
+            .iter()
+            .filter(|d| clocks.overdue(d).is_some_and(|(at, _)| at <= now))
+            .filter_map(|d| tasks.iter().find(|t| t.id == d.task && t.state != TaskState::Stalled))
+            .map(|t| t.id.as_str())
+            .collect();
+        overdue.sort_unstable();
+        overdue.dedup();
+        if !stalled.is_empty() {
+            checks.push(Check::warn(
+                &check,
+                format!("{}: nothing starts a stalled task again by itself", counted(&stalled, "stalled task")),
+                vec![format!(
+                    "`ants board show {}` says why each stalled; `ants task assign ID WHO` starts one again",
+                    board.prefix
+                )],
+            ));
+        }
+        if !overdue.is_empty() {
+            checks.push(Check::warn(
+                &check,
+                format!(
+                    "{} past the clock, not stalled: no daemon of a lead of team {} or above runs the clocks",
+                    counted(&overdue, "task"),
+                    board.team
+                ),
+                vec![format!("serve the lead of team {} (`ants team show` names it)", board.team)],
+            ));
+        }
+    }
+    if checks.is_empty() {
+        let detail = match look.boards.len() {
+            0 => "no boards".to_owned(),
+            n => format!(
+                "{n} board{}, {open} open task{}: each team with a lead, no task stalled, overdue or assigned to an \
+                 ant no daemon serves",
+                plural(n),
+                plural(open)
+            ),
+        };
+        checks.push(Check::ok("boards", detail));
+    }
+    checks
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+/// `ids` counted as `what`, the first [`LISTED`] named: `2 stalled tasks (sq-1, sq-2)`.
+fn counted(ids: &[&str], what: &str) -> String {
+    let mut named = ids.iter().take(LISTED).copied().collect::<Vec<_>>().join(", ");
+    if ids.len() > LISTED {
+        let _ = write!(named, " and {} more", ids.len() - LISTED);
+    }
+    format!("{} {what}{} ({named})", ids.len(), plural(ids.len()))
 }

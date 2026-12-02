@@ -22,7 +22,10 @@ async fn a_fresh_hub_is_missing_its_stream_until_init() {
     let rights = Rights::from_creds(setup.creds.as_deref()).unwrap();
     hub::init(&js, |s| rights.may_publish(s)).await.unwrap();
     let checks = Box::pin(run(&setup)).await;
-    assert!(checks.iter().all(|c| matches!(c.status, Status::Ok | Status::Skip)), "{checks:#?}");
+    // No `ants signer` runs the keeper here, so the human's task changes go unanswered; all else is sound.
+    let (keeper, rest): (Vec<_>, Vec<_>) = checks.iter().partition(|c| c.check == "task changes");
+    assert!(rest.iter().all(|c| matches!(c.status, Status::Ok | Status::Skip)), "{checks:#?}");
+    assert!(keeper.iter().all(|c| c.detail.starts_with("nothing answers the human's task changes")), "{keeper:#?}");
     let hub = named(&checks, "hub");
     assert_eq!(hub.len(), 1, "{checks:#?}");
     assert!(hub[0].detail.contains("ants_presence, bucket ants_identities not checked"), "{}", hub[0]);

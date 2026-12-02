@@ -12,6 +12,7 @@ mod approvals;
 mod armed;
 mod assistant;
 pub(crate) mod attach;
+mod board;
 mod cards;
 mod catchup;
 mod channel;
@@ -520,6 +521,9 @@ impl Chat {
                 self.watched.cards.refresh();
                 if outcome.result.as_ref().is_ok_and(|done| done.channel.is_some() || done.teams) {
                     self.reads.read_directory();
+                }
+                if outcome.result.as_ref().is_ok_and(|done| done.boards) {
+                    self.reads.read_boards();
                 }
                 self.model.outcome(outcome).into_iter().collect()
             }

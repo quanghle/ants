@@ -20,6 +20,7 @@ impl Page {
             Self::Work(page) => page.key(key, data, now),
             Self::Channel(page) => page.key(key, data, ui, now),
             Self::Team(page) => page.key(key, data, now),
+            Self::Board(page) => page.key(key, data, now),
             Self::Thread(page) => page.key(key, data, now),
             Self::Dm(page) => page.key(key, data, now),
             Self::Search(page) => page.key(key, data, now),
@@ -36,6 +37,7 @@ impl Page {
             Self::Work(page) => page.draw(frame, area, model, now, focused),
             Self::Channel(page) => page.draw(frame, area, model, now, focused),
             Self::Team(page) => page.draw(frame, area, model, now, focused),
+            Self::Board(page) => page.draw(frame, area, model, now, focused),
             Self::Thread(page) => page.draw(frame, area, model, now, focused),
             Self::Dm(page) => page.draw(frame, area, model, now, focused),
             Self::Search(page) => page.draw(frame, area, model, now, focused),
@@ -125,7 +127,7 @@ impl Page {
             Self::Ant(page) => page.prompt().map(Cow::Borrowed),
             Self::Credentials(page) => page.prompt().map(Cow::Borrowed),
             Self::Held(page) => page.prompt().map(Cow::Borrowed),
-            Self::Work(_) | Self::Thread(_) | Self::Dm(_) | Self::Search(_) => None,
+            Self::Work(_) | Self::Board(_) | Self::Thread(_) | Self::Dm(_) | Self::Search(_) => None,
         }
     }
 
@@ -147,7 +149,9 @@ impl Page {
             Self::Ant(page) => page.armed().is_some(),
             Self::Team(page) => page.armed(),
             Self::Home(_) | Self::Tree(_) | Self::Credentials(_) | Self::Held(_) => self.prompt().is_some(),
-            Self::Work(_) | Self::Channel(_) | Self::Thread(_) | Self::Dm(_) | Self::Search(_) => false,
+            Self::Work(_) | Self::Board(_) | Self::Channel(_) | Self::Thread(_) | Self::Dm(_) | Self::Search(_) => {
+                false
+            }
         }
     }
 
@@ -160,7 +164,9 @@ impl Page {
             Self::Credentials(page) => page.disarm(),
             Self::Held(page) => page.disarm(),
             Self::Team(page) => page.disarm(),
-            Self::Work(_) | Self::Channel(_) | Self::Thread(_) | Self::Dm(_) | Self::Search(_) => false,
+            Self::Work(_) | Self::Board(_) | Self::Channel(_) | Self::Thread(_) | Self::Dm(_) | Self::Search(_) => {
+                false
+            }
         }
     }
 

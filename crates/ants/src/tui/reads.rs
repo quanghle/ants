@@ -1,5 +1,6 @@
 //! What `ants chat` reads besides the live feed ([`crate::live::Feed`]), every while and on demand: which of the
-//! human's inbox messages and channel posts are read, the channels, their notify levels, the humans and the teams, and the reactions to the messages
+//! human's inbox messages and channel posts are read, the channels, their notify levels, the humans, the teams, the task
+//! boards, and the reactions to the messages
 //! shown, again at once as any of them changes; and marking a thread's messages and a channel's posts read, and
 //! reacting to a message as `ants react` does.
 
@@ -17,6 +18,7 @@ use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 
+use super::board::Boards;
 use super::model::Action;
 use crate::channel::reads::ChannelReads;
 use crate::live::maybe;
@@ -24,7 +26,7 @@ use crate::messages::inbox::{Inbox, Select};
 
 /// How often the read markers are read, for what other devices of the human marked read.
 const MARKER_EVERY: Duration = Duration::from_secs(5);
-/// How often the channels, their notify levels, the humans, the teams and the reactions are read.
+/// How often the channels, their notify levels, the humans, the teams, the task boards and the reactions are read.
 const DIRECTORY_EVERY: Duration = Duration::from_secs(10);
 
 type Directory = (Vec<ChannelEntry>, Humans);
@@ -51,6 +53,9 @@ pub enum Read {
     Directory(Result<Directory>),
     /// The team directory; none on a bus without `ants_teams`.
     Teams(Result<Option<TeamDirectory>>),
+    /// The task boards and their tasks, once read: never on a bus without them, or with credentials that may not read
+    /// them.
+    Boards(Boards),
     /// The human's notify levels of the channels.
     Levels(Levels),
     /// The thread's messages were marked read, or not.
@@ -75,6 +80,7 @@ pub struct Reads {
     marker: Option<LocalBoxFuture<'static, Result<ReadMarker>>>,
     directory: Option<LocalBoxFuture<'static, Result<Directory>>>,
     teams: Option<LocalBoxFuture<'static, Result<Option<TeamDirectory>>>>,
+    boards: Option<LocalBoxFuture<'static, Result<Boards>>>,
     /// The threads to mark read, after the one in flight.
     to_mark: VecDeque<ThreadId>,
     marking: Option<LocalBoxFuture<'static, (ThreadId, Result<()>)>>,
@@ -113,6 +119,7 @@ impl Reads {
             marker: None,
             directory: None,
             teams: None,
+            boards: None,
             to_mark: VecDeque::new(),
             marking: None,
             to_unmark: VecDeque::new(),
@@ -182,6 +189,14 @@ impl Reads {
                     self.teams = None;
                     return Read::Teams(read);
                 }
+                read = maybe(&mut self.boards) => {
+                    self.boards = None;
+                    match read {
+                        Ok(boards) => return Read::Boards(boards),
+                        // A bus without the boards, or credentials from before them: nothing to show, nothing to say.
+                        Err(e) => tracing::debug!("reading the task boards: {e:#}"),
+                    }
+                }
                 read = maybe(&mut self.levels) => {
                     self.levels = None;
                     match read {
@@ -221,8 +236,8 @@ impl Reads {
         }
     }
 
-    /// Read again, every [`DIRECTORY_EVERY`], the directory, the teams, the notify levels and the reactions not being
-    /// read.
+    /// Read again, every [`DIRECTORY_EVERY`], the directory, the teams, the task boards, the notify levels and the
+    /// reactions not being read.
     fn read_directories(&mut self) {
         if self.directory.is_none() {
             let js = self.js.clone();
@@ -232,12 +247,29 @@ impl Reads {
             let (js, domain) = (self.js.clone(), self.domain.clone());
             self.teams = Some(async move { crate::teams::read_of(&js, domain.as_ref()).await }.boxed_local());
         }
+        if self.boards.is_none() {
+            self.read_boards();
+        }
         if self.levels.is_none() {
             self.read_levels();
         }
         if self.reactions.is_none() {
             self.read_reactions();
         }
+    }
+
+    /// Read the task boards and their tasks now, as `ants board show` reads them: by direct gets, as a human's
+    /// credentials may, since they hold no consumer on the task buckets.
+    pub fn read_boards(&mut self) {
+        let (js, domain) = (self.js.clone(), self.domain.clone());
+        self.boards = Some(
+            async move {
+                let stores = ants_daemon::tasks::Stores::open(&js, domain.as_ref()).await?;
+                let (boards, read) = crate::tasks::read_all(&stores).await?;
+                Ok(Boards { boards, set: read.set })
+            }
+            .boxed_local(),
+        );
     }
 
     fn read_marker(&mut self) {
@@ -320,6 +352,7 @@ impl Reads {
         self.channel_marker = None;
         self.directory = None;
         self.teams = None;
+        self.boards = None;
         self.levels = None;
         self.reactions = None;
     }

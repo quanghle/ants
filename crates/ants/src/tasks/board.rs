@@ -177,26 +177,36 @@ impl BoardView {
 
     /// The view as text at `now`.
     pub fn text(&self, now: DateTime<Utc>) -> String {
+        self.lines(now).into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The view at `now` as the lines of [`Self::text`], each with the task it names first, if any: a member's task in
+    /// hand, a row of the triage, of the unassigned ready tasks or of the stalled ones.
+    pub fn lines(&self, now: DateTime<Utc>) -> Vec<(Option<TaskId>, String)> {
         let board = &self.board;
         let lead = self.lead.as_ref().map_or_else(|| "no lead".to_owned(), |l| format!("lead {l}"));
         let mut lines = vec![
-            format!("board {}: {}", board.prefix, board.title),
-            format!("  team {} ({lead}); owner {}", board.team, board.owner),
+            (None, format!("board {}: {}", board.prefix, board.title)),
+            (None, format!("  team {} ({lead}); owner {}", board.team, board.owner)),
         ];
         if let Some(description) = &board.description {
-            lines.push(format!("  description:{}", crate::text::after_colon(description)));
+            lines.push((None, format!("  description:{}", crate::text::after_colon(description))));
         }
         if let Some(pause) = &board.paused {
-            lines.push(format!(
-                "  paused by {} for {}: no new attempt starts, the live ones go on; `ants board resume {}` resumes it",
-                pause.by,
-                short(since(pause.at, now)),
-                board.prefix
+            lines.push((
+                None,
+                format!(
+                    "  paused by {} for {}: no new attempt starts, the live ones go on; `ants board resume {}` resumes \
+                     it",
+                    pause.by,
+                    short(since(pause.at, now)),
+                    board.prefix
+                ),
             ));
         }
-        lines.push("members:".to_owned());
+        lines.push((None, "members:".to_owned()));
         if self.members.is_empty() {
-            lines.push(format!("  none: team {} holds no ant", board.team));
+            lines.push((None, format!("  none: team {} holds no ant", board.team)));
         }
         for member in &self.members {
             let mut name = member.ant.to_string();
@@ -215,40 +225,56 @@ impl BoardView {
                 ),
             };
             if member.in_hand.is_empty() {
-                lines.push(format!("  {name}: idle{ready}"));
+                lines.push((member.ready.first().cloned(), format!("  {name}: idle{ready}")));
                 continue;
             }
             for (i, hand) in member.in_hand.iter().enumerate() {
                 let what = in_hand_text(hand, now);
                 let ready = if i == 0 { ready.as_str() } else { "" };
-                lines.push(format!("  {name}: {what}{ready}"));
+                lines.push((Some(hand.task.clone()), format!("  {name}: {what}{ready}")));
             }
         }
-        let list = |lines: &mut Vec<String>, label: &str, briefs: &[TaskBrief], stalled: bool| {
-            if briefs.is_empty() {
-                lines.push(format!("{label}: none"));
-                return;
-            }
-            lines.push(format!("{label}:"));
-            let rows: Vec<Vec<String>> = briefs.iter().map(|b| brief_row(b, stalled, now)).collect();
-            lines.extend(columns(&rows).lines().map(|l| format!("  {l}")));
+        let rows = |lines: &mut Vec<(Option<TaskId>, String)>, ids: Vec<&TaskId>, rows: Vec<Vec<String>>| {
+            let text = columns(&rows);
+            lines.extend(ids.into_iter().zip(text.lines()).map(|(id, l)| (Some(id.clone()), format!("  {l}"))));
         };
         if self.triage.is_empty() {
-            lines.push("triage: none".to_owned());
+            lines.push((None, "triage: none".to_owned()));
         } else {
-            lines.push("triage (of untrusted origin: the lead accepts or assigns each):".to_owned());
-            let rows: Vec<Vec<String>> = self.triage.iter().map(|b| triage_row(b, now)).collect();
-            lines.extend(columns(&rows).lines().map(|l| format!("  {l}")));
+            lines.push((None, "triage (of untrusted origin: the lead accepts or assigns each):".to_owned()));
+            let ids = self.triage.iter().map(|b| &b.task).collect();
+            rows(&mut lines, ids, self.triage.iter().map(|b| triage_row(b, now)).collect());
         }
-        list(&mut lines, "unassigned ready", &self.unassigned, false);
-        list(&mut lines, "stalled", &self.stalled, true);
+        for (label, briefs, stalled) in
+            [("unassigned ready", &self.unassigned, false), ("stalled", &self.stalled, true)]
+        {
+            if briefs.is_empty() {
+                lines.push((None, format!("{label}: none")));
+                continue;
+            }
+            lines.push((None, format!("{label}:")));
+            let ids = briefs.iter().map(|b| &b.task).collect();
+            rows(&mut lines, ids, briefs.iter().map(|b| brief_row(b, stalled, now)).collect());
+        }
         let idle = if self.idle.is_empty() {
             "none".to_owned()
         } else {
             self.idle.iter().map(UserId::as_str).collect::<Vec<_>>().join(", ")
         };
-        lines.push(format!("idle members: {idle}"));
-        lines.join("\n")
+        lines.push((None, format!("idle members: {idle}")));
+        lines
+    }
+
+    /// How many of the board's ready tasks the idle members of its team could take: those nobody holds and those
+    /// assigned to an ant, not started.
+    pub fn ready(&self) -> usize {
+        self.unassigned.len() + self.members.iter().map(|m| m.ready.len()).sum::<usize>()
+    }
+
+    /// Whether the board runs empty: fewer ready tasks than idle members, as the owner's notice tells it
+    /// ([`ants_proto::NoticeKind::BoardEmpty`]).
+    pub fn running_empty(&self) -> bool {
+        self.ready() < self.idle.len()
     }
 }
 

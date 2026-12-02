@@ -151,7 +151,7 @@ fn the_fold_keys_have_rows_in_the_table() {
 
 /// The functions taking keys for the views of the key table: their file under `tui/`, their name and the views whose
 /// rows hold their keys.
-const TAKERS: [(&str, &str, &[View]); 26] = [
+const TAKERS: [(&str, &str, &[View]); 27] = [
     ("model/keys.rs", "nav_key", &[View::Nav]),
     ("thread/find.rs", "find_key", &[View::Thread]),
     ("command/bar.rs", "key", &[View::Bar]),
@@ -166,6 +166,7 @@ const TAKERS: [(&str, &str, &[View]); 26] = [
     ("work.rs", "key", &[View::Work]),
     ("channel.rs", "key", &[View::Channel]),
     ("team.rs", "key", &[View::Team]),
+    ("board.rs", "key", &[View::Board]),
     ("thread.rs", "key", &[View::Thread]),
     ("thread/pending.rs", "waiting_key", &[View::Pending]),
     ("dm.rs", "key", &[View::Dm]),
@@ -194,6 +195,7 @@ fn source(file: &str) -> &'static str {
         "work.rs" => include_str!("../work.rs"),
         "channel.rs" => include_str!("../channel.rs"),
         "team.rs" => include_str!("../team.rs"),
+        "board.rs" => include_str!("../board.rs"),
         "thread.rs" => include_str!("../thread.rs"),
         "thread/find.rs" => include_str!("../thread/find.rs"),
         "thread/pending.rs" => include_str!("../thread/pending.rs"),

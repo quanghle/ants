@@ -16,7 +16,7 @@ use crate::connection::Nats;
 use crate::people::humans;
 use crate::tasks::{self, Who, parse_kind, parse_state, parse_time};
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskCommand {
     /// Create a task on a board, or as the next child of --parent, which then waits for it; the keeper picks its id.
     Create(Box<CreateArgs>),
@@ -122,7 +122,7 @@ pub(crate) enum TaskCommand {
 }
 
 /// Which tasks a listing shows.
-#[derive(clap::Args, Debug, Default)]
+#[derive(clap::Args, Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Filter {
     /// Only the tasks of this board.
     #[arg(long, value_name = "BOARD")]
@@ -143,7 +143,7 @@ impl Filter {
     }
 }
 
-#[derive(clap::Args, Debug)]
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CreateArgs {
     /// One line of up to 200 characters.
     title: String,

@@ -19,9 +19,14 @@ use crate::teams::parse_name;
 /// How often a board is written again while another writer changes it meanwhile.
 const TRIES: usize = 10;
 
-// TODO(ants-rb3tm.13): the board live in `ants board show --watch` and in ants chat. TODO(ants-rb3tm.16): a page
-// docs/tasks.md the help of these commands names.
-#[derive(Subcommand, Debug)]
+/// How often `ants board show --follow` reads the board again: humans' credentials get no consumer on the task
+/// buckets, so it reads rather than watches.
+const FOLLOW_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often it draws the board again on a terminal while nothing changed, for the times it shows.
+const REDRAW_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
+
+// TODO(ants-rb3tm.16): a page docs/tasks.md the help of these commands names.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BoardCommand {
     /// Create a board: the tasks of one project, under PREFIX, belonging to a team whose lead triages it, with a human
     /// owner. Fails when a board holds the prefix.
@@ -97,14 +102,21 @@ pub(crate) enum BoardCommand {
     Show {
         /// The board's prefix.
         prefix: BoardPrefix,
-        /// One JSON object: the board, its team's `lead`, `members` with the tasks `in_hand`, `unassigned`, `stalled`
-        /// and `idle`.
+        /// One JSON object: the board, its team's `lead`, `members` with the tasks `in_hand`, `triage`,
+        /// `unassigned`, `stalled` and `idle`.
         #[arg(long)]
         json: bool,
+        /// Follow the board until Ctrl-C, read again every 5 s: on a terminal, drawn again in place as it changes and
+        /// every minute; otherwise, and with --json, printed again each time it changes.
+        #[arg(long, short)]
+        follow: bool,
     },
 }
 
 pub(crate) async fn run(nats: &Nats<'_>, command: BoardCommand) -> Result<()> {
+    if let BoardCommand::Show { prefix, json, follow: true } = command {
+        return follow(nats, &prefix, json).await;
+    }
     for line in exec(nats, command).await? {
         println!("{line}");
     }
@@ -148,12 +160,8 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
     let now = Utc::now();
     match command {
         BoardCommand::List { json } => list(&stores, json, now).await,
-        BoardCommand::Show { prefix, json } => {
-            let Some(board) = stores.board(&prefix).await? else {
-                bail!(tasks::refusal(&TaskRefusal::NoSuchBoard { board: prefix }))
-            };
-            let (_, read) = tasks::read_all(&stores).await?;
-            let view = BoardView::of(&board, &read.set, &directory(&stores).await?, now);
+        BoardCommand::Show { prefix, json, follow: _ } => {
+            let view = view(&stores, &prefix, now).await?;
             if json {
                 return Ok(vec![serde_json::to_string(&view)?]);
             }
@@ -216,6 +224,59 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
         }
         BoardCommand::Pause { prefix } => pause_or_resume(nats, &stores, prefix, true, now).await,
         BoardCommand::Resume { prefix } => pause_or_resume(nats, &stores, prefix, false, now).await,
+    }
+}
+
+/// Board `prefix` as `ants board show` prints it at `now`.
+async fn view(stores: &Stores, prefix: &BoardPrefix, now: chrono::DateTime<Utc>) -> Result<BoardView> {
+    let Some(board) = stores.board(prefix).await? else {
+        bail!(tasks::refusal(&TaskRefusal::NoSuchBoard { board: prefix.clone() }))
+    };
+    let (_, read) = tasks::read_all(stores).await?;
+    Ok(BoardView::of(&board, &read.set, &directory(stores).await?, now))
+}
+
+/// Follow board `prefix` until interrupted, read every [`FOLLOW_EVERY`]: on a terminal, drawn again in place as it
+/// changes and every [`REDRAW_EVERY`]; otherwise, or as JSON (`json`), printed again as it changes, a read that fails
+/// said on stderr and tried again.
+async fn follow(nats: &Nats<'_>, prefix: &BoardPrefix, json: bool) -> Result<()> {
+    use std::io::{IsTerminal as _, Write as _};
+
+    let (_client, js) = nats.connect("ants-cli").await?;
+    let stores = Stores::open(&js, nats.domain).await?;
+    let terminal = !json && std::io::stdout().is_terminal();
+    let mut last: Option<(BoardView, chrono::DateTime<Utc>)> = None;
+    let mut every = tokio::time::interval(FOLLOW_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let now = Utc::now();
+        let view = match view(&stores, prefix, now).await {
+            Ok(view) => view,
+            Err(e) if last.is_none() => return Err(e),
+            Err(e) => {
+                eprintln!("reading board {prefix} again: {e:#}");
+                continue;
+            }
+        };
+        let changed = last.as_ref().is_none_or(|(shown, _)| *shown != view);
+        let stale = last.as_ref().is_some_and(|(_, at)| now - *at >= REDRAW_EVERY);
+        if !changed && !(terminal && stale) {
+            continue;
+        }
+        let mut out = std::io::stdout().lock();
+        if json {
+            writeln!(out, "{}", serde_json::to_string(&view)?)?;
+        } else if terminal {
+            // Home, then clear the screen: the board drawn again in place.
+            writeln!(out, "\u{1b}[H\u{1b}[2J{}", view.text(now))?;
+        } else {
+            let at = now.with_timezone(&chrono::Local).format("%H:%M:%S");
+            let rule = if last.is_some() { "\n" } else { "" };
+            writeln!(out, "{rule}-- board {prefix} at {at}\n{}", view.text(now))?;
+        }
+        out.flush()?;
+        last = Some((view, now));
     }
 }
 

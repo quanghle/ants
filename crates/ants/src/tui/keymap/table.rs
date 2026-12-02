@@ -424,6 +424,37 @@ pub(super) const TEAM: &[Entry] = &[
     Entry::new(ENDS, "Home End", "first/last", "select the first or the last", 95, always),
 ];
 
+pub(super) const BOARD: &[Entry] = &[
+    Entry::new(UP_DOWN, "↑↓", "task", "select a task of the board", 10, always),
+    Entry::new(&[Key::Enter], "Enter", "show", "show the selected task as /task show does, in the pager", 5, always),
+    Entry::new(
+        &[Key::Char('a')],
+        "a",
+        "assign",
+        "assign the selected task: /task assign written in the command bar, its assignee to name",
+        6,
+        always,
+    ),
+    Entry::new(
+        &[Key::Char('c')],
+        "c",
+        "create",
+        "create a task on the board: /task create written in the bar",
+        7,
+        always,
+    ),
+    Entry::new(
+        &[Key::Char('p')],
+        "p",
+        "(un)pause",
+        "pause the board, or resume it: /board pause or /board resume written in the bar",
+        8,
+        always,
+    ),
+    Entry::new(PAGES, "PgUp PgDn", "page", "move the selection further", 92, always),
+    Entry::new(ENDS, "Home End", "first/last", "select the first or the last", 95, always),
+];
+
 pub(super) const DM: &[Entry] = &[
     Entry::new(UP_DOWN, "↑↓", "thread", "select a thread", 10, always),
     Entry::new(&[Key::Enter], "Enter", "open", "open the selected thread", 5, always),

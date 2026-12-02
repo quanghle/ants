@@ -257,6 +257,7 @@ impl Page {
         let mut first = vec![catchup::since_line(model, now)];
         first.extend(data.credentials.line());
         first.extend(super::held::line(data));
+        first.extend(super::board::home_line(data, now));
         let tall = u16::try_from(first.len() + 1).unwrap_or(u16::MAX);
         let [top, area] = Layout::vertical([Constraint::Length(tall), Constraint::Min(0)]).areas(inner);
         let mut first: Vec<Line> = first.into_iter().map(|l| style::clip(l, usize::from(top.width))).collect();

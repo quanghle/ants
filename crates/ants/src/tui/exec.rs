@@ -146,6 +146,10 @@ pub enum Job {
     },
     /// What `ants assistant enable|show|disable|set|clear|allow` does, never asking.
     Assistant(AssistantCommand),
+    /// What `ants task` does, its lines printed.
+    Task(crate::cmd::task::TaskCommand),
+    /// What `ants board` does, its lines printed.
+    Board(crate::cmd::board::BoardCommand),
     /// Change `team` as `ants team add|remove|set` does, refused as it refuses it.
     Team {
         team: UserId,
@@ -299,6 +303,8 @@ pub struct Done {
     pub channel: Option<ChannelId>,
     /// Whether it changed the team directory, to read back.
     pub teams: bool,
+    /// Whether it may have changed a task board or its tasks, to read back.
+    pub boards: bool,
     /// What to show in the pager: a table the CLI prints.
     pub page: Option<String>,
     /// The run of a trail planned, to start once confirmed.
@@ -426,6 +432,8 @@ impl Job {
                 Ok(Done { line: managed.line, warnings: managed.warnings, channel: Some(channel), ..Done::default() })
             }
             Self::Assistant(command) => super::assistant::run(ctx, command).await,
+            Self::Task(command) => super::board::task(ctx, command).await,
+            Self::Board(command) => super::board::board(ctx, command).await,
             Self::Team { team, change } => change_team(ctx, &team, &change).await,
             Self::TeamCreate(create) => create_team(ctx, &create).await,
             Self::TeamDelete { team } => delete_team(ctx, &team).await,

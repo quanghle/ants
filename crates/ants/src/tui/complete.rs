@@ -135,6 +135,7 @@ impl Model {
             | Page::Tree(_)
             | Page::Ant(_)
             | Page::Team(_)
+            | Page::Board(_)
             | Page::Credentials(_)
             | Page::Held(_) => None,
         };

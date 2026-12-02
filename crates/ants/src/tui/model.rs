@@ -20,8 +20,8 @@ use super::notices;
 use super::reads::{Levels, Mark};
 use super::work::{Facts, Filter};
 use super::{
-    ant, cards, catchup, channel, credentials, dm, faces, fold, held, home, images, nav, people, search, settings,
-    steps, team, thread, timeline, tree, work,
+    ant, board, cards, catchup, channel, credentials, dm, faces, fold, held, home, images, nav, people, search,
+    settings, steps, team, thread, timeline, tree, work,
 };
 use crate::live::State;
 
@@ -172,6 +172,8 @@ pub struct Data {
     pub humans: Option<Humans>,
     /// The team directory, once read; none on a bus without `ants_teams`.
     pub teams: Option<TeamDirectory>,
+    /// The task boards and their tasks; none until read, or on a bus or with credentials that do not keep them.
+    pub boards: Option<board::Boards>,
     /// The reactions to the messages watched.
     pub reactions: Reactions,
     /// The tool calls of the threads, heard live or read from their timelines.
@@ -291,6 +293,7 @@ pub enum Page {
     Work(work::Page),
     Channel(channel::Page),
     Team(team::Page),
+    Board(board::Page),
     Thread(thread::Page),
     Dm(dm::Page),
     Search(search::Page),
@@ -310,6 +313,7 @@ impl Page {
             nav::Item::Channel(channel) => Self::Channel(channel::Page::new(channel.clone())),
             nav::Item::Team(team) => Self::Team(team::Page::new(team.clone())),
             nav::Item::NewTeam => Self::Team(team::Page::creating()),
+            nav::Item::Board(prefix) => Self::Board(board::Page::new(prefix.clone())),
             nav::Item::Ant(user) => Self::Ant(ant::Page::new(user.clone())),
             nav::Item::Person(user) => Self::Dm(dm::Page::new(user.clone())),
         }
@@ -321,6 +325,7 @@ impl Page {
             Self::Work(_) => "work",
             Self::Channel(_) => "channel",
             Self::Team(_) => "team",
+            Self::Board(_) => "board",
             Self::Thread(_) => "thread",
             Self::Dm(_) => "dm",
             Self::Search(_) => "search",
@@ -429,6 +434,7 @@ impl Model {
             channels: Vec::new(),
             humans: None,
             teams: None,
+            boards: None,
             reactions: Reactions::new(),
             calls: timeline::Threads::default(),
             steps: steps::Steps::default(),
@@ -546,6 +552,7 @@ impl Model {
             | Page::Tree(_)
             | Page::Ant(_)
             | Page::Team(_)
+            | Page::Board(_)
             | Page::Credentials(_)
             | Page::Held(_) => None,
         }

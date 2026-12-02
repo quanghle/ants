@@ -10,7 +10,9 @@ use chrono::TimeDelta;
 use crate::admin::orders::{add, clone};
 use crate::channel::Manage;
 use crate::cmd::assistant::AssistantCommand;
+use crate::cmd::board::BoardCommand;
 use crate::cmd::channel::ChannelCommand;
+use crate::cmd::task::TaskCommand;
 use crate::threads::thread_meta::Marking;
 use crate::tui::exec::{AddAnt, CloneAnt};
 use crate::tui::{notify, snooze};
@@ -141,6 +143,23 @@ pub const COMMANDS: &[Row] = &[
         Needs::Nothing,
     ),
     row(
+        "task",
+        "create TITLE --board PREFIX [--priority N] [--assign WHO] | show TASK | list [--board PREFIX] | ready \
+         [--board PREFIX] | why TASK | assign TASK WHO | defer TASK WHEN | undefer TASK | close TASK --reason REASON | \
+         accept TASK | reopen TASK | history TASK",
+        "create, show, list, assign, defer, close, accept or reopen the tasks of the boards as ants task does, with \
+         its flags; more than two lines show in the pager",
+        Needs::Nothing,
+    ),
+    row(
+        "board",
+        "create PREFIX --title TITLE --team TEAM | set PREFIX [--title TITLE] [--team TEAM] | pause PREFIX | resume \
+         PREFIX | list | show PREFIX",
+        "create, change, pause, resume, list or show the task boards as ants board does, with its flags (not \
+         --follow: the board's view under Work follows it)",
+        Needs::Nothing,
+    ),
+    row(
         "dead",
         "replay [SEQ] | drop [SEQ]",
         "send a dead letter (the one selected, else the thread's latest) to its ant again, or drop it once y confirms",
@@ -238,6 +257,10 @@ pub enum Slash {
     /// Enable, show, disable, designate or withdraw the human's assistant, or sign its pre-allow rules, as `ants
     /// assistant` does.
     Assistant(AssistantCommand),
+    /// What `ants task` does.
+    Task(TaskCommand),
+    /// What `ants board` does, but following a board.
+    Board(BoardCommand),
     Dead(Dead),
     Trail(Trail),
     Quit,
@@ -394,6 +417,13 @@ fn slash(text: &str) -> Result<Slash, String> {
         }
         "channel" => channel(args).map_err(|why| why.unwrap_or_else(usage)),
         "assistant" => assistant(args).map(Slash::Assistant).map_err(|why| why.unwrap_or_else(usage)),
+        "task" => subcommand("/task", args).map(Slash::Task).map_err(|why| why.unwrap_or_else(usage)),
+        "board" => match subcommand("/board", args) {
+            Ok(BoardCommand::Show { follow: true, .. }) => {
+                Err("/board show follows no board: the board's view under Work reads it again every while".to_owned())
+            }
+            read => read.map(Slash::Board).map_err(|why| why.unwrap_or_else(usage)),
+        },
         "dead" => dead(args).map(Slash::Dead).map_err(|why| why.unwrap_or_else(usage)),
         "trail" => trail::read(args).map(Slash::Trail).map_err(|why| why.unwrap_or_else(usage)),
         "quit" => bare(Slash::Quit),
@@ -721,6 +751,13 @@ pub(super) mod tests {
             "MODEL" => "gpt-5",
             "HUMAN" => "@bob",
             "RULE..." => "'dev-a/execute:cargo test*' '*/read:/work/*'",
+            "TASK" => "sq-1rm",
+            "PREFIX" => "sq",
+            "WHO" => "dev-a",
+            "WHEN" => "2h",
+            "TEAM" => "squid",
+            "TITLE" => "'Port the button'",
+            "REASON" => "'merged in #7'",
             literal if literal.starts_with("--") || literal.chars().all(|c| c.is_ascii_lowercase()) => literal,
             other => panic!("no sample for {other}"),
         }
