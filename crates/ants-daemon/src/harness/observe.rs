@@ -1,7 +1,7 @@
 //! What a session's notifications report while a prompt runs: its reply text, tool calls, spend and progress.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use agent_client_protocol::v1::schema::{
     ContentBlock, SessionNotification, SessionUpdate, ToolCall, ToolCallId, ToolCallLocation, ToolCallUpdate,
@@ -26,6 +26,7 @@ pub(super) struct Current {
     pub(super) too_many: Arc<Notify>,
     pub(super) spend: Option<mpsc::UnboundedSender<Spend>>,
     pub(super) progress: Option<mpsc::Sender<StatusUpdate>>,
+    pub(super) first_output: Option<Arc<OnceLock<tokio::time::Instant>>>,
 }
 
 #[derive(Default)]
@@ -60,6 +61,9 @@ impl Observed {
                     let error = crate::limits::ratelimit::is_error_chunk(&t.text);
                     if !t.text.trim().is_empty() && !error {
                         current.errors_only = false;
+                        if let Some(first) = current.first_output.take() {
+                            let _ = first.set(tokio::time::Instant::now());
+                        }
                     }
                     current.text.push_str(&t.text);
                     if current.errors_only && error {

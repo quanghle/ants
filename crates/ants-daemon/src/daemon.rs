@@ -277,7 +277,7 @@ async fn serve(
     let humans = Registry::new(config.policy.human.clone()).verifying_grants(account());
     let _watching = humans.watch(js.clone(), crate::people::humans::RETRY);
     let shared = Bus { config, client: &client, js: &js, humans: &humans, providers };
-    let (services, launch) = boxed(|| services(shared, allow, &entry.machine)).await?;
+    let (services, launch) = boxed(|| services(shared, allow, &entry.machine, &metrics)).await?;
     let Services { redactor, reading, sessions_kv, lifecycle, .. } = &services;
     let stream = boxed(|| bus::open_stream(&js, &config.ant)).await?;
     let threads = Arc::new(Threads::new(js.clone(), config.ant.clone(), sessions_kv.clone()).reading(*reading));

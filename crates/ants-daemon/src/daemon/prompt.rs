@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
+use agent_client_protocol::v1::schema::StopReason;
 use ants_proto::{
     Envelope, Error as ProtoError, EscalationReason, Hold, Humans, NoReplyWhy, NoticeKind, PromptEnd, Stage, State,
     StatusUpdate, SummaryRequest, UserId,
@@ -23,6 +24,7 @@ use crate::limits::fallback::OnFallback;
 use crate::limits::files;
 use crate::limits::overflow::ContextOverflow;
 use crate::limits::ratelimit::Limited;
+use crate::monitoring::metrics::PromptOutcome;
 use crate::monitoring::status::{self, Status};
 use crate::sync::MutexExt as _;
 use crate::tasks::attempts::Event;
@@ -633,6 +635,7 @@ impl Inbox<'_> {
             spend: Some(spend_tx),
             stop: Some(stop),
             progress: Some(progress_tx),
+            first_output: Some(measured.first_output.clone()),
             history: Some(history.history()),
             attachments: Attached::new(self.js.clone(), incoming.attached(), crate::files::stored(msg)),
             steering: Some(Steering { ready: ready_tx, steers }),
@@ -724,6 +727,9 @@ impl Inbox<'_> {
             streamed.take(update);
         }
         measured.end(&streamed.calls);
+        let cancelled = cancelled_by.as_ref().filter(|_| cut_by_cancel);
+        let outcome = attempt_outcome(cancelled, reached.is_some(), &reply);
+        self.metrics.prompt_ended(outcome, measured.took, measured.time_to_first_output());
         if let (Some(lifecycle), Some(plan)) = (self.provider.lifecycle, streamed.calls.plan()) {
             lifecycle.thread_planned(thread, plan).await;
         }
@@ -838,6 +844,22 @@ fn end_of<T, U>(cancelled_by: Option<&Cancel>, limit: &Option<T>, unanswered: &O
     }
 }
 
+fn attempt_outcome(cancelled: Option<&Cancel>, capped: bool, reply: &Result<crate::harness::Reply>) -> PromptOutcome {
+    match (cancelled.map(|cancel| &cancel.why), reply) {
+        (Some(Why::Cancel | Why::CancelFor(_)), _) => PromptOutcome::Cancelled,
+        (Some(Why::Steer | Why::Restart), _) => PromptOutcome::Interrupted,
+        (_, _) if capped => PromptOutcome::Capped,
+        (_, Ok(reply)) if reply.cut.is_some() => PromptOutcome::Capped,
+        (_, Ok(reply)) => match reply.stop_reason {
+            Some(StopReason::EndTurn) => PromptOutcome::Succeeded,
+            Some(StopReason::MaxTokens | StopReason::MaxTurnRequests) => PromptOutcome::Capped,
+            Some(StopReason::Cancelled) => PromptOutcome::Interrupted,
+            _ => PromptOutcome::Failed,
+        },
+        (_, Err(_)) => PromptOutcome::Failed,
+    }
+}
+
 /// How a turn that ran to its end ended, for the attempt on its thread: cancelled by a human, cut by a steering message,
 /// cut by a limit or cap, else ended (a restart's cut included, which the turn-end rule takes as any other end).
 fn turn_end(cancelled_by: Option<&Cancel>, limit: Option<&Limit>) -> crate::tasks::attempts::TurnEnd {
@@ -862,6 +884,19 @@ fn limit_of(cut: Option<String>, reached: Option<Limit>) -> Option<Limit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_normal_unlimited_harness_end_counts_as_success() {
+        for (reason, outcome) in [
+            (StopReason::EndTurn, PromptOutcome::Succeeded),
+            (StopReason::Refusal, PromptOutcome::Failed),
+            (StopReason::MaxTokens, PromptOutcome::Capped),
+            (StopReason::Cancelled, PromptOutcome::Interrupted),
+        ] {
+            let reply = Ok(crate::harness::Reply { stop_reason: Some(reason), ..Default::default() });
+            assert_eq!(attempt_outcome(None, false, &reply), outcome);
+        }
+    }
 
     #[test]
     fn a_prompt_cut_for_a_daily_cap_escalates_a_cap_midnight_renews() {

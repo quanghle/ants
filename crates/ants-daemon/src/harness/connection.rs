@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
@@ -222,6 +222,7 @@ impl Connected<'_> {
             spend,
             mut stop,
             progress,
+            first_output,
             mut history,
             attachments,
             steering,
@@ -243,7 +244,7 @@ impl Connected<'_> {
         // Once in a new session when the prompt outgrows the context window, unless it ran in one already.
         let mut retry = rebuild.is_none();
         let ended = loop {
-            let too_many = self.observe(id, limits, spend.as_ref(), progress.as_ref());
+            let too_many = self.observe(id, limits, spend.as_ref(), progress.as_ref(), first_output.clone());
             let text = self.compose(rebuild.as_ref(), &briefed, &mut history, (from.as_deref(), &text), &lines).await;
             let content = std::iter::once(ContentBlock::Text(TextContent::new(text))).chain(images.iter().cloned());
             let request =
@@ -283,6 +284,7 @@ impl Connected<'_> {
         limits: PromptLimits,
         spend: Option<&mpsc::UnboundedSender<Spend>>,
         progress: Option<&mpsc::Sender<StatusUpdate>>,
+        first_output: Option<Arc<OnceLock<tokio::time::Instant>>>,
     ) -> Arc<Notify> {
         let too_many = Arc::new(Notify::new());
         let mut observed = self.observed.locked();
@@ -299,6 +301,7 @@ impl Connected<'_> {
             too_many: too_many.clone(),
             spend: spend.cloned(),
             progress: progress.cloned(),
+            first_output,
         });
         too_many
     }
@@ -417,7 +420,13 @@ impl Connected<'_> {
                     .flatten();
                 let _ = reply.send(match limited {
                     Some(limited) => Err(limited.into()),
-                    None => Ok(Reply { text, cut, rebuilt: false, background: left, harness: 0 }),
+                    None => Ok(Reply {
+                        text,
+                        cut,
+                        stop_reason: Some(done.stop_reason),
+                        background: left,
+                        ..Default::default()
+                    }),
                 });
             }
             Some(Err(e)) if cut.is_none() => {
@@ -428,7 +437,7 @@ impl Connected<'_> {
             // Cancelled, but the harness failed or did not end the prompt: stop it, the prompt is over.
             _ => {
                 tracing::warn!(session = %id, "{} did not end a cancelled prompt; stopping it", self.launch.harness);
-                let _ = reply.send(Ok(Reply { text, cut, rebuilt: false, background: Vec::new(), harness: 0 }));
+                let _ = reply.send(Ok(Reply { text, cut, ..Default::default() }));
                 return Ok(ControlFlow::Break(()));
             }
         }

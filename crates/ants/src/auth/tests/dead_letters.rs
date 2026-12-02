@@ -104,8 +104,8 @@ async fn messages_jetstream_stops_delivering_become_one_dead_letter() {
         std::sync::Arc::new(ants_daemon::monitoring::metrics::Backstop::new(human.clone(), h_client.clone()));
     let served = crate::serve::serve_metrics(Some("127.0.0.1:0".parse().unwrap()), backstop).await.unwrap().unwrap();
     let metrics = served.local_addr();
-    assert_eq!(scrape(metrics, "/healthz").await, (200, "ok\n".to_owned()));
-    let (_, exposition) = scrape(metrics, "/metrics").await;
+    assert_eq!(scrape(metrics, "/healthz").await.unwrap(), (200, "ok\n".to_owned()));
+    let (_, exposition) = scrape(metrics, "/metrics").await.unwrap();
     assert!(exposition.lines().any(|l| l == "ants_nats_connected{user=\"human\"} 1"), "{exposition}");
     assert!(!exposition.contains("dev-backstop"), "{exposition}");
 
@@ -165,7 +165,7 @@ async fn messages_jetstream_stops_delivering_become_one_dead_letter() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(buried.try_recv().is_err(), "one watcher reports the dead letter");
         assert_eq!(ants_daemon::monitoring::metrics::ant(&dev_a).dead_letters(), 1, "and counts it");
-        let (_, exposition) = scrape(metrics, "/metrics").await;
+        let (_, exposition) = scrape(metrics, "/metrics").await.unwrap();
         let line = "ants_dead_letters_total{ant=\"dev-backstop\"} 1";
         assert!(exposition.lines().any(|l| l == line), "{exposition}");
         let letters = dead::list(&stream).await.unwrap();
@@ -186,17 +186,6 @@ async fn messages_jetstream_stops_delivering_become_one_dead_letter() {
         () = test => {}
         _ = watchers => panic!("the watchers stopped"),
     }
-}
-
-/// The status and body of a GET of `path` on the metrics endpoint at `addr`.
-async fn scrape(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: metrics\r\n\r\n").as_bytes()).await.unwrap();
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).await.unwrap();
-    let (head, body) = answer.split_once("\r\n\r\n").unwrap_or_else(|| panic!("GET {path}: {answer:?}"));
-    (head.split(' ').nth(1).unwrap().parse().unwrap(), body.to_owned())
 }
 
 /// Stream sequence of the first copy of `envelope`.

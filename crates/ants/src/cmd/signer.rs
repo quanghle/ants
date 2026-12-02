@@ -1,5 +1,6 @@
 //! `ants signer`: sign the credentials of the ants manager ants ask for, and answer ants' reactions requests.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -27,12 +28,15 @@ pub(crate) struct SignerArgs {
     /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
     #[arg(long, env = "ANTS_AUTH_DIR")]
     pub(crate) dir: Option<PathBuf>,
+    /// Serve GET /healthz and GET /metrics (Prometheus text format) for reply feedback (default: off).
+    #[arg(long, value_name = "ADDR")]
+    pub(crate) metrics: Option<SocketAddr>,
     #[command(flatten)]
     pub(crate) upgrade: upgrade::UpgradeArgs,
 }
 
 pub(crate) async fn run(conn: &Connection<'_>, args: SignerArgs) -> Result<()> {
-    let SignerArgs { config, approval_timeout, dir, upgrade } = args;
+    let SignerArgs { config, approval_timeout, dir, metrics, upgrade } = args;
     let domain = conn.js_domain;
     let dir = team_dir(dir)?;
     let config = match config {
@@ -55,8 +59,13 @@ pub(crate) async fn run(conn: &Connection<'_>, args: SignerArgs) -> Result<()> {
         ),
         None => eprintln!("refusing registrations: {} has no [registration] table", config.display()),
     }
-    let options =
-        signer::Options { config: &config, approval_timeout, reconnect: approver::AUTO_RECONNECT, tick: signer::TICK };
+    let options = signer::Options {
+        config: &config,
+        approval_timeout,
+        reconnect: approver::AUTO_RECONNECT,
+        tick: signer::TICK,
+        metrics,
+    };
     let stop = async {
         let _ = tokio::signal::ctrl_c().await;
     };

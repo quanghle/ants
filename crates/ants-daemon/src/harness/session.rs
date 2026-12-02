@@ -1,11 +1,11 @@
 //! A live harness holding one ACP session, the prompts run through it and the one-off uses of a harness.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
-use agent_client_protocol::v1::schema::{ForkSessionRequest, InitializeRequest, SessionId};
+use agent_client_protocol::v1::schema::{ForkSessionRequest, InitializeRequest, SessionId, StopReason};
 use agent_client_protocol::{Agent, Client};
 use ants_proto::{HarnessAgent, StatusUpdate};
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -65,6 +65,8 @@ pub struct Prompt {
     /// Receives the reply text, thoughts, tool calls and plan as the harness streams them. An update that finds the
     /// channel full is dropped rather than hold up the harness.
     pub progress: Option<mpsc::Sender<StatusUpdate>>,
+    /// The first nonempty reply text that is not a harness error or retry notice, even when progress is dropped.
+    pub first_output: Option<Arc<OnceLock<tokio::time::Instant>>>,
     /// The thread's history, read only when the prompt runs in a session that lost the thread's context.
     pub history: Option<History>,
     /// The files attached to the message prompted with, read as the prompt runs: as images after the text for a
@@ -116,6 +118,7 @@ impl Prompt {
             spend: None,
             stop: None,
             progress: None,
+            first_output: None,
             history: None,
             attachments: None,
             steering: None,
@@ -135,6 +138,8 @@ pub struct Reply {
     pub text: String,
     /// Why the prompt was cancelled, if it was.
     pub cut: Option<String>,
+    /// Why the harness says the prompt stopped, when it returned a response.
+    pub stop_reason: Option<StopReason>,
     /// Whether the thread's session was rebuilt for the prompt: lost, or outgrown and started anew ([`crate::pool`]).
     pub rebuilt: bool,
     /// What the prompt's turn left running in the background as it ended ([`Background`]), read before the thread's

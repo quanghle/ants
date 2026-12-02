@@ -119,7 +119,13 @@ async fn a_prompt_that_outgrows_the_context_window_runs_again_in_a_new_session_o
                       its context rebuilt from the thread's history.\n\nHISTORY 32768\n\n[ants message]\noverflow";
     assert_eq!(
         reply,
-        Reply { text: format!("s2: {seeded}"), cut: None, rebuilt: true, background: Vec::new(), harness: 1 }
+        Reply {
+            text: format!("s2: {seeded}"),
+            stop_reason: Some(agent_client_protocol::v1::schema::StopReason::EndTurn),
+            rebuilt: true,
+            harness: 1,
+            ..Default::default()
+        }
     );
     assert_eq!(
         store.get(&thread(1)).await.unwrap().map(|s| s.session),

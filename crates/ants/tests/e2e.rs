@@ -288,8 +288,19 @@ fn exercise_daemon(custom_tools: bool) {
         "# TYPE ants_prompts_total counter",
         "ants_prompts_total{ant=\"dev-a\"} 1",
         "ants_prompts_in_flight{ant=\"dev-a\"} 0",
+        "ants_prompt_outcomes_total{ant=\"dev-a\",outcome=\"succeeded\"} 1",
+        "ants_prompt_duration_seconds_count{ant=\"dev-a\"} 1",
+        "ants_prompt_first_output_seconds_count{ant=\"dev-a\"} 1",
     ] {
         assert!(exposition.lines().any(|l| l == line), "{line} in:\n{exposition}");
+    }
+    if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+        let value =
+            |prefix| exposition.lines().find_map(|line| line.strip_prefix(prefix)).unwrap().parse::<f64>().unwrap();
+        assert!(value("ants_daemon_rss_bytes ") > 0.0);
+        assert!(value("ants_harness_rss_bytes{ant=\"dev-a\"} ") > 0.0);
+        assert!(value("ants_daemon_cpu_seconds_total ") >= 0.0);
+        assert!(value("ants_harness_cpu_seconds_total{ant=\"dev-a\"} ") >= 0.0);
     }
     assert_eq!(get(&metrics, "/nothing").0, 404);
 

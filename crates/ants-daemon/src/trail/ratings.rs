@@ -38,7 +38,9 @@ impl Ratings {
             bail!("{} rates only its own runs, not {}'s", self.ant, rating.conductor);
         }
         let key = rating.key();
-        self.kv.put(&key, serde_json::to_vec(rating)?).await.with_context(|| format!("storing rating {key}"))
+        self.kv.put(&key, serde_json::to_vec(rating)?).await.with_context(|| format!("storing rating {key}"))?;
+        crate::monitoring::metrics::ant(&self.ant).rated(rating.outcome);
+        Ok(())
     }
 
     /// The rating under `key`, if one is stored there and reads.
@@ -282,6 +284,33 @@ mod tests {
             script: script_sha256("an older script"),
             untrusted: false,
             at,
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_trail_ratings_and_replacements_count_but_refusals_do_not() {
+        use crate::monitoring::metrics::{self, Source as _};
+
+        let Some(server) = NatsServer::start() else { return };
+        let conductor: UserId = "metrics-rating".parse().unwrap();
+        let (_, js) = bus::connect(&server.url, None, None, &conductor, "test").await.unwrap();
+        js.create_stream(crate::hub::trail_ratings_config()).await.unwrap();
+        let _serving = metrics::ant(&conductor).serving();
+        let ratings = Ratings::new(&js, None, conductor.clone()).await.unwrap();
+        let mut rated = TrailRating { conductor, ..rating("deploy", RatingOutcome::Worked, Utc::now()) };
+        ratings.put(&rated).await.unwrap();
+        rated.outcome = RatingOutcome::Partly;
+        ratings.put(&rated).await.unwrap();
+        rated.outcome = RatingOutcome::Failed;
+        rated.why.clear();
+        assert!(ratings.put(&rated).await.is_err());
+
+        let mut out = metrics::Exposition::default();
+        metrics::Daemon.render(&mut out);
+        let text = out.into_string();
+        for (outcome, count) in [("worked", 1), ("partly", 1), ("failed", 0)] {
+            let line = format!("ants_trail_ratings_total{{ant=\"metrics-rating\",outcome=\"{outcome}\"}} {count}");
+            assert!(text.lines().any(|sample| sample == line), "missing {line}\n{text}");
         }
     }
 

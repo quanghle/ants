@@ -28,11 +28,14 @@
 
 use ants_daemon::bus::relayed;
 use std::collections::{BTreeSet, HashMap};
+use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ants_daemon::colony;
 use ants_daemon::config;
+use ants_daemon::monitoring::metrics;
 use ants_daemon::profile::template::{AntTemplate, Request};
 use ants_daemon::records::direct_kv::DirectKv;
 use ants_daemon::records::reactions;
@@ -55,6 +58,7 @@ use crate::node::{members, outbox};
 use crate::signing::registrar::{self, Registrar};
 
 mod asking;
+mod feedback;
 mod ordered;
 
 pub use asking::{Requester, Retired, ask, retire};
@@ -82,6 +86,8 @@ pub struct Options<'a> {
     /// How often it looks for decisions ([`TICK`]); every few ticks, it creates the buckets held in memory found
     /// missing.
     pub tick: Duration,
+    /// Serve health and human reply feedback metrics on this address, if given.
+    pub metrics: Option<SocketAddr>,
 }
 
 /// What the signer did with a request.
@@ -163,6 +169,12 @@ pub async fn serve(
     mut report: impl FnMut(&AntRequest, &Event),
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
+    let (_metrics, feedback) = if let Some(addr) = options.metrics {
+        let feedback = Arc::new(feedback::Feedback::default());
+        (Some(metrics::start(addr, feedback.clone()).await?), Some(feedback))
+    } else {
+        (None, None)
+    };
     let mut signer = Signer { url, dir, options, answered: HashMap::new(), waiting: Vec::new() };
     let mut registrar = Registrar::new(url, dir, options.config, js_domain, options.approval_timeout, registrar::print);
     let mut ordered = ordered::Ordered::default();
@@ -170,6 +182,7 @@ pub async fn serve(
     tokio::pin!(stop);
     loop {
         let approver = Approver::connect_signer(url, dir, js_domain, crate::credentials::approver::LISTEN).await?;
+        let _feedback = feedback.as_ref().map(|feedback| feedback.start(&approver));
         record_holder(&approver, js_domain, &holder).await;
         let mut requests = relayed::subscribe(&approver.client, subject::ALL_ANT_REQUESTS).await?;
         let mut logins = relayed::subscribe(&approver.client, subject::ALL_LOGIN_REQUESTS).await?;
@@ -758,7 +771,7 @@ mod tests {
     /// with what the signer did.
     async fn signing<T>(server: &Server, config: &Path, asking: impl Future<Output = T>) -> (T, Vec<(UserId, Event)>) {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let options = Options { config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: REPEAT };
+        let options = Options { config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: REPEAT, metrics: None };
         let report = move |r: &AntRequest, e: &Event| drop(tx.send((r.name.clone(), e.clone())));
         let team = server.dir().join("auth");
         let serving = Box::pin(serve(&server.url, &team, None, &options, report, pending()));
@@ -885,7 +898,8 @@ mod tests {
         };
         assert!(!put().await, "no bucket, and a page creates none");
 
-        let options = Options { config: &config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: REPEAT };
+        let options =
+            Options { config: &config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: REPEAT, metrics: None };
         let (url, team) = (server.url.clone(), server.dir().join("auth"));
         let serving = Box::pin(serve(&url, &team, None, &options, |_, _| {}, pending()));
         let check = async {

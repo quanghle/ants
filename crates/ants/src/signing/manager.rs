@@ -330,6 +330,7 @@ mod tests {
             approval_timeout: WAIT,
             reconnect: WAIT * 4,
             tick: Duration::from_millis(200),
+            metrics: None,
         };
         let team = dir.join("auth");
         let signer = Box::pin(signer::serve(&server.url, &team, None, &options, |_, _| {}, pending()));

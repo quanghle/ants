@@ -144,10 +144,17 @@ The page of the web client is built by the repo ants-web and embedded in a binar
 
 ## Monitoring
 
-`ants daemon`, `ants webhook serve`, `ants bridge serve`, `ants bridge connect`, and `ants dead watch` expose unauthenticated loopback HTTP health and Prometheus metrics when `--metrics ADDR` (`ANTS_METRICS` on daemon) or config `metrics` is set (read at startup):
+`ants daemon`, `ants webhook serve`, `ants bridge serve`, `ants bridge connect`, `ants dead watch`, and `ants signer`
+serve HTTP health and Prometheus metrics on `--metrics ADDR` (off by default). The daemon also accepts `ANTS_METRICS`
+or a top-level `metrics` config key, and the webhook server accepts a `metrics` key in its config. Addresses are read
+at startup. Use separate loopback ports for processes on the same host; the listeners have no authentication.
 
-- `GET /healthz`: `200 ok` when healthy (daemon: ≥ 1 ant served, one connected to NATS since the daemon started, and the connection of each ant served up, an ant counted from its first connection on, so an ant a reload starts or restarts leaves it at 200; webhook: all webhook and human connections up; bridge: running; dead watch: NATS connection up), else `503` with the reason: for a daemon `unhealthy: not connected to NATS: ANT, ...` naming the ants that lost their connection, `unhealthy: no ant connected to NATS yet` until the first connects, or `unhealthy: no ant served`.
+- `GET /healthz`: `200 ok` when healthy (daemon: ≥ 1 ant served, one connected to NATS since the daemon started, and the connection of each ant served up, an ant counted from its first connection on, so an ant a reload starts or restarts leaves it at 200; webhook: all webhook and human connections up; bridge: running; dead watch: NATS connection up; signer: live reaction watch with NATS connected), else `503` with the reason: for a daemon `unhealthy: not connected to NATS: ANT, ...` naming the ants that lost their connection, `unhealthy: no ant connected to NATS yet` until the first connects, or `unhealthy: no ant served`.
 - `GET /metrics`: Prometheus text format (`text/plain; version=0.0.4`).
+
+For example, start the daemon with `ants daemon --metrics 127.0.0.1:9464` and, on the hub or the machine holding the
+account key, add `--metrics 127.0.0.1:9466` to `ants signer`. Scrape `/metrics` on each port. Use one signer scrape
+target per bus for reply feedback: two signers observing the same reaction both count it.
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
@@ -157,12 +164,17 @@ The page of the web client is built by the repo ants-web and embedded in a binar
 | `ants_memory_available_bytes` | gauge | — | System memory available at the last pool check (absent until read) |
 | `ants_messages_in_hand`, `ants_prompts_in_flight` | gauge | `ant` | Messages held by daemon; active harness prompts |
 | `ants_prompts_total`, `ants_retries_total`, `ants_dead_letters_total` | counter | `ant` | Prompts started, redelivery retries, dead letters (max-deliveries backstop included in the process running it; `ants dead watch` exports these alone) |
+| `ants_prompt_outcomes_total` | counter | `ant`, `outcome` | Ended prompt attempts: `succeeded` (normal harness end, even without a posted reply), `failed` (including refusals and start failures), `cancelled` (by a human), `capped` (a daemon or provider limit cut the prompt short), `interrupted` (steering, restart, or a harness cancellation) |
+| `ants_prompt_duration_seconds`, `ants_prompt_first_output_seconds` | histogram | `ant` | Time from getting a harness slot (including a cold start) to attempt end and to first nonempty reply text, respectively |
 | `ants_spend_tokens_total`, `ants_spend_cost_total` | counter | `ant` | Reported tokens and cost ([config.md](config.md#spend-report)) |
+| `ants_daemon_cpu_seconds_total`, `ants_daemon_rss_bytes` | counter, gauge | — | Daemon user plus system CPU time and current resident memory on Linux, macOS and Windows |
+| `ants_harness_cpu_seconds_total`, `ants_harness_rss_bytes` | counter, gauge | `ant` | Observed CPU time and current sum of resident memory for the ant's direct harness processes on those platforms; excludes descendant processes |
 | `ants_held` | gauge | `ant`, `hold` | `1` while a hold keeps the ant back, else `0`, one sample per hold: `paused`, `signed_out` (the harness needs a sign-in), `limited` (rate-limited, out of quota or out of files), `failing`, `fallback` (a fallback harness answers), as `ants colony` shows them, and `capped` (its daily or pool spend cap found reached today, UTC, holding every thread; back to `0` at 00:00 UTC). Thread caps hold one thread and show in no sample |
 | `ants_tool_requests_waiting` | gauge | `ant` | Tool requests waiting for a decision (`ants tools list`) |
 | `ants_questions_waiting` | gauge | `ant` | Questions the `human()` steps of the ant's trail runs asked, waiting for an answer. A question of `ask_human` waits on nothing: its answer comes as a message |
 | `ants_trail_runs` | gauge | `ant`, `state` | Trail runs the ant conducts, by `state`: `running`, `waiting` (only on humans) or `stopped` |
 | `ants_trail_runs_ended_total` | counter | `ant`, `state` | Trail runs ended `done` or `failed` since the daemon started |
+| `ants_trail_ratings_total` | counter | `ant`, `outcome` | Trail rating writes accepted from a conductor: `worked`, `partly`, `failed`; a replacement is a new write |
 | `ants_provider_wakes_total` | counter | `ant` | Messages provider wake requests sent the ant ([wake requests](architecture.md#wake-requests)) |
 | `ants_schedule_firings_total` | counter | `schedule`, `outcome` | Firings of the `[[schedule]]` entries `ants daemon` serves: `sent` (the hub took it), `skipped` (missed by more than its grace, or not taken in time). A firing another daemon sent first counts in neither |
 | `ants_jetstream_bytes`, `ants_jetstream_limit_bytes` | gauge | `domain`, `store` | Account JetStream storage used and limit ([architecture.md](architecture.md#jetstream-storage)) |
@@ -171,6 +183,20 @@ The page of the web client is built by the repo ants-web and embedded in a binar
 | `ants_bridge_sessions`, `ants_bridge_sessions_total` | gauge, counter | — | Open and cumulative bridge sessions |
 | `ants_bridge_failures_total` | counter | — | Upstream/session failures |
 | `ants_bridge_bytes_total` | counter | `direction` (`up`, `down`) | Bridge bytes transferred |
+| `ants_human_reply_reactions_total` | counter | `ant`, `reaction` | Signer only: registered humans adding `thumbsup` or `thumbs-up` (`thumbs-up`), or `thumbsdown` or `thumbs-down` (`thumbs-down`), to stored ant replies in inboxes or channels |
+
+Prompt success rate is the rate of `outcome="succeeded"` divided by the rate of all ended attempts, not the share of
+messages delivered or tasks judged correct. For p95 duration by ant, use
+`histogram_quantile(0.95, sum by (ant, le) (rate(ants_prompt_duration_seconds_bucket[5m])))`. First reply text is the
+observable proxy for time to first token: thoughts, tool calls, retry notices and empty text do not count, and an
+attempt with no reply text has no first-output sample. A harness that returns the whole answer at once has no
+earlier observation.
+
+Harness CPU totals retain time already measured after a process exits, but may miss work between its last sample
+and exit. RSS (the working set on Windows) includes shared pages and is not the daemon's private footprint.
+Reply feedback counts live additions, not active votes: existing reactions are not replayed, and removals do not
+decrement the counter. Only the ant and the feedback category are exported, not the reviewer, message or thread.
+Reply reactions and trail ratings are separate feedback signals, not an automated output-quality score.
 
 ## Footprint
 

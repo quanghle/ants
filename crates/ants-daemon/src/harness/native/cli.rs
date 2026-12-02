@@ -15,6 +15,7 @@ use crate::harness::launch::Reports;
 use crate::harness::mcp_sign_in::Report;
 use crate::harness::own_turn::OwnTurnReport;
 use crate::harness::{Harness, ModelSettings, Tools};
+use crate::monitoring::metrics::Processes;
 
 /// A native CLI as an ant runs it: the definition with the ant's environment and model settings.
 #[derive(Debug, Clone)]
@@ -79,6 +80,10 @@ impl Cli {
     /// Where its sessions serving a thread report the turns they start of their own, if anywhere.
     pub(super) fn own_turns(&self) -> Option<OwnTurnReport> {
         self.reports.own_turns.clone()
+    }
+
+    pub(super) fn processes(&self) -> Option<&Arc<Processes>> {
+        self.reports.processes.as_ref()
     }
 
     /// The definition's `sign_in`: the command signing the CLI in, if it names one.
@@ -180,7 +185,7 @@ impl Cli {
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
-        let started = Process::start(self.name(), &self.program, command).await?;
+        let started = Process::start(self.name(), &self.program, command, self.processes().cloned()).await?;
         started.0.watched_by(&self.runs);
         Ok(started)
     }

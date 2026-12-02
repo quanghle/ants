@@ -183,7 +183,7 @@ async fn bootstrap(server: &Server, team: &Path) -> async_nats::Client {
 
 /// Run `asking` while `ants signer` answers over `server` for the team `team` with the policy of `config`.
 async fn registering(server: &Server, team: &Path, config: &Path, asking: impl Future<Output = ()>) {
-    let options = signer::Options { config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: REPEAT };
+    let options = signer::Options { config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: REPEAT, metrics: None };
     let report = |_: &AntRequest, _: &signer::Event| {};
     let serving = Box::pin(signer::serve(&server.url, team, None, &options, report, pending()));
     let both = async {

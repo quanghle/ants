@@ -15,6 +15,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use super::Cli;
 use super::leftovers::{Leftovers, Runs};
+use crate::monitoring::metrics::{Processes, TrackedProcess};
 use crate::process::wait;
 use crate::sync::MutexExt as _;
 
@@ -105,6 +106,7 @@ pub(crate) struct Process {
     pid: Option<u32>,
     child: Option<Child>,
     stderr: Option<Stderr>,
+    _metrics: Option<TrackedProcess>,
     /// None once released.
     leftovers: Option<Leftovers>,
 }
@@ -116,9 +118,11 @@ impl Process {
         name: &str,
         program: &Path,
         command: Command,
+        metrics: Option<Arc<Processes>>,
     ) -> Result<(Self, ChildStdin, ChildStdout), Error> {
         let (name, program) = (name.to_owned(), program.to_owned());
-        let started = tokio::task::spawn_blocking(move || Self::start_here(&name, &program, command)).await;
+        let started =
+            tokio::task::spawn_blocking(move || Self::start_here(&name, &program, command, metrics.as_ref())).await;
         started.unwrap_or_else(|e| Err(super::failed(format!("starting a harness: {e}"))))
     }
 
@@ -128,6 +132,7 @@ impl Process {
         name: &str,
         program: &Path,
         mut command: Command,
+        metrics: Option<&Arc<Processes>>,
     ) -> Result<(Self, ChildStdin, ChildStdout), Error> {
         let mut leftovers = Leftovers::tag(name, &mut command);
         let mut child =
@@ -141,8 +146,10 @@ impl Process {
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(super::failed("no stdio"));
         };
+        let pid = child.id();
+        let _metrics = pid.and_then(|pid| metrics?.track(pid));
         let process =
-            Self { name: name.to_owned(), pid: child.id(), child: Some(child), stderr, leftovers: Some(leftovers) };
+            Self { name: name.to_owned(), pid, child: Some(child), stderr, _metrics, leftovers: Some(leftovers) };
         Ok((process, stdin, stdout))
     }
 

@@ -49,3 +49,22 @@ async fn a_reply_of_error_lines_reporting_a_limit_is_no_answer() {
     }
     session.close().await;
 }
+
+#[tokio::test]
+async fn measures_first_reply_text_even_when_the_progress_channel_is_full() {
+    let session = Session::start(&echoing(), None).await.unwrap();
+    let first_output = Arc::default();
+    let (progress, _unread) = tokio::sync::mpsc::channel(1);
+    let notice = "Info: Request failed due to a transient API error. Retrying...";
+    let prompt = |text| Prompt {
+        first_output: Some(Arc::clone(&first_output)),
+        progress: Some(progress.clone()),
+        ..Prompt::new(text)
+    };
+    session.run(prompt(format!("{notice}|  "))).await.unwrap();
+    assert!(first_output.get().is_none(), "retry notices and whitespace are not output");
+    let reply = session.run(prompt("Hello| there".to_owned())).await.unwrap();
+    assert_eq!(reply.text, "Hello there");
+    assert!(first_output.get().is_some(), "output is measured without delivery of progress updates");
+    session.close().await;
+}

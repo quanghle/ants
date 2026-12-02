@@ -12,10 +12,10 @@ use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use ants_proto::UserId;
+use ants_proto::{RatingOutcome, UserId};
 use anyhow::{Context as _, Result};
 use http_body_util::Full;
 use hyper::body::Bytes;
@@ -28,6 +28,12 @@ use tokio::task::JoinHandle;
 use crate::colony::Workload;
 use crate::sync::MutexExt as _;
 use crate::trail::Trails;
+
+mod processes;
+mod prompts;
+
+pub(crate) use processes::{Processes, TrackedProcess};
+pub(crate) use prompts::Outcome as PromptOutcome;
 
 /// Content type of the Prometheus text exposition format.
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -48,6 +54,10 @@ pub trait Source: Send + Sync + 'static {
     fn unhealthy(&self) -> String {
         "not connected to NATS".to_owned()
     }
+    /// Whether this listener enables process tracking and uses the blocking pool to read process statistics.
+    fn reads_processes(&self) -> bool {
+        false
+    }
     /// Write the metrics.
     fn render(&self, out: &mut Exposition);
 }
@@ -56,6 +66,7 @@ pub trait Source: Send + Sync + 'static {
 pub enum Kind {
     Counter,
     Gauge,
+    Histogram,
 }
 
 /// Metrics in the Prometheus text exposition format (version 0.0.4): each family's `# HELP` and `# TYPE` lines,
@@ -69,6 +80,7 @@ impl Exposition {
         let kind = match kind {
             Kind::Counter => "counter",
             Kind::Gauge => "gauge",
+            Kind::Histogram => "histogram",
         };
         let help = help.replace('\\', "\\\\").replace('\n', "\\n");
         let _ = writeln!(self.0, "# HELP {name} {help}\n# TYPE {name} {kind}");
@@ -140,6 +152,7 @@ pub fn route(method: &Method, path: &str, source: &dyn Source) -> (StatusCode, &
 pub struct Listening {
     addr: SocketAddr,
     task: JoinHandle<()>,
+    _tracking: Option<processes::Tracking>,
 }
 
 impl Listening {
@@ -166,7 +179,8 @@ pub async fn start(addr: SocketAddr, source: Arc<dyn Source>) -> Result<Listenin
     let listener = TcpListener::bind(addr).await.with_context(|| format!("listening for metrics on {addr}"))?;
     let addr = listener.local_addr()?;
     tracing::info!("health on http://{addr}/healthz, metrics on http://{addr}/metrics");
-    Ok(Listening { addr, task: tokio::spawn(serve(listener, source)) })
+    let tracking = source.reads_processes().then(processes::Tracking::start);
+    Ok(Listening { addr, task: tokio::spawn(serve(listener, source)), _tracking: tracking })
 }
 
 /// Answer requests from `listener` with [`route`], one request per connection, until dropped.
@@ -185,14 +199,17 @@ pub async fn serve(listener: TcpListener, source: Arc<dyn Source>) {
         let source = source.clone();
         tokio::spawn(async move {
             let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
-                let (status, content_type, body) = route(request.method(), request.uri().path(), source.as_ref());
-                let mut response = Response::new(Full::new(Bytes::from(body)));
-                *response.status_mut() = status;
-                response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                if status == StatusCode::METHOD_NOT_ALLOWED {
-                    response.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+                let source = source.clone();
+                async move {
+                    let (status, content_type, body) = answer(request.method(), request.uri().path(), source).await;
+                    let mut response = Response::new(Full::new(Bytes::from(body)));
+                    *response.status_mut() = status;
+                    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                    if status == StatusCode::METHOD_NOT_ALLOWED {
+                        response.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+                    }
+                    Ok::<_, Infallible>(response)
                 }
-                std::future::ready(Ok::<_, Infallible>(response))
             });
             let connection = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -208,6 +225,19 @@ pub async fn serve(listener: TcpListener, source: Arc<dyn Source>) {
             drop(permit);
         });
     }
+}
+
+async fn answer(method: &Method, path: &str, source: Arc<dyn Source>) -> (StatusCode, &'static str, String) {
+    if path == "/metrics" && matches!(*method, Method::GET | Method::HEAD) && source.reads_processes() {
+        let method = method.clone();
+        return tokio::task::spawn_blocking(move || route(&method, "/metrics", source.as_ref())).await.unwrap_or_else(
+            |e| {
+                tracing::warn!(error = %e, "collecting metrics");
+                (StatusCode::SERVICE_UNAVAILABLE, "text/plain; charset=utf-8", "metrics collection failed\n".to_owned())
+            },
+        );
+    }
+    route(method, path, source.as_ref())
 }
 
 /// 1 for true, 0 for false.
@@ -276,6 +306,8 @@ pub struct Ant {
     connected_once: AtomicBool,
     prompts_in_flight: AtomicU64,
     prompts: AtomicU64,
+    ended: Mutex<prompts::Prompts>,
+    processes: OnceLock<Arc<Processes>>,
     retries: AtomicU64,
     dead_letters: AtomicU64,
     tokens: AtomicU64,
@@ -286,6 +318,8 @@ pub struct Ant {
     wakes: AtomicU64,
     /// Trail runs ended done and failed.
     runs_ended: [AtomicU64; 2],
+    /// Successfully stored trail rating submissions, by outcome.
+    ratings: [AtomicU64; 3],
     /// The trails the ant conducts, while it does ([`Ant::conducting`]).
     trails: Mutex<Option<Trails>>,
 }
@@ -375,6 +409,14 @@ impl Ant {
         Prompting(self)
     }
 
+    pub(crate) fn prompt_ended(&self, outcome: PromptOutcome, duration: Duration, first_output: Option<Duration>) {
+        self.ended.locked().record(outcome, duration, first_output);
+    }
+
+    pub(crate) fn processes(&self) -> Option<Arc<Processes>> {
+        processes::Tracking::active().then(|| self.processes.get_or_init(Arc::default).clone())
+    }
+
     /// Count a tool request waiting for a decision until the guard drops.
     pub fn asking(self: &Arc<Self>) -> Asking {
         self.tool_requests_waiting.fetch_add(1, Ordering::Relaxed);
@@ -396,6 +438,15 @@ impl Ant {
             RunState::Running | RunState::Waiting | RunState::Stopped { .. } => return,
         };
         self.runs_ended[at].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn rated(&self, outcome: RatingOutcome) {
+        let at = match outcome {
+            RatingOutcome::Worked => 0,
+            RatingOutcome::Partly => 1,
+            RatingOutcome::Failed => 2,
+        };
+        self.ratings[at].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count a message a provider's wake request sent the ant.
@@ -474,6 +525,10 @@ impl Daemon {
 }
 
 impl Source for Daemon {
+    fn reads_processes(&self) -> bool {
+        processes::SUPPORTED
+    }
+
     fn healthy(&self) -> bool {
         let serving = Self::serving();
         !serving.is_empty() && CONNECTED_ONCE.load(Ordering::Relaxed) && Self::disconnected(&serving).is_empty()
@@ -499,8 +554,11 @@ impl Source for Daemon {
                 out.sample(name, &[("ant", ant.as_str())], read(counters));
             }
         }
+        prompts::render(out, &serving);
         render_holds(out, &serving);
         render_runs(out, &serving);
+        render_ratings(out, &serving);
+        processes::render(out, &serving);
         let help = "Schedule firings `ants daemon` sent (the hub took them) or skipped (missed, or not taken in time).";
         out.family("ants_schedule_firings_total", Kind::Counter, help);
         for ((schedule, outcome), n) in FIRINGS.locked().iter() {
@@ -602,6 +660,16 @@ fn render_runs(out: &mut Exposition, serving: &[(UserId, Arc<Ant>)]) {
     for (ant, counters) in serving {
         for (state, n) in ["done", "failed"].into_iter().zip(&counters.runs_ended) {
             out.sample(ended, &[("ant", ant.as_str()), ("state", state)], n.load(Ordering::Relaxed) as f64);
+        }
+    }
+}
+
+fn render_ratings(out: &mut Exposition, serving: &[(UserId, Arc<Ant>)]) {
+    let name = "ants_trail_ratings_total";
+    out.family(name, Kind::Counter, "Trail ratings the conductor stored, including replacements.");
+    for (ant, counters) in serving {
+        for (outcome, n) in RatingOutcome::ALL.into_iter().zip(&counters.ratings) {
+            out.sample(name, &[("ant", ant.as_str()), ("outcome", outcome.as_str())], n.load(Ordering::Relaxed) as f64);
         }
     }
 }

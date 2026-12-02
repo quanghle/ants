@@ -13,9 +13,9 @@ use std::time::{Duration, SystemTime};
 
 pub use ants_proto::Reacted;
 use ants_proto::{
-    Acting, JsDomain, REACTIONS_BUCKET, REACTIONS_REPEAT, REACTIONS_WAIT, Reaction, ReactionChange, ReactionEntry,
-    ReactionsOutcome, ReactionsReply, ReactionsRequest, ReactionsResponder, UserId, Uuid, parse_reaction_key,
-    reaction_key, reactions_to, subject,
+    Acting, ChannelPost, Envelope, JsDomain, REACTIONS_BUCKET, REACTIONS_REPEAT, REACTIONS_WAIT, Reaction,
+    ReactionChange, ReactionEntry, ReactionsOutcome, ReactionsReply, ReactionsRequest, ReactionsResponder, UserId,
+    Uuid, parse_reaction_key, reaction_key, reactions_to, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::stream::{ConsumerError, ConsumerErrorKind};
@@ -198,6 +198,22 @@ impl Change {
 
 /// Every reaction added or removed from now on, while there is a bucket.
 pub async fn watch(js: &jetstream::Context) -> Result<impl Stream<Item = Change> + use<>> {
+    Ok(watch_messages(js).await?.filter_map(async |msg| Change::of(&msg)))
+}
+
+/// Valid reaction entries added from now on, excluding deletions and payloads that do not match their stored keys.
+pub async fn watch_additions(js: &jetstream::Context) -> Result<impl Stream<Item = ReactionEntry> + use<>> {
+    Ok(watch_messages(js).await?.filter_map(async |msg| {
+        let change = Change::of(&msg)?;
+        if change.removed {
+            return None;
+        }
+        let entry: ReactionEntry = serde_json::from_slice(&msg.payload).ok()?;
+        (entry.by == change.by && entry.message == change.message && entry.reaction == change.reaction).then_some(entry)
+    }))
+}
+
+async fn watch_messages(js: &jetstream::Context) -> Result<impl Stream<Item = jetstream::Message> + use<>> {
     let stream = js.get_stream_no_info(subject::kv_stream(REACTIONS_BUCKET)).await.context("naming the reactions")?;
     let consumer = stream
         .create_consumer(consumer::push::OrderedConfig {
@@ -211,7 +227,7 @@ pub async fn watch(js: &jetstream::Context) -> Result<impl Stream<Item = Change>
         .context("watching the reactions")?;
     let messages = consumer.messages().await.context("watching the reactions")?;
     Ok(messages.filter_map(async |msg| match msg {
-        Ok(msg) => Change::of(&msg),
+        Ok(msg) => Some(msg),
         Err(e) => {
             tracing::debug!(error = %e, "watching the reactions");
             None
@@ -227,15 +243,45 @@ pub async fn watch(js: &jetstream::Context) -> Result<impl Stream<Item = Change>
 /// [`DUPLICATE_WINDOW`] after it, the latest a message's copy from a leaf node's outbox may land: a copy stored once
 /// its message has gone is no proof either.
 pub async fn readable(js: &jetstream::Context, ant: &UserId, message: Uuid) -> Result<bool> {
+    Ok(first_target(js, message, |subject, _| Some(subject::readable_by(ant, subject))).await?.unwrap_or(false))
+}
+
+/// Sender of the original stored inbox or channel reply targeted by a reaction. Notices, webhooks and replies
+/// marked as sent for a human do not count. The caller determines whether the sender is an ant.
+pub async fn reply_author(js: &jetstream::Context, message: Uuid) -> Result<Option<UserId>> {
+    first_target(js, message, |subject, payload| {
+        if let Ok(reply) = serde_json::from_slice::<Envelope>(payload) {
+            return (reply.in_reply_to.is_some()
+                && reply.notice.is_none()
+                && !reply.webhook
+                && reply.on_behalf_of.is_none()
+                && reply.check_subject(subject).is_ok())
+            .then_some(reply.from);
+        }
+        let reply: ChannelPost = serde_json::from_slice(payload).ok()?;
+        (reply.in_reply_to.is_some()
+            && !reply.webhook
+            && reply.on_behalf_of.is_none()
+            && reply.check_subject(subject).is_ok())
+        .then_some(reply.from)
+    })
+    .await
+}
+
+async fn first_target<T>(
+    js: &jetstream::Context,
+    message: Uuid,
+    mut take: impl FnMut(&str, &[u8]) -> Option<T>,
+) -> Result<Option<T>> {
     let Some((secs, nanos)) = message.get_timestamp().filter(|_| message.get_version_num() == 7).map(|t| t.to_unix())
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let made = SystemTime::UNIX_EPOCH + Duration::new(secs, nanos);
     let from = made.checked_sub(CLOCK_SKEW).unwrap_or(SystemTime::UNIX_EPOCH);
     let until = made + DUPLICATE_WINDOW;
     if from > SystemTime::now() {
-        return Ok(false);
+        return Ok(None);
     }
     #[derive(Deserialize)]
     struct Id {
@@ -248,14 +294,14 @@ pub async fn readable(js: &jetstream::Context, ant: &UserId, message: Uuid) -> R
             return ControlFlow::Break(());
         }
         if serde_json::from_slice::<Id>(payload).is_ok_and(|p| p.id == message) {
-            first = Some(subject::readable_by(ant, subject));
+            first = take(subject, payload);
             return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
     })
     .await
     .context("finding the message")?;
-    Ok(first == Some(true))
+    Ok(first)
 }
 
 /// The answer to `request`, if the ant reads its message ([`readable`]): the reactions to it, or with a change, that

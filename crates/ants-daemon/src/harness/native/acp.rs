@@ -59,7 +59,8 @@ impl ConnectTo<Client> for Acp {
     /// [`crate::harness::Launch::transport`] calls this in the blocking pool.
     fn into_channel_and_future(self) -> (Channel, Option<ConnectionDriver>) {
         let Self(cli) = self;
-        let started = Process::start_here(cli.name(), cli.program(), cli.command(std::iter::empty::<&str>()));
+        let started =
+            Process::start_here(cli.name(), cli.program(), cli.command(std::iter::empty::<&str>()), cli.processes());
         let (process, stdin, stdout) = match started {
             Ok(started) => started,
             Err(error) => {
@@ -368,7 +369,7 @@ mod tests {
         let harness =
             define("acp-turn", Protocol::Acp, &format!("command = \"sh\"\nargs = [\"-c\", {script:?}]")).unwrap();
         let cli = Cli::new(&harness, &[], &ModelSettings::default());
-        let started = Process::start_here(cli.name(), cli.program(), cli.command(std::iter::empty::<&str>()));
+        let started = Process::start_here(cli.name(), cli.program(), cli.command(std::iter::empty::<&str>()), None);
         let (process, _stdin, _stdout) = started.unwrap();
         process.watched_by(cli.runs());
         let turns = Turns::new(cli.runs());

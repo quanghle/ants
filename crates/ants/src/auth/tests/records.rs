@@ -265,6 +265,87 @@ async fn humans_write_only_their_own_reactions_and_ants_change_theirs_through_an
     serving.abort();
 }
 
+#[tokio::test]
+async fn signer_metrics_count_live_human_thumbs_on_ant_replies_only() {
+    use ants_daemon::records::reactions;
+    use ants_proto::{HumanEntry, Reaction, ReactionChange, ReactionsRequest, Role};
+    use ants_test_support::{eventually_within, free_port};
+
+    let Some(server) = Server::start() else { return };
+    let (human, dev_a, dev_b) = (ants_test_support::human(), p("dev-a"), p("dev-b"));
+    let (a_client, a_js) = server.connect(&dev_a).await;
+    let (_, b_js) = server.connect(&dev_b).await;
+    let (_, h_js) = server.connect(&human).await;
+    bus::ensure_stream(&h_js).await.unwrap();
+    h_js.create_stream(ants_daemon::hub::reactions_config()).await.unwrap();
+    let humans = crate::people::humans::ensure(&h_js).await.unwrap();
+    let entry = serde_json::to_vec(&HumanEntry::new(human.clone())).unwrap();
+    humans.put(human.as_str(), entry.into()).await.unwrap();
+
+    let asked = Envelope::new(human.clone(), dev_a.clone(), "a question");
+    let answer = asked.reply(dev_a.clone(), "an answer", Role::Human).unwrap();
+    let human_reply = answer.reply(human.clone(), "a human answer", Role::Ant).unwrap();
+    let old = asked.reply(dev_a.clone(), "before metrics", Role::Human).unwrap();
+    for (js, msg) in [(&h_js, &asked), (&a_js, &answer), (&h_js, &human_reply), (&a_js, &old)] {
+        bus::publish(js, msg).await.unwrap();
+    }
+    let post = ChannelPost::new("ops".parse().unwrap(), human.clone(), "an ops question");
+    let channel_reply =
+        post.reply(dev_b.clone(), "a channel answer", &[], &ants_proto::Humans::of([human.clone()])).unwrap();
+    bus::publish_json(&b_js, channel_reply.subject(), &channel_reply, None).await.unwrap();
+    let (up, down, eyes): (Reaction, Reaction, Reaction) =
+        ("thumbsup".parse().unwrap(), "thumbs-down".parse().unwrap(), "eyes".parse().unwrap());
+    assert!(reactions::add(&h_js, None, &human, &old.id, &up).await.unwrap());
+
+    let metrics = ([127, 0, 0, 1], free_port()).into();
+    let config = server.dir().join("signer.toml");
+    let team = server.dir().join("auth");
+    std::fs::write(&config, "").unwrap();
+    let options = crate::signing::signer::Options {
+        config: &config,
+        approval_timeout: WAIT,
+        reconnect: WAIT * 6,
+        tick: WAIT,
+        metrics: Some(metrics),
+    };
+    let serving = crate::signing::signer::serve(&server.url, &team, None, &options, |_, _| {}, std::future::pending());
+    let test = async {
+        eventually_within(WAIT, "the signer reaction watch bound and healthy", async || {
+            scrape(metrics, "/healthz").await.is_ok_and(|(status, _)| status == 200)
+        })
+        .await;
+        let change = ReactionsRequest::change(dev_a.clone(), answer.id, ReactionChange::new(down.clone(), false));
+        assert!(matches!(
+            reactions::request(&a_client, &change).await.unwrap(),
+            Some(ants_proto::ReactionsOutcome::Applied { changed: true })
+        ));
+        assert!(reactions::add(&h_js, None, &human, &human_reply.id, &up).await.unwrap());
+        assert!(reactions::add(&h_js, None, &human, &answer.id, &eyes).await.unwrap());
+        assert!(reactions::add(&h_js, None, &human, &answer.id, &up).await.unwrap());
+        assert!(!reactions::add(&h_js, None, &human, &answer.id, &up).await.unwrap());
+        assert!(reactions::remove(&h_js, None, &human, &answer.id, &up).await.unwrap());
+        assert!(reactions::add(&h_js, None, &human, &channel_reply.id, &down).await.unwrap());
+
+        let expected = [
+            "ants_human_reply_reactions_total{ant=\"dev-a\",reaction=\"thumbs-up\"} 1",
+            "ants_human_reply_reactions_total{ant=\"dev-a\",reaction=\"thumbs-down\"} 0",
+            "ants_human_reply_reactions_total{ant=\"dev-b\",reaction=\"thumbs-up\"} 0",
+            "ants_human_reply_reactions_total{ant=\"dev-b\",reaction=\"thumbs-down\"} 1",
+        ];
+        eventually_within(WAIT, "the last reaction counted", async || {
+            scrape(metrics, "/metrics").await.unwrap().1.lines().any(|line| line == expected[3])
+        })
+        .await;
+        let (status, exposition) = scrape(metrics, "/metrics").await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(exposition.lines().filter(|l| l.starts_with("ants_")).collect::<Vec<_>>(), expected);
+    };
+    tokio::select! {
+        result = serving => panic!("the signer stopped: {result:?}"),
+        () = test => {}
+    }
+}
+
 /// `ants signer` reads every run's records, to check the run an ant names as a trail's source, and writes none.
 #[tokio::test]
 async fn ants_signer_reads_the_runs_ants_save_trails_from() {

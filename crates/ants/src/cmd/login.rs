@@ -338,7 +338,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use ants_daemon::secrets::keystore::Memory;
-    use ants_proto::AntRequest;
     use tokio::time::timeout;
 
     use super::*;
@@ -446,16 +445,14 @@ mod tests {
             repeat: REPEAT,
         };
 
-        let options =
-            signer::Options { config: &signer_config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: REPEAT };
-        let serving = Box::pin(signer::serve(
-            &server.url,
-            &team,
-            None,
-            &options,
-            |_: &AntRequest, _: &signer::Event| {},
-            pending(),
-        ));
+        let options = signer::Options {
+            config: &signer_config,
+            approval_timeout: WAIT,
+            reconnect: WAIT * 3,
+            tick: REPEAT,
+            metrics: None,
+        };
+        let serving = Box::pin(signer::serve(&server.url, &team, None, &options, |_, _| {}, pending()));
         let asking = Box::pin(async {
             register(&first, &store, pending()).await.unwrap();
             let text = std::fs::read_to_string(first.out).unwrap();

@@ -2,6 +2,7 @@
 //! end noted in the ant's timeline.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 use ants_proto::{CallCount, Envelope, PromptEnd, ThreadId, Timeline, TimelineEnd, TimelineEntry, Uuid};
 
@@ -21,8 +22,9 @@ pub(in crate::daemon) struct Measured {
     /// When the prompt began: when it got its thread's harness, once told so through `harnessed`.
     began: tokio::time::Instant,
     harnessed: tokio::sync::oneshot::Receiver<tokio::time::Instant>,
+    pub(super) first_output: Arc<OnceLock<tokio::time::Instant>>,
     /// How long the prompt ran, once it ended.
-    took: std::time::Duration,
+    pub(super) took: std::time::Duration,
     /// The tokens the prompt spent so far, as the harness reported them.
     pub(super) tokens: u64,
     /// The cost in US dollars the prompt spent so far, as the harness reported it.
@@ -39,7 +41,21 @@ impl Measured {
     pub(super) fn new(message: Uuid) -> (Self, tokio::sync::oneshot::Sender<tokio::time::Instant>) {
         let (tx, harnessed) = tokio::sync::oneshot::channel();
         let (began, took) = (tokio::time::Instant::now(), std::time::Duration::ZERO);
-        (Self { message, began, harnessed, took, tokens: 0, cost: 0.0, calls: BTreeMap::new(), sense_calls: 0 }, tx)
+        let first_output = Arc::default();
+        (
+            Self {
+                message,
+                began,
+                harnessed,
+                first_output,
+                took,
+                tokens: 0,
+                cost: 0.0,
+                calls: BTreeMap::new(),
+                sense_calls: 0,
+            },
+            tx,
+        )
     }
 
     /// Note that the prompt ended now, with the tool calls `calls` collected. A wait for a free harness is not the
@@ -50,6 +66,10 @@ impl Measured {
         }
         self.took = self.began.elapsed();
         (self.calls, self.sense_calls) = calls.counts();
+    }
+
+    pub(super) fn time_to_first_output(&self) -> Option<std::time::Duration> {
+        self.first_output.get()?.checked_duration_since(self.began)
     }
 }
 

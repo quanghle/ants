@@ -15,6 +15,7 @@ use super::Protocol;
 use super::mcp_sign_in::Report;
 use super::own_turn::OwnTurnReport;
 use super::{Harness, McpSignIns, ModelSettings, OwnTurns, Skills, skills};
+use crate::monitoring::metrics::Processes;
 use crate::permission::PermissionPolicy;
 
 /// Makes the transport to a fresh harness: a process, or an in-process agent in tests.
@@ -60,6 +61,7 @@ pub struct Launch {
     pub(super) mcp_sign_ins: Option<McpSignIns>,
     /// Where the turns of their own the thread's sessions start go.
     pub(super) own_turns: Option<OwnTurns>,
+    processes: Option<Arc<Processes>>,
     pub(super) instructions: String,
     /// The environment the harness process gets over the daemon's, to find its executable; None for an in-process
     /// agent.
@@ -89,6 +91,7 @@ impl Launch {
             mcp: None,
             mcp_sign_ins: None,
             own_turns: None,
+            processes: None,
             instructions: String::new(),
             process_env,
             skills: None,
@@ -162,6 +165,13 @@ impl Launch {
         Self { own_turns: Some(own_turns), ..self }.reporting()
     }
 
+    pub(crate) fn measuring(self, processes: Option<Arc<Processes>>) -> Self {
+        if processes.is_none() {
+            return self;
+        }
+        Self { processes, ..self }.reporting()
+    }
+
     /// Where the sign-ins to MCP servers and the turns of their own of the thread's sessions go, once the thread and
     /// where each goes are known: sessions of no thread, such as the probes of a harness, report none.
     fn reports(&self) -> Reports {
@@ -171,6 +181,7 @@ impl Launch {
             own_turns: thread
                 .zip(self.own_turns.clone())
                 .map(|(thread, sink)| OwnTurnReport::new(thread.clone(), sink)),
+            processes: self.processes.clone(),
         }
     }
 
@@ -258,6 +269,7 @@ impl Launch {
             mcp: None,
             mcp_sign_ins: None,
             own_turns: None,
+            processes: None,
             instructions: String::new(),
             process_env: None,
             skills: None,
@@ -338,6 +350,7 @@ pub(crate) struct Reports {
     pub(crate) sign_ins: Option<Report>,
     /// The turns of their own they start.
     pub(crate) own_turns: Option<OwnTurnReport>,
+    pub(crate) processes: Option<Arc<Processes>>,
 }
 
 /// A connector starting `harness` with the ant's `env` and `settings`, its sessions reporting to `reports`, and

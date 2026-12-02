@@ -159,8 +159,13 @@ async fn the_signer_signs_on_an_admin_s_order_for_the_machine_asking_only() {
         .unwrap();
     let config = server.dir().join("signer.toml");
     std::fs::write(&config, "").unwrap();
-    let options =
-        Options { config: &config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: Duration::from_millis(200) };
+    let options = Options {
+        config: &config,
+        approval_timeout: WAIT,
+        reconnect: WAIT * 3,
+        tick: Duration::from_millis(200),
+        metrics: None,
+    };
     let serving = serve(&server.url, &team, None, &options, |_, _| {}, std::future::pending());
 
     let checks = async {
@@ -258,8 +263,13 @@ async fn on_a_leaf_node_s_machine_the_signer_renews_the_uplink_to_carry_the_ant_
         .unwrap();
     let config = server.dir().join("signer.toml");
     std::fs::write(&config, "").unwrap();
-    let options =
-        Options { config: &config, approval_timeout: WAIT, reconnect: WAIT * 3, tick: Duration::from_millis(200) };
+    let options = Options {
+        config: &config,
+        approval_timeout: WAIT,
+        reconnect: WAIT * 3,
+        tick: Duration::from_millis(200),
+        metrics: None,
+    };
     let serving = serve(&server.url, &team, None, &options, |_, _| {}, std::future::pending());
 
     let checks = async {

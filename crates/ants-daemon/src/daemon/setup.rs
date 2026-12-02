@@ -295,7 +295,12 @@ impl Services {
 /// provider among the bus's taking tool calls naming `machine` for the machine serving the ant; with how the harnesses
 /// start, with the ant's MCP server and their tool requests going to its approver, the sign-ins to MCP servers of
 /// their sessions going to its `mcp_sign_ins` and the turns they run of their own to its `own_turns`.
-pub(super) async fn services(bus: Bus<'_>, allow: Allowlist, machine: &str) -> Result<(Services, Launch)> {
+pub(super) async fn services(
+    bus: Bus<'_>,
+    allow: Allowlist,
+    machine: &str,
+    metrics: &crate::monitoring::metrics::Ant,
+) -> Result<(Services, Launch)> {
     let Bus { config, js, humans, providers, .. } = bus;
     let redactor = std::sync::Arc::new(redactor(config.policy.redact, &config.harness));
     let colony = crate::mcp::jetstream_colony(js.clone());
@@ -351,7 +356,8 @@ pub(super) async fn services(bus: Bus<'_>, allow: Allowlist, machine: &str) -> R
     let owners = crate::records::owners::Owners::new(js.clone());
     let mut launch = launch(&config.harness, policy, &mcp)
         .with_mcp_sign_ins(mcp_sign_ins.sink())
-        .with_own_turns(own_turns.sink(config.ant.clone(), outbox.clone(), owners, attempt_events));
+        .with_own_turns(own_turns.sink(config.ant.clone(), outbox.clone(), owners, attempt_events))
+        .measuring(metrics.processes());
     if let Some(sense) = sense {
         launch = launch.with_skills(sense.skills(&config.storage.home));
     }
