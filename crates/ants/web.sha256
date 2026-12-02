@@ -3,4 +3,4 @@
 # page is built for, which has to be the binary's. `scripts/web.sh --pin` writes this line; `scripts/web.sh` puts the
 # pinned bundle in target/web, where crates/ants/build.rs takes it, and the build fails on a bundle of another digest
 # or built for another ants version.
-2be22dbdae8fb5371c73dcc130b524e6d2cf4195e242fd962a7d68f3e9d311da  ants-web 51f0dbc for ants 0.6.0
+5b9894977244574b5bb47c8b0606ba2c068dd6f4956caf9a2499caca93ee9199  ants-web 052771d for ants 0.7.0
