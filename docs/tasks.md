@@ -114,14 +114,18 @@ Each acts on the task whose attempt works on the calling thread, or on another t
 A turn ending otherwise is decided by the daemon:
 
 - **Background commands still running** (a build, a test run started in the background): the daemon parks the task on
-  them itself, a wait of kind `command`, and wakes the ant once they end.
+  them itself, a wait of kind `command`, and wakes the ant once they end. Declaring that wait with `task_wait` is
+  better: it is watched the same way, and says what the turn waits on.
 - **Nothing running:** the daemon prompts the ant once more on the thread, noting it in the task's log, so the one
   reminder outlasts a restart; a second such turn marks the task `stalled`, which the board's lead hears in its next
   digest.
 - **Cut by a turn, token or spend cap:** stalled at once (`the turn was cut: …`).
 - **Steered or cancelled:** nothing; the next turn's end decides.
 
-A turn on a task whose wait is armed needs no declaration: the task stays parked.
+A turn on a task whose wait is armed needs no declaration: the task stays parked. A wait of kind `command`, declared or
+set by the daemon, is watched from the end of the turn that left the commands running: it fires as they end, and a
+harness stopped while they run (a restart, an eviction, memory pressure) fails it (`cannot_fire`), the wake saying they
+were killed.
 
 ## Attempts
 
@@ -159,7 +163,7 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 | `task` | a task's id | 3 d | as the task closes, done or failed; `cannot_fire` for a task the log lacks or the waiting task itself |
 | `pull_request` | a GitHub (`…/pull/N`) or Forgejo (`…/pulls/N`) URL; none for the task's own | 3 d | as what blocks it changes, and as it merges or closes, through the saved trail `pr-blocked` ([ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md)) every 5 min (30 min once unchanged ten times) |
 | `ci_run` | a GitHub Actions run's URL | 2 h | as the run completes, checked with `gh run view`; any other CI is `cannot_fire` |
-| `command` | set by the daemon at a turn's end | `prompt_timeout`, else 24 h | as the commands exit, with their exit status where the harness reports it (`claude`, `codex`) |
+| `command` | a command's name, part of its command line, to wait on those of the turn's background commands it names (all when it names none); set by the daemon at a turn's end, each command with its pid | `prompt_timeout`, else 24 h, at most a day | as the commands exit, with their exit status where the harness reports it (`claude`, `codex`); at once when none runs as the turn ends; `cannot_fire` when their harness stops first |
 | `person` | an ant's or human's name | 1 d | `answered` as the person writes on the thread; `fired` as a task assigned to the person among the task's blockers or children closes |
 | `time` | none | needs one | at its deadline |
 | `review` | the head commit under review, optional | 3 d (`task`'s) | once every review of the round is closed, or one is closed failed ([Reviews](#reviews-and-rulings)) |
@@ -269,9 +273,10 @@ one running.
   head, every closed review is asked again.
 - A background command's exit status is known only where the harness reports it (Claude Code, Codex); elsewhere the
   wake says the commands ended and their output tells how.
-- A wait of kind `command` an ant declares itself with `task_wait` fires only on the harness's own turn (Claude Code,
-  Codex) or at its deadline: the pool neither watches those commands nor keeps their harness for them. The wait the
-  daemon sets at a turn's end that declared nothing is watched.
+- A wait of kind `command` waits on what the turn that declared it left running in the background as it ended, and on
+  what each later turn on the thread leaves running: not on a command started on another thread or by another
+  process. An idle harness is kept for its background commands up to the ant's `prompt_timeout` after its last prompt,
+  when set: a wait on them given a later deadline fails (`cannot_fire`) once the harness stops then.
 - A person's answer is heard only as a message on the attempt's thread; whether the person waited on exists is not
   checked, so only the deadline ends a wait on a misspelt name.
 - What the daemon keeps of waits (baselines of pull requests, the next checks, the firings asked) and the lead's last

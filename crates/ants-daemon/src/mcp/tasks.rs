@@ -145,7 +145,8 @@ struct TaskWait {
     /// board's review policy names, which the keeper creates as children of the task and assigns).
     kind: String,
     /// What it waits on: a task's id, a pull request's URL (GitHub or Forgejo), a GitHub Actions run's URL, a
-    /// command's name, a person's name, the commit under review; none for a time, or for the task's own pull request:
+    /// background command's name or part of its command line (none: every command the turn leaves running), a
+    /// person's name, the commit under review; none for a time, or for the task's own pull request:
     /// the latest linked as its result, as the daemon links the draft pull request it opens at the turn's end with
     /// `publish = "draft-pr"`. On review, a new commit asks the reviews closed again, the same commit keeps their
     /// verdicts, and none asks every closed review again.

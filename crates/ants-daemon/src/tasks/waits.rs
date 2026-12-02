@@ -10,8 +10,9 @@
 //! while they run (a restart, an eviction, the daemon gone) fails the wait (`cannot_fire`) and wakes the ant, saying
 //! so. The pool watches the commands from the moment the daemon reads them at the turn's end (`watch`), before the
 //! wait is recorded: how they end, told before the wait's record exists, is held and fires the wait once it does
-//! (`Watching::arm`), so a stop meanwhile is never taken for their end. The dispatcher leaves the fired waits of this
-//! kind to this module ([`is_watched_here`]).
+//! (`Watching::arm`), so a stop meanwhile is never taken for their end. A wait of this kind the ant declares with
+//! `task_wait` is watched the same way from the end of the turn (`declared`), on the commands its `on` names. The
+//! dispatcher leaves the fired waits of this kind to this module ([`is_watched_here`]).
 //!
 //! The waits the ant declares with `task_wait` on another task closing, on a pull request, on a person, on a CI run and
 //! on a time are watched by one loop for all of them ([`checker::Checker`]), each until its deadline, past which it fires
@@ -44,7 +45,8 @@ pub mod checker;
 const COMMAND_WAIT_MAX: TimeDelta = TimeDelta::days(1);
 
 /// How long a wait the ant declares lasts when it names no deadline, by kind: the `[waits]` table of the config file.
-/// A wait on a time names its deadline; one on background commands lasts the ant's `prompt_timeout`.
+/// A wait on a time names its deadline; one on background commands lasts the ant's `prompt_timeout`
+/// ([`Deadlines::with_command`]), as long as the pool keeps an idle harness for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Deadlines {
@@ -60,6 +62,9 @@ pub struct Deadlines {
     /// A wait on a person answering.
     #[serde(deserialize_with = "ants_proto::duration::deserialize")]
     pub person: Duration,
+    /// A wait on background commands: not of the table, but the ant's `prompt_timeout`.
+    #[serde(skip)]
+    pub command: Duration,
 }
 
 impl Default for Deadlines {
@@ -69,6 +74,7 @@ impl Default for Deadlines {
             pull_request: Duration::from_hours(72),
             ci_run: Duration::from_hours(2),
             person: Duration::from_hours(24),
+            command: super::attempts::COMMAND_WAIT,
         }
     }
 }
@@ -81,10 +87,18 @@ impl Deadlines {
             WaitKind::PullRequest => self.pull_request,
             WaitKind::CiRun => self.ci_run,
             WaitKind::Person => self.person,
-            WaitKind::Command => super::attempts::COMMAND_WAIT,
+            WaitKind::Command => self.command,
             WaitKind::Time => return None,
         };
         TimeDelta::from_std(wait).ok()
+    }
+
+    /// A wait on background commands lasting `prompt_timeout` when set, else 24 h, at most a day: as long as the
+    /// daemon's own wait on them, and the pool's keeping of their idle harness.
+    #[must_use]
+    pub fn with_command(self, prompt_timeout: Option<Duration>) -> Self {
+        let command = prompt_timeout.unwrap_or(super::attempts::COMMAND_WAIT).min(super::attempts::COMMAND_WAIT);
+        Self { command, ..self }
     }
 
     /// Refuse a table whose wait would be over at once.
@@ -156,11 +170,50 @@ impl Watching {
     }
 }
 
-/// Have the pool watch the background commands the last turn of `thread` left running: those it watches, with their
-/// watch, none when none runs or the harness is gone.
-pub(super) fn watch(attempts: &Attempts<'_>, thread: &ThreadId) -> (Vec<Background>, Watching) {
+/// What a turn left running in the background, as its end is handled.
+pub(super) enum Left {
+    /// These commands still run in the thread's live harness, which the pool watches as given.
+    Running(Vec<Background>, Watching),
+    /// None runs, or no harness of the thread is live.
+    Nothing,
+}
+
+/// Have the pool watch the background commands the last turn of `thread` left running, those `on` names (all when it
+/// names none of them).
+pub(super) fn watch(attempts: &Attempts<'_>, thread: &ThreadId, on: Option<&str>) -> Left {
     let (watching, tell) = watching(&attempts.events, thread);
-    (attempts.pool.watch_background(thread, tell), watching)
+    match attempts.pool.watch_background(thread, |left| named(on, left), tell) {
+        Some(left) if !left.is_empty() => Left::Running(left, watching),
+        // TODO(ants-rb3tm.22): a harness gone (None) is not yet told from ended work.
+        _ => Left::Nothing,
+    }
+}
+
+/// Of `background`, the commands whose command line holds `on`; all of them when `on` is none or names none.
+fn named(on: Option<&str>, background: Vec<Background>) -> Vec<Background> {
+    let Some(on) = on.map(str::trim).filter(|on| !on.is_empty()) else { return background };
+    let picked: Vec<Background> = background.iter().filter(|b| b.command.contains(on)).cloned().collect();
+    if picked.is_empty() { background } else { picked }
+}
+
+/// The turn on the thread of `held`, parked, ended: when the ant's wait is on background commands, have the pool watch
+/// those it names from now, firing it as they end or their harness stops; at once when none runs any more.
+pub(super) async fn declared(attempts: &Attempts<'_>, held: &Held) {
+    let Some(token) = armed_on_commands(held) else { return };
+    let on = held.task().wait.as_ref().and_then(|w| w.on.clone());
+    let task = &held.task().id;
+    match watch(attempts, &held.thread, on.as_deref()) {
+        Left::Running(background, watching) => {
+            // The wait is recorded already: from now on its ends are sent under its token.
+            if let Some(end) = watching.arm(token) {
+                background_ended(attempts, &held.thread, token, end).await;
+                return;
+            }
+            let watched = on_text(&background);
+            tracing::info!(%task, thread = %held.thread, watched, "watching the background commands of a declared wait");
+        }
+        Left::Nothing => background_ended(attempts, &held.thread, token, BackgroundEnd::Ended).await,
+    }
 }
 
 /// A watch of the background commands of `thread` not yet armed, and what the pool tells of their end: held until

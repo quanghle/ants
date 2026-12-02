@@ -1,14 +1,17 @@
 //! The attempts at tasks as the ant's inbox ends their turns, with a stub Claude Code: a turn ending with nothing
 //! declared on a running check parks the task on it, and the check's end, told by the CLI's own turn, wakes the ant on
 //! the attempt's thread with its exit status; a harness stopped while the check runs fails the wait and wakes the ant,
-//! saying so.
+//! saying so. A wait on the check the ant declares during the turn is watched from the turn's end the same way: the
+//! check's end seen by the pool fires it, and a harness stopped meanwhile fails it.
 
 use std::sync::Mutex;
 
-use ants_proto::{Envelope, Requester, TaskChange, TaskId, TaskOp, TaskRequest, TaskState, WaitKind, WaitOutcome};
+use ants_proto::{
+    Envelope, Requester, TaskChange, TaskId, TaskOp, TaskRequest, TaskState, WaitKind, WaitOutcome, WaitSpec,
+};
 use ants_test_support::StubCli;
 
-use super::own_turns::{backgrounding, pool};
+use super::own_turns::{backgrounding, backgrounding_as, pool};
 use super::*;
 use crate::tasks::attempts::{self, Attempts, Event, Events};
 use crate::tasks::keeper::Keeping;
@@ -77,6 +80,18 @@ impl Attempted {
         let start = TaskChange::AttemptStarted { ant: ant.clone(), thread: self.thread.clone(), machine };
         let change = TaskOp::Change { task: self.task.clone(), change: start };
         applied(self.keeping.ask(&TaskRequest::new(&Requester::Ant(ant.clone()), change)).await.unwrap());
+    }
+
+    /// Declare, as the ant under the attempt's fence, a wait on the background command `on`, as `task_wait` does.
+    async fn declare_command_wait(&self, ant: &UserId, on: &str) {
+        let fence = self.task().await.live_attempt().unwrap().fence;
+        let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+        let wait = WaitSpec { kind: WaitKind::Command, on: Some(on.to_owned()), deadline };
+        let change = TaskOp::Change { task: self.task.clone(), change: TaskChange::WaitSet { wait } };
+        let mut request = TaskRequest::new(&Requester::Ant(ant.clone()), change);
+        request.fence = Some(fence);
+        request.thread_id = Some(self.thread.clone());
+        applied(self.keeping.ask(&request).await.unwrap());
     }
 
     async fn task(&self) -> ants_proto::Task {
@@ -187,4 +202,114 @@ async fn a_harness_stopped_while_the_check_runs_fails_the_wait_and_wakes_the_ant
         () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Until file `path` exists and holds something.
+async fn until_written(path: &std::path::Path) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while std::fs::metadata(path).map_or(true, |m| m.len() == 0) {
+        assert!(tokio::time::Instant::now() < deadline, "{} was not written", path.display());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Long enough for the attempts' loop to handle the end of the turn just answered, which it does with one read of the
+/// ant's tasks: the pool then watches what the turn left running.
+const HANDLED: Duration = Duration::from_millis(500);
+
+#[tokio::test]
+async fn a_wait_declared_on_a_running_check_fires_as_the_pool_sees_the_check_end_with_no_turn_of_the_cli_s_own() {
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let dir = ants_test_support::scratch_dir("attempt-declared").canonicalize().unwrap();
+    let cli = StubCli::new(&dir, "claude");
+    let gate = dir.join("declared");
+    cli.script(None, &backgrounding_as(&dir, None, Some(&gate)));
+    let pool = pool(&bus, &cli, &dir);
+    let t1 = attempted.thread.clone();
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        attempted.start(&bus.dev).await;
+        bus.send(&t1, "Run the checks in the background.").await;
+        // During the turn, the check running: the ant declares the wait on it.
+        until_written(&dir.join("check.pid")).await;
+        attempted.declare_command_wait(&bus.dev, "scripts/check.sh").await;
+        std::fs::write(&gate, "").unwrap();
+        assert_eq!(next_envelope(&mut replies).await.text, "Started the checks.");
+        assert_eq!(attempted.task().await.state, TaskState::Waiting);
+        tokio::time::sleep(HANDLED).await;
+
+        std::fs::write(dir.join("done"), "").unwrap();
+        until_made(&dir.join("ended")).await;
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while attempted.sent.locked().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "no wake once the check ended");
+            // The eviction tick, which tells the watches of work that ended; the harness is kept, not idle long.
+            assert_eq!(pool.evict_idle(std::time::Instant::now()), 0);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let fired = attempted.until(TaskState::Active).await;
+        assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Fired);
+        let sent = attempted.until_sent(1).await;
+        assert_eq!(sent.len(), 1, "one wake: {sent:?}");
+        assert_eq!(sent[0].thread_id, t1);
+        assert!(sent[0].text.contains("reported no exit status"), "{}", sent[0].text);
+        assert!(sent[0].text.contains("scripts/check.sh"), "{}", sent[0].text);
+        ctrl_c.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_harness_stopped_while_a_declared_wait_s_check_runs_fails_the_wait_and_wakes_the_ant_saying_so() {
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let dir = ants_test_support::scratch_dir("attempt-declared-stopped").canonicalize().unwrap();
+    let cli = StubCli::new(&dir, "claude");
+    let gate = dir.join("declared");
+    cli.script(None, &backgrounding_as(&dir, Some(0), Some(&gate)));
+    let pool = pool(&bus, &cli, &dir);
+    let t1 = attempted.thread.clone();
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        attempted.start(&bus.dev).await;
+        bus.send(&t1, "Run the checks in the background.").await;
+        until_written(&dir.join("check.pid")).await;
+        attempted.declare_command_wait(&bus.dev, "scripts/check.sh").await;
+        std::fs::write(&gate, "").unwrap();
+        assert_eq!(next_envelope(&mut replies).await.text, "Started the checks.");
+        tokio::time::sleep(HANDLED).await;
+        let restarted = pool.restart();
+        assert_eq!(restarted.stopped, 1, "the idle harness stopped, its check still running");
+
+        let fired = attempted.until(TaskState::Active).await;
+        assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::CannotFire);
+        let sent = attempted.until_sent(1).await;
+        assert_eq!(sent[0].thread_id, t1);
+        assert!(sent[0].text.contains("was stopped while they ran, killing them"), "{}", sent[0].text);
+        std::fs::write(dir.join("done"), "").unwrap();
+        ctrl_c.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Until file `path` exists.
+async fn until_made(path: &std::path::Path) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !path.exists() {
+        assert!(tokio::time::Instant::now() < deadline, "{} was not made", path.display());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

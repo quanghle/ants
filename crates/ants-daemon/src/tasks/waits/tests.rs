@@ -1,7 +1,9 @@
 //! Tests of the daemon's wait on background commands: it fires on the harness's own turn with no wake, the turn being
 //! the ant's prompt; their end seen by the pool fires it and wakes the ant; a harness stopped while they run fails it
 //! and wakes the ant saying so; the end of an earlier wait's commands fires nothing; an end told by the pool before the
-//! wait is recorded is held for it, not lost or taken for another; and the dispatcher leaves such fired waits alone.
+//! wait is recorded is held for it, not lost or taken for another; and the dispatcher leaves such fired waits alone. A
+//! declared wait watches the commands its `on` names, all of them when it names none, and lasts the ant's
+//! `prompt_timeout` by default.
 
 use ants_proto::{TaskId, TaskState, WaitOutcome};
 
@@ -109,4 +111,28 @@ fn only_a_fired_wait_on_commands_is_left_to_this_module() {
     assert!(is_watched_here(&due(DueReason::WaitFired, WaitKind::Command)));
     assert!(!is_watched_here(&due(DueReason::WaitFired, WaitKind::Person)));
     assert!(!is_watched_here(&due(DueReason::Parked, WaitKind::Command)));
+}
+
+#[test]
+fn a_declared_wait_watches_the_commands_it_names_else_all_of_them() {
+    let running = |pid: i32, command: &str| Background { pid, start: 1, command: command.to_owned() };
+    let left = vec![running(7, "sh scripts/check.sh"), running(8, "cargo build --release")];
+    assert_eq!(named(Some("cargo build"), left.clone()), vec![left[1].clone()]);
+    assert_eq!(named(Some(" scripts/check.sh "), left.clone()), vec![left[0].clone()], "trimmed");
+    assert_eq!(named(Some("npm test"), left.clone()), left, "naming none of them watches all");
+    assert_eq!(named(None, left.clone()), left);
+    assert_eq!(named(Some(""), left.clone()), left);
+}
+
+#[test]
+fn a_wait_on_background_commands_lasts_the_prompt_timeout_at_most_a_day() {
+    let hours = |h| Some(TimeDelta::hours(h));
+    let defaults = Deadlines::default();
+    assert_eq!(defaults.of(WaitKind::Command), hours(24));
+    assert_eq!(
+        defaults.with_command(Some(Duration::from_mins(30))).of(WaitKind::Command),
+        Some(TimeDelta::minutes(30))
+    );
+    assert_eq!(defaults.with_command(Some(Duration::from_hours(72))).of(WaitKind::Command), hours(24));
+    assert_eq!(defaults.with_command(None).of(WaitKind::Command), hours(24));
 }

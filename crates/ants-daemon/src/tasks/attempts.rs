@@ -6,13 +6,12 @@
 //! work a wait is on ending or its harness stopping ([`Event::Background`], [`super::waits`]), and the pull request the
 //! daemon opens for the thread's branch ([`Event::Published`]), linked as the task's result.
 //!
-//! At a turn's end on a thread with a live attempt of the ant, nothing more is needed when
-//! the ant declared during the turn (`task_done`, `task_release`: no live attempt is left; `task_wait`: the task is
-//! parked). With nothing declared, the daemon records the thread's branch, then parks the task on the background
-//! commands the turn left running, as the ant ([`super::waits`]); with none running, it prompts the ant once more,
-//! naming the task, the rule and the three tools, and a second such ending marks the task stalled (choice C3 of
-//! ants-h38qy). The one more prompt is noted in the task's log under the attempt's fence ([`REMINDED`]), so it is one
-//! per attempt across restarts.
+//! At a turn's end on a thread with a live attempt of the ant, nothing more is needed when the ant declared during the
+//! turn (`task_done`, `task_release`: no live attempt is left; `task_wait`: the task is parked, a wait on background
+//! commands watched from the turn's end). With nothing declared, the daemon records the thread's branch, then parks the
+//! task on the background commands the turn left running, as the ant ([`super::waits`]); with none running, it prompts
+//! the ant once more, naming the task, the rule and the three tools, and a second such ending marks the task stalled (choice C3 of ants-h38qy). The one more prompt
+//! is noted in the task's log under the attempt's fence ([`REMINDED`]), so it is one per attempt across restarts.
 //!
 //! An attempt whose daemon or session is gone ends as lost, and the task is due again to the same ant on its thread
 //! ([`lost`]): on the daemon's start and on taking the ant over from another daemon, never one another live daemon
@@ -34,6 +33,7 @@ use tokio::sync::mpsc;
 use super::Stores;
 use super::keeper::Keeping;
 use super::note::TURN_END_RULE;
+use super::waits::Left;
 use crate::pool::{BackgroundEnd, Pool};
 use crate::provider::wake::OwnWakes;
 
@@ -165,8 +165,12 @@ impl Attempts<'_> {
     /// Apply the turn-end rule to the live attempt on `thread`, if any, the turn having ended as `end` says.
     pub(super) async fn turn_ended(&self, thread: &ThreadId, end: TurnEnd) {
         let Some(held) = self.held_on(thread).await else { return };
-        // Parked: the ant declared a wait during the turn, or the turn ran while the task waited.
+        // Parked: the ant declared a wait during the turn, or the turn ran while the task waited. A wait on background
+        // commands is watched from the turn's end, which tells what runs; a steered turn's is told by the turn going on.
         if held.due.reason == DueReason::Parked {
+            if end != TurnEnd::Steered {
+                super::waits::declared(self, &held).await;
+            }
             return;
         }
         match end {
@@ -180,15 +184,15 @@ impl Attempts<'_> {
             TurnEnd::Ended => {}
         }
         // Watched before anything else is awaited, so a stop of the harness from here on is seen as one.
-        let (background, watching) = super::waits::watch(self, thread);
+        let left = super::waits::watch(self, thread, None);
         self.record_branch(&held).await;
-        if !background.is_empty() {
-            super::waits::park(self, &held, &background, watching).await;
-        } else if reminded(&held) {
-            tracing::info!(task = %held.task().id, %thread, "a second turn ended with nothing declared; stalled");
-            self.ask(&held, TaskChange::Stalled { reason: STALLED.to_owned() }).await;
-        } else {
-            self.remind(&held).await;
+        match left {
+            Left::Running(background, watching) => super::waits::park(self, &held, &background, watching).await,
+            Left::Nothing if reminded(&held) => {
+                tracing::info!(task = %held.task().id, %thread, "a second turn ended with nothing declared; stalled");
+                self.ask(&held, TaskChange::Stalled { reason: STALLED.to_owned() }).await;
+            }
+            Left::Nothing => self.remind(&held).await,
         }
     }
 

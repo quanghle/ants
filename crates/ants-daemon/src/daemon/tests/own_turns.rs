@@ -41,6 +41,13 @@ fn result(total: f64) -> String {
 /// running until file `done` in `dir` exists, and answers `Started the checks.`; once the command ended with exit code
 /// `code`, Claude Code tells so and runs a turn of its own answering `The checks passed.`.
 pub(super) fn backgrounding(dir: &Path, code: i32) -> Vec<Vec<String>> {
+    backgrounding_as(dir, Some(code), None)
+}
+
+/// [`backgrounding`], the prompt's turn ending only once file `gate` exists when given, and the command's end told by
+/// a turn of Claude Code's own with exit code `told` when given, else not told at all.
+pub(super) fn backgrounding_as(dir: &Path, told: Option<i32>, gate: Option<&Path>) -> Vec<Vec<String>> {
+    let code = told.unwrap_or_default();
     let (done, ended, pid) = (dir.join("done"), dir.join("ended"), dir.join("check.pid"));
     let (done, ended, pid) = (done.display(), ended.display(), pid.display());
     let signed_in = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "ants-1",
@@ -53,7 +60,7 @@ pub(super) fn backgrounding(dir: &Path, code: i32) -> Vec<Vec<String>> {
     let notice = json!({ "type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": "toolu_1",
         "status": "completed", "output_file": "/tmp/b1.output",
         "summary": format!("Background command \"Run the checks\" completed (exit code {code})") });
-    let turn = vec![
+    let mut turn = vec![
         state("running"),
         init(),
         event(started),
@@ -64,18 +71,27 @@ pub(super) fn backgrounding(dir: &Path, code: i32) -> Vec<Vec<String>> {
              '{done}' ]; do sleep 0.05; done; : > '{ended}'\""
         ),
         format!("!sh while [ ! -s '{pid}' ]; do sleep 0.05; done"),
+    ];
+    if let Some(gate) = gate {
+        turn.push(format!("!sh while [ ! -f '{}' ]; do sleep 0.05; done", gate.display()));
+    }
+    turn.extend([
         event(json!({ "type": "user", "message": { "role": "user", "content": running } })),
         say("m2", "Started the checks."),
         result(0.1),
         state("idle"),
-        format!("!sh while [ ! -f '{ended}' ]; do sleep 0.05; done"),
-        event(notice),
-        state("running"),
-        init(),
-        say("m3", "The checks passed."),
-        result(0.2),
-        state("idle"),
-    ];
+    ]);
+    if told.is_some() {
+        turn.extend([
+            format!("!sh while [ ! -f '{ended}' ]; do sleep 0.05; done"),
+            event(notice),
+            state("running"),
+            init(),
+            say("m3", "The checks passed."),
+            result(0.2),
+            state("idle"),
+        ]);
+    }
     vec![vec!["2.1.332 (Claude Code)".to_owned()], vec![signed_in.to_string()], turn]
 }
 

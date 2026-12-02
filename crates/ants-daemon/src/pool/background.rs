@@ -56,21 +56,27 @@ impl Drop for Watch {
 }
 
 impl Pool {
-    /// Watch the work the last turn of the thread's live harness left running in the background, telling `tell` once
-    /// it ends or the harness stops first: the work watched, none (and no watch kept) when none runs or no harness is
-    /// live. A watch of the thread already kept is replaced, untold.
-    pub fn watch_background(&self, thread: &ThreadId, tell: BackgroundTell) -> Vec<Background> {
+    /// Watch the work the last turn of the thread's live harness left running in the background that `pick` keeps of
+    /// it, telling `tell` once that ends or the harness stops first: the work watched, empty (and no watch kept) when
+    /// none of it runs, None when no harness of the thread is live, so a harness gone is never taken for work that
+    /// ended. A watch of the thread already kept is replaced, untold.
+    pub fn watch_background(
+        &self,
+        thread: &ThreadId,
+        pick: impl FnOnce(Vec<Background>) -> Vec<Background>,
+        tell: BackgroundTell,
+    ) -> Option<Vec<Background>> {
         let mut slots = self.slots();
-        let Some(Slot::Ready(live)) = slots.get_mut(thread) else { return Vec::new() };
-        let left = live.session.background();
+        let Some(Slot::Ready(live)) = slots.get_mut(thread) else { return None };
+        let left = pick(live.session.background());
         if left.is_empty() {
-            return left;
+            return Some(left);
         }
         if let Some(mut before) = live.watch.take() {
             before.told = true;
         }
         live.watch = Some(Watch { left: left.clone(), tell, told: false });
-        left
+        Some(left)
     }
 
     /// Tell each watch whose background work ended, at the eviction tick.
