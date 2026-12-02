@@ -45,13 +45,15 @@ mod leaf;
 mod many;
 #[path = "e2e/storm.rs"]
 mod storm;
+#[path = "e2e/tasks.rs"]
+mod tasks;
 
 fn main() {
     let me = std::env::args().next().unwrap_or_default();
     if Path::new(&me).file_stem().is_some_and(|name| name == "copilot" || name == "stub-adapter") {
         return stub_harness();
     }
-    let tests: [(&str, fn()); 17] = [
+    let tests: [(&str, fn()); 18] = [
         ("ask_gets_the_reply_of_a_daemon_harness", ask_gets_the_reply_of_a_daemon_harness),
         ("a_daemon_exits_once_its_executable_was_replaced", a_daemon_exits_once_its_executable_was_replaced),
         ("custom_whoami_and_tools_reach_the_harness", custom_whoami_and_tools_reach_the_harness),
@@ -87,6 +89,7 @@ fn main() {
         ("a_full_hub_answers_once_space_returns", full::a_full_hub_answers_once_space_returns),
         ("a_channel_storm_ends_at_the_turn_budget", storm::a_channel_storm_ends_at_the_turn_budget),
         ("many_ants_in_worktrees_answer_once_and_clean_up", many::many_ants_in_worktrees_answer_once_and_clean_up),
+        ("a_loaded_task_board_closes_each_task_once", tasks::a_loaded_task_board_closes_each_task_once),
     ];
     let filters: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     for (name, test) in tests {
@@ -1244,6 +1247,11 @@ fn stub_harness() {
     ]));
     let on_new = options.clone();
     let on_set = options.clone();
+    // On a task board, each session's workdir and MCP servers, so that a prompt is worked through the task tools.
+    let tasks_dir = std::env::var_os(tasks::stub::TASKS_ENV).map(PathBuf::from);
+    let sessions = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let (on_session, on_prompt) = (sessions.clone(), sessions);
+    let opened = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let args: Vec<_> = std::env::args().collect();
     let adapter = std::env::var("ANTS_TEST_ADAPTER").is_ok().then(|| {
         let overridden = std::env::var("OVERRIDDEN").unwrap_or_default();
@@ -1265,8 +1273,16 @@ fn stub_harness() {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |_: NewSessionRequest, responder, _cx| {
-                    responder.respond(NewSessionResponse::new("stub").config_options(on_new.locked().clone()))
+                async move |new: NewSessionRequest, responder, _cx| {
+                    let id = if std::env::var_os(tasks::stub::TASKS_ENV).is_some() {
+                        let n = opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let id = format!("stub-{}-{n}", std::process::id());
+                        on_session.locked().insert(id.clone(), (new.cwd, new.mcp_servers));
+                        id
+                    } else {
+                        "stub".to_owned()
+                    };
+                    responder.respond(NewSessionResponse::new(id).config_options(on_new.locked().clone()))
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -1303,7 +1319,16 @@ fn stub_harness() {
                             _ => None,
                         })
                         .collect();
-                    let mut reply = format!("stub: {text}");
+                    let session = on_prompt.locked().get(&prompt.session_id.0.to_string()).cloned();
+                    let mut reply = match (&tasks_dir, session) {
+                        (Some(dir), Some((cwd, servers))) => {
+                            let dir = dir.clone();
+                            tokio::task::spawn_blocking(move || tasks::stub::turn(&dir, &cwd, &servers, &text))
+                                .await
+                                .unwrap()
+                        }
+                        _ => format!("stub: {text}"),
+                    };
                     if let Some(adapter) = &adapter {
                         reply.push_str(adapter);
                     }

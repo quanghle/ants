@@ -82,8 +82,8 @@ skipped checks.
   sets it when `nats-server` is on PATH.
 - `ANTS_TEST_JS_ACK_FC_V2=1` runs the test servers with nats-server 2.16's v2 ack and flow control subjects; CI and
   the script run `cargo test` both ways.
-- `ANTS_STRESS=N cargo test -p ants --test e2e -- flood reloads_under flapping storm many_ants` runs the stress tests
-  at N times their size (minutes, not run by CI or the script).
+- `ANTS_STRESS=N cargo test -p ants --test e2e -- flood reloads_under flapping storm many_ants task_board` runs the
+  stress tests at N times their size (minutes, not run by CI or the script).
 - `cargo deny --locked check` (skipped without cargo-deny). A new license goes into `deny.toml`'s allow-list only if
   permissive.
 - Dependency cooldown: `cargo update` and `cargo add` take only versions published at least 7 days ago, and a
