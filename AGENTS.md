@@ -85,9 +85,9 @@ skipped checks.
   stress tests at N times their size (minutes, not run by CI or the script).
 - `cargo deny --locked check` (skipped without cargo-deny). A new license goes into `deny.toml`'s allow-list only if
   permissive.
-- Dependency cooldown: `cargo update` and `cargo add` take only versions published at least 7 days ago, and a
+- Dependency cooldown: `cargo update` and `cargo add` take only versions published at least 24 hours ago, and a
   manifest requirement on a newer one fails to resolve: require the version `cargo add` picks or the one in
-  `Cargo.lock`. `cargo update -p CRATE` can step a locked version younger than 7 days back down; keep such a
+  `Cargo.lock`. `cargo update -p CRATE` can step a locked version younger than 24 hours back down; keep such a
   downgrade out of a commit unless intended. For a needed newer release (a security fix):
   `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p CRATE --precise VERSION`.
 
