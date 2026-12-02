@@ -163,14 +163,14 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 |---|---|---|---|
 | `task` | a task's id | 3 d | as the task closes, done or failed; `cannot_fire` for a task the log lacks or the waiting task itself |
 | `pull_request` | a GitHub (`…/pull/N`) or Forgejo (`…/pulls/N`) URL; none for the task's own | 3 d | as what blocks it changes, and as it merges or closes, through the saved trail `pr-blocked` ([ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md)) every 5 min (30 min once unchanged ten times) |
-| `ci_run` | a GitHub Actions run's URL | 2 h | as the run completes, checked with `gh run view`; any other CI is `cannot_fire` |
+| `ci_run` | a CI run's URL: GitHub Actions (`https://github.com/OWNER/REPO/actions/runs/ID`) or Forgejo Actions (`https://HOST/OWNER/REPO/actions/runs/N`) with the shipped trail | 2 h | as the run ends, with its conclusion, through the saved trail `ci-run` ([below](#ci-runs-through-the-trail-ci-run)) every 5 min (30 min once found running ten times); `cannot_fire` for a reference the trail cannot read, or with no `ci-run` saved |
 | `command` | a command's name, part of its command line, to wait on those of the turn's background commands it names (all when it names none); set by the daemon at a turn's end, each command with its pid | `prompt_timeout`, else 24 h, at most a day | as the commands exit, with their exit status where the harness reports it (`claude`, `codex`); at once when none runs as the turn ends; `cannot_fire` when their harness stops first |
 | `person` | an ant's or human's name | 1 d | `answered` as the person writes on the thread; `fired` as a task assigned to the person among the task's blockers or children closes |
 | `time` | none | needs one | at its deadline |
 | `review` | the head commit under review, optional | 3 d (`task`'s) | once every review of the round is closed, or one is closed failed ([Reviews](#reviews-and-rulings)) |
 
-Each firing wakes the ant on the attempt's thread with how the wait ended and, for a pull request or reviews, what the
-check saw, as data, not instructions. A wait's wake replaces the wake of the attempt's previous wait while that one
+Each firing wakes the ant on the attempt's thread with how the wait ended and, for a pull request, a CI run or
+reviews, what the check saw, as data, not instructions. A wait's wake replaces the wake of the attempt's previous wait while that one
 still waits in the ant's queue.
 
 **A pull request as the task's result.** With `result: true` (or no `on`, waiting on the task's latest linked pull
@@ -178,6 +178,27 @@ request), the pull request is linked to the task as its result; once merged, the
 the merge commit, with no turn, unless the acceptance asks for work after the merge (it says `after the merge`,
 `after merging`, `after merge` or `post-merge`). With `publish = "draft-pr"`, the draft pull request the daemon opens at
 a turn's end is linked so, and a `pull_request` wait with no `on` waits on it.
+
+### CI runs through the trail ci-run
+
+The daemon knows no CI host. A `ci_run` wait hands its `on`, as written, to the colony's saved trail `ci-run`, which
+the daemon runs as a [watcher](sense.md#watchers) runs a trail: its reads in the ant's workdir and environment under
+the ant's allow rules, with `{"run": on}`, plus `"token_env": "FORGEJO_TOKEN"` when that variable is set. The trail
+answers whether the run is done and its conclusion:
+
+| The trail returns | The wait |
+|---|---|
+| `{"done": false, "output": …}` | waits; the next check comes as the interval says |
+| `{"done": true, "conclusion": "failure", "output": …}` | fires; the wake carries `conclusion: failure` and the output |
+| `{"unknown": true, "output": why}` | `cannot_fire` at once, the wake carrying why |
+| an error, or another shape | nothing; checked again later, until the deadline |
+
+A daemon that runs no trails, or a colony with no trail `ci-run` saved, fails every `ci_run` wait at once
+(`cannot_fire`, saying why). The skill [ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md#a-ci-run-the-trail-ci-run)
+ships one reading GitHub Actions through `gh` and Forgejo Actions through the Forgejo API; a human saves it once for
+the colony with `ants trail save ci-run.py` and adds the allow rules for its reads (`gh run view *`, `curl` on the
+Forgejo API) to each ant's `allow`. Another host (GitLab, Buildkite) is a function added to that trail, the rules for
+its reads, and a new save under the same name; the daemon needs no change.
 
 ## Reviews and rulings
 

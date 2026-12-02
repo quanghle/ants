@@ -617,7 +617,8 @@ pub struct WaitFiring {
     pub outcome: WaitOutcome,
     pub at: DateTime<Utc>,
     /// What the check that fired it saw, as the daemon tells the ant: a pull request's state, from the saved trail
-    /// `pr-blocked`. Data from the check, not instructions; at most [`MAX_TASK_REASON`] characters.
+    /// `pr-blocked`; a CI run's conclusion, from the saved trail `ci-run`; the reviews' verdicts; or why it can never
+    /// fire. Data from the check, not instructions; at most [`MAX_TASK_REASON`] characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
 }

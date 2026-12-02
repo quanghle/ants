@@ -163,6 +163,16 @@ impl Saved {
         }
     }
 
+    /// Whether a trail is saved as `name`, the colony's or this machine's, as [`Self::script`] would find one: refused
+    /// when the colony's are unread.
+    pub(super) async fn has(&self, name: &TrailName) -> Result<bool, String> {
+        let kv = self.kv.as_ref().ok_or_else(|| UNREACHABLE.to_owned())?;
+        match kv.lookup(name.as_str()).await.map_err(|e| format!("reading the colony's saved trails: {e:#}"))? {
+            Lookup::Value(_) => Ok(true),
+            Lookup::NoValue | Lookup::NoBucket => Ok(self.local(name).await.is_some()),
+        }
+    }
+
     /// The file of this machine's trail `name`, when it has one.
     async fn local(&self, name: &TrailName) -> Option<PathBuf> {
         let path = self.dir.as_ref()?.join(format!("{name}.py"));

@@ -9,9 +9,9 @@
 //! - **On a person:** a message of the person prompting the ant on the attempt's thread fires it as answered
 //!   (`waits::prompted`); here, a task assigned to the person among the waiting task's blockers and dotted children
 //!   closed since the wait was set fires it, heard from the log as above.
-//! - **On a CI run:** a GitHub Actions run named by its URL, checked by the condition checker's `gh` probe
-//!   (`crate::conditions`) as sense checks a remote condition, every [`CI_EVERY`], [`CI_SLOWER`] after
-//!   [`CI_UNCHANGED`] checks finding it running; it can no longer fire when its reference names no such run.
+//! - **On a CI run:** the saved trail `ci-run` run as a watcher runs it, given the wait's reference, every
+//!   [`CI_EVERY`], [`CI_SLOWER`] after [`CI_UNCHANGED`] checks finding it running, firing as the run ends with its
+//!   conclusion ([`ci_run`]).
 //! - **On review:** the review tasks the keeper made of the board's policy, heard from the log as above, firing once
 //!   each answering this wait is closed, or one is closed as failed, asking for changes, with every verdict.
 //! - **On a pull request:** the saved trail `pr-blocked` run as a watcher runs it, firing as what blocks the pull
@@ -23,9 +23,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use ants_proto::{DueReason, TASKS_BUCKET, TaskChange, TaskDue, TaskId, WaitKind, WaitOutcome, WaitSpec};
+use ants_proto::{
+    DueReason, MAX_TASK_REASON, TASKS_BUCKET, TaskChange, TaskDue, TaskId, WaitKind, WaitOutcome, WaitSpec,
+};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::{self, kv};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -33,11 +36,12 @@ use futures::{FutureExt as _, StreamExt as _};
 use tokio::sync::watch;
 
 use crate::conditions;
+use crate::secrets::redact::Redactor;
+use crate::sense::TrailChecks;
 use crate::tasks::attempts::Attempts;
 
+pub mod ci_run;
 pub mod pull_request;
-
-pub use pull_request::PullRequests;
 
 /// How often a CI run waited on is checked while it runs, as sense checks a remote condition.
 pub const CI_EVERY: Duration = Duration::from_mins(5);
@@ -47,6 +51,10 @@ pub const CI_SLOWER: Duration = Duration::from_mins(30);
 pub const CI_UNCHANGED: u32 = 10;
 /// How long a firing the keeper did not take, a read or a watch that failed, waits before it is tried again.
 pub const RETRY: Duration = Duration::from_secs(60);
+/// The longest one check by a saved trail runs, as the skill's watcher runs `pr-blocked`.
+pub const TRAIL_LIMIT: Duration = Duration::from_secs(60);
+/// The variable of the ant's environment holding a token that reads a forge, passed to a trail by name when set.
+pub const TOKEN_ENV: &str = "FORGEJO_TOKEN";
 
 /// The checker of the waits of one ant's tasks, as its daemon serves it.
 pub struct Checker<'a> {
@@ -58,8 +66,22 @@ pub struct Checker<'a> {
     /// Where the checks' programs run, and their environment: the ant's workdir and `env`.
     pub workdir: &'a Path,
     pub env: &'a BTreeMap<String, String>,
-    /// What the waits on pull requests take of the daemon.
-    pub pull_requests: PullRequests<'a>,
+    /// What the waits checked by a saved trail take of the daemon.
+    pub remote: Remote<'a>,
+}
+
+/// What the waits checked by a saved trail (on a pull request, on a CI run) take of their daemon: what runs the trail,
+/// and how its reads run.
+#[derive(Clone, Default)]
+pub struct Remote<'a> {
+    /// What runs saved trails; none where the bus keeps no runs, where no such wait can fire.
+    pub(crate) trails: Option<Arc<dyn TrailChecks>>,
+    /// The ant's tool allow rules, which the trail's reads run under.
+    pub(crate) allow: &'a [String],
+    /// Whether the ant's harness runs its tools unasked: then so do the reads, but for a task of untrusted origin.
+    pub(crate) unasked: bool,
+    /// What the output hides before the task's log keeps it.
+    pub(crate) redactor: Redactor,
 }
 
 /// A wait the loop watches: its attempt's task and fence, and the wait as the queue names it.
@@ -221,8 +243,8 @@ impl Checker<'_> {
             WaitKind::Time | WaitKind::Command => Ok(Look::Waits),
             WaitKind::Task => self.on_task(wait, on, pass).await,
             WaitKind::Person => self.on_person(wait, on, pass).await,
-            WaitKind::CiRun => Ok(self.on_ci_run(wait, on, now, memory, pass).await),
-            WaitKind::PullRequest => Box::pin(self.on_pull_request(wait, now, memory, pass)).await,
+            WaitKind::CiRun => crate::sync::boxed(|| self.on_ci_run(wait, on, now, memory, pass)).await,
+            WaitKind::PullRequest => crate::sync::boxed(|| self.on_pull_request(wait, now, memory, pass)).await,
             WaitKind::Review => self.on_review(wait, pass).await,
         }
     }
@@ -284,38 +306,6 @@ impl Checker<'_> {
         Ok(Look::Waits)
     }
 
-    /// A wait on the CI run `on`, checked when its time comes.
-    async fn on_ci_run(
-        &self,
-        wait: &Watched,
-        on: &str,
-        now: DateTime<Utc>,
-        memory: &mut Memory,
-        pass: &mut Pass,
-    ) -> Look {
-        let Some((repo, run)) = github_run(on) else { return Look::Fire(WaitOutcome::CannotFire) };
-        let i = match memory.probes.iter().position(|(w, _, _)| w == wait) {
-            Some(i) => i,
-            None => {
-                memory.probes.push((wait.clone(), now, 0));
-                memory.probes.len() - 1
-            }
-        };
-        let (_, next, unchanged) = &mut memory.probes[i];
-        if *next <= now {
-            let at = conditions::Run { workdir: self.workdir, env: self.env };
-            match conditions::workflow_completed(&repo, run, at).await {
-                Ok(true) => return Look::Fire(WaitOutcome::Fired),
-                Ok(false) => *unchanged = unchanged.saturating_add(1),
-                Err(e) => tracing::debug!(task = %wait.task, run = on, error = format!("{e:#}"), "checking a CI run"),
-            }
-            let every = if *unchanged >= CI_UNCHANGED { CI_SLOWER } else { CI_EVERY };
-            *next = now + TimeDelta::from_std(every).expect("a bounded interval");
-        }
-        pass.at(*next);
-        Look::Waits
-    }
-
     /// Ask `change` of the attempt of `wait`, its firing or the task's close, as the ant under its attempt's fence, if
     /// it is still the attempt's armed wait.
     async fn fire(&self, wait: &Watched, change: TaskChange) {
@@ -343,27 +333,65 @@ impl Checker<'_> {
         let watch = log.watch_many(filters.iter().cloned()).await.context("watching the task log")?;
         Ok(watch)
     }
+
+    /// The memory of the checks of `wait` by a trail: when next, and how many found it unchanged; a new wait's first
+    /// check is due `now`.
+    fn probe<'m>(wait: &Watched, now: DateTime<Utc>, memory: &'m mut Memory) -> &'m mut (Watched, DateTime<Utc>, u32) {
+        let i = match memory.probes.iter().position(|(w, _, _)| w == wait) {
+            Some(i) => i,
+            None => {
+                memory.probes.push((wait.clone(), now, 0));
+                memory.probes.len() - 1
+            }
+        };
+        &mut memory.probes[i]
+    }
+
+    /// Run the saved trail `name` with `args` through `trails` as a watcher, within [`TRAIL_LIMIT`], its reads as the
+    /// ant's in its workdir and environment, held to its allow rules for a task of `untrusted` origin.
+    async fn trail(
+        &self,
+        trails: &dyn TrailChecks,
+        name: &str,
+        args: serde_json::Value,
+        untrusted: bool,
+        now: DateTime<Utc>,
+    ) -> Result<serde_json::Value> {
+        let context = conditions::Context {
+            workdir: self.workdir,
+            env: self.env,
+            allow: self.remote.allow,
+            unasked: self.remote.unasked && !untrusted,
+            items: None,
+            now,
+        };
+        let reads = crate::sense::Reads { context, thread: None };
+        crate::sense::check_trail(trails, name, args, TRAIL_LIMIT, &reads).await
+    }
+
+    /// Whether [`TOKEN_ENV`] is set for the trail's reads: in the ant's `env` or the daemon's environment.
+    fn token(&self) -> bool {
+        self.env.contains_key(TOKEN_ENV) || std::env::var_os(TOKEN_ENV).is_some()
+    }
 }
 
-/// The repository and run of a GitHub Actions run named by its URL, `https://github.com/OWNER/REPO/actions/runs/ID`,
-/// with or without its scheme, and whatever follows the id (`/job/N`, `/attempts/N`, a query).
-pub fn github_run(on: &str) -> Option<(String, u64)> {
-    let rest = on.trim();
-    let rest = rest.strip_prefix("https://").or_else(|| rest.strip_prefix("http://")).unwrap_or(rest);
-    let rest = rest.strip_prefix("github.com/")?;
-    let path = rest.split(['?', '#']).next()?;
-    let parts: Vec<&str> = path.split('/').collect();
-    let [owner, repo, "actions", "runs", id, ..] = parts.as_slice() else { return None };
-    let name = |part: &str| {
-        !part.is_empty()
-            && !part.starts_with('-')
-            && part.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-    };
-    if !name(owner) || !name(repo) {
-        return None;
+/// When to check again a wait checked by a trail, `unchanged` checks having found it as it was.
+fn next_check(now: DateTime<Utc>, unchanged: u32) -> DateTime<Utc> {
+    let every = if unchanged >= CI_UNCHANGED { CI_SLOWER } else { CI_EVERY };
+    now + TimeDelta::from_std(every).expect("a bounded interval")
+}
+
+/// `output` redacted and made fit for the task's log: control characters but line ends made spaces, cut to
+/// [`MAX_TASK_REASON`] characters.
+fn fit(output: &str, redactor: &Redactor) -> String {
+    let shown: String =
+        redactor.redact(output).chars().map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect();
+    if shown.chars().count() <= MAX_TASK_REASON {
+        return shown;
     }
-    let run = id.parse::<u64>().ok().filter(|run| *run > 0)?;
-    Some((format!("{owner}/{repo}"), run))
+    let mut cut: String = shown.chars().take(MAX_TASK_REASON - 1).collect();
+    cut.push('…');
+    cut
 }
 
 #[cfg(test)]

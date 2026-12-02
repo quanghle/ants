@@ -24,11 +24,18 @@ const BD_READS: [&str; 8] = ["show", "list", "ready", "blocked", "search", "coun
 pub(crate) trait TrailChecks: Send + Sync {
     /// Run the saved trail `name` with `args` as a watcher, answering its reads with `reads`: the script's result.
     fn check<'a>(&'a self, name: &'a str, args: Value, reads: &'a Reads<'a>) -> BoxFuture<'a, Result<Value, String>>;
+
+    /// Whether a trail is saved as `name`: refused when the saved trails cannot be read.
+    fn saved<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool, String>>;
 }
 
 impl TrailChecks for crate::trail::Trails {
     fn check<'a>(&'a self, name: &'a str, args: Value, reads: &'a Reads<'a>) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(self.check_watcher(name, args, move |function, args| Box::pin(reads.read(function, args))))
+    }
+
+    fn saved<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(self.is_saved(name))
     }
 }
 

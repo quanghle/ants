@@ -1,7 +1,8 @@
 //! The wait on a pull request (requirements ants-r0ilb.13 to .15): the saved trail `pr-blocked`
 //! (contrib/skills/ants-pr-watch) run as a watcher runs it, its reads in the ant's workdir under the ant's allow rules
-//! (unasked on a harness running its tools so), every [`CI_EVERY`] and [`CI_SLOWER`] after [`CI_UNCHANGED`] checks
-//! finding it unchanged, as a CI run is checked. A GitHub pull request is read through `gh`, a Forgejo one through its
+//! (unasked on a harness running its tools so), every [`CI_EVERY`](super::CI_EVERY) and
+//! [`CI_SLOWER`](super::CI_SLOWER) after [`CI_UNCHANGED`](super::CI_UNCHANGED) checks finding it unchanged, as a CI run
+//! is checked ([`super::ci_run`]). A GitHub pull request is read through `gh`, a Forgejo one through its
 //! API, with the token in the ant's [`TOKEN_ENV`] when set.
 //!
 //! The wait names the pull request by its URL, or none for the task's own: the latest linked as the task's result
@@ -18,38 +19,16 @@
 //! A check that fails (`gh` signed out, the server unreachable, no trail `pr-blocked` saved) fires nothing, as a
 //! watcher's; the deadline still does. A URL of neither forge, or a daemon that runs no trails, can never fire it.
 
-use std::sync::Arc;
-use std::time::Duration;
-
-use ants_proto::{Link, MAX_TASK_REASON, Resolution, Task, TaskChange, WaitOutcome};
+use ants_proto::{Link, Resolution, Task, TaskChange, WaitOutcome};
 use anyhow::{Result, bail};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use super::{CI_EVERY, CI_SLOWER, CI_UNCHANGED, Checker, Look, Memory, Pass, Watched};
-use crate::conditions;
+use super::{Checker, Look, Memory, Pass, TOKEN_ENV, Watched, fit, next_check};
 use crate::secrets::redact::Redactor;
-use crate::sense::TrailChecks;
 
 /// The saved trail a wait on a pull request runs.
 pub const TRAIL: &str = "pr-blocked";
-/// The longest one check of it runs, as the skill's watcher runs it.
-pub const TRAIL_LIMIT: Duration = Duration::from_secs(60);
-/// The variable of the ant's environment holding a token that reads a Forgejo repository, passed to the trail by name.
-pub const TOKEN_ENV: &str = "FORGEJO_TOKEN";
-
-/// What a wait on a pull request takes of its daemon: what runs the trail, and how its reads run.
-#[derive(Clone, Default)]
-pub struct PullRequests<'a> {
-    /// What runs saved trails; none where the bus keeps no runs, where no wait on a pull request can fire.
-    pub(crate) trails: Option<Arc<dyn TrailChecks>>,
-    /// The ant's tool allow rules, which the trail's reads run under.
-    pub(crate) allow: &'a [String],
-    /// Whether the ant's harness runs its tools unasked: then so do the reads, but for a task of untrusted origin.
-    pub(crate) unasked: bool,
-    /// What the output hides before the task's log keeps it.
-    pub(crate) redactor: Redactor,
-}
 
 /// The forge a pull request is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,19 +173,6 @@ pub fn link(url: &str) -> Link {
     Link::PullRequest { url: url.trim().to_owned(), number }
 }
 
-/// `output` redacted and made fit for the task's log: control characters but line ends made spaces, cut to
-/// [`MAX_TASK_REASON`] characters.
-fn fit(output: &str, redactor: &Redactor) -> String {
-    let shown: String =
-        redactor.redact(output).chars().map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect();
-    if shown.chars().count() <= MAX_TASK_REASON {
-        return shown;
-    }
-    let mut cut: String = shown.chars().take(MAX_TASK_REASON - 1).collect();
-    cut.push('…');
-    cut
-}
-
 impl Checker<'_> {
     /// A wait on a pull request, checked when its time comes.
     pub(super) async fn on_pull_request(
@@ -226,23 +192,18 @@ impl Checker<'_> {
             let why = format!("{url} is no pull request of GitHub (/pull/N) or Forgejo (/pulls/N)");
             return Ok(Look::Tell(WaitOutcome::CannotFire, why));
         };
-        let Some(trails) = self.pull_requests.trails.as_deref() else {
+        let Some(trails) = self.remote.trails.as_deref() else {
             let why = "this daemon runs no trails, and a pull request is checked by the trail pr-blocked".to_owned();
             return Ok(Look::Tell(WaitOutcome::CannotFire, why));
         };
-        let i = match memory.probes.iter().position(|(w, _, _)| w == wait) {
-            Some(i) => i,
-            None => {
-                memory.probes.push((wait.clone(), now, 0));
-                memory.probes.len() - 1
-            }
-        };
-        if memory.probes[i].1 > now {
-            pass.at(memory.probes[i].1);
+        let (_, next, _) = Self::probe(wait, now, memory);
+        if *next > now {
+            pass.at(*next);
             return Ok(Look::Waits);
         }
-        let look = match self.pull_request(trails, &pull, task.untrusted, now).await {
-            Ok(seen) => decide(wait, &task, &url, seen, &mut memory.seen, &self.pull_requests.redactor),
+        let checked = self.trail(trails, TRAIL, pull.args(self.token()), task.untrusted, now).await;
+        let look = match checked.and_then(|result| Seen::read(&result)) {
+            Ok(seen) => decide(wait, &task, &url, seen, &mut memory.seen, &self.remote.redactor),
             Err(e) => {
                 tracing::debug!(task = %wait.task, %url, error = format!("{e:#}"), "checking a pull request");
                 None
@@ -251,36 +212,11 @@ impl Checker<'_> {
         if let Some(look) = look {
             return Ok(look);
         }
-        let (_, next, unchanged) = &mut memory.probes[i];
+        let (_, next, unchanged) = Self::probe(wait, now, memory);
         *unchanged = unchanged.saturating_add(1);
-        let every = if *unchanged >= CI_UNCHANGED { CI_SLOWER } else { CI_EVERY };
-        *next = now + TimeDelta::from_std(every).expect("a bounded interval");
+        *next = next_check(now, *unchanged);
         pass.at(*next);
         Ok(Look::Waits)
-    }
-
-    /// Run the trail on `pull` as a watcher, its reads as the ant's, held to its allow rules for a task of untrusted
-    /// origin.
-    async fn pull_request(
-        &self,
-        trails: &dyn TrailChecks,
-        pull: &PullRef,
-        untrusted: bool,
-        now: DateTime<Utc>,
-    ) -> Result<Seen> {
-        let config = &self.pull_requests;
-        let token = self.env.contains_key(TOKEN_ENV) || std::env::var_os(TOKEN_ENV).is_some();
-        let context = conditions::Context {
-            workdir: self.workdir,
-            env: self.env,
-            allow: config.allow,
-            unasked: config.unasked && !untrusted,
-            items: None,
-            now,
-        };
-        let reads = crate::sense::Reads { context, thread: None };
-        let result = crate::sense::check_trail(trails, TRAIL, pull.args(token), TRAIL_LIMIT, &reads).await?;
-        Seen::read(&result)
     }
 }
 

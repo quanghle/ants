@@ -144,8 +144,8 @@ struct TaskWait {
     /// command of this session exiting), `person` (an ant or a human answering), `time`, or `review` (the reviews the
     /// board's review policy names, which the keeper creates as children of the task and assigns).
     kind: String,
-    /// What it waits on: a task's id, a pull request's URL (GitHub or Forgejo), a GitHub Actions run's URL, a
-    /// background command's name or part of its command line (none: every command the turn leaves running), a
+    /// What it waits on: a task's id, a pull request's URL (GitHub or Forgejo), a CI run's URL (GitHub or Forgejo
+    /// Actions, or what the colony's trail ci-run reads), a background command's name or part of its command line (none: every command the turn leaves running), a
     /// person's name, the commit under review; none for a time, or for the task's own pull request:
     /// the latest linked as its result, as the daemon links the draft pull request it opens at the turn's end with
     /// `publish = "draft-pr"`. On review, a new commit asks the reviews closed again, the same commit keeps their

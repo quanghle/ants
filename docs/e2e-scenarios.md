@@ -1795,7 +1795,9 @@ produced on demand:
 - Service units (`scripts/install-units.sh`, launchd and systemd): no service manager runs in the containers, so B1
   and B2 start what setup and the README print by hand; `ants update`.
 - Personal assistants: the grant, `*_for_human` tools, held decisions and orders, assistant-first escalations.
-- Task waits on pull requests, CI runs and reviews (no forge in the fixture: the GitHub stub answers sign-in alone),
+- Task waits on pull requests, CI runs and reviews (no forge in the fixture: the GitHub stub answers sign-in alone, so
+  the saved trails `pr-blocked` and `ci-run` have nothing to read; both are tested against stub forges in
+  `crates/ants/tests/trail_guide`),
   task clocks past their thresholds (30 minutes at least), a webhook's task in triage ([W](#w-work-on-boards)).
 - Webhook ingress, push notification sinks, quiet hours, approve and reject links; schedules.
 - `wss://`/`tls://` hubs behind a reverse proxy, the HTTPS bridge, Dev Tunnels.

@@ -484,7 +484,7 @@ fn waits<'a>(
         entries,
         workdir: &config.harness.workdir,
         env: &config.harness.env,
-        pull_requests: crate::tasks::waits::checker::PullRequests {
+        remote: crate::tasks::waits::checker::Remote {
             trails: inbox
                 .trails
                 .clone()

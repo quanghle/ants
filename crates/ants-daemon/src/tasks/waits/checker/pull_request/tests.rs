@@ -17,6 +17,7 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 
 use super::super::tests::{checked_with, fired, park, wait};
+use super::super::{MAX_TASK_REASON, Remote, TrailChecks};
 use super::*;
 use crate::sync::MutexExt as _;
 use crate::tasks::attempts::tests::Fixture;
@@ -52,6 +53,10 @@ impl TrailChecks for Forge {
             self.results.locked().get(&key).cloned().ok_or_else(|| format!("no pull request {key}"))
         })
     }
+
+    fn saved<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move { Ok(name == TRAIL) })
+    }
 }
 
 fn merged(commit: &str) -> Value {
@@ -59,8 +64,8 @@ fn merged(commit: &str) -> Value {
 }
 
 /// The waits on pull requests answered by `forge`, their reads running unasked.
-fn through(forge: &Arc<Forge>) -> PullRequests<'static> {
-    PullRequests { trails: Some(forge.clone()), allow: &[], unasked: true, redactor: Redactor::default() }
+fn through(forge: &Arc<Forge>) -> Remote<'static> {
+    Remote { trails: Some(forge.clone()), allow: &[], unasked: true, redactor: Redactor::default() }
 }
 
 async fn edit_acceptance(fx: &Fixture, task: &TaskId, acceptance: &str) {
@@ -138,7 +143,7 @@ async fn a_url_of_no_forge_or_a_daemon_running_no_trails_can_never_fire_the_wait
     let (task, fence, _) = fx.started("No trails", "m1").await;
     let url = "https://dev.example.net/o/r/pulls/7";
     park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(url), TimeDelta::days(3))).await;
-    let history = checked_with(&fx, &task, &none, PullRequests::default(), fired_now).await.unwrap();
+    let history = checked_with(&fx, &task, &none, Remote::default(), fired_now).await.unwrap();
     assert_eq!(fired(&history), Some(WaitOutcome::CannotFire));
     assert!(forge.asked.locked().is_empty());
 }

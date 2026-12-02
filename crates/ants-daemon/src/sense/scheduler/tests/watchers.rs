@@ -33,6 +33,10 @@ impl TrailChecks for CatTrail {
             }
         })
     }
+
+    fn saved<'a>(&'a self, name: &'a str) -> futures::future::BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move { Ok(name == "pr-blocked") })
+    }
 }
 
 fn command_watcher() -> Value {

@@ -1,5 +1,6 @@
-//! The daemon's condition checker: the probes of sense's reminders and watchers ([`crate::sense`]) and of the waits of
-//! the ant's tasks ([`crate::tasks::waits`]), one checker for both (choice C9 of ants-h38qy). Probes use local files
+//! The daemon's condition checker: the probes of sense's reminders and watchers ([`crate::sense`]) and the reads of the
+//! trails checking the waits of the ant's tasks ([`crate::tasks::waits`]), one checker for both (choice C9 of
+//! ants-h38qy). Probes use local files
 //! and the existing command-line tools, never another network client, and each takes at most [`TIMEOUT`].
 
 use std::collections::BTreeMap;
@@ -144,16 +145,7 @@ async fn probe(condition: &Condition, previous: Option<&Value>, context: &Contex
     Ok(Observation { fired, value, reason })
 }
 
-/// Whether GitHub Actions run `run` of `repo` has completed, as `gh` tells, run in `at`: a task's wait on a CI run
-/// ([`crate::tasks::waits`]). Takes at most [`TIMEOUT`].
-pub(crate) async fn workflow_completed(repo: &str, run: u64, at: Run<'_>) -> Result<bool> {
-    let status = tokio::time::timeout(TIMEOUT, workflow_status(repo, run, at))
-        .await
-        .context("the CI run's check exceeded 30 seconds")??;
-    Ok(status == "completed")
-}
-
-/// The status of GitHub Actions run `run` of `repo`, as `gh` tells it.
+/// The status of GitHub Actions run `run` of `repo`, as `gh` tells it: a `gh_workflow` condition's.
 async fn workflow_status(repo: &str, run: u64, at: Run<'_>) -> Result<Value> {
     let repo = arg(repo, "repo")?;
     let run = positive(run, "run")?.to_string();

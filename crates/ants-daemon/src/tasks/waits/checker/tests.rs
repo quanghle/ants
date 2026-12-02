@@ -2,9 +2,8 @@
 //! time fires at its deadline and one on a task still open fires `deadline`; a wait on a task fires as the task closes,
 //! heard from the log, and one on no such task, or on the waiting task itself, can no longer fire; a message of the
 //! person waited on fires the wait as answered and one of another user does not; a child task assigned to the person
-//! closing fires the wait; a CI run fires once `gh` finds it completed and a reference to no GitHub run can no longer
-//! fire. Then the parts each relies on: the reading of a run's URL, the id of the wake a new wait replaces, and the
-//! deadlines' defaults.
+//! closing fires the wait (the waits checked by a trail are tested in [`super::pull_request`] and [`super::ci_run`]).
+//! Then the parts each relies on: the id of the wake a new wait replaces, and the deadlines' defaults.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -51,24 +50,22 @@ pub(super) fn fired(history: &TaskHistory) -> Option<WaitOutcome> {
 /// Run dev-b's checker, fed what is due as the dispatcher reads it, until the wait of `task` fired or 10 seconds
 /// passed, with `env` for its programs.
 async fn checked(fx: &Fixture, task: &TaskId, env: &BTreeMap<String, String>) -> Option<WaitOutcome> {
-    checked_with(fx, task, env, PullRequests::default(), |history| fired(history).is_some())
-        .await
-        .and_then(|h| fired(&h))
+    checked_with(fx, task, env, Remote::default(), |history| fired(history).is_some()).await.and_then(|h| fired(&h))
 }
 
-/// Run dev-b's checker as [`checked`] does, its waits on pull requests taking `pull_requests`, until the history of
-/// `task` is `done` or 10 seconds passed: the history then.
+/// Run dev-b's checker as [`checked`] does, its waits checked by a trail taking `remote`, until the history of `task`
+/// is `done` or 10 seconds passed: the history then.
 pub(super) async fn checked_with(
     fx: &Fixture,
     task: &TaskId,
     env: &BTreeMap<String, String>,
-    pull_requests: PullRequests<'_>,
+    remote: Remote<'_>,
     done: impl Fn(&TaskHistory) -> bool,
 ) -> Option<TaskHistory> {
     let attempts = fx.attempts();
     let (entries, receiver) = watch::channel(Vec::<TaskDue>::new());
     let workdir = std::env::temp_dir();
-    let checker = Checker { attempts: &attempts, js: &fx.js, entries: receiver, workdir: &workdir, env, pull_requests };
+    let checker = Checker { attempts: &attempts, js: &fx.js, entries: receiver, workdir: &workdir, env, remote };
     let feed = async {
         loop {
             let due = fx.stores.due(&p("dev-b")).await.unwrap();
@@ -172,44 +169,6 @@ async fn a_child_task_of_the_person_closing_fires_the_wait_on_the_person() {
     };
     let (outcome, ()) = tokio::join!(checked(&fx, &task, &none), closing);
     assert_eq!(outcome, Some(WaitOutcome::Fired));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_ci_run_fires_once_completed_and_a_reference_to_no_github_run_cannot_fire() {
-    let Some(fx) = Fixture::start().await else { return };
-    let root = ants_test_support::scratch_dir("waits-ci-run");
-    ants_test_support::executable(&root.join("gh"), "#!/bin/sh\nprintf '%s' '{\"status\":\"completed\"}'\n");
-    let env = BTreeMap::from([("PATH".to_owned(), root.to_str().unwrap().to_owned())]);
-
-    let (task, fence, _) = fx.started("Wait for CI", "m1").await;
-    let run = "https://github.com/o/r/actions/runs/42";
-    park(&fx, &task, fence, wait(WaitKind::CiRun, Some(run), TimeDelta::hours(2))).await;
-    assert_eq!(checked(&fx, &task, &env).await, Some(WaitOutcome::Fired));
-
-    let (task, fence, _) = fx.started("Wait for Forgejo", "m1").await;
-    let run = "https://dev.example.net/o/r/actions/runs/42";
-    park(&fx, &task, fence, wait(WaitKind::CiRun, Some(run), TimeDelta::hours(2))).await;
-    assert_eq!(checked(&fx, &task, &env).await, Some(WaitOutcome::CannotFire));
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn a_run_is_read_from_its_github_url() {
-    let o_r = |run| Some(("o/r".to_owned(), run));
-    assert_eq!(github_run("https://github.com/o/r/actions/runs/42"), o_r(42));
-    assert_eq!(github_run("github.com/o/r/actions/runs/7/job/9"), o_r(7));
-    assert_eq!(github_run(" https://github.com/o/r/actions/runs/7?pr=1 "), o_r(7));
-    for wrong in [
-        "https://github.com/o/r/pull/7",
-        "https://github.com/o/r/actions/runs/0",
-        "https://github.com/-o/r/actions/runs/7",
-        "https://gitlab.com/o/r/actions/runs/7",
-        "42",
-        "",
-    ] {
-        assert_eq!(github_run(wrong), None, "{wrong}");
-    }
 }
 
 #[tokio::test]

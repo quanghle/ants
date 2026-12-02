@@ -363,6 +363,12 @@ impl Trails {
         ants_trail::watch::check(&self.inner.worker, &script, args, read, computing).await
     }
 
+    /// Whether a trail is saved as `name`, the colony's or this machine's: refused when the colony's are unread.
+    pub(crate) async fn is_saved(&self, name: &str) -> Result<bool, String> {
+        let Ok(name) = name.parse::<ants_proto::TrailName>() else { return Ok(false) };
+        self.inner.saved.has(&name).await
+    }
+
     /// The tips of the colony's trails, read, left and voted on under the ant's credentials.
     pub fn tips(&self) -> &Tips {
         &self.inner.tips

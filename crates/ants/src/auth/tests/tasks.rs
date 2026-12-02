@@ -465,7 +465,7 @@ async fn checking<T>(
         entries: entries_read,
         workdir,
         env: &env,
-        pull_requests: Default::default(),
+        remote: Default::default(),
     };
     let feed = async {
         loop {

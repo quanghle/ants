@@ -11,35 +11,47 @@ use serde_json::{Value, json};
 
 use super::host::{blocks, examples};
 
-const PR_WATCH: &str = include_str!("../../../../contrib/skills/ants-pr-watch/SKILL.md");
+pub const PR_WATCH: &str = include_str!("../../../../contrib/skills/ants-pr-watch/SKILL.md");
 
 /// The text of each fenced block of the skill in `lang`.
 fn blocks_in(lang: &str) -> Vec<String> {
     blocks(PR_WATCH).into_iter().filter(|(l, _)| *l == lang).map(|(_, text)| text).collect()
 }
 
+/// The skill's trail named `name`, with the args after it.
+pub fn trail(name: &str) -> (String, Value) {
+    let examples = examples(PR_WATCH);
+    assert_eq!(examples.len(), 2, "the skill has pr-blocked and ci-run");
+    examples
+        .into_iter()
+        .find(|(script, _)| ants_trail::check(script).unwrap_or_else(|e| panic!("{script}\n{e}")).name == name)
+        .unwrap_or_else(|| panic!("the skill has no trail {name}"))
+}
+
+/// The skill's allow rules, which cover the reads of both its trails.
+pub fn allow() -> Vec<String> {
+    let [toml] = blocks_in("toml").try_into().expect("the skill has one toml block");
+    let allow: toml::Table = toml::from_str(&toml).unwrap();
+    allow["allow"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_owned()).collect()
+}
+
 /// The skill's trail with its GitHub args, its Forgejo args, and its allow rules.
 fn skill() -> (String, Value, Value, Vec<String>) {
-    let examples = examples(PR_WATCH);
-    let [(script, github)] = examples.as_slice() else { panic!("the skill has {} trails", examples.len()) };
-    let meta = ants_trail::check(script).unwrap_or_else(|e| panic!("{script}\n{e}"));
-    assert_eq!(meta.name, "pr-blocked");
+    let (script, github) = trail("pr-blocked");
+    let meta = ants_trail::check(&script).unwrap();
     let json: Vec<Value> =
         blocks_in("json").iter().map(|b| serde_json::from_str(b).unwrap_or_else(|e| panic!("{b}: {e}"))).collect();
     let forgejo = json.iter().find(|b| b.get("api").is_some()).expect("the skill gives Forgejo args").clone();
     let create = json.iter().find(|b| b["action"] == "create").expect("the skill creates a watcher");
     let run = &create["trigger"]["run"];
     assert_eq!(create["trigger"]["kind"], "watch");
-    assert_eq!((&run["kind"], &run["name"], &run["args"]), (&json!("trail"), &json!(meta.name), github));
-    let [toml] = blocks_in("toml").try_into().expect("the skill has one toml block");
-    let allow: toml::Table = toml::from_str(&toml).unwrap();
-    let allow = allow["allow"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_owned()).collect();
-    (script.clone(), github.clone(), forgejo, allow)
+    assert_eq!((&run["kind"], &run["name"], &run["args"]), (&json!("trail"), &json!(meta.name), &github));
+    (script, github, forgejo, allow())
 }
 
 /// Runs `script` with `args` as a watcher, each command() answered by `answer` from the command, after checking
 /// `allow` lets the command run.
-async fn check(
+pub async fn check(
     script: &str,
     args: &Value,
     allow: &[String],

@@ -2,7 +2,8 @@
 //! its end with the real worker and a fake host answering its steps, its gotos and trail() steps leading to the same
 //! document's other examples. The fake refuses gotos and trail() calls as the conductor does; the trail_daemon tests
 //! run the same examples through a conductor, which refuses them itself. The watcher trail of
-//! contrib/skills/ants-pr-watch/SKILL.md runs as a watcher's check ([`pr_watch`]).
+//! contrib/skills/ants-pr-watch/SKILL.md runs as a watcher's check ([`pr_watch`]), and so does its trail ci-run, as a
+//! task's wait on a CI run runs it ([`ci_run`]).
 
 use std::collections::{HashMap, VecDeque};
 
@@ -12,6 +13,8 @@ use serde_json::Value;
 
 use host::{DOCS, GUIDE, answer, examples, hash};
 
+#[path = "trail_guide/ci_run.rs"]
+mod ci_run;
 #[path = "trail_guide/host.rs"]
 mod host;
 #[path = "trail_guide/pr_watch.rs"]

@@ -1,6 +1,6 @@
 ---
 name: ants-pr-watch
-description: See a pull request through to its merge with a watcher, a saved trail the ant's daemon runs on an interval that wakes the ant each time what blocks the pull request changes (failing checks, a review asking for changes, a conflict, a base moved on) and a last time once it is merged or closed. Use after opening a pull request, or when asked to follow one, on GitHub (gh) or Forgejo, instead of polling it or waiting for a human to say what changed.
+description: See a pull request through to its merge with a watcher, a saved trail the ant's daemon runs on an interval that wakes the ant each time what blocks the pull request changes (failing checks, a review asking for changes, a conflict, a base moved on) and a last time once it is merged or closed. Use after opening a pull request, or when asked to follow one, on GitHub (gh) or Forgejo, instead of polling it or waiting for a human to say what changed. Also holds the saved trail ci-run, which a task's wait on a CI run runs.
 ---
 
 # Watching a pull request
@@ -162,10 +162,141 @@ in `config.toml`, which a human edits:
 ```toml
 allow = [
     "execute:gh pr view *",
+    "execute:gh run view *",
     "execute:curl -sf https://forge.example.net/api/v1/repos/*",
     "execute:curl -sf -H \"Authorization: token $FORGEJO_TOKEN\" https://forge.example.net/api/v1/repos/*",
 ]
 ```
+
+`gh run view` and the Forgejo rules cover the reads of [ci-run](#a-ci-run-the-trail-ci-run) too.
+
+## A CI run: the trail ci-run
+
+A task's wait on a CI run (`task_wait` with `{"kind": "ci_run", "on": RUN}`, [tasks.md](../../../docs/tasks.md#waits))
+is checked by the saved trail `ci-run`, which the ant's daemon runs as a watcher runs `pr-blocked`, under the same
+allow rules, every 5 minutes, every 30 once ten checks found the run running. The daemon knows no CI host: it hands
+the trail the wait's `on` as it is, and the trail alone knows which hosts it reads, and how. A colony with no
+`ci-run` saved has every wait on a CI run fail at once (`cannot_fire`, saying so).
+
+What the trail takes and returns:
+
+- Args: `{"run": the wait's on, "token_env": "FORGEJO_TOKEN"}`, `token_env` only when the ant's `env` or the daemon's
+  environment sets that variable: the name of a variable holding a token for the host, never its value.
+- While the run is queued or running: `{"done": false, "output": str}`.
+- Once it has ended: `{"done": true, "conclusion": str, "output": str}`, `conclusion` as the host words it
+  (`success`, `failure`, `cancelled`, `skipped`, `timed_out`, ...), one line of at most 64 characters. The wait fires,
+  and the ant's wake carries `conclusion: <conclusion>` and the output.
+- For a reference it cannot read as a run of a host it knows: `{"unknown": true, "output": why}`. The wait can never
+  fire (`cannot_fire`), and the wake carries why.
+- A read that fails raises, which fails the check: it fires nothing, and the next check comes as the interval says,
+  until the wait's deadline (2 hours by default) fires it. So does a result of any other shape, or a conclusion that
+  is not one short line.
+
+This one reads GitHub Actions runs (`https://github.com/OWNER/REPO/actions/runs/ID`, whatever follows the id) through
+`gh`, and Forgejo Actions runs (`https://HOST/OWNER/REPO/actions/runs/N`) through the API at `https://HOST/api/v1`
+with `curl`:
+
+```python
+meta = {
+    "name": "ci-run",
+    "description": "Tells whether a CI run has ended, and its conclusion, for a task's wait on the run",
+    "phases": [],
+}
+
+import json
+
+ALNUM = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+FORGEJO_ENDED = ["success", "failure", "cancelled", "skipped"]
+
+
+async def read(cmd):
+    ran = await command(cmd)
+    if ran["status"] != 0:
+        raise RuntimeError(f"{cmd} exited with status {ran['status']}")
+    return json.loads(ran["stdout"])
+
+
+def safe(text, extra):
+    """Whether text can stand in a command line: no shell, no option."""
+    if text == "" or text[0] in "-.:":
+        return False
+    return all(c in ALNUM or c in extra for c in text)
+
+
+def parse(ref):
+    """(origin, host, OWNER/REPO, run number) of a run's URL, or None."""
+    scheme, sep, rest = ref.strip().partition("://")
+    if sep == "" or scheme not in ["https", "http"]:
+        return None
+    parts = rest.split("?")[0].split("#")[0].split("/")
+    if len(parts) < 6 or parts[3] != "actions" or parts[4] != "runs":
+        return None
+    host, owner, repo, run = parts[0].lower(), parts[1], parts[2], parts[5]
+    if not (safe(host, "-.:") and safe(owner, "-_.") and safe(repo, "-_.") and run.isdigit() and int(run) > 0):
+        return None
+    return f"{scheme}://{host}", host, f"{owner}/{repo}", int(run)
+
+
+async def github(repo, run):
+    view = await read(f"gh run view {run} --repo {repo} --json status,conclusion,workflowName")
+    name = view.get("workflowName") or "CI"
+    if view["status"] != "completed":
+        return False, None, f"{repo} run {run} ({name}): {view['status']}"
+    conclusion = (view.get("conclusion") or "unknown").lower()
+    return True, conclusion, f"{repo} run {run} ({name}): {conclusion}"
+
+
+async def forgejo(origin, repo, run, token_env):
+    auth = f'-H "Authorization: token ${token_env}" ' if token_env else ""
+    found = await read(f"curl -sf {auth}{origin}/api/v1/repos/{repo}/actions/runs?run_number={run}")
+    runs = [r for r in found.get("workflow_runs") or [] if r.get("index_in_repo") == run]
+    if not runs:
+        return None
+    status = runs[0]["status"]
+    name = runs[0].get("workflow_id") or "CI"
+    if status not in FORGEJO_ENDED:
+        return False, None, f"{repo} run {run} ({name}): {status}"
+    return True, status, f"{repo} run {run} ({name}): {status}"
+
+
+ref = args["run"]
+parsed = parse(ref)
+seen = None
+if parsed is not None:
+    origin, host, repo, run = parsed
+    if host in ["github.com", "www.github.com"]:
+        seen = await github(repo, run)
+    else:
+        seen = await forgejo(origin, repo, run, args.get("token_env"))
+if seen is None:
+    why = f"{ref} is no run of GitHub Actions (github.com/OWNER/REPO/actions/runs/ID) or of Forgejo Actions"
+    result = {"output": why, "done": False, "unknown": True}
+else:
+    done, conclusion, output = seen
+    result = {"output": output, "done": done, "conclusion": conclusion}
+result
+```
+
+Args, as the daemon passes them for a Forgejo run with `FORGEJO_TOKEN` set:
+
+```json
+{"run": "https://forge.example.net/acme/widgets/actions/runs/12", "token_env": "FORGEJO_TOKEN"}
+```
+
+A GitHub run that `gh` cannot find fails the check (`gh` exits non-zero), so its wait ends at its deadline; a Forgejo
+run the API lists no run of that number for is `unknown` at once.
+
+**Saving it.** Once for the colony, by a human with `ants trail save ci-run.py`, or by an ant with
+`save_trail(name="ci-run", script=...)` from a trusted thread; `ants trail show ci-run` shows the one saved. The
+daemons read it by name at each check, so a new save takes effect at the next check, with no restart.
+
+**Adding a host.** Add a function reading the host's run, returning `(done, conclusion, output)`, or None for a run it
+does not find, and pick it in the dispatch at the bottom by the reference's form: a GitLab pipeline
+(`https://HOST/GROUP/PROJECT/-/pipelines/ID`) through `glab ci get` or the API's `/projects/:id/pipelines/:id`, a
+Buildkite build through its API. Keep every read one command the allow rules can match (no pipes, `;`, `&`, `$(` or
+backticks: parse JSON in the trail), add the rules covering those reads to the ant's `allow`, pass any token by the
+name of a variable of the ant's `env`, and save the trail again under the same name (`ants trail save` replaces it).
+The daemon needs no change.
 
 ## Creating the watcher
 
