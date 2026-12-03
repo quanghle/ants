@@ -17,7 +17,7 @@ use ants_proto::{
 };
 
 use super::attempts::REMINDED;
-use super::note::{TURN_END_RULE, UNTRUSTED_TEXT};
+use super::note::{TURN_END_RULE, UNTRUSTED_TEXT, trail_text};
 
 pub mod follow;
 
@@ -184,8 +184,10 @@ pub fn trail_rule(task: &Task, colony: TrailRule, ant: TrailRule) -> AttemptTrai
 }
 
 /// The text of the wake taking up `due` for `task`, as the task's log has it: the task, why it is due, the branch the
-/// attempt before worked on for a new attempt, and the turn-end rule ([`TURN_END_RULE`]). It stands on its own on a thread whose session already exists.
-pub fn wake_text(due: &TaskDue, task: &Task) -> String {
+/// attempt before worked on for a new attempt, the trail rule of the attempt, `trails` ([`trail_text`]), on a fired
+/// wait only while the attempt lacks a trail, and the turn-end rule ([`TURN_END_RULE`]). It stands on its own on a
+/// thread whose session already exists.
+pub fn wake_text(due: &TaskDue, task: &Task, trails: AttemptTrails) -> String {
     let why = match due.reason {
         DueReason::WaitFired => fired_text(due, task),
         DueReason::Pool => format!(
@@ -200,14 +202,17 @@ pub fn wake_text(due: &TaskDue, task: &Task) -> String {
         DueReason::WaitFired => None,
         _ => branch_before(task),
     };
+    let told = due.reason == DueReason::WaitFired && task.live_attempt().is_none_or(|a| !a.lacks_trail());
+    let trail = if told { None } else { trail_text(trails, task.kind == TaskKind::Review, task.untrusted) };
     format!(
-        "{why}{}\n\nTask {} (P{}): {}\nThe `task` tool shows its body and acceptance (show).{}{}\n\n{TURN_END_RULE}",
+        "{why}{}\n\nTask {} (P{}): {}\nThe `task` tool shows its body and acceptance (show).{}{}{}\n\n{TURN_END_RULE}",
         before.map_or_else(String::new, |line| format!("\n{line}")),
         task.id,
         task.priority,
         task.title,
         kind_text(task),
-        untrusted_text(task)
+        untrusted_text(task),
+        trail.map_or_else(String::new, |line| format!("\n{line}"))
     )
 }
 

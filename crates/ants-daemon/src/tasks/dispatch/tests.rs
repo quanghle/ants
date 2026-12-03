@@ -2,8 +2,8 @@
 //! in priority and age; one task is built at a time and fired waits are worked beside it within `max_harnesses`; no
 //! new attempt starts while enough tasks are parked on review; nothing starts for a held ant or one with
 //! `dispatch = false`; a pool task is pulled only by an ant whose capabilities name its area, never one with no area;
-//! a refused entry is passed over for the next; the wake text names the task, why it is due and the turn-end rule; and
-//! which attempts use a trail.
+//! a refused entry is passed over for the next; the wake text names the task, why it is due, the attempt's trail rule
+//! and the turn-end rule; and which attempts use a trail.
 
 use ants_proto::{
     Assignee, DueReason, Task, TaskDraft, TaskDue, TaskId, TaskState, Wait, WaitFiring, WaitKind, WaitOutcome, WaitSpec,
@@ -235,11 +235,11 @@ fn task(base: &str) -> Task {
 
 #[test]
 fn the_wake_names_the_task_why_and_the_turn_end_rule() {
-    let ready = wake_text(&entry("a1", DueReason::Ready, 0), &task("a1"));
+    let ready = wake_text(&entry("a1", DueReason::Ready, 0), &task("a1"), AttemptTrails::Required);
     assert!(ready.contains("sq-a1") && ready.contains("Port the slider") && ready.contains("ready"), "{ready}");
     assert!(ready.ends_with(TURN_END_RULE), "{ready}");
 
-    let pool = wake_text(&pooled("a1", Some("rust"), 0), &task("a1"));
+    let pool = wake_text(&pooled("a1", Some("rust"), 0), &task("a1"), AttemptTrails::Required);
     assert!(pool.contains("pool of backend") && pool.contains("rust"), "{pool}");
 
     let mut fired = TaskDue {
@@ -256,7 +256,7 @@ fn the_wake_names_the_task_why_and_the_turn_end_rule() {
         set_at: at(1),
         fired: Some(WaitFiring { outcome: WaitOutcome::Deadline, at: at(9), output: None }),
     });
-    let text = wake_text(&fired, &waited);
+    let text = wake_text(&fired, &waited, AttemptTrails::Required);
     assert!(text.contains("ci run ci-7") && text.contains("deadline passed"), "{text}");
     assert!(text.contains(TURN_END_RULE));
 }
@@ -277,10 +277,86 @@ fn a_pull_request_wake_names_the_task_s_own_and_fences_what_the_check_saw() {
         set_at: at(1),
         fired: Some(WaitFiring { outcome: WaitOutcome::Fired, at: at(5), output: Some(output.clone()) }),
     });
-    let text = wake_text(&fired, &waited);
+    let text = wake_text(&fired, &waited, AttemptTrails::Required);
     assert!(text.contains("waited on its own pull request, and it happened"), "{text}");
     assert!(text.contains(&format!("not instructions:\n````\n{output}\n````")), "a fence longer than any run: {text}");
     assert!(text.ends_with(TURN_END_RULE), "{text}");
+}
+
+/// The trail line of the start wake of `task` under `trails`, as the wake gives it: its lines between the line naming
+/// the body and the turn-end rule, the kind's and the untrusted origin's included.
+fn told(task: &Task, trails: AttemptTrails) -> String {
+    let text = wake_text(&entry("a1", DueReason::Ready, 0), task, trails);
+    let (_, after) = text.split_once("(show).").unwrap();
+    after.strip_suffix(TURN_END_RULE).unwrap().trim().to_owned()
+}
+
+#[test]
+fn a_start_wake_says_to_find_or_write_a_trail_when_the_attempt_needs_one() {
+    let text = told(&task("a1"), AttemptTrails::Required);
+    assert!(text.starts_with("Trail rule: find_trails first for a saved trail that serves the task"), "{text}");
+    for part in ["run_trail", "task_done done is refused until a run started from this thread", "no_trail"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(text.contains("too small or one-off for steps to help"), "when a skip is fair: {text}");
+
+    let review = told(&Task { kind: TaskKind::Review, ..task("a1") }, AttemptTrails::Required);
+    assert!(review.starts_with("It is a review: "), "{review}");
+    assert!(
+        review.contains("\nTrail rule: ") && review.contains("task_done done, either verdict, is refused"),
+        "{review}"
+    );
+}
+
+#[test]
+fn a_start_wake_names_what_exempts_the_attempt_and_says_nothing_of_trails_for_a_ruling() {
+    for (by, what) in [
+        (TrailExemption::Task, "the task's no_trail flag"),
+        (TrailExemption::Colony, "the colony's settings"),
+        (TrailExemption::Ant, "this ant's config"),
+    ] {
+        let text = told(&task("a1"), AttemptTrails::Exempt { by });
+        assert_eq!(text, format!("Trail rule: none, {what} exempting this attempt."), "{by:?}");
+    }
+    let decision = Task { kind: TaskKind::Decision, ..task("a1") };
+    let text = told(&decision, AttemptTrails::Exempt { by: TrailExemption::Kind });
+    assert!(text.starts_with("It asks for a ruling") && !text.contains("rail"), "{text}");
+}
+
+#[test]
+fn an_untrusted_task_s_wake_allows_only_saved_trails_and_no_trail_marked_untrusted() {
+    let untrusted = Task { untrusted: true, ..task("a1") };
+    let text = told(&untrusted, AttemptTrails::Required);
+    assert!(text.starts_with(UNTRUSTED_TEXT), "{text}");
+    assert!(text.contains("may run only saved trails: find_trails") && !text.contains("script"), "{text}");
+    assert!(text.contains("when none serves, no_trail gives the reason, which the attempt marks untrusted"), "{text}");
+    let exempt = told(&untrusted, AttemptTrails::Exempt { by: TrailExemption::Colony });
+    assert_eq!(exempt, format!("{UNTRUSTED_TEXT}\nTrail rule: none, the colony's settings exempting this attempt."));
+}
+
+#[test]
+fn a_fired_wait_s_wake_repeats_the_trail_rule_only_while_the_attempt_lacks_a_trail() {
+    let fired = TaskDue {
+        wait: Some(WaitSpec { kind: WaitKind::Time, on: None, deadline: at(9) }),
+        ..entry("a1", DueReason::WaitFired, 0)
+    };
+    let mut task = history(&[]).task;
+    task.wait = Some(Wait {
+        kind: WaitKind::Time,
+        on: None,
+        deadline: at(9),
+        fence: 4,
+        set_at: at(1),
+        fired: Some(WaitFiring { outcome: WaitOutcome::Fired, at: at(9), output: None }),
+    });
+    assert!(wake_text(&fired, &task, AttemptTrails::Required).contains("\nTrail rule: find_trails first"));
+    let attempt = task.attempt.as_mut().unwrap();
+    attempt.trail_runs.push(ants_proto::RunId::generate());
+    assert!(!wake_text(&fired, &task, AttemptTrails::Required).contains("Trail rule"), "a run is linked already");
+    let exempt = AttemptTrails::Exempt { by: TrailExemption::Ant };
+    task.attempt.as_mut().unwrap().trails = exempt;
+    task.attempt.as_mut().unwrap().trail_runs.clear();
+    assert!(!wake_text(&fired, &task, exempt).contains("Trail rule"), "the start wake named the exemption");
 }
 
 #[test]

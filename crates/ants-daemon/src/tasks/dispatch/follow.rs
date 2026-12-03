@@ -221,8 +221,9 @@ impl Dispatcher<'_> {
             return Ok(Step::Again);
         };
         let id = waits::wake_id(&due.task, fence, wait);
+        let text = wake_text(due, &history.task, history.task.live_attempt().map_or_default(|a| a.trails));
         let replaces = waits::replaced_wake(&history, fence);
-        match self.wakes.wake_replacing(&id, thread, &wake_text(due, &history.task), replaces.as_deref()).await {
+        match self.wakes.wake_replacing(&id, thread, &text, replaces.as_deref()).await {
             Ok(thread) => {
                 tracing::info!(task = %due.task, %thread, "woke the ant: its wait fired");
                 memory.woken.push(due.clone());
@@ -248,11 +249,12 @@ impl Dispatcher<'_> {
         };
         let thread = self.thread_of(&history.task).unwrap_or_else(ThreadId::generate);
         let colony = self.trails.colony().await;
+        let trails = super::trail_rule(&history.task, colony, self.trails.ant);
         let change = TaskChange::AttemptStarted {
             ant: self.ant.clone(),
             thread: thread.clone(),
             machine: self.machine.clone(),
-            trails: super::trail_rule(&history.task, colony, self.trails.ant),
+            trails,
         };
         let request =
             TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task: due.task.clone(), change });
@@ -283,7 +285,8 @@ impl Dispatcher<'_> {
             }
         };
         tracing::info!(task = %due.task, %thread, fence, "started an attempt");
-        let unsent = Unsent { id: start_wake_id(&due.task, fence), thread, text: wake_text(due, &history.task) };
+        let unsent =
+            Unsent { id: start_wake_id(&due.task, fence), thread, text: wake_text(due, &history.task, trails) };
         memory.unsent.push(unsent);
         Ok(if self.send_unsent(memory).await { Step::Again } else { Step::Later })
     }

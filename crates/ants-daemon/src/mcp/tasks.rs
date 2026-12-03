@@ -939,10 +939,11 @@ impl Tools {
 
     #[tool(description = "Close the task in hand on this thread as done, or as failed, with the reason: what was \
         done and where. A review closed as done gives its `verdict`, `approve` or `changes` (the reason saying what to \
-        change); failed says the review could not be made. Done is refused on an attempt that uses a trail until a \
-        run started with run_trail from this thread is linked to it (find_trails finds a saved one), or `no_trail` \
-        gives the reason none served. One of the three ways a turn holding a task ends. `task` \
-        names another task this ant holds instead.")]
+        change); failed says the review could not be made. Done is refused on an attempt that uses a trail, as its \
+        wake says, until a run started with run_trail from this thread is linked to it (find_trails finds a saved \
+        one), or `no_trail` gives the reason none served, at most 500 characters: fair when the work is too small or \
+        one-off for steps to help, or no saved trail serves a task of untrusted origin. One of the three ways a turn \
+        holding a task ends. `task` names another task this ant holds instead.")]
     async fn task_done(
         &self,
         Parameters(args): Parameters<TaskDone>,

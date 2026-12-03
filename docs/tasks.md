@@ -99,9 +99,22 @@ while something waits on a hold).
 The start is a wake from `ants` ([wake requests](architecture.md#wake-requests)) on the task's thread for the ant, a
 new thread on its first attempt, with a fresh turn budget, counted in the ant's hourly wake cap. It says why the task
 is due, gives its id, priority and title, the branch an earlier attempt left and whether that branch holds commits its
-remote lacks, and the turn-end rule. The `task` tool's `show` gives the body and acceptance. The first prompt of every
-session of an ant with something in its queue also carries the work note: the task in hand on the thread, up to 8 more
-of what the ant holds or has due, and the turn-end rule.
+remote lacks, the attempt's trail rule and the turn-end rule. The `task` tool's `show` gives the body and acceptance.
+The first prompt of every session of an ant with something in its queue also carries the work note: the task in hand
+on the thread with its attempt's trail rule, up to 8 more of what the ant holds or has due, and the turn-end rule.
+
+The trail rule ([Attempts](#attempts)), as it applies to the attempt:
+
+- **Required:** `find_trails` first for a saved trail that serves the task, else a script of the ant's own with
+  `run_trail`, then the work under it; `task_done` done (for a review, either verdict) is refused until a run started
+  from the thread is linked, or `no_trail` gives the reason, fair when the work is too small or one-off for steps to
+  help.
+- **Required, of untrusted origin:** only saved trails may run; when none serves, `no_trail` gives the reason, which
+  the attempt marks untrusted.
+- **Exempt:** one line naming what exempts it: the task's `no_trail` flag, the colony's settings or the ant's config.
+  A decision's wake says nothing of trails.
+
+A fired wait's wake repeats the rule only while the attempt needs a trail and has neither a run linked nor a reason.
 
 ## The turn-end rule
 

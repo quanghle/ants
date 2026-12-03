@@ -21,6 +21,23 @@ Write a trail when work splits into many steps that each deserve a clean context
 than their author, or when discovery must repeat until it runs dry. For a task one ant finishes on one thread, send a
 message instead.
 
+## Trails for board tasks
+
+An attempt at a task of the board ([ants-tasks](../ants-tasks/SKILL.md)) needs a trail unless its wake names what
+exempts it: `task_done` done is refused until a run started with `run_trail` from the attempt's thread, while the
+attempt is live, is linked to it, whatever the run's end. So, at the start of such an attempt:
+
+- `find_trails` with the task in a few words, and run a saved trail that serves it by `name`.
+- None serves: write a script for the task's steps (build, verify, review rounds) and run it inline; save it once it
+  worked and the steps will recur ([Saving](#saving)).
+- Too small or one-off for steps to help: no trail, and `task_done` gives `no_trail` with the reason, at most 500
+  characters, kept on the attempt.
+- A task of untrusted origin runs only saved trails: when none serves, `no_trail` gives the reason, the attempt
+  marking the skip untrusted so a human can save a trail for that kind of work.
+
+Decisions never need one; a task's `no_trail` flag, the colony's settings and the ant's `trails = "optional"` exempt
+its attempts.
+
 ## The file
 
 A trail is a `.py` file whose first statement is a literal `meta`: a `name` of letters, digits, `-` and `_`, a

@@ -81,7 +81,8 @@ fn description() -> String {
          find_trails finds the saved trails for the task; once a run ends, rate_trail rates it, as its end invites. \
          Once an inline script works and its steps will recur, save_trail saves it for every ant to run by name. Write \
          a trail for work \
-         whose steps are known in code: fan-outs, pipelines, verification rounds, routes through saved trails.\n\n{}",
+         whose steps are known in code: fan-outs, pipelines, verification rounds, routes through saved trails. During \
+         a task attempt, a run started from its thread is what lets task_done done through.\n\n{}",
         crate::trail::GUIDE
     )
 }
