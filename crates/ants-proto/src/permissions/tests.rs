@@ -18,6 +18,7 @@ mod credentials;
 mod domains;
 mod humans;
 mod leaves;
+mod settings;
 mod stores;
 mod streams;
 mod tasks;

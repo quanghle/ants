@@ -1,5 +1,5 @@
-//! Templates and the ants added from them: the settings an added ant takes, `dispatch` its own else its template's,
-//! the checks on every load, and the requests the signer checks against its copy.
+//! Templates and the ants added from them: the settings an added ant takes, `dispatch` and `trails` its own else its
+//! template's, the checks on every load, and the requests the signer checks against its copy.
 
 use super::*;
 
@@ -345,4 +345,28 @@ fn an_added_ant_dispatches_as_it_says_else_as_its_template_says() {
     assert!(!dispatch(&text("dispatch = false", "")), "the template's");
     assert!(dispatch(&text("dispatch = false", "dispatch = true")), "the ant's own over its template's");
     assert!(!dispatch(&text("dispatch = true", "dispatch = false")));
+}
+
+#[test]
+fn an_added_ant_needs_trails_as_it_says_else_as_its_template_says() {
+    use ants_proto::TrailRule::{Optional, Required};
+    let text = |template: &str, ant: &str| {
+        format!(
+            "[[ant_template]]\nname = \"worker\"\nmanagers = [\"lead\"]\nmax_ants = 2\nworkdirs = [\".\"]\n\
+             harnesses = [\"copilot\"]\n{template}\n\
+             [[ant]]\nname = \"lead\"\nworkdir = \".\"\n{ant}\n\
+             [[ant]]\nname = \"lead-a\"\ntemplate = \"worker\"\nadded_by = \"lead\"\n{ant}\n"
+        )
+    };
+    let trails = |text: &str| {
+        let ants = parse_all(text).unwrap().ants;
+        let of = |name: &str| ants.iter().find(|a| a.name.as_str() == name).unwrap().trails;
+        (of("lead"), of("lead-a"))
+    };
+    assert_eq!(trails(&text("", "")), (Required, Required), "unset everywhere: required");
+    assert_eq!(trails(&text("trails = \"optional\"", "")), (Required, Optional), "the template's");
+    assert_eq!(trails(&text("trails = \"optional\"", "trails = \"required\"")), (Required, Required));
+    assert_eq!(trails(&text("", "trails = \"optional\"")), (Optional, Optional), "the ant's own");
+    let e = format!("{:#}", parse_all(&text("", "trails = \"sometimes\"")).unwrap_err());
+    assert!(e.contains("sometimes"), "{e}");
 }

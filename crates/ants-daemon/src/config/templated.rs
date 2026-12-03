@@ -15,7 +15,8 @@ use crate::limits::caps::{Members, Pool};
 use crate::profile::template::{AntTemplate, REQUEST_KEYS, Request};
 
 /// The keys of an `[[ant]]` entry added from a template besides those of a [`Request`].
-const TEMPLATED_KEYS: [&str; 8] = ["name", "template", "added_by", "creds", "nats", "js_domain", "paused", "dispatch"];
+const TEMPLATED_KEYS: [&str; 9] =
+    ["name", "template", "added_by", "creds", "nats", "js_domain", "paused", "dispatch", "trails"];
 
 impl Loaded {
     /// Check that `manager` may add an ant named `name` from `template` as `request` asks: the template exists and
@@ -137,6 +138,7 @@ pub(super) fn from_template(
         js_domain: ant.js_domain,
         paused: ant.paused,
         dispatch: if table.contains_key("dispatch") { ant.dispatch } else { t.dispatch.unwrap_or(true) },
+        trails: if table.contains_key("trails") { ant.trails } else { t.trails.unwrap_or_default() },
         ..resolved
     })
 }

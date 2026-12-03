@@ -413,6 +413,16 @@ async fn a_set_order_edits_the_config_in_place_unless_a_field_changed_or_the_fil
     assert_eq!(std::fs::read_to_string(&path).unwrap(), edited, "refusals leave the file alone");
     let quiet = tokio::time::timeout(Duration::from_millis(200), triggers.next()).await;
     assert!(quiet.is_err(), "no reload without an edit");
+
+    let unknown = set("trails", None, Some("sometimes".into()));
+    let (_, unknown) = send(&admin, &js, None, &dev_a, unknown, WAIT).await.unwrap();
+    assert_eq!(unknown.expect("the daemon decides at once").state, OrderState::Refused, "no such trail rule");
+    let optional = set("trails", None, Some("optional".into()));
+    let (_, optional) = send(&admin, &js, None, &dev_a, optional, WAIT).await.unwrap();
+    assert_eq!(optional.expect("the daemon decides at once").state, OrderState::Applied);
+    let exempt = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(exempt.matches("trails = \"optional\"").count(), 1, "{exempt}");
+    assert!(exempt.find("trails").unwrap() < exempt.find("dev-b").unwrap(), "in dev-a's table: {exempt}");
     drop(ants);
     tokio::time::timeout(WAIT, task).await.unwrap().unwrap().unwrap();
 }

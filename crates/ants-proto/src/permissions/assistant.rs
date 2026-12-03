@@ -4,10 +4,11 @@
 use super::human::{notify_prefs_rights, read_marker_rights, thread_rights};
 use super::{Permissions, covers, kv_stream};
 use crate::{
-    ATTEMPTS_BUCKET, BOARDS_BUCKET, CHANNELS_BUCKET, FILES_BUCKET, FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET,
-    INTAKE_STREAM, OUTBOX_STREAM, OWNERS_BUCKET, Role, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, THREADS_BUCKET,
-    TRAIL_RATINGS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, UserId, assisted_marks_key, assisted_reminders_key,
-    chan_reader, inbox_consumer, inbox_prefix, notes_consumer, notify_consumer, sent_reader, spare_readers, subject,
+    ATTEMPTS_BUCKET, BOARDS_BUCKET, CHANNELS_BUCKET, COLONY_SETTINGS_BUCKET, COLONY_SETTINGS_KEY, FILES_BUCKET,
+    FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET, INTAKE_STREAM, OUTBOX_STREAM, OWNERS_BUCKET, Role,
+    TEAM_DIRECTORY_KEY, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, UserId,
+    assisted_marks_key, assisted_reminders_key, chan_reader, inbox_consumer, inbox_prefix, notes_consumer,
+    notify_consumer, sent_reader, spare_readers, subject,
 };
 #[cfg(doc)]
 use crate::{AssistantOf, assisted_owner_key, assisted_withdrawal_key, unserved_key};
@@ -92,6 +93,7 @@ impl Permissions {
             subject::kv(TRAILS_BUCKET, "*"),
             subject::kv(TEAMS_BUCKET, TEAM_DIRECTORY_KEY),
             subject::kv(BOARDS_BUCKET, "*"),
+            subject::kv(COLONY_SETTINGS_BUCKET, COLONY_SETTINGS_KEY),
             // A human's task requests: it asks as the ant it is.
             subject::taskadm_human(assistant),
             format!("$JS.API.STREAM.INFO.{OUTBOX_STREAM}"),

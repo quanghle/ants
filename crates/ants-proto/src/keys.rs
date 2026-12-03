@@ -39,6 +39,9 @@ pub fn inbox_prefix(user: &UserId) -> String {
     format!("_INBOX.{user}")
 }
 
+/// The one key of [`crate::COLONY_SETTINGS_BUCKET`], holding the colony's [`crate::ColonySettings`].
+pub const COLONY_SETTINGS_KEY: &str = "colony";
+
 /// Key of a thread's harness session in [`SESSIONS_BUCKET`]. Keys start with the ant, so its credentials can be
 /// confined to its own.
 pub fn session_key(ant: &UserId, thread: &ThreadId) -> String {

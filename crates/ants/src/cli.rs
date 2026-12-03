@@ -11,10 +11,10 @@ use futures::StreamExt as _;
 
 use crate::cmd::{
     ant::AntCommand, assistant::AssistantCommand, attachment::AttachmentCommand, auth::AuthCommand,
-    board::BoardCommand, bridge::BridgeCommand, channel::ChannelCommand, dead::DeadCommand, doctor,
-    enroll::EnrollCommand, harness::HarnessCommand, hook::HookCommand, inbox, keys::KeysCommand, leaf::LeafCommand,
-    login, notify::NotifyCommand, remind::RemindCommand, renew, schedule::ScheduleCommand, send, setup, signer,
-    spend::SpendArgs, task::TaskCommand, team::TeamCommand, thread::ThreadCommand, tools::ToolsCommand,
+    board::BoardCommand, bridge::BridgeCommand, channel::ChannelCommand, colony::ColonyCommand, dead::DeadCommand,
+    doctor, enroll::EnrollCommand, harness::HarnessCommand, hook::HookCommand, inbox, keys::KeysCommand,
+    leaf::LeafCommand, login, notify::NotifyCommand, remind::RemindCommand, renew, schedule::ScheduleCommand, send,
+    setup, signer, spend::SpendArgs, task::TaskCommand, team::TeamCommand, thread::ThreadCommand, tools::ToolsCommand,
     trail::TrailCommand, web, webhook::WebhookCommand,
 };
 use crate::messages::{attachments, progress};
@@ -81,9 +81,13 @@ pub(crate) enum Command {
     /// mark them read.
     Inbox(inbox::InboxArgs),
     /// List the ants being served: harness, machine, capabilities, escalation chain, last heartbeat, whether it is
-    /// recent, and the start of the profile each ant wrote of itself.
+    /// recent, and the start of the profile each ant wrote of itself; first, the colony's settings, which hold for
+    /// every ant and `ants colony set` changes.
+    #[command(args_conflicts_with_subcommands = true)]
     Colony {
-        /// One JSON entry per line, with its state.
+        #[command(subcommand)]
+        command: Option<ColonyCommand>,
+        /// One JSON entry per line, with its state, after one line holding the colony's settings (`{"settings": {…}}`).
         #[arg(long)]
         json: bool,
         /// Only the ants of this team and of the teams beneath it.

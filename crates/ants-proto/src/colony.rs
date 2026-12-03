@@ -2,6 +2,8 @@
 //! alive with heartbeats: its machine, harness, version, activity and what holds it back (a sign-in, a provider limit,
 //! a failing harness, low memory, a pause). `ants colony` lists it, and daemons find escalation chains in it.
 
+mod settings;
+
 use std::fmt;
 
 use chrono::{DateTime, Utc};
@@ -10,6 +12,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(doc)]
 use crate::{ANTS_VERSION, COLONY_BUCKET, COLONY_HEARTBEAT, COLONY_TTL, PERMISSIONS_VERSION};
 use crate::{DEFAULT_TURN_BUDGET, Error, PermissionsVersion, UserId};
+
+pub use settings::{ColonySettings, TrailRule};
 
 /// An ant's entry in the [`COLONY_BUCKET`], under the key of its id.
 ///

@@ -74,8 +74,8 @@ pub use behalf::{ASSISTANT_RECORD, Acting, AssistantRecord, RecordError, assista
 pub use chanadm::{ChannelAdminOutcome, ChannelAdminReply, ChannelAdminRequest, ChannelOp, Refusal};
 pub use channels::{ChannelEntry, ChannelPost, TeamMention, TeamPostRefusal, ThreadOrigin};
 pub use colony::{
-    Activity, AntModel, ColonyEntry, HarnessAgent, HarnessFailing, HarnessLimit, LimitKind, MemoryLow, Paused,
-    ServingFallback, SignInNeeded, Unserved,
+    Activity, AntModel, ColonyEntry, ColonySettings, HarnessAgent, HarnessFailing, HarnessLimit, LimitKind, MemoryLow,
+    Paused, ServingFallback, SignInNeeded, TrailRule, Unserved,
 };
 pub use consent::{
     Act, ActAnswer, CONFIRMATIONS, Confirmations, ConfirmedAct, ConsentApplied, ConsentError, ConsentKey, Consents,
@@ -106,8 +106,8 @@ pub use ids::{BuiltinAnt, ChannelId, JsDomain, Machine, Reaction, Role, RunId, T
 pub use inbox::{ChannelNotify, ChannelReadMarkers, HeldNotices, NotifyPrefs, ReadMarker};
 pub(crate) use keys::STORAGE_WARNING_PREFIX;
 pub use keys::{
-    ANTS_VERSION, Feed, SERVING_EVERY, SPARE_READERS, Serving, TRAIL_ANSWERING, TRAIL_RUNS_INDEX, TRAIL_STEPS,
-    assisted_marks_key, assisted_owner_key, assisted_reminders_key, assisted_withdrawal_key, attempt_key,
+    ANTS_VERSION, COLONY_SETTINGS_KEY, Feed, SERVING_EVERY, SPARE_READERS, Serving, TRAIL_ANSWERING, TRAIL_RUNS_INDEX,
+    TRAIL_STEPS, assisted_marks_key, assisted_owner_key, assisted_reminders_key, assisted_withdrawal_key, attempt_key,
     chan_consumer, chan_reader, channel_manager_serving_key, channel_reads_key, channel_seen_key, daily_spend_key,
     dead_reader, done_key, done_mark_key, done_reader, escalation_deadlines_key, held_key, inbox_consumer,
     inbox_prefix, link_key, link_outbox, links_to, marks_key, mention_key, message_mark_key, notes_consumer,
@@ -443,6 +443,13 @@ pub const TRAIL_TIPS_BUCKET: &str = "ants_trail_tips";
 /// no subject ([`Permissions::for_user`]); humans purge a trail's ratings when removing the trail. Entries never
 /// expire.
 pub const TRAIL_RATINGS_BUCKET: &str = "ants_trail_ratings";
+/// KV bucket of the colony's settings: one entry, [`COLONY_SETTINGS_KEY`], holding the [`ColonySettings`] that hold for
+/// every ant, such as whether their task attempts need a trail ([`ColonySettings::trails`]). Humans create it and put
+/// the entry by compare-and-set (`ants colony set`); every ant, assistant and human reads it, by direct gets naming no
+/// subject, past a message a stream relayed onto its key ([`Permissions::for_user`]); no ant writes it. It keeps each
+/// earlier message, as the trails' buckets do, and the entry never expires: a bus without one, or without the bucket,
+/// has every setting at its default.
+pub const COLONY_SETTINGS_BUCKET: &str = "ants_colony_settings";
 /// Most characters a thread title has.
 pub const MAX_TITLE: usize = 120;
 /// How often a following CLI re-puts its device's [`Presence`].

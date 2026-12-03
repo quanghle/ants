@@ -2,18 +2,18 @@
 //! an ant and those of a human, and the attachments each writes and reads.
 
 use super::human::{
-    device_directory_rights, human_notify_rights, human_reaction_rights, human_store_rights, identity_rights,
-    machine_record_rights, notify_prefs_rights, outbox_setup_rights, presence_rights, read_marker_rights,
-    rollup_denial_rights, task_rights, team_rights, thread_rights, trail_rights,
+    colony_settings_rights, device_directory_rights, human_notify_rights, human_reaction_rights, human_store_rights,
+    identity_rights, machine_record_rights, notify_prefs_rights, outbox_setup_rights, presence_rights,
+    read_marker_rights, rollup_denial_rights, task_rights, team_rights, thread_rights, trail_rights,
 };
 use super::{Permissions, ack_subject, kv_stream, ordered_consumer_subjects};
 use crate::{
-    ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, DEVICES_BUCKET, FILES_BUCKET,
-    FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET, LINKS_BUCKET, NOTIFY_BUCKET, OWNERS_BUCKET, READ_BUCKET, Role,
-    SESSIONS_BUCKET, STORAGE_WARNING_PREFIX, STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAMS_BUCKET, THREADS_BUCKET,
-    TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, UserId, chan_consumer, chan_reader,
-    dead_reader, done_reader, inbox_consumer, inbox_prefix, notes_consumer, sent_reader, spare_readers, subject,
-    trail_runs_reader,
+    ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, COLONY_SETTINGS_BUCKET,
+    DEVICES_BUCKET, FILES_BUCKET, FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET, LINKS_BUCKET, NOTIFY_BUCKET,
+    OWNERS_BUCKET, READ_BUCKET, Role, SESSIONS_BUCKET, STORAGE_WARNING_PREFIX, STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET,
+    TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, UserId,
+    chan_consumer, chan_reader, dead_reader, done_reader, inbox_consumer, inbox_prefix, notes_consumer, sent_reader,
+    spare_readers, subject, trail_runs_reader,
 };
 #[cfg(doc)]
 use crate::{
@@ -160,6 +160,9 @@ impl Permissions {
     /// ant follows the queue by ordered consumers, for what is due to it and to its teams. A human also creates the
     /// three buckets and puts the boards by compare-and-set (`task_rights`).
     ///
+    /// Every ant and human reads the colony's settings ([`COLONY_SETTINGS_BUCKET`]) by direct gets naming no subject;
+    /// only a human creates the bucket and puts them, by compare-and-set on its one key (`colony_settings_rights`).
+    ///
     /// Each inbox, notes and channel subject an ant may publish, and its own dead letter and timeline subjects, it may
     /// also publish in its outbox form ([`subject::outbox`]), which only a leaf node's outbox keeps, and so the links it passes on
     /// ([`link_outbox`]). Only a human sets up leaf outboxes, the hub's intake and the buckets' sources from it: a
@@ -257,6 +260,8 @@ impl Permissions {
             format!("$JS.API.DIRECT.GET.{}", kv_stream(TASKS_BUCKET)),
             format!("$JS.API.DIRECT.GET.{}", kv_stream(BOARDS_BUCKET)),
             format!("$JS.API.DIRECT.GET.{}", kv_stream(TASK_QUEUE_BUCKET)),
+            // And the colony's settings, the same way.
+            format!("$JS.API.DIRECT.GET.{}", kv_stream(COLONY_SETTINGS_BUCKET)),
         ]);
         publish.extend(attachment_rights(user, role));
         publish
@@ -278,6 +283,7 @@ impl Permissions {
         publish.extend(trail_rights());
         publish.extend(team_rights(user));
         publish.extend(task_rights(user));
+        publish.extend(colony_settings_rights());
         publish.extend(rollup_denial_rights());
         subscribe.extend([subject::ALL.to_owned(), subject::max_deliveries_advisories()]);
     }

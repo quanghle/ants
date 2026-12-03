@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ants_proto::{BuiltinAnt, JsDomain, UserId};
+use ants_proto::{BuiltinAnt, JsDomain, TrailRule, UserId};
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
@@ -150,6 +150,10 @@ pub struct Ant {
     /// leaves the ant to messages, its team's pool to the other ants.
     #[serde(default = "super::yes")]
     pub dispatch: bool,
+    /// Whether the ant's task attempts need a trail: `optional` exempts them, as the colony's own setting does
+    /// ([`crate::colony::settings::exemption`]).
+    #[serde(default)]
+    pub trails: TrailRule,
     /// Tasks the ant builds at once, each its attempt running; its fired waits are taken up beside them.
     #[serde(default = "default_max_building")]
     pub max_building: usize,
@@ -296,6 +300,7 @@ impl Ant {
             sage: None,
             paused: false,
             dispatch: true,
+            trails: TrailRule::Required,
             max_building: crate::tasks::dispatch::DEFAULT_MAX_BUILDING,
             max_parked_on_review: crate::tasks::dispatch::DEFAULT_MAX_PARKED_ON_REVIEW,
             builtin: None,
@@ -405,6 +410,7 @@ impl Ant {
             pause: crate::pause::Pause::new(self.paused),
             dispatch: Dispatch {
                 on: self.dispatch,
+                trails: self.trails,
                 max_building: self.max_building,
                 max_parked_on_review: self.max_parked_on_review,
                 deadlines: self.waits,

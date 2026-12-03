@@ -3,11 +3,12 @@
 
 use super::{ack_subject, kv_stream, ordered_consumer_subjects};
 use crate::{
-    ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, DEVICES_BUCKET, HUMANS_BUCKET,
-    IDENTITIES_BUCKET, INTAKE_STREAM, LINKS_BUCKET, MACHINES_BUCKET, NOTIFY_BUCKET, OUTBOX_CONSUMER, OUTBOX_STREAM,
-    OWNERS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET, READ_BUCKET, SESSIONS_BUCKET, STREAM, TASK_QUEUE_BUCKET,
-    TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET,
-    TRAIL_TIPS_BUCKET, TRAILS_BUCKET, UserId, WEBHOOKS_BUCKET, notify_consumer, subject,
+    ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, COLONY_SETTINGS_BUCKET,
+    COLONY_SETTINGS_KEY, DEVICES_BUCKET, HUMANS_BUCKET, IDENTITIES_BUCKET, INTAKE_STREAM, LINKS_BUCKET,
+    MACHINES_BUCKET, NOTIFY_BUCKET, OUTBOX_CONSUMER, OUTBOX_STREAM, OWNERS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET,
+    READ_BUCKET, SESSIONS_BUCKET, STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET,
+    THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, UserId, WEBHOOKS_BUCKET,
+    notify_consumer, subject,
 };
 #[cfg(doc)]
 use {
@@ -99,6 +100,18 @@ pub(super) fn task_rights(human: &UserId) -> [String; 8] {
         format!("$JS.API.STREAM.INFO.{queue}"),
         subject::kv(BOARDS_BUCKET, "*"),
         subject::taskadm_human(human),
+    ]
+}
+
+/// What a human's credentials need of [`COLONY_SETTINGS_BUCKET`]: creating it and looking it up, and putting the colony's
+/// settings, by compare-and-set on its one key ([`COLONY_SETTINGS_KEY`]); every user reads it by direct gets naming no
+/// subject, and no ant writes it.
+pub(super) fn colony_settings_rights() -> [String; 3] {
+    let settings = kv_stream(COLONY_SETTINGS_BUCKET);
+    [
+        format!("$JS.API.STREAM.CREATE.{settings}"),
+        format!("$JS.API.STREAM.INFO.{settings}"),
+        subject::kv(COLONY_SETTINGS_BUCKET, COLONY_SETTINGS_KEY),
     ]
 }
 

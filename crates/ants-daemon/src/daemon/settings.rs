@@ -49,12 +49,14 @@ pub struct Config {
     pub timezone: Option<jiff::tz::TimeZone>,
 }
 
-/// How the daemon starts the ant's tasks by itself ([`crate::tasks::dispatch`]): the ant's `dispatch`, `max_building`
-/// and `max_parked_on_review` keys; and how long their waits last naming no deadline, the file's `[waits]`; and the clocks of the tasks of the boards the ant leads, the file's
+/// How the daemon starts the ant's tasks by itself ([`crate::tasks::dispatch`]): the ant's `dispatch`, `trails`,
+/// `max_building` and `max_parked_on_review` keys; and how long their waits last naming no deadline, the file's `[waits]`; and the clocks of the tasks of the boards the ant leads, the file's
 /// `[clocks]` ([`crate::tasks::leads`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dispatch {
     pub on: bool,
+    /// Whether the ant's task attempts need a trail, as far as the ant's own key says ([`Config::trail_exemption`]).
+    pub trails: ants_proto::TrailRule,
     pub max_building: usize,
     pub max_parked_on_review: usize,
     pub deadlines: crate::tasks::waits::Deadlines,
@@ -71,6 +73,12 @@ impl Config {
             max_parked_on_review: self.dispatch.max_parked_on_review,
             capabilities: self.presence.capabilities.clone(),
         }
+    }
+
+    /// The switch exempting the ant's task attempts from the trail rule where the colony's setting is `colony`: None
+    /// when they need a trail, as far as the colony and the ant say ([`crate::colony::settings::exemption`]).
+    pub fn trail_exemption(&self, colony: ants_proto::TrailRule) -> Option<crate::colony::settings::Exempt> {
+        crate::colony::settings::exemption(colony, self.dispatch.trails)
     }
 }
 

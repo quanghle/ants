@@ -7,7 +7,7 @@
 //!   handler: what turns the arguments into calls, connects and prints. `cmd/send.rs` serves the commands that
 //!   send (`ask`, `post`, `notes`, `react`, `answer`). A module only one command uses lives in `cmd/`
 //!   whole (`cmd/setup.rs`, `cmd/webhook/add.rs`);
-//! - or in a module outside `cmd/`, when one function there is the whole command (`ants::colony::show`).
+//! - or in a module outside `cmd/`, when one function there is the whole command (`ants::machines::show`).
 //!
 //! Every handler has one shape: `handler(context, arguments)`. The context comes first: `&Nats` for a command that
 //! acts as the CLI's user, `&Connection` for one that needs the connection options or connects only for some of its
@@ -32,6 +32,7 @@ pub(crate) mod board;
 pub(crate) mod bridge;
 pub(crate) mod cancel;
 pub(crate) mod channel;
+pub(crate) mod colony;
 pub(crate) mod daemon;
 pub(crate) mod dash;
 pub(crate) mod dead;
@@ -69,7 +70,7 @@ use crate::connection::Connection;
 use crate::release::update;
 use crate::threads::summary;
 use crate::{
-    ants::{add, colony, machines, queue},
+    ants::{add, machines, queue},
     completions, tui,
 };
 
@@ -89,7 +90,7 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
     match command {
         Command::Ask(args) => Box::pin(send::ask(&nats()?, args)).await,
         Command::Inbox(args) => Box::pin(inbox::run(&nats()?, args)).await,
-        Command::Colony { json, team } => colony::show(&nats()?, json, team).await,
+        Command::Colony { command, json, team } => colony::run(&nats()?, command, json, team).await,
         Command::Ant(command) => ant::run(&nats()?, command).await,
         Command::Machines { ant, json } => machines::show(&nats()?, ant, json).await,
         Command::Spend(args) => spend::run(&conn, args).await,

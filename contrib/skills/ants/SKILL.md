@@ -19,7 +19,7 @@ if connection fails, report the error rather than guessing a server.
 
 ```sh
 ants colony            # state (live/stale), activity (idle/working/paused/signed-out/failing/rate-limited/out-of-quota/fallback), harness, agent, machine, capabilities, escalate_to, profile
-ants colony --json     # one JSON entry per line
+ants colony --json     # the colony's settings ({"settings": …}), then one JSON entry per line
 ```
 
 Pick a `live` ant whose capabilities match the request. Avoid a `signed-out` or `failing` ant: its messages wait

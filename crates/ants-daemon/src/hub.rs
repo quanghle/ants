@@ -19,11 +19,11 @@ use std::fmt;
 use std::time::Duration;
 
 use ants_proto::{
-    ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, COLONY_TTL, DEVICES_BUCKET,
-    FILES_BUCKET, FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET, INCARNATION_KEY, JsDomain, LINKS_BUCKET,
-    MACHINES_BUCKET, NOTIFY_BUCKET, OWNERS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET, READ_BUCKET, SESSIONS_BUCKET,
-    STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET,
-    TRAIL_TIPS_BUCKET, TRAILS_BUCKET, WEBHOOKS_BUCKET, subject,
+    ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, COLONY_SETTINGS_BUCKET, COLONY_TTL,
+    DEVICES_BUCKET, FILES_BUCKET, FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET, INCARNATION_KEY, JsDomain,
+    LINKS_BUCKET, MACHINES_BUCKET, NOTIFY_BUCKET, OWNERS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET, READ_BUCKET,
+    SESSIONS_BUCKET, STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RATINGS_BUCKET,
+    TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, WEBHOOKS_BUCKET, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::context::{
@@ -35,11 +35,11 @@ use async_nats::jetstream::{self, ErrorCode, kv, stream};
 use crate::records::direct_kv::DirectKv;
 
 pub use configs::{
-    MAX_CONSUMERS, TASK_QUEUE_HISTORY, boards_config, chains_config, channels_config, colony_config, devices_config,
-    files_config, humans_config, identities_config, kept_config, machines_config, notify_config, owners_config,
-    presence_config, reactions_config, read_config, stored_inbox, stream_config, task_queue_config, tasks_config,
-    teams_config, threads_config, trail_ratings_config, trail_runs_config, trail_tips_config, trails_config,
-    webhooks_config,
+    MAX_CONSUMERS, TASK_QUEUE_HISTORY, boards_config, chains_config, channels_config, colony_config,
+    colony_settings_config, devices_config, files_config, humans_config, identities_config, kept_config,
+    machines_config, notify_config, owners_config, presence_config, reactions_config, read_config, stored_inbox,
+    stream_config, task_queue_config, tasks_config, teams_config, threads_config, trail_ratings_config,
+    trail_runs_config, trail_tips_config, trails_config, webhooks_config,
 };
 
 /// A JetStream object `ants init` sets up.
@@ -76,11 +76,13 @@ pub enum Object {
     TaskQueue,
     /// The attachments' store ([`FILES_BUCKET`]).
     Files,
+    /// The colony's settings ([`COLONY_SETTINGS_BUCKET`]).
+    ColonySettings,
 }
 
 impl Object {
     /// Every object, the stream first.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::Stream,
         Self::Colony,
         Self::Sessions,
@@ -108,6 +110,7 @@ impl Object {
         Self::Boards,
         Self::TaskQueue,
         Self::Files,
+        Self::ColonySettings,
     ];
 
     /// The KV bucket's name; None for the stream and the attachments' store.
@@ -139,6 +142,7 @@ impl Object {
             Self::Tasks => TASKS_BUCKET,
             Self::Boards => BOARDS_BUCKET,
             Self::TaskQueue => TASK_QUEUE_BUCKET,
+            Self::ColonySettings => COLONY_SETTINGS_BUCKET,
         })
     }
 
@@ -185,6 +189,7 @@ impl Object {
             Self::Tasks => Spec::Stream(Box::new(tasks_config())),
             Self::Boards => Spec::Stream(Box::new(boards_config())),
             Self::TaskQueue => Spec::Stream(Box::new(task_queue_config())),
+            Self::ColonySettings => Spec::Stream(Box::new(colony_settings_config())),
         }
     }
 
@@ -521,6 +526,7 @@ mod tests {
             Object::Boards,
             Object::TaskQueue,
             Object::Files,
+            Object::ColonySettings,
         ];
         assert_eq!(problems(&check(&js, |_| true).await), left, "the rest is created");
         // As a human's credentials, which get no stream info of the presence and identities buckets but may create them.
@@ -540,7 +546,8 @@ mod tests {
                 Object::Tasks,
                 Object::Boards,
                 Object::TaskQueue,
-                Object::Files
+                Object::Files,
+                Object::ColonySettings
             ]
         );
         assert!(init(&js, human).await.unwrap().is_empty(), "creating those buckets again changes nothing");

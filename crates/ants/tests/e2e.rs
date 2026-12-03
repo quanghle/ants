@@ -183,7 +183,15 @@ fn exercise_daemon(custom_tools: bool) {
 
     let colony = run(ants(&["colony", "--json"]));
     assert!(colony.status.success(), "ants colony: {}", String::from_utf8_lossy(&colony.stderr));
-    let entry: serde_json::Value = serde_json::from_slice(&colony.stdout).unwrap();
+    let lines: Vec<serde_json::Value> = colony
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["settings"]["trails"], "required", "the colony's settings first, at their defaults");
+    let entry = &lines[1];
+    assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(entry["ant"], "dev-a");
     if custom_tools {
         assert_eq!(entry["whoami"], "Maintain the Rust backend.");

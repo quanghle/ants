@@ -28,7 +28,6 @@ enum Chat {
     /// Why ants chat has none.
     Exempt(&'static str),
     /// A gap to close: the bd issue tracking it.
-    #[expect(dead_code, reason = "no gap is open: a command or tool added without its place in ants chat names one")]
     Missing(&'static str),
 }
 
@@ -45,6 +44,7 @@ const CLI: &[(&str, Chat)] = &[
     ("ask", Shown("the command bar: `@user TEXT`, a text alone going to the assistant or the messenger; /forward")),
     ("inbox", Shown("home: the replies not read yet, read once their thread shows; `u` marks them unread")),
     ("colony", Shown("the nav's ants with their states, and the ant view of each")),
+    ("colony set", Missing("ants-wsflj.5")),
     ("ant show", Shown("the ant view, which an ant of the nav opens")),
     ("ant orders", Shown("the ant view's settings pane, listing the latest admin orders to the ant")),
     ("ant add", Slash("add")),
@@ -250,15 +250,17 @@ const MCP: &[(&str, Chat)] = &[
     ("snooze_for_human", Slash("snooze")),
 ];
 
-/// The visible commands of `ants` that take no subcommand, by their words after `ants`.
+/// The visible commands of `ants` that run without a subcommand, by their words after `ants`: those that take none,
+/// and those whose subcommands are optional (`ants colony`, beside `ants colony set`).
 fn commands() -> Vec<String> {
     fn walk(command: &clap::Command, words: &mut Vec<String>, found: &mut Vec<String>) {
         for sub in command.get_subcommands().filter(|c| !c.is_hide_set() && c.get_name() != "help") {
             words.push(sub.get_name().to_owned());
+            if !sub.has_subcommands() || !sub.is_subcommand_required_set() {
+                found.push(words.join(" "));
+            }
             if sub.has_subcommands() {
                 walk(sub, words, found);
-            } else {
-                found.push(words.join(" "));
             }
             words.pop();
         }

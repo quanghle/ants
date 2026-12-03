@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use ants_proto::{
     ATTACHMENT_CHUNK, ATTACHMENT_HEADROOM, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET,
-    DEVICES_BUCKET, FILES_BUCKET, FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET, MACHINES_BUCKET, NOTIFY_BUCKET,
-    OWNERS_BUCKET, PRESENCE_BUCKET, PRESENCE_TTL, REACTIONS_BUCKET, READ_BUCKET, STORED_INBOX_DESTINATION,
-    STORED_INBOX_SOURCE, STREAM, STREAM_SUBJECTS, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAMS_BUCKET, THREADS_BUCKET,
-    TRAIL_RATINGS_BUCKET, TRAIL_RUN_RETENTION, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, TrailLimits,
-    WEBHOOK_RETENTION, WEBHOOKS_BUCKET, subject,
+    COLONY_SETTINGS_BUCKET, DEVICES_BUCKET, FILES_BUCKET, FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET,
+    MACHINES_BUCKET, NOTIFY_BUCKET, OWNERS_BUCKET, PRESENCE_BUCKET, PRESENCE_TTL, REACTIONS_BUCKET, READ_BUCKET,
+    STORED_INBOX_DESTINATION, STORED_INBOX_SOURCE, STREAM, STREAM_SUBJECTS, TASK_QUEUE_BUCKET, TASKS_BUCKET,
+    TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUN_RETENTION, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET,
+    TRAILS_BUCKET, TrailLimits, WEBHOOK_RETENTION, WEBHOOKS_BUCKET, subject,
 };
 use async_nats::jetstream::{kv, stream};
 
@@ -185,6 +185,11 @@ pub fn tasks_config() -> stream::Config {
 /// The boards ([`BOARDS_BUCKET`]): each board under its prefix, lasting until a human changes it.
 pub fn boards_config() -> stream::Config {
     trails_bucket_config(BOARDS_BUCKET, "Task boards, each under its prefix, written by humans", Duration::ZERO)
+}
+
+/// The colony's settings ([`COLONY_SETTINGS_BUCKET`]): one key, lasting until a human changes it.
+pub fn colony_settings_config() -> stream::Config {
+    trails_bucket_config(COLONY_SETTINGS_BUCKET, "The colony's settings, written by humans", Duration::ZERO)
 }
 
 /// What is due to each ant and pool, and what each ant holds ([`TASK_QUEUE_BUCKET`]), the keeper's index of the task log, which every daemon

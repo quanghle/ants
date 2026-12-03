@@ -1,4 +1,6 @@
-//! `ants colony`: the ants being served, and whether their daemons still beat.
+//! `ants colony`: the colony's settings, the ants being served, and whether their daemons still beat.
+
+pub(crate) mod settings;
 
 use ants_daemon::bus::relayed::GuardedKv as _;
 use std::time::Duration;
@@ -405,11 +407,16 @@ pub async fn list(js: &jetstream::Context) -> Result<Vec<ColonyEntry>> {
     colony::list_entries(&kv).await
 }
 
-/// Print the colony: a table, or with `json` one entry per line.
+/// Print the colony: its settings, then a table, or with `json` the settings and then one entry per line.
 /// `ants colony`: the ants being served, with `team` only those of the team and of the teams beneath it.
 pub async fn show(nats: &crate::connection::Nats<'_>, json: bool, team: Option<UserId>) -> Result<()> {
     let (_, js) = nats.connect("ants-colony").await?;
     let mut entries = list(&js).await?;
+    match settings::read(&js, nats.domain).await {
+        Ok(read) if json => println!("{}", settings::json(&read)?),
+        Ok(read) => println!("{}\n", settings::line(&read, Utc::now())),
+        Err(e) => eprintln!("the colony's settings are unread: {e:#}"),
+    }
     if let Some(team) = &team {
         let directory = crate::teams::read_of(&js, nats.domain).await?.ok_or(ants_proto::TeamRefusal::NoDirectory)?;
         if !directory.is_team(team) {

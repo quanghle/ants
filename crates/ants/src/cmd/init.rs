@@ -26,8 +26,8 @@ pub(crate) async fn hub(nats: &Nats<'_>, identities_restored: bool) -> Result<Ve
         devices::publish_or_warn(&js, own).await;
     }
     lines.push(format!(
-        "stream {}, buckets {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} and {}, and \
-         store {} ready",
+        "stream {}, buckets {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} and {}, \
+         and store {} ready",
         ants_proto::STREAM,
         ants_proto::COLONY_BUCKET,
         ants_proto::SESSIONS_BUCKET,
@@ -54,6 +54,7 @@ pub(crate) async fn hub(nats: &Nats<'_>, identities_restored: bool) -> Result<Ve
         ants_proto::TASKS_BUCKET,
         ants_proto::BOARDS_BUCKET,
         ants_proto::TASK_QUEUE_BUCKET,
+        ants_proto::COLONY_SETTINGS_BUCKET,
         ants_proto::FILES_BUCKET
     ));
     if identities_restored {

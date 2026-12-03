@@ -149,6 +149,9 @@ pub struct AntTemplate {
     /// The `dispatch` of its ants that set none: false keeps them to messages, the dispatcher starting none of their
     /// tasks. Unset: true.
     pub dispatch: Option<bool>,
+    /// The `trails` of its ants that set none: `optional` exempts their task attempts from the trail rule. Unset:
+    /// required.
+    pub trails: Option<ants_proto::TrailRule>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub worktrees: Option<bool>,

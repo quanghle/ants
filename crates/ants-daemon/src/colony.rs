@@ -2,6 +2,7 @@
 
 mod pick;
 mod registration;
+pub mod settings;
 mod workload;
 
 use ants_proto::{ANTS_VERSION, Activity, AntModel, ColonyEntry, PERMISSIONS_VERSION};
