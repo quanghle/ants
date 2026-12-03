@@ -12,8 +12,8 @@
 
 use ants_client::tasks::TaskHistory;
 use ants_proto::{
-    AttemptTrails, DueReason, Task, TaskChange, TaskDue, TaskId, TaskKind, TrailExemption, WaitKind, WaitOutcome,
-    due_order,
+    AttemptTrails, DueReason, Task, TaskChange, TaskDue, TaskId, TaskKind, TrailExemption, TrailRule, WaitKind,
+    WaitOutcome, due_order,
 };
 
 use super::attempts::REMINDED;
@@ -167,12 +167,18 @@ pub fn pulls(capabilities: &[String], due: &TaskDue) -> bool {
 
 /// Whether an attempt the ant starts on `task` uses a trail before `task_done` done, carried by its start
 /// (`attempt_started`) and kept on the attempt: a task of kind task, bug, epic or review does, unless its `no_trail`
-/// flag exempts it; a decision, a ruling, never does.
-pub fn trail_rule(task: &Task) -> AttemptTrails {
+/// flag, then the colony's setting `colony`, then the ant's own `trails` key `ant` exempts it
+/// ([`crate::colony::settings::exemption`]); a decision, a ruling, never does.
+pub fn trail_rule(task: &Task, colony: TrailRule, ant: TrailRule) -> AttemptTrails {
     let by = match task.kind {
         TaskKind::Decision => TrailExemption::Kind,
         _ if task.no_trail => TrailExemption::Task,
-        TaskKind::Task | TaskKind::Bug | TaskKind::Epic | TaskKind::Review => return AttemptTrails::Required,
+        TaskKind::Task | TaskKind::Bug | TaskKind::Epic | TaskKind::Review => {
+            match crate::colony::settings::exemption(colony, ant) {
+                Some(by) => by,
+                None => return AttemptTrails::Required,
+            }
+        }
     };
     AttemptTrails::Exempt { by }
 }

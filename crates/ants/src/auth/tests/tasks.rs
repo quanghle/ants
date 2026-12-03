@@ -203,6 +203,11 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
         settings: Settings { capabilities: vec!["rust".to_owned()], ..Settings::default() },
         pause: Pause::new(false),
         wakes,
+        // The colony's settings read with dev-a's credentials at each start.
+        trails: ants_daemon::colony::settings::TrailSwitches {
+            colony: Some(ants_daemon::colony::settings::Reader::open(&a_js, None).await.unwrap()),
+            ant: ants_proto::TrailRule::Required,
+        },
         // Never within the test: each start follows a change the watch of the queue saw, under dev-a's credentials.
         retry: Duration::from_hours(1),
         entries: None,

@@ -562,6 +562,8 @@ pub(super) struct Tasks {
     pub(super) events: crate::tasks::attempts::Events,
     /// Where they arrive, taken once by the attempts' loop.
     pub(super) receiver: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<crate::tasks::attempts::Event>>>,
+    /// The colony's settings, read at each attempt's start; None if they cannot be named.
+    pub(super) colony: Option<crate::colony::settings::Reader>,
 }
 
 /// Serve the task tools on `mcp`, asking the keeper in `ants signer` for changes when the daemon connected with
@@ -572,6 +574,8 @@ async fn tasks(mcp: &Mcp, bus: Bus<'_>) -> Option<Tasks> {
     let Bus { config, client, js, .. } = bus;
     let domain = config.connection.js_domain.clone();
     let stores = crate::tasks::Stores::served(js, domain.as_ref(), &config.ant).await?;
+    let colony = crate::colony::settings::Reader::open(js, domain.as_ref()).await;
+    let colony = colony.inspect_err(|e| tracing::warn!(error = format!("{e:#}"), "naming the colony's settings")).ok();
     let keeping = if config.connection.creds.is_some() {
         Keeping::signer(client.clone())
     } else {
@@ -580,7 +584,7 @@ async fn tasks(mcp: &Mcp, bus: Bus<'_>) -> Option<Tasks> {
     let deadlines = config.dispatch.deadlines.with_command(config.harness.limits.timeout);
     mcp.with_tasks(crate::mcp::TaskAccess::new(stores.clone(), keeping.clone()).lasting(deadlines));
     let (events, receiver) = crate::tasks::attempts::Events::channel();
-    Some(Tasks { stores, keeping, events, receiver: std::sync::Mutex::new(Some(receiver)) })
+    Some(Tasks { stores, keeping, events, receiver: std::sync::Mutex::new(Some(receiver)), colony })
 }
 
 /// How the ant's harnesses start.

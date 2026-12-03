@@ -55,7 +55,8 @@ pub struct Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dispatch {
     pub on: bool,
-    /// Whether the ant's task attempts need a trail, as far as the ant's own key says ([`Config::trail_exemption`]).
+    /// Whether the ant's task attempts need a trail, as far as the ant's own key says
+    /// ([`crate::colony::settings::TrailSwitches`]).
     pub trails: ants_proto::TrailRule,
     pub max_building: usize,
     pub max_parked_on_review: usize,
@@ -73,12 +74,6 @@ impl Config {
             max_parked_on_review: self.dispatch.max_parked_on_review,
             capabilities: self.presence.capabilities.clone(),
         }
-    }
-
-    /// The switch exempting the ant's task attempts from the trail rule where the colony's setting is `colony`: None
-    /// when they need a trail, as far as the colony and the ant say ([`crate::colony::settings::exemption`]).
-    pub fn trail_exemption(&self, colony: ants_proto::TrailRule) -> Option<crate::colony::settings::Exempt> {
-        crate::colony::settings::exemption(colony, self.dispatch.trails)
     }
 }
 

@@ -30,7 +30,8 @@ an ant works its tasks, and how a lead triages, is the skill
   title, a body, an acceptance (what must hold for it to be done), a kind (`task`, `bug`, `review`, `decision`,
   `epic`), a priority from 0 (most urgent) to 4, an area (the kind of work, matched against ants' capabilities), an
   assignee, dependencies and links (a branch, a pull request, an issue elsewhere). Its `no_trail` flag, set at its
-  creation, exempts its attempts from using a trail ([Attempts](#attempts)).
+  creation, exempts its attempts from using a trail, as the colony's setting and the ant's own `trails` key may
+  ([Attempts](#attempts)).
 - **Dependencies:** `blocks` and `parent_child` (a dotted parent counts as one) gate readiness; `discovered_from` and
   `related` only inform. A change that would make a task wait on itself is refused, naming the cycle.
 - **Ready:** a task is ready when it is open (or deferred to a time that came), no blocker is open or missing, no child
@@ -150,8 +151,12 @@ meanwhile; nothing to retry").
 - **Misses:** attempts ending lost or stalled count; the third stalls the task.
 - **One thread per assignee:** every attempt, wake and wait of the task for that ant goes to its thread, with its
   session and worktree.
-- **Trails:** an attempt at a task of kind `task`, `bug`, `epic` or `review` uses a trail, unless the task's `no_trail`
-  flag exempts it; a decision never does. The rule is set as the attempt starts and kept on it. `task_done` done (for a
+- **Trails:** an attempt at a task of kind `task`, `bug`, `epic` or `review` uses a trail, unless a switch says
+  optional: the task's `no_trail` flag, then the [colony's setting](cli.md#colony-settings) (`ants colony set --trails
+  optional`, for every ant), then the ant's own `trails = "optional"` ([config.md](config.md#starting-tasks)); the
+  first saying optional is named as the exemption. A decision never does. The rule is set as the attempt starts, the
+  daemon reading the colony's setting then, and kept on it, so a switch changed meanwhile applies from the next
+  attempt. `task_done` done (for a
   review, either verdict) is refused, naming `find_trails` and `run_trail`, until a run started with `run_trail` from
   the attempt's thread during the attempt is linked to it, or `task_done` gives `no_trail` with the reason no trail
   served, at most 500 characters, kept on the attempt. `failed`, `task_wait` and `task_release` are never refused for

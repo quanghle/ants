@@ -3,12 +3,14 @@
 //! one attempt starts and one ant is woken; an ant with nothing due, or paused, is sent nothing; a fired wait wakes the
 //! ant again on its attempt's thread, once, and one the person waited on answered wakes it not at all; and a start
 //! refused on a paused board leaves the board's tasks unstarted until it reads unpaused, within a retry, its queue entry
-//! unchanged.
+//! unchanged; and an attempt started while the colony's settings or the ant's own key say trails optional is exempt,
+//! closed done with neither a trail run nor a reason.
 
 use std::sync::{Arc, Mutex};
 
 use ants_proto::{
-    Assignee, DueReason, Envelope, TaskChange, TaskId, TaskOp, TaskRequest, WaitKind, WaitOutcome, WaitSpec,
+    Assignee, AttemptTrails, DueReason, Envelope, Requester, Resolution, TaskChange, TaskId, TaskOp, TaskRequest,
+    TrailExemption, TrailRule, WaitKind, WaitOutcome, WaitSpec,
 };
 use ants_test_support::{NatsServer, user as p};
 
@@ -29,6 +31,7 @@ struct Daemon {
     stores: Stores,
     keeping: Keeping,
     settings: Settings,
+    trails: crate::colony::settings::TrailSwitches,
     wakes: OwnWakes,
     sent: Sent,
 }
@@ -52,7 +55,8 @@ impl Daemon {
         let stores = Stores::served(&js, None, &p(ant)).await.expect("a bus keeping the task queue");
         let keeping = Keeping::local(client, js.clone(), None);
         let settings = Settings { capabilities, ..Settings::default() };
-        Self { ant: p(ant), js, stores, keeping, settings, wakes, sent }
+        let trails = crate::colony::settings::TrailSwitches::default();
+        Self { ant: p(ant), js, stores, keeping, settings, trails, wakes, sent }
     }
 
     /// Run its dispatcher, paused or not as `pause` says, while `body` runs.
@@ -75,6 +79,7 @@ impl Daemon {
             settings: self.settings.clone(),
             pause,
             wakes: self.wakes.clone(),
+            trails: self.trails.clone(),
             retry: Duration::from_millis(200),
             entries: None,
         };
@@ -284,4 +289,65 @@ async fn a_paused_board_starts_nothing_until_resumed_with_its_entry_unchanged() 
         .await;
     assert_eq!(unchanged.iter().map(|d| (&d.task, d.reason)).collect::<Vec<_>>(), vec![(&mine, DueReason::Ready)]);
     assert_eq!(stores.task(&mine).await.unwrap().unwrap().task.attempts, 1);
+}
+
+/// The trail rule of the attempt `daemon`'s dispatcher starts on a new task assigned to it, which is then closed done
+/// under it with neither a trail run nor a reason: whether the keeper took that close. A refused one is closed failed,
+/// which is never refused, so the next task starts.
+async fn started_and_done(daemon: &Daemon, keeper: &Asker, stores: &Stores, title: &str) -> (AttemptTrails, bool) {
+    let before = daemon.sent().len();
+    let task = daemon
+        .running(&running(), async {
+            let task = make(keeper, assigned_to(daemon.ant.as_str(), title)).await;
+            daemon.until_sent(before + 1).await;
+            task
+        })
+        .await;
+    let attempt = stores.task(&task).await.unwrap().unwrap().task.attempt.expect("an attempt");
+    let done =
+        TaskChange::Closed { resolution: Resolution::Done, reason: "done".to_owned(), verdict: None, no_trail: None };
+    let close = |change| {
+        let mut close =
+            TaskRequest::new(&Requester::Ant(daemon.ant.clone()), TaskOp::Change { task: task.clone(), change });
+        close.fence = Some(attempt.fence);
+        close
+    };
+    let closed = matches!(keeper.ask(&close(done)).await.unwrap(), Some(ants_proto::TaskOutcome::Applied { .. }));
+    if !closed {
+        let failed = TaskChange::Closed {
+            resolution: Resolution::Failed,
+            reason: "no".to_owned(),
+            verdict: None,
+            no_trail: None,
+        };
+        applied(keeper.ask(&close(failed)).await.unwrap());
+    }
+    (attempt.trails, closed)
+}
+
+#[tokio::test]
+async fn a_colony_or_an_ant_saying_trails_optional_starts_attempts_closed_done_without_a_trail() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    js.create_stream(crate::hub::colony_settings_config()).await.unwrap();
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let settings = crate::colony::settings::open(&js, None).await.unwrap();
+    let mut dev_b = Daemon::of(&server, "dev-b", &[]).await;
+    let reader = crate::colony::settings::Reader::open(&dev_b.js, None).await.unwrap();
+    dev_b.trails.colony = Some(reader);
+
+    let (trails, closed) = started_and_done(&dev_b, &keeper, &stores, "Needs a trail").await;
+    assert_eq!((trails, closed), (AttemptTrails::Required, false), "required everywhere: done is refused");
+
+    crate::colony::settings::modify(&settings, &p("alice"), |s| s.trails = TrailRule::Optional).await.unwrap();
+    let (trails, closed) = started_and_done(&dev_b, &keeper, &stores, "Colony exempt").await;
+    assert_eq!(trails, AttemptTrails::Exempt { by: TrailExemption::Colony }, "read at the attempt's start");
+    assert!(closed, "an exempt attempt closes done with no trail");
+
+    crate::colony::settings::modify(&settings, &p("alice"), |s| s.trails = TrailRule::Required).await.unwrap();
+    dev_b.trails.ant = TrailRule::Optional;
+    let (trails, closed) = started_and_done(&dev_b, &keeper, &stores, "Ant exempt").await;
+    assert_eq!(trails, AttemptTrails::Exempt { by: TrailExemption::Ant });
+    assert!(closed);
 }

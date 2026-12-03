@@ -424,6 +424,7 @@ fn dispatcher<'a>(
         settings: config.dispatching(),
         pause: config.pause.clone(),
         wakes: wakes.clone(),
+        trails: crate::colony::settings::TrailSwitches { colony: tasks.colony.clone(), ant: config.dispatch.trails },
         retry: crate::tasks::dispatch::follow::RETRY,
         entries: Some(entries),
     }

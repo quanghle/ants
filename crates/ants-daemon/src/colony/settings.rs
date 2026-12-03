@@ -7,7 +7,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ants_proto::{COLONY_SETTINGS_BUCKET, COLONY_SETTINGS_KEY, ColonySettings, JsDomain, TrailRule, UserId};
+use ants_proto::{
+    COLONY_SETTINGS_BUCKET, COLONY_SETTINGS_KEY, ColonySettings, JsDomain, TrailExemption, TrailRule, UserId,
+};
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
 
@@ -77,42 +79,34 @@ pub async fn modify(kv: &DirectKv, by: &UserId, change: impl Fn(&mut ColonySetti
     bail!("the colony's settings kept changing: try again")
 }
 
-/// The switch exempting an ant's attempts from the trail rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Exempt {
-    /// The colony's setting ([`ColonySettings::trails`]) says optional.
-    Colony,
-    /// The ant's own `trails` key says optional.
-    Ant,
-}
-
-impl Exempt {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Colony => "colony",
-            Self::Ant => "ant",
-        }
-    }
-
-    /// The switch in words, for the ant and humans.
-    pub fn describe(self) -> &'static str {
-        match self {
-            Self::Colony => "the colony's setting (`ants colony set --trails optional`)",
-            Self::Ant => "the ant's own `trails = \"optional\"`",
-        }
-    }
-}
-
 /// Whether the attempts of an ant whose own `trails` key is `ant` need a trail where the colony's setting is
 /// `colony`: None when they do, both saying required; else the switch exempting them, the colony's first. The task's
-/// own `no_trail` flag, the third switch, is the attempt's to weigh.
-pub fn exemption(colony: TrailRule, ant: TrailRule) -> Option<Exempt> {
+/// kind and `no_trail` flag, weighed before these, are [`crate::tasks::dispatch::trail_rule`]'s.
+pub fn exemption(colony: TrailRule, ant: TrailRule) -> Option<TrailExemption> {
     if !colony.is_required() {
-        Some(Exempt::Colony)
+        Some(TrailExemption::Colony)
     } else if !ant.is_required() {
-        Some(Exempt::Ant)
+        Some(TrailExemption::Ant)
     } else {
         None
+    }
+}
+
+/// The switches of the trail rule a daemon holds for one ant beside the task's own: the colony's settings, read at
+/// each attempt's start through `colony` (the defaults without one), and the ant's own `trails` key.
+#[derive(Clone, Default)]
+pub struct TrailSwitches {
+    pub colony: Option<Reader>,
+    pub ant: TrailRule,
+}
+
+impl TrailSwitches {
+    /// The colony's trails setting as it stands now ([`Reader::current`]); required without a reader.
+    pub async fn colony(&self) -> TrailRule {
+        match &self.colony {
+            Some(reader) => reader.current().await.trails,
+            None => TrailRule::default(),
+        }
     }
 }
 

@@ -268,6 +268,7 @@ async fn an_attempt_whose_daemon_is_gone_ends_lost_and_starts_again_on_its_threa
         settings: crate::tasks::dispatch::Settings::default(),
         pause: crate::pause::Pause::new(false),
         wakes: fx.wakes.clone(),
+        trails: crate::colony::settings::TrailSwitches::default(),
         retry: Duration::from_millis(200),
         entries: None,
     };

@@ -42,6 +42,9 @@ pub struct Dispatcher<'a> {
     pub settings: Settings,
     pub pause: crate::pause::Pause,
     pub wakes: OwnWakes,
+    /// The colony's and the ant's switches of the trail rule, the colony's read at each attempt's start
+    /// ([`super::trail_rule`]).
+    pub trails: crate::colony::settings::TrailSwitches,
     /// How long it waits before trying again ([`RETRY`]).
     pub retry: Duration,
     /// Where it tells what the ant holds and is due, as each read of the queue finds it, for the checker of its waits
@@ -244,11 +247,12 @@ impl Dispatcher<'_> {
             return Ok(Step::Again);
         };
         let thread = self.thread_of(&history.task).unwrap_or_else(ThreadId::generate);
+        let colony = self.trails.colony().await;
         let change = TaskChange::AttemptStarted {
             ant: self.ant.clone(),
             thread: thread.clone(),
             machine: self.machine.clone(),
-            trails: super::trail_rule(&history.task),
+            trails: super::trail_rule(&history.task, colony, self.trails.ant),
         };
         let request =
             TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task: due.task.clone(), change });

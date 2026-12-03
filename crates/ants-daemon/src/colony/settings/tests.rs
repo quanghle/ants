@@ -2,7 +2,7 @@
 //! optional; humans change the settings by compare-and-set; a daemon reads them anew at each attempt's start, with the
 //! defaults on a bus without them and those last read while the bus does not answer.
 
-use ants_proto::{ColonySettings, TrailRule};
+use ants_proto::{ColonySettings, TrailExemption, TrailRule};
 use ants_test_support::{NatsServer, user as p};
 
 use super::*;
@@ -12,9 +12,9 @@ use crate::bus;
 fn any_switch_saying_optional_exempts_the_colony_s_first() {
     use TrailRule::{Optional, Required};
     assert_eq!(exemption(Required, Required), None, "required by default everywhere");
-    assert_eq!(exemption(Optional, Required), Some(Exempt::Colony));
-    assert_eq!(exemption(Required, Optional), Some(Exempt::Ant));
-    assert_eq!(exemption(Optional, Optional), Some(Exempt::Colony));
+    assert_eq!(exemption(Optional, Required), Some(TrailExemption::Colony));
+    assert_eq!(exemption(Required, Optional), Some(TrailExemption::Ant));
+    assert_eq!(exemption(Optional, Optional), Some(TrailExemption::Colony));
     assert_eq!(exemption(TrailRule::default(), ColonySettings::default().trails), None);
 }
 

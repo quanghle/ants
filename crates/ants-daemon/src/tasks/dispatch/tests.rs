@@ -395,12 +395,20 @@ fn a_wake_has_its_turn_until_its_attempt_moves_past_what_it_is_for() {
 }
 
 #[test]
-fn an_attempt_at_a_task_bug_epic_or_review_uses_a_trail_unless_its_task_says_no_trail_and_a_decision_never() {
+fn an_attempt_at_a_task_bug_epic_or_review_uses_a_trail_unless_a_switch_says_optional_and_a_decision_never() {
+    use TrailRule::{Optional, Required};
+    let exempt = |by| AttemptTrails::Exempt { by };
     for kind in [TaskKind::Task, TaskKind::Bug, TaskKind::Epic, TaskKind::Review] {
-        assert_eq!(trail_rule(&Task { kind, ..task("a1") }), AttemptTrails::Required, "{kind:?}");
-        let exempt = Task { kind, no_trail: true, ..task("a1") };
-        assert_eq!(trail_rule(&exempt), AttemptTrails::Exempt { by: TrailExemption::Task }, "{kind:?}");
+        let plain = Task { kind, ..task("a1") };
+        assert_eq!(trail_rule(&plain, Required, Required), AttemptTrails::Required, "{kind:?}");
+        assert_eq!(trail_rule(&plain, Optional, Required), exempt(TrailExemption::Colony), "{kind:?}");
+        assert_eq!(trail_rule(&plain, Required, Optional), exempt(TrailExemption::Ant), "{kind:?}");
+        assert_eq!(trail_rule(&plain, Optional, Optional), exempt(TrailExemption::Colony), "the colony's first");
+        let flagged = Task { kind, no_trail: true, ..task("a1") };
+        assert_eq!(trail_rule(&flagged, Required, Required), exempt(TrailExemption::Task), "{kind:?}");
+        assert_eq!(trail_rule(&flagged, Optional, Optional), exempt(TrailExemption::Task), "the task's before both");
     }
     let decision = Task { kind: TaskKind::Decision, no_trail: true, ..task("a1") };
-    assert_eq!(trail_rule(&decision), AttemptTrails::Exempt { by: TrailExemption::Kind });
+    assert_eq!(trail_rule(&decision, Optional, Optional), exempt(TrailExemption::Kind), "the kind before all");
+    assert_eq!(trail_rule(&Task { no_trail: false, ..decision }, Required, Required), exempt(TrailExemption::Kind));
 }
