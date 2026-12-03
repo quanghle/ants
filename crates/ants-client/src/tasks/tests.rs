@@ -110,3 +110,54 @@ fn boards_and_what_is_due_leave_out_entries_not_of_their_own_key() {
     assert_eq!(read, [fired, ready, running], "fired waits first, then priority, what is held last");
     assert_eq!(read.iter().filter(|d| d.is_due()).count(), 2);
 }
+
+/// Task `sq-a` with an attempt of dev-a under `trails`, live or ended done.
+fn attempted(trails: AttemptTrails, live: bool) -> ants_proto::Task {
+    let mut task = TaskDraft::new("A", 2).task(tid("sq-a"), &p("alice"), at(1)).unwrap();
+    task.attempt = Some(ants_proto::Attempt {
+        fence: 3,
+        ant: p("dev-a"),
+        thread: "019a7d2c-0000-7000-8000-000000000001".parse().unwrap(),
+        machine: "m1".parse().unwrap(),
+        started_at: at(2),
+        branch: None,
+        ended: (!live).then(|| ants_proto::Ending { end: ants_proto::AttemptEnd::Done, at: at(3) }),
+        trails,
+        trail_runs: Vec::new(),
+        no_trail: None,
+    });
+    task
+}
+
+#[test]
+fn an_attempt_s_trail_rule_names_its_runs_or_the_reason_it_used_none_marked_untrusted() {
+    let mut task = attempted(AttemptTrails::Required, true);
+    let attempt = task.attempt.as_mut().unwrap();
+    assert_eq!(trail_text(attempt), "trail required; no trail run yet");
+    attempt.no_trail = Some(ants_proto::NoTrail { reason: "a typo".to_owned(), untrusted: true });
+    assert_eq!(trail_text(attempt), "trail required; no trail (untrusted task): a typo");
+    attempt.no_trail.as_mut().unwrap().untrusted = false;
+    assert_eq!(trail_text(attempt), "trail required; no trail: a typo");
+    attempt.trail_runs = vec!["run-1".parse().unwrap(), "run-2".parse().unwrap()];
+    assert_eq!(trail_text(attempt), "trail required; trail runs: run-1, run-2");
+    let exempt = attempted(AttemptTrails::Exempt { by: TrailExemption::Colony }, true);
+    assert_eq!(trail_text(exempt.attempt.as_ref().unwrap()), "trail optional (exempt by the colony); no trail run yet");
+}
+
+#[test]
+fn a_board_marks_a_task_s_no_trail_flag_a_skipped_trail_and_a_live_attempt_exempt_by_colony_or_ant() {
+    let mut flagged = attempted(AttemptTrails::Exempt { by: TrailExemption::Task }, true);
+    flagged.no_trail = true;
+    assert_eq!(trail_mark(&flagged), Some(TrailMark::NoTrail));
+    let mut skipped = attempted(AttemptTrails::Required, false);
+    skipped.attempt.as_mut().unwrap().no_trail = Some(ants_proto::NoTrail { reason: "x".to_owned(), untrusted: false });
+    assert_eq!(trail_mark(&skipped), Some(TrailMark::Skipped));
+    for by in [TrailExemption::Colony, TrailExemption::Ant] {
+        assert_eq!(trail_mark(&attempted(AttemptTrails::Exempt { by }, true)), Some(TrailMark::Optional), "{by:?}");
+        assert_eq!(trail_mark(&attempted(AttemptTrails::Exempt { by }, false)), None, "an ended attempt: {by:?}");
+    }
+    assert_eq!(trail_mark(&attempted(AttemptTrails::Exempt { by: TrailExemption::Kind }, true)), None, "a decision");
+    assert_eq!(trail_mark(&attempted(AttemptTrails::Required, true)), None);
+    let none = TaskDraft::new("A", 2).task(tid("sq-b"), &p("alice"), at(1)).unwrap();
+    assert_eq!((trail_mark(&none), TrailMark::Skipped.as_str()), (None, "[trail skipped]"));
+}

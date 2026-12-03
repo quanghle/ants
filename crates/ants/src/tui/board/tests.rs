@@ -1,13 +1,14 @@
 //! Tests of the task boards in `ants chat`: the nav's boards under Work with their open tasks, pause, stalled and
 //! triage; a board's view with its task lines selected and its keys (Enter shows the task, `a`, `c` and `p` write the
 //! slash command in the bar); home's line of the tasks assigned to the human and what is wrong on the boards it owns;
-//! `/task` and `/board` read as `ants task` and `ants board` read their words, a follow refused; and a bus without
-//! boards showing none.
+//! `/task` and `/board` read as `ants task` and `ants board` read their words, a follow refused; `/colony` showing or
+//! setting the colony's settings; a task's trail flag marked on its line; and a bus without boards showing none.
 
 use ants_proto::{Assignee, Board, BoardPause, Task, TaskDraft, TaskSet, TaskState, Team, TeamDirectory};
 
 use super::*;
 use crate::cmd::board::BoardCommand;
+use crate::cmd::colony::ColonyCommand;
 use crate::test_support::live::{at, user};
 use crate::test_support::render::rendered;
 use crate::tui::model::{Action, Focus, Page as View};
@@ -42,7 +43,8 @@ fn boards(paused: bool) -> Boards {
         paused: paused.then(|| BoardPause { by: user("alice"), at: at(-60) }),
         reviews: Vec::new(),
     };
-    let pool = task("sq-a", "Port the button");
+    let mut pool = task("sq-a", "Port the button");
+    pool.no_trail = true;
     let mut stalled = task("sq-b", "Port the field");
     stalled.assignee = Some(Assignee::Ant { ant: user("dev-b") });
     stalled.state = TaskState::Stalled;
@@ -101,6 +103,7 @@ fn the_view_shows_the_board_its_triage_and_stalled_a_task_line_selected() {
     assert!(shown.contains("paused by alice for 1m"), "{shown}");
     assert!(shown.contains("triage (of untrusted origin"), "{shown}");
     assert!(shown.contains("sq-b") && shown.contains("no attempt in 2h"), "{shown}");
+    assert!(shown.contains("Port the button [no trail]"), "a task's no_trail flag is marked: {shown}");
     assert!(!shown.contains("sq-z"), "a closed task is not on the board: {shown}");
 }
 
@@ -171,4 +174,26 @@ fn task_and_board_run_as_the_cli_reads_their_words_and_a_follow_is_refused() {
     let status = m.ui.bar.status.as_ref().unwrap();
     assert!(status.text.starts_with("/board show follows no board"), "{}", status.text);
     assert_eq!(submitted(&mut m, "/task frob"), None);
+
+    let cli = |args: &str| {
+        let words = std::iter::once("ants").chain(args.split(' '));
+        let Some(crate::cli::Command::Task(command)) = <crate::cli::Cli as clap::Parser>::parse_from(words).command
+        else {
+            panic!("{args}")
+        };
+        command
+    };
+    let update = "/task update sq-a --no-trail";
+    let want = Some(Action::Run(Job::Task(cli("task update sq-a --no-trail")), update.to_owned()));
+    assert_eq!(submitted(&mut m, update), want);
+    let create = "/task create Fix --board sq --no-trail";
+    let want = Some(Action::Run(Job::Task(cli("task create Fix --board sq --no-trail")), create.to_owned()));
+    assert_eq!(submitted(&mut m, create), want);
+
+    assert_eq!(submitted(&mut m, "/colony"), Some(Action::Run(Job::Colony(None), "/colony".to_owned())));
+    let set = "/colony set --trails optional";
+    let optional = ColonyCommand::Set { trails: Some(ants_proto::TrailRule::Optional), json: false };
+    assert_eq!(submitted(&mut m, set), Some(Action::Run(Job::Colony(Some(optional)), set.to_owned())));
+    assert_eq!(submitted(&mut m, "/colony set --trails sometimes"), None);
+    assert!(m.ui.bar.status.as_ref().unwrap().text.contains("sometimes"), "{:?}", m.ui.bar.status);
 }

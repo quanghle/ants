@@ -1,13 +1,16 @@
 //! The tasks as every reader takes them from the stores, with no I/O: a task's record and history from the messages of
 //! its key in [`TASKS_BUCKET`] ([`history_of`]), a board's tasks from the last message of each key
 //! ([`board_tasks_of`]), the boards of [`BOARDS_BUCKET`] ([`boards_of`]) and what is due to a holder in
-//! [`TASK_QUEUE_BUCKET`], with what each ant holds ([`due_of`]). The reads themselves are [`crate::client::Client`]'s for a human, and the
+//! [`TASK_QUEUE_BUCKET`], with what each ant holds ([`due_of`]); and how a task stands with the trail rule, as every
+//! client says it ([`trail_text`], [`trail_mark`]). The reads themselves are [`crate::client::Client`]'s for a human, and the
 //! daemon's (`ants_daemon::tasks`) for an ant, the CLI and `ants signer`, both by batched direct gets naming no
 //! subject, skipping the messages a stream relayed.
 
+use ants_proto::{
+    Attempt, AttemptTrails, Board, Task, TaskDue, TaskEvent, TaskId, TaskRecord, TaskRefusal, TrailExemption, due_order,
+};
 #[cfg(doc)]
 use ants_proto::{BOARDS_BUCKET, TASK_QUEUE_BUCKET, TASKS_BUCKET};
-use ants_proto::{Board, TaskDue, TaskEvent, TaskId, TaskRecord, TaskRefusal, due_order};
 use serde::{Deserialize, Serialize};
 
 /// A message a writer put under a key of a bucket, read back: its stream sequence, its key, and its value, None for a
@@ -122,6 +125,61 @@ pub fn due_of(messages: impl IntoIterator<Item = KeyMessage>) -> Vec<TaskDue> {
         .collect();
     due.sort_by(due_order);
     due
+}
+
+/// How `attempt` stands with the trail rule, as `task show` says it: `trail required; trail runs: RUN, …`, `trail
+/// optional (exempt by the colony); no trail run yet`, or the reason it gave for none, `no trail (untrusted task):
+/// REASON` when the task was of untrusted origin.
+pub fn trail_text(attempt: &Attempt) -> String {
+    let runs = attempt.trail_runs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+    let rule = match attempt.trails {
+        AttemptTrails::Required => "trail required".to_owned(),
+        AttemptTrails::Exempt { by } => format!("trail optional (exempt by the {})", by.as_str()),
+    };
+    match (&attempt.no_trail, runs.is_empty()) {
+        (_, false) => format!("{rule}; trail runs: {runs}"),
+        (Some(skip), true) if skip.untrusted => format!("{rule}; no trail (untrusted task): {}", skip.reason),
+        (Some(skip), true) => format!("{rule}; no trail: {}", skip.reason),
+        (None, true) => format!("{rule}; no trail run yet"),
+    }
+}
+
+/// What a board's line marks of a task and the trail rule ([`trail_mark`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrailMark {
+    /// The task's `no_trail` flag exempts its attempts.
+    NoTrail,
+    /// Its latest attempt ended giving `no_trail`, the reason it used none.
+    Skipped,
+    /// Its live attempt is exempt by the colony's settings or its ant's config.
+    Optional,
+}
+
+impl TrailMark {
+    /// The marker a line shows: `[no trail]`, `[trail skipped]`, `[trail optional]`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoTrail => "[no trail]",
+            Self::Skipped => "[trail skipped]",
+            Self::Optional => "[trail optional]",
+        }
+    }
+}
+
+/// What a board's line marks of `task` and the trail rule, if anything: its `no_trail` flag, else its latest attempt
+/// having given a reason for no trail, else its live attempt exempt by the colony or its ant. An attempt exempt by its
+/// task's kind (a decision) or using a trail is not marked.
+pub fn trail_mark(task: &Task) -> Option<TrailMark> {
+    if task.no_trail {
+        return Some(TrailMark::NoTrail);
+    }
+    let attempt = task.attempt.as_ref()?;
+    if attempt.no_trail.is_some() {
+        return Some(TrailMark::Skipped);
+    }
+    let exempt = matches!(attempt.trails, AttemptTrails::Exempt { by: TrailExemption::Colony | TrailExemption::Ant });
+    (attempt.is_live() && exempt).then_some(TrailMark::Optional)
 }
 
 #[cfg(test)]

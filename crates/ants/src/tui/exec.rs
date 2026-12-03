@@ -150,6 +150,8 @@ pub enum Job {
     Task(crate::cmd::task::TaskCommand),
     /// What `ants board` does, its lines printed.
     Board(crate::cmd::board::BoardCommand),
+    /// The colony's settings shown, or changed as `ants colony set` does.
+    Colony(Option<crate::cmd::colony::ColonyCommand>),
     /// Change `team` as `ants team add|remove|set` does, refused as it refuses it.
     Team {
         team: UserId,
@@ -434,6 +436,10 @@ impl Job {
             Self::Assistant(command) => super::assistant::run(ctx, command).await,
             Self::Task(command) => super::board::task(ctx, command).await,
             Self::Board(command) => super::board::board(ctx, command).await,
+            Self::Colony(command) => {
+                let lines = crate::cmd::colony::settings_lines(&ctx.js, ctx.domain.as_ref(), &ctx.me, command).await?;
+                Ok(super::assistant::said(lines, "ants colony"))
+            }
             Self::Team { team, change } => change_team(ctx, &team, &change).await,
             Self::TeamCreate(create) => create_team(ctx, &create).await,
             Self::TeamDelete { team } => delete_team(ctx, &team).await,

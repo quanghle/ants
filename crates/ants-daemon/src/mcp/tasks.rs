@@ -15,9 +15,9 @@ use std::fmt::Write as _;
 
 use ants_client::tasks::TaskHistory;
 use ants_proto::{
-    Assignee, AttemptTrails, BoardPrefix, DepKind, Dependency, DueReason, NotReady, Requester, Resolution,
-    ReviewVerdict, Rights, RunId, TASKADM_WAIT, Task, TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind,
-    TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskSet, ThreadId, UserId, WaitKind, WaitSpec,
+    Assignee, BoardPrefix, DepKind, Dependency, DueReason, NotReady, Requester, Resolution, ReviewVerdict, Rights,
+    RunId, TASKADM_WAIT, Task, TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome,
+    TaskRefusal, TaskRequest, TaskSet, ThreadId, UserId, WaitKind, WaitSpec,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -763,7 +763,7 @@ fn show(history: &TaskHistory) -> String {
             let unpushed = if branch.unpushed { ", with commits not pushed" } else { "" };
             let _ = writeln!(text, "branch: {}{unpushed}", branch.name);
         }
-        let _ = writeln!(text, "{}", trails_line(attempt));
+        let _ = writeln!(text, "{}", ants_client::tasks::trail_text(attempt));
     }
     if let Some(wait) = &task.wait {
         let spec = WaitSpec { kind: wait.kind, on: wait.on.clone(), deadline: wait.deadline };
@@ -783,21 +783,6 @@ fn show(history: &TaskHistory) -> String {
         let _ = write!(text, "\n- {}", event_line(event));
     }
     text
-}
-
-/// How `attempt` stands with the trail rule, as `task show` says it.
-fn trails_line(attempt: &ants_proto::Attempt) -> String {
-    let runs = attempt.trail_runs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
-    let rule = match attempt.trails {
-        AttemptTrails::Required => "trail required".to_owned(),
-        AttemptTrails::Exempt { by } => format!("trail optional (exempt by the {})", by.as_str()),
-    };
-    match (&attempt.no_trail, runs.is_empty()) {
-        (_, false) => format!("{rule}; trail runs: {runs}"),
-        (Some(skip), true) if skip.untrusted => format!("{rule}; no trail (untrusted task): {}", skip.reason),
-        (Some(skip), true) => format!("{rule}; no trail: {}", skip.reason),
-        (None, true) => format!("{rule}; no trail run yet"),
-    }
 }
 
 /// One event of a task's log, as `task show` lists it.

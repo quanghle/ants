@@ -28,6 +28,7 @@ enum Chat {
     /// Why ants chat has none.
     Exempt(&'static str),
     /// A gap to close: the bd issue tracking it.
+    #[expect(dead_code, reason = "no gap is open now: drop this once a row names one")]
     Missing(&'static str),
 }
 
@@ -44,7 +45,7 @@ const CLI: &[(&str, Chat)] = &[
     ("ask", Shown("the command bar: `@user TEXT`, a text alone going to the assistant or the messenger; /forward")),
     ("inbox", Shown("home: the replies not read yet, read once their thread shows; `u` marks them unread")),
     ("colony", Shown("the nav's ants with their states, and the ant view of each")),
-    ("colony set", Missing("ants-wsflj.5")),
+    ("colony set", Slash("colony")),
     ("ant show", Shown("the ant view, which an ant of the nav opens")),
     ("ant orders", Shown("the ant view's settings pane, listing the latest admin orders to the ant")),
     ("ant add", Slash("add")),
@@ -87,6 +88,7 @@ const CLI: &[(&str, Chat)] = &[
     ("team list", Shown("the nav's teams, as a forest, each with how many ants it holds")),
     ("team show", Shown("a team's view, which a team of the nav opens: its header and members tree")),
     ("task create", Press(View::Board, Key::Char('c'), "create")),
+    ("task update", Slash("task")),
     ("task show", Press(View::Board, Key::Enter, "show")),
     ("task list", Slash("task")),
     ("task ready", Slash("task")),

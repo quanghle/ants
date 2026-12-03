@@ -1,13 +1,17 @@
 //! Tests of the doctor's task checks: whether the keeper in `ants signer` answers each ant's task changes, whether the
 //! bus keeps the task log it writes, credentials lacking the board's rights told apart and named for renewal, and what
-//! the boards hold that nothing moves: a team with no lead, tasks of ants no daemon serves, stalled and overdue tasks.
+//! the boards hold that nothing moves: a team with no lead, tasks of ants no daemon serves, stalled and overdue tasks;
+//! and the trail rule switched off by the colony or an ant here, or skipped by an ant in most of its recent attempts.
 
 use ants_client::tasks::StoredTask;
 use ants_daemon::tasks::leads::Clocks;
-use ants_proto::{Assignee, Board, DueReason, Task, TaskDraft, TaskDue, TaskState, Team, TeamDirectory};
+use ants_proto::{
+    Assignee, Attempt, AttemptEnd, AttemptTrails, Board, ColonySettings, DueReason, Ending, NoTrail, Task, TaskDraft,
+    TaskDue, TaskState, Team, TeamDirectory, TrailExemption, TrailRule,
+};
 use chrono::{DateTime, TimeDelta, Utc};
 
-use super::super::tasks::{Look, check_task_changes, findings};
+use super::super::tasks::{Look, check_task_changes, findings, trail_findings};
 use super::*;
 use crate::test_support::colony::entry;
 
@@ -174,4 +178,88 @@ async fn the_task_changes_check_tells_whether_the_keeper_answers() {
     let answered = named(&checks, "ant dev-a task changes")[0];
     assert_eq!((answered.status, answered.detail.as_str()), (Status::Ok, "ants signer answers task changes"));
     signer.abort();
+}
+
+/// Task `id`, closed done by `ant`'s attempt `minutes` ago under `trails`, giving `skip` as its reason for no trail.
+fn closed(id: &str, ant: &str, minutes: i64, trails: AttemptTrails, skip: Option<&str>) -> StoredTask {
+    let mut stored = task(id, ant, TaskState::Done);
+    stored.task.attempt = Some(Attempt {
+        fence: 2,
+        ant: p(ant),
+        thread: "019a7d2c-0000-7000-8000-000000000001".parse().unwrap(),
+        machine: "m1".parse().unwrap(),
+        started_at: now() - TimeDelta::minutes(minutes + 5),
+        branch: None,
+        ended: Some(Ending { end: AttemptEnd::Done, at: now() - TimeDelta::minutes(minutes) }),
+        trails,
+        trail_runs: Vec::new(),
+        no_trail: skip.map(|reason| NoTrail { reason: reason.to_owned(), untrusted: reason.contains("hook") }),
+    });
+    stored
+}
+
+#[test]
+fn the_trail_rule_holds_unless_the_colony_or_an_ant_here_says_optional() {
+    let (dev_a, dev_b) = (p("dev-a"), p("dev-b"));
+    let required = [(&dev_a, TrailRule::Required), (&dev_b, TrailRule::Required)];
+    let checks = trail_findings(Ok(ColonySettings::default()), &required, Some(&[]));
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!((checks[0].check.as_str(), checks[0].status), ("trail rule", Status::Ok), "{}", checks[0]);
+
+    let optional = ColonySettings { trails: TrailRule::Optional, by: Some(p("alice")), updated_at: Some(now()) };
+    let switches = [(&dev_a, TrailRule::Required), (&dev_b, TrailRule::Optional)];
+    let checks = trail_findings(Ok(optional), &switches, None);
+    let colony = named(&checks, "trail rule")[0];
+    assert_eq!(colony.status, Status::Warn, "{colony}");
+    assert!(colony.detail.starts_with("the colony's settings say trails optional (set by alice)"), "{colony}");
+    assert!(colony.fix[0].starts_with("ants colony set --trails required"), "{colony}");
+    let ant = named(&checks, "ant dev-b trails")[0];
+    assert_eq!(ant.status, Status::Warn, "{ant}");
+    assert!(ant.fix[0].starts_with("ants ant set dev-b trails=required"), "{ant}");
+    assert!(named(&checks, "ant dev-a trails").is_empty());
+
+    let unread = trail_findings(Err("no answer".to_owned()), &required, None);
+    assert_eq!((unread.len(), unread[0].status), (1, Status::Skip), "{unread:?}");
+}
+
+#[test]
+fn an_ant_skipping_the_trail_in_most_of_its_latest_attempts_closed_done_warns_with_three_reasons() {
+    let req = AttemptTrails::Required;
+    let mut tasks = vec![
+        closed("sq-a", "dev-a", 1, req, Some("a typo")),
+        closed("sq-b", "dev-a", 2, req, Some("a one-line config change")),
+        closed("sq-c", "dev-a", 3, req, None),
+        closed("sq-d", "dev-a", 4, req, Some("a hook's task: no saved trail serves")),
+        closed("sq-e", "dev-a", 5, req, Some("a rename")),
+        // Exempt attempts and attempts of others weigh nothing for dev-a.
+        closed("sq-f", "dev-a", 6, AttemptTrails::Exempt { by: TrailExemption::Task }, None),
+        closed("sq-g", "dev-b", 1, req, Some("small")),
+        closed("sq-h", "dev-b", 2, req, None),
+        closed("sq-i", "dev-b", 3, req, None),
+        closed("sq-j", "dev-b", 4, req, None),
+    ];
+    let a = p("dev-a");
+    let checks = trail_findings(Ok(ColonySettings::default()), &[(&a, TrailRule::Required)], Some(&tasks));
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    let skips = named(&checks, "ant dev-a trail skips")[0];
+    assert_eq!(skips.status, Status::Warn, "{skips}");
+    assert_eq!(
+        skips.detail,
+        "dev-a gave no_trail in 4 of its latest 5 attempts closed done under the trail rule, as: \"a typo\"; \"a \
+         one-line config change\"; \"a hook's task: no saved trail serves\" (untrusted task)"
+    );
+    assert!(skips.fix[0].contains("ants task update ID --no-trail"), "{skips}");
+
+    // Only the latest attempts count: twenty older ones using a trail leave dev-a's skips at most half.
+    tasks.truncate(5);
+    for n in 0..20 {
+        tasks.push(closed(&format!("ot-{n}"), "dev-a", 10 + n, req, None));
+    }
+    tasks[2] = closed("sq-c", "dev-a", 100, req, None);
+    let checks = trail_findings(Ok(ColonySettings::default()), &[], Some(&tasks));
+    assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
+
+    // Too few attempts tell nothing.
+    let few = [closed("sq-a", "dev-a", 1, req, Some("x")), closed("sq-b", "dev-a", 2, req, Some("y"))];
+    assert_eq!(trail_findings(Ok(ColonySettings::default()), &[], Some(&few))[0].status, Status::Ok);
 }

@@ -12,6 +12,7 @@ use crate::channel::Manage;
 use crate::cmd::assistant::AssistantCommand;
 use crate::cmd::board::BoardCommand;
 use crate::cmd::channel::ChannelCommand;
+use crate::cmd::colony::ColonyCommand;
 use crate::cmd::task::TaskCommand;
 use crate::threads::thread_meta::Marking;
 use crate::tui::exec::{AddAnt, CloneAnt};
@@ -144,11 +145,11 @@ pub const COMMANDS: &[Row] = &[
     ),
     row(
         "task",
-        "create TITLE --board PREFIX [--priority N] [--assign WHO] | show TASK | list [--board PREFIX] | ready \
-         [--board PREFIX] | why TASK | assign TASK WHO | defer TASK WHEN | undefer TASK | close TASK --reason REASON | \
-         accept TASK | reopen TASK | history TASK",
-        "create, show, list, assign, defer, close, accept or reopen the tasks of the boards as ants task does, with \
-         its flags; more than two lines show in the pager",
+        "create TITLE --board PREFIX [--priority N] [--assign WHO] [--no-trail] | update TASK --no-trail|--trail \
+         [--title TITLE] | show TASK | list [--board PREFIX] | ready [--board PREFIX] | why TASK | assign TASK WHO | \
+         defer TASK WHEN | undefer TASK | close TASK --reason REASON | accept TASK | reopen TASK | history TASK",
+        "create, update, show, list, assign, defer, close, accept or reopen the tasks of the boards as ants task \
+         does, with its flags; more than two lines show in the pager",
         Needs::Nothing,
     ),
     row(
@@ -157,6 +158,12 @@ pub const COMMANDS: &[Row] = &[
          PREFIX | list | show PREFIX",
         "create, change, pause, resume, list or show the task boards as ants board does, with its flags (not \
          --follow: the board's view under Work follows it)",
+        Needs::Nothing,
+    ),
+    row(
+        "colony",
+        "[set --trails RULE]",
+        "show the colony's settings, or change them as ants colony set does, RULE required or optional",
         Needs::Nothing,
     ),
     row(
@@ -261,6 +268,8 @@ pub enum Slash {
     Task(TaskCommand),
     /// What `ants board` does, but following a board.
     Board(BoardCommand),
+    /// Show the colony's settings, or with `set` change them as `ants colony set` does.
+    Colony(Option<ColonyCommand>),
     Dead(Dead),
     Trail(Trail),
     Quit,
@@ -424,6 +433,7 @@ fn slash(text: &str) -> Result<Slash, String> {
             }
             read => read.map(Slash::Board).map_err(|why| why.unwrap_or_else(usage)),
         },
+        "colony" => colony(args).map(Slash::Colony).map_err(|why| why.unwrap_or_else(usage)),
         "dead" => dead(args).map(Slash::Dead).map_err(|why| why.unwrap_or_else(usage)),
         "trail" => trail::read(args).map(Slash::Trail).map_err(|why| why.unwrap_or_else(usage)),
         "quit" => bare(Slash::Quit),
@@ -444,6 +454,15 @@ fn notify(args: &str) -> Result<Notify, Option<String>> {
         ("resume" | "status", _) => Err(None),
         _ => args.parse().map(Notify::Level).map_err(Some),
     }
+}
+
+/// What `/colony`'s `args` ask: none shows the colony's settings, `set` changes them as `ants colony set` reads its
+/// words; or why not, None for its usage.
+fn colony(args: &str) -> Result<Option<ColonyCommand>, Option<String>> {
+    if args.trim().is_empty() {
+        return Ok(None);
+    }
+    subcommand("/colony", args).map(Some)
 }
 
 /// What `/dead`'s `args` ask, or why not: None for its usage.
@@ -751,6 +770,7 @@ pub(super) mod tests {
             "MODEL" => "gpt-5",
             "HUMAN" => "@bob",
             "RULE..." => "'dev-a/execute:cargo test*' '*/read:/work/*'",
+            "RULE" => "optional",
             "TASK" => "sq-1rm",
             "PREFIX" => "sq",
             "WHO" => "dev-a",

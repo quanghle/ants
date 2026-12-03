@@ -20,12 +20,17 @@ use crate::tasks::{self, Who, parse_kind, parse_state, parse_time};
 pub(crate) enum TaskCommand {
     /// Create a task on a board, or as the next child of --parent, which then waits for it; the keeper picks its id.
     Create(Box<CreateArgs>),
-    /// Show a task: its fields, dependencies, children, attempt, wait and links, and why it is not ready.
+    /// Change a task's title, body, acceptance or kind, or whether its attempts need a trail; the attempts started
+    /// after take a change of the trail flag.
+    Update(Box<UpdateArgs>),
+    /// Show a task: its fields, its trail flag, dependencies, children, attempt with its trail rule and trail runs or
+    /// reason for none, wait and links, and why it is not ready.
     Show {
         /// The task: `sq-1rm`, `sq-1rm.2`.
         id: TaskId,
-        /// One JSON object: the task, the stream sequence of its last record as `last`, and why it is not ready as
-        /// `why`.
+        /// One JSON object: the task (its `no_trail` flag, and its attempt's `trails` rule, `trail_runs` and
+        /// `no_trail` reason among its fields), the stream sequence of its last record as `last`, and why it is not
+        /// ready as `why`.
         #[arg(long)]
         json: bool,
     },
@@ -188,6 +193,52 @@ pub(crate) struct CreateArgs {
     /// Create it deferred until then: a duration from now (`2h`, `3d`) or an RFC 3339 time.
     #[arg(long, value_name = "UNTIL", value_parser = parse_time)]
     defer_until: Option<DateTime<Utc>>,
+    /// Exempt its attempts from the trail rule: `task_done` done needs neither a trail run nor a reason for none.
+    #[arg(long)]
+    no_trail: bool,
+}
+
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
+#[command(group = clap::ArgGroup::new("change").multiple(true).required(true))]
+pub(crate) struct UpdateArgs {
+    /// The task.
+    id: TaskId,
+    /// One line of up to 200 characters.
+    #[arg(long, value_name = "TEXT", group = "change")]
+    title: Option<String>,
+    /// What the work is, up to 16000 characters.
+    #[arg(long, value_name = "TEXT", group = "change")]
+    body: Option<String>,
+    /// What must hold for it to be done, up to 4000 characters.
+    #[arg(long, value_name = "TEXT", group = "change")]
+    acceptance: Option<String>,
+    /// task, bug, review, decision or epic.
+    #[arg(long, value_name = "KIND", value_parser = parse_kind, group = "change")]
+    kind: Option<TaskKind>,
+    /// Exempt its attempts from the trail rule, from the next attempt on.
+    #[arg(long, group = "change", conflicts_with = "trail")]
+    no_trail: bool,
+    /// Clear --no-trail: its attempts need a trail again, unless the colony or the ant says optional.
+    #[arg(long, group = "change")]
+    trail: bool,
+}
+
+impl UpdateArgs {
+    /// The change asked for.
+    fn change(self) -> TaskChange {
+        let no_trail = match (self.no_trail, self.trail) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        };
+        TaskChange::Edited {
+            title: self.title,
+            body: self.body,
+            acceptance: self.acceptance,
+            kind: self.kind,
+            no_trail,
+        }
+    }
 }
 
 pub(crate) async fn run(nats: &Nats<'_>, command: TaskCommand) -> Result<()> {
@@ -267,6 +318,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
             return Ok(lines);
         }
         TaskCommand::Create(args) => create_op(nats, &js, &stores, *args).await?,
+        TaskCommand::Update(args) => TaskOp::Change { task: args.id.clone(), change: args.change() },
         TaskCommand::Assign { id, who, no_assignee: _ } => {
             let to = match who {
                 Some(who) => Some(who.resolve(&directory(&stores).await?, &humans::load(&js, &nats.me).await)),
@@ -358,6 +410,7 @@ async fn create_op(
         assignee,
         deps,
         defer_until: args.defer_until,
+        no_trail: args.no_trail,
         ..TaskDraft::new(args.title, args.priority)
     };
     Ok(TaskOp::Create { board, parent: args.parent, draft })

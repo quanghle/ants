@@ -30,7 +30,8 @@ an ant works its tasks, and how a lead triages, is the skill
   title, a body, an acceptance (what must hold for it to be done), a kind (`task`, `bug`, `review`, `decision`,
   `epic`), a priority from 0 (most urgent) to 4, an area (the kind of work, matched against ants' capabilities), an
   assignee, dependencies and links (a branch, a pull request, an issue elsewhere). Its `no_trail` flag, set at its
-  creation, exempts its attempts from using a trail, as the colony's setting and the ant's own `trails` key may
+  creation (`ants task create --no-trail`) and changed by an update (`ants task update ID --no-trail` or `--trail`),
+  exempts its attempts from using a trail, as the colony's setting and the ant's own `trails` key may
   ([Attempts](#attempts)).
 - **Dependencies:** `blocks` and `parent_child` (a dotted parent counts as one) gate readiness; `discovered_from` and
   `related` only inform. A change that would make a task wait on itself is refused, naming the cycle.
@@ -179,7 +180,8 @@ meanwhile; nothing to retry").
   want of a trail, nor is a human's close. An attempt at a task of untrusted origin, which may run only saved trails,
   may close with `no_trail` when none serves, the skip marked untrusted so a human can save a trail for that kind of
   work. A merge of the task's result closes it by itself only once the attempt has a trail run or a reason; else the
-  merge wakes the ant, which closes it. `task show` names the rule, the runs linked or the reason.
+  merge wakes the ant, which closes it. `task show` names the rule, the runs linked or the reason
+  ([Where it shows](#where-it-shows)).
 - **Branches:** with worktrees on, before each end the daemon makes and before each declaration, the attempt records
   its branch and whether it holds commits on no ref of the default remote. `ants task show` shows it, `ants board show`
   marks a branch not pushed, and the next attempt's wake names it.
@@ -317,22 +319,40 @@ one running.
 
 ## Where it shows
 
-- **CLI:** `ants task` creates, shows, lists, assigns, defers, closes, reopens and accepts tasks, says which are ready
-  and why one is not, and prints a task's history; `ants board` creates, sets, pauses and resumes boards, lists them,
-  and shows who on the team holds what, what waits on whom and for how long, the triage, the ready tasks no one holds,
-  the stalled tasks and the idle members, `-f`/`--follow` reading it again every 5 s ([cli.md](cli.md#commands)).
-  Changes need a human's credentials.
+- **CLI:** `ants task` creates, updates, shows, lists, assigns, defers, closes, reopens and accepts tasks, says which
+  are ready and why one is not, and prints a task's history; `ants board` creates, sets, pauses and resumes boards,
+  lists them, and shows who on the team holds what, what waits on whom and for how long, the triage, the ready tasks no
+  one holds, the stalled tasks and the idle members, `-f`/`--follow` reading it again every 5 s
+  ([cli.md](cli.md#commands)). Changes need a human's credentials.
+- **The trail rule:** `ants task create --no-trail` sets a task's flag and `ants task update ID --no-trail` or
+  `--trail` sets or clears it; `ants task show` prints `no_trail: …` for a task with the flag and, under its attempt,
+  `trail: …`: the rule (`trail required`, or `trail optional (exempt by the kind|task|colony|ant)`), then the runs
+  linked, `no trail run yet`, or the reason given for none (`no trail (untrusted task): …` for a task of untrusted
+  origin), as MCP `task show` says it; `ants task show --json` carries the same as the task's `no_trail` and its
+  attempt's `trails`, `trail_runs` and `no_trail` (`{reason, untrusted}`), a field left out being false or none, and
+  `ants task history` names each attempt's rule and each change of the flag. `ants board show` and the board's view in
+  `ants chat` mark a task `[no trail]` for its flag, `[trail skipped]` when its latest attempt gave a reason for none,
+  and `[trail optional]` when its live attempt is exempt by the colony or its ant (`--json`: `trail`: `no_trail`,
+  `skipped` or `optional`); `ants task list` marks nothing, its columns kept. `ants colony` shows the colony's
+  setting and `ants colony set --trails` changes it, as `/colony` does in `ants chat`.
 - **MCP tools** of an ant: `task` (`list`, `show`, `why`, `create`, `assign`, `note`; `create` takes `no_trail`),
   `task_wait`, `task_done` (a review's `verdict`, the attempt's `no_trail`) and `task_release` (allowlist rule
   `other:task*`). A daemon on a bus without the task queue serves none of them and adds
   no work note.
 - **`ants chat`:** each board under Work, with its open, paused, stalled and triage counts, its view with keys to show,
-  assign and create tasks and pause the board, `/task` and `/board`; Home lists the tasks assigned to the human and, for
+  assign and create tasks and pause the board, its lines marked for the trail rule as `ants board show` marks them,
+  `/task` and `/board` (`/task create --no-trail`, `/task update ID --no-trail|--trail`, `/task show` as the CLI's),
+  `/colony` showing the colony's settings and `/colony set --trails RULE` changing them; Home lists the tasks assigned to the human and, for
   the boards the human owns, the stalled tasks and whether a board runs empty or is paused
   ([cli.md](cli.md#terminal-uis-and-reactions)). The web client has no board yet.
 - **`ants doctor`:** whether the keeper answers ants' and the human's task changes, credentials issued before the board
   (lacking its rights, to renew), boards whose team has no lead, tasks assigned to ants no daemon serves, and stalled and
-  overdue tasks.
+  overdue tasks; and, as warnings, the trail rule switched off: `trail rule` when the colony's settings say trails
+  optional (who set them, fix `ants colony set --trails required`), `ant NAME trails` for each ant of the config file
+  whose `trails = "optional"` (fix `ants ant set NAME trails=required`), and `ant NAME trail skips` for an ant that gave
+  `no_trail` in more than half of its latest 20 attempts closed done under the rule (at least 4 of them), as the boards'
+  tasks keep each one's latest attempt, quoting up to 3 of its reasons, each marked when of an untrusted task. Else
+  `trail rule` is ok.
 - **Webhooks:** a `[[webhook]]` naming a `board` creates a task per event ([webhooks.md](webhooks.md#tasks-on-a-board)).
 
 ## Limits

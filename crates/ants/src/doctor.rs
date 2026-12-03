@@ -163,7 +163,7 @@ async fn check_changes(ants: &[config::Ant], setup: &Setup) -> Vec<Check> {
 /// buckets, the versions of ants running across the colony, the JetStream storage, each ant's credentials, harness,
 /// workdir, reactions responder, trail saves, team changes and task changes, the trail worker and the runs of trails stuck, the team
 /// directory, the CLI's human's task changes and the task boards (teams without a lead, tasks assigned to ants no daemon
-/// serves, stalled and overdue tasks), the channels, the humans the config file names, the hub's account resolver and store account, the
+/// serves, stalled and overdue tasks) and the trail rule switched off or mostly skipped, the channels, the humans the config file names, the hub's account resolver and store account, the
 /// account keys' backup, the leaf node and outbox, the installed services, the WebSocket listeners' origins, the
 /// version of the page `ants web export` last wrote, the
 /// webhooks' config file and notification sinks, the config file's schedules (one firing no more or sending to an ant

@@ -1,10 +1,12 @@
 //! A board as `ants board show` prints it ([`BoardView`]): whether it is paused, each member of the board's team with
 //! the tasks in its hand, their state, what each waits on and for how long; then the tasks of untrusted origin in the
-//! lead's triage, the ready tasks nobody holds, the stalled tasks and the idle members. A pure function of the board,
+//! lead's triage, the ready tasks nobody holds, the stalled tasks and the idle members; a task exempt from the trail
+//! rule by its flag, or whose attempt skipped a trail or is exempt by the colony or its ant, marked so. A pure function of the board,
 //! the tasks as the log holds them and the team directory.
 
 use std::fmt::Write as _;
 
+use ants_client::tasks::{TrailMark, trail_mark};
 use ants_proto::{Assignee, Board, Branch, Task, TaskId, TaskSet, TaskState, TeamDirectory, UserId, WaitKind};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -58,6 +60,9 @@ pub struct InHand {
     pub wait: Option<WaitView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<Branch>,
+    /// Its `no_trail` flag, or its attempt exempt from the trail rule by the colony or its ant ([`trail_mark`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trail: Option<TrailMark>,
 }
 
 /// What a waiting task waits on, and until when.
@@ -83,6 +88,9 @@ pub struct TaskBrief {
     pub reason: Option<String>,
     /// Since when it is in its state, as near as the task tells: its attempt's end, else its last change.
     pub since: DateTime<Utc>,
+    /// Its `no_trail` flag, or its latest attempt having skipped the trail ([`trail_mark`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trail: Option<TrailMark>,
 }
 
 /// A task in the lead's triage: who created it and when, its title data from outside trust.
@@ -122,6 +130,7 @@ impl TaskBrief {
             assignee: task.assignee.clone(),
             reason: task.reason.clone(),
             since,
+            trail: trail_mark(task),
         }
     }
 }
@@ -294,20 +303,29 @@ fn in_hand(task: &Task) -> InHand {
         since,
         wait: waiting.map(|w| WaitView { kind: w.kind, on: w.on.clone(), deadline: w.deadline }),
         branch: attempt.branch.clone(),
+        trail: trail_mark(task),
     }
 }
 
-/// A task in hand: `sq-1rm active for 12m: title`, `sq-1rm waiting for 1h on pull_request URL (deadline in 3h): title`.
+/// A task in hand: `sq-1rm active for 12m: title`, `sq-1rm waiting for 1h on pull_request URL (deadline in 3h): title`,
+/// marked `[no trail]` or `[trail optional]` before the title as [`trail_mark`] says.
 fn in_hand_text(hand: &InHand, now: DateTime<Utc>) -> String {
     let long = short(since(hand.since, now));
     let wait = hand.wait.as_ref().map_or_default(|w| {
         format!(" on {} (deadline in {})", waits_on(w.kind, w.on.as_deref()), left(w.deadline, now))
     });
     let branch = hand.branch.as_ref().filter(|b| b.unpushed).map_or_default(|b| format!(" [{} not pushed]", b.name));
-    format!("{} {} for {long}{wait}{branch}: {}", hand.task, hand.state.as_str(), excerpt(&hand.title, TITLE_WIDTH))
+    let trail = hand.trail.map_or_default(|m| format!(" {}", m.as_str()));
+    format!(
+        "{} {} for {long}{wait}{branch}{trail}: {}",
+        hand.task,
+        hand.state.as_str(),
+        excerpt(&hand.title, TITLE_WIDTH)
+    )
 }
 
-/// A row of the board's lists: id, priority, area or assignee, and for a stalled task how long and why.
+/// A row of the board's lists: id, priority, area or assignee, and for a stalled task how long and why; its title
+/// last, marked as [`trail_mark`] says.
 fn brief_row(brief: &TaskBrief, stalled: bool, now: DateTime<Utc>) -> Vec<String> {
     let mut row = vec![brief.task.to_string(), format!("P{}", brief.priority)];
     if stalled {
@@ -321,7 +339,8 @@ fn brief_row(brief: &TaskBrief, stalled: bool, now: DateTime<Utc>) -> Vec<String
         }
         row.push(place);
     }
-    row.push(excerpt(&brief.title, TITLE_WIDTH));
+    let trail = brief.trail.map_or_default(|m| format!(" {}", m.as_str()));
+    row.push(format!("{}{trail}", excerpt(&brief.title, TITLE_WIDTH)));
     row
 }
 

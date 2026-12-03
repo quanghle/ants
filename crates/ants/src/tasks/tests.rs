@@ -1,14 +1,18 @@
 //! Tests of tasks as humans run them: a board as `ants board show` prints it, paused or not, with its triage, who `WHO` names, the tasks' lines and
-//! tables, the refusals said as what to do (here); and `ants task` and `ants board` driven end to end on a server that
+//! tables, a task's trail flag and its attempt's trail rule as shown and marked, the refusals said as what to do
+//! (here); and `ants task` and `ants board` driven end to end on a server that
 //! enforces permissions (`commands`).
 
 mod commands;
 
 use ants_proto::{
-    Assignee, Attempt, Board, Branch, DepKind, Dependency, Humans, NotReady, Task, TaskDraft, TaskId, TaskKind,
-    TaskOutcome, TaskRefusal, TaskSet, TaskState, Team, TeamDirectory, UserId, Wait, WaitKind,
+    Assignee, Attempt, AttemptTrails, Board, Branch, DepKind, Dependency, Humans, NotReady, Task, TaskDraft, TaskId,
+    TaskKind, TaskOutcome, TaskRefusal, TaskSet, TaskState, Team, TeamDirectory, TrailExemption, UserId, Wait,
+    WaitKind,
 };
 use chrono::{DateTime, TimeDelta, Utc};
+
+use ants_client::tasks::TrailMark;
 
 use super::board::BoardView;
 use super::*;
@@ -272,4 +276,43 @@ fn every_refusal_and_a_silent_keeper_say_what_to_do() {
     assert!(refused(Some(TaskOutcome::Changed { task: task.clone() })).contains("`ants task show sq-a`"));
     assert!(refused(Some(TaskOutcome::Refused { refusal: TaskRefusal::NoLog })).contains("`ants init`"));
     assert_eq!(outcome(Some(TaskOutcome::Applied { task: task.clone(), last: 4 })).unwrap(), (task, 4));
+}
+
+#[test]
+fn a_task_shows_its_no_trail_flag_and_its_attempt_s_trail_rule_and_the_board_marks_them() {
+    let mut flagged = started(task("a", "Fix a typo", 2, 30), "dev-a", 5);
+    flagged.no_trail = true;
+    flagged.attempt.as_mut().unwrap().trails = AttemptTrails::Exempt { by: TrailExemption::Task };
+    let mut optional = started(task("b", "Port the field", 2, 30), "dev-b", 5);
+    optional.attempt.as_mut().unwrap().trails = AttemptTrails::Exempt { by: TrailExemption::Colony };
+    let mut skipped = task("c", "Rename a module", 2, 30);
+    skipped.attempt = started(task("c", "x", 2, 30), "dev-c", 9).attempt;
+    let attempt = skipped.attempt.as_mut().unwrap();
+    attempt.ended = Some(ants_proto::Ending { end: ants_proto::AttemptEnd::Done, at: ago(2) });
+    attempt.no_trail = Some(ants_proto::NoTrail { reason: "one-off\nrename".to_owned(), untrusted: true });
+    let set = TaskSet::new([flagged.clone(), optional.clone(), skipped.clone()]);
+
+    let shown = show_lines(&set, &flagged, 4, now());
+    assert!(shown.contains(&"  no_trail: its attempts are exempt from using a trail".to_owned()), "{shown:?}");
+    assert!(shown.contains(&"  trail: trail optional (exempt by the task); no trail run yet".to_owned()), "{shown:?}");
+    let shown = show_lines(&set, &skipped, 4, now());
+    assert!(
+        shown.contains(&"  trail: trail required; no trail (untrusted task): one-off rename".to_owned()),
+        "{shown:?}"
+    );
+    assert!(!shown.iter().any(|l| l.starts_with("  no_trail:")), "{shown:?}");
+
+    let text = BoardView::of(&board(), &set, &directory(), now()).text(now());
+    assert!(text.contains("  dev-a: sq-a active for 5m [no trail]: Fix a typo"), "{text}");
+    assert!(text.contains("  dev-b: sq-b active for 5m [trail optional]: Port the field"), "{text}");
+    let view = BoardView::of(&board(), &set, &directory(), now());
+    let json = serde_json::to_value(&view).unwrap();
+    let marks: Vec<_> = view.members.iter().flat_map(|m| &m.in_hand).map(|h| (h.task.as_str(), h.trail)).collect();
+    assert!(marks.contains(&("sq-a", Some(TrailMark::NoTrail))), "{marks:?}: {json}");
+    assert!(marks.contains(&("sq-b", Some(TrailMark::Optional))), "{marks:?}");
+
+    // A task whose last attempt skipped the trail, open again and unheld, is marked in the ready rows.
+    skipped.state = TaskState::Open;
+    let text = BoardView::of(&board(), &TaskSet::new([skipped]), &directory(), now()).text(now());
+    assert!(text.contains("Rename a module [trail skipped]"), "{text}");
 }

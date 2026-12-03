@@ -121,6 +121,7 @@ impl Model {
             Slash::Assistant(command) => run(Job::Assistant(command)),
             Slash::Task(command) => run(Job::Task(command)),
             Slash::Board(command) => run(Job::Board(command)),
+            Slash::Colony(command) => run(Job::Colony(command)),
             Slash::Dead(dead) => self.dead(dead, now),
             Slash::Trail(Trail::Run { trail, conductor, args, limits, thread }) => {
                 let thread = thread.map(|on| self.on_thread(on, now)).transpose()?;

@@ -2,7 +2,8 @@
 //! signer's own credentials, the commands run with a human's real credentials (a board written by compare-and-set,
 //! changes asked on `ants.taskadm.<human>.person`, the three buckets read), each refusal said as what to do, an
 //! ant's credentials reading but changing nothing, a board paused and resumed by a human with an ant's start refused
-//! meanwhile, and a task an ant creates from an untrusted thread waiting in triage until the lead accepts it.
+//! meanwhile, a task an ant creates from an untrusted thread waiting in triage until the lead accepts it, and a task's
+//! trail flag set by `create --no-trail`, changed by `update` and shown.
 
 use std::time::Duration;
 
@@ -310,4 +311,35 @@ async fn on_an_open_server_the_cli_keeps_the_task_log_itself() {
     let made = run_task(&nats, "create 'Rotate the keys' --board op --assign dev-a").await.unwrap();
     let id = created(&made);
     assert!(run_task(&nats, &format!("close {id} --reason rotated")).await.unwrap().contains("[done]"));
+}
+
+#[tokio::test]
+async fn a_task_s_no_trail_flag_is_set_at_its_creation_changed_by_update_and_shown() {
+    let Some(server) = ants_test_support::NatsServer::start() else { return };
+    let human = p("alice");
+    let nats = Nats::new(&server.url, None, None, Some(&human)).unwrap();
+    let js = nats.connect("test").await.unwrap().1;
+    identities(&js, &["dev-a"]).await;
+    crate::test_support::put_team(&js, "crew").await;
+    run_board(&nats, "create op --title Ops --team crew").await.unwrap();
+    let id = created(&run_task(&nats, "create 'Fix a typo' --board op --no-trail").await.unwrap());
+    let json = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap();
+    let shown = json(run_task(&nats, &format!("show {id} --json")).await.unwrap());
+    assert_eq!(shown["task"]["no_trail"], true, "{shown}");
+    let text = run_task(&nats, &format!("show {id}")).await.unwrap();
+    assert!(text.contains("  no_trail: its attempts are exempt from using a trail"), "{text}");
+
+    run_task(&nats, &format!("update {id} --trail")).await.unwrap();
+    let shown = json(run_task(&nats, &format!("show {id} --json")).await.unwrap());
+    assert_eq!(shown["task"].get("no_trail"), None, "cleared: {shown}");
+    assert!(!run_task(&nats, &format!("show {id}")).await.unwrap().contains("no_trail"));
+    run_task(&nats, &format!("update {id} --no-trail --title 'Fix two typos'")).await.unwrap();
+    let shown = json(run_task(&nats, &format!("show {id} --json")).await.unwrap());
+    assert_eq!((&shown["task"]["no_trail"], &shown["task"]["title"]), (&true.into(), &"Fix two typos".into()));
+    let history = run_task(&nats, &format!("history {id}")).await.unwrap();
+    assert!(history.contains("edited: no_trail cleared") && history.contains("edited: no_trail set"), "{history}");
+
+    let line = |args: &str| Cli::try_parse_from(shell_words(&format!("ants task {args}")));
+    assert!(line(&format!("update {id}")).is_err(), "update names a change");
+    assert!(line(&format!("update {id} --trail --no-trail")).is_err(), "not both");
 }

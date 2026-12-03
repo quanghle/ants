@@ -26,6 +26,9 @@ pub mod board;
 const TITLE_WIDTH: usize = 60;
 /// How many characters of a reason or a note a line shows.
 const REASON_WIDTH: usize = 200;
+/// How many characters of an attempt's trail line `ants task show` prints: enough for every run linked, or its whole
+/// reason for none.
+const TRAIL_WIDTH: usize = 2000;
 
 /// Every task of every board, each as its key's last record holds it, by board then id; the set of them that ready and
 /// why are computed on; and why the last record of any other key cannot be read.
@@ -284,6 +287,9 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> 
     if let Some(area) = &task.area {
         field("area", area.clone());
     }
+    if task.no_trail {
+        field("no_trail", "its attempts are exempt from using a trail".to_owned());
+    }
     if let Some(review) = &task.review {
         let head = review.head.as_deref().map_or_else(String::new, |h| format!(" at {h}"));
         let pull = review.pull_request.as_deref().map_or_else(String::new, |url| format!(" in {url}"));
@@ -325,6 +331,7 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> 
                 attempt.fence, attempt.ant, attempt.thread, attempt.machine
             ),
         );
+        field("trail", crate::text::one_line(&ants_client::tasks::trail_text(attempt), TRAIL_WIDTH));
     }
     if let Some(wait) = &task.wait {
         field("wait", wait_text(wait, now));
@@ -397,8 +404,12 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         TaskChange::AreaSet { area } => format!("area set to {}", area.as_deref().unwrap_or("none")),
         TaskChange::DependencyAdded { dep } => format!("dependency added: {} {}", dep.kind.as_str(), dep.on),
         TaskChange::DependencyRemoved { dep } => format!("dependency removed: {} {}", dep.kind.as_str(), dep.on),
-        TaskChange::AttemptStarted { ant, thread, machine, .. } => {
-            format!("attempt started by {ant} on {thread} from {machine}")
+        TaskChange::AttemptStarted { ant, thread, machine, trails } => {
+            let rule = match trails {
+                ants_proto::AttemptTrails::Required => "trail required".to_owned(),
+                ants_proto::AttemptTrails::Exempt { by } => format!("trail optional, exempt by the {}", by.as_str()),
+            };
+            format!("attempt started by {ant} on {thread} from {machine} ({rule})")
         }
         TaskChange::AttemptBranch { branch } => format!("attempt on branch {}", branch.name),
         TaskChange::WaitSet { wait } => {
@@ -423,6 +434,8 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         TaskChange::Linked { link } => format!("linked {}", link_text(link)),
         TaskChange::Unlinked { link } => format!("unlinked {}", link_text(link)),
         TaskChange::Noted { note } => format!("note: {}", crate::text::one_line(note, REASON_WIDTH)),
+        TaskChange::Edited { no_trail: Some(true), .. } => "edited: no_trail set".to_owned(),
+        TaskChange::Edited { no_trail: Some(false), .. } => "edited: no_trail cleared".to_owned(),
         change => change.name().replace('_', " "),
     };
     let fence = event.fence.map_or_default(|f| format!(" (attempt {f})"));

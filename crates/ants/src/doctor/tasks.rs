@@ -1,6 +1,8 @@
 //! Tasks: whether the keeper in `ants signer` answers each ant's task changes and the CLI's human's, whether the
-//! credentials asking carry the task board's rights at all, and what the boards hold that nothing moves: a board whose
-//! team has no lead (so no clocks), tasks assigned to ants no daemon serves, and the stalled and overdue tasks.
+//! credentials asking carry the task board's rights at all, what the boards hold that nothing moves: a board whose
+//! team has no lead (so no clocks), tasks assigned to ants no daemon serves, and the stalled and overdue tasks; and the
+//! trail rule switched off, by the colony's settings or an ant's config here, or skipped by an ant in most of its
+//! recent attempts ([`trail_findings`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -13,8 +15,9 @@ use ants_daemon::secrets::creds;
 use ants_daemon::tasks::leads::{self, Clocks};
 use ants_daemon::tasks::{Stores, keeper};
 use ants_proto::{
-    Assignee, BOARDS_BUCKET, Board, ColonyEntry, Requester, TASK_QUEUE_BUCKET, TASKS_BUCKET, TaskChange, TaskDue,
-    TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskState, TeamDirectory, UserId, subject,
+    Assignee, AttemptEnd, BOARDS_BUCKET, Board, ColonyEntry, ColonySettings, Requester, TASK_QUEUE_BUCKET,
+    TASKS_BUCKET, TaskChange, TaskDue, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskState, TeamDirectory,
+    TrailRule, UserId, subject,
 };
 use chrono::{DateTime, Utc};
 
@@ -24,6 +27,12 @@ use crate::people::humans::{Me, Rights};
 
 /// How many task ids a finding names; the rest are counted.
 const LISTED: usize = 5;
+/// How many of an ant's latest attempts closed done under the trail rule the doctor weighs for skips.
+const RECENT_ATTEMPTS: usize = 20;
+/// The fewest such attempts that tell an ant skipping the trail most of the time.
+const FEWEST_ATTEMPTS: usize = 4;
+/// How many reasons for no trail a finding quotes.
+const REASONS: usize = 3;
 
 /// What renews the credentials at `path`, as their own check names it: over NATS when they may be, else on the machine
 /// holding the account keys.
@@ -138,9 +147,10 @@ fn read_tasks() -> String {
     format!("$JS.API.DIRECT.GET.{}", subject::kv_stream(TASKS_BUCKET))
 }
 
-/// Whether the CLI's human `me` may ask for task changes and the keeper answers ([`check_human_task_changes`]), and
-/// what the boards hold that nothing moves ([`check_boards`]), by the clocks of a lead's daemon here: every ant of a
-/// config file shares its `[clocks]`.
+/// Whether the CLI's human `me` may ask for task changes and the keeper answers ([`check_human_task_changes`]), what
+/// the boards hold that nothing moves ([`check_boards`]), by the clocks of a lead's daemon here: every ant of a config
+/// file shares its `[clocks]`; and the trail rule as the colony's settings, the config of `ants` and the attempts on
+/// the boards show it ([`trail_findings`]).
 pub(super) async fn check_tasks(
     connected: Option<&Connected>,
     me: Option<&Me>,
@@ -148,19 +158,33 @@ pub(super) async fn check_tasks(
     ants: &[Ant],
 ) -> Vec<Check> {
     let clocks = ants.first().map_or_else(Clocks::default, |ant| ant.clocks);
-    let (human, boards) = tokio::join!(
+    let (human, (boards, tasks), settings) = tokio::join!(
         check_human_task_changes(connected, me, setup.creds.as_deref(), NETWORK_TIMEOUT),
-        check_boards(connected, setup, &clocks)
+        check_boards(connected, setup, &clocks),
+        read_settings(connected, setup)
     );
-    [human, boards].concat()
+    let switches: Vec<(&UserId, TrailRule)> = ants.iter().map(|ant| (&ant.name, ant.trails)).collect();
+    let trails = trail_findings(settings, &switches, tasks.as_deref());
+    [human, boards, trails].concat()
 }
 
-/// What the boards hold that nothing moves, read with the CLI's credentials ([`findings`]), by the clocks `clocks`.
-async fn check_boards(connected: Option<&Connected>, setup: &Setup, clocks: &Clocks) -> Vec<Check> {
+/// The colony's settings, read with the CLI's credentials, or why not.
+async fn read_settings(connected: Option<&Connected>, setup: &Setup) -> Result<ColonySettings, String> {
+    let connected = connected.ok_or("the hub is not reached")?;
+    crate::ants::colony::settings::read(&connected.js, setup.js_domain.as_ref()).await.map_err(|e| format!("{e:#}"))
+}
+
+/// What the boards hold that nothing moves, read with the CLI's credentials ([`findings`]), by the clocks `clocks`;
+/// and the tasks read, None when they could not be.
+async fn check_boards(
+    connected: Option<&Connected>,
+    setup: &Setup,
+    clocks: &Clocks,
+) -> (Vec<Check>, Option<Vec<StoredTask>>) {
     const CHECK: &str = "boards";
-    let Some(connected) = connected else { return vec![Check::skip(CHECK, "the hub is not reached")] };
+    let Some(connected) = connected else { return (vec![Check::skip(CHECK, "the hub is not reached")], None) };
     if !connected.rights.may_publish(&read_tasks()) {
-        return vec![Check::skip(CHECK, "the credentials may not read the task log")];
+        return (vec![Check::skip(CHECK, "the credentials may not read the task log")], None);
     }
     let read = async {
         let stores = Stores::open(&connected.js, setup.js_domain.as_ref()).await?;
@@ -173,11 +197,89 @@ async fn check_boards(connected: Option<&Connected>, setup: &Setup, clocks: &Clo
         Ok(Ok((boards, tasks, directory, entries))) => {
             let colony = connected.colony.as_ref().ok().map(Vec::as_slice);
             let look = Look { boards: &boards, tasks: &tasks, directory: &directory, entries: &entries, colony };
-            findings(&look, clocks, Utc::now())
+            (findings(&look, clocks, Utc::now()), Some(tasks))
         }
-        Ok(Err(e)) => vec![Check::skip(CHECK, format!("no boards read: {e:#}"))],
-        Err(_) => vec![Check::skip(CHECK, "no boards read within 10s")],
+        Ok(Err(e)) => (vec![Check::skip(CHECK, format!("no boards read: {e:#}"))], None),
+        Err(_) => (vec![Check::skip(CHECK, "no boards read within 10s")], None),
     }
+}
+
+/// The trail rule switched off or worked around, as warnings: the colony's `settings` saying trails optional; each
+/// ant of `switches` (an ant served here and its config's `trails` key) saying so; and, of `tasks` when read, each ant
+/// whose latest [`RECENT_ATTEMPTS`] attempts closed done under the rule (at least [`FEWEST_ATTEMPTS`]) gave
+/// `no_trail` more than half the time, quoting the first [`REASONS`] reasons. As a task's log keeps its latest
+/// attempt in its last record, the attempts weighed are those of the boards' tasks. Else one check saying the rule
+/// holds.
+pub(super) fn trail_findings(
+    settings: Result<ColonySettings, String>,
+    switches: &[(&UserId, TrailRule)],
+    tasks: Option<&[StoredTask]>,
+) -> Vec<Check> {
+    const CHECK: &str = "trail rule";
+    let mut checks = Vec::new();
+    match &settings {
+        Ok(settings) if settings.trails == TrailRule::Optional => checks.push(Check::warn(
+            CHECK,
+            format!(
+                "the colony's settings say trails optional{}: every ant's task attempts are exempt from the trail \
+                 rule, whatever each ant's config says",
+                settings.by.as_ref().map_or_default(|by| format!(" (set by {by})"))
+            ),
+            vec!["ants colony set --trails required, unless every ant is to work without trails".to_owned()],
+        )),
+        Ok(_) => {}
+        Err(why) => checks.push(Check::skip(CHECK, format!("the colony's settings are not read: {why}"))),
+    }
+    for (ant, _) in switches.iter().filter(|(_, rule)| *rule == TrailRule::Optional) {
+        checks.push(Check::warn(
+            format!("ant {ant} trails"),
+            format!("the config says trails = \"optional\": the task attempts of {ant} are exempt from the trail rule"),
+            vec![format!("ants ant set {ant} trails=required, unless {ant} is to work without trails")],
+        ));
+    }
+    let mut by_ant: BTreeMap<&UserId, Vec<&ants_proto::Attempt>> = BTreeMap::new();
+    for attempt in tasks.unwrap_or_default().iter().filter_map(|s| s.task.attempt.as_ref()) {
+        let done = attempt.ended.as_ref().is_some_and(|e| e.end == AttemptEnd::Done);
+        if done && attempt.trails.is_required() {
+            by_ant.entry(&attempt.ant).or_default().push(attempt);
+        }
+    }
+    for (ant, mut attempts) in by_ant {
+        attempts.sort_by_key(|a| std::cmp::Reverse(a.ended.as_ref().map(|e| e.at)));
+        attempts.truncate(RECENT_ATTEMPTS);
+        let skips: Vec<&ants_proto::NoTrail> = attempts.iter().filter_map(|a| a.no_trail.as_ref()).collect();
+        if attempts.len() < FEWEST_ATTEMPTS || skips.len() * 2 <= attempts.len() {
+            continue;
+        }
+        let reasons: Vec<String> = skips
+            .iter()
+            .take(REASONS)
+            .map(|skip| {
+                let mark = if skip.untrusted { " (untrusted task)" } else { "" };
+                format!("\"{}\"{mark}", crate::text::one_line(&skip.reason, 120))
+            })
+            .collect();
+        checks.push(Check::warn(
+            format!("ant {ant} trail skips"),
+            format!(
+                "{ant} gave no_trail in {} of its latest {} attempts closed done under the trail rule, as: {}",
+                skips.len(),
+                attempts.len(),
+                reasons.join("; ")
+            ),
+            vec![
+                "save a trail for the work that recurs (ants trail save FILE), or exempt the tasks too small for one \
+                 (ants task update ID --no-trail)"
+                    .to_owned(),
+            ],
+        ));
+    }
+    if checks.is_empty() {
+        let skips =
+            if tasks.is_some() { ", and no ant skipped it in most of its recent attempts on the boards" } else { "" };
+        checks.push(Check::ok(CHECK, format!("trails required by the colony and every ant served here{skips}")));
+    }
+    checks
 }
 
 /// The queue's entries of the holders of the tasks of `boards`, as a lead's daemon reads them for its clocks: their
