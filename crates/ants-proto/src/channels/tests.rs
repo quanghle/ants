@@ -55,7 +55,7 @@ fn every_ant_channel_post_spends_a_turn() {
     assert_eq!(human.turn_budget, DEFAULT_TURN_BUDGET, "the human's post gives a fresh budget");
     assert_eq!(
         handoff.reply(p("dev-c"), "late", &[back.clone(), human], &humans).unwrap().turn_budget,
-        7,
+        DEFAULT_TURN_BUDGET - 1,
         "reset since"
     );
     assert_eq!(handoff.reply(p("dev-c"), "late", &[back], &humans), spent, "an older post spends the thread's turns");

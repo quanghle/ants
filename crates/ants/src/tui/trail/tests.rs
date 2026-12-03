@@ -306,7 +306,7 @@ async fn the_trail_jobs_list_and_show_saved_trails_and_runs_as_ants_trail_does()
         let run = shown(&ctx, what).await.unwrap();
         assert_eq!(run.line, format!("{heading}: the pager shows its record and journal"));
         let page = run.page.unwrap();
-        assert!(page.starts_with(&heading) && page.contains("limits: steps 1 of 50, turns 2 of 200"), "{page}");
+        assert!(page.starts_with(&heading) && page.contains("limits: steps 1 of 50, turns 2 of 500"), "{page}");
     }
     let error = shown(&ctx, Shown::Trail("0190c".parse().unwrap())).await.unwrap_err().to_string();
     assert!(error.starts_with("no trail 0190c"), "{error}");
@@ -335,7 +335,7 @@ async fn the_trail_jobs_list_plan_start_stop_and_resume_runs_as_ants_trail_does(
     let messenger = UserId::messenger();
     assert_eq!(
         plan.line,
-        format!("trail {name} on {messenger}, at most 50 steps, 4 at once, 200 turns, 1d of wall time: y starts it")
+        format!("trail {name} on {messenger}, at most 50 steps, 4 at once, 500 turns, 1d of wall time: y starts it")
     );
     assert!(summary.starts_with(&format!("trail {name}, saved for the colony by alice")), "{summary}");
     assert!(summary.contains(&format!("conductor {messenger}, reporting on a new thread")), "{summary}");
@@ -347,7 +347,7 @@ async fn the_trail_jobs_list_plan_start_stop_and_resume_runs_as_ants_trail_does(
     assert_eq!(
         plan.line,
         format!(
-            "trail {name} on lead, reporting on thread {thread}, at most 10 steps, 4 at once, 200 turns, 2h of wall \
+            "trail {name} on lead, reporting on thread {thread}, at most 10 steps, 4 at once, 500 turns, 2h of wall \
              time: y starts it"
         )
     );

@@ -29,7 +29,7 @@ the result; the top level then holds only meta, imports, definitions and constan
 - A failed step raises RuntimeError where awaited; an uncaught exception fails the run with its traceback.
 - No files, environment, network or sleep; the clock and random are fixed per leg; no type checking.
 - Limits: 50 steps (500 at most, child runs included; the call past it raises), 4 at once (16; the rest wait),
-  200 turns (2000), 24 h of wall time (7 d), 10 s of compute per resume and a 768 KiB stored session; past one the run
+  500 turns (2000), 24 h of wall time (7 d), 10 s of compute per resume and a 768 KiB stored session; past one the run
   fails, naming it. A run's start sets the first four (run_trail's `limits`: `steps`, `at_once`, `turns`, `wall`).
   Per resume, 64 KiB of print(), log() and phase() text and 1 MiB of call arguments (past either the call raises
   RuntimeError); notes over 4000 bytes are cut; a result over 768 KiB fails the run.

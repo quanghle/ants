@@ -236,7 +236,7 @@ ants trail tips triage --retire <id>             # retire a misleading tip
 
 Without a terminal, `ants trail run` prints what the run may spend and starts nothing unless given `--yes`: report
 those limits to the user and rerun with `--yes` once the user agreed to them. Limits default to 50 steps, 4 at once,
-200 turns and 24h of wall time; `--steps`, `--at-once`, `--turns` and `--wall` change them (at most 500, 16, 2000 and
+500 turns and 24h of wall time; `--steps`, `--at-once`, `--turns` and `--wall` change them (at most 500, 16, 2000 and
 7d). `--follow` exits only when the run ends: run it in the background or with a long shell timeout. A run asking a
 human puts its questions in the run owner's inbox; answer them with `ants answer` only with what the user chose.
 

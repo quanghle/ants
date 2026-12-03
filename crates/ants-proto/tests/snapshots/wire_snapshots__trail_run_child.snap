@@ -34,7 +34,7 @@ expression: value
   "limits": {
     "steps": 20,
     "concurrency": 4,
-    "turns": 200,
+    "turns": 500,
     "wall_secs": 86400,
     "compute_ms": 10000,
     "session_bytes": 786432

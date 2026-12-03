@@ -457,7 +457,7 @@ pub const PRESENCE_HEARTBEAT: Duration = Duration::from_secs(10);
 /// Max age of [`PRESENCE_BUCKET`]: a presence not renewed for this long is gone.
 pub const PRESENCE_TTL: Duration = Duration::from_secs(30);
 /// Turns a new thread may spend on ant-to-ant replies before it goes back to a human.
-pub const DEFAULT_TURN_BUDGET: u32 = 8;
+pub const DEFAULT_TURN_BUDGET: u32 = 100;
 /// The tool rules a thread a webhook or schedule starts is narrowed to when its config sets no `allow`
 /// ([`Envelope::allow`]): reading files in the workdir, searching, thinking, and the ants tools that talk to other ants,
 /// whose messages carry the narrowing on, ask a human a question, end a turn with no reply, search a trail's tips,

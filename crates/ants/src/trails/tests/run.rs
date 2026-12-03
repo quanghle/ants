@@ -103,7 +103,7 @@ fn the_summary_shows_the_trail_and_what_the_run_may_spend() {
         "conductor lead, reporting on a new thread\n",
         "  steps:      50, each also counted",
         "  at once:    4 steps\n",
-        "  turns:      200\n",
+        "  turns:      500\n",
         "  wall time:  1d, stopped time included\n",
         "  compute:    10s per resume",
     ] {
@@ -436,7 +436,7 @@ async fn humans_stop_and_resume_runs_by_a_unique_start_of_their_id() {
     assert!(text.ends_with(&format!("  dev-a message {0}: ants withdraw dev-a {0}\n", Uuid::nil())), "{text}");
     let raised = LimitArgs { steps: Some(60), ..LimitArgs::default() }.over(stopped.limits).unwrap();
     let text = control::resume(&client, &alice, &stopped, Some(raised)).await.unwrap();
-    let under = "under 60 steps, 4 at once, 200 turns, 1d of wall time";
+    let under = "under 60 steps, 4 at once, 500 turns, 1d of wall time";
     assert_eq!(text, format!("resumed run {} on lead {under}", stopped.run));
     let error = control::resume(&client, &alice, &waiting, None).await.unwrap_err().to_string();
     assert_eq!(error, format!("lead refused: run {} is not stopped", waiting.run));

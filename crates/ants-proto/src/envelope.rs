@@ -695,7 +695,7 @@ mod tests {
         assert_eq!(refused, Err(Error::BudgetExhausted(t.clone())));
         let human = NotesPost::new(t.clone(), crate::human(), "go on");
         assert_eq!(
-            NotesPost::spend(t, p("dev-b"), "more", 8, Some(&human)).unwrap().turn_budget,
+            NotesPost::spend(t, p("dev-b"), "more", DEFAULT_TURN_BUDGET, Some(&human)).unwrap().turn_budget,
             DEFAULT_TURN_BUDGET - 1
         );
     }

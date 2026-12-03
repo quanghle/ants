@@ -345,7 +345,7 @@ mod tests {
         let resume = format!("`ants trail resume {}", run.run);
         assert_eq!(
             resume_line(&run),
-            format!("{resume} --turns N` continues it, raising its 200 turns (at most 2000).")
+            format!("{resume} --turns N` continues it, raising its 500 turns (at most 2000).")
         );
         let run = failed(RunLimit::Wall, limits);
         let resume = format!("`ants trail resume {}", run.run);

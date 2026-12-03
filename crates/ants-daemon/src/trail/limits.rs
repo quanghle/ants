@@ -14,7 +14,7 @@ pub struct AskedLimits {
     pub steps: Option<u32>,
     /// Steps waiting on an answer at once: 4 by default, at most 16.
     pub at_once: Option<u32>,
-    /// Turns the run's steps spend in all, as ants' messages spend them: 200 by default, at most 2000.
+    /// Turns the run's steps spend in all, as ants' messages spend them: 500 by default, at most 2000.
     pub turns: Option<u32>,
     /// Time from the run's start to its end, stopped time included, such as `2h` or `3d`: 24h by default, at most 7d.
     pub wall: Option<String>,

@@ -81,14 +81,14 @@ ant's daemon conducts the run on the message's new thread, owned by `owner` (els
 the webhook's threads are ([trails.md](trails.md#trust)). The run takes the message's id, so an event delivered again
 starts no second run, and a repeated event, a duplicate, sends no message at all; an event whose text makes the args
 over 64 KiB, the most a run takes, is refused with `413`. `limits` takes `steps` (default 50, at
-most 500), `at_once` (4, at most 16), `turns` (200, at most 2000) and `wall` (`24h`, at most `7d`), each left out taking
+most 500), `at_once` (4, at most 16), `turns` (500, at most 2000) and `wall` (`24h`, at most `7d`), each left out taking
 its default. `args` or `limits` without `trail`, `args.text`, a limit of 0 or over its maximum, an unknown key in
 `limits`, `trail` with `channel`, and `trail` with `allow` (the run's steps are narrowed as a webhook's threads are) fail
 config loading; a run that cannot start, such as for a trail not saved, is told to the owner on that thread, and
 `ants doctor` checks that each such trail is saved, in the colony or in `~/.ants/trails` on its machine. Any message of
 a webhook's credentials may carry such a start, not only those of `ants webhook serve`: the conductor takes the limits a
 firing asks for up to the maxima ([trails.md](trails.md#limits): 500 steps, 2000 turns, 7 days), where a plain message
-of the same sender spends at most 8 turns. Whoever holds a webhook's or a schedule's
+of the same sender spends at most the receiving ant's `turn_budget` (100 by default). Whoever holds a webhook's or a schedule's
 credentials may so start a run of any saved trail on any ant those credentials reach, with any args, under limits of
 their choosing: such credentials are the operator's to guard, as the secrets of `ants webhook serve` are. Each step of
 the run still counts against the spending caps of the ant answering it

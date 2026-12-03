@@ -410,7 +410,7 @@ they may be raised on resume:
 |---|---|---|---|---|
 | Steps, `agent()`, `human()` and `trail()` calls sent (child runs included; re-asks, and a step sent anew on resuming, not counted) | 50 | 500 | `--steps`, `steps` | the call raises `RuntimeError: the run reached its limit of N steps` |
 | Steps outstanding at once | 4 | 16 | `--at-once`, `at_once` | later steps wait in the run; nothing raises |
-| Turns the steps spend, as ant messages spend them | 200 | 2000 | `--turns`, `turns` | the run fails |
+| Turns the steps spend, as ant messages spend them | 500 | 2000 | `--turns`, `turns` | the run fails |
 | Wall time from start, stopped time included | 24h | 7d | `--wall`, `wall` | the run fails, waiting or not |
 | Compute of one resume of the script | 10 s | 10 s | none | `TimeoutError`, the run fails; the worker is killed 5 s later |
 | Dumped session, the script's suspended state | 768 KiB | 768 KiB | none | the run fails, naming its size; so does a run whose session record, the dumped session with the calls it waits on, would pass 1 MiB less 8 KiB, before its steps go out |
@@ -438,7 +438,7 @@ again unless the machine was only busy or the resume request's limits raise the 
 below its maximum only when its start request's limits set it so): the restored session computes under the resume's
 limits, not those it was dumped with.
 
-Each `agent()` step reserves up to 8 of the run's turns as its message's turn budget; the turns its reply spent, and
+Each `agent()` step reserves up to 100 of the run's turns as its message's turn budget; the turns its reply spent, and
 one per re-ask, count against the run's turns, and a run that cannot reserve one fails on its turn limit. Each step
 also counts against the spending caps of the ant answering it. A step reaching an ant at one of its spending caps, or
 whose thread has no turns left, is not escalated: the ant's daemon acks it unprompted and tells the conductor with an
@@ -452,7 +452,7 @@ against the session's size at each suspension.
 Each `agent()` step also carries a grant: what the runs its recipient starts with `run_trail` while answering it may
 spend together ([Starting a run](#starting-a-run)). The conductor takes it out of what the run's tree has left as
 the step goes: steps and turns neither spent nor held by the tree's waiting steps, their turn budgets and grants, the
-step's own turn budget included, so a run of 8 turns with one step out grants that step no turns. What is left is
+step's own turn budget included, so a run of 100 turns with one step out grants that step no turns. What is left is
 shared equally among the steps going out together and the calls waiting for room, as many as the run may have out
 at once: a lone step takes all of it, two steps sent by one `parallel()` half each. The grant is held, less what its
 runs told they spent, while the run waits on the step and while those runs still run; it is given back once the step

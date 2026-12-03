@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(rows["model"], "harness default");
         assert_eq!(rows["capabilities"], "rust, review");
         assert_eq!(rows["escalates to"], "-");
-        assert_eq!(rows["turn budget"], "8 turns from a human's message");
+        assert_eq!(rows["turn budget"], "100 turns from a human's message");
         assert_eq!(rows["up"], "2h, heartbeat 3s ago");
         assert_eq!(rows["whoami"], "Maintain the backend.\nReview NATS changes.");
         assert_eq!((rows["sage"].as_str(), rows["profile"].as_str()), ("-", "-"));
