@@ -78,9 +78,10 @@ moved base, then wait again on the same pull request. A merge closes the task by
   The wake comes once all are closed or one asks for changes, each verdict and reason listed. After fixing, wait on
   review again with the new head: the reviews closed on an older head are asked again.
 - **Reviewing:** a review task arrives like any other task, beside the task being built. `task show` of it names the
-  head and the pull request under review. Read the change, then `task_done` with `done` to approve or `failed` to ask
-  for changes, the reason saying what to change. The verdict on the board is the review: nothing needs posting on the
-  pull request.
+  head and the pull request under review. Read the change, post the verdict on that pull request (or, naming none,
+  the change's own) as this ant's account, then `task_done` with `done` to approve or `failed` to ask for changes, the
+  reason saying what to change. A verdict on the board alone does not reach the forge, whose approval rules keep the
+  pull request waiting.
 - **A ruling** (a decision someone else owns): create a task of kind `decision` and wait on it:
   `{"action": "create", "parent": "sq-1rm", "kind": "decision", "title": "…", "body": "the options and a recommendation", "assignee": "LEAD"}`,
   then `{"kind": "task", "on": "<its id>"}`. Only its assignee or a human closes it; the lead may hand it to a human.

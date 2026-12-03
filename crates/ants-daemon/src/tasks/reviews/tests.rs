@@ -1,7 +1,7 @@
 //! Review tasks as a board's policy names them: one child per rule at the parent's priority, a named reviewer or the
 //! team's ant with the fewest open reviews other than the author and the other reviewers, a later wait asking each
-//! again, the pull request under review kept current on open reviews, a closed parent closing its open reviews, a wait
-//! refused without a policy, and how the wait stands as its reviews close.
+//! again, the pull request under review kept current on open reviews and the verdict asked for there, a closed parent
+//! closing its open reviews, a wait refused without a policy, and how the wait stands as its reviews close.
 
 use ants_proto::{Link, Machine, ReviewRule, TaskEvent, TaskState, Team, ThreadId, WaitSpec};
 use ants_test_support::user as p;
@@ -144,6 +144,9 @@ fn a_review_names_the_pull_request_linked_before_the_wait() {
     let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
     assert_eq!(review.review.as_ref().unwrap().pull_request.as_deref(), Some(url));
     assert!(!review.body.contains("aaa1111") && !review.body.contains(url), "the body copies neither: {}", review.body);
+    let posted = "The verdict posted first, as the reviewer's own account, on the pull request under review that `task \
+                  show` of this review names";
+    assert!(review.acceptance.starts_with(posted), "{}", review.acceptance);
 }
 
 #[test]

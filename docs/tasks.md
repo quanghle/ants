@@ -218,10 +218,10 @@ closed one unless it closed on the same named head (`on`). Each review names the
 review, the task's latest linked as its result: give it to the wait as `pull_request` (`{"kind": "review", "on":
 HEAD, "pull_request": URL}`), or link it with a `pull_request` wait's `result`. A pull request linked while a review is
 open reaches it, whatever the task waits on then; the reply to a wait on review says when the task links none. The
-reviewer's daemon starts it beside the task it builds; the reviewer closes it with `task_done`, `done` approving and
-`failed` asking for changes, the reason saying what. The verdict stands on the board: no review needs posting on the
-forge. The
-author's wait fires once every review of the round is closed, or at the first failed one, its output one line per
+reviewer's daemon starts it beside the task it builds; the reviewer posts the verdict on the pull request the review
+names (on the change's own, where it names none), then closes it with `task_done`, `done` approving and `failed`
+asking for changes, the reason saying what: a review closed on the board alone leaves the forge's own approval rules
+waiting. The author's wait fires once every review of the round is closed, or at the first failed one, its output one line per
 review. A review is the reviewer's task like any other: the turn-end rule holds, and `task_release` sends it to the
 author's lead. A wait on review is refused on a board without a policy. No requester creates a review task; only the
 keeper does.

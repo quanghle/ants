@@ -136,8 +136,10 @@ fn draft(set: &TaskSet, directory: &TeamDirectory, task: &Task, rule: &ReviewRul
     );
     TaskDraft {
         body,
-        acceptance: "Closed with task_done: done to approve, failed to ask for changes, the reason saying what to \
-                     change."
+        acceptance: "The verdict posted first, as the reviewer's own account, on the pull request under review that \
+                     `task show` of this review names (naming none, on the change's own, where it has one), at the \
+                     head under review; then closed with task_done: done to approve, failed to ask for changes, the \
+                     reason saying what to change."
             .to_owned(),
         kind: TaskKind::Review,
         assignee: reviewer(set, directory, task, &rule.by),
