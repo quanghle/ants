@@ -156,6 +156,10 @@ struct TaskWait {
     /// the task as done with no turn, unless its acceptance asks for work after the merge.
     #[serde(default)]
     result: bool,
+    /// On review: the URL of the pull request under review, linked to the task as its result, as `result` links one,
+    /// so that its review tasks name it and a later wait on the task's own pull request needs no `on`.
+    #[serde(default)]
+    pull_request: Option<String>,
     /// When the wait gives up and the task is this ant's again: a duration from now (`90m`, `2h`, `3d`) or an RFC
     /// 3339 time; by default 3d on a task or a pull request, 2h on a CI run, 1d on a person, as the daemon's config
     /// sets; on review as on a task. A wait on a time fires then, and needs it.
@@ -463,6 +467,14 @@ impl Hub {
             (None, None) => return Err("a wait on a time names it (`deadline`)".to_owned()),
         };
         let on = args.on.map(|on| on.trim().to_owned()).filter(|on| !on.is_empty());
+        let reviewed = args.pull_request.map(|url| url.trim().to_owned()).filter(|url| !url.is_empty());
+        if reviewed.is_some() && kind != WaitKind::Review {
+            return Err(
+                "`pull_request` names the pull request of a wait on review; a wait on a pull request names it \
+                        by `on`"
+                    .to_owned(),
+            );
+        }
         let wait = WaitSpec { kind, on, deadline };
         self.may_write(thread).await?;
         let held = self.in_hand(thread, args.task.as_deref()).await?;
@@ -472,6 +484,9 @@ impl Hub {
             let Some(url) = wait.on.as_deref() else {
                 return Err("`result` names a pull request by its URL (`on`)".to_owned());
             };
+            self.link_result(thread, &held, url).await?;
+        }
+        if let Some(url) = reviewed.as_deref() {
             self.link_result(thread, &held, url).await?;
         }
         let change = TaskChange::WaitSet { wait };
@@ -791,7 +806,8 @@ impl Tools {
 
     #[tool(description = "Park the task in hand on this thread on a wait: another task closing, a pull request, a \
         CI run, a background command, a person answering, a time, or its reviews (`review`: the keeper creates the \
-        review tasks the board's review policy names, or asks them again for a new head `on`), until `deadline` (a \
+        review tasks the board's review policy names, or asks them again for a new head `on`, naming the pull request \
+        `pull_request` under review, which is linked as the task's result), until `deadline` (a \
         default per kind), when the task is this ant's again. A pull request wakes the ant as what blocks it changes and as it closes; one that is \
         the task's result (`result`, or the task's own named by no `on`) closes the task as done once merged, unless \
         its acceptance asks for work after the merge. One of the three ways a turn holding a task ends; the task frees its slot \

@@ -57,7 +57,7 @@ on this thread says how the wait ended, and the turn it starts ends with a decla
 | A CI run | `{"kind": "ci_run", "on": "<the run's URL>"}`: GitHub (`https://github.com/OWNER/REPO/actions/runs/ID`) or Forgejo Actions (`https://HOST/OWNER/REPO/actions/runs/N`); wakes as the run ends, the wake naming its conclusion. Checked by the colony's saved trail `ci-run` ([ants-pr-watch](../ants-pr-watch/SKILL.md#a-ci-run-the-trail-ci-run)): a wake saying it cannot fire because none is saved, or the reference is unknown, means asking a human to save or extend it, not polling |
 | Another task | `{"kind": "task", "on": "sq-2ab"}`: wakes as it closes |
 | A person's answer | send the question as a message on this thread, then `{"kind": "person", "on": "alice"}`: the answer is the next prompt |
-| Reviews | `{"kind": "review", "on": "<head commit>"}` (below) |
+| Reviews | `{"kind": "review", "on": "<head commit>", "pull_request": "<its URL>"}` (below) |
 | A background command (a build, a test run) | start it in the background, then `{"kind": "command", "on": "scripts/check.sh"}` and end the turn: wakes as it ends, with its exit status where the harness reports it, or saying it was killed when its harness stopped |
 | A time | `{"kind": "time", "deadline": "2h"}` |
 
@@ -72,12 +72,16 @@ moved base, then wait again on the same pull request. A merge closes the task by
 
 ## Reviews and rulings
 
-- **Asking for review:** push the branch and open the pull request, then `{"kind": "review", "on": "<head commit>"}`.
-  The board's review policy makes one review task per aspect and assigns it. The wake comes once all are closed or
-  one asks for changes, each verdict and reason listed. After fixing, wait on review again with the new head: the
-  reviews closed on an older head are asked again.
-- **Reviewing:** a review task arrives like any other task, beside the task being built. Read the change, then
-  `task_done` with `done` to approve or `failed` to ask for changes, the reason saying what to change.
+- **Asking for review:** push the branch and open the pull request, then
+  `{"kind": "review", "on": "<head commit>", "pull_request": "<its URL>"}`: the pull request is linked as the task's
+  result, so the reviews name it and the wait on it afterwards needs no `on`. The board's review policy makes one
+  review task per aspect and assigns it. The wake comes once all are closed or one asks for changes, each verdict and
+  reason listed. After fixing, wait on review again with the new head: the reviews closed on an older head are asked
+  again.
+- **Reviewing:** a review task arrives like any other task, beside the task being built. Read the change, post the
+  verdict on the pull request the review names (or, naming none, the change's own) as this ant's account, then
+  `task_done` with `done` to approve or `failed` to ask for changes, the reason saying what to change. A verdict on
+  the board alone does not reach the forge, whose approval rules keep the pull request waiting.
 - **A ruling** (a decision someone else owns): create a task of kind `decision` and wait on it:
   `{"action": "create", "parent": "sq-1rm", "kind": "decision", "title": "…", "body": "the options and a recommendation", "assignee": "LEAD"}`,
   then `{"kind": "task", "on": "<its id>"}`. Only its assignee or a human closes it; the lead may hand it to a human.

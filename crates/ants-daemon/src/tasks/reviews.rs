@@ -109,11 +109,17 @@ fn draft(set: &TaskSet, directory: &TeamDirectory, task: &Task, rule: &ReviewRul
         let _ = write!(body, ", in the pull request {url}");
     }
     body.push_str(". `task show` of it shows its body and acceptance.");
+    let posted = pull.map_or_else(
+        || "posted first on the pull request of the change, where it has one".to_owned(),
+        |url| format!("posted first on the pull request {url}"),
+    );
+    let acceptance = format!(
+        "The verdict {posted}, as the reviewer's own account, at the head under review; then closed with task_done: \
+         done to approve, failed to ask for changes, the reason saying what to change."
+    );
     TaskDraft {
         body,
-        acceptance: "Closed with task_done: done to approve, failed to ask for changes, the reason saying what to \
-                     change."
-            .to_owned(),
+        acceptance,
         kind: TaskKind::Review,
         assignee: reviewer(set, directory, task, &rule.by),
         review: Some(Box::new(of)),

@@ -1,7 +1,7 @@
 //! Review tasks as a board's policy names them: one child per rule at the parent's priority, a named reviewer or the
 //! team's ant with the fewest open reviews other than the author and the other reviewers, a later wait asking each
-//! again, a closed parent closing its open reviews, a wait refused without a policy, and how the wait stands as its
-//! reviews close.
+//! again, a closed parent closing its open reviews, a review naming the pull request linked to the task and asking for
+//! the verdict posted on it, a wait refused without a policy, and how the wait stands as its reviews close.
 
 use ants_proto::{Machine, ReviewRule, TaskEvent, TaskState, Team, ThreadId, WaitSpec};
 use ants_test_support::user as p;
@@ -105,6 +105,34 @@ fn a_wait_on_review_gets_a_review_per_rule_assigned_by_the_policy() {
     assert!(told.contains("sq-a.1 architecture by dev-a: approved: fine"), "{told}");
     assert!(told.contains("sq-a.2 code by dev-c: changes asked: rename it"), "{told}");
     assert_eq!(verdict(&a, &children, at(3)), None, "reviews of another wait answer none of this one");
+}
+
+#[test]
+fn a_review_names_the_pull_request_linked_to_the_task_and_asks_for_the_verdict_posted_there() {
+    let board = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let a: TaskId = "sq-a".parse().unwrap();
+    let mut set = TaskSet::new([waiting(Some("aaa1111"), 2)]);
+    settle(&mut set, &board, &a);
+    let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
+    assert!(!review.body.contains("pull request"), "{}", review.body);
+    assert!(
+        review.acceptance.starts_with("The verdict posted first on the pull request of the change, where it has one"),
+        "{}",
+        review.acceptance
+    );
+
+    let pr = "https://dev.forge.test/o/r/pulls/7";
+    let linked = TaskChange::Linked { link: Link::PullRequest { url: pr.to_owned(), number: Some(7) } };
+    let task = apply(Some(&waiting(Some("aaa1111"), 2)), "sq-a", "dev-b", 2, Some(5), linked);
+    let mut set = TaskSet::new([task]);
+    settle(&mut set, &board, &a);
+    let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
+    assert!(review.body.contains(&format!("at the head aaa1111, in the pull request {pr}.")), "{}", review.body);
+    assert!(
+        review.acceptance.starts_with(&format!("The verdict posted first on the pull request {pr}, as")),
+        "{}",
+        review.acceptance
+    );
 }
 
 #[test]
