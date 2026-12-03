@@ -20,6 +20,7 @@ use rmcp::{ErrorData, RoleServer, schemars, tool, tool_router};
 use serde::Deserialize;
 
 use super::Hub;
+use super::tasks::WriterTrust;
 use super::tools::{Tools, text};
 use crate::colony;
 use crate::teams::keeper::Changer;
@@ -217,7 +218,7 @@ impl Hub {
     }
 
     /// What `manage_team` does: list the teams the ant manages, show one, or ask `ants signer` to change one, from
-    /// a trusted `thread` only.
+    /// a trusted `thread` only ([`Hub::writer_trust`]).
     async fn manage_team(&self, thread: &ThreadId, args: ManageTeam) -> Result<String, String> {
         let access = self.teams.get().ok_or("teams cannot be managed from this daemon")?;
         let Some(team) = args.team.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
@@ -231,10 +232,19 @@ impl Hub {
         let current = self
             .handling(thread)
             .ok_or("no message is being handled on this thread; teams are changed only while one is")?;
-        if !self.trusted(thread, &current).await? {
-            return Err("this thread is untrusted: a webhook or schedule started it, or the trail run whose step it \
-                        answers; teams are changed only from trusted threads"
-                .to_owned());
+        match self.writer_trust(thread, &current).await? {
+            WriterTrust::Trusted => {}
+            WriterTrust::Thread => {
+                return Err("this thread is untrusted: a webhook or schedule started it, or the trail run whose step \
+                            it answers; teams are changed only from trusted threads"
+                    .to_owned());
+            }
+            WriterTrust::Attempt(attempt) => {
+                return Err(format!(
+                    "{}, so this thread is untrusted: teams are changed only from trusted threads",
+                    attempt.why
+                ));
+            }
         }
         let outcome = (access.change)(team.clone(), ops, Some(thread.clone()))
             .await
@@ -416,7 +426,8 @@ impl Tools {
         (`clear_lead` clears it, the team then taking the nearest lead above it), `description` sets what the team is for (`clear_description` \
         clears it) and `delete` deletes a team that is a member of `team`. The changes apply in that order, all \
         or none. `ants signer` makes them, checking that this ant manages the team; the owner and the teams above \
-        are a human's to change. Refused on a thread a webhook or schedule started. With only `team` it shows the \
+        are a human's to change. Refused on a thread a webhook or schedule started, or one a live attempt at a task \
+        of untrusted origin works on. With only `team` it shows the \
         team; with nothing it lists the teams this ant manages.")]
     async fn manage_team(
         &self,

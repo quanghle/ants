@@ -9,7 +9,10 @@
 //! on its thread, so that `task_done` done is accepted, a run from another thread counting for none and a link the
 //! keeper refuses leaving the run going, unlinked, as its answer says; on the thread of an attempt at a task of
 //! untrusted origin, `run_trail` refuses a script, as `save_trail` refuses a save, and runs a saved trail as an
-//! untrusted run, while a trusted task's attempt runs a script as any trusted thread does.
+//! untrusted run, while a trusted task's attempt runs a script as any trusted thread does; that thread creates tasks
+//! only into the lead's triage, of untrusted origin, and is refused every other task and team change but the attempt's
+//! own `task_wait`, `task_done` and `task_release`, as is a thread whose attempt cannot be read, whose own declarations
+//! still reach the keeper.
 
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
@@ -407,4 +410,133 @@ async fn an_attempt_at_a_task_of_untrusted_origin_runs_only_saved_trails_as_untr
     assert!(text.contains(&format!("It is linked to the live attempt at task {trusted}")), "{text}");
     let header = trails.run(&run_of(&text)).await.unwrap().unwrap();
     assert_eq!(header.origin.by, Starter::Human { user: ants_test_support::human() });
+}
+
+#[tokio::test]
+async fn an_attempt_at_a_task_of_untrusted_origin_creates_only_into_triage_and_changes_only_its_own_task() {
+    let Some(server) = NatsServer::start() else { return };
+    let home = home("tasks-attempt-untrusted");
+    let (mcp, asker, stores) = serving(&home, "dev-a", &server).await;
+    mcp.with_teams(super::teams::memory_teams(super::teams::forest(), false).0);
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let elsewhere = from_human();
+    let _other_turn = mcp.begin(&elsewhere);
+    let (url, token) = http_server(&mcp, &elsewhere.thread_id);
+    let other = http_client(&url, &token).await;
+    let untrusted_task = async |title: &str| {
+        let mut draft = TaskDraft::new(title, 2);
+        draft.untrusted = true;
+        let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
+        let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
+        let assign = TaskChange::Assigned { to: Some(Assignee::Ant { ant: user("dev-a") }) };
+        let op = TaskOp::Change { task: task.clone(), change: assign };
+        applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
+        task
+    };
+    let created =
+        |text: &str| -> TaskId { text.split_whitespace().nth(2).unwrap().trim_end_matches(',').parse().unwrap() };
+    let task = untrusted_task("Triage the issue").await;
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let args = serde_json::json!({"action": "create", "board": "sq", "title": "Parse dates", "assignee": "me"});
+    let (ok, text) = call(&other, "task", args).await;
+    assert!(ok && text.ends_with(", assigned to dev-a."), "another thread is trusted as before: {text}");
+    let trusted = created(&text);
+    start_attempt(&asker, "dev-a", &trusted, &elsewhere.thread_id).await;
+    let why = format!("this thread works on task {task}, of untrusted origin");
+
+    let args = serde_json::json!({"action": "create", "board": "sq", "title": "Injected", "assignee": "me"});
+    let (ok, text) = call(&client, "task", args).await;
+    let triage = format!("{why}, so a task created from it goes to the board lead's triage: leave out `assignee`");
+    assert!(!ok && text.starts_with(&triage), "{text}");
+    let args = serde_json::json!({"action": "create", "board": "sq", "title": "Injected", "area": "rust"});
+    let (ok, text) = call(&client, "task", args).await;
+    assert!(ok && text.contains("of untrusted origin: it waits in the triage of board sq's lead"), "{text}");
+    let injected = stores.task(&created(&text)).await.unwrap().unwrap().task;
+    assert!(injected.untrusted && injected.in_triage(), "as from a webhook's thread: {injected:?}");
+    assert_eq!(injected.origin, Some(current.thread_id.clone()));
+    assert!(entry(&stores, "backend", &injected.id).await.is_none(), "due to no pool in triage");
+
+    let refused = format!("{why}, so this thread is untrusted: tasks are only created from it");
+    for args in [
+        serde_json::json!({"action": "note", "task": task.as_str(), "note": "x"}),
+        serde_json::json!({"action": "note", "task": trusted.as_str(), "note": "x"}),
+        serde_json::json!({"action": "assign", "task": trusted.as_str(), "assignee": "dev-b"}),
+    ] {
+        let (ok, text) = call(&client, "task", args).await;
+        assert!(!ok && text.starts_with(&refused) && text.contains("task_wait, task_done or task_release"), "{text}");
+    }
+    let args = serde_json::json!({"reason": "done", "task": trusted.as_str(), "no_trail": "none"});
+    let (ok, text) = call(&client, "task_done", args).await;
+    assert!(!ok && text.starts_with(&refused), "another task's declaration is another change: {text}");
+    let (ok, text) = call(&client, "task_release", serde_json::json!({"reason": "?", "task": trusted.as_str()})).await;
+    assert!(!ok && text.starts_with(&refused), "{text}");
+    let (ok, text) = call(&client, "manage_team", serde_json::json!({"team": "backend", "add": ["dev-d"]})).await;
+    let teams = format!("{why}, so this thread is untrusted: teams are changed only from trusted threads");
+    assert_eq!((ok, text), (false, teams));
+    let (ok, text) = call(&client, "manage_team", serde_json::json!({"team": "backend"})).await;
+    assert!(ok && text.contains("team backend (lead dev-a)"), "showing a team needs no trust: {text}");
+    let (ok, text) = call(&client, "task", serde_json::json!({"action": "show", "task": trusted.as_str()})).await;
+    assert!(ok && text.starts_with(&format!("Task {trusted}: Parse dates")), "reads need no trust: {text}");
+
+    let (ok, text) = call(&client, "task_wait", serde_json::json!({"kind": "time", "deadline": "1h"})).await;
+    assert!(ok && text.starts_with(&format!("Task {task} is parked")), "its own wait: {text}");
+    let (ok, text) = call(&client, "task_release", serde_json::json!({"reason": "not mine"})).await;
+    assert!(ok && text.starts_with(&format!("Task {task} is released")), "its own release: {text}");
+    let again = untrusted_task("Triage another").await;
+    start_attempt(&asker, "dev-a", &again, &current.thread_id).await;
+    let args = serde_json::json!({"reason": "triaged", "task": again.as_str(), "no_trail": "no saved trail serves"});
+    let (ok, text) = call(&client, "task_done", args).await;
+    assert_eq!((ok, text), (true, format!("Task {again} is closed as done; its attempt has ended.")));
+
+    let note = serde_json::json!({"action": "note", "task": trusted.as_str(), "note": "x"});
+    let (ok, text) = call(&other, "task", note).await;
+    assert!(ok, "a trusted task's attempt changes the tasks as before: {text}");
+    let (ok, text) = call(&other, "manage_team", serde_json::json!({"team": "backend", "add": ["dev-d"]})).await;
+    assert!(ok && text.starts_with("Changed team backend"), "{text}");
+    let (ok, text) = call(&other, "task_done", serde_json::json!({"reason": "parsed", "no_trail": "a test"})).await;
+    assert_eq!((ok, text), (true, format!("Task {trusted} is closed as done; its attempt has ended.")));
+}
+
+#[tokio::test]
+async fn a_thread_whose_attempt_cannot_be_read_is_untrusted_but_still_declares() {
+    let Some(server) = NatsServer::start() else { return };
+    let home = home("tasks-attempt-unread");
+    let (mcp, _asker, stores) = serving(&home, "dev-a", &server).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let now = chrono::Utc::now();
+    let phantom = TaskDue {
+        task: "sq-zzzz".parse().unwrap(),
+        holder: Assignee::Ant { ant: user("dev-a") },
+        reason: DueReason::Running,
+        priority: 2,
+        created_at: now,
+        kind: Default::default(),
+        area: None,
+        thread: Some(current.thread_id.clone()),
+        since: now,
+        fence: Some(1),
+        wait: None,
+    };
+    // The keeper rebuilds the queue as it opens, at the first change asked, dropping the entry: put it back each time.
+    let put = async || stores.queue.put(phantom.key(), serde_json::to_vec(&phantom).unwrap()).await.unwrap();
+
+    put().await;
+    let args = serde_json::json!({"action": "create", "board": "sq", "title": "Parse dates"});
+    let (ok, text) = call(&client, "task", args).await;
+    assert!(ok && text.contains("of untrusted origin: it waits in the triage"), "failing closed: {text}");
+    let id: TaskId = text.split_whitespace().nth(2).unwrap().parse().unwrap();
+    put().await;
+    let (ok, text) =
+        call(&client, "task", serde_json::json!({"action": "note", "task": id.as_str(), "note": "x"})).await;
+    let unread = "whether this thread works on a task of untrusted origin cannot be read (there is no task sq-zzzz";
+    assert!(!ok && text.starts_with(unread), "{text}");
+    put().await;
+    let (ok, text) = call(&client, "task_release", serde_json::json!({"reason": "?"})).await;
+    assert!(!ok && !text.contains("untrusted"), "its own declaration reaches the keeper all the same: {text}");
 }

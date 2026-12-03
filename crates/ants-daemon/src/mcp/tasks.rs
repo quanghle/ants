@@ -3,7 +3,8 @@
 //! three ways a turn on a thread holding a task ends (requirement ants-r0ilb.11, [`TURN_END_RULE`]). Each change is a
 //! [`TaskRequest`] asked of the keeper as the ant ([`Keeping`]), which decides who may make it; a refusal, or no keeper
 //! answering, reaches the model as a sentence saying what to do next ([`refused`]). Writes are refused on an untrusted
-//! thread, as the other tools refuse theirs.
+//! thread, as the other tools refuse theirs, and on the thread of a live attempt at a task of untrusted origin, which
+//! creates tasks only into triage, all but the attempt's own declarations ([`Hub::writer_trust`]).
 //!
 //! The task in hand is the one whose live attempt works on the calling session's thread, as the queue tells
 //! ([`Stores::due`]): its entry names the attempt's fence, which the declaration names. A declaration may name another
@@ -16,9 +17,9 @@ use std::fmt::Write as _;
 use ants_client::tasks::TaskHistory;
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
-    Assignee, BoardPrefix, DepKind, Dependency, DueReason, NotReady, Requester, Resolution, ReviewVerdict, Rights,
-    RunId, TASKADM_WAIT, Task, TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome,
-    TaskRefusal, TaskRequest, TaskSet, ThreadId, UserId, WaitKind, WaitSpec,
+    Assignee, BoardPrefix, DepKind, Dependency, DueReason, Envelope, NotReady, Requester, Resolution, ReviewVerdict,
+    Rights, RunId, TASKADM_WAIT, Task, TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp,
+    TaskOutcome, TaskRefusal, TaskRequest, TaskSet, ThreadId, UserId, WaitKind, WaitSpec,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -50,6 +51,25 @@ const UNTRUSTED: &str = "this thread is untrusted: a webhook or schedule started
 pub(super) struct UntrustedAttempt {
     pub(super) origin: Origin,
     pub(super) why: String,
+}
+
+/// Whether a thread is trusted for the writes of the task and team tools ([`Hub::writer_trust`]).
+pub(super) enum WriterTrust {
+    Trusted,
+    /// The thread is untrusted: a webhook or schedule started it, or the trail run whose step it answers.
+    Thread,
+    /// A live attempt at a task of untrusted origin works on the trusted thread, or whether one does cannot be read.
+    Attempt(UntrustedAttempt),
+}
+
+/// Why a change of the tasks other than the attempt's own declarations is refused on the thread of `attempt`.
+fn untrusted_attempt(attempt: &UntrustedAttempt) -> String {
+    format!(
+        "{}, so this thread is untrusted: tasks are only created from it, into the board lead's triage, and changed \
+         only from trusted threads, and read from any; the attempt working here still declares where its own task \
+         stands with task_wait, task_done or task_release",
+        attempt.why
+    )
 }
 
 /// Where the task tools read the tasks and ask for their changes: the keeper in `ants signer` for a daemon with
@@ -241,24 +261,65 @@ impl Hub {
         self.tasks.get().ok_or_else(|| "this daemon serves no task board".to_owned())
     }
 
-    /// Refuse a change of the tasks from `thread` unless it handles a message and is trusted.
+    /// Refuse a change of the tasks from `thread` unless it handles a message and is trusted, a live attempt at a
+    /// task of untrusted origin working there making it untrusted ([`Hub::writer_trust`]).
     async fn may_write(&self, thread: &ThreadId) -> Result<(), String> {
         let current = self
             .handling(thread)
             .ok_or("no message is being handled on this thread; tasks are changed only while one is")?;
-        if !self.trusted(thread, &current).await? {
-            return Err(UNTRUSTED.to_owned());
+        match self.writer_trust(thread, &current).await? {
+            WriterTrust::Trusted => Ok(()),
+            WriterTrust::Thread => Err(UNTRUSTED.to_owned()),
+            WriterTrust::Attempt(attempt) => Err(untrusted_attempt(&attempt)),
         }
-        Ok(())
     }
 
-    /// Whether a task created from `thread` is of untrusted origin: refused unless the thread handles a message, and
-    /// untrusted when the thread is, the task then going to the board lead's triage.
-    async fn may_create(&self, thread: &ThreadId) -> Result<bool, String> {
+    /// Refuse a declaration from `thread` unless it handles a message and the thread itself is trusted, whatever the
+    /// origin of the task its attempt works on: [`Self::may_declare`] then checks the task declared for.
+    async fn may_write_thread(&self, thread: &ThreadId) -> Result<(), String> {
+        let current = self
+            .handling(thread)
+            .ok_or("no message is being handled on this thread; tasks are changed only while one is")?;
+        if self.trusted(thread, &current).await? { Ok(()) } else { Err(UNTRUSTED.to_owned()) }
+    }
+
+    /// Refuse a declaration of `held`, the task in hand, from `thread`, a trusted thread ([`Self::may_write_thread`]):
+    /// the attempt working on `thread` declares where its own task stands whatever that task's origin, never refused
+    /// for want of reading it, while one naming another task this ant holds is refused where a live attempt at a task
+    /// of untrusted origin works, as any other change is.
+    async fn may_declare(&self, thread: &ThreadId, held: &TaskDue) -> Result<(), String> {
+        if held.thread.as_ref() == Some(thread) {
+            return Ok(());
+        }
+        match self.untrusted_attempt(thread).await {
+            Some(attempt) => Err(untrusted_attempt(&attempt)),
+            None => Ok(()),
+        }
+    }
+
+    /// Why a task created from `thread` is of untrusted origin, None when it is not: refused unless the thread handles
+    /// a message, and untrusted when the thread is, or when a live attempt at a task of untrusted origin works there
+    /// ([`Hub::writer_trust`]), the task then going to the board lead's triage.
+    async fn may_create(&self, thread: &ThreadId) -> Result<Option<String>, String> {
         let current = self
             .handling(thread)
             .ok_or("no message is being handled on this thread; tasks are created only while one is")?;
-        Ok(!self.trusted(thread, &current).await?)
+        Ok(match self.writer_trust(thread, &current).await? {
+            WriterTrust::Trusted => None,
+            WriterTrust::Thread => Some("this thread is untrusted".to_owned()),
+            WriterTrust::Attempt(attempt) => Some(attempt.why),
+        })
+    }
+
+    /// Whether `thread`, handling `current`, is trusted for the writes of the task and team tools: untrusted when the
+    /// thread is ([`Hub::trusted`]), or when a live attempt at a task of untrusted origin works there, or whether one
+    /// does cannot be read ([`Hub::untrusted_attempt`]), as for a trail run started there ([`Hub::run_origin`]).
+    pub(super) async fn writer_trust(&self, thread: &ThreadId, current: &Envelope) -> Result<WriterTrust, String> {
+        Ok(match self.run_origin(thread, current).await? {
+            (_, Some(attempt)) => WriterTrust::Attempt(attempt),
+            (origin, None) if !origin.trusted() => WriterTrust::Thread,
+            _ => WriterTrust::Trusted,
+        })
     }
 
     /// Ask the keeper for `op` as the ant from `thread`, under the attempt of `fence` if given: the task changed, or
@@ -457,7 +518,7 @@ impl Hub {
             }
             "create" => {
                 let untrusted = self.may_create(thread).await?;
-                self.create(thread, args, untrusted).await
+                self.create(thread, args, untrusted.as_deref()).await
             }
             "assign" => {
                 let id = needed()?;
@@ -484,14 +545,18 @@ impl Hub {
         }
     }
 
-    /// `task create`, of untrusted origin when `untrusted`: it then names no assignee and no parent, and goes to the
-    /// board lead's triage ([`ants_proto::UNTRUSTED_CREATE`]).
-    async fn create(&self, thread: &ThreadId, args: TaskArgs, untrusted: bool) -> Result<String, String> {
-        if untrusted && (args.assignee.is_some() || args.parent.is_some()) {
-            return Err("this thread is untrusted, so a task created from it goes to the board lead's triage: leave \
-                        out `assignee` and `parent`, the lead assigns it from there"
-                .to_owned());
+    /// `task create`, of untrusted origin when `untrusted` says why: it then names no assignee and no parent, and goes
+    /// to the board lead's triage ([`ants_proto::UNTRUSTED_CREATE`]).
+    async fn create(&self, thread: &ThreadId, args: TaskArgs, untrusted: Option<&str>) -> Result<String, String> {
+        if let Some(why) = untrusted
+            && (args.assignee.is_some() || args.parent.is_some())
+        {
+            return Err(format!(
+                "{why}, so a task created from it goes to the board lead's triage: leave out `assignee` and \
+                 `parent`, the lead assigns it from there"
+            ));
         }
+        let untrusted = untrusted.is_some();
         let title = args.title.filter(|t| !t.trim().is_empty()).ok_or("create takes a title (`title`)")?;
         let parent = args.parent.as_deref().map(task_id).transpose()?;
         let board: BoardPrefix = match (args.board.as_deref(), &parent) {
@@ -578,8 +643,9 @@ impl Hub {
             );
         }
         let wait = WaitSpec { kind, on, deadline };
-        self.may_write(thread).await?;
+        self.may_write_thread(thread).await?;
         let held = self.in_hand(thread, args.task.as_deref()).await?;
+        self.may_declare(thread, &held).await?;
         self.record_branch(&held).await;
         let shown = waited(&wait);
         if kind == WaitKind::PullRequest && args.result {
@@ -641,8 +707,9 @@ impl Hub {
             Some(verdict) => Some(named::<ReviewVerdict>("verdict", verdict, "approve or changes")?),
             None => None,
         };
-        self.may_write(thread).await?;
+        self.may_write_thread(thread).await?;
         let held = self.in_hand(thread, args.task.as_deref()).await?;
+        self.may_declare(thread, &held).await?;
         self.record_branch(&held).await;
         let no_trail = args.no_trail.filter(|why| !why.trim().is_empty());
         let change = TaskChange::Closed { resolution, reason: args.reason, verdict, no_trail };
@@ -658,8 +725,9 @@ impl Hub {
     /// `task_release`: to `to`, else where [`Rights::release_target`] sends it, read from the task, its board and
     /// the team directory.
     async fn task_release(&self, thread: &ThreadId, args: TaskRelease) -> Result<String, String> {
-        self.may_write(thread).await?;
+        self.may_write_thread(thread).await?;
         let held = self.in_hand(thread, args.task.as_deref()).await?;
+        self.may_declare(thread, &held).await?;
         let to = match args.to.as_deref() {
             Some(name) => Some(self.assignee(name).await?),
             None => self.release_target(&held.task).await,
@@ -933,8 +1001,8 @@ impl Tools {
         exempting its attempts from using a trail), `assign` (`assignee`, or none back to the board's pool) or `note` \
         (a `note` kept in the task's log). The keeper decides each change: this ant changes its own tasks, creates \
         tasks unassigned, for itself or as a request to another ant, and a lead those of its team's boards. On a \
-        thread a webhook or schedule started, a task created goes to the board lead's triage, and other changes are \
-        refused.")]
+        thread a webhook or schedule started, or one an attempt at a task of untrusted origin works on, a task \
+        created goes to the board lead's triage, and other changes are refused.")]
     async fn task(
         &self,
         Parameters(args): Parameters<TaskArgs>,

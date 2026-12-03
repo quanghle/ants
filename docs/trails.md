@@ -472,7 +472,8 @@ A run takes the trust of the thread it started on (its origin):
   [task of untrusted origin](tasks.md#guards), whose text came from outside trust: such a run takes a webhook's origin
   by the task's creator (the webhook that created the task, or the ant that passed its text on), and when the attempt
   or its task cannot be read, by the ant itself, so it fails closed. The trail tools count that attempt's thread as
-  untrusted too, for saving, removing, tips and ratings below. These run only saved trails: the colony's, which a human saved or an ant saved from a trusted
+  untrusted too, for saving, removing, tips and ratings below, as the task and team tools do for all but the
+  attempt's own declarations ([tasks.md](tasks.md#guards)). These run only saved trails: the colony's, which a human saved or an ant saved from a trusted
   thread (`save_trail` and `remove_trail` are refused on an untrusted thread, a step of an untrusted run included, and
   `save_trail` in answer to a dream finding marked untrusted, or on a dream's thread whose dream holds untrusted text
   without naming a trusted `trail` finding of it), and the files of the conductor machine's `~/.ants/trails`, which

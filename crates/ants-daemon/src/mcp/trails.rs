@@ -198,7 +198,8 @@ impl Hub {
 
     /// The origin of a run started from `thread`, handling `current`: the thread's ([`Hub::thread_origin`]), unless
     /// the thread is trusted and a live attempt at a task of untrusted origin works there, whose origin it then takes
-    /// ([`Hub::untrusted_attempt`]), returned too so that a refusal can say why.
+    /// ([`Hub::untrusted_attempt`]), returned too so that a refusal can say why. The writes of the task and team tools
+    /// trust a thread as it does ([`Hub::writer_trust`]).
     pub(super) async fn run_origin(
         &self,
         thread: &ThreadId,

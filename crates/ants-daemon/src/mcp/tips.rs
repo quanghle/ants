@@ -88,7 +88,8 @@ impl Hub {
 
     /// Whether `thread`, handling `current`, is trusted, its origin kept as [`settled`] keeps it: a step of a run an
     /// untrusted thread started is narrowed as a webhook's thread is, so it is untrusted too. The trail tools take
-    /// [`Hub::trail_trusted`], which a live attempt at a task of untrusted origin on the thread makes untrusted too.
+    /// [`Hub::trail_trusted`] and the task and team tools [`Hub::writer_trust`], which a live attempt at a task of
+    /// untrusted origin on the thread makes untrusted too; only the attempt's own declarations take this alone.
     pub(super) async fn trusted(&self, thread: &ThreadId, current: &Envelope) -> Result<bool, String> {
         Ok(self.thread_origin(thread, current).await?.trusted())
     }
