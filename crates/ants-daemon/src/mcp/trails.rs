@@ -1,11 +1,13 @@
 //! The trail runs an ant conducts ([`crate::trail`]): `run_trail` starts one on the current thread, its owner the run's,
-//! and links it to the live task attempt working on that thread, if any, before answering; `trail_status` reads how
-//! one stands, or lists those not ended; `stop_trail` stops one. An ant reaches only the runs it conducts, which its
-//! daemon keeps under its own keys.
+//! and links it to the live task attempt working on that thread, if any, before answering, an attempt at a task of
+//! untrusted origin making the run untrusted ([`Hub::run_origin`]); `trail_status` reads how one stands, or lists
+//! those not ended; `stop_trail` stops one. An ant reaches only the runs it conducts, which its daemon keeps under its
+//! own keys.
 
 use std::fmt::Write as _;
 use std::time::Duration;
 
+use ants_proto::provider::Origin;
 use ants_proto::{
     Envelope, RunId, RunState, SpendsFrom, ThreadId, TrailFunction, TrailName, TrailRun, TrailSource, TrailSpent,
     WorkBranch,
@@ -20,8 +22,8 @@ use serde_json::Value;
 
 use super::Hub;
 use super::messages::ask_wait;
+use super::tasks::UntrustedAttempt;
 use super::tools::{Tools, text};
-use crate::provider::context::{origin, settled};
 use crate::sync::MutexExt as _;
 use crate::trail::{AskedLimits, RunStatus, StartRun, Trails, rating_hint};
 
@@ -71,7 +73,8 @@ struct StopTrail {
 fn description() -> String {
     format!(
         "Start a trail run conducted by this ant: a saved trail by `name`, or a `script` of its own (refused on a \
-         thread a webhook started), with `args` as its JSON input and `limits` raising or lowering what it may spend \
+         thread a webhook started or one an attempt at a task of untrusted origin works on, where a saved trail runs \
+         untrusted), with `args` as its JSON input and `limits` raising or lowering what it may spend \
          (`steps`, `at_once`, `turns`, `wall`). The run reports on the current thread and answers to the thread's \
          owner, who gets its end there. Returns the run id at once, or with `wait` the run's result or error (waiting \
          at most `timeout`). Started while answering a trail step, the run spends from the step's run: its limits are \
@@ -108,11 +111,21 @@ impl Hub {
         let current = self.sessions.locked().current(thread).cloned();
         let current = current.ok_or("no message is being handled on this thread; runs start only while one is")?;
         let spends_from = spending(&current, &trail)?;
-        let stored = self.origin_of(thread).await.map_err(|e| {
-            tracing::warn!(%thread, error = format!("{e:#}"), "reading the thread's origin for a trail run");
-            "the thread's origin cannot be read".to_owned()
-        })?;
-        let origin = settled(stored, origin(&current, None, &self.humans.humans()));
+        let (origin, attempt) = self.run_origin(thread, &current).await?;
+        if let (TrailSource::Script(_), Some(attempt)) = (&trail, &attempt) {
+            return Err(format!(
+                "{}: a run started from this thread runs only saved trails, as one from a webhook's thread does. \
+                 find_trails finds the saved trails for the task and run_trail(name: …) runs one; when none serves, \
+                 task_done gives no_trail with the reason",
+                attempt.why
+            ));
+        }
+        let untrusted = match &attempt {
+            Some(attempt) => {
+                format!(" It runs untrusted, its steps narrowed as a webhook's thread is: {}.", attempt.why)
+            }
+            None => String::new(),
+        };
         let described = match &trail {
             TrailSource::Script(script) => crate::trail::script_description(script),
             TrailSource::Saved(_) => None,
@@ -150,7 +163,7 @@ impl Hub {
             let spends = spends(&run).await;
             let started = format!(
                 "Started run {run} on thread {thread}; its end goes to the thread's owner there, and invites this \
-                 ant's rating of it.{linked}{spends}"
+                 ant's rating of it.{untrusted}{linked}{spends}"
             );
             return Ok(format!("{started}{}", well_rated(trails, described.as_deref()).await));
         };
@@ -159,8 +172,9 @@ impl Hub {
         tracing::info!(%thread, %run, "trail run started from a tool call");
         let linked = self.link_trail_run(thread, &run).await;
         let spends = spends(&run).await;
-        let started =
-            format!("Started run {run} on thread {thread}; its end goes to the thread's owner there.{linked}{spends}");
+        let started = format!(
+            "Started run {run} on thread {thread}; its end goes to the thread's owner there.{untrusted}{linked}{spends}"
+        );
         let suggested = well_rated(trails, described.as_deref()).await;
         let unended = |why: String| format!("{started} {why} Its end invites this ant's rating of it.{suggested}");
         let ended = tokio::select! {
@@ -180,6 +194,31 @@ impl Hub {
             RunState::Stopped { by } => format!("Run {run} was stopped by {by}.{suggested}"),
             RunState::Running | RunState::Waiting => unended("It is still running.".to_owned()),
         })
+    }
+
+    /// The origin of a run started from `thread`, handling `current`: the thread's ([`Hub::thread_origin`]), unless
+    /// the thread is trusted and a live attempt at a task of untrusted origin works there, whose origin it then takes
+    /// ([`Hub::untrusted_attempt`]), returned too so that a refusal can say why.
+    pub(super) async fn run_origin(
+        &self,
+        thread: &ThreadId,
+        current: &Envelope,
+    ) -> Result<(Origin, Option<UntrustedAttempt>), String> {
+        let origin = self.thread_origin(thread, current).await?;
+        if !origin.trusted() {
+            return Ok((origin, None));
+        }
+        Ok(match self.untrusted_attempt(thread).await {
+            Some(attempt) => (attempt.origin.clone(), Some(attempt)),
+            None => (origin, None),
+        })
+    }
+
+    /// Whether the trail tools trust `thread`, handling `current`: whether a run started from it would be trusted
+    /// ([`Hub::run_origin`]). Saving and removing trails, leaving and voting on tips and rating runs other than the
+    /// thread's own are refused where it is not.
+    pub(super) async fn trail_trusted(&self, thread: &ThreadId, current: &Envelope) -> Result<bool, String> {
+        Ok(self.run_origin(thread, current).await?.0.trusted())
     }
 
     /// How run `run` stands, or without one the runs the ant conducts that have not ended.

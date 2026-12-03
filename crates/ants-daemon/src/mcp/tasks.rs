@@ -14,6 +14,7 @@
 use std::fmt::Write as _;
 
 use ants_client::tasks::TaskHistory;
+use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
     Assignee, BoardPrefix, DepKind, Dependency, DueReason, NotReady, Requester, Resolution, ReviewVerdict, Rights,
     RunId, TASKADM_WAIT, Task, TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome,
@@ -43,6 +44,13 @@ const MAX_EVENTS: usize = 10;
 const UNTRUSTED: &str = "this thread is untrusted: a webhook or schedule started it, or the trail run whose step it \
                          answers; tasks are only created from it, into the board lead's triage, and changed only from \
                          trusted threads, and read from any";
+
+/// A live attempt at a task of untrusted origin on a thread ([`Hub::untrusted_attempt`]): the origin a trail run
+/// started there takes, and why, for a refusal to say.
+pub(super) struct UntrustedAttempt {
+    pub(super) origin: Origin,
+    pub(super) why: String,
+}
 
 /// Where the task tools read the tasks and ask for their changes: the keeper in `ants signer` for a daemon with
 /// credentials, else the daemon's own keeper, opened at the first change asked and shared with its dispatcher
@@ -392,6 +400,37 @@ impl Hub {
                 unlinked(&format!("linking it to the attempt at task {} failed: {e}", held.task))
             }
         }
+    }
+
+    /// What makes a trail run started from `thread`, a trusted thread, untrusted (decision ants-ck040, C4): a live
+    /// attempt of this ant at a task of untrusted origin working there. The run then takes a webhook's origin by the
+    /// task's creator, the webhook that created it or the ant that passed its text on (a task keeps no origin of
+    /// its own, only its creator and the thread it was created on), as a run started on a webhook's thread would.
+    /// When the attempt or its task cannot be read, a webhook's origin by this ant, failing closed. None when the
+    /// daemon serves no board or no such attempt works there.
+    pub(super) async fn untrusted_attempt(&self, thread: &ThreadId) -> Option<UntrustedAttempt> {
+        let access = self.tasks.get()?;
+        let webhook = |user: UserId| Origin { by: Starter::Webhook { user }, channel: None };
+        let unread = |e: String| {
+            tracing::warn!(%thread, error = e, "reading whether a task of untrusted origin is worked on the thread");
+            Some(UntrustedAttempt {
+                origin: webhook(self.ant.clone()),
+                why: format!("whether this thread works on a task of untrusted origin cannot be read ({e})"),
+            })
+        };
+        let held = match self.held_on(thread).await {
+            Ok(Some(held)) => held,
+            Ok(None) => return None,
+            Err(e) => return unread(e),
+        };
+        let task = match read_task(access, &held.task).await {
+            Ok(history) => history.task,
+            Err(e) => return unread(e),
+        };
+        task.untrusted.then(|| UntrustedAttempt {
+            why: format!("this thread works on task {}, of untrusted origin", task.id),
+            origin: webhook(task.created_by),
+        })
     }
 
     /// What `task` does: `action` read or changed.

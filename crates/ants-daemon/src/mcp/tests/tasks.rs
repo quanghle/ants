@@ -7,8 +7,11 @@
 //! an untrusted thread reads the tasks and changes none, a task it creates going to the lead's triage marked of
 //! untrusted origin, which `task show` and `task why` say, and `run_trail` links the run it starts to the live attempt
 //! on its thread, so that `task_done` done is accepted, a run from another thread counting for none and a link the
-//! keeper refuses leaving the run going, unlinked, as its answer says.
+//! keeper refuses leaving the run going, unlinked, as its answer says; on the thread of an attempt at a task of
+//! untrusted origin, `run_trail` refuses a script, as `save_trail` refuses a save, and runs a saved trail as an
+//! untrusted run, while a trusted task's attempt runs a script as any trusted thread does.
 
+use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
     Assignee, DueReason, Requester, TaskChange, TaskDraft, TaskDue, TaskId, TaskOp, TaskOutcome, TaskRequest,
     WaitOutcome,
@@ -347,4 +350,61 @@ async fn a_run_started_from_the_attempt_s_thread_is_linked_to_it_and_one_from_an
     assert!(text.contains(&unlinked) && text.contains("run_trail again, or give task_done no_trail"), "{text}");
     let attempt = stores.task(&task).await.unwrap().unwrap().task.attempt.unwrap();
     assert!(attempt.trail_runs.is_empty(), "{attempt:?}");
+}
+
+#[tokio::test]
+async fn an_attempt_at_a_task_of_untrusted_origin_runs_only_saved_trails_as_untrusted_runs() {
+    let Some(server) = NatsServer::start() else { return };
+    let home = home("tasks-trail-untrusted");
+    let (mcp, asker, _stores) = serving(&home, "dev-a", &server).await;
+    let (trails, _) = super::saving::conducting(&server).await;
+    mcp.with_trails(trails.clone());
+    let script = "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\n1\n";
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let (ok, text) = call(&client, "save_trail", serde_json::json!({"name": "count", "script": script})).await;
+    assert!(ok, "{text}");
+    let run_of = |text: &str| -> ants_proto::RunId {
+        text.strip_prefix("Started run ").unwrap().split_once(' ').unwrap().0.parse().unwrap()
+    };
+
+    let mut draft = TaskDraft::new("Triage the issue", 2);
+    draft.untrusted = true;
+    let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
+    let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
+    let assign = TaskChange::Assigned { to: Some(Assignee::Ant { ant: user("dev-a") }) };
+    let op = TaskOp::Change { task: task.clone(), change: assign };
+    applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+
+    let (ok, text) = call(&client, "run_trail", serde_json::json!({"script": script})).await;
+    let why =
+        format!("this thread works on task {task}, of untrusted origin: a run started from this thread runs only");
+    assert!(!ok && text.contains(&why) && text.contains("find_trails") && text.contains("no_trail"), "{text}");
+    let (ok, text) = call(&client, "save_trail", serde_json::json!({"name": "other", "script": script})).await;
+    assert!(!ok && text.contains("it works on a task of untrusted origin"), "{text}");
+
+    let (ok, text) = call(&client, "run_trail", serde_json::json!({"name": "count"})).await;
+    assert!(ok && text.contains("It runs untrusted, its steps narrowed as a webhook's thread is"), "{text}");
+    assert!(text.contains(&format!("It is linked to the live attempt at task {task}")), "{text}");
+    let header = trails.run(&run_of(&text)).await.unwrap().unwrap();
+    let untrusted = Origin { by: Starter::Webhook { user: user("dev-b") }, channel: None };
+    assert_eq!(header.origin, untrusted, "the task's creator, standing for the text it passed on");
+    assert!(!header.origin.trusted(), "its steps are narrowed as a webhook's thread is");
+
+    let elsewhere = from_human();
+    let _other_turn = mcp.begin(&elsewhere);
+    let (url, token) = http_server(&mcp, &elsewhere.thread_id);
+    let other = http_client(&url, &token).await;
+    let args = serde_json::json!({"action": "create", "board": "sq", "title": "Parse dates", "assignee": "me"});
+    let (_, text) = call(&other, "task", args).await;
+    let trusted: TaskId = text["Created task ".len()..text.find(',').unwrap()].parse().unwrap();
+    start_attempt(&asker, "dev-a", &trusted, &elsewhere.thread_id).await;
+    let (ok, text) = call(&other, "run_trail", serde_json::json!({"script": script})).await;
+    assert!(ok && !text.contains("untrusted"), "a trusted task's attempt runs a script as before: {text}");
+    assert!(text.contains(&format!("It is linked to the live attempt at task {trusted}")), "{text}");
+    let header = trails.run(&run_of(&text)).await.unwrap().unwrap();
+    assert_eq!(header.origin.by, Starter::Human { user: ants_test_support::human() });
 }

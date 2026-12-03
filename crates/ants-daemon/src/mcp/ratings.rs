@@ -1,7 +1,7 @@
 //! Rating the runs an ant conducts and finding the colony's saved trails by those ratings ([`crate::trail::Ratings`]):
 //! `rate_trail` rates each saved trail a run took, or was saved from, for the task it served; `find_trails` ranks the
-//! saved trails for a task by a draw from their ratings on matching tasks. A thread a webhook or schedule started
-//! rates only the run reporting on it, the one its run's end invites a rating of, and the turn of that invitation
+//! saved trails for a task by a draw from their ratings on matching tasks. A thread a webhook or schedule started, or
+//! one a live attempt at a task of untrusted origin works on, rates only the run reporting on it, the one its run's end invites a rating of, and the turn of that invitation
 //! ([`ants_proto::Envelope::rating_of`]) that run alone; it finds trails as any thread does.
 
 use std::fmt::Write as _;
@@ -27,7 +27,7 @@ pub const RATE_TRAIL: &str = "rate_trail";
 const NO_TRAILS: &str = "this ant conducts no trails: the bus keeps no trail runs";
 /// Why a rating is refused on an untrusted thread.
 const UNTRUSTED: &str = "this thread is untrusted: a webhook or schedule started it, or the trail run whose step it \
-                         answers; from it, only the run reporting on it is rated, and while an invitation to rate one \
+                         answers, or it works on a task of untrusted origin; from it, only the run reporting on it is rated, and while an invitation to rate one \
                          is handled, only that one";
 /// Most characters of a rating's reason `find_trails` quotes.
 const MAX_REASON_SHOWN: usize = 200;
@@ -71,7 +71,7 @@ impl Hub {
             return Err(format!("run {run} has not ended: a run is rated once it ends or is stopped"));
         }
         let uninvited = current.rating_of.as_ref().is_some_and(|invited| *invited != run);
-        if (header.thread != *thread || uninvited) && !self.trusted(thread, &current).await? {
+        if (header.thread != *thread || uninvited) && !self.trail_trusted(thread, &current).await? {
             return Err(UNTRUSTED.to_owned());
         }
         let Rated { trails: rated, unsaved } = trails.rate(&header, outcome, task, why).await?;
@@ -88,7 +88,7 @@ impl Hub {
                             trail.matching.counts,
                             name = trail.name
                         );
-                    } else if self.trusted(thread, &current).await? {
+                    } else if self.trail_trusted(thread, &current).await? {
                         let _ = write!(
                             out,
                             "\nsave_trail(run: \"{run}\", name: …) saves its script for the colony: move the run's \
@@ -116,7 +116,7 @@ impl Hub {
         let found = trails.find(query, thread, limit).await?;
         // run_trail(script) and save_trail are refused on an untrusted thread.
         let trusted = match self.handling(thread) {
-            Some(current) => self.trusted(thread, &current).await.unwrap_or(false),
+            Some(current) => self.trail_trusted(thread, &current).await.unwrap_or(false),
             None => false,
         };
         Ok(found_text(query, &found, trusted, Utc::now()))

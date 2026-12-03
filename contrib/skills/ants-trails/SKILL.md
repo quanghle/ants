@@ -32,8 +32,9 @@ attempt is live, is linked to it, whatever the run's end. So, at the start of su
   worked and the steps will recur ([Saving](#saving)).
 - Too small or one-off for steps to help: no trail, and `task_done` gives `no_trail` with the reason, at most 500
   characters, kept on the attempt.
-- A task of untrusted origin runs only saved trails: when none serves, `no_trail` gives the reason, the attempt
-  marking the skip untrusted so a human can save a trail for that kind of work.
+- A task of untrusted origin runs only saved trails, as untrusted runs whose steps are narrowed as a webhook's are: a
+  script is refused from its attempt's thread. When none serves, `no_trail` gives the reason, the attempt marking the
+  skip untrusted so a human can save a trail for that kind of work.
 
 Decisions never need one; a task's `no_trail` flag, the colony's settings and the ant's `trails = "optional"` exempt
 its attempts.
@@ -322,7 +323,8 @@ and the `args` it takes, so another ant picks it from `ants trail list` and runs
   trail's tips stay, ranked as of an older script.
 - **Remove only its own** with `remove_trail`: its tips stay for a trail saved later under that name. A trail a human
   or another ant saved goes only by a human's `ants trail rm`.
-- Saving and removing are refused on a thread a webhook or schedule started, and on a step of a run started there.
+- Saving and removing are refused on a thread a webhook or schedule started, on a step of a run started there, and
+  on the thread of an attempt at a task of untrusted origin.
 - With authentication, `ants signer` makes each save and removal for the ant: when it does not answer, saving and
   removing fail until it runs again.
 - **From a dream.** A sage's `trail` finding outlines a trail (name, description, args with examples, phases) for an
@@ -1228,7 +1230,7 @@ trails for a task by their ratings, and `rate_trail` rates a run once it ends ([
 rating](#finding-and-rating)). Saved trails are colony-wide:
 humans put and remove any, and an ant puts and removes its own with `save_trail` and `remove_trail` ([Saving](#saving));
 a conductor's daemon also reads `~/.ants/trails/<name>.py` on its machine, the colony's
-trail winning a name both have. A run started on a thread a webhook or schedule started runs only saved trails, its
-steps narrowed to read-only tools. `ants trail runs`, `show`, `stop` and `resume` manage runs, and an admin's `ants ant
+trail winning a name both have. A run started on a thread a webhook or schedule started, or on the thread of an
+attempt at a task of untrusted origin, runs only saved trails, its steps narrowed to read-only tools. `ants trail runs`, `show`, `stop` and `resume` manage runs, and an admin's `ants ant
 stop-trail` and `resume-trail` stop and resume one by admin order, which waits for a conductor's daemon while it is
 away; see the repository's `docs/trails.md`.

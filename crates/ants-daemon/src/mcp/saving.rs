@@ -1,7 +1,8 @@
 //! The trails ants save for the colony ([`crate::trail::Trails::save`]): `save_trail` saves a script, or a finished
 //! inline run's, under a name as the ant's own, and `remove_trail` removes one the ant saved. Both are refused on a
-//! thread a webhook or schedule started, which a step of a run such a thread started is too. A save on a dream's thread
-//! or in answer to a dream finding is checked against the ant's dreams too ([`crate::sense::Dreams::ground`]).
+//! thread a webhook or schedule started, which a step of a run such a thread started is too, and on the thread of a
+//! live attempt at a task of untrusted origin. A save on a dream's thread or in answer to a dream finding is checked
+//! against the ant's dreams too ([`crate::sense::Dreams::ground`]).
 
 use std::fmt::Write as _;
 
@@ -22,7 +23,8 @@ use crate::trail::{SaveFrom, SaveOutcome, Trails, age, from_run};
 const NO_TRAILS: &str = "this ant saves no trails: the bus keeps no trail runs";
 /// Why saving and removing are refused on an untrusted thread.
 const UNTRUSTED_SAVE: &str = "this thread is untrusted: a webhook or schedule started it, or the trail run whose step \
-                              it answers; trails are saved and removed only from trusted threads";
+                              it answers, or it works on a task of untrusted origin; trails are saved and removed \
+                              only from trusted threads";
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct SaveTrail {
@@ -120,7 +122,7 @@ impl Hub {
 
     /// The one gate of saving and removing trails: refused unless `thread`, handling `current`, is trusted.
     async fn refuse_saving(&self, thread: &ThreadId, current: &Envelope) -> Result<(), String> {
-        if self.trusted(thread, current).await? { Ok(()) } else { Err(UNTRUSTED_SAVE.to_owned()) }
+        if self.trail_trusted(thread, current).await? { Ok(()) } else { Err(UNTRUSTED_SAVE.to_owned()) }
     }
 }
 

@@ -110,8 +110,8 @@ The trail rule ([Attempts](#attempts)), as it applies to the attempt:
   `run_trail`, then the work under it; `task_done` done (for a review, either verdict) is refused until a run started
   from the thread is linked, or `no_trail` gives the reason, fair when the work is too small or one-off for steps to
   help.
-- **Required, of untrusted origin:** only saved trails may run; when none serves, `no_trail` gives the reason, which
-  the attempt marks untrusted.
+- **Required, of untrusted origin:** only saved trails may run, as untrusted runs; when none serves, `no_trail` gives
+  the reason, which the attempt marks untrusted.
 - **Exempt:** one line naming what exempts it: the task's `no_trail` flag, the colony's settings or the ant's config.
   A decision's wake says nothing of trails.
 
@@ -315,7 +315,9 @@ one running.
 - **Untrusted origin:** a task created by a webhook, or by an ant on a thread a webhook or schedule started, may name no
   assignee, parent or `parent_child` dependency, and waits in the triage of its board's lead, due to no one, until the
   lead or a human accepts it (`ants task accept`, or the tool's `assign` with no assignee) or assigns it. Every prompt
-  showing it marks its title, body and acceptance as data from outside trust.
+  showing it marks its title, body and acceptance as data from outside trust. On its attempt's thread `run_trail`
+  refuses a script and runs a saved trail as an untrusted run, its steps narrowed as a webhook's thread is, and
+  `save_trail`, `remove_trail`, `leave_tip` and `vote_tip` are refused there ([trails.md](trails.md#trust)).
 
 ## Where it shows
 
