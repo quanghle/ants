@@ -722,7 +722,7 @@ mod tests {
         Box::pin(title.run(&ctx)).await.unwrap();
         let notes = Job::Notes { thread: thread.clone(), text: "the menu".into() };
         let line = Box::pin(Job::Attached { job: Box::new(notes), files }.run(&ctx)).await.unwrap().line;
-        assert_eq!(line, format!("posted to the notes of thread {thread} (8 turns left) with 1 file"));
+        assert_eq!(line, format!("posted to the notes of thread {thread} (100 turns left) with 1 file"));
         let to_ant = Job::Ask {
             to: user("dev-a"),
             thread: Some(thread.clone()),
@@ -752,7 +752,7 @@ mod tests {
         let note = entries.iter().find(|e| e.kind == Kind::Note).unwrap();
         assert_eq!(
             (&note.from, note.text.as_str(), note.sealed, note.turns),
-            (&Some(alice), "the menu", None, Some(8))
+            (&Some(alice), "the menu", None, Some(100))
         );
         let [noted] = &note.attachments[..] else { panic!("{note:?}") };
         assert!(noted.attachment.sealed.is_none(), "{noted:?}");

@@ -37,7 +37,7 @@ fn the_view_shows_the_timeline_with_running_calls_and_a_panel_beside_it() {
     let shown = screen(&page, &m, 110, at(47));
     assert!(!shown.contains("Ran 1") && !shown.contains("running 41s"), "{shown}");
     assert!(shown.contains("only in worker/retry.rs"), "{shown}");
-    let brief = "│working · dev-a dev-b · 8 turns left · $0.00 · 0 tokens";
+    let brief = "│working · dev-a dev-b · 100 turns left · $0.00 · 0 tokens";
     assert!(shown.contains(brief) && !shown.contains("STATE"), "the panel folded on a line: {shown}");
     m.ui.tools = Tools::Collapsed;
     let shown = screen(&page, &m, 140, at(47));

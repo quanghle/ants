@@ -127,7 +127,7 @@ async fn post_channel_starts_a_thread_the_ant_created_where_it_may_post() {
     mcp.with_channels(access);
 
     let (ok, text) = call(&client, "post_channel", post("#ops", "@dev-b @human check the build")).await;
-    assert!(ok && text.contains("that dev-a created (8 turns left); it wakes dev-b and notifies human."), "{text}");
+    assert!(ok && text.contains("that dev-a created (100 turns left); it wakes dev-b and notifies human."), "{text}");
     let got = posted.locked().pop().unwrap();
     assert_eq!((got.channel.as_str(), &got.from, got.in_reply_to), ("ops", &user("dev-a"), None));
     assert_eq!((&got.creator, &got.owner), (&Some(user("dev-a")), &None));

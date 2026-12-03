@@ -176,7 +176,7 @@ fn a_run_failed_on_a_limit_shows_which() {
             now,
         )
     };
-    let error = "the run reached its limit of 200 turns".to_owned();
+    let error = "the run reached its limit of 500 turns".to_owned();
     let text = shown(RunState::Failed { error: error.clone(), limit: Some(ants_proto::RunLimit::Turns) });
     assert!(text.contains(&format!("\nstate: failed on its turns limit: {error}\n")), "{text}");
     let text = shown(RunState::Failed { error: error.clone(), limit: None });

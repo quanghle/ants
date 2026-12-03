@@ -185,7 +185,7 @@ coroutine when the trail can go on without that item, and log what was lost.
 |---|---|---|
 | Steps, `agent()`, `human()` and `trail()` calls (child runs included) | 50 (500) | the call raises `RuntimeError: the run reached its limit of N steps` |
 | Steps at once | 4 (16) | later steps wait in the run until a step is answered; nothing raises |
-| Turns, spent by the steps as ant messages spend turns | 200 (2000) | the run fails, naming the limit |
+| Turns, spent by the steps as ant messages spend turns | 500 (2000) | the run fails, naming the limit |
 | Wall time | 24 h (7 d) | the run fails, naming the limit |
 | Compute of one resume | 10 s | `TimeoutError`: the run fails, naming the limit |
 | Stored session, the script's suspended state | 768 KiB | the run fails, naming its size and the limit |

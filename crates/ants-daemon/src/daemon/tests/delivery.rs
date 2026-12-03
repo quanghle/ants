@@ -684,9 +684,9 @@ async fn post_channel_on_thread_continues_the_exchange_after_a_reply_to_the_ant_
         let signed = call_tool(mcp, &own.thread_id, "post_channel", on_thread("#ops", "@dev-b thanks, merging")).await;
         assert_ne!(signed.is_error, Some(true), "{signed:?}");
         let said = format!("{:?}", signed.content);
-        assert!(said.contains(&format!("on thread {} (6 turns left); it wakes dev-b", own.thread_id)), "{said}");
+        assert!(said.contains(&format!("on thread {} (98 turns left); it wakes dev-b", own.thread_id)), "{said}");
         let posted = next_post(&mut posts).await;
-        assert_eq!((&posted.thread_id, posted.in_reply_to, posted.turn_budget), (&own.thread_id, Some(review.id), 6));
+        assert_eq!((&posted.thread_id, posted.in_reply_to, posted.turn_budget), (&own.thread_id, Some(review.id), 98));
         assert_eq!((&posted.creator, &posted.owner, &posted.allow), (&Some(bus.dev.clone()), &None, &allow));
         assert_eq!(posted.text, "@dev-b thanks, merging");
 

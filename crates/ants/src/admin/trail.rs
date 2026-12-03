@@ -136,7 +136,7 @@ mod tests {
         let resumed = decided(&resume, OrderState::Applied, None, Some(TrailOutcome::Resumed { run: run.clone() }));
         assert_eq!(
             told(&resume, Some(&resumed)).unwrap(),
-            format!("resumed run {run} of lead on m1 under 100 steps, 4 at once, 200 turns, 2d of wall time\n")
+            format!("resumed run {run} of lead on m1 under 100 steps, 4 at once, 500 turns, 2d of wall time\n")
         );
         let refused = decided(&resume, OrderState::Refused, Some("run is not stopped"), None);
         let error = told(&resume, Some(&refused)).unwrap_err().to_string();

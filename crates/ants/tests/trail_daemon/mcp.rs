@@ -74,7 +74,7 @@ async fn trail_status_and_stop_trail_reach_only_the_runs_the_ant_conducts() {
 
     let (ok, status) = call(&client, "trail_status", json!({"run": run.as_str()})).await;
     assert!(ok, "{status}");
-    for told in [": running.", "Spent 1 of 50 steps, 0 of 200 turns", "of 1d wall time", "to ant dev (the go)"] {
+    for told in [": running.", "Spent 1 of 50 steps, 0 of 500 turns", "of 1d wall time", "to ant dev (the go)"] {
         assert!(status.contains(told), "{told:?} in {status}");
     }
     let (ok, listed) = call(&client, "trail_status", json!({})).await;

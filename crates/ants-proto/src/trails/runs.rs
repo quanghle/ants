@@ -39,12 +39,13 @@ pub struct TrailLimits {
 
 impl TrailLimits {
     /// What a run may spend when its start asks for no more. A step's answer spends a turn, a re-ask for an answer
-    /// matching its schema another, and a step's ant that consults others on the step's thread more: four turns per
-    /// step of the default steps.
+    /// matching its schema another, and a step's ant that consults others on the step's thread more: ten turns per
+    /// step of the default steps, and room for the default steps at once each to hold a thread's turn budget
+    /// ([`crate::DEFAULT_TURN_BUDGET`]) while it is out.
     pub const DEFAULT: Self = Self {
         steps: 50,
         concurrency: 4,
-        turns: 200,
+        turns: 500,
         wall_secs: 24 * 3600,
         compute_ms: 10_000,
         session_bytes: 768 * 1024,
@@ -93,7 +94,7 @@ impl Default for TrailLimits {
     }
 }
 
-/// The limits a run's start sets, in a line: `50 steps, 4 at once, 200 turns, 1d of wall time`.
+/// The limits a run's start sets, in a line: `50 steps, 4 at once, 500 turns, 1d of wall time`.
 impl std::fmt::Display for TrailLimits {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let wall = crate::duration::format(self.wall_time());

@@ -371,11 +371,11 @@ mod tests {
     #[test]
     fn a_run_answering_a_step_takes_at_most_what_the_step_s_grant_leaves() {
         let now = Utc::now();
-        let limits = within(TrailLimits::DEFAULT, &bounds(3, 500, now + chrono::Duration::hours(2)), now).unwrap();
-        assert_eq!((limits.steps, limits.turns, limits.wall_secs), (3, 200, 7200));
+        let limits = within(TrailLimits::DEFAULT, &bounds(3, 1000, now + chrono::Duration::hours(2)), now).unwrap();
+        assert_eq!((limits.steps, limits.turns, limits.wall_secs), (3, 500, 7200));
         assert_eq!(limits.concurrency, TrailLimits::DEFAULT.concurrency);
         let asked = TrailLimits { steps: 2, turns: 10, wall_secs: 60, ..TrailLimits::DEFAULT };
-        let limits = within(asked, &bounds(3, 500, now + chrono::Duration::hours(2)), now).unwrap();
+        let limits = within(asked, &bounds(3, 1000, now + chrono::Duration::hours(2)), now).unwrap();
         assert_eq!((limits.steps, limits.turns, limits.wall_secs), (2, 10, 60), "less asked for stays");
         for (bounds, limit) in [
             (bounds(0, 5, now + chrono::Duration::hours(1)), "steps"),

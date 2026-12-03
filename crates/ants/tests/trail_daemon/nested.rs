@@ -113,7 +113,7 @@ async fn runs_started_answering_a_step_share_its_grant_and_tell_all_they_spent_a
     let bounds = step.trail_step.as_deref().and_then(|step| step.bounds.clone()).expect("the step tells its grant");
     assert_eq!(
         (bounds.steps, bounds.turns, bounds.route.len()),
-        (3, 192, 1),
+        (3, 400, 1),
         "a lone step is granted what is left but itself and its turn budget, its route deploy: {bounds:?}"
     );
     let _held = dev.begin(&step);
@@ -131,7 +131,7 @@ async fn runs_started_answering_a_step_share_its_grant_and_tell_all_they_spent_a
     let header = dev_trails.run(&second).await.unwrap().unwrap();
     assert_eq!(
         (header.limits.steps, header.limits.turns),
-        (1, 182),
+        (1, 390),
         "cut to what the grant leaves after the limits of the run still running"
     );
     let from = header.spends_from.expect("the run spends from the step");
@@ -199,8 +199,8 @@ await parallel(first(), agent("b", ant="dev"))
         let bounds = step.trail_step.as_deref().unwrap().bounds.clone().unwrap();
         (bounds.steps, bounds.turns)
     };
-    assert_eq!(grant(&a), (3, 92), "half of the 7 steps and 184 turns left once both went");
-    assert_eq!(grant(&b), (3, 92));
+    assert_eq!(grant(&a), (3, 150), "half of the 7 steps and 300 turns left once both went");
+    assert_eq!(grant(&b), (3, 150));
 
     let mut reply = a.reply(ant("dev"), "done", Role::Ant).unwrap();
     reply.trail_spent = Some(TrailSpent { steps: 2, turns: 2, running: 0 });
@@ -210,17 +210,17 @@ await parallel(first(), agent("b", ant="dev"))
     assert_eq!(c.text, "c");
     assert_eq!(
         grant(&c),
-        (1, 89),
-        "a's grant given back less what it spent, b's still held: 9 - 5 sent or told - 3 held; 200 - 3 - 16 - 92"
+        (1, 147),
+        "a's grant given back less what it spent, b's still held: 9 - 5 sent or told - 3 held; 500 - 3 - 200 - 150"
     );
     let header = lead.header(&run).await;
     assert_eq!((header.steps, header.turns), (5, 3), "what a reply told is charged once, however often delivered");
 
     let lean =
-        lead.start("await agent(\"x\", ant=\"dev\")\n", TrailLimits { turns: 8, ..TrailLimits::default() }).await;
+        lead.start("await agent(\"x\", ant=\"dev\")\n", TrailLimits { turns: 100, ..TrailLimits::default() }).await;
     let step = lead.step().await;
     assert_eq!(step.trail_step.as_deref().unwrap().run, lean);
-    assert_eq!(grant(&step).1, 0, "the step's own turn budget holds the run's 8 turns: none to grant");
+    assert_eq!(grant(&step).1, 0, "the step's own turn budget holds the run's 100 turns: none to grant");
 }
 
 #[tokio::test]
@@ -404,7 +404,7 @@ async fn a_run_started_answering_a_step_of_a_nested_run_is_bound_by_both_grants_
     let limits = TrailLimits { steps: 10, ..TrailLimits::default() };
     let root = lead.start("await agent(\"fan out\", ant=\"dev\")\n", limits).await;
     let outer = lead.step().await;
-    assert_eq!((grant(&outer).steps, grant(&outer).turns), (9, 192), "all but the step itself and its turn budget");
+    assert_eq!((grant(&outer).steps, grant(&outer).turns), (9, 400), "all but the step itself and its turn budget");
     let _outer_held = dev.begin(&outer);
     let client = mcp_client(&dev, &outer.thread_id).await;
     let script = format!("{META}await agent(\"go\", ant=\"ops\")\n");
@@ -412,11 +412,11 @@ async fn a_run_started_answering_a_step_of_a_nested_run_is_bound_by_both_grants_
     assert!(ok, "{text}");
     let middle = started(&text);
     let header = dev_trails.run(&middle).await.unwrap().unwrap();
-    assert_eq!((header.limits.steps, header.limits.turns), (9, 192), "cut to the outer step's grant");
+    assert_eq!((header.limits.steps, header.limits.turns), (9, 400), "cut to the outer step's grant");
 
     let inner = next_sent(&mut dev_sent, true).await;
     assert_eq!(inner.to, ant("ops"));
-    assert_eq!((grant(&inner).steps, grant(&inner).turns), (8, 184), "out of what the middle run has left");
+    assert_eq!((grant(&inner).steps, grant(&inner).turns), (8, 300), "out of what the middle run has left");
     let (inner_until, outer_until) = (grant(&inner).until, grant(&outer).until);
     let second = chrono::TimeDelta::seconds(1);
     assert!(inner_until <= outer_until + second, "within the outer step's wall time, to the second: {inner_until}");
@@ -427,7 +427,7 @@ async fn a_run_started_answering_a_step_of_a_nested_run_is_bound_by_both_grants_
     assert!(ok, "{text}");
     let last = started(&text);
     let header = ops_trails.run(&last).await.unwrap().unwrap();
-    assert_eq!((header.limits.steps, header.limits.turns), (8, 184), "cut to the inner step's grant");
+    assert_eq!((header.limits.steps, header.limits.turns), (8, 300), "cut to the inner step's grant");
     assert_eq!(header.spends_from.unwrap().run, middle);
 
     // Its four steps, answered by x, are charged to the middle run as the inner step's notice and reply tell them.

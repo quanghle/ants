@@ -568,7 +568,7 @@ fn a_sage_on_a_harness_that_cannot_hold_reviews_is_warned_of_declining_them() {
 }
 
 #[test]
-fn each_ant_s_turn_budget_is_its_own_or_its_template_s_else_the_top_level_one_else_8() {
+fn each_ant_s_turn_budget_is_its_own_or_its_template_s_else_the_top_level_one_else_100() {
     let dir = ants_test_support::scratch_dir("doctor-turn-budget");
     let path = dir.join("ants.toml");
     let budgets = |top: &str| {
@@ -604,7 +604,7 @@ fn each_ant_s_turn_budget_is_its_own_or_its_template_s_else_the_top_level_one_el
     assert_eq!(check.detail, "turns a thread gets from a human's message: 5 for dev-a-1; 12 for dev-b; 20 for dev-a");
     assert_eq!(
         budgets("").detail,
-        "turns a thread gets from a human's message: 5 for dev-a-1; 8 for dev-b; 20 for dev-a"
+        "turns a thread gets from a human's message: 5 for dev-a-1; 20 for dev-a; 100 for dev-b"
     );
     assert!(check_turn_budgets(&[]).is_none());
     std::fs::remove_dir_all(&dir).unwrap();

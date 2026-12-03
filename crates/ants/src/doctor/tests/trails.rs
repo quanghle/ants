@@ -90,7 +90,7 @@ fn runs_moving_on_or_over_for_good_are_not_stuck() {
 fn stuck_runs_name_the_command_resuming_or_stopping_each() {
     let now = Utc::now();
     let stopped = record("dev-a", RunState::Stopped { by: p("alice") }, 2, now);
-    let turns = record("dev-a", failed("the run reached its limit of 200 turns", Some(RunLimit::Turns)), 3, now);
+    let turns = record("dev-a", failed("the run reached its limit of 500 turns", Some(RunLimit::Turns)), 3, now);
     let traceback = "Traceback:\n  agent('build')\nRuntimeError: the run reached its limit of 50 steps\n";
     let mut steps = record("dev-a", failed(traceback, Some(RunLimit::Steps)), 30, now);
     steps.ended_at = Some(now - TimeDelta::hours(1));
@@ -111,8 +111,8 @@ fn stuck_runs_name_the_command_resuming_or_stopping_each() {
                 format!("ants trail resume {}", stopped.run)
             ),
             warn(
-                format!("{}, conducted by dev-a, failed 30m ago: the run reached its limit of 200 turns", name(&turns)),
-                format!("ants trail resume {} --turns 400", turns.run)
+                format!("{}, conducted by dev-a, failed 30m ago: the run reached its limit of 500 turns", name(&turns)),
+                format!("ants trail resume {} --turns 1000", turns.run)
             ),
             warn(
                 format!(
