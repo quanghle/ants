@@ -30,6 +30,7 @@ expression: value
         "name": "nav/tab-bar"
       }
     ],
-    "origin": "019a7d2c-0000-7000-8000-000000000001"
+    "origin": "019a7d2c-0000-7000-8000-000000000001",
+    "no_trail": true
   }
 }

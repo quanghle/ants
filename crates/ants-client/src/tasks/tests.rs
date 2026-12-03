@@ -54,7 +54,12 @@ fn a_board_s_tasks_are_the_last_records_of_its_keys_by_id() {
         Some(&a.task),
         "sq-a",
         4,
-        TaskChange::Closed { resolution: ants_proto::Resolution::Done, reason: "done".to_owned(), verdict: None },
+        TaskChange::Closed {
+            resolution: ants_proto::Resolution::Done,
+            reason: "done".to_owned(),
+            verdict: None,
+            no_trail: None,
+        },
     );
     let messages =
         vec![stored(1, &a), stored(2, &child), stored(3, &second), stored(4, &done), message(5, "sq.z", None)];

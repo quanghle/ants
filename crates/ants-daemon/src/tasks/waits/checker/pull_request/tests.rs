@@ -1,7 +1,8 @@
 //! Tests of the wait on a pull request: over a server with the task board and dev-b's daemon, with a stand-in for the
 //! trail pr-blocked, the merge of the task's own pull request closes the task as done with the merged commit and no
-//! wake, the pull request the daemon opens being linked first; a merge the acceptance asks work after, the merge of a
-//! pull request not the task's result and a close without a merge fire the wait with what the check saw; a URL of no
+//! wake, the pull request the daemon opens being linked first; a merge the acceptance asks work after, a merge of the
+//! result of an attempt lacking its trail, the merge of a pull request not the task's result and a close without a
+//! merge fire the wait with what the check saw; a URL of no
 //! forge, a daemon running no trails or a colony with no trail pr-blocked saved can never fire it, saying why. Then the parts: what each check decides (the first sets what
 //! later ones are compared with, a change fires), the reading of a pull request's URL and the trail's args, of the
 //! trail's result, of an acceptance asking for work after the merge, and the output made fit for the log.
@@ -74,7 +75,13 @@ fn through(forge: &Arc<Forge>) -> Remote<'static> {
 }
 
 async fn edit_acceptance(fx: &Fixture, task: &TaskId, acceptance: &str) {
-    let change = TaskChange::Edited { title: None, body: None, acceptance: Some(acceptance.to_owned()), kind: None };
+    let change = TaskChange::Edited {
+        title: None,
+        body: None,
+        acceptance: Some(acceptance.to_owned()),
+        kind: None,
+        no_trail: None,
+    };
     applied(fx.lead.ask(&TaskRequest::new(&human(), TaskOp::Change { task: task.clone(), change })).await.unwrap());
 }
 
@@ -85,6 +92,8 @@ async fn the_merge_of_the_task_s_own_pull_request_closes_it_done_with_the_commit
     forge.answer("o/r#7", merged("f00dcafe"));
     let none = BTreeMap::new();
     let (task, fence, thread) = fx.started("Ship it", "m1").await;
+    let run = TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() };
+    applied(fx.ask(&task, fence, run).await);
     park(&fx, &task, fence, wait(WaitKind::PullRequest, None, TimeDelta::days(3))).await;
 
     let linking = async {
@@ -120,6 +129,12 @@ async fn a_merge_with_work_after_it_one_not_the_task_s_result_and_a_close_fire_t
     let history = checked_with(&fx, &task, &none, through(&forge), fired_now).await.unwrap();
     assert_eq!((history.task.state, fired(&history)), (TaskState::Active, Some(WaitOutcome::Fired)));
     assert_eq!(output(&history).as_deref(), Some("o/r#7 is merged"));
+
+    let (task, fence, _) = fx.started("Ship with no trail", "m1").await;
+    applied(fx.ask(&task, fence, TaskChange::Linked { link: link(url) }).await);
+    park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(url), TimeDelta::days(3))).await;
+    let history = checked_with(&fx, &task, &none, through(&forge), fired_now).await.unwrap();
+    assert_eq!(fired(&history), Some(WaitOutcome::Fired), "no trail run nor reason: the ant closes it");
 
     let (task, fence, _) = fx.started("Wait for theirs", "m1").await;
     park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(url), TimeDelta::days(3))).await;

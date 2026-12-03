@@ -1,6 +1,7 @@
 //! Tasks: ids and keys, the fold of a task's events with its fence and one live attempt, the ready rule, its order and
 //! its reasons, dependency cycles, the rights over tasks, the requests and queue entries on the wire, and the guards:
-//! the stall after three missed attempts and the triage of tasks of untrusted origin, the review policy, review tasks and decisions.
+//! the stall after three missed attempts and the triage of tasks of untrusted origin, the review policy, review tasks and decisions,
+//! and the trail rule of an attempt.
 
 use chrono::{DateTime, Utc};
 
@@ -14,6 +15,7 @@ mod ready;
 mod requests;
 mod reviews;
 mod rights;
+mod trails;
 
 fn at(minute: u32) -> DateTime<Utc> {
     format!("2026-12-01T12:{minute:02}:00Z").parse().unwrap()
@@ -29,6 +31,11 @@ fn thread() -> ThreadId {
 
 fn machine() -> Machine {
     "m1".parse().unwrap()
+}
+
+/// The trail run `n`.
+fn run(n: u8) -> crate::RunId {
+    format!("run-{n}").parse().unwrap()
 }
 
 fn event(task: &str, by: &str, minute: u32, change: TaskChange) -> TaskEvent {

@@ -53,6 +53,7 @@ pub(super) async fn fill(
                     body: Some(format!("{round} {}", "e".repeat(body))),
                     acceptance: None,
                     kind: None,
+                    no_trail: None,
                 },
             };
             let event = TaskEvent {

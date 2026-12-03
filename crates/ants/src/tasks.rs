@@ -130,7 +130,7 @@ pub fn refusal(refusal: &TaskRefusal) -> String {
         TaskRefusal::Unreadable { .. } => {
             format!("{refusal}: a task whose last record is broken changes no more; `ants task list` lists the others")
         }
-        TaskRefusal::Busy { .. } => refusal.to_string(),
+        TaskRefusal::Busy { .. } | TaskRefusal::TrailNeeded { .. } => refusal.to_string(),
         TaskRefusal::Expired => "the request expired before the keeper took it: check that the clocks of this machine \
                                  and of the one running `ants signer` agree, then ask again"
             .to_owned(),
@@ -397,7 +397,7 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         TaskChange::AreaSet { area } => format!("area set to {}", area.as_deref().unwrap_or("none")),
         TaskChange::DependencyAdded { dep } => format!("dependency added: {} {}", dep.kind.as_str(), dep.on),
         TaskChange::DependencyRemoved { dep } => format!("dependency removed: {} {}", dep.kind.as_str(), dep.on),
-        TaskChange::AttemptStarted { ant, thread, machine } => {
+        TaskChange::AttemptStarted { ant, thread, machine, .. } => {
             format!("attempt started by {ant} on {thread} from {machine}")
         }
         TaskChange::AttemptBranch { branch } => format!("attempt on branch {}", branch.name),
@@ -406,12 +406,16 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         }
         TaskChange::WaitFired { outcome, .. } => format!("wait fired ({outcome:?})"),
         TaskChange::Stalled { reason } => format!("stalled: {}", crate::text::one_line(reason, REASON_WIDTH)),
-        TaskChange::Closed { resolution, reason, verdict } => format!(
-            "closed {}{}: {}",
+        TaskChange::Closed { resolution, reason, verdict, no_trail } => format!(
+            "closed {}{}: {}{}",
             resolution.as_str(),
             verdict.map_or_default(|v| format!(" ({})", v.as_str())),
-            crate::text::one_line(reason, REASON_WIDTH)
+            crate::text::one_line(reason, REASON_WIDTH),
+            no_trail
+                .as_deref()
+                .map_or_default(|why| format!(" (no trail: {})", crate::text::one_line(why, REASON_WIDTH)))
         ),
+        TaskChange::AttemptTrailRun { run } => format!("attempt ran trail run {run}"),
         TaskChange::Reopened { reason } => match reason {
             Some(reason) => format!("reopened: {}", crate::text::one_line(reason, REASON_WIDTH)),
             None => "reopened".to_owned(),

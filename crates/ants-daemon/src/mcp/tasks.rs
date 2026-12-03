@@ -15,9 +15,9 @@ use std::fmt::Write as _;
 
 use ants_client::tasks::TaskHistory;
 use ants_proto::{
-    Assignee, BoardPrefix, DepKind, Dependency, DueReason, NotReady, Requester, Resolution, ReviewVerdict, Rights,
-    TASKADM_WAIT, Task, TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRefusal,
-    TaskRequest, TaskSet, ThreadId, UserId, WaitKind, WaitSpec,
+    Assignee, AttemptTrails, BoardPrefix, DepKind, Dependency, DueReason, NotReady, Requester, Resolution,
+    ReviewVerdict, Rights, TASKADM_WAIT, Task, TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp,
+    TaskOutcome, TaskRefusal, TaskRequest, TaskSet, ThreadId, UserId, WaitKind, WaitSpec,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -133,6 +133,9 @@ struct TaskArgs {
     /// create: the task whose work turned the new one up.
     #[serde(default)]
     discovered_from: Option<String>,
+    /// create: exempt its attempts from using a trail before `task_done` done.
+    #[serde(default)]
+    no_trail: bool,
     /// note: the note, kept in the task's log.
     #[serde(default)]
     note: Option<String>,
@@ -181,6 +184,10 @@ struct TaskDone {
     /// review closed as done, refused on any other kind.
     #[serde(default)]
     verdict: Option<String>,
+    /// Why no trail served the work, up to 500 characters, kept on the attempt: `done` is refused on an attempt that
+    /// uses a trail until a run started with `run_trail` from its thread is linked to it, or this is given.
+    #[serde(default)]
+    no_trail: Option<String>,
     /// The task, when not the one this thread holds: one this ant holds on another thread.
     #[serde(default)]
     task: Option<String>,
@@ -423,6 +430,7 @@ impl Hub {
         }
         draft.origin = Some(thread.clone());
         draft.untrusted = untrusted;
+        draft.no_trail = args.no_trail;
         let assignee = draft.assignee.clone();
         let op = TaskOp::Create { board: board.clone(), parent, draft };
         let task = self.ask_task(thread, op, None).await?;
@@ -546,7 +554,8 @@ impl Hub {
         self.may_write(thread).await?;
         let held = self.in_hand(thread, args.task.as_deref()).await?;
         self.record_branch(&held).await;
-        let change = TaskChange::Closed { resolution, reason: args.reason, verdict };
+        let no_trail = args.no_trail.filter(|why| !why.trim().is_empty());
+        let change = TaskChange::Closed { resolution, reason: args.reason, verdict, no_trail };
         let task = self.ask_task(thread, TaskOp::Change { task: held.task, change }, held.fence).await?;
         let verdict = match verdict {
             Some(ReviewVerdict::Approve) => ", approving the work",
@@ -664,6 +673,9 @@ fn show(history: &TaskHistory) -> String {
     if let Some(area) = &task.area {
         let _ = writeln!(text, "area: {area}");
     }
+    if task.no_trail {
+        let _ = writeln!(text, "no_trail: its attempts are exempt from using a trail");
+    }
     if let Some(review) = &task.review {
         let head = review.head.as_deref().map_or_else(String::new, |h| format!(" at the head {h}"));
         let pull = review.pull_request.as_deref().map_or_else(String::new, |url| format!(" in the pull request {url}"));
@@ -700,6 +712,7 @@ fn show(history: &TaskHistory) -> String {
             let unpushed = if branch.unpushed { ", with commits not pushed" } else { "" };
             let _ = writeln!(text, "branch: {}{unpushed}", branch.name);
         }
+        let _ = writeln!(text, "{}", trails_line(attempt));
     }
     if let Some(wait) = &task.wait {
         let spec = WaitSpec { kind: wait.kind, on: wait.on.clone(), deadline: wait.deadline };
@@ -721,6 +734,21 @@ fn show(history: &TaskHistory) -> String {
     text
 }
 
+/// How `attempt` stands with the trail rule, as `task show` says it.
+fn trails_line(attempt: &ants_proto::Attempt) -> String {
+    let runs = attempt.trail_runs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+    let rule = match attempt.trails {
+        AttemptTrails::Required => "trail required".to_owned(),
+        AttemptTrails::Exempt { by } => format!("trail optional (exempt by the {})", by.as_str()),
+    };
+    match (&attempt.no_trail, runs.is_empty()) {
+        (_, false) => format!("{rule}; trail runs: {runs}"),
+        (Some(skip), true) if skip.untrusted => format!("{rule}; no trail (untrusted task): {}", skip.reason),
+        (Some(skip), true) => format!("{rule}; no trail: {}", skip.reason),
+        (None, true) => format!("{rule}; no trail run yet"),
+    }
+}
+
 /// One event of a task's log, as `task show` lists it.
 fn event_line(event: &TaskEvent) -> String {
     let at = event.at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -730,9 +758,12 @@ fn event_line(event: &TaskEvent) -> String {
         TaskChange::AttemptStarted { thread, .. } => format!(" on thread {thread}"),
         TaskChange::WaitSet { wait } => format!(": {}", waited(wait)),
         TaskChange::Noted { note } => format!(": {note}"),
-        TaskChange::Closed { resolution, reason, verdict } => {
-            format!(" {}{}: {reason}", resolution.as_str(), verdict.map_or_default(|v| format!(" ({})", v.as_str())))
+        TaskChange::Closed { resolution, reason, verdict, no_trail } => {
+            let no_trail = no_trail.as_deref().map_or_default(|why| format!(" (no trail: {why})"));
+            let verdict = verdict.map_or_default(|v| format!(" ({})", v.as_str()));
+            format!(" {}{verdict}: {reason}{no_trail}", resolution.as_str())
         }
+        TaskChange::AttemptTrailRun { run } => format!(" {run}"),
         TaskChange::Released { reason, to: Some(to) } => format!(" to {to}: {reason}"),
         TaskChange::Stalled { reason } => format!(": {reason}"),
         _ => String::new(),
@@ -797,6 +828,7 @@ fn refused(refusal: &TaskRefusal, declared: bool) -> String {
                                  one running `ants signer` disagree; tell the thread's owner"
             .to_owned(),
         TaskRefusal::Invalid { .. } => format!("{refusal}; correct it and call again"),
+        TaskRefusal::TrailNeeded { .. } => refusal.to_string(),
         TaskRefusal::BoardPaused { board, .. } => {
             format!("{refusal}: a human resumes it with `ants board resume {board}`; tell the thread's owner")
         }
@@ -822,11 +854,12 @@ impl Tools {
         by the daemons. `action` is `list` (without `board`, what this ant holds and what is due to it, and the \
         boards; with `board`, its open tasks, `all` for the closed too), `show` (a task, its attempt, wait and latest \
         events), `why` (every reason a task is not ready), `create` (on `board`, or as a child of `parent`: `title`, \
-        `body`, `acceptance`, `kind`, `priority`, `area`, `assignee`, `blocked_by`, `discovered_from`), `assign` \
-        (`assignee`, or none back to the board's pool) or `note` (a `note` kept in the task's log). The keeper \
-        decides each change: this ant changes its own tasks, creates tasks unassigned, for itself or as a request to \
-        another ant, and a lead those of its team's boards. On a thread a webhook or schedule started, a task created \
-        goes to the board lead's triage, and other changes are refused.")]
+        `body`, `acceptance`, `kind`, `priority`, `area`, `assignee`, `blocked_by`, `discovered_from`, `no_trail` \
+        exempting its attempts from using a trail), `assign` (`assignee`, or none back to the board's pool) or `note` \
+        (a `note` kept in the task's log). The keeper decides each change: this ant changes its own tasks, creates \
+        tasks unassigned, for itself or as a request to another ant, and a lead those of its team's boards. On a \
+        thread a webhook or schedule started, a task created goes to the board lead's triage, and other changes are \
+        refused.")]
     async fn task(
         &self,
         Parameters(args): Parameters<TaskArgs>,
@@ -855,7 +888,9 @@ impl Tools {
 
     #[tool(description = "Close the task in hand on this thread as done, or as failed, with the reason: what was \
         done and where. A review closed as done gives its `verdict`, `approve` or `changes` (the reason saying what to \
-        change); failed says the review could not be made. One of the three ways a turn holding a task ends. `task` \
+        change); failed says the review could not be made. Done is refused on an attempt that uses a trail until a \
+        run started with run_trail from this thread is linked to it (find_trails finds a saved one), or `no_trail` \
+        gives the reason none served. One of the three ways a turn holding a task ends. `task` \
         names another task this ant holds instead.")]
     async fn task_done(
         &self,

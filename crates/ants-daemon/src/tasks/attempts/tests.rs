@@ -82,8 +82,12 @@ impl Fixture {
         let assigned = create(&human(), title, |d| d.assignee = Some(ants_proto::Assignee::Ant { ant: p("dev-b") }));
         let (task, _) = applied(self.lead.ask(&assigned).await.unwrap());
         let thread = ThreadId::generate();
-        let start =
-            TaskChange::AttemptStarted { ant: p("dev-b"), thread: thread.clone(), machine: machine.parse().unwrap() };
+        let start = TaskChange::AttemptStarted {
+            ant: p("dev-b"),
+            thread: thread.clone(),
+            machine: machine.parse().unwrap(),
+            trails: Default::default(),
+        };
         let request =
             TaskRequest::new(&Requester::Ant(p("dev-b")), TaskOp::Change { task: task.clone(), change: start });
         let (_, fence) = applied(self.keeping.ask(&request).await.unwrap());
@@ -160,8 +164,12 @@ async fn a_turn_that_declared_or_that_a_human_or_a_steering_message_cut_needs_no
     let (parked, fence, on_parked) = fx.started("Parked", "m1").await;
     applied(fx.ask(&parked, fence, TaskChange::WaitSet { wait: person_wait() }).await);
     let (closed, fence, on_closed) = fx.started("Closed", "m1").await;
-    let done =
-        TaskChange::Closed { resolution: ants_proto::Resolution::Done, reason: "merged".to_owned(), verdict: None };
+    let done = TaskChange::Closed {
+        resolution: ants_proto::Resolution::Done,
+        reason: "merged".to_owned(),
+        verdict: None,
+        no_trail: Some("a typo".to_owned()),
+    };
     applied(fx.ask(&closed, fence, done).await);
     let (running, _, on_running) = fx.started("Running", "m1").await;
 

@@ -11,7 +11,10 @@
 //! the other ants. An ant with nothing due is sent nothing.
 
 use ants_client::tasks::TaskHistory;
-use ants_proto::{DueReason, Task, TaskChange, TaskDue, TaskId, TaskKind, WaitKind, WaitOutcome, due_order};
+use ants_proto::{
+    AttemptTrails, DueReason, Task, TaskChange, TaskDue, TaskId, TaskKind, TrailExemption, WaitKind, WaitOutcome,
+    due_order,
+};
 
 use super::attempts::REMINDED;
 use super::note::{TURN_END_RULE, UNTRUSTED_TEXT};
@@ -160,6 +163,18 @@ pub fn parked_on_review(own: &[TaskDue]) -> usize {
 pub fn pulls(capabilities: &[String], due: &TaskDue) -> bool {
     let Some(area) = due.area.as_deref() else { return false };
     capabilities.iter().any(|c| c.trim().eq_ignore_ascii_case(area))
+}
+
+/// Whether an attempt the ant starts on `task` uses a trail before `task_done` done, carried by its start
+/// (`attempt_started`) and kept on the attempt: a task of kind task, bug, epic or review does, unless its `no_trail`
+/// flag exempts it; a decision, a ruling, never does.
+pub fn trail_rule(task: &Task) -> AttemptTrails {
+    let by = match task.kind {
+        TaskKind::Decision => TrailExemption::Kind,
+        _ if task.no_trail => TrailExemption::Task,
+        TaskKind::Task | TaskKind::Bug | TaskKind::Epic | TaskKind::Review => return AttemptTrails::Required,
+    };
+    AttemptTrails::Exempt { by }
 }
 
 /// The text of the wake taking up `due` for `task`, as the task's log has it: the task, why it is due, the branch the

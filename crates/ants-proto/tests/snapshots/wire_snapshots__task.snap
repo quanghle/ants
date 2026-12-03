@@ -73,6 +73,16 @@ expression: value
     "ended": {
       "end": "stalled",
       "at": "2025-01-01T12:09:00Z"
+    },
+    "trails": {
+      "rule": "required"
+    },
+    "trail_runs": [
+      "019a7d2f-0000-7000-8000-000000000001"
+    ],
+    "no_trail": {
+      "reason": "no saved trail builds a tab bar",
+      "untrusted": true
     }
   },
   "attempts": 2,
@@ -94,6 +104,7 @@ expression: value
     "by": "lead",
     "at": "2025-01-01T12:02:00Z"
   },
+  "no_trail": true,
   "created_by": "lead",
   "created_at": "2025-01-01T12:01:00Z",
   "updated_at": "2025-01-01T12:09:00Z"

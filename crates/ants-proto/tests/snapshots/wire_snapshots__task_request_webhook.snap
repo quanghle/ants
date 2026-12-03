@@ -30,7 +30,8 @@ expression: value
         }
       ],
       "origin": "019a7d2c-0000-7000-8000-000000000001",
-      "untrusted": true
+      "untrusted": true,
+      "no_trail": true
     }
   },
   "thread_id": "019a7d2c-0000-7000-8000-000000000001",

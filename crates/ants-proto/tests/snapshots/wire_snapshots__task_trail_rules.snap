@@ -1,0 +1,25 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+[
+  {
+    "rule": "required"
+  },
+  {
+    "rule": "exempt",
+    "by": "kind"
+  },
+  {
+    "rule": "exempt",
+    "by": "task"
+  },
+  {
+    "rule": "exempt",
+    "by": "ant"
+  },
+  {
+    "rule": "exempt",
+    "by": "colony"
+  }
+]

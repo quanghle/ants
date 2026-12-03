@@ -244,8 +244,12 @@ impl Dispatcher<'_> {
             return Ok(Step::Again);
         };
         let thread = self.thread_of(&history.task).unwrap_or_else(ThreadId::generate);
-        let change =
-            TaskChange::AttemptStarted { ant: self.ant.clone(), thread: thread.clone(), machine: self.machine.clone() };
+        let change = TaskChange::AttemptStarted {
+            ant: self.ant.clone(),
+            thread: thread.clone(),
+            machine: self.machine.clone(),
+            trails: super::trail_rule(&history.task),
+        };
         let request =
             TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task: due.task.clone(), change });
         let fence = match self.keeping.ask(&request).await {

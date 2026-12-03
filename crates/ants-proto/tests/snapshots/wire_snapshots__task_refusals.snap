@@ -109,5 +109,9 @@ expression: value
   {
     "refusal": "invalid",
     "why": "a title of 300 characters"
+  },
+  {
+    "refusal": "trail_needed",
+    "task": "sq-a"
   }
 ]

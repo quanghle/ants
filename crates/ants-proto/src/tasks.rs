@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::text::{shown_in_line, shown_in_lines};
 #[cfg(doc)]
 use crate::{BOARDS_BUCKET, TASK_QUEUE_BUCKET, TASKS_BUCKET};
-use crate::{Error, Machine, ThreadId, UserId};
+use crate::{Error, Machine, RunId, ThreadId, UserId};
 
 mod event;
 mod ready;
@@ -51,6 +51,10 @@ pub const MAX_TASK_DEPS: usize = 64;
 pub const MAX_TASK_LINKS: usize = 32;
 /// Most threads a task keeps, one per assignee it had.
 pub const MAX_TASK_THREADS: usize = 32;
+/// Most characters of the reason an attempt gives for using no trail ([`NoTrail`]).
+pub const MAX_NO_TRAIL: usize = 500;
+/// Most trail runs an attempt keeps linked ([`Attempt::trail_runs`]).
+pub const MAX_TRAIL_RUNS: usize = 32;
 /// The lowest priority, 0 being the highest.
 pub const MAX_PRIORITY: u8 = 4;
 /// Most child numbers a task id has: `sq-1rm.2.1.3` is as deep as tasks go.
@@ -486,6 +490,61 @@ pub struct Branch {
     pub unpushed: bool,
 }
 
+/// Whether an attempt uses a trail before `task_done` done, as the daemon starting it decided ([`Attempt::trails`]):
+/// required, or exempt by one of the switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "rule", rename_all = "snake_case")]
+pub enum AttemptTrails {
+    /// `task_done` done is refused until a trail run is linked to the attempt or it gives `no_trail`.
+    #[default]
+    Required,
+    Exempt {
+        by: TrailExemption,
+    },
+}
+
+impl AttemptTrails {
+    pub fn is_required(self) -> bool {
+        self == Self::Required
+    }
+}
+
+/// What exempts an attempt from using a trail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrailExemption {
+    /// The task's kind: a decision's turn is a ruling.
+    Kind,
+    /// The task's `no_trail` flag ([`Task::no_trail`]).
+    Task,
+    /// The config of the attempt's ant.
+    Ant,
+    /// The colony's settings.
+    Colony,
+}
+
+impl TrailExemption {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Kind => "kind",
+            Self::Task => "task",
+            Self::Ant => "ant",
+            Self::Colony => "colony",
+        }
+    }
+}
+
+/// Why an attempt used no trail, as its `task_done` gave it ([`TaskChange::Closed`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoTrail {
+    /// 1 to [`MAX_NO_TRAIL`] characters.
+    pub reason: String,
+    /// Whether the task was of untrusted origin, its attempt allowed only saved trails: a human may save one for that
+    /// kind of work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untrusted: bool,
+}
+
 /// One attempt at a task: an ant's work on it, started and ended by the daemon serving the ant. Its fencing number is
 /// the stream sequence of its start in the log, which the record of the start cannot hold itself: a reader settles it
 /// ([`TaskRecord::settle`]). A change made under an attempt names its fence; one naming an attempt no longer live is
@@ -505,11 +564,27 @@ pub struct Attempt {
     /// How it ended; None while it is live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Ending>,
+    /// Whether it uses a trail before `task_done` done, set at its start.
+    #[serde(default)]
+    pub trails: AttemptTrails,
+    /// The trail runs started with `run_trail` from its thread while it was live, the first [`MAX_TRAIL_RUNS`]
+    /// ([`TaskChange::AttemptTrailRun`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trail_runs: Vec<RunId>,
+    /// Why it used no trail, as its `task_done` said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_trail: Option<NoTrail>,
 }
 
 impl Attempt {
     pub fn is_live(&self) -> bool {
         self.ended.is_none()
+    }
+
+    /// Whether `task_done` done is refused under it for want of a trail: a trail is required, and it has neither a
+    /// trail run linked nor a reason for none.
+    pub fn lacks_trail(&self) -> bool {
+        self.trails.is_required() && self.trail_runs.is_empty() && self.no_trail.is_none()
     }
 }
 
@@ -688,6 +763,9 @@ pub struct Task {
     /// Of a review task, created by the keeper as its board's review policy names it: what it reviews.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewOf>,
+    /// Whether its attempts are exempt from using a trail ([`TrailExemption::Task`]), as its creator or an update set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_trail: bool,
     /// Of a review closed as done: its verdict, the reason saying what to change for [`ReviewVerdict::Changes`]. A review
     /// closed as failed was not made, and has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -817,6 +895,14 @@ impl Task {
         if self.verdict.is_some() && (self.kind != TaskKind::Review || self.state != TaskState::Done) {
             return Err(invalid(format!("only a review closed as done has a verdict; {} is not", self.id)));
         }
+        if let Some(attempt) = &self.attempt {
+            if attempt.trail_runs.len() > MAX_TRAIL_RUNS {
+                return Err(invalid(format!("{} trail runs; at most {MAX_TRAIL_RUNS}", attempt.trail_runs.len())));
+            }
+            if let Some(no_trail) = &attempt.no_trail {
+                check_no_trail(&no_trail.reason).map_err(invalid)?;
+            }
+        }
         Ok(())
     }
 }
@@ -926,6 +1012,11 @@ pub enum TaskRefusal {
     Expired,
     #[error("invalid request: {why}")]
     Invalid { why: String },
+    #[error(
+        "the attempt at task {task} uses a trail before task_done done: find_trails, then run_trail with a saved trail or a \
+         script for the work, from the attempt's thread; or task_done with no_trail, the reason none serves"
+    )]
+    TrailNeeded { task: TaskId },
 }
 
 /// Check a title: one line of 1 to [`MAX_TASK_TITLE`] characters, nothing a terminal or a reader would take for
@@ -965,6 +1056,14 @@ fn check_reason(reason: &str) -> Result<(), String> {
         return Err("a reason is needed".to_owned());
     }
     check_text("reason", reason, MAX_TASK_REASON)
+}
+
+/// Check the reason an attempt gives for using no trail: 1 to [`MAX_NO_TRAIL`] characters.
+fn check_no_trail(reason: &str) -> Result<(), String> {
+    if reason.trim().is_empty() {
+        return Err("no_trail gives the reason no trail serves".to_owned());
+    }
+    check_text("no_trail reason", reason, MAX_NO_TRAIL)
 }
 
 /// Check what a task of kind `kind` reviews: only a review task reviews, an aspect as a rule names it, a head as a wait

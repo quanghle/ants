@@ -6,8 +6,8 @@
 //! A task waiting on review gets one child of kind review per rule of the policy, at the task's priority, assigned as
 //! the rule says: a named ant, other than the author, or human; or the ant under a team with the fewest open reviews,
 //! other than the author and the task's other reviewers, ties by name; with no one to assign, the review goes to the
-//! board's pool, which its lead triages. A review closes as done with its verdict, approve or changes, or as failed when
-//! it could not be made. A later wait asks each review again ([`TaskChange::ReviewAsked`]): one closed
+//! board's pool, which its lead triages. A review closes as done with its verdict, approve or changes, or as failed
+//! when it could not be made. A later wait asks each review again ([`TaskChange::ReviewAsked`]): one closed
 //! on another head, or with no head named, opens again. A review names the pull request under review, the task's latest
 //! linked as its result: an open review is asked again in its own round once the task links another, whatever the task
 //! waits on then, so a pull request linked after the wait reaches its reviewers. A task closed leaves its open reviews
@@ -72,7 +72,7 @@ pub fn follow_up(
     if task.state.is_closed() {
         let open = reviews_of(set, &task.id).find(|r| !r.state.is_closed())?;
         let reason = format!("not made, nothing left to review: {} is closed as {}", task.id, task.state.as_str());
-        let change = TaskChange::Closed { resolution: Resolution::Failed, reason, verdict: None };
+        let change = TaskChange::Closed { resolution: Resolution::Failed, reason, verdict: None, no_trail: None };
         return Some(FollowUp { task: open.id.clone(), by, change });
     }
     let pull_request = waited_on(task, None);
@@ -139,8 +139,8 @@ fn draft(set: &TaskSet, directory: &TeamDirectory, task: &Task, rule: &ReviewRul
         body,
         acceptance: "The verdict posted first, as the reviewer's own account, on the pull request under review that \
                      `task show` of this review names (naming none, on the change's own, where it has one), at the \
-                     head under review; then closed with task_done: done with the verdict approve or changes, the reason \
-                     saying what to change for changes; failed only when the review could not be made."
+                     head under review; then closed with task_done: done with the verdict approve or changes, the \
+                     reason saying what to change for changes; failed only when the review could not be made."
             .to_owned(),
         kind: TaskKind::Review,
         assignee: reviewer(set, directory, task, &rule.by),

@@ -2,7 +2,8 @@
 //! in priority and age; one task is built at a time and fired waits are worked beside it within `max_harnesses`; no
 //! new attempt starts while enough tasks are parked on review; nothing starts for a held ant or one with
 //! `dispatch = false`; a pool task is pulled only by an ant whose capabilities name its area, never one with no area;
-//! a refused entry is passed over for the next; and the wake text names the task, why it is due and the turn-end rule.
+//! a refused entry is passed over for the next; the wake text names the task, why it is due and the turn-end rule; and
+//! which attempts use a trail.
 
 use ants_proto::{
     Assignee, DueReason, Task, TaskDraft, TaskDue, TaskId, TaskState, Wait, WaitFiring, WaitKind, WaitOutcome, WaitSpec,
@@ -224,6 +225,7 @@ fn task(base: &str) -> Task {
         untrusted: false,
         accepted: None,
         review: None,
+        no_trail: false,
         verdict: None,
         created_by: p("boss"),
         created_at: at(0),
@@ -320,6 +322,9 @@ fn history(changes: &[(i64, TaskChange)]) -> TaskHistory {
         started_at: at(0),
         branch: None,
         ended: None,
+        trails: Default::default(),
+        trail_runs: Vec::new(),
+        no_trail: None,
     };
     let mut task = Task { state: TaskState::Active, attempt: Some(attempt), ..task("a1") };
     let mut events = Vec::new();
@@ -387,4 +392,15 @@ fn a_wake_has_its_turn_until_its_attempt_moves_past_what_it_is_for() {
     assert!(!current(&[(1, noted()), (2, set())], 4, AttemptWake::Remind), "the ant set a wait after it");
     assert!(!current(&[(1, noted()), (2, set()), (3, fired())], 4, AttemptWake::Remind));
     assert!(current(&[], 4, AttemptWake::Remind), "no note found: taken as current");
+}
+
+#[test]
+fn an_attempt_at_a_task_bug_epic_or_review_uses_a_trail_unless_its_task_says_no_trail_and_a_decision_never() {
+    for kind in [TaskKind::Task, TaskKind::Bug, TaskKind::Epic, TaskKind::Review] {
+        assert_eq!(trail_rule(&Task { kind, ..task("a1") }), AttemptTrails::Required, "{kind:?}");
+        let exempt = Task { kind, no_trail: true, ..task("a1") };
+        assert_eq!(trail_rule(&exempt), AttemptTrails::Exempt { by: TrailExemption::Task }, "{kind:?}");
+    }
+    let decision = Task { kind: TaskKind::Decision, no_trail: true, ..task("a1") };
+    assert_eq!(trail_rule(&decision), AttemptTrails::Exempt { by: TrailExemption::Kind });
 }

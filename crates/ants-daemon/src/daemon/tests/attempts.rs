@@ -79,7 +79,12 @@ impl Attempted {
     async fn start(&self, ant: &UserId) {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let machine = "test-machine".parse().unwrap();
-        let start = TaskChange::AttemptStarted { ant: ant.clone(), thread: self.thread.clone(), machine };
+        let start = TaskChange::AttemptStarted {
+            ant: ant.clone(),
+            thread: self.thread.clone(),
+            machine,
+            trails: Default::default(),
+        };
         let change = TaskOp::Change { task: self.task.clone(), change: start };
         applied(self.keeping.ask(&TaskRequest::new(&Requester::Ant(ant.clone()), change)).await.unwrap());
     }

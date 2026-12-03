@@ -228,6 +228,7 @@ async fn a_human_pauses_a_board_and_the_lead_accepts_what_an_untrusted_thread_cr
             ant: p("dev-a"),
             thread: ants_proto::ThreadId::generate(),
             machine: "m1".parse().unwrap(),
+            trails: Default::default(),
         };
         TaskRequest::new(&Requester::Ant(p("dev-a")), TaskOp::Change { task: task.parse().unwrap(), change })
     };

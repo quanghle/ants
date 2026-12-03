@@ -1,8 +1,8 @@
 //! Who may make which change of a task ([`Rights`]): a human any; a team's lead the tasks of the boards of its team and
 //! of the teams beneath it; an ant its own tasks, a task it creates, and a request to another ant, which that ant may
 //! release with a reason, back to the requester's lead. Attempts are their ant's alone, started by the daemon serving
-//! it. A decision assigned to an ant or a human is closed only by its assignee or a human: the ruling is theirs. Review
-//! tasks are the keeper's to create and ask again, from the board's review policy.
+//! it, which links the attempt's trail runs. A decision assigned to an ant or a human is closed only by its assignee or a
+//! human: the ruling is theirs. Review tasks are the keeper's to create and ask again, from the board's review policy.
 
 use super::{Assignee, Board, Task, TaskChange, TaskDraft, TaskKind, TaskRefusal};
 use crate::{TeamDirectory, UserId};
@@ -130,7 +130,10 @@ impl Rights<'_> {
                     _ => Err(not_allowed(id, &format!("start {}, neither assigned to it nor in its pools", task.id))),
                 };
             }
-            TaskChange::AttemptBranch { .. } | TaskChange::WaitSet { .. } | TaskChange::WaitFired { .. } => {
+            TaskChange::AttemptBranch { .. }
+            | TaskChange::AttemptTrailRun { .. }
+            | TaskChange::WaitSet { .. }
+            | TaskChange::WaitFired { .. } => {
                 let Some(live) = live_ant else { return Err(TaskRefusal::NoLiveAttempt { task: task.id.clone() }) };
                 if by.ant() == Some(live) {
                     return Ok(());

@@ -13,7 +13,9 @@
 //!   ant's wake.
 //! - **Merged**, a pull request linked as the task's result closes the task as done with the merged commit, under the
 //!   attempt's fence, with no turn (choice C4 of ants-h38qy), unless the task's acceptance asks for work after the
-//!   merge ([`after_merge`]): then, and for a pull request not the task's result, the merge fires the wait.
+//!   merge ([`after_merge`]), or its attempt uses a trail and has neither run one nor given a reason for none
+//!   ([`ants_proto::Attempt::lacks_trail`]): then, and for a pull request not the task's result, the merge fires the
+//!   wait.
 //! - **Closed** without a merge fires the wait.
 //!
 //! A check that fails (`gh` signed out, the server unreachable, a result of another shape) fires nothing, as a
@@ -244,7 +246,7 @@ fn decide(
 ) -> Option<Look> {
     let output = fit(&seen.output, redactor);
     match seen.state {
-        State::Merged if is_result(task, url) && !after_merge(&task.acceptance) => {
+        State::Merged if is_result(task, url) && !after_merge(&task.acceptance) && !lacks_trail(task) => {
             let reason = match &seen.commit {
                 Some(commit) => format!("pull request {url} merged as commit {commit}"),
                 None => format!("pull request {url} merged"),
@@ -263,9 +265,15 @@ fn decide(
     }
 }
 
+/// Whether the live attempt of `task` uses a trail it has not: a merge of its result then wakes the ant rather than
+/// close the task, `task_done` done asking for a trail run or a reason for none.
+fn lacks_trail(task: &Task) -> bool {
+    task.live_attempt().is_some_and(ants_proto::Attempt::lacks_trail)
+}
+
 /// The close of a task whose pull request merged, as the ant under its attempt's fence.
 pub(super) fn closed(reason: String) -> TaskChange {
-    TaskChange::Closed { resolution: Resolution::Done, reason, verdict: None }
+    TaskChange::Closed { resolution: Resolution::Done, reason, verdict: None, no_trail: None }
 }
 
 #[cfg(test)]

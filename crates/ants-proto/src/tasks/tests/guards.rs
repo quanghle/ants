@@ -13,7 +13,12 @@ fn fenced(mut event: TaskEvent, fence: u64) -> TaskEvent {
 
 /// `task` with an attempt of dev-b started at minute `minute` and settled at fence `fence`.
 fn started(task: &Task, minute: u32, fence: u64) -> Task {
-    let start = TaskChange::AttemptStarted { ant: p("dev-b"), thread: thread(), machine: machine() };
+    let start = TaskChange::AttemptStarted {
+        ant: p("dev-b"),
+        thread: thread(),
+        machine: machine(),
+        trails: Default::default(),
+    };
     let mut active = Task::apply(Some(task), &event(task.id.as_str(), "dev-b", minute, start)).unwrap();
     active.attempt.as_mut().unwrap().fence = fence;
     active
@@ -63,7 +68,12 @@ fn every_reader_folding_the_log_counts_the_same_misses() {
     let draft = TaskDraft { assignee: Some(ant("dev-b")), ..TaskDraft::new("Port the tabs", 1) };
     let mut events = vec![(1, event("sq-a", "alice", 1, TaskChange::Created { draft }))];
     for (n, seq) in [(0u32, 2u64), (1, 4), (2, 6)] {
-        let start = TaskChange::AttemptStarted { ant: p("dev-b"), thread: thread(), machine: machine() };
+        let start = TaskChange::AttemptStarted {
+            ant: p("dev-b"),
+            thread: thread(),
+            machine: machine(),
+            trails: Default::default(),
+        };
         events.push((seq, event("sq-a", "dev-b", 2 + 2 * n, start)));
         events.push((seq + 1, fenced(event("sq-a", "dev-b", 3 + 2 * n, TaskChange::AttemptLost), seq)));
     }

@@ -3,7 +3,8 @@
 //! keepers one is stored and the other answered `changed` or decided again; it answers a repeat with its first answer
 //! and stores it once, a keeper started on a log too, drops a request on another's subject, keeps what is due to whom
 //! and what each ant holds from the log, and a daemon without credentials keeps the log itself with the same checks,
-//! writing the queue again from it as the signer does; it makes the review tasks a board's policy names.
+//! writing the queue again from it as the signer does; it makes the review tasks a board's policy names, and keeps
+//! the trail rule of an attempt.
 
 use ants_proto::{
     AntIdentity, DepKind, Dependency, DueReason, HumanEntry, NotReady, Requester, Resolution, TaskDraft, TaskDue,
@@ -100,7 +101,12 @@ fn refusal(outcome: Option<TaskOutcome>) -> TaskRefusal {
 }
 
 fn started(ant: &str) -> TaskChange {
-    TaskChange::AttemptStarted { ant: p(ant), thread: thread(), machine: "m1".parse().unwrap() }
+    TaskChange::AttemptStarted {
+        ant: p(ant),
+        thread: thread(),
+        machine: "m1".parse().unwrap(),
+        trails: Default::default(),
+    }
 }
 
 /// The entry of task `task` under `holder`, None when it has none.
@@ -247,7 +253,8 @@ async fn the_queue_holds_what_is_due_to_whom_and_what_each_ant_holds_as_the_log_
     assert_eq!(due_of(&stores, "backend", &pooled).await, None, "blocked");
 
     // The blocker closing makes the blocked task due; the blocker no longer is.
-    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "done".to_owned(), verdict: None };
+    let close =
+        TaskChange::Closed { resolution: Resolution::Done, reason: "done".to_owned(), verdict: None, no_trail: None };
     ask(change(&ant("dev-a"), &blocker, close)).await;
     assert_eq!(due_of(&stores, "dev-a", &blocker).await, None);
     assert_eq!(due_of(&stores, "backend", &pooled).await, Some(DueReason::Pool));
@@ -340,9 +347,10 @@ async fn an_attempt_ended_leaves_the_task_to_whom_it_is_due_or_to_none() {
 
     // Closed: due to none.
     let (closed, fence) = started_on(&asker, &stores, "Closed").await;
+    let no_trail = Some("a typo".to_owned());
     ask(under(
         &closed,
-        TaskChange::Closed { resolution: Resolution::Done, reason: "done".to_owned(), verdict: None },
+        TaskChange::Closed { resolution: Resolution::Done, reason: "done".to_owned(), verdict: None, no_trail },
         fence,
     ))
     .await;
@@ -454,3 +462,4 @@ async fn a_keeper_started_on_a_log_answers_repeats_from_it_and_decides_on_every_
 
 pub(crate) mod guards;
 mod reviews;
+mod trails;

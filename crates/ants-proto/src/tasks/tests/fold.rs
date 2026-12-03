@@ -9,7 +9,12 @@ fn created(id: &str, by: &str, assignee: Option<Assignee>) -> TaskEvent {
 }
 
 fn started(ant: &str, minute: u32) -> TaskEvent {
-    event("sq-a", ant, minute, TaskChange::AttemptStarted { ant: p(ant), thread: thread(), machine: machine() })
+    event(
+        "sq-a",
+        ant,
+        minute,
+        TaskChange::AttemptStarted { ant: p(ant), thread: thread(), machine: machine(), trails: Default::default() },
+    )
 }
 
 fn fenced(mut event: TaskEvent, fence: u64) -> TaskEvent {
@@ -25,17 +30,23 @@ fn an_attempt_waits_wakes_and_closes_the_task_its_fence_the_sequence_of_its_star
         started("dev-b", 2),
         fenced(event("sq-a", "dev-b", 3, TaskChange::WaitSet { wait }), 12),
         fenced(event("sq-a", "dev-b", 4, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None }), 12),
+        fenced(event("sq-a", "dev-b", 4, TaskChange::AttemptTrailRun { run: run(1) }), 12),
         fenced(
             event(
                 "sq-a",
                 "dev-b",
                 5,
-                TaskChange::Closed { resolution: Resolution::Done, reason: "merged".into(), verdict: None },
+                TaskChange::Closed {
+                    resolution: Resolution::Done,
+                    reason: "merged".into(),
+                    verdict: None,
+                    no_trail: None,
+                },
             ),
             12,
         ),
     ];
-    let seqs = [10, 12, 13, 15, 20];
+    let seqs = [10, 12, 13, 15, 17, 20];
     let after = |n: usize| Task::fold(seqs.into_iter().zip(&events).take(n)).unwrap().unwrap();
 
     let open = after(1);
@@ -53,7 +64,8 @@ fn an_attempt_waits_wakes_and_closes_the_task_its_fence_the_sequence_of_its_star
     let woken = after(4);
     assert_eq!(woken.state, TaskState::Active);
     assert!(woken.wait.as_ref().is_some_and(|w| w.fired.as_ref().map(|f| f.outcome) == Some(WaitOutcome::Fired)));
-    let done = after(5);
+    assert_eq!(after(5).live_attempt().unwrap().trail_runs, vec![run(1)], "the run is linked to the live attempt");
+    let done = after(6);
     assert_eq!((done.state, done.reason.as_deref()), (TaskState::Done, Some("merged")));
     let ending = done.attempt.as_ref().and_then(|a| a.ended.as_ref()).unwrap();
     assert_eq!((ending.end, ending.at), (AttemptEnd::Done, at(5)));
@@ -127,7 +139,12 @@ fn a_lost_attempt_reopens_the_task_with_its_assignee_and_counts_a_miss() {
     let stalled = TaskChange::Stalled { reason: "no declaration twice".into() };
     let stalled = Task::apply(Some(&again), &event("sq-a", "lead", 5, stalled)).unwrap();
     assert_eq!((stalled.state, stalled.misses), (TaskState::Stalled, 2));
-    let closed = TaskChange::Closed { resolution: Resolution::Failed, reason: "cannot be done".into(), verdict: None };
+    let closed = TaskChange::Closed {
+        resolution: Resolution::Failed,
+        reason: "cannot be done".into(),
+        verdict: None,
+        no_trail: None,
+    };
     let failed = Task::apply(Some(&stalled), &event("sq-a", "alice", 6, closed)).unwrap();
     let reopened =
         Task::apply(Some(&failed), &event("sq-a", "alice", 7, TaskChange::Reopened { reason: None })).unwrap();
@@ -156,12 +173,25 @@ fn each_change_takes_only_the_states_it_is_for() {
     let deferred =
         Task::apply(Some(&open), &event("sq-a", "alice", 2, TaskChange::Deferred { until: at(30) })).unwrap();
     assert_eq!((deferred.state, deferred.defer_until), (TaskState::Deferred, Some(at(30))));
-    assert!(wrong(&deferred, TaskChange::AttemptStarted { ant: p("dev-b"), thread: thread(), machine: machine() }));
+    assert!(wrong(
+        &deferred,
+        TaskChange::AttemptStarted {
+            ant: p("dev-b"),
+            thread: thread(),
+            machine: machine(),
+            trails: Default::default()
+        }
+    ));
     let early = event(
         "sq-a",
         "dev-b",
         31,
-        TaskChange::AttemptStarted { ant: p("dev-b"), thread: thread(), machine: machine() },
+        TaskChange::AttemptStarted {
+            ant: p("dev-b"),
+            thread: thread(),
+            machine: machine(),
+            trails: Default::default(),
+        },
     );
     assert!(Task::apply(Some(&deferred), &early).is_ok(), "its time came");
     let past = event("sq-a", "alice", 3, TaskChange::Deferred { until: at(3) });
@@ -171,8 +201,17 @@ fn each_change_takes_only_the_states_it_is_for() {
         &event("sq-a", "alice", 2, TaskChange::Assigned { to: Some(Assignee::Human { human: p("alice") }) }),
     )
     .unwrap();
-    assert!(wrong(&human, TaskChange::AttemptStarted { ant: p("dev-b"), thread: thread(), machine: machine() }));
-    let done = TaskChange::Closed { resolution: Resolution::Done, reason: "done".into(), verdict: None };
+    assert!(wrong(
+        &human,
+        TaskChange::AttemptStarted {
+            ant: p("dev-b"),
+            thread: thread(),
+            machine: machine(),
+            trails: Default::default()
+        }
+    ));
+    let done =
+        TaskChange::Closed { resolution: Resolution::Done, reason: "done".into(), verdict: None, no_trail: None };
     let done = Task::apply(Some(&open), &event("sq-a", "alice", 2, done)).unwrap();
     assert!(wrong(&done, TaskChange::Assigned { to: Some(ant("dev-b")) }));
     assert!(wrong(&done, TaskChange::Stalled { reason: "x".into() }));
@@ -203,13 +242,18 @@ fn fields_stay_in_bounds() {
     let invalid = |change: TaskChange| {
         matches!(Task::apply(Some(&open), &event("sq-a", "alice", 2, change)), Err(TaskRefusal::Invalid { .. }))
     };
-    let edit =
-        |title: &str| TaskChange::Edited { title: Some(title.to_owned()), body: None, acceptance: None, kind: None };
+    let edit = |title: &str| TaskChange::Edited {
+        title: Some(title.to_owned()),
+        body: None,
+        acceptance: None,
+        kind: None,
+        no_trail: None,
+    };
     assert!(invalid(edit("")));
     assert!(invalid(edit("two\nlines")));
     assert!(invalid(edit(&"x".repeat(MAX_TASK_TITLE + 1))));
     assert!(!invalid(edit(&"x".repeat(MAX_TASK_TITLE))));
-    assert!(invalid(TaskChange::Edited { title: None, body: None, acceptance: None, kind: None }));
+    assert!(invalid(TaskChange::Edited { title: None, body: None, acceptance: None, kind: None, no_trail: None }));
     assert!(invalid(TaskChange::Prioritized { priority: 5 }));
     assert!(invalid(TaskChange::AreaSet { area: Some("Rust".into()) }));
     assert!(invalid(TaskChange::DependencyAdded { dep: Dependency { kind: DepKind::Blocks, on: tid("sq-a") } }));

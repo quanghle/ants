@@ -6,14 +6,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Acceptance, Assignee, Attempt, AttemptEnd, Branch, Dependency, Ending, Link, MAX_MISSES, MAX_TASK_ACCEPTANCE,
-    MAX_TASK_BODY, MAX_TASK_REASON, MAX_TASK_THREADS, ReviewOf, ReviewVerdict, Task, TaskId, TaskKind, TaskRefusal,
-    TaskState, TaskThread, Wait, WaitFiring, WaitOutcome, WaitSpec, check_area, check_field, check_priority,
-    check_reason, check_text, check_title,
+    Acceptance, Assignee, Attempt, AttemptEnd, AttemptTrails, Branch, Dependency, Ending, Link, MAX_MISSES,
+    MAX_TASK_ACCEPTANCE, MAX_TASK_BODY, MAX_TASK_REASON, MAX_TASK_THREADS, MAX_TRAIL_RUNS, NoTrail, ReviewOf,
+    ReviewVerdict, Task, TaskId, TaskKind, TaskRefusal, TaskState, TaskThread, Wait, WaitFiring, WaitOutcome, WaitSpec,
+    check_area, check_field, check_no_trail, check_priority, check_reason, check_text, check_title,
 };
 #[cfg(doc)]
 use crate::TASKS_BUCKET;
-use crate::{Machine, ThreadId, UserId};
+use crate::{Machine, RunId, ThreadId, UserId};
 
 /// How a task is closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -84,6 +84,9 @@ pub struct TaskDraft {
     /// Of a review task the keeper creates from its board's review policy: what it reviews. No requester names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<Box<ReviewOf>>,
+    /// Whether its attempts are exempt from using a trail ([`Task::no_trail`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_trail: bool,
 }
 
 impl TaskDraft {
@@ -103,6 +106,7 @@ impl TaskDraft {
             origin: None,
             untrusted: false,
             review: None,
+            no_trail: false,
         }
     }
 
@@ -152,6 +156,7 @@ impl TaskDraft {
             untrusted: self.untrusted,
             accepted: None,
             review: self.review.as_deref().cloned(),
+            no_trail: self.no_trail,
             verdict: None,
             created_by: by.clone(),
             created_at: at,
@@ -170,7 +175,8 @@ pub enum TaskChange {
     Created {
         draft: TaskDraft,
     },
-    /// The fields given change; at least one is.
+    /// The fields given change; at least one is. `no_trail` sets or clears the task's exemption from trails, for the
+    /// attempts started after.
     Edited {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
@@ -180,6 +186,8 @@ pub enum TaskChange {
         acceptance: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<TaskKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        no_trail: Option<bool>,
     },
     Prioritized {
         priority: u8,
@@ -208,11 +216,14 @@ pub enum TaskChange {
     Undeferred,
     /// The daemon serving `ant` started an attempt on `thread`: the task is active, assigned to the ant when it was
     /// in a pool, and `thread` is its thread for the ant. The attempt's fence is the stream sequence of this event's
-    /// record ([`TaskRecord::settle`]).
+    /// record ([`TaskRecord::settle`]). `trails` is whether the attempt uses a trail, as the daemon decided from the
+    /// task and its switches.
     AttemptStarted {
         ant: UserId,
         thread: ThreadId,
         machine: Machine,
+        #[serde(default)]
+        trails: AttemptTrails,
     },
     /// The live attempt's daemon or session went: the attempt ends lost, the task is open again with its assignee
     /// kept, and counts a miss.
@@ -220,6 +231,11 @@ pub enum TaskChange {
     /// The live attempt's branch, and whether it holds commits its remote lacks.
     AttemptBranch {
         branch: Branch,
+    },
+    /// A trail run started with `run_trail` from the live attempt's thread is linked to the attempt, which keeps the
+    /// first [`MAX_TRAIL_RUNS`].
+    AttemptTrailRun {
+        run: RunId,
     },
     /// The live attempt parks on a wait: the task is waiting, the attempt staying live.
     WaitSet {
@@ -243,13 +259,18 @@ pub enum TaskChange {
         reason: String,
     },
     /// The task is closed as done or failed, with a reason; any live attempt ends so. A review closed as done carries
-    /// its verdict, the reason saying what to change for [`ReviewVerdict::Changes`]; one closed as failed was not made, and
-    /// carries none. No other kind carries a verdict.
+    /// its verdict, the reason saying what to change for [`ReviewVerdict::Changes`]; one closed as failed was not made,
+    /// and carries none. No other kind carries a verdict.
+    ///
+    /// Closed as done under a live attempt that uses a trail ([`Attempt::lacks_trail`]), it is refused
+    /// ([`TaskRefusal::TrailNeeded`]) unless `no_trail` gives the reason no trail served, kept on the attempt.
     Closed {
         resolution: Resolution,
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verdict: Option<ReviewVerdict>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        no_trail: Option<String>,
     },
     /// A closed or stalled task is open again; its misses start over.
     Reopened {
@@ -285,7 +306,14 @@ pub enum TaskChange {
 impl TaskChange {
     /// Whether the change is made only under the live attempt, by its daemon, and so names its fence.
     pub fn needs_fence(&self) -> bool {
-        matches!(self, Self::AttemptLost | Self::AttemptBranch { .. } | Self::WaitSet { .. } | Self::WaitFired { .. })
+        matches!(
+            self,
+            Self::AttemptLost
+                | Self::AttemptBranch { .. }
+                | Self::AttemptTrailRun { .. }
+                | Self::WaitSet { .. }
+                | Self::WaitFired { .. }
+        )
     }
 
     /// The change's name on the wire.
@@ -303,6 +331,7 @@ impl TaskChange {
             Self::AttemptStarted { .. } => "attempt_started",
             Self::AttemptLost => "attempt_lost",
             Self::AttemptBranch { .. } => "attempt_branch",
+            Self::AttemptTrailRun { .. } => "attempt_trail_run",
             Self::WaitSet { .. } => "wait_set",
             Self::WaitFired { .. } => "wait_fired",
             Self::Released { .. } => "released",
@@ -454,8 +483,8 @@ impl Task {
         let at = event.at;
         match &event.change {
             TaskChange::Created { .. } => unreachable!("refused above"),
-            TaskChange::Edited { title, body, acceptance, kind } => {
-                if title.is_none() && body.is_none() && acceptance.is_none() && kind.is_none() {
+            TaskChange::Edited { title, body, acceptance, kind, no_trail } => {
+                if title.is_none() && body.is_none() && acceptance.is_none() && kind.is_none() && no_trail.is_none() {
                     return Err(invalid("no field to edit".to_owned()));
                 }
                 if let Some(title) = title {
@@ -472,6 +501,9 @@ impl Task {
                 }
                 if let Some(kind) = kind {
                     self.kind = *kind;
+                }
+                if let Some(no_trail) = no_trail {
+                    self.no_trail = *no_trail;
                 }
             }
             TaskChange::Prioritized { priority } => {
@@ -518,6 +550,7 @@ impl Task {
             TaskChange::AttemptStarted { .. }
             | TaskChange::AttemptLost
             | TaskChange::AttemptBranch { .. }
+            | TaskChange::AttemptTrailRun { .. }
             | TaskChange::WaitSet { .. }
             | TaskChange::WaitFired { .. }
             | TaskChange::Released { .. }
@@ -613,7 +646,9 @@ impl Task {
         let invalid = |why: String| TaskRefusal::Invalid { why };
         let at = event.at;
         match &event.change {
-            TaskChange::AttemptStarted { ant, thread, machine } => self.start(ant, thread, machine, at)?,
+            TaskChange::AttemptStarted { ant, thread, machine, trails } => {
+                self.start(ant, thread, machine, *trails, at)?;
+            }
             TaskChange::AttemptLost => {
                 self.end_attempt(AttemptEnd::Lost, at);
                 self.state = TaskState::Open;
@@ -628,6 +663,7 @@ impl Task {
                 let attempt = self.attempt.as_mut().expect("a live attempt: its fence was checked");
                 attempt.branch = Some(branch.clone());
             }
+            TaskChange::AttemptTrailRun { run } => self.link_run(run)?,
             TaskChange::WaitSet { wait } => {
                 if self.state != TaskState::Active {
                     return Err(self.wrong_state("only an active task parks on a wait"));
@@ -673,10 +709,11 @@ impl Task {
                 self.defer_until = None;
                 self.reason = Some(reason.clone());
             }
-            TaskChange::Closed { resolution, reason, verdict } => {
+            TaskChange::Closed { resolution, reason, verdict, no_trail } => {
                 self.check_open("closed")?;
                 check_reason(reason).map_err(invalid)?;
                 self.check_verdict(*resolution, *verdict).map_err(invalid)?;
+                self.skip_trail(event.fence, *resolution, no_trail.as_ref())?;
                 self.end_attempt(resolution.end(), at);
                 self.state = resolution.state();
                 self.defer_until = None;
@@ -696,6 +733,49 @@ impl Task {
                 self.verdict = None;
             }
             _ => unreachable!("a change of the task's fields"),
+        }
+        Ok(())
+    }
+
+    /// Link the trail run `run` to the live attempt, once, keeping the first [`MAX_TRAIL_RUNS`].
+    fn link_run(&mut self, run: &RunId) -> Result<(), TaskRefusal> {
+        let attempt = self.attempt.as_mut().expect("a live attempt: its fence was checked");
+        if attempt.trail_runs.contains(run) {
+            return Err(TaskRefusal::Invalid { why: format!("the trail run {run} is linked to the attempt already") });
+        }
+        if attempt.trail_runs.len() < MAX_TRAIL_RUNS {
+            attempt.trail_runs.push(run.clone());
+        }
+        Ok(())
+    }
+
+    /// Keep `no_trail` on the live attempt a close as `resolution` is made under, at `fence` if any: refused when no
+    /// attempt gives it, or when the close, done under an attempt that uses a trail, has neither a trail run linked nor
+    /// a reason for none. A close made under no attempt, a human's, is never refused for want of a trail.
+    fn skip_trail(
+        &mut self,
+        fence: Option<u64>,
+        resolution: Resolution,
+        no_trail: Option<&String>,
+    ) -> Result<(), TaskRefusal> {
+        let invalid = |why: String| TaskRefusal::Invalid { why };
+        let untrusted = self.untrusted;
+        let attempt = fence.and(self.attempt.as_mut().filter(|a| a.is_live()));
+        let Some(attempt) = attempt else {
+            if no_trail.is_some() {
+                return Err(invalid("no_trail is the reason a live attempt gives, closing under its fence".to_owned()));
+            }
+            return Ok(());
+        };
+        match no_trail {
+            Some(reason) => {
+                check_no_trail(reason).map_err(invalid)?;
+                attempt.no_trail = Some(NoTrail { reason: reason.clone(), untrusted });
+            }
+            None if resolution == Resolution::Done && attempt.lacks_trail() => {
+                return Err(TaskRefusal::TrailNeeded { task: self.id.clone() });
+            }
+            None => {}
         }
         Ok(())
     }
@@ -722,13 +802,14 @@ impl Task {
         }
     }
 
-    /// Start an attempt of `ant` on `thread`, from `machine`'s daemon, of an open task or a deferred one whose time
-    /// came: one assigned to the ant, or in a pool (none or a team), which the ant takes.
+    /// Start an attempt of `ant` on `thread`, from `machine`'s daemon, under the trail rule `trails`, of an open task or
+    /// a deferred one whose time came: one assigned to the ant, or in a pool (none or a team), which the ant takes.
     fn start(
         &mut self,
         ant: &UserId,
         thread: &ThreadId,
         machine: &Machine,
+        trails: AttemptTrails,
         at: DateTime<Utc>,
     ) -> Result<(), TaskRefusal> {
         if let Some(live) = self.live_attempt() {
@@ -763,6 +844,9 @@ impl Task {
             started_at: at,
             branch: None,
             ended: None,
+            trails,
+            trail_runs: Vec::new(),
+            no_trail: None,
         });
         self.attempts += 1;
         self.state = TaskState::Active;

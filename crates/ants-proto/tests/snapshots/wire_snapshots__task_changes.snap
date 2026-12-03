@@ -29,7 +29,8 @@ expression: value
           "name": "nav/tab-bar"
         }
       ],
-      "origin": "019a7d2c-0000-7000-8000-000000000001"
+      "origin": "019a7d2c-0000-7000-8000-000000000001",
+      "no_trail": true
     }
   },
   {
@@ -37,7 +38,8 @@ expression: value
     "title": "Port the tab bar again",
     "body": "Again.",
     "acceptance": "It passes.",
-    "kind": "review"
+    "kind": "review",
+    "no_trail": false
   },
   {
     "op": "prioritized",
@@ -79,7 +81,15 @@ expression: value
     "op": "attempt_started",
     "ant": "dev-a",
     "thread": "019a7d2c-0000-7000-8000-000000000001",
-    "machine": "studio"
+    "machine": "studio",
+    "trails": {
+      "rule": "exempt",
+      "by": "ant"
+    }
+  },
+  {
+    "op": "attempt_trail_run",
+    "run": "019a7d2f-0000-7000-8000-000000000001"
   },
   {
     "op": "attempt_lost"
@@ -130,6 +140,12 @@ expression: value
     "resolution": "done",
     "reason": "rename the module",
     "verdict": "changes"
+  },
+  {
+    "op": "closed",
+    "resolution": "done",
+    "reason": "built by hand",
+    "no_trail": "no saved trail builds a tab bar"
   },
   {
     "op": "reopened",

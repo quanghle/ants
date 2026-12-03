@@ -22,6 +22,7 @@ fn draft() -> TaskDraft {
         origin: Some(thread()),
         untrusted: false,
         review: None,
+        no_trail: true,
     }
 }
 
@@ -63,6 +64,9 @@ fn a_task_as_folded_from_its_log() {
             started_at: at(3),
             branch: Some(Branch { name: "nav/tab-bar".to_owned(), unpushed: true }),
             ended: Some(Ending { end: AttemptEnd::Stalled, at: at(9) }),
+            trails: AttemptTrails::Required,
+            trail_runs: vec![run()],
+            no_trail: Some(NoTrail { reason: "no saved trail builds a tab bar".to_owned(), untrusted: true }),
         }),
         attempts: 2,
         misses: 1,
@@ -78,6 +82,7 @@ fn a_task_as_folded_from_its_log() {
         untrusted: true,
         accepted: Some(Acceptance { by: user("lead"), at: at(2) }),
         review: None,
+        no_trail: true,
         verdict: None,
         created_by: user("lead"),
         created_at: at(1),
@@ -114,6 +119,14 @@ fn a_task_as_folded_from_its_log() {
     };
     snap("task_review", &review);
     snap("task_review_verdicts", &vec![ReviewVerdict::Approve, ReviewVerdict::Changes]);
+    let rules = vec![
+        AttemptTrails::Required,
+        AttemptTrails::Exempt { by: TrailExemption::Kind },
+        AttemptTrails::Exempt { by: TrailExemption::Task },
+        AttemptTrails::Exempt { by: TrailExemption::Ant },
+        AttemptTrails::Exempt { by: TrailExemption::Colony },
+    ];
+    snap("task_trail_rules", &rules);
 }
 
 #[test]
@@ -125,6 +138,7 @@ fn task_events_and_every_change() {
             body: Some("Again.".to_owned()),
             acceptance: Some("It passes.".to_owned()),
             kind: Some(TaskKind::Review),
+            no_trail: Some(false),
         },
         TaskChange::Prioritized { priority: 0 },
         TaskChange::AreaSet { area: Some("layout".to_owned()) },
@@ -133,19 +147,42 @@ fn task_events_and_every_change() {
         TaskChange::DependencyRemoved { dep: Dependency { kind: DepKind::Related, on: tid("sq-c") } },
         TaskChange::Deferred { until: at(40) },
         TaskChange::Undeferred,
-        TaskChange::AttemptStarted { ant: user("dev-a"), thread: thread(), machine: machine() },
+        TaskChange::AttemptStarted {
+            ant: user("dev-a"),
+            thread: thread(),
+            machine: machine(),
+            trails: AttemptTrails::Exempt { by: TrailExemption::Ant },
+        },
+        TaskChange::AttemptTrailRun { run: run() },
         TaskChange::AttemptLost,
         TaskChange::AttemptBranch { branch: Branch { name: "nav/tab-bar".to_owned(), unpushed: false } },
         TaskChange::WaitSet { wait: wait_spec() },
         TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None },
         TaskChange::Released { reason: "not my area".to_owned(), to: Some(Assignee::Ant { ant: user("lead") }) },
         TaskChange::Stalled { reason: "the build hangs".to_owned() },
-        TaskChange::Closed { resolution: Resolution::Done, reason: "merged as #7".to_owned(), verdict: None },
-        TaskChange::Closed { resolution: Resolution::Failed, reason: "cannot be done".to_owned(), verdict: None },
+        TaskChange::Closed {
+            resolution: Resolution::Done,
+            reason: "merged as #7".to_owned(),
+            verdict: None,
+            no_trail: None,
+        },
+        TaskChange::Closed {
+            resolution: Resolution::Failed,
+            reason: "cannot be done".to_owned(),
+            verdict: None,
+            no_trail: None,
+        },
         TaskChange::Closed {
             resolution: Resolution::Done,
             reason: "rename the module".to_owned(),
             verdict: Some(ReviewVerdict::Changes),
+            no_trail: None,
+        },
+        TaskChange::Closed {
+            resolution: Resolution::Done,
+            reason: "built by hand".to_owned(),
+            verdict: None,
+            no_trail: Some("no saved trail builds a tab bar".to_owned()),
         },
         TaskChange::Reopened { reason: Some("it regressed".to_owned()) },
         TaskChange::Linked { link: Link::Branch { name: "nav/tab-bar".to_owned() } },
@@ -229,6 +266,7 @@ fn task_requests_and_answers() {
         TaskRefusal::Busy { task: tid("sq-a") },
         TaskRefusal::Expired,
         TaskRefusal::Invalid { why: "a title of 300 characters".to_owned() },
+        TaskRefusal::TrailNeeded { task: tid("sq-a") },
     ];
     snap("task_refusals", &refusals);
 }

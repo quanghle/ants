@@ -841,8 +841,12 @@ async fn the_wake_of_an_attempt_no_longer_live_is_acked_unprompted() {
         request.thread_id = fence.map(|_| t1.clone());
         request
     };
-    let started =
-        || TaskChange::AttemptStarted { ant: bus.dev.clone(), thread: t1.clone(), machine: "m".parse().unwrap() };
+    let started = || TaskChange::AttemptStarted {
+        ant: bus.dev.clone(),
+        thread: t1.clone(),
+        machine: "m".parse().unwrap(),
+        trails: Default::default(),
+    };
     let (_, lost) = applied(keeping.ask(&as_dev(started(), None)).await.unwrap());
     applied(keeping.ask(&as_dev(TaskChange::AttemptLost, Some(lost))).await.unwrap());
     let (_, live) = applied(keeping.ask(&as_dev(started(), None)).await.unwrap());
@@ -892,8 +896,12 @@ async fn the_wake_of_an_attempt_the_takeover_ends_waits_for_it_and_is_acked_unpr
         request.thread_id = Some(thread.clone());
         request
     };
-    let started =
-        TaskChange::AttemptStarted { ant: bus.dev.clone(), thread: thread.clone(), machine: "m".parse().unwrap() };
+    let started = TaskChange::AttemptStarted {
+        ant: bus.dev.clone(),
+        thread: thread.clone(),
+        machine: "m".parse().unwrap(),
+        trails: Default::default(),
+    };
     let (_, held) = applied(keeping.ask(&as_dev(started, None)).await.unwrap());
     let before = crate::tasks::attempts::lost::Before::none("this-run");
     bus.takeover = before.settled();
@@ -942,8 +950,12 @@ async fn the_wakes_of_a_live_attempt_whose_turn_passed_are_acked_unprompted() {
         request.thread_id = Some(thread.clone());
         request
     };
-    let started =
-        TaskChange::AttemptStarted { ant: bus.dev.clone(), thread: thread.clone(), machine: "m".parse().unwrap() };
+    let started = TaskChange::AttemptStarted {
+        ant: bus.dev.clone(),
+        thread: thread.clone(),
+        machine: "m".parse().unwrap(),
+        trails: Default::default(),
+    };
     let (_, fence) = applied(keeping.ask(&as_dev(started, None)).await.unwrap());
     let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
     let set = || TaskChange::WaitSet { wait: WaitSpec { kind: WaitKind::Time, on: None, deadline } };

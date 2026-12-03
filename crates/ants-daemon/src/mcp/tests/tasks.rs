@@ -1,7 +1,8 @@
 //! The task tools against a keeper of the daemon's own on a throwaway bus: `task` creates, lists and shows tasks,
-//! `task_wait` parks the task in hand on the session's thread and `task_done` closes it once its wait fired, a thread
-//! holding no task has nothing to declare, a review's `task_done` done carries its verdict, a pull request wait links the pull request named as the task's result or
-//! waits on the task's own when it names none, a wait on review links the pull request it names, its reviews naming it,
+//! `task_wait` parks the task in hand on the session's thread and `task_done` closes it once its wait fired and a
+//! trail run is linked to its attempt, a thread holding no task has nothing to declare, a review's `task_done` done
+//! carries its verdict and waits for a trail or a reason for none, a pull request wait links the pull request named as
+//! the task's result or waits on the task's own when it names none, a wait on review links the pull request it names, its reviews naming it,
 //! and says so when none is linked, `task_release` sends a task another ant asked for to the requester's lead,
 //! and an untrusted thread reads the tasks and changes none, a task it creates going to the lead's triage marked of
 //! untrusted origin, which `task show` and `task why` say.
@@ -40,7 +41,12 @@ fn applied(outcome: Option<TaskOutcome>) -> (TaskId, u64) {
 
 /// `ant`'s live attempt at `task` on `thread`, started as its daemon would.
 async fn start_attempt(asker: &Asker, ant: &str, task: &TaskId, thread: &ThreadId) {
-    let started = TaskChange::AttemptStarted { ant: user(ant), thread: thread.clone(), machine: "m1".parse().unwrap() };
+    let started = TaskChange::AttemptStarted {
+        ant: user(ant),
+        thread: thread.clone(),
+        machine: "m1".parse().unwrap(),
+        trails: Default::default(),
+    };
     let request = TaskRequest::new(&Requester::Ant(user(ant)), TaskOp::Change { task: task.clone(), change: started });
     applied(asker.ask(&request).await.unwrap());
 }
@@ -85,6 +91,15 @@ async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
     assert_eq!(entry(&stores, "dev-a", &task).await.unwrap().reason, DueReason::WaitFired);
 
     let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "merged as #7"})).await;
+    assert!(!ok && text.contains("find_trails, then run_trail") && text.contains("no_trail"), "{text}");
+    let run = TaskChange::AttemptTrailRun { run: "run-7".parse().unwrap() };
+    let mut request =
+        TaskRequest::new(&Requester::Ant(user("dev-a")), TaskOp::Change { task: task.clone(), change: run });
+    request.fence = parked.fence;
+    applied(asker.ask(&request).await.unwrap());
+    let (ok, text) = call(&client, "task", serde_json::json!({"action": "show", "task": task.to_string()})).await;
+    assert!(ok && text.contains("trail required; trail runs: run-7"), "{text}");
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "merged as #7"})).await;
     assert_eq!((ok, text), (true, format!("Task {task} is closed as done; its attempt has ended.")));
     assert!(entry(&stores, "dev-a", &task).await.is_none(), "nothing held or due");
     let (ok, text) = call(&client, "task", serde_json::json!({"action": "show", "task": task.to_string()})).await;
@@ -119,14 +134,18 @@ async fn a_review_closed_as_done_gives_its_verdict_and_no_other_kind_does() {
     let failed = serde_json::json!({"reason": "fine", "resolution": "failed", "verdict": "changes"});
     let (ok, text) = call(&client, "task_done", failed).await;
     assert!(!ok && text.contains("it was not made and carries no verdict"), "{text}");
-    let (ok, text) =
-        call(&client, "task_done", serde_json::json!({"reason": "rename the module", "verdict": "changes"})).await;
+    let changes = serde_json::json!({"reason": "rename the module", "verdict": "changes"});
+    let (ok, text) = call(&client, "task_done", changes).await;
+    assert!(!ok && text.contains("uses a trail before task_done done"), "a review's verdict waits for a trail: {text}");
+    let changes = serde_json::json!({"reason": "rename the module", "verdict": "changes", "no_trail": "read the diff"});
+    let (ok, text) = call(&client, "task_done", changes).await;
     assert_eq!(
         (ok, text),
         (true, format!("Task {review} is closed as done, asking for changes; its attempt has ended."))
     );
     let (ok, text) = call(&client, "task", serde_json::json!({"action": "show", "task": review.to_string()})).await;
     assert!(ok && text.contains("verdict: changes") && text.contains("closed done (changes): rename"), "{text}");
+    assert!(text.contains("trail required; no trail: read the diff"), "{text}");
 
     let other = ThreadId::generate();
     start_attempt(&asker, "dev-a", &plain, &other).await;

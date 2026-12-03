@@ -70,6 +70,9 @@ fn started(mut task: Task, ant: &str, minutes: i64) -> Task {
         started_at: ago(minutes),
         branch: None,
         ended: None,
+        trails: Default::default(),
+        trail_runs: Vec::new(),
+        no_trail: None,
     });
     task.attempts = 1;
     task

@@ -29,7 +29,8 @@ an ant works its tasks, and how a lead triages, is the skill
 - **Task:** an id under the board's prefix (`sq-1rm`), with up to three levels of dotted children (`sq-1rm.2`), a
   title, a body, an acceptance (what must hold for it to be done), a kind (`task`, `bug`, `review`, `decision`,
   `epic`), a priority from 0 (most urgent) to 4, an area (the kind of work, matched against ants' capabilities), an
-  assignee, dependencies and links (a branch, a pull request, an issue elsewhere).
+  assignee, dependencies and links (a branch, a pull request, an issue elsewhere). Its `no_trail` flag, set at its
+  creation, exempts its attempts from using a trail ([Attempts](#attempts)).
 - **Dependencies:** `blocks` and `parent_child` (a dotted parent counts as one) gate readiness; `discovered_from` and
   `related` only inform. A change that would make a task wait on itself is refused, naming the cycle.
 - **Ready:** a task is ready when it is open (or deferred to a time that came), no blocker is open or missing, no child
@@ -105,7 +106,8 @@ of what the ant holds or has due, and the turn-end rule.
 
 A turn on a thread holding a live attempt ends by declaring where the task stands, with one of three tools:
 
-- **`task_done`**: done, or failed (`resolution: failed`), with the reason: what was done and where.
+- **`task_done`**: done, or failed (`resolution: failed`), with the reason: what was done and where. Done is refused
+  on an attempt that uses a trail and has neither run one nor given `no_trail` ([Attempts](#attempts)).
 - **`task_wait`**: parked on something named, until a deadline ([Waits](#waits)). The slot is free meanwhile.
 - **`task_release`**: this ant cannot or should not finish it, with the reason. A request goes back to the
   requester's lead, anything else to the board's pool, unless `to` names someone the ant may choose.
@@ -148,6 +150,15 @@ meanwhile; nothing to retry").
 - **Misses:** attempts ending lost or stalled count; the third stalls the task.
 - **One thread per assignee:** every attempt, wake and wait of the task for that ant goes to its thread, with its
   session and worktree.
+- **Trails:** an attempt at a task of kind `task`, `bug`, `epic` or `review` uses a trail, unless the task's `no_trail`
+  flag exempts it; a decision never does. The rule is set as the attempt starts and kept on it. `task_done` done (for a
+  review, either verdict) is refused, naming `find_trails` and `run_trail`, until a run started with `run_trail` from
+  the attempt's thread during the attempt is linked to it, or `task_done` gives `no_trail` with the reason no trail
+  served, at most 500 characters, kept on the attempt. `failed`, `task_wait` and `task_release` are never refused for
+  want of a trail, nor is a human's close. An attempt at a task of untrusted origin, which may run only saved trails,
+  may close with `no_trail` when none serves, the skip marked untrusted so a human can save a trail for that kind of
+  work. A merge of the task's result closes it by itself only once the attempt has a trail run or a reason; else the
+  merge wakes the ant, which closes it. `task show` names the rule, the runs linked or the reason.
 - **Branches:** with worktrees on, before each end the daemon makes and before each declaration, the attempt records
   its branch and whether it holds commits on no ref of the default remote. `ants task show` shows it, `ants board show`
   marks a branch not pushed, and the next attempt's wake names it.
@@ -290,8 +301,9 @@ one running.
   and shows who on the team holds what, what waits on whom and for how long, the triage, the ready tasks no one holds,
   the stalled tasks and the idle members, `-f`/`--follow` reading it again every 5 s ([cli.md](cli.md#commands)).
   Changes need a human's credentials.
-- **MCP tools** of an ant: `task` (`list`, `show`, `why`, `create`, `assign`, `note`), `task_wait`, `task_done` and
-  `task_release` (allowlist rule `other:task*`). A daemon on a bus without the task queue serves none of them and adds
+- **MCP tools** of an ant: `task` (`list`, `show`, `why`, `create`, `assign`, `note`; `create` takes `no_trail`),
+  `task_wait`, `task_done` (a review's `verdict`, the attempt's `no_trail`) and `task_release` (allowlist rule
+  `other:task*`). A daemon on a bus without the task queue serves none of them and adds
   no work note.
 - **`ants chat`:** each board under Work, with its open, paused, stalled and triage counts, its view with keys to show,
   assign and create tasks and pause the board, `/task` and `/board`; Home lists the tasks assigned to the human and, for

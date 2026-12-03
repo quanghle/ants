@@ -86,7 +86,12 @@ fn a_request_to_another_ant_is_released_only_back_to_the_requester_s_lead() {
 fn attempts_are_their_ant_s_and_a_pool_task_is_pulled_by_an_ant_under_its_team() {
     let (board, directory) = (board(), forest());
     let rights = Rights { board: &board, directory: &directory };
-    let start = |ant: &str| TaskChange::AttemptStarted { ant: p(ant), thread: thread(), machine: machine() };
+    let start = |ant: &str| TaskChange::AttemptStarted {
+        ant: p(ant),
+        thread: thread(),
+        machine: machine(),
+        trails: Default::default(),
+    };
     let pool = task("sq-a", "alice", 1, 1, None);
     assert!(allowed(rights.may_change(&by("dev-b"), &pool, &start("dev-b"))), "on the board's team");
     assert!(!allowed(rights.may_change(&by("dev-c"), &pool, &start("dev-c"))), "on another team");
