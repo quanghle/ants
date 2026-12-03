@@ -16,8 +16,8 @@ use std::fmt::Write as _;
 use ants_client::tasks::TaskHistory;
 use ants_proto::{
     Assignee, AttemptTrails, BoardPrefix, DepKind, Dependency, DueReason, NotReady, Requester, Resolution,
-    ReviewVerdict, Rights, TASKADM_WAIT, Task, TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp,
-    TaskOutcome, TaskRefusal, TaskRequest, TaskSet, ThreadId, UserId, WaitKind, WaitSpec,
+    ReviewVerdict, Rights, RunId, TASKADM_WAIT, Task, TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind,
+    TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskSet, ThreadId, UserId, WaitKind, WaitSpec,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -256,6 +256,17 @@ impl Hub {
     /// Ask the keeper for `op` as the ant from `thread`, under the attempt of `fence` if given: the task changed, or
     /// a sentence saying why not and what to do.
     async fn ask_task(&self, thread: &ThreadId, op: TaskOp, fence: Option<u64>) -> Result<TaskId, String> {
+        self.ask_task_as(thread, op, fence, fence.is_some()).await
+    }
+
+    /// [`Self::ask_task`], a refusal of an attempt ended meanwhile telling that nothing was declared when `declaring`.
+    async fn ask_task_as(
+        &self,
+        thread: &ThreadId,
+        op: TaskOp,
+        fence: Option<u64>,
+        declaring: bool,
+    ) -> Result<TaskId, String> {
         let access = self.task_access()?;
         let subject = match &op {
             TaskOp::Create { .. } => None,
@@ -270,7 +281,7 @@ impl Hub {
             Some(TaskOutcome::Changed { task }) => {
                 Err(format!("task {task} changed meanwhile, so nothing changed: `task show {task}`, then call again"))
             }
-            Some(TaskOutcome::Refused { refusal }) => Err(refused(&refusal, fence.is_some())),
+            Some(TaskOutcome::Refused { refusal }) => Err(refused(&refusal, declaring)),
             None => Err(silent(subject.as_ref())),
         }
     }
@@ -321,25 +332,65 @@ impl Hub {
     /// The entry of the task the ant holds that a declaration acts on: `task` when named, else the one whose live
     /// attempt works on `thread`.
     async fn in_hand(&self, thread: &ThreadId, task: Option<&str>) -> Result<TaskDue, String> {
-        let access = self.task_access()?;
-        let due = access.stores.due(&self.ant).await.map_err(|e| format!("cannot read this ant's tasks: {e:#}"))?;
-        let held = |d: &&TaskDue| d.fence.is_some();
-        match task {
-            Some(id) => {
-                let id = task_id(id)?;
-                due.iter().filter(held).find(|d| d.task == id).cloned().ok_or_else(|| {
-                    format!(
-                        "{} holds no live attempt at task {id}, so there is nothing to declare for it: `task list` \
-                         lists what this ant holds",
-                        self.ant
-                    )
-                })
-            }
-            None => due.iter().filter(held).find(|d| d.thread.as_ref() == Some(thread)).cloned().ok_or_else(|| {
+        let Some(id) = task else {
+            return self.held_on(thread).await?.ok_or_else(|| {
                 "no task is in hand on this thread: no live attempt of this ant works here, so there is nothing to \
                  declare; `task` names one this ant holds on another thread (`task list` lists them)"
                     .to_owned()
-            }),
+            });
+        };
+        let id = task_id(id)?;
+        self.held(|d| d.task == id).await?.ok_or_else(|| {
+            format!(
+                "{} holds no live attempt at task {id}, so there is nothing to declare for it: `task list` lists \
+                 what this ant holds",
+                self.ant
+            )
+        })
+    }
+
+    /// The entry of the task whose live attempt works on `thread`, if this ant holds one.
+    async fn held_on(&self, thread: &ThreadId) -> Result<Option<TaskDue>, String> {
+        self.held(|d| d.thread.as_ref() == Some(thread)).await
+    }
+
+    /// The first entry of a live attempt this ant holds that `wanted` picks.
+    async fn held(&self, wanted: impl Fn(&TaskDue) -> bool) -> Result<Option<TaskDue>, String> {
+        let access = self.task_access()?;
+        let due = access.stores.due(&self.ant).await.map_err(|e| format!("cannot read this ant's tasks: {e:#}"))?;
+        Ok(due.into_iter().find(|d| d.fence.is_some() && wanted(d)))
+    }
+
+    /// Link run `run`, just started with `run_trail` from `thread`, to the live attempt working there as the trail it
+    /// uses, under the attempt's fence (decision ants-ck040, C6). What `run_trail`'s answer adds: nothing when the
+    /// daemon serves no board or no attempt of this ant works on the thread, else that the run is linked, or why not
+    /// and what to do then; the run goes on either way.
+    pub(super) async fn link_trail_run(&self, thread: &ThreadId, run: &RunId) -> String {
+        if self.tasks.get().is_none() {
+            return String::new();
+        }
+        let unlinked = |why: &str| {
+            format!(
+                " The run is not linked to a task attempt: {why}. Unlinked, it does not count as the trail of an \
+                 attempt on this thread: while one lives here, run_trail again, or give task_done no_trail with a \
+                 reason."
+            )
+        };
+        let held = match self.held_on(thread).await {
+            Ok(Some(held)) => held,
+            Ok(None) => return String::new(),
+            Err(e) => {
+                tracing::warn!(%thread, %run, error = e, "finding the attempt a trail run serves");
+                return unlinked(&e);
+            }
+        };
+        let change = TaskChange::AttemptTrailRun { run: run.clone() };
+        match self.ask_task_as(thread, TaskOp::Change { task: held.task.clone(), change }, held.fence, false).await {
+            Ok(task) => format!(" It is linked to the live attempt at task {task} on this thread, as its trail."),
+            Err(e) => {
+                tracing::warn!(task = %held.task, %thread, %run, error = e, "linking a trail run to its attempt");
+                unlinked(&format!("linking it to the attempt at task {} failed: {e}", held.task))
+            }
         }
     }
 

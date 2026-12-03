@@ -15,7 +15,7 @@ fn script(description: &str) -> String {
 }
 
 /// The trails `dev-a` conducts, its saved trails in the hub `server` runs.
-async fn conducting(server: &NatsServer) -> (Trails, async_nats::jetstream::Context) {
+pub(super) async fn conducting(server: &NatsServer) -> (Trails, async_nats::jetstream::Context) {
     let (client, js) = crate::bus::connect(&server.url, None, None, &user("dev-a"), "test").await.unwrap();
     let configs = [
         crate::hub::trails_config(),

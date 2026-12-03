@@ -229,6 +229,15 @@ A run is started three ways; each names a conductor, an owner and a thread to re
   show` (`started answering call N of run RUN of ANT, spending from that run's grant of S steps and T turns`).
   Neither `trail()` nor a run started answering a step takes a trail on the routes it spends from.
 
+  A run an ant starts with `run_trail` from the thread of a live attempt of its own at a [task](tasks.md#attempts)
+  counts as the attempt's trail, whatever its end: as the run starts, before `run_trail` answers, the ant's daemon
+  links its id to the attempt in the task's log (`attempt_trail_run`, under the attempt's fence, through the keeper),
+  and the answer adds `It is linked to the live attempt at task TASK on this thread, as its trail.` The child runs a run
+  starts with `trail()` count through it, as only the run started on the attempt's thread is linked; a run started from
+  any other thread, a step's thread included, counts for no attempt. A link the keeper refuses, or one that cannot be
+  asked, leaves the run going: the answer then says `The run is not linked to a task attempt:` and why, so the ant
+  starts another run or gives `task_done` its `no_trail` reason.
+
   Once an inline script works and its steps will recur, **`save_trail(name, script?, run?, replace?, finding?)`** saves
   it for the colony as the ant's: a `script`, or the script of a finished `run` of an inline script the ant conducted
   (done or failed), recorded as the trail's source. A run of a saved trail is refused, as that trail is saved already.

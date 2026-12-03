@@ -4,8 +4,10 @@
 //! carries its verdict and waits for a trail or a reason for none, a pull request wait links the pull request named as
 //! the task's result or waits on the task's own when it names none, a wait on review links the pull request it names, its reviews naming it,
 //! and says so when none is linked, `task_release` sends a task another ant asked for to the requester's lead,
-//! and an untrusted thread reads the tasks and changes none, a task it creates going to the lead's triage marked of
-//! untrusted origin, which `task show` and `task why` say.
+//! an untrusted thread reads the tasks and changes none, a task it creates going to the lead's triage marked of
+//! untrusted origin, which `task show` and `task why` say, and `run_trail` links the run it starts to the live attempt
+//! on its thread, so that `task_done` done is accepted, a run from another thread counting for none and a link the
+//! keeper refuses leaving the run going, unlinked, as its answer says.
 
 use ants_proto::{
     Assignee, DueReason, Requester, TaskChange, TaskDraft, TaskDue, TaskId, TaskOp, TaskOutcome, TaskRequest,
@@ -292,4 +294,57 @@ async fn an_untrusted_thread_reads_the_tasks_and_creates_only_into_triage() {
     assert!(!ok && text.starts_with("this thread is untrusted"), "{text}");
     let (ok, text) = call(&client, "task_release", serde_json::json!({"reason": "?"})).await;
     assert!(!ok && text.starts_with("this thread is untrusted"), "{text}");
+}
+
+#[tokio::test]
+async fn a_run_started_from_the_attempt_s_thread_is_linked_to_it_and_one_from_another_thread_is_not() {
+    let Some(server) = NatsServer::start() else { return };
+    let home = home("tasks-trail-run");
+    let (mcp, asker, stores) = serving(&home, "dev-a", &server).await;
+    let (trails, _) = super::saving::conducting(&server).await;
+    mcp.with_trails(trails);
+    let script =
+        serde_json::json!({"script": "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\n1\n"});
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let elsewhere = from_human();
+    let _other_turn = mcp.begin(&elsewhere);
+    let (url, token) = http_server(&mcp, &elsewhere.thread_id);
+    let other = http_client(&url, &token).await;
+    let create = async |title: &str| {
+        let args = serde_json::json!({"action": "create", "board": "sq", "title": title, "assignee": "me"});
+        let (_, text) = call(&client, "task", args).await;
+        text["Created task ".len()..text.find(',').unwrap()].parse::<TaskId>().unwrap()
+    };
+    let task = create("Parse dates").await;
+
+    let (ok, text) = call(&client, "run_trail", script.clone()).await;
+    assert!(ok && !text.contains("linked"), "no attempt works on the thread yet: {text}");
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let (ok, text) = call(&other, "run_trail", script.clone()).await;
+    assert!(ok && !text.contains("linked"), "a run from another thread serves no attempt: {text}");
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "parsed"})).await;
+    assert!(!ok && text.contains("find_trails, then run_trail"), "{text}");
+
+    let (ok, text) = call(&client, "run_trail", script.clone()).await;
+    assert!(ok && text.contains(&format!("It is linked to the live attempt at task {task} on this thread")), "{text}");
+    let run: ants_proto::RunId = text.strip_prefix("Started run ").unwrap().split_once(' ').unwrap().0.parse().unwrap();
+    let attempt = stores.task(&task).await.unwrap().unwrap().task.attempt.unwrap();
+    assert_eq!(attempt.trail_runs, vec![run]);
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "parsed"})).await;
+    assert_eq!((ok, text), (true, format!("Task {task} is closed as done; its attempt has ended.")));
+
+    let task = create("Parse times").await;
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let mut due = entry(&stores, "dev-a", &task).await.unwrap();
+    due.fence = due.fence.map(|fence| fence + 1);
+    stores.queue.put(due.key(), serde_json::to_vec(&due).unwrap()).await.unwrap();
+    let (ok, text) = call(&client, "run_trail", script).await;
+    assert!(ok && text.starts_with("Started run "), "the run starts all the same: {text}");
+    let unlinked = format!("The run is not linked to a task attempt: linking it to the attempt at task {task} failed");
+    assert!(text.contains(&unlinked) && text.contains("run_trail again, or give task_done no_trail"), "{text}");
+    let attempt = stores.task(&task).await.unwrap().unwrap().task.attempt.unwrap();
+    assert!(attempt.trail_runs.is_empty(), "{attempt:?}");
 }

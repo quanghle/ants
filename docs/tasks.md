@@ -159,7 +159,10 @@ meanwhile; nothing to retry").
   attempt. `task_done` done (for a
   review, either verdict) is refused, naming `find_trails` and `run_trail`, until a run started with `run_trail` from
   the attempt's thread during the attempt is linked to it, or `task_done` gives `no_trail` with the reason no trail
-  served, at most 500 characters, kept on the attempt. `failed`, `task_wait` and `task_release` are never refused for
+  served, at most 500 characters, kept on the attempt. The ant's daemon links each such run, a saved trail or a script
+  of the ant's own, whatever its end, as `run_trail` starts it and before answering, which says so; its child runs
+  count through it, and a run started from another thread counts for no attempt. A link that fails leaves the run
+  going, unlinked, `run_trail`'s answer saying why ([trails.md](trails.md#starting-a-run)). `failed`, `task_wait` and `task_release` are never refused for
   want of a trail, nor is a human's close. An attempt at a task of untrusted origin, which may run only saved trails,
   may close with `no_trail` when none serves, the skip marked untrusted so a human can save a trail for that kind of
   work. A merge of the task's result closes it by itself only once the attempt has a trail run or a reason; else the

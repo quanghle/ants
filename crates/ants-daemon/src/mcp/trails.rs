@@ -1,6 +1,7 @@
-//! The trail runs an ant conducts ([`crate::trail`]): `run_trail` starts one on the current thread, its owner the run's;
-//! `trail_status` reads how one stands, or lists those not ended; `stop_trail` stops one. An ant reaches only the runs
-//! it conducts, which its daemon keeps under its own keys.
+//! The trail runs an ant conducts ([`crate::trail`]): `run_trail` starts one on the current thread, its owner the run's,
+//! and links it to the live task attempt working on that thread, if any, before answering; `trail_status` reads how
+//! one stands, or lists those not ended; `stop_trail` stops one. An ant reaches only the runs it conducts, which its
+//! daemon keeps under its own keys.
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -143,20 +144,22 @@ impl Hub {
         };
         let Some(wait) = wait else {
             let run = trails.start(start).await?;
-            let spends = spends(&run).await;
             tracing::info!(%thread, %run, "trail run started from a tool call");
+            let linked = self.link_trail_run(thread, &run).await;
+            let spends = spends(&run).await;
             let started = format!(
                 "Started run {run} on thread {thread}; its end goes to the thread's owner there, and invites this \
-                 ant's rating of it.{spends}"
+                 ant's rating of it.{linked}{spends}"
             );
             return Ok(format!("{started}{}", well_rated(trails, described.as_deref()).await));
         };
         let mut waiting = trails.start_waited(start).await?;
         let run = waiting.run().clone();
         tracing::info!(%thread, %run, "trail run started from a tool call");
+        let linked = self.link_trail_run(thread, &run).await;
         let spends = spends(&run).await;
         let started =
-            format!("Started run {run} on thread {thread}; its end goes to the thread's owner there.{spends}");
+            format!("Started run {run} on thread {thread}; its end goes to the thread's owner there.{linked}{spends}");
         let suggested = well_rated(trails, described.as_deref()).await;
         let unended = |why: String| format!("{started} {why} Its end invites this ant's rating of it.{suggested}");
         let ended = tokio::select! {
