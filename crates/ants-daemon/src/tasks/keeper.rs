@@ -32,6 +32,7 @@ use futures::StreamExt as _;
 use tokio::sync::Mutex;
 
 use super::view::{Moved, View};
+use super::waits::checker::pull_request::waited_on;
 use super::{Stores, queue, reviews};
 use crate::bus::relayed;
 #[cfg(doc)]
@@ -232,8 +233,8 @@ impl Keeper {
         Ok(())
     }
 
-    /// [`Keeper::review`] of every task whose reviews may need a change: waiting on review, or closed with a review
-    /// open.
+    /// [`Keeper::review`] of every task whose reviews may need a change: waiting on review, closed with a review open,
+    /// or with an open review naming another pull request than its latest linked.
     async fn review_all(&self, view: &mut View) -> Result<()> {
         let mut ids: BTreeSet<TaskId> = view
             .set
@@ -242,9 +243,12 @@ impl Keeper {
             .map(|t| t.id.clone())
             .collect();
         let open_reviews = view.set.tasks().filter(|t| t.review.is_some() && !t.state.is_closed());
-        ids.extend(
-            open_reviews.filter_map(|t| t.id.parent()).filter(|p| view.set.get(p).is_some_and(|p| p.state.is_closed())),
-        );
+        ids.extend(open_reviews.filter_map(|t| t.id.parent()).filter(|p| {
+            view.set.get(p).is_some_and(|p| {
+                let pull_request = waited_on(p, None);
+                p.state.is_closed() || reviews::stale_pull_request(&view.set, p, pull_request.as_ref()).is_some()
+            })
+        }));
         if ids.is_empty() {
             return Ok(());
         }

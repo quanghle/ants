@@ -153,6 +153,7 @@ expression: value
   {
     "op": "review_asked",
     "head": "4f2a9c1",
+    "pull_request": "https://github.com/acme/nav/pull/7",
     "round": "2025-01-01T12:05:00Z"
   }
 ]

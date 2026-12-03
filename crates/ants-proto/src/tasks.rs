@@ -693,7 +693,7 @@ pub struct Task {
 }
 
 /// What a review task reviews of its parent, the task waiting on review ([`WaitKind::Review`]): the aspect a rule of the
-/// board's review policy names, the head under review, and the wait it answers.
+/// board's review policy names, the head and pull request under review, and the wait it answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewOf {
     /// The aspect of the work it reviews, as the rule names it, such as `architecture` or `code`.
@@ -701,6 +701,10 @@ pub struct ReviewOf {
     /// The commit under review, as the parent's wait named it; none when it named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// The URL of the pull request under review: the parent's latest linked as its result ([`Link::PullRequest`]),
+    /// kept current as the parent links another while the review is open; none while the parent links none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<String>,
     /// When the parent's wait on review it answers was set ([`Wait::set_at`]): a review answers one wait, and a later
     /// wait asks it again ([`TaskChange::ReviewAsked`]).
     pub round: DateTime<Utc>,
@@ -945,7 +949,8 @@ fn check_review(kind: TaskKind, review: &ReviewOf) -> Result<(), String> {
         return Err(format!("a task of kind {} reviews nothing", kind.as_str()));
     }
     check_area(&review.aspect).map_err(|_| format!("invalid review aspect {:?}", review.aspect))?;
-    review.head.as_deref().map_or(Ok(()), |head| check_field("head under review", head))
+    review.head.as_deref().map_or(Ok(()), |head| check_field("head under review", head))?;
+    review.pull_request.as_deref().map_or(Ok(()), |url| check_field("pull request url", url))
 }
 
 fn check_priority(priority: u8) -> Result<(), String> {

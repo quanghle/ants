@@ -1,8 +1,8 @@
 //! The task tools against a keeper of the daemon's own on a throwaway bus: `task` creates, lists and shows tasks,
 //! `task_wait` parks the task in hand on the session's thread and `task_done` closes it once its wait fired, a thread
 //! holding no task has nothing to declare, a pull request wait links the pull request named as the task's result or
-//! waits on the task's own when it names none, a wait on review links the pull request it names so that its review
-//! tasks name it, `task_release` sends a task another ant asked for to the requester's lead,
+//! waits on the task's own when it names none, a wait on review links the pull request it names, its reviews naming it,
+//! and says so when none is linked, `task_release` sends a task another ant asked for to the requester's lead,
 //! and an untrusted thread reads the tasks and changes none, a task it creates going to the lead's triage marked of
 //! untrusted origin, which `task show` and `task why` say.
 
@@ -136,51 +136,46 @@ async fn a_pull_request_named_as_the_result_is_linked_and_one_named_by_none_is_t
 }
 
 #[tokio::test]
-async fn a_wait_on_review_links_the_pull_request_it_names_and_its_reviews_ask_for_the_verdict_there() {
+async fn a_wait_on_review_links_the_pull_request_it_names_and_its_reviews_name_it() {
     let Some(server) = NatsServer::start() else { return };
-    let home = home("tasks-review-pr");
+    let home = home("tasks-review");
     let (mcp, asker, stores) = serving(&home, "dev-a", &server).await;
-    let board = ants_proto::Board {
-        prefix: "sq".parse().unwrap(),
-        title: "Squid".to_owned(),
-        description: None,
-        team: user("backend"),
-        owner: ants_test_support::human(),
-        created_by: ants_test_support::human(),
-        created_at: chrono::Utc::now(),
-        paused: None,
-        reviews: vec![ants_proto::ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: user("dev-b") } }],
-    };
+    let mut board = stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.reviews =
+        vec![ants_proto::ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: user("dev-b") } }];
     stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
     let current = from_human();
     let _turn = mcp.begin(&current);
     let (url, token) = http_server(&mcp, &current.thread_id);
     let client = http_client(&url, &token).await;
-    let args = serde_json::json!({"action": "create", "board": "sq", "title": "Parse dates", "assignee": "me"});
-    let (_, text) = call(&client, "task", args).await;
-    let task: TaskId = text["Created task ".len()..text.find(',').unwrap()].parse().unwrap();
-    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let mut tasks = Vec::new();
+    for title in ["Parse dates", "Parse times"] {
+        let args = serde_json::json!({"action": "create", "board": "sq", "title": title, "assignee": "me"});
+        let (_, text) = call(&client, "task", args).await;
+        tasks.push(text["Created task ".len()..text.find(',').unwrap()].parse::<TaskId>().unwrap());
+    }
+    start_attempt(&asker, "dev-a", &tasks[0], &current.thread_id).await;
+    start_attempt(&asker, "dev-a", &tasks[1], &from_human().thread_id).await;
 
-    let pr = "https://dev.forge.test/o/r/pulls/7";
-    let args = serde_json::json!({"kind": "task", "on": "sq-zzz", "pull_request": pr});
+    let pr = "https://dev.forge.test/o/r/pulls/9";
+    let args = serde_json::json!({"kind": "task", "on": tasks[1].to_string(), "pull_request": pr});
     let (ok, text) = call(&client, "task_wait", args).await;
     assert!(!ok && text.starts_with("`pull_request` names the pull request of a wait on review"), "{text}");
-
     let args = serde_json::json!({"kind": "review", "on": "aaa1111", "pull_request": pr});
     let (ok, text) = call(&client, "task_wait", args).await;
-    assert!(
-        ok && text.starts_with(&format!("Task {task} is parked, waiting on its reviews of the head aaa1111")),
-        "{text}"
-    );
-    let links = stores.task(&task).await.unwrap().unwrap().task.links;
+    assert!(ok && text.ends_with(&format!("They review the pull request {pr}.")), "{text}");
+    let links = stores.task(&tasks[0]).await.unwrap().unwrap().task.links;
     assert!(links.iter().any(|l| matches!(l, ants_proto::Link::PullRequest { url, .. } if url == pr)), "{links:?}");
-    let review = stores.task(&task.child(1).unwrap()).await.unwrap().unwrap().task;
-    assert!(review.body.contains(&format!("at the head aaa1111, in the pull request {pr}")), "{}", review.body);
-    assert!(
-        review.acceptance.starts_with(&format!("The verdict posted first on the pull request {pr}")),
-        "{}",
-        review.acceptance
-    );
+    let reviews = stores.descendants(&tasks[0]).await.unwrap();
+    assert_eq!(reviews.len(), 1, "{reviews:?}");
+    assert_eq!(reviews[0].review.as_ref().unwrap().pull_request.as_deref(), Some(pr));
+    let args = serde_json::json!({"action": "show", "task": reviews[0].id.to_string()});
+    let (ok, text) = call(&client, "task", args).await;
+    assert!(ok && text.contains(&format!("at the head aaa1111 in the pull request {pr}")), "{text}");
+
+    let args = serde_json::json!({"kind": "review", "on": "bbb2222", "task": tasks[1].to_string()});
+    let (ok, text) = call(&client, "task_wait", args).await;
+    assert!(ok && text.contains("No pull request is linked to the task"), "{text}");
 }
 
 #[tokio::test]

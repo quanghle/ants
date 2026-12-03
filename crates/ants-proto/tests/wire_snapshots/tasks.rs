@@ -105,7 +105,12 @@ fn a_task_as_folded_from_its_log() {
         ],
     };
     snap("task_board", &board);
-    let review = ReviewOf { aspect: "code".to_owned(), head: Some("4f2a9c1".to_owned()), round: at(5) };
+    let review = ReviewOf {
+        aspect: "code".to_owned(),
+        head: Some("4f2a9c1".to_owned()),
+        pull_request: Some("https://github.com/acme/nav/pull/7".to_owned()),
+        round: at(5),
+    };
     snap("task_review", &review);
 }
 
@@ -140,7 +145,11 @@ fn task_events_and_every_change() {
         TaskChange::Unlinked { link: Link::Branch { name: "nav/old".to_owned() } },
         TaskChange::Noted { note: "found the cause".to_owned() },
         TaskChange::Accepted,
-        TaskChange::ReviewAsked { head: Some("4f2a9c1".to_owned()), round: at(5) },
+        TaskChange::ReviewAsked {
+            head: Some("4f2a9c1".to_owned()),
+            pull_request: Some("https://github.com/acme/nav/pull/7".to_owned()),
+            round: at(5),
+        },
     ];
     snap("task_changes", &changes);
     let event = TaskEvent {

@@ -7,16 +7,18 @@
 //! the rule says: a named ant, other than the author, or human; or the ant under a team with the fewest open reviews,
 //! other than the author and the task's other reviewers, ties by name; with no one to assign, the review goes to the
 //! board's pool, which its lead triages. A later wait asks each review again ([`TaskChange::ReviewAsked`]): one closed
-//! on another head, or with no head named, opens again. A task closed leaves its open reviews nothing to review, and
-//! they close.
-
-use std::fmt::Write as _;
+//! on another head, or with no head named, opens again. A review names the pull request under review, the task's latest
+//! linked as its result: an open review is asked again in its own round once the task links another, whatever the task
+//! waits on then, so a pull request linked after the wait reaches its reviewers. A task closed leaves its open reviews
+//! nothing to review, and they close.
 
 use ants_proto::{
-    Assignee, Board, Link, MAX_TASK_DEPTH, MAX_TASK_TITLE, Resolution, ReviewOf, ReviewRule, Task, TaskChange,
-    TaskDraft, TaskId, TaskKind, TaskRefusal, TaskSet, TeamDirectory, UserId, WaitKind,
+    Assignee, Board, MAX_TASK_DEPTH, MAX_TASK_TITLE, Resolution, ReviewOf, ReviewRule, Task, TaskChange, TaskDraft,
+    TaskId, TaskKind, TaskRefusal, TaskSet, TeamDirectory, UserId, WaitKind,
 };
 use chrono::{DateTime, Utc};
+
+use super::waits::checker::pull_request::waited_on;
 
 /// A change the log needs for the reviews of a task: `change` of `task`, made as `by`, the reviewed task's author.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,22 +74,53 @@ pub fn follow_up(
         let change = TaskChange::Closed { resolution: Resolution::Done, reason };
         return Some(FollowUp { task: open.id.clone(), by, change });
     }
+    let pull_request = waited_on(task, None);
+    if let Some((review, change)) = asked(set, board, directory, task, last_child, pull_request.as_ref()) {
+        return Some(FollowUp { task: review, by, change });
+    }
+    let (review, of) = stale_pull_request(set, task, pull_request.as_ref())?;
+    let change = TaskChange::ReviewAsked { head: of.head.clone(), pull_request, round: of.round };
+    Some(FollowUp { task: review.id.clone(), by, change })
+}
+
+/// What the armed wait on review of `task` needs, `pull_request` under review: the next review to create, or one of an
+/// earlier wait to ask again; None when it needs neither, or `task` waits on no review.
+fn asked(
+    set: &TaskSet,
+    board: &Board,
+    directory: &TeamDirectory,
+    task: &Task,
+    last_child: u32,
+    pull_request: Option<&String>,
+) -> Option<(TaskId, TaskChange)> {
     let attempt = task.live_attempt()?;
     let wait = task.wait.as_ref().filter(|w| w.is_armed() && w.fence == attempt.fence && w.kind == WaitKind::Review)?;
     let (round, head) = (wait.set_at, wait.on.clone());
+    let pull_request = pull_request.cloned();
     for rule in &board.reviews {
         let Some(review) =
             reviews_of(set, &task.id).find(|r| r.review.as_ref().is_some_and(|o| o.aspect == rule.aspect))
         else {
             let id = task.id.child(last_child + 1).ok()?;
-            let draft = draft(set, directory, task, rule, ReviewOf { aspect: rule.aspect.clone(), head, round });
-            return Some(FollowUp { task: id, by, change: TaskChange::Created { draft } });
+            let of = ReviewOf { aspect: rule.aspect.clone(), head, pull_request, round };
+            return Some((id, TaskChange::Created { draft: draft(set, directory, task, rule, of) }));
         };
         if review.review.as_ref().is_some_and(|o| o.round != round) {
-            return Some(FollowUp { task: review.id.clone(), by, change: TaskChange::ReviewAsked { head, round } });
+            return Some((review.id.clone(), TaskChange::ReviewAsked { head, pull_request, round }));
         }
     }
     None
+}
+
+/// An open review of `task` in `set` naming another pull request than `pull_request`, the task's latest linked.
+pub fn stale_pull_request<'a>(
+    set: &'a TaskSet,
+    task: &'a Task,
+    pull_request: Option<&String>,
+) -> Option<(&'a Task, &'a ReviewOf)> {
+    reviews_of(set, &task.id)
+        .filter(|r| !r.state.is_closed())
+        .find_map(|r| r.review.as_ref().filter(|o| o.pull_request.as_ref() != pull_request).map(|o| (r, o)))
 }
 
 /// The review task `rule` names of `task`, reviewing `of`.
@@ -96,30 +129,16 @@ fn draft(set: &TaskSet, directory: &TeamDirectory, task: &Task, rule: &ReviewRul
     if let Some((cut, _)) = title.char_indices().nth(MAX_TASK_TITLE) {
         title.truncate(cut);
     }
-    let mut body =
-        format!("Review the {} of task {} ({}), which waits on this review", rule.aspect, task.id, task.title);
-    if let Some(head) = &of.head {
-        let _ = write!(body, ", at the head {head}");
-    }
-    let pull = task.links.iter().rev().find_map(|l| match l {
-        Link::PullRequest { url, .. } => Some(url),
-        _ => None,
-    });
-    if let Some(url) = pull {
-        let _ = write!(body, ", in the pull request {url}");
-    }
-    body.push_str(". `task show` of it shows its body and acceptance.");
-    let posted = pull.map_or_else(
-        || "posted first on the pull request of the change, where it has one".to_owned(),
-        |url| format!("posted first on the pull request {url}"),
-    );
-    let acceptance = format!(
-        "The verdict {posted}, as the reviewer's own account, at the head under review; then closed with task_done: \
-         done to approve, failed to ask for changes, the reason saying what to change."
+    let body = format!(
+        "Review the {} of task {} ({}), which waits on this review. `task show` of this review names the head and \
+         the pull request under review, kept current; `task show` of {} shows its body and acceptance.",
+        rule.aspect, task.id, task.title, task.id
     );
     TaskDraft {
         body,
-        acceptance,
+        acceptance: "Closed with task_done: done to approve, failed to ask for changes, the reason saying what to \
+                     change."
+            .to_owned(),
         kind: TaskKind::Review,
         assignee: reviewer(set, directory, task, &rule.by),
         review: Some(Box::new(of)),

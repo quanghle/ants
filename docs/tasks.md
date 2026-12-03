@@ -214,12 +214,13 @@ its reads, and a new save under the same name; the daemon needs no change.
 each aspect: `ant:NAME`, `human:NAME`, or `team:NAME`, the ant under the team with the fewest open reviews other than
 the author and the task's other reviewers. A `task_wait` of kind `review` has the keeper create one child of kind
 `review` per rule, at the task's priority, assigned by the rule; a later wait on review asks each again, opening a
-closed one unless it closed on the same named head (`on`). The wait's `pull_request` links the pull request under
-review to the task as its result before the reviews are made, so each names it, and a later wait on the task's own pull
-request needs no `on`. The reviewer's daemon starts it beside the task it builds; the reviewer posts the verdict on
-the pull request the review names (on the change's own, where it names none), then closes it with `task_done`, `done`
-approving and `failed` asking for changes, the reason saying what: a review closed on the board alone leaves the
-forge's own approval rules waiting. The
+closed one unless it closed on the same named head (`on`). Each review names the head and the pull request under
+review, the task's latest linked as its result: give it to the wait as `pull_request` (`{"kind": "review", "on":
+HEAD, "pull_request": URL}`), or link it with a `pull_request` wait's `result`. A pull request linked while a review is
+open reaches it, whatever the task waits on then; the reply to a wait on review says when the task links none. The
+reviewer's daemon starts it beside the task it builds; the reviewer closes it with `task_done`, `done` approving and
+`failed` asking for changes, the reason saying what. The verdict stands on the board: no review needs posting on the
+forge. The
 author's wait fires once every review of the round is closed, or at the first failed one, its output one line per
 review. A review is the reviewer's task like any other: the turn-end rule holds, and `task_release` sends it to the
 author's lead. A wait on review is refused on a board without a policy. No requester creates a review task; only the

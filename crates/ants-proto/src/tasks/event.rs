@@ -264,12 +264,15 @@ pub enum TaskChange {
     /// A task in triage, of untrusted origin, is accepted as it stands, by a human or its board's lead: it can be ready
     /// from now on.
     Accepted,
-    /// A review task is asked again, for the parent's wait on review set at `round`, of the head `head`: closed, it
-    /// opens again with its misses starting over unless it reviewed that same head, named, whose verdict stands. Only
-    /// the keeper makes it, from the board's review policy.
+    /// A review task is asked again, for the parent's wait on review set at `round`, of the head `head` in the pull
+    /// request `pull_request`: closed, it opens again with its misses starting over unless it reviewed that same head,
+    /// named, whose verdict stands. Asked in its own round, an open review learns the pull request the parent linked
+    /// since. Only the keeper makes it, from the board's review policy.
     ReviewAsked {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         head: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull_request: Option<String>,
         round: DateTime<Utc>,
     },
 }
@@ -530,19 +533,30 @@ impl Task {
                 }
             }
             TaskChange::Noted { note } => check_reason(note).map_err(invalid)?,
-            TaskChange::ReviewAsked { head, round } => self.ask_review(head.as_ref(), *round)?,
+            TaskChange::ReviewAsked { head, pull_request, round } => {
+                self.ask_review(head.as_ref(), pull_request.as_ref(), *round)?;
+            }
         }
         Ok(())
     }
 
-    /// Ask the review again, for the wait set at `round` on the head `head`: a closed review opens again unless it
-    /// reviewed that same head.
-    fn ask_review(&mut self, head: Option<&String>, round: DateTime<Utc>) -> Result<(), TaskRefusal> {
+    /// Ask the review again, for the wait set at `round` on the head `head`, in the pull request `pull_request`: a
+    /// closed review opens again unless it reviewed that same head.
+    fn ask_review(
+        &mut self,
+        head: Option<&String>,
+        pull_request: Option<&String>,
+        round: DateTime<Utc>,
+    ) -> Result<(), TaskRefusal> {
         let Some(review) = self.review.as_mut() else {
             return Err(TaskRefusal::Invalid { why: format!("task {} is no review of the board's policy", self.id) });
         };
+        for (what, text) in [("head under review", head), ("pull request url", pull_request)] {
+            text.map_or(Ok(()), |text| check_field(what, text)).map_err(|why| TaskRefusal::Invalid { why })?;
+        }
         let same = head.is_some() && review.head.as_ref() == head;
         review.head = head.cloned();
+        review.pull_request = pull_request.cloned();
         review.round = round;
         if self.state.is_closed() && !same {
             self.state = TaskState::Open;

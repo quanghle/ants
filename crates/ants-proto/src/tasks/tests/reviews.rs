@@ -1,10 +1,12 @@
 //! Reviews and decisions: a board's review policy in bounds, a review task asked again opening unless it reviewed the
-//! same head, only the keeper creating and asking reviews, and a decision closed only by its assignee or a human.
+//! same head and learning the pull request under review, only the keeper creating and asking reviews, and a decision
+//! closed only by its assignee or a human.
 
 use super::*;
 
 fn review_task(head: Option<&str>) -> Task {
-    let review = ReviewOf { aspect: "code".to_owned(), head: head.map(str::to_owned), round: at(2) };
+    let review =
+        ReviewOf { aspect: "code".to_owned(), head: head.map(str::to_owned), pull_request: None, round: at(2) };
     let draft = TaskDraft {
         kind: TaskKind::Review,
         assignee: Some(ant("dev-b")),
@@ -20,7 +22,7 @@ fn closed(task: &Task, resolution: Resolution) -> Task {
 }
 
 fn asked(task: &Task, head: Option<&str>) -> Task {
-    let change = TaskChange::ReviewAsked { head: head.map(str::to_owned), round: at(4) };
+    let change = TaskChange::ReviewAsked { head: head.map(str::to_owned), pull_request: None, round: at(4) };
     Task::apply(Some(task), &event("sq-a.1", "dev-a", 4, change)).unwrap()
 }
 
@@ -43,10 +45,29 @@ fn a_review_asked_again_opens_unless_it_reviewed_the_same_named_head() {
     assert_eq!(open.state, TaskState::Open, "an open review only learns the new head");
 
     let plain = task("sq-b", "dev-a", 1, 1, None);
-    let change = TaskChange::ReviewAsked { head: None, round: at(4) };
+    let change = TaskChange::ReviewAsked { head: None, pull_request: None, round: at(4) };
     assert!(matches!(Task::apply(Some(&plain), &event("sq-b", "dev-a", 4, change)), Err(TaskRefusal::Invalid { .. })));
     let wrong = TaskDraft { review: review_task(None).review.map(Box::new), ..TaskDraft::new("Not a review", 1) };
     assert!(wrong.task(tid("sq-c"), &p("dev-a"), at(1)).is_err(), "only a review task reviews");
+}
+
+#[test]
+fn an_open_review_asked_in_its_round_learns_the_pull_request_and_keeps_its_state() {
+    let url = "https://dev.example/acme/nav/pulls/951";
+    let review = review_task(Some("aaa1111"));
+    let change =
+        TaskChange::ReviewAsked { head: Some("aaa1111".to_owned()), pull_request: Some(url.to_owned()), round: at(2) };
+    let asked = Task::apply(Some(&review), &event("sq-a.1", "dev-a", 4, change)).unwrap();
+    assert_eq!(asked.state, TaskState::Open);
+    assert_eq!(asked.reason, None);
+    let of = asked.review.as_ref().unwrap();
+    assert_eq!((of.pull_request.as_deref(), of.round), (Some(url), at(2)));
+
+    let change = TaskChange::ReviewAsked { head: None, pull_request: Some("two\nlines".to_owned()), round: at(4) };
+    assert!(matches!(
+        Task::apply(Some(&review), &event("sq-a.1", "dev-a", 4, change)),
+        Err(TaskRefusal::Invalid { .. })
+    ));
 }
 
 #[test]
@@ -72,7 +93,7 @@ fn only_the_keeper_creates_and_asks_reviews() {
         review: review_task(None).review.map(Box::new),
         ..TaskDraft::new("Review", 1)
     };
-    let ask = TaskChange::ReviewAsked { head: None, round: at(4) };
+    let ask = TaskChange::ReviewAsked { head: None, pull_request: None, round: at(4) };
     for who in [Requester::Human(p("alice")), Requester::Ant(p("dev-a")), Requester::Ant(p("dev-b"))] {
         assert!(matches!(rights.may_create(&who, &draft, None), Err(TaskRefusal::NotAllowed { .. })), "{who:?}");
         let refused = rights.may_change(&who, &review_task(None), &ask);

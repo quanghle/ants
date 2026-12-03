@@ -33,7 +33,7 @@ use crate::tasks::Stores;
 use crate::tasks::keeper::Keeping;
 use crate::tasks::note::UNTRUSTED_TEXT;
 use crate::tasks::waits::Deadlines;
-use crate::tasks::waits::checker::pull_request::{PullRef, is_result, link};
+use crate::tasks::waits::checker::pull_request::{PullRef, is_result, link, waited_on};
 
 /// How many tasks `task list` shows of a board.
 const MAX_LISTED: usize = 50;
@@ -156,8 +156,8 @@ struct TaskWait {
     /// the task as done with no turn, unless its acceptance asks for work after the merge.
     #[serde(default)]
     result: bool,
-    /// On review: the URL of the pull request under review, linked to the task as its result, as `result` links one,
-    /// so that its review tasks name it and a later wait on the task's own pull request needs no `on`.
+    /// On review: the URL of the pull request under review (GitHub or Forgejo), linked to the task as its result
+    /// first, so its reviews name it; by default the latest linked.
     #[serde(default)]
     pull_request: Option<String>,
     /// When the wait gives up and the task is this ant's again: a duration from now (`90m`, `2h`, `3d`) or an RFC
@@ -467,8 +467,8 @@ impl Hub {
             (None, None) => return Err("a wait on a time names it (`deadline`)".to_owned()),
         };
         let on = args.on.map(|on| on.trim().to_owned()).filter(|on| !on.is_empty());
-        let reviewed = args.pull_request.map(|url| url.trim().to_owned()).filter(|url| !url.is_empty());
-        if reviewed.is_some() && kind != WaitKind::Review {
+        let pull_request = args.pull_request.map(|url| url.trim().to_owned()).filter(|url| !url.is_empty());
+        if pull_request.is_some() && kind != WaitKind::Review {
             return Err(
                 "`pull_request` names the pull request of a wait on review; a wait on a pull request names it \
                         by `on`"
@@ -486,16 +486,28 @@ impl Hub {
             };
             self.link_result(thread, &held, url).await?;
         }
-        if let Some(url) = reviewed.as_deref() {
+        if let Some(url) = &pull_request {
             self.link_result(thread, &held, url).await?;
         }
         let change = TaskChange::WaitSet { wait };
-        let task = self.ask_task(thread, TaskOp::Change { task: held.task, change }, held.fence).await?;
+        let task = self.ask_task(thread, TaskOp::Change { task: held.task.clone(), change }, held.fence).await?;
         let reviews = if kind == WaitKind::Review {
-            " The keeper makes or asks again its reviews as the board's review policy names them, children of the \
-             task (`task show` of each), and the wait fires once each is closed, or one asks for changes."
+            let reviewed = match pull_request {
+                Some(url) => format!(" They review the pull request {url}."),
+                None => match read_task(self.task_access()?, &held.task).await.map(|h| waited_on(&h.task, None)) {
+                    Ok(Some(url)) => format!(" They review the pull request {url}, the latest linked."),
+                    Ok(None) => " No pull request is linked to the task, so they name only the head: once one is \
+                                 open, wait on review again with its URL as `pull_request`."
+                        .to_owned(),
+                    Err(_) => String::new(),
+                },
+            };
+            format!(
+                " The keeper makes or asks again its reviews as the board's review policy names them, children of the \
+                 task (`task show` of each), and the wait fires once each is closed, or one asks for changes.{reviewed}"
+            )
         } else {
-            ""
+            String::new()
         };
         Ok(format!("Task {task} is parked, waiting on {shown}; it holds no slot of this ant meanwhile.{reviews}"))
     }
@@ -640,9 +652,10 @@ fn show(history: &TaskHistory) -> String {
     }
     if let Some(review) = &task.review {
         let head = review.head.as_deref().map_or_else(String::new, |h| format!(" at the head {h}"));
+        let pull = review.pull_request.as_deref().map_or_else(String::new, |url| format!(" in the pull request {url}"));
         let _ = writeln!(
             text,
-            "reviews the {} of {}{head}",
+            "reviews the {} of {}{head}{pull}",
             review.aspect,
             task.id.parent().map_or_default(|p| p.to_string())
         );

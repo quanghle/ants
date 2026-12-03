@@ -1,9 +1,9 @@
 //! Review tasks as a board's policy names them: one child per rule at the parent's priority, a named reviewer or the
 //! team's ant with the fewest open reviews other than the author and the other reviewers, a later wait asking each
-//! again, a closed parent closing its open reviews, a review naming the pull request linked to the task and asking for
-//! the verdict posted on it, a wait refused without a policy, and how the wait stands as its reviews close.
+//! again, the pull request under review kept current on open reviews, a closed parent closing its open reviews, a wait
+//! refused without a policy, and how the wait stands as its reviews close.
 
-use ants_proto::{Machine, ReviewRule, TaskEvent, TaskState, Team, ThreadId, WaitSpec};
+use ants_proto::{Link, Machine, ReviewRule, TaskEvent, TaskState, Team, ThreadId, WaitSpec};
 use ants_test_support::user as p;
 
 use super::*;
@@ -108,34 +108,6 @@ fn a_wait_on_review_gets_a_review_per_rule_assigned_by_the_policy() {
 }
 
 #[test]
-fn a_review_names_the_pull_request_linked_to_the_task_and_asks_for_the_verdict_posted_there() {
-    let board = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
-    let a: TaskId = "sq-a".parse().unwrap();
-    let mut set = TaskSet::new([waiting(Some("aaa1111"), 2)]);
-    settle(&mut set, &board, &a);
-    let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
-    assert!(!review.body.contains("pull request"), "{}", review.body);
-    assert!(
-        review.acceptance.starts_with("The verdict posted first on the pull request of the change, where it has one"),
-        "{}",
-        review.acceptance
-    );
-
-    let pr = "https://dev.forge.test/o/r/pulls/7";
-    let linked = TaskChange::Linked { link: Link::PullRequest { url: pr.to_owned(), number: Some(7) } };
-    let task = apply(Some(&waiting(Some("aaa1111"), 2)), "sq-a", "dev-b", 2, Some(5), linked);
-    let mut set = TaskSet::new([task]);
-    settle(&mut set, &board, &a);
-    let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
-    assert!(review.body.contains(&format!("at the head aaa1111, in the pull request {pr}.")), "{}", review.body);
-    assert!(
-        review.acceptance.starts_with(&format!("The verdict posted first on the pull request {pr}, as")),
-        "{}",
-        review.acceptance
-    );
-}
-
-#[test]
 fn a_new_head_asks_each_review_again_and_reopens_those_closed() {
     let board = board(vec![rule("code", Assignee::Team { team: p("backend") })]);
     let a: TaskId = "sq-a".parse().unwrap();
@@ -155,6 +127,63 @@ fn a_new_head_asks_each_review_again_and_reopens_those_closed() {
     assert_eq!(review.state, TaskState::Open);
     assert_eq!(review.review.as_ref().unwrap().round, at(50));
     assert!(settle(&mut set, &board, &a).is_empty(), "asked once per wait");
+}
+
+/// The link of the pull request `url` as the task's result.
+fn pull(url: &str) -> TaskChange {
+    TaskChange::Linked { link: Link::PullRequest { url: url.to_owned(), number: None } }
+}
+
+#[test]
+fn a_review_names_the_pull_request_linked_before_the_wait() {
+    let board = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let a: TaskId = "sq-a".parse().unwrap();
+    let url = "https://dev.example/acme/nav/pulls/951";
+    let mut set = TaskSet::new([apply(Some(&waiting(Some("aaa1111"), 2)), "sq-a", "dev-b", 3, None, pull(url))]);
+    settle(&mut set, &board, &a);
+    let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
+    assert_eq!(review.review.as_ref().unwrap().pull_request.as_deref(), Some(url));
+    assert!(!review.body.contains("aaa1111") && !review.body.contains(url), "the body copies neither: {}", review.body);
+}
+
+#[test]
+fn a_pull_request_linked_after_the_wait_reaches_the_open_reviews_in_their_round() {
+    let board = board(vec![
+        rule("architecture", Assignee::Ant { ant: p("dev-a") }),
+        rule("code", Assignee::Ant { ant: p("dev-c") }),
+    ]);
+    let a: TaskId = "sq-a".parse().unwrap();
+    let mut set = TaskSet::new([waiting(Some("aaa1111"), 2)]);
+    settle(&mut set, &board, &a);
+    let arch: TaskId = "sq-a.1".parse().unwrap();
+    assert_eq!(set.get(&arch).unwrap().review.as_ref().unwrap().pull_request, None, "none linked yet");
+    let approve = TaskChange::Closed { resolution: Resolution::Done, reason: "fine".to_owned() };
+    set.insert(apply(set.get(&arch), "sq-a.1", "dev-a", 20, None, approve));
+
+    let url = "https://dev.example/acme/nav/pulls/951";
+    set.insert(apply(set.get(&a), "sq-a", "dev-b", 30, None, pull(url)));
+    let made = settle(&mut set, &board, &a);
+    assert_eq!(made.len(), 1, "only the open review learns it: {made:?}");
+    let code = set.get(&"sq-a.2".parse().unwrap()).unwrap();
+    let of = code.review.as_ref().unwrap();
+    assert_eq!((of.pull_request.as_deref(), of.head.as_deref(), of.round), (Some(url), Some("aaa1111"), at(2)));
+    assert_eq!(code.state, TaskState::Open);
+    let approved = set.get(&arch).unwrap();
+    assert_eq!((approved.state, approved.review.as_ref().unwrap().pull_request.as_ref()), (TaskState::Done, None));
+    assert!(settle(&mut set, &board, &a).is_empty(), "told once");
+
+    let mut waits_on_nothing = set.get(&a).unwrap().clone();
+    waits_on_nothing.wait = None;
+    set.insert(apply(
+        Some(&waits_on_nothing),
+        "sq-a",
+        "dev-b",
+        40,
+        None,
+        pull("https://dev.example/acme/nav/pulls/952"),
+    ));
+    let made = settle(&mut set, &board, &a);
+    assert_eq!(made.len(), 1, "a task waiting on no review still keeps its open reviews current");
 }
 
 #[test]

@@ -280,7 +280,8 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> 
     }
     if let Some(review) = &task.review {
         let head = review.head.as_deref().map_or_else(String::new, |h| format!(" at {h}"));
-        field("reviews", format!("{}{head}", review.aspect));
+        let pull = review.pull_request.as_deref().map_or_else(String::new, |url| format!(" in {url}"));
+        field("reviews", format!("{}{head}{pull}", review.aspect));
     }
     if let Some(until) = task.defer_until {
         field("deferred until", until.to_rfc3339());
