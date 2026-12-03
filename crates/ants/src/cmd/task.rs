@@ -5,8 +5,8 @@
 
 use ants_daemon::tasks::Stores;
 use ants_proto::{
-    BoardPrefix, DepKind, Dependency, Resolution, TaskChange, TaskDraft, TaskId, TaskKind, TaskOp, TaskRefusal,
-    TaskState, TeamDirectory, UserId,
+    BoardPrefix, DepKind, Dependency, Resolution, ReviewVerdict, TaskChange, TaskDraft, TaskId, TaskKind, TaskOp,
+    TaskRefusal, TaskState, TeamDirectory, UserId,
 };
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
@@ -93,9 +93,14 @@ pub(crate) enum TaskCommand {
         /// Why it is closed, up to 2000 characters.
         #[arg(long, value_name = "TEXT")]
         reason: String,
-        /// Close it as failed rather than done; a failed blocker blocks nothing.
-        #[arg(long)]
+        /// Close it as failed rather than done; a failed blocker blocks nothing. A review closed as failed was not
+        /// made.
+        #[arg(long, conflicts_with = "verdict")]
         failed: bool,
+        /// A review's verdict, closing it as done: approve, or changes with --reason saying what to change. Needed
+        /// on a review closed as done, refused on any other kind.
+        #[arg(long, value_name = "VERDICT", value_parser = tasks::parse_verdict)]
+        verdict: Option<ReviewVerdict>,
     },
     /// Accept a task of untrusted origin out of its board lead's triage, as the lead or a human: it is then due as any
     /// other task. Assigning it accepts it too.
@@ -271,9 +276,9 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
         }
         TaskCommand::Defer { id, until } => TaskOp::Change { task: id, change: TaskChange::Deferred { until } },
         TaskCommand::Undefer { id } => TaskOp::Change { task: id, change: TaskChange::Undeferred },
-        TaskCommand::Close { id, reason, failed } => {
+        TaskCommand::Close { id, reason, failed, verdict } => {
             let resolution = if failed { Resolution::Failed } else { Resolution::Done };
-            TaskOp::Change { task: id, change: TaskChange::Closed { resolution, reason } }
+            TaskOp::Change { task: id, change: TaskChange::Closed { resolution, reason, verdict } }
         }
         TaskCommand::Reopen { id, reason } => TaskOp::Change { task: id, change: TaskChange::Reopened { reason } },
         TaskCommand::Accept { id } => TaskOp::Change { task: id, change: TaskChange::Accepted },

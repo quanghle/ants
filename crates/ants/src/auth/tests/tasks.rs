@@ -141,7 +141,7 @@ async fn the_signer_keeps_the_task_log_ants_and_humans_ask_it_to_change() {
     applied(&a_client, &change(TaskChange::WaitFired { outcome: WaitOutcome::Deadline, output: None }, Some(fence)))
         .await;
     assert_eq!(reason(&h_stores, &dev_a, &task).await, Some(DueReason::WaitFired));
-    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned() };
+    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
     applied(&a_client, &change(close, Some(fence))).await;
     assert_eq!(reason(&a_stores, &dev_a, &task).await, None, "a closed task is under none");
     for stores in [&a_stores, &h_stores] {
@@ -221,7 +221,7 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
 
         // dev-a closes it; a pool task of its team, of an area among its capabilities, is pulled the same way.
         let fence = stores.due(&dev_a).await.unwrap().into_iter().find(|d| d.task == task).unwrap().fence;
-        let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned() };
+        let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
         let by_ant = Requester::Ant(dev_a.clone());
         let closing = TaskRequest { fence, ..TaskRequest::new(&by_ant, TaskOp::Change { task, change: close }) };
         applied(&a_client, &closing).await;
@@ -524,7 +524,7 @@ async fn waits_fire(
     park(&using, fence, WaitSpec { kind: WaitKind::Task, on: Some(schema.to_string()), deadline }).await;
     until_task(stores, &using, "parked", |t| t.state == TaskState::Waiting).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let closed = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned() };
+    let closed = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
     applied(h_client, &TaskRequest::new(&by_human, TaskOp::Change { task: schema.clone(), change: closed })).await;
     until_task(stores, &using, "fired", |t| fired(t).is_some()).await;
     assert_eq!(fired(&stores.task(&using).await.unwrap().unwrap().task), Some(WaitOutcome::Fired));

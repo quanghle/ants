@@ -7,9 +7,9 @@ use uuid::Uuid;
 
 use super::{
     Acceptance, Assignee, Attempt, AttemptEnd, Branch, Dependency, Ending, Link, MAX_MISSES, MAX_TASK_ACCEPTANCE,
-    MAX_TASK_BODY, MAX_TASK_REASON, MAX_TASK_THREADS, ReviewOf, Task, TaskId, TaskKind, TaskRefusal, TaskState,
-    TaskThread, Wait, WaitFiring, WaitOutcome, WaitSpec, check_area, check_field, check_priority, check_reason,
-    check_text, check_title,
+    MAX_TASK_BODY, MAX_TASK_REASON, MAX_TASK_THREADS, ReviewOf, ReviewVerdict, Task, TaskId, TaskKind, TaskRefusal,
+    TaskState, TaskThread, Wait, WaitFiring, WaitOutcome, WaitSpec, check_area, check_field, check_priority,
+    check_reason, check_text, check_title,
 };
 #[cfg(doc)]
 use crate::TASKS_BUCKET;
@@ -152,6 +152,7 @@ impl TaskDraft {
             untrusted: self.untrusted,
             accepted: None,
             review: self.review.as_deref().cloned(),
+            verdict: None,
             created_by: by.clone(),
             created_at: at,
             updated_at: at,
@@ -241,10 +242,14 @@ pub enum TaskChange {
     Stalled {
         reason: String,
     },
-    /// The task is closed as done or failed, with a reason; any live attempt ends so.
+    /// The task is closed as done or failed, with a reason; any live attempt ends so. A review closed as done carries
+    /// its verdict, the reason saying what to change for [`ReviewVerdict::Changes`]; one closed as failed was not made, and
+    /// carries none. No other kind carries a verdict.
     Closed {
         resolution: Resolution,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verdict: Option<ReviewVerdict>,
     },
     /// A closed or stalled task is open again; its misses start over.
     Reopened {
@@ -561,6 +566,7 @@ impl Task {
         if self.state.is_closed() && !same {
             self.state = TaskState::Open;
             self.misses = 0;
+            self.verdict = None;
             self.reason = Some(match head {
                 Some(head) => format!("asked again for the head {head}"),
                 None => "asked again".to_owned(),
@@ -667,13 +673,15 @@ impl Task {
                 self.defer_until = None;
                 self.reason = Some(reason.clone());
             }
-            TaskChange::Closed { resolution, reason } => {
+            TaskChange::Closed { resolution, reason, verdict } => {
                 self.check_open("closed")?;
                 check_reason(reason).map_err(invalid)?;
+                self.check_verdict(*resolution, *verdict).map_err(invalid)?;
                 self.end_attempt(resolution.end(), at);
                 self.state = resolution.state();
                 self.defer_until = None;
                 self.reason = Some(reason.clone());
+                self.verdict = *verdict;
             }
             TaskChange::Reopened { reason } => {
                 if !self.state.is_closed() && self.state != TaskState::Stalled {
@@ -685,10 +693,33 @@ impl Task {
                 self.state = TaskState::Open;
                 self.misses = 0;
                 self.reason.clone_from(reason);
+                self.verdict = None;
             }
             _ => unreachable!("a change of the task's fields"),
         }
         Ok(())
+    }
+
+    /// Check the verdict of a close as `resolution`: a review closed as done carries one, a review closed as failed,
+    /// not made, none, and no other kind any.
+    fn check_verdict(&self, resolution: Resolution, verdict: Option<ReviewVerdict>) -> Result<(), String> {
+        match (self.kind, resolution, verdict) {
+            (TaskKind::Review, Resolution::Done, Some(_)) | (TaskKind::Review, Resolution::Failed, None) => Ok(()),
+            (TaskKind::Review, Resolution::Done, None) => Err(format!(
+                "task {} is a review: closed as done, it carries its verdict, approve or changes, the reason saying \
+                 what to change for changes",
+                self.id
+            )),
+            (TaskKind::Review, Resolution::Failed, Some(_)) => Err(format!(
+                "task {} is a review: closed as failed, it was not made and carries no verdict; to ask for changes, \
+                 close it as done with the verdict changes",
+                self.id
+            )),
+            (kind, _, Some(_)) => {
+                Err(format!("task {} is a {}: only a review carries a verdict", self.id, kind.as_str()))
+            }
+            (_, _, None) => Ok(()),
+        }
     }
 
     /// Start an attempt of `ant` on `thread`, from `machine`'s daemon, of an open task or a deferred one whose time

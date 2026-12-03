@@ -171,7 +171,7 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 | `command` | a command's name, part of its command line, to wait on those of the turn's background commands it names (all when it names none); set by the daemon at a turn's end, each command with its pid | `prompt_timeout`, else 24 h, at most a day | as the commands exit, with their exit status where the harness reports it (`claude`, `codex`); at once when none runs as the turn ends; `cannot_fire` when their harness stops first |
 | `person` | an ant's or human's name | 1 d | `answered` as the person writes on the thread; `fired` as a task assigned to the person among the task's blockers or children closes |
 | `time` | none | needs one | at its deadline |
-| `review` | the head commit under review, optional; `pull_request` names the pull request under review, linked as the task's result | 3 d (`task`'s) | once every review of the round is closed, or one is closed failed ([Reviews](#reviews-and-rulings)) |
+| `review` | the head commit under review, optional; `pull_request` names the pull request under review, linked as the task's result | 3 d (`task`'s) | once every review of the round is closed, or one asks for changes or is closed failed ([Reviews](#reviews-and-rulings)) |
 
 Each firing wakes the ant on the attempt's thread with how the wait ended and, for a pull request, a CI run or
 reviews, what the check saw, as data, not instructions. A wait's wake replaces the wake of the attempt's previous wait while that one
@@ -219,10 +219,12 @@ review, the task's latest linked as its result: give it to the wait as `pull_req
 HEAD, "pull_request": URL}`), or link it with a `pull_request` wait's `result`. A pull request linked while a review is
 open reaches it, whatever the task waits on then; the reply to a wait on review says when the task links none. The
 reviewer's daemon starts it beside the task it builds; the reviewer posts the verdict on the pull request the review
-names (on the change's own, where it names none), then closes it with `task_done`, `done` approving and `failed`
-asking for changes, the reason saying what: a review closed on the board alone leaves the forge's own approval rules
-waiting. The author's wait fires once every review of the round is closed, or at the first failed one, its output one line per
-review. A review is the reviewer's task like any other: the turn-end rule holds, and `task_release` sends it to the
+names (on the change's own, where it names none), then closes it with `task_done` `done` and its verdict, `approve`
+or `changes`, the reason saying what to change for `changes`; `failed` says the review could not be made, not that
+changes are needed. `done` without a verdict is refused on a review, and a verdict on any other kind. A review closed
+on the board alone leaves the forge's own approval rules waiting. The author's wait fires once every review of the
+round is closed, or at the first one asking for changes or failed, its output one line per review naming its verdict,
+or that it was not made, with the reason. A task closed closes its open reviews `failed`, not made. A review is the reviewer's task like any other: the turn-end rule holds, and `task_release` sends it to the
 author's lead. A wait on review is refused on a board without a policy. No requester creates a review task; only the
 keeper does.
 

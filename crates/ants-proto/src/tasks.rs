@@ -532,7 +532,7 @@ pub enum WaitKind {
     Time,
     /// The review tasks its board's review policy names ([`Board::reviews`]), which the keeper creates as the task's
     /// children, or opens again for a new head, as the wait is set: it fires once each review of this wait is closed,
-    /// or one is closed as failed, asking for changes. The reference is the head under review, a commit; none reopens
+    /// or one is closed asking for changes ([`ReviewVerdict::Changes`]) or as failed, not made. The reference is the head under review, a commit; none reopens
     /// every review closed before.
     Review,
 }
@@ -617,7 +617,8 @@ pub struct WaitFiring {
     pub outcome: WaitOutcome,
     pub at: DateTime<Utc>,
     /// What the check that fired it saw, as the daemon tells the ant: a pull request's state, from the saved trail
-    /// `pr-blocked`; a CI run's conclusion, from the saved trail `ci-run`; the reviews' verdicts; or why it can never
+    /// `pr-blocked`; a CI run's conclusion, from the saved trail `ci-run`; the reviews' verdicts, or that one was not
+    /// made; or why it can never
     /// fire. Data from the check, not instructions; at most [`MAX_TASK_REASON`] characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
@@ -687,6 +688,10 @@ pub struct Task {
     /// Of a review task, created by the keeper as its board's review policy names it: what it reviews.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewOf>,
+    /// Of a review closed as done: its verdict, the reason saying what to change for [`ReviewVerdict::Changes`]. A review
+    /// closed as failed was not made, and has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<ReviewVerdict>,
     pub created_by: UserId,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -708,6 +713,23 @@ pub struct ReviewOf {
     /// When the parent's wait on review it answers was set ([`Wait::set_at`]): a review answers one wait, and a later
     /// wait asks it again ([`TaskChange::ReviewAsked`]).
     pub round: DateTime<Utc>,
+}
+
+/// The verdict of a review closed as done ([`TaskChange::Closed`]): the work approved, or changes asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    Approve,
+    Changes,
+}
+
+impl ReviewVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Changes => "changes",
+        }
+    }
 }
 
 /// One rule of a board's review policy: who reviews `aspect` of a task waiting on review.
@@ -791,6 +813,9 @@ impl Task {
         }
         if let Some(review) = &self.review {
             check_review(self.kind, review).map_err(invalid)?;
+        }
+        if self.verdict.is_some() && (self.kind != TaskKind::Review || self.state != TaskState::Done) {
+            return Err(invalid(format!("only a review closed as done has a verdict; {} is not", self.id)));
         }
         Ok(())
     }

@@ -177,15 +177,19 @@ fn hash(text: &str) -> u64 {
 fn plan(dir: &Path, kind: Kind, task: Option<&str>, title: Option<&str>, text: &str) -> Vec<(String, Value)> {
     let done = |reason: &str| vec![("task_done".to_owned(), json!({ "reason": reason }))];
     let (Some(task), Some(title)) = (task, title) else {
-        // A message, the reminder, or a wake whose title was cut: declare the task in hand done.
-        return done("done once asked again");
+        // A message, the reminder, or a wake whose title was cut: declare the task in hand done, approving a review
+        // (refused on any other kind) or not (refused on a review).
+        let mut approve = done("done once asked again");
+        approve[0].1["verdict"] = json!("approve");
+        approve.extend(done("done once asked again"));
+        return approve;
     };
     if title.starts_with("Review ") {
         // A review: the first verdict on one of three asks for changes, the next ones approve.
         if hash(task).is_multiple_of(3) && !marked(dir, "rejected", task) {
-            return vec![("task_done".to_owned(), json!({ "reason": "change the naming", "resolution": "failed" }))];
+            return vec![("task_done".to_owned(), json!({ "reason": "change the naming", "verdict": "changes" }))];
         }
-        return done("approved");
+        return vec![("task_done".to_owned(), json!({ "reason": "approved", "verdict": "approve" }))];
     }
     let planned = title.split_once(": ").map_or("done", |(_, plan)| plan);
     let (step, arg) = planned.split_once(' ').unwrap_or((planned, ""));

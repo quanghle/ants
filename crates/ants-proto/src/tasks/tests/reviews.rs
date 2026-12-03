@@ -1,6 +1,6 @@
 //! Reviews and decisions: a board's review policy in bounds, a review task asked again opening unless it reviewed the
-//! same head and learning the pull request under review, only the keeper creating and asking reviews, and a decision
-//! closed only by its assignee or a human.
+//! same head and learning the pull request under review, a review's verdict carried by its close as done alone, only
+//! the keeper creating and asking reviews, and a decision closed only by its assignee or a human.
 
 use super::*;
 
@@ -17,7 +17,8 @@ fn review_task(head: Option<&str>) -> Task {
 }
 
 fn closed(task: &Task, resolution: Resolution) -> Task {
-    let change = TaskChange::Closed { resolution, reason: "looked".to_owned() };
+    let verdict = (resolution == Resolution::Done).then_some(ReviewVerdict::Approve);
+    let change = TaskChange::Closed { resolution, reason: "looked".to_owned(), verdict };
     Task::apply(Some(task), &event("sq-a.1", "dev-b", 3, change)).unwrap()
 }
 
@@ -31,12 +32,14 @@ fn a_review_asked_again_opens_unless_it_reviewed_the_same_named_head() {
     let approved = closed(&review_task(Some("aaa1111")), Resolution::Done);
     let same = asked(&approved, Some("aaa1111"));
     assert_eq!(same.state, TaskState::Done, "the verdict on the same head stands");
+    assert_eq!(same.verdict, Some(ReviewVerdict::Approve));
     assert_eq!(same.review.as_ref().unwrap().round, at(4), "it answers the new wait");
 
     let new_head = asked(&approved, Some("bbb2222"));
     assert_eq!(new_head.state, TaskState::Open);
     assert_eq!(new_head.review.as_ref().unwrap().head.as_deref(), Some("bbb2222"));
     assert_eq!(new_head.reason.as_deref(), Some("asked again for the head bbb2222"));
+    assert_eq!(new_head.verdict, None, "a review opened again drops its verdict");
 
     let unnamed = asked(&closed(&review_task(None), Resolution::Failed), None);
     assert_eq!(unnamed.state, TaskState::Open, "no head named: every closed review is asked again");
@@ -49,6 +52,39 @@ fn a_review_asked_again_opens_unless_it_reviewed_the_same_named_head() {
     assert!(matches!(Task::apply(Some(&plain), &event("sq-b", "dev-a", 4, change)), Err(TaskRefusal::Invalid { .. })));
     let wrong = TaskDraft { review: review_task(None).review.map(Box::new), ..TaskDraft::new("Not a review", 1) };
     assert!(wrong.task(tid("sq-c"), &p("dev-a"), at(1)).is_err(), "only a review task reviews");
+}
+
+#[test]
+fn a_review_closed_as_done_carries_its_verdict_and_one_failed_was_not_made() {
+    let close = |task: &Task, resolution, verdict| {
+        let change = TaskChange::Closed { resolution, reason: "rename the module".to_owned(), verdict };
+        Task::apply(Some(task), &event(task.id.as_str(), "dev-b", 3, change))
+    };
+    let review = review_task(Some("aaa1111"));
+    let changes = close(&review, Resolution::Done, Some(ReviewVerdict::Changes)).unwrap();
+    assert_eq!((changes.state, changes.verdict), (TaskState::Done, Some(ReviewVerdict::Changes)));
+    let not_made = close(&review, Resolution::Failed, None).unwrap();
+    assert_eq!((not_made.state, not_made.verdict), (TaskState::Failed, None));
+
+    let refused = |result: Result<Task, TaskRefusal>| match result {
+        Err(TaskRefusal::Invalid { why }) => why,
+        other => panic!("{other:?}"),
+    };
+    let why = refused(close(&review, Resolution::Done, None));
+    assert!(why.contains("carries its verdict, approve or changes"), "{why}");
+    let why = refused(close(&review, Resolution::Failed, Some(ReviewVerdict::Changes)));
+    assert!(why.contains("it was not made and carries no verdict"), "{why}");
+    let plain = task("sq-b", "dev-a", 1, 1, None);
+    let why = refused(close(&plain, Resolution::Done, Some(ReviewVerdict::Approve)));
+    assert!(why.contains("only a review carries a verdict"), "{why}");
+    assert_eq!(close(&plain, Resolution::Done, None).unwrap().verdict, None);
+
+    let reopened = TaskChange::Reopened { reason: None };
+    let reopened = Task::apply(Some(&changes), &event("sq-a.1", "dev-a", 4, reopened)).unwrap();
+    assert_eq!(reopened.verdict, None, "a review reopened drops its verdict");
+    let mut stray = plain.clone();
+    stray.verdict = Some(ReviewVerdict::Approve);
+    assert!(stray.check().is_err(), "a record giving a verdict to a task but a review closed as done is broken");
 }
 
 #[test]
@@ -105,7 +141,7 @@ fn only_the_keeper_creates_and_asks_reviews() {
 fn a_decision_is_closed_only_by_its_assignee_or_a_human() {
     let (board, directory) = (board(), forest());
     let rights = Rights { board: &board, directory: &directory };
-    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "use the bus".to_owned() };
+    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "use the bus".to_owned(), verdict: None };
     let draft = TaskDraft { kind: TaskKind::Decision, assignee: Some(ant("dev-c")), ..TaskDraft::new("Pick", 1) };
     let decision = draft.task(tid("sq-d"), &p("dev-b"), at(1)).unwrap();
     assert!(rights.may_change(&Requester::Ant(p("dev-c")), &decision, &close).is_ok(), "its assignee rules");

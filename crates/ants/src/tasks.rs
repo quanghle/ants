@@ -179,6 +179,12 @@ pub fn parse_kind(s: &str) -> Result<TaskKind, String> {
         .map_err(|_| format!("{s}: a kind is task, bug, review, decision or epic"))
 }
 
+/// A review's verdict as the command line names it: approve or changes.
+pub fn parse_verdict(s: &str) -> Result<ants_proto::ReviewVerdict, String> {
+    serde_json::from_value(serde_json::Value::String(s.to_owned()))
+        .map_err(|_| format!("{s}: a verdict is approve or changes"))
+}
+
 /// A rule of a board's review policy as the command line names it: `ASPECT=ant:NAME`, `ASPECT=team:NAME` (the ant
 /// under the team with the fewest open reviews) or `ASPECT=human:NAME`.
 pub fn parse_review(s: &str) -> Result<ants_proto::ReviewRule, String> {
@@ -285,6 +291,9 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> 
     }
     if let Some(until) = task.defer_until {
         field("deferred until", until.to_rfc3339());
+    }
+    if let Some(verdict) = task.verdict {
+        field("verdict", verdict.as_str().to_owned());
     }
     if let Some(reason) = &task.reason {
         field("reason", crate::text::one_line(reason, REASON_WIDTH));
@@ -397,9 +406,12 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         }
         TaskChange::WaitFired { outcome, .. } => format!("wait fired ({outcome:?})"),
         TaskChange::Stalled { reason } => format!("stalled: {}", crate::text::one_line(reason, REASON_WIDTH)),
-        TaskChange::Closed { resolution, reason } => {
-            format!("closed {}: {}", resolution.as_str(), crate::text::one_line(reason, REASON_WIDTH))
-        }
+        TaskChange::Closed { resolution, reason, verdict } => format!(
+            "closed {}{}: {}",
+            resolution.as_str(),
+            verdict.map_or_default(|v| format!(" ({})", v.as_str())),
+            crate::text::one_line(reason, REASON_WIDTH)
+        ),
         TaskChange::Reopened { reason } => match reason {
             Some(reason) => format!("reopened: {}", crate::text::one_line(reason, REASON_WIDTH)),
             None => "reopened".to_owned(),

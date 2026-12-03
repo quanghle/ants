@@ -6,15 +6,16 @@
 //! A task waiting on review gets one child of kind review per rule of the policy, at the task's priority, assigned as
 //! the rule says: a named ant, other than the author, or human; or the ant under a team with the fewest open reviews,
 //! other than the author and the task's other reviewers, ties by name; with no one to assign, the review goes to the
-//! board's pool, which its lead triages. A later wait asks each review again ([`TaskChange::ReviewAsked`]): one closed
+//! board's pool, which its lead triages. A review closes as done with its verdict, approve or changes, or as failed when
+//! it could not be made. A later wait asks each review again ([`TaskChange::ReviewAsked`]): one closed
 //! on another head, or with no head named, opens again. A review names the pull request under review, the task's latest
 //! linked as its result: an open review is asked again in its own round once the task links another, whatever the task
 //! waits on then, so a pull request linked after the wait reaches its reviewers. A task closed leaves its open reviews
-//! nothing to review, and they close.
+//! nothing to review, and they close as failed, not made.
 
 use ants_proto::{
-    Assignee, Board, MAX_TASK_DEPTH, MAX_TASK_TITLE, Resolution, ReviewOf, ReviewRule, Task, TaskChange, TaskDraft,
-    TaskId, TaskKind, TaskRefusal, TaskSet, TeamDirectory, UserId, WaitKind,
+    Assignee, Board, MAX_TASK_DEPTH, MAX_TASK_TITLE, Resolution, ReviewOf, ReviewRule, ReviewVerdict, Task, TaskChange,
+    TaskDraft, TaskId, TaskKind, TaskRefusal, TaskSet, TaskState, TeamDirectory, UserId, WaitKind,
 };
 use chrono::{DateTime, Utc};
 
@@ -70,8 +71,8 @@ pub fn follow_up(
     let by = author(task).clone();
     if task.state.is_closed() {
         let open = reviews_of(set, &task.id).find(|r| !r.state.is_closed())?;
-        let reason = format!("nothing left to review: {} is closed as {}", task.id, task.state.as_str());
-        let change = TaskChange::Closed { resolution: Resolution::Done, reason };
+        let reason = format!("not made, nothing left to review: {} is closed as {}", task.id, task.state.as_str());
+        let change = TaskChange::Closed { resolution: Resolution::Failed, reason, verdict: None };
         return Some(FollowUp { task: open.id.clone(), by, change });
     }
     let pull_request = waited_on(task, None);
@@ -138,8 +139,8 @@ fn draft(set: &TaskSet, directory: &TeamDirectory, task: &Task, rule: &ReviewRul
         body,
         acceptance: "The verdict posted first, as the reviewer's own account, on the pull request under review that \
                      `task show` of this review names (naming none, on the change's own, where it has one), at the \
-                     head under review; then closed with task_done: done to approve, failed to ask for changes, the \
-                     reason saying what to change."
+                     head under review; then closed with task_done: done with the verdict approve or changes, the reason \
+                     saying what to change for changes; failed only when the review could not be made."
             .to_owned(),
         kind: TaskKind::Review,
         assignee: reviewer(set, directory, task, &rule.by),
@@ -179,16 +180,16 @@ fn reviewer(set: &TaskSet, directory: &TeamDirectory, task: &Task, by: &Assignee
 }
 
 /// How the wait on review of `task`, set at `round`, stands with its children `children` (its descendants will do):
-/// the output it fires with once each review answering it is closed, or one is closed as failed, asking for changes;
-/// None while it waits.
+/// the output it fires with once each review answering it is closed, or one asks for changes or is closed as failed,
+/// not made; None while it waits. Each review's line names its verdict, or that it was not made, with the reason.
 pub fn verdict(task: &TaskId, children: &[Task], round: DateTime<Utc>) -> Option<String> {
     let reviews: Vec<&Task> = children
         .iter()
         .filter(|t| t.id.parent().as_ref() == Some(task) && t.kind == TaskKind::Review)
         .filter(|t| t.review.as_ref().is_some_and(|o| o.round == round))
         .collect();
-    let asked_changes = reviews.iter().any(|r| r.state == ants_proto::TaskState::Failed);
-    if reviews.is_empty() || !(asked_changes || reviews.iter().all(|r| r.state.is_closed())) {
+    let stops = |r: &Task| r.state == TaskState::Failed || r.verdict == Some(ReviewVerdict::Changes);
+    if reviews.is_empty() || !(reviews.iter().any(|r| stops(r)) || reviews.iter().all(|r| r.state.is_closed())) {
         return None;
     }
     let lines: Vec<String> = reviews
@@ -196,9 +197,10 @@ pub fn verdict(task: &TaskId, children: &[Task], round: DateTime<Utc>) -> Option
         .map(|r| {
             let aspect = r.review.as_ref().map_or("-", |o| o.aspect.as_str());
             let by = r.assignee.as_ref().map_or_else(|| "unassigned".to_owned(), ToString::to_string);
-            let verdict = match r.state {
-                ants_proto::TaskState::Done => "approved",
-                ants_proto::TaskState::Failed => "changes asked",
+            let verdict = match (r.state, r.verdict) {
+                (TaskState::Done, Some(ReviewVerdict::Changes)) => "changes asked",
+                (TaskState::Done, _) => "approved",
+                (TaskState::Failed, _) => "not made",
                 _ => "still open",
             };
             let reason =

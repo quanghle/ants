@@ -126,6 +126,12 @@ expression: value
     "reason": "cannot be done"
   },
   {
+    "op": "closed",
+    "resolution": "done",
+    "reason": "rename the module",
+    "verdict": "changes"
+  },
+  {
     "op": "reopened",
     "reason": "it regressed"
   },

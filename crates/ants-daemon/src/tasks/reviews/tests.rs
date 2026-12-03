@@ -1,9 +1,10 @@
 //! Review tasks as a board's policy names them: one child per rule at the parent's priority, a named reviewer or the
 //! team's ant with the fewest open reviews other than the author and the other reviewers, a later wait asking each
 //! again, the pull request under review kept current on open reviews and the verdict asked for there, a closed parent
-//! closing its open reviews, a wait refused without a policy, and how the wait stands as its reviews close.
+//! closing its open reviews as not made, a wait refused without a policy, and how the wait stands as its reviews close
+//! with their verdicts or not made.
 
-use ants_proto::{Link, Machine, ReviewRule, TaskEvent, TaskState, Team, ThreadId, WaitSpec};
+use ants_proto::{Link, Machine, ReviewRule, ReviewVerdict, TaskEvent, TaskState, Team, ThreadId, WaitSpec};
 use ants_test_support::user as p;
 
 use super::*;
@@ -92,19 +93,31 @@ fn a_wait_on_review_gets_a_review_per_rule_assigned_by_the_policy() {
     assert_eq!(code.assignee, Some(Assignee::Ant { ant: p("dev-c") }), "neither the author nor the other reviewer");
     assert!(code.title.starts_with("Review code of sq-a: Port tabs"), "{}", code.title);
 
-    let children: Vec<Task> = set.tasks().filter(|t| t.id.is_under(&a) && t.id != a).cloned().collect();
-    assert_eq!(verdict(&a, &children, at(2)), None, "both open");
-    let approve = TaskChange::Closed { resolution: Resolution::Done, reason: "fine".to_owned() };
-    set.insert(apply(Some(arch), "sq-a.1", "dev-a", 40, None, approve));
-    let children: Vec<Task> = set.tasks().filter(|t| t.id.is_under(&a) && t.id != a).cloned().collect();
-    assert_eq!(verdict(&a, &children, at(2)), None, "one still open");
-    let changes = TaskChange::Closed { resolution: Resolution::Failed, reason: "rename it".to_owned() };
-    set.insert(apply(set.get(&"sq-a.2".parse().unwrap()), "sq-a.2", "dev-c", 41, None, changes));
-    let children: Vec<Task> = set.tasks().filter(|t| t.id.is_under(&a) && t.id != a).cloned().collect();
-    let told = verdict(&a, &children, at(2)).unwrap();
-    assert!(told.contains("sq-a.1 architecture by dev-a: approved: fine"), "{told}");
+    let open: Vec<Task> = set.tasks().filter(|t| t.id.is_under(&a) && t.id != a).cloned().collect();
+    assert_eq!(verdict(&a, &open, at(2)), None, "both open");
+    let close = |task: &Task, by: &str, minute, resolution, reason: &str, verdict| {
+        let change = TaskChange::Closed { resolution, reason: reason.to_owned(), verdict };
+        apply(Some(task), task.id.as_str(), by, minute, None, change)
+    };
+    let approved = close(&open[0], "dev-a", 40, Resolution::Done, "fine", Some(ReviewVerdict::Approve));
+    assert_eq!(verdict(&a, &[approved.clone(), open[1].clone()], at(2)), None, "one still open");
+    let changes = close(&open[1], "dev-c", 41, Resolution::Done, "rename it", Some(ReviewVerdict::Changes));
+    let told = verdict(&a, &[open[0].clone(), changes.clone()], at(2)).unwrap();
+    assert!(told.contains("sq-a.1 architecture by dev-a: still open"), "changes asked fire the wait: {told}");
     assert!(told.contains("sq-a.2 code by dev-c: changes asked: rename it"), "{told}");
-    assert_eq!(verdict(&a, &children, at(3)), None, "reviews of another wait answer none of this one");
+    let both = [approved.clone(), changes];
+    assert!(verdict(&a, &both, at(2)).unwrap().contains("sq-a.1 architecture by dev-a: approved: fine"));
+    assert_eq!(verdict(&a, &both, at(3)), None, "reviews of another wait answer none of this one");
+
+    let not_made = close(&open[1], "dev-c", 41, Resolution::Failed, "the pull request is gone", None);
+    let told = verdict(&a, &[open[0].clone(), not_made], at(2)).unwrap();
+    assert!(
+        told.contains("sq-a.2 code by dev-c: not made: the pull request is gone"),
+        "a review not made fires the wait: {told}"
+    );
+    let approvals = close(&open[1], "dev-c", 41, Resolution::Done, "good", Some(ReviewVerdict::Approve));
+    assert_eq!(verdict(&a, &[open[0].clone(), approvals.clone()], at(2)), None, "an approval waits for the others");
+    assert!(verdict(&a, &[approved, approvals], at(2)).is_some(), "all approved");
 }
 
 #[test]
@@ -114,7 +127,11 @@ fn a_new_head_asks_each_review_again_and_reopens_those_closed() {
     let mut set = TaskSet::new([waiting(Some("aaa1111"), 2)]);
     settle(&mut set, &board, &a);
     let id: TaskId = "sq-a.1".parse().unwrap();
-    let changes = TaskChange::Closed { resolution: Resolution::Failed, reason: "rename".to_owned() };
+    let changes = TaskChange::Closed {
+        resolution: Resolution::Done,
+        reason: "rename".to_owned(),
+        verdict: Some(ReviewVerdict::Changes),
+    };
     set.insert(apply(set.get(&id), "sq-a.1", "dev-a", 40, None, changes));
 
     let mut again = waiting(Some("bbb2222"), 50);
@@ -160,7 +177,11 @@ fn a_pull_request_linked_after_the_wait_reaches_the_open_reviews_in_their_round(
     settle(&mut set, &board, &a);
     let arch: TaskId = "sq-a.1".parse().unwrap();
     assert_eq!(set.get(&arch).unwrap().review.as_ref().unwrap().pull_request, None, "none linked yet");
-    let approve = TaskChange::Closed { resolution: Resolution::Done, reason: "fine".to_owned() };
+    let approve = TaskChange::Closed {
+        resolution: Resolution::Done,
+        reason: "fine".to_owned(),
+        verdict: Some(ReviewVerdict::Approve),
+    };
     set.insert(apply(set.get(&arch), "sq-a.1", "dev-a", 20, None, approve));
 
     let url = "https://dev.example/acme/nav/pulls/951";
@@ -198,11 +219,13 @@ fn a_closed_task_closes_its_open_reviews_and_the_author_reviews_nothing() {
     let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
     assert_eq!(review.assignee, None, "named, the author goes to the board's pool");
 
-    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned() };
+    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
     set.insert(apply(set.get(&a), "sq-a", "dev-b", 60, Some(5), close));
     let made = settle(&mut set, &board, &a);
     assert_eq!(made.len(), 1);
-    assert_eq!(set.get(&"sq-a.1".parse().unwrap()).unwrap().state, TaskState::Done);
+    let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
+    assert_eq!((review.state, review.verdict), (TaskState::Failed, None), "not made, with nothing left to review");
+    assert!(review.reason.as_deref().is_some_and(|r| r.starts_with("not made")), "{:?}", review.reason);
 }
 
 #[test]

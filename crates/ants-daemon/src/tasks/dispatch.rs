@@ -194,8 +194,8 @@ pub fn wake_text(due: &TaskDue, task: &Task) -> String {
 fn kind_text(task: &Task) -> &'static str {
     match task.kind {
         TaskKind::Review => {
-            "\nIt is a review: task_done with done approves, with failed asks for changes, the reason saying what to \
-             change; the task reviewed waits on it."
+            "\nIt is a review: task_done with done gives its verdict, approve or changes, the reason saying what to \
+             change for changes; failed says the review could not be made. The task reviewed waits on it."
         }
         TaskKind::Decision => {
             "\nIt asks for a ruling, which only its assignee or a human makes: task_done with the ruling as the \

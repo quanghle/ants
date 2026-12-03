@@ -1,6 +1,6 @@
 //! The task tools against a keeper of the daemon's own on a throwaway bus: `task` creates, lists and shows tasks,
 //! `task_wait` parks the task in hand on the session's thread and `task_done` closes it once its wait fired, a thread
-//! holding no task has nothing to declare, a pull request wait links the pull request named as the task's result or
+//! holding no task has nothing to declare, a review's `task_done` done carries its verdict, a pull request wait links the pull request named as the task's result or
 //! waits on the task's own when it names none, a wait on review links the pull request it names, its reviews naming it,
 //! and says so when none is linked, `task_release` sends a task another ant asked for to the requester's lead,
 //! and an untrusted thread reads the tasks and changes none, a task it creates going to the lead's triage marked of
@@ -91,6 +91,48 @@ async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
     assert!(ok && text.contains("reason: merged as #7") && text.contains("closed done: merged as #7"), "{text}");
     let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "again", "task": task.to_string()})).await;
     assert!(!ok && text.starts_with(&format!("dev-a holds no live attempt at task {task}")), "{text}");
+}
+
+#[tokio::test]
+async fn a_review_closed_as_done_gives_its_verdict_and_no_other_kind_does() {
+    let Some(server) = NatsServer::start() else { return };
+    let home = home("tasks-verdict");
+    let (mcp, asker, _stores) = serving(&home, "dev-a", &server).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let create = async |kind: &str| {
+        let args =
+            serde_json::json!({"action": "create", "board": "sq", "title": "Look", "kind": kind, "assignee": "me"});
+        let (_, text) = call(&client, "task", args).await;
+        text["Created task ".len()..text.find(',').unwrap()].parse::<TaskId>().unwrap()
+    };
+    let plain = create("task").await;
+    let review = create("review").await;
+    start_attempt(&asker, "dev-a", &review, &current.thread_id).await;
+
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "fine", "verdict": "maybe"})).await;
+    assert!(!ok && text.contains("a verdict is approve or changes"), "{text}");
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "fine"})).await;
+    assert!(!ok && text.contains("carries its verdict, approve or changes"), "{text}");
+    let failed = serde_json::json!({"reason": "fine", "resolution": "failed", "verdict": "changes"});
+    let (ok, text) = call(&client, "task_done", failed).await;
+    assert!(!ok && text.contains("it was not made and carries no verdict"), "{text}");
+    let (ok, text) =
+        call(&client, "task_done", serde_json::json!({"reason": "rename the module", "verdict": "changes"})).await;
+    assert_eq!(
+        (ok, text),
+        (true, format!("Task {review} is closed as done, asking for changes; its attempt has ended."))
+    );
+    let (ok, text) = call(&client, "task", serde_json::json!({"action": "show", "task": review.to_string()})).await;
+    assert!(ok && text.contains("verdict: changes") && text.contains("closed done (changes): rename"), "{text}");
+
+    let other = ThreadId::generate();
+    start_attempt(&asker, "dev-a", &plain, &other).await;
+    let args = serde_json::json!({"reason": "fine", "verdict": "approve", "task": plain.to_string()});
+    let (ok, text) = call(&client, "task_done", args).await;
+    assert!(!ok && text.contains("only a review carries a verdict"), "{text}");
 }
 
 #[tokio::test]

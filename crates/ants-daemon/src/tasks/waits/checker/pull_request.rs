@@ -265,7 +265,7 @@ fn decide(
 
 /// The close of a task whose pull request merged, as the ant under its attempt's fence.
 pub(super) fn closed(reason: String) -> TaskChange {
-    TaskChange::Closed { resolution: Resolution::Done, reason }
+    TaskChange::Closed { resolution: Resolution::Done, reason, verdict: None }
 }
 
 #[cfg(test)]

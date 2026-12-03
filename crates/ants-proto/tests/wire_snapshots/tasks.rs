@@ -78,6 +78,7 @@ fn a_task_as_folded_from_its_log() {
         untrusted: true,
         accepted: Some(Acceptance { by: user("lead"), at: at(2) }),
         review: None,
+        verdict: None,
         created_by: user("lead"),
         created_at: at(1),
         updated_at: at(9),
@@ -112,6 +113,7 @@ fn a_task_as_folded_from_its_log() {
         round: at(5),
     };
     snap("task_review", &review);
+    snap("task_review_verdicts", &vec![ReviewVerdict::Approve, ReviewVerdict::Changes]);
 }
 
 #[test]
@@ -138,8 +140,13 @@ fn task_events_and_every_change() {
         TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None },
         TaskChange::Released { reason: "not my area".to_owned(), to: Some(Assignee::Ant { ant: user("lead") }) },
         TaskChange::Stalled { reason: "the build hangs".to_owned() },
-        TaskChange::Closed { resolution: Resolution::Done, reason: "merged as #7".to_owned() },
-        TaskChange::Closed { resolution: Resolution::Failed, reason: "cannot be done".to_owned() },
+        TaskChange::Closed { resolution: Resolution::Done, reason: "merged as #7".to_owned(), verdict: None },
+        TaskChange::Closed { resolution: Resolution::Failed, reason: "cannot be done".to_owned(), verdict: None },
+        TaskChange::Closed {
+            resolution: Resolution::Done,
+            reason: "rename the module".to_owned(),
+            verdict: Some(ReviewVerdict::Changes),
+        },
         TaskChange::Reopened { reason: Some("it regressed".to_owned()) },
         TaskChange::Linked { link: Link::Branch { name: "nav/tab-bar".to_owned() } },
         TaskChange::Unlinked { link: Link::Branch { name: "nav/old".to_owned() } },

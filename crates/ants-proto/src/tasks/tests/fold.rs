@@ -26,7 +26,12 @@ fn an_attempt_waits_wakes_and_closes_the_task_its_fence_the_sequence_of_its_star
         fenced(event("sq-a", "dev-b", 3, TaskChange::WaitSet { wait }), 12),
         fenced(event("sq-a", "dev-b", 4, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None }), 12),
         fenced(
-            event("sq-a", "dev-b", 5, TaskChange::Closed { resolution: Resolution::Done, reason: "merged".into() }),
+            event(
+                "sq-a",
+                "dev-b",
+                5,
+                TaskChange::Closed { resolution: Resolution::Done, reason: "merged".into(), verdict: None },
+            ),
             12,
         ),
     ];
@@ -122,7 +127,7 @@ fn a_lost_attempt_reopens_the_task_with_its_assignee_and_counts_a_miss() {
     let stalled = TaskChange::Stalled { reason: "no declaration twice".into() };
     let stalled = Task::apply(Some(&again), &event("sq-a", "lead", 5, stalled)).unwrap();
     assert_eq!((stalled.state, stalled.misses), (TaskState::Stalled, 2));
-    let closed = TaskChange::Closed { resolution: Resolution::Failed, reason: "cannot be done".into() };
+    let closed = TaskChange::Closed { resolution: Resolution::Failed, reason: "cannot be done".into(), verdict: None };
     let failed = Task::apply(Some(&stalled), &event("sq-a", "alice", 6, closed)).unwrap();
     let reopened =
         Task::apply(Some(&failed), &event("sq-a", "alice", 7, TaskChange::Reopened { reason: None })).unwrap();
@@ -167,7 +172,7 @@ fn each_change_takes_only_the_states_it_is_for() {
     )
     .unwrap();
     assert!(wrong(&human, TaskChange::AttemptStarted { ant: p("dev-b"), thread: thread(), machine: machine() }));
-    let done = TaskChange::Closed { resolution: Resolution::Done, reason: "done".into() };
+    let done = TaskChange::Closed { resolution: Resolution::Done, reason: "done".into(), verdict: None };
     let done = Task::apply(Some(&open), &event("sq-a", "alice", 2, done)).unwrap();
     assert!(wrong(&done, TaskChange::Assigned { to: Some(ant("dev-b")) }));
     assert!(wrong(&done, TaskChange::Stalled { reason: "x".into() }));

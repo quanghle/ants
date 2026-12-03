@@ -160,7 +160,8 @@ async fn a_turn_that_declared_or_that_a_human_or_a_steering_message_cut_needs_no
     let (parked, fence, on_parked) = fx.started("Parked", "m1").await;
     applied(fx.ask(&parked, fence, TaskChange::WaitSet { wait: person_wait() }).await);
     let (closed, fence, on_closed) = fx.started("Closed", "m1").await;
-    let done = TaskChange::Closed { resolution: ants_proto::Resolution::Done, reason: "merged".to_owned() };
+    let done =
+        TaskChange::Closed { resolution: ants_proto::Resolution::Done, reason: "merged".to_owned(), verdict: None };
     applied(fx.ask(&closed, fence, done).await);
     let (running, _, on_running) = fx.started("Running", "m1").await;
 

@@ -15,9 +15,9 @@ use std::fmt::Write as _;
 
 use ants_client::tasks::TaskHistory;
 use ants_proto::{
-    Assignee, BoardPrefix, DepKind, Dependency, DueReason, NotReady, Requester, Resolution, Rights, TASKADM_WAIT, Task,
-    TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRefusal, TaskRequest,
-    TaskSet, ThreadId, UserId, WaitKind, WaitSpec,
+    Assignee, BoardPrefix, DepKind, Dependency, DueReason, NotReady, Requester, Resolution, ReviewVerdict, Rights,
+    TASKADM_WAIT, Task, TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRefusal,
+    TaskRequest, TaskSet, ThreadId, UserId, WaitKind, WaitSpec,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -174,9 +174,13 @@ struct TaskWait {
 struct TaskDone {
     /// Why the task is done, or why it failed: what was done, and where (a branch, a pull request).
     reason: String,
-    /// `done` (the default) or `failed`.
+    /// `done` (the default) or `failed`. On a review, `failed` says the review could not be made.
     #[serde(default)]
     resolution: Option<String>,
+    /// A review's verdict with `done`: `approve`, or `changes` with the reason saying what to change. Needed on a
+    /// review closed as done, refused on any other kind.
+    #[serde(default)]
+    verdict: Option<String>,
     /// The task, when not the one this thread holds: one this ant holds on another thread.
     #[serde(default)]
     task: Option<String>,
@@ -504,7 +508,8 @@ impl Hub {
             };
             format!(
                 " The keeper makes or asks again its reviews as the board's review policy names them, children of the \
-                 task (`task show` of each), and the wait fires once each is closed, or one asks for changes.{reviewed}"
+                 task (`task show` of each), and the wait fires once each is closed, or one asks for changes or \
+                 could not be made.{reviewed}"
             )
         } else {
             String::new()
@@ -534,12 +539,21 @@ impl Hub {
             Some(resolution) => named::<Resolution>("resolution", resolution, "done or failed")?,
             None => Resolution::Done,
         };
+        let verdict = match args.verdict.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            Some(verdict) => Some(named::<ReviewVerdict>("verdict", verdict, "approve or changes")?),
+            None => None,
+        };
         self.may_write(thread).await?;
         let held = self.in_hand(thread, args.task.as_deref()).await?;
         self.record_branch(&held).await;
-        let change = TaskChange::Closed { resolution, reason: args.reason };
+        let change = TaskChange::Closed { resolution, reason: args.reason, verdict };
         let task = self.ask_task(thread, TaskOp::Change { task: held.task, change }, held.fence).await?;
-        Ok(format!("Task {task} is closed as {}; its attempt has ended.", resolution.as_str()))
+        let verdict = match verdict {
+            Some(ReviewVerdict::Approve) => ", approving the work",
+            Some(ReviewVerdict::Changes) => ", asking for changes",
+            None => "",
+        };
+        Ok(format!("Task {task} is closed as {}{verdict}; its attempt has ended.", resolution.as_str()))
     }
 
     /// `task_release`: to `to`, else where [`Rights::release_target`] sends it, read from the task, its board and
@@ -660,6 +674,9 @@ fn show(history: &TaskHistory) -> String {
             task.id.parent().map_or_default(|p| p.to_string())
         );
     }
+    if let Some(verdict) = task.verdict {
+        let _ = writeln!(text, "verdict: {}", verdict.as_str());
+    }
     if let Some(reason) = &task.reason {
         let _ = writeln!(text, "reason: {reason}");
     }
@@ -713,7 +730,9 @@ fn event_line(event: &TaskEvent) -> String {
         TaskChange::AttemptStarted { thread, .. } => format!(" on thread {thread}"),
         TaskChange::WaitSet { wait } => format!(": {}", waited(wait)),
         TaskChange::Noted { note } => format!(": {note}"),
-        TaskChange::Closed { resolution, reason } => format!(" {}: {reason}", resolution.as_str()),
+        TaskChange::Closed { resolution, reason, verdict } => {
+            format!(" {}{}: {reason}", resolution.as_str(), verdict.map_or_default(|v| format!(" ({})", v.as_str())))
+        }
         TaskChange::Released { reason, to: Some(to) } => format!(" to {to}: {reason}"),
         TaskChange::Stalled { reason } => format!(": {reason}"),
         _ => String::new(),
@@ -835,8 +854,9 @@ impl Tools {
     }
 
     #[tool(description = "Close the task in hand on this thread as done, or as failed, with the reason: what was \
-        done and where. One of the three ways a turn holding a task ends. `task` names another task this ant holds \
-        instead.")]
+        done and where. A review closed as done gives its `verdict`, `approve` or `changes` (the reason saying what to \
+        change); failed says the review could not be made. One of the three ways a turn holding a task ends. `task` \
+        names another task this ant holds instead.")]
     async fn task_done(
         &self,
         Parameters(args): Parameters<TaskDone>,
