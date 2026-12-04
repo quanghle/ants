@@ -28,6 +28,7 @@ enum Chat {
     /// Why ants chat has none.
     Exempt(&'static str),
     /// A gap to close: the bd issue tracking it.
+    #[expect(dead_code, reason = "no gap is open now: drop this once a row names one")]
     Missing(&'static str),
 }
 
@@ -49,8 +50,8 @@ const CLI: &[(&str, Chat)] = &[
     ("ant orders", Shown("the ant view's settings pane, listing the latest admin orders to the ant")),
     ("ant add", Slash("add")),
     ("ant clone", Slash("clone")),
-    ("ant move", Missing("ants-fr6wh.8")),
-    ("ant moves", Missing("ants-fr6wh.8")),
+    ("ant move", Slash("move")),
+    ("ant moves", Shown("the ant view's now column, which tells the ant's move in progress")),
     ("ant retire", Slash("retire")),
     ("ant set", Press(View::Settings, Key::Enter, "change")),
     ("ant avatar", Shown("the ant view's avatar head; its seed and colour change from the command line")),

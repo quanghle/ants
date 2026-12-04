@@ -131,6 +131,7 @@ const THREADLESS: &[&str] = &[
     "detach",
     "add",
     "clone",
+    "move",
     "retire",
     "quit",
     "notify",

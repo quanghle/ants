@@ -5,7 +5,8 @@ use std::time::Duration;
 use ants_daemon::admin::ConfigFile;
 use ants_daemon::admin::restart::Restarts;
 use ants_daemon::host::{self, Host};
-use ants_proto::UserId;
+use ants_daemon::records::direct_kv::DirectKv;
+use ants_proto::{MACHINES_BUCKET, Machine, UserId};
 pub(crate) use ants_test_support::user as p;
 use anyhow::Result;
 use async_nats::jetstream;
@@ -27,6 +28,15 @@ pub(crate) async fn host_of_m1(
     config: Option<ConfigFile>,
 ) -> (tokio::sync::watch::Sender<Vec<UserId>>, tokio::task::JoinHandle<Result<()>>) {
     host_of_m1_serving(server, js, remote, config, Restarts::default()).await
+}
+
+/// `ants_machines` as the daemon of `machine` writes it.
+pub(crate) async fn machines_of(server: &Server, machine: &Machine) -> DirectKv {
+    let creds = server.dir().join(format!("host-{machine}.creds"));
+    issue_host(&server.dir().join("auth"), machine, None, &creds).unwrap();
+    let options = async_nats::ConnectOptions::with_credentials_file(creds).await.unwrap();
+    let client = options.custom_inbox_prefix(ants_proto::host_inbox_prefix(machine)).connect(&server.url).await;
+    DirectKv::new(&jetstream::new(client.unwrap()), None, MACHINES_BUCKET).await.unwrap()
 }
 
 /// [`host_of_m1`], of a process serving the ants `restarts` holds.

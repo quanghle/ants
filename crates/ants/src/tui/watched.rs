@@ -24,7 +24,7 @@ pub struct Watched {
     pub trees: tree::Io,
     /// The reads of the steps of the runs reporting on the thread shown.
     pub steps: steps::Io,
-    /// The reads of the shown ant's queue.
+    /// The reads of the shown ant's queue and move.
     pub ants: ant::Io,
     /// The reads of the shown ant's memories.
     pub memories: memories::Io,
@@ -65,7 +65,7 @@ pub enum ViewEvent {
 
 impl Watched {
     /// Follow what the views of `model` show: the open thread's state and the steps of the runs reporting there, the
-    /// delegation tree's links and spend, the ant's queue, memories, MCP servers and settings, the images.
+    /// delegation tree's links and spend, the ant's queue, move, memories, MCP servers and settings, the images.
     pub fn watch(&mut self, model: &mut Model) {
         self.acts.watch(model.open().cloned());
         self.trees.watch(model.tree_wanted());
@@ -182,7 +182,7 @@ impl Model {
         Some((thread.clone(), ants))
     }
 
-    /// The ant shown, for its queue to be read.
+    /// The ant shown, for its queue and move to be read.
     pub fn ant_wanted(&self) -> Option<UserId> {
         let Page::Ant(page) = self.page() else { return None };
         Some(page.ant.clone())
@@ -287,11 +287,10 @@ impl Model {
         }
     }
 
-    /// Take in what a read of an ant's queue brought.
+    /// Take in what a read of an ant's queue or move brought.
     pub fn ant_event(&mut self, event: ant::Event) {
-        let ant::Event::Queue(ant, queue) = event;
-        for page in self.pages_mut::<ant::Page>().filter(|page| page.ant == ant) {
-            page.queue = queue.clone();
+        for page in self.pages_mut::<ant::Page>().filter(|page| page.ant == *event.ant()) {
+            page.take(&event);
         }
     }
 
