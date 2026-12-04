@@ -312,7 +312,7 @@ async fn serve(
         services.mcp.with_worktrees(worktrees);
     }
     let publisher = publisher(config, &js, redactor, &pool).await;
-    let (messages, channels, window) = boxed(|| inbox_messages(&js, &stream, config)).await?;
+    let (messages, channels, window) = boxed(|| inbox_messages(&js, &stream, config, &services)).await?;
     let provider = services.provider(providers.sense_of(&config.provider));
     // Read before entering the colony: whether another daemon served the ant, holding its attempts.
     let before = boxed(|| crate::tasks::attempts::lost::Before::read(&js, &entry)).await;
@@ -627,7 +627,7 @@ where
         () = crate::secrets::creds::recheck(config.connection.creds.as_deref()) => {}
         () = boxed(|| storage.watch(crate::monitoring::storage::CHECK_EVERY)) => {}
         () = tell_unserved(inbox.js, inbox.humans, &mut unserved) => {}
-        () = events::done::hear(inbox.js, inbox.ant, inbox.provider.lifecycle, async |thread| {
+        () = events::done::hear(inbox.js, inbox.ant, inbox.provider.identity, inbox.provider.lifecycle, async |thread| {
             inbox.pool.has_session(thread).await
         }) => {}
         () = or_pending(dispatcher.as_ref().map(|d| Box::pin(d.run(|| inbox.task_hold())))) => {}

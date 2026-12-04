@@ -71,6 +71,7 @@ pub(crate) async fn clean_consumers(url: &str, domain: Option<&JsDomain>, dir: &
                 return Ok(());
             }
         }
+        crate::people::devices::forget_heard(url, domain, dir, ant).await?;
         bus::forget_retired(&js, ant).await?;
         if let Err(e) = end_runs(&js, domain, ant).await {
             tracing::warn!(

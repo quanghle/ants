@@ -33,7 +33,7 @@ use ants_daemon::harness::Harness;
 use ants_daemon::records::direct_kv::{DirectKv, Lookup};
 use ants_daemon::secrets::keystore::{self, Store};
 use ants_proto::provider::EventKind;
-use ants_proto::{AntIdentity, IDENTITIES_BUCKET, MovedMark, Moving, SharedSettings, UserId, Uuid};
+use ants_proto::{AntIdentity, Heard, IDENTITIES_BUCKET, MovedMark, Moving, SharedSettings, UserId, Uuid};
 use ants_sense::home::Home;
 use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Utc};
@@ -337,7 +337,7 @@ fn pack_ant(
         ants_ant: VERSION,
         created_at: Utc::now(),
         bus,
-        identity: AntIdentity { moved: None, ..identity },
+        identity: AntIdentity { moved: None, heard: Heard::default(), ..identity },
         settings: settings_of(ant, shared)?,
         files,
         provider: None,
@@ -566,7 +566,7 @@ async fn import_with(nats: &crate::connection::Nats<'_>, args: ImportArgs, store
     let (_, js) = nats.connect("ants-import").await?;
     add::check_name_free_on(&js, nats.domain, &name).await?;
     let kv = DirectKv::whole(&js, nats.domain, IDENTITIES_BUCKET).await?;
-    let identity = AntIdentity { ant: name.clone(), moved: None, ..export.identity.clone() };
+    let identity = AntIdentity { ant: name.clone(), moved: None, heard: Heard::default(), ..export.identity.clone() };
     create(&js, &kv, &identity).await?;
     warn_shared_drift(nats, &js, &name, ant).await;
     let done = async {

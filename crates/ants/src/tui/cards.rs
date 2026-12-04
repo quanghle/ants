@@ -2,7 +2,7 @@
 //! the human's snoozes in ants_threads, and what the ants spent on it since a human's last message, and in the UTC day,
 //! in ants_sessions. All but the human's own entries are followed ([`followed`]) rather than read thread by thread.
 
-mod followed;
+pub mod followed;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -465,11 +465,7 @@ mod tests {
         read_until(&mut io, 5, |read| titled(read, &thread, "Deploy")).await;
         assert!(io.followed.is_some());
 
-        server.stop();
-        let (conf, log) = (server.dir().join("nats.conf"), server.dir().join("server.log"));
-        let with_log = format!("{}\nlog_file: {log:?}\n", std::fs::read_to_string(&conf).unwrap());
-        std::fs::write(&conf, with_log).unwrap();
-        server.start_again();
+        let log = server.restart_logging();
         let put = async || while meta.put_title(&title("Roll back")).await.is_err() {};
         let (_, read) = tokio::join!(put(), read_until(&mut io, 40, |read| titled(read, &thread, "Roll back")));
         assert!(io.followed.is_some() && read.spend.is_ok());

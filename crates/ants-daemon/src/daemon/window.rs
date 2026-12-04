@@ -13,6 +13,7 @@ use async_nats::jetstream;
 use futures::stream::{Stream, StreamExt as _};
 
 use crate::bus;
+use crate::profile::identity::Identity;
 use crate::sync::MutexExt as _;
 
 use super::MAX_DELIVER;
@@ -35,6 +36,7 @@ pub(super) struct Window {
     ant: UserId,
     ack_wait: Duration,
     base: i64,
+    place: Option<bus::Place>,
     /// The inbox and the channel consumer pulled from, for the daemon to widen them.
     pulled: Mutex<(Option<bus::Settings>, Option<bus::Settings>)>,
     /// The `max_ack_pending` of the inbox and the channel consumer, as last set.
@@ -43,7 +45,12 @@ pub(super) struct Window {
 
 impl Window {
     pub(super) fn new(stream: jetstream::stream::Stream<()>, ant: UserId, ack_wait: Duration, base: i64) -> Self {
-        Self { stream, ant, ack_wait, base, pulled: Mutex::default(), set: Mutex::new((base, base)) }
+        Self { stream, ant, ack_wait, base, place: None, pulled: Mutex::default(), set: Mutex::new((base, base)) }
+    }
+
+    /// The window keeping the place of the channel consumer in `identity`, the ant's record.
+    pub(super) fn keeping(self, identity: Option<&Identity>) -> Self {
+        Self { place: identity.cloned().map(bus::Place::posts), ..self }
     }
 
     /// The ant's inbox consumer, with its channel consumer if `posts`, as one stream, each at the window as set.
@@ -54,7 +61,9 @@ impl Window {
         let (inbox, chan) = *self.set.locked();
         let messages = bus::inbox_consumer(&self.stream, &self.ant, self.ack_wait, MAX_DELIVER, inbox).await?;
         let posts = if posts {
-            match bus::chan_consumer(&self.stream, &self.ant, self.ack_wait, MAX_DELIVER, chan).await {
+            match bus::chan_consumer(&self.stream, &self.ant, self.ack_wait, MAX_DELIVER, chan, self.place.clone())
+                .await
+            {
                 Ok(posts) => Some(posts),
                 Err(e) => {
                     tracing::warn!(error = format!("{e:#}"), "serving the inbox without channel posts");

@@ -191,7 +191,7 @@ impl Permissions {
     /// ([`subject::revoked_devices`]) and nothing else of it, with the replies of its JetStream requests under
     /// [`ENROLL_INBOX`]. No other credentials put a revocation record. They also delete the identity record and shared
     /// settings of an ant revoked whole ([`IDENTITIES_BUCKET`]), first reading the identity record and preserving its
-    /// growth by sense id.
+    /// growth by sense id, and clear [`crate::AntIdentity::heard`] of one retired.
     pub fn for_device_revoker() -> Self {
         let devices = kv_stream(DEVICES_BUCKET);
         let revoked = subject::revoked_devices();

@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_nats::jetstream::consumer::SequenceInfo;
 use async_nats::jetstream::message;
@@ -24,6 +24,7 @@ pub(super) struct Taken {
     unseen: Vec<RangeInclusive<u64>>,
     /// Those taken and not settled, with when they were stored.
     open: HashSet<(u64, SystemTime)>,
+    any: bool,
     created_again: bool,
 }
 
@@ -38,6 +39,7 @@ impl Taken {
             missed: false,
             unseen: (floor < newest).then_some(floor + 1..=newest).into_iter().collect(),
             open: HashSet::new(),
+            any: false,
             created_again: false,
         }
     }
@@ -45,6 +47,12 @@ impl Taken {
     /// The consumer was created again: it delivers messages anew.
     pub(super) fn created_again(&mut self) {
         self.created_again = true;
+    }
+
+    /// From when on messages are not settled, by when they were stored; None when none was taken yet.
+    pub(super) fn place(&self) -> Option<SystemTime> {
+        let open = self.open.iter().map(|(_, stored)| *stored).min();
+        self.any.then(|| open.unwrap_or(self.until + Duration::from_nanos(1)))
     }
 
     /// Take the message `info` tells of. False when it was settled before its consumer was created again.
@@ -72,6 +80,7 @@ impl Taken {
         {
             return false;
         }
+        self.any = true;
         self.open.insert((seq, stored));
         true
     }

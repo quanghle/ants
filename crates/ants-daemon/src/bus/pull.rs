@@ -21,12 +21,12 @@
 //! the hub, nothing at all through a leaf node. On either the [`Pull`] asks the hub for the consumer, and creates it again
 //! once the hub, not merely slow or out of reach, says twice that there is none. The new one starts where the lost one
 //! did, so it delivers what was stored while there was none, and what came before once more: the messages settled
-//! ([`settled`]) are acked unseen.
+//! ([`settled`]) are acked unseen. One lost while nothing pulls from it starts at its [`Place`].
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker, ready};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_nats::jetstream;
 use async_nats::jetstream::consumer::pull::{Config, MessagesError, MessagesErrorKind, Stream};
@@ -36,6 +36,7 @@ use async_nats::jetstream::stream::{self, ConsumerCreateStrictErrorKind};
 use futures::future::BoxFuture;
 use futures::{FutureExt as _, StreamExt as _};
 
+use super::Place;
 use crate::sync::MutexExt as _;
 
 mod taken;
@@ -69,6 +70,8 @@ pub struct Pull {
     silent: Option<Instant>,
     /// The ack of a message settled before.
     acking: Option<BoxFuture<'static, ()>>,
+    /// Keeping the consumer's [`Place`], for good.
+    keeping: Option<BoxFuture<'static, ()>>,
     ended: bool,
 }
 
@@ -95,7 +98,7 @@ impl Settings {
 }
 
 /// What [`pull_anew`] drops and wakes, and what [`settled`] notes.
-struct Reading {
+pub(super) struct Reading {
     /// The consumer's name.
     consumer: String,
     taken: Taken,
@@ -132,8 +135,16 @@ pub async fn pull(stream: stream::Stream<()>, consumer: PullConsumer) -> Result<
         looking: None,
         silent: None,
         acking: None,
+        keeping: None,
         ended: false,
     })
+}
+
+impl Reading {
+    /// Where the consumer stands ([`Taken::place`]).
+    pub(super) fn place(&self) -> Option<SystemTime> {
+        self.taken.place()
+    }
 }
 
 /// Note that `msg`, of a [`Pull`], was acked or terminated, so it is not taken again should its consumer be lost.
@@ -206,6 +217,12 @@ async fn lost(stream: stream::Stream<()>, consumer: PullConsumer, settings: Sett
 }
 
 impl Pull {
+    /// Keep `place`, the consumer's, while it is pulled from.
+    pub(crate) fn keeping(mut self, place: Option<Place>) -> Self {
+        self.keeping = place.map(|place| place.keep(self.reading.clone()).boxed());
+        self
+    }
+
     /// The settings of the consumer.
     pub fn settings(&self) -> Settings {
         self.settings.clone()
@@ -263,6 +280,9 @@ impl futures::Stream for Pull {
                     this.reading.locked().taken.created_again();
                     this.drop_request();
                 }
+            }
+            if let Some(keeping) = &mut this.keeping {
+                let _ = keeping.poll_unpin(cx);
             }
             if let Some(acking) = &mut this.acking {
                 ready!(acking.poll_unpin(cx));

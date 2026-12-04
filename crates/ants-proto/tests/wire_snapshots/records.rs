@@ -130,6 +130,7 @@ fn ant_identity() {
             }),
             arrived: vec![Arrived { machine: machine(), order: id(1), at: at(3) }],
             sense: Some("01JD8X5G3T7Q9R2M4N6P8S0V1W".parse().unwrap()),
+            heard: Heard { posts: Some(at(3)), dones: Some(at(4)) },
             ..AntIdentity::new(user("dev-a"), "0123456789abcdef0123456789abcdef".to_owned(), at(0))
         },
     );

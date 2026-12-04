@@ -217,7 +217,7 @@ async fn an_ant_reads_where_its_own_inbox_and_channel_consumers_stand_and_no_oth
     let js = connect_to(&server.url, &creds, domain, &dev_a).await;
     let stream = bus::open_stream(&js, &dev_a).await.unwrap();
     drop(bus::inbox_consumer(&stream, &dev_a, WAIT, 5, 1).await.unwrap());
-    drop(bus::chan_consumer(&stream, &dev_a, WAIT, 5, 1).await.unwrap());
+    drop(bus::chan_consumer(&stream, &dev_a, WAIT, 5, 1, None).await.unwrap());
     for name in [ants_proto::inbox_consumer(&dev_a), chan_consumer(&dev_a)] {
         let info = timeout(WAIT, stream.consumer_info(&name)).await.expect("answered").unwrap();
         assert_eq!(info.name, name);

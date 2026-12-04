@@ -1,24 +1,28 @@
 //! Where a human reads: while `ants inbox --follow` (the inbox, and the tool requests it shows), `ants tools list
 //! --follow` or `ants dash` runs, the CLI keeps its device's [`Presence`] in [`PRESENCE_BUCKET`], so `ants webhook
 //! serve` pushes nothing to that device's push targets that it shows already ([`Present`]), and `ants chat` shows which
-//! humans have a device following ([`online`]). Only a human's credentials name a device, so only those keep a
+//! humans have a device following ([`Online`]). Only a human's credentials name a device, so only those keep a
 //! presence. The bucket is held in memory: after a restart of nats-server, a following CLI creates it again at its
 //! next heartbeat, and `ants signer` on the hub at its next beat, for web pages, whose credentials create no bucket.
 
-use std::collections::HashSet;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, SystemTime};
 
 use ants_daemon::bus::relayed::{self, Read};
 use ants_daemon::records::direct_kv::{DirectKv, Lookup};
 use ants_proto::{
-    DeviceId, Following, JsDomain, PRESENCE_BUCKET, PRESENCE_HEARTBEAT, Presence, UserId, presence_key, subject,
+    DeviceId, Following, JsDomain, PRESENCE_BUCKET, PRESENCE_HEARTBEAT, PRESENCE_TTL, Presence, UserId, presence_key,
+    subject,
 };
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result};
 use async_nats::jetstream::stream::ConsumerErrorKind;
 use async_nats::jetstream::{self, ErrorCode, consumer};
 use futures::StreamExt as _;
+use tokio::time::Instant;
 
-/// How long reading the presences waits for each one the bucket said it has.
+use crate::connection;
+
+/// How long after following started the presences stored before count as had, though some expired meanwhile.
 const WAIT: Duration = Duration::from_secs(5);
 
 /// The presence bucket, created as `ants init` does when missing and the credentials allow it (a human's). This needs
@@ -131,55 +135,117 @@ impl Present {
     }
 }
 
-/// What credentials need to read every human's presence ([`online`]): a human's and an assistant's have it, an ant's
+/// What credentials need to read every human's presence ([`Online`]): a human's and an assistant's have it, an ant's
 /// not.
 pub fn online_right() -> String {
     format!("$JS.API.CONSUMER.CREATE.{}", subject::kv_stream(PRESENCE_BUCKET))
 }
 
-/// The humans with a device following anything now, from the last entry of every key of the bucket, read through an
-/// ordered consumer: deleted keys are gone, a presence not renewed expires with the bucket's max age, and a key whose
-/// last message a stream relayed ([`relayed::stored_relayed`]) counts as gone. Nobody when the bucket is missing.
-pub async fn online(js: &jetstream::Context) -> Result<HashSet<UserId>> {
-    let stream = js.get_stream_no_info(subject::kv_stream(PRESENCE_BUCKET)).await.context("naming the presences")?;
-    let consumer = match stream
-        .create_consumer(consumer::push::OrderedConfig {
-            deliver_subject: js.client().new_inbox(),
-            filter_subject: subject::kv_all(PRESENCE_BUCKET),
-            deliver_policy: consumer::DeliverPolicy::LastPerSubject,
-            replay_policy: consumer::ReplayPolicy::Instant,
-            ..Default::default()
-        })
-        .await
-    {
-        Ok(consumer) => consumer,
-        Err(e) if matches!(e.kind(), ConsumerErrorKind::JetStream(e) if e.error_code() == ErrorCode::STREAM_NOT_FOUND) =>
-        {
-            return Ok(HashSet::new());
-        }
-        Err(e) => return Err(e).context("reading the presences"),
-    };
-    let pending = consumer.cached_info().num_pending;
-    let mut messages = consumer.messages().await.context("reading the presences")?;
-    let mut online = HashSet::new();
-    for _ in 0..pending {
-        let msg = tokio::time::timeout(WAIT, messages.next())
+/// The humans with a device following anything, followed through an ordered consumer from the last entry of every key
+/// of the bucket on: a presence is gone once deleted, or not renewed within [`PRESENCE_TTL`], as the bucket drops it, or
+/// once its key's last message is one a stream relayed ([`relayed::stored_relayed`]).
+pub struct Online {
+    messages: consumer::push::Ordered,
+    /// When the consumer was created by the hub's clock, and here.
+    created: (SystemTime, Instant),
+    /// The human present under each key, and until when unless renewed.
+    present: HashMap<String, (UserId, Instant)>,
+    /// Whether every presence stored before is had.
+    had: bool,
+    told: Option<HashSet<UserId>>,
+    client: async_nats::Client,
+    connection: u64,
+}
+
+impl Online {
+    /// None when the bucket is missing: nobody is online.
+    pub async fn open(js: &jetstream::Context) -> Result<Option<Self>> {
+        let client = js.client();
+        let connection = connection::number(&client);
+        let stream =
+            js.get_stream_no_info(subject::kv_stream(PRESENCE_BUCKET)).await.context("naming the presences")?;
+        let consumer = match stream
+            .create_consumer(consumer::push::OrderedConfig {
+                deliver_subject: client.new_inbox(),
+                filter_subject: subject::kv_all(PRESENCE_BUCKET),
+                deliver_policy: consumer::DeliverPolicy::LastPerSubject,
+                replay_policy: consumer::ReplayPolicy::Instant,
+                ..Default::default()
+            })
             .await
-            .context("waiting for the presences")?
-            .context("the presences ended early")?
-            .map_err(|e| anyhow!(e))
-            .context("reading the presences")?;
-        if relayed::stored_relayed(msg.headers.as_ref(), &msg.payload, Read::Consumer) {
-            tracing::warn!(subject = %msg.subject, "skipping a presence a stream relayed");
-            continue;
-        }
-        let deleted = msg.headers.as_ref().and_then(|h| h.get("KV-Operation")).is_some_and(|op| op.as_str() != "PUT");
-        let human = subject::kv_key(PRESENCE_BUCKET, &msg.subject).and_then(|key| key.split('.').next()?.parse().ok());
-        if let (false, Some(human)) = (deleted, human) {
-            online.insert(human);
+        {
+            Ok(consumer) => consumer,
+            Err(e) if matches!(e.kind(), ConsumerErrorKind::JetStream(e) if e.error_code() == ErrorCode::STREAM_NOT_FOUND) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e).context("reading the presences"),
+        };
+        let info = consumer.cached_info();
+        let (created, had) = ((info.created.into(), Instant::now()), info.num_pending == 0);
+        let messages = consumer.messages().await.context("reading the presences")?;
+        let present = HashMap::new();
+        Ok(Some(Self { messages, created, present, had, told: None, client, connection }))
+    }
+
+    /// Whether the connection came back since: the bucket, held in memory, may be another.
+    pub fn interrupted(&self) -> bool {
+        connection::number(&self.client) != self.connection
+    }
+
+    /// The humans online once known, then each time they change; None once following ended. Cancel-safe.
+    pub async fn next(&mut self) -> Option<HashSet<UserId>> {
+        loop {
+            let now = Instant::now();
+            self.present.retain(|_, (_, until)| *until > now);
+            self.had |= self.created.1.elapsed() >= WAIT;
+            if self.had {
+                let online: HashSet<UserId> = self.present.values().map(|(human, _)| human.clone()).collect();
+                if self.told.as_ref() != Some(&online) {
+                    self.told = Some(online.clone());
+                    return Some(online);
+                }
+            }
+            let waited = (!self.had).then(|| self.created.1 + WAIT);
+            let next = self.present.values().map(|(_, until)| *until).chain(waited).min();
+            let lapse = async {
+                match next {
+                    Some(next) => tokio::time::sleep_until(next).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                msg = self.messages.next() => match msg? {
+                    Ok(msg) => self.take(&msg),
+                    Err(e) => {
+                        tracing::debug!("following the presences: {e}");
+                        return None;
+                    }
+                },
+                () = lapse => {}
+            }
         }
     }
-    Ok(online)
+
+    fn take(&mut self, msg: &jetstream::Message) {
+        let Ok(info) = msg.info() else { return };
+        // One stored before is as old as the hub's clock says; one put since came at once.
+        let age = self.created.0.duration_since(info.published.into()).unwrap_or_default();
+        self.had |= info.pending == 0;
+        let Some(key) = subject::kv_key(PRESENCE_BUCKET, &msg.subject) else { return };
+        let relayed = relayed::stored_relayed(msg.headers.as_ref(), &msg.payload, Read::Consumer);
+        if relayed {
+            tracing::warn!(subject = %msg.subject, "skipping a presence a stream relayed");
+        }
+        let deleted = msg.headers.as_ref().and_then(|h| h.get("KV-Operation")).is_some_and(|op| op.as_str() != "PUT");
+        match key.split('.').next().and_then(|human| human.parse().ok()) {
+            Some(human) if !relayed && !deleted => {
+                let until = Instant::now() + PRESENCE_TTL.saturating_sub(age);
+                self.present.insert(key.to_owned(), (human, until));
+            }
+            _ => _ = self.present.remove(key),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -191,6 +257,13 @@ mod tests {
 
     use super::*;
     use crate::test_support::Server;
+
+    /// The humans online now, as one starting to follow them hears.
+    async fn online(js: &jetstream::Context) -> Result<HashSet<UserId>> {
+        let Some(mut online) = Online::open(js).await? else { return Ok(HashSet::new()) };
+        online.next().await.context("following ended")
+    }
+
     use crate::test_support::presence::device;
 
     /// Runs as two devices of alice and one of bob, with their own credentials, so it also checks their permissions.

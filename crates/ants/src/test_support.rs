@@ -62,6 +62,16 @@ impl Server {
         NatsServer::spawn_on(ants_test_support::free_port(), |dir| team_conf(dir, "", "")).map(Self)
     }
 
+    /// Restart it, logging from then on to the file returned, which names each violation of credentials.
+    pub(crate) fn restart_logging(&mut self) -> PathBuf {
+        self.stop();
+        let (conf, log) = (self.dir().join("nats.conf"), self.dir().join("server.log"));
+        let with_log = format!("{}\nlog_file: {log:?}\n", std::fs::read_to_string(&conf).unwrap());
+        std::fs::write(&conf, with_log).unwrap();
+        self.start_again();
+        log
+    }
+
     /// A server trusting a fresh team on the layout from before the store account: the bus's account holds
     /// JetStream itself ([`crate::auth::write_server_conf_before_store`]).
     pub(crate) fn start_before_store() -> Option<Self> {

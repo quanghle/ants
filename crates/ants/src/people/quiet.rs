@@ -5,6 +5,7 @@
 //! them at once keep each other's changes. Each hold carries its deadline and ends there on its own.
 
 use ants_daemon::bus::relayed::GuardedKv as _;
+use ants_daemon::records::direct_kv::{DirectKv, Lookup};
 use std::time::Duration;
 
 use ants_proto::{ChannelId, ChannelNotify, NOTIFY_BUCKET, NotifyPrefs, ThreadId, UserId};
@@ -38,18 +39,22 @@ async fn load(kv: &kv::Store, human: &UserId) -> Result<(NotifyPrefs, u64)> {
     if entry.operation != kv::Operation::Put {
         return Ok((NotifyPrefs::default(), entry.revision));
     }
-    let prefs = serde_json::from_slice(&entry.value).unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "malformed snooze and muted threads; starting over");
-        NotifyPrefs::default()
-    });
-    Ok((prefs, entry.revision))
+    Ok((parse(&entry.value), entry.revision))
 }
 
-/// The holds of `human` as stored; none when the bucket does not exist.
+fn parse(value: &[u8]) -> NotifyPrefs {
+    serde_json::from_slice(value).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "malformed snooze and muted threads; starting over");
+        NotifyPrefs::default()
+    })
+}
+
+/// The holds of `human` as stored, by one direct get; none when the bucket does not exist.
 pub(crate) async fn prefs(js: &jetstream::Context, human: &UserId) -> Result<NotifyPrefs> {
-    match js.get_key_value(NOTIFY_BUCKET).await {
-        Ok(kv) => Ok(load(&kv, human).await?.0),
-        Err(_) => Ok(NotifyPrefs::default()),
+    let kv = DirectKv::new(js, None, NOTIFY_BUCKET).await?;
+    match kv.lookup(human.as_str()).await.context("reading the snooze and muted threads")? {
+        Lookup::Value(value) => Ok(parse(&value)),
+        Lookup::NoValue | Lookup::NoBucket => Ok(NotifyPrefs::default()),
     }
 }
 
@@ -212,4 +217,31 @@ pub async fn unmuted(js: &jetstream::Context, human: &UserId, thread: &ThreadId)
     let was = std::cell::Cell::new(false);
     update(js, human, |prefs, now| was.set(prefs.muted.remove(thread).is_some_and(|until| now < until))).await?;
     Ok(if was.get() { format!("thread {thread} unmuted") } else { format!("thread {thread} was not muted") })
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::{FutureExt as _, StreamExt as _};
+
+    use super::*;
+    use crate::test_support::live::user;
+
+    #[tokio::test]
+    async fn the_holds_are_read_without_asking_for_the_bucket() {
+        let Some(server) = ants_test_support::NatsServer::start() else { return };
+        let alice = user("alice");
+        let client = async_nats::connect(&server.url).await.unwrap();
+        let js = jetstream::new(client.clone());
+        assert_eq!(prefs(&js, &alice).await.unwrap(), NotifyPrefs::default(), "no bucket");
+        let until = until(Utc::now(), MUTE_FOR).unwrap();
+        let thread = ThreadId::generate();
+        let held = update(&js, &alice, |prefs, _| _ = prefs.muted.insert(thread.clone(), until)).await.unwrap();
+
+        let mut asked = client.subscribe("$JS.API.STREAM.INFO.>").await.unwrap();
+        client.flush().await.unwrap();
+        assert_eq!(prefs(&js, &alice).await.unwrap(), held);
+        assert_eq!(prefs(&js, &user("bob")).await.unwrap(), NotifyPrefs::default());
+        client.flush().await.unwrap();
+        assert!(asked.next().now_or_never().is_none(), "asked for a stream's info");
+    }
 }

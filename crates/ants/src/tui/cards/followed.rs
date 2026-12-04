@@ -3,26 +3,30 @@
 //! are listed, and none at all while nothing changes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ants_daemon::bus::relayed::{self, Read};
 use ants_daemon::limits::caps::{self, Spent};
 use ants_proto::{
-    CARD_KEYS, SESSIONS_BUCKET, ThreadDone, ThreadId, ThreadSummary, ThreadTitle, UserId, Uuid, parse_daily_spend_key,
-    parse_thread_spend_key, subject,
+    CARD_KEYS, SESSIONS_BUCKET, THREADS_BUCKET, ThreadDone, ThreadId, ThreadSummary, ThreadTitle, UserId, Uuid,
+    parse_daily_spend_key, parse_thread_spend_key, subject,
 };
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, anyhow};
 use async_nats::jetstream::{self, consumer};
 use futures::StreamExt as _;
 use futures::stream::{LocalBoxStream, SelectAll};
 use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 
+use crate::connection;
+
 /// How long creating the consumers may take: a request that a leaf node's uplink denies is never answered.
 const OPEN_WITHIN: Duration = Duration::from_secs(5);
 /// How often a consumer says it is there: one unheard for longer than twice as long ended.
 const HEARTBEAT: Duration = Duration::from_secs(5);
+/// How long a consumer outlives its reader, which may come back, or one that reads once.
+const UNHEARD: Duration = Duration::from_secs(30);
+const GONE: Duration = Duration::from_secs(5);
 /// How long after the last entry came those still awaited count as deleted since the consumers were created.
 const QUIET: Duration = Duration::from_secs(5);
 
@@ -69,6 +73,16 @@ impl Entries {
             "done" => set_of(&mut self.done, thread, value, |d| &d.thread_id),
             _ => {}
         }
+    }
+
+    /// [`Entries::take`] what `msg` of `bucket` holds.
+    fn take_message(&mut self, bucket: &str, msg: &jetstream::Message) {
+        let Some(key) = subject::kv_key(bucket, &msg.subject) else { return };
+        let relayed = relayed::stored_relayed(msg.headers.as_ref(), &msg.payload, Read::Consumer);
+        if relayed {
+            tracing::warn!(subject = %msg.subject, "taking a message a stream relayed onto the key for no entry");
+        }
+        self.take(bucket, key, if relayed { &[] } else { &msg.payload });
     }
 
     fn shown(&self, threads: &HashSet<ThreadId>, day: &str) -> Shown {
@@ -129,7 +143,7 @@ pub struct Followed {
     /// How many messages each consumer delivered.
     count: [u64; CARD_KEYS.len()],
     client: async_nats::Client,
-    /// The connection followed on, as numbered by [`connection`].
+    /// The connection followed on ([`connection::number`]).
     connection: u64,
     /// Whether every entry stored before following started is had, by consumer.
     had: [bool; CARD_KEYS.len()],
@@ -141,8 +155,8 @@ impl Followed {
     /// Follow every entry, from those stored now on.
     pub async fn open(js: jetstream::Context) -> Result<Self> {
         let client = js.client();
-        let connection = connection(&client);
-        let consumers = futures::future::try_join_all(CARD_KEYS.map(|(bucket, keys)| follow(&js, bucket, keys)));
+        let connection = connection::number(&client);
+        let consumers = futures::future::try_join_all(CARD_KEYS.map(|(bucket, keys)| follow(&js, bucket, keys, None)));
         let consumers = tokio::time::timeout(OPEN_WITHIN, consumers).await.context("no answer from the hub")??;
         let mut had = [false; CARD_KEYS.len()];
         let mut delivered = SelectAll::new();
@@ -159,7 +173,7 @@ impl Followed {
 
     /// Whether the connection came back since: what changed meanwhile may not have been delivered.
     pub fn interrupted(&self) -> bool {
-        connection(&self.client) != self.connection
+        connection::number(&self.client) != self.connection
     }
 
     /// Whether every entry stored before following started is had.
@@ -183,13 +197,7 @@ impl Followed {
         let before = self.complete();
         self.last = Instant::now();
         let (bucket, _) = CARD_KEYS[n];
-        if let Some(key) = subject::kv_key(bucket, &msg.subject) {
-            let relayed = relayed::stored_relayed(msg.headers.as_ref(), &msg.payload, Read::Consumer);
-            if relayed {
-                tracing::warn!(subject = %msg.subject, "taking a message a stream relayed onto the key for no entry");
-            }
-            self.entries.take(bucket, key, if relayed { &[] } else { &msg.payload });
-        }
+        self.entries.take_message(bucket, &msg);
         self.had[n] |= all_had;
         let told = if before { bucket != SESSIONS_BUCKET } else { self.complete() };
         if told { Change::Told } else { Change::Taken }
@@ -201,26 +209,51 @@ impl Followed {
     }
 }
 
-/// The number of the connection of `client`, counting those that came back.
-fn connection(client: &async_nats::Client) -> u64 {
-    client.statistics().connects.load(Ordering::Relaxed)
+/// The done states put since `since`, by thread, read by one consumer.
+pub async fn done_since(js: &jetstream::Context, since: SystemTime) -> Result<HashMap<ThreadId, ThreadDone>> {
+    Ok(since_of(js, THREADS_BUCKET, "done.*", since).await?.done)
+}
+
+/// What each ant spent on `day` (`YYYY-MM-DD`, UTC), which put its entry since `since`, read by one consumer.
+pub async fn spent_since(js: &jetstream::Context, day: &str, since: SystemTime) -> Result<Vec<(UserId, Spent)>> {
+    Ok(since_of(js, SESSIONS_BUCKET, "*.day.*", since).await?.shown(&HashSet::new(), day).today)
+}
+
+/// The entries of the `keys` of `bucket`, one of [`CARD_KEYS`], put since `since`.
+async fn since_of(js: &jetstream::Context, bucket: &str, keys: &str, since: SystemTime) -> Result<Entries> {
+    let (mut left, mut messages) = follow(js, bucket, keys, Some(since)).await?;
+    let mut entries = Entries::default();
+    while left > 0 {
+        let msg = messages.next().await.context("the entries ended early")??;
+        left = msg.info().map_err(|e| anyhow!(e))?.pending;
+        entries.take_message(bucket, &msg);
+    }
+    Ok(entries)
 }
 
 /// Follow the last entry of every key of `bucket` that `keys` matches, then their changes: how many entries there are,
 /// and what delivers them. Not an ordered consumer: one recreates itself after a reconnect by deleting the one before,
-/// which would take the right to delete any consumer of the bucket, an ant's too.
-async fn follow(js: &jetstream::Context, bucket: &str, keys: &str) -> Result<(u64, consumer::push::Messages)> {
+/// which would take the right to delete any consumer of the bucket, an ant's too. With `since`, only the entries put
+/// from then on, for a reader that ends soon.
+async fn follow(
+    js: &jetstream::Context,
+    bucket: &str,
+    keys: &str,
+    since: Option<SystemTime>,
+) -> Result<(u64, consumer::push::Messages)> {
     let config = consumer::push::Config {
         // Creating a named consumer names its filter in the subject too, which the credentials pin.
         name: Some(format!("cards-{}", Uuid::new_v4().simple())),
         deliver_subject: js.client().new_inbox(),
         filter_subject: subject::kv(bucket, keys),
-        deliver_policy: consumer::DeliverPolicy::LastPerSubject,
+        deliver_policy: since.map_or(consumer::DeliverPolicy::LastPerSubject, |since| {
+            consumer::DeliverPolicy::ByStartTime { start_time: since.into() }
+        }),
         replay_policy: consumer::ReplayPolicy::Instant,
         ack_policy: consumer::AckPolicy::None,
         flow_control: true,
         idle_heartbeat: HEARTBEAT,
-        inactive_threshold: Duration::from_secs(30),
+        inactive_threshold: if since.is_some() { GONE } else { UNHEARD },
         memory_storage: true,
         num_replicas: 1,
         ..Default::default()
@@ -233,7 +266,7 @@ async fn follow(js: &jetstream::Context, bucket: &str, keys: &str) -> Result<(u6
 
 #[cfg(test)]
 mod tests {
-    use ants_proto::{THREADS_BUCKET, done_key, summary_key, thread_spend_key, title_key};
+    use ants_proto::{done_key, summary_key, thread_spend_key, title_key};
 
     use super::*;
     use crate::test_support::live::user;

@@ -100,7 +100,7 @@ pub use grant::{
 };
 pub use humans::{HumanEntry, Humans, writes_human_entries};
 pub use identity::{
-    AntIdentity, Arrived, Avatar, Cell, ClonedFrom, FACE_WIDTH, Frame, Grid, HEAD_COLUMNS, HEAD_ROWS, HUE_NAMES,
+    AntIdentity, Arrived, Avatar, Cell, ClonedFrom, FACE_WIDTH, Frame, Grid, HEAD_COLUMNS, HEAD_ROWS, HUE_NAMES, Heard,
     MAX_ARRIVALS, Mood, Motion, MovedMark, Moving, Palette, Pixel, Rgb, SeedSource, Side, Stage, Theme, hue_named,
 };
 pub use ids::{BuiltinAnt, ChannelId, JsDomain, Machine, Reaction, Role, RunId, ThreadId, TipId, TrailName, UserId};

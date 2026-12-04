@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use ants_proto::{COLONY_BUCKET, JsDomain, STREAM, THREADS_BUCKET, UserId, subject};
 use anyhow::{Context as _, Result};
-use async_nats::jetstream::consumer::{self, PullConsumer, pull};
+use async_nats::jetstream::consumer::{self, DeliverPolicy, PullConsumer, pull};
 use async_nats::jetstream::context::ConsumerInfoErrorKind;
 use async_nats::jetstream::stream::ConsumerErrorKind;
 use async_nats::jetstream::{self, ErrorCode, kv, stream};
 
+use super::Place;
 use crate::hub;
 use crate::records::direct_kv::DirectKv;
 
@@ -157,7 +158,7 @@ pub fn chan_config(ant: &UserId, ack_wait: Duration, max_deliver: i64, max_ack_p
     pull::Config {
         durable_name: Some(ants_proto::chan_consumer(ant)),
         filter_subject: subject::ALL_CHANNELS.to_owned(),
-        deliver_policy: consumer::DeliverPolicy::New,
+        deliver_policy: DeliverPolicy::New,
         ..inbox_config(ant, ack_wait, max_deliver, max_ack_pending)
     }
 }
@@ -171,53 +172,68 @@ pub async fn inbox_consumer(
     max_deliver: i64,
     max_ack_pending: i64,
 ) -> Result<super::Pull> {
-    consumer_pull(stream, inbox_config(ant, ack_wait, max_deliver, max_ack_pending)).await
+    consumer_pull(stream, inbox_config(ant, ack_wait, max_deliver, max_ack_pending), None).await
 }
 
-/// Messages from the durable consumer of every channel post for `ant` ([`chan_config`]), which is created if missing
-/// and updated if its settings changed.
+/// Messages from the durable consumer of every channel post for `ant` ([`chan_config`]), which is created if missing,
+/// starting at `place` when it was lost, and updated if its settings changed.
 pub async fn chan_consumer(
     stream: &stream::Stream<()>,
     ant: &UserId,
     ack_wait: Duration,
     max_deliver: i64,
     max_ack_pending: i64,
+    place: Option<Place>,
 ) -> Result<super::Pull> {
-    consumer_pull(stream, chan_config(ant, ack_wait, max_deliver, max_ack_pending)).await
+    consumer_pull(stream, chan_config(ant, ack_wait, max_deliver, max_ack_pending), place).await
 }
 
-/// Messages from the durable consumer `config` names, created if missing and updated if its settings changed.
-async fn consumer_pull(stream: &stream::Stream<()>, config: pull::Config) -> Result<super::Pull> {
+/// Messages from the durable consumer `config` names, created if missing, at `place` when it was lost, and updated if
+/// its settings changed.
+async fn consumer_pull(stream: &stream::Stream<()>, config: pull::Config, place: Option<Place>) -> Result<super::Pull> {
     let name = config.durable_name.clone().unwrap_or_default();
-    let consumer = match durable(stream, config).await {
+    let consumer = match durable_at(stream, config, place.as_ref()).await {
         Ok(consumer) => consumer,
         Err(e) => return Err(creating(e, &name, stream).await),
     };
-    Ok(super::pull(stream.clone(), consumer).await?)
+    Ok(super::pull(stream.clone(), consumer).await?.keeping(place))
 }
 
-/// The durable consumer `config` names, created if missing and updated if its settings changed. One created again after
-/// the hub lost it ([`super::Pull`]) keeps its start, which no update can change.
+/// The durable consumer `config` names, created if missing and updated if its settings changed.
 pub async fn durable<I>(
     stream: &stream::Stream<I>,
     config: pull::Config,
 ) -> Result<PullConsumer, stream::ConsumerError> {
-    let refused = match stream.create_consumer(config.clone()).await {
-        Ok(consumer) => return Ok(consumer),
-        Err(e) => e,
-    };
-    let refuses =
-        matches!(refused.kind(), ConsumerErrorKind::JetStream(e) if e.error_code() == ErrorCode::CONSUMER_CREATE);
-    let name =
-        config.durable_name.as_ref().filter(|_| refuses && config.deliver_policy == consumer::DeliverPolicy::New);
-    let Some(name) = name else { return Err(refused) };
-    match stream.consumer_info(name).await {
-        Ok(info) if info.config.deliver_policy != config.deliver_policy => {
-            let deliver_policy = info.config.deliver_policy;
-            stream.create_consumer(pull::Config { deliver_policy, ..config }).await
+    durable_at(stream, config, None).await
+}
+
+/// [`durable`], created at `place` when it is missing but was there before: one starting with new messages would miss
+/// those stored since it was lost. One there keeps its start, which no update can change.
+pub(crate) async fn durable_at<I>(
+    stream: &stream::Stream<I>,
+    mut config: pull::Config,
+    place: Option<&Place>,
+) -> Result<PullConsumer, stream::ConsumerError> {
+    if let Some(name) = config.durable_name.as_ref().filter(|_| config.deliver_policy == DeliverPolicy::New) {
+        match stream.consumer_info(name).await {
+            Ok(info) => config.deliver_policy = info.config.deliver_policy,
+            Err(e) if e.kind() == ConsumerInfoErrorKind::NotFound => {
+                if let Some(place) = place
+                    && let Some(start_time) = place.read().await
+                {
+                    tracing::warn!(consumer = name, from = %start_time, "the hub lost the consumer; creating it again");
+                    let start_time = std::time::SystemTime::from(start_time).into();
+                    config.deliver_policy = DeliverPolicy::ByStartTime { start_time };
+                }
+            }
+            Err(e) => return Err(stream::ConsumerError::with_source(ConsumerErrorKind::Other, e)),
         }
-        _ => Err(refused),
     }
+    let consumer = stream.create_consumer(config).await?;
+    if let Some(place) = place {
+        place.begin(consumer.cached_info()).await;
+    }
+    Ok(consumer)
 }
 
 /// The error of creating the consumer `name` on the `ANTS` stream; when the stream is at its consumer limit, naming
@@ -242,7 +258,8 @@ async fn creating<I>(e: stream::ConsumerError, name: &str, stream: &stream::Stre
 /// Delete the durable consumers that keep for `ant` what reaches it while no daemon serves it, but its inbox's: its
 /// channel posts' ([`ants_proto::chan_consumer`]) and the done states' ([`ants_proto::done_reader`]), as its
 /// retirement stops it, so neither piles up for an ant that may never be served again. Serving it again creates them
-/// anew, starting with what is stored from then on.
+/// anew, starting with what is stored from then on, their [`Place`] forgotten first
+/// ([`forget_heard`](crate::profile::identity::forget_heard)).
 pub async fn forget_retired(js: &jetstream::Context, ant: &UserId) -> Result<()> {
     let threads = subject::kv_stream(THREADS_BUCKET);
     let mut failed = Vec::new();

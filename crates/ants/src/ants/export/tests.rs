@@ -140,7 +140,9 @@ async fn an_ant_moves_to_another_bus_with_its_identity_and_memories() {
         prompts: 42,
         ..AntIdentity::new(p("dev-a"), "cd".repeat(16), born)
     };
-    assert!(kv.create("dev-a", serde_json::to_vec(&identity).unwrap()).await.unwrap());
+    let heard = Heard { posts: Some(born), dones: Some(born) };
+    let here = AntIdentity { heard, ..identity.clone() };
+    assert!(kv.create("dev-a", serde_json::to_vec(&here).unwrap()).await.unwrap());
     let (m1, host_creds) = ("m1".parse().unwrap(), server.dir().join("host-m1.creds"));
     crate::auth::issue_host(&server.dir().join("auth"), &m1, None, &host_creds).unwrap();
     let host = async_nats::ConnectOptions::with_credentials_file(&host_creds)
@@ -175,7 +177,7 @@ async fn an_ant_moves_to_another_bus_with_its_identity_and_memories() {
     let mark = record.unwrap().moved.expect("--move marks the ant moved");
     assert_eq!(mark.by, alice);
     let exported: Export = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    assert_eq!((exported.ants_ant, &exported.identity), (VERSION, &identity), "unmarked");
+    assert_eq!((exported.ants_ant, &exported.identity), (VERSION, &identity), "unmarked, and without this bus's times");
     let settings = Settings {
         whoami: Some("Lead".to_owned()),
         harness: Some("claude".to_owned()),
@@ -276,7 +278,7 @@ async fn an_ant_moves_to_another_bus_with_its_identity_and_memories() {
     assert!(err.contains("no admin role"), "{err}");
 
     // Unseal clears the mark of a moved ant, and only that.
-    let moved = AntIdentity { moved: Some(mark), ..identity.clone() };
+    let moved = AntIdentity { moved: Some(mark), ..here };
     let (_, last) = read(&kv, &p("dev-a")).await.unwrap();
     assert!(kv.update("dev-a", serde_json::to_vec(&moved).unwrap(), last).await.unwrap());
     unseal(&nats, &p("dev-a")).await.unwrap();

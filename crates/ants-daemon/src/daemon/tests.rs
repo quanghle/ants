@@ -42,6 +42,7 @@ mod delivery;
 mod escalations;
 mod handling;
 mod holds;
+mod lost;
 mod outbox;
 #[cfg(unix)]
 mod own_turns;
@@ -128,7 +129,7 @@ impl Bus {
         js.create_key_value(crate::hub::webhooks_config()).await.unwrap();
         // Before any post: a new channel consumer starts at the posts stored from then on.
         let posts = bus::open_stream(&js, &dev).await.unwrap();
-        bus::chan_consumer(&posts, &dev, ACK_WAIT, MAX_DELIVER, 4).await.unwrap();
+        bus::chan_consumer(&posts, &dev, ACK_WAIT, MAX_DELIVER, 4, None).await.unwrap();
         let threads = Threads::new(js.clone(), dev.clone(), bus::ensure_sessions(&js, js_domain, &dev).await.unwrap());
         let colony = crate::mcp::jetstream_colony(js.clone());
         let bus = Self {
@@ -283,7 +284,7 @@ impl Bus {
 
     async fn serve_timed(&self, pool: &Pool, ctrl_c: &Arc<Semaphore>, progress_every: Duration, ack_wait: Duration) {
         let stream = self.js.get_stream_no_info(ants_proto::STREAM).await.unwrap();
-        let window = Window::new(stream, self.dev.clone(), ack_wait, IN_HAND);
+        let window = Window::new(stream, self.dev.clone(), ack_wait, IN_HAND).keeping(self.identity.as_ref());
         let open = async || window.open(true).await;
         let messages = Box::pin(pause::pausable(self.pause.subscribe(), None, open));
         let channels = Channels::watch(self.channels.clone()).await.unwrap();

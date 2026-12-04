@@ -9,10 +9,12 @@ mod buckets;
 mod connect;
 mod live;
 pub mod outage;
+mod place;
 mod publish;
 mod pull;
 pub mod relayed;
 
+pub(crate) use buckets::durable_at;
 pub use buckets::{
     chan_config, chan_consumer, durable, ensure_attempts, ensure_chains, ensure_channels, ensure_colony, ensure_links,
     ensure_owners, ensure_sessions, ensure_stream, forget_retired, inbox_config, inbox_consumer, init_own_buckets,
@@ -23,6 +25,7 @@ pub use connect::{
     connect_retrying_with, connect_watched, connect_with, jetstream, reach_jetstream, unanswered, worth_retrying,
 };
 pub use live::{CATCH_UP, LiveInbox, caught_up_inbox, live_inbox};
+pub use place::Place;
 pub(crate) use publish::{EXPECTED_LAST_SUBJECT, out_of_reach, warn_uncaptured};
 pub use publish::{
     Expected, Stored, explain, explain_full, explained, publish, publish_json, store, store_acked, store_expecting,

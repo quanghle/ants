@@ -1,5 +1,6 @@
 //! Tests of a pull consumer the hub lost: it is created again delivering what was stored while there was none and what
-//! was not settled, not what was; a hub out of reach has lost none, and one no longer pulled from stays gone.
+//! was not settled, not what was; a hub out of reach has lost none, and one no longer pulled from stays gone until it is
+//! opened again, at its place.
 
 use std::time::{Duration, SystemTime};
 
@@ -10,8 +11,9 @@ use async_nats::jetstream::{self, message, stream};
 use futures::StreamExt as _;
 
 use super::taken::Taken;
-use super::{CONFIRM, Pull};
+use super::{CONFIRM, Place, Pull};
 use crate::bus::{self, chan_consumer, double_ack, inbox_consumer, open_stream, publish_json};
+use crate::profile::identity::Identity;
 
 const ACK_WAIT: Duration = Duration::from_secs(60);
 
@@ -100,12 +102,12 @@ async fn a_lost_channel_consumer_is_created_again() {
         publish_json(&js, post.subject(), &post, None).await.unwrap();
     };
     send("history").await;
-    let pull = chan_consumer(&stream, &dev, ACK_WAIT, 5, 4).await.unwrap();
+    let pull = chan_consumer(&stream, &dev, ACK_WAIT, 5, 4, None).await.unwrap();
     let name = ants_proto::chan_consumer(&dev);
     let pull = lose(&js, &name, pull, send).await;
     pull.settings().set_in_hand(&stream, 7).await.unwrap();
     drop(pull);
-    let mut pull = chan_consumer(&stream, &dev, ACK_WAIT, 5, 4).await.unwrap();
+    let mut pull = chan_consumer(&stream, &dev, ACK_WAIT, 5, 4, None).await.unwrap();
     let config = info(&stream, &name).await.unwrap().config;
     assert_eq!(config.max_ack_pending, 4);
     assert!(matches!(config.deliver_policy, DeliverPolicy::ByStartTime { .. }), "{config:?}");
@@ -113,12 +115,74 @@ async fn a_lost_channel_consumer_is_created_again() {
     assert_eq!(next(&mut pull).await.0, "later");
 }
 
+/// Its place, written at times, is that of the oldest message not settled; one of a stream created anew since starts with
+/// the first message there. Opening one there already asks for nothing the server refuses.
+#[tokio::test]
+async fn a_channel_consumer_lost_while_nothing_pulls_from_it_starts_at_its_place() {
+    let Some(server) = NatsServer::start() else { return };
+    let (js, stream, dev) = connect(&server).await;
+    crate::hub::create_identities(&js).await.unwrap();
+    let identity = Identity::new(&js, None, &dev).await.unwrap();
+    identity.ensure().await.unwrap();
+    let place = || Some(Place::posts(identity.clone()).written_every(Duration::from_millis(50)));
+    let stands = async || identity.read().await.unwrap().unwrap().heard.posts;
+    let send = async |text: &str| {
+        let post = ChannelPost::new("general".parse().unwrap(), human(), text);
+        publish_json(&js, post.subject(), &post, None).await.unwrap();
+    };
+    let name = ants_proto::chan_consumer(&dev);
+    let open = async || chan_consumer(&stream, &dev, ACK_WAIT, 5, 4, place()).await.unwrap();
+    send("history").await;
+    let mut pull = open().await;
+    let begun = stands().await;
+    assert!(begun.is_some());
+    for text in ["first", "held", "later"] {
+        send(text).await;
+        let (taken, message) = next(&mut pull).await;
+        assert_eq!(taken, text);
+        if text != "held" {
+            double_ack(&js.client(), &message).await.unwrap();
+        }
+    }
+    tokio::select! {
+        _ = pull.next() => unreachable!("nothing was sent"),
+        () = eventually("the place written", async || stands().await > begun) => {}
+    }
+    drop(pull);
+    js.delete_consumer_from_stream(&name, STREAM).await.unwrap();
+    send("gap").await;
+    let mut pull = open().await;
+    for text in ["held", "later", "gap"] {
+        let (taken, message) = next(&mut pull).await;
+        assert_eq!(taken, text);
+        double_ack(&js.client(), &message).await.unwrap();
+    }
+    drop(pull);
+
+    let mut asked = js.client().subscribe("$JS.EVENT.ADVISORY.API").await.unwrap();
+    drop(open().await);
+    let mut seen = 0;
+    while let Ok(Some(asked)) = tokio::time::timeout(Duration::from_millis(500), asked.next()).await {
+        let advisory: serde_json::Value = serde_json::from_slice(&asked.payload).unwrap();
+        let response = advisory["response"].as_str().unwrap();
+        assert!(!response.contains("\"error\""), "{advisory}");
+        seen += 1;
+    }
+    assert!(seen > 0, "the consumer's creation, at least");
+
+    js.delete_stream(STREAM).await.unwrap();
+    js.create_stream(crate::hub::stream_config()).await.unwrap();
+    send("anew").await;
+    assert_eq!(next(&mut open().await).await.0, "anew");
+}
+
 #[tokio::test]
 async fn a_hub_out_of_reach_has_lost_no_consumer() {
     let store = |dir: &std::path::Path| format!("jetstream {{ store_dir: {:?} }}\n", dir.join("js"));
     let Some(mut server) = NatsServer::spawn_on(free_port(), store) else { return };
     let (js, stream, dev) = connect(&server).await;
-    let mut pull = inbox_consumer(&stream, &dev, ACK_WAIT, 5, 4).await.unwrap();
+    // Short, as the message may go to a pull request made while the hub was gone, whose reply subject nobody hears.
+    let mut pull = inbox_consumer(&stream, &dev, Duration::from_secs(5), 5, 4).await.unwrap();
     let name = ants_proto::inbox_consumer(&dev);
     let created = info(&stream, &name).await.unwrap().created;
     server.stop();

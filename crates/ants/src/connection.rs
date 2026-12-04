@@ -182,6 +182,12 @@ async fn create_missing(js: &async_nats::jetstream::Context, rights: &humans::Ri
     created
 }
 
+/// The number of the connection of `client`, counting those that came back: what a consumer delivered over another may
+/// not be all there was.
+pub fn number(client: &async_nats::Client) -> u64 {
+    client.statistics().connects.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

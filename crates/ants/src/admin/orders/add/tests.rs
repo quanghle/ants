@@ -4,6 +4,8 @@
 use std::time::Duration;
 
 use ants_daemon::admin::ConfigFile;
+use ants_daemon::bus::Place;
+use ants_daemon::profile::identity::Identity;
 use ants_proto::{AdminOp, OrderState, Permissions, Role, STREAM, THREADS_BUCKET, chan_consumer, done_reader};
 use serde_json::{Value, json};
 
@@ -48,6 +50,7 @@ async fn an_add_order_adds_an_ant_the_signer_signs_on_it_and_a_retire_order_revo
     h_js.create_stream(ants_daemon::hub::threads_config()).await.unwrap();
     h_js.create_key_value(ants_daemon::hub::machines_config()).await.unwrap();
     h_js.create_key_value(ants_daemon::hub::devices_config()).await.unwrap();
+    ants_daemon::hub::create_identities(&h_js).await.unwrap();
     let admin_creds = server.dir().join("alice-admin.creds");
     let admin = Registered { label: Some("laptop"), admin: true, ..Registered::default() };
     let threads = format!("KV_{THREADS_BUCKET}");
@@ -99,8 +102,14 @@ async fn an_add_order_adds_an_ant_the_signer_signs_on_it_and_a_retire_order_revo
     let (_, worker) =
         ants_daemon::bus::connect(&server.url, Some(&creds), None, &dev_b, "test").await.expect("dev-b connects");
     let stream = ants_daemon::bus::open_stream(&worker, &dev_b).await.unwrap();
-    drop(ants_daemon::bus::chan_consumer(&stream, &dev_b, WAIT, 5, 1).await.unwrap());
-    drop(ants_daemon::provider::events::done::consumer(&worker, &dev_b).await.unwrap());
+    let identity = Identity::new(&worker, None, &dev_b).await.unwrap();
+    identity.ensure().await.unwrap().expect("the bucket is there");
+    let place = Some(Place::posts(identity.clone()));
+    drop(ants_daemon::bus::chan_consumer(&stream, &dev_b, WAIT, 5, 1, place).await.unwrap());
+    let place = Some(Place::dones(identity.clone()));
+    drop(ants_daemon::provider::events::done::consumer(&worker, &dev_b, place).await.unwrap());
+    let heard = identity.read().await.unwrap().unwrap().heard;
+    assert!(heard.posts.is_some() && heard.dones.is_some(), "{heard:?}");
     let channel_stream = js.get_stream_no_info(STREAM).await.unwrap();
     let done_stream = js.get_stream_no_info(threads).await.unwrap();
     channel_stream.consumer_info(chan_consumer(&dev_b)).await.unwrap();
@@ -120,6 +129,8 @@ async fn an_add_order_adds_an_ant_the_signer_signs_on_it_and_a_retire_order_revo
     assert_eq!((&result["stopped"], &result["revoked"]), (&json!(true), &json!([finding.key])));
     assert!(channel_stream.consumer_info(chan_consumer(&dev_b)).await.is_err(), "offline ant's channel consumer");
     assert!(done_stream.consumer_info(done_reader(&dev_b)).await.is_err(), "offline ant's done consumer");
+    let record = Identity::new(&h_js, None, &dev_b).await.unwrap().read().await.unwrap().unwrap();
+    assert_eq!(record.heard, ants_proto::Heard::default(), "served again, it hears nothing from before");
     assert!(!creds.exists(), "its credentials go");
     assert!(revoke::revoked(&team).unwrap().iter().any(|r| r.key == finding.key));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "its table goes, with the comment above it");
