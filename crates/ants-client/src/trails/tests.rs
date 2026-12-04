@@ -324,7 +324,7 @@ fn a_thread_s_runs_are_read_with_their_phases_steps_and_queued_calls_one_with_no
     assert_eq!(runs, [("old", "lead", Some(RunEnd::Done)), ("review", "lead", None), ("fix-ci", "dev-a", None)]);
     let run = &on.runs[1];
     assert_eq!((run.phases.join(" "), &run.phase), ("plan check".to_owned(), &check));
-    assert_eq!(run.queued, [check.clone()]);
+    assert_eq!(run.queued, std::slice::from_ref(&check));
     let steps: Vec<_> = on.steps.iter().map(|s| (&s.run, s.stage, &s.phase)).collect();
     assert_eq!(steps, [(&done.run, StepStage::Dropped, &None), (&review.run, StepStage::Started, &check)]);
 }

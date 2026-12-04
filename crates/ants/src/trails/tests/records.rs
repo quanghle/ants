@@ -186,28 +186,16 @@ fn a_run_failed_on_a_limit_shows_which() {
     assert!(text.contains(&format!("\nstate: failed: {error}\n")), "{text}");
 }
 
-#[tokio::test]
-async fn humans_list_and_show_the_runs_conductors_keep() {
-    let Some(server) = Server::start() else { return };
-    let alice = p("alice");
-    let js = human(&server, &alice).await;
-    let (dev_a, dev_b) = (p("dev-a"), p("dev-b"));
-    let ((_a, a_js), (_b, b_js)) = (server.connect(&dev_a).await, server.connect(&dev_b).await);
-    let now = Utc::now();
-    let waiting = record(&dev_a, Some("deploy"), RunState::Waiting, now - TimeDelta::minutes(5));
-    let mut done = record(&dev_b, None, RunState::Done { result: json!("shipped") }, now - TimeDelta::hours(1));
-    done.ended_at = Some(now - TimeDelta::minutes(30));
-    put(&a_js, &waiting.key(), &waiting).await;
-    put(&a_js, &trail_runs_index_key(&dev_a), &TrailRunIndex { runs: vec![waiting.run.clone()] }).await;
-    let step = ThreadId::generate();
-    let session = TrailSession {
+/// The session of a run waiting since a minute before `now` on `human` to answer its step on `step`, a call queued.
+fn waiting_on(human: &ants_proto::UserId, step: &ThreadId, now: chrono::DateTime<Utc>) -> TrailSession {
+    TrailSession {
         session: "opaque".to_owned(),
         pending: vec![PendingCall {
             phase: None,
             call: 2,
             function: TrailFunction::Human,
             args: json!({"questions": "Ship it?"}),
-            to: alice.clone(),
+            to: human.clone(),
             thread: step.clone(),
             message: Uuid::now_v7(),
             sent_at: now - TimeDelta::minutes(1),
@@ -223,7 +211,24 @@ async fn humans_list_and_show_the_runs_conductors_keep() {
             args: json!({"prompt": "announce"}),
         }],
         anew: Vec::new(),
-    };
+    }
+}
+
+#[tokio::test]
+async fn humans_list_and_show_the_runs_conductors_keep() {
+    let Some(server) = Server::start() else { return };
+    let alice = p("alice");
+    let js = human(&server, &alice).await;
+    let (dev_a, dev_b) = (p("dev-a"), p("dev-b"));
+    let ((_a, a_js), (_b, b_js)) = (server.connect(&dev_a).await, server.connect(&dev_b).await);
+    let now = Utc::now();
+    let waiting = record(&dev_a, Some("deploy"), RunState::Waiting, now - TimeDelta::minutes(5));
+    let mut done = record(&dev_b, None, RunState::Done { result: json!("shipped") }, now - TimeDelta::hours(1));
+    done.ended_at = Some(now - TimeDelta::minutes(30));
+    put(&a_js, &waiting.key(), &waiting).await;
+    put(&a_js, &trail_runs_index_key(&dev_a), &TrailRunIndex { runs: vec![waiting.run.clone()] }).await;
+    let step = ThreadId::generate();
+    let session = waiting_on(&alice, &step, now);
     put(&a_js, &trail_session_key(&dev_a, &waiting.run), &session).await;
     let built = JournalEntry {
         call: 0,
