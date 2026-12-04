@@ -287,6 +287,19 @@ pub(crate) fn runs(pid: i32, start: u64) -> bool {
     }
 }
 
+/// The whole command line of process `pid`, empty where it is not read.
+pub(crate) fn command_line(pid: i32) -> String {
+    #[cfg(unix)]
+    {
+        unix::os::command(pid, &mut Vec::new())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        String::new()
+    }
+}
+
 /// Whether process `pid` ended: it is gone, or a zombie its parent has not reaped yet, as dash leaves a background
 /// job until it next waits for a command.
 #[cfg(all(test, unix))]
