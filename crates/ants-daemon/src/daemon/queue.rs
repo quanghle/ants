@@ -184,13 +184,8 @@ impl Inbox<'_> {
         let mut progress = self.progress();
         let shutdown = stop();
         let finishing = self.finish_buried();
-        let evicting = async {
-            loop {
-                evict.tick().await;
-                self.pool.check_idle().await;
-            }
-        };
-        tokio::pin!(shutdown, finishing, evicting);
+        tokio::pin!(shutdown, finishing);
+        let mut evicting: Waiting<'_> = Fuse::terminated();
         let mut waits = Waits::new();
         let mut asks = self.queue_asks().await;
         let mut answering = FuturesUnordered::new();
@@ -209,6 +204,12 @@ impl Inbox<'_> {
                 () = &mut shutdown => break,
                 () = &mut finishing => {}
                 () = channels.changed() => {}
+                // Each tick also has the loop look again at what no event tells, such as a pause from the start.
+                _ = evict.tick() => {
+                    if evicting.is_terminated() {
+                        evicting = self.pool.check_idle().boxed().fuse();
+                    }
+                }
                 () = &mut evicting => {}
                 _ = progress.tick() => ack_progress(&threads, self.holds.junk.messages()).await,
                 () = sleep_until(retry_deadline), if retry_deadline.is_some() => {
