@@ -41,7 +41,8 @@ impl Permissions {
     /// human's admin orders and approval decisions, the uplink also gets one literal subject of it
     /// (`ants.inbox.dev-a.dev-a`, `ants.admin.alice.alice`, `ants.approvals.alice.alice`): nats-server lets the hub
     /// stream's interest cross the uplink, once the hub took an update of the bus's account, only when it finds such a
-    /// subject, and the pattern allows it anyway.
+    /// subject, and the pattern allows it anyway. Likewise one subject without `*` for acks and one for flow control:
+    /// the machine's acks would stop reaching the hub then.
     ///
     /// The uplink also carries enrollment requests from the machine ([`subject::ALL_ENROLL_REQUESTS`]) and their
     /// answers to it ([`subject::ALL_ENROLL_REPLIES`]), for an ant new to the machine: never other machines' requests,
@@ -102,6 +103,12 @@ impl Permissions {
                 }
             }
         }
+        // As above, for what the bus's account imports from the store account, `$JS.ACK.>` and `$JS.FC.>`: of subjects no
+        // user takes along on leaving the uplink, the host's acks and the flow control of the bucket all users watch.
+        let acks = leaf.publish.iter().rfind(|s| s.starts_with("$JS.ACK."));
+        let flow = leaf.publish.iter().find(|s| s.starts_with("$JS.FC."));
+        let found: Vec<_> = acks.into_iter().chain(flow).map(|s| s.replace('*', "_")).collect();
+        leaf.publish.extend(found);
         leaf
     }
 

@@ -7,7 +7,7 @@ use ants_client::sending::bar::{self, Draft};
 use ants_proto::{ChannelId, ChannelNotify, Machine, Reaction, ThreadId, UserId};
 use chrono::TimeDelta;
 
-use crate::admin::orders::{add, clone};
+use crate::admin::orders::{add, clone, moves};
 use crate::channel::Manage;
 use crate::cmd::assistant::AssistantCommand;
 use crate::cmd::board::BoardCommand;
@@ -125,6 +125,12 @@ pub const COMMANDS: &[Row] = &[
         "clone",
         "ANT NEW [FLAGS]",
         "clone the ant as NEW by admin order, with the flags of ants ant clone",
+        Needs::Nothing,
+    ),
+    row(
+        "move",
+        "ANT MACHINE [FLAGS]",
+        "move the ant to another machine by admin order, with the flags of ants ant move",
         Needs::Nothing,
     ),
     row("retire", "ANT", "retire the ant by admin order, its home kept", Needs::Nothing),
@@ -254,6 +260,7 @@ pub enum Slash {
     Save(Option<String>),
     Add(AddAnt),
     Clone(CloneAnt),
+    Move(moves::Order),
     /// Retire the ant by admin order.
     Retire(UserId),
     /// Create, change or delete the channel, as `ants channel` does.
@@ -420,6 +427,7 @@ fn slash(text: &str) -> Result<Slash, String> {
                 wait: args.wait,
             }))
         }
+        "move" => move_order(args).map(Slash::Move).map_err(|why| why.unwrap_or_else(usage)),
         "retire" => {
             let ant = text()?;
             ant.strip_prefix('@').unwrap_or(&ant).parse().map(Slash::Retire).map_err(|e| format!("{e}"))
@@ -484,6 +492,18 @@ fn dead(args: &str) -> Result<Dead, Option<String>> {
 fn flags<T: clap::Args>(command: &'static str, args: &str) -> Result<T, Option<String>> {
     let command = clap::Command::new(command).no_binary_name(true).disable_help_flag(true);
     read_words(T::augment_args(command), args, T::from_arg_matches)
+}
+
+/// The order `/move`'s `args` ask for, read as `ants ant move` reads its own, the second word, unless a flag, being the
+/// machine `--to` names; or why not: None for its usage.
+fn move_order(args: &str) -> Result<moves::Order, Option<String>> {
+    let args: moves::Args = match first_word(args) {
+        (ant, to) if !to.is_empty() && !ant.starts_with('-') && !to.starts_with('-') => {
+            flags("/move", &format!("{ant} --to {to}"))
+        }
+        _ => flags("/move", args),
+    }?;
+    args.order().map_err(|e| Some(format!("{e:#}")))
 }
 
 /// The flags of `/schedules`, as `ants schedule list` takes them.
@@ -699,6 +719,30 @@ pub(super) mod tests {
         assert!(!unknown.contains('\n'), "one line: {unknown}");
         assert!(parse("/add dev-c --on m1 --help").unwrap_err().starts_with("unexpected argument '--help'"));
         assert!(parse("/clone dev-a 'dev c'").unwrap_err().starts_with("invalid value 'dev c' for '<NEW>'"));
+    }
+
+    #[test]
+    fn move_takes_the_machine_as_a_word_and_the_flags_of_ants_ant_move() {
+        let ok = |text: &str| match parse(text) {
+            Ok(Command::Slash(Slash::Move(order))) => order,
+            other => panic!("{text}: {other:?}"),
+        };
+        let order = ok("/move @dev-a m2");
+        assert_eq!((&order.ant, order.to.as_str(), order.wait), (&user("dev-a"), "m2", Duration::from_mins(40)));
+        assert!(order.machine.is_none() && order.settings.is_empty() && !order.check && !order.ignore_missing);
+        assert_eq!(ok("/MOVE dev-a  --to m2"), order, "as on the command line");
+        let order = ok("/move dev-a m2 --machine m1 --model 'o4 mini' --check --ignore-missing --wait 1h");
+        assert_eq!(Value::Object(order.settings), json!({ "model": "o4 mini" }));
+        assert_eq!((order.machine, order.wait), (Some("m1".parse().unwrap()), Duration::from_hours(1)));
+        assert!(order.check && order.ignore_missing);
+
+        assert_eq!(parse("/move").unwrap_err(), "usage: /move ANT MACHINE [FLAGS]");
+        assert_eq!(
+            parse("/move dev-a").unwrap_err(),
+            "the following required arguments were not provided: --to <MACHINE>"
+        );
+        assert_eq!(parse("/move dev-a m2 m3").unwrap_err(), "unexpected argument 'm3' found");
+        assert!(parse("/move dev-a m2 --colour red").unwrap_err().starts_with("unexpected argument '--colour' found"));
     }
 
     #[test]

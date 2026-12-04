@@ -1,0 +1,28 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "workdir": "/src",
+  "home": "/home/.ants/dev-a",
+  "missing": [
+    {
+      "path": "/keys/id",
+      "named_by": "env.SSH_KEY"
+    }
+  ],
+  "left": [
+    {
+      "path": "/w/t1",
+      "branch": "ants/dev-a/t1",
+      "uncommitted": true,
+      "unpushed": 2
+    }
+  ],
+  "busy": "a prompt on thread t1",
+  "size": 1234,
+  "key": "UABC",
+  "notes": [
+    "the uplink was left as it is"
+  ]
+}

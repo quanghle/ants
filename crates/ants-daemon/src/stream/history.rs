@@ -48,6 +48,8 @@ pub enum Rebuild {
     Moved,
     /// The ant is a clone of another, whose session of the thread could not be forked ([`crate::clone`]).
     Cloned,
+    /// The ant moved to another machine since the thread's earlier session, which stayed behind.
+    Arrived,
     /// The thread's earlier session worked in the directory given, where the thread no longer works (`crate::pool`).
     Relocated(PathBuf),
 }
@@ -102,6 +104,11 @@ pub(crate) async fn seed(why: &Rebuild, history: Option<History>, budget: usize)
         }
         Rebuild::Cloned => (
             "This ant is a clone of another, whose session of this thread could not be forked, so this one starts over",
+            budget,
+        ),
+        Rebuild::Arrived => (
+            "This ant moved to another machine since, leaving the earlier session of this thread and any worktree it \
+             had behind, so this one starts over",
             budget,
         ),
     };

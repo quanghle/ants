@@ -373,6 +373,7 @@ async fn a_read_is_answered_from_the_config_only_while_fresh() {
         js_domain: None,
         leaf: None,
         hold: Default::default(),
+        moves: Default::default(),
     };
     let order = |ant: &str| {
         AdminOrder::new(

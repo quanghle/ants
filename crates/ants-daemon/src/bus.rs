@@ -85,14 +85,11 @@ pub fn hub_out_of_reach(e: &anyhow::Error) -> bool {
     e.chain().any(<dyn std::error::Error>::is::<OutOfReach>)
 }
 
-/// Whether the hub's JetStream, in the domain of `js`, answers a request every user's credentials allow
-/// ([`reach_jetstream`]); false behind a leaf node whose uplink is down. A connection whose reply inboxes name no
-/// user cannot ask that, and is taken to be in reach.
+/// Whether the hub's JetStream, in the domain of `js`, answers a request the credentials of every user and host allow
+/// ([`reach_jetstream`]); false behind a leaf node whose uplink is down. A connection whose reply inboxes name neither
+/// cannot ask that, and is taken to be in reach.
 pub async fn in_reach(js: &jetstream::Context) -> bool {
-    let inbox = js.client().new_inbox();
-    let named =
-        inbox.strip_prefix("_INBOX.").and_then(|rest| rest.split('.').next()?.parse::<ants_proto::UserId>().ok());
-    named.is_none() || uncaptured(js).await
+    publish::own_consumer(&js.client().new_inbox()).is_none() || uncaptured(js).await
 }
 
 /// The most bytes a message, headers included, may have on the connection of `client` (the server's `max_payload`).

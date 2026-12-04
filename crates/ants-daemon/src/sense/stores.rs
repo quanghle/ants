@@ -268,6 +268,25 @@ impl SenseStores {
         }
     }
 
+    /// Append what is pending of the data of `ant` to its log and close them, served no more, its files then at rest.
+    pub async fn close(&self, ant: &UserId) -> Result<(), StoreError> {
+        let Ok(of) = self.of(ant) else { return Ok(()) };
+        if Home::new(&of.home).has_pending_writes() {
+            let items = self.items(ant).await?;
+            items.sync().await?;
+            if items.pending().await? > 0 {
+                return Err(StoreError::Unavailable(format!("changes of {ant} wait to be appended to its log")));
+            }
+        }
+        self.state().ants.remove(ant);
+        let items = of.items.lock().await.take();
+        // The last use of them closes their cache.
+        while items.as_ref().is_some_and(|items| Arc::strong_count(items) > 1) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
     /// Whether the home's id of `ant` is settled against its identity record, `items` still being the ones served.
     fn is_settled(&self, ant: &UserId, items: &Arc<tokio::sync::Mutex<Option<Opened>>>) -> bool {
         let state = self.state();

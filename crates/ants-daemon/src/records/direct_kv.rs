@@ -188,15 +188,23 @@ impl DirectKv {
         marker: &[u8],
     ) -> Result<(Lookup, u64, Option<SystemTime>, bool)> {
         let key = key.as_ref();
-        let msg = match self.last(key).await {
+        let unanswered = |got: &Result<StreamMessage, DirectGetError>| {
+            let kind = got.as_ref().err().map(DirectGetError::kind);
+            matches!(kind, Some(DirectGetErrorKind::ErrorResponse(StatusCode::NO_RESPONDERS, _)))
+        };
+        let mut got = self.last(key).await;
+        // No stream answers: a missing bucket, unless no JetStream of the hub answers at all, as behind a leaf node
+        // whose uplink is down. That may have come up since: a stream that is there answers then.
+        if unanswered(&got) {
+            if !crate::bus::in_reach(&self.js).await {
+                return Err(anyhow!(crate::bus::OutOfReach)).with_context(|| format!("reading {key}"));
+            }
+            got = self.last(key).await;
+        }
+        let msg = match got {
             Ok(msg) => msg,
             Err(e) if e.kind() == DirectGetErrorKind::NotFound => return Ok((Lookup::NoValue, 0, None, false)),
-            // No stream answers: a missing bucket, unless no JetStream of the hub answers at all, as behind a leaf
-            // node whose uplink is down.
             Err(e) if matches!(e.kind(), DirectGetErrorKind::ErrorResponse(StatusCode::NO_RESPONDERS, _)) => {
-                if !crate::bus::in_reach(&self.js).await {
-                    return Err(anyhow!(crate::bus::OutOfReach)).with_context(|| format!("reading {key}"));
-                }
                 return Ok((Lookup::NoBucket, 0, None, false));
             }
             // Through a leaf node with its uplink up, the hub drops a direct get no stream answers, so a missing bucket

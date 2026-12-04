@@ -15,6 +15,7 @@
 //! `pause` pauses or resumes the ant there; [`restart`] has the daemon serving the ant restart its harnesses;
 //! `memories` reads the ant's memories, only while online; `add` adds an ant to the config, its credentials signed
 //! by `ants signer` on the order, and `retire` removes one, its credentials revoked so; `clone` adds a copy of one;
+//! [`moves`] moves one to or from another machine, after the order's message was acked;
 //! [`trail`] stops or resumes a trail run the ant conducts.
 
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ use std::time::Duration;
 
 use ants_proto::{
     AdminOp, AdminOrder, AdminOutcome, DEVICES_BUCKET, IDENTITIES_BUCKET, JsDomain, MACHINES_BUCKET, Machine,
-    OrderState, STREAM, TrailAction, UserId, Uuid, admin_consumer, admin_outcome_key, revoked_device_key, subject,
+    OrderState, STREAM, TrailAction, UserId, admin_consumer, admin_outcome_key, revoked_device_key, subject,
 };
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
@@ -48,6 +49,7 @@ mod hand;
 pub mod held;
 pub mod mcp;
 pub(crate) mod memories;
+pub mod moves;
 pub use memories::files_under;
 pub(crate) use memories::{Env as MemoriesEnv, harness as harness_memories};
 mod pause;
@@ -108,6 +110,8 @@ pub struct Orders {
     pub leaf: Option<LeafNode>,
     /// The humans' consent to their assistants' orders ([`held`]).
     pub hold: held::Hold,
+    /// The moves of ants the machine takes part in.
+    pub moves: moves::Kept,
 }
 
 /// A machine's leaf node, as an add or retire order needs it: the uplink credentials sign the order's enrollment
@@ -179,7 +183,7 @@ impl Eq for ConfigFile {}
 
 /// Take the orders to the machine's ants and record their outcomes, for as long as the connection `js` lasts:
 /// `take` again, after a pause, whenever it stops. `js_domain` is the domain `js` was made for.
-/// Meanwhile decide the orders held for a human's consent (`held::keep`).
+/// Meanwhile decide the orders held for a human's consent (`held::keep`) and carry out the moves of ants (`moves::keep`).
 pub async fn serve(js: jetstream::Context, js_domain: Option<JsDomain>, orders: Orders) {
     let taking = async {
         let mut delay = RETRY_FIRST;
@@ -197,7 +201,7 @@ pub async fn serve(js: jetstream::Context, js_domain: Option<JsDomain>, orders: 
             }
         }
     };
-    tokio::join!(taking, held::keep(&js, js_domain.as_ref(), &orders));
+    tokio::join!(taking, held::keep(&js, js_domain.as_ref(), &orders), moves::keep(&js, js_domain.as_ref(), &orders));
 }
 
 /// Take the orders through the machine's consumer, created if missing, until its messages stop, and decide each
@@ -311,6 +315,18 @@ fn ants_of(subject: &str, payload: &[u8]) -> Vec<String> {
 /// time.
 fn changes_ants(op: &AdminOp) -> bool {
     matches!(op, AdminOp::Add { .. } | AdminOp::Retire | AdminOp::Clone { .. })
+}
+
+/// Whether `op` changes the ant it is to, or what it does, rather than reading something.
+fn changes(op: &AdminOp) -> bool {
+    !matches!(
+        op,
+        AdminOp::ReadMemories { .. }
+            | AdminOp::ExportProvider { .. }
+            | AdminOp::ReadSettings
+            | AdminOp::ReadSchedules
+            | AdminOp::ReadMcp
+    )
 }
 
 /// An order's turn to be decided, one order at a time, whether taken or held ([`held::Hold::deciding`]), but for what
@@ -464,7 +480,7 @@ fn read(subject: &str, payload: &[u8], msg_id: Option<&str>, machine: &Machine) 
         Ok(order) => Taken::Order { order: Box::new(order), machine: to, ant },
         Err(e) => {
             let named = serde_json::from_slice::<Value>(payload).ok().and_then(|v| v["id"].as_str()?.parse().ok());
-            match named.or_else(|| msg_id?.parse::<Uuid>().ok()) {
+            match named.or_else(|| AdminOrder::id_of_message(msg_id?)) {
                 Some(id) => {
                     Taken::Unreadable(Box::new(AdminOutcome::unreadable(id, to, ant, format!("unreadable order: {e}"))))
                 }
@@ -480,6 +496,8 @@ struct Stores {
     devices: DirectKv,
     /// The ants' shared settings, which settings orders change ([`set`]).
     identities: DirectKv,
+    /// Where the machine's moves stand ([`moves`]).
+    machines: DirectKv,
 }
 
 impl Stores {
@@ -487,6 +505,7 @@ impl Stores {
         Ok(Self {
             devices: DirectKv::new(js, js_domain, DEVICES_BUCKET).await?,
             identities: DirectKv::new(js, js_domain, IDENTITIES_BUCKET).await?,
+            machines: DirectKv::new(js, js_domain, MACHINES_BUCKET).await?,
         })
     }
 
@@ -532,6 +551,7 @@ async fn decide(
     match (order.verify(subject, accounts, |_| revoked, stored_at), signer) {
         (Err(e), _) => Ok(refused(&e.to_string())),
         (Ok(_), Some(signer)) if order.on_behalf_of.is_some() => held::hold(machines, orders, order, &signer).await,
+        (Ok(_), _) if matches!(order.op, AdminOp::Move { .. }) => moves::take(machines, orders, order).await,
         (Ok(_), _) => apply(js, stores, orders, turn, order, stored_at).await,
     }
 }
@@ -547,6 +567,11 @@ async fn apply(
     order: &AdminOrder,
     stored_at: DateTime<Utc>,
 ) -> Result<AdminOutcome> {
+    if changes(&order.op)
+        && let Some(id) = moves::moving_on(&stores.machines, orders, &order.ant).await?
+    {
+        return Ok(refused(order, &format!("{} is moving to another machine on order {id}", order.ant)));
+    }
     Ok(match &order.op {
         AdminOp::Set { changes } => set::apply(stores.shared(orders), orders, order, changes).await?,
         AdminOp::Pause => pause::apply(orders, order, true),
@@ -559,6 +584,7 @@ async fn apply(
         AdminOp::Clone { new, settings } => {
             Box::pin(clone::apply(js, stores.shared(orders), orders, turn, order, new, settings)).await
         }
+        AdminOp::Move { .. } => refused(order, "a move is carried out on an admin's own order"),
         AdminOp::ReadMemories { identity } => memories::apply(orders, order, identity.as_deref(), stored_at).await,
         AdminOp::ExportProvider { identity } => export::export(js, orders, order, identity, stored_at).await,
         AdminOp::ImportProvider { identity, payload } => export::import(js, orders, order, identity, payload).await,
@@ -589,6 +615,8 @@ fn refused(order: &AdminOrder, reason: &str) -> AdminOutcome {
 
 #[cfg(test)]
 mod tests {
+    use ants_proto::Uuid;
+
     use super::*;
 
     fn m(s: &str) -> Machine {
@@ -613,8 +641,11 @@ mod tests {
         let garbled = serde_json::to_vec(&serde_json::json!({ "id": id, "op": "nonsense" })).unwrap();
         let Taken::Unreadable(outcome) = read("ants.admin.m1.dev-a", &garbled, None, &m("m1")) else { panic!() };
         assert_eq!((outcome.key(), outcome.state), (format!("m1.dev-a.{id}"), OrderState::Refused));
-        let by_header = read("ants.admin.m1.dev-a", b"{", Some(&id.to_string()), &m("m1"));
-        assert_eq!(by_header.key(), format!("m1.dev-a.{id}"));
+        for subject in ["ants.admin.m1.dev-a", "ants.admin.m3.dev-a"] {
+            let copy = AdminOrder { id, machine: m("m3"), ant: "dev-a".parse().unwrap(), ..order.clone() };
+            let by_header = read("ants.admin.m1.dev-a", b"{", Some(&copy.message_id(subject)), &m("m1"));
+            assert_eq!(by_header.key(), format!("m1.dev-a.{id}"), "sent on {subject}");
+        }
         assert!(matches!(read("ants.admin.m1.dev-a", b"{", None, &m("m1")), Taken::Unnamed(_)));
     }
 }

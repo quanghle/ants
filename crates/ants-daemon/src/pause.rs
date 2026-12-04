@@ -22,26 +22,31 @@ const REOPEN_DELAY: Duration = Duration::from_secs(5);
 /// Whether an ant is paused, and since when and by whom; a clone shares it, so the running ant sees it change. Equal to
 /// any other, so that a pause or resume alone does not restart the ant.
 #[derive(Debug, Clone)]
-pub struct Pause(Arc<watch::Sender<Option<Paused>>>);
+pub struct Pause {
+    shown: Arc<watch::Sender<Option<Paused>>>,
+    /// While the ant is held ([`Pause::hold`]), the pause it goes back to.
+    held: Arc<Mutex<Option<Option<Paused>>>>,
+}
 
 impl Pause {
     /// Paused from now, by no admin known, or not paused.
     pub fn new(paused: bool) -> Self {
-        Self(Arc::new(watch::Sender::new(paused.then(|| Paused { since: Utc::now(), by: None }))))
+        let paused = paused.then(|| Paused { since: Utc::now(), by: None });
+        Self { shown: Arc::new(watch::Sender::new(paused)), held: Arc::default() }
     }
 
     pub fn get(&self) -> Option<Paused> {
-        self.0.borrow().clone()
+        self.shown.borrow().clone()
     }
 
     pub fn subscribe(&self) -> watch::Receiver<Option<Paused>> {
-        self.0.subscribe()
+        self.shown.subscribe()
     }
 
     /// Credit `by`, the admin whose order paused the ant, when paused and no one is credited yet.
     pub fn credit(&self, by: Option<UserId>) {
         let Some(by) = by else { return };
-        self.0.send_if_modified(|paused| match paused {
+        self.shown.send_if_modified(|paused| match paused {
             Some(paused) if paused.by.is_none() => {
                 paused.by = Some(by);
                 true
@@ -54,19 +59,48 @@ impl Pause {
     /// and by whom it started.
     pub fn replace(&self, listed: &Self) {
         let listed = listed.get();
-        self.0.send_if_modified(|paused| {
+        let replace = |paused: &mut Option<Paused>| {
             if paused.is_some() == listed.is_some() {
                 return false;
             }
             *paused = listed;
             true
+        };
+        match self.held.locked().as_mut() {
+            Some(paused) => _ = replace(paused),
+            None => _ = self.shown.send_if_modified(replace),
+        }
+    }
+
+    /// Pause the ant for `by` until the guard drops, whatever its config lists meanwhile: then it is paused, or not, as
+    /// its config has it.
+    #[must_use]
+    pub fn hold(&self, by: &UserId) -> Hold {
+        self.held.locked().get_or_insert_with(|| self.get());
+        self.shown.send_if_modified(|paused| {
+            let held = paused.is_none();
+            paused.get_or_insert_with(|| Paused { since: Utc::now(), by: Some(by.clone()) });
+            held
         });
+        Hold(self.clone())
     }
 
     /// Keep when and by whom `serving`, the config the ant was served with, was paused, when this one is paused too.
     pub fn carry(&self, serving: &Self) {
-        if let (Some(_), Some(serving)) = (self.get(), serving.get()) {
-            self.0.send_replace(Some(serving));
+        let serving = serving.held.locked().clone().unwrap_or_else(|| serving.get());
+        if self.get().is_some() && serving.is_some() {
+            self.shown.send_replace(serving);
+        }
+    }
+}
+
+/// An ant paused whatever its config lists ([`Pause::hold`]).
+pub struct Hold(Pause);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Some(listed) = self.0.held.locked().take() {
+            self.0.shown.send_replace(listed);
         }
     }
 }

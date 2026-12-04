@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(doc)]
 use crate::IDENTITIES_BUCKET;
-use crate::{Error, SenseId, UserId};
+use crate::{Error, Machine, SenseId, UserId, Uuid};
 
 mod avatar;
 mod motion;
@@ -44,13 +44,17 @@ pub struct AntIdentity {
     /// The prompts the ant completed since its birth.
     #[serde(default)]
     pub prompts: u64,
-    /// Set when the ant was moved to another bus, by whom and when; no daemon serves it while set: the daemon serving it
+    /// Set when the ant was moved to another bus, or while it moves to another machine, by whom and when; no daemon serves it while set: the daemon serving it
     /// drains it as on a stop and leaves the colony, and a daemon starting it waits for the mark to go.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved: Option<MovedMark>,
     /// The ant this one was cloned from, when it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloned_from: Option<ClonedFrom>,
+    /// The machines the ant moved to on this bus, the latest last, each added in place of the `moved` mark of its move:
+    /// the last [`MAX_ARRIVALS`], as a machine it left may hear of its move only after later ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arrived: Vec<Arrived>,
     /// The ant's sense identity, once a daemon serving it with built-in sense named it: the avatar's seed unless
     /// `avatar` sets one, so the ant keeps its face across records of that identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,11 +83,40 @@ impl Heard {
     }
 }
 
-/// When and by whom an ant was moved off its bus ([`AntIdentity::moved`]).
+/// When and by whom an ant was moved off its bus, or off its machine ([`AntIdentity::moved`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MovedMark {
     pub at: DateTime<Utc>,
     pub by: UserId,
+    /// The move to another machine of this bus under way, the ant leaving no bus. The machine moved to replaces the
+    /// mark with [`AntIdentity::arrived`] by compare-and-set, unless the machine it leaves took it back first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<Moving>,
+}
+
+impl MovedMark {
+    /// Where the ant went: a machine's name, or `another bus`.
+    pub fn to(&self) -> &str {
+        self.moving.as_ref().map_or("another bus", |moving| moving.to.as_str())
+    }
+}
+
+/// The move order an ant is moving on ([`MovedMark::moving`]) and the machine it moves to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moving {
+    pub to: Machine,
+    pub order: Uuid,
+}
+
+/// How many of an ant's moves its record keeps ([`AntIdentity::arrived`]).
+pub const MAX_ARRIVALS: usize = 16;
+
+/// The machine that adopted a moved ant ([`AntIdentity::arrived`]), on which order and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Arrived {
+    pub machine: Machine,
+    pub order: Uuid,
+    pub at: DateTime<Utc>,
 }
 
 /// The ant a clone was made from ([`AntIdentity::cloned_from`]): its name and id then, and when.
@@ -106,6 +139,7 @@ impl AntIdentity {
             prompts: 0,
             moved: None,
             cloned_from: None,
+            arrived: Vec::new(),
             sense: None,
             heard: Heard::default(),
         }
@@ -122,6 +156,23 @@ impl AntIdentity {
             return Ok(());
         }
         Err(Error::ForeignUser { kind: "identity record", user: self.ant.clone(), at: format!("key {key}") })
+    }
+
+    /// Whether the ant is moving to another machine on move order `order`, neither adopted there nor taken back.
+    pub fn moving_on(&self, order: Uuid) -> bool {
+        self.moved.as_ref().and_then(|mark| mark.moving.as_ref()).is_some_and(|moving| moving.order == order)
+    }
+
+    /// Whether the machine move order `order` names adopted the ant.
+    pub fn arrived_on(&self, order: Uuid) -> bool {
+        self.arrived.iter().any(|arrived| arrived.order == order)
+    }
+
+    /// The machine move order `order` moves or moved the ant to: none when the ant is neither moving on it nor arrived.
+    pub fn target_of(&self, order: Uuid) -> Option<&Machine> {
+        let moving = self.moved.as_ref().and_then(|mark| mark.moving.as_ref()).filter(|moving| moving.order == order);
+        let arrived = || self.arrived.iter().find(|arrived| arrived.order == order).map(|arrived| &arrived.machine);
+        moving.map(|moving| &moving.to).or_else(arrived)
     }
 
     /// The avatar's seed: the one a human set, else the sense id, else the record's id.

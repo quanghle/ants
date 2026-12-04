@@ -36,7 +36,9 @@ pub const ENROLL_REPEAT: Duration = Duration::from_secs(5);
 /// A machine's daemon carrying out an admin order to add or retire an ant on it ([`crate::AdminOp::Add`],
 /// [`crate::AdminOp::Retire`]) sends the request with the `order`, the user JWT of its host credentials as
 /// `enrollment` and their key's signature: `ants signer` takes it on the admin's word, with no human asked again,
-/// signing the new ant's key or revoking the retired ant's (`public_key`) and answering [`EnrollReply::Retired`].
+/// signing the new ant's key or revoking the retired ant's (`public_key`) and answering [`EnrollReply::Retired`]. On an
+/// order to move an ant ([`crate::AdminOp::Move`]), the daemon of the machine it moves to asks for its new key so, and
+/// that of the machine it left for its earlier one to be revoked.
 ///
 /// A machine without host credentials also asks for its own ([`EnrollRequest::host_creds`]), granted only with a
 /// human's approval of the ant ([`EnrollHost`]).
@@ -171,7 +173,9 @@ pub enum EnrollReply {
     /// The answer to a request carrying an order to retire `ant` ([`crate::AdminOp::Retire`]): the keys of the ant
     /// revoked, `public_key` and those issued before it, none when none was live, and why pushing the account to the
     /// hub failed, if it did. For a request through a leaf node ([`EnrollRequest::leaf`]), the renewed user JWT of
-    /// the leaf's uplink key without the ant's permissions, or why the uplink could not be renewed so.
+    /// the leaf's uplink key without the ant's permissions, or why the uplink could not be renewed so. Also the answer to
+    /// a machine `ant` left on an order to move it ([`crate::AdminOp::Move`]), or did not arrive on: the keys revoked
+    /// since the order had its new one signed.
     Retired {
         ant: UserId,
         public_key: String,

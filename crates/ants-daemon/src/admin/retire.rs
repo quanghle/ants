@@ -112,7 +112,7 @@ pub(super) async fn apply(
 /// Have the leaf node `leaf` use `shrunk`, the uplink credentials of `uplink` the signer renewed without `ant` from
 /// `asked`, after checking them, or say why it did not renew them: what came of it, said in the order's outcome; empty
 /// when they did not carry the ant.
-async fn shrink(
+pub(super) async fn shrink(
     leaf: &LeafNode,
     uplink: &Uplink,
     accounts: &[String],
@@ -195,7 +195,7 @@ fn unlist(path: &Path, host_creds: &Path, ant: &UserId) -> Result<Unlisted> {
 
 /// `text` without the comments of an add or clone order ([`super::add::is_mark`]) left above no table, as of the table cut
 /// below one, and the blank lines that left at its end.
-fn without_mark(text: &str) -> String {
+pub(super) fn without_mark(text: &str) -> String {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut out = String::with_capacity(text.len());
     let mut cut = false;
@@ -215,7 +215,7 @@ fn without_mark(text: &str) -> String {
 }
 
 /// The key of `ant`'s credentials at `creds`.
-fn key_of(creds: &Path, ant: &UserId) -> Result<String> {
+pub(super) fn key_of(creds: &Path, ant: &UserId) -> Result<String> {
     let text = std::fs::read_to_string(creds).with_context(|| format!("reading credentials {}", creds.display()))?;
     let finding = Finding::from_creds(&text).with_context(|| format!("credentials {}", creds.display()))?;
     if finding.name != ant.as_str() {
@@ -244,7 +244,7 @@ async fn stopped(js: &jetstream::Context, orders: &Orders, ant: &UserId, wait: D
 }
 
 /// Delete the credentials file `path`, and the seeds it keeps in the OS credential store.
-fn forget(path: &Path) -> Result<()> {
+pub(super) fn forget(path: &Path) -> Result<()> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),

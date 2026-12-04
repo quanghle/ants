@@ -455,7 +455,7 @@ impl Inbox<'_> {
                 self.marks.answered.forget(request).await;
             }
             Err(e) if noted.is_ok() => {
-                tracing::warn!(thread = %request.thread_id, error = %e, "acking; the redelivery is acked unanswered");
+                tracing::warn!(thread = %request.thread_id, error = format!("{e:#}"), "acking; the redelivery is acked unanswered");
             }
             Err(e) => return Err(e),
         }

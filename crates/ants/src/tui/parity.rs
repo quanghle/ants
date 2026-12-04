@@ -35,7 +35,7 @@ enum Chat {
 const SERVICE: &str = "a service, run on its own";
 const CREDENTIALS: &str = "the credentials files and keys of the machine running it";
 const MACHINE: &str = "sets up or checks the machine running it";
-const MOVING: &str = "moves an ant between machines: files, config file and provider data of the machine running it";
+const MOVING: &str = "moves an ant to another bus: files, config file and provider data of the machine running it";
 const SEND: &str = "the command bar: `@user TEXT` starts a thread, a text alone replies on the open one";
 const POST: &str = "the command bar: `#channel TEXT` posts to a channel";
 
@@ -50,6 +50,8 @@ const CLI: &[(&str, Chat)] = &[
     ("ant orders", Shown("the ant view's settings pane, listing the latest admin orders to the ant")),
     ("ant add", Slash("add")),
     ("ant clone", Slash("clone")),
+    ("ant move", Slash("move")),
+    ("ant moves", Shown("the ant view's now column, which tells the ant's move in progress")),
     ("ant retire", Slash("retire")),
     ("ant set", Press(View::Settings, Key::Enter, "change")),
     ("ant avatar", Shown("the ant view's avatar head; its seed and colour change from the command line")),

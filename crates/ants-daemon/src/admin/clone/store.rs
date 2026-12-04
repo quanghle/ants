@@ -116,13 +116,13 @@ pub(super) fn record_summary(record: &AntIdentity) -> Value {
 /// The session of the thread of `copy` for the clone: forked with `launch` in `cwd` if its harness can, else marked to
 /// start over.
 async fn session(launch: Option<&harness::Launch>, copy: &ThreadCopy, cwd: PathBuf) -> Stored {
-    let restart = Stored { cloned: true, cwd: cwd.clone(), ..copy.stored.clone() };
+    let restart = Stored { cloned: true, cwd, arrived: None, ..copy.stored.clone() };
     let Some(launch) = launch else { return restart };
     if launch.harness_name() != copy.stored.harness {
         return restart;
     }
-    match harness::fork(&launch.clone().in_dir(cwd.clone()), &copy.stored.session).await {
-        Ok(Some(session)) => Stored { session, harness: copy.stored.harness.clone(), cwd, cloned: false },
+    match harness::fork(&launch.clone().in_dir(restart.cwd.clone()), &copy.stored.session).await {
+        Ok(Some(session)) => Stored { session, cloned: false, ..restart },
         Ok(None) => restart,
         Err(e) => {
             tracing::warn!(thread = %copy.thread, error = format!("{e:#}"), "forking a session for a clone");

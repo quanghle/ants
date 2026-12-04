@@ -32,6 +32,7 @@ fn orders(machine: &str) -> Orders {
         js_domain: None,
         leaf: None,
         hold: Default::default(),
+        moves: crate::admin::moves::Kept::default(),
     }
 }
 

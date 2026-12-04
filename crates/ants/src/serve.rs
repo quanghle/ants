@@ -9,6 +9,7 @@ use ants_daemon::admin::restart::Restarts;
 use ants_daemon::admin::{ConfigFile, LeafNode};
 use ants_daemon::config::HostSettings;
 use ants_daemon::host::Host;
+use ants_daemon::leaving::Marker;
 use ants_daemon::profile::shared::{Shared, Via};
 use ants_daemon::provider::Providers;
 use ants_daemon::schedule::Schedule;
@@ -172,9 +173,10 @@ pub enum Idle {
 /// an error only when none is left. On SIGHUP, once the config file changed and settled, or at once after an admin
 /// order edited it (`triggers`), `reload` lists the ants and schedules again and the daemon serves those
 /// ([`reconcile`], [`Schedules::reconcile`]); an empty list leaves no ants running once they drain, which ends serving
-/// unless `idle` is [`Idle::Wait`], and a list it cannot read is reported and what runs stays as it is. Health and
-/// metrics are served on `served.metrics`, if given, until the daemon stops; a reload does not move them. Once
-/// `replaced` the ants stop as on SIGTERM, finishing their prompts in flight, and the schedules at once.
+/// unless `idle` is [`Idle::Wait`] or an ant moved to another machine, and a list it cannot read is reported and what
+/// runs stays as it is. Health and metrics are served on `served.metrics`, if given, until the daemon stops; a reload
+/// does not move them. Once `replaced` the ants stop as on SIGTERM, finishing their prompts in flight, and the schedules
+/// at once.
 pub async fn run(
     served: Served,
     reload: impl Fn() -> Result<Served>,
@@ -200,9 +202,9 @@ pub async fn run(
     tokio::pin!(shutdown, replaced);
     let (mut stopping, mut served, mut errors, mut ended) = (false, 0, Vec::new(), Ended::Stopped);
     let mut idle_told = false;
-    while !tasks.is_empty() || (idle == Idle::Wait && !stopping) {
+    while !tasks.is_empty() || ((idle == Idle::Wait || restarts.any_left()) && !stopping) {
         if tasks.is_empty() && !std::mem::replace(&mut idle_told, true) {
-            tracing::info!("no ants left to serve; serving the machine's nats-server and admin orders until stopped");
+            tracing::info!("no ants left to serve; going on for the machine's admin orders until stopped");
         }
         idle_told &= tasks.is_empty();
         tokio::select! {
@@ -261,10 +263,12 @@ pub async fn run(
 /// Serve the sense data of every ant of `configs` using sense among `providers` before any of them starts, so an event
 /// of one ant about another, such as a clone's about its source, finds the other's data however their starts
 /// interleave: an ant sense is not serving then is one whose data this process keeps not at all, and its events are
-/// acked unread.
+/// acked unread. Those of an ant leaving this machine stay closed ([`Marker`]).
 fn serve_sense(providers: &Providers, configs: &[Config]) {
     for config in configs {
-        if let Some(sense) = providers.sense_of(&config.provider) {
+        if let Some(sense) = providers.sense_of(&config.provider)
+            && !Marker::new(&config.storage.home).exists()
+        {
             sense.serve(&config.ant, &config.storage.home, config.connection.creds.clone());
         }
     }

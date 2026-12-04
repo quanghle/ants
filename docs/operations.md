@@ -111,6 +111,18 @@ Options: `--ants PATH`, `--nats-server PATH`, `--nats-conf FILE` (default `~/.co
 - **Host connection:** once the daemon's host connection (or, with `--ant`, sense's link of its own) stops with an error, such as credentials the server refuses, it logs a warning and is tried again after 1 s, the wait doubling up to 5 min, and at once on a reload; meanwhile the colony entries of the ants using sense say why ([sense.md](sense.md#items-and-cache)).
 - **Logs & linger:** `ants daemon` writes its log lines to stderr from a thread of its own, so a slow log (a terminal, a pipe read late) holds back no other work until 1024 lines wait; at an exit or a panic it waits up to 1 s for those still waiting. On macOS, `ants.logrotate` copy-truncates logs > 10 MiB hourly (keeping `.1`..`.5.gz`). On Linux, enable `loginctl enable-linger $USER` (`[boot] systemd=true` in `/etc/wsl.conf` on WSL 2). Remove units with `launchctl bootout gui/$(id -u)/<label>` or `systemctl --user disable --now <unit>`.
 
+### Moving ants to another machine
+
+To take load off a machine, or before retiring it, move its ants to others of the same bus, one at a time, with a human device's admin credentials and `ants signer` running:
+
+```sh
+ants ant move dev-a --to worker-2 --check   # what moves, what stays behind, what is missing there
+ants ant move dev-a --to worker-2           # waits for both machines; dev-a has to be idle within 2 minutes
+ants ant moves                              # the moves in progress and what holds them up
+```
+
+Before the other machine takes the ant, a failed move leaves it where it was. After that the move goes on by itself, across restarts of either daemon. Work in the ant's worktrees stays on the old machine, for 7 days where it is only there ([config.md](config.md#moving-an-ant-to-another-machine)). `ants doctor` warns of a move stuck for 10 minutes. A daemon whose last ant moved away runs on until stopped, but does not start again with no ants in its config file: keep one there, such as the messenger, for moves to that machine.
+
 ### Managed nats-server
 
 With a [`[nats_server]`](config.md#managed-nats-server) table in its config file, `ants daemon` (serving the whole file, not `--ant`) runs the machine's `nats-server` itself instead of the `ants.nats` / `ants-nats` service. Exactly one owner runs a configuration: `ants setup --managed-nats` and `scripts/install-units.sh --managed-nats` install the daemon unit alone, and both refuse while an `ants.nats` / `ants-nats` unit is installed for it, printing the commands that remove it (`launchctl bootout gui/$(id -u)/ants.nats && rm …`, `systemctl --user disable --now ants-nats.service && rm …`). Supported on macOS and Linux (WSL included); on Windows `ants daemon` refuses to start with the table (`[nats_server] is supported on macOS and Linux only`).

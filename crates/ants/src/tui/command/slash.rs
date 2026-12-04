@@ -112,6 +112,7 @@ impl Model {
             Slash::Save(to) => run(Job::Save(Box::new(self.marked()?), to.map(|to| attach::expand(&to)))),
             Slash::Add(add) => run(Job::Add(add)),
             Slash::Clone(clone) => run(Job::Clone(clone)),
+            Slash::Move(order) => run(Job::Move(order)),
             Slash::Retire(ant) => run(Job::Retire { ant }),
             Slash::Channel { channel, manage } => run(Job::ManageChannel { channel, manage }),
             Slash::Assistant(AssistantCommand::Disable(args)) if !args.retire => {

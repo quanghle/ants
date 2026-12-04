@@ -36,7 +36,7 @@ pub const RECHECK: Duration = Duration::from_secs(60);
 pub const MAX_HELD: usize = 64;
 
 /// Why an order an assistant may not send is refused.
-pub const NOT_FOR_ASSISTANT: &str = "an assistant's order may not add, retire or clone an ant";
+pub const NOT_FOR_ASSISTANT: &str = "an assistant's order may not add, retire, clone or move an ant";
 
 /// What deciding the held orders shares with taking new ones.
 #[derive(Debug, Clone)]

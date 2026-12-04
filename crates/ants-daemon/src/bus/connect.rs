@@ -249,8 +249,16 @@ pub async fn reach_jetstream(
     js: &jetstream::Context,
     user: &UserId,
 ) -> std::result::Result<(), async_nats::jetstream::context::ConsumerInfoError> {
+    reach_through(js, ants_proto::inbox_consumer(user)).await
+}
+
+/// [`reach_jetstream`], asking for the info of `consumer`.
+pub(super) async fn reach_through(
+    js: &jetstream::Context,
+    consumer: String,
+) -> std::result::Result<(), async_nats::jetstream::context::ConsumerInfoError> {
     let stream = js.get_stream_no_info(STREAM).await.expect("naming a stream makes no request");
-    match stream.consumer_info(ants_proto::inbox_consumer(user)).await {
+    match stream.consumer_info(consumer).await {
         Ok(_) => Ok(()),
         Err(e)
             if matches!(

@@ -47,7 +47,8 @@ pub(super) async fn ask(
         .transpose()?;
     let client = js.client();
     let mut replies = relayed::subscribe(&client, subject::enroll_reply(ant)).await?;
-    let mut request = EnrollRequest::new(ant.clone(), public_key, order.machine.as_str());
+    let (host, _) = ants_proto::verified_jwt(&jwt).context("the host credentials")?;
+    let mut request = EnrollRequest::new(ant.clone(), public_key, host.name.trim_prefix("host-"));
     request.enrollment = jwt;
     request.order = Some(Box::new(order.clone()));
     let leaf_key = uplink.map(|(leaf, key)| {

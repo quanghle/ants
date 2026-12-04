@@ -190,15 +190,15 @@ pub fn answers(users: &Users, hub: &str) -> HashMap<String, usize> {
 
 /// A TCP proxy in front of the hub's leafnode port: [`Proxy::cut`] drops every connection through it and refuses new
 /// ones until [`Proxy::restore`].
-struct Proxy {
-    port: u16,
+pub struct Proxy {
+    pub port: u16,
     up: Arc<AtomicBool>,
     conns: Arc<Mutex<Vec<TcpStream>>>,
     cuts: AtomicU64,
 }
 
 impl Proxy {
-    fn start(target: u16) -> Self {
+    pub fn start(target: u16) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let up = Arc::new(AtomicBool::new(true));
@@ -219,7 +219,7 @@ impl Proxy {
         Self { port, up, conns, cuts: AtomicU64::new(0) }
     }
 
-    fn cut(&self) {
+    pub fn cut(&self) {
         self.up.store(false, Ordering::Relaxed);
         self.cuts.fetch_add(1, Ordering::Relaxed);
         for conn in self.conns.locked().drain(..) {
@@ -227,7 +227,7 @@ impl Proxy {
         }
     }
 
-    fn restore(&self) {
+    pub fn restore(&self) {
         self.up.store(true, Ordering::Relaxed);
     }
 }

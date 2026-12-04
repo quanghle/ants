@@ -220,6 +220,7 @@ pub async fn run_keeping(host: Host, ants: watch::Receiver<Vec<UserId>>, sense: 
         providers: host.providers.clone(),
         leaf: host.leaf.clone(),
         hold: admin::held::Hold::new(humans),
+        moves: admin::moves::Kept::default(),
     };
     let shared = host.config.as_ref().map(|c| c.shared.clone());
     let polled = ants.clone();

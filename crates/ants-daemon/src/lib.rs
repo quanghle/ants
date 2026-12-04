@@ -32,6 +32,7 @@ mod conditions;
 pub mod files;
 pub mod host;
 pub mod hub;
+pub mod leaving;
 pub mod pause;
 
 // Beyond one ant: escalations, tool requests escalated to humans, and channels.

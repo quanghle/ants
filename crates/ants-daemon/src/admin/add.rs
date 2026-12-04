@@ -31,7 +31,7 @@ use crate::records::direct_kv::{DirectKv, Lookup};
 use crate::secrets::creds;
 
 /// Settings an order does not give: what the daemon sets itself, or what an ant added from a template has.
-pub(super) const NOT_GIVEN: [&str; 4] = ["creds", "template", "added_by", "builtin"];
+const NOT_GIVEN: [&str; 4] = ["creds", "template", "added_by", "builtin"];
 
 pub(super) async fn apply(
     js: &jetstream::Context,
@@ -89,12 +89,7 @@ async fn add(
     if text.lines().any(|line| line.trim() == mark) {
         return Ok(Added::Already);
     }
-    if let Some(key) = NOT_GIVEN.iter().find(|key| settings.contains_key(**key)) {
-        bail!("the daemon sets {key} itself: an order does not give it");
-    }
-    if settings.get("name").is_some_and(|name| name.as_str() != Some(ant.as_str())) {
-        bail!("the settings name another ant than {ant}");
-    }
+    check_given(settings, ant)?;
     let loaded = config::load(path)?;
     if loaded.ants.iter().any(|a| a.name == *ant) {
         bail!("config {} lists {ant} already", path.display());
@@ -136,7 +131,7 @@ async fn add(
     }
     // Before listing the ant, so its first connection finds the uplink carrying it.
     let uplink = match renewal {
-        Some((leaf, machine, renewed)) => Some(renew(leaf, &machine, ant, renewed).await),
+        Some((leaf, machine, renewed)) => Some(renew(leaf, &machine, ant, renewed).await.unwrap_or_else(|e| e)),
         None => None,
     };
     if let Some((_, identities)) = assisting
@@ -155,6 +150,17 @@ async fn add(
         tracing::warn!(path = %seed_path.display(), error = %e, "removing the key of an added ant");
     }
     Ok(Added::Now { creds: creds_path, key: public_key, uplink })
+}
+
+/// Check that an order may give `settings` to `ant`.
+pub(super) fn check_given(settings: &Map<String, Value>, ant: &UserId) -> Result<()> {
+    if let Some(key) = NOT_GIVEN.iter().find(|key| settings.contains_key(**key)) {
+        bail!("the daemon sets {key} itself: an order does not give it");
+    }
+    if settings.get("name").is_some_and(|name| name.as_str() != Some(ant.as_str())) {
+        bail!("the settings name another ant than {ant}");
+    }
+    Ok(())
 }
 
 /// The machine's leaf node, if it runs one, with its uplink.
@@ -203,25 +209,25 @@ pub(super) async fn sign<'a>(
 }
 
 /// Have the leaf node `leaf` of `machine` use `renewed`, its uplink credentials renewed to carry `ant`: what came of
-/// it, said in the order's outcome. The ant is added all the same, reaching only the ants of the machine until the
-/// uplink carries it.
-pub(super) async fn renew(leaf: &LeafNode, machine: &Machine, ant: &UserId, renewed: String) -> String {
+/// it, or why it did not, said in the order's outcome. The ant is added all the same, reaching only the ants of the
+/// machine until the uplink carries it.
+pub(super) async fn renew(leaf: &LeafNode, machine: &Machine, ant: &UserId, renewed: String) -> Result<String, String> {
     let (renew, conf) = (leaf.renew, leaf.conf.clone());
     let renewed = tokio::task::spawn_blocking(move || renew(&conf, &renewed)).await.map_err(anyhow::Error::from);
     if matches!(renewed, Ok(Ok(Some(_)))) {
         crate::bus::pull_anew();
     }
     match renewed {
-        Ok(Ok(Some(said))) => format!("the uplink credentials of {machine} were renewed to carry {ant}: {said}"),
-        Ok(Ok(None)) => format!(
+        Ok(Ok(Some(said))) => Ok(format!("the uplink credentials of {machine} were renewed to carry {ant}: {said}")),
+        Ok(Ok(None)) => Err(format!(
             "the uplink credentials of {machine} changed meanwhile and were left as they are: until a human runs \
              `ants auth leaf {machine} --add-ant {ant}` where the account key is, {ant} reaches only the ants of this \
              machine"
-        ),
-        Ok(Err(e)) | Err(e) => format!(
+        )),
+        Ok(Err(e)) | Err(e) => Err(format!(
             "renewing the uplink credentials of {machine} to carry {ant} failed: {e:#}; until a human runs `ants auth \
              leaf {machine} --add-ant {ant}` where the account key is, {ant} reaches only the ants of this machine"
-        ),
+        )),
     }
 }
 
@@ -260,12 +266,15 @@ fn mark(order: &AdminOrder) -> String {
     format!("# added by {}'s order {}", order.admin, order.id)
 }
 
-/// Whether `line` is the comment above the table of an ant added by an order ([`mark`]), or cloned by one
-/// ([`super::clone`]).
+/// Whether `line` is the comment above the table of an ant added by an order ([`mark`]), or cloned or moved by one
+/// ([`super::clone`], [`super::moves`]).
 pub(super) fn is_mark(line: &str) -> bool {
     let line = line.trim_end();
     line.strip_prefix("# added by ")
-        .or_else(|| line.strip_prefix("# cloned from ").and_then(|rest| rest.split_once(" by ")).map(|(_, rest)| rest))
+        .or_else(|| {
+            let from = line.strip_prefix("# cloned from ").or_else(|| line.strip_prefix("# moved from "))?;
+            from.split_once(" by ").map(|(_, rest)| rest)
+        })
         .and_then(|rest| rest.rsplit_once("'s order "))
         .is_some_and(|(_, id)| id.parse::<ants_proto::Uuid>().is_ok())
 }
@@ -280,6 +289,11 @@ pub(super) fn key_for(creds: &Path, seed: &Path, ant: &UserId) -> Result<KeyPair
         }
         return Ok(creds::load(creds, crate::secrets::keystore::os())?.1);
     }
+    waiting_key(seed)
+}
+
+/// The key waiting at `seed`, else a new one, kept there.
+pub(super) fn waiting_key(seed: &Path) -> Result<KeyPair> {
     match std::fs::read_to_string(seed) {
         Ok(text) => KeyPair::from_seed(text.trim()).map_err(|e| anyhow!("the key in {}: {e}", seed.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

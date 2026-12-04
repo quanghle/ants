@@ -95,7 +95,7 @@ async fn a_clone_s_session_is_forked_else_starts_over_from_the_thread_history() 
     assert_eq!(log.locked().forked, [("s9".to_owned(), std::path::PathBuf::from("/w"))]);
 
     let store = SessionStore::memory();
-    let stored = Stored { session, harness: "test".to_owned(), cwd: "/".into(), cloned: true };
+    let stored = Stored { session, harness: "test".to_owned(), cwd: "/".into(), cloned: true, arrived: None };
     store.put(&thread(1), stored).await.unwrap();
     let pool = Pool::new(launch, store.clone(), 4, IDLE);
     let reply = pool.run(&thread(1), with_history("b")).await.unwrap().text;
@@ -106,6 +106,29 @@ async fn a_clone_s_session_is_forked_else_starts_over_from_the_thread_history() 
         store.get(&thread(1)).await.unwrap().map(|s| (s.session, s.cloned)),
         Some((SessionId::new("s1"), false))
     );
+}
+
+/// A session from before the ant moved to this machine is not loaded; those since are, as are all of an ant that
+/// never moved.
+#[tokio::test]
+async fn a_session_left_on_another_machine_starts_over_from_the_thread_history() {
+    let (launch, log, _) = fake::launch();
+    let store = SessionStore::memory();
+    let pool = Pool::new(launch.clone(), store.clone(), 4, IDLE);
+    pool.run(&thread(1), with_history("a")).await.unwrap();
+    pool.shutdown().await;
+
+    let order = Some(Uuid::now_v7());
+    let pool = Pool::new(launch.clone(), store.clone(), 4, IDLE).arrived_on(order);
+    let reply = pool.run(&thread(1), with_history("b")).await.unwrap().text;
+    assert!(reply.starts_with("s2: [ants] This ant moved to another machine since"), "{reply}");
+    assert!(reply.ends_with("HISTORY 65536\n\n[ants message]\nb"), "{reply}");
+    assert!(log.locked().loaded.is_empty());
+    pool.shutdown().await;
+
+    let pool = Pool::new(launch, store, 4, IDLE).arrived_on(order);
+    assert_eq!(pool.run(&thread(1), with_history("c")).await.unwrap().text, "s2: c");
+    assert_eq!(log.locked().loaded, ["s2"]);
 }
 
 #[tokio::test]

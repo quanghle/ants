@@ -7,6 +7,7 @@ mod config_file;
 mod credentials;
 mod humans;
 mod leaf_node;
+mod moves;
 mod server;
 mod services;
 mod summaries;

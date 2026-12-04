@@ -320,7 +320,7 @@ fn waited(order: Option<&Listed>, machine: &Machine) -> Option<String> {
             let human = order.on_behalf_of.as_ref().map_or_else(|| "a human".to_owned(), ToString::to_string);
             Some(format!("the read waits for the consent of {human}, held by the daemon of {machine}"))
         }
-        OrderState::Pending => Some(format!("the read waits for the daemon of {machine}")),
+        OrderState::Pending | OrderState::Underway => Some(format!("the read waits for the daemon of {machine}")),
     }
 }
 
@@ -330,7 +330,9 @@ async fn decided(js: &jetstream::Context, ant: &UserId, id: Uuid, wait: Duration
     let started = tokio::time::Instant::now();
     loop {
         let orders = orders::orders_of(js, ant).await?;
-        let pending = orders.iter().any(|o| o.id == id && matches!(o.state, OrderState::Pending | OrderState::Held));
+        let pending = orders
+            .iter()
+            .any(|o| o.id == id && matches!(o.state, OrderState::Pending | OrderState::Held | OrderState::Underway));
         if !pending || started.elapsed() >= wait {
             return Ok(orders);
         }

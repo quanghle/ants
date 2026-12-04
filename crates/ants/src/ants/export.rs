@@ -33,13 +33,14 @@ use ants_daemon::harness::Harness;
 use ants_daemon::records::direct_kv::{DirectKv, Lookup};
 use ants_daemon::secrets::keystore::{self, Store};
 use ants_proto::provider::EventKind;
-use ants_proto::{AntIdentity, Heard, IDENTITIES_BUCKET, MovedMark, SharedSettings, UserId};
+use ants_proto::{AntIdentity, Heard, IDENTITIES_BUCKET, MovedMark, Moving, SharedSettings, UserId, Uuid};
 use ants_sense::home::Home;
 use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Utc};
 use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
 
+use crate::admin::orders::moves;
 use crate::admin::settings::SharedRecord;
 use crate::ants::add::{self, AddArgs};
 use crate::serve::AntOptions;
@@ -306,8 +307,8 @@ pub async fn export(
         count(Kind::Harness)
     );
     if seal {
-        let mark = MovedMark { at: Utc::now(), by: nats.me.id.clone() };
-        mark_moved(&kv, ant, Some(mark)).await?;
+        let mark = MovedMark { at: Utc::now(), by: nats.me.id.clone(), moving: None };
+        mark_moved(&kv, ant, Some(mark), None).await?;
         println!(
             "{ant} marked moved: its daemon drains it and leaves the colony, and no daemon starts it; \
              `ants ant unseal {ant}` undoes the move, `ants auth revoke {ant}` ends it on this bus once the import \
@@ -408,10 +409,16 @@ pub(crate) async fn read(kv: &DirectKv, ant: &UserId) -> Result<(Option<AntIdent
     }
 }
 
-/// Set or clear the moved mark of `ant`'s identity record by compare-and-set: whether it changed.
-async fn mark_moved(kv: &DirectKv, ant: &UserId, mark: Option<MovedMark>) -> Result<bool> {
+/// Set or clear the moved mark of `ant`'s identity record by compare-and-set: whether it changed. Fails while the ant
+/// moves to another machine, but on the order `ended`.
+async fn mark_moved(kv: &DirectKv, ant: &UserId, mark: Option<MovedMark>, ended: Option<Uuid>) -> Result<bool> {
     let absent = format!("{ant} has no identity record");
     let marked = crate::ants::avatars::change_in(kv, ant, &absent, |record| {
+        if let Some(moving) = record.moved.as_ref().and_then(|m| m.moving.as_ref())
+            && Some(moving.order) != ended
+        {
+            bail!("{ant} moves to {} on order {}: `ants ant moves` shows how far it is", moving.to, moving.order);
+        }
         if record.moved.is_some() == mark.is_some() {
             return Ok(false);
         }
@@ -425,7 +432,17 @@ async fn mark_moved(kv: &DirectKv, ant: &UserId, mark: Option<MovedMark>) -> Res
 pub async fn unseal(nats: &crate::connection::Nats<'_>, ant: &UserId) -> Result<()> {
     let (_, js) = nats.connect("ants-unseal").await?;
     let kv = DirectKv::whole(&js, nats.domain, IDENTITIES_BUCKET).await?;
-    if mark_moved(&kv, ant, None).await? {
+    // A move both of whose machines ended it, or that none records, left its mark behind.
+    let moving = read(&kv, ant).await?.0.and_then(|record| record.moved?.moving);
+    let ended = match moving {
+        Some(moving) => {
+            let moves = moves::merged(moves::records(&js).await?);
+            let going = moves.iter().any(|m| m.order == moving.order && m.in_progress());
+            (!going).then_some(moving.order)
+        }
+        None => None,
+    };
+    if mark_moved(&kv, ant, None, ended).await? {
         println!("{ant} unsealed: a daemon listing it serves it again");
     } else {
         println!("{ant} is not marked moved");
@@ -433,14 +450,19 @@ pub async fn unseal(nats: &crate::connection::Nats<'_>, ant: &UserId) -> Result<
     Ok(())
 }
 
-/// What holds a moved ant back, for the colony, `ants ant show` and the ant view.
+/// What holds a moved ant, or one moving to another machine, back, for the colony, `ants ant show` and the ant view.
 pub fn moved_line(ant: &UserId, mark: &MovedMark, now: DateTime<Utc>) -> String {
-    format!(
-        "{ant} was moved to another bus by {} {} ago: no daemon serves it; `ants ant unseal {ant}` undoes the move, \
-         `ants auth revoke {ant}` ends it on this bus",
-        mark.by,
-        crate::text::short(crate::text::since(mark.at, now))
-    )
+    let (by, ago) = (&mark.by, crate::text::ago(mark.at, now));
+    match &mark.moving {
+        Some(Moving { to, .. }) => format!(
+            "{ant} moves to {to}, ordered by {by}, stopped {ago}: {to} serves it once it has it; `ants ant moves` shows \
+             how far it is"
+        ),
+        None => format!(
+            "{ant} was moved to another bus by {by} {ago}: no daemon serves it; `ants ant unseal {ant}` undoes the \
+             move, `ants auth revoke {ant}` ends it on this bus"
+        ),
+    }
 }
 
 /// `ants ant import`'s arguments: `ants add`'s but the name.

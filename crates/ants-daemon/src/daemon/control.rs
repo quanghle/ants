@@ -3,8 +3,9 @@
 
 use crate::bus::relayed;
 use std::collections::HashMap;
+use std::time::Instant;
 
-use ants_proto::{Acting, CancelReply, CancelRequest, MessageMark, ThreadId, UserId, subject};
+use ants_proto::{Acting, CancelReply, CancelRequest, DueReason, MessageMark, ThreadId, UserId, subject};
 use anyhow::Result;
 use futures::stream::StreamExt as _;
 
@@ -12,7 +13,7 @@ use crate::admin::restart::Restarted;
 use crate::bus;
 use crate::sync::MutexExt as _;
 
-use super::{CLONE_WAIT_CHECK, Inbox};
+use super::{IDLE_CHECK, Inbox};
 
 /// The prompt running on each thread, and where to send the human who cancels it.
 #[derive(Default)]
@@ -231,6 +232,63 @@ impl Inbox<'_> {
         crate::admin::mcp::serve(self.restarts.listen_mcp(self.ant), || self.pool.launch().for_thread(&probe)).await;
     }
 
+    /// Tell what keeps the ant busy, and release it to leave this machine ([`crate::leaving`]), for as long as the daemon
+    /// serves. Once it is released, `released` is notified and the ant stays held paused until its inbox is served no
+    /// more.
+    pub(super) async fn hear_leaving(&self, released: &tokio::sync::Notify) {
+        let marker = crate::leaving::Marker::new(self.settings.home);
+        let mut listening = self.restarts.listen_leaving(self.ant);
+        loop {
+            let mut asked = listening.next().await;
+            let Some(release) = asked.release else {
+                let _ = asked.done.send(self.busy().await);
+                continue;
+            };
+            let _held = self.settings.pause.hold(&release.by);
+            let idle = async {
+                let since = Instant::now();
+                loop {
+                    let busy = self.busy().await;
+                    if busy.is_none() || since.elapsed() >= release.within {
+                        return busy;
+                    }
+                    tokio::time::sleep(IDLE_CHECK).await;
+                }
+            };
+            let busy = tokio::select! {
+                busy = idle => busy.or_else(|| marker.write(release.order).err().map(|e| format!("{e:#}"))),
+                () = asked.done.closed() => continue,
+            };
+            let idle = busy.is_none();
+            let _ = asked.done.send(busy);
+            if idle {
+                released.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// What keeps the ant from leaving, if anything: a message it answers, a live attempt at a task, running or parked,
+    /// or a command its harness left running.
+    async fn busy(&self) -> Option<String> {
+        if self.workload.handling() > 0 {
+            return Some("it answers a message".to_owned());
+        }
+        if let Some(tasks) = &self.tasks {
+            match tasks.due(self.ant).await {
+                Ok(due) => {
+                    if let Some(held) = due.iter().find(|due| due.fence.is_some()) {
+                        let does = if held.reason == DueReason::Running { "works on" } else { "waits on" };
+                        return Some(format!("it {does} task {}", held.task));
+                    }
+                }
+                Err(e) => return Some(format!("its tasks could not be read: {e:#}")),
+            }
+        }
+        let left = self.pool.background().await.into_iter().next()?;
+        Some(format!("a command of its harness runs in the background: {}", left.command))
+    }
+
     /// Read a snapshot of the ant for each clone of it asked ([`crate::clone`]) for as long as the daemon serves: once
     /// the ant is paused and handles no message, so the snapshot is of one point in time.
     pub(super) async fn hear_clones(&self) {
@@ -239,7 +297,7 @@ impl Inbox<'_> {
             let mut request = listening.next().await;
             let snapshot = async {
                 while self.settings.pause.get().is_none() || self.workload.handling() > 0 {
-                    tokio::time::sleep(CLONE_WAIT_CHECK).await;
+                    tokio::time::sleep(IDLE_CHECK).await;
                 }
                 tracing::info!(new = %request.new, "reading a snapshot of the ant for a clone");
                 let source = crate::clone::Source {

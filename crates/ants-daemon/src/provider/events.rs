@@ -118,6 +118,16 @@ impl Outbox {
         self.deliver(&queue, &mut state);
     }
 
+    /// Deliver no more of the events of the ant whose home is `home`, whose file keeps them, until [`Outbox::open`].
+    pub(crate) async fn close(&self, home: &Path) {
+        let Some(queue) = self.known(home) else { return };
+        let mut state = queue.state.lock().await;
+        if let Some(task) = state.task.take() {
+            task.abort();
+        }
+        self.0.queues.locked().remove(&queue.file);
+    }
+
     /// Queue `event` for its ant, whose home is `home`, stored before it returns, and deliver it.
     pub async fn push(&self, home: &Path, event: Event) {
         if let Err(e) = self.store(home, event).await {

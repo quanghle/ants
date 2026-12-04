@@ -69,12 +69,7 @@ pub fn turn(dir: &Path, cwd: &Path, servers: &[McpServer], text: &str) -> String
     let ant = cwd.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let (kind, task) = classify(text);
     let title = task.as_deref().and_then(|task| title_of(text, task));
-    let mut session = servers.iter().find_map(|server| match server {
-        McpServer::Stdio(stdio) => {
-            Mcp::start(&stdio.command, &stdio.args, stdio.env.iter().map(|e| (&e.name, &e.value)))
-        }
-        _ => None,
-    });
+    let mut session = Mcp::of(servers);
     let mut calls = Vec::new();
     match session.as_mut() {
         Some(mcp) => {
@@ -99,6 +94,19 @@ pub fn turn(dir: &Path, cwd: &Path, servers: &[McpServer], text: &str) -> String
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(journal).expect("the journal");
     file.write_all(line.as_bytes()).expect("a journal line");
     format!("worked on {:?}: {}", turn.task, turn.calls.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" | "))
+}
+
+/// The variable having the stub harness call the tool a message asks for ([`called`]).
+pub const TOOLS_ENV: &str = "ANTS_TEST_TOOLS";
+
+/// What the tool answers that the message ending `text` asks to call, as its line `call TOOL ARGUMENTS` (JSON), by the
+/// session's MCP servers `servers`: none when it asks for none.
+pub fn called(servers: &[McpServer], text: &str) -> Option<String> {
+    let text = text.rsplit_once(HISTORY_END).map_or(text, |(_, prompt)| prompt);
+    let (tool, args) = text.lines().rev().find_map(|line| line.strip_prefix("call "))?.split_once(' ')?;
+    let mut mcp = Mcp::of(servers).expect("an MCP server of the session");
+    let calls = mcp.declare(tool, &serde_json::from_str(args).expect("the tool's arguments"));
+    calls.last().map(|call| format!("{tool}: {}", call.text))
 }
 
 /// Milliseconds since the epoch.
@@ -247,6 +255,16 @@ impl Drop for Mcp {
 }
 
 impl Mcp {
+    /// The first of `servers` that starts.
+    fn of(servers: &[McpServer]) -> Option<Self> {
+        servers.iter().find_map(|server| match server {
+            McpServer::Stdio(stdio) => {
+                Self::start(&stdio.command, &stdio.args, stdio.env.iter().map(|e| (&e.name, &e.value)))
+            }
+            _ => None,
+        })
+    }
+
     /// `command` with `args` and `env`, initialized: None when it cannot start.
     fn start<'a>(
         command: &PathBuf,

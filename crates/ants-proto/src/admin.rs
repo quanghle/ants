@@ -12,9 +12,9 @@
 //! - An order may wait days for its machine: it is not refused for its age. The admin's credentials must not have
 //!   expired, nor have been revoked, when the stream stored it ([`AdminOrder::verify`] takes that time, which the server
 //!   sets), and its `sent_at` may not be further ahead of that than [`ORDER_CLOCK_SKEW`]. The stream drops a second
-//!   copy carrying the same `Nats-Msg-Id` (the order's id) within its duplicate window; the daemon refuses a replay by
-//!   the order's id, any later: it records each order's outcome once ([`admin_outcome_key`]) and acks a message whose
-//!   order has one without carrying it out again.
+//!   copy carrying the same `Nats-Msg-Id` ([`AdminOrder::message_id`]) within its duplicate window; the daemon refuses a
+//!   replay by the order's id, any later: it records each order's outcome once ([`admin_outcome_key`]) and acks a
+//!   message whose order has one without carrying it out again.
 //! - The outcome of each order, applied or refused with the reason, the machine's daemon records in
 //!   [`MACHINES_BUCKET`], beside the machine's record, under [`admin_outcome_key`], which only the machine's host
 //!   credentials write: humans read every outcome, so the orders of an ant ([`subject::admin_outcomes_of`]); an order
@@ -23,7 +23,7 @@
 //!   JWT names the human ([`crate::AssistantOf`]). The daemon holds such an order ([`OrderState::Held`]) and carries it
 //!   out only once the human, an admin, confirms it ([`crate::Act::Order`]) or a pre-allow rule of the human covers it
 //!   ([`covers_order`]), while the human's grant names the assistant; a denial, a withdrawal or [`ORDER_HOLD`] passing
-//!   refuses it. It never adds, retires or clones an ant for an assistant. Who it acts for is a signed line appended
+//!   refuses it. It never adds, retires, clones or moves an ant for an assistant. Who it acts for is a signed line appended
 //!   only when there is one, so the signatures of other orders stay what they were; a daemon not knowing the field
 //!   fails to verify such an order.
 
@@ -65,7 +65,7 @@ pub const ORDER_SIGNING_CONTEXT: &str = "ants-admin-order";
 /// docs of the `admin` module.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdminOrder {
-    /// A version 7 UUID, the key of the order's outcome and its `Nats-Msg-Id`.
+    /// A version 7 UUID, the key of the order's outcome and its `Nats-Msg-Id` ([`AdminOrder::message_id`]).
     pub id: Uuid,
     /// The admin, as its user JWT names it; for an order of an assistant, the assistant.
     pub admin: UserId,
@@ -151,6 +151,20 @@ pub enum AdminOp {
         #[serde(default, skip_serializing_if = "Map::is_empty")]
         settings: Map<String, Value>,
     },
+    /// Move the ant from the order's machine to the machine `to`, which takes the same order on its own subject
+    /// ([`AdminOrder::subjects`]): an idle ant, with its home but none of its work, its settings there these over its own.
+    /// See the docs of the `moves` module.
+    Move {
+        to: Machine,
+        #[serde(default, skip_serializing_if = "Map::is_empty")]
+        settings: Map<String, Value>,
+        /// Only check that it can move, changing nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        check: bool,
+        /// Move it even though its settings name paths missing on `to`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ignore_missing: bool,
+    },
     /// Stop the trail run `run` the ant conducts, as a human's request to the conductor does
     /// ([`crate::TrailAction::Stop`]); the outcome's `result` carries the conductor's answer
     /// ([`crate::TrailOutcome::Stopped`]), naming the steps left in other ants' queues.
@@ -184,12 +198,13 @@ impl AdminOp {
             Self::ReadMcp => "read_mcp",
             Self::McpSignIn { .. } => "mcp_sign_in",
             Self::Clone { .. } => "clone",
+            Self::Move { .. } => "move",
             Self::StopTrail { .. } => "stop_trail",
             Self::ResumeTrail { .. } => "resume_trail",
         }
     }
 
-    /// Whether an assistant may order it for its human: anything but adding, retiring or cloning an ant, reading the
+    /// Whether an assistant may order it for its human: anything but adding, retiring, cloning or moving an ant, reading the
     /// machine's schedules, reading or signing in its MCP servers, which `ants signer` signs for an admin's own order only, exporting or importing
     /// what its provider holds of it, or stopping or resuming a trail run it conducts.
     pub fn for_assistant(&self) -> bool {
@@ -198,6 +213,7 @@ impl AdminOp {
             Self::Add { .. }
                 | Self::Retire
                 | Self::Clone { .. }
+                | Self::Move { .. }
                 | Self::ReadSchedules
                 | Self::ReadMcp
                 | Self::McpSignIn { .. }
@@ -233,6 +249,8 @@ impl AdminOp {
             Self::McpSignIn { server, callback: None } => format!("sign in to MCP server {server}"),
             Self::McpSignIn { server, callback: Some(_) } => format!("complete the sign-in to MCP server {server}"),
             Self::Clone { new, .. } => format!("clone as {new}"),
+            Self::Move { to, check: false, .. } => format!("move to {to}"),
+            Self::Move { to, check: true, .. } => format!("check a move to {to}"),
             Self::StopTrail { run } => format!("stop trail run {run}"),
             Self::ResumeTrail { run, limits: None } => format!("resume trail run {run}"),
             Self::ResumeTrail { run, limits: Some(limits) } => format!("resume trail run {run} under {limits}"),
@@ -298,6 +316,27 @@ impl AdminOrder {
         subject::admin_order(&self.machine, &self.ant)
     }
 
+    /// Every subject it travels on, each to one machine's daemon: for a move ([`AdminOp::Move`]), that of the machine
+    /// the ant moves to as well.
+    pub fn subjects(&self) -> Vec<String> {
+        let mut subjects = vec![self.subject()];
+        if let AdminOp::Move { to, .. } = &self.op {
+            subjects.push(subject::admin_order(to, &self.ant));
+        }
+        subjects
+    }
+
+    /// The `Nats-Msg-Id` of the copy sent on `subject`, one of [`AdminOrder::subjects`]: the order's id, on another than
+    /// [`AdminOrder::subject`] with the subject after it, as the stream drops a second message with the same one.
+    pub fn message_id(&self, subject: &str) -> String {
+        if subject == self.subject() { self.id.to_string() } else { format!("{} {subject}", self.id) }
+    }
+
+    /// The id of the order whose copy carries the `Nats-Msg-Id` `message` ([`AdminOrder::message_id`]).
+    pub fn id_of_message(message: &str) -> Option<Uuid> {
+        message.split(' ').next()?.parse().ok()
+    }
+
     /// The key of its outcome in [`MACHINES_BUCKET`].
     pub fn outcome_key(&self) -> String {
         admin_outcome_key(&self.machine, &self.ant, &self.id)
@@ -331,7 +370,7 @@ impl AdminOrder {
     }
 
     /// Check the order, taken from `subject`, which the stream stored at `stored_at`, for the daemon of a team whose
-    /// accounts are `accounts` (the issuers of the daemon's credentials): on its machine's and ant's subject, signed by
+    /// accounts are `accounts` (the issuers of the daemon's credentials): on one of its subjects ([`AdminOrder::subjects`]), signed by
     /// the key of credentials of the admin it names that an account signed, that carry [`ADMIN_TAG`] (for an order
     /// [`AdminOrder::on_behalf_of`] a human, that make the admin the human's assistant instead), that had not expired
     /// when it was stored and whose key `revoked` (looked up in the revocation records) does not say is revoked, and
@@ -344,7 +383,7 @@ impl AdminOrder {
         revoked: impl FnOnce(&str) -> bool,
         stored_at: DateTime<Utc>,
     ) -> Result<VerifiedUser, OrderError> {
-        if subject != self.subject() {
+        if !self.subjects().iter().any(|own| own == subject) {
             return Err(OrderError::WrongSubject(subject.to_owned()));
         }
         let at = u64::try_from(stored_at.timestamp()).unwrap_or_default();
@@ -392,6 +431,8 @@ pub enum OrderState {
     Pending,
     /// An assistant's order, which its machine's daemon holds until the human consents ([`AdminOrder::on_behalf_of`]).
     Held,
+    /// A move its machine's daemon carries out ([`crate::MoveRecord`]), which outlasts the order's message.
+    Underway,
     Applied,
     Refused,
 }
@@ -402,6 +443,7 @@ impl OrderState {
         match self {
             Self::Pending => "pending",
             Self::Held => "held",
+            Self::Underway => "underway",
             Self::Applied => "applied",
             Self::Refused => "refused",
         }
@@ -427,7 +469,8 @@ pub struct AdminOutcome {
     pub op: Option<AdminOp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at: Option<DateTime<Utc>>,
-    /// Held, applied or refused: an order with no outcome is pending. A held order's outcome is replaced once decided.
+    /// Held, underway, applied or refused: an order with no outcome is pending. The outcome of an order held or underway
+    /// is replaced once decided.
     pub state: OrderState,
     /// Why it was refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]

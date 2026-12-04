@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use ants_proto::{COLONY_BUCKET, Envelope, STREAM, UserId, inbox_prefix, subject};
+use ants_proto::{CHANNELS_BUCKET, COLONY_BUCKET, Envelope, STREAM, UserId, inbox_prefix, subject};
 use ants_test_support::{NatsServer, free_port, have};
 use async_nats::jetstream::{consumer, stream};
 use futures::StreamExt as _;
@@ -13,6 +13,7 @@ use super::connect::{RETRY_FIRST, RETRY_MAX, redacted};
 use super::live::{Seen, as_published};
 use super::publish::{WARNED_UNCAPTURED, subject_kind};
 use super::*;
+use crate::records::direct_kv::DirectKv;
 use crate::secrets::keystore::{self, Store as _};
 use crate::sync::MutexExt as _;
 
@@ -295,6 +296,18 @@ async fn through_a_leaf_whose_uplink_is_down_a_bucket_is_out_of_reach_not_missin
     let text = format!("{err:#}");
     assert!(unanswered(&err), "{text}");
     assert!(text.contains("did not answer") && !text.contains("creating") && !text.contains("ants init"), "{text}");
+    for inbox in ["_INBOX.dev-a", "_INBOX_HOST.m1"] {
+        let options = async_nats::ConnectOptions::new().custom_inbox_prefix(inbox);
+        let js = jetstream(options.connect(leaf.url.as_str()).await.unwrap(), Some(&domain));
+        let err = DirectKv::new(&js, Some(&domain), CHANNELS_BUCKET)
+            .await
+            .unwrap()
+            .lookup("ops")
+            .await
+            .map(drop)
+            .unwrap_err();
+        assert!(hub_out_of_reach(&err), "{inbox}: {err:#}");
+    }
 
     hub.start_again();
     let start = std::time::Instant::now();

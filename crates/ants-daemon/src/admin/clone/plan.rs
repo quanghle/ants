@@ -7,7 +7,7 @@ use ants_proto::{AdminOrder, UserId, is_shared_field};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value, json};
 
-use crate::admin::add::{NOT_GIVEN, entry, entry_text};
+use crate::admin::add::{check_given, entry, entry_text};
 use crate::config::{self, edit::Edit};
 use crate::profile::shared;
 
@@ -51,12 +51,7 @@ pub(super) fn plan(
     if new == src {
         bail!("a clone needs another name than {src}");
     }
-    if let Some(key) = NOT_GIVEN.iter().find(|key| settings.contains_key(**key)) {
-        bail!("the daemon sets {key} itself: an order does not give it");
-    }
-    if settings.get("name").is_some_and(|name| name.as_str() != Some(new.as_str())) {
-        bail!("the settings name another ant than {new}");
-    }
+    check_given(settings, new)?;
     let loaded = config::load(path)?;
     if loaded.ants.iter().any(|a| a.name == *new) {
         bail!("config {} lists {new} already", path.display());
@@ -123,19 +118,8 @@ struct Target<'a> {
 fn table(source: Source<'_>, target: Target<'_>) -> Result<(String, String, PathBuf, Map<String, Value>)> {
     let Source { path, ant, home: src_home, shared } = source;
     let Target { new, home: new_home, creds, settings, mark } = target;
-    let raw = Edit::open(path)?.table(&ant.name)?;
-    let mut table = if ant.template.is_some() {
-        let mut plain = resolved(ant);
-        plain.extend(raw.into_iter().filter(|(key, _)| key == "nats" || key == "js_domain"));
-        plain
-    } else {
-        raw
-    };
+    let mut table = plain_settings(path, ant, shared)?;
     table.retain(|key, _| !NOT_CLONED.contains(&key.as_str()));
-    if let Some(shared) = shared {
-        table.retain(|key, _| !shared::shares(ant, key));
-        table.extend(shared.iter().filter(|(key, _)| shared::shares(ant, key)).map(|(k, v)| (k.clone(), v.clone())));
-    }
     if let Ok(inside) = ant.workdir.strip_prefix(src_home) {
         let workdir = new_home.join(inside);
         table.insert("workdir".to_owned(), Value::from(workdir.to_str().context("the workdir is not UTF-8")?));
@@ -151,6 +135,28 @@ fn table(source: Source<'_>, target: Target<'_>) -> Result<(String, String, Path
     let probe = entry(new, creds, None, &table, mark)?;
     let shared = table.iter().filter(|(key, _)| is_shared_field(key)).map(|(k, v)| (k.clone(), v.clone())).collect();
     Ok((text, probe, workdir, shared))
+}
+
+/// The table of `ant` in the file at `path`, or for an ant added from a template the settings the template gave it, with
+/// `shared`, its shared settings when it has a record of them, over it.
+pub(in crate::admin) fn plain_settings(
+    path: &Path,
+    ant: &config::Ant,
+    shared: Option<&Map<String, Value>>,
+) -> Result<Map<String, Value>> {
+    let raw = Edit::open(path)?.table(&ant.name)?;
+    let mut table = if ant.template.is_some() {
+        let mut plain = resolved(ant);
+        plain.extend(raw.into_iter().filter(|(key, _)| key == "nats" || key == "js_domain"));
+        plain
+    } else {
+        raw
+    };
+    if let Some(shared) = shared {
+        table.retain(|key, _| !shared::shares(ant, key));
+        table.extend(shared.iter().filter(|(key, _)| shared::shares(ant, key)).map(|(k, v)| (k.clone(), v.clone())));
+    }
+    Ok(table)
 }
 
 /// The settings of `ant`, added from a template, as a table of its own.

@@ -36,7 +36,7 @@ fn every_wire_enum_s_as_str_is_the_name_serde_writes() {
         RequestExpired, RequestCancelled, Steered, McpSignIn, RunSpent, Unanswered, Asked, TaskAssigned, TaskStalled,
         BoardEmpty
     );
-    named_as_on_the_wire!(OrderState: Pending, Held, Applied, Refused);
+    named_as_on_the_wire!(OrderState: Pending, Held, Underway, Applied, Refused);
     named_as_on_the_wire!(PromptEnd: Replied, NoReply, Cancelled, Capped, Failed, Unknown);
     named_as_on_the_wire!(RatingOutcome: Worked, Partly, Failed);
     named_as_on_the_wire!(State: Working, WaitingApproval, Idle, Failed, SignedOut);

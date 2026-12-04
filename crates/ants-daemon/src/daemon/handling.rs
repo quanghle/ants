@@ -220,7 +220,7 @@ impl Inbox<'_> {
                     self.marks.attempts.finish(envelope).await;
                     self.marks.answered.forget(envelope).await;
                 }
-                Err(e) => tracing::warn!(%thread, error = %e, "acking a message whose reply is stored"),
+                Err(e) => tracing::warn!(%thread, error = format!("{e:#}"), "acking a message whose reply is stored"),
             }
             return Ok(true);
         }

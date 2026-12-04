@@ -284,7 +284,7 @@ impl Pane {
 /// An order on one line: when, who, what, and where it stands, in its colour.
 fn order_line(o: &Listed, now: DateTime<Utc>) -> Line<'static> {
     let color = match o.state {
-        OrderState::Pending | OrderState::Held => style::PENDING,
+        OrderState::Pending | OrderState::Held | OrderState::Underway => style::PENDING,
         OrderState::Applied => style::CONNECTED,
         OrderState::Refused => style::ERROR,
     };
@@ -294,12 +294,7 @@ fn order_line(o: &Listed, now: DateTime<Utc>) -> Line<'static> {
     };
     Line::from(vec![
         Span::styled(o.sent_at.map_or_else(|| "-".to_owned(), |at| ago(at, now)), style::dim()),
-        Span::raw(format!(
-            "  {} · {} on {}  ",
-            o.by(),
-            o.op.as_ref().map_or_else(|| "-".to_owned(), AdminOp::describe),
-            o.machine
-        )),
+        Span::raw(format!("  {} · {} on {}  ", o.by(), o.what(), o.machine)),
         Span::styled(state, Style::new().fg(color)),
     ])
 }

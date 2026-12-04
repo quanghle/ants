@@ -276,6 +276,18 @@ nothing: each ant keeps its own memories through its own tools, so to have it re
 An ant with sense taking up handed-over work first checks its brief's `## Other threads in flight` (again with
 `sense_brief`): when another of its threads already works on it, it leaves the work to that thread.
 
+## Moving an ant to another machine
+
+```sh
+ants ant move dev-a --to worker-2 --check   # what moves, what stays behind, what is missing on worker-2
+ants ant move dev-a --to worker-2           # move it once it is idle, and wait for both machines
+ants ant moves                              # the moves in progress
+```
+
+Move an ant only when the user asks, after showing what `--check` prints: work in its worktrees stays on the old machine
+and what is only there is deleted 7 days later. It needs admin device credentials; report a refusal, which names what
+keeps the ant busy or what is missing, rather than retrying.
+
 ## Reporting back
 
 Quote the ant's reply with the ant name and thread id so the user can follow up with `ants ask --thread <thread>` or

@@ -34,6 +34,7 @@ mod login;
 mod machines;
 mod mcp;
 mod memories;
+mod moves;
 mod permissions;
 mod presence;
 pub mod provider;
@@ -99,8 +100,8 @@ pub use grant::{
 };
 pub use humans::{HumanEntry, Humans, writes_human_entries};
 pub use identity::{
-    AntIdentity, Avatar, Cell, ClonedFrom, FACE_WIDTH, Frame, Grid, HEAD_COLUMNS, HEAD_ROWS, HUE_NAMES, Heard, Mood,
-    Motion, MovedMark, Palette, Pixel, Rgb, SeedSource, Side, Stage, Theme, hue_named,
+    AntIdentity, Arrived, Avatar, Cell, ClonedFrom, FACE_WIDTH, Frame, Grid, HEAD_COLUMNS, HEAD_ROWS, HUE_NAMES, Heard,
+    MAX_ARRIVALS, Mood, Motion, MovedMark, Moving, Palette, Pixel, Rgb, SeedSource, Side, Stage, Theme, hue_named,
 };
 pub use ids::{BuiltinAnt, ChannelId, JsDomain, Machine, Reaction, Role, RunId, ThreadId, TipId, TrailName, UserId};
 pub use inbox::{ChannelNotify, ChannelReadMarkers, HeldNotices, NotifyPrefs, ReadMarker};
@@ -137,6 +138,10 @@ pub use memories::{
     ProviderMemories, ProviderMemory, Skipped,
 };
 pub use memories::{MemoriesOutcome, MemoriesReply, MemoriesRequest, MemoriesShown};
+pub use moves::{
+    LeftWork, MOVE_CHUNK, MOVE_CLOCK_SKEW, MoveAnswer, MoveAsk, MoveError, MoveOffer, MovePackage, MoveRecord,
+    MoveReply, MoveReport, MoveRequest, MoveStep, Moves, NamedPath, moves_key,
+};
 pub use permissions::{
     CARD_KEYS, Destination, LeafRole, PERMISSIONS_VERSION, Permissions, PermissionsVersion, WEB_TAG, card_rights,
     is_web, js_domain_of,
