@@ -449,7 +449,7 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
         let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
         let wait = WaitSpec { kind: WaitKind::Command, on: Some("scripts/check.sh (pid 7)".to_owned()), deadline };
         applied(&a_client, &change(&checked, TaskChange::WaitSet { wait }, Some(fence))).await;
-        events.send(Event::OwnTurn { thread: thread.clone() });
+        events.send(Event::own_turn(&thread));
         until_task(&stores, &checked, "fired", |t| t.wait.as_ref().is_some_and(|w| w.fired.is_some())).await;
 
         // A message never answered on its thread: the attempt ends lost.
@@ -552,6 +552,6 @@ async fn waits_fire(
     let thread = ants_proto::ThreadId::generate();
     let fence = started(&asking, &thread).await;
     park(&asking, fence, WaitSpec { kind: WaitKind::Person, on: Some(human.to_string()), deadline }).await;
-    events.send(ants_daemon::tasks::attempts::Event::Prompted { thread, from: human.clone() });
+    events.send(ants_daemon::tasks::attempts::Event::prompted(&thread, human));
     until_task(stores, &asking, "answered", |t| fired(t) == Some(WaitOutcome::Answered)).await;
 }

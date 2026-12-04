@@ -30,7 +30,7 @@
 //! [`Pool::watch_background`]: crate::pool::Pool::watch_background
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ants_client::tasks::TaskHistory;
 use ants_proto::{
@@ -39,7 +39,7 @@ use ants_proto::{
 use chrono::{TimeDelta, Utc};
 use serde::Deserialize;
 
-use super::attempts::{Attempts, Event, Events, Held, fit};
+use super::attempts::{Attempts, Event, Events, Held, asked_since, fit};
 use super::note::TURN_END_RULE;
 use crate::harness::Background;
 use crate::pool::{BackgroundEnd, BackgroundTell};
@@ -287,11 +287,11 @@ pub(super) async fn park(attempts: &Attempts<'_>, held: &Held, background: &[Bac
     }
 }
 
-/// The harness of `thread` started a turn of its own: fire the attempt's wait on background commands, if any, with no
-/// wake, the turn being the ant's prompt.
-pub(super) async fn own_turn(attempts: &Attempts<'_>, thread: &ThreadId) {
+/// The harness of `thread` started a turn of its own at `at`: fire the attempt's wait on background commands, if one
+/// was set before, with no wake, the turn being the ant's prompt.
+pub(super) async fn own_turn(attempts: &Attempts<'_>, thread: &ThreadId, at: SystemTime) {
     let Some(held) = attempts.held_on(thread).await else { return };
-    if armed_on_commands(&held).is_none() {
+    if armed_on_commands(&held).is_none() || declared_since(&held, at) {
         return;
     }
     if attempts.ask_of_wait(&held, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None }).await.is_some()
@@ -339,14 +339,14 @@ pub(super) async fn harness_gone(attempts: &Attempts<'_>, held: &Held) {
     }
 }
 
-/// A message from `from` prompts the ant on `thread`: fire the attempt's wait on that person, if armed there, as
-/// answered, with no wake, the message being the ant's prompt.
-pub(super) async fn prompted(attempts: &Attempts<'_>, thread: &ThreadId, from: &UserId) {
+/// A message from `from` prompts the ant on `thread` at `at`: fire the attempt's wait on that person, if one was set
+/// there before, as answered, with no wake, the message being the ant's prompt.
+pub(super) async fn prompted(attempts: &Attempts<'_>, thread: &ThreadId, from: &UserId, at: SystemTime) {
     let Some(held) = attempts.held_on(thread).await else { return };
     let on_person = held.task().wait.as_ref().is_some_and(|w| {
         w.is_armed() && w.fence == held.fence && w.kind == WaitKind::Person && w.on.as_deref() == Some(from.as_str())
     });
-    if !on_person {
+    if !on_person || declared_since(&held, at) {
         return;
     }
     if attempts
@@ -386,6 +386,15 @@ async fn wake(attempts: &Attempts<'_>, held: &Held, token: u64, text: &str) {
             tracing::warn!(task = %held.task().id, error = %e, "waking the ant: its wait on background commands ended");
         }
     }
+}
+
+/// Whether the ant set `held`'s wait at `at` or later, as in the turn a message or the harness started then, whose
+/// event is handled only now. The daemon's own wait is of a turn that ended before, whatever its time: the ends of turns
+/// are handled in the order of the other events.
+fn declared_since(held: &Held, at: SystemTime) -> bool {
+    let own = held.task().wait.as_ref().and_then(|w| w.on.as_deref()).is_some_and(|on| on.contains(PID));
+    let set = held.history.events.iter().rev().find(|(_, e)| matches!(e.change, TaskChange::WaitSet { .. }));
+    !own && set.is_some_and(|(_, event)| asked_since(event, at))
 }
 
 /// The stream sequence of the record of `held`'s wait on background commands, while it is armed.

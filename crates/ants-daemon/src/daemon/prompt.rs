@@ -234,7 +234,7 @@ impl Inbox<'_> {
         }
 
         tracing::info!(%thread, from = %envelope.from, cut_off, own, "prompting");
-        self.attempts.send(Event::Prompted { thread: thread.clone(), from: envelope.from.clone() });
+        self.attempts.send(Event::prompted(thread, &envelope.from));
         status::state(self.client, self.ant, thread, State::Working);
 
         // A message joining a running prompt takes over the turn of the message it started with.
