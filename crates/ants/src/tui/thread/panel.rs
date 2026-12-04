@@ -6,11 +6,14 @@ use chrono::{DateTime, Utc};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::Page;
 use super::conversation::{busy, hm};
+use super::{Page, trails};
 use crate::tui::model::Data;
 use crate::tui::style;
 use crate::tui::timeline::Call;
+
+/// How many lines of the panel the trail runs leave its paths.
+const FILES_ROOM: usize = 5;
 
 impl Page {
     /// Where the thread is, as the header names it: its channels and its title.
@@ -49,12 +52,12 @@ impl Page {
         Some(spend.iter().fold((0.0, 0), |(c, t), r| (c + r.spent.cost, t + r.spent.tokens)))
     }
 
-    /// The side panel's state, ants, turns and spend on one line in `width` columns, for when it is folded.
+    /// The side panel's state, trails, ants, turns and spend on one line in `width` columns, for when it is folded.
     pub(super) fn brief(&self, data: &Data, width: usize) -> Line<'static> {
         let thread = &self.history.thread;
         let state = data.state(thread);
         let calls = data.calls.get(thread).map_or(&[][..], |c| c.calls());
-        let mut rest: Vec<String> = Vec::new();
+        let mut rest: Vec<String> = trails::brief(data, thread);
         let ants = self.ants(data, calls);
         if !ants.is_empty() {
             rest.push(ants.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(" "));
@@ -73,9 +76,16 @@ impl Page {
         ])
     }
 
-    /// The side panel: the thread's state, owner, ants and what each does, turns left, spend, age, origin, how the
-    /// human holds it and the paths its tool calls touched.
-    pub(super) fn panel(&self, data: &Data, calls: &[Call], now: DateTime<Utc>, width: usize) -> Vec<Line<'static>> {
+    /// The side panel in `height` lines of `width` columns, each with the thread a click on it opens: the thread's
+    /// state, owner, ants and what each does, turns left, spend, age, origin, the step of a trail run it is the own
+    /// thread of, how the human holds it, the trail runs reporting on it and the paths its tool calls touched.
+    pub(super) fn panel(
+        &self,
+        data: &Data,
+        calls: &[Call],
+        now: DateTime<Utc>,
+        (width, height): (usize, usize),
+    ) -> Vec<trails::Row> {
         let thread = &self.history.thread;
         let summary = data.live.summary(thread);
         let label = |name: &str| Span::styled(format!("{name:<7}"), style::dim());
@@ -118,6 +128,12 @@ impl Page {
         if let Some(first) = first {
             lines.push(field("FROM", format!("{} {}", origin(first, data), hm(first.stored_at))));
         }
+        let step_of = data.trails.step_of(thread);
+        let step_at = lines.len();
+        if let Some(step) = step_of {
+            let label = step.label.as_ref().map_or_default(|label| format!("{} ", crate::text::one_line(label, 60)));
+            lines.push(field("STEP", format!("{label}of {} · {}", step.trail, step.conductor)));
+        }
         let flags = self.flags(data, now);
         let snoozed = crate::tui::home::snoozed(data, now).contains_key(thread);
         let held: Vec<&str> = [
@@ -133,13 +149,28 @@ impl Page {
         if !held.is_empty() {
             lines.push(field("HELD", held.join(" · ")));
         }
-        let paths = data.calls.get(thread).map_or_default(crate::tui::timeline::Calls::paths);
-        if !paths.is_empty() {
-            lines.push(Line::raw(""));
-            lines.push(Line::from(label("FILES")));
-            lines.extend(paths.into_iter().map(|p| Line::raw(format!("  {}", cut_start(p, width.saturating_sub(2))))));
+        let mut rows: Vec<trails::Row> = lines.into_iter().map(|line| (line, None)).collect();
+        if let Some(step) = step_of {
+            rows[step_at].1 = Some(step.thread.clone());
         }
-        lines
+        let paths = data.calls.get(thread).map_or_default(crate::tui::timeline::Calls::paths);
+        let mut runs = trails::rows(data, thread, now, width);
+        if !runs.is_empty() {
+            rows.extend([(Line::raw(""), None), (Line::from(label("TRAILS")), None)]);
+            let files = if paths.is_empty() { 0 } else { FILES_ROOM.min(paths.len() + 2) };
+            let room = height.saturating_sub(rows.len() + files).max(1);
+            if runs.len() > room {
+                let cut = runs.split_off(room - 1).len();
+                runs.push((Line::styled(format!("… {cut} more lines"), style::dim()), None));
+            }
+            rows.extend(runs);
+        }
+        if !paths.is_empty() {
+            rows.extend([(Line::raw(""), None), (Line::from(label("FILES")), None)]);
+            let path = |p| (Line::raw(format!("  {}", cut_start(p, width.saturating_sub(2)))), None);
+            rows.extend(paths.into_iter().map(path));
+        }
+        rows
     }
 }
 

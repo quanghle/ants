@@ -10,7 +10,7 @@ use ants_daemon::records::direct_kv::DirectKv;
 use ants_proto::provider::Starter;
 use ants_proto::{
     CallAnswer, GotoArgs, JournalEntry, PendingCall, QueuedCall, RatingOutcome, RunId, RunState, SESSIONS_BUCKET,
-    StepStage, TRAIL_RUNS_BUCKET, ThreadId, TrailFunction, TrailLeg, TrailName, TrailRating, TrailRun, TrailSession,
+    TRAIL_RUNS_BUCKET, ThreadId, TrailFunction, TrailLeg, TrailName, TrailRating, TrailRun, TrailSession,
     TrailStepThread, UserId, Uuid, parse_trail_run_key, subject, trail_run_key, trail_session_key,
     trail_thread_steps_prefix,
 };
@@ -20,7 +20,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::buckets::{latest_in, latest_timed_in};
+use crate::buckets::latest_in;
 use crate::text::ago;
 use crate::text::{after_colon, one_line};
 
@@ -534,113 +534,6 @@ fn answered(run: &TrailRun, journal: &[JournalEntry]) -> Vec<[String; 5]> {
             [e.call.to_string(), e.function.name().to_owned(), whom, gist, answer]
         })
         .collect()
-}
-
-/// A step of a trail run: the script's call `call`, labelled `label`, sent to `to` on its own thread `thread`, at
-/// `stage` since; as its conductor's status updates tell it ([`ants_proto::StatusUpdate::Step`]), or its records
-/// ([`steps_on`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Step {
-    pub(crate) run: RunId,
-    pub(crate) conductor: UserId,
-    pub(crate) call: u32,
-    pub(crate) label: Option<String>,
-    pub(crate) to: UserId,
-    pub(crate) thread: ThreadId,
-    pub(crate) stage: StepStage,
-    /// When it started.
-    pub(crate) at: DateTime<Utc>,
-}
-
-/// A step's thread as its conductor recorded it, with when.
-pub(super) type Marked = (ThreadId, TrailStepThread, DateTime<Utc>);
-
-/// The steps of the runs `conductor` conducts reporting on `thread`, by when each started, as its records in
-/// [`TRAIL_RUNS_BUCKET`] tell them: the step threads it recorded under `thread`, each just before its step went out
-/// ([`staged`]), read alone ([`ants_proto::trail_thread_step_key`]), with each run's header, journal and, while the
-/// run goes on, the calls its session waits on.
-pub(crate) async fn steps_on(js: &jetstream::Context, conductor: &UserId, thread: &ThreadId) -> Result<Vec<Step>> {
-    let prefix = trail_thread_steps_prefix(conductor, thread);
-    let filter = subject::kv(TRAIL_RUNS_BUCKET, format_args!("{prefix}*"));
-    let mut marked: Vec<Marked> = Vec::new();
-    for (key, value, at) in latest_timed_in(js, TRAIL_RUNS_BUCKET, &filter).await? {
-        let Some(step) = key.strip_prefix(&prefix).and_then(|step| step.parse::<ThreadId>().ok()) else { continue };
-        if let Some(marker) = parse::<TrailStepThread>(&key, &value).filter(|m| m.run_thread == *thread) {
-            marked.push((step, marker, at));
-        }
-    }
-    let runs: BTreeSet<RunId> = marked.iter().map(|(_, marker, _)| marker.run.clone()).collect();
-    let mut steps = Vec::new();
-    for run in runs {
-        let key = trail_run_key(conductor, &run);
-        let header = subject::kv(TRAIL_RUNS_BUCKET, &key);
-        let header: Option<TrailRun> =
-            latest_in(js, TRAIL_RUNS_BUCKET, &header).await?.iter().find_map(|(k, v)| parse(k, v));
-        let calls = subject::kv(TRAIL_RUNS_BUCKET, format_args!("{key}.call.*"));
-        let journal: Vec<JournalEntry> =
-            latest_in(js, TRAIL_RUNS_BUCKET, &calls).await?.iter().filter_map(|(k, v)| parse(k, v)).collect();
-        let going = header.as_ref().is_some_and(|h| matches!(h.state, RunState::Running | RunState::Waiting));
-        let pending = if going {
-            let session = subject::kv(TRAIL_RUNS_BUCKET, trail_session_key(conductor, &run));
-            let session: Option<TrailSession> =
-                latest_in(js, TRAIL_RUNS_BUCKET, &session).await?.iter().find_map(|(k, v)| parse(k, v));
-            session.map(|s| s.pending)
-        } else {
-            Some(Vec::new())
-        };
-        let of_run = marked.iter().filter(|(_, marker, _)| marker.run == run).cloned().collect();
-        steps.extend(staged(conductor, of_run, &journal, pending.as_deref()));
-    }
-    steps.sort_by_key(|s| (s.at, s.call));
-    Ok(steps)
-}
-
-/// The steps of a run its conductor `conductor` recorded the threads of, `marked`, at the stage its records tell:
-/// answered or failed as `journal` has its call's answer; dropped for a call sent anew on a thread recorded since;
-/// else started while the run waits on the call on that thread, as `pending`, the calls its session waits on, has it
-/// (not known: started), asked once its recipient asked a human ([`PendingCall::asked`]), and dropped otherwise, as
-/// for a run ended or stopped. Each is labelled as its marker is, or,
-/// for a marker recorded without a label, as its call's arguments in `journal` or `pending` tell.
-pub(super) fn staged(
-    conductor: &UserId,
-    marked: Vec<Marked>,
-    journal: &[JournalEntry],
-    pending: Option<&[PendingCall]>,
-) -> Vec<Step> {
-    let latest = |call: u32| marked.iter().filter(|(_, m, _)| m.call == call).max_by_key(|(_, _, at)| *at);
-    let steps = marked.iter().map(|(thread, marker, at)| {
-        let answered = journal.iter().find(|e| e.call == marker.call);
-        let waited = pending.map(|pending| pending.iter().find(|c| c.call == marker.call));
-        let superseded = latest(marker.call).is_some_and(|(newest, ..)| newest != thread);
-        let stage = match (answered, waited) {
-            _ if superseded => StepStage::Dropped,
-            (Some(entry), _) if matches!(entry.answer, CallAnswer::Error(_)) => StepStage::Failed,
-            (Some(_), _) => StepStage::Answered,
-            (None, None) => StepStage::Started,
-            (None, Some(Some(call))) if call.thread == *thread && call.asked => StepStage::Asked,
-            (None, Some(Some(call))) if call.thread == *thread => StepStage::Started,
-            (None, Some(_)) => StepStage::Dropped,
-        };
-        let args = answered.map(|e| (e.function, &e.args)).or_else(|| {
-            let call = pending?.iter().find(|c| c.call == marker.call)?;
-            Some((call.function, &call.args))
-        });
-        let label = marker.label.clone().or_else(|| {
-            let (function, args) = args?;
-            function.label(args)
-        });
-        Step {
-            run: marker.run.clone(),
-            conductor: conductor.clone(),
-            call: marker.call,
-            label,
-            to: marker.to.clone(),
-            thread: thread.clone(),
-            stage,
-            at: *at,
-        }
-    });
-    steps.collect()
 }
 
 fn indented(text: &str) -> String {

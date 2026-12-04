@@ -39,6 +39,7 @@ pub mod site;
 pub mod tasks;
 pub mod teams;
 pub mod text;
+pub mod trails;
 pub mod transport;
 
 /// The user named `s`, for the crate's tests.

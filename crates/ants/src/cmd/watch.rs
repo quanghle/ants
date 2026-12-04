@@ -275,12 +275,15 @@ impl Printer {
                 };
                 return self.line(&format!("[{thread}] {named}{forged}: approval {who}/{request_id} {outcome}"));
             }
-            StatusUpdate::Step { run, call, label, to, step_thread, stage } => {
+            StatusUpdate::Step { run, call, label, to, step_thread, stage, .. } => {
                 let label = label.as_deref().map_or_default(|label| format!(" ({label})"));
                 let stage = stage.as_str();
                 return self.line(&format!(
                     "[{thread}] {named}{forged}: trail run {run} step {call}{label} to {to} {stage} on {step_thread}"
                 ));
+            }
+            StatusUpdate::Phase { run, phase } => {
+                return self.line(&format!("[{thread}] {named}{forged}: trail run {run} phase: {phase}"));
             }
             StatusUpdate::Leg { run, leg, trail, waypoint } => {
                 let entry = ants_proto::leg_entry(trail.as_ref(), waypoint.as_deref());

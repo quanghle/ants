@@ -1,7 +1,7 @@
 //! Where a run reports what it does, on its own thread: its start, what its script reports (phase(), log()), its route
-//! at each goto() and what arrives on its steps' threads answering no call, as thread notes of the conductor; each step
-//! starting and ending and each leg starting, as status events of the conductor on the run's thread
-//! ([`StatusUpdate::Step`], [`StatusUpdate::Leg`]); and its end, as a status event there ([`StatusUpdate::RunEnded`])
+//! at each goto() and what arrives on its steps' threads answering no call, as thread notes of the conductor; its phases,
+//! each step starting and ending and each leg starting, as status events of the conductor on the run's thread
+//! ([`StatusUpdate::Phase`], [`StatusUpdate::Step`], [`StatusUpdate::Leg`]); and its end, as a status event there ([`StatusUpdate::RunEnded`])
 //! and as a message to its owner, or, for a child run, whose parent reports, as a note. Reports are best effort: one
 //! that fails is logged, never failing the run.
 
@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use ants_proto::{
     CallAnswer, DEFAULT_TURN_BUDGET, Envelope, MAX_TITLE, NotesPost, PendingCall, RunId, RunLimit, RunState,
-    StatusUpdate, StepStage, ThreadId, TrailEnd, TrailLimits, TrailRun, UserId,
+    StatusUpdate, StepStage, ThreadId, TrailEnd, TrailLimits, TrailRun, UserId, step_phase,
 };
 use ants_trail::{Event, Meta};
 
@@ -73,7 +73,7 @@ impl Trails {
         self.note(run, &format!("Run {} resumed by {by}.", run.run), None).await;
     }
 
-    /// Tell what the script reported in one resume, in one note.
+    /// Tell what the script reported in one resume, in one note, and the phase it is in since on the run's thread.
     pub(super) async fn report_events(&self, run: &TrailRun, events: &[Event]) {
         for event in events {
             match event {
@@ -83,6 +83,14 @@ impl Trails {
         }
         if events.is_empty() {
             return;
+        }
+        let reported = events.iter().rev().find_map(|event| match event {
+            Event::Phase(phase) => step_phase(phase),
+            Event::Log(_) => None,
+        });
+        if let Some(phase) = reported {
+            let update = StatusUpdate::Phase { run: run.run.clone(), phase };
+            crate::monitoring::status::publish(&self.inner.client, &self.inner.ant, &run.thread, update);
         }
         let mut text = String::new();
         for (at, event) in events.iter().enumerate() {
@@ -108,6 +116,7 @@ impl Trails {
             run: run.run.clone(),
             call: step.call,
             label: step.function.label(&step.args),
+            phase: step.phase.clone(),
             to: step.to.clone(),
             step_thread: step.thread.clone(),
             stage,

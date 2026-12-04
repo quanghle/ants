@@ -366,7 +366,7 @@ impl Model {
     }
 
     /// Go where a view's key leads.
-    fn go(&mut self, to: To, now: DateTime<Utc>) -> Option<Action> {
+    pub(in crate::tui) fn go(&mut self, to: To, now: DateTime<Utc>) -> Option<Action> {
         match to {
             To::Thread(thread) => {
                 self.push(Page::Thread(thread::Page::new(thread.clone())));

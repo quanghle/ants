@@ -22,7 +22,7 @@ pub struct Watched {
     pub people: people::Io,
     pub searches: Searches,
     pub trees: tree::Io,
-    /// The reads of the steps of the runs reporting on the thread shown.
+    /// The reads of the runs reporting on the thread shown.
     pub steps: steps::Io,
     /// The reads of the shown ant's queue and move.
     pub ants: ant::Io,
@@ -167,19 +167,20 @@ impl Model {
         Some((page.root.clone(), self.data.delegations.threads(&page.root)))
     }
 
-    /// The thread shown and the ants known on it, for the steps of the runs they conduct reporting there to be read.
-    pub fn steps_wanted(&self) -> Option<(ThreadId, Vec<UserId>)> {
+    /// The thread shown and the ants known on it, for the runs they conduct reporting there to be read.
+    pub fn steps_wanted(&self) -> Option<steps::Shown> {
         let Page::Thread(page) = self.page() else { return None };
         let thread = &page.history.thread;
         let data = &self.data;
         let summary = data.live.summary(thread).into_iter().flat_map(|s| &s.users);
         let senders = page.history.entries.iter().filter_map(|e| e.from.as_ref());
-        let conductors = data.steps.of(thread).iter().map(|s| &s.conductor);
+        let conductors = data.trails.steps(thread).iter().map(|s| &s.conductor);
+        let conductors = conductors.chain(data.trails.runs(thread).iter().map(|r| &r.conductor));
         let mut ants: Vec<UserId> =
             summary.chain(senders).chain(conductors).filter(|u| !data.is_human(u)).cloned().collect();
         ants.sort();
         ants.dedup();
-        Some((thread.clone(), ants))
+        Some(steps::Shown { thread: thread.clone(), ants, heard: data.trails.heard(thread) })
     }
 
     /// The ant shown, for its queue and move to be read.
@@ -279,11 +280,11 @@ impl Model {
         }
     }
 
-    /// Take the steps read of the runs reporting on a thread.
+    /// Take the runs reporting on a thread and their steps, as read.
     pub fn steps_event(&mut self, steps::Event(thread, read): steps::Event, now: DateTime<Utc>) {
         match read {
-            Ok(read) => self.data.steps.read(&thread, read, now),
-            Err(e) => tracing::debug!(%thread, "reading the steps of the runs reporting on the thread: {e:#}"),
+            Ok(read) => read.into_iter().for_each(|(on, runs)| self.data.trails.read(&on, runs, now)),
+            Err(e) => tracing::debug!(%thread, "reading the runs reporting on the thread: {e:#}"),
         }
     }
 

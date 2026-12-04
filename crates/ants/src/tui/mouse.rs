@@ -10,7 +10,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
-use super::model::{Action, Focus, Key, Model, Page, Prompt};
+use super::model::{Action, Focus, Key, Model, Page, Prompt, To};
 use super::{ant, channel, nav, style};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +22,8 @@ pub enum Target {
     Message(u64),
     /// A step of a trail run in the thread view, by the step's own thread.
     Step(ants_proto::ThreadId),
+    /// A thread a row names, which a click opens.
+    Thread(ants_proto::ThreadId),
     Completion {
         at: usize,
         palette: bool,
@@ -289,6 +291,11 @@ impl Mouse {
                 }
                 if again { model.view_key(Key::Char('v'), now) } else { None }
             }
+            Target::Thread(thread) => {
+                model.ui.bar.focused = false;
+                model.focus = Focus::View;
+                model.go(To::Thread(thread), now)
+            }
             Target::Step(thread) => {
                 model.ui.bar.focused = false;
                 model.focus = Focus::View;
@@ -372,6 +379,22 @@ impl Mouse {
     }
 }
 
+/// Click where `target` was drawn: what it does, and the thread shown then.
+#[cfg(test)]
+pub fn clicked(
+    model: &mut Model,
+    target: &Target,
+    now: DateTime<Utc>,
+) -> (Option<Action>, Option<ants_proto::ThreadId>) {
+    let event = tests::click(model, target);
+    let action = Mouse::default().event(model, event, now);
+    let shown = match model.page() {
+        Page::Thread(page) => Some(page.history.thread.clone()),
+        _ => None,
+    };
+    (action, shown)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,7 +405,7 @@ mod tests {
         crate::test_support::render::rendered(120, 32, |f| frame::draw(f, model, at(1)));
     }
 
-    fn click(model: &Model, target: &Target) -> MouseEvent {
+    pub fn click(model: &Model, target: &Target) -> MouseEvent {
         let hits = model.ui.mouse.hits.borrow();
         let (area, _) =
             hits.iter().rev().find(|(_, hit)| hit == target).unwrap_or_else(|| panic!("no hit for {target:?}"));

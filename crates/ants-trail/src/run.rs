@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ants_proto::{CallAnswer, JournalEntry, RunLimit};
+use ants_proto::{CallAnswer, JournalEntry, RunLimit, step_phase};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -108,6 +108,9 @@ pub struct Session {
     first_call: u32,
     /// The call id past every call made.
     next_call: u32,
+    /// The phase the script reported last, which the calls it makes next are in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase: Option<String>,
     status: Status,
     /// Whether the run is a watcher's check ([`Run::watching`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -217,6 +220,7 @@ impl Run {
             steps: 0,
             first_call: 0,
             next_call: 0,
+            phase: None,
             status: Status::Running,
             watcher: false,
         };
@@ -267,6 +271,7 @@ impl Run {
         worker: &Worker,
     ) -> Result<(Self, Progress), RunError> {
         let mut run = Self::restore(state, journal);
+        run.state.phase = None;
         let (limits, seed) = (run.state.limits, run.state.seed);
         let start = Request::Start {
             script: run.state.script.clone(),
@@ -345,7 +350,7 @@ impl Run {
             error @ CallAnswer::Error(_) => error,
         };
         let index = self.state.outstanding.iter().position(|c| c.call == call).ok_or(RunError::UnknownCall(call))?;
-        let Call { call, function, args } = self.state.outstanding.remove(index);
+        let Call { call, function, args, .. } = self.state.outstanding.remove(index);
         self.state.answered.push(call);
         let entry = JournalEntry { call, function, args, answer };
         self.journal.push(entry.clone());
@@ -433,20 +438,33 @@ impl Run {
         state.snapshot.is_some() || state.status != Status::Running || state.next_call > state.first_call
     }
 
-    /// Makes the session's call ids in `response` the run's, past those of its earlier legs.
+    /// Makes the session's call ids in `response` the run's, past those of its earlier legs, and puts its calls made
+    /// before it reports a phase in the one the run was in.
     fn number(&mut self, response: &mut Response) {
         let first = self.state.first_call;
         if let Response::Suspended { pending, .. } = response {
             pending.iter_mut().for_each(|call| *call = call.saturating_add(first));
         }
-        let (Response::Suspended { calls, .. } | Response::Done { calls, .. } | Response::Failed { calls, .. }) =
-            response
+        let (Response::Suspended { calls, events, .. }
+        | Response::Done { calls, events, .. }
+        | Response::Failed { calls, events, .. }) = response
         else {
             return;
         };
         for call in calls {
             call.call = call.call.saturating_add(first);
             self.state.next_call = self.state.next_call.max(call.call.saturating_add(1));
+            call.phase = match call.phase.take() {
+                None => self.state.phase.clone(),
+                Some(phase) => Some(phase).filter(|phase| !phase.is_empty()),
+            };
+        }
+        let reported = events.iter().rev().find_map(|event| match event {
+            Event::Phase(phase) => Some(step_phase(phase)),
+            Event::Log(_) => None,
+        });
+        if let Some(phase) = reported {
+            self.state.phase = phase;
         }
     }
 
@@ -555,7 +573,8 @@ impl Run {
             Response::Unrestorable { error } => return Err(RunError::Unrestorable(error.clone())),
             _ => &[],
         };
-        let expected = self.journal.iter().map(|e| Call { call: e.call, function: e.function, args: e.args.clone() });
+        let expected =
+            self.journal.iter().map(|e| Call { call: e.call, function: e.function, args: e.args.clone(), phase: None });
         for want in expected.chain(self.state.outstanding.iter().cloned()).chain(self.state.queued.iter().cloned()) {
             match made.iter().find(|call| call.call == want.call) {
                 None => {
@@ -565,7 +584,7 @@ impl Run {
                         describe(&want)
                     )));
                 }
-                Some(call) if call != &want => {
+                Some(call) if (call.function, &call.args) != (want.function, &want.args) => {
                     let (want, made) = (describe(&want), describe(call));
                     return Err(RunError::Diverged(format!("call {} is {made}, the journal has {want}", call.call)));
                 }

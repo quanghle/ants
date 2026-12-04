@@ -96,6 +96,37 @@ async fn a_fan_out_moves_each_item_on_as_its_answer_arrives() {
 }
 
 #[tokio::test]
+async fn each_call_is_in_the_phase_reported_last_before_it_a_replay_s_too() {
+    let script = r#"
+async def part(title):
+    phase(title)
+    return await agent(f"in {title}")
+
+await agent("before")
+await parallel(part("one"), part("two"))
+await agent("after")
+phase(" ")
+await agent("last")
+"#;
+    let worker = worker();
+    let phases = |progress: &Progress| progress.calls.iter().map(|call| call.phase.clone()).collect::<Vec<_>>();
+    let (one, two) = (Some("one".to_owned()), Some("two".to_owned()));
+    let mut run = run(script, json!(null), Limits::default());
+    let started = run.start(&worker).await.unwrap();
+    assert_eq!(phases(&started), [None]);
+    let parts = answer(&mut run, &worker, &started.calls, "before", json!("")).await;
+    assert_eq!(phases(&parts), [one, two.clone()], "two phases reported within one resume");
+    answer(&mut run, &worker, &parts.calls, "in one", json!("")).await;
+    let after = answer(&mut run, &worker, &parts.calls, "in two", json!("")).await;
+    assert_eq!(phases(&after), [two], "the phase of an earlier resume");
+
+    let (mut again, _) = Run::replay(run.state().clone(), run.journal().to_vec(), &worker).await.unwrap();
+    assert_eq!(again.outstanding(), after.calls);
+    let last = answer(&mut again, &worker, &after.calls, "after", json!("")).await;
+    assert_eq!(phases(&last), [None], "a phase without text ends the one before");
+}
+
+#[tokio::test]
 async fn a_pipeline_moves_each_item_through_its_stages_without_a_barrier() {
     let script = r#"
 async def draft(item):

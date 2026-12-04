@@ -15,6 +15,7 @@ fn trail_child_runs() {
         run: "019a7d2e-0000-7000-8000-000000000007".parse().unwrap(),
         conductor: user("planner"),
         route: vec![TrailLeg {
+            phases: Vec::new(),
             trail: Some("review".parse().unwrap()),
             local: false,
             at: None,
@@ -42,6 +43,7 @@ fn trail_child_runs() {
     };
     snap("trail_run_child", &child);
     let call = PendingCall {
+        phase: None,
         call: 2,
         function: TrailFunction::Trail,
         args: serde_json::json!({"args": {"pr": 7}, "name": "review"}),
@@ -65,6 +67,7 @@ fn routed_run() -> TrailRun {
         conductor: user("planner"),
         route: vec![
             TrailLeg {
+                phases: Vec::new(),
                 trail: Some("triage".parse().unwrap()),
                 local: false,
                 at: None,
@@ -75,6 +78,7 @@ fn routed_run() -> TrailRun {
                 steps: 2,
             },
             TrailLeg {
+                phases: Vec::new(),
                 trail: Some("release".parse().unwrap()),
                 local: false,
                 at: Some("review".to_owned()),
@@ -143,6 +147,7 @@ fn trails() {
         &TrailSession {
             session: r#"{"monty":"dump"}"#.to_owned(),
             pending: vec![PendingCall {
+                phase: None,
                 call: 3,
                 function: TrailFunction::Agent,
                 args: serde_json::json!(["dev-a", "review it"]),
@@ -155,7 +160,12 @@ fn trails() {
                 retries: 1,
                 asked: false,
             }],
-            queued: vec![QueuedCall { call: 4, function: TrailFunction::Human, args: serde_json::json!(["ship it?"]) }],
+            queued: vec![QueuedCall {
+                phase: None,
+                call: 4,
+                function: TrailFunction::Human,
+                args: serde_json::json!(["ship it?"]),
+            }],
             anew: vec![2],
         },
     );
@@ -176,6 +186,12 @@ fn trails() {
         ],
     );
     snap("trail_run_index", &TrailRunIndex { runs: vec![run()] });
+    let limits: TrailLimits = parse(r#"{"steps": 10}"#);
+    assert_eq!(limits, TrailLimits { steps: 10, ..TrailLimits::DEFAULT }, "missing limits take their defaults");
+}
+
+#[test]
+fn trail_tips() {
     snap(
         "trail_tip",
         &TrailTip {
@@ -202,8 +218,6 @@ fn trails() {
             at: at(5),
         },
     );
-    let limits: TrailLimits = parse(r#"{"steps": 10}"#);
-    assert_eq!(limits, TrailLimits { steps: 10, ..TrailLimits::DEFAULT }, "missing limits take their defaults");
 }
 
 #[test]

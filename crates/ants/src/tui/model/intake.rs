@@ -25,7 +25,7 @@ impl Model {
             live::Event::Status(event) => {
                 self.data.live.status(&event, now);
                 self.data.calls.status(&event);
-                self.data.steps.status(&event);
+                self.data.trails.status(&event);
             }
             live::Event::Following => self.data.live.approvals_reset(),
             live::Event::Approval(update) => self.approval(update, now),

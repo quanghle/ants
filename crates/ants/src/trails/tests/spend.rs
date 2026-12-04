@@ -77,6 +77,7 @@ async fn a_human_reads_what_the_step_threads_of_a_run_spent() {
     put(&lead_js, &run.key(), &run).await;
     let threads: Vec<ThreadId> = (0..4).map(|_| ThreadId::generate()).collect();
     let marker = |call: u32, to: &str| TrailStepThread {
+        phase: None,
         run: run.run.clone(),
         call,
         to: p(to),
@@ -101,6 +102,7 @@ async fn a_human_reads_what_the_step_threads_of_a_run_spent() {
     put(&lead_js, &trail_call_key(&lead, &run.run, 0), &answered(0, "dev-b")).await;
     put(&lead_js, &trail_call_key(&lead, &run.run, 1), &answered(1, "dev-d")).await;
     let asking = PendingCall {
+        phase: None,
         call: 2,
         function: TrailFunction::Human,
         args: json!({"questions": "Ship it?"}),

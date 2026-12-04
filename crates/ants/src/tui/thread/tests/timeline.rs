@@ -171,6 +171,7 @@ fn step(
     secs: i64,
 ) -> ants_proto::StatusEvent {
     let update = ants_proto::StatusUpdate::Step {
+        phase: None,
         run: "0198c4ab-0000-7000-8000-000000000000".parse().unwrap(),
         call,
         label: Some(format!("review  part\n{call}")),
@@ -234,8 +235,8 @@ fn a_runs_steps_show_where_they_started_and_enter_opens_the_thread_of_the_one_se
     m.ui.selecting = Some(m.conversation());
     let footer = crate::tui::keymap::footer(&m, at(10), 200).to_string();
     assert!(footer.contains("Enter step thread"), "{footer}");
-    let (open, ants) = m.steps_wanted().unwrap();
-    assert_eq!((open, ants), (thread, vec![crate::test_support::live::user("lead")]));
+    let wanted = m.steps_wanted().unwrap();
+    assert_eq!((wanted.thread, wanted.ants, wanted.heard), (thread, vec![crate::test_support::live::user("lead")], 4));
 }
 
 #[test]

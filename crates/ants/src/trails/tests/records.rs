@@ -20,6 +20,7 @@ fn a_child_run_shows_the_call_it_answers_and_a_trail_call_its_child() {
     let mut child = record(&p("dev-a"), Some("review"), RunState::Running, now);
     child.parent = Some(TrailParent { run: parent.run.clone(), call: 1, origin_thread: parent.thread.clone() });
     let call = PendingCall {
+        phase: None,
         call: 1,
         function: TrailFunction::Trail,
         args: json!({"name": "review", "args": {"pr": 7}}),
@@ -59,6 +60,7 @@ fn a_step_whose_ant_asked_a_human_shows_waiting_on_the_human() {
     let run = record(&p("lead"), Some("release"), RunState::Waiting, now);
     let thread = ThreadId::generate();
     let call = PendingCall {
+        phase: None,
         call: 1,
         function: TrailFunction::Agent,
         args: json!({"prompt": "deploy?", "ant": "dev-a"}),
@@ -113,6 +115,7 @@ fn a_run_shows_the_legs_of_its_route_and_the_gotos_it_made() {
     let now = Utc::now();
     let mut run = record(&p("dev-a"), Some("triage"), RunState::Running, now);
     let next = TrailLeg {
+        phases: Vec::new(),
         trail: Some("release".parse().unwrap()),
         local: false,
         at: Some("review".to_owned()),
@@ -183,6 +186,34 @@ fn a_run_failed_on_a_limit_shows_which() {
     assert!(text.contains(&format!("\nstate: failed: {error}\n")), "{text}");
 }
 
+/// The session of a run waiting since a minute before `now` on `human` to answer its step on `step`, a call queued.
+fn waiting_on(human: &ants_proto::UserId, step: &ThreadId, now: chrono::DateTime<Utc>) -> TrailSession {
+    TrailSession {
+        session: "opaque".to_owned(),
+        pending: vec![PendingCall {
+            phase: None,
+            call: 2,
+            function: TrailFunction::Human,
+            args: json!({"questions": "Ship it?"}),
+            to: human.clone(),
+            thread: step.clone(),
+            message: Uuid::now_v7(),
+            sent_at: now - TimeDelta::minutes(1),
+            sent: true,
+            turn_budget: 8,
+            retries: 0,
+            asked: false,
+        }],
+        queued: vec![QueuedCall {
+            phase: None,
+            call: 3,
+            function: TrailFunction::Agent,
+            args: json!({"prompt": "announce"}),
+        }],
+        anew: Vec::new(),
+    }
+}
+
 #[tokio::test]
 async fn humans_list_and_show_the_runs_conductors_keep() {
     let Some(server) = Server::start() else { return };
@@ -197,24 +228,7 @@ async fn humans_list_and_show_the_runs_conductors_keep() {
     put(&a_js, &waiting.key(), &waiting).await;
     put(&a_js, &trail_runs_index_key(&dev_a), &TrailRunIndex { runs: vec![waiting.run.clone()] }).await;
     let step = ThreadId::generate();
-    let session = TrailSession {
-        session: "opaque".to_owned(),
-        pending: vec![PendingCall {
-            call: 2,
-            function: TrailFunction::Human,
-            args: json!({"questions": "Ship it?"}),
-            to: alice.clone(),
-            thread: step.clone(),
-            message: Uuid::now_v7(),
-            sent_at: now - TimeDelta::minutes(1),
-            sent: true,
-            turn_budget: 8,
-            retries: 0,
-            asked: false,
-        }],
-        queued: vec![QueuedCall { call: 3, function: TrailFunction::Agent, args: json!({"prompt": "announce"}) }],
-        anew: Vec::new(),
-    };
+    let session = waiting_on(&alice, &step, now);
     put(&a_js, &trail_session_key(&dev_a, &waiting.run), &session).await;
     let built = JournalEntry {
         call: 0,

@@ -41,6 +41,7 @@ fn failed(error: &str, limit: Option<RunLimit>) -> RunState {
 /// A step a run sent to `to`, waiting on its answer.
 fn step(to: &str) -> PendingCall {
     PendingCall {
+        phase: None,
         call: 1,
         function: TrailFunction::Agent,
         args: json!({"prompt": "build"}),

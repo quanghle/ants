@@ -12,6 +12,7 @@ pub fn trail_leg(trail: Option<&str>, at: DateTime<Utc>) -> TrailLeg {
         trail: trail.map(|trail| trail.parse().expect("a trail name")),
         local: false,
         at: None,
+        phases: Vec::new(),
         script: "meta = {}".to_owned(),
         args: Value::Null,
         first_call: 0,

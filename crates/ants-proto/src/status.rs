@@ -259,15 +259,24 @@ pub enum StatusUpdate {
         via: Option<UserId>,
     },
     /// A step of the trail run `run`, which the ant conducts and which reports on the thread, started or ended: its
-    /// script's call `call`, labelled `label` by the script, to `to` on the step's own thread `step_thread`.
+    /// script's call `call`, labelled `label` by the script and made in its phase `phase`, to `to` on the step's own
+    /// thread `step_thread`.
     Step {
         run: RunId,
         call: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<String>,
         to: UserId,
         step_thread: ThreadId,
         stage: StepStage,
+    },
+    /// The script of the trail run `run`, which the ant conducts and which reports on the thread, reported its phase
+    /// `phase`, as [`step_phase`](crate::step_phase) names it.
+    Phase {
+        run: RunId,
+        phase: String,
     },
     /// A leg of the trail run `run`, which the ant conducts and which reports on the thread, started: the leg `leg` of
     /// its route, counted from 0, the first at the run's start and each next one a goto() led to, entering the saved

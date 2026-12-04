@@ -262,6 +262,7 @@ impl Status {
         // A step or leg of a trail run tells nothing of where its conductor stands: `ants chat`'s thread view lists
         // the steps.
         if let StatusUpdate::Step { .. }
+        | StatusUpdate::Phase { .. }
         | StatusUpdate::Leg { .. }
         | StatusUpdate::RunEnded { .. }
         | StatusUpdate::OrderSettled { .. }
@@ -328,6 +329,7 @@ impl Status {
             | StatusUpdate::Asked { .. }
             | StatusUpdate::Decided { .. }
             | StatusUpdate::Step { .. }
+            | StatusUpdate::Phase { .. }
             | StatusUpdate::Leg { .. }
             | StatusUpdate::RunEnded { .. }
             | StatusUpdate::OrderSettled { .. }
@@ -351,6 +353,7 @@ impl Status {
             | StatusUpdate::Asked { .. }
             | StatusUpdate::Decided { .. }
             | StatusUpdate::Step { .. }
+            | StatusUpdate::Phase { .. }
             | StatusUpdate::Leg { .. }
             | StatusUpdate::RunEnded { .. }
             | StatusUpdate::OrderSettled { .. }

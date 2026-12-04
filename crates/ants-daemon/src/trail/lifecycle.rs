@@ -3,9 +3,9 @@
 
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
-    Envelope, MAX_TRAIL_ARGS, MAX_TRAIL_SCRIPT, PendingCall, RunId, RunLimit, RunState, StepStage, ThreadId,
-    TrailFunction, TrailLeg, TrailLimits, TrailName, TrailRun, TrailSource, TrailStart, Unresumable, UserId,
-    WaitingStep,
+    Envelope, MAX_TRAIL_ARGS, MAX_TRAIL_PHASES, MAX_TRAIL_SCRIPT, PendingCall, RunId, RunLimit, RunState, StepStage,
+    ThreadId, TrailFunction, TrailLeg, TrailLimits, TrailName, TrailRun, TrailSource, TrailStart, Unresumable, UserId,
+    WaitingStep, step_phase,
 };
 use ants_trail::Run;
 use anyhow::Result;
@@ -369,7 +369,9 @@ impl Leg {
             .numbered_from(first_call);
         let session = serde_json::to_string(engine.state()).map_err(|e| e.to_string())?;
         let at = engine.state().entry().map(str::to_owned);
-        let leg = TrailLeg { trail, local, at, script, args, first_call, started_at: Utc::now(), steps: 0 };
+        let phases = &engine.state().meta().phases;
+        let phases = phases.iter().take(MAX_TRAIL_PHASES).filter_map(|phase| step_phase(phase)).collect();
+        let leg = TrailLeg { trail, local, at, phases, script, args, first_call, started_at: Utc::now(), steps: 0 };
         Ok((leg, engine, session))
     }
 }

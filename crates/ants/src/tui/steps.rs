@@ -1,151 +1,105 @@
-//! The steps of the trail runs reporting on a thread, as its thread view lists them: heard as the conductor's status
-//! updates tell each start and end ([`StatusUpdate::Step`]), and read from the records of the runs in
-//! [`ants_proto::TRAIL_RUNS_BUCKET`] when the thread shows ([`Io`]), as status updates are never stored: a run's
-//! thread opened after its steps ran shows them all the same. Each conductor keeps its steps under the thread of their
-//! run ([`ants_proto::trail_thread_step_key`]), so a thread's read takes its own steps alone.
+//! The reads of the trail runs reporting on the thread shown, with their steps ([`ants_client::trails`]), as status
+//! updates are never stored: a run's thread opened after its steps ran shows them all the same. Each conductor keeps its
+//! steps under the thread of their run ([`ants_proto::trail_thread_step_key`]), so a thread's read takes its own steps
+//! alone.
 
-use std::collections::HashMap;
+use std::time::Duration;
 
-use ants_proto::{StatusEvent, StatusUpdate, StepStage, ThreadId, UserId};
-use chrono::{DateTime, Utc};
+use ants_client::trails::{OnThread, Put, read_on};
+use ants_proto::{TRAIL_RUNS_BUCKET, ThreadId, UserId, subject};
 use futures::FutureExt as _;
 use futures::future::LocalBoxFuture;
+use tokio::time::Instant;
 
+use crate::buckets::latest_timed_in;
 use crate::live::maybe;
-pub(crate) use crate::trails::runs::Step;
 
-/// How many threads' steps are kept, those heard of least recently dropped first.
-const MAX_THREADS: usize = 64;
+/// How long after a run is heard of its records are read again: what it told is stored by then, and a burst of status
+/// updates makes one read.
+const AGAIN_AFTER: Duration = Duration::from_secs(1);
 
-/// The steps of each run's thread, by when each started, and when that thread's were last heard of or read.
-#[derive(Debug, Default)]
-pub struct Steps(HashMap<ThreadId, (DateTime<Utc>, Vec<Step>)>);
+/// The runs and steps read for the thread shown, by the thread they report on, or why they could not be.
+pub struct Event(pub ThreadId, pub anyhow::Result<Vec<(ThreadId, OnThread)>>);
 
-impl Steps {
-    /// The steps of the runs reporting on `thread`, by when each started.
-    pub fn of(&self, thread: &ThreadId) -> &[Step] {
-        self.0.get(thread).map_or(&[][..], |(_, steps)| steps)
-    }
-
-    fn on(&mut self, thread: &ThreadId, at: DateTime<Utc>) -> &mut Vec<Step> {
-        if !self.0.contains_key(thread) && self.0.len() >= MAX_THREADS {
-            let stalest = self.0.iter().min_by_key(|(_, (touched, _))| *touched).map(|(t, _)| t.clone());
-            stalest.map(|t| self.0.remove(&t));
-        }
-        let (touched, steps) = self.0.entry(thread.clone()).or_insert_with(|| (at, Vec::new()));
-        *touched = (*touched).max(at);
-        steps
-    }
-
-    /// Take a status update: a step update starts the step of its thread, or moves it to its stage.
-    pub fn status(&mut self, event: &StatusEvent) {
-        let StatusUpdate::Step { run, call, label, to, step_thread, stage } = &event.update else { return };
-        let steps = self.on(&event.thread_id, event.at);
-        if let Some(step) = steps.iter_mut().find(|s| s.thread == *step_thread) {
-            step.stage = *stage;
-            if label.is_some() {
-                step.label.clone_from(label);
-            }
-            return;
-        }
-        let step = Step {
-            run: run.clone(),
-            conductor: event.ant.clone(),
-            call: *call,
-            label: label.clone(),
-            to: to.clone(),
-            thread: step_thread.clone(),
-            stage: *stage,
-            at: event.at,
-        };
-        insert(steps, step);
-    }
-
-    /// Take the steps read of the runs reporting on `thread` at `now`: each replaces the one on its thread, but for a
-    /// stage heard further on, asked or ended, that the records, read before, do not have yet.
-    pub fn read(&mut self, thread: &ThreadId, read: Vec<Step>, now: DateTime<Utc>) {
-        let steps = self.on(thread, now);
-        for step in read {
-            let Some(had) = steps.iter_mut().find(|s| s.thread == step.thread) else {
-                insert(steps, step);
-                continue;
-            };
-            let stage = if progress(step.stage) < progress(had.stage) { had.stage } else { step.stage };
-            let label = step.label.clone().or_else(|| had.label.take());
-            *had = Step { stage, label, at: had.at.min(step.at), ..step };
-        }
-        steps.sort_by_key(|s| (s.at, s.call));
-    }
+/// The thread whose runs the view shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    pub thread: ThreadId,
+    /// The ants on it, which may conduct runs reporting there.
+    pub ants: Vec<UserId>,
+    /// How many status updates told of those runs ([`ants_client::trails::Trails::heard`]).
+    pub heard: u64,
 }
 
-/// How far on a step at `stage` is: started, then asked, then ended.
-fn progress(stage: StepStage) -> u8 {
-    match stage {
-        StepStage::Started => 0,
-        StepStage::Asked => 1,
-        StepStage::Answered | StepStage::Failed | StepStage::Dropped => 2,
-    }
-}
-
-/// Keep `step` among `steps` by when it started.
-fn insert(steps: &mut Vec<Step>, step: Step) {
-    let at = steps.partition_point(|s| (s.at, s.call) <= (step.at, step.call));
-    steps.insert(at, step);
-}
-
-/// The steps read of the runs reporting on a thread, or why they could not be.
-pub struct Event(pub ThreadId, pub anyhow::Result<Vec<Step>>);
-
-/// The reads of the steps of the runs reporting on the thread shown: whenever it, or the ants known on it, change,
-/// and when asked again.
+/// The reads of the runs reporting on the thread shown: whenever it, or the ants known on it, change, soon after one of
+/// the runs was heard of, and when asked again.
 pub struct Io {
     js: async_nats::jetstream::Context,
-    /// The thread shown, and the ants on it, which may conduct runs reporting there.
-    watched: Option<(ThreadId, Vec<UserId>)>,
+    watched: Option<Shown>,
     read: Option<LocalBoxFuture<'static, Event>>,
+    /// When to read again, a run having been heard of since the last read.
+    again: Option<Instant>,
 }
 
 impl Io {
     pub fn new(js: async_nats::jetstream::Context) -> Self {
-        Self { js, watched: None, read: None }
+        Self { js, watched: None, read: None, again: None }
     }
 
     /// The next read of the thread watched. Cancel-safe, so it can race the terminal's keys and the live feed.
     pub async fn next(&mut self) -> Event {
         loop {
-            let event = maybe(&mut self.read).await;
-            self.read = None;
-            if self.watched.as_ref().is_some_and(|(thread, _)| *thread == event.0) {
-                return event;
+            // A read under way ends before the next starts.
+            let again = self.again.filter(|_| self.read.is_none());
+            let due = async {
+                match again {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                event = maybe(&mut self.read) => {
+                    self.read = None;
+                    if self.watched.as_ref().is_some_and(|shown| shown.thread == event.0) {
+                        return event;
+                    }
+                }
+                () = due => self.refresh(),
             }
         }
     }
 
-    /// Read the steps of the runs the ants of `shown` conduct reporting on its thread, unless watched already.
-    pub fn watch(&mut self, shown: Option<(ThreadId, Vec<UserId>)>) {
-        if shown != self.watched {
-            self.watched = shown;
+    /// Read the runs the ants of `shown` conduct reporting on its thread, unless watched already; then again soon, once
+    /// more was heard of them.
+    pub fn watch(&mut self, shown: Option<Shown>) {
+        let key = |shown: &Option<Shown>| shown.as_ref().map(|s| (s.thread.clone(), s.ants.clone()));
+        let heard = shown.as_ref().map(|s| s.heard) != self.watched.as_ref().map(|s| s.heard);
+        let moved = key(&shown) != key(&self.watched);
+        self.watched = shown;
+        if moved {
             self.refresh();
+        } else if heard {
+            self.again = self.again.or_else(|| Some(Instant::now() + AGAIN_AFTER));
         }
     }
 
-    /// Read the steps of the thread watched again now.
+    /// Read the runs of the thread watched again now.
     pub fn refresh(&mut self) {
-        let Some((thread, ants)) = self.watched.clone() else {
+        self.again = None;
+        let Some(Shown { thread, ants, .. }) = self.watched.clone() else {
             self.read = None;
             return;
         };
         let js = self.js.clone();
         self.read = Some(
             async move {
-                let mut steps = Vec::new();
-                for ant in &ants {
-                    match crate::trails::runs::steps_on(&js, ant, &thread).await {
-                        Ok(read) => steps.extend(read),
-                        Err(e) => return Event(thread, Err(e)),
-                    }
-                }
-                Event(thread, Ok(steps))
+                let read = async |filter: String| {
+                    let filter = subject::kv(TRAIL_RUNS_BUCKET, filter);
+                    let entries = latest_timed_in(&js, TRAIL_RUNS_BUCKET, &filter).await?;
+                    anyhow::Ok(entries.into_iter().map(|(key, value, at)| Put { key, value, at }).collect())
+                };
+                let found = read_on(read, &ants, &thread).await;
+                Event(thread, found)
             }
             .boxed_local(),
         );
@@ -154,129 +108,63 @@ impl Io {
 
 #[cfg(test)]
 mod tests {
-    use ants_proto::{RunId, TRAIL_RUNS_BUCKET, TrailStepThread, trail_step_key, trail_thread_step_key};
+    use ants_proto::{
+        Role, RunState, TrailRun, TrailRunIndex, TrailStepThread, trail_runs_index_key, trail_thread_step_key,
+    };
+    use chrono::Utc;
 
     use super::*;
     use crate::connection::Nats;
     use crate::test_support::Server;
-    use crate::test_support::live::{at, user};
-
-    fn step(thread: &ThreadId, step_thread: &ThreadId, call: u32, stage: StepStage, secs: i64) -> StatusEvent {
-        let update = StatusUpdate::Step {
-            run: "0198c4ab-0000-7000-8000-000000000000".parse().unwrap(),
-            call,
-            label: (stage == StepStage::Started).then(|| format!("review {call}")),
-            to: user("dev-b"),
-            step_thread: step_thread.clone(),
-            stage,
-        };
-        StatusEvent { at: at(secs), ..StatusEvent::new(user("lead"), thread.clone(), update) }
-    }
-
-    #[test]
-    fn a_step_heard_starts_and_ends_on_its_own_thread_in_order_of_start() {
-        let (thread, first, second) = (ThreadId::generate(), ThreadId::generate(), ThreadId::generate());
-        let mut steps = Steps::default();
-        steps.status(&step(&thread, &second, 2, StepStage::Started, 5));
-        steps.status(&step(&thread, &first, 1, StepStage::Started, 3));
-        steps.status(&step(&thread, &first, 1, StepStage::Answered, 9));
-        let shown: Vec<_> = steps.of(&thread).iter().map(|s| (s.call, s.stage, s.label.as_deref(), s.at)).collect();
-        assert_eq!(
-            shown,
-            [(1, StepStage::Answered, Some("review 1"), at(3)), (2, StepStage::Started, Some("review 2"), at(5))],
-            "the label heard at the start stays"
-        );
-        assert_eq!(steps.of(&thread)[0].conductor, user("lead"));
-        assert!(steps.of(&ThreadId::generate()).is_empty());
-    }
-
-    #[test]
-    fn steps_read_join_those_heard_and_never_take_back_an_end_heard() {
-        let (thread, heard, older) = (ThreadId::generate(), ThreadId::generate(), ThreadId::generate());
-        let mut steps = Steps::default();
-        steps.status(&step(&thread, &heard, 2, StepStage::Started, 6));
-        steps.status(&step(&thread, &heard, 2, StepStage::Failed, 8));
-        let run: RunId = "0198c4ab-0000-7000-8000-000000000000".parse().unwrap();
-        let stored = |thread: &ThreadId, call, stage, secs| Step {
-            run: run.clone(),
-            conductor: user("lead"),
-            call,
-            label: None,
-            to: user("dev-b"),
-            thread: thread.clone(),
-            stage,
-            at: at(secs),
-        };
-        let read = vec![stored(&older, 1, StepStage::Answered, 2), stored(&heard, 2, StepStage::Started, 5)];
-        steps.read(&thread, read, at(10));
-        let shown: Vec<_> = steps.of(&thread).iter().map(|s| (s.call, s.stage, s.at)).collect();
-        assert_eq!(shown, [(1, StepStage::Answered, at(2)), (2, StepStage::Failed, at(5))]);
-        assert_eq!(steps.of(&thread)[1].label.as_deref(), Some("review 2"), "the label heard stays");
-        steps.read(&thread, vec![stored(&heard, 2, StepStage::Dropped, 5)], at(11));
-        assert_eq!(steps.of(&thread)[1].stage, StepStage::Dropped, "an end read replaces another heard");
-        steps.read(&thread, vec![stored(&heard, 2, StepStage::Asked, 5)], at(12));
-        assert_eq!(steps.of(&thread)[1].stage, StepStage::Dropped, "nor does a human asked, read before, undo it");
-    }
-
-    #[test]
-    fn a_step_whose_ant_asked_a_human_waits_on_the_human_heard_or_read() {
-        let (thread, heard, read) = (ThreadId::generate(), ThreadId::generate(), ThreadId::generate());
-        let mut steps = Steps::default();
-        steps.status(&step(&thread, &heard, 1, StepStage::Started, 2));
-        steps.status(&step(&thread, &heard, 1, StepStage::Asked, 4));
-        let mut stored = Step { stage: StepStage::Started, ..steps.of(&thread)[0].clone() };
-        steps.read(&thread, vec![stored.clone()], at(5));
-        assert_eq!(steps.of(&thread)[0].stage, StepStage::Asked, "the records read before the ask do not undo it");
-        stored = Step { thread: read.clone(), call: 2, stage: StepStage::Asked, at: at(3), ..stored };
-        steps.read(&thread, vec![stored], at(6));
-        assert_eq!(steps.of(&thread)[1].stage, StepStage::Asked, "the records tell it too");
-        steps.status(&step(&thread, &read, 2, StepStage::Answered, 7));
-        assert_eq!(steps.of(&thread)[1].stage, StepStage::Answered);
-    }
+    use crate::test_support::live::user;
 
     #[tokio::test]
-    async fn a_thread_reads_only_the_steps_kept_under_it() {
+    async fn a_human_reads_the_runs_of_the_thread_shown_and_again_soon_after_one_is_heard_of() {
         let Some(server) = Server::start() else { return };
-        let creds = server.creds_as(&user("alice"), ants_proto::Role::Human);
+        let creds = server.creds_as(&user("alice"), Role::Human);
         let (_alice, js) = Nats::new(&server.url, Some(&creds), None, None).unwrap().connect("test").await.unwrap();
         let lead = user("lead");
         let (_lead, lead_js) = server.connect(&lead).await;
-        let run: RunId = "0198c4ab-0000-7000-8000-000000000000".parse().unwrap();
-        let (thread, other) = (ThreadId::generate(), ThreadId::generate());
-        let (own, unindexed, elsewhere) = (ThreadId::generate(), ThreadId::generate(), ThreadId::generate());
-        let put = async |key: String, call: u32, run_thread: &ThreadId| {
-            let marker = TrailStepThread {
-                run: run.clone(),
-                call,
-                to: user("dev-b"),
-                run_thread: run_thread.clone(),
-                label: None,
-            };
-            let payload = serde_json::to_vec(&marker).unwrap().into();
+        let put = async |key: String, value: serde_json::Value| {
+            let payload = serde_json::to_vec(&value).unwrap().into();
             lead_js.publish(format!("$KV.{TRAIL_RUNS_BUCKET}.{key}"), payload).await.unwrap().await.unwrap();
         };
-        put(trail_thread_step_key(&lead, &thread, &own), 1, &thread).await;
-        put(trail_step_key(&lead, &unindexed), 2, &thread).await;
-        put(trail_thread_step_key(&lead, &other, &elsewhere), 3, &other).await;
+        let run = |trail: &str| ants_test_support::trail_run(&lead, Some(trail), RunState::Running, Utc::now());
+        let (stepped, other) = (run("review"), run("other"));
+        let (thread, own, elsewhere) = (stepped.thread.clone(), ThreadId::generate(), ThreadId::generate());
+        let fresh = TrailRun { thread: thread.clone(), ..run("fix-ci") };
+        for run in [&stepped, &fresh, &other] {
+            put(run.key(), serde_json::to_value(run).unwrap()).await;
+        }
+        for (run, step) in [(&stepped, &own), (&other, &elsewhere)] {
+            let marker = TrailStepThread {
+                run: run.run.clone(),
+                call: 1,
+                to: user("dev-b"),
+                run_thread: run.thread.clone(),
+                label: None,
+                phase: None,
+            };
+            put(trail_thread_step_key(&lead, &run.thread, step), serde_json::to_value(marker).unwrap()).await;
+        }
 
         let mut io = Io::new(js);
-        io.watch(Some((thread.clone(), vec![lead.clone()])));
-        let Event(read, steps) = io.next().await;
-        assert_eq!(read, thread);
-        let steps: Vec<_> = steps.unwrap().into_iter().map(|s| (s.thread, s.call, s.conductor)).collect();
-        assert_eq!(steps, [(own, 1, lead)], "neither a step kept under another thread nor one kept by its own alone");
-    }
+        let mut shown = Shown { thread: thread.clone(), ants: vec![lead.clone()], heard: 0 };
+        io.watch(Some(shown.clone()));
+        let trails = async |io: &mut Io| {
+            let Event(of, found) = io.next().await;
+            let mut found = found.unwrap();
+            assert_eq!((&of, found.len()), (&thread, 1));
+            let on = found.remove(0).1;
+            assert_eq!(on.steps.iter().map(|s| &s.thread).collect::<Vec<_>>(), [&own], "the thread's alone");
+            on.runs.into_iter().map(|run| run.trail).collect::<Vec<_>>()
+        };
+        assert_eq!(trails(&mut io).await, ["review"]);
 
-    #[test]
-    fn only_so_many_threads_are_kept() {
-        let mut steps = Steps::default();
-        let first = ThreadId::generate();
-        steps.status(&step(&first, &ThreadId::generate(), 1, StepStage::Started, 0));
-        for n in 1..=MAX_THREADS {
-            let secs = i64::try_from(n).unwrap();
-            steps.status(&step(&ThreadId::generate(), &ThreadId::generate(), 1, StepStage::Started, secs));
-        }
-        assert!(steps.of(&first).is_empty(), "the stalest went");
-        assert_eq!(steps.0.len(), MAX_THREADS);
+        let index = TrailRunIndex { runs: vec![stepped.run.clone(), fresh.run.clone(), other.run.clone()] };
+        put(trail_runs_index_key(&lead), serde_json::to_value(index).unwrap()).await;
+        shown.heard = 1;
+        io.watch(Some(shown));
+        assert_eq!(trails(&mut io).await, ["review", "fix-ci"], "one with no step yet, not another thread's");
     }
 }
