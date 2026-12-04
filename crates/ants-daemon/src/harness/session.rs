@@ -11,7 +11,7 @@ use ants_proto::{HarnessAgent, StatusUpdate};
 use anyhow::{Context as _, Result, anyhow, bail};
 use tokio::sync::{mpsc, oneshot};
 
-use super::background::Background;
+use super::background::{Background, Work};
 use super::connection::serve;
 use super::sign_in::HANDSHAKE_TIMEOUT;
 use super::{Launch, SignedOut};
@@ -56,6 +56,9 @@ pub struct Prompt {
     /// Who sent the message prompted with, named in the header that opens it whenever instructions, a brief or a
     /// thread's history come first in the prompt.
     pub from: Option<String>,
+    /// Whether a human sent it: its thread then takes a harness even from one kept for the command an attempt is parked
+    /// on, as a last resort ([`crate::pool`]).
+    pub from_human: bool,
     pub limits: PromptLimits,
     /// Receives the spend the harness reports while the prompt runs, and a cost reported between prompts when the
     /// next one starts.
@@ -114,6 +117,7 @@ impl Prompt {
         Self {
             text: text.into(),
             from: None,
+            from_human: false,
             limits: PromptLimits::default(),
             spend: None,
             stop: None,
@@ -162,8 +166,8 @@ pub struct Session {
     turns: mpsc::Sender<Turn>,
     task: tokio::task::JoinHandle<()>,
     agent: Option<HarnessAgent>,
-    /// What the last prompt's turn left running in the background, as the harness told.
-    background: Arc<Mutex<Vec<Background>>>,
+    /// What runs in the background.
+    background: Work,
 }
 
 impl Session {
@@ -182,8 +186,11 @@ impl Session {
         let (opened_tx, opened) = oneshot::channel();
         let (turns, turns_rx) = mpsc::channel(1);
         let id = Arc::new(Mutex::new(SessionId::new("")));
-        let background = Arc::default();
-        let shared = (id.clone(), Arc::clone(&background));
+        if let Some(runs) = &launch.runs {
+            runs.work_in(&launch.cwd);
+        }
+        let background = Work::of(launch.runs.clone());
+        let shared = (id.clone(), background.clone());
         let task = tokio::spawn(serve(launch.clone(), resume, rebuild, shared, opened_tx, turns_rx));
         // Given up on before the session opens (a timed-out probe), the harness stops.
         let mut abort = AbortOnDrop(Some(task.abort_handle()));
@@ -209,12 +216,15 @@ impl Session {
         self.id.locked().clone()
     }
 
-    /// What the last prompt's turn left running in the background that still runs, as a harness of a native protocol
-    /// tells ([`Background`]): a command a CLI runs in the background, such as a long check the agent waits on.
+    /// What the last prompt's turn left running in the background that still runs ([`Background`]), with what was read
+    /// to run since: a command a CLI runs in the background, such as a long check the agent waits on.
     pub fn background(&self) -> Vec<Background> {
-        let mut left = self.background.locked();
-        left.retain(Background::runs);
-        left.clone()
+        self.background.running()
+    }
+
+    /// What runs in the background, to read it again.
+    pub(crate) fn work(&self) -> Work {
+        self.background.clone()
     }
 
     /// False once the harness has exited or a prompt failed; the session can then only be resumed in a new one.

@@ -1,6 +1,8 @@
 //! The process table on macOS, read through libproc and sysctl.
 
-use std::ffi::c_int;
+use std::ffi::{CStr, OsStr, c_int};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::PathBuf;
 
 use super::unix::Proc;
 
@@ -91,4 +93,22 @@ pub(super) fn command(pid: i32, buffer: &mut Vec<u8>) -> String {
     let Some(Procargs { args, .. }) = procargs(pid, buffer) else { return String::new() };
     let args: Vec<_> = args.into_iter().map(String::from_utf8_lossy).collect();
     args.join(" ")
+}
+
+/// The directory process `pid` works in, if macOS hides its environment, as it does that of its own programs.
+pub(super) fn hidden_dir(pid: i32, buffer: &mut Vec<u8>) -> Option<PathBuf> {
+    if !procargs(pid, buffer)?.env.is_empty() {
+        return None;
+    }
+    // SAFETY: proc_vnodepathinfo is plain integers, for which zero is a value.
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = c_int::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>()).ok()?;
+    // SAFETY: the buffer is a proc_vnodepathinfo of `size` bytes.
+    let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, (&raw mut info).cast(), size) };
+    if got != size {
+        return None;
+    }
+    // SAFETY: the path fills its array up to a NUL, as the kernel writes it.
+    let path = unsafe { CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()) };
+    Some(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
 }

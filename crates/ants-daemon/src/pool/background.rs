@@ -2,7 +2,9 @@
 //! attempt parked on it (`crate::tasks::waits`): told once, when the work ends ([`BackgroundEnd::Ended`]), seen at the
 //! pool's eviction tick ([`Pool::check_background`]), or when the harness running it stops first, however it stops
 //! ([`BackgroundEnd::Stopped`]). No timer of its own: the tick and the harness's slot leaving the pool tell it. The work
-//! is read and its watch kept in one step, under the pool's lock, so no stop of the harness falls between them.
+//! is read and its watch kept in one step, under the pool's lock, so no stop of the harness falls between them. While
+//! watched work runs, its harness is not stopped for another thread's wake, until the thread's next turn, whose end has
+//! the work watched anew if the attempt still waits on it.
 
 use std::sync::Arc;
 
@@ -29,9 +31,21 @@ pub(super) struct Watch {
     left: Vec<Background>,
     tell: BackgroundTell,
     told: bool,
+    /// Whether a turn ran on the thread since.
+    past: bool,
 }
 
 impl Watch {
+    /// The thread runs another turn.
+    pub(super) fn turn_started(&mut self) {
+        self.past = true;
+    }
+
+    /// Whether its harness is kept for the work: some of it runs, and no turn ran on the thread since.
+    pub(super) fn holds(&self) -> bool {
+        !self.past && self.left.iter().any(Background::runs)
+    }
+
     /// Tell [`BackgroundEnd::Ended`] when none of the work runs any more: whether it did.
     fn ended(&mut self) -> bool {
         self.left.retain(Background::runs);
@@ -80,18 +94,21 @@ impl Pool {
         if let Some(mut before) = live.watch.take() {
             before.told = true;
         }
-        live.watch = Some(Watch { left: left.clone(), tell, told: false });
+        live.watch = Some(Watch { left: left.clone(), tell, told: false, past: false });
         Some(left)
     }
 
-    /// Tell each watch whose background work ended, at the eviction tick.
-    pub(super) fn check_background(&self) {
+    /// Tell each watch whose background work ended, at the eviction tick: whether any did.
+    pub(super) fn check_background(&self) -> bool {
+        let mut ended = false;
         for slot in self.slots().values_mut() {
             if let Slot::Ready(live) = slot
                 && live.watch.as_mut().is_some_and(Watch::ended)
             {
                 live.watch = None;
+                ended = true;
             }
         }
+        ended
     }
 }

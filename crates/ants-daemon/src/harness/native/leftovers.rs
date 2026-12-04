@@ -14,7 +14,12 @@
 //! the CLI died.
 //!
 //! The end of a turn also tells what the turn left running in the background ([`Background`]): the processes descended
-//! from the CLI, or tagged with its run, outside the CLI's process group, which its MCP servers stay in.
+//! from the CLI, or tagged with its run, outside the CLI's process group, which its MCP servers stay in, with those the
+//! tagged ones descend from and what they all started. A command started detached (`nohup`, a session of its own)
+//! descends from no CLI by then, and while only macOS's own programs run in it, as a script waiting for a lock, no tag
+//! of it can be read either: there what lost its parent, hides its environment, started since the turn before ended and
+//! works in the session's directory counts too (`unix::Detached`). That is a guess: it keeps a harness, and ends no
+//! process. What runs is read again as a harness is about to be stopped, idle or to make room ([`Runs::reread`]).
 //!
 //! On Windows each CLI runs in a job object that kills what is left in it once closed, at the release. The end of a
 //! turn lists the processes in it, but the CLI and console hosts, not running as the turn began or that the turn before
@@ -170,6 +175,8 @@ impl Drop for Leftovers {
 pub(crate) struct Runs {
     #[cfg(unix)]
     watches: Arc<Mutex<Vec<Weak<Mutex<unix::Watch>>>>>,
+    #[cfg(unix)]
+    detached: Arc<Mutex<unix::Detached>>,
     #[cfg(windows)]
     jobs: Arc<Mutex<Vec<Weak<windows::Job>>>>,
     #[cfg(windows)]
@@ -177,6 +184,14 @@ pub(crate) struct Runs {
 }
 
 impl Runs {
+    /// The session works in `dir`, where what its turns start detached is looked for.
+    pub(crate) fn work_in(&self, dir: &std::path::Path) {
+        #[cfg(unix)]
+        self.detached.locked().work_in(dir);
+        #[cfg(not(unix))]
+        let _ = dir;
+    }
+
     /// As a turn began: on Windows, what a CLI's job object holds is noted, what starts in it from now on being the
     /// turn's (`job::Turns`).
     pub(crate) fn turn_started(&self) {
@@ -196,16 +211,13 @@ impl Runs {
     pub(crate) async fn turn_ended(&self) -> Vec<Background> {
         #[cfg(unix)]
         {
-            let watches: Vec<_> = {
-                let mut watches = self.watches.locked();
-                watches.retain(|watch| watch.strong_count() > 0);
-                watches.iter().filter_map(Weak::upgrade).collect()
-            };
+            let watches = self.watched();
             if watches.is_empty() {
                 return Vec::new();
             }
+            let detached = self.detached.clone();
             let walking = move || {
-                let background = unix::turn_ended(&watches);
+                let background = unix::turn_ended(&watches, &detached);
                 drop(watches);
                 record::save();
                 background
@@ -229,6 +241,31 @@ impl Runs {
         }
         #[cfg(not(any(unix, windows)))]
         Vec::new()
+    }
+
+    /// What runs in the background now, between turns: on Unix what [`Self::turn_ended`] would tell, but for what was
+    /// started detached since the last turn ended and shows no tag. Nothing elsewhere, where what the last turn's end
+    /// told stands.
+    pub(crate) async fn reread(&self) -> Vec<Background> {
+        #[cfg(unix)]
+        {
+            let watches = self.watched();
+            if watches.is_empty() {
+                return Vec::new();
+            }
+            let detached = self.detached.clone();
+            tokio::task::spawn_blocking(move || unix::running(&watches, &detached)).await.unwrap_or_default()
+        }
+        #[cfg(not(unix))]
+        Vec::new()
+    }
+
+    /// The runs not released.
+    #[cfg(unix)]
+    fn watched(&self) -> Vec<Arc<Mutex<unix::Watch>>> {
+        let mut watches = self.watches.locked();
+        watches.retain(|watch| watch.strong_count() > 0);
+        watches.iter().filter_map(Weak::upgrade).collect()
     }
 }
 
@@ -286,6 +323,7 @@ pub(crate) fn sweep_at_start() {
 #[cfg(unix)]
 mod unix {
     use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, LazyLock, Mutex, Weak};
     use std::time::{Duration, Instant};
@@ -469,37 +507,110 @@ mod unix {
         found
     }
 
+    /// What the turns of a session started detached and shows no tag, as found at their ends.
+    #[derive(Debug, Default)]
+    pub(super) struct Detached {
+        /// Where the session works, as the process table names it: none for `/`, where much else works.
+        dir: Option<PathBuf>,
+        /// The latest start, in the unit of [`Proc::start`], of a process listed as the last turn ended.
+        since: u64,
+        found: Vec<Proc>,
+    }
+
+    impl Detached {
+        pub(super) fn work_in(&mut self, dir: &Path) {
+            self.dir = dir.canonicalize().ok().filter(|dir| dir.parent().is_some());
+        }
+
+        /// As a turn ended: find in `table` what it started detached and shows no tag, its CLI started at `cli`.
+        fn turn_ended(&mut self, table: &[Proc], cli: u64, buffer: &mut Vec<u8>) {
+            let since = self.since.max(cli);
+            self.since = table.iter().map(|process| process.start).max().unwrap_or_default();
+            let Some(dir) = &self.dir else { return };
+            let uid = rustix::process::getuid().as_raw();
+            let lost = table.iter().filter(|process| process.ppid == 1 && process.uid == uid && process.start >= since);
+            let found =
+                lost.filter(|process| os::hidden_dir(process.pid, buffer).is_some_and(|at| at.starts_with(dir)));
+            merge(&mut self.found, found.copied().collect());
+        }
+    }
+
     /// At a turn's end: for each run of `watches` whose CLI still runs, its descendants walked, added to its tree in
-    /// place of those no longer running. Returns the processes of the daemon's user descended from such a CLI, or
-    /// tagged with its run, outside the CLI's process group: what the turn left running in the background.
-    pub(super) fn turn_ended(watches: &[Arc<Mutex<Watch>>]) -> Vec<Background> {
+    /// place of those no longer running. Returns what the turn left running in the background ([`running_in`]).
+    pub(super) fn turn_ended(watches: &[Arc<Mutex<Watch>>], detached: &Mutex<Detached>) -> Vec<Background> {
         let table = os::table();
-        let uid = rustix::process::getuid().as_raw();
-        let listed = |process: &Proc| table.iter().any(|listed| listed.is(process));
-        let mut buffer = Vec::new();
-        let mut tags: Option<HashMap<i32, String>> = None;
-        let mut background = Vec::new();
+        let mut first: Option<u64> = None;
         for watch in watches {
             let mut watch = watch.locked();
-            let Some(cli) = watch.cli.filter(|cli| listed(cli)) else { continue };
-            watch.tree.retain(|process| listed(process));
-            let walked = descendants_in(&table, cli.pid);
-            let tags = tags.get_or_insert_with(|| {
-                let ours = table.iter().filter(|process| process.uid == uid && process.pid > 1);
-                ours.filter_map(|process| Some((process.pid, os::tag(process.pid, &mut buffer)?))).collect()
-            });
-            for process in &table {
-                let started = walked.iter().any(|walked| walked.is(process))
-                    || tags.get(&process.pid).is_some_and(|tag| *tag == watch.tag);
-                if started && process.uid == uid && process.pid != cli.pid && process.pgid != cli.pgid {
-                    background.push(Background {
-                        pid: process.pid,
-                        start: process.start,
-                        command: command(process.pid, &mut buffer),
-                    });
+            let Some(cli) = watch.cli.filter(|cli| listed(&table, cli)) else { continue };
+            watch.tree.retain(|process| listed(&table, process));
+            merge(&mut watch.tree, descendants_in(&table, cli.pid));
+            first = Some(first.map_or(cli.start, |first| first.min(cli.start)));
+        }
+        let Some(first) = first else { return Vec::new() };
+        let mut buffer = Vec::new();
+        let mut detached = detached.locked();
+        detached.turn_ended(&table, first, &mut buffer);
+        running_in(&table, watches, &mut detached, &mut buffer)
+    }
+
+    /// What the runs of `watches` have running in the background now ([`running_in`]).
+    pub(super) fn running(watches: &[Arc<Mutex<Watch>>], detached: &Mutex<Detached>) -> Vec<Background> {
+        running_in(&os::table(), watches, &mut detached.locked(), &mut Vec::new())
+    }
+
+    fn listed(table: &[Proc], process: &Proc) -> bool {
+        table.iter().any(|listed| listed.is(process))
+    }
+
+    /// The processes of `table` running in the background for the runs of `watches` whose CLI still runs: of the
+    /// daemon's user and outside the CLI's process group, those descended from the CLI, from a process tagged with the
+    /// run or one that descends from, or from one found `detached`.
+    fn running_in(
+        table: &[Proc],
+        watches: &[Arc<Mutex<Watch>>],
+        detached: &mut Detached,
+        buffer: &mut Vec<u8>,
+    ) -> Vec<Background> {
+        detached.found.retain(|process| listed(table, process));
+        let runs: Vec<(Proc, String)> = watches
+            .iter()
+            .filter_map(|watch| {
+                let watch = watch.locked();
+                Some((watch.cli.filter(|cli| listed(table, cli))?, watch.tag.clone()))
+            })
+            .collect();
+        if runs.is_empty() {
+            return Vec::new();
+        }
+        let uid = rustix::process::getuid().as_raw();
+        let by_pid: HashMap<i32, &Proc> = table.iter().map(|process| (process.pid, process)).collect();
+        // `pid` and the processes it descends from, but the first.
+        let line = |pid: i32| {
+            let parent = |pid: &i32| by_pid.get(pid).map(|process| process.ppid).filter(|&ppid| ppid > 1);
+            std::iter::successors(Some(pid), parent).take(table.len())
+        };
+        let daemon: HashSet<i32> = line(DAEMON.pid).collect();
+        let ours: Vec<&Proc> = table.iter().filter(|process| process.uid == uid && process.pid > 1).collect();
+        let tags: Vec<(i32, String)> =
+            ours.iter().filter_map(|process| Some((process.pid, os::tag(process.pid, buffer)?))).collect();
+        let mut background: Vec<Background> = Vec::new();
+        for (cli, tag) in &runs {
+            let mut roots: HashSet<i32> = detached.found.iter().map(|process| process.pid).collect();
+            roots.insert(cli.pid);
+            for (pid, _) in tags.iter().filter(|(_, tagged)| tagged == tag) {
+                roots.extend(line(*pid).take_while(|pid| *pid != cli.pid && !daemon.contains(pid)));
+            }
+            for process in &ours {
+                if process.pid != cli.pid
+                    && process.pgid != cli.pgid
+                    && !background.iter().any(|known| known.pid == process.pid)
+                    && line(process.pid).any(|pid| roots.contains(&pid))
+                {
+                    let command = command(process.pid, buffer);
+                    background.push(Background { pid: process.pid, start: process.start, command });
                 }
             }
-            merge(&mut watch.tree, walked);
         }
         background
     }
@@ -606,6 +717,10 @@ mod unix {
 
         pub(super) fn command(_: i32, _: &mut Vec<u8>) -> String {
             String::new()
+        }
+
+        pub(super) fn hidden_dir(_: i32, _: &mut Vec<u8>) -> Option<std::path::PathBuf> {
+            None
         }
     }
 }
