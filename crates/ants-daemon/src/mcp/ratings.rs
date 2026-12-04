@@ -1,7 +1,7 @@
 //! Rating the runs an ant conducts and finding the colony's saved trails by those ratings ([`crate::trail::Ratings`]):
 //! `rate_trail` rates each saved trail a run took, or was saved from, for the task it served; `find_trails` ranks the
 //! saved trails for a task by a draw from their ratings on matching tasks. A thread a webhook or schedule started, or
-//! one a live attempt at a task of untrusted origin works on, rates only the run reporting on it, the one its run's end invites a rating of, and the turn of that invitation
+//! one an attempt at a task of untrusted origin works or worked on, rates only the run reporting on it, the one its run's end invites a rating of, and the turn of that invitation
 //! ([`ants_proto::Envelope::rating_of`]) that run alone; it finds trails as any thread does.
 
 use std::fmt::Write as _;
@@ -27,7 +27,7 @@ pub const RATE_TRAIL: &str = "rate_trail";
 const NO_TRAILS: &str = "this ant conducts no trails: the bus keeps no trail runs";
 /// Why a rating is refused on an untrusted thread.
 const UNTRUSTED: &str = "this thread is untrusted: a webhook or schedule started it, or the trail run whose step it \
-                         answers, or it works on a task of untrusted origin; from it, only the run reporting on it is rated, and while an invitation to rate one \
+                         answers, or it works or worked on a task of untrusted origin; from it, only the run reporting on it is rated, and while an invitation to rate one \
                          is handled, only that one";
 /// Most characters of a rating's reason `find_trails` quotes.
 const MAX_REASON_SHOWN: usize = 200;

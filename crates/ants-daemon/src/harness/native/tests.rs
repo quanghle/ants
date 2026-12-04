@@ -27,6 +27,8 @@ use crate::harness::{
 use crate::limits::ratelimit::Limited;
 use crate::permission::{Allowlist, PermissionPolicy};
 
+mod background;
+
 /// A response of the stub CLI to request `id`.
 fn ok(id: u64, result: Value) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
@@ -614,85 +616,4 @@ async fn a_prompt_dropped_mid_turn_no_longer_counts_as_running() {
         Ok(())
     };
     Agent.v1().name("test").connect_with(ours, dropped).await.unwrap();
-}
-
-/// The lines of a stub CLI's turn starting `program` in the background in a session of its own, as Claude Code runs a
-/// background command, its pid written to `file` once it is, and `program` again as a child of the CLI's own process
-/// group, as an MCP server runs; the turn ends once the first wrote its pid.
-fn in_the_background(file: &Path, program: &str) -> Vec<String> {
-    let file = file.display();
-    let own = format!(
-        "perl -MPOSIX -e 'POSIX::setsid() or die; open my $f, \">\", shift or die; print $f \"$$\\n\"; close $f; exec @ARGV' '{file}' {program}"
-    );
-    vec![
-        format!("!bg exec {own}"),
-        format!("!bg exec {program}"),
-        format!("!sh while [ ! -s '{file}' ]; do sleep 0.05; done"),
-        end_turn(3, 1),
-    ]
-}
-
-#[tokio::test]
-async fn an_idle_harness_is_kept_while_its_last_turn_left_a_command_running_in_the_background() {
-    if !ants_test_support::have("perl") {
-        return;
-    }
-    let native = Fixture::new("native-background", "");
-    let (first, second) = (native.dir.join("first.pid"), native.dir.join("second.pid"));
-    let started = |run, file: &Path| {
-        script(&native, Some(run), &[vec![], vec![hello()], vec![opened("n1")], in_the_background(file, "sleep 60")]);
-    };
-    started(1, &first);
-    started(2, &second);
-    let quiet = vec!["!bg exec sleep 60".to_owned(), end_turn(3, 1)];
-    script(&native, Some(3), &[vec![], vec![hello()], vec![opened("n1")], quiet]);
-    let launch = native.launch(ModelSettings::default());
-    let pool = crate::pool::Pool::new(launch, crate::pool::SessionStore::memory(), 1, Duration::ZERO)
-        .keeping_background_for(Some(Duration::from_mins(1)));
-    let thread: ThreadId = "t1".parse().unwrap();
-
-    pool.prompt(&thread, "check").await.unwrap();
-    let check = Killed(written_pid(&native.dir, "first.pid").await);
-    let now = std::time::Instant::now();
-    assert_eq!(pool.evict_idle(now), 0, "kept while its background command runs");
-    assert_eq!(pool.evict_idle(now + Duration::from_secs(50)), 0, "kept up to the limit");
-    rustix::process::kill_process(check.0, rustix::process::Signal::KILL).unwrap();
-    gone(check.0, "the background command").await;
-    assert_eq!(pool.evict_idle(std::time::Instant::now()), 1, "stopped once the command ended");
-
-    pool.prompt(&thread, "check again").await.unwrap();
-    let check = Killed(written_pid(&native.dir, "second.pid").await);
-    assert_eq!(pool.evict_idle(std::time::Instant::now()), 0, "kept while its background command runs");
-    assert_eq!(pool.evict_idle(std::time::Instant::now() + Duration::from_mins(1)), 1, "stopped past the limit");
-    gone(check.0, "the background command, ended with the harness").await;
-
-    pool.prompt(&thread, "nothing in the background").await.unwrap();
-    assert_eq!(native.cli.runs(), 3);
-    assert_eq!(pool.evict_idle(std::time::Instant::now()), 1, "what runs in the CLI's own process group keeps none");
-}
-
-#[tokio::test]
-async fn a_harness_working_in_the_background_is_the_last_stopped_to_stay_within_the_cap() {
-    if !ants_test_support::have("perl") {
-        return;
-    }
-    let native = Fixture::new("native-background-cap", "");
-    let file = native.dir.join("check.pid");
-    let checking = in_the_background(&file, "sleep 60");
-    script(&native, Some(1), &[vec![], vec![hello()], vec![opened("n1")], checking]);
-    script(&native, None, &[vec![], vec![hello()], vec![opened("n1")], vec![end_turn(3, 1)]]);
-    let launch = native.launch(ModelSettings::default());
-    let pool = crate::pool::Pool::new(launch, crate::pool::SessionStore::memory(), 2, Duration::from_hours(1));
-    let [older, newer, third] = ["t1", "t2", "t3"].map(|thread| thread.parse::<ThreadId>().unwrap());
-
-    pool.prompt(&older, "check").await.unwrap();
-    let check = Killed(written_pid(&native.dir, "check.pid").await);
-    pool.prompt(&newer, "quiet").await.unwrap();
-    pool.prompt(&third, "quiet too").await.unwrap();
-    ants_test_support::eventually_within(Duration::from_secs(10), "the newer harness stopped", async || {
-        native.cli.ended(2)
-    })
-    .await;
-    assert!(!native.cli.ended(1), "the harness working in the background goes on");
-    assert!(rustix::process::test_kill_process(check.0).is_ok(), "and its check with it");
 }

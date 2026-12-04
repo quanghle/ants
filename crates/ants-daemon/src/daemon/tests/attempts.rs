@@ -4,7 +4,8 @@
 //! saying so. A wait on the check the ant declares during the turn is watched from the turn's end the same way: the
 //! check's end seen by the pool fires it, and a harness stopped meanwhile fails it. A harness stopped after the turn
 //! ended but before its end is handled is told as killing the check, never as nothing running, even once a new harness
-//! runs on the thread.
+//! runs on the thread. A wait on a script started with `&` fires as that script ends, whatever else the turn left
+//! running ends before, and one naming no command seen running says so rather than that it ended.
 
 use std::sync::Mutex;
 
@@ -301,6 +302,103 @@ async fn a_harness_stopped_while_a_declared_wait_s_check_runs_fails_the_wait_and
         let sent = attempted.until_sent(1).await;
         assert_eq!(sent[0].thread_id, t1);
         assert!(sent[0].text.contains("was stopped while they ran, killing them"), "{}", sent[0].text);
+        std::fs::write(dir.join("done"), "").unwrap();
+        ctrl_c.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_wait_on_a_script_started_with_an_ampersand_fires_as_the_script_ends_not_before() {
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let dir = ants_test_support::scratch_dir("attempt-ampersand").canonicalize().unwrap();
+    let cli = StubCli::new(&dir, "claude");
+    let gate = dir.join("declared");
+    let at = dir.display();
+    std::fs::create_dir(dir.join("scripts")).unwrap();
+    let check = format!(
+        "echo $$ > '{at}/check.pid'\nwhile [ ! -f '{at}/done' ]; do sleep 0.05; done\n: > '{at}/ended'\nexit 3\n"
+    );
+    std::fs::write(dir.join("scripts/check.sh"), check).unwrap();
+    let mut blocks = backgrounding_as(&dir, None, Some(&gate));
+    let started = blocks[2].iter_mut().find(|line| line.starts_with("!bg ")).unwrap();
+    // As an agent does it in a command of its own process group, whose shell exits at once, beside another command
+    // that soon ends.
+    *started = format!(
+        "!sh cd '{at}' && perl -MPOSIX -e 'POSIX::setsid() or die; exec @ARGV' sh -c \"(sh scripts/check.sh > log 2>&1; \
+         echo exit \\$? >> log) > /dev/null 2>&1 & sleep 1 > /dev/null 2>&1 &\""
+    );
+    cli.script(None, &blocks);
+    let pool = pool(&bus, &cli, &dir);
+    let t1 = attempted.thread.clone();
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        attempted.start(&bus.dev).await;
+        bus.send(&t1, "Run the checks in the background.").await;
+        until_written(&dir.join("check.pid")).await;
+        attempted.declare_command_wait(&bus.dev, "scripts/check.sh").await;
+        std::fs::write(&gate, "").unwrap();
+        assert_eq!(next_envelope(&mut replies).await.text, "Started the checks.");
+
+        let later = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < later {
+            pool.evict_idle(std::time::Instant::now());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(attempted.task().await.state, TaskState::Waiting, "the script runs");
+        assert!(attempted.sent.locked().is_empty(), "{:?}", attempted.sent.locked());
+
+        std::fs::write(dir.join("done"), "").unwrap();
+        until_made(&dir.join("ended")).await;
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while attempted.sent.locked().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "no wake once the script ended");
+            pool.evict_idle(std::time::Instant::now());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let fired = attempted.until(TaskState::Active).await;
+        assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Fired);
+        ctrl_c.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_wait_naming_no_command_seen_running_says_so_and_watches_no_other() {
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let dir = ants_test_support::scratch_dir("attempt-unseen").canonicalize().unwrap();
+    let cli = StubCli::new(&dir, "claude");
+    let gate = dir.join("declared");
+    cli.script(None, &backgrounding_as(&dir, None, Some(&gate)));
+    let pool = pool(&bus, &cli, &dir);
+    let t1 = attempted.thread.clone();
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        attempted.start(&bus.dev).await;
+        bus.send(&t1, "Run the checks in the background.").await;
+        until_written(&dir.join("check.pid")).await;
+        attempted.declare_command_wait(&bus.dev, "npm test").await;
+        std::fs::write(&gate, "").unwrap();
+        assert_eq!(next_envelope(&mut replies).await.text, "Started the checks.");
+
+        let sent = attempted.until_sent(1).await;
+        assert!(sent[0].text.contains("does not see running: npm test"), "{}", sent[0].text);
+        let fired = attempted.until(TaskState::Active).await;
+        assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::CannotFire, "never read as ended");
         std::fs::write(dir.join("done"), "").unwrap();
         ctrl_c.add_permits(1);
     };

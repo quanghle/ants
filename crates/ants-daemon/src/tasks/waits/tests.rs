@@ -1,14 +1,16 @@
 //! Tests of the daemon's wait on background commands: it fires on the harness's own turn with no wake, the turn being
 //! the ant's prompt; their end seen by the pool fires it and wakes the ant; a harness stopped while they run fails it
-//! and wakes the ant saying so; the end of an earlier wait's commands fires nothing; an end told by the pool before the
-//! wait is recorded is held for it, not lost or taken for another; and the dispatcher leaves such fired waits alone. A
-//! declared wait watches the commands its `on` names, all of them when it names none, and lasts the ant's
+//! and wakes the ant saying so; the end of an earlier wait's commands fires nothing, that of one replaced while armed
+//! included; the daemon's own wait never replaces one declared meanwhile; an end told by the pool before the wait is
+//! recorded is held for it, not lost or taken for another; and the dispatcher leaves such fired waits alone. A
+//! declared wait watches the commands its `on` names, all of them when it has none, and lasts the ant's
 //! `prompt_timeout` by default.
 
 use ants_proto::{TaskId, TaskState, WaitOutcome};
 
 use super::*;
 use crate::tasks::attempts::tests::Fixture;
+use crate::tasks::keeper::tests::applied;
 
 /// A task of dev-b parked by its daemon on background commands: the task, the fence, the thread and the wait's token.
 async fn parked(fx: &Fixture) -> (TaskId, u64, ThreadId, u64) {
@@ -72,6 +74,38 @@ async fn a_harness_stopped_while_the_commands_run_fails_the_wait_and_wakes_the_a
     assert!(sent[0].text.contains("was stopped while they ran"), "{}", sent[0].text);
 }
 
+#[tokio::test]
+async fn the_end_of_commands_whose_wait_was_replaced_fires_nothing() {
+    let Some(fx) = Fixture::start().await else { return };
+    let (task, fence, thread, token) = parked(&fx).await;
+    let deadline = Utc::now() + TimeDelta::hours(1);
+    let wait = WaitSpec { kind: WaitKind::Command, on: Some("scripts/e2e.sh".to_owned()), deadline };
+    applied(fx.ask(&task, fence, TaskChange::WaitSet { wait }).await);
+
+    background_ended(&fx.attempts(), &thread, token, BackgroundEnd::Ended).await;
+
+    let task = fx.task(&task).await.task;
+    assert_eq!((task.state, fired(&task)), (TaskState::Waiting, None));
+    assert!(fx.sent().is_empty(), "{:?}", fx.sent());
+}
+
+#[tokio::test]
+async fn the_daemon_s_own_wait_never_replaces_one_declared_meanwhile() {
+    let Some(fx) = Fixture::start().await else { return };
+    let (task, fence, thread) = fx.started("Declared by the next turn", "m1").await;
+    let attempts = fx.attempts();
+    let held = attempts.held_on(&thread).await.unwrap();
+    let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline: Utc::now() + TimeDelta::hours(1) };
+    applied(fx.ask(&task, fence, TaskChange::WaitSet { wait }).await);
+
+    let command = Background { pid: 7, start: 1, command: "scripts/check.sh".to_owned() };
+    super::park(&attempts, &held, &[command], Watching::told(BackgroundEnd::Stopped)).await;
+
+    let task = fx.task(&task).await.task;
+    assert_eq!(task.wait.as_ref().map(|w| (w.kind, w.is_armed())), Some((WaitKind::Time, true)));
+    assert!(fx.sent().is_empty(), "{:?}", fx.sent());
+}
+
 #[test]
 fn an_end_told_before_the_wait_is_recorded_is_held_for_it_and_one_told_after_is_sent_under_its_token() {
     let thread = ThreadId::generate();
@@ -114,12 +148,15 @@ fn only_a_fired_wait_on_commands_is_left_to_this_module() {
 }
 
 #[test]
-fn a_declared_wait_watches_the_commands_it_names_else_all_of_them() {
+fn a_wait_watches_the_commands_it_names_and_all_of_them_only_when_it_names_nothing() {
     let running = |pid: i32, command: &str| Background { pid, start: 1, command: command.to_owned() };
     let left = vec![running(7, "sh scripts/check.sh"), running(8, "cargo build --release")];
     assert_eq!(named(Some("cargo build"), left.clone()), vec![left[1].clone()]);
     assert_eq!(named(Some(" scripts/check.sh "), left.clone()), vec![left[0].clone()], "trimmed");
-    assert_eq!(named(Some("npm test"), left.clone()), left, "naming none of them watches all");
+    let unmatched = if cfg!(windows) { left.clone() } else { Vec::new() };
+    assert_eq!(named(Some("npm test"), left.clone()), unmatched, "naming none of them watches none");
+    assert_eq!(named(Some(&on_text(&left)), left.clone()), left, "as the daemon names them");
+    assert_eq!(named(Some(&on_text(&left[1..])), left.clone()), vec![left[1].clone()]);
     assert_eq!(named(None, left.clone()), left);
     assert_eq!(named(Some(""), left.clone()), left);
 }

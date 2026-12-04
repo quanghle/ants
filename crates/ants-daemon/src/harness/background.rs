@@ -1,11 +1,16 @@
 //! What a harness left running in the background as its turn ended, such as a long check or a watcher Claude Code
 //! runs as a background command: ants' `ants/background` key of a prompt response's `_meta`, listing those processes,
 //! which a native protocol's translator sets ([`super::native`]), as does the transport of an ACP harness, and the
-//! pool keeps the harness for while one of them runs (`crate::pool`).
+//! pool keeps the harness for while one of them runs (`crate::pool`), reading them again before one stops ([`Work`]).
+
+use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema::PromptResponse;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use super::native::Runs;
+use crate::sync::MutexExt as _;
 
 /// The key of a prompt response's `_meta` listing the processes the turn left running in the background.
 const META_KEY: &str = "ants/background";
@@ -24,6 +29,50 @@ impl Background {
     /// Whether it still runs.
     pub fn runs(&self) -> bool {
         super::native::runs(self.pid, self.start)
+    }
+
+    /// Its whole command line while it runs, empty where it is not read.
+    pub(crate) fn command_line(&self) -> String {
+        if self.runs() { super::native::command_line(self.pid) } else { String::new() }
+    }
+}
+
+/// What a session's harness runs in the background, shared by its clones: what its last turn's end told, and what was
+/// read since.
+#[derive(Clone, Default)]
+pub(crate) struct Work {
+    left: Arc<Mutex<Vec<Background>>>,
+    /// The runs of the harness's processes, where what runs is read again; None for a harness serving no thread.
+    runs: Option<Runs>,
+}
+
+impl Work {
+    pub(super) fn of(runs: Option<Runs>) -> Self {
+        Self { left: Arc::default(), runs }
+    }
+
+    /// The last turn left `left` running.
+    pub(super) fn turn_ended(&self, left: Vec<Background>) {
+        *self.left.locked() = left;
+    }
+
+    /// What still runs of what is known.
+    pub(super) fn running(&self) -> Vec<Background> {
+        let mut left = self.left.locked();
+        left.retain(Background::runs);
+        left.clone()
+    }
+
+    /// Read what runs now, the harness between turns ([`Runs::reread`]).
+    pub(crate) async fn reread(&self) {
+        let Some(runs) = &self.runs else { return };
+        let found = runs.reread().await;
+        let mut left = self.left.locked();
+        for process in found {
+            if !left.iter().any(|known| (known.pid, known.start) == (process.pid, process.start)) {
+                left.push(process);
+            }
+        }
     }
 }
 

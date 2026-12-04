@@ -5,7 +5,7 @@ use crate::bus::{self, relayed};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Display;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ants_proto::{ConsumerPlace, QueueRequest, QueuedMessage, State, StatusUpdate, ThreadId, Uuid, subject};
 use anyhow::{Context as _, Result};
@@ -184,7 +184,13 @@ impl Inbox<'_> {
         let mut progress = self.progress();
         let shutdown = stop();
         let finishing = self.finish_buried();
-        tokio::pin!(shutdown, finishing);
+        let evicting = async {
+            loop {
+                evict.tick().await;
+                self.pool.check_idle().await;
+            }
+        };
+        tokio::pin!(shutdown, finishing, evicting);
         let mut waits = Waits::new();
         let mut asks = self.queue_asks().await;
         let mut answering = FuturesUnordered::new();
@@ -203,9 +209,7 @@ impl Inbox<'_> {
                 () = &mut shutdown => break,
                 () = &mut finishing => {}
                 () = channels.changed() => {}
-                _ = evict.tick() => {
-                    self.pool.evict_idle(Instant::now());
-                }
+                () = &mut evicting => {}
                 _ = progress.tick() => ack_progress(&threads, self.holds.junk.messages()).await,
                 () = sleep_until(retry_deadline), if retry_deadline.is_some() => {
                     give_up_retries(&mut threads);

@@ -23,7 +23,7 @@ use futures::future::FusedFuture as _;
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-use super::background::{self, Background};
+use super::background::{self, Work};
 use super::configure::{new_session, open};
 use super::observe::{Current, Observed};
 use super::session::Turn;
@@ -47,7 +47,7 @@ pub(super) async fn serve(
     launch: Launch,
     resume: Option<SessionId>,
     rebuild: Option<Rebuild>,
-    shared: (Arc<Mutex<SessionId>>, Arc<Mutex<Vec<Background>>>),
+    shared: (Arc<Mutex<SessionId>>, Work),
     opened: oneshot::Sender<Result<Option<HarnessAgent>>>,
     mut turns: mpsc::Receiver<Turn>,
 ) {
@@ -183,8 +183,8 @@ struct Connected<'a> {
     methods: &'a Mutex<Vec<AuthMethod>>,
     /// The session's id, as the session's owner reads it.
     current: &'a Mutex<SessionId>,
-    /// What the last turn left running in the background, as the session's owner reads it.
-    background: &'a Mutex<Vec<Background>>,
+    /// What runs in the background, as the session's owner reads it.
+    background: &'a Work,
     mcp: &'a Vec<McpServer>,
     /// Whether the agent takes image content in prompts.
     images: bool,
@@ -218,6 +218,7 @@ impl Connected<'_> {
         let Prompt {
             text,
             from,
+            from_human: _,
             limits,
             spend,
             mut stop,
@@ -409,7 +410,7 @@ impl Connected<'_> {
             Some(Ok(done)) => {
                 tracing::debug!(session = %id, stop_reason = ?done.stop_reason, "prompt finished");
                 let left = background::of(&done);
-                *self.background.locked() = left.clone();
+                self.background.turn_ended(left.clone());
                 if let (Some(tx), Some(usage)) = (spend, &done.usage) {
                     let _ = tx.send(Spend::Tokens(usage.total_tokens));
                 }

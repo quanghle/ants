@@ -12,13 +12,13 @@
 //! untrusted run, while a trusted task's attempt runs a script as any trusted thread does; that thread creates tasks
 //! only into the lead's triage, of untrusted origin, and is refused every other task and team change but the attempt's
 //! own `task_wait`, `task_done` and `task_release`, as is a thread whose attempt cannot be read, whose own declarations
-//! still reach the keeper. Closing a task as done suggests saving the script its attempt ran as its trail, when that
+//! still reach the keeper. The thread stays untrusted so once the attempt ended, across a restart too. Closing a task as done suggests saving the script its attempt ran as its trail, when that
 //! worked and is not saved.
 
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
     Assignee, DueReason, Requester, RunState, TaskChange, TaskDraft, TaskDue, TaskId, TaskOp, TaskOutcome, TaskRequest,
-    WaitOutcome,
+    WaitKind, WaitOutcome,
 };
 use ants_test_support::NatsServer;
 
@@ -89,8 +89,13 @@ async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
     let args = serde_json::json!({"kind": "pull_request", "on": pr, "deadline": "2h"});
     let (ok, text) = call(&client, "task_wait", args).await;
     assert!(ok && text.starts_with(&format!("Task {task} is parked, waiting on pull request {pr} until")), "{text}");
+    // Woken by something other than the wait, the ant replaces it.
+    let args = serde_json::json!({"kind": "time", "deadline": "3h"});
+    let (ok, text) = call(&client, "task_wait", args).await;
+    let replaced = format!("in place of its wait on pull request {pr} until");
+    assert!(ok && text.starts_with(&format!("Task {task} is parked")) && text.contains(&replaced), "{text}");
     let parked = entry(&stores, "dev-a", &task).await.unwrap();
-    assert_eq!(parked.reason, DueReason::Parked);
+    assert_eq!((parked.reason, parked.wait.map(|w| w.kind)), (DueReason::Parked, Some(WaitKind::Time)));
 
     let fired = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
     let mut request =
@@ -476,7 +481,7 @@ async fn an_attempt_at_a_task_of_untrusted_origin_runs_only_saved_trails_as_untr
         format!("this thread works on task {task}, of untrusted origin: a run started from this thread runs only");
     assert!(!ok && text.contains(&why) && text.contains("find_trails") && text.contains("no_trail"), "{text}");
     let (ok, text) = call(&client, "save_trail", serde_json::json!({"name": "other", "script": script})).await;
-    assert!(!ok && text.contains("it works on a task of untrusted origin"), "{text}");
+    assert!(!ok && text.contains("it works or worked on a task of untrusted origin"), "{text}");
 
     let (ok, text) = call(&client, "run_trail", serde_json::json!({"name": "count"})).await;
     assert!(ok && text.contains("It runs untrusted, its steps narrowed as a webhook's thread is"), "{text}");
@@ -587,6 +592,66 @@ async fn an_attempt_at_a_task_of_untrusted_origin_creates_only_into_triage_and_c
     assert!(ok && text.starts_with("Changed team backend"), "{text}");
     let (ok, text) = call(&other, "task_done", serde_json::json!({"reason": "parsed", "no_trail": "a test"})).await;
     assert_eq!((ok, text), (true, format!("Task {trusted} is closed as done; its attempt has ended.")));
+}
+
+#[tokio::test]
+async fn a_thread_woken_for_a_task_of_untrusted_origin_stays_untrusted_once_the_attempt_ended() {
+    use crate::provider::origins::OriginStore;
+    let script = "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\n1\n";
+    for (end, args) in [
+        ("task_done", serde_json::json!({"reason": "triaged", "no_trail": "no saved trail serves"})),
+        ("task_release", serde_json::json!({"reason": "not mine"})),
+    ] {
+        let Some(server) = NatsServer::start() else { return };
+        let home = home(&format!("tasks-ended-untrusted-{end}"));
+        let (mcp, asker, stores) = serving(&home, "dev-a", &server).await;
+        let (trails, js) = super::saving::conducting(&server).await;
+        let origins = OriginStore::memory();
+        mcp.with_origins(origins.clone());
+        mcp.with_trails(trails.clone());
+        let mut draft = TaskDraft::new("Triage the issue", 2);
+        draft.untrusted = true;
+        let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
+        let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
+        let assign = TaskChange::Assigned { to: Some(Assignee::Ant { ant: user("dev-a") }) };
+        let op = TaskOp::Change { task: task.clone(), change: assign };
+        applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
+
+        let fence_of = async || entry(&stores, "dev-a", &task).await.unwrap().fence.unwrap();
+        let mut wake = Envelope::new(user("dev-a"), user("dev-a"), "[ants] Task").woken_by(crate::provider::ANTS);
+        start_attempt(&asker, "dev-a", &task, &wake.thread_id).await;
+        wake = wake.waking(crate::tasks::dispatch::start_wake_id(&task, fence_of().await));
+        mcp.settle_origin(&wake, None).await.unwrap();
+        let turn = mcp.begin(&wake);
+        let (url, token) = http_server(&mcp, &wake.thread_id);
+        let client = http_client(&url, &token).await;
+        let (ok, text) = call(&client, end, args).await;
+        assert!(ok, "{end}: {text}");
+
+        let refused = async |client: &_, when: &str| {
+            let worked = format!("this thread worked on task {task}, of untrusted origin");
+            let create = serde_json::json!({"action": "create", "board": "sq", "title": "Injected", "assignee": "me"});
+            let (ok, text) = call(client, "task", create).await;
+            assert!(!ok && text.starts_with(&worked), "{end}, {when}: {text}");
+            let (ok, text) = call(client, "run_trail", serde_json::json!({"script": script})).await;
+            assert!(!ok && text.starts_with(&worked), "{end}, {when}: {text}");
+            let (ok, text) = call(client, "save_trail", serde_json::json!({"name": "other", "script": script})).await;
+            assert!(!ok && text.starts_with("this thread is untrusted"), "{end}, {when}: {text}");
+        };
+        refused(&client, "in the same turn").await;
+
+        drop((turn, client, mcp));
+        let (mcp, _sent) = start(&home).await;
+        mcp.with_tasks(TaskAccess::local(stores.clone(), js.client(), js.clone(), None));
+        mcp.with_origins(origins);
+        mcp.with_trails(trails.clone());
+        let mut human = from_human();
+        human.thread_id = wake.thread_id.clone();
+        mcp.settle_origin(&human, None).await.unwrap();
+        let _turn = mcp.begin(&human);
+        let (url, token) = http_server(&mcp, &human.thread_id);
+        refused(&http_client(&url, &token).await, "in a human's turn after a restart").await;
+    }
 }
 
 #[tokio::test]
