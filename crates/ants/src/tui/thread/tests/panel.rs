@@ -95,7 +95,8 @@ fn what_an_ant_does_in_wide_characters_is_cut_to_the_panel_s_columns() {
     m.data.live.status(&call, at(2));
     let mut page = Page::new(thread.clone());
     page.history.loaded(&thread, Ok(vec![message(1, &thread, "alice", "dev-a", "deploy the site")])).unwrap();
-    let lines = page.panel(&m.data, &[], at(3), 30);
+    let lines = page.panel(&m.data, &[], at(3), (30, 24));
+    let lines: Vec<_> = lines.into_iter().map(|(line, _)| line).collect();
     let doing = lines.iter().find(|l| l.to_string().contains("テスト")).expect("what the ant does");
     assert!(doing.to_string().ends_with('…'), "{doing}");
     assert!(lines.iter().all(|l| l.width() <= 30), "{lines:?}");

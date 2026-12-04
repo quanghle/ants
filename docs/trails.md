@@ -369,6 +369,14 @@ A run reports on the thread it started with, as its conductor:
   (`started`, or `asked` for one its ant asked a human); a step otherwise is `dropped`, as is one sent anew on a new
   thread after a resume. A run's thread opened after its steps ran lists them all the same, for as long as the run's
   records are kept.
+- **In the side panel of `ants chat`:** `TRAILS` lists each run going on that reports on the thread, with its trail,
+  its conductor and its age, and under it the phases its trail's `meta` lists: `✓` passed (`✕` with a failed step),
+  `▸` the one the run is in or one with calls not answered yet, `○` to come. A phase under way lists its steps, `◐`
+  answering, `?` waiting on a human, `✓` answered, `✕` failed, `–` dropped, each with its ant, its age and what the
+  ant does now, all those waited on and the latest 4 ended, then how many calls are queued. A run started for a
+  step, by `trail()` or by the step's ant, shows under it, up to 3 runs deep, and the latest 3 runs that ended take
+  a line each. A click on a step opens its thread, whose panel names the run and its conductor (`STEP`), as the
+  conductor's records tell; a click there opens the run's thread.
 - **End message:** once the run is done, failed or stopped, the conductor messages the owner, else the default human, on
   the run thread: `Run <run> of trail <name> is done (N steps, M turns):`, naming the trail the run started (`Run <run>
   of an inline script` for an inline one), with the result (cut at 8000 characters, `ants trail show <run>` showing the

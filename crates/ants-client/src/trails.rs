@@ -11,8 +11,8 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use ants_proto::{
     CallAnswer, JournalEntry, PendingCall, RunEnd, RunId, RunState, StatusEvent, StatusUpdate, StepStage, ThreadId,
-    TrailRun, TrailRunIndex, TrailSession, TrailStepThread, UserId, leg_entry, step_phase, trail_run_key,
-    trail_runs_index_key, trail_session_key, trail_thread_steps_prefix,
+    TrailParent, TrailRun, TrailRunIndex, TrailSession, TrailStepThread, UserId, leg_entry, step_phase, trail_run_key,
+    trail_runs_index_key, trail_session_key, trail_step_key, trail_thread_steps_prefix,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,12 @@ pub struct Run {
     /// The phase its script reported last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
+    /// The first call of the leg it is on: those before are of trails it left.
+    #[serde(default)]
+    pub first_call: u32,
+    /// The run whose trail() call it answers, if it is a child run, as its record names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<TrailParent>,
     /// How it ended, or stopped; none while it goes on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<RunEnd>,
@@ -83,6 +89,8 @@ impl Run {
             trail: leg_entry(leg.and_then(|leg| leg.trail.as_ref()), leg.and_then(|leg| leg.at.as_deref())),
             phases: leg.map_or_else(Vec::new, |leg| leg.phases.clone()),
             phase: header.phase.as_deref().and_then(step_phase),
+            first_call: leg.map_or(0, |leg| leg.first_call),
+            parent: header.parent.clone(),
             ended: match header.state {
                 RunState::Running | RunState::Waiting => None,
                 RunState::Stopped { .. } => Some(RunEnd::Stopped),
@@ -97,11 +105,100 @@ impl Run {
     }
 }
 
+/// Where a run stands at a phase ([`Phase`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reached {
+    /// Its steps are answered, and the script reported another since.
+    Passed,
+    /// The script reported it last, or calls made in it are not answered yet.
+    Current,
+    ToCome,
+}
+
+/// A phase of the trail a run is on, with the steps made in it ([`Run::outline`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Phase<'a> {
+    /// None for the steps made in no phase.
+    pub name: Option<&'a str>,
+    pub reached: Reached,
+    /// By when each started, a call sent anew once.
+    pub steps: Vec<&'a Step>,
+    /// How many calls made in it wait for room to go out.
+    pub queued: usize,
+}
+
+impl Run {
+    /// The phases of the trail the run is on, each with those of `steps` made in it: the steps made in no phase first,
+    /// then the phases its meta lists, then those it does not list, in the order they came.
+    pub fn outline<'a>(&'a self, steps: &'a [Step]) -> Vec<Phase<'a>> {
+        let own =
+            |step: &&Step| step.run == self.run && step.conductor == self.conductor && step.call >= self.first_call;
+        let own: Vec<&Step> = steps.iter().filter(own).collect();
+        let latest =
+            |step: &&Step| !own.iter().any(|s| s.call == step.call && (s.at, &s.thread) > (step.at, &step.thread));
+        let steps: Vec<&Step> = own.iter().copied().filter(latest).collect();
+        let listed = self.phases.iter().map(|phase| Some(phase.as_str()));
+        let used = steps.iter().map(|step| step.phase.as_deref()).chain(self.queued.iter().map(Option::as_deref));
+        let mut names: Vec<Option<&str>> = vec![None];
+        for name in listed.chain(used).chain([self.phase.as_deref()]) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let current = names.iter().position(|name| *name == self.phase.as_deref()).unwrap_or(0);
+        let phases = names.into_iter().enumerate().map(|(at, name)| {
+            let steps: Vec<&Step> = steps.iter().copied().filter(|step| step.phase.as_deref() == name).collect();
+            let queued = self.queued.iter().filter(|phase| phase.as_deref() == name).count();
+            let reached = if at == current || queued > 0 || steps.iter().any(|step| step.waits()) {
+                Reached::Current
+            } else if at < current || !steps.is_empty() {
+                Reached::Passed
+            } else {
+                Reached::ToCome
+            };
+            Phase { name, reached, steps, queued }
+        });
+        phases.filter(|phase| phase.name.is_some() || phase.queued > 0 || !phase.steps.is_empty()).collect()
+    }
+}
+
+/// The step a thread is the own thread of, as its conductor's records tell: a message claiming to be a step's tells
+/// nothing here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepOf {
+    pub run: RunId,
+    pub conductor: UserId,
+    /// The trail whose script made the call, as [`Run::trail`] names it.
+    pub trail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The thread the run reports on.
+    pub thread: ThreadId,
+}
+
+impl StepOf {
+    /// The step of `run` its call `call` made, labelled `label`.
+    fn new(run: &TrailRun, call: u32, label: Option<String>) -> Self {
+        let leg = run.route.iter().rev().find(|leg| leg.first_call <= call);
+        Self {
+            run: run.run.clone(),
+            conductor: run.conductor.clone(),
+            trail: leg_entry(leg.and_then(|leg| leg.trail.as_ref()), leg.and_then(|leg| leg.at.as_deref())),
+            label,
+            thread: run.thread.clone(),
+        }
+    }
+}
+
 /// The runs reporting on a thread, and their steps, by when each started.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnThread {
     pub runs: Vec<Run>,
     pub steps: Vec<Step>,
+    /// The step the thread is the own thread of, read for the thread shown alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_of: Option<StepOf>,
 }
 
 /// The last entry of a key of [`ants_proto::TRAIL_RUNS_BUCKET`], and when it was put.
@@ -116,8 +213,8 @@ pub struct Put {
 pub type Marked = (ThreadId, TrailStepThread, DateTime<Utc>);
 
 /// What `conductors` keep of the runs they conduct reporting on `thread`, then on the threads of the steps of those
-/// runs under way, [`MAX_NESTED`] runs deep: by thread, `thread` first. `read` reads the last entry of each key of the
-/// bucket matching a filter.
+/// runs under way, [`MAX_NESTED`] runs deep: by thread, `thread` first, with the step it is the own thread of. `read`
+/// reads the last entry of each key of the bucket matching a filter.
 pub async fn read_on<E>(
     read: impl AsyncFn(String) -> Result<Vec<Put>, E>,
     conductors: &[UserId],
@@ -144,11 +241,35 @@ pub async fn read_on<E>(
             None => found.push((thread, on)),
         }
     }
+    found[0].1.step_of = step_of(&read, conductors, thread, &found[0].1.runs).await?;
     for (_, on) in &mut found {
         on.runs.sort_by_key(|run| run.started_at);
         on.steps.sort_by_key(|step| (step.at, step.call));
     }
     Ok(found)
+}
+
+/// The step of a run of one of `conductors` whose own thread `thread` is, `runs` reporting there: the step of an
+/// agent() or human() call by its marker, that of a trail() call by the child run answering it.
+async fn step_of<E>(
+    read: &impl AsyncFn(String) -> Result<Vec<Put>, E>,
+    conductors: &[UserId],
+    thread: &ThreadId,
+    runs: &[Run],
+) -> Result<Option<StepOf>, E> {
+    let child = runs.iter().find_map(|run| Some((&run.conductor, run.parent.as_ref()?)));
+    if let Some((conductor, parent)) = child {
+        let run: Option<TrailRun> = last(read, trail_run_key(conductor, &parent.run)).await?;
+        return Ok(run.map(|run| StepOf::new(&run, parent.call, None)));
+    }
+    for conductor in conductors {
+        let Some(marker) = last::<TrailStepThread, E>(read, trail_step_key(conductor, thread)).await? else { continue };
+        let run: Option<TrailRun> = last(read, trail_run_key(conductor, &marker.run)).await?;
+        if let Some(run) = run {
+            return Ok(Some(StepOf::new(&run, marker.call, marker.label)));
+        }
+    }
+    Ok(None)
 }
 
 /// The runs `conductor` conducts reporting on `thread`, with their steps: those whose steps it recorded under `thread`,
@@ -276,6 +397,11 @@ impl Trails {
         self.0.get(thread).map_or(&[], |known| &known.on.runs)
     }
 
+    /// The step `thread` is the own thread of, once read.
+    pub fn step_of(&self, thread: &ThreadId) -> Option<&StepOf> {
+        self.0.get(thread)?.on.step_of.as_ref()
+    }
+
     /// How many status updates told of the runs reporting on `thread`, and on the threads of their steps under way:
     /// once it grows, their records tell more than was read.
     pub fn heard(&self, thread: &ThreadId) -> u64 {
@@ -311,7 +437,7 @@ impl Trails {
         };
         let known = self.on(&event.thread_id, event.at);
         known.heard += 1;
-        let OnThread { runs, steps } = &mut known.on;
+        let OnThread { runs, steps, .. } = &mut known.on;
         let mut had = runs.iter_mut().find(|had| had.run == *run && had.conductor == event.ant);
         if let Some(had) = &mut had {
             had.told_at = had.told_at.max(event.at);
@@ -352,10 +478,12 @@ impl Trails {
             }
             StatusUpdate::Leg { trail, waypoint, .. } => {
                 let trail = leg_entry(trail.as_ref(), waypoint.as_deref());
+                let next_call = steps.iter().filter(|s| s.run == *run).map(|s| s.call + 1).max().unwrap_or(0);
                 match had {
                     Some(had) if had.trail == trail => {}
                     Some(had) => {
                         (had.trail, had.phases, had.phase) = (trail, Vec::new(), None);
+                        had.first_call = next_call;
                         had.queued.clear();
                     }
                     None => runs.push(Run {
@@ -364,6 +492,8 @@ impl Trails {
                         trail,
                         phases: Vec::new(),
                         phase: None,
+                        first_call: next_call,
+                        parent: None,
                         ended: None,
                         queued: Vec::new(),
                         started_at: event.at,
@@ -386,7 +516,8 @@ impl Trails {
     /// heard further on, asked or ended, that the records, read before, do not have yet; each run the one known, but for
     /// what was heard of it since its record was stored.
     pub fn read(&mut self, thread: &ThreadId, read: OnThread, now: DateTime<Utc>) {
-        let OnThread { runs, steps } = &mut self.on(thread, now).on;
+        let OnThread { runs, steps, step_of } = &mut self.on(thread, now).on;
+        *step_of = read.step_of.or_else(|| step_of.take());
         for step in read.steps {
             let Some(had) = steps.iter_mut().find(|s| s.thread == step.thread) else {
                 insert(steps, step);
@@ -403,9 +534,9 @@ impl Trails {
                 None => runs.push(run),
                 Some(had) if had.told_at <= run.told_at => *had = run,
                 Some(had) => {
-                    had.started_at = run.started_at;
+                    (had.started_at, had.parent) = (run.started_at, run.parent);
                     if had.trail == run.trail {
-                        had.phases = run.phases;
+                        (had.phases, had.first_call) = (run.phases, run.first_call);
                         had.phase = had.phase.take().or(run.phase);
                     }
                     if had.ended.is_none() {

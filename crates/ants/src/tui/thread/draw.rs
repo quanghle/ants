@@ -16,6 +16,7 @@ use super::conversation::{self, Item, Shown, Timed, glyphs, rows};
 use super::{Laid, PANEL_WIDTH, Page, Picked, Scroll, Spot, find};
 use crate::text::ago;
 use crate::tui::model::{Data, Model};
+use crate::tui::mouse::Target;
 use crate::tui::style;
 use crate::tui::{catchup, images, work};
 
@@ -102,8 +103,13 @@ impl Page {
         }
         images::draw(frame, &data.images, &shown.placed.borrow(), top, area);
         if let Some(panel) = panel {
-            let lines = self.panel(data, calls, now, usize::from(PANEL_WIDTH.saturating_sub(4)));
-            frame.render_widget(Paragraph::new(lines).block(style::block(String::new(), false)), panel);
+            let block = style::block(String::new(), false);
+            let inner = block.inner(panel);
+            let size = (usize::from(PANEL_WIDTH.saturating_sub(4)), usize::from(inner.height));
+            let (lines, opens): (Vec<_>, Vec<_>) = self.panel(data, calls, now, size).into_iter().unzip();
+            let hits = opens.into_iter().enumerate().filter_map(|(at, thread)| Some((at, Target::Thread(thread?))));
+            ui.mouse.rows(inner, 0, hits);
+            frame.render_widget(Paragraph::new(lines).block(block), panel);
         }
     }
 
@@ -184,8 +190,8 @@ fn message_hits(mouse: &crate::tui::mouse::Regions, rows: &[Spot], area: Rect, t
         let to = (*end).min(top + height);
         if from < to {
             let target = match picked {
-                Picked::Message(seq) => crate::tui::mouse::Target::Message(*seq),
-                Picked::Step(thread) => crate::tui::mouse::Target::Step(thread.clone()),
+                Picked::Message(seq) => Target::Message(*seq),
+                Picked::Step(thread) => Target::Step(thread.clone()),
             };
             mouse.add(Rect { y: area.y + (from - top) as u16, height: (to - from) as u16, ..area }, target);
         }

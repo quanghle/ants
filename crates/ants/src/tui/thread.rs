@@ -37,6 +37,7 @@ mod draw;
 mod find;
 mod panel;
 mod pending;
+mod trails;
 
 pub use conversation::SPIN_MS;
 use conversation::{started, withdrawn_from, woken};

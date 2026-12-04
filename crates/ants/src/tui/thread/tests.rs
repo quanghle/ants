@@ -39,5 +39,6 @@ mod messages;
 mod panel;
 mod scrolling;
 mod timeline;
+mod trails;
 mod waiting;
 mod withdraw;

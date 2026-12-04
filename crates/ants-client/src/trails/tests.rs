@@ -400,7 +400,7 @@ fn a_run_heard_of_stands_as_last_told_whichever_of_its_record_and_updates_is_lat
         trail: Some(trail.parse().unwrap()),
         waypoint: None,
     };
-    let read = |record: &TrailRun| OnThread { runs: vec![Run::of(record, None)], steps: Vec::new() };
+    let read = |record: &TrailRun| OnThread { runs: vec![Run::of(record, None)], ..OnThread::default() };
     let mut trails = Trails::default();
     trails.status(&told(&thread, leg("review", 0), 2));
     assert_eq!((trails.runs(&thread)[0].trail.as_str(), trails.heard(&thread)), ("review", 1), "before any read");
@@ -438,4 +438,83 @@ fn what_is_heard_of_a_step_s_own_runs_counts_for_the_run_s_thread() {
     assert_eq!(trails.heard(&thread), 2, "each thread once, in a round too");
     trails.status(&step(&thread, &own, 1, StepStage::Answered, 3));
     assert_eq!(trails.heard(&thread), 2, "an ended step's thread no longer counts");
+}
+
+#[test]
+fn a_run_s_steps_stand_under_the_phases_of_the_trail_it_is_on() {
+    let thread = ThreadId::generate();
+    let mut record = header("lead", "review", &thread, Some("check"), 1);
+    record.route[0].phases.push("report".to_owned());
+    record.route[0].first_call = 1;
+    let step = |call: u32, phase: Option<&str>, stage, secs| Step {
+        run: record.run.clone(),
+        conductor: p("lead"),
+        call,
+        label: None,
+        phase: phase.map(str::to_owned),
+        to: p("dev-b"),
+        thread: ThreadId::generate(),
+        stage,
+        at: at(secs),
+    };
+    let steps = [
+        step(0, Some("left"), StepStage::Answered, 1),
+        step(1, None, StepStage::Answered, 2),
+        step(2, Some("plan"), StepStage::Answered, 3),
+        step(3, Some("check"), StepStage::Dropped, 4),
+        step(3, Some("check"), StepStage::Started, 6),
+        step(4, Some("extra"), StepStage::Failed, 7),
+        Step { run: RunId::generate(), ..step(5, Some("plan"), StepStage::Started, 8) },
+    ];
+    let mut run = Run::of(&record, None);
+    run.queued = vec![Some("check".to_owned())];
+    let outline = run.outline(&steps);
+    let shown: Vec<_> = outline
+        .iter()
+        .map(|phase| (phase.name, phase.reached, phase.steps.iter().map(|s| s.call).collect::<Vec<_>>(), phase.queued))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (None, Reached::Passed, vec![1], 0),
+            (Some("plan"), Reached::Passed, vec![2], 0),
+            (Some("check"), Reached::Current, vec![3], 1),
+            (Some("report"), Reached::ToCome, vec![], 0),
+            (Some("extra"), Reached::Passed, vec![4], 0),
+        ],
+        "neither a step of the leg before nor another run's, and a call sent anew once"
+    );
+    assert_eq!(outline[2].steps[0].stage, StepStage::Started, "as it was sent last");
+
+    record.route[0].phases.clear();
+    record.phase = None;
+    assert!(Run::of(&record, None).outline(&[]).is_empty(), "no phase and no step");
+}
+
+#[test]
+fn a_step_s_thread_names_its_run_as_the_conductor_s_records_tell() {
+    let (thread, own, under) = (ThreadId::generate(), ThreadId::generate(), ThreadId::generate());
+    let review = header("lead", "review", &thread, None, 1);
+    let mut child = header("lead", "lint", &under, None, 2);
+    child.parent = Some(TrailParent { run: review.run.clone(), call: 2, origin_thread: thread.clone() });
+    let mut bucket = Bucket::default();
+    bucket.run(&review, Vec::new(), Vec::new());
+    bucket.run(&child, vec![waited(0, &ThreadId::generate())], Vec::new());
+    let marker = TrailStepThread {
+        run: review.run.clone(),
+        call: 1,
+        to: p("dev-b"),
+        run_thread: thread.clone(),
+        label: Some("parser".to_owned()),
+        phase: None,
+    };
+    bucket.put(trail_step_key(&p("lead"), &own), &marker, 3);
+    let step_of = |conductors: &[&str], of: &ThreadId| {
+        let step = bucket.read_on(conductors, of).remove(0).1.step_of?;
+        Some((step.trail, step.conductor, step.label, step.thread))
+    };
+    let review = |label: Option<&str>| Some(("review".to_owned(), p("lead"), label.map(str::to_owned), thread.clone()));
+    assert_eq!(step_of(&["dev-b", "lead"], &own), review(Some("parser")));
+    assert_eq!(step_of(&["lead"], &under), review(None), "a trail() step's, by its child run");
+    assert_eq!((step_of(&["dev-b"], &own), step_of(&["lead"], &thread)), (None, None));
 }
