@@ -108,6 +108,8 @@ pub struct SavedEntry {
     pub saver: Option<Saver>,
     /// The run whose script it was saved from.
     pub saved_from: Option<RunId>,
+    /// When it was saved; none for a trail local to this machine.
+    pub saved_at: Option<DateTime<Utc>>,
     /// Whether it is this machine's, in `~/.ants/trails`, the colony having none of its name.
     pub local: bool,
 }
@@ -241,6 +243,7 @@ impl Saved {
                 Ok(trail) if trail.check_key(key).is_ok() => all.push(SavedEntry {
                     saver: Some(trail.saved_by.clone()),
                     saved_from: trail.saved_from.clone(),
+                    saved_at: Some(trail.saved_at),
                     script: script_sha256(&trail.script),
                     name: trail.name,
                     description: trail.description,
@@ -412,6 +415,7 @@ async fn listed_locally(dir: &std::path::Path, colony: &[SavedEntry]) -> Vec<Sav
             script: script_sha256(&script),
             saver: None,
             saved_from: None,
+            saved_at: None,
             local: true,
         });
     }

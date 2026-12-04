@@ -3,7 +3,7 @@
 //! three ways a turn on a thread holding a task ends (requirement ants-r0ilb.11, [`TURN_END_RULE`]). Each change is a
 //! [`TaskRequest`] asked of the keeper as the ant ([`Keeping`]), which decides who may make it; a refusal, or no keeper
 //! answering, reaches the model as a sentence saying what to do next ([`refused`]). Writes are refused on an untrusted
-//! thread, as the other tools refuse theirs, and on the thread of a live attempt at a task of untrusted origin, which
+//! thread, as the other tools refuse theirs, and on the thread of an attempt, live or ended, at a task of untrusted origin, which
 //! creates tasks only into triage, all but the attempt's own declarations ([`Hub::writer_trust`]).
 //!
 //! The task in hand is the one whose live attempt works on the calling session's thread, as the queue tells
@@ -46,8 +46,8 @@ const UNTRUSTED: &str = "this thread is untrusted: a webhook or schedule started
                          answers; tasks are only created from it, into the board lead's triage, and changed only from \
                          trusted threads, and read from any";
 
-/// A live attempt at a task of untrusted origin on a thread ([`Hub::untrusted_attempt`]): the origin a trail run
-/// started there takes, and why, for a refusal to say.
+/// An attempt at a task of untrusted origin on a thread, live or ended ([`Hub::untrusted_attempt`]): the origin a trail
+/// run started there takes, and why, for a refusal to say.
 pub(super) struct UntrustedAttempt {
     pub(super) origin: Origin,
     pub(super) why: String,
@@ -58,7 +58,8 @@ pub(super) enum WriterTrust {
     Trusted,
     /// The thread is untrusted: a webhook or schedule started it, or the trail run whose step it answers.
     Thread,
-    /// A live attempt at a task of untrusted origin works on the trusted thread, or whether one does cannot be read.
+    /// An attempt at a task of untrusted origin works or worked on the trusted thread, or whether one does cannot be
+    /// read.
     Attempt(UntrustedAttempt),
 }
 
@@ -66,7 +67,7 @@ pub(super) enum WriterTrust {
 fn untrusted_attempt(attempt: &UntrustedAttempt) -> String {
     format!(
         "{}, so this thread is untrusted: tasks are only created from it, into the board lead's triage, and changed \
-         only from trusted threads, and read from any; the attempt working here still declares where its own task \
+         only from trusted threads, and read from any; an attempt working here still declares where its own task \
          stands with task_wait, task_done or task_release",
         attempt.why
     )
@@ -111,6 +112,10 @@ impl TaskAccess {
     }
 
     /// The keeper's answer to `request`, None when none answered within [`TASKADM_WAIT`].
+    pub(super) fn stores(&self) -> &Stores {
+        &self.stores
+    }
+
     async fn ask(&self, request: &TaskRequest) -> Result<Option<TaskOutcome>> {
         self.keeping.ask(request).await
     }
@@ -464,13 +469,15 @@ impl Hub {
     }
 
     /// What makes a trail run started from `thread`, a trusted thread, untrusted (decision ants-ck040, C4): a live
-    /// attempt of this ant at a task of untrusted origin working there. The run then takes a webhook's origin by the
+    /// attempt of this ant at a task of untrusted origin working there, or one the ant was woken for there before, live
+    /// or not, as the session holds its text ([`Settled::untrusted_task`]). The run then takes a webhook's origin by the
     /// task's creator, the webhook that created it or the ant that passed its text on (a task keeps no origin of
     /// its own, only its creator and the thread it was created on), as a run started on a webhook's thread would.
-    /// When the attempt or its task cannot be read, a webhook's origin by this ant, failing closed. None when the
-    /// daemon serves no board or no such attempt works there.
+    /// When either cannot be read, a webhook's origin by this ant, failing closed. None when no such attempt works or
+    /// worked there.
+    ///
+    /// [`Settled::untrusted_task`]: crate::provider::origins::Settled::untrusted_task
     pub(super) async fn untrusted_attempt(&self, thread: &ThreadId) -> Option<UntrustedAttempt> {
-        let access = self.tasks.get()?;
         let webhook = |user: UserId| Origin { by: Starter::Webhook { user }, channel: None };
         let unread = |e: String| {
             tracing::warn!(%thread, error = e, "reading whether a task of untrusted origin is worked on the thread");
@@ -479,19 +486,31 @@ impl Hub {
                 why: format!("whether this thread works on a task of untrusted origin cannot be read ({e})"),
             })
         };
-        let held = match self.held_on(thread).await {
-            Ok(Some(held)) => held,
-            Ok(None) => return None,
-            Err(e) => return unread(e),
-        };
-        let task = match read_task(access, &held.task).await {
-            Ok(history) => history.task,
-            Err(e) => return unread(e),
-        };
-        task.untrusted.then(|| UntrustedAttempt {
-            why: format!("this thread works on task {}, of untrusted origin", task.id),
-            origin: webhook(task.created_by),
-        })
+        if let Some(access) = self.tasks.get() {
+            let held = match self.held_on(thread).await {
+                Ok(held) => held,
+                Err(e) => return unread(e),
+            };
+            if let Some(held) = held {
+                match read_task(access, &held.task).await {
+                    Ok(TaskHistory { task, .. }) if task.untrusted => {
+                        return Some(UntrustedAttempt {
+                            why: format!("this thread works on task {}, of untrusted origin", task.id),
+                            origin: webhook(task.created_by),
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(e) => return unread(e),
+                }
+            }
+        }
+        match self.settled_of(thread).await {
+            Ok(settled) => settled?.untrusted_task.map(|worked| UntrustedAttempt {
+                why: format!("this thread worked on task {}, of untrusted origin", worked.task),
+                origin: webhook(worked.created_by),
+            }),
+            Err(e) => unread(format!("{e:#}")),
+        }
     }
 
     /// What `task` does: `action` read or changed.
@@ -719,7 +738,26 @@ impl Hub {
             Some(ReviewVerdict::Changes) => ", asking for changes",
             None => "",
         };
-        Ok(format!("Task {task} is closed as {}{verdict}; its attempt has ended.", resolution.as_str()))
+        let mut text = format!("Task {task} is closed as {}{verdict}; its attempt has ended.", resolution.as_str());
+        if resolution == Resolution::Done
+            && let Some(suggestion) = self.unsaved_trail(thread, &task).await
+        {
+            let _ = write!(text, "\n{suggestion}");
+        }
+        Ok(text)
+    }
+
+    /// The suggestion to save the script that was the trail of `task`, just closed as done ([`Hub::suggest_saving`]);
+    /// none when the task, its runs or the saved trails cannot be read, as the task is closed all the same.
+    async fn unsaved_trail(&self, thread: &ThreadId, task: &TaskId) -> Option<String> {
+        let suggested = match read_task(self.tasks.get()?, task).await {
+            Ok(history) => self.suggest_saving(thread, &history.task).await,
+            Err(e) => Err(e),
+        };
+        suggested.unwrap_or_else(|e| {
+            tracing::warn!(%task, %thread, error = e, "finding whether the trail of a closed task is saved");
+            None
+        })
     }
 
     /// `task_release`: to `to`, else where [`Rights::release_target`] sends it, read from the task, its board and
@@ -1001,7 +1039,7 @@ impl Tools {
         exempting its attempts from using a trail), `assign` (`assignee`, or none back to the board's pool) or `note` \
         (a `note` kept in the task's log). The keeper decides each change: this ant changes its own tasks, creates \
         tasks unassigned, for itself or as a request to another ant, and a lead those of its team's boards. On a \
-        thread a webhook or schedule started, or one an attempt at a task of untrusted origin works on, a task \
+        thread a webhook or schedule started, or one an attempt at a task of untrusted origin works or worked on, a task \
         created goes to the board lead's triage, and other changes are refused.")]
     async fn task(
         &self,

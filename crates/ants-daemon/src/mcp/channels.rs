@@ -119,7 +119,7 @@ impl Hub {
             let sessions = self.sessions.locked();
             let turn = sessions.turns.get(thread);
             let answering = turn.and_then(|turn| turn.post.clone()).filter(|_| on_thread);
-            let channel = sessions.origins.get(thread).is_some_and(|origin| origin.channel.is_some());
+            let channel = sessions.origins.get(thread).is_some_and(|settled| settled.origin.channel.is_some());
             (turn.map(|turn| turn.current.clone()), answering, (!channel).then(|| thread.clone()))
         };
         let current = current.ok_or("no message is being handled on this thread; posts go out only while one is")?;

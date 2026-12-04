@@ -1,12 +1,13 @@
 //! The trails ants save for the colony ([`crate::trail::Trails::save`]): `save_trail` saves a script, or a finished
 //! inline run's, under a name as the ant's own, and `remove_trail` removes one the ant saved. Both are refused on a
-//! thread a webhook or schedule started, which a step of a run such a thread started is too, and on the thread of a
-//! live attempt at a task of untrusted origin. A save on a dream's thread or in answer to a dream finding is checked
-//! against the ant's dreams too ([`crate::sense::Dreams::ground`]).
+//! thread a webhook or schedule started, which a step of a run such a thread started is too, and on the thread of an
+//! attempt, live or ended, at a task of untrusted origin. A save on a dream's thread or in answer to a dream finding is checked
+//! against the ant's dreams too ([`crate::sense::Dreams::ground`]). `task_done` suggests saving the script a task's
+//! attempt ran as its trail ([`Hub::suggest_saving`]).
 
 use std::fmt::Write as _;
 
-use ants_proto::{Envelope, RunState, SavedTrail, ThreadId, TrailName};
+use ants_proto::{Envelope, RunState, SavedTrail, Saver, Task, ThreadId, TrailName, script_sha256};
 use chrono::Utc;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
@@ -23,7 +24,7 @@ use crate::trail::{SaveFrom, SaveOutcome, Trails, age, from_run};
 const NO_TRAILS: &str = "this ant saves no trails: the bus keeps no trail runs";
 /// Why saving and removing are refused on an untrusted thread.
 const UNTRUSTED_SAVE: &str = "this thread is untrusted: a webhook or schedule started it, or the trail run whose step \
-                              it answers, or it works on a task of untrusted origin; trails are saved and removed \
+                              it answers, or it works or worked on a task of untrusted origin; trails are saved and removed \
                               only from trusted threads";
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -118,6 +119,44 @@ impl Hub {
             age(removed.saved_at, Utc::now()),
             from_run(&removed)
         ))
+    }
+
+    /// What `task_done` adds once `task` is closed as done from `thread`: to save the latest script its attempt ran as
+    /// its trail that ended done, if such tasks will recur. None when the task is of untrusted origin, the attempt ran
+    /// a saved trail or a run no longer recorded, or the script seems saved: the colony has it as it is, this ant saved
+    /// a trail since its run started (it may be a generalized copy, naming no run), or a saved trail already serves
+    /// such tasks.
+    pub(super) async fn suggest_saving(&self, thread: &ThreadId, task: &Task) -> Result<Option<String>, String> {
+        let (Some(trails), Some(attempt)) = (self.trails.get(), &task.attempt) else { return Ok(None) };
+        if task.untrusted {
+            return Ok(None);
+        }
+        let mut worked = None;
+        for run in &attempt.trail_runs {
+            let Some(header) = trails.run(run).await? else { return Ok(None) };
+            if header.first_trail().is_some() {
+                return Ok(None);
+            }
+            if matches!(header.state, RunState::Done { .. }) {
+                worked = Some(header);
+            }
+        }
+        let Some(run) = worked else { return Ok(None) };
+        let Some(script) = run.route.first().map(|leg| script_sha256(&leg.script)) else { return Ok(None) };
+        let mine = Saver::Ant { user: self.ant.clone() };
+        let saved = trails.saved_trails().await?.into_iter().any(|trail| {
+            let since = trail.saved_at.is_some_and(|at| at >= run.started_at);
+            trail.script == script || (since && trail.saver.as_ref() == Some(&mine))
+        });
+        if saved || !trails.serving(&task.title, thread).await?.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "Its trail, run {run}, ran a script that is not saved. If such tasks will recur, save_trail(run: \"{run}\", \
+             name: …) saves it for the colony, or save_trail(script: …) a copy with the run's specific values moved into \
+             args; leave a one-off unsaved.",
+            run = run.run
+        )))
     }
 
     /// The one gate of saving and removing trails: refused unless `thread`, handling `current`, is trusted.
