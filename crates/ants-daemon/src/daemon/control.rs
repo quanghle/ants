@@ -285,7 +285,7 @@ impl Inbox<'_> {
                 Err(e) => return Some(format!("its tasks could not be read: {e:#}")),
             }
         }
-        let left = self.pool.background().into_iter().next()?;
+        let left = self.pool.background().await.into_iter().next()?;
         Some(format!("a command of its harness runs in the background: {}", left.command))
     }
 

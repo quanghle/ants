@@ -67,7 +67,7 @@ impl OwnTurns {
                 );
                 return false;
             }
-            attempts.send(crate::tasks::attempts::Event::OwnTurn { thread: thread.clone() });
+            attempts.send(crate::tasks::attempts::Event::own_turn(thread));
             let (own, ant, outbox, owners, thread) =
                 (own.clone(), ant.clone(), outbox.clone(), owners.clone(), thread.clone());
             tokio::spawn(async move { own.send(&ant, &outbox, &owners, thread, turn).await });

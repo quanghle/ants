@@ -50,10 +50,11 @@ impl Cli {
         }
     }
 
-    /// The CLI with its sessions serving a thread reporting their sign-ins to MCP servers and the turns of their own
-    /// to `reports`.
+    /// The CLI with its sessions serving a thread reporting their sign-ins to MCP servers, the turns of their own and
+    /// what they run to `reports`.
     pub(super) fn reporting(self, reports: Reports) -> Self {
-        Self { reports, ..self }
+        let runs = reports.runs.clone().unwrap_or_default();
+        Self { reports, runs, ..self }
     }
 
     /// The CLI with `value` for environment variable `name`, unless the definition or the ant set it.

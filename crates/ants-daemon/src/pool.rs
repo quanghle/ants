@@ -2,11 +2,13 @@
 //!
 //! Threads run concurrently, each in its own harness. A harness with a prompt in flight is never stopped, so when the
 //! cap is reached and every live harness is busy, a new thread waits for one to finish. While memory is low
-//! (`crate::limits::pressure`) idle harnesses stop at once and the cap is lowered. An idle harness whose last turn left
-//! work running in the background ([`Session::background`]), such as a long check its agent waits on, is kept past the
-//! idle timeout while that runs, up to [`Pool::keeping_background_for`], and is the last stopped to stay within the cap.
-//! That work can be watched for an attempt parked on it ([`Pool::watch_background`]): told as it ends, or as its harness
-//! stops first.
+//! (`crate::limits::pressure`) idle harnesses stop at once and the cap is lowered. An idle harness with work running in
+//! the background ([`Session::background`]), as a long check its agent waits on, is kept past the idle timeout while
+//! that runs, up to [`Pool::keeping_background_for`], and is the last stopped to stay within the cap. What runs is read
+//! again before a harness is stopped for either. That work can be watched for an attempt parked on it
+//! ([`Pool::watch_background`]): told as it ends, or as its harness stops first. A harness with watched work is not
+//! stopped for another thread's prompt, which waits, up to the same limit and a day; a human's message takes it when no
+//! other can go. Nor is one with background work for [`KEEP_FOR`] after its turn, before which an attempt parks on it.
 //!
 //! With more threads busy than the cap, the idle harness of a thread with more messages in hand
 //! ([`Pool::set_in_hand`]) is kept for its next one, up to [`BURST`] prompts back to back and for [`KEEP_FOR`] after
@@ -42,7 +44,7 @@ use tokio::sync::Notify;
 
 use crate::checkouts::Checkouts;
 use crate::colony::Workload;
-use crate::harness::{Background, Launch, Prompt, Reply, Session};
+use crate::harness::{Background, Launch, Prompt, Reply, Session, Work};
 use crate::limits::fallback::OnFallback;
 use crate::limits::pressure;
 use crate::provider::events::Lifecycle;
@@ -54,8 +56,16 @@ use crate::worktrees::{Branch, Pruned, WorktreeFailed, Worktrees};
 /// Most prompts a thread with messages in hand runs back to back on its harness while other threads wait for one.
 pub const BURST: usize = 8;
 
-/// Longest the idle harness of a thread with messages in hand is kept for its next prompt while other threads wait.
+/// Longest the idle harness of a thread with messages in hand is kept for its next prompt while other threads wait, and
+/// one with background work for an attempt to park on it.
 pub const KEEP_FOR: Duration = Duration::from_secs(5);
+
+/// Longest the idle harness of an attempt parked on background work is kept for it while other threads wait, when that
+/// work is kept for as long as it runs.
+const PARKED_MAX: Duration = Duration::from_hours(24);
+
+/// How long what the harnesses run in the background, read again, stands while threads wait for one to stop.
+const REREAD_AFTER: Duration = Duration::from_secs(1);
 
 /// A thread's stored session, the harness it ran in and the directory it was created in, so a restarted daemon
 /// resumes it only in that harness and there.
@@ -174,6 +184,8 @@ enum Claim {
     /// The session, the directory its harness works in, and the harness's number.
     Live(Arc<Session>, PathBuf, u64),
     Start,
+    /// A harness must stop for it: first read again what these run in the background.
+    Reread(Vec<Work>),
     /// Until a harness frees, starts or stops, or until the time given, when an idle one is no longer kept.
     Wait(Option<Instant>),
 }
@@ -191,6 +203,8 @@ pub struct Pool {
     slots: Mutex<HashMap<ThreadId, Slot>>,
     /// The threads with messages in hand ([`Pool::set_in_hand`]). Locked after [`Pool::slots`], never before.
     in_hand: Mutex<HashSet<ThreadId>>,
+    /// When what the idle harnesses run in the background was last read for one to stop.
+    reread: Mutex<Option<Instant>>,
     /// Signalled when a harness becomes free, starts or stops.
     changed: Notify,
     /// The git worktrees of threads, pruned as their sessions expire.
@@ -248,6 +262,7 @@ impl Pool {
             background_for: Some(crate::harness::DEFAULT_PROMPT_TIMEOUT),
             slots: Mutex::default(),
             in_hand: Mutex::default(),
+            reread: Mutex::default(),
             changed: Notify::new(),
             worktrees: None,
             isolate: false,
@@ -427,8 +442,8 @@ impl Pool {
             None => e,
         };
         let review = self.launch.policy().reviewing(thread);
-        let began = prompt.began.take();
-        let lease = self.checkout(thread, fallback, review, began).await.map_err(on)?;
+        let (began, human) = (prompt.began.take(), prompt.from_human);
+        let lease = self.checkout(thread, fallback, (review, human), began).await.map_err(on)?;
         let before = lease.session.id();
         let mut reply = lease.session.run(prompt).await.map_err(on);
         let after = lease.session.id();
@@ -451,12 +466,25 @@ impl Pool {
         reply
     }
 
+    /// [`Pool::evict_idle`] now, what the harnesses idle that long run in the background read again first.
+    pub async fn check_idle(&self) {
+        let now = Instant::now();
+        let idle = |live: &Live| now.saturating_duration_since(live.last_used) >= self.idle_after;
+        let work = works(&self.slots(), idle);
+        for work in work {
+            work.reread().await;
+        }
+        self.evict_idle(Instant::now());
+    }
+
     /// Stop harnesses idle since before `now - idle_after`, or while memory is low every one with no prompt in flight,
     /// least recently used first. One whose last turn left work running in the background is kept while that runs, up
     /// to [`Pool::keeping_background_for`] after its last prompt, unless memory is low. Returns how many stopped. Tells
     /// first the watches of background work that ended ([`Pool::watch_background`]).
     pub fn evict_idle(&self, now: Instant) -> usize {
-        self.check_background();
+        if self.check_background() {
+            self.changed.notify_waiters();
+        }
         let low = self.check_memory();
         let idle_after = if low { Duration::ZERO } else { self.idle_after };
         let mut slots = self.slots();
@@ -598,8 +626,12 @@ impl Pool {
         futures::future::join_all(sessions.map(Session::close)).await;
     }
 
-    /// What the harnesses' turns left running in the background.
-    pub fn background(&self) -> Vec<Background> {
+    /// What the harnesses run in the background, read again first for those with no prompt in flight.
+    pub async fn background(&self) -> Vec<Background> {
+        let work = works(&self.slots(), |_| true);
+        for work in work {
+            work.reread().await;
+        }
         let background = |slot: &Slot| match slot {
             Slot::Ready(live) => live.session.background(),
             Slot::Starting => Vec::new(),
@@ -615,13 +647,14 @@ impl Pool {
         self.slots.locked()
     }
 
-    /// The thread's live session on `fallback`, a review's if `review`, marked busy until the lease drops. Tells
-    /// `began` when the wait for it is over, before a harness starts.
+    /// The thread's live session on `fallback`, a review's if `review`, busy until the lease drops; `human` for a
+    /// human's message, which may stop a harness kept for an attempt parked on its background work. Tells `began` when
+    /// the wait for it is over, before a harness starts.
     async fn checkout(
         &self,
         thread: &ThreadId,
         fallback: Option<usize>,
-        review: bool,
+        (review, human): (bool, bool),
         began: Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>,
     ) -> Result<Lease<'_>> {
         let tell = |began: Option<tokio::sync::oneshot::Sender<_>>| {
@@ -632,7 +665,7 @@ impl Pool {
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
-            match self.claim(thread, fallback, review) {
+            match self.claim(thread, fallback, review, human) {
                 Claim::Live(session, cwd, harness) => {
                     tell(began);
                     return Ok(Lease { pool: self, thread: thread.clone(), session, cwd, rebuilt: false, harness });
@@ -640,6 +673,12 @@ impl Pool {
                 Claim::Start => {
                     tell(began);
                     return self.start(thread, fallback, review).await;
+                }
+                Claim::Reread(work) => {
+                    for work in work {
+                        work.reread().await;
+                    }
+                    *self.reread.locked() = Some(Instant::now());
                 }
                 Claim::Wait(None) => changed.await,
                 Claim::Wait(Some(until)) => {
@@ -649,7 +688,7 @@ impl Pool {
         }
     }
 
-    fn claim(&self, thread: &ThreadId, fallback: Option<usize>, review: bool) -> Claim {
+    fn claim(&self, thread: &ThreadId, fallback: Option<usize>, review: bool, human: bool) -> Claim {
         let mut slots = self.slots();
         let restarts = self.restarts.load(Ordering::Relaxed);
         match slots.get_mut(thread) {
@@ -662,6 +701,9 @@ impl Pool {
                 live.busy += 1;
                 live.turns += 1;
                 live.kept = false;
+                if let Some(watch) = &mut live.watch {
+                    watch.turn_started();
+                }
                 return Claim::Live(live.session.clone(), live.cwd.clone(), live.number);
             }
             // A dead harness with a prompt in flight is about to fail it; take over once it has.
@@ -674,13 +716,90 @@ impl Pool {
         }
         let cap = self.cap();
         let now = Instant::now();
+        if slots.len() >= cap
+            && self.reread.locked().is_none_or(|read| now.saturating_duration_since(read) >= REREAD_AFTER)
+        {
+            let work = works(&slots, |_| true);
+            if !work.is_empty() {
+                return Claim::Reread(work);
+            }
+        }
         while slots.len() >= cap {
-            if let Err(until) = evict_least_recently_used(&mut slots, &self.in_hand.locked(), now) {
+            if let Err(until) = self.evict_least_recently_used(&mut slots, human, now) {
                 return Claim::Wait(until);
             }
         }
         slots.insert(thread.clone(), Slot::Starting);
         Claim::Start
+    }
+
+    /// Stop the least recently used harness that has no prompt in flight and is not kept: for the next prompt of its
+    /// thread, which has messages in hand, for [`BURST`] prompts back to back, each time for [`KEEP_FOR`], or for its
+    /// background work ([`Pool::holds`]). One with other background work goes last, and for a `human`'s
+    /// message one an attempt is parked on after that. When there is none, fails with when the first kept
+    /// one is no longer kept, if any is.
+    fn evict_least_recently_used(
+        &self,
+        slots: &mut HashMap<ThreadId, Slot>,
+        human: bool,
+        now: Instant,
+    ) -> Result<(), Option<Instant>> {
+        let in_hand = self.in_hand.locked();
+        let mut oldest: Option<(&ThreadId, (bool, Instant))> = None;
+        let mut parked: Option<(&ThreadId, (bool, Instant))> = None;
+        let (mut kept_until, mut parked_until) = (None, None);
+        let earliest = |known: Option<Instant>, until| Some(known.map_or(until, |known: Instant| known.min(until)));
+        for (thread, slot) in slots.iter() {
+            let Slot::Ready(live) = slot else { continue };
+            if live.busy > 0 {
+                continue;
+            }
+            let until = live.last_used + KEEP_FOR;
+            if live.turns < BURST && until > now && in_hand.contains(thread) {
+                kept_until = earliest(kept_until, until);
+                continue;
+            }
+            let working = !live.session.background().is_empty();
+            let key = (working, live.last_used);
+            let candidate = match self.holds(live, working).filter(|(until, _)| *until > now) {
+                Some((until, false)) => {
+                    kept_until = earliest(kept_until, until);
+                    continue;
+                }
+                Some((until, true)) => {
+                    parked_until = earliest(parked_until, until);
+                    &mut parked
+                }
+                None => &mut oldest,
+            };
+            if candidate.is_none_or(|(_, oldest)| key < oldest) {
+                *candidate = Some((thread, key));
+            }
+        }
+        let last_resort = parked.filter(|_| human && kept_until.is_none());
+        let Some((oldest, (working, _))) = oldest.or(last_resort) else {
+            return Err(kept_until.into_iter().chain(parked_until).min());
+        };
+        let oldest = oldest.clone();
+        if working {
+            tracing::info!(thread = %oldest, "stopping harness to stay within the cap, with its background work");
+        } else {
+            tracing::info!(thread = %oldest, "stopping harness to stay within the cap");
+        }
+        slots.remove(&oldest);
+        Ok(())
+    }
+
+    /// Until when the idle `live`, `working` in the background, is not stopped for another thread's prompt, and whether
+    /// for an attempt parked on that work: up to [`Pool::keeping_background_for`] and [`PARKED_MAX`] after its last
+    /// prompt. Else for [`KEEP_FOR`] after it, for an attempt to park. Not while memory is low.
+    fn holds(&self, live: &Live, working: bool) -> Option<(Instant, bool)> {
+        if !working || self.memory_low.load(Ordering::Relaxed) {
+            return None;
+        }
+        let parked = live.watch.as_ref().is_some_and(background::Watch::holds);
+        let limit = if parked { PARKED_MAX } else { KEEP_FOR };
+        Some((live.last_used + self.background_for.map_or(limit, |most| most.min(limit)), parked))
     }
 
     /// The launch of `fallback`, `None` for the ant's own harness.
@@ -816,50 +935,18 @@ impl Pool {
     }
 }
 
+/// What the harnesses of `slots` with no prompt in flight that `of` picks run in the background, to read it again.
+fn works(slots: &HashMap<ThreadId, Slot>, of: impl Fn(&Live) -> bool) -> Vec<Work> {
+    let idle = slots.values().filter_map(|slot| match slot {
+        Slot::Ready(live) if live.busy == 0 && of(live) => Some(live.session.work()),
+        _ => None,
+    });
+    idle.collect()
+}
+
 /// Whether `a` and `b` are one directory, however spelled.
 fn same_dir(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
-}
-
-/// Stop the least recently used harness that has no prompt in flight and is not kept for the next prompt of its
-/// thread, which has messages `in_hand`: kept for [`BURST`] prompts back to back, each time for [`KEEP_FOR`]. One whose
-/// last turn left work running in the background goes only once no other can. When there is none, fails with when the
-/// first kept one is no longer kept, if any is.
-fn evict_least_recently_used(
-    slots: &mut HashMap<ThreadId, Slot>,
-    in_hand: &HashSet<ThreadId>,
-    now: Instant,
-) -> Result<(), Option<Instant>> {
-    let mut kept_until: Option<Instant> = None;
-    let mut oldest: Option<(&ThreadId, (bool, Instant))> = None;
-    for (thread, slot) in slots.iter() {
-        let Slot::Ready(live) = slot else { continue };
-        if live.busy > 0 {
-            continue;
-        }
-        let until = live.last_used + KEEP_FOR;
-        if live.turns < BURST && until > now && in_hand.contains(thread) {
-            kept_until = Some(kept_until.map_or(until, |kept| kept.min(until)));
-            continue;
-        }
-        // A harness's background work is read only where it could make the harness the one to stop.
-        let older = oldest.is_none_or(|(_, (working, last_used))| working || live.last_used < last_used);
-        if older {
-            let key = (!live.session.background().is_empty(), live.last_used);
-            if oldest.is_none_or(|(_, oldest)| key < oldest) {
-                oldest = Some((thread, key));
-            }
-        }
-    }
-    let Some((oldest, (working, _))) = oldest else { return Err(kept_until) };
-    let oldest = oldest.clone();
-    if working {
-        tracing::info!(thread = %oldest, "stopping harness to stay within the cap, with its background work");
-    } else {
-        tracing::info!(thread = %oldest, "stopping harness to stay within the cap");
-    }
-    slots.remove(&oldest);
-    Ok(())
 }
 
 /// A prompt in flight on a thread's session.

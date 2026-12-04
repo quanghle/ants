@@ -73,6 +73,29 @@ fn an_attempt_waits_wakes_and_closes_the_task_its_fence_the_sequence_of_its_star
 }
 
 #[test]
+fn a_wait_set_on_a_waiting_task_replaces_the_armed_one_and_a_refused_one_leaves_it() {
+    let open = Task::apply(None, &created("sq-a", "dev-a", Some(ant("dev-b")))).unwrap();
+    let mut active = Task::apply(Some(&open), &started("dev-b", 2)).unwrap();
+    active.attempt.as_mut().unwrap().fence = 12;
+    let set = |fence: u64, minute: u32, kind: WaitKind, on: Option<&str>| {
+        let wait = WaitSpec { kind, on: on.map(str::to_owned), deadline: at(40) };
+        fenced(event("sq-a", "dev-b", minute, TaskChange::WaitSet { wait }), fence)
+    };
+    let waiting = Task::apply(Some(&active), &set(12, 3, WaitKind::Time, None)).unwrap();
+    let replaced = Task::apply(Some(&waiting), &set(12, 4, WaitKind::Review, None)).unwrap();
+    assert_eq!((replaced.state, replaced.attempts), (TaskState::Waiting, 1));
+    let wait = replaced.wait.as_ref().unwrap();
+    assert_eq!((wait.kind, wait.set_at, wait.fence, wait.is_armed()), (WaitKind::Review, at(4), 12, true));
+    assert!(replaced.live_attempt().is_some());
+
+    let stale = Task::apply(Some(&waiting), &set(11, 4, WaitKind::Review, None));
+    assert!(matches!(stale, Err(TaskRefusal::Stale { .. })), "{stale:?}");
+    let past = Task::apply(Some(&waiting), &set(12, 40, WaitKind::Review, None));
+    assert!(matches!(past, Err(TaskRefusal::Invalid { .. })), "{past:?}");
+    assert!(Task::apply(Some(&open), &set(12, 4, WaitKind::Review, None)).is_err(), "no live attempt");
+}
+
+#[test]
 fn a_record_of_a_start_settles_its_fence_on_reading() {
     let open = Task::apply(None, &created("sq-a", "dev-a", Some(ant("dev-b")))).unwrap();
     let start = started("dev-b", 2);

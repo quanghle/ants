@@ -68,7 +68,7 @@ pub(super) fn backgrounding_as(dir: &Path, told: Option<i32>, gate: Option<&Path
         // wrote its pid.
         format!(
             "!bg perl -MPOSIX -e 'POSIX::setsid() or die; exec @ARGV' sh -c \"echo \\$\\$ > '{pid}'; while [ ! -f \
-             '{done}' ]; do sleep 0.05; done; : > '{ended}'\""
+             '{done}' ]; do sleep 0.05; done; : > '{ended}'\" scripts/check.sh"
         ),
         format!("!sh while [ ! -s '{pid}' ]; do sleep 0.05; done"),
     ];

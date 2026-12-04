@@ -2,11 +2,12 @@
 //! time fires at its deadline and one on a task still open fires `deadline`; a wait on a task fires as the task closes,
 //! heard from the log, and one on no such task, or on the waiting task itself, can no longer fire; a message of the
 //! person waited on fires the wait as answered and one of another user does not; a child task assigned to the person
-//! closing fires the wait (the waits checked by a trail are tested in [`super::pull_request`] and [`super::ci_run`]).
+//! closing fires the wait (the waits checked by a trail are tested in [`super::pull_request`] and [`super::ci_run`]);
+//! a wait replaced while armed fires no more, even when its firing races the replacement.
 //! Then the parts each relies on: the id of the wake a new wait replaces, and the deadlines' defaults.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ants_proto::{
     Assignee, Resolution, TaskChange, TaskDue, TaskId, TaskOp, TaskRequest, ThreadId, WaitKind, WaitOutcome, WaitSpec,
@@ -146,10 +147,14 @@ async fn the_person_answering_on_the_thread_fires_the_wait_as_answered_and_anoth
     park(&fx, &task, fence, wait(WaitKind::Person, Some(person().as_str()), TimeDelta::days(1))).await;
 
     let attempts = fx.attempts();
-    prompted(&attempts, &thread, &p("dev-a")).await;
-    prompted(&attempts, &ThreadId::generate(), &person()).await;
+    let now = SystemTime::now() + Duration::from_millis(5);
+    prompted(&attempts, &thread, &p("dev-a"), now).await;
+    prompted(&attempts, &ThreadId::generate(), &person(), now).await;
     assert_eq!(fired(&fx.task(&task).await), None, "neither another user nor another thread");
-    prompted(&attempts, &thread, &person()).await;
+    // A message before the question it would answer, its event held up.
+    prompted(&attempts, &thread, &person(), now - Duration::from_hours(1)).await;
+    assert_eq!(fired(&fx.task(&task).await), None, "nor a message from before the wait was set");
+    prompted(&attempts, &thread, &person(), now).await;
     let history = fx.task(&task).await;
     assert_eq!(fired(&history), Some(WaitOutcome::Answered));
     assert!(crate::tasks::waits::answered(&history.task), "no wake follows");
@@ -187,6 +192,58 @@ async fn a_new_wait_replaces_the_wake_of_the_one_before_it_under_the_same_attemp
     let second = fx.task(&task).await;
     assert_eq!(replaced_wake(&second, fence).as_deref(), Some(first_id.as_str()));
     assert_ne!(wake_id(&task, fence, second.task.wait.as_ref().unwrap()), first_id, "one wake per wait");
+}
+
+#[tokio::test]
+async fn a_wait_replaced_while_armed_fires_no_more_and_the_new_one_does() {
+    let Some(fx) = Fixture::start().await else { return };
+    let none = BTreeMap::new();
+    let (task, fence, _) = fx.started("Wait on the schema instead", "m1").await;
+    let other = made(&fx, "The schema", Assignee::Human { human: person() }, None).await;
+    park(&fx, &task, fence, wait(WaitKind::Time, None, TimeDelta::seconds(3))).await;
+    let replacing = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        park(&fx, &task, fence, wait(WaitKind::Task, Some(other.as_str()), TimeDelta::days(1))).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(fired(&fx.task(&task).await), None, "the time waited on before is past");
+        close(&fx, &other).await;
+    };
+    let (outcome, ()) = tokio::join!(checked(&fx, &task, &none), replacing);
+    assert_eq!(outcome, Some(WaitOutcome::Fired));
+}
+
+#[tokio::test]
+async fn the_firing_of_a_wait_racing_its_replacement_is_dropped() {
+    let Some(fx) = Fixture::start().await else { return };
+    let (task, fence, thread) = fx.started("Replaced as it fires", "m1").await;
+    park(&fx, &task, fence, wait(WaitKind::Time, None, TimeDelta::hours(1))).await;
+    let attempts = fx.attempts();
+    let firing = || TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
+    let read = attempts.held_on(&thread).await.unwrap();
+    park(&fx, &task, fence, wait(WaitKind::Time, None, TimeDelta::hours(2))).await;
+    assert_eq!(attempts.ask_of_wait(&read, firing()).await, None, "read before the wait was replaced");
+    assert_eq!(fired(&fx.task(&task).await), None);
+
+    // Any other change meanwhile leaves the wait the one to fire.
+    let read = attempts.held_on(&thread).await.unwrap();
+    applied(fx.ask(&task, fence, TaskChange::Noted { note: "still waiting".to_owned() }).await);
+    assert!(attempts.ask_of_wait(&read, firing()).await.is_some());
+    assert_eq!(fired(&fx.task(&task).await), Some(WaitOutcome::Fired));
+}
+
+#[tokio::test]
+async fn a_wait_s_wake_replaces_that_of_the_last_wait_fired_past_those_replaced_while_armed() {
+    let Some(fx) = Fixture::start().await else { return };
+    let (task, fence, _) = fx.started("Wait thrice", "m1").await;
+    park(&fx, &task, fence, wait(WaitKind::Time, None, TimeDelta::hours(1))).await;
+    park(&fx, &task, fence, wait(WaitKind::Time, None, TimeDelta::hours(2))).await;
+    let second = fx.task(&task).await;
+    assert_eq!(replaced_wake(&second, fence), None, "the first never fired, so it has no wake");
+    let second_id = wake_id(&task, fence, second.task.wait.as_ref().unwrap());
+    applied(fx.ask(&task, fence, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None }).await);
+    park(&fx, &task, fence, wait(WaitKind::Time, None, TimeDelta::hours(3))).await;
+    park(&fx, &task, fence, wait(WaitKind::Time, None, TimeDelta::hours(4))).await;
+    assert_eq!(replaced_wake(&fx.task(&task).await, fence), Some(second_id));
 }
 
 #[test]

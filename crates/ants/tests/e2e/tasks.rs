@@ -826,8 +826,9 @@ fn check_wakes(histories: &[History], turns: &[stub::Turn], kills: &[(String, i6
                         _ => t.kind == stub::Kind::Resume && t.task.as_deref() == Some(task.id.as_str()),
                     }
             });
-            // A turn a kill of the ant's daemon cut wrote no journal line.
-            let cut = kills.iter().any(|(killed, kill)| *killed == ant && *kill + 1000 >= fired && *kill <= until);
+            // A turn a kill of the ant's daemon cut wrote no journal line, though it may just have declared.
+            let cut =
+                kills.iter().any(|(killed, kill)| *killed == ant && *kill + 1000 >= fired && *kill <= until + 1000);
             // The ant's own declaration, or the daemon's turn-end rule acting for it, comes of a turn.
             let own = next.fence == Some(fence)
                 && next.by.as_str() == ant

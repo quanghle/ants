@@ -141,7 +141,8 @@ A turn ending otherwise is decided by the daemon:
 - **Cut by a turn, token or spend cap:** stalled at once (`the turn was cut: …`).
 - **Steered or cancelled:** nothing; the next turn's end decides.
 
-A turn on a task whose wait is armed needs no declaration: the task stays parked. A wait of kind `command`, declared or
+A turn on a task whose wait is armed needs no declaration: the task stays parked, unless the turn declares otherwise
+(`task_wait` then replaces the wait, [Waits](#waits)). A wait of kind `command`, declared or
 set by the daemon, is watched from the end of the turn that left the commands running: it fires as they end, and a
 harness stopped while they run (a restart, an eviction, memory pressure) fails it (`cannot_fire`), the wake saying they
 were killed. A harness stopped before the daemon handled the turn's end counts the same, even once a new harness runs
@@ -204,7 +205,7 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 | `task` | a task's id | 3 d | as the task closes, done or failed; `cannot_fire` for a task the log lacks or the waiting task itself |
 | `pull_request` | a GitHub (`…/pull/N`) or Forgejo (`…/pulls/N`) URL; none for the task's own | 3 d | as what blocks it changes, and as it merges or closes, through the saved trail `pr-blocked` ([ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md)) every 5 min (30 min once unchanged ten times) |
 | `ci_run` | a CI run's URL: GitHub Actions (`https://github.com/OWNER/REPO/actions/runs/ID`) or Forgejo Actions (`https://HOST/OWNER/REPO/actions/runs/N`) with the shipped trail | 2 h | as the run ends, with its conclusion, through the saved trail `ci-run` ([below](#ci-runs-through-the-trail-ci-run)) every 5 min (30 min once found running ten times); `cannot_fire` for a reference the trail cannot read, or with no `ci-run` saved |
-| `command` | a command's name, part of its command line, to wait on those of the turn's background commands it names (all when it names none); set by the daemon at a turn's end, each command with its pid | `prompt_timeout`, else 24 h, at most a day | as the commands exit, with their exit status where the harness reports it (`claude`, `codex`); at once when none runs as the turn ends; `cannot_fire` when their harness stops first |
+| `command` | a command's name, part of its command line, to wait on those of the turn's background commands it names (all with no `on`, and on Windows, which tells no command lines, when none matches); set by the daemon at a turn's end, each command with its pid | `prompt_timeout`, else 24 h, at most a day | as the commands exit, with their exit status where the harness reports it (`claude`, `codex`); `cannot_fire` at once when none it names is seen running as the turn ends, the wake saying so rather than that they ended, and when their harness stops first |
 | `person` | an ant's or human's name | 1 d | `answered` as the person writes on the thread; `fired` as a task assigned to the person among the task's blockers or children closes |
 | `time` | none | needs one | at its deadline |
 | `review` | the head commit under review, optional; `pull_request` names the pull request under review, linked as the task's result | 3 d (`task`'s) | once every review of the round is closed, or one asks for changes or is closed failed ([Reviews](#reviews-and-rulings)) |
@@ -212,6 +213,9 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 Each firing wakes the ant on the attempt's thread with how the wait ended and, for a pull request, a CI run or
 reviews, what the check saw, as data, not instructions. A wait's wake replaces the wake of the attempt's previous wait while that one
 still waits in the ant's queue.
+
+An ant woken on a parked task by something else (a message, a reminder) may call `task_wait` again: the new wait
+replaces the armed one, which fires no more. A refused `task_wait` leaves the armed one in place.
 
 **A pull request as the task's result.** With `result: true` (or no `on`, waiting on the task's latest linked pull
 request), the pull request is linked to the task as its result; once merged, the daemon closes the task `done` with
@@ -377,7 +381,9 @@ one running.
 - A wait of kind `command` waits on what the turn that declared it left running in the background as it ended, and on
   what each later turn on the thread leaves running: not on a command started on another thread or by another
   process. An idle harness is kept for its background commands up to the ant's `prompt_timeout` after its last prompt,
-  when set: a wait on them given a later deadline fails (`cannot_fire`) once the harness stops then.
+  when set: a wait on them given a later deadline fails (`cannot_fire`) once the harness stops then. Until then the
+  messages of the ant's other threads wait for a free harness rather than stop it, a human's excepted, so as many such
+  waits as `max_harnesses` hold up the ant's other work.
 - A person's answer is heard only as a message on the attempt's thread; whether the person waited on exists is not
   checked, so only the deadline ends a wait on a misspelt name.
 - What the daemon keeps of waits (baselines of pull requests, the next checks, the firings asked) and the lead's last

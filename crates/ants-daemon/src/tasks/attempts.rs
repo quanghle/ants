@@ -55,6 +55,10 @@ pub const STALLED: &str = "a turn ended with nothing declared and nothing runnin
 /// How long the daemon's wait on background commands lasts with no prompt time limit set.
 pub const COMMAND_WAIT: Duration = Duration::from_hours(24);
 
+/// How often a change of a task's wait is asked while other changes of the task come between
+/// ([`Attempts::ask_of_wait`]).
+const WAIT_TRIES: usize = 10;
+
 /// What the daemon hears of its ant's turns and sessions, for the attempts they hold.
 #[derive(Debug)]
 pub enum Event {
@@ -66,16 +70,28 @@ pub enum Event {
     /// The thread's message can never be answered (a dead letter, a context window no session holds): its attempt,
     /// if any, is lost.
     Gone { thread: ThreadId },
-    /// The thread's harness started a turn of its own, as when a background command ended.
-    OwnTurn { thread: ThreadId },
-    /// A message from `from` prompts the ant on the thread: a wait on that person there is answered.
-    Prompted { thread: ThreadId, from: UserId },
+    /// The thread's harness started a turn of its own at `at`, as when a background command ended.
+    OwnTurn { thread: ThreadId, at: SystemTime },
+    /// A message from `from` prompts the ant on the thread at `at`: a wait on that person set there before is answered.
+    Prompted { thread: ThreadId, from: UserId, at: SystemTime },
     /// The background work an attempt waits on, watched under `token` (the stream sequence of its wait's record),
     /// ended as `end` says.
     Background { thread: ThreadId, token: u64, end: BackgroundEnd },
     /// With `publish = "draft-pr"`, the daemon opened or updated the pull request at `url` of the thread's branch:
     /// the task of the attempt there links it as its result.
     Published { thread: ThreadId, url: String },
+}
+
+impl Event {
+    /// The harness of `thread` starts a turn of its own now.
+    pub fn own_turn(thread: &ThreadId) -> Self {
+        Self::OwnTurn { thread: thread.clone(), at: SystemTime::now() }
+    }
+
+    /// A message from `from` prompts the ant on `thread` now.
+    pub fn prompted(thread: &ThreadId, from: &UserId) -> Self {
+        Self::Prompted { thread: thread.clone(), from: from.clone(), at: SystemTime::now() }
+    }
 }
 
 /// How a turn ended, for the attempt on its thread.
@@ -141,6 +157,16 @@ impl Held {
     }
 }
 
+/// What became of a change asked of the keeper.
+enum Asked {
+    /// It was made: the stream sequence of its record.
+    Applied(u64),
+    /// The task's last record is no longer the one the request named.
+    Changed,
+    /// It was refused, or no keeper answered.
+    Dropped,
+}
+
 impl Attempts<'_> {
     /// End as lost the attempts no daemon holds any more ([`lost`]), then follow `events` until dropped.
     pub async fn run(&self, mut events: mpsc::UnboundedReceiver<Event>) {
@@ -164,8 +190,8 @@ impl Attempts<'_> {
                     self.end_lost(&held).await;
                 }
             }
-            Event::OwnTurn { thread } => super::waits::own_turn(self, &thread).await,
-            Event::Prompted { thread, from } => super::waits::prompted(self, &thread, &from).await,
+            Event::OwnTurn { thread, at } => super::waits::own_turn(self, &thread, at).await,
+            Event::Prompted { thread, from, at } => super::waits::prompted(self, &thread, &from, at).await,
             Event::Background { thread, token, end } => super::waits::background_ended(self, &thread, token, end).await,
             Event::Published { thread, url } => super::waits::published(self, &thread, &url).await,
         }
@@ -263,13 +289,22 @@ impl Attempts<'_> {
     /// Ask the keeper for `change` of the attempt `held`, as the ant under its fence: the stream sequence of its record,
     /// None when it was not made. A refusal saying the attempt ended, or a change meanwhile, is dropped quietly.
     pub(super) async fn ask(&self, held: &Held, change: TaskChange) -> Option<u64> {
+        match self.ask_at(held, change, None).await {
+            Asked::Applied(last) => Some(last),
+            Asked::Changed | Asked::Dropped => None,
+        }
+    }
+
+    /// Ask for `change` of `held` as [`Attempts::ask`] does, only while the task's last record is `last` when given.
+    async fn ask_at(&self, held: &Held, change: TaskChange, last: Option<u64>) -> Asked {
         let (task, name) = (held.task().id.clone(), change.name());
         let mut request = TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task, change });
         request.fence = Some(held.fence);
         request.thread_id = Some(held.thread.clone());
+        request.last = last;
         let task = &held.task().id;
         match self.keeping.ask(&request).await {
-            Ok(Some(TaskOutcome::Applied { last, .. })) => return Some(last),
+            Ok(Some(TaskOutcome::Applied { last, .. })) => return Asked::Applied(last),
             Ok(Some(TaskOutcome::Refused { refusal })) if ended(&refusal) => {
                 tracing::debug!(%task, change = name, %refusal, "the attempt ended elsewhere; dropping the change");
             }
@@ -277,11 +312,36 @@ impl Attempts<'_> {
                 tracing::warn!(%task, change = name, %refusal, "the keeper refused a change of the attempt");
             }
             Ok(Some(TaskOutcome::Changed { .. })) => {
-                tracing::debug!(%task, change = name, "the task changed meanwhile; dropping the change");
+                tracing::debug!(%task, change = name, "the task changed meanwhile; the change was not made");
+                return Asked::Changed;
             }
             Ok(None) => tracing::warn!(%task, change = name, "no keeper answered a change of the attempt"),
             Err(e) => tracing::warn!(%task, change = name, error = format!("{e:#}"), "asking a change of the attempt"),
         }
+        Asked::Dropped
+    }
+
+    /// Ask for `change` as [`Attempts::ask`] does, only while the task's wait is the one `held` was read with, armed or
+    /// fired, or it still has none: the ant may set another under the same attempt meanwhile, which a firing of the one
+    /// before, or a wait the daemon sets itself, must leave alone. Any other change of the task meanwhile has it asked
+    /// again, up to [`WAIT_TRIES`] times.
+    pub(super) async fn ask_of_wait(&self, held: &Held, change: TaskChange) -> Option<u64> {
+        let task = held.task();
+        let mut last = held.history.last;
+        for _ in 0..WAIT_TRIES {
+            match self.ask_at(held, change.clone(), Some(last)).await {
+                Asked::Applied(last) => return Some(last),
+                Asked::Changed => {}
+                Asked::Dropped => return None,
+            }
+            let now = self.held(held.due.clone()).await?;
+            if now.task().wait != task.wait {
+                tracing::debug!(task = %task.id, change = change.name(), "another wait was set; dropping the change");
+                return None;
+            }
+            last = now.history.last;
+        }
+        tracing::warn!(task = %task.id, change = change.name(), "the task kept changing; dropping a change of its wait");
         None
     }
 
@@ -338,7 +398,7 @@ fn reminded(held: &Held) -> bool {
 
 /// Whether `event` was asked for at `started` or later: its request, a version 7 UUID made on the ant's daemon, carries
 /// the time it was made by this machine's clock, to the millisecond, as `started` is read.
-fn asked_since(event: &TaskEvent, started: SystemTime) -> bool {
+pub(super) fn asked_since(event: &TaskEvent, started: SystemTime) -> bool {
     let since = started.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let made = event.request.and_then(|id| id.get_timestamp()).map(|at| {
         let (secs, nanos) = at.to_unix();
