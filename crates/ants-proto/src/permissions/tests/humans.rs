@@ -128,6 +128,7 @@ fn humans_set_every_title_tldr_and_done_state_but_only_their_own_pins_and_archiv
     reads.extend([
         "$JS.API.CONSUMER.CREATE.KV_ants_threads.done-dev-a.$KV.ants_threads.done.*.*".to_owned(),
         "$JS.API.CONSUMER.MSG.NEXT.KV_ants_threads.done-dev-a".to_owned(),
+        "$JS.API.CONSUMER.INFO.KV_ants_threads.done-dev-a".to_owned(),
     ]);
     reads.push(ack_subject("KV_ants_threads", "done-dev-a"));
     reads.push("$JS.API.CONSUMER.DELETE.KV_ants_threads.done-dev-a".to_owned());

@@ -88,7 +88,8 @@ impl Permissions {
     /// stored. Of these and the owners bucket it gets no stream info, which lists every key of a bucket (so the threads
     /// of other ants): it reads single keys by direct gets. Nor does it get the stream's info, which lists every
     /// subject stored, so who messages whom: it finds the stream through the info of its own inbox consumer, and reads
-    /// where that one and its channel consumer stand through theirs, for `ants queue`. The filter
+    /// where that one and its channel consumer stand through theirs, for `ants queue`; of the other durable consumer
+    /// its daemon pulls from ([`done_reader`]) it reads the info too, to go on pulling after a reconnect. The filter
     /// of each of its consumers is part of the subject that creates it, so none can be pointed at another inbox: a
     /// consumer with several filters has none in that subject, so no ant may create one. A human (a CLI user;
     /// [`Role::Human`], whatever its name) also watches all ants traffic, decides approval requests, sends admin orders
@@ -301,6 +302,22 @@ impl Permissions {
         rights
     }
 
+    /// Hearing of the threads marked done, to tell its provider: an ant's own durable consumer, its filter pinned to the
+    /// markings of threads done, which so lists the threads marked done, as the notes it reads list the threads noted.
+    /// The ant deletes it as its retirement stops it, so it does not keep piling up.
+    fn done_rights(user: &UserId) -> [String; 5] {
+        let (threads, done) = (kv_stream(THREADS_BUCKET), done_reader(user));
+        [
+            format!("$JS.API.CONSUMER.CREATE.{threads}.{done}.{}", subject::kv(THREADS_BUCKET, "done.*.*")),
+            format!("$JS.API.CONSUMER.MSG.NEXT.{threads}.{done}"),
+            // async-nats asks for the info of a consumer it pulls from each time the connection comes back; unanswered,
+            // it pulls again only once heartbeats went missing.
+            format!("$JS.API.CONSUMER.INFO.{threads}.{done}"),
+            ack_subject(&threads, &done),
+            format!("$JS.API.CONSUMER.DELETE.{threads}.{done}"),
+        ]
+    }
+
     /// What an ant may do besides.
     pub(super) fn ant_rights(user: &UserId, publish: &mut Vec<String>, subscribe: &mut Vec<String>) {
         let consumer = inbox_consumer(user);
@@ -394,21 +411,12 @@ impl Permissions {
             subject::kv_get(READ_BUCKET, "*"),
             subject::kv_get(NOTIFY_BUCKET, "*"),
         ]);
-        // Hearing of the threads marked done, to tell its provider: its own durable consumer, its filter pinned to
-        // the markings of threads done, which so lists the threads marked done, as the notes it reads list the threads
-        // noted.
-        let (threads, done) = (kv_stream(THREADS_BUCKET), done_reader(user));
-        publish.extend([
-            format!("$JS.API.CONSUMER.CREATE.{threads}.{done}.{}", subject::kv(THREADS_BUCKET, "done.*.*")),
-            format!("$JS.API.CONSUMER.MSG.NEXT.{threads}.{done}"),
-        ]);
-        publish.push(ack_subject(&threads, &done));
+        publish.extend(Self::done_rights(user));
         publish.extend(Self::task_queue_rights());
         publish.extend(signer_requests(user));
-        // Deleting that consumer and its channel consumer as its retirement stops it, so neither keeps piling up; and
-        // where the channel consumer stands, as `ants queue` lists it.
+        // Deleting its channel consumer as its retirement stops it, so it does not keep piling up, and where that one
+        // stands, as `ants queue` lists it.
         publish.extend([
-            format!("$JS.API.CONSUMER.DELETE.{threads}.{done}"),
             format!("$JS.API.CONSUMER.DELETE.{STREAM}.{}", chan_consumer(user)),
             format!("$JS.API.CONSUMER.INFO.{STREAM}.{}", chan_consumer(user)),
         ]);
