@@ -36,6 +36,12 @@ secret_file = "/srv/anthub/dev-a.secret"
 `revoked` has to name the file `ants auth revoke` writes, or a copy kept up to date: a file that does not exist counts as
 nothing revoked.
 
+### In a container
+
+`contrib/container` has a `Containerfile` and a `compose.yml`, which keeps everything in `./data`: write
+`data/anthub.toml` with `listen = "0.0.0.0:4290"` and `data = "/data"`. Away from the machine of `ants auth`, copy its
+`revoked.json` to `data/` after each `ants auth revoke`: until then a revoked member still gets in.
+
 ### Changing the database
 
 ```sh

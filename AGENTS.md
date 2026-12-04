@@ -2,6 +2,7 @@
 
 anthub is a small git forge for an ants colony: one binary, server and client. `README.md` says what it does.
 
+- Before v1.0, any breaking change is OK.
 - `ants-proto` is taken by path from `../ants`; nothing else of ants is used. `rust-toolchain.toml` moves with that of
   ants.
 - anthub keeps no accounts: who someone is comes from the credentials `ants auth` issued (`src/auth.rs`).

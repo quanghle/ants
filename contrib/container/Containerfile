@@ -1,0 +1,12 @@
+# The server and git. Build from the directory holding the checkouts of anthub and ants:
+#   docker build -f anthub/contrib/container/Containerfile -t anthub .
+FROM rust:1.100-slim-trixie AS build
+WORKDIR /src
+COPY ants ants
+COPY anthub anthub
+RUN cargo build --release --locked --manifest-path anthub/Cargo.toml
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/anthub/target/release/anthub /usr/local/bin/anthub
+CMD ["anthub", "serve", "--config", "/data/anthub.toml"]
