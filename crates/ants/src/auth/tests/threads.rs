@@ -141,7 +141,7 @@ async fn an_ant_s_daemon_hears_the_threads_marked_done_through_its_own_consumer_
     let not_its_own = reader(ants_proto::done_reader(&dev_b), filter);
     assert!(stream.create_consumer(not_its_own).await.is_err(), "nor is dev-b's dev-a's to use");
 
-    let mut dones = done::consumer(&d_js, &dev_a).await.unwrap();
+    let mut dones = done::consumer(&d_js, &dev_a, None).await.unwrap();
     let thread = ThreadId::generate();
     let meta = crate::threads::thread_meta::Meta::open(&a_js, None, &alice).await.unwrap();
     meta.change_marks(|m| m.pin(&thread)).await.unwrap();
@@ -170,8 +170,8 @@ async fn an_ant_s_daemon_deletes_its_own_done_and_channel_consumers_on_its_retir
     let threads = format!("KV_{}", ants_proto::THREADS_BUCKET);
     let serve = async |js: &jetstream::Context, ant: &UserId| {
         let stream = bus::open_stream(js, ant).await.unwrap();
-        drop(bus::chan_consumer(&stream, ant, WAIT, 5, 1).await.unwrap());
-        done::consumer(js, ant).await.unwrap()
+        drop(bus::chan_consumer(&stream, ant, WAIT, 5, 1, None).await.unwrap());
+        done::consumer(js, ant, None).await.unwrap()
     };
     drop(serve(&d_js, &dev_a).await);
     drop(serve(&b_js, &dev_b).await);
@@ -234,8 +234,8 @@ async fn revoking_a_retired_ant_cleans_up_only_its_channel_and_done_consumers() 
         let js = connect_to(&server.url, creds, domain, ant).await;
         let stream = bus::open_stream(&js, ant).await.unwrap();
         drop(bus::inbox_consumer(&stream, ant, WAIT, 5, 1).await.unwrap());
-        drop(bus::chan_consumer(&stream, ant, WAIT, 5, 1).await.unwrap());
-        drop(done::consumer(&js, ant).await.unwrap());
+        drop(bus::chan_consumer(&stream, ant, WAIT, 5, 1, None).await.unwrap());
+        drop(done::consumer(&js, ant, None).await.unwrap());
     }
     let conn = crate::connection::Connection { nats: &server.url, creds: None, js_domain: domain, human: None };
     let revoke = async |key: &str| {

@@ -17,6 +17,8 @@ use futures::StreamExt as _;
 use uuid::Uuid;
 
 use super::Lifecycle;
+use crate::bus::Place;
+use crate::profile::identity::Identity;
 use crate::records::direct_kv::DirectKv;
 
 /// How long a marking waits for its ack before it comes again.
@@ -37,17 +39,18 @@ pub async fn mark(threads: &DirectKv, done: &ThreadDone) -> Result<()> {
 }
 
 /// Hear of the threads marked done for good, telling `lifecycle` of those `has_session` says the ant `ant` holds a
-/// session of; pending for good without a lifecycle.
+/// session of, with the reader's place kept in `identity`, the ant's record; pending for good without a lifecycle.
 pub async fn hear(
     js: &jetstream::Context,
     ant: &UserId,
+    identity: Option<&Identity>,
     lifecycle: Option<&Lifecycle>,
     has_session: impl AsyncFn(&ThreadId) -> bool,
 ) {
     let Some(lifecycle) = lifecycle else { return std::future::pending().await };
     let mut backoff = FIRST_RETRY;
     loop {
-        match consumer(js, ant).await {
+        match consumer(js, ant, identity.cloned().map(Place::dones)).await {
             Ok(mut dones) => loop {
                 match dones.next().await {
                     Some(Ok(message)) => {
@@ -69,8 +72,8 @@ pub async fn hear(
 }
 
 /// The markings put from now on, from the durable consumer of `ant`, created if missing: one in hand at a time, so
-/// they are told in the order they were put.
-pub async fn consumer(js: &jetstream::Context, ant: &UserId) -> Result<crate::bus::Pull> {
+/// they are told in the order they were put. Those put since the hub lost it at `place` come too.
+pub async fn consumer(js: &jetstream::Context, ant: &UserId, place: Option<Place>) -> Result<crate::bus::Pull> {
     let stream = js.get_stream_no_info(subject::kv_stream(THREADS_BUCKET)).await?;
     let name = done_reader(ant);
     let config = consumer::pull::Config {
@@ -82,10 +85,10 @@ pub async fn consumer(js: &jetstream::Context, ant: &UserId) -> Result<crate::bu
         max_ack_pending: 1,
         ..Default::default()
     };
-    let consumer = crate::bus::durable(&stream, config).await.with_context(|| {
+    let consumer = crate::bus::durable_at(&stream, config, place.as_ref()).await.with_context(|| {
         format!("creating consumer {name} (`ants init` as a human creates bucket {THREADS_BUCKET})")
     })?;
-    Ok(crate::bus::pull(stream, consumer).await?)
+    Ok(crate::bus::pull(stream, consumer).await?.keeping(place))
 }
 
 /// Tell of the thread `message` marks done, when the ant holds a session of it, then ack the message: not when the
@@ -171,7 +174,7 @@ mod tests {
         };
 
         // Every change lands before the reader reads any: an undo or a newer mark replaces the done state only.
-        drop(consumer(&js, &ant).await.unwrap());
+        drop(consumer(&js, &ant, None).await.unwrap());
         done_as_of(&other, 7).await;
         let first = done_as_of(&held, 7).await;
         clear(&held).await;
@@ -179,7 +182,7 @@ mod tests {
         let cleared = done_as_of(&undone, 7).await;
         clear(&undone).await;
         tokio::select! {
-            () = hear(&js, &ant, Some(&lifecycle), has_session) => unreachable!(),
+            () = hear(&js, &ant, None, Some(&lifecycle), has_session) => unreachable!(),
             () = heard() => {}
         }
         let got = provider.got.locked().clone();
@@ -198,7 +201,7 @@ mod tests {
 
         let marked = done_as_of(&later, 7).await;
         tokio::select! {
-            () = hear(&js, &ant, Some(&lifecycle), has_session) => unreachable!(),
+            () = hear(&js, &ant, None, Some(&lifecycle), has_session) => unreachable!(),
             () = heard() => {}
         }
         let got = provider.got.locked().clone();
@@ -206,6 +209,10 @@ mod tests {
         thread_done(&later, &marked, &got[4]);
 
         let marked = async {
+            ants_test_support::eventually("the reader back", async || {
+                stream.consumer_info(done_reader(&ant)).await.is_ok_and(|info| info.num_waiting > 0)
+            })
+            .await;
             js.delete_consumer_from_stream(done_reader(&ant), subject::kv_stream(THREADS_BUCKET)).await.unwrap();
             let marked = done_as_of(&later, 9).await;
             ants_test_support::eventually("the marking told", async || provider.got.locked().len() > 5).await;
@@ -213,11 +220,51 @@ mod tests {
             marked
         };
         let marked = tokio::select! {
-            () = hear(&js, &ant, Some(&lifecycle), has_session) => unreachable!(),
+            () = hear(&js, &ant, None, Some(&lifecycle), has_session) => unreachable!(),
             marked = marked => marked,
         };
         let got = provider.got.locked();
         assert_eq!(got.len(), 6, "a marking put while the reader was gone is told once it is created again: {got:?}");
         thread_done(&later, &marked, &got[5]);
+    }
+
+    /// Those told before are told again with the same ids.
+    #[tokio::test]
+    async fn a_marking_put_after_its_reader_was_lost_while_no_daemon_ran_is_told() {
+        let Some(server) = NatsServer::start() else { return };
+        let (_, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+        js.create_stream(crate::hub::threads_config()).await.unwrap();
+        crate::hub::create_identities(&js).await.unwrap();
+        let threads = DirectKv::new(&js, None, THREADS_BUCKET).await.unwrap();
+        let ant: UserId = "dev-a".parse().unwrap();
+        let identity = Identity::new(&js, None, &ant).await.unwrap();
+        identity.ensure().await.unwrap();
+        let provider = Recording::taking_events();
+        let outbox = outbox_to(provider.clone()).await;
+        let lifecycle = Lifecycle::open(&outbox, &ant, "id-1", &server.dir().join("lifecycle")).await.unwrap();
+        let [history, first, second] = std::array::from_fn(|_| ThreadId::generate());
+        let mark = async |thread: &ThreadId| {
+            let done = ThreadDone::new(thread.clone(), ants_test_support::human(), 7);
+            super::mark(&threads, &done).await.unwrap();
+        };
+        let told = |thread: &ThreadId| {
+            let got = provider.got.locked();
+            got.iter().filter(|e| e.thread.as_ref() == Some(thread)).map(|e| e.id).collect::<Vec<_>>()
+        };
+
+        mark(&history).await;
+        drop(consumer(&js, &ant, Some(Place::dones(identity.clone()))).await.unwrap());
+        for thread in [&first, &second] {
+            mark(thread).await;
+            tokio::select! {
+                () = hear(&js, &ant, Some(&identity), Some(&lifecycle), async |_| true) => unreachable!(),
+                () = ants_test_support::eventually("the marking told", async || !told(thread).is_empty()) => {}
+            }
+            js.delete_consumer_from_stream(done_reader(&ant), subject::kv_stream(THREADS_BUCKET)).await.unwrap();
+        }
+        assert!(told(&history).is_empty(), "put before the ant's first start");
+        let mut ids = told(&first);
+        ids.dedup();
+        assert_eq!(ids.len(), 1);
     }
 }

@@ -10,7 +10,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ants_proto::{AntIdentity, IDENTITIES_BUCKET, JsDomain, SenseId, SharedSettings, UserId, subject};
+use ants_proto::{AntIdentity, Heard, IDENTITIES_BUCKET, JsDomain, SenseId, SharedSettings, UserId, subject};
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
@@ -56,6 +56,13 @@ pub async fn forget(js: &jetstream::Context, js_domain: Option<&JsDomain>, ant: 
         }
     }
     bail!("the identity of {ant} kept changing while being revoked")
+}
+
+/// Forget up to when `ant` heard its messages, before its consumers of new ones are deleted on purpose: created again,
+/// they start with what is stored from then on. `js` has the credentials `ants auth revoke` forgets ants with.
+pub async fn forget_heard(js: &jetstream::Context, js_domain: Option<&JsDomain>, ant: &UserId) -> Result<()> {
+    let kv = DirectKv::new(js, js_domain, IDENTITIES_BUCKET).await?;
+    Identity { kv, ant: ant.clone(), id: Arc::default() }.hear(|heard| *heard = Heard::default()).await
 }
 
 /// Persist growth before a compare-and-delete; a count written in between makes the caller retry with the new count.
@@ -188,6 +195,14 @@ impl Identity {
             }
         })
         .await
+    }
+
+    /// Change up to when the ant heard its messages ([`AntIdentity::heard`]), unless it has no record.
+    pub(crate) async fn hear(&self, change: impl Fn(&mut Heard)) -> Result<()> {
+        if self.read().await?.is_some() {
+            self.change(None, |record, _| change(&mut record.heard)).await?;
+        }
+        Ok(())
     }
 
     /// The record of `ant`, any ant's: None when absent, or when the bucket is missing.

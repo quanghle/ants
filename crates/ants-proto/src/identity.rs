@@ -25,7 +25,8 @@ pub use palette::{Palette, Rgb, Theme};
 /// names none, by compare-and-set, so the first writer wins and every machine opens the same sense identity.
 /// `ants ant import` creates it on another bus from an export, by a KV create refused when a record holds its name or
 /// its id, so no bus holds two copies of one ant. `ants auth revoke NAME` of the ant deletes it, so a later ant of that
-/// name gets a new record, which names the sense identity of the home again. Readers should treat unknown fields as
+/// name gets a new record, which names the sense identity of the home again. Its daemon keeps `heard`, which a retirement
+/// clears and no export carries. Readers should treat unknown fields as
 /// additions, not errors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AntIdentity {
@@ -54,6 +55,28 @@ pub struct AntIdentity {
     /// `avatar` sets one, so the ant keeps its face across records of that identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sense: Option<SenseId>,
+    /// Where the ant's consumers of new messages start should the hub lose them while no daemon pulls from them; none
+    /// while they are gone on purpose.
+    #[serde(default, skip_serializing_if = "Heard::is_none")]
+    pub heard: Heard,
+}
+
+/// Up to when, by the hub's clock, an ant took the messages of a consumer that starts with new ones
+/// ([`AntIdentity::heard`]): about, as it is written at times, not with each message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heard {
+    /// The channel posts ([`crate::chan_consumer`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posts: Option<DateTime<Utc>>,
+    /// The threads marked done ([`crate::done_reader`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dones: Option<DateTime<Utc>>,
+}
+
+impl Heard {
+    fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// When and by whom an ant was moved off its bus ([`AntIdentity::moved`]).
@@ -74,7 +97,18 @@ pub struct ClonedFrom {
 impl AntIdentity {
     /// A record for `ant` born at `born` with `id`, before any prompt.
     pub fn new(ant: UserId, id: String, born: DateTime<Utc>) -> Self {
-        Self { ant, id, born, avatar: None, color: None, prompts: 0, moved: None, cloned_from: None, sense: None }
+        Self {
+            ant,
+            id,
+            born,
+            avatar: None,
+            color: None,
+            prompts: 0,
+            moved: None,
+            cloned_from: None,
+            sense: None,
+            heard: Heard::default(),
+        }
     }
 
     pub fn key(&self) -> &str {

@@ -231,6 +231,13 @@ pub async fn forget_identity(url: &str, js_domain: Option<&JsDomain>, dir: &Path
     })
 }
 
+/// Forget up to when `ant` heard its channel posts and done markings, on the hub at `url`, before its consumers of them
+/// are deleted ([`identity::forget_heard`]).
+pub(crate) async fn forget_heard(url: &str, js_domain: Option<&JsDomain>, dir: &Path, ant: &UserId) -> Result<()> {
+    let js = connect(url, js_domain, &auth::revoker_creds(dir, js_domain)?).await?;
+    identity::forget_heard(&js, js_domain, ant).await
+}
+
 /// A JetStream context, in domain `js_domain` if the hub has one, of the short-lived credentials `creds` signed with
 /// the account key, connected to the server at `url`.
 async fn connect(url: &str, js_domain: Option<&JsDomain>, creds: &str) -> Result<jetstream::Context> {

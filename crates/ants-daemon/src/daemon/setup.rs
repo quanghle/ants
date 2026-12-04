@@ -1,7 +1,7 @@
 //! What [`super::serve`] sets up before serving the ant's inbox: its connection and turn, its services on the bus,
 //! its harness pool and the messages it serves.
 
-use ants_proto::UserId;
+use ants_proto::{Heard, UserId};
 use anyhow::Result;
 use async_nats::jetstream;
 use futures::stream::Stream;
@@ -196,9 +196,16 @@ pub(super) async fn forget_if_retired(
     js: &jetstream::Context,
     retired_before: Option<uuid::Uuid>,
 ) {
+    let forget = async {
+        Identity::new(js, config.connection.js_domain.as_ref(), &config.ant)
+            .await?
+            .hear(|h| *h = Heard::default())
+            .await?;
+        bus::forget_retired(js, &config.ant).await
+    };
     if *served == Served::Stopped
         && events::retirement(&config.storage.home).await.is_some_and(|r| Some(r) != retired_before)
-        && let Err(e) = bus::forget_retired(js, &config.ant).await
+        && let Err(e) = forget.await
     {
         tracing::warn!(ant = %config.ant, error = format!("{e:#}"), "deleting consumers of the retired ant");
     }
@@ -694,9 +701,11 @@ pub(super) async fn inbox_messages(
     js: &jetstream::Context,
     stream: &jetstream::stream::Stream<()>,
     config: &Config,
+    services: &Services,
 ) -> Result<(impl Stream<Item = Result<jetstream::Message, anyhow::Error>> + Unpin, Channels, std::sync::Arc<Window>)> {
     let in_hand = i64::try_from(config.pooling.max_harnesses.max(1) * IN_HAND_PER_HARNESS)?;
-    let window = std::sync::Arc::new(Window::new(stream.clone(), config.ant.clone(), ACK_WAIT, in_hand));
+    let window = Window::new(stream.clone(), config.ant.clone(), ACK_WAIT, in_hand).keeping(services.identity.as_ref());
+    let window = std::sync::Arc::new(window);
     let channels = match async { Channels::watch(bus::ensure_channels(js).await?).await }.await {
         Ok(channels) => Some(channels),
         Err(e) => {
