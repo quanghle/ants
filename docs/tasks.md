@@ -122,7 +122,9 @@ A fired wait's wake repeats the rule only while the attempt needs a trail and ha
 A turn on a thread holding a live attempt ends by declaring where the task stands, with one of three tools:
 
 - **`task_done`**: done, or failed (`resolution: failed`), with the reason: what was done and where. Done is refused
-  on an attempt that uses a trail and has neither run one nor given `no_trail` ([Attempts](#attempts)).
+  on an attempt that uses a trail and has neither run one nor given `no_trail` ([Attempts](#attempts)). When the
+  attempt's trail was a script of the ant's own that worked and is not saved, the answer suggests saving it with
+  `save_trail` ([trails.md](trails.md#starting-a-run)).
 - **`task_wait`**: parked on something named, until a deadline ([Waits](#waits)). The slot is free meanwhile.
 - **`task_release`**: this ant cannot or should not finish it, with the reason. A request goes back to the
   requester's lead, anything else to the board's pool, unless `to` names someone the ant may choose.

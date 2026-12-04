@@ -74,6 +74,7 @@ fn entry(trail: &str, saver: Option<Saver>) -> SavedEntry {
         local: saver.is_none(),
         saver,
         saved_from: None,
+        saved_at: None,
     }
 }
 

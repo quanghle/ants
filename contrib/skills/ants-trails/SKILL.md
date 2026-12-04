@@ -29,7 +29,7 @@ attempt is live, is linked to it, whatever the run's end. So, at the start of su
 
 - `find_trails` with the task in a few words, and run a saved trail that serves it by `name`.
 - None serves: write a script for the task's steps (build, verify, review rounds) and run it inline; save it once it
-  worked and the steps will recur ([Saving](#saving)).
+  worked and the steps will recur ([Saving](#saving)), as `task_done`'s answer suggests for one not saved.
 - Too small or one-off for steps to help: no trail, and `task_done` gives `no_trail` with the reason, at most 500
   characters, kept on the attempt.
 - A task of untrusted origin runs only saved trails, as untrusted runs whose steps are narrowed as a webhook's are: a
