@@ -60,13 +60,18 @@ pub async fn start(
 
 /// The state of a live view of the window `since`, with the threads the human archived or left idle to be left out.
 pub async fn state(nats: &crate::connection::Nats<'_>, js: &jetstream::Context, since: Duration) -> Result<State> {
-    let auto_archive = crate::defaults::auto_archive()?;
     let marks = async { thread_meta::open(nats, js).await?.marks().await };
-    let marks = marks.await.unwrap_or_else(|e| {
+    state_with(&nats.me.id, marks.await, since)
+}
+
+/// [`state()`] of `me`, whose `marks` were read, or why they were not.
+pub fn state_with(me: &UserId, marks: Result<ThreadMarks>, since: Duration) -> Result<State> {
+    let auto_archive = crate::defaults::auto_archive()?;
+    let marks = marks.unwrap_or_else(|e| {
         tracing::warn!("not leaving archived threads out: {e:#}");
         ThreadMarks::default()
     });
-    let mut state = State::new(nats.me.id.clone(), since);
+    let mut state = State::new(me.clone(), since);
     (state.marks, state.auto_archive) = (marks, auto_archive);
     Ok(state)
 }
