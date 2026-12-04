@@ -1,0 +1,38 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "moves": [
+    {
+      "order": {
+        "id": "019a7d2e-0000-7000-8000-000000000001",
+        "admin": "alice",
+        "machine": "studio",
+        "ant": "dev-a",
+        "op": {
+          "kind": "move",
+          "to": "mini",
+          "settings": {
+            "workdir": "/src"
+          },
+          "check": true,
+          "ignore_missing": true
+        },
+        "sent_at": "2025-01-01T12:00:00Z",
+        "credentials": "eyJ0eXAiOiJKV1QifQ.admin",
+        "signature": "c2ln"
+      },
+      "machine": "studio",
+      "step": "finishing",
+      "error": "no answer from `ants signer`",
+      "package": {
+        "size": 1234,
+        "sha256": "ab12"
+      },
+      "left_home": "/home/.ants/dev-a.moved-1",
+      "started_at": "2025-01-01T12:01:00Z",
+      "updated_at": "2025-01-01T12:02:00Z"
+    }
+  ]
+}

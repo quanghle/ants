@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(rows["turn budget"], "20 turns from a human's message");
         assert_eq!(state(Some(&e), None, now()), "live, idle");
         assert_eq!(state(None, None, now()), "not in the colony");
-        let mark = MovedMark { at: now(), by: "alice".parse().unwrap() };
+        let mark = MovedMark { at: now(), by: "alice".parse().unwrap(), moving: None };
         assert_eq!(state(Some(&e), Some(&mark), now()), "moved, draining");
         assert_eq!(state(None, Some(&mark), now()), "moved");
     }
@@ -321,7 +321,7 @@ mod tests {
         assert!(lines[0].starts_with("harness copilot signed out for 5m"), "{lines:?}");
         assert!(lines[1].starts_with("memory low on m1"), "{lines:?}");
         assert!(lines[2].starts_with("served on m1 without memories"), "{lines:?}");
-        let mark = MovedMark { at: now() - chrono::Duration::minutes(5), by: "alice".parse().unwrap() };
+        let mark = MovedMark { at: now() - chrono::Duration::minutes(5), by: "alice".parse().unwrap(), moving: None };
         let lines = holds(&ant, Some(&e), Some(&mark), now());
         assert_eq!(lines.len(), 1, "a moved ant is held by its move alone: {lines:?}");
         assert!(lines[0].starts_with("dev-a was moved to another bus by alice 5m ago"), "{lines:?}");

@@ -1,0 +1,51 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+[
+  {
+    "kind": "offer",
+    "settings": {
+      "harness": "codex"
+    },
+    "home": "/home/.ants/dev-a",
+    "origin": "https://example.com/repo.git",
+    "paths": [
+      {
+        "path": "/keys/id",
+        "named_by": "env.SSH_KEY"
+      }
+    ],
+    "size": 1234,
+    "busy": "a prompt on thread t1",
+    "left": [
+      {
+        "path": "/w/t1",
+        "branch": "ants/dev-a/t1",
+        "uncommitted": true,
+        "unpushed": 2
+      }
+    ]
+  },
+  {
+    "kind": "releasing"
+  },
+  {
+    "kind": "released",
+    "package": {
+      "size": 1234,
+      "sha256": "ab12"
+    }
+  },
+  {
+    "kind": "chunk",
+    "offset": 0
+  },
+  {
+    "kind": "ended"
+  },
+  {
+    "kind": "refused",
+    "reason": "busy"
+  }
+]

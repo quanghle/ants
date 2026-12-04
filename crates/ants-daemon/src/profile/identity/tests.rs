@@ -103,7 +103,7 @@ async fn a_moved_mark_drains_and_holds_the_ant_until_it_goes() {
     assert!(tokio::time::timeout(every * 4, dev.moved(every)).await.is_err(), "not moved");
 
     let kv = js.get_key_value(IDENTITIES_BUCKET).await.unwrap();
-    let mark = ants_proto::MovedMark { at: Utc::now(), by: ants_test_support::human() };
+    let mark = ants_proto::MovedMark { at: Utc::now(), by: ants_test_support::human(), moving: None };
     let moved = AntIdentity { moved: Some(mark.clone()), ..born.clone() };
     let (watching, ()) = tokio::join!(tokio::time::timeout(wait, dev.moved(every)), async {
         tokio::time::sleep(every * 2).await;
@@ -119,4 +119,30 @@ async fn a_moved_mark_drains_and_holds_the_ant_until_it_goes() {
         kv.put("dev-a", serde_json::to_vec(&unsealed).unwrap().into()).await.unwrap();
     });
     waiting.expect("unsealing lets the ant be served again");
+}
+
+/// Of the machine a moving ant goes to adopting it and the one it leaves taking it back, only the first one wins, and
+/// either may ask again.
+#[tokio::test]
+async fn a_moving_ant_is_adopted_or_taken_back_never_both() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+    crate::hub::create_identities(&js).await.unwrap();
+    let source = Identity::new(&js, None, &p("dev-a")).await.unwrap();
+    let target = Identity::new(&js, None, &p("dev-a")).await.unwrap();
+    let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+    let (m2, alice) = ("m2".parse().unwrap(), p("alice"));
+
+    assert!(source.depart(first, &m2, &alice).await.unwrap());
+    assert!(source.depart(first, &m2, &alice).await.unwrap(), "asked again");
+    assert!(source.is_moved().await, "nobody serves it");
+    assert!(!source.depart(second, &m2, &alice).await.unwrap(), "one move at a time");
+    assert!(source.take_back(first).await.unwrap());
+    assert!(!source.is_moved().await);
+    assert!(!target.arrive(first, &m2).await.unwrap(), "taken back");
+
+    assert!(source.depart(second, &m2, &alice).await.unwrap());
+    assert!(target.arrive(second, &m2).await.unwrap() && target.arrive(second, &m2).await.unwrap());
+    assert!(!source.take_back(second).await.unwrap(), "adopted");
+    assert!(!target.is_moved().await, "served again");
 }

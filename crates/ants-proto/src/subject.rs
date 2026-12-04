@@ -703,6 +703,29 @@ pub fn machine_records() -> String {
     kv(super::MACHINES_BUCKET, "*")
 }
 
+/// The moves of `machine` in [`super::MACHINES_BUCKET`] ([`super::moves_key`]).
+pub fn machine_moves(machine: &Machine) -> String {
+    kv(super::MACHINES_BUCKET, super::moves_key(machine))
+}
+
+/// The moves of every machine.
+pub fn all_machine_moves() -> String {
+    kv(super::MACHINES_BUCKET, "*.moves")
+}
+
+/// Where the machine an ant moves to asks `source`, the one it leaves on move order `order`
+/// ([`MoveRequest`](super::MoveRequest); core NATS, not stored). Any host publishes here, proving itself by signature;
+/// only the source's host credentials hear it.
+pub fn move_asks(source: &Machine, order: &uuid::Uuid) -> String {
+    format!("ants.move.{source}.{order}")
+}
+
+/// Where `source` answers on move order `order` ([`MoveReply`](super::MoveReply); core NATS): only its host credentials
+/// publish here.
+pub fn move_replies(source: &Machine, order: &uuid::Uuid) -> String {
+    format!("ants.move.{source}.{order}.reply")
+}
+
 /// The outcomes of the admin orders to the ants of `machine` in [`super::MACHINES_BUCKET`], which only its host
 /// credentials write.
 pub fn admin_outcomes(machine: &Machine) -> String {

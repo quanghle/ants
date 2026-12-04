@@ -106,9 +106,10 @@ fn a_host_writes_only_its_own_machine_record_and_takes_only_its_own_orders() {
     assert_eq!(outcomes, ["$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines.m1.>", "$KV.ants_machines.m1.>"]);
     assert!(host.publish.iter().all(|s| !s.starts_with("$KV.ants_devices")), "{:?}", host.publish);
     assert_eq!(subject::admin_outcomes(&m1), "$KV.ants_machines.m1.>");
-    // Past its own subjects, it asks the signer to enroll or retire an ant on an admin's order, and reads the colony.
+    // Past its own subjects, it asks the signer to enroll or retire an ant on an admin's order, and reads the colony; of
+    // moves of ants, it asks any machine and answers for its own only.
     let ants: Vec<_> = host.publish.iter().filter(|s| s.starts_with("ants.")).collect();
-    assert_eq!(ants, [subject::ALL_ENROLL_REQUESTS]);
+    assert_eq!(ants, [subject::ALL_ENROLL_REQUESTS, "ants.move.*.*", "ants.move.m1.*.reply"]);
     // Of streams' info, it reads only the humans', whose consent to their assistants' orders it watches, and creates
     // only sense's.
     let infos: Vec<_> = host.publish.iter().filter(|s| s.contains("STREAM.")).collect();
@@ -116,7 +117,8 @@ fn a_host_writes_only_its_own_machine_record_and_takes_only_its_own_orders() {
     assert!(host.publish.iter().all(|s| !s.starts_with("$KV.ants_humans")), "it never writes the humans");
     assert!(host.publish.iter().any(|s| s == "$JS.API.DIRECT.GET.KV_ants_colony.$KV.ants_colony.*"));
     assert!(!host.publish.iter().any(|s| s.starts_with("$KV.ants_colony")), "it reads the colony only");
-    assert_eq!(host.subscribe, ["_INBOX_HOST.m1.>", subject::ALL_ENROLL_REPLIES]);
+    let heard = ["_INBOX_HOST.m1.>", subject::ALL_ENROLL_REPLIES, "ants.move.m1.*", "ants.move.*.*.reply"];
+    assert_eq!(host.subscribe, heard);
     let in_domain = Permissions::for_host(&m1).with_js_domain(Some(&"hub".parse().unwrap()));
     assert!(in_domain.publish.iter().any(|s| s == "$JS.hub.API.$KV.ants_machines.m1"));
     // No ant gets any of it, and a human reads every record and writes none.

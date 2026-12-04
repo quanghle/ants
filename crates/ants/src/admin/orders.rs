@@ -69,7 +69,7 @@ impl Sent {
         match outcome {
             None => Self::Pending(order),
             Some(outcome) => match outcome.state {
-                OrderState::Pending | OrderState::Held => Self::Pending(order),
+                OrderState::Pending | OrderState::Held | OrderState::Underway => Self::Pending(order),
                 OrderState::Applied => Self::Applied(order, outcome),
                 OrderState::Refused => Self::Refused(order, outcome),
             },

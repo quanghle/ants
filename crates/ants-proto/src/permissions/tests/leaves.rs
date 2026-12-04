@@ -75,6 +75,9 @@ fn leaf_permissions_cover_each_user_once() {
             "$O.ants_files.C._admin.*.m1.>",
             "$JS.API.DIRECT.GET.OBJ_ants_files.$O.ants_files.C._admin.*.m1.>",
             "$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account",
+            // The host connection moving ants to and from the machine.
+            "ants.move.*.*",
+            "ants.move.m1.*.reply",
             "$JS.ACK.*.*.ANTS.admin-m1.>",
             // Asking for any renewal on the machine.
             "ants.renew.*",
@@ -83,7 +86,8 @@ fn leaf_permissions_cover_each_user_once() {
     let mut extra: Vec<_> = only_a.subscribe.iter().filter(|s| !own.subscribe.contains(s)).collect();
     assert_eq!(extra.pop().map(String::as_str), Some("ants.renew.*.reply"), "hearing the renewals");
     assert_eq!(extra.remove(0), "_INBOX_HOST.m1.>", "hearing the host connection's replies");
-    assert_eq!(extra, ["ants.enroll.*.reply"], "hearing the answer, and nothing of the outbox");
+    let heard = ["ants.enroll.*.reply", "ants.move.m1.*", "ants.move.*.*.reply"];
+    assert_eq!(extra, heard, "hearing the answers and what moves ask of m1, and nothing of the outbox");
     // The store uplink lets the hub source the outbox of m1, and the leaf deliver it on m1's subjects only.
     let store = Permissions::for_leaf_store(&m1);
     assert_eq!(store.publish, ["$JS.S.m1.>", "$JSC.R.m1.*.ANTS_OUT.>", "_R_.>"]);

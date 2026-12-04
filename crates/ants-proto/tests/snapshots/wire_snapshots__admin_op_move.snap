@@ -1,0 +1,13 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "kind": "move",
+  "to": "mini",
+  "settings": {
+    "workdir": "/src"
+  },
+  "check": true,
+  "ignore_missing": true
+}

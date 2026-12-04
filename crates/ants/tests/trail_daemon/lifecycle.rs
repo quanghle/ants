@@ -741,6 +741,7 @@ async fn admin_orders_stop_and_resume_a_run_once_the_conductor_s_daemon_is_back(
         providers: Default::default(),
         leaf: None,
         hold: ants_daemon::admin::held::Hold::new(Registry::new(ants_test_support::human())),
+        moves: ants_daemon::admin::moves::Kept::default(),
     };
     let taking = tokio::spawn(ants_daemon::admin::serve(js.clone(), None, orders));
     tokio::time::sleep(Duration::from_millis(500)).await;

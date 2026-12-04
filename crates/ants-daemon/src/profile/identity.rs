@@ -10,7 +10,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ants_proto::{AntIdentity, IDENTITIES_BUCKET, JsDomain, SenseId, SharedSettings, UserId, subject};
+use ants_proto::{
+    AntIdentity, Arrived, IDENTITIES_BUCKET, JsDomain, Machine, MovedMark, Moving, SenseId, SharedSettings, UserId,
+    Uuid, subject,
+};
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
@@ -232,6 +235,47 @@ impl Identity {
         }
     }
 
+    /// Mark the ant moving to `to` on move order `order` by `by`: no daemon serves it while marked. Whether it is, its
+    /// record not marked otherwise.
+    pub async fn depart(&self, order: Uuid, to: &Machine, by: &UserId) -> Result<bool> {
+        let moving = Moving { to: to.clone(), order };
+        let mark = MovedMark { at: Utc::now(), by: by.clone(), moving: Some(moving.clone()) };
+        let record = self
+            .change(None, |record, _| {
+                if record.moved.is_none() {
+                    record.moved = Some(mark.clone());
+                }
+            })
+            .await?;
+        Ok(record.and_then(|r| r.moved?.moving) == Some(moving))
+    }
+
+    /// Adopt the ant on `machine`, where it moved on `order`: from then on it stays there and [`Identity::take_back`]
+    /// fails. Whether it is adopted, by this call or an earlier one: false once it was taken back.
+    pub async fn arrive(&self, order: Uuid, machine: &Machine) -> Result<bool> {
+        let record = self
+            .change(None, |record, _| {
+                if on_order(record, order) {
+                    record.moved = None;
+                    record.arrived = Some(Arrived { machine: machine.clone(), order, at: Utc::now() });
+                }
+            })
+            .await?;
+        Ok(record.is_some_and(|r| r.arrived.is_some_and(|a| a.order == order)))
+    }
+
+    /// Take the ant back from its move on `order`, unless the machine it moved to adopted it first: whether it is back.
+    pub async fn take_back(&self, order: Uuid) -> Result<bool> {
+        let record = self
+            .change(None, |record, _| {
+                if on_order(record, order) {
+                    record.moved = None;
+                }
+            })
+            .await?;
+        Ok(record.is_none_or(|r| r.arrived.is_none_or(|a| a.order != order)))
+    }
+
     /// Return once the record is marked moved, reading it every `every`.
     pub async fn moved(&self, every: Duration) {
         loop {
@@ -293,6 +337,11 @@ impl Identity {
         }
         bail!("the identity of {key} kept changing while being updated")
     }
+}
+
+/// Whether the ant of `record` is moving on `order`.
+fn on_order(record: &AntIdentity, order: Uuid) -> bool {
+    record.moved.as_ref().and_then(|mark| mark.moving.as_ref()).is_some_and(|moving| moving.order == order)
 }
 
 /// A record of `ant` born now, with a new random id.

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(doc)]
 use crate::IDENTITIES_BUCKET;
-use crate::{Error, SenseId, UserId};
+use crate::{Error, Machine, SenseId, UserId, Uuid};
 
 mod avatar;
 mod motion;
@@ -43,24 +43,46 @@ pub struct AntIdentity {
     /// The prompts the ant completed since its birth.
     #[serde(default)]
     pub prompts: u64,
-    /// Set when the ant was moved to another bus, by whom and when; no daemon serves it while set: the daemon serving it
+    /// Set when the ant was moved to another bus, or while it moves to another machine, by whom and when; no daemon serves it while set: the daemon serving it
     /// drains it as on a stop and leaves the colony, and a daemon starting it waits for the mark to go.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved: Option<MovedMark>,
     /// The ant this one was cloned from, when it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloned_from: Option<ClonedFrom>,
+    /// The machine the ant last moved to on this bus, set in place of the `moved` mark of that move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrived: Option<Arrived>,
     /// The ant's sense identity, once a daemon serving it with built-in sense named it: the avatar's seed unless
     /// `avatar` sets one, so the ant keeps its face across records of that identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sense: Option<SenseId>,
 }
 
-/// When and by whom an ant was moved off its bus ([`AntIdentity::moved`]).
+/// When and by whom an ant was moved off its bus, or off its machine ([`AntIdentity::moved`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MovedMark {
     pub at: DateTime<Utc>,
     pub by: UserId,
+    /// The move to another machine of this bus under way, the ant leaving no bus. The machine moved to replaces the
+    /// mark with [`AntIdentity::arrived`] by compare-and-set, unless the machine it leaves took it back first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<Moving>,
+}
+
+/// The move order an ant is moving on ([`MovedMark::moving`]) and the machine it moves to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moving {
+    pub to: Machine,
+    pub order: Uuid,
+}
+
+/// The machine that adopted a moved ant ([`AntIdentity::arrived`]), on which order and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Arrived {
+    pub machine: Machine,
+    pub order: Uuid,
+    pub at: DateTime<Utc>,
 }
 
 /// The ant a clone was made from ([`AntIdentity::cloned_from`]): its name and id then, and when.
@@ -74,7 +96,18 @@ pub struct ClonedFrom {
 impl AntIdentity {
     /// A record for `ant` born at `born` with `id`, before any prompt.
     pub fn new(ant: UserId, id: String, born: DateTime<Utc>) -> Self {
-        Self { ant, id, born, avatar: None, color: None, prompts: 0, moved: None, cloned_from: None, sense: None }
+        Self {
+            ant,
+            id,
+            born,
+            avatar: None,
+            color: None,
+            prompts: 0,
+            moved: None,
+            cloned_from: None,
+            arrived: None,
+            sense: None,
+        }
     }
 
     pub fn key(&self) -> &str {

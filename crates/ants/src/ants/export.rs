@@ -306,7 +306,7 @@ pub async fn export(
         count(Kind::Harness)
     );
     if seal {
-        let mark = MovedMark { at: Utc::now(), by: nats.me.id.clone() };
+        let mark = MovedMark { at: Utc::now(), by: nats.me.id.clone(), moving: None };
         mark_moved(&kv, ant, Some(mark)).await?;
         println!(
             "{ant} marked moved: its daemon drains it and leaves the colony, and no daemon starts it; \

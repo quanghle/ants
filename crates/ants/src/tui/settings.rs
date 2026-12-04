@@ -284,7 +284,7 @@ impl Pane {
 /// An order on one line: when, who, what, and where it stands, in its colour.
 fn order_line(o: &Listed, now: DateTime<Utc>) -> Line<'static> {
     let color = match o.state {
-        OrderState::Pending | OrderState::Held => style::PENDING,
+        OrderState::Pending | OrderState::Held | OrderState::Underway => style::PENDING,
         OrderState::Applied => style::CONNECTED,
         OrderState::Refused => style::ERROR,
     };

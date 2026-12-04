@@ -33,6 +33,9 @@ impl Permissions {
     /// stores and reads the payloads of the machine's admin orders in [`FILES_STREAM`] ([`AdminPayload::chunks_of`]):
     /// the exports of its ants' providers. It reads the record of the machine holding the account key
     /// ([`subject::account_holder`]) for the version `ants signer` runs, which `auto_update = "install"` installs up to.
+    /// Taking part in a move of an ant, it keeps where its machine's moves stand beside its record, asks any machine's host about a move ([`subject::move_asks`]),
+    /// which answers only the host credentials of the machine the order names, and answers what its own machine is asked
+    /// ([`subject::move_replies`]).
     /// Nothing else: no other machine's record or outcomes, no ant's identity record, no message to or from an ant. No
     /// ant gets any of it.
     pub fn for_host(machine: &Machine) -> Self {
@@ -60,12 +63,19 @@ impl Permissions {
             AdminPayload::chunks_of(machine),
             format!("$JS.API.DIRECT.GET.{FILES_STREAM}.{}", AdminPayload::chunks_of(machine)),
             subject::kv_get(MACHINES_BUCKET, ACCOUNT_HOLDER_KEY),
+            "ants.move.*.*".to_owned(),
+            format!("ants.move.{machine}.*.reply"),
         ];
         let humans = kv_stream(HUMANS_BUCKET);
         publish.extend([format!("$JS.API.STREAM.INFO.{humans}"), format!("$JS.API.DIRECT.GET.{humans}.>")]);
         publish.extend(ordered_consumer_subjects(&humans));
         publish.push(ack_subject(STREAM, &consumer));
-        let subscribe = vec![format!("{}.>", host_inbox_prefix(machine)), subject::ALL_ENROLL_REPLIES.to_owned()];
+        let subscribe = vec![
+            format!("{}.>", host_inbox_prefix(machine)),
+            subject::ALL_ENROLL_REPLIES.to_owned(),
+            format!("ants.move.{machine}.*"),
+            "ants.move.*.*.reply".to_owned(),
+        ];
         Self { publish, subscribe }
     }
 }

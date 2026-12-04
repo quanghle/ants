@@ -18,5 +18,10 @@ expression: value
     "id": "fedcba9876543210fedcba9876543210",
     "at": "2025-01-01T12:01:00Z"
   },
+  "arrived": {
+    "machine": "studio",
+    "order": "019a7d2e-0000-7000-8000-000000000001",
+    "at": "2025-01-01T12:03:00Z"
+  },
   "sense": "01JD8X5G3T7Q9R2M4N6P8S0V1W"
 }

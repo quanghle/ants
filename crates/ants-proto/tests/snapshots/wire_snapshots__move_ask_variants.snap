@@ -1,0 +1,20 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+[
+  {
+    "kind": "offer"
+  },
+  {
+    "kind": "release"
+  },
+  {
+    "kind": "chunk",
+    "offset": 0
+  },
+  {
+    "kind": "end",
+    "reason": "no harness"
+  }
+]

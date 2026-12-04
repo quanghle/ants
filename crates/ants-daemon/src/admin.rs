@@ -15,6 +15,7 @@
 //! `pause` pauses or resumes the ant there; [`restart`] has the daemon serving the ant restart its harnesses;
 //! `memories` reads the ant's memories, only while online; `add` adds an ant to the config, its credentials signed
 //! by `ants signer` on the order, and `retire` removes one, its credentials revoked so; `clone` adds a copy of one;
+//! [`moves`] moves one to or from another machine, after the order's message was acked;
 //! [`trail`] stops or resumes a trail run the ant conducts.
 
 use std::path::{Path, PathBuf};
@@ -48,6 +49,7 @@ mod hand;
 pub mod held;
 pub mod mcp;
 pub(crate) mod memories;
+pub mod moves;
 pub use memories::files_under;
 pub(crate) use memories::{Env as MemoriesEnv, harness as harness_memories};
 mod pause;
@@ -108,6 +110,8 @@ pub struct Orders {
     pub leaf: Option<LeafNode>,
     /// The humans' consent to their assistants' orders ([`held`]).
     pub hold: held::Hold,
+    /// The moves of ants the machine takes part in.
+    pub moves: moves::Kept,
 }
 
 /// A machine's leaf node, as an add or retire order needs it: the uplink credentials sign the order's enrollment
@@ -179,7 +183,7 @@ impl Eq for ConfigFile {}
 
 /// Take the orders to the machine's ants and record their outcomes, for as long as the connection `js` lasts:
 /// `take` again, after a pause, whenever it stops. `js_domain` is the domain `js` was made for.
-/// Meanwhile decide the orders held for a human's consent (`held::keep`).
+/// Meanwhile decide the orders held for a human's consent (`held::keep`) and carry out the moves of ants (`moves::keep`).
 pub async fn serve(js: jetstream::Context, js_domain: Option<JsDomain>, orders: Orders) {
     let taking = async {
         let mut delay = RETRY_FIRST;
@@ -197,7 +201,7 @@ pub async fn serve(js: jetstream::Context, js_domain: Option<JsDomain>, orders: 
             }
         }
     };
-    tokio::join!(taking, held::keep(&js, js_domain.as_ref(), &orders));
+    tokio::join!(taking, held::keep(&js, js_domain.as_ref(), &orders), moves::keep(&js, js_domain.as_ref(), &orders));
 }
 
 /// Take the orders through the machine's consumer, created if missing, until its messages stop, and decide each
@@ -531,6 +535,7 @@ async fn decide(
     match (order.verify(subject, accounts, |_| revoked, stored_at), signer) {
         (Err(e), _) => Ok(refused(&e.to_string())),
         (Ok(_), Some(signer)) if order.on_behalf_of.is_some() => held::hold(machines, orders, order, &signer).await,
+        (Ok(_), _) if matches!(order.op, AdminOp::Move { .. }) => moves::take(machines, orders, order).await,
         (Ok(_), _) => apply(js, stores, orders, turn, order, stored_at).await,
     }
 }
@@ -558,6 +563,7 @@ async fn apply(
         AdminOp::Clone { new, settings } => {
             Box::pin(clone::apply(js, stores.shared(orders), orders, turn, order, new, settings)).await
         }
+        AdminOp::Move { .. } => refused(order, "a move is carried out on an admin's own order"),
         AdminOp::ReadMemories { identity } => memories::apply(orders, order, identity.as_deref(), stored_at).await,
         AdminOp::ExportProvider { identity } => export::export(js, orders, order, identity, stored_at).await,
         AdminOp::ImportProvider { identity, payload } => export::import(js, orders, order, identity, payload).await,

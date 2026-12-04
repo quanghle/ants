@@ -1,0 +1,17 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "id": "019a7d2e-0000-7000-8000-000000000002",
+  "order": "019a7d2e-0000-7000-8000-000000000001",
+  "machine": "mini",
+  "ask": {
+    "kind": "chunk",
+    "offset": 262144
+  },
+  "xkey": "XBLFEIK7UCHY5XKH7LGNQ4JZNVOZEWMIHPZH3LP4JUBJ6KQZDVBEWHWB",
+  "sent_at": "2025-01-01T12:00:00Z",
+  "credentials": "eyJ0eXAiOiJKV1QifQ.host",
+  "signature": "c2ln"
+}

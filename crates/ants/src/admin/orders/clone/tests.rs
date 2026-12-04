@@ -241,7 +241,7 @@ async fn a_clone_order_copies_an_ant_under_a_new_name_and_undoes_a_failed_one() 
         Identity::new(&e_js, None, &p("dev-e")).await.unwrap().ensure().await.unwrap();
         let reason = refusal("dev-e", &dev_a).await;
         assert!(reason.contains("dev-e has an identity record already"), "{reason}");
-        born.moved = Some(MovedMark { at: chrono::Utc::now(), by: alice.clone() });
+        born.moved = Some(MovedMark { at: chrono::Utc::now(), by: alice.clone(), moving: None });
         identity.replace(&born).await.unwrap();
         let reason = refusal("dev-f", &dev_a).await;
         assert!(reason.contains("dev-a was moved"), "{reason}");
