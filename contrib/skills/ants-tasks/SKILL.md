@@ -40,6 +40,8 @@ default):
    under it.
 3. `task_done` done (a review's either verdict) is refused until a run started from this thread is linked to the
    attempt, whatever its end. A run started from another thread does not count.
+4. A script is not saved by itself: when it worked and such tasks will recur, save it with `save_trail`
+   ([Saving](../ants-trails/SKILL.md#saving)). `task_done`'s answer suggests it, naming the run.
 
 A skip is fair when the work is too small or one-off for steps to help (a typo, a one-line config change, a question
 answered by reading): `task_done` with `"no_trail": "why no trail served"`, at most 500 characters, kept on the

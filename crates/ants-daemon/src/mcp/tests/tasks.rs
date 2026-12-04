@@ -12,11 +12,12 @@
 //! untrusted run, while a trusted task's attempt runs a script as any trusted thread does; that thread creates tasks
 //! only into the lead's triage, of untrusted origin, and is refused every other task and team change but the attempt's
 //! own `task_wait`, `task_done` and `task_release`, as is a thread whose attempt cannot be read, whose own declarations
-//! still reach the keeper.
+//! still reach the keeper. Closing a task as done suggests saving the script its attempt ran as its trail, when that
+//! worked and is not saved.
 
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
-    Assignee, DueReason, Requester, TaskChange, TaskDraft, TaskDue, TaskId, TaskOp, TaskOutcome, TaskRequest,
+    Assignee, DueReason, Requester, RunState, TaskChange, TaskDraft, TaskDue, TaskId, TaskOp, TaskOutcome, TaskRequest,
     WaitOutcome,
 };
 use ants_test_support::NatsServer;
@@ -340,7 +341,7 @@ async fn a_run_started_from_the_attempt_s_thread_is_linked_to_it_and_one_from_an
     let attempt = stores.task(&task).await.unwrap().unwrap().task.attempt.unwrap();
     assert_eq!(attempt.trail_runs, vec![run]);
     let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "parsed"})).await;
-    assert_eq!((ok, text), (true, format!("Task {task} is closed as done; its attempt has ended.")));
+    assert!(ok && text.starts_with(&format!("Task {task} is closed as done; its attempt has ended.")), "{text}");
 
     let task = create("Parse times").await;
     start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
@@ -353,6 +354,94 @@ async fn a_run_started_from_the_attempt_s_thread_is_linked_to_it_and_one_from_an
     assert!(text.contains(&unlinked) && text.contains("run_trail again, or give task_done no_trail"), "{text}");
     let attempt = stores.task(&task).await.unwrap().unwrap().task.attempt.unwrap();
     assert!(attempt.trail_runs.is_empty(), "{attempt:?}");
+}
+
+#[tokio::test]
+async fn closing_a_task_suggests_saving_the_script_that_was_its_trail_when_it_worked_and_is_not_saved() {
+    let Some(server) = NatsServer::start() else { return };
+    let home = home("tasks-trail-unsaved");
+    let (mcp, asker, stores) = serving(&home, "dev-a", &server).await;
+    let (trails, js) = super::saving::conducting(&server).await;
+    mcp.with_trails(trails);
+    let runs = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let untrusted = std::cell::Cell::new(false);
+    // Closes a task whose attempt has a run of each of `ran` linked, a saved trail's or an inline script's, so ended.
+    let close = async |ran: &[(Option<&str>, RunState)], resolution: &str, started: chrono::DateTime<chrono::Utc>| {
+        let mut draft = TaskDraft::new("Parse dates", 2);
+        draft.untrusted = untrusted.get();
+        let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
+        let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
+        let assign = TaskChange::Assigned { to: Some(Assignee::Ant { ant: user("dev-a") }) };
+        let op = TaskOp::Change { task: task.clone(), change: assign };
+        applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
+        start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+        let fence = entry(&stores, "dev-a", &task).await.unwrap().fence;
+        let mut last = None;
+        for (trail, state) in ran {
+            let run = ants_test_support::trail_run(&user("dev-a"), *trail, state.clone(), started);
+            runs.put(run.key(), serde_json::to_vec(&run).unwrap().into()).await.unwrap();
+            let change = TaskChange::AttemptTrailRun { run: run.run.clone() };
+            let op = TaskOp::Change { task: task.clone(), change };
+            let mut request = TaskRequest::new(&Requester::Ant(user("dev-a")), op);
+            request.fence = fence;
+            applied(asker.ask(&request).await.unwrap());
+            last = Some(run.run);
+        }
+        let args = serde_json::json!({"reason": "parsed", "resolution": resolution});
+        let (ok, text) = call(&client, "task_done", args).await;
+        let closed = format!("Task {task} is closed as {resolution}; its attempt has ended.");
+        assert!(ok, "{text}");
+        (text.strip_prefix(&closed).unwrap_or_else(|| panic!("{text}")).to_owned(), last.unwrap())
+    };
+    let done = || RunState::Done { result: serde_json::json!(1) };
+    let failed = || RunState::Failed { error: "no".to_owned(), limit: None };
+
+    let (added, run) = close(&[(None, failed()), (None, done())], "done", chrono::Utc::now()).await;
+    assert!(added.starts_with(&format!("\nIts trail, run {run}, ran a script that is not saved.")), "{added}");
+    assert!(added.contains(&format!("save_trail(run: \"{run}\", name: …)")), "{added}");
+    for (ran, resolution, why) in [
+        (vec![(None, done())], "failed", "the task failed"),
+        (vec![(None, failed())], "done", "no run ended done"),
+        (vec![(Some("parse"), done()), (None, done())], "done", "a saved trail was run"),
+    ] {
+        assert_eq!(close(&ran, resolution, chrono::Utc::now()).await.0, "", "{why}");
+    }
+
+    let started = chrono::Utc::now();
+    let script = "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\n1\n";
+    let (ok, text) = call(&client, "save_trail", serde_json::json!({"name": "other", "script": script})).await;
+    assert!(ok, "{text}");
+    assert_eq!(close(&[(None, done())], "done", started).await.0, "", "the ant saved a trail since the run started");
+    let (added, _) = close(&[(None, done())], "done", chrono::Utc::now()).await;
+    assert_ne!(added, "", "a trail saved before the run started is of other work");
+
+    untrusted.set(true);
+    assert_eq!(close(&[(None, done())], "done", chrono::Utc::now()).await.0, "", "a task of untrusted origin");
+    untrusted.set(false);
+
+    let script = script.replace("a test", "Parse dates");
+    let (ok, text) = call(&client, "save_trail", serde_json::json!({"name": "parse-dates", "script": script})).await;
+    assert!(ok, "{text}");
+    let (added, _) = close(&[(None, done())], "done", chrono::Utc::now()).await;
+    assert_ne!(added, "", "a trail not rated yet serves no such tasks");
+    let rating = ants_proto::TrailRating {
+        trail: "parse-dates".parse().unwrap(),
+        conductor: user("dev-a"),
+        run: ants_proto::RunId::generate(),
+        outcome: ants_proto::RatingOutcome::Worked,
+        task: "Parse dates".to_owned(),
+        why: "Parsed them.".to_owned(),
+        script: ants_proto::script_sha256(&script),
+        untrusted: false,
+        at: chrono::Utc::now(),
+    };
+    crate::trail::Ratings::new(&js, None, user("dev-a")).await.unwrap().put(&rating).await.unwrap();
+    let (added, _) = close(&[(None, done())], "done", chrono::Utc::now()).await;
+    assert_eq!(added, "", "a saved trail serves such tasks");
 }
 
 #[tokio::test]

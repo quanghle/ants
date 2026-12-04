@@ -241,6 +241,9 @@ A run is started three ways; each names a conductor, an owner and a thread to re
   Once an inline script works and its steps will recur, **`save_trail(name, script?, run?, replace?, finding?)`** saves
   it for the colony as the ant's: a `script`, or the script of a finished `run` of an inline script the ant conducted
   (done or failed), recorded as the trail's source. A run of a saved trail is refused, as that trail is saved already.
+  Nothing saves a script by itself. `task_done` done on a task of trusted origin suggests it when the runs linked to the
+  attempt all ran scripts of the ant's own, naming the latest that ended done, unless the ant saved a trail since that
+  run started, the colony has its script saved, or a saved trail already serves such tasks.
   A save rates nothing: a `rate_trail` of the source run made after it rates the saved trail too, as the answer says.
   The script is checked as `ants trail save` checks a file, not run, and every ant then runs it by name. A name a human
   or another ant saved is refused, so a changed copy goes under a new name; the ant's own is replaced only with
