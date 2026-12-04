@@ -7,7 +7,7 @@
 //!   what the ant is, to release it, and for its package, chunk by chunk; the source answers on
 //!   [`subject::move_replies`] ([`MoveReply`], signed with its own), each answer sealed to the key the request names.
 //!   Both are core NATS, stored nowhere.
-//! - The ant's identity record decides who serves it: the source marks it moving ([`crate::MovedMark::to`]), and one
+//! - The ant's identity record decides who serves it: the source marks it moving ([`crate::MovedMark::moving`]), and one
 //!   compare-and-set on that mark either hands it to the target ([`crate::Arrived`]) or takes it back.
 
 use std::path::PathBuf;
@@ -59,7 +59,7 @@ pub struct MoveRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_home: Option<PathBuf>,
     pub started_at: DateTime<Utc>,
-    /// When the step was last reached or tried.
+    /// When the move last got further here: a step tried again for its `error` leaves it, so a stuck move shows.
     pub updated_at: DateTime<Utc>,
 }
 

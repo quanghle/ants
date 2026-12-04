@@ -4,6 +4,7 @@
 
 pub mod add;
 pub mod clone;
+pub mod moves;
 pub mod retire;
 
 use std::collections::BTreeMap;
@@ -155,6 +156,15 @@ impl Admin {
         op: AdminOp,
         wait: Duration,
     ) -> Result<(AdminOrder, Option<AdminOutcome>)> {
+        let machine = match machine {
+            Some(machine) => machine,
+            None => serving(js, ant).await?,
+        };
+        sent(js, self.order(machine, ant, op)?, wait).await
+    }
+
+    /// The order of `op` about `ant` to the daemon of `machine`, signed with these credentials.
+    fn order(&self, machine: Machine, ant: &UserId, op: AdminOp) -> Result<AdminOrder> {
         let creds = &self.creds;
         let (jwt, key) = auth::read_creds(creds)?;
         if !carries_admin(&jwt, creds)? {
@@ -163,13 +173,9 @@ impl Admin {
                 self.id
             );
         }
-        let machine = match machine {
-            Some(machine) => machine,
-            None => serving(js, ant).await?,
-        };
         let mut order = AdminOrder::new(self.id.clone(), machine, ant.clone(), op, jwt);
         order.signature = auth::sign(&key, &order.signed())?;
-        sent(js, order, wait).await
+        Ok(order)
     }
 }
 
@@ -222,14 +228,29 @@ pub(crate) fn reason(reason: &Option<String>) -> &str {
     reason.as_deref().unwrap_or("no reason given")
 }
 
-/// Publish `order` to the hub's stream, as message id its id, and wait until the stream stored it. No outbox keeps an
-/// order: while the hub is out of reach, as when the uplink of the machine's leaf node is down, sending it fails.
+/// Publish `order` to the hub's stream on each of its subjects and wait until the stream stored it there. No outbox
+/// keeps an order: while the hub is out of reach, as when the uplink of the machine's leaf node is down, sending it
+/// fails. Published again, it is carried out once.
 async fn publish(js: &jetstream::Context, order: &AdminOrder) -> Result<()> {
-    let subject = order.subject();
+    publish_on(js, order, &order.subject()).await?;
+    for subject in &order.subjects()[1..] {
+        publish_on(js, order, subject).await.with_context(|| {
+            format!(
+                "order {} is stored for {} alone and does nothing until its other machine has it: give the same \
+                 command again, which sends the same order again",
+                order.id, order.machine
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Publish `order` on `subject`, one of its own.
+async fn publish_on(js: &jetstream::Context, order: &AdminOrder, subject: &str) -> Result<()> {
     let message = jetstream::message::PublishMessage::build()
         .payload(serde_json::to_vec(order)?.into())
-        .message_id(order.id.to_string());
-    let stored = async { js.send_publish(subject.clone(), message).await?.await };
+        .message_id(order.message_id(subject));
+    let stored = async { js.send_publish(subject.to_owned(), message).await?.await };
     let e = match stored.await {
         Ok(_) => return Ok(()),
         Err(e) => e,
@@ -247,7 +268,7 @@ async fn publish(js: &jetstream::Context, order: &AdminOrder) -> Result<()> {
         ),
         _ => "sending the admin order".to_owned(),
     };
-    Err(bus::explained(e, &subject, uncaptured)).context(unsent)
+    Err(bus::explained(e, subject, uncaptured)).context(unsent)
 }
 
 /// The outcome the daemon of `order`'s machine recorded, if any yet.
@@ -290,6 +311,16 @@ impl Listed {
             (Some(admin), Some(human)) => format!("{human} via {admin}"),
             (Some(admin), None) => admin.to_string(),
             (None, _) => "-".to_owned(),
+        }
+    }
+
+    /// What it does, as its machine sees it: a move is one order to two machines.
+    pub(crate) fn what(&self) -> String {
+        match &self.op {
+            Some(AdminOp::Move { to, check: false, .. }) if *to == self.machine => "move here".to_owned(),
+            Some(AdminOp::Move { to, check: true, .. }) if *to == self.machine => "check a move here".to_owned(),
+            Some(op) => op.describe(),
+            None => "-".to_owned(),
         }
     }
 
@@ -339,7 +370,15 @@ pub async fn orders_of(js: &jetstream::Context, ant: &UserId) -> Result<Vec<List
             Err(e) => tracing::warn!(key, error = %e, "skipping a malformed order outcome"),
         }
     }
-    let mut sent = Vec::new();
+    for (machine, order) in stored(js, ant).await? {
+        listed.entry((order.id, machine.clone())).or_insert_with(|| Listed::pending(order, machine, ant.clone()));
+    }
+    Ok(listed.into_values().collect())
+}
+
+/// The orders to `ant` the hub's stream keeps, oldest first, each with the machine of the subject it came on.
+async fn stored(js: &jetstream::Context, ant: &UserId) -> Result<Vec<(Machine, AdminOrder)>> {
+    let mut stored = Vec::new();
     reading::read_back(
         js,
         "",
@@ -347,21 +386,17 @@ pub async fn orders_of(js: &jetstream::Context, ant: &UserId) -> Result<Vec<List
         &subject::admin_orders_to(ant),
         DeliverPolicy::All,
         |_, _, subject, payload| {
-            sent.push((subject.to_owned(), payload.to_vec()));
+            if let (Some((machine, _)), Ok(order)) =
+                (subject::parse_admin_order(subject), serde_json::from_slice(payload))
+            {
+                stored.push((machine, order));
+            }
             ControlFlow::Continue(())
         },
     )
     .await
     .context("reading the admin orders in the hub's stream")?;
-    for (subject, payload) in sent {
-        let (Some((machine, to)), Ok(order)) =
-            (subject::parse_admin_order(&subject), serde_json::from_slice::<AdminOrder>(&payload))
-        else {
-            continue;
-        };
-        listed.entry((order.id, machine.clone())).or_insert_with(|| Listed::pending(order, machine, to));
-    }
-    Ok(listed.into_values().collect())
+    Ok(stored)
 }
 
 /// `ants ant orders ANT`: the orders to `ant`, a table or with `json` one per line.
@@ -395,7 +430,7 @@ pub(crate) fn table(orders: &[Listed], now: DateTime<Utc>) -> String {
                 o.sent_at.map_or_else(|| "-".to_owned(), |at| ago(at, now)),
                 o.by(),
                 o.machine.to_string(),
-                o.op.as_ref().map_or_else(|| "-".to_owned(), AdminOp::describe),
+                o.what(),
                 state,
             ]
         }))

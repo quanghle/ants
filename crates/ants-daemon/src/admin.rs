@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use ants_proto::{
     AdminOp, AdminOrder, AdminOutcome, DEVICES_BUCKET, IDENTITIES_BUCKET, JsDomain, MACHINES_BUCKET, Machine,
-    OrderState, STREAM, TrailAction, UserId, Uuid, admin_consumer, admin_outcome_key, revoked_device_key, subject,
+    OrderState, STREAM, TrailAction, UserId, admin_consumer, admin_outcome_key, revoked_device_key, subject,
 };
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
@@ -467,7 +467,7 @@ fn read(subject: &str, payload: &[u8], msg_id: Option<&str>, machine: &Machine) 
         Ok(order) => Taken::Order { order: Box::new(order), machine: to, ant },
         Err(e) => {
             let named = serde_json::from_slice::<Value>(payload).ok().and_then(|v| v["id"].as_str()?.parse().ok());
-            match named.or_else(|| msg_id?.parse::<Uuid>().ok()) {
+            match named.or_else(|| AdminOrder::id_of_message(msg_id?)) {
                 Some(id) => {
                     Taken::Unreadable(Box::new(AdminOutcome::unreadable(id, to, ant, format!("unreadable order: {e}"))))
                 }
@@ -594,6 +594,8 @@ fn refused(order: &AdminOrder, reason: &str) -> AdminOutcome {
 
 #[cfg(test)]
 mod tests {
+    use ants_proto::Uuid;
+
     use super::*;
 
     fn m(s: &str) -> Machine {
@@ -618,8 +620,11 @@ mod tests {
         let garbled = serde_json::to_vec(&serde_json::json!({ "id": id, "op": "nonsense" })).unwrap();
         let Taken::Unreadable(outcome) = read("ants.admin.m1.dev-a", &garbled, None, &m("m1")) else { panic!() };
         assert_eq!((outcome.key(), outcome.state), (format!("m1.dev-a.{id}"), OrderState::Refused));
-        let by_header = read("ants.admin.m1.dev-a", b"{", Some(&id.to_string()), &m("m1"));
-        assert_eq!(by_header.key(), format!("m1.dev-a.{id}"));
+        for subject in ["ants.admin.m1.dev-a", "ants.admin.m3.dev-a"] {
+            let copy = AdminOrder { id, machine: m("m3"), ant: "dev-a".parse().unwrap(), ..order.clone() };
+            let by_header = read("ants.admin.m1.dev-a", b"{", Some(&copy.message_id(subject)), &m("m1"));
+            assert_eq!(by_header.key(), format!("m1.dev-a.{id}"), "sent on {subject}");
+        }
         assert!(matches!(read("ants.admin.m1.dev-a", b"{", None, &m("m1")), Taken::Unnamed(_)));
     }
 }

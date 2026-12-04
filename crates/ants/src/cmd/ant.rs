@@ -37,7 +37,8 @@ pub(crate) enum AntCommand {
         config: Option<PathBuf>,
     },
     /// List the admin orders to ANT, oldest first: who sent what, when, and whether its machine's daemon applied or
-    /// refused it, and why, or whether it still waits for the daemon (pending). Needs a human's credentials.
+    /// refused it, and why, carries it out (underway), or whether it still waits for the daemon (pending). A move is
+    /// listed for each of its two machines. Needs a human's credentials.
     Orders {
         #[arg(add = ArgValueCandidates::new(completions::ants))]
         ant: UserId,
@@ -58,6 +59,22 @@ pub(crate) enum AntCommand {
     /// counters. Paths are the machine's; the home defaults to ~/.ants/agents/NEW there. Needs a human device's admin
     /// credentials, and `ants signer` running.
     Clone(orders::clone::Args),
+    /// Move ANT to the machine --to names by admin order, sent to both machines' daemons: once ANT is idle, holding no
+    /// live attempt at a task, its machine stops it and hands its home to the other, which has `ants signer` sign a new
+    /// key on the order and starts it with its settings, those given over them, as a plain `[[ant]]`. ANT keeps its name,
+    /// team, channels, tasks and memories; its worktrees stay behind, those with uncommitted changes or commits on no
+    /// remote named. Not idle within 2 minutes, or failing before the other machine took it, ANT stays where it is.
+    /// Paths are those of the machine moved to; the workdir defaults to the same path there, when it holds a checkout of
+    /// the same origin. Given again while the move is under way, waits for it. Needs a human device's admin
+    /// credentials, and `ants signer` running.
+    Move(orders::moves::Args),
+    /// List the moves of ants between machines in progress: how far each machine is, and what holds it up. Needs a
+    /// human's credentials.
+    Moves {
+        /// One JSON object per move.
+        #[arg(long)]
+        json: bool,
+    },
     /// Retire ANT by admin order, templated or not: its machine's daemon removes its `[[ant]]` table, which stops
     /// it, has `ants signer` revoke its key on the order and deletes its credentials; its home stays. Needs a human
     /// device's admin credentials, and `ants signer` running.
@@ -248,7 +265,8 @@ pub(crate) enum AntCommand {
     /// of the same name only; when it cannot, a warning says why and --provider-only tries again. Needs a human's
     /// credentials, admin ones for the provider's part.
     Import(Box<crate::ants::export::ImportArgs>),
-    /// Clear the moved mark `ants ant export --move` set on ANT, so a daemon listing it serves it again.
+    /// Clear the moved mark `ants ant export --move` set on ANT, so a daemon listing it serves it again. Refused while
+    /// ANT moves to another machine (`ants ant move`).
     Unseal {
         #[arg(add = ArgValueCandidates::new(completions::ants))]
         ant: UserId,
@@ -281,6 +299,8 @@ pub(crate) async fn run(nats: &crate::connection::Nats<'_>, command: AntCommand)
         AntCommand::Orders { ant, json } => orders::show(nats, &ant, json).await,
         AntCommand::Add(args) => orders::add::run(nats, args).await,
         AntCommand::Clone(args) => orders::clone::run(nats, args).await,
+        AntCommand::Move(args) => orders::moves::run(nats, args).await,
+        AntCommand::Moves { json } => orders::moves::show(nats, json).await,
         AntCommand::Retire { ant, machine, wait } => orders::retire::run(nats, &ant, machine, wait).await,
         AntCommand::Set { ant, changes, no_wait } => {
             let wait = if no_wait { std::time::Duration::ZERO } else { settings::SET_WAIT };

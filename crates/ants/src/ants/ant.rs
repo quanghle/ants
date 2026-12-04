@@ -23,9 +23,11 @@ use crate::threads::thread;
 const THREADS_SHOWN: usize = 10;
 
 /// The ant's state in a few words: `live, working`, `stale, idle`, `not in the colony`, or, `moved` (by `ants ant export
-/// --move`), `moved` or `moved, draining` while its daemon still serves it.
+/// --move`), `moved` or `moved, draining` while its daemon still serves it, or while it moves to another machine,
+/// `moving to m2`.
 pub fn state(entry: Option<&ColonyEntry>, moved: Option<&MovedMark>, now: DateTime<Utc>) -> String {
     match (entry, moved) {
+        (_, Some(MovedMark { moving: Some(moving), .. })) => format!("moving to {}", moving.to),
         (Some(_), Some(_)) => "moved, draining".to_owned(),
         (None, Some(_)) => "moved".to_owned(),
         (entry, None) => ants_client::teams::ant_state(entry, now),
@@ -52,7 +54,7 @@ pub fn about(e: &ColonyEntry, now: DateTime<Utc>) -> Vec<(&'static str, String)>
     ]
 }
 
-/// What holds `ant` back now, one line each: its move to another bus (`moved`), no daemon serving it, a stale entry, a
+/// What holds `ant` back now, one line each: its move to another bus or machine (`moved`), no daemon serving it, a stale entry, a
 /// daemon that cannot serve it (why, and when it is tried again), a harness signed out, failing to start or held by a provider limit, a fallback answering for it, low memory on its
 /// machine, sense keeping none of its data. Empty when nothing does.
 pub fn holds(ant: &UserId, entry: Option<&ColonyEntry>, moved: Option<&MovedMark>, now: DateTime<Utc>) -> Vec<String> {
@@ -266,7 +268,7 @@ fn indent(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ants_proto::{AntModel, HarnessAgent, MemoryLow, SignInNeeded};
+    use ants_proto::{AntModel, HarnessAgent, MemoryLow, Moving, SignInNeeded};
 
     use super::*;
     use crate::test_support::colony::entry;
@@ -325,6 +327,11 @@ mod tests {
         let lines = holds(&ant, Some(&e), Some(&mark), now());
         assert_eq!(lines.len(), 1, "a moved ant is held by its move alone: {lines:?}");
         assert!(lines[0].starts_with("dev-a was moved to another bus by alice 5m ago"), "{lines:?}");
+        let moving = Moving { to: "m2".parse().unwrap(), order: ants_proto::Uuid::now_v7() };
+        let mark = MovedMark { moving: Some(moving), ..mark };
+        assert_eq!(state(None, Some(&mark), now()), "moving to m2");
+        let lines = holds(&ant, None, Some(&mark), now());
+        assert!(lines[0].starts_with("dev-a moves to m2, ordered by alice, stopped 5m ago"), "{lines:?}");
     }
 
     #[test]

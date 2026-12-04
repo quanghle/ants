@@ -26,6 +26,7 @@ use self::channels::check_channels;
 use self::credentials::{check_backup, check_cli_creds};
 use self::humans::check_config_humans;
 use self::leaf_node::{Leaf, check_leaf};
+use self::moves::check_moves;
 use self::schedules::check_schedules;
 use self::server::{check_resolver, check_storage, check_store_account, reach};
 use self::services::{check_services, check_webhook_trails, check_webhooks};
@@ -48,6 +49,7 @@ mod colony;
 mod credentials;
 mod humans;
 mod leaf_node;
+mod moves;
 mod schedules;
 mod server;
 mod services;
@@ -161,7 +163,8 @@ async fn check_changes(ants: &[config::Ant], setup: &Setup) -> Vec<Check> {
 
 /// Run every check, in order: the config file, the CLI's credentials, the server, JetStream, the hub's stream and
 /// buckets, the versions of ants running across the colony, the JetStream storage, each ant's credentials, harness,
-/// workdir, reactions responder, trail saves, team changes and task changes, the trail worker and the runs of trails stuck, the team
+/// workdir, reactions responder, trail saves, team changes and task changes, the moves of ants between
+/// machines stuck and the homes they left here, the trail worker and the runs of trails stuck, the team
 /// directory, the CLI's human's task changes and the task boards (teams without a lead, tasks assigned to ants no daemon
 /// serves, stalled and overdue tasks) and the trail rule switched off or mostly skipped, the channels, the humans the config file names, the hub's account resolver and store account, the
 /// account keys' backup, the leaf node and outbox, the installed services, the WebSocket listeners' origins, the
@@ -225,6 +228,7 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
             &unread
         }
     };
+    checks.extend(check_moves(connected.as_ref(), ants, &kept_host.named(&hostname), setup.home.as_deref()).await);
     checks.extend(check_sense_kept(kept_host, ants, &hostname, colony, chrono::Utc::now()));
     checks.extend(host.and_then(|host| check_machine_name(host, &hostname)));
     checks.extend(check_shared_workdirs(ants, &setup.config));

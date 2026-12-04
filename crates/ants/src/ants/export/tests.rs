@@ -281,6 +281,6 @@ async fn an_ant_moves_to_another_bus_with_its_identity_and_memories() {
     assert!(kv.update("dev-a", serde_json::to_vec(&moved).unwrap(), last).await.unwrap());
     unseal(&nats, &p("dev-a")).await.unwrap();
     assert_eq!(read(&kv, &p("dev-a")).await.unwrap().0.unwrap().moved, None);
-    assert!(!mark_moved(&kv, &p("dev-a"), None).await.unwrap(), "not moved: unchanged");
+    assert!(!mark_moved(&kv, &p("dev-a"), None, None).await.unwrap(), "not moved: unchanged");
     std::fs::remove_dir_all(&dir).unwrap();
 }

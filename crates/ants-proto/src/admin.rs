@@ -12,9 +12,9 @@
 //! - An order may wait days for its machine: it is not refused for its age. The admin's credentials must not have
 //!   expired, nor have been revoked, when the stream stored it ([`AdminOrder::verify`] takes that time, which the server
 //!   sets), and its `sent_at` may not be further ahead of that than [`ORDER_CLOCK_SKEW`]. The stream drops a second
-//!   copy carrying the same `Nats-Msg-Id` (the order's id) within its duplicate window; the daemon refuses a replay by
-//!   the order's id, any later: it records each order's outcome once ([`admin_outcome_key`]) and acks a message whose
-//!   order has one without carrying it out again.
+//!   copy carrying the same `Nats-Msg-Id` ([`AdminOrder::message_id`]) within its duplicate window; the daemon refuses a
+//!   replay by the order's id, any later: it records each order's outcome once ([`admin_outcome_key`]) and acks a
+//!   message whose order has one without carrying it out again.
 //! - The outcome of each order, applied or refused with the reason, the machine's daemon records in
 //!   [`MACHINES_BUCKET`], beside the machine's record, under [`admin_outcome_key`], which only the machine's host
 //!   credentials write: humans read every outcome, so the orders of an ant ([`subject::admin_outcomes_of`]); an order
@@ -65,7 +65,7 @@ pub const ORDER_SIGNING_CONTEXT: &str = "ants-admin-order";
 /// docs of the `admin` module.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdminOrder {
-    /// A version 7 UUID, the key of the order's outcome and its `Nats-Msg-Id`.
+    /// A version 7 UUID, the key of the order's outcome and its `Nats-Msg-Id` ([`AdminOrder::message_id`]).
     pub id: Uuid,
     /// The admin, as its user JWT names it; for an order of an assistant, the assistant.
     pub admin: UserId,
@@ -324,6 +324,17 @@ impl AdminOrder {
             subjects.push(subject::admin_order(to, &self.ant));
         }
         subjects
+    }
+
+    /// The `Nats-Msg-Id` of the copy sent on `subject`, one of [`AdminOrder::subjects`]: the order's id, on another than
+    /// [`AdminOrder::subject`] with the subject after it, as the stream drops a second message with the same one.
+    pub fn message_id(&self, subject: &str) -> String {
+        if subject == self.subject() { self.id.to_string() } else { format!("{} {subject}", self.id) }
+    }
+
+    /// The id of the order whose copy carries the `Nats-Msg-Id` `message` ([`AdminOrder::message_id`]).
+    pub fn id_of_message(message: &str) -> Option<Uuid> {
+        message.split(' ').next()?.parse().ok()
     }
 
     /// The key of its outcome in [`MACHINES_BUCKET`].

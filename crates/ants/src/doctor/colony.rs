@@ -131,12 +131,14 @@ pub(super) fn drift(records: &[ants_proto::MachineRecord]) -> Check {
     )
 }
 
-/// The ants `ants ant export --move` marked moved to another bus, which no daemon here serves.
+/// The ants `ants ant export --move` marked moved to another bus, which no daemon here serves; those moving between
+/// machines are [`super::moves`]'s.
 pub(super) fn moved(identities: &crate::ants::avatars::Identities, now: chrono::DateTime<chrono::Utc>) -> Check {
     let check = "moved ants";
     let lines: Vec<String> = identities
         .values()
-        .filter_map(|i| i.moved.as_ref().map(|mark| crate::ants::export::moved_line(&i.ant, mark, now)))
+        .filter_map(|i| Some((&i.ant, i.moved.as_ref().filter(|mark| mark.moving.is_none())?)))
+        .map(|(ant, mark)| crate::ants::export::moved_line(ant, mark, now))
         .collect();
     if lines.is_empty() {
         return Check::ok(check, "no ant is marked moved to another bus");

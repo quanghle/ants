@@ -154,7 +154,7 @@ pub(super) async fn keep(js: &jetstream::Context, js_domain: Option<&JsDomain>, 
                 }
             }
             Err(e) => {
-                tracing::warn!(machine = %orders.machine, error = format!("{e:#}"), "reading the machine's moves")
+                tracing::warn!(machine = %orders.machine, error = format!("{e:#}"), "reading the machine's moves");
             }
         }
         tokio::select! {
@@ -209,7 +209,7 @@ impl Moving<'_> {
                 Err(e) => {
                     let error = format!("{e:#}");
                     tracing::warn!(order = %self.id, error, retry_in = ?delay, "a move of an ant waits to go on");
-                    let noted = self.change(|record| (record.error, record.updated_at) = (Some(error), Utc::now()));
+                    let noted = self.change(|record| record.error = Some(error));
                     if let Err(e) = noted.await {
                         tracing::debug!(order = %self.id, error = format!("{e:#}"), "noting why a move waits");
                     }
