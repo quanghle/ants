@@ -103,11 +103,12 @@ impl Permissions {
                 }
             }
         }
-        // As above, for what the bus's account imports from the store account: `$JS.ACK.>` and `$JS.FC.>`.
-        for import in ["$JS.ACK.", "$JS.FC."] {
-            let found = leaf.publish.iter().find(|s| s.starts_with(import)).map(|s| s.replace('*', "_"));
-            leaf.publish.extend(found);
-        }
+        // As above, for what the bus's account imports from the store account, `$JS.ACK.>` and `$JS.FC.>`: of subjects no
+        // user takes along on leaving the uplink, the host's acks and the flow control of the bucket all users watch.
+        let acks = leaf.publish.iter().rfind(|s| s.starts_with("$JS.ACK."));
+        let flow = leaf.publish.iter().find(|s| s.starts_with("$JS.FC."));
+        let found: Vec<_> = acks.into_iter().chain(flow).map(|s| s.replace('*', "_")).collect();
+        leaf.publish.extend(found);
         leaf
     }
 

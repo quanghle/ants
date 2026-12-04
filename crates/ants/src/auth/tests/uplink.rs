@@ -107,6 +107,30 @@ fn a_shrunk_uplink_drops_only_what_the_retired_ant_needed() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// What lets the acks and flow control of a leaf node's ants cross its uplink, a subject without `*` each, stays with
+/// whichever ant leaves it.
+#[test]
+fn a_shrunk_uplink_still_carries_the_acks_of_the_ants_left() {
+    let dir = ants_test_support::scratch_dir("shrink-leaf-acks");
+    let (team, out, m1) = (dir.join("auth"), dir.join("leaf-m1.creds"), "m1".parse::<Machine>().unwrap());
+    init(&team).unwrap();
+    for (ants, humans) in [(vec!["dev-a", "dev-b"], vec![]), (vec!["dev-a"], vec!["alice"])] {
+        let on_m1 =
+            members(&ants.iter().copied().map(p).collect::<Vec<_>>(), &humans.into_iter().map(p).collect::<Vec<_>>());
+        issue_leaf(&team, &m1, &on_m1, &[], EnrollApprover::Without, None, &out).unwrap();
+        let (jwt, _) = read_creds(&out).unwrap();
+        for left in ants {
+            let shrunk = shrink_leaf(&team, &jwt, &m1, &p(left), LeafRole::Ant).unwrap().unwrap();
+            let publish = allowed(&verified_body(&shrunk).unwrap().1).publish;
+            for import in ["$JS.ACK.", "$JS.FC."] {
+                assert!(publish.iter().any(|s| s.starts_with(import) && !s.contains('*')), "{import} without {left}");
+            }
+        }
+        std::fs::remove_file(&out).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn uplink_credentials_a_hub_would_refuse_are_neither_issued_nor_renewed() {
     let dir = ants_test_support::scratch_dir("uplink-size");

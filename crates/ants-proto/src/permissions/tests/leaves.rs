@@ -82,7 +82,7 @@ fn leaf_permissions_cover_each_user_once() {
             // Asking for any renewal on the machine.
             "ants.renew.*",
             // Already allowed by the acks and the flow control of its consumers.
-            "$JS.ACK._._.ANTS.inbox-dev-a.>",
+            "$JS.ACK._._.ANTS.admin-m1.>",
             "$JS.FC._._.KV_ants_colony.>",
         ]
     );
