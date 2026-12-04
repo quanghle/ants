@@ -9,10 +9,10 @@ use serde_json::json;
 use super::*;
 use crate::admin::orders;
 use crate::ants::export::unseal;
-use crate::auth::{Issue, Registered, issue_host};
+use crate::auth::{Issue, Registered};
 use crate::credentials::issued::Kind;
 use crate::test_support::Server;
-use crate::test_support::orders::{WAIT, p};
+use crate::test_support::orders::{WAIT, machines_of, p};
 
 fn m(name: &str) -> Machine {
     name.parse().unwrap()
@@ -21,15 +21,6 @@ fn m(name: &str) -> Machine {
 /// The lines of `table`, its columns a space apart.
 fn cells(table: &str) -> Vec<String> {
     table.lines().map(|line| line.split_whitespace().collect::<Vec<_>>().join(" ")).collect()
-}
-
-/// `ants_machines` as the daemon of `machine` writes it.
-async fn machines_of(server: &Server, machine: &Machine) -> DirectKv {
-    let creds = server.dir().join(format!("host-{machine}.creds"));
-    issue_host(&server.dir().join("auth"), machine, None, &creds).unwrap();
-    let options = async_nats::ConnectOptions::with_credentials_file(creds).await.unwrap();
-    let client = options.custom_inbox_prefix(ants_proto::host_inbox_prefix(machine)).connect(&server.url).await;
-    DirectKv::new(&jetstream::new(client.unwrap()), None, MACHINES_BUCKET).await.unwrap()
 }
 
 async fn record(kv: &DirectKv, order: &AdminOrder, machine: &Machine, state: OrderState, result: Value) {

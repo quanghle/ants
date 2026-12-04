@@ -1,9 +1,10 @@
 //! The ant view: one ant at a glance, as `ants ant show` prints it ([`crate::ants::ant`]). Above, in a box as high as its
 //! avatar head whose two columns scroll apart ([`Column`]), where and how it runs, as its colony entry tells, beside
-//! what holds it back, what it does now on each thread (as `ants watch ANT` follows it) and what it spent that UTC
-//! day; below, one pane at a time ([`Pane`]): its threads, the messages waiting for it, which [`Io`] asks its daemon
-//! for every while (as `ants queue` does), its memories ([`super::memories`]), its MCP servers ([`super::mcp`]), or
-//! its settings and the admin orders to it ([`settings`]).
+//! what holds it back, its move to another machine in progress (as `ants ant moves` lists it), what it does now on
+//! each thread (as `ants watch ANT` follows it) and what it spent that UTC day; below, one pane at a time ([`Pane`]):
+//! its threads, the messages waiting for it, which [`Io`] asks its daemon for every while (as `ants queue` does), its
+//! memories ([`super::memories`]), its MCP servers ([`super::mcp`]), or its settings and the admin orders to it
+//! ([`settings`]).
 
 use std::time::Duration;
 
@@ -29,11 +30,12 @@ use super::select::{PAGE, Selection};
 use super::settings;
 use super::style;
 use super::work::{self, Filter};
+use crate::admin::orders::moves::{self, Move};
 use crate::ants::queue::{self, Waiting};
 use crate::live::maybe;
 use crate::text::ago;
 
-/// How often the shown ant's queue is asked for.
+/// How often the shown ant's queue is asked for and its move read.
 const READ_EVERY: Duration = Duration::from_secs(10);
 
 /// What the lower part of the view shows.
@@ -77,7 +79,7 @@ impl Pane {
 enum Column {
     /// Where and how the ant runs.
     About,
-    /// What holds it back, what it does now and what it spent.
+    /// What holds it back, its move in progress, what it does now and what it spent.
     Now,
 }
 
@@ -100,6 +102,8 @@ pub struct Page {
     /// The selected message of the queue, kept as messages come and go.
     message: Selection<Uuid>,
     pub queue: Queue,
+    /// Its move to another machine in progress, if any, as last read.
+    moving: Option<Box<Move>>,
     pub memories: memories::Page,
     pub mcp: Box<mcp::Page>,
     pub settings: settings::Pane,
@@ -145,6 +149,7 @@ impl Page {
             threads,
             message,
             queue,
+            moving: None,
             memories,
             mcp,
             settings,
@@ -191,6 +196,15 @@ impl Page {
             Pane::Settings => self.settings.write(key, &self.ant),
             Pane::Mcp => self.mcp.write(key),
             _ => None,
+        }
+    }
+
+    /// Take in what a read of its queue or move brought; a move that could not be read stays as last read.
+    pub fn take(&mut self, event: &Event) {
+        match event {
+            Event::Queue(_, queue) => self.queue = queue.clone(),
+            Event::Move(_, Ok(moving)) => self.moving.clone_from(moving),
+            Event::Move(ant, Err(e)) => tracing::debug!(%ant, "reading the ant's move: {e:#}"),
         }
     }
 
@@ -264,6 +278,7 @@ impl Page {
             Key::Char('a') => return Some(To::Bar(format!("@{} ", self.ant))),
             Key::Char('c') => return Some(To::Credentials),
             Key::Char('C') => return Some(To::Bar(format!("/clone {} ", self.ant))),
+            Key::Char('M') => return Some(To::Bar(format!("/move {} ", self.ant))),
             Key::Char('X') => return Some(To::Bar(format!("/retire {}", self.ant))),
             _ => {}
         }
@@ -295,14 +310,17 @@ impl Page {
         let (mark, color) = super::nav::marker(&entry.into_iter().collect::<Vec<_>>(), now);
         let head = data.looks.head(&self.ant);
         let head_width = head.iter().flatten().map(Line::width).max().map_or(0, |w| w + 2);
-        let rows = entry.map_or(1, |e| crate::ants::ant::about(e, now).len());
+        let head_width = u16::try_from(head_width).unwrap_or(u16::MAX);
+        let columns = Layout::horizontal([Constraint::Length(head_width), Constraint::Fill(1), Constraint::Fill(1)]);
+        let inner = |r: Rect| (usize::from(r.width.saturating_sub(2)), usize::from(r.height.saturating_sub(2)));
+        let [_, _, right] = columns.areas(area);
+        let status = style::wrapped(status(&self.ant, entry, self.moving.as_deref(), data, now), inner(right).0);
+        let rows = entry.map_or(status.len(), |e| crate::ants::ant::about(e, now).len());
         let tall = u16::try_from(head.as_ref().map_or(rows, Vec::len) + 2).unwrap_or(u16::MAX);
         let [top, tabs, pane] =
             Layout::vertical([Constraint::Max(tall.min(area.height / 2)), Constraint::Length(1), Constraint::Min(3)])
                 .areas(area);
-        let head_width = u16::try_from(head_width).unwrap_or(u16::MAX);
-        let [face, left, right] =
-            Layout::horizontal([Constraint::Length(head_width), Constraint::Fill(1), Constraint::Fill(1)]).areas(top);
+        let [face, left, right] = columns.areas(top);
         let moved = data.looks.identity(&self.ant).and_then(|i| i.moved.as_ref());
         let title = match head {
             Some(head) => {
@@ -317,14 +335,11 @@ impl Page {
             ),
         };
 
-        let inner = |r: Rect| (usize::from(r.width.saturating_sub(2)), usize::from(r.height.saturating_sub(2)));
         let (width, height) = inner(left);
         let block = style::block(title, focused && self.column == Column::About).title_style(Style::new().fg(color));
         frame.render_widget(self.scroll(Column::About, about(entry, now, width), height, block), left);
         mouse.add(left, super::mouse::Target::AntColumn(0));
-        let (width, height) = inner(right);
         let block = style::block(" now ".to_owned(), focused && self.column == Column::Now);
-        let status = style::wrapped(status(&self.ant, entry, data, now), width);
         frame.render_widget(self.scroll(Column::Now, status, height, block), right);
         mouse.add(right, super::mouse::Target::AntColumn(1));
         let threads = self.threads.rows(data).len();
@@ -481,8 +496,15 @@ fn about(entry: Option<&ColonyEntry>, now: DateTime<Utc>, width: usize) -> Vec<L
     lines
 }
 
-/// What holds the ant back, what it does now on each thread, and what it spent that UTC day.
-fn status(ant: &UserId, entry: Option<&ColonyEntry>, data: &Data, now: DateTime<Utc>) -> Vec<Line<'static>> {
+/// What holds the ant back, its move in progress `moving`, what it does now on each thread, and what it spent that UTC
+/// day.
+fn status(
+    ant: &UserId,
+    entry: Option<&ColonyEntry>,
+    moving: Option<&Move>,
+    data: &Data,
+    now: DateTime<Utc>,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let moved = data.looks.identity(ant).and_then(|i| i.moved.as_ref());
     let holds = crate::ants::ant::holds(ant, entry, moved, now);
@@ -490,6 +512,7 @@ fn status(ant: &UserId, entry: Option<&ColonyEntry>, data: &Data, now: DateTime<
         lines.push(Line::styled(format!("nothing holds {ant} back"), style::dim()));
     }
     lines.extend(holds.into_iter().map(|h| Line::styled(h, Style::new().fg(style::WARNING))));
+    lines.extend(moving.into_iter().flat_map(|m| move_lines(m, now)));
     for asked in data.credentials.of(ant.as_str()) {
         lines.push(Line::styled(format!("{}: c answers", asked.describe()), Style::new().fg(style::PENDING)));
     }
@@ -522,77 +545,102 @@ fn status(ant: &UserId, entry: Option<&ColonyEntry>, data: &Data, now: DateTime<
     lines
 }
 
-/// What the shown ant's queue reads brought.
-pub enum Event {
-    Queue(UserId, Queue),
+/// Where the move `m` goes from and to, with the step each machine is at, and what it waits for.
+fn move_lines(m: &Move, now: DateTime<Utc>) -> Vec<Line<'static>> {
+    let [from, to] = m.sides().map(|(machine, stands)| format!("{machine} ({})", moves::step(stands)));
+    let what = if m.check { "check of a move" } else { "moving" };
+    let line = format!("{what} from {from} to {to}, ordered by {} {}", m.admin, ago(m.started_at, now));
+    let untaken = m.sides().into_iter().filter(|(_, stands)| stands.is_none());
+    let waits = untaken.map(|(machine, _)| format!("the daemon of {machine} has not taken the move order yet"));
+    let mut lines = vec![Line::styled(line, Style::new().fg(style::PENDING))];
+    lines.extend(waits.chain(m.errors()).map(|why| Line::styled(why, Style::new().fg(style::WARNING))));
+    lines
 }
 
-/// The reads of the shown ant's queue.
+/// What the reads of the shown ant's queue and move brought.
+pub enum Event {
+    Queue(UserId, Queue),
+    /// Its move to another machine in progress, if any.
+    Move(UserId, anyhow::Result<Option<Box<Move>>>),
+}
+
+impl Event {
+    pub fn ant(&self) -> &UserId {
+        match self {
+            Self::Queue(ant, _) | Self::Move(ant, _) => ant,
+        }
+    }
+}
+
+/// The reads of the shown ant's queue and move.
 pub struct Io {
     js: jetstream::Context,
     domain: Option<JsDomain>,
     me: UserId,
     watched: Option<UserId>,
     every: tokio::time::Interval,
-    read: Option<LocalBoxFuture<'static, Event>>,
+    queue: Option<LocalBoxFuture<'static, Event>>,
+    /// Apart from the queue's, which waits for the ant's daemon to answer: none does while the ant is stopped to move.
+    moving: Option<LocalBoxFuture<'static, Event>>,
 }
 
 impl Io {
     pub fn new(js: jetstream::Context, domain: Option<JsDomain>, me: UserId) -> Self {
         let every = tokio::time::interval(READ_EVERY);
-        Self { js, domain, me, watched: None, every, read: None }
+        Self { js, domain, me, watched: None, every, queue: None, moving: None }
     }
 
-    /// The next queue read. Cancel-safe, so it can race the terminal's keys and the live feed.
+    /// The next read. Cancel-safe, so it can race the terminal's keys and the live feed.
     pub async fn next(&mut self) -> Event {
         loop {
             tokio::select! {
                 _ = self.every.tick() => {
-                    if self.read.is_none() {
-                        self.start_read();
+                    if self.queue.is_none() && self.moving.is_none() {
+                        self.refresh();
                     }
                 }
-                event = maybe(&mut self.read) => {
-                    self.read = None;
-                    let Event::Queue(ant, _) = &event;
-                    if self.watched.as_ref() == Some(ant) {
-                        return event;
-                    }
+                event = maybe(&mut self.queue) => {
+                    self.queue = None;
+                    return event;
+                }
+                event = maybe(&mut self.moving) => {
+                    self.moving = None;
+                    return event;
                 }
             }
         }
     }
 
-    /// Ask for the queue of the ant `shown` now and every while; with None, of none.
+    /// Read the queue and the move of the ant `shown` now and every while; with None, of none.
     pub fn watch(&mut self, shown: Option<UserId>) {
         if self.watched != shown {
             self.watched = shown;
-            self.start_read();
+            self.refresh();
         }
     }
 
-    /// Ask again now.
+    /// Read again now.
     pub fn refresh(&mut self) {
-        self.start_read();
-    }
-
-    fn start_read(&mut self) {
-        let Some(ant) = self.watched.clone() else {
-            self.read = None;
+        let Some(ant) = &self.watched else {
+            (self.queue, self.moving) = (None, None);
             return;
         };
-        let (js, domain, me) = (self.js.clone(), self.domain.clone(), self.me.clone());
-        self.read = Some(
-            async move {
-                let queue = match queue::read(&js, domain.as_ref(), &ant, &me).await {
-                    Ok(Some((waiting, more))) => Queue::Read(waiting, more),
-                    Ok(None) => Queue::Unanswered,
-                    Err(e) => Queue::Failed(format!("{e:#}")),
-                };
-                Event::Queue(ant, queue)
-            }
-            .boxed_local(),
-        );
+        let (js, domain, me, of) = (self.js.clone(), self.domain.clone(), self.me.clone(), ant.clone());
+        let queue = async move {
+            let queue = match queue::read(&js, domain.as_ref(), &of, &me).await {
+                Ok(Some((waiting, more))) => Queue::Read(waiting, more),
+                Ok(None) => Queue::Unanswered,
+                Err(e) => Queue::Failed(format!("{e:#}")),
+            };
+            Event::Queue(of, queue)
+        };
+        let (js, of) = (self.js.clone(), ant.clone());
+        let moving = async move {
+            let latest = |records| moves::merged(records).into_iter().rfind(|m| m.ant == of && m.in_progress());
+            let moving = moves::records(&js).await.map(|records| latest(records).map(Box::new));
+            Event::Move(of, moving)
+        };
+        (self.queue, self.moving) = (Some(queue.boxed_local()), Some(moving.boxed_local()));
     }
 }
 
@@ -773,6 +821,42 @@ mod tests {
         assert!(screen(&m, 160, 36, at(4)).contains("y resume the ant · any other key keeps it paused"));
         assert_eq!(sent(m.key(Key::Char('y'), at(4))), pause(false));
         assert!(screen(&m, 160, 36, at(4)).contains("paused"), "{}", screen(&m, 160, 36, at(4)));
+    }
+
+    #[test]
+    fn a_move_in_progress_shows_with_its_steps_and_what_holds_it_up() {
+        use ants_proto::{AdminOp, AdminOrder, MoveRecord, MoveStep};
+
+        let mut m = model();
+        m.data.live.colony(vec![entry("dev-a", 60, 2, at(2))], at(2));
+        m.select(nav::Item::Ant(user("dev-a")));
+        m.focus = crate::tui::model::Focus::View;
+        m.key(Key::Char('M'), at(3));
+        assert!(m.ui.bar.focused && m.ui.bar.text() == "/move dev-a ", "M opens the bar on the move");
+        m.key(Key::Esc, at(3));
+
+        let (m1, m2): (ants_proto::Machine, ants_proto::Machine) = ("m1".parse().unwrap(), "m2".parse().unwrap());
+        let op = |check| AdminOp::Move { to: m2.clone(), settings: Default::default(), check, ignore_missing: false };
+        let record = |check| {
+            let order = AdminOrder::new(user("alice"), m1.clone(), user("dev-a"), op(check), "");
+            MoveRecord { started_at: at(0), ..MoveRecord::new(order, m1.clone()) }
+        };
+        let mut shown = |ant: &str, records: Vec<MoveRecord>| {
+            m.ant_event(Event::Move(user(ant), Ok(moves::merged(records).pop().map(Box::new))));
+            screen(&m, 200, 36, at(3))
+        };
+        let source = record(false);
+        assert!(!shown("dev-b", vec![source.clone()]).contains("moving from"), "another ant's");
+        let taken = shown("dev-a", vec![source.clone()]);
+        assert!(taken.contains("moving from m1 (checking) to m2 (not taken), ordered by alice 3s ago"), "{taken}");
+        assert!(taken.contains("the daemon of m2 has not taken the move order yet"), "{taken}");
+        let (step, error) = (MoveStep::Adopting, Some("no signer answered".to_owned()));
+        let target = MoveRecord { machine: m2.clone(), step, error, ..source.clone() };
+        let adopting = shown("dev-a", vec![MoveRecord { step: MoveStep::Fetching, ..source }, target]);
+        assert!(adopting.contains("moving from m1 (fetching) to m2 (adopting)"), "{adopting}");
+        assert!(adopting.contains("m2: no signer answered") && !adopting.contains("not taken"), "{adopting}");
+        assert!(shown("dev-a", vec![record(true)]).contains("check of a move from m1 (checking) to m2"));
+        assert!(!shown("dev-a", vec![]).contains("from m1 ("), "gone once it ended");
     }
 
     #[test]

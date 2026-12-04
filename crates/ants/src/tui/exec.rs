@@ -213,6 +213,8 @@ pub enum Job {
     },
     Add(AddAnt),
     Clone(CloneAnt),
+    /// Move an ant to another machine by admin order, as `ants ant move` does.
+    Move(orders::moves::Order),
     /// Retire `ant` by admin order, as `ants ant retire` does.
     Retire {
         ant: UserId,
@@ -460,6 +462,10 @@ impl Job {
             }
             Self::Add(add) => add.run(ctx).await,
             Self::Clone(clone) => clone.run(ctx).await,
+            Self::Move(order) => {
+                let said = order.send(admin(ctx)?, &ctx.js).await?;
+                Ok(super::assistant::said(said.lines().map(str::to_owned).collect(), "ants ant move"))
+            }
             Self::Retire { ant } => retire(ctx, &ant).await,
             Self::DeadReplay(seq) => {
                 Ok(Done { line: dead::replayed(&ctx.js, seq).await?, dead: Some(seq), ..Done::default() })
@@ -981,6 +987,76 @@ mod tests {
         assert!(refused.contains("lists dev-b already"), "{refused}");
         drop(ants);
         tokio::time::timeout(WAIT, task).await.unwrap().unwrap().unwrap();
+    }
+
+    /// `/move` sends the order `ants ant move` sends, stored for both machines, and tells what came of it as that prints
+    /// it; what a machine then records of the move, the reads of the ant view bring.
+    #[tokio::test]
+    async fn move_from_the_bar_sends_the_order_of_ants_ant_move_and_the_ant_view_reads_the_move() {
+        use ants_proto::{AdminOp, MoveRecord, MoveStep, Moves, Role};
+
+        use crate::auth::{Issue, Registered};
+        use crate::credentials::issued::Kind;
+        use crate::test_support::orders::{WAIT, machines_of};
+        use crate::tui::model::Action;
+        use crate::tui::{ant, nav};
+
+        let Some(server) = crate::test_support::Server::start() else { return };
+        let (alice, dev_a, m1) = (user("alice"), user("dev-a"), "m1".parse::<Machine>().unwrap());
+        let (_, h_js) = server.connect_as(&user("bob"), Role::Human).await;
+        ants_daemon::bus::ensure_stream(&h_js).await.unwrap();
+        h_js.create_key_value(ants_daemon::hub::machines_config()).await.unwrap();
+        let creds = server.dir().join("alice-admin.creds");
+        let device = Registered { label: Some("laptop"), admin: true, ..Registered::default() };
+        let rights = ants_proto::Permissions::for_user(&alice, Role::Human);
+        Issue::new(&server.dir().join("auth"), &alice, Kind::Human, rights).with(&device).into_file(&creds).unwrap();
+        let nats = Nats::new(&server.url, Some(&creds), None, None).unwrap();
+        let (client, js) = nats.connect("test").await.unwrap();
+        let (me, sealing) = (nats.me.clone(), Sealing::of(&nats));
+        let (meta, admin) = (Err("unused".into()), orders::Admin::of(&nats).map_err(|e| format!("{e:#}")));
+        let (reach, js_of) = (nats.reach(), js.clone());
+        let ctx =
+            Ctx { client, js: js_of, me, domain: None, meta, sealing, account: None, keyring: None, admin, reach };
+        let mut m = crate::tui::test_support::model();
+        let now = chrono::Utc::now();
+
+        let Some(Action::Run(job, _)) = m.submit("/move @dev-a m2 --machine m1 --wait 0s".into(), now) else {
+            panic!()
+        };
+        let done = job.run(&ctx).await.unwrap();
+        assert!(done.line.contains("the daemon of m2 has not taken it yet"), "{}", done.line);
+        let sent = orders::orders_of(&js, &dev_a).await.unwrap();
+        assert!(
+            sent.iter().all(|o| matches!(&o.op, Some(AdminOp::Move { to, .. }) if to.as_str() == "m2")),
+            "{sent:?}"
+        );
+        let machines: Vec<_> = sent.iter().map(|o| (o.machine.as_str(), o.id)).collect();
+        assert_eq!(machines, [("m1", sent[0].id), ("m2", sent[0].id)]);
+
+        let op = sent[0].op.clone().unwrap();
+        let order = ants_proto::AdminOrder::new(alice.clone(), m1.clone(), dev_a.clone(), op, "");
+        let on_m1 = machines_of(&server, &m1).await;
+        let mut record = MoveRecord::new(order, m1.clone());
+        let mut reads = ant::Io::new(js, None, alice);
+        m.select(nav::Item::Ant(dev_a));
+        for (step, shown) in [(MoveStep::Releasing, true), (MoveStep::Failed, false)] {
+            record.step = step;
+            let moves = serde_json::to_vec(&Moves { moves: vec![record.clone()] }).unwrap();
+            on_m1.put(&ants_proto::moves_key(&m1), moves).await.unwrap();
+            reads.watch(m.ant_wanted());
+            reads.refresh();
+            let read = async {
+                loop {
+                    let event = reads.next().await;
+                    if matches!(event, ant::Event::Move(..)) {
+                        return event;
+                    }
+                }
+            };
+            m.ant_event(tokio::time::timeout(WAIT, read).await.unwrap());
+            let screen = crate::tui::test_support::screen(&m, 200, 36, now);
+            assert_eq!(screen.contains("moving from m1 (releasing) to m2 (not taken)"), shown, "{screen}");
+        }
     }
 
     /// The members editor's writes change the channel's entry as `ants channel add|remove|set` does, refused as it
