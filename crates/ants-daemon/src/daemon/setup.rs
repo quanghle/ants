@@ -1,7 +1,7 @@
 //! What [`super::serve`] sets up before serving the ant's inbox: its connection and turn, its services on the bus,
 //! its harness pool and the messages it serves.
 
-use ants_proto::UserId;
+use ants_proto::{AntIdentity, UserId};
 use anyhow::Result;
 use async_nats::jetstream;
 use futures::stream::Stream;
@@ -273,6 +273,8 @@ pub(super) struct Services {
     pub(super) ledger: std::sync::Arc<Ledger>,
     pub(super) escalator: std::sync::Arc<Escalator>,
     pub(super) identity: Option<Identity>,
+    /// The order the ant last moved to its machine on, if it did ([`AntIdentity::arrived`]).
+    pub(super) arrived: Option<ants_proto::Uuid>,
     /// Where the ant's lifecycle events go, when its provider takes them and its identity record could be read.
     pub(super) lifecycle: Option<Lifecycle>,
     pub(super) mcp: Mcp,
@@ -318,15 +320,15 @@ pub(super) async fn services(
     let attempts_kv = bus::ensure_attempts(js, config.connection.js_domain.as_ref(), &config.ant).await?;
     let ledger = ledger(&config.ant, &config.spending, &sessions_kv);
     let escalator = escalator(bus, &colony, &ledger, &redactor, assistants);
-    let (identity, identity_id) = ant_records(config, js).await;
+    let (identity, record) = ant_records(config, js).await;
     let sense = providers.sense_of(&config.provider);
     if let Some(sense) = sense {
         sense.serve(&config.ant, &config.storage.home, config.connection.creds.clone());
         sense.read_times_in(&config.ant, config.timezone.as_ref());
         sense.identify(&config.ant, identity.clone());
     }
-    let lifecycle = match &identity_id {
-        Some(id) => Lifecycle::open(providers.outbox(), &config.ant, id, &config.storage.home)
+    let lifecycle = match &record {
+        Some(record) => Lifecycle::open(providers.outbox(), &config.ant, &record.id, &config.storage.home)
             .await
             .map(|lifecycle| lifecycle.with_workdir(config.harness.workdir.clone())),
         None => None,
@@ -373,6 +375,7 @@ pub(super) async fn services(
         ledger,
         escalator,
         identity,
+        arrived: record.and_then(|record| record.arrived.last().map(|arrived| arrived.order)),
         lifecycle,
         mcp,
         mcp_sign_ins,
@@ -398,9 +401,9 @@ pub(super) async fn unsealed(config: &Config, js: &jetstream::Context, stop: &St
     }
 }
 
-/// Keep the ant's escalation chain past the colony, and return its identity record, created when absent, with its id:
+/// Keep the ant's escalation chain past the colony, and return its identity record, created when absent, and what it holds:
 /// None when it cannot be read, which the warning says.
-async fn ant_records(config: &Config, js: &jetstream::Context) -> (Option<Identity>, Option<String>) {
+async fn ant_records(config: &Config, js: &jetstream::Context) -> (Option<Identity>, Option<AntIdentity>) {
     if let Err(e) = crate::records::chains::publish(js, &config.ant, &config.policy.escalation.escalate_to).await {
         tracing::warn!(error = format!("{e:#}"), "keeping the escalation chain past the colony");
     }
@@ -409,8 +412,8 @@ async fn ant_records(config: &Config, js: &jetstream::Context) -> (Option<Identi
         Ok(identity) => identity.ensure().await,
         Err(e) => Err(anyhow::anyhow!("{e:#}")),
     };
-    let id = match ensured {
-        Ok(Some(record)) => Some(record.id),
+    let record = match ensured {
+        Ok(Some(record)) => Some(record),
         Ok(None) => {
             tracing::warn!("no identities bucket: `ants init` creates it; the ant's prompts go uncounted");
             None
@@ -420,7 +423,7 @@ async fn ant_records(config: &Config, js: &jetstream::Context) -> (Option<Identi
             None
         }
     };
-    (identity.ok(), id)
+    (identity.ok(), record)
 }
 
 /// The ant's approver of tool requests, which the permission policy asks for calls its allowlist does not cover.
@@ -636,6 +639,7 @@ pub(super) async fn harness_pool(
     config: &Config,
     launch: Launch,
     sessions: SessionStore,
+    services: &Services,
     workload: &std::sync::Arc<colony::Workload>,
 ) -> Pool {
     let (pooling, home, base) = (&config.pooling, &config.storage.home, config.worktrees.base);
@@ -647,6 +651,8 @@ pub(super) async fn harness_pool(
         .with_fallbacks(fallbacks)
         .with_checkouts(checkouts)
         .reporting_to(workload.clone())
+        .with_lifecycle(services.lifecycle.clone())
+        .arrived_on(services.arrived)
         .with_memory_pressure(pooling.memory_pressure, crate::limits::pressure::system_probe());
     let isolating = if config.worktrees.per_thread == Some(true) {
         Worktrees::find(&config.ant, &config.harness.workdir, home).await

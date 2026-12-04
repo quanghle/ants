@@ -137,7 +137,7 @@ impl Cloning<'_> {
         }
         // Before listing the ant, so its first connection finds the uplink carrying it.
         let uplink = match signed.renewal {
-            Some((leaf, machine, renewed)) => Some(renew(leaf, &machine, new, renewed).await),
+            Some((leaf, machine, renewed)) => Some(renew(leaf, &machine, new, renewed).await.unwrap_or_else(|e| e)),
             None => None,
         };
         if let Some(fields) = shared {

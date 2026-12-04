@@ -7,7 +7,7 @@ use ants_proto::{AdminOrder, UserId, is_shared_field};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value, json};
 
-use crate::admin::add::{NOT_GIVEN, entry, entry_text};
+use crate::admin::add::{check_given, entry, entry_text};
 use crate::config::{self, edit::Edit};
 use crate::profile::shared;
 
@@ -51,12 +51,7 @@ pub(super) fn plan(
     if new == src {
         bail!("a clone needs another name than {src}");
     }
-    if let Some(key) = NOT_GIVEN.iter().find(|key| settings.contains_key(**key)) {
-        bail!("the daemon sets {key} itself: an order does not give it");
-    }
-    if settings.get("name").is_some_and(|name| name.as_str() != Some(new.as_str())) {
-        bail!("the settings name another ant than {new}");
-    }
+    check_given(settings, new)?;
     let loaded = config::load(path)?;
     if loaded.ants.iter().any(|a| a.name == *new) {
         bail!("config {} lists {new} already", path.display());

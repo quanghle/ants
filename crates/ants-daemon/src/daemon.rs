@@ -289,7 +289,7 @@ async fn serve(
     let (outbox, attempts_kv) = (services.outbox.clone(), services.attempts_kv.clone());
     let waking = wake::serve(providers, &config.ant, &js, outbox, sessions.clone(), attempts_kv.clone()).await;
     let marks = delivery_marks(attempts_kv, &config.ant, &config.storage.home).await;
-    let pool = boxed(|| harness_pool(config, launch, sessions, &workload)).await.with_lifecycle(lifecycle.clone());
+    let pool = boxed(|| harness_pool(config, launch, sessions, &services, &workload)).await;
     if let Some(worktrees) = pool.shared_worktrees() {
         services.mcp.with_worktrees(worktrees);
     }

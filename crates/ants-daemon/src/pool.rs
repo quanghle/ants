@@ -20,7 +20,8 @@
 //! worktree ([`Worktrees`]). A thread whose stored session worked in the workdir stays there when threads get worktrees,
 //! as its session started while the repository had no commit or worktrees were off, until that session expires. A
 //! stored session whose directory the thread no longer works in, as with worktrees turned off or the workdir changed,
-//! is not resumed: a new one starts over from the thread's history, told where the earlier one worked.
+//! is not resumed: a new one starts over from the thread's history, told where the earlier one worked. Nor is one from
+//! before the ant moved to this machine ([`Pool::arrived_on`]).
 //!
 //! A restart ([`Pool::restart`]) stops the idle harnesses at once and each busy one once its prompts end; the thread's
 //! next prompt starts a new harness, which resumes its session.
@@ -34,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::SessionId;
 use ants_proto::provider::{EventKind, Rebuilt};
-use ants_proto::{ThreadId, UserId, session_key};
+use ants_proto::{ThreadId, UserId, Uuid, session_key};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -68,6 +69,10 @@ pub struct Stored {
     /// seeded from the thread's history ([`Rebuild::Cloned`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cloned: bool,
+    /// The order the ant had last moved to another machine on, if any ([`ants_proto::Arrived::order`]): a session from
+    /// before a later move stayed behind, so the thread's next one starts over ([`Rebuild::Arrived`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrived: Option<Uuid>,
 }
 
 /// Where the session of every thread is kept, so a stopped harness or a restarted daemon resumes it.
@@ -207,6 +212,8 @@ pub struct Pool {
     harnesses: AtomicU64,
     /// Told of the sessions lost and rebuilt, and of the threads whose session expired.
     lifecycle: Option<Lifecycle>,
+    /// The order the ant last moved to another machine on; None also while that is not known.
+    arrived: Option<Uuid>,
 }
 
 /// What a [`Pool::restart`] did.
@@ -251,6 +258,7 @@ impl Pool {
             restarts: AtomicU64::new(0),
             harnesses: AtomicU64::new(0),
             lifecycle: None,
+            arrived: None,
         }
     }
 
@@ -298,6 +306,12 @@ impl Pool {
     #[must_use]
     pub fn with_lifecycle(self, lifecycle: Option<Lifecycle>) -> Self {
         Self { lifecycle, ..self }
+    }
+
+    /// The ant last moved to another machine on the order `arrived`, if any: sessions from before start over.
+    #[must_use]
+    pub fn arrived_on(self, arrived: Option<Uuid>) -> Self {
+        Self { arrived, ..self }
     }
 
     /// Each thread works in its own git worktree ([`Worktrees`]).
@@ -428,7 +442,8 @@ impl Pool {
                 lifecycle.emit(EventKind::SessionRebuilt { reason: Rebuilt::Overflow }, Some(thread)).await;
             }
             let harness = self.launch_on(fallback)?.harness_name().to_owned();
-            let stored = Stored { session: after, harness, cwd: lease.cwd.clone(), cloned: false };
+            let (cwd, arrived) = (lease.cwd.clone(), self.arrived);
+            let stored = Stored { session: after, harness, cwd, cloned: false, arrived };
             if let Err(e) = self.store.put(thread, stored).await {
                 tracing::warn!(%thread, error = format!("{e:#}"), "storing the session of the thread");
             }
@@ -722,12 +737,18 @@ impl Pool {
         let stored = self.store.get(thread).await?;
         let moved = stored.as_ref().is_some_and(|stored| stored.harness != harness);
         let cloned = stored.as_ref().is_some_and(|stored| stored.cloned);
-        let was = stored.as_ref().map(|stored| stored.cwd.as_path());
+        let arrived = self.arrived.is_some() && stored.as_ref().is_some_and(|stored| stored.arrived != self.arrived);
+        // Where a session left on another machine worked says nothing about this one.
+        let was = stored.as_ref().filter(|_| !arrived).map(|stored| stored.cwd.as_path());
         let (cwd, left) = self.directory(thread, launch.cwd(), was).await?;
-        let resume =
-            stored.as_ref().filter(|_| !moved && !cloned && left.is_none()).map(|stored| stored.session.clone());
+        let resume = stored
+            .as_ref()
+            .filter(|_| !moved && !cloned && !arrived && left.is_none())
+            .map(|stored| stored.session.clone());
         let launch = launch.for_thread(thread).in_dir(cwd.clone());
-        let session = if moved {
+        let session = if arrived {
+            Session::start_over(&launch, Rebuild::Arrived).await?
+        } else if moved {
             Session::start_over(&launch, Rebuild::Moved).await?
         } else if cloned {
             Session::start_over(&launch, Rebuild::Cloned).await?
@@ -754,7 +775,13 @@ impl Pool {
         let created_in = stored.filter(|_| resumed).map_or_else(|| cwd.clone(), |stored| stored.cwd);
         // Stored on every start, so the key of a thread still in use does not age out. Losing it only costs the
         // thread its history after the next stop, so the prompt goes ahead.
-        let stored = Stored { session: session.id(), harness: harness.to_owned(), cwd: created_in, cloned: false };
+        let stored = Stored {
+            session: session.id(),
+            harness: harness.to_owned(),
+            cwd: created_in,
+            cloned: false,
+            arrived: self.arrived,
+        };
         if let Err(e) = self.store.put(thread, stored).await {
             tracing::warn!(%thread, error = format!("{e:#}"), "storing the session of the thread");
         }

@@ -112,7 +112,7 @@ pub(super) async fn apply(
 /// Have the leaf node `leaf` use `shrunk`, the uplink credentials of `uplink` the signer renewed without `ant` from
 /// `asked`, after checking them, or say why it did not renew them: what came of it, said in the order's outcome; empty
 /// when they did not carry the ant.
-async fn shrink(
+pub(super) async fn shrink(
     leaf: &LeafNode,
     uplink: &Uplink,
     accounts: &[String],

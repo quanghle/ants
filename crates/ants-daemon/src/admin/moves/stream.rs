@@ -164,23 +164,28 @@ async fn check_live(devices: &DirectKv, key: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use ants_proto::{AdminOp, DEVICES_BUCKET};
+pub(super) mod tests {
+    use ants_proto::{AdminOp, DEVICES_BUCKET, PERMISSIONS_VERSION};
     use ants_test_support::{NatsServer, scratch_dir};
     use serde_json::json;
 
     use super::*;
 
-    /// The host credentials of `machine`, issued by `account`, in a file of their own.
-    fn orders(account: &KeyPair, machine: &str) -> Orders {
-        let host = KeyPair::new_user();
+    /// The user JWT of `name` for the key `user`, issued by `account`.
+    pub(in crate::admin::moves) fn user_jwt(account: &KeyPair, user: &str, name: &str) -> String {
         let claims = json!({
-            "iss": account.public_key(), "sub": host.public_key(), "name": format!("host-{machine}"),
-            "nats": { "type": "user", "version": 2 },
+            "iss": account.public_key(), "sub": user, "name": name,
+            "nats": { "type": "user", "version": 2, "tags": [PERMISSIONS_VERSION.tag()] },
         });
         let part = |value: &serde_json::Value| BASE64URL_NOPAD.encode(value.to_string().as_bytes());
         let signed = format!("{}.{}", part(&json!({ "typ": "JWT", "alg": "ed25519-nkey" })), part(&claims));
-        let jwt = format!("{signed}.{}", sign(account, signed.as_bytes()).unwrap());
+        format!("{signed}.{}", sign(account, signed.as_bytes()).unwrap())
+    }
+
+    /// The host credentials of `machine`, issued by `account`, in a file of their own.
+    pub(in crate::admin::moves) fn orders(account: &KeyPair, machine: &str) -> Orders {
+        let host = KeyPair::new_user();
+        let jwt = user_jwt(account, &host.public_key(), &format!("host-{machine}"));
         let path = scratch_dir(&format!("move-stream-{machine}")).join("host.creds");
         std::fs::write(&path, creds::text(&jwt, &host.seed().unwrap())).unwrap();
         Orders {
