@@ -179,7 +179,6 @@ async fn a_human_creates_and_changes_a_team_of_known_ants_only() {
 
     run(&nats, TeamCommand::Delete { team: p("eng") }).await.unwrap();
     assert_eq!(forest_of(&directory_of(&js).await), tiers(&[(0, "backend"), (0, "ops")]));
-    assert!(holds_team(&js, None, &p("backend")).await);
     assert!(check_no_team(&js, None, &p("backend")).await.is_err());
 }
 

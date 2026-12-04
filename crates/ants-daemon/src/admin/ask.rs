@@ -101,7 +101,8 @@ pub(super) async fn ask(
                 }
             }
             () = &mut end => bail!(
-                "no answer from `ants signer` in {}s: is it running where the account key is?",
+                "no answer from `ants signer` in {}s: it is not running where the account key is, or its log says what \
+                 it waits for",
                 wait.as_secs()
             ),
         }

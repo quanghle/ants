@@ -57,6 +57,12 @@ pub fn store_refused(e: &anyhow::Error) -> bool {
     is_store_full(e.as_ref())
 }
 
+/// Whether what failed with `e` may succeed when tried again: JetStream did not answer ([`unanswered`]) or had no room
+/// ([`store_refused`]).
+pub fn passing(e: &anyhow::Error) -> bool {
+    store_refused(e) || unanswered(e)
+}
+
 /// Whether `e` is a publish refused for being larger than the server's `max_payload`: trying it again fails the same.
 pub fn too_large(e: &anyhow::Error) -> bool {
     use async_nats::jetstream::context::{PublishError, PublishErrorKind};
