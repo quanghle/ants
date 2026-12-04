@@ -1,5 +1,5 @@
 //! Tests of the daemon's wait on background commands: it fires on the harness's own turn with no wake, the turn being
-//! the ant's prompt; their end seen by the pool fires it and wakes the ant; a harness stopped while they run fails it
+//! the ant's prompt, unless the ant set the wait since that turn started; their end seen by the pool fires it and wakes the ant; a harness stopped while they run fails it
 //! and wakes the ant saying so; the end of an earlier wait's commands fires nothing, that of one replaced while armed
 //! included; the daemon's own wait never replaces one declared meanwhile; an end told by the pool before the wait is
 //! recorded is held for it, not lost or taken for another; and the dispatcher leaves such fired waits alone. A
@@ -33,10 +33,43 @@ async fn the_harness_own_turn_fires_the_wait_with_no_wake() {
     let Some(fx) = Fixture::start().await else { return };
     let (task, _, thread, _) = parked(&fx).await;
 
-    own_turn(&fx.attempts(), &thread).await;
+    own_turn(&fx.attempts(), &thread, SystemTime::now()).await;
 
     let task = fx.task(&task).await.task;
     assert_eq!((task.state, fired(&task)), (TaskState::Active, Some(WaitOutcome::Fired)));
+    assert!(fx.sent().is_empty(), "the own turn is the prompt: {:?}", fx.sent());
+}
+
+#[tokio::test]
+async fn a_turn_of_the_harness_s_own_fires_no_wait_the_ant_set_since_it_started() {
+    let Some(fx) = Fixture::start().await else { return };
+    let (task, fence, thread) = fx.started("Run the checks again", "m1").await;
+    let began = SystemTime::now();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let deadline = Utc::now() + TimeDelta::hours(1);
+    let wait = WaitSpec { kind: WaitKind::Command, on: Some("scripts/check.sh".to_owned()), deadline };
+    applied(fx.ask(&task, fence, TaskChange::WaitSet { wait }).await);
+
+    // Its event, held up, is handled only now.
+    own_turn(&fx.attempts(), &thread, began).await;
+    let now = fx.task(&task).await.task;
+    assert_eq!((now.state, fired(&now)), (TaskState::Waiting, None));
+
+    own_turn(&fx.attempts(), &thread, SystemTime::now() + Duration::from_millis(5)).await;
+    assert_eq!(fired(&fx.task(&task).await.task), Some(WaitOutcome::Fired), "a turn started since fires it");
+}
+
+#[tokio::test]
+async fn a_turn_of_the_harness_s_own_fires_the_daemon_s_wait_though_it_was_recorded_after_it_started() {
+    let Some(fx) = Fixture::start().await else { return };
+    let began = SystemTime::now();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // The daemon parked the task on the commands of the turn before as the harness started its own.
+    let (task, _, thread, _) = parked(&fx).await;
+
+    own_turn(&fx.attempts(), &thread, began).await;
+
+    assert_eq!(fired(&fx.task(&task).await.task), Some(WaitOutcome::Fired));
     assert!(fx.sent().is_empty(), "the own turn is the prompt: {:?}", fx.sent());
 }
 

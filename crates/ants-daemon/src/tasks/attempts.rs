@@ -70,16 +70,28 @@ pub enum Event {
     /// The thread's message can never be answered (a dead letter, a context window no session holds): its attempt,
     /// if any, is lost.
     Gone { thread: ThreadId },
-    /// The thread's harness started a turn of its own, as when a background command ended.
-    OwnTurn { thread: ThreadId },
-    /// A message from `from` prompts the ant on the thread: a wait on that person there is answered.
-    Prompted { thread: ThreadId, from: UserId },
+    /// The thread's harness started a turn of its own at `at`, as when a background command ended.
+    OwnTurn { thread: ThreadId, at: SystemTime },
+    /// A message from `from` prompts the ant on the thread at `at`: a wait on that person set there before is answered.
+    Prompted { thread: ThreadId, from: UserId, at: SystemTime },
     /// The background work an attempt waits on, watched under `token` (the stream sequence of its wait's record),
     /// ended as `end` says.
     Background { thread: ThreadId, token: u64, end: BackgroundEnd },
     /// With `publish = "draft-pr"`, the daemon opened or updated the pull request at `url` of the thread's branch:
     /// the task of the attempt there links it as its result.
     Published { thread: ThreadId, url: String },
+}
+
+impl Event {
+    /// The harness of `thread` starts a turn of its own now.
+    pub fn own_turn(thread: &ThreadId) -> Self {
+        Self::OwnTurn { thread: thread.clone(), at: SystemTime::now() }
+    }
+
+    /// A message from `from` prompts the ant on `thread` now.
+    pub fn prompted(thread: &ThreadId, from: &UserId) -> Self {
+        Self::Prompted { thread: thread.clone(), from: from.clone(), at: SystemTime::now() }
+    }
 }
 
 /// How a turn ended, for the attempt on its thread.
@@ -178,8 +190,8 @@ impl Attempts<'_> {
                     self.end_lost(&held).await;
                 }
             }
-            Event::OwnTurn { thread } => super::waits::own_turn(self, &thread).await,
-            Event::Prompted { thread, from } => super::waits::prompted(self, &thread, &from).await,
+            Event::OwnTurn { thread, at } => super::waits::own_turn(self, &thread, at).await,
+            Event::Prompted { thread, from, at } => super::waits::prompted(self, &thread, &from, at).await,
             Event::Background { thread, token, end } => super::waits::background_ended(self, &thread, token, end).await,
             Event::Published { thread, url } => super::waits::published(self, &thread, &url).await,
         }
@@ -386,7 +398,7 @@ fn reminded(held: &Held) -> bool {
 
 /// Whether `event` was asked for at `started` or later: its request, a version 7 UUID made on the ant's daemon, carries
 /// the time it was made by this machine's clock, to the millisecond, as `started` is read.
-fn asked_since(event: &TaskEvent, started: SystemTime) -> bool {
+pub(super) fn asked_since(event: &TaskEvent, started: SystemTime) -> bool {
     let since = started.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let made = event.request.and_then(|id| id.get_timestamp()).map(|at| {
         let (secs, nanos) = at.to_unix();

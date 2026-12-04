@@ -7,7 +7,7 @@
 //! Then the parts each relies on: the id of the wake a new wait replaces, and the deadlines' defaults.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ants_proto::{
     Assignee, Resolution, TaskChange, TaskDue, TaskId, TaskOp, TaskRequest, ThreadId, WaitKind, WaitOutcome, WaitSpec,
@@ -147,10 +147,14 @@ async fn the_person_answering_on_the_thread_fires_the_wait_as_answered_and_anoth
     park(&fx, &task, fence, wait(WaitKind::Person, Some(person().as_str()), TimeDelta::days(1))).await;
 
     let attempts = fx.attempts();
-    prompted(&attempts, &thread, &p("dev-a")).await;
-    prompted(&attempts, &ThreadId::generate(), &person()).await;
+    let now = SystemTime::now() + Duration::from_millis(5);
+    prompted(&attempts, &thread, &p("dev-a"), now).await;
+    prompted(&attempts, &ThreadId::generate(), &person(), now).await;
     assert_eq!(fired(&fx.task(&task).await), None, "neither another user nor another thread");
-    prompted(&attempts, &thread, &person()).await;
+    // A message before the question it would answer, its event held up.
+    prompted(&attempts, &thread, &person(), now - Duration::from_hours(1)).await;
+    assert_eq!(fired(&fx.task(&task).await), None, "nor a message from before the wait was set");
+    prompted(&attempts, &thread, &person(), now).await;
     let history = fx.task(&task).await;
     assert_eq!(fired(&history), Some(WaitOutcome::Answered));
     assert!(crate::tasks::waits::answered(&history.task), "no wake follows");
