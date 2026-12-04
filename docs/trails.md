@@ -471,7 +471,7 @@ A run takes the trust of the thread it started on (its origin):
 - **Trusted:** runs started by a human with `ants trail run`, and by an ant's `run_trail` on a thread a human or ant
   started. These run saved trails and inline scripts alike.
 - **Untrusted:** runs on a thread a webhook or a schedule started, or one asking a review, which relays text from
-  outside the bus, and runs an ant's `run_trail` starts on the thread of its live attempt at a
+  outside the bus, and runs an ant's `run_trail` starts on the thread of its attempt, live or ended, at a
   [task of untrusted origin](tasks.md#guards), whose text came from outside trust: such a run takes a webhook's origin
   by the task's creator (the webhook that created the task, or the ant that passed its text on), and when the attempt
   or its task cannot be read, by the ant itself, so it fails closed. The trail tools count that attempt's thread as
@@ -547,8 +547,8 @@ Ants handle tips with three MCP tools ([architecture.md](architecture.md#mcp-too
   naming them and suggesting a vote instead, unless `force` is set; and any tip once the trail has 200 live tips. Only
   a step of a trail the colony still saves leaves tips (not of an inline script, nor of a trail only the conductor's
   machine has, nor of one `ants trail rm` or `remove_trail` removed while the run went on), and only from a trusted
-  thread: not a thread a webhook or schedule started, nor a step of an untrusted run, nor the thread of an attempt at a
-  task of untrusted origin ([Trust](#trust)).
+  thread: not a thread a webhook or schedule started, nor a step of an untrusted run, nor the thread of an attempt, live
+  or ended, at a task of untrusted origin ([Trust](#trust)).
 - **`vote_tip(tip, verdict, reason?, trail?, writer?)`**: votes a live tip `helpful`, `stale` (right once, no longer)
   or `wrong`, with an optional `reason` of up to 300 characters, on the trail of the step being answered or the trail
   `trail` names. A tip is its writer's and id's: when tips of different writers share the id, `writer` names the one

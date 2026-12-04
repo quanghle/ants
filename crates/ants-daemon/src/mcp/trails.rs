@@ -73,7 +73,7 @@ struct StopTrail {
 fn description() -> String {
     format!(
         "Start a trail run conducted by this ant: a saved trail by `name`, or a `script` of its own (refused on a \
-         thread a webhook started or one an attempt at a task of untrusted origin works on, where a saved trail runs \
+         thread a webhook started or one an attempt at a task of untrusted origin works or worked on, where a saved trail runs \
          untrusted), with `args` as its JSON input and `limits` raising or lowering what it may spend \
          (`steps`, `at_once`, `turns`, `wall`). The run reports on the current thread and answers to the thread's \
          owner, who gets its end there. Returns the run id at once, or with `wait` the run's result or error (waiting \
@@ -197,7 +197,7 @@ impl Hub {
     }
 
     /// The origin of a run started from `thread`, handling `current`: the thread's ([`Hub::thread_origin`]), unless
-    /// the thread is trusted and a live attempt at a task of untrusted origin works there, whose origin it then takes
+    /// the thread is trusted and an attempt at a task of untrusted origin works or worked there, whose origin it then takes
     /// ([`Hub::untrusted_attempt`]), returned too so that a refusal can say why. The writes of the task and team tools
     /// trust a thread as it does ([`Hub::writer_trust`]).
     pub(super) async fn run_origin(

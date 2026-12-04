@@ -172,7 +172,7 @@ async fn an_unreadable_entry_reopens_a_thread_only_with_matching_metadata() {
         async |subject, payload: Vec<u8>| js.publish(subject, payload.into()).await.unwrap().await.unwrap().sequence;
     let origin = Origin { by: Starter::Human { user: alice.clone() }, channel: None };
     let origins = OriginStore::kv(DirectKv::new(&js, None, SESSIONS_BUCKET).await.unwrap(), ant.clone());
-    origins.put(&inbox.thread_id, &origin).await.unwrap();
+    origins.put(&inbox.thread_id, &origin.into()).await.unwrap();
     let prior = put(inbox.subject(), serde_json::to_vec(&inbox).unwrap()).await;
     tokio::time::sleep(Duration::from_millis(5)).await;
     let since = Utc::now();

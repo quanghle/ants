@@ -8,7 +8,7 @@ use ants_daemon::admin::restart::Restarts;
 use ants_daemon::config::edit::Edit;
 use ants_daemon::pool::{SessionStore, Stored};
 use ants_daemon::profile::identity::{self, Identity};
-use ants_daemon::provider::origins::OriginStore;
+use ants_daemon::provider::origins::{OriginStore, Settled, UntrustedTask};
 use ants_daemon::records::direct_kv::DirectKv;
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
@@ -87,7 +87,10 @@ async fn a_clone_order_copies_an_ant_under_a_new_name_and_undoes_a_failed_one() 
     let a_kv = ants_daemon::bus::ensure_sessions(&a_js, None, &dev_a).await.unwrap();
     let store = SessionStore::kv(a_kv.clone(), dev_a.clone());
     let origins = OriginStore::kv(a_kv, dev_a.clone());
-    let hooked = Origin { by: Starter::Webhook { user: p("gh-hook") }, channel: None };
+    let hooked = Settled {
+        origin: Origin { by: Starter::Webhook { user: p("gh-hook") }, channel: None },
+        untrusted_task: Some(UntrustedTask { task: "sq-1".parse().unwrap(), created_by: p("gh-hook") }),
+    };
     origins.put(&talked, &hooked).await.unwrap();
     for (thread, session, cwd) in [(&talked, "s-talk", &repo), (&worked, "s-work", &tree)] {
         let (session, cwd) = (session.to_owned().into(), cwd.clone());
@@ -186,7 +189,11 @@ async fn a_clone_order_copies_an_ant_under_a_new_name_and_undoes_a_failed_one() 
         assert_eq!((stored.session.to_string().as_str(), stored.cloned), ("s-work", true));
         assert_eq!(stored.cwd, copy, "the session works in dev-c's worktree");
         let c_origins = OriginStore::kv(c_kv, dev_c.clone());
-        assert_eq!(c_origins.get(&talked).await.unwrap(), Some(hooked), "the thread stays the webhook's");
+        assert_eq!(
+            c_origins.get(&talked).await.unwrap(),
+            Some(hooked),
+            "the thread stays the webhook's, and the task's"
+        );
         assert_eq!(c_origins.get(&worked).await.unwrap(), None);
         let record = Identity::new(&c_js, None, &dev_c).await.unwrap().of(&dev_c).await.unwrap().unwrap();
         let from = record.cloned_from.as_ref().expect("where dev-c came from");

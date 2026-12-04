@@ -265,7 +265,7 @@ async fn a_thread_keeps_its_stored_origin_across_a_restart() {
     let thread = hook.thread_id.clone();
     mcp.settle_origin(&hook, None).await.unwrap();
     let stored = store.get(&thread).await.unwrap().expect("stored once settled");
-    assert_eq!(stored.by, Starter::Webhook { user: user("hook") });
+    assert_eq!(stored.origin.by, Starter::Webhook { user: user("hook") });
     drop(mcp);
 
     let (mcp, _sent) = start(&home).await;
@@ -273,7 +273,7 @@ async fn a_thread_keeps_its_stored_origin_across_a_restart() {
     mcp.with_callers(Callers::known(user("dev-a"), "m1", "id-1"));
     drop(mcp.servers()(&crate::harness::McpSession::test(&thread, Path::new("/"), true)));
     let context = mcp.call_context(&thread).await.unwrap();
-    assert_eq!(context.origin, stored, "a call before the thread's next message");
+    assert_eq!(context.origin, stored.origin, "a call before the thread's next message");
     assert!(!context.trusted());
 
     drop(mcp);
@@ -282,7 +282,7 @@ async fn a_thread_keeps_its_stored_origin_across_a_restart() {
     let mut human = Envelope::new(ants_test_support::human(), user("dev-a"), "look");
     human.thread_id = thread.clone();
     mcp.settle_origin(&human, None).await.unwrap();
-    assert_eq!(mcp.origin(&thread), Some(stored.clone()), "a human's message keeps it untrusted");
+    assert_eq!(mcp.origin(&thread), Some(stored.origin.clone()), "a human's message keeps it untrusted");
     assert_eq!(store.get(&thread).await.unwrap(), Some(stored));
 
     hook.thread_id = from_human().thread_id;
@@ -291,7 +291,7 @@ async fn a_thread_keeps_its_stored_origin_across_a_restart() {
     mcp.settle_origin(&human, None).await.unwrap();
     mcp.settle_origin(&hook, None).await.unwrap();
     let downgraded = store.get(&hook.thread_id).await.unwrap().unwrap();
-    assert_eq!(downgraded.by, Starter::Webhook { user: user("hook") }, "stored again once downgraded");
+    assert_eq!(downgraded.origin.by, Starter::Webhook { user: user("hook") }, "stored again once downgraded");
 }
 
 #[tokio::test]

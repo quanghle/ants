@@ -13,7 +13,6 @@ use std::path::Path;
 
 #[cfg(doc)]
 use ants_proto::AdminOp;
-use ants_proto::provider::Origin;
 use ants_proto::{AntIdentity, ChannelId, Envelope, ThreadId, UserId, inbox_consumer, sent_reader, subject};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::{self, consumer::DeliverPolicy};
@@ -23,7 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::harness::Launch;
 use crate::pool::{SessionStore, Stored};
 use crate::profile::identity::Identity;
-use crate::provider::origins::OriginStore;
+use crate::provider::origins::{OriginStore, Settled};
 use crate::stream::reading::{self, Reading};
 
 /// A snapshot asked of the daemon serving the ant to clone.
@@ -43,7 +42,7 @@ pub struct Snapshot {
     pub launch: Option<Launch>,
     pub threads: Vec<ThreadCopy>,
     /// Where each of the ant's threads came from, as its daemon settled it, for the clone to carry on with.
-    pub origins: Vec<(ThreadId, Origin)>,
+    pub origins: Vec<(ThreadId, Settled)>,
 }
 
 /// A thread the ant has a session of.
