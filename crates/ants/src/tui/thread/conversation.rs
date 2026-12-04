@@ -7,13 +7,13 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use ants_client::entry::{Entry, Kind};
+use ants_client::trails::Step;
 use ants_proto::{NoticeKind, StepStage, UserId, Uuid, call_status, tool_kind};
 use chrono::{DateTime, Local, TimeDelta, Utc};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use crate::tui::model::Data;
-use crate::tui::steps::Step;
 use crate::tui::timeline::{Call, End, Tools};
 use crate::tui::{attach, images, markdown, react, style};
 

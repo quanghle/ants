@@ -21,7 +21,7 @@ use super::reads::{Levels, Mark};
 use super::work::{Facts, Filter};
 use super::{
     ant, board, cards, catchup, channel, credentials, dm, faces, fold, held, home, images, nav, people, search,
-    settings, steps, team, thread, timeline, tree, work,
+    settings, team, thread, timeline, tree, work,
 };
 use crate::live::State;
 
@@ -178,8 +178,8 @@ pub struct Data {
     pub reactions: Reactions,
     /// The tool calls of the threads, heard live or read from their timelines.
     pub calls: timeline::Threads,
-    /// The steps of the trail runs reporting on the threads, heard live or read from the runs' records.
-    pub steps: steps::Steps,
+    /// The trail runs reporting on the threads, with their steps, heard live or read from the runs' records.
+    pub trails: ants_client::trails::Trails,
     /// The tool requests settled while the UI runs.
     pub settled: approvals::Settled,
     /// Who of the other humans is online, and the messages with each.
@@ -437,7 +437,7 @@ impl Model {
             boards: None,
             reactions: Reactions::new(),
             calls: timeline::Threads::default(),
-            steps: steps::Steps::default(),
+            trails: ants_client::trails::Trails::default(),
             settled: approvals::Settled::default(),
             people: people::People::default(),
             delegations: tree::Delegations::default(),

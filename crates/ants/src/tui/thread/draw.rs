@@ -71,7 +71,7 @@ impl Page {
         };
         let calls = data.calls.get(thread).map_or(&[][..], |c| c.calls());
         let ends = data.calls.get(thread).map_or(&[][..], |c| c.ends());
-        let timed = Timed { calls, ends, steps: data.steps.of(thread) };
+        let timed = Timed { calls, ends, steps: data.trails.steps(thread) };
         let rows = rows(&self.history.entries, timed, ui.tools, busy, |u| data.is_human(u));
         let held = self.held();
         let (picks, range) = self.lay(&mut lines, &shown, &rows);
