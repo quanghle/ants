@@ -208,8 +208,8 @@ pub fn take(out: &Path, old: Option<&str>, new: &str, apply: impl FnOnce(Action)
 /// Have the leaf node of the configuration at `path`, as [`write()`] writes it, connect its uplink again, to send the
 /// uplink credentials just renewed in their file. nats-server reads that file at each connect, but a reload keeps the
 /// connection of an unchanged remote, and a restart would cut every local connection too. So the remote's credentials
-/// path switches between two spellings of the same file, with and without `./` (`.\` on Windows) before its name: a remote being its
-/// URLs, account and credentials path, the reload drops it and adds it again, which reconnects the uplink alone.
+/// path takes another spelling of the same file ([`respell`]): a remote being its URLs, account and credentials path, the
+/// reload drops it and adds it again, which reconnects the uplink alone.
 /// `apply` reloads the leaf node's service ([`crate::service::Services::apply`]);
 /// returns what came of it, or how to do it by hand.
 pub fn reconnect_uplink(path: &Path, apply: impl FnOnce(Action) -> Outcome) -> Result<String> {
@@ -228,7 +228,8 @@ pub fn reconnect_uplink(path: &Path, apply: impl FnOnce(Action) -> Outcome) -> R
             new.push_str(line);
         }
     }
-    fs::write(path, new).with_context(|| format!("writing {}", path.display()))?;
+    // At once, as nats-server may be reading it for an earlier reload.
+    ants_daemon::config::write(path, &new)?;
     Ok(match apply(Action::Reload) {
         Outcome::Done(command) => {
             format!("the leaf node reloaded to connect its uplink again with the renewed credentials ({command})")
@@ -259,22 +260,28 @@ pub fn use_renewed_uplink(path: &Path, apply: impl FnOnce(Action) -> Outcome) ->
     })
 }
 
-/// The other spelling of the file `path`: with `./` before its name (`.\` after a Windows directory), or without.
+/// How many spellings [`respell`] goes through: nats-server takes the path for unchanged only when it comes around
+/// between two of its reads of the configuration.
+const SPELLINGS: usize = 8;
+
+/// The next spelling of the file `path`: with one more `./` before its name (`.\` after a Windows directory), or with
+/// none after the last.
 fn respell(path: &str) -> String {
     respell_at(path, std::path::is_separator)
 }
 
 /// [`respell`], with the separators of paths of the platform whose separators `is_separator` tells.
 fn respell_at(path: &str, is_separator: impl Fn(char) -> bool) -> String {
-    let Some(at) = path.rfind(&is_separator) else { return format!("./{path}") };
-    let (dir, separator, name) = (&path[..at], &path[at..=at], &path[at + 1..]);
-    if dir == "." {
-        return name.to_owned();
+    let (mut dir, name) = path.split_at(path.rfind(&is_separator).map_or(0, |at| at + 1));
+    let separator = dir.chars().next_back().unwrap_or('/');
+    let mut dots = 0;
+    while let Some(parent) = dir.strip_suffix(&is_separator).and_then(|dir| dir.strip_suffix('.'))
+        && (parent.is_empty() || parent.ends_with(&is_separator))
+    {
+        dir = parent;
+        dots += 1;
     }
-    match dir.strip_suffix('.').filter(|dir| dir.ends_with(&is_separator)) {
-        Some(dir) => format!("{dir}{name}"),
-        None => format!("{dir}{separator}.{separator}{name}"),
-    }
+    format!("{dir}{}{name}", format!(".{separator}").repeat((dots + 1) % SPELLINGS))
 }
 
 /// The configuration of `leaf`, for a file in `dir`.

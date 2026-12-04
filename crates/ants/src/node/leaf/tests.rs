@@ -376,16 +376,16 @@ async fn renewed_uplink_credentials_reconnect_the_uplink_alone_on_reload() {
     assert!(reaches_hub_stream(&a_js, &dev_a, true).await, "dev-a lost the hub stream");
     assert!(closed.try_recv().is_err(), "a local connection was closed");
 
+    // Renewed again, without dev-b, and reconnected twice before nats-server reads the configuration.
+    auth::write_creds(&leaf_creds, &jwt, &key).unwrap();
     reconnect_uplink(&conf, |_| Outcome::NotRunning).unwrap();
-    assert_eq!(fs::read_to_string(&conf).unwrap(), before, "two respellings give the path back");
-
     let said = use_renewed_uplink(&conf, |action| {
         assert_eq!(action, Action::Reload);
         assert!(hup());
         Outcome::Done("kill -HUP".to_owned())
     });
     assert!(said.contains("reloaded to connect its uplink again"), "{said}");
-    assert_ne!(fs::read_to_string(&conf).unwrap(), before, "the path respelled");
+    assert!(reaches_hub_stream(&b_js, &dev_b, false).await, "the uplink stays on its earlier credentials");
     assert!(reaches_hub_stream(&a_js, &dev_a, true).await, "dev-a lost the hub stream");
     assert!(closed.try_recv().is_err(), "a local connection was closed");
 }
@@ -423,19 +423,24 @@ fn renewed_uplink_credentials_take_a_reload() {
 
 #[test]
 fn a_respelled_path_names_the_same_file() {
-    assert_eq!(respell("/home/me/.config/ants/leaf-m1.creds"), "/home/me/.config/ants/./leaf-m1.creds");
-    assert_eq!(respell("/home/me/.config/ants/./leaf-m1.creds"), "/home/me/.config/ants/leaf-m1.creds");
-    assert_eq!(respell("leaf-m1.creds"), "./leaf-m1.creds");
-    assert_eq!(respell("./leaf-m1.creds"), "leaf-m1.creds");
-    assert_eq!(respell("/leaf-m1.creds"), "/./leaf-m1.creds");
-    assert_eq!(respell("/./leaf-m1.creds"), "/leaf-m1.creds");
-
-    let windows = |path| respell_at(path, |c| c == '\\' || c == '/');
-    assert_eq!(windows(r"C:\Users\me\.config\ants\leaf-m1.creds"), r"C:\Users\me\.config\ants\.\leaf-m1.creds");
-    assert_eq!(windows(r"C:\Users\me\.config\ants\.\leaf-m1.creds"), r"C:\Users\me\.config\ants\leaf-m1.creds");
-    assert_eq!(windows(r"C:\leaf-m1.creds"), r"C:\.\leaf-m1.creds");
-    assert_eq!(windows(r"C:\.\leaf-m1.creds"), r"C:\leaf-m1.creds");
-    assert_eq!(windows("C:/Users/me/leaf-m1.creds"), "C:/Users/me/./leaf-m1.creds");
+    let windows = |path: &str| respell_at(path, |c| c == '\\' || c == '/');
+    for (path, once, twice) in [
+        ("/home/me/leaf-m1.creds", "/home/me/./leaf-m1.creds", "/home/me/././leaf-m1.creds"),
+        ("leaf-m1.creds", "./leaf-m1.creds", "././leaf-m1.creds"),
+        ("/leaf-m1.creds", "/./leaf-m1.creds", "/././leaf-m1.creds"),
+        ("/home/me./leaf-m1.creds", "/home/me././leaf-m1.creds", "/home/me./././leaf-m1.creds"),
+    ] {
+        assert_eq!((respell(path).as_str(), respell(once).as_str()), (once, twice));
+        let around = (0..SPELLINGS).fold(path.to_owned(), |path, _| respell(&path));
+        assert_eq!(around, path, "it grows no further");
+    }
+    for (path, once, twice) in [
+        (r"C:\Users\me\leaf-m1.creds", r"C:\Users\me\.\leaf-m1.creds", r"C:\Users\me\.\.\leaf-m1.creds"),
+        (r"C:\leaf-m1.creds", r"C:\.\leaf-m1.creds", r"C:\.\.\leaf-m1.creds"),
+        ("C:/Users/me/leaf-m1.creds", "C:/Users/me/./leaf-m1.creds", "C:/Users/me/././leaf-m1.creds"),
+    ] {
+        assert_eq!((windows(path).as_str(), windows(once).as_str()), (once, twice));
+    }
 }
 
 /// A connection with `creds` to `url` that reports when the server closes it.
