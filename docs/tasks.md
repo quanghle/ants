@@ -203,7 +203,7 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 | Kind | `on` | Default deadline | Fires |
 |---|---|---|---|
 | `task` | a task's id | 3 d | as the task closes, done or failed; `cannot_fire` for a task the log lacks or the waiting task itself |
-| `pull_request` | a GitHub (`…/pull/N`) or Forgejo (`…/pulls/N`) URL; none for the task's own | 3 d | as what blocks it changes, and as it merges or closes, through the saved trail `pr-blocked` ([ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md)) every 5 min (30 min once unchanged ten times) |
+| `pull_request` | a GitHub (`…/pull/N`) or Forgejo (`…/pulls/N`) URL; none for the task's own | 3 d | as what blocks it changes, and as it merges or closes; at its first check when the pull request is ready to merge or blocked by something the ant acts on that no wake of the attempt told yet; through the saved trail `pr-blocked` ([ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md)) every 5 min (30 min once unchanged ten times) |
 | `ci_run` | a CI run's URL: GitHub Actions (`https://github.com/OWNER/REPO/actions/runs/ID`) or Forgejo Actions (`https://HOST/OWNER/REPO/actions/runs/N`) with the shipped trail | 2 h | as the run ends, with its conclusion, through the saved trail `ci-run` ([below](#ci-runs-through-the-trail-ci-run)) every 5 min (30 min once found running ten times); `cannot_fire` for a reference the trail cannot read, or with no `ci-run` saved |
 | `command` | a command's name, part of its command line, to wait on those of the turn's background commands it names (all with no `on`, and on Windows, which tells no command lines, when none matches); set by the daemon at a turn's end, each command with its pid | `prompt_timeout`, else 24 h, at most a day | as the commands exit, with their exit status where the harness reports it (`claude`, `codex`); `cannot_fire` at once when none it names is seen running as the turn ends, the wake saying so rather than that they ended, and when their harness stops first |
 | `person` | an ant's or human's name | 1 d | `answered` as the person writes on the thread; `fired` as a task assigned to the person among the task's blockers or children closes |
@@ -387,8 +387,10 @@ one running.
 - A person's answer is heard only as a message on the attempt's thread; whether the person waited on exists is not
   checked, so only the deadline ends a wait on a misspelt name.
 - What the daemon keeps of waits (baselines of pull requests, the next checks, the firings asked) and the lead's last
-  digest are in memory: after a restart each wait is checked again at once, a pull request's first check is a new
-  baseline, and the digest's items are told once more.
+  digest are in memory: after a restart each wait is checked again at once, as for the first time, and the digest's
+  items are told once more.
+- A pull request's check failing again by the same name, after a fix and before the next wait's first check, reads as
+  the failure told already: the wait fires only as that changes.
 - A lead's tools cannot close, defer or reopen a task it does not hold: a human does, with `ants task`. A lead takes a
   task out of triage or out of `stalled` by assigning it.
 - A lost session restarts the task on the same thread, its session rebuilt there; no new thread is started for it.

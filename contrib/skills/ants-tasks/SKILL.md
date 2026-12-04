@@ -77,7 +77,7 @@ on this thread says how the wait ended, and the turn it starts ends with a decla
 
 | Waiting on | `task_wait` |
 |---|---|
-| The pull request this task produced | `{"kind": "pull_request", "on": "https://…/pull/7", "result": true}`: wakes as what blocks it changes (checks, reviews, conflicts), and closes the task as done once merged, with no turn. Work left after the merge? Say "after the merge" in the acceptance |
+| The pull request this task produced | `{"kind": "pull_request", "on": "https://…/pull/7", "result": true}`: wakes as what blocks it changes (checks, reviews, conflicts), at once when it is ready to merge or blocked by something no wake told yet, and closes the task as done once merged, with no turn. Work left after the merge? Say "after the merge" in the acceptance |
 | A CI run | `{"kind": "ci_run", "on": "<the run's URL>"}`: GitHub (`https://github.com/OWNER/REPO/actions/runs/ID`) or Forgejo Actions (`https://HOST/OWNER/REPO/actions/runs/N`); wakes as the run ends, the wake naming its conclusion. Checked by the colony's saved trail `ci-run` ([ants-pr-watch](../ants-pr-watch/SKILL.md#a-ci-run-the-trail-ci-run)): a wake saying it cannot fire because none is saved, or the reference is unknown, means asking a human to save or extend it, not polling |
 | Another task | `{"kind": "task", "on": "sq-2ab"}`: wakes as it closes |
 | A person's answer | send the question as a message on this thread, then `{"kind": "person", "on": "alice"}`: the answer is the next prompt |
@@ -95,7 +95,8 @@ Woken on a parked task by something else (a message, a reminder)? `task_wait` ag
 no more; with no declaration, the task stays parked on it.
 
 On a pull request wake, act on what it lists: fix failing checks and push, answer each change requested, rebase on a
-moved base, then wait again on the same pull request. A merge closes the task by itself.
+moved base, then wait again on the same pull request. A merge closes the task by itself. A pull request ready to
+merge that another merges needs only another wait: the next wake comes as something changes.
 
 ## Reviews and rulings
 
