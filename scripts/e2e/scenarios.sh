@@ -6,7 +6,7 @@ registry=
 scenario() { registry="$registry$1 $2 $3"$'\n'; }
 # Scenarios that change what the others rely on (a node, an uplink, an ant's settings or pause, the chat's last
 # thread), run one at a time after the rest; the others share the fixture and run side by side with `run -j N`.
-alone=" B2 B3 B4 B5 R1 R2 R3 R4 R5 R6 H1 H2 H3 O1 O2 O3 O6 O7 S4 T4 U4 U5 U7 U8 X1 X4 X6 X7 K1 E2 E3 E6 G1 G2 G3 G4 G5 G6 W1 W2 W3 W4 W5 W6 "
+alone=" B2 B3 B4 B5 R1 R2 R3 R4 R5 R6 H1 H2 H3 O1 O2 O3 O6 O7 O8 S4 T4 U4 U5 U7 U8 X1 X4 X6 X7 K1 E2 E3 E6 G1 G2 G3 G4 G5 G6 W1 W2 W3 W4 W5 W6 "
 is_alone() { case "$alone" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 # --- Helpers on the Mac, as the doc's Conventions give them -----------------------------------------------------------
@@ -1639,6 +1639,73 @@ O7() {
     fi
     sleep 5
     ! is_paused leaf-ant || fail "leaf-ant was paused"
+}
+
+# move_step ANT SIDE: the step the ant's move is at on its `source` or `target`, as `ants ant moves` lists it.
+move_step() { alice ant moves --json | jq --raw-output --arg ant "$1" --arg side "$2" 'select(.ant == $ant) | .[$side].step // empty'; }
+
+scenario O8 P1 "An ant moves between two machines that each run a leaf node, and back"
+O8() {
+    local t ant m=join-o8 out th th2 busy dir moving refused
+    t=$(tok)
+    ant=mover-$t
+    dir=$(mktemp -d)
+    join_down "$m"
+    trap "rm -rf $dir; uplink leaf up; alice ant retire $ant --wait 6m >/dev/null 2>&1 || true; join_down $m seat-$t; leaf sh -c 'rm -rf /demo/home/.ants/agents/$ant*'" EXIT
+    # The uplink names an ant that never comes: `ants auth leaf` issues none without a member.
+    join_node "$m" "seat-$t"
+    hub ants --creds "$auth/alice.creds" leaf outbox "$m" --ant "seat-$t" --js-domain hub
+    hub ants auth host "$m" --js-domain hub >/dev/null
+    copy_creds "$m" "host-$m.creds"
+    on "$m" sh -c "mv $auth/host-$m.creds $auth/host.creds
+        printf '\n[nats_server]\nconfig = \"~/.config/ants/leaf.conf\"\n' >>/demo/home/.ants/config.toml
+        kill \$(pidof nats-server); while pidof nats-server; do sleep 0.2; done" >/dev/null
+    detached "$m" daemon "ants daemon --upgrade-check 0"
+    eventually 60 listens "$m"
+
+    alice ant add "$ant" --on leaf --capability temp --model claude-haiku-4-5 --wait 2m | has "added on leaf"
+    eventually 60 is_live "$ant"
+    th=$(alice ask --wait --timeout 3m "@$ant" "The code word of this thread is WORD-$t. Reply with exactly KEPT-$t." | tee "$dir/first" | thread)
+    has "KEPT-$t" <"$dir/first"
+    # Enough to still be on its way when the uplink drops.
+    leaf sh -c "head -c 300000000 /dev/urandom >/demo/home/.ants/agents/$ant/bulk"
+
+    note "a busy ant is refused"
+    busy=$(alice ask @leaf-ant "$e2e Run the shell command '$(slow 170)' in the foreground, then reply with exactly BUSY-$t." | thread)
+    sleep 10
+    alice ant move leaf-ant --to "$m" >"$dir/refused" 2>&1 &
+    refused=$!
+
+    note "the move, the leaf's uplink dropping during the transfer"
+    alice ant move "$ant" --to "$m" >"$dir/moved" 2>&1 &
+    moving=$!
+    fetching() { [ "$(move_step "$ant" target)" = fetching ]; }
+    eventually 120 fetching
+    uplink leaf down
+    th2=$(alice ask "@$ant" "Reply with exactly AWAY-$t." | thread)
+    sleep 20
+    uplink leaf up
+    wait "$moving" || { cat "$dir/moved"; fail "the move failed"; }
+    cat "$dir/moved"
+    has "$ant moved from leaf to $m" <"$dir/moved"
+    eventually 60 is_live "$ant"
+    [ "$(colony_field "$ant" .machine)" = "$m" ] || fail "$ant is not on machine $m"
+    eventually 180 replied "$th2" "AWAY-$t"
+    alice ask --wait --timeout 3m --thread "$th" "@$ant" "Reply with the code word of this thread." | has "WORD-$t"
+    leaf sh -c "ls -d /demo/home/.ants/agents/$ant.moved-*" || fail "the old home is gone"
+
+    if wait "$refused"; then cat "$dir/refused"; fail "a busy ant moved"; fi
+    cat "$dir/refused"
+    has "leaf-ant did not go idle within 2m" <"$dir/refused"
+    eventually 180 replied "$busy" "BUSY-$t"
+
+    note "back"
+    out=$(alice ant move "$ant" --to leaf 2>&1) || { printf '%s\n' "$out"; fail "the move back failed"; }
+    printf '%s\n' "$out"
+    eventually 60 is_live "$ant"
+    [ "$(colony_field "$ant" .machine)" = leaf ] || fail "$ant is not back on the leaf"
+    alice ask --wait --timeout 3m --thread "$th" "@$ant" "Reply with the code word of this thread again." | has "WORD-$t"
+    [ "$(ant_texts "$th2" | count "AWAY-$t")" -eq 1 ] || fail "AWAY-$t answered more than once"
 }
 
 # --- G. Teams -------------------------------------------------------------------------------------------------------

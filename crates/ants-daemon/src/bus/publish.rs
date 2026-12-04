@@ -2,14 +2,14 @@
 
 use std::time::Duration;
 
-use ants_proto::{COLONY_BUCKET, Envelope, FILES_STREAM, PRESENCE_BUCKET, STREAM, UserId, subject};
+use ants_proto::{COLONY_BUCKET, Envelope, FILES_STREAM, PRESENCE_BUCKET, STREAM, subject};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
 use async_nats::jetstream::context::PublishErrorKind;
 
 use crate::sync::MutexExt as _;
 
-use super::connect::reach_jetstream;
+use super::connect::reach_through;
 
 /// Where [`store`] put a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,16 +125,24 @@ pub async fn store_acked<T: serde::Serialize>(
 /// After a publish found no stream capturing its subject: whether the hub's JetStream answers all the same, so the hub
 /// is in reach and its `ANTS` stream is missing, as when no `ants init` with a human's credentials has run yet, or a
 /// leaf node's uplink does not carry the subject to it. Out of
-/// the hub's reach (a leaf node's uplink is down), false. It asks for the info of the connection's own inbox consumer,
-/// as [`reach_jetstream`] does, which every user's credentials allow; the user is the one the connection's reply
-/// inboxes are named after ([`inbox_prefix`](ants_proto::inbox_prefix)).
+/// the hub's reach (a leaf node's uplink is down), false. It asks for the info of the connection's own consumer
+/// (`own_consumer`), as [`super::reach_jetstream`] does.
 pub async fn uncaptured(js: &jetstream::Context) -> bool {
-    let inbox = js.client().new_inbox();
-    let Some(user) = inbox.strip_prefix("_INBOX.").and_then(|rest| rest.split('.').next()?.parse::<UserId>().ok())
-    else {
-        return false;
-    };
-    matches!(tokio::time::timeout(PROBE_TIMEOUT, reach_jetstream(js, &user)).await, Ok(Ok(())))
+    let Some(consumer) = own_consumer(&js.client().new_inbox()) else { return false };
+    matches!(tokio::time::timeout(PROBE_TIMEOUT, reach_through(js, consumer)).await, Ok(Ok(())))
+}
+
+/// The consumer of the `ANTS` stream whose info the credentials of a connection with the reply `inbox` allow: that of
+/// the inbox of the user the inbox is named after ([`inbox_prefix`](ants_proto::inbox_prefix)), or of the orders to the
+/// machine ([`host_inbox_prefix`](ants_proto::host_inbox_prefix)).
+pub(super) fn own_consumer(inbox: &str) -> Option<String> {
+    let (prefix, rest) = inbox.split_once('.')?;
+    let name = rest.split('.').next()?;
+    match prefix {
+        "_INBOX" => name.parse().ok().map(|user| ants_proto::inbox_consumer(&user)),
+        "_INBOX_HOST" => name.parse().ok().map(|machine| ants_proto::admin_consumer(&machine)),
+        _ => None,
+    }
 }
 
 /// How long [`uncaptured`] waits for JetStream: a leaf node whose uplink is down answers at once with no responders.

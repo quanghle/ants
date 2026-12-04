@@ -179,7 +179,7 @@ the default; `list` shows the class. They add ants of their own and run side by 
 about 35 minutes, not one per scenario.
 
 `run -j N` (or `ANTS_E2E_JOBS`) runs the preflight first, then the scenarios that only read the fixture N at a time,
-each on threads of its own, then one by one those that change what the others rely on: B2–B5, R1–R6, H1–H3, O1–O3, O6, O7,
+each on threads of its own, then one by one those that change what the others rely on: B2–B5, R1–R6, H1–H3, O1–O3, O6–O8,
 S4, T4, U4, U5, U7, U8, X1, X4, X6, X7, K1, E2, E3, E6, G1–G6 and W1–W6 (a node, an uplink, an ant's settings, pause or team, a board, the client's leaf credentials, all
 of an ant's harnesses). The fixture's
 ants take 3 harnesses each (`gate-ant` 2), so a few scenarios can prompt one ant at once. Running several at once
@@ -1070,6 +1070,37 @@ bob ant pause leaf-ant; alice colony
 **Expect** the command fails naming the missing admin role, or its order is recorded `refused`; `leaf-ant` is not
 paused.
 
+### O8 · An ant moves between two machines that each run a leaf node, and back (P1, 6 prompts)
+
+[Scratch node](#fixture) `join-o8` joins as in B2, without an ant: its uplink names `seat-$t`, which never comes, it
+holds host credentials (`ants auth host join-o8`), and its daemon runs the leaf node (`[nats_server]`).
+
+```sh
+alice ant add mover-$t --on leaf --capability temp --model claude-haiku-4-5 --wait 2m
+TH=$(alice ask --wait @mover-$t "The code word of this thread is WORD-$t. Reply with exactly KEPT-$t." | thread)
+leaf sh -c 'head -c 300000000 /dev/urandom >~/.ants/agents/mover-$t/bulk'     # a transfer taking a while
+alice ask @leaf-ant "Run the shell command 'sleep 170', then reply with exactly BUSY-$t."
+alice ant move leaf-ant --to join-o8 &                                        # refused after 2 minutes
+alice ant move mover-$t --to join-o8 &
+# once `alice ant moves` shows join-o8 fetching:
+uplink leaf down; alice ask @mover-$t "Reply with exactly AWAY-$t."; sleep 20; uplink leaf up
+alice ask --wait --thread $TH @mover-$t "Reply with the code word of this thread."
+alice ant move mover-$t --to leaf
+alice ask --wait --thread $TH @mover-$t "Reply with the code word of this thread again."
+```
+
+**Expect**
+- The transfer goes on once the uplink is back; `mover-$t` is then `live` on `join-o8`, answers the message sent while
+  it moved, once, and knows `WORD-$t` from the thread's history. Its old home stays on the leaf as
+  `mover-$t.moved-ORDER`.
+- `leaf-ant` stays: its move is refused as `did not go idle within 2m`, and it replies `BUSY-$t`.
+- Back on the leaf, `mover-$t` still knows `WORD-$t`.
+
+Teams, channels, memories, worktrees and tasks of a moved ant are checked, with stub harnesses, by the test
+`an_ant_moves_between_leaf_machines_and_back` (`crates/ants/tests/e2e/moves/leaf.rs`).
+
+**Undo:** retire `mover-$t`, remove its homes on the leaf, and undo `join-o8` as in B2.
+
 ## G. Teams
 
 Each scenario builds two teams of its own and deletes them at its end, also when it fails: `eng-$t`, led by
@@ -1775,7 +1806,7 @@ alice thread search --to ghost-$t --since 2h
 | Steering, queueing, cancelling, withdrawing | S1, S2, S3, S4, U5 |
 | Tool approvals, notes, allow rules, expiry, allow-always | T1, T2, T3, T4, T5, U3 |
 | Escalations to the owner and up `escalate_to` chains, chain approvals, turn budgets, `handoff` | E1–E6 |
-| Admin orders (pause, set, restart, memories, MCP, add, retire), admin role | O1–O7, U7 |
+| Admin orders (pause, set, restart, memories, MCP, add, retire, move), admin role | O1–O8, U7 |
 | Teams: messages to a team, leads set, cleared and taken from above, a retired lead, names kept apart, channel mentions, escalations up the leads | G1–G6 |
 | Tasks on boards: starts with no message, the turn-end rule and stalls, waits on background commands, lost attempts resumed, pool pulls, held ants | W1–W6 |
 | Daemon restart, crash redelivery, at-least-once without duplicates | R1, R2, R6 |

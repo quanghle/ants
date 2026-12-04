@@ -199,7 +199,7 @@ async fn carry(
             let open = moves.iter().filter(|m| !m.step.ended() || source::telling(m).is_some());
             open.map(|m| ((m.order.id, m.step.ended()), m.clone())).collect::<HashMap<_, _>>()
         });
-        let read = open.await;
+        let read = carrying(open, &mut moving, |of| drop(carried.remove(&of))).await;
         let failed = read.is_err();
         match read {
             Ok(open) => {
@@ -230,6 +230,21 @@ async fn carry(
             () = orders.moves.0.changed.notified() => {}
             Some(of) = moving.next() => { carried.remove(&of); }
             () = tokio::time::sleep(delay), if failed => delay = (delay * 2).min(RETRY_MAX),
+        }
+    }
+}
+
+/// What `read` gives, the futures of `moving` going on meanwhile, each `done` with: one of them may hold what it reads.
+async fn carrying<T, F: Future>(
+    read: impl Future<Output = T>,
+    moving: &mut FuturesUnordered<F>,
+    mut done: impl FnMut(F::Output),
+) -> T {
+    let mut read = std::pin::pin!(read);
+    loop {
+        tokio::select! {
+            read = &mut read => return read,
+            Some(of) = moving.next() => done(of),
         }
     }
 }
@@ -346,5 +361,25 @@ impl Moving<'_> {
     ) -> Result<()> {
         settle(self.machines, self.orders, &record.order, reason.clone(), report).await?;
         self.advance(step, |record| record.error = reason).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_moves_are_read_while_one_of_them_changes_them() {
+        let kept = Kept::default();
+        let change = async {
+            let _moves = kept.0.moves.lock().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            "changed"
+        };
+        let mut moving = FuturesUnordered::from_iter([change]);
+        assert!(moving.next().now_or_never().is_none(), "under way, the moves held");
+        let mut done = Vec::new();
+        let read = carrying(kept.0.moves.lock(), &mut moving, |of| done.push(of));
+        assert!(tokio::time::timeout(Duration::from_mins(1), read).await.is_ok());
     }
 }

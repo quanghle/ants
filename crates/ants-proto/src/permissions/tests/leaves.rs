@@ -81,6 +81,9 @@ fn leaf_permissions_cover_each_user_once() {
             "$JS.ACK.*.*.ANTS.admin-m1.>",
             // Asking for any renewal on the machine.
             "ants.renew.*",
+            // Already allowed by the acks and the flow control of its consumers.
+            "$JS.ACK._._.ANTS.inbox-dev-a.>",
+            "$JS.FC._._.KV_ants_colony.>",
         ]
     );
     let mut extra: Vec<_> = only_a.subscribe.iter().filter(|s| !own.subscribe.contains(s)).collect();

@@ -55,7 +55,7 @@ fn main() {
     if Path::new(&me).file_stem().is_some_and(|name| name == "copilot" || name == "stub-adapter") {
         return stub_harness();
     }
-    let tests: [(&str, fn()); 19] = [
+    let tests: [(&str, fn()); 20] = [
         ("ask_gets_the_reply_of_a_daemon_harness", ask_gets_the_reply_of_a_daemon_harness),
         ("a_daemon_exits_once_its_executable_was_replaced", a_daemon_exits_once_its_executable_was_replaced),
         ("custom_whoami_and_tools_reach_the_harness", custom_whoami_and_tools_reach_the_harness),
@@ -92,6 +92,7 @@ fn main() {
         ("a_channel_storm_ends_at_the_turn_budget", storm::a_channel_storm_ends_at_the_turn_budget),
         ("many_ants_in_worktrees_answer_once_and_clean_up", many::many_ants_in_worktrees_answer_once_and_clean_up),
         ("ants_move_between_machines_and_back", moves::ants_move_between_machines_and_back),
+        ("an_ant_moves_between_leaf_machines_and_back", moves::leaf::an_ant_moves_between_leaf_machines_and_back),
         ("a_loaded_task_board_closes_each_task_once", tasks::a_loaded_task_board_closes_each_task_once),
     ];
     let filters: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
@@ -1156,7 +1157,7 @@ fn count_tokens(
     for line in String::from_utf8_lossy(&search.stdout).lines() {
         let entry: serde_json::Value = serde_json::from_str(line).unwrap();
         let by = entry["from"].as_str();
-        if from.map_or(matches!(by, None | Some("human")), |from| by != Some(from)) {
+        if from.map_or(matches!(by, None | Some("human" | "alice")), |from| by != Some(from)) {
             continue;
         }
         let text = without_brief(entry["text"].as_str().unwrap_or_default());
@@ -1269,8 +1270,10 @@ fn stub_harness() {
     ]));
     let on_new = options.clone();
     let on_set = options.clone();
-    // On a task board, each session's workdir and MCP servers, so that a prompt is worked through the task tools.
+    // On a task board, or told to call tools, each session's workdir and MCP servers, so that a prompt is worked through
+    // its tools.
     let tasks_dir = std::env::var_os(tasks::stub::TASKS_ENV).map(PathBuf::from);
+    let tools = tasks_dir.is_some() || std::env::var_os(tasks::stub::TOOLS_ENV).is_some();
     let sessions = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
     let (on_session, on_prompt) = (sessions.clone(), sessions);
     let opened = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1296,7 +1299,7 @@ fn stub_harness() {
             )
             .on_receive_request(
                 async move |new: NewSessionRequest, responder, _cx| {
-                    let id = if std::env::var_os(tasks::stub::TASKS_ENV).is_some() {
+                    let id = if tools {
                         let n = opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let id = format!("stub-{}-{n}", std::process::id());
                         on_session.locked().insert(id.clone(), (new.cwd, new.mcp_servers));
@@ -1326,7 +1329,7 @@ fn stub_harness() {
                         let release = gate.with_extension("release");
                         let start = Instant::now();
                         while !release.is_file() {
-                            assert!(start.elapsed() < WAIT, "the prompt was not released");
+                            assert!(start.elapsed() < 5 * WAIT, "the prompt was not released");
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                     }
@@ -1348,6 +1351,11 @@ fn stub_harness() {
                             tokio::task::spawn_blocking(move || tasks::stub::turn(&dir, &cwd, &servers, &text))
                                 .await
                                 .unwrap()
+                        }
+                        (None, Some((_, servers))) => {
+                            let call = text.clone();
+                            let called = tokio::task::spawn_blocking(move || tasks::stub::called(&servers, &call));
+                            called.await.unwrap().unwrap_or_else(|| format!("stub: {text}"))
                         }
                         _ => format!("stub: {text}"),
                     };

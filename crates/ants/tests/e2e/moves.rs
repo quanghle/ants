@@ -18,6 +18,11 @@ use ants_test_support::{NatsServer, ants_command, have, scratch_dir};
 
 use super::{ANTS, Daemon, link_self};
 
+#[path = "moves/leaf.rs"]
+pub mod leaf;
+
+/// The top of a machine's config file.
+const CONFIG: &str = "messenger = false\nsage = \"none\"\nharness = \"copilot\"\nhuman = \"alice\"\n";
 /// How long a move may take, its daemons killed at each step.
 const MOVE: Duration = Duration::from_mins(5);
 
@@ -37,7 +42,7 @@ pub fn ants_move_between_machines_and_back() {
     team.url.clone_from(&server.url);
     team.ok(&["auth", "user", "alice", "--human", "--admin", "--out", dir.join("alice.creds").to_str().unwrap()]);
     team.ok(&["init"]);
-    let _signer = team.signer();
+    let _signer = team.signer("");
     let mut m1 = Machine::new(&team, "m1", &["dev-a", "dev-c"]);
     let mut m2 = Machine::new(&team, "m2", &["dev-b"]);
 
@@ -116,9 +121,12 @@ pub fn ants_move_between_machines_and_back() {
 }
 
 /// The bus's team: its auth directory, with alice, its admin.
+#[derive(Clone)]
 struct Team {
     dir: PathBuf,
     url: String,
+    /// The hub's JetStream domain, when its machines run leaf nodes.
+    domain: Option<&'static str>,
 }
 
 impl Team {
@@ -129,7 +137,7 @@ impl Team {
         std::fs::create_dir_all(&origin).unwrap();
         git(&origin, &["init", "--quiet", "--initial-branch", "main"]);
         git(&origin, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
-        Self { dir, url: String::new() }
+        Self { dir, url: String::new(), domain: None }
     }
 
     /// `ants ARGS…` as alice.
@@ -142,6 +150,7 @@ impl Team {
         if args[0] != "auth" {
             command.env("ANTS_CREDS", self.dir.join("alice.creds"));
         }
+        command.envs(self.domain.map(|domain| ("ANTS_JS_DOMAIN", domain)));
         command
     }
 
@@ -153,9 +162,10 @@ impl Team {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    fn signer(&self) -> Daemon {
+    /// `ants signer`, its config file holding `text`.
+    fn signer(&self, text: &str) -> Daemon {
         let config = self.dir.join("signer.toml");
-        std::fs::write(&config, "").unwrap();
+        std::fs::write(&config, text).unwrap();
         let mut signer = self.ants(&["signer", "--config", config.to_str().unwrap()]);
         signer.env_remove("ANTS_CREDS").env("RUST_LOG", "info");
         Daemon::spawn(&mut signer, self.dir.join("signer.log"))
@@ -240,6 +250,13 @@ struct Machine {
 impl Machine {
     /// The machine `name`, serving `ants`.
     fn new(team: &Team, name: &str, ants: &[&str]) -> Self {
+        let dir = Self::prepare(team, name);
+        let tables: String = ants.iter().map(|ant| Self::table(team, &dir, ant)).collect();
+        Self::serve(name, dir, &team.url, &format!("{CONFIG}{tables}"))
+    }
+
+    /// The user's home directory on the machine `name`, with host credentials and a checkout to work in.
+    fn prepare(team: &Team, name: &str) -> PathBuf {
         let dir = team.dir.join(name);
         let auth = dir.join(".config/ants/auth");
         for dir in [&auth, &dir.join(".ants")] {
@@ -247,19 +264,21 @@ impl Machine {
         }
         team.ok(&["auth", "host", name, "--out", auth.join("host.creds").to_str().unwrap()]);
         git(&team.dir, &["clone", "--quiet", "origin", &format!("{name}/work")]);
-        let mut config = "messenger = false\nsage = \"none\"\nharness = \"copilot\"\nhuman = \"alice\"\n".to_owned();
-        for ant in ants {
-            let creds = auth.join(format!("{ant}.creds"));
-            team.ok(&["auth", "user", ant, "--out", creds.to_str().unwrap()]);
-            let workdir = dir.join("work");
-            let _ = write!(
-                config,
-                "\n[[ant]]\nname = {ant:?}\nworkdir = {workdir:?}\ncreds = {creds:?}\nworktrees = true\n"
-            );
-        }
+        dir
+    }
+
+    /// Issue the credentials of `ant` on the machine at `dir`: its table there.
+    fn table(team: &Team, dir: &Path, ant: &str) -> String {
+        let (creds, workdir) = (dir.join(format!(".config/ants/auth/{ant}.creds")), dir.join("work"));
+        team.ok(&["auth", "user", ant, "--out", creds.to_str().unwrap()]);
+        format!("\n[[ant]]\nname = {ant:?}\nworkdir = {workdir:?}\ncreds = {creds:?}\nworktrees = true\n")
+    }
+
+    /// Serve the config file `config` on the machine `name` at `dir`, whose server is at `url`.
+    fn serve(name: &str, dir: PathBuf, url: &str, config: &str) -> Self {
         std::fs::write(dir.join(".ants/config.toml"), config).unwrap();
-        let daemon = Self::start(&dir, &team.url, 0);
-        Self { name: name.to_owned(), dir, daemon, runs: 1, url: team.url.clone() }
+        let daemon = Self::start(&dir, url, 0);
+        Self { name: name.to_owned(), dir, daemon, runs: 1, url: url.to_owned() }
     }
 
     fn start(dir: &Path, url: &str, run: usize) -> Daemon {

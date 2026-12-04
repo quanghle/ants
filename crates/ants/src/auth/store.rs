@@ -62,3 +62,36 @@ pub(super) fn imports(store: &str) -> Value {
         .map(|(subject, kind)| json!({ "name": subject, "subject": subject, "account": store, "type": kind }))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use ants_proto::{LeafRole, Machine, Permissions, UserId};
+
+    use super::*;
+
+    /// What the permission subject `allowed` names under the import `service`.
+    fn under<'a>(service: &str, allowed: &'a str) -> Option<Vec<&'a str>> {
+        let mut allowed = allowed.split('.');
+        for token in service.split('.').take_while(|token| *token != ">") {
+            allowed.next().filter(|t| *t == token || token == "*")?;
+        }
+        Some(allowed.collect())
+    }
+
+    /// Once the hub took an update of the bus's account, as a revocation pushes, nats-server lets the interest of an
+    /// import cross a leaf connection only if it finds a publish allowance of it, or under it with no `*` before its last
+    /// token.
+    #[test]
+    fn what_a_leaf_node_stores_and_acks_crosses_its_uplink_after_an_update_of_the_bus_s_account() {
+        let (m1, dev): (Machine, UserId) = ("m1".parse().unwrap(), "dev-a".parse().unwrap());
+        for role in [LeafRole::Ant, LeafRole::Human] {
+            let leaf = Permissions::for_leaf(&m1, [(&dev, role)]).publish;
+            for (service, _) in services() {
+                let used: Vec<_> = leaf.iter().filter_map(|allowed| under(service, allowed)).collect();
+                let found = |rest: &Vec<&str>| rest.split_last().is_some_and(|(_, before)| !before.contains(&"*"));
+                let crosses = leaf.iter().any(|allowed| allowed == service) || used.iter().any(found);
+                assert!(used.is_empty() || crosses, "{role:?}: {service}");
+            }
+        }
+    }
+}
