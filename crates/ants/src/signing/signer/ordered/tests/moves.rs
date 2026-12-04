@@ -240,6 +240,13 @@ async fn a_moved_ant_gets_a_key_where_it_goes_and_loses_the_one_where_it_was() {
         assert_eq!(colony.live(), [new.public_key()]);
         assert_eq!(colony.sends_from().await, ["m2"]);
 
+        // The revoked admin's credentials and the machine left name another machine in the order's place.
+        let mut forged = AdminOrder { id: there.id, ..moving("alice", &alice, m2, m1) };
+        forged.signature = auth::sign(&auth::read_creds(&alice).unwrap().1, &forged.signed()).unwrap();
+        let refused = m1.refused(&new, &forged).await;
+        assert!(refused.contains("the order moves dev-a to m2, not to m1"), "{refused}");
+        assert_eq!((colony.live(), colony.sends_from().await), (vec![new.public_key()], vec!["m2"]));
+
         let back = moving("carol", &colony.admin("carol", None), m2, m1);
         assert!(identity.depart(back.id, &m1.machine, &p("carol")).await.unwrap());
         m1.signed(&other, &back).await;

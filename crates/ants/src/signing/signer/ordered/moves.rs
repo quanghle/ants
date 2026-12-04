@@ -67,7 +67,11 @@ impl Asked<'_> {
     ) -> Result<EnrollReply> {
         let Self { approver, request, order, machine, revoked, .. } = *self;
         let (ant, key) = (&request.ant, request.public_key.as_str());
-        let stands = record.map(|record| record.moving_on(order.id) || record.arrived_on(order.id));
+        // Another order under the id of one a key was signed on may be anyone's: the record says where the ant went.
+        if let Some(to) = record.as_ref().and_then(|record| record.target_of(order.id)).filter(|to| *to != machine) {
+            bail!("the order moves {ant} to {to}, not to {machine}");
+        }
+        let stands = record.map(|record| record.target_of(order.id).is_some());
         if let Some(signed) = signed.filter(|s| s.key == key && (stands == Some(false) || revoked.contains(key))) {
             return self.drop_keys(signed, signed, |k| k == key).await;
         }

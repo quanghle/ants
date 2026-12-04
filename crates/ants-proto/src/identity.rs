@@ -144,6 +144,13 @@ impl AntIdentity {
         self.arrived.iter().any(|arrived| arrived.order == order)
     }
 
+    /// The machine move order `order` moves or moved the ant to: none when the ant is neither moving on it nor arrived.
+    pub fn target_of(&self, order: Uuid) -> Option<&Machine> {
+        let moving = self.moved.as_ref().and_then(|mark| mark.moving.as_ref()).filter(|moving| moving.order == order);
+        let arrived = || self.arrived.iter().find(|arrived| arrived.order == order).map(|arrived| &arrived.machine);
+        moving.map(|moving| &moving.to).or_else(arrived)
+    }
+
     /// The avatar's seed: the one a human set, else the sense id, else the record's id.
     pub fn seed(&self) -> &str {
         self.avatar.as_deref().or(self.sense.as_ref().map(SenseId::as_str)).unwrap_or(&self.id)
