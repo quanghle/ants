@@ -430,7 +430,7 @@ fn ended_text(held: &Held) -> String {
 fn unseen_text(held: &Held) -> String {
     let task = held.task();
     format!(
-        "[ants] Task {} waits on a background command the daemon does not see running: {}. It may have ended already, \
+        "[ants] Task {} waited on a background command the daemon does not see running: {}. It may have ended already, \
          run under another name, or run unseen; its output tells. If it still runs, wait on it by a part of its command \
          line, or on a time. The attempt goes on.\n\n{TURN_END_RULE}",
         task.id,
