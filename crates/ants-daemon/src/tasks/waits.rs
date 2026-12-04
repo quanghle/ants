@@ -215,16 +215,29 @@ pub(super) fn watch(
     }
 }
 
-/// Of `background`, the commands whose command line holds `on`; all of them when `on` is none or names none.
+/// Of `background`, the commands `on` names: by their process id, as the daemon's own wait does ([`on_text`]), or by a
+/// part of their command line; all of them when `on` is none. The whole line is read only when no shortened one holds
+/// `on`: the shell an agent's command runs in holds the text of all it starts.
 fn named(on: Option<&str>, background: Vec<Background>) -> Vec<Background> {
     let Some(on) = on.map(str::trim).filter(|on| !on.is_empty()) else { return background };
-    let picked: Vec<Background> = background.iter().filter(|b| b.command.contains(on)).cloned().collect();
-    if picked.is_empty() { background } else { picked }
+    let picked = |names: &dyn Fn(&Background) -> bool| -> Vec<Background> {
+        background.iter().filter(|b| names(b)).cloned().collect()
+    };
+    let short = picked(&|b| b.command.contains(on) || on.contains(&pid_text(b)));
+    if !short.is_empty() {
+        return short;
+    }
+    // Windows tells the paths of executables, not command lines, so nothing there says which one `on` names.
+    if cfg!(windows) {
+        return background;
+    }
+    picked(&|b| b.command_line().contains(on))
 }
 
 /// The turn on the thread of `held`, parked, ended leaving `turn` running in the harness numbered `harness`: when the
 /// ant's wait is on background commands, have the pool watch those it names from now, firing it as they end or their
-/// harness stops; at once when none runs any more, or the harness was stopped since the turn ended, killing them.
+/// harness stops; at once when the harness was stopped since the turn ended, killing them, or when none of them is seen
+/// running, which the wake says rather than that they ended, but for those the daemon named by process id.
 pub(super) async fn declared(attempts: &Attempts<'_>, held: &Held, turn: &[Background], harness: u64) {
     let Some(token) = armed_on_commands(held) else { return };
     let on = held.task().wait.as_ref().and_then(|w| w.on.clone());
@@ -239,7 +252,10 @@ pub(super) async fn declared(attempts: &Attempts<'_>, held: &Held, turn: &[Backg
             let watched = on_text(&background);
             tracing::info!(%task, thread = %held.thread, watched, "watching the background commands of a declared wait");
         }
-        Left::Nothing => background_ended(attempts, &held.thread, token, BackgroundEnd::Ended).await,
+        Left::Nothing if on.as_deref().is_some_and(|on| on.contains(PID)) => {
+            background_ended(attempts, &held.thread, token, BackgroundEnd::Ended).await;
+        }
+        Left::Nothing => end_wait(attempts, &held.thread, token, WaitOutcome::CannotFire, unseen_text).await,
         Left::Killed(_) => background_ended(attempts, &held.thread, token, BackgroundEnd::Stopped).await,
     }
 }
@@ -287,22 +303,28 @@ pub(super) async fn own_turn(attempts: &Attempts<'_>, thread: &ThreadId) {
 /// The background work watched under `token` on `thread` ended as `end` says: fire the wait it is the one of, if it
 /// is still armed, and wake the ant.
 pub(super) async fn background_ended(attempts: &Attempts<'_>, thread: &ThreadId, token: u64, end: BackgroundEnd) {
+    match end {
+        BackgroundEnd::Ended => end_wait(attempts, thread, token, WaitOutcome::Fired, ended_text).await,
+        BackgroundEnd::Stopped => end_wait(attempts, thread, token, WaitOutcome::CannotFire, stopped_text).await,
+    }
+}
+
+/// End the wait on background commands recorded under `token` on `thread` as `outcome`, if it is still armed, and wake
+/// the ant with `text`.
+async fn end_wait(
+    attempts: &Attempts<'_>,
+    thread: &ThreadId,
+    token: u64,
+    outcome: WaitOutcome,
+    text: fn(&Held) -> String,
+) {
     let Some(held) = attempts.held_on(thread).await else { return };
     if armed_on_commands(&held) != Some(token) {
         return;
     }
-    let outcome = match end {
-        BackgroundEnd::Ended => WaitOutcome::Fired,
-        BackgroundEnd::Stopped => WaitOutcome::CannotFire,
-    };
-    if attempts.ask_of_wait(&held, TaskChange::WaitFired { outcome, output: None }).await.is_none() {
-        return;
+    if attempts.ask_of_wait(&held, TaskChange::WaitFired { outcome, output: None }).await.is_some() {
+        wake(attempts, &held, token, &text(&held)).await;
     }
-    let text = match end {
-        BackgroundEnd::Ended => ended_text(&held),
-        BackgroundEnd::Stopped => stopped_text(&held),
-    };
-    wake(attempts, &held, token, &text).await;
 }
 
 /// The daemon running the harness of `held`'s wait on background commands is gone: fail the wait and wake the ant.
@@ -376,9 +398,16 @@ fn armed_on_commands(held: &Held) -> Option<u64> {
     set.map(|(seq, _)| *seq)
 }
 
+/// What opens the process id of a command in [`on_text`].
+const PID: &str = "(pid ";
+
+fn pid_text(background: &Background) -> String {
+    format!("{PID}{})", background.pid)
+}
+
 /// What a wait on `background` is on: each command, with its process id.
 fn on_text(background: &[Background]) -> String {
-    let commands: Vec<String> = background.iter().map(|b| format!("{} (pid {})", b.command.trim(), b.pid)).collect();
+    let commands: Vec<String> = background.iter().map(|b| format!("{} {}", b.command.trim(), pid_text(b))).collect();
     fit(&commands.join("; "))
 }
 
@@ -392,6 +421,18 @@ fn ended_text(held: &Held) -> String {
     format!(
         "[ants] The background commands task {} waited on ended: {}. The harness reported no exit status; their output \
          tells how they ended. The attempt goes on.\n\n{TURN_END_RULE}",
+        task.id,
+        waited_on(held)
+    )
+}
+
+/// The wake of an attempt waiting on background commands none of which was seen running as the turn ended.
+fn unseen_text(held: &Held) -> String {
+    let task = held.task();
+    format!(
+        "[ants] Task {} waits on a background command the daemon does not see running: {}. It may have ended already, \
+         run under another name, or run unseen; its output tells. If it still runs, wait on it by a part of its command \
+         line, or on a time. The attempt goes on.\n\n{TURN_END_RULE}",
         task.id,
         waited_on(held)
     )

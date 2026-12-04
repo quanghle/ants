@@ -30,6 +30,11 @@ impl Background {
     pub fn runs(&self) -> bool {
         super::native::runs(self.pid, self.start)
     }
+
+    /// Its whole command line while it runs, empty where it is not read.
+    pub(crate) fn command_line(&self) -> String {
+        if self.runs() { super::native::command_line(self.pid) } else { String::new() }
+    }
 }
 
 /// What a session's harness runs in the background, shared by its clones: what its last turn's end told, and what was
