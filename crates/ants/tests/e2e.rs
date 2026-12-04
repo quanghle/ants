@@ -45,6 +45,8 @@ mod leaf;
 mod many;
 #[path = "e2e/moves.rs"]
 mod moves;
+#[path = "e2e/restart.rs"]
+mod restart;
 #[path = "e2e/storm.rs"]
 mod storm;
 #[path = "e2e/tasks.rs"]
@@ -55,7 +57,7 @@ fn main() {
     if Path::new(&me).file_stem().is_some_and(|name| name == "copilot" || name == "stub-adapter") {
         return stub_harness();
     }
-    let tests: [(&str, fn()); 20] = [
+    let tests: [(&str, fn()); 23] = [
         ("ask_gets_the_reply_of_a_daemon_harness", ask_gets_the_reply_of_a_daemon_harness),
         ("a_daemon_exits_once_its_executable_was_replaced", a_daemon_exits_once_its_executable_was_replaced),
         ("custom_whoami_and_tools_reach_the_harness", custom_whoami_and_tools_reach_the_harness),
@@ -84,6 +86,12 @@ fn main() {
         ("a_flood_of_messages_is_answered_once_each", flood::a_flood_of_messages_is_answered_once_each),
         ("reloads_under_traffic_lose_no_message", churn::reloads_under_traffic_lose_no_message),
         ("a_flapping_uplink_loses_no_message", leaf::a_flapping_uplink_loses_no_message),
+        ("a_restarted_server_is_asked_for_nothing_denied", restart::a_restarted_server_is_asked_for_nothing_denied),
+        ("lost_consumers_are_created_again", restart::lost_consumers_are_created_again),
+        (
+            "consumers_lost_behind_a_leaf_node_are_created_again",
+            restart::consumers_lost_behind_a_leaf_node_are_created_again,
+        ),
         (
             "junk_on_the_subjects_is_dead_lettered_once_and_the_ant_answers_on",
             junk::junk_on_the_subjects_is_dead_lettered_once_and_the_ant_answers_on,

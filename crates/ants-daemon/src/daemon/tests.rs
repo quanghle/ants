@@ -127,7 +127,8 @@ impl Bus {
         // As `ants init` makes it: a daemon reads every sender's webhook marker there.
         js.create_key_value(crate::hub::webhooks_config()).await.unwrap();
         // Before any post: a new channel consumer starts at the posts stored from then on.
-        bus::chan_consumer(&stream, &dev, ACK_WAIT, MAX_DELIVER, 4).await.unwrap();
+        let posts = bus::open_stream(&js, &dev).await.unwrap();
+        bus::chan_consumer(&posts, &dev, ACK_WAIT, MAX_DELIVER, 4).await.unwrap();
         let threads = Threads::new(js.clone(), dev.clone(), bus::ensure_sessions(&js, js_domain, &dev).await.unwrap());
         let colony = crate::mcp::jetstream_colony(js.clone());
         let bus = Self {

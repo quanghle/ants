@@ -5,18 +5,21 @@
 //! reacting to a message as `ants react` does.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 use std::time::Duration;
 
+use ants_daemon::bus::relayed::GuardedKv as _;
 use ants_daemon::records::reactions::{self, Change, Reactions};
 use ants_proto::{
-    ChannelEntry, ChannelId, ChannelNotify, ChannelReadMarkers, Humans, JsDomain, Reaction, ReadMarker, TeamDirectory,
-    ThreadId, UserId, Uuid,
+    CHANNELS_BUCKET, ChannelEntry, ChannelId, ChannelNotify, ChannelReadMarkers, HUMANS_BUCKET, Humans, JsDomain,
+    Reaction, ReadMarker, TeamDirectory, ThreadId, UserId, Uuid,
 };
 use anyhow::Result;
 use async_nats::jetstream;
 use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
 use futures::{FutureExt as _, StreamExt as _};
+use tokio::sync::OnceCell;
 
 use super::board::Boards;
 use super::model::Action;
@@ -26,8 +29,11 @@ use crate::messages::inbox::{Inbox, Select};
 
 /// How often the read markers are read, for what other devices of the human marked read.
 const MARKER_EVERY: Duration = Duration::from_secs(5);
-/// How often the channels, their notify levels, the humans, the teams, the task boards and the reactions are read.
+/// How often the channels' notify levels, the teams, the task boards and the reactions are read, and the channels and
+/// the humans while their changes cannot be watched.
 const DIRECTORY_EVERY: Duration = Duration::from_secs(10);
+/// How often the channels and the humans are read though no change of theirs was heard.
+const UNCHANGED_EVERY: Duration = Duration::from_secs(60);
 
 type Directory = (Vec<ChannelEntry>, Humans);
 /// The notify level of each channel not at the default.
@@ -77,7 +83,14 @@ pub struct Reads {
     me: UserId,
     markers: tokio::time::Interval,
     directories: tokio::time::Interval,
+    /// The inbox and the channel read markers, opened once.
+    inbox: Rc<OnceCell<Inbox>>,
+    channel_reads: Rc<OnceCell<ChannelReads>>,
     marker: Option<LocalBoxFuture<'static, Result<ReadMarker>>>,
+    /// A word for each time the channels or the humans are to be read.
+    changed: LocalBoxStream<'static, ()>,
+    /// The channels or the humans changed since the read in flight started.
+    stale: bool,
     directory: Option<LocalBoxFuture<'static, Result<Directory>>>,
     teams: Option<LocalBoxFuture<'static, Result<Option<TeamDirectory>>>>,
     boards: Option<LocalBoxFuture<'static, Result<Boards>>>,
@@ -109,6 +122,10 @@ impl Reads {
     pub fn new(js: jetstream::Context, domain: Option<JsDomain>, me: UserId, channels: bool) -> Self {
         Self {
             changes: changes(js.clone()),
+            changed: directory_changes(js.clone()),
+            stale: true,
+            inbox: Rc::default(),
+            channel_reads: Rc::default(),
             to_react: VecDeque::new(),
             reacting: None,
             js,
@@ -134,32 +151,41 @@ impl Reads {
         }
     }
 
+    /// Start what is queued and not in flight.
+    fn start_queued(&mut self) {
+        if self.marking.is_none()
+            && let Some(thread) = self.to_mark.pop_front()
+        {
+            self.marking = Some(mark(self.js.clone(), self.me.clone(), thread).boxed_local());
+        }
+        if self.unmarking.is_none()
+            && let Some((thread, seqs)) = self.to_unmark.pop_front()
+        {
+            self.unmarking = Some(unmark(self.js.clone(), self.me.clone(), thread, seqs).boxed_local());
+        }
+        if self.marking_channel.is_none()
+            && let Some((channel, marks)) = self.channels_to_mark.pop_front()
+        {
+            let (js, me) = (self.js.clone(), self.me.clone());
+            self.marking_channel = Some(mark_channel(js, me, channel, marks).boxed_local());
+        }
+        if self.reacting.is_none()
+            && let Some(reacting) = self.to_react.pop_front()
+        {
+            self.reacting = Some(react(self.js.clone(), self.domain.clone(), self.me.clone(), reacting).boxed_local());
+        }
+        if self.stale && self.directory.is_none() {
+            self.stale = false;
+            self.directory = Some(directory(self.js.clone()).boxed_local());
+        }
+    }
+
     /// The next thing read. Cancel-safe, so it can race the terminal's keys and the live feed.
     pub async fn next(&mut self) -> Read {
         loop {
-            if self.marking.is_none()
-                && let Some(thread) = self.to_mark.pop_front()
-            {
-                self.marking = Some(mark(self.js.clone(), self.me.clone(), thread).boxed_local());
-            }
-            if self.unmarking.is_none()
-                && let Some((thread, seqs)) = self.to_unmark.pop_front()
-            {
-                self.unmarking = Some(unmark(self.js.clone(), self.me.clone(), thread, seqs).boxed_local());
-            }
-            if self.marking_channel.is_none()
-                && let Some((channel, marks)) = self.channels_to_mark.pop_front()
-            {
-                let (js, me) = (self.js.clone(), self.me.clone());
-                self.marking_channel = Some(mark_channel(js, me, channel, marks).boxed_local());
-            }
-            if self.reacting.is_none()
-                && let Some(reacting) = self.to_react.pop_front()
-            {
-                self.reacting =
-                    Some(react(self.js.clone(), self.domain.clone(), self.me.clone(), reacting).boxed_local());
-            }
+            self.start_queued();
             tokio::select! {
+                Some(()) = self.changed.next() => self.stale = true,
                 _ = self.markers.tick() => {
                     if self.marker.is_none() {
                         self.read_marker();
@@ -236,13 +262,9 @@ impl Reads {
         }
     }
 
-    /// Read again, every [`DIRECTORY_EVERY`], the directory, the teams, the task boards, the notify levels and the
-    /// reactions not being read.
+    /// Read again, every [`DIRECTORY_EVERY`], the teams, the task boards, the notify levels and the reactions not being
+    /// read.
     fn read_directories(&mut self) {
-        if self.directory.is_none() {
-            let js = self.js.clone();
-            self.directory = Some(directory(js).boxed_local());
-        }
         if self.teams.is_none() {
             let (js, domain) = (self.js.clone(), self.domain.clone());
             self.teams = Some(async move { crate::teams::read_of(&js, domain.as_ref()).await }.boxed_local());
@@ -273,17 +295,18 @@ impl Reads {
     }
 
     fn read_marker(&mut self) {
-        let (js, me) = (self.js.clone(), self.me.clone());
-        self.marker = Some(async move { Ok(Inbox::open(&js, &me).await?.marker().await?.0) }.boxed_local());
+        let (js, me, inbox) = (self.js.clone(), self.me.clone(), self.inbox.clone());
+        let read = async move { Ok(inbox.get_or_try_init(|| Inbox::open(&js, &me)).await?.marker().await?.0) };
+        self.marker = Some(read.boxed_local());
     }
 
     fn read_channel_marker(&mut self) {
         if !self.channels {
             return;
         }
-        let (js, me) = (self.js.clone(), self.me.clone());
-        self.channel_marker =
-            Some(async move { Ok(ChannelReads::open(&js, &me).await?.markers().await?.0) }.boxed_local());
+        let (js, me, reads) = (self.js.clone(), self.me.clone(), self.channel_reads.clone());
+        let read = async move { Ok(reads.get_or_try_init(|| ChannelReads::open(&js, &me)).await?.markers().await?.0) };
+        self.channel_marker = Some(read.boxed_local());
     }
 
     fn read_levels(&mut self) {
@@ -340,6 +363,7 @@ impl Reads {
     /// Read the directory and the teams again now, as the human changed a channel's entry or a team.
     pub fn read_directory(&mut self) {
         self.directories.reset_immediately();
+        self.stale = true;
         self.directory = None;
         self.teams = None;
     }
@@ -350,6 +374,7 @@ impl Reads {
         self.directories.reset_immediately();
         self.marker = None;
         self.channel_marker = None;
+        self.stale = true;
         self.directory = None;
         self.teams = None;
         self.boards = None;
@@ -365,6 +390,30 @@ fn changes(js: jetstream::Context) -> LocalBoxStream<'static, Change> {
         .flatten()
         .chain(futures::stream::pending())
         .boxed_local()
+}
+
+/// A word for each time the channels or the humans are to be read: at first, as one changes, and every
+/// [`UNCHANGED_EVERY`], for a change not heard while the connection was down; every [`DIRECTORY_EVERY`] instead when
+/// they cannot be watched.
+fn directory_changes(js: jetstream::Context) -> LocalBoxStream<'static, ()> {
+    let ticks = |every| {
+        futures::stream::unfold(tokio::time::interval(every), async |mut ticks| {
+            ticks.tick().await;
+            Some(((), ticks))
+        })
+    };
+    let watched = async move {
+        let watch = async |bucket: &str| anyhow::Ok(js.get_key_value(bucket).await?.guarded_watch("*").await?);
+        let watches = futures::try_join!(watch(CHANNELS_BUCKET), watch(HUMANS_BUCKET));
+        match watches.inspect_err(|e| tracing::debug!("not watching the channels and humans: {e:#}")) {
+            Ok((channels, humans)) => {
+                let changes = futures::stream::select(channels, humans).map(drop);
+                futures::stream::select(changes, ticks(UNCHANGED_EVERY)).boxed_local()
+            }
+            Err(_) => ticks(DIRECTORY_EVERY).boxed_local(),
+        }
+    };
+    futures::stream::once(watched).flatten().boxed_local()
 }
 
 /// Make `reacting` as `me`, as `ants react` does.

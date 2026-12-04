@@ -22,6 +22,7 @@ mod web;
 
 pub use domain::js_domain_of;
 pub use hooks::Destination;
+pub use human::{CARD_KEYS, card_rights};
 pub use leaf::LeafRole;
 pub use web::{WEB_TAG, is_web};
 

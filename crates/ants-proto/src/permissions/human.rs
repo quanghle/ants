@@ -1,7 +1,7 @@
 //! The rights a human's credentials hold that an ant's do not, by the streams and buckets they reach, which
 //! [`Permissions::for_user`] gives a human and of which [`Permissions::for_assistant`] gives an assistant some.
 
-use super::{ack_subject, kv_stream, ordered_consumer_subjects};
+use super::{ack_subject, flow_control_subject, kv_stream, ordered_consumer_subjects};
 use crate::{
     ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, COLONY_SETTINGS_BUCKET,
     COLONY_SETTINGS_KEY, DEVICES_BUCKET, HUMANS_BUCKET, IDENTITIES_BUCKET, INTAKE_STREAM, LINKS_BUCKET,
@@ -230,6 +230,25 @@ pub(super) fn thread_rights(human: &UserId) -> [String; 12] {
         format!("$JS.API.DIRECT.GET.{threads}.{assisted}"),
         assisted,
     ]
+}
+
+/// The keys `ants chat` follows for what it shows of every thread, each pattern of a bucket by a consumer of its own:
+/// the titles, TL;DRs and done states of the threads, and what each ant spent on a thread and in a UTC day.
+pub const CARD_KEYS: [(&str, &str); 5] = [
+    (THREADS_BUCKET, "title.*"),
+    (THREADS_BUCKET, "summary.*"),
+    (THREADS_BUCKET, "done.*"),
+    (SESSIONS_BUCKET, "*.*.spend"),
+    (SESSIONS_BUCKET, "*.day.*"),
+];
+
+/// What following [`CARD_KEYS`] takes: creating a consumer of each pattern, pinned in the subject, so it reads no more
+/// than the direct gets of those keys a human may make anyway, and answering its flow control.
+pub fn card_rights() -> [String; 7] {
+    let [titles, summaries, done, spend, days] = CARD_KEYS
+        .map(|(bucket, keys)| format!("$JS.API.CONSUMER.CREATE.{}.*.{}", kv_stream(bucket), subject::kv(bucket, keys)));
+    let [threads, sessions] = [THREADS_BUCKET, SESSIONS_BUCKET].map(|b| flow_control_subject("*", &kv_stream(b)));
+    [titles, summaries, done, spend, days, threads, sessions]
 }
 
 /// A human's renewals, the stream's info, and the consumer of its notifications.

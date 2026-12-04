@@ -68,6 +68,8 @@ pub enum TakenUp {
     Started(Option<Hold>),
     /// Withdrawn first, by `by` for `on_behalf_of` when an assistant withdrew it, while held for `held`.
     Withdrawn { by: UserId, on_behalf_of: Option<UserId>, held: Option<Hold> },
+    /// Finished already, since it was stored: its consumer, lost and created again, delivered it once more.
+    Finished,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -126,15 +128,19 @@ impl Attempts {
         }
     }
 
-    /// Mark `envelope` as started ([`MessageMark`]) unless it has a mark, or instead of its `retrying` mark, right
-    /// before handling it. A message started already goes on as a redelivery does.
-    pub async fn take_up(&self, envelope: &Envelope) -> Result<TakenUp> {
+    /// Mark `envelope`, stored at `stored`, as started ([`MessageMark`]) unless it has a mark, or instead of its
+    /// `retrying` mark, right before handling it. A message started already goes on as a redelivery does, and so does one
+    /// finished before it was stored, a dead letter replayed.
+    pub async fn take_up(&self, envelope: &Envelope, stored: SystemTime) -> Result<TakenUp> {
         let started = MessageMark::Started { thread_id: envelope.thread_id.clone(), at: chrono::Utc::now() };
         Ok(match mark(&self.kv, &self.ant, &envelope.id, &started).await? {
             Ok(held) => TakenUp::Started(held),
             Err(MessageMark::Withdrawn { by, on_behalf_of, held, .. }) => TakenUp::Withdrawn { by, on_behalf_of, held },
-            Err(MessageMark::Started { .. } | MessageMark::Retrying { .. } | MessageMark::Finished { .. }) => {
-                TakenUp::Started(None)
+            Err(MessageMark::Started { .. } | MessageMark::Retrying { .. }) => TakenUp::Started(None),
+            Err(MessageMark::Finished { .. }) => {
+                let key = message_mark_key(&self.ant, &envelope.id);
+                let (_, _, finished) = self.kv.lookup_stored(&key).await.context("reading the message's mark")?;
+                if finished.is_some_and(|at| at > stored) { TakenUp::Finished } else { TakenUp::Started(None) }
             }
         })
     }
@@ -574,6 +580,25 @@ mod tests {
         found.map(|found| serde_json::from_slice(&found).unwrap())
     }
 
+    /// A consumer created again delivers messages answered long ago; `ants dead replay` stores one again.
+    #[tokio::test]
+    async fn a_message_finished_since_it_was_stored_is_not_taken_up_again() {
+        let Some(server) = NatsServer::start() else { return };
+        let (human, ant): (UserId, UserId) = (ants_test_support::human(), "dev-a".parse().unwrap());
+        let (_, js) = crate::bus::connect(&server.url, None, None, &human, "test").await.unwrap();
+        let attempts = Attempts::new(crate::bus::ensure_attempts(&js, None, &ant).await.unwrap(), ant.clone());
+        let message = Envelope::new(human, ant, "once");
+        let stored = SystemTime::now();
+        let moment = Duration::from_millis(50);
+        tokio::time::sleep(moment).await;
+        assert_eq!(attempts.take_up(&message, stored).await.unwrap(), TakenUp::Started(None));
+        attempts.finish(&message).await;
+        assert_eq!(attempts.take_up(&message, stored).await.unwrap(), TakenUp::Finished);
+        tokio::time::sleep(moment).await;
+        let replayed = SystemTime::now();
+        assert_eq!(attempts.take_up(&message, replayed).await.unwrap(), TakenUp::Started(None));
+    }
+
     #[tokio::test]
     async fn a_withdrawal_and_the_retry_race_for_a_message_awaiting_it_and_exactly_one_wins() {
         let Some(server) = NatsServer::start() else { return };
@@ -583,7 +608,7 @@ mod tests {
         let attempts = Attempts::new(kv.clone(), ant.clone());
 
         let started = Envelope::new(human.clone(), ant.clone(), "started");
-        assert_eq!(attempts.take_up(&started).await.unwrap(), TakenUp::Started(None));
+        assert_eq!(attempts.take_up(&started, SystemTime::now()).await.unwrap(), TakenUp::Started(None));
         assert!(matches!(
             withdraw(&kv, &ant, &started.id, &human, None).await.unwrap(),
             Some(MessageMark::Started { .. })
@@ -599,14 +624,15 @@ mod tests {
         let (mut retried, mut withdrew) = (0, 0);
         for round in 0..20 {
             let failed = Envelope::new(human.clone(), ant.clone(), "failed");
-            assert_eq!(attempts.take_up(&failed).await.unwrap(), TakenUp::Started(None));
+            assert_eq!(attempts.take_up(&failed, SystemTime::now()).await.unwrap(), TakenUp::Started(None));
             // Every other one held for a sign-in, which the winner keeps.
             let held = (round % 4 < 2).then_some(Hold::SignIn);
             attempts.retrying(&failed, held).await;
             assert!(
                 matches!(mark_of(&kv, &ant, &failed).await, Some(MessageMark::Retrying { held: h, .. }) if h == held)
             );
-            let (take_up, withdrawal) = (attempts.take_up(&failed), withdraw(&kv, &ant, &failed.id, &human, None));
+            let (take_up, withdrawal) =
+                (attempts.take_up(&failed, SystemTime::now()), withdraw(&kv, &ant, &failed.id, &human, None));
             // Each going first in turn.
             let (taken, refused) = if round % 2 == 0 {
                 tokio::join!(take_up, withdrawal)

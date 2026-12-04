@@ -50,6 +50,23 @@ pub fn stored_inbox() -> stream::Republish {
     }
 }
 
+/// The stream of KV bucket `config` as async-nats creates it, but denying rollups.
+pub(super) fn bucket_stream(config: &kv::Config) -> stream::Config {
+    stream::Config {
+        name: subject::kv_stream(&config.bucket),
+        description: Some(config.description.clone()),
+        subjects: vec![subject::kv_all(&config.bucket)],
+        max_messages_per_subject: config.history,
+        max_age: config.max_age,
+        discard: stream::DiscardPolicy::New,
+        storage: config.storage,
+        num_replicas: 1,
+        allow_direct: true,
+        deny_delete: true,
+        ..Default::default()
+    }
+}
+
 /// The colony bucket ([`COLONY_BUCKET`]), whose entries expire `ttl` after their last put. An expiry leaves no marker:
 /// nats-server places such markers only on a stream allowing rollups, which would let an ant remove every other ant's
 /// entry. A watcher waiting for an entry to go reckons its expiry from its last put

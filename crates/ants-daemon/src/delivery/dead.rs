@@ -49,6 +49,7 @@ use crate::bus;
 use crate::delivery::attempts::Notes;
 use crate::escalation::{Escalator, Stuck};
 use crate::people::humans::Registry;
+use crate::stream::reading::create_reader;
 
 mod advisories;
 mod letters;
@@ -252,6 +253,7 @@ impl Burying<'_> {
         self.tell(dead, dead_seq, post).await?;
         // Only now: a crash before this redelivers the message, and the message ids keep the copies single.
         msg.ack_with(AckKind::Term).await.map_err(|e| anyhow!(e))?;
+        bus::settled(msg);
         tracing::warn!(
             stream_seq = dead.stream_seq,
             dead_seq,
@@ -343,10 +345,7 @@ pub async fn finish(js: &jetstream::Context, kept: &Kept, humans: &Registry) -> 
 pub async fn stored(js: &jetstream::Context, dead: &DeadLetter) -> Result<Vec<(u64, DeadLetter)>> {
     let _one = READING.lock().await;
     let name = dead_reader(&dead.ant);
-    // A consumer left by an interrupted read would carry on where it stopped; as a rule none is left to delete.
-    let _ = js.delete_consumer_from_stream(&name, STREAM).await;
     let config = consumer::pull::Config {
-        name: Some(name.clone()),
         filter_subject: dead.subject(),
         deliver_policy: consumer::DeliverPolicy::ByStartSequence { start_sequence: dead.stream_seq + 1 },
         ack_policy: consumer::AckPolicy::None,
@@ -356,8 +355,7 @@ pub async fn stored(js: &jetstream::Context, dead: &DeadLetter) -> Result<Vec<(u
         memory_storage: true,
         ..Default::default()
     };
-    let reader: consumer::PullConsumer =
-        js.create_consumer_on_stream(config, STREAM).await.context("reading dead letters back")?;
+    let reader = create_reader(js, STREAM, &name, config).await.context("reading dead letters back")?;
     let letters = read_back(&reader, dead.stream_seq).await;
     if let Err(e) = js.delete_consumer_from_stream(&name, STREAM).await {
         tracing::debug!(error = %e, consumer = name, "deleting the dead letter reader");

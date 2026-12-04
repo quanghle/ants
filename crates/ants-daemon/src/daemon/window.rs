@@ -5,7 +5,6 @@
 //! behind its first [`THREAD_HEAD`], up to [`OVER_AT_MOST`] more.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ants_proto::UserId;
@@ -36,15 +35,15 @@ pub(super) struct Window {
     ant: UserId,
     ack_wait: Duration,
     base: i64,
-    /// Whether the channel consumer is pulled from, for the daemon to widen it.
-    posts: AtomicBool,
+    /// The inbox and the channel consumer pulled from, for the daemon to widen them.
+    pulled: Mutex<(Option<bus::Settings>, Option<bus::Settings>)>,
     /// The `max_ack_pending` of the inbox and the channel consumer, as last set.
     set: Mutex<(i64, i64)>,
 }
 
 impl Window {
     pub(super) fn new(stream: jetstream::stream::Stream<()>, ant: UserId, ack_wait: Duration, base: i64) -> Self {
-        Self { stream, ant, ack_wait, base, posts: AtomicBool::new(false), set: Mutex::new((base, base)) }
+        Self { stream, ant, ack_wait, base, pulled: Mutex::default(), set: Mutex::new((base, base)) }
     }
 
     /// The ant's inbox consumer, with its channel consumer if `posts`, as one stream, each at the window as set.
@@ -65,35 +64,32 @@ impl Window {
         } else {
             None
         };
-        self.posts.store(posts.is_some(), Ordering::Relaxed);
+        *self.pulled.locked() = (Some(messages.settings()), posts.as_ref().map(bus::Pull::settings));
         Ok(futures::stream::select(messages, futures::stream::iter(posts).flatten()))
     }
 
     /// Widen or narrow the consumers to fit `over`: what updates those whose window changed, none when neither did.
     pub(super) fn fit(&self, over: Over) -> Option<impl Future<Output = ()> + Send + use<'_>> {
         let width = |over: usize| self.base + i64::try_from(over.min(OVER_AT_MOST)).unwrap_or(0);
-        let posts = self.posts.load(Ordering::Relaxed);
-        let wanted = (width(over.inbox), if posts { width(over.posts) } else { self.base });
+        let (inbox, posts) = self.pulled.locked().clone();
+        let wanted = (width(over.inbox), if posts.is_some() { width(over.posts) } else { self.base });
         let before = std::mem::replace(&mut *self.set.locked(), wanted);
         if before == wanted {
             return None;
         }
         Some(async move {
-            let (ant, ack_wait) = (&self.ant, self.ack_wait);
-            if before.0 != wanted.0 {
-                self.update(bus::inbox_config(ant, ack_wait, MAX_DELIVER, wanted.0)).await;
-            }
-            if before.1 != wanted.1 {
-                self.update(bus::chan_config(ant, ack_wait, MAX_DELIVER, wanted.1)).await;
+            for (consumer, before, wanted) in [(inbox, before.0, wanted.0), (posts, before.1, wanted.1)] {
+                if let Some(consumer) = consumer.filter(|_| before != wanted) {
+                    self.update(&consumer, wanted).await;
+                }
             }
         })
     }
 
-    async fn update(&self, config: jetstream::consumer::pull::Config) {
-        let in_hand = config.max_ack_pending;
-        match bus::update_consumer(&self.stream, config).await {
+    async fn update(&self, consumer: &bus::Settings, in_hand: i64) {
+        match consumer.set_in_hand(&self.stream, in_hand).await {
             Ok(()) => tracing::debug!(in_hand, "a consumer's window changed"),
-            Err(e) => tracing::warn!(error = format!("{e:#}"), in_hand, "changing a consumer's window"),
+            Err(e) => tracing::warn!(error = %e, in_hand, "changing a consumer's window"),
         }
     }
 }

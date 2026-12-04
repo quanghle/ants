@@ -426,7 +426,7 @@ impl Feed {
     fn read_colony(&mut self) {
         if self.colony.is_none() {
             let js = self.js.clone();
-            self.colony = Some(async move { colony::list(&js).await }.boxed_local());
+            self.colony = Some(async move { colony::read(&js).await }.boxed_local());
         }
     }
 

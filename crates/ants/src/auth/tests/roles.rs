@@ -421,7 +421,7 @@ async fn an_assistant_reads_its_human_s_marker_but_writes_only_its_own() {
     assert!(pa_attempts.put(ants_proto::message_mark_key(&dev_a, &message.id), "{}").await.is_err());
     let (_, d_js) = server.connect(&dev_a).await;
     let attempts = Attempts::new(bus::ensure_attempts(&d_js, None, &dev_a).await.unwrap(), dev_a.clone());
-    assert_eq!(attempts.take_up(&message).await.unwrap(), TakenUp::Started(None));
+    assert_eq!(attempts.take_up(&message, std::time::SystemTime::now()).await.unwrap(), TakenUp::Started(None));
     let (human, started) = attempts.withdrawal_by(&message, &pa).await.unwrap().expect("recorded before the take-up");
     assert_eq!(human, alice);
     assert!(attempts.withdraw_started(&message, &pa, &alice, started, None).await.unwrap());

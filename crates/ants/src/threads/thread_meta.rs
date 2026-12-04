@@ -375,13 +375,16 @@ impl Meta {
             }
         };
         match title {
-            Some(title) => {
-                let mut title = sealed::read_title(title, self.keyring.as_deref()).await;
-                title.title = ants_proto::one_line(&title.title, ants_proto::MAX_TITLE);
-                Ok(Some(title).filter(|t| !t.title.is_empty()))
-            }
+            Some(title) => Ok(self.read_title(title).await),
             None => Ok(None),
         }
+    }
+
+    /// `title`, as stored under its thread's key, as [`Meta::title`] reads it.
+    pub async fn read_title(&self, title: ThreadTitle) -> Option<ThreadTitle> {
+        let mut title = sealed::read_title(title, self.keyring.as_deref()).await;
+        title.title = ants_proto::one_line(&title.title, ants_proto::MAX_TITLE);
+        Some(title).filter(|t| !t.title.is_empty())
     }
 
     /// The titles of those of `threads` that have one.

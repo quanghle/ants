@@ -215,7 +215,8 @@ async fn an_ant_started_while_the_stream_is_full_is_served_once_consumers_are_fr
         held.push(name);
     }
     let [dev_a] = ants(["dev-a"]);
-    let full = bus::inbox_consumer(&stream, &dev_a, ACK_WAIT, MAX_DELIVER, 1).await.err().expect("no room");
+    let unread = js.get_stream_no_info(ants_proto::STREAM).await.unwrap();
+    let full = bus::inbox_consumer(&unread, &dev_a, ACK_WAIT, MAX_DELIVER, 1).await.err().expect("no room");
     let full = format!("{full:#}");
     assert!(full.contains(&format!("the ANTS stream holds its {ROOM} consumers, its limit")), "{full}");
     assert!(full.contains("`ants doctor`") && full.contains("maximum consumers limit reached"), "{full}");

@@ -1,6 +1,8 @@
 //! Handling one message its thread's turn came for: taking it up unless withdrawn, answering it, and settling a
 //! failed attempt as a retry, a hold or a dead letter.
 
+use std::time::SystemTime;
+
 use ants_proto::{Envelope, Hold, Role, State, ThreadId, TrailStart, UserId, WEBHOOK_ALLOW};
 use anyhow::Result;
 use async_nats::jetstream;
@@ -54,6 +56,13 @@ pub(super) enum Handled {
     Stalled(Box<InHand>),
 }
 
+/// What became of a message as it was taken up ([`Inbox::take_up`]).
+enum Taken {
+    Up,
+    Withdrawn(Withdrawal),
+    Finished,
+}
+
 enum Arrival {
     Prompt,
     Quiet,
@@ -82,8 +91,8 @@ impl Inbox<'_> {
         let arrived = incoming.clone();
         let envelope = &incoming.envelope;
         let thread = envelope.thread_id.clone();
-        let (delivered, seq) = match msg.info() {
-            Ok(info) => (info.delivered, info.stream_sequence),
+        let (delivered, seq, stored) = match msg.info() {
+            Ok(info) => (info.delivered, info.stream_sequence, info.published.into()),
             Err(e) => {
                 self.bury_unanswerable(&msg, &format!("no delivery info: {e}")).await;
                 return (thread, Handled::Done);
@@ -97,10 +106,9 @@ impl Inbox<'_> {
             Ok(false) => {}
             Err(e) => return self.stall(&arrived, msg, &e).await,
         }
-        if crate::sync::boxed(|| self.late_taken(Handling { incoming: &incoming, msg: &msg, seq })).await {
-            return (thread, Handled::Done);
-        }
-        if crate::sync::boxed(|| self.stale_task_wake(Handling { incoming: &incoming, msg: &msg, seq })).await {
+        if crate::sync::boxed(|| self.late_taken(Handling { incoming: &incoming, msg: &msg, seq })).await
+            || crate::sync::boxed(|| self.stale_task_wake(Handling { incoming: &incoming, msg: &msg, seq })).await
+        {
             return (thread, Handled::Done);
         }
         let envelope = &incoming.envelope;
@@ -108,9 +116,10 @@ impl Inbox<'_> {
         let (counted, delivered) = self.holds.uncounted.standing(seq, delivered);
         let attempt = Attempt::of(counted.max(delivered - (MAX_DELIVER - MAX_ATTEMPTS)), MAX_ATTEMPTS);
         // Taken up before anything is done for it, unless a human withdrew it first (`ants withdraw`).
-        let result = match crate::sync::boxed(|| self.take_up(envelope)).await {
-            Ok(Some(withdrawal)) => self.withdrawn(Handling { incoming: &incoming, msg: &msg, seq }, &withdrawal).await,
-            Ok(None) => crate::sync::boxed(|| self.take(&mut incoming, &msg, seq, attempt)).await,
+        let result = match crate::sync::boxed(|| self.take_up(envelope, stored)).await {
+            Ok(Taken::Withdrawn(by)) => self.withdrawn(Handling { incoming: &incoming, msg: &msg, seq }, &by).await,
+            Ok(Taken::Finished) => self.done(&msg, seq).await,
+            Ok(Taken::Up) => crate::sync::boxed(|| self.take(&mut incoming, &msg, seq, attempt)).await,
             Err(e) => Err(e),
         };
         let Err(e) = result else {
@@ -337,10 +346,14 @@ impl Inbox<'_> {
     /// assistant of the message's human, its sender or the one it was sent for, under a key of the assistant's own
     /// while no daemon answered ([`crate::delivery::attempts::record_withdrawal`]), honoured as a cancel request is:
     /// while the human's grant names the assistant.
-    async fn take_up(&self, envelope: &Envelope) -> Result<Option<Withdrawal>> {
-        let held = match self.marks.attempts.take_up(envelope).await? {
+    async fn take_up(&self, envelope: &Envelope, stored: SystemTime) -> Result<Taken> {
+        let held = match self.marks.attempts.take_up(envelope, stored).await? {
             TakenUp::Withdrawn { by, on_behalf_of, held } => {
-                return Ok(Some(Withdrawal { by, on_behalf_of, recorded: false, held }));
+                return Ok(Taken::Withdrawn(Withdrawal { by, on_behalf_of, recorded: false, held }));
+            }
+            TakenUp::Finished => {
+                tracing::info!(thread = %envelope.thread_id, message = %envelope.id, "acking a message finished before");
+                return Ok(Taken::Finished);
             }
             TakenUp::Started(held) => held,
         };
@@ -360,11 +373,12 @@ impl Inbox<'_> {
                 continue;
             }
             if self.marks.attempts.withdraw_started(envelope, &assistant, &claimed, started, held).await? {
-                return Ok(Some(Withdrawal { by: assistant, on_behalf_of: Some(claimed), recorded: true, held }));
+                let on_behalf_of = Some(claimed);
+                return Ok(Taken::Withdrawn(Withdrawal { by: assistant, on_behalf_of, recorded: true, held }));
             }
             tracing::warn!(message = %envelope.id, "the mark of a message changed while honouring its withdrawal");
         }
-        Ok(None)
+        Ok(Taken::Up)
     }
 
     /// Ack the message at stream sequence `seq`, which `withdrawal.by` withdrew before the ant was prompted with it, or

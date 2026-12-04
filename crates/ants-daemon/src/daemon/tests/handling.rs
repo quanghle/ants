@@ -1,6 +1,6 @@
 //! Handling a message: retries, withdrawals before the prompt, wakes of an attempt at a task whose turn passed dropped
 //! before it (the attempt ended, or moved past them, or ended by the takeover they wait for), and attempts cut off,
-//! recorded or leaving the harness's answer on the machine before a crash.
+//! recorded or leaving the harness's answer on the machine before a crash, or answered before their consumer was lost.
 
 use super::*;
 
@@ -629,6 +629,28 @@ async fn a_reply_recorded_before_a_crash_is_stored_once_without_a_prompt() {
     assert_eq!(bus.unacked().await, 0);
 }
 
+/// The daemon started after the loss knows only by the message's mark that it was answered.
+#[tokio::test]
+async fn a_message_answered_before_its_consumer_was_lost_is_acked_unprompted_by_the_next_daemon() {
+    let Some((bus, mut replies)) = Bus::start().await else { return };
+    let (launch, log, _) = fake::launch();
+    let thread = ThreadId::generate();
+    for text in ["a", "b"] {
+        bus.send(&thread, text).await;
+        let pool = Pool::new(launch.clone(), SessionStore::memory(), 2, IDLE);
+        let ctrl_c = Arc::new(Semaphore::new(0));
+        let check = async {
+            assert_eq!(next_reply(&mut replies).await.1, text);
+            ctrl_c.add_permits(1);
+        };
+        tokio::join!(bus.serve(&pool, &ctrl_c), check);
+        assert_eq!(bus.unacked().await, 0);
+        let consumer = ants_proto::inbox_consumer(&bus.dev);
+        bus.js.delete_consumer_from_stream(&consumer, ants_proto::STREAM).await.unwrap();
+    }
+    assert_eq!(log.locked().answered, ["a", "b"]);
+}
+
 /// The harness's answer to `ask`, the message at stream sequence `seq`, kept on the machine by an attempt that started
 /// and failed to make its reply.
 async fn keep_answer(bus: &Bus, ask: &Envelope, seq: u64) {
@@ -753,7 +775,7 @@ async fn a_withdrawal_an_assistant_records_while_no_daemon_serves_is_honoured_be
     assert_eq!(record(&for_alice, &pa).await.unwrap(), Recorded::Holds);
     assert_eq!(record(&b, &pb).await.unwrap(), Recorded::Holds, "stored, but pb is not alice's assistant");
     assert_eq!(
-        bus.marks.attempts.take_up(&c).await.unwrap(),
+        bus.marks.attempts.take_up(&c, std::time::SystemTime::now()).await.unwrap(),
         crate::delivery::attempts::TakenUp::Started(None),
         "c is taken up"
     );

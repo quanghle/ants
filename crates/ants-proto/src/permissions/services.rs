@@ -268,8 +268,8 @@ impl Permissions {
 
     /// What `ants signer` also allows itself on the hub, to keep the buckets held in memory ([`COLONY_BUCKET`],
     /// [`PRESENCE_BUCKET`]), which a restart of nats-server drops and whose writers, ants and web pages, may create no
-    /// stream: creating them as `ants init` does, which looks up the account's JetStream limits first and denies the
-    /// rollups by an update right after. The signer issues these credentials itself from the account key, which may
+    /// stream: creating them as `ants init` does, which denies the rollups of one a KV client created, after looking up
+    /// the account's JetStream limits, by an update. The signer issues these credentials itself from the account key, which may
     /// sign any credentials, so they trust no more than the key's holder. Leaf uplinks never carry these.
     pub fn for_bucket_keeper() -> Self {
         let mut publish = vec!["$JS.API.INFO".to_owned()];

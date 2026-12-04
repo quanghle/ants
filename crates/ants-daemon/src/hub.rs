@@ -4,8 +4,9 @@
 //!
 //! Every object denies rollups: a message with a `Nats-Rollup` header removes every other message of its subject or of
 //! the whole stream, so a writer allowed one key of a bucket could otherwise remove the entries of every other writer.
-//! A KV bucket is created allowing them, as async-nats creates every bucket, and denies them by a stream update right
-//! after.
+//! async-nats creates every KV bucket allowing them, so a bucket's stream is created with a configuration of its own
+//! that denies them; creating it again changes nothing and answers no error. The identities bucket alone is created
+//! allowing them and denies them by a stream update right after.
 //!
 //! An object whose stream info the credentials do not get, as the presence and identities buckets for every human's, cannot be checked:
 //! [`init`] creates it all the same, which changes nothing when it exists as this version makes it, and denies the
@@ -210,32 +211,50 @@ impl Object {
         }
     }
 
-    /// Create the object. A bucket's denial of rollups and a watched bucket's room for [`MAX_CONSUMERS`], which a KV
-    /// configuration cannot hold, follow by an update of its stream; the identities bucket's incarnation marker, when
-    /// absent, by a write ([`mark_incarnation`]). A bucket already there as this version leaves it, which differs from
-    /// its KV configuration, stays as it is, but for the identities bucket's marker when `seen`, the credentials getting
-    /// its stream info.
+    /// Create the object. A bucket already there as this version leaves it stays as it is, the one request answered
+    /// without an error ([`Object::settled`]). One there otherwise gets its rollups denied if it is as a KV client
+    /// creates it ([`Object::settle`]), and stays as it is if not.
+    ///
+    /// The identities bucket goes this second way only, as its incarnation marker, when absent, follows by a write once
+    /// it is created ([`mark_incarnation`]), and an answer without an error does not tell whether it was. One already
+    /// there gets its marker when `seen`, the credentials getting its stream info.
     async fn create(self, js: &jetstream::Context, seen: bool) -> Result<()> {
         let store = match self.spec() {
             Spec::Stream(config) => {
                 return js.create_stream(*config).await.map(drop).with_context(|| format!("creating {self}"));
             }
-            Spec::Bucket(config) => match js.create_key_value(*config).await {
-                Ok(store) => store,
-                Err(e) if exists_otherwise(&e) => {
-                    if let Some(bucket) = self.bucket().filter(|_| self == Self::Identities && seen) {
-                        let store = js.get_key_value(bucket).await.with_context(|| format!("looking up {self}"))?;
-                        mark_incarnation(&store).await?;
+            Spec::Bucket(config) => {
+                if self != Self::Identities {
+                    match js.create_stream(self.settled(&config)).await {
+                        Ok(_) => return Ok(()),
+                        Err(e) if name_taken(&e) => {}
+                        Err(e) => return Err(e).with_context(|| format!("creating {self}")),
                     }
-                    return Ok(());
                 }
-                Err(e) => return Err(e).with_context(|| format!("creating {self}")),
-            },
+                match js.create_key_value(*config).await {
+                    Ok(store) => store,
+                    Err(e) if exists_otherwise(&e) => {
+                        if let Some(bucket) = self.bucket().filter(|_| self == Self::Identities && seen) {
+                            let store = js.get_key_value(bucket).await.with_context(|| format!("looking up {self}"))?;
+                            mark_incarnation(&store).await?;
+                        }
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e).with_context(|| format!("creating {self}")),
+                }
+            }
         };
         if self == Self::Identities {
             mark_incarnation(&store).await?;
         }
         self.settle(js, &store).await
+    }
+
+    /// The stream of the object's bucket `config` as [`Object::create`] leaves it: its rollups denied and, for a watched
+    /// one, with room for [`MAX_CONSUMERS`].
+    fn settled(self, config: &kv::Config) -> stream::Config {
+        let config = configs::bucket_stream(config);
+        if self.watched() { stream::Config { max_consumers: MAX_CONSUMERS, ..config } } else { config }
     }
 
     /// Deny the rollups of bucket `store`, just created as this object, and give a watched one room for
@@ -282,7 +301,12 @@ fn not_found(e: &GetStreamError) -> bool {
 /// Whether creating a bucket failed for its stream being there with other settings.
 fn exists_otherwise(e: &CreateKeyValueError) -> bool {
     let source = std::error::Error::source(e).and_then(|e| e.downcast_ref::<CreateStreamError>());
-    matches!(source.map(CreateStreamError::kind), Some(CreateStreamErrorKind::JetStream(e)) if e.error_code() == ErrorCode::STREAM_NAME_EXIST)
+    source.is_some_and(name_taken)
+}
+
+/// Whether creating a stream failed for one of its name being there with other settings.
+fn name_taken(e: &CreateStreamError) -> bool {
+    matches!(e.kind(), CreateStreamErrorKind::JetStream(e) if e.error_code() == ErrorCode::STREAM_NAME_EXIST)
 }
 
 /// What is wrong with an object on the hub.
@@ -308,7 +332,7 @@ impl Finding {
         let name = self.object.stream_name();
         match (&self.problem, self.object.spec()) {
             (Problem::Missing, Spec::Stream(_)) => vec![format!("$JS.API.STREAM.CREATE.{name}")],
-            // Creating a bucket first looks up the account's JetStream limits; its rollups are denied by an update.
+            // Settling a bucket there otherwise looks up the account's JetStream limits and updates its stream.
             (Problem::Missing, Spec::Bucket(_)) => vec![
                 "$JS.API.INFO".to_owned(),
                 format!("$JS.API.STREAM.CREATE.{name}"),
@@ -419,8 +443,8 @@ pub const IN_MEMORY: [Object; 2] = [Object::Colony, Object::Presence];
 
 /// Create each bucket of [`IN_MEMORY`] that is missing, as [`ensure_unseen_bucket`] does, so that the heartbeats of
 /// daemons, CLIs and web pages are stored again after a restart of nats-server: what a human's CLI does when its
-/// presence cannot be put, and `ants signer` on the hub at every beat. One already there costs two requests and stays
-/// as it is. Fails with the first error, after trying each.
+/// presence cannot be put, and `ants signer` on the hub at every beat. One already there costs one request, answered
+/// without an error, and stays as it is. Fails with the first error, after trying each.
 pub async fn ensure_in_memory(js: &jetstream::Context) -> Result<()> {
     let mut first = None;
     for object in IN_MEMORY {
@@ -634,6 +658,46 @@ mod tests {
         }
         let humans = js.get_stream(Object::Humans.stream_name()).await.unwrap().cached_info().config.clone();
         assert_ne!(humans.max_consumers, MAX_CONSUMERS, "other settings stay");
+    }
+
+    /// `ants signer` creates the buckets held in memory every few seconds: those already there answer no error, also as
+    /// an earlier version left them, and one a KV client created allowing rollups gets them denied.
+    #[tokio::test]
+    async fn creating_the_buckets_held_in_memory_again_fails_no_request() {
+        let Some(server) = NatsServer::start() else { return };
+        let (_, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+        let denies = async |object: Object| {
+            let config = js.get_stream(object.stream_name()).await.unwrap().cached_info().config.clone();
+            !config.allow_rollup && (config.max_consumers == MAX_CONSUMERS) == object.watched()
+        };
+        let again = async || crate::test_support::failing_requests(&js, ensure_in_memory(&js)).await;
+        let none = Vec::<String>::new();
+
+        let (created, failing) = again().await;
+        created.unwrap();
+        assert_eq!(failing, none, "creating the missing ones");
+        for object in IN_MEMORY {
+            assert!(denies(object).await, "{object}");
+            js.get_key_value(object.bucket().unwrap()).await.unwrap().put("a.b", "{}".into()).await.unwrap();
+        }
+        let (kept, failing) = again().await;
+        kept.unwrap();
+        assert_eq!(failing, none, "there already");
+        for object in IN_MEMORY {
+            let kv = js.get_key_value(object.bucket().unwrap()).await.unwrap();
+            assert!(kv.get("a.b").await.unwrap().is_some(), "{object} keeps its entries");
+            js.delete_stream(object.stream_name()).await.unwrap();
+        }
+
+        js.create_key_value(colony_config(COLONY_TTL)).await.unwrap();
+        js.create_key_value(presence_config()).await.unwrap();
+        again().await.0.unwrap();
+        for object in IN_MEMORY {
+            assert!(denies(object).await, "{object} settled");
+        }
+        let (kept, failing) = again().await;
+        kept.unwrap();
+        assert_eq!(failing, none, "there as created by a KV client and settled after");
     }
 
     /// Creating the identities bucket marks its incarnation, which a creation again leaves and a deleted marker or

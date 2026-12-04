@@ -276,9 +276,7 @@ impl Inbox<'_> {
             wake = channel::wake(self.ant, channels.get(&post.channel), &post, &humans);
         }
         if wake == Wake::Skip {
-            if let Err(e) = msg.ack().await {
-                tracing::warn!(error = %e, "acking a channel post");
-            }
+            bus::ack(msg).await;
             return None;
         }
         let triage = (wake == Wake::Triage).then(|| channels.get(&post.channel).cloned()).flatten();

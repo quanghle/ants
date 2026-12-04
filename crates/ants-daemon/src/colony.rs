@@ -11,7 +11,7 @@ use chrono::Utc;
 use crate::daemon::Config;
 
 pub(crate) use pick::pick;
-pub use pick::{STALE_AFTER, has_capability, is_live, list_entries, naming_as_sage};
+pub use pick::{STALE_AFTER, entry_in, has_capability, is_live, list_entries, naming_as_sage};
 pub use registration::{
     Beats, LOOK_AGAIN, Recreate, Registration, hold, leave_unserved, may_start, register, stand_unserved, wait_for_turn,
 };

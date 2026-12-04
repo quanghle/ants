@@ -14,9 +14,9 @@ mod pull;
 pub mod relayed;
 
 pub use buckets::{
-    chan_config, chan_consumer, ensure_attempts, ensure_chains, ensure_channels, ensure_colony, ensure_links,
+    chan_config, chan_consumer, durable, ensure_attempts, ensure_chains, ensure_channels, ensure_colony, ensure_links,
     ensure_owners, ensure_sessions, ensure_stream, forget_retired, inbox_config, inbox_consumer, init_own_buckets,
-    open_stream, update_consumer,
+    open_stream,
 };
 pub use connect::{
     authenticate, authenticate_for_maintenance, check_server_version, check_url, connect, connect_retrying,
@@ -28,7 +28,8 @@ pub use publish::{
     Expected, Stored, explain, explain_full, explained, publish, publish_json, store, store_acked, store_expecting,
     store_in_hub, uncaptured,
 };
-pub use pull::{IDLE_HEARTBEAT, Pull, pull, pull_anew};
+pub(crate) use pull::settled;
+pub use pull::{IDLE_HEARTBEAT, Pull, Settings, pull, pull_anew};
 
 /// How long the stream keeps messages, the sessions bucket a thread's session, and the attempts bucket a marker: a
 /// message can be redelivered for as long as the stream keeps it.
@@ -98,7 +99,17 @@ pub fn max_payload(client: &async_nats::Client) -> usize {
 pub async fn double_ack(client: &async_nats::Client, msg: &jetstream::Message) -> Result<()> {
     let reply = msg.reply.clone().context("acking a message that is not from JetStream")?;
     relayed::request(client, reply, jetstream::AckKind::Ack.into()).await.context("acking")?;
+    pull::settled(msg);
     Ok(())
+}
+
+/// Ack `msg` without waiting for the server to confirm it; a failure only logs, the message then coming back after its
+/// ack wait.
+pub async fn ack(msg: &jetstream::Message) {
+    match msg.ack().await {
+        Ok(()) => pull::settled(msg),
+        Err(e) => tracing::warn!(subject = %msg.subject, error = %e, "acking a message"),
+    }
 }
 
 /// Tell the server `msg` is still being worked on, so it does not redeliver it yet; a failure only logs.
@@ -130,8 +141,9 @@ pub async fn nak(msg: &jetstream::Message, delay: Option<Duration>) {
 
 /// Have the server never deliver `msg` again; a failure only logs.
 pub async fn term(msg: &jetstream::Message) {
-    if let Err(e) = msg.ack_with(AckKind::Term).await {
-        tracing::warn!(error = %e, "terminating the message");
+    match msg.ack_with(AckKind::Term).await {
+        Ok(()) => pull::settled(msg),
+        Err(e) => tracing::warn!(error = %e, "terminating the message"),
     }
 }
 

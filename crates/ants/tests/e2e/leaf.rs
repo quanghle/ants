@@ -160,18 +160,18 @@ pub fn a_flapping_uplink_loses_no_message() {
 
 /// The `ants` commands of a team whose auth directory and users' credentials are in a directory.
 #[derive(Clone)]
-struct Users(PathBuf);
+pub struct Users(pub PathBuf);
 
 impl Users {
     /// `ants` with the team's auth directory, for the hub's domain.
-    fn base(&self, args: &[&str]) -> Command {
+    pub fn base(&self, args: &[&str]) -> Command {
         let mut command = ants_command(ANTS);
         command.args(args).env("ANTS_AUTH_DIR", self.0.join("team")).env("ANTS_JS_DOMAIN", "hub");
         command
     }
 
     /// `ants` as `who`, through the server at `url`.
-    fn user(&self, who: &str, url: &str, args: &[&str]) -> Command {
+    pub fn user(&self, who: &str, url: &str, args: &[&str]) -> Command {
         let mut command = self.base(args);
         command.env("ANTS_NATS_URL", url).env("ANTS_CREDS", self.0.join(format!("{who}.creds")));
         command
@@ -179,7 +179,7 @@ impl Users {
 }
 
 /// How many of dev-a's replies carry each token, as alice finds them on the hub.
-fn answers(users: &Users, hub: &str) -> HashMap<String, usize> {
+pub fn answers(users: &Users, hub: &str) -> HashMap<String, usize> {
     let search = ["thread", "search", "--since", "1h", "--limit", "100000", "--json"];
     count_tokens(&mut users.user("alice", hub, &search), Some("dev-a"), |text| {
         let token = text.get(..11)?;

@@ -470,7 +470,8 @@ async fn a_reader_pulled_anew_while_waiting_hears_the_next_message() {
     };
     let (dev, human) = (dev(), ants_test_support::human());
     let (_client, js) = connect(&server.url, None, None, &dev, "test").await.unwrap();
-    let stream = ensure_stream(&js).await.unwrap();
+    ensure_stream(&js).await.unwrap();
+    let stream = open_stream(&js, &dev).await.unwrap();
     let mut messages = inbox_consumer(&stream, &dev, Duration::from_secs(30), 5, 1).await.unwrap();
     let reading = tokio::spawn(async move { messages.next().await.unwrap().unwrap() });
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -544,7 +545,8 @@ async fn a_nak_of_an_older_delivery_sets_the_retry_delay() {
     };
     let (dev, human) = (dev(), ants_test_support::human());
     let (_client, js) = connect(&server.url, None, None, &dev, "test").await.unwrap();
-    let stream = ensure_stream(&js).await.unwrap();
+    ensure_stream(&js).await.unwrap();
+    let stream = open_stream(&js, &dev).await.unwrap();
     let (ack_wait, retry_delay) = (Duration::from_secs(3), Duration::from_millis(500));
     let mut messages = inbox_consumer(&stream, &dev, ack_wait, 6, 4).await.unwrap();
     publish(&js, &Envelope::new(human.clone(), dev.clone(), "held")).await.unwrap();

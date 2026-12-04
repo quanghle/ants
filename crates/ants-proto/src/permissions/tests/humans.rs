@@ -93,6 +93,28 @@ fn humans_keep_only_their_own_holds_and_held_notices_and_ants_only_get_holds() {
     assert!(!covers(notify[0], "$JS.API.DIRECT.GET.KV_ants_notify.$KV.ants_notify.held.alice"));
 }
 
+/// `ants chat` follows the keys its human may read one by one, and no other key of their buckets.
+#[test]
+fn humans_follow_the_titles_tldrs_done_states_and_spend_alone() {
+    let human = Permissions::for_user(&p("alice"), Role::Human);
+    let consumers = |bucket: &str| -> Vec<&str> {
+        let api = format!("$JS.API.CONSUMER.CREATE.KV_{bucket}");
+        human.publish.iter().filter_map(|s| s.strip_prefix(&api)).collect()
+    };
+    assert_eq!(
+        consumers("ants_threads"),
+        [".*.$KV.ants_threads.title.*", ".*.$KV.ants_threads.summary.*", ".*.$KV.ants_threads.done.*"]
+    );
+    assert_eq!(consumers("ants_sessions"), [".*.$KV.ants_sessions.*.*.spend", ".*.$KV.ants_sessions.*.day.*"]);
+    assert!(crate::card_rights().iter().all(|right| human.publish.contains(right)));
+    for (bucket, keys) in crate::CARD_KEYS {
+        let get = subject::kv_get(bucket, keys);
+        assert!(human.publish.iter().any(|have| covers(have, &get)), "{get}");
+    }
+    let assistant = Permissions::for_assistant(&p("pa"), &p("alice"));
+    assert!(!crate::card_rights().iter().any(|right| assistant.publish.contains(right)), "it runs no `ants chat`");
+}
+
 #[test]
 fn humans_set_every_title_tldr_and_done_state_but_only_their_own_pins_and_archives_and_ants_only_read_some() {
     let human = Permissions::for_user(&p("alice"), Role::Human);
@@ -118,7 +140,7 @@ fn humans_set_every_title_tldr_and_done_state_but_only_their_own_pins_and_archiv
         }
     }
     let threads: Vec<&String> = human.publish.iter().filter(|s| s.contains("ants_threads")).collect();
-    assert!(!threads.iter().any(|s| s.ends_with("ants_threads.>") || s.contains("CONSUMER")), "{threads:?}");
+    assert!(!threads.iter().any(|s| s.ends_with("$KV.ants_threads.>")), "{threads:?}");
     let ant = Permissions::for_user(&p("dev-a"), Role::Ant);
     let threads: Vec<&String> =
         ant.publish.iter().chain(&ant.subscribe).filter(|s| s.contains("ants_threads")).collect();
@@ -128,6 +150,7 @@ fn humans_set_every_title_tldr_and_done_state_but_only_their_own_pins_and_archiv
     reads.extend([
         "$JS.API.CONSUMER.CREATE.KV_ants_threads.done-dev-a.$KV.ants_threads.done.*.*".to_owned(),
         "$JS.API.CONSUMER.MSG.NEXT.KV_ants_threads.done-dev-a".to_owned(),
+        "$JS.API.CONSUMER.INFO.KV_ants_threads.done-dev-a".to_owned(),
     ]);
     reads.push(ack_subject("KV_ants_threads", "done-dev-a"));
     reads.push("$JS.API.CONSUMER.DELETE.KV_ants_threads.done-dev-a".to_owned());

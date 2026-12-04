@@ -174,7 +174,8 @@ async fn inbox_consumers_from_before_sender_subjects_get_the_new_filter() {
         ..Default::default()
     };
     bus.stream.create_consumer(old).await.unwrap();
-    drop(crate::bus::inbox_consumer(&bus.stream, &bus.dev, ACK_WAIT, MAX_DELIVER, 4).await.unwrap());
+    let stream = bus::open_stream(&bus.js, &bus.dev).await.unwrap();
+    drop(bus::inbox_consumer(&stream, &bus.dev, ACK_WAIT, MAX_DELIVER, 4).await.unwrap());
     let mut consumer: PullConsumer = bus.stream.get_consumer(&name).await.unwrap();
     assert_eq!(consumer.info().await.unwrap().config.filter_subject, subject::inbox_of(&bus.dev));
 }
@@ -217,7 +218,8 @@ async fn progress_acks_keep_messages_in_hand_past_the_ack_wait() {
     let mut replies = bus.replies().await;
     let (progress_every, ack_wait) = (Duration::from_millis(200), ack_wait(Duration::from_millis(200)));
     // A consumer left by a daemon configured with a longer ack wait takes the new one.
-    drop(bus::inbox_consumer(&bus.stream, &bus.dev, ack_wait * 100, MAX_DELIVER, 4).await.unwrap());
+    let stream = bus::open_stream(&bus.js, &bus.dev).await.unwrap();
+    drop(bus::inbox_consumer(&stream, &bus.dev, ack_wait * 100, MAX_DELIVER, 4).await.unwrap());
     let (launch, log, gate) = fake::launch();
     let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
     let t1 = ThreadId::generate();
