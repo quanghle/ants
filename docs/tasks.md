@@ -374,7 +374,9 @@ one running.
 - A wait of kind `command` waits on what the turn that declared it left running in the background as it ended, and on
   what each later turn on the thread leaves running: not on a command started on another thread or by another
   process. An idle harness is kept for its background commands up to the ant's `prompt_timeout` after its last prompt,
-  when set: a wait on them given a later deadline fails (`cannot_fire`) once the harness stops then.
+  when set: a wait on them given a later deadline fails (`cannot_fire`) once the harness stops then. Until then the
+  messages of the ant's other threads wait for a free harness rather than stop it, a human's excepted, so as many such
+  waits as `max_harnesses` hold up the ant's other work.
 - A person's answer is heard only as a message on the attempt's thread; whether the person waited on exists is not
   checked, so only the deadline ends a wait on a misspelt name.
 - What the daemon keeps of waits (baselines of pull requests, the next checks, the firings asked) and the lead's last

@@ -43,3 +43,8 @@ pub(super) fn command(pid: i32, _: &mut Vec<u8>) -> String {
     let args: Vec<_> = cmdline.split(|&b| b == 0).filter(|arg| !arg.is_empty()).map(String::from_utf8_lossy).collect();
     args.join(" ")
 }
+
+/// The directory process `pid` works in, if its environment is hidden: Linux hides none of the daemon's user.
+pub(super) fn hidden_dir(_: i32, _: &mut Vec<u8>) -> Option<std::path::PathBuf> {
+    None
+}

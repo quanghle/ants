@@ -31,6 +31,11 @@ pub(crate) fn looping() -> Command {
     command
 }
 
+/// Whether the environment of process `pid` is read and tagged.
+pub(crate) fn tagged(pid: i32) -> bool {
+    os::tag(pid, &mut Vec::new()).is_some()
+}
+
 /// A child of this test, killed when dropped.
 struct Running(Child);
 

@@ -631,6 +631,7 @@ impl Inbox<'_> {
         let prompt = Prompt {
             text,
             from: Some(envelope.from.to_string()),
+            from_human: self.humans.sender_role(envelope).is_human(),
             limits: self.settings.limits,
             spend: Some(spend_tx),
             stop: Some(stop),

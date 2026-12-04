@@ -18,6 +18,7 @@ mod skills;
 mod steer;
 
 pub use background::Background;
+pub(crate) use background::Work;
 pub use catalog::{BUILTIN_HARNESSES, Harnesses, Unset, parse_definitions};
 pub(crate) use definition::validate_env;
 pub use definition::{Harness, Reported, Tools, allows_all};
