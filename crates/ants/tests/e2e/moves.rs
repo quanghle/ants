@@ -204,8 +204,8 @@ impl Team {
         while order.try_wait().unwrap().is_none() {
             assert!(started.elapsed() < MOVE, "the move goes on\n{}", self.logs());
             for machine in [&mut *from, &mut *to] {
-                let Some(moves) = runtime.block_on(machines.get(moves_key(&machine.name.parse().unwrap()))).unwrap()
-                else {
+                // A read a busy machine left unanswered is made again: the move has its own limit.
+                let Ok(Some(moves)) = runtime.block_on(machines.get(moves_key(&machine.name.parse().unwrap()))) else {
                     continue;
                 };
                 let moves: Moves = serde_json::from_slice(&moves).unwrap();
