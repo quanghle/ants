@@ -88,11 +88,17 @@ fn ended(result: Result<Value, String>, done: bool) -> (String, String, Value) {
     let result = result.unwrap();
     let mut keys: Vec<&String> = result.as_object().unwrap().keys().collect();
     keys.sort();
-    assert_eq!(keys, ["commit", "done", "output", "state"], "{result}");
+    assert_eq!(keys, ["act", "commit", "done", "output", "state"], "{result}");
+    let output = result["output"].as_str().unwrap();
+    let passing = ["a draft", "checks running", "waiting for a review", "mergeability not computed yet"];
+    let blockers = output.lines().filter_map(|l| l.strip_prefix("- "));
+    let mut act: Vec<&str> = blockers.filter(|b| !passing.iter().any(|p| b.starts_with(p))).collect();
+    act.extend(output.ends_with(" is ready to merge").then_some("ready to merge"));
+    assert_eq!(result["act"], json!(act), "what the ant acts on, worded as in the output");
     assert_eq!(result["done"], done, "{result}");
     assert_eq!(result["state"] != "open", done, "{result}");
     let state = result["state"].as_str().unwrap().to_owned();
-    (result["output"].as_str().unwrap().to_owned(), state, result["commit"].clone())
+    (output.to_owned(), state, result["commit"].clone())
 }
 
 fn gh(state: &str, merge: &str, decision: &str, checks: Value) -> Value {

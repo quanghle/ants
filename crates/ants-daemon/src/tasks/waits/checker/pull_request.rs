@@ -7,8 +7,13 @@
 //!
 //! The wait names the pull request by its URL, or none for the task's own: the latest linked as the task's result
 //! ([`Link::PullRequest`]), which the daemon links as it opens one with `publish = "draft-pr"`; until one is linked the
-//! wait follows the task in the log. The first check sets what later ones are compared with; then:
+//! wait follows the task in the log. The first check, as the first after a restart, sets what later ones are compared
+//! with; then:
 //!
+//! - **News at the first check** fires the wait: the pull request is ready to merge, or something blocks it that the ant
+//!   acts on (the trail's `act`), and the attempt's last firing on it did not say so (`told`). What came between the
+//!   ant's own look and the first check is so not lost, and an ant waiting for another to merge is told once that the
+//!   pull request is ready.
 //! - **What blocks it changing** (the trail's output differing) fires the wait, the output going with the firing to the
 //!   ant's wake.
 //! - **Merged**, a pull request linked as the task's result closes the task as done with the merged commit, under the
@@ -22,7 +27,8 @@
 //! watcher's; the deadline still does. A URL of neither forge, a daemon that runs no trails, or a colony with no trail
 //! `pr-blocked` saved, can never fire it.
 
-use ants_proto::{Link, Resolution, Task, TaskChange, WaitOutcome};
+use ants_client::tasks::TaskHistory;
+use ants_proto::{Link, Resolution, Task, TaskChange, WaitKind, WaitOutcome};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -111,17 +117,19 @@ pub enum State {
     Closed,
 }
 
-/// One check's result as the wait reads it: the trail's `output`, its `state` and, merged, its `commit`.
+/// One check's result as the wait reads it: the trail's `output`, its `state`, what of the output the ant acts on
+/// (`act`) and, merged, its `commit`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seen {
     pub output: String,
     pub state: State,
+    pub act: Vec<String>,
     pub commit: Option<String>,
 }
 
 impl Seen {
-    /// The trail's result `{"output": str, "done": bool, "state": str, "commit": str|null}`; a trail saved before it
-    /// told its state is read from its output and `done`.
+    /// The trail's result `{"output": str, "done": bool, "state": str, "act": [str], "commit": str|null}`; a trail saved
+    /// before it told its state is read from its output and `done`.
     pub fn read(result: &Value) -> Result<Self> {
         let Some(output) = result.get("output").and_then(Value::as_str) else {
             bail!("the trail returned no output");
@@ -136,9 +144,11 @@ impl Seen {
             None if output.trim_end().ends_with(" is merged") => State::Merged,
             None => State::Closed,
         };
+        let act = result.get("act").and_then(Value::as_array).into_iter().flatten();
+        let act = act.filter_map(Value::as_str).map(str::to_owned).collect();
         let commit = result.get("commit").and_then(Value::as_str).filter(|c| !c.is_empty() && c.len() <= 64);
         let commit = commit.filter(|c| c.chars().all(|c| c.is_ascii_hexdigit())).map(str::to_owned);
-        Ok(Self { output: output.trim_end().to_owned(), state, commit })
+        Ok(Self { output: output.trim_end().to_owned(), state, act, commit })
     }
 }
 
@@ -161,13 +171,39 @@ pub fn waited_on(task: &Task, on: Option<&str>) -> Option<String> {
 
 /// Whether the pull request at `url` is linked to `task` as its result: the same pull request, whatever its URL's form.
 pub fn is_result(task: &Task, url: &str) -> bool {
-    let pull = PullRef::parse(url);
-    task.links.iter().any(|link| match link {
-        Link::PullRequest { url: linked, .. } => {
-            linked.trim() == url.trim() || pull.is_some() && PullRef::parse(linked) == pull
+    task.links.iter().any(|link| matches!(link, Link::PullRequest { url: linked, .. } if same(linked, url)))
+}
+
+/// Whether two URLs name one pull request, whatever their form.
+fn same(a: &str, b: &str) -> bool {
+    a.trim() == b.trim() || PullRef::parse(a).is_some_and(|pull| PullRef::parse(b) == Some(pull))
+}
+
+/// What the last firing of a wait on the pull request at `url` told the ant under the attempt of fence `fence`; none
+/// when none told it anything.
+fn told<'h>(history: &'h TaskHistory, fence: u64, url: &str) -> Option<&'h str> {
+    let mut on_it = false;
+    let mut told = None;
+    for (_, event) in history.events.iter().filter(|(_, e)| e.fence == Some(fence)) {
+        match &event.change {
+            TaskChange::WaitSet { wait } => {
+                let on = || waited_on(&history.task, wait.on.as_deref());
+                on_it = wait.kind == WaitKind::PullRequest && on().is_some_and(|on| same(&on, url));
+            }
+            TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some(output) } if on_it => {
+                told = Some(output.as_str());
+            }
+            _ => {}
         }
-        _ => false,
-    })
+    }
+    told
+}
+
+/// Whether `seen` holds something the ant acts on that `told`, what it was last told, did not say.
+fn is_news(seen: &Seen, told: Option<&str>, redactor: &Redactor) -> bool {
+    let told = told.unwrap_or_default();
+    // The whole output is compared too: one cut for the log lacks what was cut.
+    fit(&seen.output, redactor) != told && seen.act.iter().any(|act| !told.contains(&fit(act, redactor)))
 }
 
 /// The link naming the pull request at `url` as a task's result.
@@ -217,7 +253,15 @@ impl Checker<'_> {
             }
         };
         let look = match checked {
-            Ok(seen) => decide(wait, &task, &url, seen, &mut memory.seen, &self.remote.redactor),
+            Ok(seen) => {
+                let redactor = &self.remote.redactor;
+                let first = !memory.seen.iter().any(|(w, at, _)| w == wait && *at == url);
+                let news = first && seen.state == State::Open && !seen.act.is_empty() && {
+                    let history = self.attempts.stores.task(&wait.task).await?;
+                    is_news(&seen, history.as_ref().and_then(|h| told(h, wait.fence, &url)), redactor)
+                };
+                decide(wait, &task, &url, seen, news, &mut memory.seen, redactor)
+            }
             Err(e) => {
                 tracing::debug!(task = %wait.task, %url, error = format!("{e:#}"), "checking a pull request");
                 None
@@ -235,12 +279,14 @@ impl Checker<'_> {
 }
 
 /// What `seen`, a check of the pull request at `url`, decides of `wait` of `task`, with `last` the output of each
-/// pull request's last check: None while it stands as the last check saw it, the first check setting that.
+/// pull request's last check: None while it stands as the last check saw it, the first check setting that unless it is
+/// `news` to the ant.
 fn decide(
     wait: &Watched,
     task: &Task,
     url: &str,
     seen: Seen,
+    news: bool,
     last: &mut Vec<(Watched, String, String)>,
     redactor: &Redactor,
 ) -> Option<Look> {
@@ -257,6 +303,7 @@ fn decide(
         State::Open => match last.iter_mut().find(|(w, at, _)| w == wait && at == url) {
             Some((_, _, before)) if *before != output => Some(Look::Tell(WaitOutcome::Fired, output)),
             Some(_) => None,
+            None if news => Some(Look::Tell(WaitOutcome::Fired, output)),
             None => {
                 last.push((wait.clone(), url.to_owned(), output));
                 None

@@ -22,9 +22,11 @@ the ant's workdir and returns `{"status": exit status, "stdout": text}`, and ret
 ([A watcher's reads](../ants-trails/SKILL.md#a-watchers-reads)). The ant wakes whenever `output` differs from the last
 check's, so `output` names only what an ant acts on: what blocks the merge, in a fixed order, with no times, counts of
 running checks or other text that changes on its own. `done` is true once the pull request is merged or closed, which
-wakes the ant a last time and retires the watcher. The trail also returns the pull request's `state` (`open`,
-`merged` or `closed`) and, once merged, its merge `commit`, which a task's wait on the pull request reads
-([architecture.md](../../../docs/architecture.md#waits)).
+wakes the ant a last time and retires the watcher. A task's wait on the pull request reads more
+([architecture.md](../../../docs/architecture.md#waits)): its `state` (`open`, `merged` or `closed`), its merge `commit`
+once merged, and `act`, the parts of `output` the ant acts on rather than waits out, worded as in `output`: the wait's
+first check wakes the ant for one it was not told of yet. A `pr-blocked` saved without `act` never wakes it at a first
+check: save this one again.
 
 This trail reads a GitHub pull request through `gh`, or a Forgejo one through its API with `curl` when its args name
 the API:
@@ -45,6 +47,8 @@ MERGE_STATES = {
     "DIRTY": "conflicts with the base branch",
     "UNKNOWN": "mergeability not computed yet",
 }
+# What passes without the ant.
+PASSING = ["a draft", "checks running", "waiting for a review", "mergeability not computed yet"]
 
 
 async def read(cmd):
@@ -122,13 +126,15 @@ if args.get("api"):
     state, blockers, commit = await forgejo(pr, repo, args["api"], args.get("token_env"))
 else:
     state, blockers, commit = await github(pr, repo)
+act = [b for b in blockers if not any(b.startswith(p) for p in PASSING)]
 if state != "open":
     output = f"{repo}#{pr} is {state}"
 elif blockers:
     output = f"{repo}#{pr} is blocked:\n" + "\n".join(f"- {b}" for b in blockers)
 else:
     output = f"{repo}#{pr} is ready to merge"
-{"output": output, "done": state != "open", "state": state, "commit": commit}
+    act = ["ready to merge"]
+{"output": output, "done": state != "open", "state": state, "act": act, "commit": commit}
 ```
 
 Args, for GitHub:
