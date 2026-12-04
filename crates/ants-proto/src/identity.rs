@@ -50,9 +50,10 @@ pub struct AntIdentity {
     /// The ant this one was cloned from, when it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloned_from: Option<ClonedFrom>,
-    /// The machine the ant last moved to on this bus, set in place of the `moved` mark of that move.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arrived: Option<Arrived>,
+    /// The machines the ant moved to on this bus, the latest last, each added in place of the `moved` mark of its move:
+    /// the last [`MAX_ARRIVALS`], as a machine it left may hear of its move only after later ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arrived: Vec<Arrived>,
     /// The ant's sense identity, once a daemon serving it with built-in sense named it: the avatar's seed unless
     /// `avatar` sets one, so the ant keeps its face across records of that identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +77,9 @@ pub struct Moving {
     pub to: Machine,
     pub order: Uuid,
 }
+
+/// How many of an ant's moves its record keeps ([`AntIdentity::arrived`]).
+pub const MAX_ARRIVALS: usize = 16;
 
 /// The machine that adopted a moved ant ([`AntIdentity::arrived`]), on which order and when.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,7 +109,7 @@ impl AntIdentity {
             prompts: 0,
             moved: None,
             cloned_from: None,
-            arrived: None,
+            arrived: Vec::new(),
             sense: None,
         }
     }
@@ -121,6 +125,16 @@ impl AntIdentity {
             return Ok(());
         }
         Err(Error::ForeignUser { kind: "identity record", user: self.ant.clone(), at: format!("key {key}") })
+    }
+
+    /// Whether the ant is moving to another machine on move order `order`, neither adopted there nor taken back.
+    pub fn moving_on(&self, order: Uuid) -> bool {
+        self.moved.as_ref().and_then(|mark| mark.moving.as_ref()).is_some_and(|moving| moving.order == order)
+    }
+
+    /// Whether the machine move order `order` names adopted the ant.
+    pub fn arrived_on(&self, order: Uuid) -> bool {
+        self.arrived.iter().any(|arrived| arrived.order == order)
     }
 
     /// The avatar's seed: the one a human set, else the sense id, else the record's id.

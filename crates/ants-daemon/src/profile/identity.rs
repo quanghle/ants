@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ants_proto::{
-    AntIdentity, Arrived, IDENTITIES_BUCKET, JsDomain, Machine, MovedMark, Moving, SenseId, SharedSettings, UserId,
-    Uuid, subject,
+    AntIdentity, Arrived, IDENTITIES_BUCKET, JsDomain, MAX_ARRIVALS, Machine, MovedMark, Moving, SenseId,
+    SharedSettings, UserId, Uuid, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -255,25 +255,26 @@ impl Identity {
     pub async fn arrive(&self, order: Uuid, machine: &Machine) -> Result<bool> {
         let record = self
             .change(None, |record, _| {
-                if on_order(record, order) {
+                if record.moving_on(order) {
                     record.moved = None;
-                    record.arrived = Some(Arrived { machine: machine.clone(), order, at: Utc::now() });
+                    record.arrived.push(Arrived { machine: machine.clone(), order, at: Utc::now() });
+                    record.arrived.drain(..record.arrived.len().saturating_sub(MAX_ARRIVALS));
                 }
             })
             .await?;
-        Ok(record.is_some_and(|r| r.arrived.is_some_and(|a| a.order == order)))
+        Ok(record.is_some_and(|r| r.arrived_on(order)))
     }
 
     /// Take the ant back from its move on `order`, unless the machine it moved to adopted it first: whether it is back.
     pub async fn take_back(&self, order: Uuid) -> Result<bool> {
         let record = self
             .change(None, |record, _| {
-                if on_order(record, order) {
+                if record.moving_on(order) {
                     record.moved = None;
                 }
             })
             .await?;
-        Ok(record.is_none_or(|r| r.arrived.is_none_or(|a| a.order != order)))
+        Ok(record.is_none_or(|r| !r.arrived_on(order)))
     }
 
     /// Return once the record is marked moved, reading it every `every`.
@@ -337,11 +338,6 @@ impl Identity {
         }
         bail!("the identity of {key} kept changing while being updated")
     }
-}
-
-/// Whether the ant of `record` is moving on `order`.
-fn on_order(record: &AntIdentity, order: Uuid) -> bool {
-    record.moved.as_ref().and_then(|mark| mark.moving.as_ref()).is_some_and(|moving| moving.order == order)
 }
 
 /// A record of `ant` born now, with a new random id.

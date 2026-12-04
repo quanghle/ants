@@ -145,4 +145,9 @@ async fn a_moving_ant_is_adopted_or_taken_back_never_both() {
     assert!(target.arrive(second, &m2).await.unwrap() && target.arrive(second, &m2).await.unwrap());
     assert!(!source.take_back(second).await.unwrap(), "adopted");
     assert!(!target.is_moved().await, "served again");
+
+    let third = Uuid::now_v7();
+    assert!(target.depart(third, &"m3".parse().unwrap(), &alice).await.unwrap());
+    assert!(target.arrive(third, &"m3".parse().unwrap()).await.unwrap());
+    assert!(!source.take_back(second).await.unwrap(), "a machine hearing of its move only after a later one");
 }

@@ -128,7 +128,7 @@ fn ant_identity() {
                 id: "fedcba9876543210fedcba9876543210".to_owned(),
                 at: at(1),
             }),
-            arrived: Some(Arrived { machine: machine(), order: id(1), at: at(3) }),
+            arrived: vec![Arrived { machine: machine(), order: id(1), at: at(3) }],
             sense: Some("01JD8X5G3T7Q9R2M4N6P8S0V1W".parse().unwrap()),
             ..AntIdentity::new(user("dev-a"), "0123456789abcdef0123456789abcdef".to_owned(), at(0))
         },

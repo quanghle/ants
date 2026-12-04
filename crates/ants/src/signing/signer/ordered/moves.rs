@@ -67,10 +67,7 @@ impl Asked<'_> {
     ) -> Result<EnrollReply> {
         let Self { approver, request, order, machine, revoked, .. } = *self;
         let (ant, key) = (&request.ant, request.public_key.as_str());
-        let stands = record.map(|record| {
-            let moving = record.moved.and_then(|mark| mark.moving).is_some_and(|moving| moving.order == order.id);
-            moving || record.arrived.is_some_and(|arrived| arrived.order == order.id)
-        });
+        let stands = record.map(|record| record.moving_on(order.id) || record.arrived_on(order.id));
         if let Some(signed) = signed.filter(|s| s.key == key && (stands == Some(false) || revoked.contains(key))) {
             return self.drop_keys(signed, signed, |k| k == key).await;
         }
@@ -105,7 +102,7 @@ impl Asked<'_> {
         let earlier = |key: &str| first(issued, ant, key).is_ok_and(|first| first < new);
         let asked = &issued[listed(issued, ant, key)?];
         ensure!(earlier(key), "{ant} got the key {key} no earlier than the one signed on the order");
-        let adopted = record.and_then(|r| r.arrived).is_some_and(|arrived| arrived.order == order.id);
+        let adopted = record.is_some_and(|r| r.arrived_on(order.id));
         // None live: revoked by this order already, or by a human, who may have added the ant again since.
         if !adopted && live(&approver.dir)?.iter().any(|i| earlier(&i.key)) {
             bail!("{ant} has not arrived where the order moves it: its key on {machine} stays");
