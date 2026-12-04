@@ -1,4 +1,4 @@
-//! The waits of the ant's live attempts as its daemon watches them (requirements ants-r0ilb.13 and .14), with no
+//! The waits of the ant's live attempts as its daemon watches them (requirements ants-r0ilb.43 and .14), with no
 //! model, every check by the daemon's condition checker (`crate::conditions`) that sense's reminders and watchers use
 //! too, outside sense's triggers and their bound.
 //!

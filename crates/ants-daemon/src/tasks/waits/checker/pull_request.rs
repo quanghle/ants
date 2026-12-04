@@ -1,4 +1,4 @@
-//! The wait on a pull request (requirements ants-r0ilb.13 to .15): the saved trail `pr-blocked`
+//! The wait on a pull request (requirements ants-r0ilb.43, .14 and .15): the saved trail `pr-blocked`
 //! (contrib/skills/ants-pr-watch) run as a watcher runs it, its reads in the ant's workdir under the ant's allow rules
 //! (unasked on a harness running its tools so), every [`CI_EVERY`](super::CI_EVERY) and
 //! [`CI_SLOWER`](super::CI_SLOWER) after [`CI_UNCHANGED`](super::CI_UNCHANGED) checks finding it unchanged, as a CI run
