@@ -30,12 +30,6 @@ const GONE: Duration = Duration::from_secs(5);
 /// How long after the last entry came those still awaited count as deleted since the consumers were created.
 const QUIET: Duration = Duration::from_secs(5);
 
-/// Whether the credentials of `nats` may follow the entries ([`ants_proto::card_rights`]): those of a human issued by an
-/// ants that gave none of the rights may not.
-pub fn allowed(nats: &connection::Nats<'_>) -> bool {
-    ants_proto::card_rights().iter().all(|right| nats.rights.may_publish(right))
-}
-
 /// The entries followed; one malformed, or naming another thread than its key, is none.
 #[derive(Debug, Default)]
 struct Entries {

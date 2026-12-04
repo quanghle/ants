@@ -247,13 +247,9 @@ async fn spent_on(
 
 /// What each ant that spent anything that UTC day spent in it.
 pub async fn today(js: &jetstream::Context, kv: &DirectKv) -> Result<Vec<(UserId, Spent)>> {
-    let day = Utc::now().format("%Y-%m-%d").to_string();
-    let found = keys(js, &format!("*.day.{day}")).await?;
-    let reads = futures::stream::iter(found.iter().filter_map(|key| parse_daily_spend_key(key)))
-        .map(async |(ant, day)| anyhow::Ok(caps::day_spent(kv, &ant, &day).await?.map(|spent| (ant, spent))))
-        .buffered(CONCURRENT);
-    let read: Vec<Option<(UserId, Spent)>> = reads.try_collect::<Vec<_>>().await.context("of the day")?;
-    Ok(read.into_iter().flatten().collect())
+    let days = window(Utc::now().date_naive(), 1);
+    let reports = ants(js, kv, None, &days, &BTreeMap::new()).await?;
+    Ok(reports.into_iter().map(|r| (r.ant, r.total)).collect())
 }
 
 /// `rows` under `header`, columns padded to line up.

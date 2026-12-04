@@ -9,8 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use ants_client::entry::Entry;
 use ants_daemon::limits::caps::Spent;
-use ants_daemon::records::direct_kv::DirectKv;
-use ants_proto::{Activity, Reminders, SESSIONS_BUCKET, STREAM, ThreadDone, ThreadId, UserId};
+use ants_proto::{Activity, Reminders, STREAM, ThreadDone, ThreadId, UserId};
 use anyhow::{Result, bail};
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
@@ -28,9 +27,6 @@ use crate::tools::Update;
 
 /// How long `ants status` reads.
 const WITHIN: Duration = Duration::from_secs(3);
-/// How long it waits for the entries put since a while ago before reading them one by one: an uplink of a leaf node
-/// that denies the consumer never answers.
-const CONSUMED_WITHIN: Duration = Duration::from_secs(1);
 /// How much earlier than needed the entries are read from, for a clock that is off.
 const MARGIN: Duration = Duration::from_hours(1);
 
@@ -64,7 +60,7 @@ struct Parts {
     humans: Option<ants_proto::Humans>,
     approvals: Option<Vec<ants_proto::ApprovalRequest>>,
     colony: Option<Vec<ants_proto::ColonyEntry>>,
-    /// The done states put since the window read started: all of them, or None when they are to be read one by one.
+    /// The done states put since the window read started.
     done: Option<HashMap<ThreadId, ThreadDone>>,
     reminders: Option<Reminders>,
     today: Option<Vec<(UserId, Spent)>>,
@@ -79,8 +75,6 @@ struct Seen {
     marker: bool,
     approvals: bool,
     done: bool,
-    /// Whether every done state put since the window started is had.
-    since: bool,
     working: Option<Vec<UserId>>,
     today: bool,
 }
@@ -94,7 +88,7 @@ impl Seen {
         };
         let mut model = Model::new(state, String::new());
         let (marker, approvals) = (parts.marker.is_some(), parts.approvals.is_some());
-        let (since, today) = (parts.done.is_some(), parts.today.is_some());
+        let (done, today) = (parts.done.is_some(), parts.today.is_some());
         model.data.humans = parts.humans;
         model.data.marker = parts.marker;
         model.stored(entries, now);
@@ -108,7 +102,7 @@ impl Seen {
         let working = parts.colony.map(|colony| {
             colony.into_iter().filter(|e| e.activity == Activity::Working).map(|e| e.ant).collect::<Vec<_>>()
         });
-        Self { model, now, threads, marker, approvals, done: true, since, working, today }
+        Self { model, now, threads, marker, approvals, done, working, today }
     }
 
     /// The threads whose done state decides what is counted and is yet to be read: those with a reason for an item that
@@ -121,7 +115,7 @@ impl Seen {
             .into_iter()
             .filter(|reason| !matches!(reason.why, Why::Approval | Why::Reminder))
             .map(|reason| reason.thread)
-            .filter(|thread| !self.since || open(thread))
+            .filter(open)
             .collect()
     }
 
@@ -259,22 +253,12 @@ async fn read(nats: &crate::connection::Nats<'_>, js: &jetstream::Context, deadl
         crate::tools::pending(js, &stream, Utc::now()).await
     });
     let colony = within(deadline, crate::ants::colony::read(js));
-    let follows = followed::allowed(nats);
-    let consumed = deadline.min(tokio::time::Instant::now() + CONSUMED_WITHIN);
-    let done = async {
-        let since = SystemTime::now() - SINCE - MARGIN;
-        if follows { within(consumed, followed::done_since(js, since)).await } else { None }
-    };
+    let done = within(deadline, followed::done_since(js, SystemTime::now() - SINCE - MARGIN));
     let today = async {
         let now = Utc::now();
         let day = now.format("%Y-%m-%d").to_string();
         let since = now.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
-        let read = async { followed::spent_since(js, &day, SystemTime::from(since) - MARGIN).await };
-        let read = if follows { within(consumed, read).await } else { None };
-        match read {
-            Some(today) => Some(today),
-            None => within(deadline, spent_today(js)).await,
-        }
+        within(deadline, followed::spent_since(js, &day, SystemTime::from(since) - MARGIN)).await
     };
     let (threads, reminders, marker, humans, approvals, colony, done, today) =
         futures::join!(threads, reminders, marker, humans, approvals, colony, done, today);
@@ -284,16 +268,11 @@ async fn read(nats: &crate::connection::Nats<'_>, js: &jetstream::Context, deadl
     seen
 }
 
-/// What each ant spent this UTC day, read ant by ant.
-async fn spent_today(js: &jetstream::Context) -> Result<Vec<(UserId, Spent)>> {
-    let kv = DirectKv::new(js, None, SESSIONS_BUCKET).await?;
-    crate::ants::spend::today(js, &kv).await
-}
-
 #[cfg(test)]
 mod tests {
     use ants_client::entry::Kind;
-    use ants_proto::{Envelope, Permissions, Role, daily_spend_key, subject};
+    use ants_daemon::records::direct_kv::DirectKv;
+    use ants_proto::{Envelope, Role, SESSIONS_BUCKET, daily_spend_key, subject};
     use futures::{FutureExt as _, StreamExt as _};
 
     use super::*;
@@ -347,26 +326,17 @@ mod tests {
         assert!(subjects.len() < 30, "{} requests: {subjects:#?}", subjects.len());
     }
 
-    /// A human's credentials, and those issued before they might follow the threads' entries, tell the same.
     #[tokio::test]
-    async fn credentials_that_may_not_follow_the_threads_count_the_same() {
+    async fn a_humans_credentials_read_every_count() {
         let Some(server) = crate::test_support::Server::start() else { return };
         let alice = user("alice");
-        let new = server.creds_as(&alice, Role::Human);
-        let old = server.dir().join("alice-old.creds");
-        let mut rights = Permissions::for_user(&alice, Role::Human);
-        rights.publish.retain(|subject| !ants_proto::card_rights().contains(subject));
-        crate::test_support::issue_with(&server.dir().join("auth"), &alice, Role::Human.into(), rights, &old).unwrap();
-        let nats = [&new, &old].map(|creds| Nats::new(&server.url, Some(creds), None, None).unwrap());
-        assert_eq!(nats.each_ref().map(followed::allowed), [true, false]);
-        let js = nats[0].connect("test").await.unwrap().1;
+        let creds = server.creds_as(&alice, Role::Human);
+        let nats = Nats::new(&server.url, Some(&creds), None, None).unwrap();
+        let (_, js) = nats.connect("test").await.unwrap();
         let (_, ant) = server.connect(&user("dev-a")).await;
-        finished_threads(6, &nats[0], &js, &ant).await;
-        for nats in &nats {
-            let js = nats.connect("test").await.unwrap().1;
-            let status = status_of(nats, &js).await;
-            assert_eq!((status.home.finished, status.spend_today), (Some(3), Some(1.5)), "{status:?}");
-        }
+        finished_threads(6, &nats, &js, &ant).await;
+        let status = status_of(&nats, &js).await;
+        assert_eq!((status.home.finished, status.spend_today), (Some(3), Some(1.5)), "{status:?}");
     }
 
     /// A dead letter reopens no thread: the mark of one whose messages are older than the window may be too.
@@ -378,14 +348,13 @@ mod tests {
         let mut asked = message(2, &recent, "alice", "dev-a", "deploy");
         asked.owner = Some(alice.clone());
         let entries = vec![dead, asked, message(3, &recent, "dev-a", "alice", "deployed")];
-        let parts = |done| Parts {
-            threads: Some((State::new(alice.clone(), SINCE), entries.clone())),
+        let parts = Parts {
+            threads: Some((State::new(alice.clone(), SINCE), entries)),
             marker: Some(Default::default()),
-            done,
+            done: Some(HashMap::new()),
             ..Parts::default()
         };
-        assert_eq!(Seen::new(parts(Some(HashMap::new())), &alice, at(3)).undecided(), [old.clone()].into());
-        assert_eq!(Seen::new(parts(None), &alice, at(3)).undecided(), [old, recent].into());
+        assert_eq!(Seen::new(parts, &alice, at(3)).undecided(), [old].into());
     }
 
     #[test]

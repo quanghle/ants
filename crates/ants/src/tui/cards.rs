@@ -157,7 +157,7 @@ impl Source {
         let meta = thread_meta::open(nats, js).await.map(Rc::new).map_err(|e| format!("{e:#}"));
         let sessions = DirectKv::new(js, None, SESSIONS_BUCKET).await.map_err(|e| format!("{e:#}"));
         let behalf = Arc::new(crate::people::behalf::Checker::new(nats, js));
-        let follows = meta.is_ok() && followed::allowed(nats);
+        let follows = meta.is_ok() && ants_proto::card_rights().iter().all(|right| nats.rights.may_publish(right));
         Self { js: js.clone(), meta, sessions, follows, behalf }
     }
 
