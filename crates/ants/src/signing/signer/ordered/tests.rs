@@ -18,6 +18,8 @@ use crate::node::members::{self, EnrollApprover};
 use crate::signing::signer::{Options, serve};
 use crate::test_support::Server;
 
+mod moves;
+
 const WAIT: Duration = Duration::from_secs(10);
 /// How long a request the signer ignores goes unanswered before the test stops waiting.
 const IGNORED: Duration = Duration::from_millis(1500);
@@ -178,7 +180,7 @@ async fn the_signer_signs_on_an_admin_s_order_for_the_machine_asking_only() {
         let (claims, _) = ants_proto::verified_jwt(&jwt).unwrap();
         assert_eq!((claims.sub, claims.name.as_str()), (first.public_key(), "dev-c"));
         let reused = refusal(ask(&client, &host_creds, "dev-c", &second, &ok, WAIT).await);
-        assert!(reused.contains("added dev-c with the key"), "{reused}");
+        assert!(reused.contains("of dev-c signed already"), "{reused}");
 
         let no_admin = order("bob", &bob_creds, "m1", "dev-d", add());
         let refused = refusal(ask(&client, &host_creds, "dev-d", &second, &no_admin, WAIT).await);

@@ -657,9 +657,10 @@ pub fn revoke_added(
         None if issued.iter().any(added) => u64::MAX,
         None => bail!("the bus issued no credentials of {name} as an ant added from a template{by}"),
     };
-    let live: Vec<issued::Issued> =
-        live(dir)?.into_iter().filter(|i| i.name == name.as_str() && i.issued_at <= before).collect();
-    if let Some(other) = live.iter().find(|i| !added(i)) {
+    let live = live_with(dir, name, before)?;
+    // A key signed on an order beside one of the added ant's is of a move.
+    let moving = live.iter().any(added);
+    if let Some(other) = live.iter().find(|i| !added(i) && !(moving && i.order.is_some())) {
         bail!("the bus holds credentials of {name} not issued for an ant added{by} (key {})", other.key);
     }
     if live.is_empty() {
@@ -675,6 +676,17 @@ pub(crate) fn live(dir: &Path) -> Result<Vec<issued::Issued>> {
     let now = auth::now()?;
     let issued = issued::issued(dir)?;
     Ok(issued.into_iter().filter(|i| !revoked.contains(&i.key) && i.expires_at.is_none_or(|exp| exp > now)).collect())
+}
+
+/// The live keys of `ant` to revoke with its key issued at `at` when it is retired: those issued no later and, while one
+/// of them lives, a later one signed on an order. Only an order moving the ant signs a key while another lives, so that
+/// is the key of a move under way, or of one that failed.
+fn live_with(dir: &Path, ant: &UserId, at: u64) -> Result<Vec<issued::Issued>> {
+    let mut keys = live(dir)?;
+    keys.retain(|i| i.name == ant.as_str());
+    let serving = keys.iter().any(|i| i.issued_at <= at);
+    keys.retain(|i| i.issued_at <= at || serving && i.order.is_some());
+    Ok(keys)
 }
 
 /// Whether `request`, asking for `asked`, keeps within the policy of `templates`: its template lists the manager, has
@@ -748,6 +760,27 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(20);
     const REPEAT: Duration = Duration::from_millis(200);
+
+    /// The key signed for a move of an added ant that did not finish goes with the ant's own; after one that did, the
+    /// ant is no longer its manager's to retire.
+    #[test]
+    fn retiring_an_added_ant_revokes_the_key_of_an_unfinished_move() {
+        let dir = ants_test_support::scratch_dir("retire-moving");
+        let team = dir.join("auth");
+        auth::init(&team).unwrap();
+        let (ant, lead) = (p("dev-a"), p("lead"));
+        let [own, next, moved] = std::array::from_fn(|_| KeyPair::new_user().public_key());
+        let order = ants_proto::Uuid::now_v7;
+        auth::sign_added(&team, &ant, None, &own, "worker", &lead).unwrap();
+        auth::sign_ordered(&team, &ant, None, &next, order(), None).unwrap();
+        let revoked = revoke_added(&team, &ant, Some(&lead), Some(&own)).unwrap();
+        assert_eq!(revoked.into_iter().map(|r| r.key).collect::<Vec<_>>(), [own.clone(), next]);
+
+        auth::sign_ordered(&team, &ant, None, &moved, order(), None).unwrap();
+        revoke_added(&team, &ant, Some(&lead), Some(&own)).ok();
+        assert!(live(&team).unwrap().iter().any(|i| i.key == moved));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn asked(name: &str, template: &str, request: &str, reason: &str) -> ants_proto::AskedAnt {
         let (template, request, reason) = (template.to_owned(), request.to_owned(), reason.to_owned());
