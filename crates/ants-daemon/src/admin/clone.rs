@@ -37,7 +37,7 @@ use crate::provider::events;
 mod files;
 mod keys;
 mod pause;
-mod plan;
+pub(super) mod plan;
 mod store;
 mod undo;
 mod worktrees;

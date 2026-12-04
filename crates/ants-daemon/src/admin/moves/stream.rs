@@ -13,6 +13,7 @@ use async_nats::Client;
 use chrono::Utc;
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use futures::StreamExt as _;
+use futures::future::BoxFuture;
 use nkeys::{KeyPair, XKey};
 
 use crate::admin::Orders;
@@ -96,13 +97,13 @@ impl<'a> Asking<'a> {
 
 /// Answer what `target`, the machine the ant of `order` moves to, asks with what `respond` says and the bytes it gives,
 /// until dropped; what anyone else asks is ignored. Fails once the connection closes.
-pub(super) async fn answer(
+pub(super) async fn answer<'f>(
     client: Client,
     devices: &DirectKv,
     orders: &Orders,
     order: &AdminOrder,
     target: &Machine,
-    mut respond: impl AsyncFnMut(MoveAsk) -> (MoveAnswer, Vec<u8>),
+    mut respond: impl FnMut(MoveAsk) -> BoxFuture<'f, (MoveAnswer, Vec<u8>)>,
 ) -> Result<Infallible> {
     let mut asked = relayed::subscribe(&client, subject::move_asks(&orders.machine, &order.id)).await?;
     let (jwt, key) = host_key(orders)?;
@@ -220,10 +221,12 @@ pub(super) mod tests {
         };
         let order = AdminOrder::new("alice".parse().unwrap(), source.machine.clone(), "dev-a".parse().unwrap(), op, "");
         let chunk = vec![7; usize::try_from(ants_proto::MOVE_CHUNK).unwrap()];
-        let answering = answer(client.clone(), &devices, &source, &order, &target.machine, async |ask| match ask {
+        let respond = |ask| match ask {
             MoveAsk::Chunk { offset } => (MoveAnswer::Chunk { offset }, chunk.clone()),
             _ => (MoveAnswer::Releasing, Vec::new()),
-        });
+        };
+        let respond = |ask| Box::pin(std::future::ready(respond(ask))) as BoxFuture<'_, _>;
+        let answering = answer(client.clone(), &devices, &source, &order, &target.machine, respond);
         let asking = async {
             let mut asking = Asking::new(client.clone(), &devices, &target, &order).await.unwrap();
             let wait = Duration::from_secs(10);

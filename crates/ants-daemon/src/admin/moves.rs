@@ -11,7 +11,8 @@
 //! [`Identity::arrive`]: crate::profile::identity::Identity::arrive
 //! [`Identity::take_back`]: crate::profile::identity::Identity::take_back
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,16 +20,17 @@ use std::time::Duration;
 use ants_proto::AdminOp;
 use ants_proto::{
     AdminOrder, AdminOutcome, JsDomain, MACHINES_BUCKET, Machine, MoveRecord, MoveReport, MoveStep, Moves, OrderState,
-    Uuid, admin_outcome_key, moves_key,
+    UserId, Uuid, admin_outcome_key, moves_key,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use async_nats::jetstream;
 use chrono::Utc;
-use futures::StreamExt as _;
+use futures::future::{AbortHandle, Abortable};
 use futures::stream::FuturesUnordered;
+use futures::{FutureExt as _, StreamExt as _};
 use tokio::sync::{Mutex, Notify};
 
-use super::{NO_CONFIG, Orders, RETRY_FIRST, Stores, refused};
+use super::{Orders, RETRY_FIRST, Stores, refused};
 use crate::records::direct_kv::{DirectKv, Lookup};
 
 mod package;
@@ -47,8 +49,8 @@ pub struct Kept(Arc<Inner>);
 struct Inner {
     /// As stored, once read.
     moves: Mutex<Option<Moves>>,
-    /// Notified when a move is added.
-    added: Notify,
+    /// Notified when an order adds a move, replacing another perhaps.
+    changed: Notify,
 }
 
 impl Kept {
@@ -80,39 +82,84 @@ impl Kept {
 }
 
 /// Start the move of `order`, verified, on this machine: its outcome, under way until `keep` decides it, or refused.
-/// Taken again, it starts nothing twice.
+/// Taken again, it starts nothing twice. It replaces an earlier move of the ant that is still at [`MoveStep::Checking`],
+/// with nothing changed for the ant: the other machine may never take that one's order.
 pub(super) async fn take(machines: &DirectKv, orders: &Orders, order: &AdminOrder) -> Result<AdminOutcome> {
     let record = MoveRecord::new(order.clone(), orders.machine.clone());
     if let Err(e) = accept(orders, &record) {
         return Ok(refused(order, &format!("{e:#}")));
     }
-    let other = orders
+    let replaced_by = format!("replaced by order {}", order.id);
+    let (other, replaced) = orders
         .moves
         .change(machines, &orders.machine, |moves| {
-            let same = moves.iter().any(|m| m.order.id == order.id);
-            let other = moves.iter().find(|m| m.order.ant == order.ant && m.order.id != order.id && !m.step.ended());
-            let other = other.map(|m| m.order.id);
-            if !same && other.is_none() {
+            if !moves.iter().any(|m| m.order.id == order.id) {
+                let mut others = moves.iter_mut().filter(|m| m.order.ant == order.ant && !m.step.ended());
+                match others.next() {
+                    Some(m) if m.step > MoveStep::Checking || m.order.sent_at > order.sent_at => {
+                        return (Some(m.order.id), Vec::new());
+                    }
+                    Some(m) => {
+                        (m.step, m.error, m.updated_at) = (MoveStep::Failed, Some(replaced_by.clone()), Utc::now());
+                    }
+                    None => {}
+                }
                 moves.push(record);
             }
-            other
+            let replaced = moves.iter().filter(|m| m.error.as_ref() == Some(&replaced_by));
+            (None, replaced.map(|m| m.order.clone()).collect())
         })
         .await?;
     if let Some(other) = other {
         return Ok(refused(order, &format!("{} is moving already, on order {other}", order.ant)));
     }
-    orders.moves.0.added.notify_one();
+    orders.moves.0.changed.notify_one();
+    for earlier in replaced {
+        settle(machines, orders, &earlier, Some(replaced_by.clone()), None).await?;
+    }
     Ok(AdminOutcome::of(order, OrderState::Underway, None, None))
 }
 
-/// Check what this machine can tell of the move of `record` without asking the other.
+/// Record the outcome on this machine of the move of `order`, which ended for `reason` or did what `report` says.
+async fn settle(
+    machines: &DirectKv,
+    orders: &Orders,
+    order: &AdminOrder,
+    reason: Option<String>,
+    report: Option<MoveReport>,
+) -> Result<()> {
+    let state = if reason.is_none() { OrderState::Applied } else { OrderState::Refused };
+    let result = report.map(serde_json::to_value).transpose()?;
+    let mut outcome = AdminOutcome::of(order, state, reason, result);
+    outcome.machine.clone_from(&orders.machine);
+    let key = admin_outcome_key(&outcome.machine, &order.ant, &order.id);
+    machines.put(&key, serde_json::to_vec(&outcome)?).await.context("recording the move's outcome")?;
+    orders.restarts.settled(&outcome);
+    tracing::info!(
+        order = %order.id,
+        ant = %order.ant,
+        state = state.as_str(),
+        reason = outcome.reason,
+        "move of an ant ended"
+    );
+    Ok(())
+}
+
+/// The order on which `ant` moves from or to this machine, once its source is to stop it: no other order changes it then.
+pub(super) async fn moving_on(machines: &DirectKv, orders: &Orders, ant: &UserId) -> Result<Option<Uuid>> {
+    let moving = |m: &&mut MoveRecord| m.order.ant == *ant && m.step > MoveStep::Checking && !m.step.ended();
+    let find = |moves: &mut Vec<MoveRecord>| moves.iter_mut().find(moving).map(|m| m.order.id);
+    orders.moves.change(machines, &orders.machine, find).await
+}
+
+/// Check that this machine can take part in the move of `record` at all. The rest is checked in [`MoveStep::Checking`],
+/// whose failure the other machine hears of.
 fn accept(orders: &Orders, record: &MoveRecord) -> Result<()> {
     let target = record.target().context("the order moves nothing")?;
     ensure!(target != record.source(), "{} is on {target} already", record.order.ant);
     ensure!(orders.creds.is_some(), "the machine has no host credentials to move an ant with");
-    ensure!(orders.config.is_some(), "{NO_CONFIG}");
     if record.is_source() {
-        source::accept(orders, &record.order)
+        Ok(())
     } else if record.machine == *target {
         target::accept(orders, &record.order)
     } else {
@@ -120,7 +167,8 @@ fn accept(orders: &Orders, record: &MoveRecord) -> Result<()> {
     }
 }
 
-/// Carry out this machine's side of its moves not ended, those it had and those added, until dropped.
+/// Carry out this machine's side of its moves not ended, those it had and those added, until dropped, and tell the
+/// targets of those that ended so.
 pub(super) async fn keep(js: &jetstream::Context, js_domain: Option<&JsDomain>, orders: &Orders) {
     let open = async {
         anyhow::Ok((DirectKv::new(js, js_domain, MACHINES_BUCKET).await?, Stores::open(js, js_domain).await?))
@@ -132,23 +180,32 @@ pub(super) async fn keep(js: &jetstream::Context, js_domain: Option<&JsDomain>, 
             return std::future::pending().await;
         }
     };
-    let (mut carried, mut moving) = (HashSet::new(), FuturesUnordered::new());
+    let (mut carried, mut moving) = (HashMap::new(), FuturesUnordered::new());
     let mut delay = RETRY_FIRST;
     loop {
         let open = orders.moves.change(&machines, &orders.machine, |moves| {
-            moves.iter().filter(|m| !m.step.ended()).map(|m| m.order.id).collect::<Vec<_>>()
+            let open = moves.iter().filter(|m| !m.step.ended() || source::telling(m).is_some());
+            open.map(|m| ((m.order.id, m.step.ended()), m.clone())).collect::<HashMap<_, _>>()
         });
         let read = open.await;
         let failed = read.is_err();
         match read {
             Ok(open) => {
                 delay = RETRY_FIRST;
-                for id in open {
-                    if carried.insert(id) {
+                for (_, replaced) in carried.iter().filter(|(of, _)| !open.contains_key(of)) {
+                    AbortHandle::abort(replaced);
+                }
+                for (of, record) in open {
+                    if let Entry::Vacant(entry) = carried.entry(of) {
+                        let (id, ended) = of;
                         let one = Moving { js, js_domain, machines: &machines, stores: &stores, orders, id };
+                        let carry =
+                            async move { if ended { source::tell(&one, &record).await } else { one.carry().await } };
+                        let (handle, registration) = AbortHandle::new_pair();
+                        entry.insert(handle);
                         moving.push(async move {
-                            Box::pin(one.carry()).await;
-                            id
+                            let _ = Abortable::new(carry.boxed(), registration).await;
+                            of
                         });
                     }
                 }
@@ -158,8 +215,8 @@ pub(super) async fn keep(js: &jetstream::Context, js_domain: Option<&JsDomain>, 
             }
         }
         tokio::select! {
-            () = orders.moves.0.added.notified() => {}
-            Some(id) = moving.next() => { carried.remove(&id); }
+            () = orders.moves.0.changed.notified() => {}
+            Some(of) = moving.next() => { carried.remove(&of); }
             () = tokio::time::sleep(delay), if failed => delay = (delay * 2).min(RETRY_MAX),
         }
     }
@@ -191,10 +248,15 @@ impl Moving<'_> {
     /// Go on to `step`, keeping `also` in the record: what the next step needs is stored before it starts.
     async fn advance(&self, step: MoveStep, also: impl FnOnce(&mut MoveRecord)) -> Result<()> {
         let advance = |record: &mut MoveRecord| {
-            (record.step, record.error, record.updated_at) = (step, None, Utc::now());
-            also(record);
+            let open = !record.step.ended();
+            if open {
+                (record.step, record.error, record.updated_at) = (step, None, Utc::now());
+                also(record);
+            }
+            open
         };
-        self.change(advance).await?.context("the move's record is gone")
+        ensure!(self.change(advance).await?.context("the move's record is gone")?, "another order replaced the move");
+        Ok(())
     }
 
     /// Carry the move out until it ends.
@@ -203,7 +265,7 @@ impl Moving<'_> {
         // Why the move ends, until this machine's side is undone.
         let mut failed: Option<String> = None;
         loop {
-            match Box::pin(self.step(&mut failed)).await {
+            match self.step(&mut failed).boxed().await {
                 Ok(true) => return,
                 Ok(false) => delay = RETRY_FIRST,
                 Err(e) => {
@@ -266,15 +328,7 @@ impl Moving<'_> {
         reason: Option<String>,
         report: Option<MoveReport>,
     ) -> Result<()> {
-        let order = &record.order;
-        let state = if reason.is_none() { OrderState::Applied } else { OrderState::Refused };
-        let result = report.map(serde_json::to_value).transpose()?;
-        let mut outcome = AdminOutcome::of(order, state, reason.clone(), result);
-        outcome.machine.clone_from(&self.orders.machine);
-        let key = admin_outcome_key(&outcome.machine, &order.ant, &order.id);
-        self.machines.put(&key, serde_json::to_vec(&outcome)?).await.context("recording the move's outcome")?;
-        self.orders.restarts.settled(&outcome);
-        tracing::info!(order = %self.id, ant = %order.ant, state = state.as_str(), reason, "move of an ant ended");
+        settle(self.machines, self.orders, &record.order, reason.clone(), report).await?;
         self.advance(step, |record| record.error = reason).await
     }
 }

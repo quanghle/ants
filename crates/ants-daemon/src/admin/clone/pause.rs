@@ -34,7 +34,8 @@ impl Cloning<'_> {
             .with_context(|| format!("reading {src}'s sessions and threads"))?;
         if let Some(moved) = snapshot.identity.as_ref().and_then(|identity| identity.moved.as_ref()) {
             bail!(
-                "{src} was moved to another bus by {} at {}: it is cloned where it is served now",
+                "{src} was moved to {} by {} at {}: it is cloned where it is served now",
+                moved.to(),
                 moved.by,
                 moved.at
             );

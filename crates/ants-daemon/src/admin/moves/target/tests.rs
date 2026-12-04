@@ -11,7 +11,7 @@ use ants_proto::{
 };
 use ants_test_support::{NatsServer, scratch_dir};
 use async_nats::jetstream;
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use nkeys::KeyPair;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
@@ -210,19 +210,20 @@ impl Source {
         let devices = Stores::open(&scene.js, None).await.unwrap().devices;
         let identity = scene.identity().await;
         let path = scene.old_home.with_extension("package");
-        let mut package = None;
+        let package = Mutex::new(None);
         let to = scene.target.machine.clone();
         let respond = async |ask: MoveAsk| {
             self.asked.locked().push(ask.clone());
             match ask {
                 MoveAsk::Offer => (MoveAnswer::Offer(Box::new(scene.offer.clone())), Vec::new()),
                 MoveAsk::Release => {
-                    if package.is_none() {
-                        assert!(identity.depart(order.id, &to, &order.admin).await.unwrap());
-                        package = Some(package::pack(&scene.old_home, &path).unwrap());
-                        return (MoveAnswer::Releasing, Vec::new());
+                    let packed = package.locked().clone();
+                    if let Some(package) = packed {
+                        return (MoveAnswer::Released { package }, Vec::new());
                     }
-                    (MoveAnswer::Released { package: package.clone().unwrap() }, Vec::new())
+                    assert!(identity.depart(order.id, &to, &order.admin).await.unwrap());
+                    *package.locked() = Some(package::pack(&scene.old_home, &path).unwrap());
+                    (MoveAnswer::Releasing, Vec::new())
                 }
                 MoveAsk::Chunk { offset } => {
                     let from = usize::try_from(offset).unwrap();
@@ -237,7 +238,9 @@ impl Source {
             }
         };
         let client = scene.js.client();
-        let answered = stream::answer(client, &devices, &scene.source, order, &scene.target.machine, respond).await;
+        let answered =
+            stream::answer(client, &devices, &scene.source, order, &scene.target.machine, |ask| respond(ask).boxed())
+                .await;
         panic!("{answered:?}")
     }
 

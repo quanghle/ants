@@ -224,13 +224,18 @@ impl Identity {
         }
     }
 
-    /// Whether the record is marked moved; a record that cannot be read counts as not moved, which the warning says.
+    /// Whether the record is marked moved; one that cannot be read counts as not moved.
     pub async fn is_moved(&self) -> bool {
+        self.mark().await.is_some()
+    }
+
+    /// The record's moved mark; a record that cannot be read counts as not moved, which the warning says.
+    async fn mark(&self) -> Option<MovedMark> {
         match self.read().await {
-            Ok(record) => record.is_some_and(|r| r.moved.is_some()),
+            Ok(record) => record?.moved,
             Err(e) => {
                 tracing::warn!(ant = %self.ant, error = format!("{e:#}"), "reading the ant's identity for a move");
-                false
+                None
             }
         }
     }
@@ -277,12 +282,12 @@ impl Identity {
         Ok(record.is_none_or(|r| !r.arrived_on(order)))
     }
 
-    /// Return once the record is marked moved, reading it every `every`.
-    pub async fn moved(&self, every: Duration) {
+    /// The record's moved mark, once it has one, reading it every `every`.
+    pub async fn moved(&self, every: Duration) -> MovedMark {
         loop {
             tokio::time::sleep(every).await;
-            if self.is_moved().await {
-                return;
+            if let Some(mark) = self.mark().await {
+                return mark;
             }
         }
     }
@@ -290,11 +295,16 @@ impl Identity {
     /// Return once the record is not marked moved, reading it every `every`; at once when it is not.
     pub async fn unsealed(&self, every: Duration) {
         let mut told = false;
-        while self.is_moved().await {
+        while let Some(mark) = self.mark().await {
             if !told {
+                let until = match mark.moving {
+                    Some(_) => "that move ends",
+                    None => "`ants ant unseal` or `ants auth revoke`",
+                };
                 tracing::warn!(
                     ant = %self.ant,
-                    "the ant is marked moved to another bus: not serving it until `ants ant unseal` or `ants auth revoke`"
+                    "the ant is marked moved to {}: not serving it until {until}",
+                    mark.to()
                 );
                 told = true;
             }

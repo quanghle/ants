@@ -71,6 +71,13 @@ pub struct MovedMark {
     pub moving: Option<Moving>,
 }
 
+impl MovedMark {
+    /// Where the ant went: a machine's name, or `another bus`.
+    pub fn to(&self) -> &str {
+        self.moving.as_ref().map_or("another bus", |moving| moving.to.as_str())
+    }
+}
+
 /// The move order an ant is moving on ([`MovedMark::moving`]) and the machine it moves to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Moving {

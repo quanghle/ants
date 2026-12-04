@@ -62,6 +62,10 @@ struct Entry {
     client: Option<async_nats::Client>,
     /// Where it hears the snapshots clones of it ask for ([`crate::clone`]).
     cloning: Option<mpsc::UnboundedSender<crate::clone::Request>>,
+    /// Where it hears what is asked of an ant to leave the machine ([`crate::leaving`]).
+    leaving: Option<mpsc::UnboundedSender<crate::leaving::Asked>>,
+    /// Its daemons waiting for its marker to go ([`crate::leaving::Marker`]), connected no more.
+    resting: usize,
     /// Where it hears the orders about its MCP servers ([`crate::admin::mcp`]).
     mcp: Option<mpsc::UnboundedSender<super::mcp::Request>>,
     /// The trail runs it conducts while it serves the ant's inbox, which orders stop and resume ([`super::trail`]).
@@ -168,6 +172,64 @@ impl Drop for crate::clone::Listening {
             && entry.cloning.as_ref().is_some_and(|tx| tx.same_channel(&self.tx))
         {
             entry.cloning = None;
+        }
+    }
+}
+
+impl Restarts {
+    /// Hear what is asked of `ant` to leave the machine until the guard drops.
+    #[must_use]
+    pub fn listen_leaving(&self, ant: &UserId) -> crate::leaving::Listening {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.0.locked().entry(ant.clone()).or_default().leaving = Some(tx.clone());
+        crate::leaving::Listening { restarts: self.clone(), ant: ant.clone(), tx, rx }
+    }
+
+    /// What keeps `ant` busy, as the daemon serving its inbox tells, releasing it when nothing does with `release`: none
+    /// when the process serves no inbox of `ant`, or stops to meanwhile.
+    pub(crate) async fn busy(&self, ant: &UserId, release: Option<crate::leaving::Release>) -> Option<Option<String>> {
+        let tx = match self.0.locked().get(ant) {
+            Some(Entry { served: 1.., leaving: Some(tx), .. }) => tx.clone(),
+            _ => return None,
+        };
+        let (done, answer) = oneshot::channel();
+        tx.send(crate::leaving::Asked { release, done }).ok()?;
+        answer.await.ok()
+    }
+
+    /// Note `ant`, served, as at rest until the guard drops: its daemon waits for its marker to go.
+    #[must_use]
+    pub(crate) fn rest(&self, ant: &UserId) -> Resting {
+        self.0.locked().entry(ant.clone()).or_default().resting += 1;
+        Resting { restarts: self.clone(), ant: ant.clone() }
+    }
+
+    /// Whether no daemon of `ant` here is connected for it, each at rest.
+    pub(super) fn at_rest(&self, ant: &UserId) -> bool {
+        self.0.locked().get(ant).is_none_or(|entry| entry.served == entry.resting)
+    }
+}
+
+/// An ant at rest ([`Restarts::rest`]).
+pub(crate) struct Resting {
+    restarts: Restarts,
+    ant: UserId,
+}
+
+impl Drop for Resting {
+    fn drop(&mut self) {
+        if let Some(entry) = self.restarts.0.locked().get_mut(&self.ant) {
+            entry.resting -= 1;
+        }
+    }
+}
+
+impl Drop for crate::leaving::Listening {
+    fn drop(&mut self) {
+        if let Some(entry) = self.restarts.0.locked().get_mut(&self.ant)
+            && entry.leaving.as_ref().is_some_and(|tx| tx.same_channel(&self.tx))
+        {
+            entry.leaving = None;
         }
     }
 }

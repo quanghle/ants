@@ -74,6 +74,11 @@ impl Sense {
         self.stores.serve(ant, home, creds);
     }
 
+    /// Serve the sense data of `ant` no more, its files at rest ([`SenseStores::close`]).
+    pub(crate) async fn close(&self, ant: &UserId) -> Result<()> {
+        Ok(self.stores.close(ant).await?)
+    }
+
     /// Read the times of day of the reminders `ant` makes in `zone`, UTC for None ([`ants_sense::Sense::read_times_in`]).
     pub(crate) fn read_times_in(&self, ant: &UserId, zone: Option<&when::TimeZone>) {
         self.provider.read_times_in(ant, zone.cloned().unwrap_or(when::TimeZone::UTC));

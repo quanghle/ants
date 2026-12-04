@@ -9,6 +9,7 @@ use ants_daemon::admin::restart::Restarts;
 use ants_daemon::admin::{ConfigFile, LeafNode};
 use ants_daemon::config::HostSettings;
 use ants_daemon::host::Host;
+use ants_daemon::leaving::Marker;
 use ants_daemon::profile::shared::{Shared, Via};
 use ants_daemon::provider::Providers;
 use ants_daemon::schedule::Schedule;
@@ -261,10 +262,12 @@ pub async fn run(
 /// Serve the sense data of every ant of `configs` using sense among `providers` before any of them starts, so an event
 /// of one ant about another, such as a clone's about its source, finds the other's data however their starts
 /// interleave: an ant sense is not serving then is one whose data this process keeps not at all, and its events are
-/// acked unread.
+/// acked unread. Those of an ant leaving this machine stay closed ([`Marker`]).
 fn serve_sense(providers: &Providers, configs: &[Config]) {
     for config in configs {
-        if let Some(sense) = providers.sense_of(&config.provider) {
+        if let Some(sense) = providers.sense_of(&config.provider)
+            && !Marker::new(&config.storage.home).exists()
+        {
             sense.serve(&config.ant, &config.storage.home, config.connection.creds.clone());
         }
     }

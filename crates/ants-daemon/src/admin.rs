@@ -316,6 +316,18 @@ fn changes_ants(op: &AdminOp) -> bool {
     matches!(op, AdminOp::Add { .. } | AdminOp::Retire | AdminOp::Clone { .. })
 }
 
+/// Whether `op` changes the ant it is to, or what it does, rather than reading something.
+fn changes(op: &AdminOp) -> bool {
+    !matches!(
+        op,
+        AdminOp::ReadMemories { .. }
+            | AdminOp::ExportProvider { .. }
+            | AdminOp::ReadSettings
+            | AdminOp::ReadSchedules
+            | AdminOp::ReadMcp
+    )
+}
+
 /// An order's turn to be decided, one order at a time, whether taken or held ([`held::Hold::deciding`]), but for what
 /// it waits for aside ([`Turn::aside`]).
 pub(super) struct Turn<'a> {
@@ -483,6 +495,8 @@ struct Stores {
     devices: DirectKv,
     /// The ants' shared settings, which settings orders change ([`set`]).
     identities: DirectKv,
+    /// Where the machine's moves stand ([`moves`]).
+    machines: DirectKv,
 }
 
 impl Stores {
@@ -490,6 +504,7 @@ impl Stores {
         Ok(Self {
             devices: DirectKv::new(js, js_domain, DEVICES_BUCKET).await?,
             identities: DirectKv::new(js, js_domain, IDENTITIES_BUCKET).await?,
+            machines: DirectKv::new(js, js_domain, MACHINES_BUCKET).await?,
         })
     }
 
@@ -551,6 +566,11 @@ async fn apply(
     order: &AdminOrder,
     stored_at: DateTime<Utc>,
 ) -> Result<AdminOutcome> {
+    if changes(&order.op)
+        && let Some(id) = moves::moving_on(&stores.machines, orders, &order.ant).await?
+    {
+        return Ok(refused(order, &format!("{} is moving to another machine on order {id}", order.ant)));
+    }
     Ok(match &order.op {
         AdminOp::Set { changes } => set::apply(stores.shared(orders), orders, order, changes).await?,
         AdminOp::Pause => pause::apply(orders, order, true),

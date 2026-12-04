@@ -13,8 +13,9 @@ use data_encoding::HEXLOWER;
 use ring::digest;
 use serde::{Deserialize, Serialize};
 
-/// What of a home does not travel, by its name there: the ant's work and its MCP endpoint, made anew.
-pub(super) const NOT_PACKED: [&str; 3] = ["worktrees", "mcp.json", "mcp.sock"];
+/// What of a home does not travel, by its name there: the ant's work and its MCP endpoint, made anew, and the marker keeping the source
+/// from serving it.
+pub(super) const NOT_PACKED: [&str; 4] = ["worktrees", "mcp.json", "mcp.sock", crate::leaving::MARKER];
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Entry {

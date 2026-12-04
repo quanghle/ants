@@ -42,7 +42,7 @@ use tokio::sync::Notify;
 
 use crate::checkouts::Checkouts;
 use crate::colony::Workload;
-use crate::harness::{Launch, Prompt, Reply, Session};
+use crate::harness::{Background, Launch, Prompt, Reply, Session};
 use crate::limits::fallback::OnFallback;
 use crate::limits::pressure;
 use crate::provider::events::Lifecycle;
@@ -596,6 +596,15 @@ impl Pool {
             Slot::Starting => None,
         });
         futures::future::join_all(sessions.map(Session::close)).await;
+    }
+
+    /// What the harnesses' turns left running in the background.
+    pub fn background(&self) -> Vec<Background> {
+        let background = |slot: &Slot| match slot {
+            Slot::Ready(live) => live.session.background(),
+            Slot::Starting => Vec::new(),
+        };
+        self.slots().values().flat_map(background).collect()
     }
 
     pub fn live(&self) -> usize {

@@ -86,8 +86,8 @@ const MAX_DELIVER: i64 = MAX_ATTEMPTS + 1;
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 /// How often messages held for the hub, its store full or out of reach, are tried again.
 const STORE_EVERY: Duration = Duration::from_secs(10);
-/// How often a snapshot for a clone checks whether the ant is paused and its last prompt ended.
-const CLONE_WAIT_CHECK: Duration = Duration::from_millis(200);
+/// How often a daemon checks whether the ant went idle, for a clone's snapshot or to release it.
+const IDLE_CHECK: Duration = Duration::from_millis(200);
 /// How long a human's message from a machine's outbox waits for its thread's owner to be recorded.
 const OWNER_LANDS_WITHIN: Duration = Duration::from_secs(10);
 /// The header JetStream marks a message it sourced from another stream with.
@@ -160,12 +160,15 @@ pub async fn run_until(config: Config, stop: &Stop, restarts: &Restarts, provide
     let config = settle_worktrees(config).await;
     let (mut retry, mut failed_since) = (RETRY_FIRST, None);
     loop {
+        if !stays(&config, stop, restarts).await {
+            return Ok(());
+        }
         let started = tokio::time::Instant::now();
         let mut connected = None;
         match boxed(|| serve(&config, stop, restarts, providers, &mut connected)).await {
             Ok(Served::Stopped) => return Ok(()),
             Ok(Served::HandedOver) => tracing::info!("another daemon serves the ant; waiting for it to stop"),
-            Ok(Served::Moved) => tracing::info!("the ant moved to another bus; waiting for `ants ant unseal`"),
+            Ok(Served::Moved | Served::Leaving) => {}
             Err(e) if e.downcast_ref::<Misconfigured>().is_some() => return Err(e),
             Err(e) => {
                 if started.elapsed() > RETRY_AT_MOST {
@@ -183,6 +186,19 @@ pub async fn run_until(config: Config, stop: &Stop, restarts: &Restarts, provide
             }
         }
         failed_since = None;
+    }
+}
+
+/// Wait while the ant leaves this machine ([`crate::leaving::Marker`]): false when `stop` comes first.
+async fn stays(config: &Config, stop: &Stop, restarts: &Restarts) -> bool {
+    let marker = crate::leaving::Marker::new(&config.storage.home);
+    if !marker.exists() {
+        return true;
+    }
+    let _resting = restarts.rest(&config.ant);
+    tokio::select! {
+        () = marker.gone() => true,
+        () = stopped(stop) => false,
     }
 }
 
@@ -244,6 +260,8 @@ enum Served {
     HandedOver,
     /// The ant's identity record was marked moved ([`ants_proto::AntIdentity::moved`]).
     Moved,
+    /// The ant was released to leave this machine ([`crate::leaving`]).
+    Leaving,
 }
 
 /// Serve the ant's inbox until Ctrl-C or `stop`, or until another daemon takes over its colony entry. A stop by a
@@ -539,25 +557,32 @@ where
     let scheduler = inbox.provider.sense.map(|sense| {
         sense.schedule(config, inbox.machine, dreaming(inbox, config), inbox.workload.clone(), watching(inbox))
     });
-    let (stopping, moving, mut asked) = (std::cell::Cell::new(false), std::cell::Cell::new(false), 0);
+    let (ended, released, mut asked) = (std::cell::Cell::new(None), tokio::sync::Notify::new(), 0);
     // The first stop is Ctrl-C, a stop request, the hand-over or the move, after which the prompts in flight finish;
     // the second only Ctrl-C or a stop request.
     let stop_or_hand_over = || {
         asked += 1;
-        let (first, stopping, moving) = (asked == 1, &stopping, &moving);
+        let (first, ended, released) = (asked == 1, &ended, &released);
         let scheduler = scheduler.as_ref();
         async move {
-            let moved = or_pending(
-                inbox.provider.identity.map(|identity| identity.moved(crate::profile::identity::MOVED_EVERY)),
-            );
+            let moved = async {
+                match inbox.provider.identity {
+                    Some(identity) => identity.moved(crate::profile::identity::MOVED_EVERY).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
-                () = stopped(stop) => stopping.set(true),
+                () = stopped(stop) => ended.set(Some(Served::Stopped)),
                 () = registration.lost(), if first => {
                     tracing::info!("another daemon took over the ant; taking no more messages");
                 }
-                () = moved, if first => {
-                    tracing::info!("the ant was moved to another bus; taking no more messages");
-                    moving.set(true);
+                mark = moved, if first => {
+                    tracing::info!("the ant was moved to {}; taking no more messages", mark.to());
+                    ended.set(Some(Served::Moved));
+                }
+                () = released.notified(), if first => {
+                    tracing::info!("the ant leaves this machine; taking no more messages");
+                    ended.set(Some(Served::Leaving));
                 }
             }
             if let Some(scheduler) = scheduler {
@@ -594,6 +619,7 @@ where
         () = boxed(|| inbox.hear_cancels()) => {}
         () = inbox.hear_restarts() => {}
         () = boxed(|| inbox.hear_clones()) => {}
+        () = boxed(|| inbox.hear_leaving(&released)) => {}
         () = inbox.hear_mcp() => {}
         () = boxed(|| inbox.conduct_trails()) => {}
         () = memories.hear() => {}
@@ -612,15 +638,8 @@ where
     if let Some(scheduler) = &scheduler {
         scheduler.stop().await;
     }
-    Ok(if stopping.get() {
-        Served::Stopped
-    } else if moving.get() {
-        Served::Moved
-    } else if registration.is_lost() {
-        Served::HandedOver
-    } else {
-        Served::Stopped
-    })
+    let unasked = if registration.is_lost() { Served::HandedOver } else { Served::Stopped };
+    Ok(ended.take().unwrap_or(unasked))
 }
 
 /// `work` when there is some, else nothing, ever: what a service the ant may lack does beside its inbox.
