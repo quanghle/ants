@@ -103,14 +103,20 @@ fn size(dir: &Path, top: bool) -> u64 {
     entries.flatten().filter(travels).map(size).sum()
 }
 
+/// The worktrees of the ant whose home is `home`.
+pub(super) fn worktrees(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home.join("worktrees")) else { return Vec::new() };
+    // Those without a `.git` aside: git would look for a repository around the home.
+    let mut worktrees: Vec<PathBuf> =
+        entries.flatten().map(|entry| entry.path()).filter(|path| path.join(".git").exists()).collect();
+    worktrees.sort();
+    worktrees
+}
+
 /// The worktrees of the ant whose home is `home` that hold work no remote does.
 pub(super) async fn left(home: &Path) -> Vec<LeftWork> {
-    let Ok(entries) = std::fs::read_dir(home.join("worktrees")) else { return Vec::new() };
-    let mut worktrees: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    worktrees.sort();
     let mut left = Vec::new();
-    // Checked first, as git would otherwise look for a repository around the home.
-    for path in worktrees.into_iter().filter(|path| path.join(".git").exists()) {
+    for path in worktrees(home) {
         match work(&path).await {
             Ok(work) => left.extend(Some(work).filter(|work| work.uncommitted || work.unpushed > 0)),
             Err(e) => tracing::warn!(worktree = %path.display(), error = format!("{e:#}"), "looking for work left"),

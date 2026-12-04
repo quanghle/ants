@@ -5,6 +5,7 @@
 //! only then, and its sessions stay as they are, starting over here because its identity record says it arrived
 //! ([`crate::pool::Pool::arrived_on`]).
 
+use std::convert::Infallible;
 use std::io::Write as _;
 use std::time::Duration;
 
@@ -33,6 +34,10 @@ const SILENT_FOR: Duration = Duration::from_mins(20);
 const TELL_FOR: Duration = Duration::from_mins(1);
 /// How often the source is asked whether it released the ant.
 const ASK_EVERY: Duration = Duration::from_secs(2);
+/// How often the source, which takes back an ant whose target falls silent, is asked something while the ant is adopted.
+const HEARD_EVERY: Duration = Duration::from_mins(1);
+/// How long `ants signer` may take before the move's record says that it is waited for.
+const SOON: Duration = Duration::from_secs(5);
 /// How long what the bus has to do is tried again before the move fails.
 const TRY_FOR: Duration = Duration::from_mins(5);
 /// How often a transfer under way is noted in the move's record.
@@ -66,7 +71,10 @@ pub(super) async fn step(moving: &Moving<'_>, record: &MoveRecord) -> Result<Opt
         MoveStep::Checking => checking(moving, record, &staged, &mut source).await,
         MoveStep::Releasing => releasing(moving, &mut source).await.map(|()| None),
         MoveStep::Fetching => fetching(moving, record, &staged, &mut source).await.map(|()| None),
-        _ => adopt::adopt(moving, &record.order, &staged).await.map(|()| None),
+        _ => tokio::select! {
+            adopted = Box::pin(adopt::adopt(moving, &record.order, &staged)) => adopted.map(|()| None),
+            never = heard(&mut source) => match never {},
+        },
     };
     if let Err(e) = &went
         && !e.is::<Refused>()
@@ -163,6 +171,17 @@ async fn ask(source: &mut Asking<'_>, ask: MoveAsk, patience: Duration) -> Resul
     }
 }
 
+/// Have the source hear of this machine while it adopts the ant, until dropped.
+async fn heard(source: &mut Asking<'_>) -> Infallible {
+    loop {
+        // What it answers is of no matter: whether the ant was taken back, its identity record tells.
+        if let Err(e) = source.ask(MoveAsk::Release, HEARD_EVERY).await {
+            tracing::debug!(error = format!("{e:#}"), "asking the machine of an ant being adopted");
+        }
+        tokio::time::sleep(HEARD_EVERY).await;
+    }
+}
+
 /// Tell the source that the move ended, for `reason` when it failed. Untold, the source takes the ant back by itself.
 async fn tell(source: &mut Asking<'_>, reason: Option<String>) {
     match source.ask(MoveAsk::End { reason }, TELL_FOR).await {
@@ -174,25 +193,47 @@ async fn tell(source: &mut Asking<'_>, reason: Option<String>) {
 
 /// [`Moving::advance`] to `step`, keeping `package` if given, tried again for a while.
 async fn advance(moving: &Moving<'_>, step: MoveStep, package: Option<MovePackage>) -> Result<()> {
-    trying(|| {
+    trying(moving, || {
         let package = package.clone();
         moving.advance(step, |record| record.package = package.or_else(|| record.package.take()))
     })
     .await
 }
 
-/// Try `what` again until it succeeds, for [`TRY_FOR`]: the bus may be out of reach for a moment.
-async fn trying<T, F: Future<Output = Result<T>>>(what: impl Fn() -> F) -> Result<T> {
+/// Try `what` again until it succeeds, for [`TRY_FOR`], the move's record saying why meanwhile: the bus may be out of
+/// reach for a moment.
+async fn trying<T, F: Future<Output = Result<T>>>(moving: &Moving<'_>, what: impl Fn() -> F) -> Result<T> {
     let until = Instant::now() + TRY_FOR;
+    let mut noted = false;
     loop {
         match what().await {
             Err(e) if Instant::now() < until => {
-                tracing::debug!(error = format!("{e:#}"), "a move waits for the bus");
+                let error = format!("{e:#}");
+                tracing::debug!(error, "a move waits for the bus");
+                moving.note(Some(error)).await;
+                noted = true;
                 tokio::time::sleep(RETRY_FIRST).await;
             }
-            done => return done,
+            done => {
+                if noted {
+                    moving.note(None).await;
+                }
+                return done;
+            }
         }
     }
+}
+
+/// Wait for `what`, the move's record saying `waits` while it takes longer than [`SOON`].
+async fn waiting<T>(moving: &Moving<'_>, waits: &str, what: impl Future<Output = T>) -> T {
+    tokio::pin!(what);
+    if let Ok(done) = tokio::time::timeout(SOON, &mut what).await {
+        return done;
+    }
+    moving.note(Some(waits.to_owned())).await;
+    let done = what.await;
+    moving.note(None).await;
+    done
 }
 
 #[cfg(test)]

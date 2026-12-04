@@ -189,7 +189,7 @@ pub async fn run_until(config: Config, stop: &Stop, restarts: &Restarts, provide
     }
 }
 
-/// Wait while the ant leaves this machine ([`crate::leaving::Marker`]): false when `stop` comes first.
+/// Wait while the ant leaves this machine ([`crate::leaving::Marker`]): false when it left or `stop` comes first.
 async fn stays(config: &Config, stop: &Stop, restarts: &Restarts) -> bool {
     let marker = crate::leaving::Marker::new(&config.storage.home);
     if !marker.exists() {
@@ -197,7 +197,7 @@ async fn stays(config: &Config, stop: &Stop, restarts: &Restarts) -> bool {
     }
     let _resting = restarts.rest(&config.ant);
     tokio::select! {
-        () = marker.gone() => true,
+        stays = marker.gone() => stays,
         () = stopped(stop) => false,
     }
 }

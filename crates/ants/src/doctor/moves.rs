@@ -1,9 +1,11 @@
-//! Moves of ants between machines (`ants ant move`): those that got stuck, and the homes they left on this machine.
+//! Moves of ants between machines (`ants ant move`): those that got stuck, the ants an ended one keeps from being served
+//! here, and the homes they left on this machine.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use ants_daemon::config::{self, Ant};
+use ants_daemon::leaving::Marker;
 use ants_proto::{MACHINES_BUCKET, Machine, MoveRecord, Uuid, subject};
 use chrono::{DateTime, TimeDelta, Utc};
 
@@ -24,12 +26,13 @@ pub(super) async fn check_moves(
 ) -> Vec<Check> {
     let records = read(connected).await;
     let left = left_homes(records.as_deref().unwrap_or_default(), ants, here, home);
+    let held = records.as_ref().map_or_default(|records| held(records, ants, here, home));
     let check = "moves";
     let checked = match records {
         Ok(records) => stuck(&moves::merged(records), Utc::now()),
         Err(why) => Check::skip(check, why),
     };
-    std::iter::once(checked).chain(left).collect()
+    std::iter::once(checked).chain(held).chain(left).collect()
 }
 
 /// The machines' records of their moves, else why they are unread.
@@ -69,6 +72,26 @@ pub(super) fn stuck(moves: &[Move], now: DateTime<Utc>) -> Check {
                 .to_owned(),
         ],
     )
+}
+
+/// A warning for each of `ants` that no daemon serves on this machine, `here`: its home is marked as leaving on a move
+/// that `records` hold as ended, or not at all.
+pub(super) fn held(records: &[MoveRecord], ants: &[Ant], here: &Machine, home: Option<&Path>) -> Vec<Check> {
+    let going = |order| records.iter().any(|r| r.machine == *here && r.order.id == order && !r.step.ended());
+    let check = |ant: &Ant| {
+        let home = ant.home.clone().or_else(|| Some(config::default_home(home?, ant.name.as_str())))?;
+        let marker = Marker::new(&home);
+        if !marker.exists() || marker.order().is_some_and(going) {
+            return None;
+        }
+        let detail = format!("{} is not served: its home is marked as leaving on a move that ended", ant.name);
+        let fix = format!(
+            "remove {} to have it served here, or its [[ant]] table if `ants machines` lists it on another machine",
+            marker.path().display()
+        );
+        Some(Check::warn("moves", detail, vec![fix]))
+    };
+    ants.iter().filter_map(check).collect()
 }
 
 /// The homes moves left on the machine `here`, as its `records` name them and as `<home>.moved-<order>` beside the homes

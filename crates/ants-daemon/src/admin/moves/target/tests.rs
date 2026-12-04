@@ -351,6 +351,37 @@ async fn an_ant_is_adopted_with_its_home_settings_and_a_key_of_its_own() {
     scene.assert_adopted(&order, &report).await;
 }
 
+/// The move's record says that `ants signer` is waited for, until it signs.
+#[tokio::test]
+async fn a_move_tells_that_it_waits_for_the_signer() {
+    let Some(scene) = Scene::new().await else { return };
+    let (order, source) = (scene.order(json!({}), false), Source::default());
+    scene.take(&order).await;
+    let unsigned = async {
+        loop {
+            let record = scene.record(&order).await;
+            if let Some(error) = record.error {
+                assert_eq!(record.step, MoveStep::Adopting);
+                return assert!(error.contains("ants signer"), "{error}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let moved = async {
+        tokio::time::timeout(WAIT, unsigned).await.expect("the record tells");
+        tokio::select! {
+            never = scene.sign(&source) => never,
+            outcome = tokio::time::timeout(WAIT, scene.outcome(&order)) => outcome.expect("the move ends"),
+        }
+    };
+    let outcome: AdminOutcome = tokio::select! {
+        () = Box::pin(keep(&scene.js, None, &scene.target)) => unreachable!(),
+        never = Box::pin(source.answer(&scene, &order)) => never,
+        outcome = moved => outcome,
+    };
+    assert_eq!((outcome.state, scene.record(&order).await.error), (OrderState::Applied, None));
+}
+
 impl Scene {
     async fn assert_adopted(&self, order: &AdminOrder, report: &MoveReport) {
         let record = self.identity().await.read().await.unwrap().unwrap();

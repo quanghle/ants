@@ -1,8 +1,9 @@
-//! Tests of the checks of moves of ants between machines: stuck ones, and the homes left here.
+//! Tests of the checks of moves of ants between machines: stuck ones, the ants held from being served here, and
+//! the homes left here.
 
 use ants_proto::{AdminOp, AdminOrder, MoveRecord, MoveStep, Uuid};
 
-use super::super::moves::{left_homes, stuck};
+use super::super::moves::{held, left_homes, stuck};
 use super::*;
 use crate::admin::orders::moves::merged;
 
@@ -34,6 +35,25 @@ fn a_move_neither_machine_gets_further_with_warns() {
     assert_eq!(warned.detail, "got no further: dev-a from m1 (finishing) to m2 (done) for 10m; m1: no signer answered");
     let ended = merged(vec![record(&order, "m1", MoveStep::Done), target]);
     assert_eq!(stuck(&ended, now + minutes(60)).status, Status::Ok);
+}
+
+/// An ant marked as leaving is served by no daemon: a warning unless this machine's record of the move is under way.
+#[test]
+fn an_ant_marked_as_leaving_on_a_move_that_ended_warns() {
+    let dir = ants_test_support::scratch_dir("doctor-leaving");
+    let home = ants_daemon::config::default_home(&dir, "dev-a");
+    std::fs::create_dir_all(&home).unwrap();
+    let order = order();
+    let ants = [Ant::new("dev-a".parse().unwrap(), dir.clone())];
+    let held = |machine, step| held(&[record(&order, machine, step)], &ants, &"m1".parse().unwrap(), Some(&dir));
+    assert_eq!(held("m1", MoveStep::Done), [], "no marker");
+    std::fs::write(home.join("leaving"), order.id.to_string()).unwrap();
+    assert_eq!(held("m1", MoveStep::Finishing), []);
+    for warned in [held("m1", MoveStep::Failed), held("m2", MoveStep::Finishing)] {
+        assert_eq!(warned[0].status, Status::Warn, "{warned:?}");
+        assert!(warned[0].detail.starts_with("dev-a is not served"), "{warned:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The homes left are those this machine's records name and those named as a move leaves them beside the ants' homes.

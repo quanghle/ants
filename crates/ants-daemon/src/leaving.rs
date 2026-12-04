@@ -66,17 +66,28 @@ impl Marker {
         Self(home.join(MARKER))
     }
 
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
     /// Whether it is there; one that cannot be looked up counts as there.
     pub fn exists(&self) -> bool {
         self.0.try_exists().unwrap_or(true)
     }
 
+    /// The move order it is of, when it is there and tells.
+    pub fn order(&self) -> Option<Uuid> {
+        std::fs::read_to_string(&self.0).ok()?.parse().ok()
+    }
+
     /// Write it for `order`.
     pub(crate) fn write(&self, order: Uuid) -> Result<()> {
         let write = || {
-            let mut file = std::fs::File::create(&self.0)?;
+            let new = self.0.with_extension("new");
+            let mut file = std::fs::File::create(&new)?;
             file.write_all(order.to_string().as_bytes())?;
-            file.sync_all()
+            file.sync_all()?;
+            std::fs::rename(new, &self.0)
         };
         write().with_context(|| format!("writing {}", self.0.display()))
     }
@@ -90,15 +101,19 @@ impl Marker {
         }
     }
 
-    /// Return once it is gone.
-    pub(crate) async fn gone(&self) {
+    /// Wait until it is gone: whether the ant stays, false when its home went with it.
+    pub(crate) async fn gone(&self) -> bool {
         if !self.exists() {
-            return;
+            return true;
         }
         tracing::info!(marker = %self.0.display(), "the ant is moving to another machine: not serving it");
         while self.exists() {
             tokio::time::sleep(MARKER_CHECK).await;
         }
-        tracing::info!("the ant stays on this machine; serving it");
+        let stays = self.0.parent().is_some_and(Path::exists);
+        if stays {
+            tracing::info!("the ant stays on this machine; serving it");
+        }
+        stays
     }
 }

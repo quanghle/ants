@@ -45,8 +45,8 @@ pub struct Request {
     pub done: oneshot::Sender<Restarted>,
 }
 
-/// The ants a process serves, each with where its daemon hears restarts while it serves the ant's inbox; clones share
-/// it.
+/// The ants a process serves and those that moved away from it, each with where its daemon hears restarts while it serves
+/// the ant's inbox; clones share it.
 #[derive(Clone, Default)]
 pub struct Restarts(Arc<Mutex<HashMap<UserId, Entry>>>);
 
@@ -66,6 +66,8 @@ struct Entry {
     leaving: Option<mpsc::UnboundedSender<crate::leaving::Asked>>,
     /// Its daemons waiting for its marker to go ([`crate::leaving::Marker`]), connected no more.
     resting: usize,
+    /// Whether it moved to another machine ([`Restarts::left`]): noted also once it is served no more.
+    left: bool,
     /// Where it hears the orders about its MCP servers ([`crate::admin::mcp`]).
     mcp: Option<mpsc::UnboundedSender<super::mcp::Request>>,
     /// The trail runs it conducts while it serves the ant's inbox, which orders stop and resume ([`super::trail`]).
@@ -208,6 +210,17 @@ impl Restarts {
     pub(super) fn at_rest(&self, ant: &UserId) -> bool {
         self.0.locked().get(ant).is_none_or(|entry| entry.served == entry.resting)
     }
+
+    /// Note that `ant` moved to another machine.
+    pub(super) fn left(&self, ant: &UserId) {
+        self.0.locked().entry(ant.clone()).or_default().left = true;
+    }
+
+    /// Whether an ant the process served moved to another machine: the host connection has the move to finish, and
+    /// takes the order that moves one back, also with no ant left to serve.
+    pub fn any_left(&self) -> bool {
+        self.0.locked().values().any(|entry| entry.left)
+    }
 }
 
 /// An ant at rest ([`Restarts::rest`]).
@@ -305,7 +318,7 @@ impl Drop for Served {
         let mut restarts = self.restarts.0.locked();
         if let Some(entry) = restarts.get_mut(&self.ant) {
             entry.served -= 1;
-            if entry.served == 0 {
+            if entry.served == 0 && !entry.left {
                 restarts.remove(&self.ant);
             }
         }

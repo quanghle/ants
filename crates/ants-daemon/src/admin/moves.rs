@@ -33,6 +33,7 @@ use tokio::sync::{Mutex, Notify};
 use super::{Orders, RETRY_FIRST, Stores, refused};
 use crate::records::direct_kv::{DirectKv, Lookup};
 
+mod left;
 mod package;
 mod source;
 mod stream;
@@ -168,7 +169,7 @@ fn accept(orders: &Orders, record: &MoveRecord) -> Result<()> {
 }
 
 /// Carry out this machine's side of its moves not ended, those it had and those added, until dropped, and tell the
-/// targets of those that ended so.
+/// targets of those that ended so; what ended moves left goes after a while (`left::sweep`).
 pub(super) async fn keep(js: &jetstream::Context, js_domain: Option<&JsDomain>, orders: &Orders) {
     let open = async {
         anyhow::Ok((DirectKv::new(js, js_domain, MACHINES_BUCKET).await?, Stores::open(js, js_domain).await?))
@@ -180,10 +181,21 @@ pub(super) async fn keep(js: &jetstream::Context, js_domain: Option<&JsDomain>, 
             return std::future::pending().await;
         }
     };
+    tokio::join!(carry(js, js_domain, &machines, &stores, orders), left::sweep(&machines, orders));
+}
+
+/// [`keep`], but for what ended moves left.
+async fn carry(
+    js: &jetstream::Context,
+    js_domain: Option<&JsDomain>,
+    machines: &DirectKv,
+    stores: &Stores,
+    orders: &Orders,
+) {
     let (mut carried, mut moving) = (HashMap::new(), FuturesUnordered::new());
     let mut delay = RETRY_FIRST;
     loop {
-        let open = orders.moves.change(&machines, &orders.machine, |moves| {
+        let open = orders.moves.change(machines, &orders.machine, |moves| {
             let open = moves.iter().filter(|m| !m.step.ended() || source::telling(m).is_some());
             open.map(|m| ((m.order.id, m.step.ended()), m.clone())).collect::<HashMap<_, _>>()
         });
@@ -198,7 +210,7 @@ pub(super) async fn keep(js: &jetstream::Context, js_domain: Option<&JsDomain>, 
                 for (of, record) in open {
                     if let Entry::Vacant(entry) = carried.entry(of) {
                         let (id, ended) = of;
-                        let one = Moving { js, js_domain, machines: &machines, stores: &stores, orders, id };
+                        let one = Moving { js, js_domain, machines, stores, orders, id };
                         let carry =
                             async move { if ended { source::tell(&one, &record).await } else { one.carry().await } };
                         let (handle, registration) = AbortHandle::new_pair();
@@ -259,6 +271,13 @@ impl Moving<'_> {
         Ok(())
     }
 
+    /// Keep what the step is tried again or waits for in the record, or that it goes on.
+    async fn note(&self, waits: Option<String>) {
+        if let Err(e) = self.change(|record| record.error = waits).await {
+            tracing::debug!(order = %self.id, error = format!("{e:#}"), "noting why a move waits");
+        }
+    }
+
     /// Carry the move out until it ends.
     async fn carry(&self) {
         let mut delay = RETRY_FIRST;
@@ -271,10 +290,7 @@ impl Moving<'_> {
                 Err(e) => {
                     let error = format!("{e:#}");
                     tracing::warn!(order = %self.id, error, retry_in = ?delay, "a move of an ant waits to go on");
-                    let noted = self.change(|record| record.error = Some(error));
-                    if let Err(e) = noted.await {
-                        tracing::debug!(order = %self.id, error = format!("{e:#}"), "noting why a move waits");
-                    }
+                    self.note(Some(error)).await;
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(RETRY_MAX);
                 }

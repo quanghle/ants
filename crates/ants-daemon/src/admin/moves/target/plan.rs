@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 
 use super::staged::Staged;
 use crate::admin::add::{check_given, entry, entry_text, leaf_uplink};
+use crate::admin::moves::left::left_home;
 use crate::admin::{NO_CONFIG, Orders};
 use crate::config;
 
@@ -146,9 +147,7 @@ fn check_settings(
 
 /// `left` as it is after the move, in the old home, which the source renames.
 fn left_behind(left: &LeftWork, offer: &MoveOffer, order: &AdminOrder) -> LeftWork {
-    let mut old_home = offer.home.clone().into_os_string();
-    old_home.push(format!(".moved-{}", order.id));
-    LeftWork { path: moved(&left.path, &offer.home, Path::new(&old_home)), ..left.clone() }
+    LeftWork { path: moved(&left.path, &offer.home, &left_home(&offer.home, order.id)), ..left.clone() }
 }
 
 /// `path`, in `to` when it was in `from`.

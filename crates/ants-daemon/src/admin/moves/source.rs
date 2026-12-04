@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 
+use super::left::KEPT_FOR;
 use super::{Moving, package, stream};
 use crate::admin::add::leaf_uplink;
 use crate::admin::{NO_CONFIG, Orders, Turn};
@@ -32,13 +33,12 @@ use crate::profile::shared::{self, Found};
 use crate::sync::MutexExt as _;
 use crate::{bus, config};
 
+mod finish;
 mod offer;
 mod outbox;
 #[cfg(test)]
 mod tests;
 
-/// How long the target hears that a move ended: as long as it may wait for an offer.
-const TOLD_FOR: Duration = Duration::from_hours(7 * 24);
 /// How long an offer answers the questions that repeat the one it was made for.
 const OFFER_KEPT: Duration = Duration::from_secs(10);
 /// How long the daemon serving the ant may take to tell what keeps it busy.
@@ -71,14 +71,9 @@ const PACE: Pace = Pace {
 /// before [`MoveStep::Finishing`] ends the move, a later one has the step tried again.
 pub(super) async fn step(moving: &Moving<'_>, record: &MoveRecord) -> Result<Option<MoveReport>> {
     if record.step >= MoveStep::Finishing {
-        return finish(moving, record).await;
+        return finish::finish(moving, record).await.map(Some);
     }
     Source::new(moving, record, PACE)?.carry(record).boxed().await
-}
-
-/// Remove the ant the target adopted from this machine: what the move did here.
-async fn finish(_moving: &Moving<'_>, _record: &MoveRecord) -> Result<Option<MoveReport>> {
-    bail!("removing a moved ant is not built yet")
 }
 
 /// Undo what this machine did for a move that failed: whether it is undone, false when the target adopted the ant.
@@ -102,7 +97,7 @@ pub(super) async fn undo(moving: &Moving<'_>, record: &MoveRecord) -> Result<boo
 /// or to this machine.
 pub(super) fn telling(record: &MoveRecord) -> Option<Duration> {
     let telling = record.is_source() && record.step.ended();
-    telling.then(|| (record.updated_at + TOLD_FOR - Utc::now()).to_std().ok()).flatten()
+    telling.then(|| (record.updated_at + KEPT_FOR - Utc::now()).to_std().ok()).flatten()
 }
 
 /// Tell the target of the move of `record`, which ended, so for as long as [`telling`] says.

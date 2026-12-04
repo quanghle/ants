@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 
 use super::plan::{Plan, mark};
 use super::staged::{Staged, absent_is_fine};
-use super::{advance, trying};
+use super::{advance, trying, waiting};
 use crate::admin::add::{entry, leaf_uplink, renew, sign, waiting_key, write_secret};
 use crate::admin::ask::{SIGNER_WAIT, ask};
 use crate::admin::moves::Moving;
@@ -26,7 +26,7 @@ pub(super) async fn adopt(moving: &Moving<'_>, order: &AdminOrder, staged: &Stag
     tokio::task::spawn_blocking(move || files.restore(&home)).await??;
     credentials(moving, order, staged, &mut plan).await?;
     staged.keep(&plan)?;
-    let arrived = trying(|| async {
+    let arrived = trying(moving, || async {
         let identity = identity(moving, order, staged).await?;
         // Noted only once the new credentials reach the record, so that undoing the move finds what came of it.
         identity.read().await?;
@@ -89,7 +89,8 @@ async fn credentials(moving: &Moving<'_>, order: &AdminOrder, staged: &Staged, p
     let public_key = key.public_key();
     let _changing = orders.hold.changing().await;
     let leaf = leaf_uplink(orders.leaf.as_ref())?;
-    let (jwt, renewal) = sign(moving.js, host_creds, leaf, &orders.accounts, order, ant, &public_key).await?;
+    let signed = sign(moving.js, host_creds, leaf, &orders.accounts, order, ant, &public_key);
+    let (jwt, renewal) = waiting(moving, "waiting for `ants signer` to sign the ant's key", signed).await?;
     let seed = key.seed().map_err(|e| anyhow!("the seed of {public_key}: {e}"))?;
     write_secret(&staged.creds, &creds::text(&jwt, &seed))?;
     if let Some((leaf, machine, renewed)) = renewal
