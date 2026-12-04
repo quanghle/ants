@@ -211,6 +211,41 @@ pub(crate) async fn put_team(js: &jetstream::Context, team: &str) {
     assert!(ants_daemon::teams::write(&kv, &directory, last).await.unwrap());
 }
 
+/// How reads of a bucket fail.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Unread {
+    /// The next one gets no answer in time.
+    Silent,
+    /// No stream answers for the bucket for a second, as while the hub starts.
+    NoStream,
+}
+
+/// Have direct gets of `bucket` fail as `unread` says, from now on.
+pub(crate) async fn fail_reads(server: &Server, bucket: &str, unread: Unread) {
+    let creds = server.dir().join(format!("all-{bucket}.creds"));
+    let all = Permissions { publish: vec![">".to_owned()], subscribe: vec![">".to_owned()] };
+    issue_with(&server.dir().join("auth"), &ants_test_support::human(), Kind::Human, all, &creds).unwrap();
+    let options = async_nats::ConnectOptions::with_credentials_file(&creds).await.unwrap();
+    let js = jetstream::new(options.connect(&server.url).await.unwrap());
+    let stream = ants_proto::subject::kv_stream(bucket);
+    let mut config = js.get_stream(&stream).await.unwrap().cached_info().config.clone();
+    config.allow_direct = false;
+    js.update_stream(&config).await.unwrap();
+    let mut reads = js.client().subscribe(format!("$JS.API.DIRECT.GET.{stream}")).await.unwrap();
+    if unread == Unread::NoStream {
+        reads.unsubscribe().await.unwrap();
+    }
+    js.client().flush().await.unwrap();
+    tokio::spawn(async move {
+        match unread {
+            Unread::Silent => drop(futures::StreamExt::next(&mut reads).await),
+            Unread::NoStream => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+        config.allow_direct = true;
+        js.update_stream(&config).await.unwrap();
+    });
+}
+
 /// Answer the pending tool request `id` picks (see [`tools::find`]) as the human, and wait until JetStream has stored
 /// the decision ([`tools::answer_request`]).
 pub(crate) async fn answer(

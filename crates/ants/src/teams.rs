@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use ants_daemon::records::direct_kv::{DirectKv, Lookup};
-use ants_daemon::teams;
+use ants_daemon::{bus, teams};
 use ants_proto::{ENROLL_INBOX, Humans, IDENTITIES_BUCKET, JsDomain, Team, TeamDirectory, UserId};
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -21,7 +21,7 @@ pub use ants_daemon::teams::open;
 
 pub mod change;
 
-/// How long a lookup that only adds a check ([`holds_team`]) waits for the hub.
+/// How long a lookup that only adds a check ([`check_no_team`]) waits for the hub.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The team directory of `kv`: None when the bus keeps no `ants_teams`. Fails when the hub is out of reach, or the
@@ -72,28 +72,32 @@ pub async fn check_team_name(
     Ok(ants_client::teams::change::check_name(team, humans, &known)?)
 }
 
-/// Whether a team of the bus holds `name`, the name of an ant or a human about to be issued credentials: false, with
+/// Refuse `name` for an ant or a human about to be issued credentials when a team of the bus holds it; not checked, with
 /// the reason logged, when the directory cannot be read within a few seconds.
-pub async fn holds_team(js: &jetstream::Context, js_domain: Option<&JsDomain>, name: &UserId) -> bool {
-    match tokio::time::timeout(LOOKUP_TIMEOUT, read_of(js, js_domain)).await {
-        Ok(Ok(directory)) => directory.is_some_and(|d| d.is_team(name)),
-        Ok(Err(e)) => {
+pub async fn check_no_team(js: &jetstream::Context, js_domain: Option<&JsDomain>, name: &UserId) -> Result<()> {
+    match check_no_team_read(js, js_domain, name).await {
+        Err(e) if bus::passing(&e) => {
             tracing::debug!("not checking the team names: {e:#}");
-            false
+            Ok(())
         }
-        Err(_) => {
-            tracing::debug!("not checking the team names: no answer within {LOOKUP_TIMEOUT:?}");
-            false
-        }
+        checked => checked,
     }
 }
 
-/// Refuse `name` for an ant or a human when a team holds it ([`holds_team`]).
-pub async fn check_no_team(js: &jetstream::Context, js_domain: Option<&JsDomain>, name: &UserId) -> Result<()> {
-    if holds_team(js, js_domain, name).await {
-        bail!("the name {name} is taken by a team (`ants team show {name}`); choose another name");
+/// [`check_no_team`], failing with an error that may pass ([`bus::passing`]) when the hub does not answer in time.
+pub async fn check_no_team_read(js: &jetstream::Context, js_domain: Option<&JsDomain>, name: &UserId) -> Result<()> {
+    let read = tokio::time::timeout(LOOKUP_TIMEOUT, read_of(js, js_domain)).await;
+    match read.unwrap_or_else(|_| Err(bus::OutOfReach.into())) {
+        Ok(Some(directory)) if directory.is_team(name) => {
+            bail!("the name {name} is taken by a team (`ants team show {name}`); choose another name")
+        }
+        Err(e) if bus::passing(&e) => Err(e.context("reading the team names")),
+        Err(e) => {
+            tracing::debug!("not checking the team names: {e:#}");
+            Ok(())
+        }
+        Ok(_) => Ok(()),
     }
-    Ok(())
 }
 
 /// A JetStream context of short-lived credentials signed with the account key in `dir`, which read and write the team

@@ -116,8 +116,10 @@ pub async fn watch(
                 Ok(None) => {}
                 Err(e) => {
                     let seq = advisory.stream_seq;
-                    let passing = crate::bus::store_refused(&e) || crate::bus::unanswered(&e);
-                    if passing && failed.len() < BURY_RETRIES_KEPT && !failed.iter().any(|kept| kept == &advisory) {
+                    if crate::bus::passing(&e)
+                        && failed.len() < BURY_RETRIES_KEPT
+                        && !failed.iter().any(|kept| kept == &advisory)
+                    {
                         tracing::warn!(stream_seq = seq, error = format!("{e:#}"), "dead-lettering; trying again");
                         failed.push(advisory);
                     } else {

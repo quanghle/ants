@@ -27,8 +27,10 @@ use crate::test_support::Server;
 
 mod again;
 mod moves;
+mod unread;
 
-const WAIT: Duration = Duration::from_secs(10);
+/// Longer than the signer waits for a read of the hub.
+const WAIT: Duration = Duration::from_secs(30);
 /// How long a request the signer ignores goes unanswered before the test stops waiting.
 const IGNORED: Duration = Duration::from_millis(1500);
 

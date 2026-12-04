@@ -22,6 +22,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
+use ants_daemon::bus;
 use ants_daemon::secrets::creds::{Finding, Kind as CredsKind};
 use ants_proto::{
     AdminOp, AdminOrder, EnrollLeaf, EnrollReply, EnrollRequest, LeafRole, Machine, ORDER_CLOCK_SKEW, Permissions,
@@ -57,7 +58,8 @@ struct Answered {
 }
 
 impl Ordered {
-    /// Answer `msg` if it is an enrollment request carrying an order its machine proves; ignore it otherwise.
+    /// Answer `msg` if it is an enrollment request carrying an order its machine proves; ignore it otherwise. An error
+    /// that may pass ([`bus::passing`]) leaves it unanswered: the machine asks again.
     pub(super) async fn heard(&mut self, approver: &Approver, url: &str, msg: &async_nats::Message) -> Result<()> {
         let Ok(request) = serde_json::from_slice::<EnrollRequest>(&msg.payload) else { return Ok(()) };
         let Some(order) = request.order.as_deref() else { return Ok(()) };
@@ -86,6 +88,9 @@ impl Ordered {
         }
         let reply = match decide(approver, url, &request, order, &machine, now).await {
             Ok(reply) => reply,
+            Err(e) if bus::passing(&e) => {
+                return Err(e.context(format!("{}'s order {} about {}", order.admin, order.id, request.ant)));
+            }
             Err(e) => EnrollReply::Rejected {
                 ant: request.ant.clone(),
                 public_key: Some(request.public_key.clone()),
@@ -199,7 +204,7 @@ fn check_leaf(
 }
 
 /// [`sign`] the key `request` asks for, of the ant the order adds on `machine` or the clone it makes there, under no
-/// name a team holds ([`crate::teams::check_no_team`]), nor while the team holds live credentials of the name for
+/// name a team holds ([`crate::teams::check_no_team_read`]), nor while the team holds live credentials of the name for
 /// another key.
 async fn add(
     approver: &Approver,
@@ -211,7 +216,7 @@ async fn add(
 ) -> Result<EnrollReply> {
     let (ant, key) = (&request.ant, request.public_key.as_str());
     auth::check_not_reserved(ant)?;
-    crate::teams::check_no_team(approver.hub(), approver.js_domain(), ant).await?;
+    crate::teams::check_no_team_read(approver.hub(), approver.js_domain(), ant).await?;
     let issued = issued::issued(&approver.dir)?;
     check_key(&issued, request, order, revoked)?;
     if let Some(other) = live(&approver.dir)?.iter().find(|i| i.name == ant.as_str() && i.key != key) {
@@ -271,12 +276,14 @@ async fn sign(
     if leaf_jwt.is_some() {
         members::enrolled(dir, machine, ant)
             .with_context(|| format!("keeping {ant} among the members of {machine}"))?;
-        // The key is signed already: a failed admission leaves it to `ants leaf outbox` rather than refusing.
+        // The key is signed already: a failed admission is left to the request sent again when the error may pass, else
+        // to `ants leaf outbox`, rather than refusing.
         match outbox::admit_ant(approver.hub(), machine, ant).await {
             Ok(true) => {}
             Ok(false) => {
                 tracing::info!(%machine, %ant, "the hub does not source the machine's outbox: `ants leaf outbox` sets it up");
             }
+            Err(e) if bus::passing(&e) => return Err(e.context("admitting the ant from the machine's outbox")),
             Err(e) => {
                 tracing::warn!(%machine, %ant, "admitting the ant from the machine's outbox failed: {e:#}; `ants leaf outbox` admits it");
             }

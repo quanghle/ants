@@ -49,7 +49,7 @@ impl Asked<'_> {
             .verify(&order.subject(), [approver.account.as_str()], |key| signed.is_none() && revoked.contains(key), at)
             .context("the order")?;
         ensure!(order.ant == request.ant, "the order is about {}, not {}", order.ant, request.ant);
-        let record = Identity::new(approver.hub(), approver.js_domain(), &order.ant).await?.read().await?;
+        let record = Identity::new(approver.hub(), approver.js_domain(), &order.ant).await?.read_kept().await?;
         match &order.op {
             _ if *machine == order.machine => self.left(&issued, signed, record).await,
             AdminOp::Move { to, .. } if to == machine => self.arriving(&issued, signed, record).await,

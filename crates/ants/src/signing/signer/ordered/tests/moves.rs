@@ -8,7 +8,7 @@ use crate::credentials::issued::{self, Issued};
 use crate::credentials::revoke;
 
 /// The order to move `dev-a` from `from` to `to`, by the admin `admin` with `creds`.
-fn moving(admin: &str, creds: &Path, from: &Host, to: &Host) -> AdminOrder {
+pub(super) fn moving(admin: &str, creds: &Path, from: &Host, to: &Host) -> AdminOrder {
     let to = to.machine.clone();
     let op = AdminOp::Move { to, settings: serde_json::Map::new(), check: false, ignore_missing: false };
     order(admin, creds, from.machine.as_str(), "dev-a", op)

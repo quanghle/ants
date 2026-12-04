@@ -16,6 +16,9 @@ use nkeys::KeyPair;
 use crate::auth;
 use crate::credentials::enroll::Leaf;
 
+const UNANSWERED: &str = "no answer from `ants signer` in time: it is not running on the machine holding the bus's \
+                          account key, or its log says what it waits for";
+
 /// Who asks the signer, and how: over the manager's connection `client`, as the manager its credentials' user JWT
 /// `jwt` and key `key` name, through the machine's `leaf` node if it has one, repeating the request every `repeat`
 /// until an answer arrives or `until` passes.
@@ -98,7 +101,7 @@ pub async fn ask(requester: &Requester<'_>, asked: AskedAnt, thread: &ThreadId, 
                     AntReply::Retired { .. } => continue,
                 }
             }
-            () = &mut deadline => bail!("no answer from the signer (`ants signer` on the machine holding the bus's account key) in time"),
+            () = &mut deadline => bail!(UNANSWERED),
         }
     }
 }
@@ -176,7 +179,7 @@ pub async fn retire(
                     AntReply::Approved { .. } => continue,
                 }
             }
-            () = &mut deadline => bail!("no answer from the signer (`ants signer` on the machine holding the bus's account key) in time"),
+            () = &mut deadline => bail!(UNANSWERED),
         }
     }
 }

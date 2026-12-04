@@ -27,7 +27,7 @@
 //! from the manager's machine. How many ants a template has is counted from the keys the bus issued
 //! ([`issued::Issued::template`]), live ones only.
 
-use ants_daemon::bus::relayed;
+use ants_daemon::bus::{self, relayed};
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -231,7 +231,7 @@ pub async fn serve(
             tokio::select! {
                 msg = requests.next() => {
                     let msg = msg.context("the NATS connection closed")?;
-                    signer.heard(&approver, &msg, &mut report).await?;
+                    unanswered(signer.heard(&approver, &msg, &mut report).await)?;
                 }
                 msg = logins.next() => {
                     let msg = msg.context("the NATS connection closed")?;
@@ -243,7 +243,7 @@ pub async fn serve(
                 }
                 msg = enrollments.next() => {
                     let msg = msg.context("the NATS connection closed")?;
-                    ordered.heard(&approver, url, &msg).await?;
+                    unanswered(ordered.heard(&approver, url, &msg).await)?;
                 }
                 update = registrar.next() => registrar.progressed(&approver, update).await?,
                 _ = ticks.tick() => {
@@ -257,6 +257,18 @@ pub async fn serve(
             }
         }
     }
+}
+
+/// What came of a request heard: one failing with an error that may pass ([`bus::passing`]) is neither answered nor
+/// remembered, and the machine asks again.
+fn unanswered(heard: Result<()>) -> Result<()> {
+    heard.or_else(|e| {
+        if !bus::passing(&e) {
+            return Err(e);
+        }
+        tracing::warn!(error = format!("{e:#}"), "leaving a request unanswered until it is sent again");
+        Ok(())
+    })
 }
 
 /// The record of this machine holding the account key: its name as the `[host]` table of the config file at `config`
@@ -365,9 +377,10 @@ impl Signer<'_> {
         if request.retire {
             return self.retire(approver, &request, report).await;
         }
-        let free = crate::teams::check_no_team(approver.hub(), approver.js_domain(), &request.name).await;
+        let free = crate::teams::check_no_team_read(approver.hub(), approver.js_domain(), &request.name).await;
         let judgement = match free.and_then(|()| self.judge(&request)) {
             Ok(judgement) => judgement,
+            Err(e) if bus::passing(&e) => return Err(e.context(format!("{}'s request", request.manager))),
             Err(e) => Judgement::Refuse(format!("{e:#}")),
         };
         match judgement {
@@ -441,6 +454,7 @@ impl Signer<'_> {
                 }
                 AntReply::Approved { manager, name, public_key, jwt, leaf_jwt }
             }
+            Err(e) if bus::passing(&e) => return Err(e.context(format!("{manager}'s request"))),
             Err(e) => {
                 let reason = format!("signing failed: {e:#}");
                 report(request, &Event::Refused(reason.clone()));
@@ -601,7 +615,12 @@ impl Signer<'_> {
             };
             match decision.map(|d| waiting.approval.decide(d.verdict).verdict) {
                 Some(Verdict::AllowOnce | Verdict::AllowAlways) => {
-                    self.sign(approver, &waiting.request, ApprovedBy::Human, report).await?;
+                    let signed = self.sign(approver, &waiting.request, ApprovedBy::Human, report).await;
+                    // Decided already: signed at a later look.
+                    if signed.as_ref().is_err_and(bus::passing) && waiting.request.expires_at > now {
+                        self.waiting.push(waiting);
+                    }
+                    unanswered(signed)?;
                 }
                 Some(Verdict::Reject) => {
                     self.refuse(approver, &waiting.request, "a human rejected the request".to_owned(), report).await?;
@@ -917,6 +936,12 @@ mod tests {
         let err = format!("{:#}", named.unwrap_err());
         assert!(err.contains("the name crew is taken by a team"), "{err}");
 
+        // Nor while the teams cannot be read.
+        crate::test_support::fail_reads(&server, ants_proto::TEAMS_BUCKET, crate::test_support::Unread::Silent).await;
+        let (named, _) = signing(&server, &config, lead.ask("crew", "{}", &KeyPair::new_user())).await;
+        let err = format!("{:#}", named.unwrap_err());
+        assert!(err.contains("the name crew is taken by a team"), "{err}");
+
         // An ant added from a template never adds ants, whatever the signer's templates say.
         auth::sign_added(&team, &p("lead"), None, &KeyPair::new_user().public_key(), "worker", &p("boss")).unwrap();
         let (added, _) = signing(&server, &config, lead.ask("lead-b", "{}", &KeyPair::new_user())).await;
@@ -1053,6 +1078,40 @@ mod tests {
         assert!(err.contains("a human rejected the request"), "{err}");
         assert!(matches!(&events[..], [(_, Event::Asked { .. }), (_, Event::Refused(_))]), "{events:?}");
         assert!(!issued::issued(&team).unwrap().iter().any(|i| i.name == "lead-b"), "a rejected ant is not signed");
+    }
+
+    /// A hub not taking the approval request, as while it starts, neither refuses the manager nor stops the signer.
+    #[tokio::test]
+    async fn the_humans_are_asked_once_the_hub_takes_the_approval_request() {
+        let Some(server) = Server::start() else { return };
+        let config = templates(&server, 1);
+        auth::sign_added(
+            &server.dir().join("auth"),
+            &p("lead-x"),
+            None,
+            &KeyPair::new_user().public_key(),
+            "worker",
+            &p("lead"),
+        )
+        .unwrap();
+        let (_, js) = server.connect_as(&p("alice"), Role::Human).await;
+        let lead = Manager::new(&server).await;
+        let asked = async {
+            tokio::time::sleep(REPEAT * 5).await;
+            let stream = bus::ensure_stream(&js).await.unwrap();
+            while tools::requests(&stream).await.unwrap().is_empty() {
+                tokio::time::sleep(REPEAT).await;
+            }
+        };
+        let user = KeyPair::new_user();
+        let asking = async {
+            tokio::select! {
+                answer = lead.ask("lead-a", "{}", &user) => panic!("answered: {answer:?}"),
+                () = asked => {}
+            }
+        };
+        let ((), events) = signing(&server, &config, Box::pin(asking)).await;
+        assert!(matches!(&events[..], [(_, Event::Asked { .. })]), "{events:?}");
     }
 
     /// Behind a leaf node whose uplink the hub would refuse with one more ant, a request is refused at once, before

@@ -239,6 +239,17 @@ impl Identity {
         }
     }
 
+    /// The record, as [`Identity::read`], of a bus known to keep the bucket: no answer for it fails as the hub being
+    /// [`OutOfReach`](crate::bus::OutOfReach), as while it starts.
+    pub async fn read_kept(&self) -> Result<Option<AntIdentity>> {
+        let key = self.ant.as_str();
+        match self.kv.lookup(key).await? {
+            Lookup::NoBucket => Err(crate::bus::OutOfReach).with_context(|| format!("reading the identity of {key}")),
+            Lookup::NoValue => Ok(None),
+            Lookup::Value(value) => parse(key, &value).map(Some),
+        }
+    }
+
     /// Whether the record is marked moved; one that cannot be read counts as not moved.
     pub async fn is_moved(&self) -> bool {
         self.mark().await.is_some()
