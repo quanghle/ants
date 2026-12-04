@@ -59,6 +59,7 @@ async fn timed_after(
             Err(GetsError::Send(e)) => {
                 return Err(e).with_context(|| format!("reading {bucket} (`ants init` creates it)"));
             }
+            Err(GetsError::OutOfReach(e)) => return Err(e).with_context(|| format!("reading {bucket}")),
             Err(GetsError::Unanswered) => bail!("no answer reading {bucket} (`ants init` creates it)"),
             Err(GetsError::Status { status: StatusCode::NO_RESPONDERS, .. }) => {
                 bail!("no {bucket} bucket: `ants init` creates it")
@@ -106,5 +107,23 @@ mod tests {
         assert!(!deleted(&headers(&[("KV-Operation", "PUT")])), "a put naming its operation");
         assert!(!deleted(&headers(&[("KV-Operation", "PUT"), ("KV-Operation", "DEL")])), "the first value counts");
         assert!(!deleted(&headers(&[("kv-operation", "DEL")])), "the exact name");
+    }
+
+    /// With JetStream of the domain `m1` alone, that of the hub's domain is out of reach, as behind a leaf node whose
+    /// uplink is down.
+    #[tokio::test]
+    async fn a_listing_tells_a_missing_bucket_from_the_hub_out_of_reach() {
+        use ants_daemon::bus;
+        let server = ants_test_support::NatsServer::spawn_with(|dir| {
+            format!("jetstream {{ store_dir: {:?}, domain: m1 }}\n", dir.join("js"))
+        });
+        let Some(server) = server else { return };
+        let (client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+        let missing = latest_in(&js, "nowhere", "$KV.nowhere.>").await.unwrap_err();
+        assert_eq!(format!("{missing:#}"), "no nowhere bucket: `ants init` creates it");
+
+        let hub = bus::jetstream(client, Some(&"hub".parse().unwrap()));
+        let e = latest_in(&hub, "nowhere", "$KV.nowhere.>").await.unwrap_err();
+        assert!(bus::hub_out_of_reach(&e) && !format!("{e:#}").contains("ants init"), "{e:#}");
     }
 }

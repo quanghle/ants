@@ -9,6 +9,8 @@ use async_nats::jetstream;
 use async_nats::{StatusCode, Subscriber};
 use futures::StreamExt as _;
 
+use crate::bus::{self, OutOfReach};
+
 const SUBJECT: &str = "Nats-Subject";
 
 /// What a read by batched direct gets comes to next.
@@ -31,7 +33,9 @@ pub enum GetsError {
     Send(async_nats::PublishError),
     /// No answer came in time.
     Unanswered,
-    /// The server answered with a status in place of a message.
+    /// No stream answers, nor does the hub's JetStream at all.
+    OutOfReach(OutOfReach),
+    /// The server answered with a status in place of a message: "no responders" when the stream is missing.
     Status { status: StatusCode, description: Option<String> },
     /// An answer that is no stored message.
     Malformed(String),
@@ -98,6 +102,19 @@ impl Gets {
 
     /// What the read comes to next, asking for a batch when none is open.
     pub async fn next(&mut self) -> Result<Got, GetsError> {
+        let got = self.answer().await;
+        if !matches!(got, Err(GetsError::Status { status: StatusCode::NO_RESPONDERS, .. })) {
+            return got;
+        }
+        if !bus::in_reach(&self.js).await {
+            return Err(GetsError::OutOfReach(OutOfReach));
+        }
+        // The hub may have come back in reach since: a stream that is there answers now.
+        self.batch = None;
+        self.answer().await
+    }
+
+    async fn answer(&mut self) -> Result<Got, GetsError> {
         if self.batch.is_none() {
             let request = BatchGet { batch: self.size, ..self.at.request(&self.filter) };
             let payload = serde_json::to_vec(&request).unwrap_or_default();

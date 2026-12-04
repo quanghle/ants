@@ -328,6 +328,7 @@ fn tells_jetstream_not_answering_from_its_answers() {
         async_nats::jetstream::context::CreateStreamErrorKind::TimedOut,
     );
     assert!(unanswered(&timed_out.into()));
+    assert!(unanswered(&anyhow::Error::new(OutOfReach).context("reading the trails")));
     let missing = serde_json::from_str(r#"{"code":404,"err_code":10059,"description":"stream not found"}"#).unwrap();
     assert!(!unanswered(&GetStreamError::new(GetStreamErrorKind::JetStream(missing)).into()));
     assert!(!unanswered(&anyhow::anyhow!("permissions violation")));

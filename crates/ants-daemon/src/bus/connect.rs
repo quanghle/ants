@@ -275,8 +275,9 @@ pub(super) async fn reach_through(
     }
 }
 
-/// Whether `e` is JetStream not answering: no responders, as through a leaf node whose uplink is down, or no answer in
-/// time. A request JetStream answered, if only that what it names is missing, is not.
+/// Whether `e` is JetStream not answering: no responders, as through a leaf node whose uplink is down, no answer in
+/// time, or the hub found [`OutOfReach`](super::OutOfReach). A request JetStream answered, if only that what it names
+/// is missing, is not.
 pub fn unanswered(e: &anyhow::Error) -> bool {
     use async_nats::jetstream::context::{
         AccountError, AccountErrorKind, ConsumerInfoError, CreateStreamError, CreateStreamErrorKind, PublishError,
@@ -303,7 +304,7 @@ pub fn unanswered(e: &anyhow::Error) -> bool {
                 _ => false,
             }
         } else {
-            false
+            e.is::<super::OutOfReach>()
         }
     })
 }

@@ -300,6 +300,7 @@ async fn read_by_batches(
     while gets.at().seq <= last {
         let got = gets.next().await.map_err(|e| match e {
             GetsError::Send(e) => anyhow::anyhow!(e),
+            GetsError::OutOfReach(e) => anyhow::anyhow!(e),
             GetsError::Unanswered => anyhow::anyhow!("no answer to a direct get of {STREAM}"),
             GetsError::Status { status, description } => {
                 anyhow::anyhow!("a direct get of {STREAM} answered {status} {description:?}")

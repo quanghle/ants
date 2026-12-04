@@ -112,6 +112,7 @@ impl JetStreamLog {
                     };
                     failed(kind, &e)
                 }
+                GetsError::OutOfReach(e) => failed(LogErrorKind::Unreachable, &e),
                 GetsError::Unanswered => {
                     failed(LogErrorKind::Unreachable, &format!("no answer to a direct get of {SENSE_STREAM}"))
                 }

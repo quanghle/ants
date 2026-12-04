@@ -524,6 +524,35 @@ async fn a_direct_get_tells_a_missing_bucket_from_the_hub_out_of_reach() {
     }
 }
 
+/// A read of several keys of a missing bucket names `ants init`; one through a leaf node whose uplink is down says the
+/// hub is out of reach, whether the bucket is there or not.
+#[tokio::test]
+async fn a_read_of_several_keys_tells_a_missing_bucket_from_the_hub_out_of_reach() {
+    use crate::records::direct_kv::DirectKv;
+    async fn failures(kv: &DirectKv) -> [anyhow::Error; 2] {
+        [kv.scan(">", |_, _| {}).await.unwrap_err(), kv.lasts(">").await.unwrap_err()]
+    }
+    let Some((_hub, uplinked)) = Uplinked::start().await else { return };
+    let domain: JsDomain = "hub".parse().unwrap();
+    bus::ensure_sessions(&uplinked.hub_js, None, &ants_test_support::human()).await.unwrap();
+    for e in failures(&DirectKv::whole(&uplinked.hub_js, None, "nowhere").await.unwrap()).await {
+        assert_eq!(format!("{e:#}"), "there is no bucket nowhere: `ants init` creates it");
+    }
+    let there = DirectKv::whole(&uplinked.through_leaf, Some(&domain), ants_proto::SESSIONS_BUCKET).await.unwrap();
+    there.scan(">", |_, _| {}).await.unwrap();
+    there.lasts(">").await.unwrap();
+
+    uplinked.switch(Link::Down).await;
+    let missing = DirectKv::whole(&uplinked.through_leaf, Some(&domain), "nowhere").await.unwrap();
+    for kv in [&there, &missing] {
+        for e in failures(kv).await {
+            let text = format!("{e:#}");
+            assert!(bus::hub_out_of_reach(&e), "{text}");
+            assert!(text.contains("out of reach") && !text.contains("ants init"), "{text}");
+        }
+    }
+}
+
 /// dev-a's daemon on a leaf node holds a message in hand, the hub out of reach, for longer than the ack wait: the hub
 /// redelivers it once the uplink is back, the new pull request ahead of the next progress ack, which raises the
 /// server's delivered count, as nats-server counts every delivery. That delivery, of a message in hand, is no attempt:

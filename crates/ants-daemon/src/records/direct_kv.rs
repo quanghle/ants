@@ -642,6 +642,7 @@ impl DirectKv {
         let wait = client.timeout().unwrap_or(REQUEST_WAIT);
         let mut read = Lasts::new(self.subject(filter));
         let (mut messages, mut relayed) = (Vec::new(), Vec::new());
+        let mut asked_again = false;
         while let Some(request) = read.request() {
             let payload = serde_json::to_vec(&request)?;
             let request = async_nats::Request::new().inbox(inbox.clone()).payload(payload.into());
@@ -673,7 +674,16 @@ impl DirectKv {
                         break;
                     }
                     Err(_) if status == Some(StatusCode::NO_RESPONDERS) => {
-                        bail!("there is no bucket {bucket}: `ants init` creates it")
+                        if !crate::bus::in_reach(&self.js).await {
+                            return Err(crate::bus::OutOfReach)
+                                .with_context(|| format!("reading {filter} of {bucket}"));
+                        }
+                        if asked_again {
+                            bail!("there is no bucket {bucket}: `ants init` creates it");
+                        }
+                        // The hub may have come back in reach since: a stream that is there answers now.
+                        asked_again = true;
+                        break;
                     }
                     Err(e) => return Ok(Err(e.to_string())),
                 }
@@ -735,6 +745,9 @@ impl DirectKv {
                 Ok(Got::More) => {}
                 Ok(got) => each(got),
                 Err(GetsError::Send(e)) => return Err(e).with_context(|| format!("reading {filter} of {bucket}")),
+                Err(GetsError::OutOfReach(e)) => {
+                    return Err(e).with_context(|| format!("reading {filter} of {bucket}"));
+                }
                 Err(GetsError::Unanswered) => {
                     bail!("no answer reading {filter} of {bucket} (`ants init` creates it)")
                 }
