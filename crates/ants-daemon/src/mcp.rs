@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use agent_client_protocol::v1::schema::{EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerStdio};
-use ants_proto::provider::{Connected, Origin};
+use ants_proto::provider::Connected;
 use ants_proto::{AttachmentHandle, ChannelPost, Envelope, ThreadId, UserId, Uuid};
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
@@ -452,7 +452,7 @@ struct Sessions {
     /// The turn each thread is in.
     turns: HashMap<ThreadId, TurnState>,
     /// Where each thread came from, as the messages it handled tell, settled ([`Mcp::settle_origin`]) or read back.
-    origins: HashMap<ThreadId, Origin>,
+    origins: HashMap<ThreadId, crate::provider::origins::Settled>,
 }
 
 impl Sessions {

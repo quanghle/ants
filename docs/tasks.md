@@ -319,7 +319,7 @@ one running.
 - **`dispatch = false`** on an `[[ant]]` or `[[ant_template]]` keeps the ant to messages: it starts no task by itself,
   and its pools stay to the others.
 - **Untrusted origin:** a task created by a webhook, or by an ant on a thread a webhook or schedule started or on the
-  thread of a live attempt at a task of untrusted origin, may name no assignee, parent or `parent_child` dependency,
+  thread of an attempt, live or ended, at a task of untrusted origin, may name no assignee, parent or `parent_child` dependency,
   and waits in the triage of its board's lead, due to no one, until the lead or a human accepts it (`ants task
   accept`, or the tool's `assign` with no assignee) or assigns it. Every prompt showing it marks its title, body and
   acceptance as data from outside trust. Its attempt's thread is untrusted for the task and team tools as a webhook's
@@ -329,7 +329,8 @@ one running.
   even when the task cannot be read, while whether the thread holds such an attempt failing to be read counts it
   untrusted. On that thread `run_trail` refuses a script and runs a saved trail as an untrusted run, its steps
   narrowed as a webhook's thread is, and `save_trail`, `remove_trail`, `leave_tip` and `vote_tip` are refused there
-  ([trails.md](trails.md#trust)).
+  ([trails.md](trails.md#trust)). The thread stays so once the attempt ends, as its session still holds the task's
+  text: ask for trusted work, a trail to save among it, on another thread.
 
 ## Where it shows
 

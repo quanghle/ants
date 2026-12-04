@@ -87,10 +87,11 @@ pub(crate) struct ReviewRecords<'a> {
 
 impl ReviewRecords<'_> {
     async fn origin(&self, thread: &ThreadId) -> Option<Origin> {
-        self.origins?.get(thread).await.unwrap_or_else(|e| {
+        let settled = self.origins?.get(thread).await.unwrap_or_else(|e| {
             tracing::warn!(%thread, error = format!("{e:#}"), "reading the origin of a thread");
             None
-        })
+        });
+        settled.map(|settled| settled.origin)
     }
 }
 
@@ -567,7 +568,7 @@ mod tests {
                 by: ants_proto::provider::Starter::Human { user: post.from.clone() },
                 channel: Some(channel.clone()),
             };
-            origins.put(&post.thread_id, &origin).await.unwrap();
+            origins.put(&post.thread_id, &origin.into()).await.unwrap();
         }
         let turn = ants_proto::Timeline::new(
             ant.clone(),

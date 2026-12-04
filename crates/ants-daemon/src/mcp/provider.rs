@@ -25,7 +25,7 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject};
 use super::tools::{Tools, own_names, text};
 use super::{Hub, Mcp};
 use crate::provider::context::{CANNOT_READ, Caller, Callers, origin, settled};
-use crate::provider::origins::OriginStore;
+use crate::provider::origins::{OriginStore, Settled, UntrustedTask};
 use crate::sync::MutexExt as _;
 
 /// How long a `tools/list` waits for the provider's tools before listing ants' own alone.
@@ -86,14 +86,16 @@ impl Mcp {
 
     /// Settle where the thread of `envelope`, a message it is about to handle, posted in `channel` when it is a
     /// channel post, came from ([`origin`], [`settled`]), with the origin stored earlier when this process has none
-    /// yet. A changed origin is stored before it is kept: fails, keeping nothing, when it cannot be read or stored.
+    /// yet, and whether the message wakes the ant for a task of untrusted origin, which the thread keeps too
+    /// ([`Settled::untrusted_task`]). What changed is stored before it is kept: fails, keeping nothing, when it cannot be
+    /// read or stored.
     pub async fn settle_origin(&self, envelope: &Envelope, channel: Option<&ChannelId>) -> Result<()> {
         self.hub.settle_origin(envelope, channel).await
     }
 
     /// Where `thread` came from, as settled for the messages handled on it ([`Mcp::settle_origin`]).
     pub fn origin(&self, thread: &ThreadId) -> Option<Origin> {
-        self.hub.sessions.locked().origins.get(thread).cloned()
+        self.hub.sessions.locked().origins.get(thread).map(|settled| settled.origin.clone())
     }
 
     /// Who calls the provider on `thread` now, where and when, as a call of one of its tools carries it: an error
@@ -131,9 +133,14 @@ impl Hub {
     async fn settle_origin(&self, envelope: &Envelope, channel: Option<&ChannelId>) -> Result<()> {
         let thread = &envelope.thread_id;
         let now = origin(envelope, channel.cloned(), &self.humans.humans());
+        let woken_for = self.untrusted_wake(envelope).await?;
         let _settling = self.settling.lock().await;
         let earlier = self.read_origin(thread).await?;
-        let kept = settled(earlier.clone(), now);
+        let worked = earlier.as_ref().and_then(|earlier| earlier.untrusted_task.clone());
+        let kept = Settled {
+            origin: settled(earlier.clone().map(|earlier| earlier.origin), now),
+            untrusted_task: worked.or(woken_for),
+        };
         if earlier.as_ref() != Some(&kept)
             && let Some(store) = self.provided.origins.get()
         {
@@ -143,8 +150,22 @@ impl Hub {
         Ok(())
     }
 
+    /// The task of untrusted origin `envelope` wakes the ant for, if it is ants' own wake of an attempt at one.
+    async fn untrusted_wake(&self, envelope: &Envelope) -> Result<Option<UntrustedTask>> {
+        let wake = envelope.wake_id().filter(|_| envelope.wake_provider() == Some(crate::provider::ANTS));
+        let Some((id, ..)) = wake.and_then(crate::tasks::dispatch::wake_attempt) else { return Ok(None) };
+        let Some(access) = self.tasks.get() else { return Ok(None) };
+        let task = access.stores().last(&id).await?.filter(|task| task.untrusted);
+        Ok(task.map(|task| UntrustedTask { task: task.id, created_by: task.created_by }))
+    }
+
     /// Where `thread` came from: as kept, else as stored, then kept.
     pub(super) async fn origin_of(&self, thread: &ThreadId) -> Result<Option<Origin>> {
+        Ok(self.settled_of(thread).await?.map(|settled| settled.origin))
+    }
+
+    /// What is kept of where `thread` came from, else as stored, then kept.
+    pub(super) async fn settled_of(&self, thread: &ThreadId) -> Result<Option<Settled>> {
         if let Some(origin) = self.sessions.locked().origins.get(thread) {
             return Ok(Some(origin.clone()));
         }
@@ -157,7 +178,7 @@ impl Hub {
     }
 
     /// Where `thread` came from, as kept, else as stored; held under [`Hub::settling`].
-    async fn read_origin(&self, thread: &ThreadId) -> Result<Option<Origin>> {
+    async fn read_origin(&self, thread: &ThreadId) -> Result<Option<Settled>> {
         if let Some(origin) = self.sessions.locked().origins.get(thread) {
             return Ok(Some(origin.clone()));
         }
