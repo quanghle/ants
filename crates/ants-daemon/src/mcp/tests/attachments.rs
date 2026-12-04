@@ -151,7 +151,7 @@ async fn attach_to_reply_names_the_files_the_turns_answer_carries() {
     assert!(ok);
     let (dir, paths) = mcp.take_reply_files(thread).unwrap();
     std::fs::remove_file(work.join("b.txt")).unwrap();
-    let why = mcp.store_reply_files(&dir, &paths, handle_of).await.unwrap_err();
+    let why = mcp.store_reply_files(&dir, &paths, handle_of).await.unwrap_err().to_string();
     assert!(why.contains("cannot attach \"b.txt\""), "{why}");
 
     // And forgotten with the turn, unless taken.

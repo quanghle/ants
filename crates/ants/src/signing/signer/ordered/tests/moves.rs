@@ -30,7 +30,9 @@ impl Colony {
     /// The credentials of `dev-a` are issued for `kind` with `new`. None when nats-server is not installed.
     async fn start(kind: Kind, new: Registered<'_>) -> Option<Self> {
         let server = Server::start()?;
-        let (_, js) = server.connect_as(&p("bob"), Role::Human).await;
+        let (_, mut js) = server.connect_as(&p("bob"), Role::Human).await;
+        // None of its requests is denied: only a slow server leaves one unanswered for a second.
+        js.set_timeout(WAIT);
         bus::ensure_stream(&js).await.unwrap();
         bus::ensure_links(&js).await.unwrap();
         js.create_stream(hub::files_config()).await.unwrap();

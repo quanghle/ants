@@ -222,14 +222,15 @@ impl Inbox<'_> {
                 if let Some(mcp) = self.mcp {
                     message.trail_spent = crate::sync::boxed(|| mcp.trail_spent(envelope, &message)).await;
                 }
-                let (attachments, left_out) = self.reply_files(thread, files, |id| message.attachment_handle(id)).await;
+                let (attachments, left_out) =
+                    self.reply_files(thread, files, |id| message.attachment_handle(id)).await?;
                 let text = with_left_out(message.text, left_out);
                 Reply::Message(Box::new(Envelope { title, text, attachments, ..*message }))
             }
             Reply::Post(post) => {
                 let entry = incoming.post.as_ref().and_then(|posted| posted.triage.as_ref());
                 let post = crate::sync::boxed(|| self.through_teams(*post, entry)).await;
-                let (attachments, left_out) = self.reply_files(thread, files, |id| post.attachment_handle(id)).await;
+                let (attachments, left_out) = self.reply_files(thread, files, |id| post.attachment_handle(id)).await?;
                 let text = with_left_out(post.text, left_out);
                 Reply::Post(Box::new(ChannelPost { title, text, attachments, ..post }))
             }
@@ -349,7 +350,7 @@ impl Inbox<'_> {
         let (store, budget) = (self.notes, incoming.envelope.turn_budget);
         let ant = self.ant.clone();
         let handle_of = |id| AttachmentHandle { from: ant.clone(), scope: AttachmentScope::Notes(thread.clone()), id };
-        let (files, left_out) = self.reply_files(thread, files, handle_of).await;
+        let (files, left_out) = self.reply_files(thread, files, handle_of).await?;
         let text = with_left_out(text, left_out);
         let posted = notes::spend(store, thread, self.ant, &text, budget, title, files).await?;
         if posted.is_none() {
@@ -362,30 +363,33 @@ impl Inbox<'_> {
 
     /// The references of `files`, those the turn on `thread` attached to its final answer, stored under the handles
     /// `handle_of` gives unless an earlier attempt at the reply stored them there, else none and why they are left
-    /// out. Once stored, `files` holds their references.
+    /// out. Once stored, `files` holds their references. Fails when JetStream has no room for them, which the message
+    /// waits for.
     async fn reply_files(
         &self,
         thread: &ThreadId,
         files: &mut Option<GivenFiles>,
         handle_of: impl Fn(Uuid) -> AttachmentHandle,
-    ) -> (Vec<Attachment>, Option<String>) {
-        let Some(given) = files else { return (Vec::new(), None) };
+    ) -> Result<(Vec<Attachment>, Option<String>)> {
+        let Some(given) = files else { return Ok((Vec::new(), None)) };
         let under = handle_of(Uuid::nil()).to_string();
         if let Some(stored) = given.stored.as_ref().filter(|stored| stored.under == under) {
-            return (stored.files.clone(), None);
+            return Ok((stored.files.clone(), None));
         }
         let stored = match self.mcp {
             Some(mcp) => mcp.store_reply_files(&given.dir, &given.paths, handle_of).await,
-            None => Err("attachments are not available here".to_owned()),
+            None => Err(anyhow::anyhow!("attachments are not available here")),
         };
         match stored {
             Ok(stored) => {
                 given.stored = Some(StoredFiles { under, files: stored.clone() });
-                (stored, None)
+                Ok((stored, None))
             }
-            Err(why) => {
+            Err(e) if bus::store_refused(&e) => Err(e),
+            Err(e) => {
+                let why = format!("{e:#}");
                 tracing::warn!(%thread, error = why, "attaching files to the answer");
-                (Vec::new(), Some(why))
+                Ok((Vec::new(), Some(why)))
             }
         }
     }

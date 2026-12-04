@@ -342,9 +342,10 @@ enum Attached {
 /// the full store refused the escalation of: made, once the store has room, from the answer kept on the machine, the
 /// harness prompted once.
 async fn reply_from_a_kept_answer_with_a_file(attached: Attached) -> Option<(Bus, Envelope)> {
+    use futures::FutureExt as _;
     use jetstream::stream::StorageType;
 
-    let (mut bus, _) = start_small().await?;
+    let (mut bus, mut escalations) = start_small().await?;
     bus.ledger = Arc::new(Ledger::memory(bus.dev.clone(), Caps { thread_cost: Some(1.0), ..Caps::default() }));
     // In memory, the attachments' store has room while the file store is full.
     let storage = if attached == Attached::Stored { StorageType::Memory } else { StorageType::File };
@@ -386,8 +387,15 @@ async fn reply_from_a_kept_answer_with_a_file(attached: Attached) -> Option<(Bus
         assert_eq!(files.paths, ["report.md"]);
         let stored = files.stored.map(|stored| stored.files.into_iter().map(|file| file.name).collect::<Vec<_>>());
         assert_eq!(stored, (attached == Attached::Stored).then(|| vec!["report.md".to_owned()]));
+        // A core subscriber hears the escalations the full store refuses too.
+        let escalated = escalations.next().now_or_never().is_some();
+        assert_eq!(escalated, attached == Attached::Stored, "escalated only once the files are stored");
         if attached != Attached::Refused {
             std::fs::remove_file(work.join("report.md")).unwrap();
+        }
+        if attached == Attached::RefusedAndGone {
+            // Past a retry that had read the file already, which escalates nothing as the store refuses the file.
+            next_envelope(&mut escalations).await;
         }
 
         free(&bus.js).await;

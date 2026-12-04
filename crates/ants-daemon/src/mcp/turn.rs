@@ -63,15 +63,15 @@ impl Mcp {
 
     /// Store the files at `paths`, those a turn attached to its final answer ([`Mcp::take_reply_files`]), read again
     /// from `dir`, the directory its thread worked in, and confined to it as `attach` is, under the handles `handle_of`
-    /// gives their ids, those of the answer, and return their references for it to carry. Fails, the files left out,
-    /// when one cannot be read or stored now.
+    /// gives their ids, those of the answer, and return their references for it to carry. Fails when one cannot be read
+    /// or stored now.
     pub async fn store_reply_files(
         &self,
         dir: &Path,
         paths: &[String],
         handle_of: impl Fn(Uuid) -> AttachmentHandle,
-    ) -> Result<Vec<Attachment>, String> {
-        let loaded = self.hub.load_from(dir, paths).await?;
+    ) -> anyhow::Result<Vec<Attachment>> {
+        let loaded = self.hub.load_from(dir, paths).await.map_err(anyhow::Error::msg)?;
         self.hub.store_files(loaded, handle_of).await
     }
 

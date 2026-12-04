@@ -10,7 +10,7 @@ use std::sync::Arc;
 use ants_proto::{
     ATTACHMENT_CHUNK, Attachment, AttachmentHandle, MAX_ATTACHMENT_SIZE, MAX_ATTACHMENTS, ThreadId, Uuid, guess_mime,
 };
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use rmcp::handler::server::wrapper::Parameters;
@@ -137,12 +137,12 @@ pub(super) async fn store(
     files: &FileAccess,
     loaded: Vec<Loaded>,
     handle_of: impl Fn(Uuid) -> AttachmentHandle,
-) -> Result<Vec<Attachment>, String> {
+) -> Result<Vec<Attachment>> {
     let mut attachments = Vec::with_capacity(loaded.len());
     for Loaded { attachment, bytes } in loaded {
         (files.put)(handle_of(attachment.id), attachment.clone(), bytes)
             .await
-            .map_err(|e| format!("cannot store attachment {}: {e:#}", attachment.name))?;
+            .with_context(|| format!("cannot store attachment {}", attachment.name))?;
         attachments.push(attachment);
     }
     Ok(attachments)
@@ -263,7 +263,7 @@ impl Hub {
         loaded: Vec<Loaded>,
         handle_of: impl Fn(Uuid) -> AttachmentHandle,
     ) -> Result<Vec<Attachment>, String> {
-        self.store_files(loaded, handle_of).await.map_err(|e| format!("{e}; nothing sent"))
+        self.store_files(loaded, handle_of).await.map_err(|e| format!("{e:#}; nothing sent"))
     }
 
     /// [`Hub::store`], failing without saying what is not done.
@@ -271,11 +271,11 @@ impl Hub {
         &self,
         loaded: Vec<Loaded>,
         handle_of: impl Fn(Uuid) -> AttachmentHandle,
-    ) -> Result<Vec<Attachment>, String> {
+    ) -> Result<Vec<Attachment>> {
         if loaded.is_empty() {
             return Ok(Vec::new());
         }
-        let (files, _) = self.attach.files.get().ok_or("attachments are not available here")?;
+        let (files, _) = self.attach.files.get().context("attachments are not available here")?;
         store(files, loaded, handle_of).await
     }
 
