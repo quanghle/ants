@@ -105,6 +105,13 @@ struct ThreadSpend {
     asked: Option<AskedStep>,
 }
 
+impl ThreadSpend {
+    /// What was spent since a human's last message.
+    fn since(&self) -> Spent {
+        Spent { tokens: self.tokens, cost: self.cost }
+    }
+}
+
 /// A trail step on a thread whose turn asked a human with ask_human, so that it sent the step no reply: the ant's
 /// answer once the human answered goes to the step's conductor as the step's reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,8 +280,13 @@ pub async fn thread_spent(kv: &DirectKv, ant: &UserId, thread: &ThreadId) -> Res
 /// [`ants_proto::SESSIONS_BUCKET`]; None when nothing is stored.
 pub async fn thread_spent_and_total(kv: &DirectKv, ant: &UserId, thread: &ThreadId) -> Result<Option<(Spent, Spent)>> {
     let key = thread_spend_key(ant, thread);
-    let spent: Option<ThreadSpend> = parse(&key, kv.get(&key).await?)?;
-    Ok(spent.map(|s| (Spent { tokens: s.tokens, cost: s.cost }, s.total)))
+    parse(&key, kv.get(&key).await?).map(|spent| spent.map(|s: ThreadSpend| (s.since(), s.total)))
+}
+
+/// What an ant spent on a thread since a human's last message on it, from the `value` stored of it
+/// ([`ants_proto::thread_spend_key`]); None when malformed.
+pub fn thread_spent_in(value: &[u8]) -> Option<Spent> {
+    serde_json::from_slice::<ThreadSpend>(value).ok().map(|s| s.since())
 }
 
 /// The value stored under `key`, of which `bytes` were read; None when nothing is stored.

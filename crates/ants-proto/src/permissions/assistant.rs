@@ -1,7 +1,7 @@
 //! What the credentials of an ant that is the assistant of a human allow ([`Permissions::for_assistant`]): an ant's
 //! rights and a human's reads, with the acts for its human on subjects and keys naming who acts.
 
-use super::human::{notify_prefs_rights, read_marker_rights, thread_rights};
+use super::human::{card_rights, notify_prefs_rights, read_marker_rights, thread_rights};
 use super::{Permissions, covers, kv_stream};
 use crate::{
     ATTEMPTS_BUCKET, BOARDS_BUCKET, CHANNELS_BUCKET, COLONY_SETTINGS_BUCKET, COLONY_SETTINGS_KEY, FILES_BUCKET,
@@ -72,6 +72,8 @@ impl Permissions {
             subject::kv(THREADS_BUCKET, format_args!("*.{assistant}.*")),
         ];
         let notify = notify_prefs_rights(assistant);
+        // What `ants chat` follows, which only a human runs.
+        let cards = card_rights();
         let unattributed = [
             // Acts for its human that wait for the human's confirmation, which these subjects cannot carry.
             subject::ALL_APPROVAL_DECISIONS.to_owned(),
@@ -119,6 +121,7 @@ impl Permissions {
             *s != own_status
                 && !devices_only.contains(s)
                 && !notify.contains(s)
+                && !cards.contains(s)
                 && !unattributed.contains(s)
                 && !withheld(s)
                 && !marks_of_its_own(s)

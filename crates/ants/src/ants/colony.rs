@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ants_daemon::records::chains;
 use ants_daemon::{bus, colony};
-use ants_proto::{CHAINS_BUCKET, COLONY_BUCKET, COLONY_TTL, ColonyEntry, LimitKind, UserId};
+use ants_proto::{CHAINS_BUCKET, COLONY_BUCKET, COLONY_TTL, ColonyEntry, LimitKind, UserId, subject};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
@@ -405,6 +405,17 @@ fn faced(table: &str, entries: &[ColonyEntry], faces: &Faces) -> String {
 pub async fn list(js: &jetstream::Context) -> Result<Vec<ColonyEntry>> {
     let kv = bus::ensure_colony(js, COLONY_TTL).await?;
     colony::list_entries(&kv).await
+}
+
+/// [`list`] by one batched direct get, for a view reading the colony every while.
+pub async fn read(js: &jetstream::Context) -> Result<Vec<ColonyEntry>> {
+    let Ok(found) = crate::buckets::latest_in(js, COLONY_BUCKET, &subject::kv_all(COLONY_BUCKET)).await else {
+        // A restart of nats-server drops the bucket, held in memory: listing creates it again.
+        return list(js).await;
+    };
+    let mut entries: Vec<ColonyEntry> = found.iter().filter_map(|(key, value)| colony::entry_in(key, value)).collect();
+    entries.sort_unstable_by(|a, b| a.ant.cmp(&b.ant));
+    Ok(entries)
 }
 
 /// Print the colony: its settings, then a table, or with `json` the settings and then one entry per line.

@@ -2,9 +2,9 @@
 //! an ant and those of a human, and the attachments each writes and reads.
 
 use super::human::{
-    colony_settings_rights, device_directory_rights, human_notify_rights, human_reaction_rights, human_store_rights,
-    identity_rights, machine_record_rights, notify_prefs_rights, outbox_setup_rights, presence_rights,
-    read_marker_rights, rollup_denial_rights, task_rights, team_rights, thread_rights, trail_rights,
+    card_rights, colony_settings_rights, device_directory_rights, human_notify_rights, human_reaction_rights,
+    human_store_rights, identity_rights, machine_record_rights, notify_prefs_rights, outbox_setup_rights,
+    presence_rights, read_marker_rights, rollup_denial_rights, task_rights, team_rights, thread_rights, trail_rights,
 };
 use super::{Permissions, ack_subject, kv_stream, ordered_consumer_subjects};
 use crate::{
@@ -278,6 +278,7 @@ impl Permissions {
         publish.extend(read_marker_rights(user));
         publish.extend(presence_rights(user));
         publish.extend(thread_rights(user));
+        publish.extend(card_rights());
         publish.extend(notify_prefs_rights(user));
         publish.extend(human_reaction_rights(user));
         publish.extend(device_directory_rights(user));

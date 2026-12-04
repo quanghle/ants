@@ -18,18 +18,23 @@ pub async fn list_entries(kv: &kv::Store) -> Result<Vec<ColonyEntry>> {
     keys.sort();
     let mut entries = Vec::with_capacity(keys.len());
     for key in keys {
-        let Some(value) = kv.guarded_get(&key).await.with_context(|| format!("reading {key} in the colony"))? else {
-            continue;
-        };
-        match serde_json::from_slice::<ColonyEntry>(&value) {
-            Ok(entry) => match entry.check_key(&key) {
-                Ok(()) => entries.push(entry),
-                Err(e) => tracing::warn!(key, error = %e, "skipping a colony entry for another ant"),
-            },
-            Err(e) => tracing::warn!(key, error = %e, "skipping a malformed colony entry"),
+        if let Some(value) = kv.guarded_get(&key).await.with_context(|| format!("reading {key} in the colony"))? {
+            entries.extend(entry_in(&key, &value));
         }
     }
     Ok(entries)
+}
+
+/// The entry in `value`, stored under `key` of the colony; None, with a warning, when malformed or naming another ant.
+pub fn entry_in(key: &str, value: &[u8]) -> Option<ColonyEntry> {
+    match serde_json::from_slice::<ColonyEntry>(value) {
+        Ok(entry) => match entry.check_key(key) {
+            Ok(()) => return Some(entry),
+            Err(e) => tracing::warn!(key, error = %e, "skipping a colony entry for another ant"),
+        },
+        Err(e) => tracing::warn!(key, error = %e, "skipping a malformed colony entry"),
+    }
+    None
 }
 
 /// Whether `entry` advertises `capability`. Tags compare whole, ignoring case and surrounding space.
