@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use ants_client::requests::{Position, Stored};
 use ants_proto::{Role, STREAM, Uuid, spare_readers};
 use anyhow::{Context as _, Result};
-use async_nats::jetstream::stream::ConsumerCreateStrictErrorKind;
+use async_nats::jetstream::stream::{ConsumerCreateStrictError, ConsumerCreateStrictErrorKind};
 use async_nats::jetstream::{self, consumer};
 use futures::StreamExt as _;
 
@@ -147,12 +147,7 @@ async fn read_back_with(
     let config = reader_config(filter, start);
     let (name, consumer) = match reading {
         Reading::Gets => return read_by_gets(js, filter, start, take).await,
-        Reading::Consumer => {
-            // A consumer left by an interrupted read would carry on where it stopped; as a rule none is left to delete.
-            let _ = js.delete_consumer_from_stream(reader, STREAM).await;
-            let config = consumer::pull::Config { name: Some(reader.to_owned()), ..config };
-            (reader.to_owned(), js.create_consumer_on_stream(config, STREAM).await?)
-        }
+        Reading::Consumer => (reader.to_owned(), create_reader(js, STREAM, reader, config).await?),
         Reading::Spare => take_spare(js, reader, config).await?,
     };
     let read = read_through(&consumer, take).await;
@@ -186,12 +181,7 @@ pub async fn last_sequence(js: &jetstream::Context, reader: &str, reading: Readi
             let stream = js.get_stream(STREAM).await.context("opening the ANTS stream")?;
             return Ok(stream.cached_info().state.last_sequence);
         }
-        Reading::Consumer => {
-            // A consumer left by an interrupted read; as a rule none is left to delete.
-            let _ = js.delete_consumer_from_stream(reader, STREAM).await;
-            let config = consumer::pull::Config { name: Some(reader.to_owned()), ..config };
-            (reader.to_owned(), js.create_consumer_on_stream(config, STREAM).await?)
-        }
+        Reading::Consumer => (reader.to_owned(), create_reader(js, STREAM, reader, config).await?),
         Reading::Spare => take_spare(js, reader, config).await?,
     };
     let last = consumer.cached_info().delivered.stream_sequence;
@@ -201,15 +191,42 @@ pub async fn last_sequence(js: &jetstream::Context, reader: &str, reading: Readi
     Ok(last)
 }
 
-/// The first free spare of `reader`, created with `config`. A strict create fails on a spare that exists with another
-/// configuration, and the description makes this read's its own, so no two reads ever share a spare. When all are
-/// taken, they are tried again until one left behind by an interrupted read is gone.
+/// The user's own consumer `reader` of `stream`, created with `config` for a single read. One left by an interrupted
+/// read, which would carry on where it stopped, makes the strict create fail ([`single_read`]) and is deleted first. As
+/// a rule none is left, and a delete before every create would fail each time.
+pub(crate) async fn create_reader(
+    js: &jetstream::Context,
+    stream: &str,
+    reader: &str,
+    config: consumer::pull::Config,
+) -> Result<consumer::PullConsumer, ConsumerCreateStrictError> {
+    let config = consumer::pull::Config { name: Some(reader.to_owned()), ..single_read(config) };
+    match js.create_consumer_strict_on_stream(config.clone(), stream).await {
+        Err(e) if e.kind() == ConsumerCreateStrictErrorKind::AlreadyExists => {
+            if let Err(e) = js.delete_consumer_from_stream(reader, stream).await {
+                tracing::debug!(error = %e, consumer = reader, "deleting the reader an interrupted read left");
+            }
+            js.create_consumer_strict_on_stream(config, stream).await
+        }
+        created => created,
+    }
+}
+
+/// `config` with a description no other read has: a strict create succeeds on a consumer that exists with the same
+/// configuration, and so fails on one of any other read.
+fn single_read(config: consumer::pull::Config) -> consumer::pull::Config {
+    consumer::pull::Config { description: Some(format!("read {}", Uuid::now_v7())), ..config }
+}
+
+/// The first free spare of `reader`, created with `config`. A strict create fails on a spare of another read
+/// ([`single_read`]), so no two reads ever share one. When all are taken, they are tried again until one left behind by
+/// an interrupted read is gone.
 async fn take_spare(
     js: &jetstream::Context,
     reader: &str,
     config: consumer::pull::Config,
 ) -> Result<(String, consumer::PullConsumer)> {
-    let config = consumer::pull::Config { description: Some(format!("read {}", Uuid::now_v7())), ..config };
+    let config = single_read(config);
     let deadline = tokio::time::Instant::now() + INACTIVE + INACTIVE / 2;
     loop {
         for name in spare_readers(reader) {
@@ -415,6 +432,49 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(got, ["n0", "n1", "n2"]);
+    }
+
+    /// Reading through the user's own reader fails no request, so the server's count of API errors tells of faults, and
+    /// a reader an interrupted read left is replaced, as it would carry on where it stopped.
+    #[tokio::test]
+    async fn a_read_through_the_own_reader_fails_no_request_and_replaces_one_left_behind() {
+        let Some(server) = NatsServer::start() else { return };
+        let (_client, js) = connect(&server).await;
+        js.create_stream(crate::hub::stream_config()).await.unwrap();
+        let (dev_a, dev_b): (UserId, UserId) = ("dev-a".parse().unwrap(), "dev-b".parse().unwrap());
+        let thread: ThreadId = "t1".parse().unwrap();
+        let notes = subject::notes(&thread, &dev_a);
+        for i in 0..3 {
+            js.publish(notes.clone(), format!("n{i}").into()).await.unwrap().await.unwrap();
+        }
+        let (reader, all) = ("reader-dev-a", consumer::DeliverPolicy::All);
+        let read = async || {
+            let mut got = Vec::new();
+            read_back(&js, reader, Reading::Consumer, &notes, all, |_, _, _, payload| {
+                got.push(String::from_utf8(payload.to_vec()).unwrap());
+                ControlFlow::Continue(())
+            })
+            .await
+            .unwrap();
+            got
+        };
+        let last = async || last_sequence(&js, reader, Reading::Consumer, &notes).await.unwrap();
+
+        let reads = Box::pin(async { (read().await, last().await, read().await) });
+        let (got, failing) = crate::test_support::failing_requests(&js, reads).await;
+        assert_eq!(got, (vec!["n0".into(), "n1".into(), "n2".into()], 3, vec!["n0".into(), "n1".into(), "n2".into()]));
+        assert_eq!(failing, Vec::<String>::new());
+
+        let interrupted = async |filter: &str, taken: usize| {
+            let left = create_reader(&js, STREAM, reader, reader_config(filter, all)).await.unwrap();
+            assert_eq!(left.fetch().max_messages(taken).messages().await.unwrap().count().await, taken);
+        };
+        interrupted(&notes, 2).await;
+        assert_eq!(read().await, ["n0", "n1", "n2"], "from the start");
+        interrupted(&notes, 2).await;
+        assert_eq!(last().await, 3);
+        interrupted(&subject::notes(&thread, &dev_b), 0).await;
+        assert_eq!(read().await, ["n0", "n1", "n2"], "of its own filter");
     }
 
     #[tokio::test]

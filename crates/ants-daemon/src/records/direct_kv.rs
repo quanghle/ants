@@ -29,6 +29,7 @@ use async_nats::{HeaderMap, RequestErrorKind, StatusCode};
 use futures::{StreamExt as _, TryStreamExt as _};
 
 use crate::bus::relayed::{self, Gets, GetsError, Got, Read};
+use crate::stream::reading::create_reader;
 
 /// The header marking a KV delete or purge, and its values.
 const KV_OPERATION: &str = "KV-Operation";
@@ -247,10 +248,7 @@ impl DirectKv {
     /// [`DirectKv::last_put`] through the consumer `reader`, created filtering `key` alone and deleted after.
     async fn last_put_through(&self, reader: &str, key: &str) -> Result<Option<Put>> {
         let stream = subject::kv_stream(&self.bucket);
-        // A consumer left by an interrupted read filters another key; as a rule none is left to delete.
-        let _ = self.js.delete_consumer_from_stream(reader, &stream).await;
         let config = consumer::pull::Config {
-            name: Some(reader.to_owned()),
             filter_subject: self.subject(key),
             deliver_policy: consumer::DeliverPolicy::All,
             ack_policy: consumer::AckPolicy::None,
@@ -258,7 +256,7 @@ impl DirectKv {
             memory_storage: true,
             ..Default::default()
         };
-        let consumer = self.js.create_consumer_on_stream(config, &stream).await.context("creating the reader")?;
+        let consumer = create_reader(&self.js, &stream, reader, config).await.context("creating the reader")?;
         let read = async {
             let (mut left, mut last) = (consumer.cached_info().num_pending, None);
             while left > 0 {
