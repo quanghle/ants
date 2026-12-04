@@ -284,6 +284,45 @@ async fn a_leaf_node_s_uplink_is_renewed_through_a_human_s_credentials() {
     auth::check_leaf(&auth::account_key(&team).unwrap(), &renewed.jwt, &m1).unwrap();
 }
 
+/// An ant moves to the machine while `ants renew` waits for the approval of its uplink's renewal: the uplink ends up with
+/// a new key and the ant's rights.
+#[tokio::test]
+async fn an_uplink_widened_while_its_renewal_waits_is_renewed_as_it_is_then() {
+    let Some(server) = Server::start() else { return };
+    let team = server.dir().join("auth");
+    let m1: ants_proto::Machine = "m1".parse().unwrap();
+    let path = server.dir().join("leaf-m1.creds");
+    let members = auth::members(&[p("dev-a")], &[]);
+    auth::issue_leaf(&team, &m1, &members, &[], EnrollApprover::Without, None, &path).unwrap();
+    let (asked, key) = auth::read_creds(&path).unwrap();
+    let alice = server.creds_as(&p("alice"), Role::Human);
+    let config = server.dir().join("config.toml");
+    std::fs::write(&config, "").unwrap();
+
+    let conn = crate::connection::Connection { nats: &server.url, creds: Some(&alice), js_domain: None, human: None };
+    let none = server.dir().join("leaf.conf");
+    let args = crate::cmd::renew::RenewArgs { file: Some(path.clone()), config: Some(config), leaf_config: Some(none) };
+    let renewing = crate::cmd::renew::run(&conn, args);
+    let connect = async || Approver::connect(&server.url, &team, None, LISTEN).await;
+    let approving = async {
+        let approver = connect().await.unwrap();
+        while approver.renewals(None).await.unwrap().is_empty() {}
+        let more = ants_proto::Permissions::for_leaf(&m1, [(&p("dev-b"), Role::Ant)]);
+        let widened = auth::extend_leaf(&team, &asked, &m1, more).unwrap();
+        assert!(leaf::uplink::replace(&path, Some(&asked), &widened, None).unwrap());
+        auto(connect, WAIT * 4, |_, _| (), pending()).await
+    };
+    let renewed = async {
+        tokio::select! { renewed = renewing => renewed, ended = approving => ended }
+    };
+    timeout(WAIT * 4, Box::pin(renewed)).await.unwrap().unwrap();
+    let (jwt, renewed) = auth::read_creds(&path).unwrap();
+    assert_ne!(renewed.public_key(), key.public_key());
+    assert!(!leaf::uplink::replace(&path, Some(&asked), &asked, None).unwrap(), "its former key stays gone");
+    let Kind::Leaf { ants, .. } = Finding::from_jwt(&jwt).unwrap().kind else { panic!() };
+    assert_eq!(ants, [p("dev-a"), p("dev-b")]);
+}
+
 #[test]
 fn expired_and_enrollment_credentials_name_their_renewal_on_the_team_key_machine() {
     let dir = ants_test_support::scratch_dir("renewable");

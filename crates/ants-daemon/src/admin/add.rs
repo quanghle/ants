@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 #[cfg(doc)]
 use ants_proto::AdminOp;
 use ants_proto::{AdminOrder, AdminOutcome, EnrollReply, Machine, SharedSettings, UserId, is_shared_field};
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use async_nats::jetstream;
 use nkeys::KeyPair;
 use serde_json::{Map, Value, json};
@@ -131,7 +131,9 @@ async fn add(
     }
     // Before listing the ant, so its first connection finds the uplink carrying it.
     let uplink = match renewal {
-        Some((leaf, machine, renewed)) => Some(renew(leaf, &machine, ant, renewed).await.unwrap_or_else(|e| e)),
+        Some((leaf, machine, renewed)) => {
+            Some(renew(leaf, &machine, ant, renewed).await.unwrap_or_else(|left| left.why))
+        }
         None => None,
     };
     if let Some((_, identities)) = assisting
@@ -174,6 +176,21 @@ pub(super) fn leaf_uplink(leaf: Option<&LeafNode>) -> Result<Option<(&LeafNode, 
 /// The leaf node of the machine, its machine and its uplink credentials as the signer renewed them to carry an ant.
 pub(super) type Renewal<'a> = (&'a LeafNode, Machine, String);
 
+/// Why the uplink credentials were left as they are.
+pub(super) struct Left {
+    pub(super) why: String,
+    /// They changed since the signer was asked, as by `ants renew`: it renews them when asked again.
+    pub(super) changed: bool,
+}
+
+impl Left {
+    /// Why: an error, for the signer to be asked again, when they changed.
+    pub(super) fn settled(self) -> Result<String> {
+        ensure!(!self.changed, "the uplink credentials changed meanwhile: `ants signer` is asked again");
+        Ok(self.why)
+    }
+}
+
 /// Have `ants signer` sign `public_key` for `ant`, the ant `order` adds or the clone it makes, with the host
 /// credentials at `host_creds`, and renew the uplink of `leaf`, if given, to carry it: the ant's user JWT, checked, and
 /// the renewal, checked, for [`renew`].
@@ -187,6 +204,7 @@ pub(super) async fn sign<'a>(
     public_key: &str,
 ) -> Result<(String, Option<Renewal<'a>>)> {
     let uplink = leaf.as_ref().map(|(_, uplink)| uplink);
+    let asked = uplink.map(Uplink::jwt).transpose()?;
     let (jwt, leaf_jwt) = match ask(js, host_creds, uplink, order, ant, public_key, SIGNER_WAIT).await? {
         EnrollReply::Approved { jwt, leaf_jwt, .. } => (jwt, leaf_jwt),
         EnrollReply::Rejected { reason, .. } => {
@@ -195,12 +213,12 @@ pub(super) async fn sign<'a>(
         EnrollReply::Retired { .. } => bail!("`ants signer` answered with a retirement"),
     };
     check_approval(&jwt, accounts, ant, public_key)?;
-    let renewal = match (leaf, leaf_jwt) {
-        (Some((leaf, uplink)), Some(renewed)) => {
-            check_uplink(&renewed, accounts, &uplink)?;
+    let renewal = match (leaf.zip(asked), leaf_jwt) {
+        (Some(((leaf, uplink), asked)), Some(renewed)) => {
+            check_uplink(&renewed, accounts, &uplink.machine, &asked)?;
             Some((leaf, uplink.machine, renewed))
         }
-        (Some((_, uplink)), None) => {
+        (Some(((_, uplink), _)), None) => {
             bail!("`ants signer` renewed no uplink credentials of the leaf node {} to carry {ant}", uplink.machine)
         }
         (None, _) => None,
@@ -211,29 +229,33 @@ pub(super) async fn sign<'a>(
 /// Have the leaf node `leaf` of `machine` use `renewed`, its uplink credentials renewed to carry `ant`: what came of
 /// it, or why it did not, said in the order's outcome. The ant is added all the same, reaching only the ants of the
 /// machine until the uplink carries it.
-pub(super) async fn renew(leaf: &LeafNode, machine: &Machine, ant: &UserId, renewed: String) -> Result<String, String> {
+pub(super) async fn renew(leaf: &LeafNode, machine: &Machine, ant: &UserId, renewed: String) -> Result<String, Left> {
     let (renew, conf) = (leaf.renew, leaf.conf.clone());
     let renewed = tokio::task::spawn_blocking(move || renew(&conf, &renewed)).await.map_err(anyhow::Error::from);
     if matches!(renewed, Ok(Ok(Some(_)))) {
         crate::bus::pull_anew();
     }
-    match renewed {
-        Ok(Ok(Some(said))) => Ok(format!("the uplink credentials of {machine} were renewed to carry {ant}: {said}")),
-        Ok(Ok(None)) => Err(format!(
-            "the uplink credentials of {machine} changed meanwhile and were left as they are: until a human runs \
-             `ants auth leaf {machine} --add-ant {ant}` where the account key is, {ant} reaches only the ants of this \
-             machine"
-        )),
-        Ok(Err(e)) | Err(e) => Err(format!(
-            "renewing the uplink credentials of {machine} to carry {ant} failed: {e:#}; until a human runs `ants auth \
-             leaf {machine} --add-ant {ant}` where the account key is, {ant} reaches only the ants of this machine"
-        )),
-    }
+    let (why, changed) = match renewed {
+        Ok(Ok(Some(said))) => {
+            return Ok(format!("the uplink credentials of {machine} were renewed to carry {ant}: {said}"));
+        }
+        Ok(Ok(None)) => {
+            (format!("the uplink credentials of {machine} changed meanwhile and were left as they are"), true)
+        }
+        Ok(Err(e)) | Err(e) => {
+            (format!("renewing the uplink credentials of {machine} to carry {ant} failed: {e:#}"), false)
+        }
+    };
+    let why = format!(
+        "{why}; until a human runs `ants auth leaf {machine} --add-ant {ant}` where the account key is, {ant} reaches \
+         only the ants of this machine"
+    );
+    Err(Left { why, changed })
 }
 
-/// Check that `jwt`, the signer's renewal of the credentials of `uplink`, is a leaf node's of its machine for the same
-/// key, which one of `accounts` signed.
-pub(super) fn check_uplink(jwt: &str, accounts: &[String], uplink: &Uplink) -> Result<()> {
+/// Check that `jwt`, the signer's renewal of `asked`, the uplink user JWT of `machine`'s leaf node, is the leaf node's
+/// for the same key, which one of `accounts` signed.
+pub(super) fn check_uplink(jwt: &str, accounts: &[String], machine: &Machine, asked: &str) -> Result<()> {
     let (claims, _) = ants_proto::verified_jwt(jwt).context("the renewed uplink credentials")?;
     if !accounts.contains(&claims.iss) {
         bail!(
@@ -241,8 +263,8 @@ pub(super) fn check_uplink(jwt: &str, accounts: &[String], uplink: &Uplink) -> R
             claims.iss
         );
     }
-    let key = creds::load(&uplink.creds, crate::secrets::keystore::os())?.1.public_key();
-    let name = format!("leaf-{}", uplink.machine);
+    let key = ants_proto::verified_jwt(asked).context("the uplink credentials")?.0.sub;
+    let name = format!("leaf-{machine}");
     if claims.sub != key || claims.name != name {
         bail!("the renewed uplink credentials are of {} ({}), not of {name} ({key})", claims.name, claims.sub);
     }

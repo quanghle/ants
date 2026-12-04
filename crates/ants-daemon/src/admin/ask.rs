@@ -13,6 +13,7 @@ use async_nats::jetstream;
 use chrono::Utc;
 use data_encoding::BASE64URL_NOPAD;
 use futures::StreamExt as _;
+use nkeys::KeyPair;
 
 use crate::secrets::{creds, keystore};
 
@@ -23,6 +24,18 @@ pub(super) const SIGNER_WAIT: Duration = Duration::from_mins(2);
 pub(super) struct Uplink {
     pub machine: Machine,
     pub creds: PathBuf,
+}
+
+impl Uplink {
+    /// The user JWT of its credentials.
+    pub(super) fn jwt(&self) -> Result<String> {
+        Ok(self.load()?.0)
+    }
+
+    fn load(&self) -> Result<(String, KeyPair)> {
+        creds::load(&self.creds, keystore::os())
+            .with_context(|| format!("the uplink credentials of the leaf node {}", self.machine))
+    }
 }
 
 /// Ask the signer about `public_key` for `ant`, the ant of `order` or the clone it makes, with the host credentials at
@@ -40,8 +53,7 @@ pub(super) async fn ask(
     let (jwt, key) = creds::load(host_creds, keystore::os())?;
     let uplink = uplink
         .map(|u| {
-            let (jwt, key) = creds::load(&u.creds, keystore::os())
-                .with_context(|| format!("the uplink credentials of the leaf node {}", u.machine))?;
+            let (jwt, key) = u.load()?;
             Ok::<_, anyhow::Error>((EnrollLeaf { machine: u.machine.clone(), jwt, signature: String::new() }, key))
         })
         .transpose()?;

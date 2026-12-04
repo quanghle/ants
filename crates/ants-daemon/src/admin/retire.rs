@@ -13,13 +13,13 @@ use std::time::Duration;
 
 #[cfg(doc)]
 use ants_proto::AdminOp;
-use ants_proto::{AdminOrder, AdminOutcome, COLONY_BUCKET, EnrollReply, UserId};
+use ants_proto::{AdminOrder, AdminOutcome, COLONY_BUCKET, EnrollReply, Machine, UserId};
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
 use serde_json::json;
 
-use super::add::{check_uplink, leaf_uplink};
-use super::ask::{SIGNER_WAIT, Uplink, ask};
+use super::add::{Left, check_uplink, leaf_uplink};
+use super::ask::{SIGNER_WAIT, ask};
 use super::{LeafNode, NO_CONFIG, Orders, Turn, applied, refused};
 use crate::config;
 use crate::records::direct_kv::{DirectKv, Lookup};
@@ -59,8 +59,7 @@ pub(super) async fn apply(
     // The retirement does not wait on the leaf node: without its configuration, the uplink is left as it is.
     let leaf = leaf_uplink(orders.leaf.as_ref()).and_then(|leaf| {
         leaf.map(|(leaf, uplink)| {
-            let (asked, _) = creds::load(&uplink.creds, keystore::os())
-                .with_context(|| format!("the uplink credentials of the leaf node {}", uplink.machine))?;
+            let asked = uplink.jwt()?;
             Ok((leaf, uplink, asked))
         })
         .transpose()
@@ -90,7 +89,10 @@ pub(super) async fn apply(
         tracing::warn!(ant = %ant, error = format!("{e:#}"), "deleting the credentials of a retired ant");
     }
     let uplink = match (leaf, leaf_error) {
-        (Some((leaf, uplink, asked)), _) => Some(shrink(leaf, &uplink, &orders.accounts, ant, asked, shrunk).await),
+        (Some((leaf, uplink, asked)), _) => {
+            let shrunk = shrink(leaf, &uplink.machine, &orders.accounts, ant, asked, shrunk).await;
+            Some(shrunk.unwrap_or_else(|left| left.why))
+        }
         (None, Some(e)) => Some(format!("the uplink of the machine's leaf node is left as it is: {e}")),
         (None, None) => None,
     }
@@ -109,45 +111,40 @@ pub(super) async fn apply(
     applied(order, Some(result))
 }
 
-/// Have the leaf node `leaf` use `shrunk`, the uplink credentials of `uplink` the signer renewed without `ant` from
+/// Have the leaf node `leaf` of `machine` use `shrunk`, the uplink credentials the signer renewed without `ant` from
 /// `asked`, after checking them, or say why it did not renew them: what came of it, said in the order's outcome; empty
 /// when they did not carry the ant.
 pub(super) async fn shrink(
     leaf: &LeafNode,
-    uplink: &Uplink,
+    machine: &Machine,
     accounts: &[String],
     ant: &UserId,
     asked: String,
     shrunk: Result<String, Option<String>>,
-) -> String {
-    let machine = &uplink.machine;
+) -> Result<String, Left> {
     let remedy = format!(
         "until a human runs `ants auth leaf {machine} --remove-ant {ant}` where the account key is and `ants leaf \
          outbox {machine} --remove-ant {ant}`, they keep {ant}'s rights"
     );
+    let left = |why: &str, changed| Left {
+        why: format!("the uplink credentials of {machine} were left as they are ({why}): {remedy}"),
+        changed,
+    };
     let shrunk = match shrunk {
         Ok(shrunk) => shrunk,
-        Err(None) => return String::new(),
-        Err(Some(why)) => {
-            return format!("the uplink credentials of {machine} were left as they are ({why}): {remedy}");
-        }
+        Err(None) => return Ok(String::new()),
+        Err(Some(why)) => return Err(left(&why, false)),
     };
-    if let Err(e) = check_uplink(&shrunk, accounts, uplink) {
-        return format!("the uplink credentials of {machine} were left as they are ({e:#}): {remedy}");
-    }
+    check_uplink(&shrunk, accounts, machine, &asked).map_err(|e| left(&format!("{e:#}"), false))?;
     let (apply, conf) = (leaf.shrink, leaf.conf.clone());
     let applied = tokio::task::spawn_blocking(move || apply(&conf, &asked, &shrunk)).await.map_err(anyhow::Error::from);
     if matches!(applied, Ok(Ok(Some(_)))) {
         crate::bus::pull_anew();
     }
     match applied {
-        Ok(Ok(Some(said))) => format!("the uplink credentials of {machine} were renewed without {ant}: {said}"),
-        Ok(Ok(None)) => {
-            format!("the uplink credentials of {machine} changed meanwhile and were left as they are: {remedy}")
-        }
-        Ok(Err(e)) | Err(e) => {
-            format!("renewing the uplink credentials of {machine} without {ant} failed: {e:#}; {remedy}")
-        }
+        Ok(Ok(Some(said))) => Ok(format!("the uplink credentials of {machine} were renewed without {ant}: {said}")),
+        Ok(Ok(None)) => Err(left("they changed meanwhile", true)),
+        Ok(Err(e)) | Err(e) => Err(left(&format!("{e:#}"), false)),
     }
 }
 

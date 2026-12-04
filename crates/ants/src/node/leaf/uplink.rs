@@ -1,9 +1,12 @@
-//! The uplink credentials of a machine's leaf node: renewed to carry an ant added, shrunk to drop one retired, and
-//! taken up by the node connecting its uplink again.
+//! The uplink credentials of a machine's leaf node: renewed to carry an ant added, shrunk to drop one retired, renewed
+//! for a new key by `ants renew`, and taken up by the node connecting its uplink again. Each of these writers asks for
+//! what it writes with the credentials it finds, and writes it only while they still are those ([`replace`]).
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
+use nkeys::KeyPair;
 
 use crate::auth;
 use crate::credentials::enroll;
@@ -30,11 +33,20 @@ pub(crate) fn leaf_node(path: Option<&Path>) -> Result<Option<(PathBuf, enroll::
 /// Replace the JWT of the uplink credentials of `leaf` by `renewed`, unless it would drop something they allow (they
 /// changed while the request waited). Returns whether it replaced it.
 pub(crate) fn renew_uplink(leaf: &enroll::Leaf, renewed: &str) -> Result<bool> {
-    let (current, key) = auth::read_creds(&leaf.creds)?;
-    if !auth::allows_all(renewed, &current)? {
+    replace(&leaf.creds, None, renewed, None)
+}
+
+/// Replace the uplink credentials at `creds` by `renewed`, for the same key or the new one `user`, while they hold the
+/// JWT `asked`, or allow nothing that `renewed` does not for the same key. Returns whether it replaced them.
+pub(crate) fn replace(creds: &Path, asked: Option<&str>, renewed: &str, user: Option<&KeyPair>) -> Result<bool> {
+    let path = creds.with_extension("creds.lock");
+    let lock = File::create(&path).with_context(|| format!("opening {}", path.display()))?;
+    lock.lock().with_context(|| format!("locking {}", path.display()))?;
+    let (current, key) = auth::read_creds(creds)?;
+    if asked != Some(current.as_str()) && !auth::allows_all(renewed, &current)? {
         return Ok(false);
     }
-    auth::write_creds(&leaf.creds, renewed, &key)?;
+    auth::replace_creds(creds, renewed, user.unwrap_or(&key), None)?;
     Ok(true)
 }
 
@@ -77,15 +89,8 @@ fn replace_and_apply(
     renewed: &str,
     apply: impl FnOnce(Action) -> Outcome,
 ) -> Result<Option<String>> {
-    let (machine, creds) = super::read_uplink(conf)?;
-    let (current, key) = auth::read_creds(&creds)?;
-    let replaced = if asked == Some(current.as_str()) {
-        auth::write_creds(&creds, renewed, &key)?;
-        true
-    } else {
-        renew_uplink(&enroll::Leaf { machine, creds }, renewed)?
-    };
-    if !replaced {
+    let (_, creds) = super::read_uplink(conf)?;
+    if !replace(&creds, asked, renewed, None)? {
         return Ok(None);
     }
     let said = super::reconnect_uplink(conf, apply).unwrap_or_else(|e| {

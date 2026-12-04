@@ -12,6 +12,7 @@ use crate::auth;
 use crate::connection::Connection;
 use crate::credentials::keys;
 use crate::credentials::renew::{Renewal, device_xkey, reload, renewable, request, same_file};
+use crate::node::leaf::uplink;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct RenewArgs {
@@ -51,21 +52,11 @@ pub(crate) async fn run(conn: &Connection<'_>, args: RenewArgs) -> Result<()> {
         }
         _ => path.clone(),
     };
-    let user = KeyPair::new_user();
     let approver = if finding.registered {
         "`ants signer` on the machine holding the account key answers for a device registered with `ants login`"
             .to_owned()
     } else {
         format!("approve with `ants enroll renew {}` on the machine holding the account key", finding.name)
-    };
-    eprintln!(
-        "asking to renew {} ({}) for the new key {}: {approver}; waiting (Ctrl-C stops)",
-        finding.holder(),
-        path.display(),
-        user.public_key(),
-    );
-    let stop = async {
-        let _ = tokio::signal::ctrl_c().await;
     };
     let store = keystore::os();
     let xkey = device_xkey(&path, &finding, store)?;
@@ -73,9 +64,28 @@ pub(crate) async fn run(conn: &Connection<'_>, args: RenewArgs) -> Result<()> {
         (None, Some(xkey)) => Some(auth::device_key(xkey)?),
         _ => None,
     };
-    let renewal = Renewal { creds: &path, user: &user, xkey: ask.as_ref() };
-    let jwt = request(nats, &carrier, renewal, store, ENROLL_REPEAT, stop).await?;
-    keys::replace(&path, &jwt, &user, xkey.as_ref(), store, nats).await?;
+    let user = loop {
+        let user = KeyPair::new_user();
+        eprintln!(
+            "asking to renew {} ({}) for the new key {}: {approver}; waiting (Ctrl-C stops)",
+            finding.holder(),
+            path.display(),
+            user.public_key(),
+        );
+        let stop = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        let (asked, _) = auth::read_creds(&path)?;
+        let renewal = Renewal { creds: &path, user: &user, xkey: ask.as_ref() };
+        let jwt = request(nats, &carrier, renewal, store, ENROLL_REPEAT, stop).await?;
+        if !matches!(finding.kind, Kind::Leaf { .. }) {
+            keys::replace(&path, &jwt, &user, xkey.as_ref(), store, nats).await?;
+        } else if !uplink::replace(&path, Some(&asked), &jwt, Some(&user))? {
+            eprintln!("{} changed meanwhile, as an ant came or went: asking again", path.display());
+            continue;
+        }
+        break user;
+    };
     println!("{} renewed: {}, key {}", path.display(), finding.holder(), user.public_key());
     reload(&path, args.config.as_deref(), args.leaf_config.as_deref())
 }

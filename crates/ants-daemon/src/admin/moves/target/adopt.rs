@@ -9,11 +9,11 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use super::plan::{Plan, mark};
 use super::staged::{Staged, absent_is_fine};
 use super::{advance, trying, waiting};
-use crate::admin::add::{entry, leaf_uplink, renew, sign, waiting_key, write_secret};
-use crate::admin::ask::{SIGNER_WAIT, ask};
+use crate::admin::add::{Left, entry, leaf_uplink, renew, sign, waiting_key, write_secret};
+use crate::admin::ask::{SIGNER_WAIT, Uplink, ask};
 use crate::admin::moves::Moving;
 use crate::admin::retire::shrink;
-use crate::admin::{NO_CONFIG, Turn};
+use crate::admin::{NO_CONFIG, RETRY_FIRST, Turn};
 use crate::profile::identity::Identity;
 use crate::profile::shared;
 use crate::secrets::{creds, keystore};
@@ -59,12 +59,14 @@ pub(super) async fn give_back(moving: &Moving<'_>, order: &AdminOrder, staged: &
     let _changing = orders.hold.changing().await;
     let leaf = leaf_uplink(orders.leaf.as_ref())?;
     let uplink = leaf.as_ref().map(|(_, uplink)| uplink);
-    let asked = uplink.map(|uplink| creds::load(&uplink.creds, keystore::os())).transpose()?;
+    let asked = uplink.map(Uplink::jwt).transpose()?;
     match ask(moving.js, host_creds, uplink, order, ant, &key, SIGNER_WAIT).await {
         Ok(EnrollReply::Retired { revoked, push_error, leaf_jwt, leaf_error, .. }) => {
             let uplink = match (leaf, asked) {
-                (Some((leaf, uplink)), Some((asked, _))) => {
-                    shrink(leaf, &uplink, &orders.accounts, ant, asked, leaf_jwt.ok_or(leaf_error)).await
+                (Some((leaf, uplink)), Some(asked)) => {
+                    let shrunk = leaf_jwt.ok_or(leaf_error);
+                    let shrunk = shrink(leaf, &uplink.machine, &orders.accounts, ant, asked, shrunk).await;
+                    shrunk.or_else(Left::settled)?
                 }
                 _ => String::new(),
             };
@@ -81,22 +83,32 @@ pub(super) async fn give_back(moving: &Moving<'_>, order: &AdminOrder, staged: &
 }
 
 /// Have `ants signer` sign the ant's new key and write its credentials, renewing the uplink of the machine's leaf node
-/// to carry it.
+/// to carry it. Asks again when the hub was out of reach, or the uplink credentials changed meanwhile.
 async fn credentials(moving: &Moving<'_>, order: &AdminOrder, staged: &Staged, plan: &mut Plan) -> Result<()> {
     let (orders, ant) = (moving.orders, &order.ant);
     let host_creds = orders.creds.as_deref().context("the machine has no host credentials")?;
     let key = waiting_key(&staged.key())?;
     let public_key = key.public_key();
     let _changing = orders.hold.changing().await;
-    let leaf = leaf_uplink(orders.leaf.as_ref())?;
-    let signed = sign(moving.js, host_creds, leaf, &orders.accounts, order, ant, &public_key);
-    let (jwt, renewal) = waiting(moving, "waiting for `ants signer` to sign the ant's key", signed).await?;
     let seed = key.seed().map_err(|e| anyhow!("the seed of {public_key}: {e}"))?;
-    write_secret(&staged.creds, &creds::text(&jwt, &seed))?;
-    if let Some((leaf, machine, renewed)) = renewal
-        && let Err(left) = renew(leaf, &machine, ant, renewed).await
-    {
-        plan.report.notes.push(left);
+    loop {
+        let leaf = leaf_uplink(orders.leaf.as_ref())?;
+        let signed = sign(moving.js, host_creds, leaf, &orders.accounts, order, ant, &public_key);
+        let (jwt, renewal) = match waiting(moving, "waiting for `ants signer` to sign the ant's key", signed).await {
+            Err(e) if !bus::in_reach(moving.js).await => {
+                tracing::debug!(order = %order.id, error = format!("{e:#}"), "asking `ants signer` again");
+                tokio::time::sleep(RETRY_FIRST).await;
+                continue;
+            }
+            signed => signed?,
+        };
+        write_secret(&staged.creds, &creds::text(&jwt, &seed))?;
+        let Some((leaf, machine, renewed)) = renewal else { break };
+        let Err(left) = renew(leaf, &machine, ant, renewed).await else { break };
+        if let Ok(why) = left.settled() {
+            plan.report.notes.push(why);
+            break;
+        }
     }
     plan.report.key = Some(public_key);
     Ok(())

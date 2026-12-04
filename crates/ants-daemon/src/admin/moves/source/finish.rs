@@ -9,15 +9,14 @@ use ants_proto::{EnrollReply, LeftWork, MoveRecord, MoveReport, UserId};
 use anyhow::{Context as _, Result, bail};
 
 use super::{Listed, Moving, offer, remove_packages};
-use crate::admin::add::leaf_uplink;
-use crate::admin::ask::{SIGNER_WAIT, ask};
+use crate::admin::add::{Left, leaf_uplink};
+use crate::admin::ask::{SIGNER_WAIT, Uplink, ask};
 use crate::admin::moves::left::{home_of, left_home};
 use crate::admin::retire::{forget, key_of, shrink, without_mark};
 use crate::admin::{NO_CONFIG, Orders, Turn};
 use crate::config;
 use crate::leaving::Marker;
 use crate::process::git;
-use crate::secrets::{creds, keystore};
 
 /// Remove the ant the target adopted from this machine: what the move did here.
 pub(super) async fn finish(moving: &Moving<'_>, record: &MoveRecord) -> Result<MoveReport> {
@@ -57,7 +56,7 @@ async fn revoke(moving: &Moving<'_>, record: &MoveRecord, creds: &Path, report: 
     let host_creds = orders.creds.as_deref().context("the machine has no host credentials")?;
     let leaf = leaf_uplink(orders.leaf.as_ref())?;
     let uplink = leaf.as_ref().map(|(_, uplink)| uplink);
-    let asked = uplink.map(|uplink| creds::load(&uplink.creds, keystore::os())).transpose()?;
+    let asked = uplink.map(Uplink::jwt).transpose()?;
     match ask(moving.js, host_creds, uplink, order, ant, &key, SIGNER_WAIT).await? {
         EnrollReply::Retired { push_error, leaf_jwt, leaf_error, .. } => {
             report.notes.extend(push_error.map(|e| {
@@ -65,8 +64,10 @@ async fn revoke(moving: &Moving<'_>, record: &MoveRecord, creds: &Path, report: 
                     "the revocation of {key} is not on the hub yet ({e}): run `ants auth push` where the account key is"
                 )
             }));
-            if let (Some((leaf, uplink)), Some((asked, _))) = (leaf, asked) {
-                let said = shrink(leaf, &uplink, &orders.accounts, ant, asked, leaf_jwt.ok_or(leaf_error)).await;
+            if let (Some((leaf, uplink)), Some(asked)) = (leaf, asked) {
+                let shrunk = leaf_jwt.ok_or(leaf_error);
+                let shrunk = shrink(leaf, &uplink.machine, &orders.accounts, ant, asked, shrunk).await;
+                let said = shrunk.or_else(Left::settled)?;
                 report.notes.extend(Some(said).filter(|said| !said.is_empty()));
             }
             report.key = Some(key);

@@ -1,7 +1,8 @@
 //! Tests of the machine an ant leaves, the ant served by a whole daemon against nats-server, its harness an in-process
 //! fake, and the target a test asking what it would: a busy ant is refused and stays served, as one with a parked
 //! attempt; an idle one is released and packed, and served by no daemon started meanwhile; taken back, it is served as
-//! before. A move the target never takes up ends, after a while or replaced by a newer order.
+//! before. A move the target never takes up ends, after a while or replaced by a newer order. A moved ant is dropped from
+//! the machine's uplink also when the uplink's key changes meanwhile.
 
 use std::sync::Arc;
 
@@ -12,20 +13,25 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{Agent, DynConnectTo};
 use ants_proto::{
-    AdminOutcome, Assignee, DueReason, Envelope, MACHINES_BUCKET, OrderState, TaskDue, ThreadId, subject,
+    AdminOutcome, Assignee, DueReason, EnrollReply, EnrollRequest, Envelope, MACHINES_BUCKET, OrderState, TaskDue,
+    ThreadId, subject,
 };
 use ants_test_support::{NatsServer, human};
 use futures::StreamExt as _;
 use serde_json::json;
 
 use super::super::Stores;
-use super::super::stream::{Asking, tests::orders};
+use super::super::stream::{
+    Asking,
+    tests::{orders, user_jwt},
+};
 use super::*;
-use crate::admin::ConfigFile;
 use crate::admin::restart::Restarts;
+use crate::admin::{ConfigFile, LeafNode};
 use crate::daemon::{Stop, run_until};
 use crate::harness::{Connector, fakes};
 use crate::records::direct_kv::{DirectKv, Lookup};
+use crate::secrets::creds;
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -373,6 +379,81 @@ async fn a_target_that_asks_only_after_the_move_failed_hears_why() {
         answer = Box::pin(asking) => answer,
     };
     assert_eq!(answer, MoveAnswer::Refused { reason: "m1 lists no ant dev-a".to_owned() });
+}
+
+/// `ants renew` gives the uplink of m1 a new key while the signer drops the moved ant from it: asked again, the signer
+/// drops the ant from the uplink as it is then.
+#[tokio::test]
+async fn an_uplink_renewed_while_the_moved_ant_is_dropped_from_it_keeps_its_new_key_without_the_ant() {
+    let Some(mut colony) = Colony::start(false).await else { return };
+    let account = nkeys::KeyPair::new_account();
+    colony.source.accounts.push(account.public_key());
+    let write = |file: &str, name: &str| {
+        let user = nkeys::KeyPair::new_user();
+        let jwt = user_jwt(&account, &user.public_key(), name);
+        let path = colony.server.dir().join(file);
+        std::fs::write(&path, creds::text(&jwt, &user.seed().unwrap())).unwrap();
+        (path, jwt)
+    };
+    let config = &colony.source.config.as_ref().unwrap().path;
+    let (dev_a, _) = write("dev-a.creds", "dev-a");
+    let listed = std::fs::read_to_string(config).unwrap();
+    std::fs::write(config, format!("{listed}creds = {dev_a:?}\n")).unwrap();
+    Marker::new(&colony.home()).write(colony.order.id).unwrap();
+    let (uplink, asked) = write("leaf-m1.creds", "leaf-m1");
+    colony.source.leaf = Some(LeafNode {
+        conf: uplink,
+        uplink: |conf| Ok(("m1".parse()?, conf.to_owned())),
+        renew: |_, _| unreachable!("no ant comes"),
+        shrink: |conf, asked, shrunk| {
+            let (jwt, key) = creds::load(conf, crate::secrets::keystore::os())?;
+            if jwt != asked {
+                return Ok(None);
+            }
+            std::fs::write(conf, creds::text(shrunk, &key.seed().unwrap()))?;
+            Ok(Some("reconnected".to_owned()))
+        },
+    });
+
+    let mut requests = colony.client.subscribe(subject::ALL_ENROLL_REQUESTS).await.unwrap();
+    colony.client.flush().await.unwrap();
+    let signing = async {
+        let mut renewed = None;
+        loop {
+            let request: EnrollRequest = serde_json::from_slice(&requests.next().await.unwrap().payload).unwrap();
+            let leaf = request.leaf.unwrap().jwt;
+            if leaf == asked {
+                renewed.get_or_insert_with(|| write("leaf-m1.creds", "leaf-m1").1);
+            }
+            let key = ants_proto::verified_jwt(&leaf).unwrap().0.sub;
+            let reply = EnrollReply::Retired {
+                ant: request.ant.clone(),
+                public_key: request.public_key,
+                revoked: Vec::new(),
+                push_error: None,
+                leaf_jwt: Some(user_jwt(&account, &key, "leaf-m1")),
+                leaf_error: None,
+            };
+            let reply = serde_json::to_vec(&reply).unwrap();
+            colony.client.publish(subject::enroll_reply(&request.ant), reply.into()).await.unwrap();
+            if Some(&leaf) == renewed.as_ref() {
+                break;
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    let moving = colony.moving();
+    let finishing = async {
+        let record = moving.record().await.unwrap().unwrap();
+        let why = format!("{:#}", finish::finish(&moving, &record).await.unwrap_err());
+        assert!(why.contains("changed meanwhile"), "{why}");
+        finish::finish(&moving, &record).await.unwrap()
+    };
+    let report = tokio::select! {
+        report = timeout(WAIT, finishing) => report.unwrap(),
+        () = signing => unreachable!(),
+    };
+    assert!(report.notes.iter().any(|note| note.contains("renewed without dev-a")), "{:?}", report.notes);
 }
 
 /// What the target checked is what it gets: a change made after it read the settings ends the move, and from the
