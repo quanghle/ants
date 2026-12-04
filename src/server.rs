@@ -1,0 +1,265 @@
+//! The HTTP server: its state, sign-in and routes.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use axum::{
+    Json, Router,
+    extract::{FromRequestParts, Path, State},
+    http::{HeaderMap, StatusCode, header, request::Parts},
+    response::{IntoResponse, Response},
+    routing::{get, patch, post},
+};
+use data_encoding::BASE64;
+use serde_json::json;
+use sqlx::AnyPool;
+use tokio::sync::{Mutex, Notify};
+
+use crate::{
+    api::{Merge, NewComment, NewPull, NewRepo, Pull, PullView, Repo, RepoChange, now_ms},
+    auth::{Member, Session, Sessions, SignIn},
+    config::Config,
+    db,
+    git::Git,
+    git_http, jobs, notify, pulls,
+};
+
+pub struct Server {
+    pub config: Config,
+    pub db: AnyPool,
+    pub git: Git,
+    pub sessions: Sessions,
+    /// Held while a pull request is merged.
+    pub merging: Mutex<()>,
+    /// Told of each delivery queued.
+    pub queued: Notify,
+}
+
+pub type App = Arc<Server>;
+
+/// A request refused or failed.
+#[derive(Debug)]
+pub struct Fail(pub StatusCode, pub String);
+
+pub type Reply<T> = std::result::Result<T, Fail>;
+
+impl<E: Into<anyhow::Error>> From<E> for Fail {
+    fn from(error: E) -> Self {
+        tracing::error!("{:#}", error.into());
+        Self(StatusCode::INTERNAL_SERVER_ERROR, "the server failed; its log says why".into())
+    }
+}
+
+impl IntoResponse for Fail {
+    fn into_response(self) -> Response {
+        let mut response = (self.0, Json(json!({ "error": self.1 }))).into_response();
+        if self.0 == StatusCode::UNAUTHORIZED {
+            // git asks its credential helper once it sees this.
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("Basic realm=\"anthub\""));
+        }
+        response
+    }
+}
+
+pub fn refuse<T>(status: StatusCode, why: impl Into<String>) -> Reply<T> {
+    Err(Fail(status, why.into()))
+}
+
+impl FromRequestParts<App> for Member {
+    type Rejection = Fail;
+
+    async fn from_request_parts(parts: &mut Parts, app: &App) -> Reply<Self> {
+        let Some(token) = token(&parts.headers) else { return refuse(StatusCode::UNAUTHORIZED, "not signed in") };
+        app.sessions.check(&token, &app.config).or_else(|e| refuse(StatusCode::UNAUTHORIZED, e.to_string()))
+    }
+}
+
+/// The session token: a bearer token, or git's password.
+fn token(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    if let Some(token) = value.strip_prefix("Bearer ") {
+        return Some(token.to_owned());
+    }
+    let basic = String::from_utf8(BASE64.decode(value.strip_prefix("Basic ")?.as_bytes()).ok()?).ok()?;
+    Some(basic.split_once(':')?.1.to_owned())
+}
+
+pub async fn serve(config: Config) -> Result<()> {
+    std::fs::create_dir_all(config.data.join("repos"))?;
+    let app = Arc::new(Server {
+        db: db::open(&config.database).await.context("opening the database")?,
+        git: Git { root: config.data.join("repos") },
+        sessions: Sessions::open(&config.data.join("session.key"))?,
+        merging: Mutex::new(()),
+        queued: Notify::new(),
+        config,
+    });
+    let routes = Router::new()
+        .route("/api/session", post(sign_in))
+        .route("/api/repos", get(list_repos).post(create_repo))
+        .route("/api/repos/{repo}", patch(change_repo))
+        .route("/api/repos/{repo}/pulls", get(list_pulls).post(open_pull))
+        .route("/api/repos/{repo}/pulls/{number}", get(show_pull))
+        .route("/api/repos/{repo}/pulls/{number}/diff", get(diff))
+        .route("/api/repos/{repo}/pulls/{number}/log", get(jobs::log))
+        .route("/api/repos/{repo}/pulls/{number}/comments", post(comment))
+        .route("/api/repos/{repo}/pulls/{number}/merge", post(merge))
+        .route("/api/repos/{repo}/pulls/{number}/close", post(close))
+        .route("/api/repos/{repo}/pulls/{number}/rerun", post(jobs::rerun))
+        .route("/api/jobs/claim", post(jobs::claim))
+        .route("/api/jobs/{id}", post(jobs::finish))
+        .route("/{repo}/info/refs", get(git_http::refs))
+        .route("/{repo}/git-upload-pack", post(git_http::fetch))
+        .route("/{repo}/git-receive-pack", post(git_http::push))
+        .with_state(app.clone());
+    let listener = tokio::net::TcpListener::bind(app.config.listen).await?;
+    tracing::info!("serving {} on {}", app.config.url, listener.local_addr()?);
+    tokio::spawn(notify::deliver(app));
+    let stop = async {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = async { match &mut term { Some(term) => { term.recv().await; } None => std::future::pending().await } } => {}
+        }
+    };
+    Ok(axum::serve(listener, routes).with_graceful_shutdown(stop).await?)
+}
+
+async fn sign_in(State(app): State<App>, Json(sign_in): Json<SignIn>) -> Reply<Json<Session>> {
+    app.sessions.start(&sign_in, &app.config).map(Json).or_else(|e| refuse(StatusCode::UNAUTHORIZED, format!("{e:#}")))
+}
+
+impl Server {
+    pub async fn repo(&self, name: &str) -> Reply<Repo> {
+        let repo = sqlx::query_as("SELECT * FROM repos WHERE name = $1").bind(name).fetch_optional(&self.db).await?;
+        repo.map_or_else(|| refuse(StatusCode::NOT_FOUND, format!("no repo {name}")), Ok)
+    }
+}
+
+async fn list_repos(State(app): State<App>, _: Member) -> Reply<Json<Vec<Repo>>> {
+    Ok(Json(sqlx::query_as("SELECT * FROM repos ORDER BY name").fetch_all(&app.db).await?))
+}
+
+async fn create_repo(State(app): State<App>, by: Member, Json(new): Json<NewRepo>) -> Reply<Json<Repo>> {
+    if !by.human {
+        return refuse(StatusCode::FORBIDDEN, "only humans create repos");
+    }
+    let plain = new.name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b));
+    if !plain || new.name.is_empty() || new.name.len() > 64 || new.name.starts_with('-') || new.name == "api" {
+        return refuse(StatusCode::BAD_REQUEST, "a repo's name is up to 64 of a-z, 0-9, - and _");
+    }
+    check_approvals(new.approvals)?;
+    let added = sqlx::query(
+        "INSERT INTO repos (id, name, owner, default_branch, approvals, last_pull, created_at) \
+         VALUES ($1, $2, $3, 'main', $4, 0, $5) ON CONFLICT DO NOTHING",
+    )
+    .bind(new_id())
+    .bind(&new.name)
+    .bind(&by.name)
+    .bind(new.approvals)
+    .bind(now_ms())
+    .execute(&app.db)
+    .await?;
+    if added.rows_affected() == 0 {
+        return refuse(StatusCode::CONFLICT, format!("repo {} exists", new.name));
+    }
+    if let Err(e) = app.git.create(&new.name, "main").await {
+        sqlx::query("DELETE FROM repos WHERE name = $1").bind(&new.name).execute(&app.db).await?;
+        return Err(e.into());
+    }
+    app.repo(&new.name).await.map(Json)
+}
+
+async fn change_repo(
+    State(app): State<App>,
+    by: Member,
+    Path(name): Path<String>,
+    Json(change): Json<RepoChange>,
+) -> Reply<Json<Repo>> {
+    let repo = app.repo(&name).await?;
+    if !by.admin && !(by.human && by.name == repo.owner) {
+        return refuse(StatusCode::FORBIDDEN, format!("only {} and admins change {name}", repo.owner));
+    }
+    check_approvals(change.approvals)?;
+    let set = sqlx::query("UPDATE repos SET approvals = $1 WHERE id = $2").bind(change.approvals).bind(&repo.id);
+    set.execute(&app.db).await?;
+    app.repo(&name).await.map(Json)
+}
+
+fn check_approvals(approvals: i64) -> Reply<()> {
+    if (0..=10).contains(&approvals) { Ok(()) } else { refuse(StatusCode::BAD_REQUEST, "0 to 10 approvals") }
+}
+
+async fn list_pulls(State(app): State<App>, _: Member, Path(repo): Path<String>) -> Reply<Json<Vec<Pull>>> {
+    let repo = app.repo(&repo).await?;
+    let pulls = sqlx::query_as("SELECT * FROM pulls WHERE repo_id = $1 ORDER BY number DESC LIMIT 200").bind(&repo.id);
+    Ok(Json(pulls.fetch_all(&app.db).await?))
+}
+
+async fn open_pull(
+    State(app): State<App>,
+    by: Member,
+    Path(repo): Path<String>,
+    Json(new): Json<NewPull>,
+) -> Reply<Json<PullView>> {
+    let repo = app.repo(&repo).await?;
+    let number = pulls::open(&app, &repo, &by, new).await?;
+    show(&app, &repo, number).await
+}
+
+async fn show(app: &App, repo: &Repo, number: i64) -> Reply<Json<PullView>> {
+    let pull = pulls::get(app, repo, number).await?;
+    pulls::view(app, repo, pull).await.map(Json)
+}
+
+async fn show_pull(
+    State(app): State<App>,
+    _: Member,
+    Path((repo, number)): Path<(String, i64)>,
+) -> Reply<Json<PullView>> {
+    show(&app, &app.repo(&repo).await?, number).await
+}
+
+async fn diff(State(app): State<App>, _: Member, Path((repo, number)): Path<(String, i64)>) -> Reply<String> {
+    let repo = app.repo(&repo).await?;
+    let pull = pulls::get(&app, &repo, number).await?;
+    Ok(app.git.diff(&repo.name, &pull.base, &pull.head_sha).await?)
+}
+
+async fn comment(
+    State(app): State<App>,
+    by: Member,
+    Path((repo, number)): Path<(String, i64)>,
+    Json(new): Json<NewComment>,
+) -> Reply<Json<PullView>> {
+    let repo = app.repo(&repo).await?;
+    pulls::comment(&app, &repo, number, &by, new).await?;
+    show(&app, &repo, number).await
+}
+
+async fn merge(
+    State(app): State<App>,
+    by: Member,
+    Path((repo, number)): Path<(String, i64)>,
+    Json(how): Json<Merge>,
+) -> Reply<Json<PullView>> {
+    let repo = app.repo(&repo).await?;
+    pulls::merge(&app, &repo, number, &by, how.squash).await?;
+    show(&app, &repo, number).await
+}
+
+async fn close(State(app): State<App>, by: Member, Path((repo, number)): Path<(String, i64)>) -> Reply<Json<PullView>> {
+    let repo = app.repo(&repo).await?;
+    let pull = pulls::get(&app, &repo, number).await?;
+    if !by.human && by.name != pull.author {
+        return refuse(StatusCode::FORBIDDEN, format!("only {} and humans close it", pull.author));
+    }
+    pulls::settle(&app, &repo, &pull, "closed", &by.name).await?;
+    show(&app, &repo, number).await
+}
+
+pub fn new_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
