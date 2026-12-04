@@ -286,21 +286,19 @@ pub async fn run(
 /// Take notifications from the human's consumer, created or updated first, until its messages end.
 async fn watch(human: &Notified, bus: &HumanBus, links: Option<&Links>) -> Result<()> {
     let name = notify_consumer(&human.config.name);
-    let consumer: consumer::PullConsumer = bus
-        .stream
-        .create_consumer(consumer::pull::Config {
-            durable_name: Some(name.clone()),
-            filter_subjects: human.config.subjects(),
-            deliver_policy: consumer::DeliverPolicy::New,
-            ack_policy: consumer::AckPolicy::Explicit,
-            ack_wait: ACK_WAIT,
-            max_deliver: MAX_DELIVER,
-            inactive_threshold: INACTIVE,
-            ..Default::default()
-        })
-        .await
-        .with_context(|| format!("creating consumer {name}"))?;
-    let mut messages = bus::pull(consumer).await.with_context(|| format!("reading consumer {name}"))?;
+    let config = consumer::pull::Config {
+        durable_name: Some(name.clone()),
+        filter_subjects: human.config.subjects(),
+        deliver_policy: consumer::DeliverPolicy::New,
+        ack_policy: consumer::AckPolicy::Explicit,
+        ack_wait: ACK_WAIT,
+        max_deliver: MAX_DELIVER,
+        inactive_threshold: INACTIVE,
+        ..Default::default()
+    };
+    let stream = bus.js.get_stream_no_info(ants_proto::STREAM).await.context("naming the ANTS stream")?;
+    let consumer = bus::durable(&stream, config).await.with_context(|| format!("creating consumer {name}"))?;
+    let mut messages = bus::pull(stream, consumer).await.with_context(|| format!("reading consumer {name}"))?;
     while let Some(message) = messages.next().await {
         let message = match message {
             Ok(message) => message,
@@ -316,9 +314,7 @@ async fn watch(human: &Notified, bus: &HumanBus, links: Option<&Links>) -> Resul
         } else if human.first_time(seq) {
             notify(human, bus, links, &message.subject, &message.payload, seq).await;
         }
-        if let Err(e) = message.ack().await {
-            tracing::warn!(human = %human.config.name, error = %e, "acking a notification");
-        }
+        bus::ack(&message).await;
     }
     Ok(())
 }

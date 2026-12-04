@@ -16,53 +16,136 @@
 //! old. No request of a client stops that: a request cannot be withdrawn but by leaving its reply subject, which is
 //! what the server overlooks for those 2 s. An ack wait ends well after those 2 s under the daemon's settings (60 s, progress acks
 //! every 20 s), so an uplink down past the ack wait has the hub deliver nothing.
+//!
+//! A consumer the hub lost, deleted or gone with its store, answers no pull request: "no responders" on a connection to
+//! the hub, nothing at all through a leaf node. On either the [`Pull`] asks the hub for the consumer, and creates it again
+//! once the hub, not merely slow or out of reach, says twice that there is none. The new one starts where the lost one
+//! did, so it delivers what was stored while there was none, and what came before once more: the messages settled
+//! ([`settled`]) are acked unseen.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker, ready};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use async_nats::jetstream::consumer::StreamError;
-use async_nats::jetstream::consumer::pull::{MessagesError, MessagesErrorKind, Stream};
-use async_nats::jetstream::{self, consumer::PullConsumer};
+use async_nats::jetstream;
+use async_nats::jetstream::consumer::pull::{Config, MessagesError, MessagesErrorKind, Stream};
+use async_nats::jetstream::consumer::{DeliverPolicy, FromConsumer as _, PullConsumer, StreamError, StreamErrorKind};
+use async_nats::jetstream::context::ConsumerInfoErrorKind;
+use async_nats::jetstream::stream::{self, ConsumerCreateStrictErrorKind};
 use futures::future::BoxFuture;
 use futures::{FutureExt as _, StreamExt as _};
 
 use crate::sync::MutexExt as _;
 
+mod taken;
+
+use taken::Taken;
+
 /// How often the stream tells an idle pull request it is still there: two missed in a row make a new request.
 pub const IDLE_HEARTBEAT: Duration = Duration::from_secs(2);
 
-/// Every [`Pull`] of the process, for [`pull_anew`].
+/// How long after the hub first said it has no such consumer it is asked again, before creating it.
+const CONFIRM: Duration = Duration::from_secs(2);
+/// How long apart at most a consumer the hub refuses to create is tried again.
+const CREATE_AGAIN: Duration = Duration::from_mins(1);
+/// Heartbeats missed again this soon make the consumer suspect: a new request misses them after two intervals.
+const STILL_SILENT: Duration = IDLE_HEARTBEAT.saturating_mul(5);
+
+/// Every [`Pull`] of the process, for [`pull_anew`] and [`settled`].
 static PULLS: Mutex<Vec<Weak<Mutex<Reading>>>> = Mutex::new(Vec::new());
 
 /// The messages of a pull consumer ([`pull`]), as [`Stream`] yields them, but for missed heartbeats, after which it
-/// pulls anew.
+/// pulls anew. A consumer the hub lost is created again.
 pub struct Pull {
+    stream: stream::Stream<()>,
     consumer: PullConsumer,
+    settings: Settings,
     reading: Arc<Mutex<Reading>>,
     opening: Option<BoxFuture<'static, Result<Stream, StreamError>>>,
+    /// Looking for the consumer after its request failed: whether it was lost.
+    looking: Option<BoxFuture<'static, bool>>,
+    /// When heartbeats last went missing.
+    silent: Option<Instant>,
+    /// The ack of a message settled before.
+    acking: Option<BoxFuture<'static, ()>>,
     ended: bool,
 }
 
-/// What [`pull_anew`] drops and wakes.
+/// The settings of a [`Pull`]'s consumer, as it has them and is created again with them.
+#[derive(Clone)]
+pub struct Settings(Arc<Mutex<Config>>);
+
+impl Settings {
+    /// Have the consumer, one of `stream`, hand out up to `in_hand` messages before their acks, its pull requests going
+    /// on.
+    pub async fn set_in_hand<I>(
+        &self,
+        stream: &stream::Stream<I>,
+        in_hand: i64,
+    ) -> Result<(), stream::ConsumerUpdateError> {
+        let config = {
+            let mut config = self.0.locked();
+            config.max_ack_pending = in_hand;
+            config.clone()
+        };
+        stream.update_consumer(config).await?;
+        Ok(())
+    }
+}
+
+/// What [`pull_anew`] drops and wakes, and what [`settled`] notes.
 struct Reading {
+    /// The consumer's name.
+    consumer: String,
+    taken: Taken,
     /// The current request's messages; none until the next one is made.
     messages: Option<Stream>,
     /// The waker of the last poll left pending.
     waker: Option<Waker>,
 }
 
-/// The messages of `consumer`, each pull request expiring after 30 seconds, an idle one heard from every
-/// [`IDLE_HEARTBEAT`].
-pub async fn pull(consumer: PullConsumer) -> Result<Pull, StreamError> {
+/// The messages of `consumer`, a durable one of `stream`, each pull request expiring after 30 seconds, an idle one heard
+/// from every [`IDLE_HEARTBEAT`].
+pub async fn pull(stream: stream::Stream<()>, consumer: PullConsumer) -> Result<Pull, StreamError> {
     let messages = open(consumer.clone()).await?;
-    let reading = Arc::new(Mutex::new(Reading { messages: Some(messages), waker: None }));
+    let info = consumer.cached_info();
+    let mut config = Config::try_from_consumer_config(info.config.clone())
+        .map_err(|e| StreamError::with_source(StreamErrorKind::Other, e))?;
+    config.metadata.retain(|key, _| !key.starts_with("_nats."));
+    let reading = Arc::new(Mutex::new(Reading {
+        consumer: info.name.clone(),
+        taken: Taken::after(&info.ack_floor, &info.delivered),
+        messages: Some(messages),
+        waker: None,
+    }));
     let mut pulls = PULLS.locked();
     pulls.retain(|pull| pull.strong_count() > 0);
     pulls.push(Arc::downgrade(&reading));
     drop(pulls);
-    Ok(Pull { consumer, reading, opening: None, ended: false })
+    Ok(Pull {
+        stream,
+        consumer,
+        settings: Settings(Arc::new(Mutex::new(config))),
+        reading,
+        opening: None,
+        looking: None,
+        silent: None,
+        acking: None,
+        ended: false,
+    })
+}
+
+/// Note that `msg`, of a [`Pull`], was acked or terminated, so it is not taken again should its consumer be lost.
+pub(crate) fn settled(msg: &jetstream::Message) {
+    let Ok(info) = msg.info() else { return };
+    let pulls: Vec<_> = PULLS.locked().iter().filter_map(Weak::upgrade).collect();
+    for pull in pulls {
+        let mut reading = pull.locked();
+        if reading.consumer == info.consumer {
+            reading.taken.settle(&info);
+        }
+    }
 }
 
 /// Have every [`Pull`] of the process drop its request and make a new one, as after the daemon had its leaf node
@@ -85,6 +168,84 @@ async fn open(consumer: PullConsumer) -> Result<Stream, StreamError> {
     consumer.stream().heartbeat(IDLE_HEARTBEAT).messages().await
 }
 
+/// Whether the hub lost `consumer`, of `stream`, now created again with `settings`: true too when another created it
+/// meanwhile. The hub out of reach, or too slow to tell, has not lost it.
+async fn lost(stream: stream::Stream<()>, consumer: PullConsumer, settings: Settings) -> bool {
+    let name = &consumer.cached_info().name;
+    let mut missing = false;
+    let mut wait = CONFIRM;
+    loop {
+        match consumer.get_info().await {
+            Err(e) if e.kind() == ConsumerInfoErrorKind::NotFound => {}
+            _ => return missing,
+        }
+        if missing {
+            let config = {
+                let mut config = settings.0.locked();
+                if config.deliver_policy == DeliverPolicy::New {
+                    // New again, it would start after what was stored while there was none.
+                    config.deliver_policy = DeliverPolicy::ByStartTime { start_time: consumer.cached_info().created };
+                }
+                config.clone()
+            };
+            match stream.create_consumer_strict(config).await {
+                Ok(_) => {
+                    tracing::warn!(consumer = name, "the hub lost the consumer; created it again");
+                    return true;
+                }
+                Err(e) if e.kind() == ConsumerCreateStrictErrorKind::AlreadyExists => return true,
+                Err(e) => {
+                    wait = (wait * 2).min(CREATE_AGAIN);
+                    tracing::warn!(consumer = name, error = %e, retry_in = ?wait, "creating the consumer the hub lost");
+                }
+            }
+        }
+        missing = true;
+        tokio::time::sleep(wait).await;
+    }
+}
+
+impl Pull {
+    /// The settings of the consumer.
+    pub fn settings(&self) -> Settings {
+        self.settings.clone()
+    }
+
+    /// Look for the consumer, unless under way.
+    fn look(&mut self) {
+        if self.looking.is_none() {
+            self.looking = Some(lost(self.stream.clone(), self.consumer.clone(), self.settings.clone()).boxed());
+        }
+    }
+
+    /// Drop the request, for the next poll to make a new one.
+    fn drop_request(&self) {
+        let dropped = self.reading.locked().messages.take();
+        drop(dropped);
+    }
+
+    /// Act on `e`, which the request failed with: what is left of it to yield, nothing when the request went silent.
+    fn failed(&mut self, e: MessagesError) -> Option<MessagesError> {
+        match e.kind() {
+            MessagesErrorKind::MissingHeartbeat => {
+                tracing::debug!(consumer = self.consumer.cached_info().name, "missed heartbeats; pulling anew");
+                self.drop_request();
+                if self.silent.replace(Instant::now()).is_some_and(|last| last.elapsed() < STILL_SILENT) {
+                    self.look();
+                }
+                return None;
+            }
+            MessagesErrorKind::NoResponders => self.look(),
+            MessagesErrorKind::ConsumerDeleted => {
+                self.drop_request();
+                self.look();
+            }
+            _ => {}
+        }
+        Some(e)
+    }
+}
+
 impl futures::Stream for Pull {
     type Item = Result<jetstream::Message, MessagesError>;
 
@@ -93,6 +254,19 @@ impl futures::Stream for Pull {
         loop {
             if this.ended {
                 return Poll::Ready(None);
+            }
+            if let Some(looking) = &mut this.looking
+                && let Poll::Ready(lost) = looking.poll_unpin(cx)
+            {
+                this.looking = None;
+                if lost {
+                    this.reading.locked().taken.created_again();
+                    this.drop_request();
+                }
+            }
+            if let Some(acking) = &mut this.acking {
+                ready!(acking.poll_unpin(cx));
+                this.acking = None;
             }
             if let Some(opening) = &mut this.opening {
                 let opened = ready!(opening.poll_unpin(cx));
@@ -117,14 +291,24 @@ impl futures::Stream for Pull {
                     reading.waker = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
-                Poll::Ready(Some(Err(e))) if e.kind() == MessagesErrorKind::MissingHeartbeat => {
-                    let silent = reading.messages.take();
+                Poll::Ready(Some(Err(e))) => {
                     drop(reading);
-                    drop(silent);
-                    tracing::debug!(consumer = this.consumer.cached_info().name, "missed heartbeats; pulling anew");
+                    if let Some(e) = this.failed(e) {
+                        return Poll::Ready(Some(Err(e)));
+                    }
                 }
-                Poll::Ready(item) => return Poll::Ready(item),
+                Poll::Ready(Some(Ok(message))) => {
+                    if message.info().is_ok_and(|info| !reading.taken.take(&info)) {
+                        this.acking = Some(async move { drop(message.ack().await) }.boxed());
+                        continue;
+                    }
+                    return Poll::Ready(Some(Ok(message)));
+                }
+                Poll::Ready(None) => return Poll::Ready(None),
             }
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

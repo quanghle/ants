@@ -253,6 +253,7 @@ impl Burying<'_> {
         self.tell(dead, dead_seq, post).await?;
         // Only now: a crash before this redelivers the message, and the message ids keep the copies single.
         msg.ack_with(AckKind::Term).await.map_err(|e| anyhow!(e))?;
+        bus::settled(msg);
         tracing::warn!(
             stream_seq = dead.stream_seq,
             dead_seq,

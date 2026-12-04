@@ -3,6 +3,7 @@
 //!
 //! [`Permissions::for_observer`]: ants_proto::Permissions::for_observer
 
+use ants_daemon::bus;
 use ants_daemon::bus::relayed::{self, GuardedKv as _};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -160,13 +161,13 @@ impl Hook {
                 ..Default::default()
             };
             let stream = js.get_stream_no_info(STREAM).await?;
-            let reader = stream.create_consumer(config).await.with_context(|| {
+            let reader = bus::durable(&stream, config).await.with_context(|| {
                 format!(
                     "creating consumer {} (observer credentials: `ants auth user NAME --observer`)",
                     feed.consumer(me)
                 )
             })?;
-            let mut messages = ants_daemon::bus::pull(reader).await?;
+            let mut messages = bus::pull(stream, reader).await?;
             while let Some(msg) = messages.next().await {
                 let msg = match msg {
                     Ok(msg) => msg,
@@ -177,18 +178,14 @@ impl Hook {
                 };
                 if relayed::stored_relayed(msg.headers.as_ref(), &msg.payload, relayed::Read::Consumer) {
                     tracing::warn!(subject = %msg.subject, "skipping a message a stream relayed");
-                    if let Err(e) = msg.ack().await {
-                        tracing::warn!("acking {}: {e}", msg.subject);
-                    }
+                    bus::ack(&msg).await;
                     continue;
                 }
                 let slot = slots.clone().acquire_owned().await?;
                 let hook = hook.clone();
                 tokio::spawn(async move {
                     hook.handle(&msg.subject, &msg.payload).await;
-                    if let Err(e) = msg.ack().await {
-                        tracing::warn!("acking {}: {e}", msg.subject);
-                    }
+                    bus::ack(&msg).await;
                     drop(slot);
                 });
             }

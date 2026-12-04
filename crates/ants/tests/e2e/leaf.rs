@@ -179,7 +179,7 @@ impl Users {
 }
 
 /// How many of dev-a's replies carry each token, as alice finds them on the hub.
-fn answers(users: &Users, hub: &str) -> HashMap<String, usize> {
+pub fn answers(users: &Users, hub: &str) -> HashMap<String, usize> {
     let search = ["thread", "search", "--since", "1h", "--limit", "100000", "--json"];
     count_tokens(&mut users.user("alice", hub, &search), Some("dev-a"), |text| {
         let token = text.get(..11)?;

@@ -54,10 +54,7 @@ pub async fn hear(
                         backoff = FIRST_RETRY;
                         take(&message, lifecycle, &has_session).await;
                     }
-                    Some(Err(e)) => {
-                        tracing::warn!(error = %e, retry_in = backoff.as_secs(), "hearing of the threads marked done");
-                        break;
-                    }
+                    Some(Err(e)) => tracing::debug!(error = %e, "hearing of the threads marked done"),
                     None => break,
                 }
             },
@@ -76,21 +73,19 @@ pub async fn hear(
 pub async fn consumer(js: &jetstream::Context, ant: &UserId) -> Result<crate::bus::Pull> {
     let stream = js.get_stream_no_info(subject::kv_stream(THREADS_BUCKET)).await?;
     let name = done_reader(ant);
-    let consumer: consumer::PullConsumer = stream
-        .create_consumer(consumer::pull::Config {
-            durable_name: Some(name.clone()),
-            filter_subject: subject::kv(THREADS_BUCKET, "done.*.*"),
-            deliver_policy: consumer::DeliverPolicy::New,
-            ack_policy: consumer::AckPolicy::Explicit,
-            ack_wait: ACK_WAIT,
-            max_ack_pending: 1,
-            ..Default::default()
-        })
-        .await
-        .with_context(|| {
-            format!("creating consumer {name} (`ants init` as a human creates bucket {THREADS_BUCKET})")
-        })?;
-    Ok(crate::bus::pull(consumer).await?)
+    let config = consumer::pull::Config {
+        durable_name: Some(name.clone()),
+        filter_subject: subject::kv(THREADS_BUCKET, "done.*.*"),
+        deliver_policy: consumer::DeliverPolicy::New,
+        ack_policy: consumer::AckPolicy::Explicit,
+        ack_wait: ACK_WAIT,
+        max_ack_pending: 1,
+        ..Default::default()
+    };
+    let consumer = crate::bus::durable(&stream, config).await.with_context(|| {
+        format!("creating consumer {name} (`ants init` as a human creates bucket {THREADS_BUCKET})")
+    })?;
+    Ok(crate::bus::pull(stream, consumer).await?)
 }
 
 /// Tell of the thread `message` marks done, when the ant holds a session of it, then ack the message: not when the
@@ -107,9 +102,7 @@ async fn take(message: &jetstream::Message, lifecycle: &Lifecycle, has_session: 
             return tracing::warn!(%thread, error = format!("{e:#}"), "telling of a thread marked done");
         }
     }
-    if let Err(e) = message.ack().await {
-        tracing::warn!(error = %e, "acking a marking done");
-    }
+    crate::bus::ack(message).await;
 }
 
 /// The thread a message of the bucket's stream marks done, and its done state: None for a deleted one, one a stream
@@ -208,8 +201,23 @@ mod tests {
             () = hear(&js, &ant, Some(&lifecycle), has_session) => unreachable!(),
             () = heard() => {}
         }
-        let got = provider.got.locked();
+        let got = provider.got.locked().clone();
         assert_eq!(got.len(), 5, "only the new mark told after the reader resumed: {got:?}");
         thread_done(&later, &marked, &got[4]);
+
+        let marked = async {
+            js.delete_consumer_from_stream(done_reader(&ant), subject::kv_stream(THREADS_BUCKET)).await.unwrap();
+            let marked = done_as_of(&later, 9).await;
+            ants_test_support::eventually("the marking told", async || provider.got.locked().len() > 5).await;
+            heard().await;
+            marked
+        };
+        let marked = tokio::select! {
+            () = hear(&js, &ant, Some(&lifecycle), has_session) => unreachable!(),
+            marked = marked => marked,
+        };
+        let got = provider.got.locked();
+        assert_eq!(got.len(), 6, "a marking put while the reader was gone is told once it is created again: {got:?}");
+        thread_done(&later, &marked, &got[5]);
     }
 }

@@ -218,7 +218,8 @@ async fn take(js: &jetstream::Context, js_domain: Option<&JsDomain>, orders: &Or
         })
         .await
         .with_context(|| format!("creating consumer {name}"))?;
-    let mut messages = bus::pull(consumer.clone()).await.with_context(|| format!("reading consumer {name}"))?;
+    let mut messages =
+        bus::pull(stream.clone(), consumer.clone()).await.with_context(|| format!("reading consumer {name}"))?;
     let outcomes = DirectKv::new(js, js_domain, MACHINES_BUCKET).await?;
     let stores = Stores::open(js, js_domain).await?;
     tracing::debug!(machine = %orders.machine, "taking admin orders");

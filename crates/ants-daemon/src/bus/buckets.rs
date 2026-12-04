@@ -164,8 +164,8 @@ pub fn chan_config(ant: &UserId, ack_wait: Duration, max_deliver: i64, max_ack_p
 
 /// Messages from the durable consumer of `ant`'s inbox ([`inbox_config`]), which is created if missing and updated if
 /// its settings changed.
-pub async fn inbox_consumer<I>(
-    stream: &stream::Stream<I>,
+pub async fn inbox_consumer(
+    stream: &stream::Stream<()>,
     ant: &UserId,
     ack_wait: Duration,
     max_deliver: i64,
@@ -176,8 +176,8 @@ pub async fn inbox_consumer<I>(
 
 /// Messages from the durable consumer of every channel post for `ant` ([`chan_config`]), which is created if missing
 /// and updated if its settings changed.
-pub async fn chan_consumer<I>(
-    stream: &stream::Stream<I>,
+pub async fn chan_consumer(
+    stream: &stream::Stream<()>,
     ant: &UserId,
     ack_wait: Duration,
     max_deliver: i64,
@@ -187,20 +187,37 @@ pub async fn chan_consumer<I>(
 }
 
 /// Messages from the durable consumer `config` names, created if missing and updated if its settings changed.
-async fn consumer_pull<I>(stream: &stream::Stream<I>, config: pull::Config) -> Result<super::Pull> {
+async fn consumer_pull(stream: &stream::Stream<()>, config: pull::Config) -> Result<super::Pull> {
     let name = config.durable_name.clone().unwrap_or_default();
-    let consumer: PullConsumer = match stream.create_consumer(config).await {
+    let consumer = match durable(stream, config).await {
         Ok(consumer) => consumer,
         Err(e) => return Err(creating(e, &name, stream).await),
     };
-    Ok(super::pull(consumer).await?)
+    Ok(super::pull(stream.clone(), consumer).await?)
 }
 
-/// Update the durable consumer `config` names, as a change of its `max_ack_pending` does, its pull requests going on.
-pub async fn update_consumer<I>(stream: &stream::Stream<I>, config: pull::Config) -> Result<()> {
-    let name = config.durable_name.clone().unwrap_or_default();
-    stream.update_consumer(config).await.with_context(|| format!("updating consumer {name}"))?;
-    Ok(())
+/// The durable consumer `config` names, created if missing and updated if its settings changed. One created again after
+/// the hub lost it ([`super::Pull`]) keeps its start, which no update can change.
+pub async fn durable<I>(
+    stream: &stream::Stream<I>,
+    config: pull::Config,
+) -> Result<PullConsumer, stream::ConsumerError> {
+    let refused = match stream.create_consumer(config.clone()).await {
+        Ok(consumer) => return Ok(consumer),
+        Err(e) => e,
+    };
+    let refuses =
+        matches!(refused.kind(), ConsumerErrorKind::JetStream(e) if e.error_code() == ErrorCode::CONSUMER_CREATE);
+    let name =
+        config.durable_name.as_ref().filter(|_| refuses && config.deliver_policy == consumer::DeliverPolicy::New);
+    let Some(name) = name else { return Err(refused) };
+    match stream.consumer_info(name).await {
+        Ok(info) if info.config.deliver_policy != config.deliver_policy => {
+            let deliver_policy = info.config.deliver_policy;
+            stream.create_consumer(pull::Config { deliver_policy, ..config }).await
+        }
+        _ => Err(refused),
+    }
 }
 
 /// The error of creating the consumer `name` on the `ANTS` stream; when the stream is at its consumer limit, naming
