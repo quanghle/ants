@@ -237,7 +237,8 @@ pub enum TaskChange {
     AttemptTrailRun {
         run: RunId,
     },
-    /// The live attempt parks on a wait: the task is waiting, the attempt staying live.
+    /// The live attempt parks on a wait: the task is waiting, the attempt staying live. A wait still armed is replaced,
+    /// firing no more.
     WaitSet {
         wait: WaitSpec,
     },
@@ -665,8 +666,8 @@ impl Task {
             }
             TaskChange::AttemptTrailRun { run } => self.link_run(run)?,
             TaskChange::WaitSet { wait } => {
-                if self.state != TaskState::Active {
-                    return Err(self.wrong_state("only an active task parks on a wait"));
+                if !matches!(self.state, TaskState::Active | TaskState::Waiting) {
+                    return Err(self.wrong_state("only an active or waiting task parks on a wait"));
                 }
                 wait.check().map_err(invalid)?;
                 if wait.deadline <= at {

@@ -55,6 +55,10 @@ pub const STALLED: &str = "a turn ended with nothing declared and nothing runnin
 /// How long the daemon's wait on background commands lasts with no prompt time limit set.
 pub const COMMAND_WAIT: Duration = Duration::from_hours(24);
 
+/// How often a change of a task's wait is asked while other changes of the task come between
+/// ([`Attempts::ask_of_wait`]).
+const WAIT_TRIES: usize = 10;
+
 /// What the daemon hears of its ant's turns and sessions, for the attempts they hold.
 #[derive(Debug)]
 pub enum Event {
@@ -139,6 +143,16 @@ impl Held {
     pub(super) fn task(&self) -> &Task {
         &self.history.task
     }
+}
+
+/// What became of a change asked of the keeper.
+enum Asked {
+    /// It was made: the stream sequence of its record.
+    Applied(u64),
+    /// The task's last record is no longer the one the request named.
+    Changed,
+    /// It was refused, or no keeper answered.
+    Dropped,
 }
 
 impl Attempts<'_> {
@@ -263,13 +277,22 @@ impl Attempts<'_> {
     /// Ask the keeper for `change` of the attempt `held`, as the ant under its fence: the stream sequence of its record,
     /// None when it was not made. A refusal saying the attempt ended, or a change meanwhile, is dropped quietly.
     pub(super) async fn ask(&self, held: &Held, change: TaskChange) -> Option<u64> {
+        match self.ask_at(held, change, None).await {
+            Asked::Applied(last) => Some(last),
+            Asked::Changed | Asked::Dropped => None,
+        }
+    }
+
+    /// Ask for `change` of `held` as [`Attempts::ask`] does, only while the task's last record is `last` when given.
+    async fn ask_at(&self, held: &Held, change: TaskChange, last: Option<u64>) -> Asked {
         let (task, name) = (held.task().id.clone(), change.name());
         let mut request = TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task, change });
         request.fence = Some(held.fence);
         request.thread_id = Some(held.thread.clone());
+        request.last = last;
         let task = &held.task().id;
         match self.keeping.ask(&request).await {
-            Ok(Some(TaskOutcome::Applied { last, .. })) => return Some(last),
+            Ok(Some(TaskOutcome::Applied { last, .. })) => return Asked::Applied(last),
             Ok(Some(TaskOutcome::Refused { refusal })) if ended(&refusal) => {
                 tracing::debug!(%task, change = name, %refusal, "the attempt ended elsewhere; dropping the change");
             }
@@ -277,11 +300,36 @@ impl Attempts<'_> {
                 tracing::warn!(%task, change = name, %refusal, "the keeper refused a change of the attempt");
             }
             Ok(Some(TaskOutcome::Changed { .. })) => {
-                tracing::debug!(%task, change = name, "the task changed meanwhile; dropping the change");
+                tracing::debug!(%task, change = name, "the task changed meanwhile; the change was not made");
+                return Asked::Changed;
             }
             Ok(None) => tracing::warn!(%task, change = name, "no keeper answered a change of the attempt"),
             Err(e) => tracing::warn!(%task, change = name, error = format!("{e:#}"), "asking a change of the attempt"),
         }
+        Asked::Dropped
+    }
+
+    /// Ask for `change` as [`Attempts::ask`] does, only while the task's wait is the one `held` was read with, armed or
+    /// fired, or it still has none: the ant may set another under the same attempt meanwhile, which a firing of the one
+    /// before, or a wait the daemon sets itself, must leave alone. Any other change of the task meanwhile has it asked
+    /// again, up to [`WAIT_TRIES`] times.
+    pub(super) async fn ask_of_wait(&self, held: &Held, change: TaskChange) -> Option<u64> {
+        let task = held.task();
+        let mut last = held.history.last;
+        for _ in 0..WAIT_TRIES {
+            match self.ask_at(held, change.clone(), Some(last)).await {
+                Asked::Applied(last) => return Some(last),
+                Asked::Changed => {}
+                Asked::Dropped => return None,
+            }
+            let now = self.held(held.due.clone()).await?;
+            if now.task().wait != task.wait {
+                tracing::debug!(task = %task.id, change = change.name(), "another wait was set; dropping the change");
+                return None;
+            }
+            last = now.history.last;
+        }
+        tracing::warn!(task = %task.id, change = change.name(), "the task kept changing; dropping a change of its wait");
         None
     }
 

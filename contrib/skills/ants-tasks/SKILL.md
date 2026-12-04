@@ -89,6 +89,9 @@ when the wait can never fire (a task that does not exist), the ant is woken to d
 `publish = "draft-pr"` the daemon opens the draft pull request itself after the turn: wait with
 `{"kind": "pull_request"}` and no `on`.
 
+Woken on a parked task by something else (a message, a reminder)? `task_wait` again replaces the wait, which then fires
+no more; with no declaration, the task stays parked on it.
+
 On a pull request wake, act on what it lists: fix failing checks and push, answer each change requested, rebase on a
 moved base, then wait again on the same pull request. A merge closes the task by itself.
 

@@ -18,7 +18,8 @@
 //!   request changes, as it closes, and as it merges, but for the task's own, whose merge closes the task
 //!   ([`pull_request`]).
 //!
-//! A firing is asked of the keeper as the ant under the attempt's fence (`Attempts::ask`), which the dispatcher then
+//! A firing is asked of the keeper as the ant under the attempt's fence, while the wait is still the task's
+//! (`Attempts::ask_of_wait`), which the dispatcher then
 //! wakes on the attempt's thread. A firing the keeper did not take is asked again after [`RETRY`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -316,9 +317,13 @@ impl Checker<'_> {
             return;
         };
         let Some(held) = attempts.held(due).await else { return };
-        let armed = held.task().wait.as_ref().is_some_and(|w| w.is_armed() && w.fence == held.fence);
+        let spec = &wait.wait;
+        let armed = held.task().wait.as_ref().is_some_and(|w| {
+            let same = w.kind == spec.kind && w.on == spec.on && w.deadline == spec.deadline;
+            w.is_armed() && w.fence == held.fence && same
+        });
         let name = change.name();
-        if armed && attempts.ask(&held, change).await.is_some() {
+        if armed && attempts.ask_of_wait(&held, change).await.is_some() {
             tracing::info!(task = %wait.task, kind = wait.wait.kind.as_str(), change = name, "a wait fired");
         }
     }

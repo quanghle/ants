@@ -23,6 +23,10 @@
 //! attempt's thread, a wait that can no longer fire at once; a wait's wake replaces the wake of the wait before it under
 //! the same attempt while that one still waits in the ant's queue ([`wake_id`], [`replaced_wake`]).
 //!
+//! An ant woken by something other than its wait may set another in its place. The one replaced fires no more: each
+//! firing is asked only while the wait it was read with is the task's (`Attempts::ask_of_wait`), and a wait the daemon
+//! sets itself never takes the place of one the ant set meanwhile.
+//!
 //! [`Pool::watch_background`]: crate::pool::Pool::watch_background
 
 use std::sync::{Arc, Mutex};
@@ -30,7 +34,7 @@ use std::time::Duration;
 
 use ants_client::tasks::TaskHistory;
 use ants_proto::{
-    DueReason, Task, TaskChange, TaskDue, TaskId, ThreadId, UserId, Wait, WaitKind, WaitOutcome, WaitSpec,
+    DueReason, Task, TaskChange, TaskDue, TaskEvent, TaskId, ThreadId, UserId, Wait, WaitKind, WaitOutcome, WaitSpec,
 };
 use chrono::{TimeDelta, Utc};
 use serde::Deserialize;
@@ -121,15 +125,18 @@ pub fn wake_id(task: &TaskId, fence: u64, wait: &Wait) -> String {
     format!("task:{task}:{fence}:wait:{}", wait.set_at.timestamp_micros())
 }
 
-/// The id of the wake of the wait set before the task's current one under the attempt of fence `fence`, which the
-/// current one's wake replaces while it still waits in the ant's queue; none for the attempt's first wait.
+/// The id of the wake of the wait that fired last before the task's current one was set, under the attempt of fence
+/// `fence`, which the current one's wake replaces while it still waits in the ant's queue; none when no wait of the
+/// attempt fired before. A wait replaced while armed never fired, so it has no wake.
 pub fn replaced_wake(history: &TaskHistory, fence: u64) -> Option<String> {
-    let mut set = history.events.iter().rev().filter_map(|(_, event)| match &event.change {
-        TaskChange::WaitSet { wait } if event.fence == Some(fence) => Some((event.at, wait.clone())),
+    let mut changes = history.events.iter().rev().map(|(_, e)| e).filter(|e| e.fence == Some(fence));
+    let set = |event: &&TaskEvent| matches!(event.change, TaskChange::WaitSet { .. });
+    let _current = changes.find(set)?;
+    changes.find(|event| matches!(event.change, TaskChange::WaitFired { .. }))?;
+    let (at, spec) = changes.find_map(|event| match &event.change {
+        TaskChange::WaitSet { wait } => Some((event.at, wait.clone())),
         _ => None,
-    });
-    let _current = set.next()?;
-    let (at, spec) = set.next()?;
+    })?;
     let earlier = Wait { kind: spec.kind, on: spec.on, deadline: spec.deadline, fence, set_at: at, fired: None };
     Some(wake_id(&history.task.id, fence, &earlier))
 }
@@ -256,7 +263,7 @@ fn watching(events: &Events, thread: &ThreadId) -> (Watching, BackgroundTell) {
 pub(super) async fn park(attempts: &Attempts<'_>, held: &Held, background: &[Background], watching: Watching) {
     let wait_for = TimeDelta::from_std(attempts.command_wait).unwrap_or(COMMAND_WAIT_MAX).min(COMMAND_WAIT_MAX);
     let wait = WaitSpec { kind: WaitKind::Command, on: Some(on_text(background)), deadline: Utc::now() + wait_for };
-    let Some(token) = attempts.ask(held, TaskChange::WaitSet { wait }).await else { return };
+    let Some(token) = attempts.ask_of_wait(held, TaskChange::WaitSet { wait }).await else { return };
     tracing::info!(task = %held.task().id, thread = %held.thread, "nothing declared: parked on the turn's background commands");
     // They ended, or the harness stopped, while the wait was being recorded.
     if let Some(end) = watching.arm(token) {
@@ -271,7 +278,8 @@ pub(super) async fn own_turn(attempts: &Attempts<'_>, thread: &ThreadId) {
     if armed_on_commands(&held).is_none() {
         return;
     }
-    if attempts.ask(&held, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None }).await.is_some() {
+    if attempts.ask_of_wait(&held, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None }).await.is_some()
+    {
         tracing::info!(task = %held.task().id, %thread, "the background commands waited on ended: a turn of the harness's own");
     }
 }
@@ -287,7 +295,7 @@ pub(super) async fn background_ended(attempts: &Attempts<'_>, thread: &ThreadId,
         BackgroundEnd::Ended => WaitOutcome::Fired,
         BackgroundEnd::Stopped => WaitOutcome::CannotFire,
     };
-    if attempts.ask(&held, TaskChange::WaitFired { outcome, output: None }).await.is_none() {
+    if attempts.ask_of_wait(&held, TaskChange::WaitFired { outcome, output: None }).await.is_none() {
         return;
     }
     let text = match end {
@@ -300,7 +308,11 @@ pub(super) async fn background_ended(attempts: &Attempts<'_>, thread: &ThreadId,
 /// The daemon running the harness of `held`'s wait on background commands is gone: fail the wait and wake the ant.
 pub(super) async fn harness_gone(attempts: &Attempts<'_>, held: &Held) {
     let Some(token) = armed_on_commands(held) else { return };
-    if attempts.ask(held, TaskChange::WaitFired { outcome: WaitOutcome::CannotFire, output: None }).await.is_some() {
+    if attempts
+        .ask_of_wait(held, TaskChange::WaitFired { outcome: WaitOutcome::CannotFire, output: None })
+        .await
+        .is_some()
+    {
         wake(attempts, held, token, &stopped_text(held)).await;
     }
 }
@@ -315,7 +327,11 @@ pub(super) async fn prompted(attempts: &Attempts<'_>, thread: &ThreadId, from: &
     if !on_person {
         return;
     }
-    if attempts.ask(&held, TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None }).await.is_some() {
+    if attempts
+        .ask_of_wait(&held, TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None })
+        .await
+        .is_some()
+    {
         tracing::info!(task = %held.task().id, %thread, %from, "the person waited on answered");
     }
 }

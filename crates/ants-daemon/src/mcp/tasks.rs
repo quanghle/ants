@@ -648,6 +648,8 @@ impl Hub {
         self.may_declare(thread, &held).await?;
         self.record_branch(&held).await;
         let shown = waited(&wait);
+        let before = held.wait.as_ref().filter(|_| held.reason == DueReason::Parked);
+        let replaced = before.map_or_default(|w| format!(", in place of its wait on {}", waited(w)));
         if kind == WaitKind::PullRequest && args.result {
             let Some(url) = wait.on.as_deref() else {
                 return Err("`result` names a pull request by its URL (`on`)".to_owned());
@@ -678,7 +680,9 @@ impl Hub {
         } else {
             String::new()
         };
-        Ok(format!("Task {task} is parked, waiting on {shown}; it holds no slot of this ant meanwhile.{reviews}"))
+        Ok(format!(
+            "Task {task} is parked, waiting on {shown}{replaced}; it holds no slot of this ant meanwhile.{reviews}"
+        ))
     }
 
     /// Link the pull request at `url` to the task of `held` as its result, unless it is already.
@@ -1019,7 +1023,8 @@ impl Tools {
         default per kind), when the task is this ant's again. A pull request wakes the ant as what blocks it changes and as it closes; one that is \
         the task's result (`result`, or the task's own named by no `on`) closes the task as done once merged, unless \
         its acceptance asks for work after the merge. One of the three ways a turn holding a task ends; the task frees its slot \
-        meanwhile. `task` names another task this ant holds instead.")]
+        meanwhile. A task waiting already waits on this instead, and its wait before fires no more. `task` names another \
+        task this ant holds instead.")]
     async fn task_wait(
         &self,
         Parameters(args): Parameters<TaskWait>,

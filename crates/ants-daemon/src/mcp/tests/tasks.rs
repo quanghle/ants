@@ -16,7 +16,7 @@
 
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
-    Assignee, DueReason, Requester, TaskChange, TaskDraft, TaskDue, TaskId, TaskOp, TaskOutcome, TaskRequest,
+    Assignee, DueReason, Requester, TaskChange, TaskDraft, TaskDue, TaskId, TaskOp, TaskOutcome, TaskRequest, WaitKind,
     WaitOutcome,
 };
 use ants_test_support::NatsServer;
@@ -88,8 +88,13 @@ async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
     let args = serde_json::json!({"kind": "pull_request", "on": pr, "deadline": "2h"});
     let (ok, text) = call(&client, "task_wait", args).await;
     assert!(ok && text.starts_with(&format!("Task {task} is parked, waiting on pull request {pr} until")), "{text}");
+    // Woken by something other than the wait, the ant replaces it.
+    let args = serde_json::json!({"kind": "time", "deadline": "3h"});
+    let (ok, text) = call(&client, "task_wait", args).await;
+    let replaced = format!("in place of its wait on pull request {pr} until");
+    assert!(ok && text.starts_with(&format!("Task {task} is parked")) && text.contains(&replaced), "{text}");
     let parked = entry(&stores, "dev-a", &task).await.unwrap();
-    assert_eq!(parked.reason, DueReason::Parked);
+    assert_eq!((parked.reason, parked.wait.map(|w| w.kind)), (DueReason::Parked, Some(WaitKind::Time)));
 
     let fired = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
     let mut request =

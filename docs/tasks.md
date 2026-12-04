@@ -139,7 +139,8 @@ A turn ending otherwise is decided by the daemon:
 - **Cut by a turn, token or spend cap:** stalled at once (`the turn was cut: …`).
 - **Steered or cancelled:** nothing; the next turn's end decides.
 
-A turn on a task whose wait is armed needs no declaration: the task stays parked. A wait of kind `command`, declared or
+A turn on a task whose wait is armed needs no declaration: the task stays parked, unless the turn declares otherwise
+(`task_wait` then replaces the wait, [Waits](#waits)). A wait of kind `command`, declared or
 set by the daemon, is watched from the end of the turn that left the commands running: it fires as they end, and a
 harness stopped while they run (a restart, an eviction, memory pressure) fails it (`cannot_fire`), the wake saying they
 were killed. A harness stopped before the daemon handled the turn's end counts the same, even once a new harness runs
@@ -210,6 +211,9 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 Each firing wakes the ant on the attempt's thread with how the wait ended and, for a pull request, a CI run or
 reviews, what the check saw, as data, not instructions. A wait's wake replaces the wake of the attempt's previous wait while that one
 still waits in the ant's queue.
+
+An ant woken on a parked task by something else (a message, a reminder) may call `task_wait` again: the new wait
+replaces the armed one, which fires no more. A refused `task_wait` leaves the armed one in place.
 
 **A pull request as the task's result.** With `result: true` (or no `on`, waiting on the task's latest linked pull
 request), the pull request is linked to the task as its result; once merged, the daemon closes the task `done` with
