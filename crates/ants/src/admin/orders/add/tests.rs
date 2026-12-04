@@ -206,8 +206,20 @@ async fn an_order_to_another_ant_is_decided_while_an_add_waits_for_the_signer() 
 /// beside: its process, which a reload signals.
 static LEAF_NODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
+/// Give the uplink credentials of the leaf node configured at `conf` a new key, as `ants renew` does.
+fn renew_key(conf: &std::path::Path) {
+    let (_, creds) = crate::node::leaf::read_uplink(conf).unwrap();
+    let (asked, _) = crate::auth::read_creds(&creds).unwrap();
+    let user = nkeys::KeyPair::new_user();
+    let renewed = crate::auth::renew(&creds.with_file_name("auth"), &asked, &user.public_key(), None).unwrap();
+    assert!(crate::node::leaf::uplink::replace(&creds, Some(&asked), &renewed.jwt, Some(&user)).unwrap());
+}
+
 /// [`crate::node::leaf::uplink::renew_and_reconnect`], reloading the [`LEAF_NODE`] by SIGHUP rather than by its service.
+/// The uplink gets a new key ([`renew_key`]) just before the first.
 fn renew_and_signal(conf: &std::path::Path, renewed: &str) -> anyhow::Result<Option<String>> {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| renew_key(conf));
     crate::node::leaf::uplink::renew_and_apply(conf, renewed, |_| {
         let pid = LEAF_NODE.get().expect("the leaf node runs").to_string();
         let status = std::process::Command::new("kill").arg("-HUP").arg(pid).status().unwrap();
@@ -216,8 +228,10 @@ fn renew_and_signal(conf: &std::path::Path, renewed: &str) -> anyhow::Result<Opt
     })
 }
 
-/// [`crate::node::leaf::uplink::shrink_and_reconnect`], reloading the [`LEAF_NODE`] by SIGHUP rather than by its service.
+/// [`crate::node::leaf::uplink::shrink_and_reconnect`], as [`renew_and_signal`] is.
 fn shrink_and_signal(conf: &std::path::Path, asked: &str, shrunk: &str) -> anyhow::Result<Option<String>> {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| renew_key(conf));
     crate::node::leaf::uplink::shrink_and_apply(conf, Some(asked), shrunk, |_| {
         let pid = LEAF_NODE.get().expect("the leaf node runs").to_string();
         let status = std::process::Command::new("kill").arg("-HUP").arg(pid).status().unwrap();
@@ -229,7 +243,8 @@ fn shrink_and_signal(conf: &std::path::Path, asked: &str, shrunk: &str) -> anyho
 /// A real hub and a leaf node: an add order to the leaf's machine has its daemon ask across the uplink with the uplink
 /// credentials too, the signer on the hub renew them to carry the ant, and the daemon have the leaf node use them,
 /// so the ant reaches the hub through it; a retire order retires it the same way, the signer renewing the uplink
-/// without it and dropping it from the leaf's members and the hub's outbox sourcing.
+/// without it and dropping it from the leaf's members and the hub's outbox sourcing. `ants renew` of the uplink between
+/// the signer's answer and its use has the daemon ask again, for the new key.
 #[tokio::test]
 #[expect(clippy::too_many_lines, reason = "one scenario: the order, the renewed uplink, then the ant behind it")]
 async fn an_add_order_on_a_leaf_node_s_machine_renews_its_uplink_to_carry_the_ant() {

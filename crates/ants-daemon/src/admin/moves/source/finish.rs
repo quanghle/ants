@@ -7,12 +7,13 @@ use std::path::Path;
 
 use ants_proto::{EnrollReply, LeftWork, MoveRecord, MoveReport, UserId};
 use anyhow::{Context as _, Result, bail};
+use futures::FutureExt as _;
 
 use super::{Listed, Moving, offer, remove_packages};
 use crate::admin::add::{Left, leaf_uplink};
-use crate::admin::ask::{SIGNER_WAIT, Uplink, ask};
+use crate::admin::ask::{SIGNER_WAIT, ask};
 use crate::admin::moves::left::{home_of, left_home};
-use crate::admin::retire::{forget, key_of, shrink, without_mark};
+use crate::admin::retire::{self, forget, key_of, without_mark};
 use crate::admin::{NO_CONFIG, Orders, Turn};
 use crate::config;
 use crate::leaving::Marker;
@@ -56,20 +57,16 @@ async fn revoke(moving: &Moving<'_>, record: &MoveRecord, creds: &Path, report: 
     let host_creds = orders.creds.as_deref().context("the machine has no host credentials")?;
     let leaf = leaf_uplink(orders.leaf.as_ref())?;
     let uplink = leaf.as_ref().map(|(_, uplink)| uplink);
-    let asked = uplink.map(Uplink::jwt).transpose()?;
-    match ask(moving.js, host_creds, uplink, order, ant, &key, SIGNER_WAIT).await? {
-        EnrollReply::Retired { push_error, leaf_jwt, leaf_error, .. } => {
+    let asking = || ask(moving.js, host_creds, uplink, order, ant, &key, SIGNER_WAIT).boxed();
+    let (reply, uplink) = retire::revoke(leaf.as_ref(), &orders.accounts, ant, asking).await?;
+    match reply {
+        EnrollReply::Retired { push_error, .. } => {
             report.notes.extend(push_error.map(|e| {
                 format!(
                     "the revocation of {key} is not on the hub yet ({e}): run `ants auth push` where the account key is"
                 )
             }));
-            if let (Some((leaf, uplink)), Some(asked)) = (leaf, asked) {
-                let shrunk = leaf_jwt.ok_or(leaf_error);
-                let shrunk = shrink(leaf, &uplink.machine, &orders.accounts, ant, asked, shrunk).await;
-                let said = shrunk.or_else(Left::settled)?;
-                report.notes.extend(Some(said).filter(|said| !said.is_empty()));
-            }
+            report.notes.extend(Some(uplink.or_else(Left::settled)?).filter(|said| !said.is_empty()));
             report.key = Some(key);
             Ok(())
         }

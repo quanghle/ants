@@ -64,8 +64,9 @@ pub(crate) async fn run(conn: &Connection<'_>, args: RenewArgs) -> Result<()> {
         (None, Some(xkey)) => Some(auth::device_key(xkey)?),
         _ => None,
     };
-    let user = loop {
-        let user = KeyPair::new_user();
+    // The same key for each request: one it was signed for and did not use would stay live, held by no one.
+    let user = KeyPair::new_user();
+    loop {
         eprintln!(
             "asking to renew {} ({}) for the new key {}: {approver}; waiting (Ctrl-C stops)",
             finding.holder(),
@@ -80,12 +81,13 @@ pub(crate) async fn run(conn: &Connection<'_>, args: RenewArgs) -> Result<()> {
         let jwt = request(nats, &carrier, renewal, store, ENROLL_REPEAT, stop).await?;
         if !matches!(finding.kind, Kind::Leaf { .. }) {
             keys::replace(&path, &jwt, &user, xkey.as_ref(), store, nats).await?;
-        } else if !uplink::replace(&path, Some(&asked), &jwt, Some(&user))? {
-            eprintln!("{} changed meanwhile, as an ant came or went: asking again", path.display());
-            continue;
+            break;
         }
-        break user;
-    };
+        if uplink::replace(&path, Some(&asked), &jwt, Some(&user))? {
+            break;
+        }
+        eprintln!("{} changed meanwhile, as an ant came or went: asking again", path.display());
+    }
     println!("{} renewed: {}, key {}", path.display(), finding.holder(), user.public_key());
     reload(&path, args.config.as_deref(), args.leaf_config.as_deref())
 }

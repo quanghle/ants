@@ -19,6 +19,8 @@ use ants_proto::AdminOp;
 use ants_proto::{AdminOrder, AdminOutcome, EnrollReply, Machine, SharedSettings, UserId, is_shared_field};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use async_nats::jetstream;
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use nkeys::KeyPair;
 use serde_json::{Map, Value, json};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
@@ -114,11 +116,14 @@ async fn add(
     if assisting.is_some() {
         Roles::of(&shared_fields)?;
     }
-    let leaf = leaf_uplink(orders.leaf.as_ref())?;
+    let leaf = || leaf_uplink(orders.leaf.as_ref());
+    leaf()?;
     let seed_path = dir.join(format!("{ant}.nk"));
     let key = key_for(&creds_path, &seed_path, ant)?;
     let public_key = key.public_key();
-    let (jwt, renewal) = turn.aside(sign(js, host_creds, leaf, accounts, order, ant, &public_key)).await?;
+    let signed =
+        || async { turn.aside(sign(js, host_creds, leaf()?, accounts, order, ant, &public_key)).await }.boxed();
+    let (jwt, renewal) = signed().await?;
     if let Some((human, _)) = assisting {
         let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or_default();
         ants_proto::verify_assistant_of(&jwt, accounts.iter().map(String::as_str), human, now)
@@ -131,9 +136,7 @@ async fn add(
     }
     // Before listing the ant, so its first connection finds the uplink carrying it.
     let uplink = match renewal {
-        Some((leaf, machine, renewed)) => {
-            Some(renew(leaf, &machine, ant, renewed).await.unwrap_or_else(|left| left.why))
-        }
+        Some(renewal) => Some(renew(renewal, ant, signed).await.unwrap_or_else(|left| left.why)),
         None => None,
     };
     if let Some((_, identities)) = assisting
@@ -226,10 +229,29 @@ pub(super) async fn sign<'a>(
     Ok((jwt, renewal))
 }
 
-/// Have the leaf node `leaf` of `machine` use `renewed`, its uplink credentials renewed to carry `ant`: what came of
-/// it, or why it did not, said in the order's outcome. The ant is added all the same, reaching only the ants of the
-/// machine until the uplink carries it.
-pub(super) async fn renew(leaf: &LeafNode, machine: &Machine, ant: &UserId, renewed: String) -> Result<String, Left> {
+/// Have the leaf node use its uplink credentials of `renewal`, renewed to carry `ant`, or those `again` has the signer
+/// renew while they change meanwhile: what came of it, or why it did not, said in the order's outcome. The ant is added
+/// all the same, reaching only the ants of the machine until the uplink carries it.
+pub(super) async fn renew<'a, 'f>(
+    renewal: Renewal<'a>,
+    ant: &UserId,
+    again: impl Fn() -> BoxFuture<'f, Result<(String, Option<Renewal<'a>>)>>,
+) -> Result<String, Left> {
+    let mut renewed = use_renewed(renewal, ant).await;
+    while let Err(Left { changed: true, .. }) = &renewed {
+        match again().await {
+            Ok((_, Some(renewal))) => renewed = use_renewed(renewal, ant).await,
+            Ok((_, None)) => break,
+            Err(e) => {
+                tracing::warn!(%ant, error = format!("{e:#}"), "asking for the changed uplink credentials renewed");
+                break;
+            }
+        }
+    }
+    renewed
+}
+
+async fn use_renewed((leaf, machine, renewed): Renewal<'_>, ant: &UserId) -> Result<String, Left> {
     let (renew, conf) = (leaf.renew, leaf.conf.clone());
     let renewed = tokio::task::spawn_blocking(move || renew(&conf, &renewed)).await.map_err(anyhow::Error::from);
     if matches!(renewed, Ok(Ok(Some(_)))) {

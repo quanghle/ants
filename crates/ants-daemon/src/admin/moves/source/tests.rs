@@ -445,8 +445,6 @@ async fn an_uplink_renewed_while_the_moved_ant_is_dropped_from_it_keeps_its_new_
     let moving = colony.moving();
     let finishing = async {
         let record = moving.record().await.unwrap().unwrap();
-        let why = format!("{:#}", finish::finish(&moving, &record).await.unwrap_err());
-        assert!(why.contains("changed meanwhile"), "{why}");
         finish::finish(&moving, &record).await.unwrap()
     };
     let report = tokio::select! {

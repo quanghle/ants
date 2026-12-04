@@ -5,14 +5,15 @@ use std::path::Path;
 
 use ants_proto::{AdminOrder, EnrollReply, MoveReport, MoveStep, SharedSettings, is_shared_field};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use futures::FutureExt as _;
 
 use super::plan::{Plan, mark};
 use super::staged::{Staged, absent_is_fine};
 use super::{advance, trying, waiting};
 use crate::admin::add::{Left, entry, leaf_uplink, renew, sign, waiting_key, write_secret};
-use crate::admin::ask::{SIGNER_WAIT, Uplink, ask};
+use crate::admin::ask::{SIGNER_WAIT, ask};
 use crate::admin::moves::Moving;
-use crate::admin::retire::shrink;
+use crate::admin::retire;
 use crate::admin::{NO_CONFIG, RETRY_FIRST, Turn};
 use crate::profile::identity::Identity;
 use crate::profile::shared;
@@ -59,21 +60,14 @@ pub(super) async fn give_back(moving: &Moving<'_>, order: &AdminOrder, staged: &
     let _changing = orders.hold.changing().await;
     let leaf = leaf_uplink(orders.leaf.as_ref())?;
     let uplink = leaf.as_ref().map(|(_, uplink)| uplink);
-    let asked = uplink.map(Uplink::jwt).transpose()?;
-    match ask(moving.js, host_creds, uplink, order, ant, &key, SIGNER_WAIT).await {
-        Ok(EnrollReply::Retired { revoked, push_error, leaf_jwt, leaf_error, .. }) => {
-            let uplink = match (leaf, asked) {
-                (Some((leaf, uplink)), Some(asked)) => {
-                    let shrunk = leaf_jwt.ok_or(leaf_error);
-                    let shrunk = shrink(leaf, &uplink.machine, &orders.accounts, ant, asked, shrunk).await;
-                    shrunk.or_else(Left::settled)?
-                }
-                _ => String::new(),
-            };
+    let asking = || ask(moving.js, host_creds, uplink, order, ant, &key, SIGNER_WAIT).boxed();
+    match retire::revoke(leaf.as_ref(), &orders.accounts, ant, asking).await {
+        Ok((EnrollReply::Retired { revoked, push_error, .. }, uplink)) => {
+            let uplink = uplink.or_else(Left::settled)?;
             tracing::info!(order = %order.id, %ant, ?revoked, push_error, uplink, "revoked the key of a failed move");
         }
-        Ok(EnrollReply::Approved { .. }) => bail!("{} has not taken {ant} back yet", order.machine),
-        Ok(EnrollReply::Rejected { reason, .. }) => {
+        Ok((EnrollReply::Approved { .. }, _)) => bail!("{} has not taken {ant} back yet", order.machine),
+        Ok((EnrollReply::Rejected { reason, .. }, _)) => {
             tracing::warn!(order = %order.id, %ant, key, reason, "`ants signer` revoked no key of a failed move");
         }
         Err(e) if staged.creds.exists() => return Err(e.context(format!("having {ant}'s new key {key} revoked"))),
@@ -91,24 +85,28 @@ async fn credentials(moving: &Moving<'_>, order: &AdminOrder, staged: &Staged, p
     let public_key = key.public_key();
     let _changing = orders.hold.changing().await;
     let seed = key.seed().map_err(|e| anyhow!("the seed of {public_key}: {e}"))?;
-    loop {
-        let leaf = leaf_uplink(orders.leaf.as_ref())?;
-        let signed = sign(moving.js, host_creds, leaf, &orders.accounts, order, ant, &public_key);
-        let (jwt, renewal) = match waiting(moving, "waiting for `ants signer` to sign the ant's key", signed).await {
-            Err(e) if !bus::in_reach(moving.js).await => {
-                tracing::debug!(order = %order.id, error = format!("{e:#}"), "asking `ants signer` again");
-                tokio::time::sleep(RETRY_FIRST).await;
-                continue;
+    let signed = || {
+        async {
+            loop {
+                let leaf = leaf_uplink(orders.leaf.as_ref())?;
+                let signed = sign(moving.js, host_creds, leaf, &orders.accounts, order, ant, &public_key);
+                match waiting(moving, "waiting for `ants signer` to sign the ant's key", signed).await {
+                    Err(e) if !bus::in_reach(moving.js).await => {
+                        tracing::debug!(order = %order.id, error = format!("{e:#}"), "asking `ants signer` again");
+                        tokio::time::sleep(RETRY_FIRST).await;
+                    }
+                    signed => return signed,
+                }
             }
-            signed => signed?,
-        };
-        write_secret(&staged.creds, &creds::text(&jwt, &seed))?;
-        let Some((leaf, machine, renewed)) = renewal else { break };
-        let Err(left) = renew(leaf, &machine, ant, renewed).await else { break };
-        if let Ok(why) = left.settled() {
-            plan.report.notes.push(why);
-            break;
         }
+        .boxed()
+    };
+    let (jwt, renewal) = signed().await?;
+    write_secret(&staged.creds, &creds::text(&jwt, &seed))?;
+    if let Some(renewal) = renewal
+        && let Err(left) = renew(renewal, ant, signed).await
+    {
+        plan.report.notes.push(left.settled()?);
     }
     plan.report.key = Some(public_key);
     Ok(())

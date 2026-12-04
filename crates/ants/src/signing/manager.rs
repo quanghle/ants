@@ -14,6 +14,8 @@ use ants_daemon::secrets::keystore;
 use ants_proto::{AskedAnt, ENROLL_REPEAT, JsDomain, UserId};
 use anyhow::{Context as _, Result, bail};
 use chrono::Utc;
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use nkeys::KeyPair;
 
 use crate::signing::{retire, signer};
@@ -34,8 +36,8 @@ pub struct Manager {
     pub leaf_config: Option<PathBuf>,
 }
 
-/// How long `retire_ant` waits for the signer's answer.
-const RETIRE_WAIT: std::time::Duration = std::time::Duration::from_mins(2);
+/// How long to wait for an answer of the signer that takes no human.
+const SIGNER_WAIT: std::time::Duration = std::time::Duration::from_mins(2);
 
 /// One request at a time, so two cannot both take a template's last place in the file.
 static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -97,23 +99,37 @@ impl Manager {
             until,
         };
         let asked = AskedAnt { name: name.clone(), template: template.clone(), request: settings, reason };
-        let signed = signer::ask(&requester, asked, &thread, &user).await?;
+        let signed = signer::ask(&requester, asked.clone(), &thread, &user).await?;
         auth::write_creds(&out, &signed.jwt, &user)?;
         let seed = add::seed_path(&out);
         std::fs::remove_file(&seed).with_context(|| format!("removing {}", seed.display()))?;
         let mut said = format!("Added {name} from template {template}, with its credentials in {}.", out.display());
-        if let (Some((conf, leaf)), Some(renewed)) = (leaf, signed.leaf_jwt.clone()) {
+        if let (Some((conf, leaf)), Some(mut renewed)) = (&leaf, signed.leaf_jwt) {
             let machine = &leaf.machine;
             // Before listing the ant, so its first connection finds the uplink carrying it.
-            let renew = move || crate::node::leaf::uplink::renew_and_reconnect(&conf, &renewed);
-            let uplink = if let Some(said) = tokio::task::spawn_blocking(renew).await?? {
-                format!(" The uplink credentials of the leaf node {machine} were renewed to carry {name}: {said}.")
-            } else {
-                format!(
-                    " The uplink credentials of {machine} changed meanwhile and were left as they are: until a human \
-                     runs `ants auth leaf {machine} --add-ant {name}` where the account key is, {name} reaches only \
-                     the ants of this machine."
-                )
+            let uplink = loop {
+                let conf = conf.clone();
+                let renew = move || crate::node::leaf::uplink::renew_and_reconnect(&conf, &renewed);
+                if let Some(said) = tokio::task::spawn_blocking(renew).await?? {
+                    break format!(
+                        " The uplink credentials of the leaf node {machine} were renewed to carry {name}: {said}."
+                    );
+                }
+                // They changed meanwhile.
+                let again = signer::Requester { until: Utc::now() + SIGNER_WAIT, ..requester };
+                let signed = signer::ask(&again, asked.clone(), &thread, &user).await;
+                let why = match signed.and_then(|signed| signed.leaf_jwt.context("none renewed")) {
+                    Ok(jwt) => {
+                        renewed = jwt;
+                        continue;
+                    }
+                    Err(e) => e,
+                };
+                break format!(
+                    " The uplink credentials of {machine} changed meanwhile and were left as they are ({why:#}): until a \
+                     human runs `ants auth leaf {machine} --add-ant {name}` where the account key is, {name} reaches \
+                     only the ants of this machine."
+                );
             };
             said.push_str(&uplink);
         }
@@ -153,7 +169,7 @@ impl Manager {
         let (client, js) =
             ants_daemon::bus::connect(&self.nats, Some(creds), self.js_domain.as_ref(), &manager, "retire_ant").await?;
         let stopped = retire::stopped(&js, &name, retire::STOP_WAIT).await;
-        let until = Utc::now() + RETIRE_WAIT;
+        let until = Utc::now() + SIGNER_WAIT;
         let template_name = template.as_deref().unwrap_or_default();
         let leaf = match &self.leaf_config {
             Some(path) if path.exists() => crate::node::leaf::uplink::leaf_node(Some(path))?,
@@ -184,8 +200,10 @@ impl Manager {
                  `ants auth push` where the account key is, or it reloads."
             ));
         }
-        if let Some((conf, leaf)) = leaf {
-            said.extend(shrunk(conf, &leaf.machine, &name, retired).await?);
+        if let Some((conf, leaf)) = &leaf {
+            let requester = signer::Requester { until: Utc::now() + SIGNER_WAIT, ..requester };
+            let again = || signer::retire(&requester, template_name, &thread, &name, &key).boxed();
+            said.extend(shrunk(conf, &leaf.machine, &name, retired, again).await?);
         }
         said.push(match retire::forget(&path) {
             Ok(()) => format!("{} removed.", path.display()),
@@ -201,33 +219,43 @@ impl Manager {
 }
 
 /// Have the leaf node configured at `conf`, of `machine`, use the uplink credentials the signer renewed without `name`
-/// on `retired`, and say what came of it: nothing when they did not carry it.
-async fn shrunk(
-    conf: PathBuf,
+/// on `retired`, or on asking `again` while they change meanwhile, and say what came of it: nothing when they did not
+/// carry it.
+async fn shrunk<'a>(
+    conf: &Path,
     machine: &ants_proto::Machine,
     name: &UserId,
-    retired: signer::Retired,
+    mut retired: signer::Retired,
+    again: impl Fn() -> BoxFuture<'a, Result<signer::Retired>>,
 ) -> Result<Option<String>> {
     let remedy = format!(
         "until a human runs `ants auth leaf {machine} --remove-ant {name}` and `ants leaf outbox {machine} \
          --remove-ant {name}`, they keep {name}'s rights"
     );
-    let Some(shrunk) = retired.leaf_jwt else {
-        return Ok(retired.leaf_error.map(|e| {
-            format!("The uplink credentials of the leaf node {machine} were left as they are ({e}): {remedy}.")
+    loop {
+        let Some(shrunk) = retired.leaf_jwt else {
+            return Ok(retired.leaf_error.map(|e| {
+                format!("The uplink credentials of the leaf node {machine} were left as they are ({e}): {remedy}.")
+            }));
+        };
+        let (conf, asked) = (conf.to_owned(), retired.leaf_asked);
+        let renew = move || crate::node::leaf::uplink::shrink_and_reconnect(&conf, asked.as_deref(), &shrunk);
+        return Ok(Some(match tokio::task::spawn_blocking(renew).await? {
+            Ok(Some(said)) => {
+                format!("The uplink credentials of the leaf node {machine} were renewed without {name}: {said}.")
+            }
+            Ok(None) => match again().await {
+                Ok(again) => {
+                    retired = again;
+                    continue;
+                }
+                Err(e) => format!(
+                    "The uplink credentials of {machine} changed meanwhile and were left as they are ({e:#}): {remedy}."
+                ),
+            },
+            Err(e) => format!("Renewing the uplink credentials of {machine} without {name} failed ({e:#}): {remedy}."),
         }));
-    };
-    let asked = retired.leaf_asked;
-    let renew = move || crate::node::leaf::uplink::shrink_and_reconnect(&conf, asked.as_deref(), &shrunk);
-    Ok(Some(match tokio::task::spawn_blocking(renew).await? {
-        Ok(Some(said)) => {
-            format!("The uplink credentials of the leaf node {machine} were renewed without {name}: {said}.")
-        }
-        Ok(None) => {
-            format!("The uplink credentials of {machine} changed meanwhile and were left as they are: {remedy}.")
-        }
-        Err(e) => format!("Renewing the uplink credentials of {machine} without {name} failed ({e:#}): {remedy}."),
-    }))
+    }
 }
 
 /// The key waiting at `seed` for its credentials, from an earlier request cut off, or a new one waiting there.

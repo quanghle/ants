@@ -6,6 +6,7 @@ use ants_daemon::bus::relayed;
 use std::time::Duration;
 
 use ants_daemon::colony;
+use ants_daemon::secrets::creds::Finding;
 use ants_proto::{AntReply, AntRequest, AskedAnt, EnrollLeaf, ThreadId, UserId, subject};
 use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Utc};
@@ -18,6 +19,7 @@ use crate::credentials::enroll::Leaf;
 /// Who asks the signer, and how: over the manager's connection `client`, as the manager its credentials' user JWT
 /// `jwt` and key `key` name, through the machine's `leaf` node if it has one, repeating the request every `repeat`
 /// until an answer arrives or `until` passes.
+#[derive(Clone, Copy)]
 pub struct Requester<'a> {
     pub client: &'a async_nats::Client,
     pub jwt: &'a str,
@@ -29,8 +31,8 @@ pub struct Requester<'a> {
 
 impl Requester<'_> {
     /// Sign `asking`, with the leaf's uplink key too when through one, its credentials read again so that the request
-    /// carries the latest, and publish it; returns the uplink key and JWT it carried.
-    async fn publish(&self, asking: &mut AntRequest) -> Result<Option<(KeyPair, String)>> {
+    /// carries the latest, and publish it; returns the uplink JWT it carried.
+    async fn publish(&self, asking: &mut AntRequest) -> Result<Option<String>> {
         let mut uplink = None;
         if let Some(leaf) = self.leaf {
             let (jwt, key) = auth::read_creds(&leaf.creds).context("the leaf node's uplink credentials")?;
@@ -38,7 +40,7 @@ impl Requester<'_> {
                 Some(EnrollLeaf { machine: leaf.machine.clone(), jwt: jwt.clone(), signature: String::new() });
             let signature = auth::sign(&key, &asking.signed())?;
             asking.leaf.as_mut().expect("the leaf just set").signature = signature;
-            uplink = Some((key, jwt));
+            uplink = Some(jwt);
         }
         asking.signature = auth::sign(self.key, &asking.signed())?;
         self.client.publish(asking.subject(), serde_json::to_vec(asking)?.into()).await?;
@@ -67,16 +69,14 @@ pub async fn ask(requester: &Requester<'_>, asked: AskedAnt, thread: &ThreadId, 
     let name = &asked.name.clone();
     let mut asking = AntRequest::new(manager.clone(), asked, thread.clone(), &public_key, host, until);
     asking.credentials = jwt.to_owned();
-    let mut uplink: Option<KeyPair> = None;
+    let mut uplink = None;
     let mut repeats = tokio::time::interval(requester.repeat);
     let left = (until - Utc::now()).to_std().unwrap_or_default();
     let deadline = tokio::time::sleep(left);
     tokio::pin!(deadline);
     loop {
         tokio::select! {
-            _ = repeats.tick() => {
-                uplink = requester.publish(&mut asking).await?.map(|(key, _)| key);
-            }
+            _ = repeats.tick() => uplink = requester.publish(&mut asking).await?,
             msg = replies.next() => {
                 let msg = msg.context("the NATS connection closed")?;
                 let reply = match serde_json::from_slice::<AntReply>(&msg.payload) {
@@ -89,7 +89,7 @@ pub async fn ask(requester: &Requester<'_>, asked: AskedAnt, thread: &ThreadId, 
                 };
                 match reply {
                     AntReply::Approved { jwt, leaf_jwt, .. } => {
-                        match check_signed(&claims.iss, &jwt, name, &public_key, leaf_jwt.as_deref(), leaf, uplink.as_ref()) {
+                        match check_signed(&claims.iss, &jwt, name, &public_key, leaf_jwt.as_deref(), leaf, uplink.as_deref()) {
                             Ok(()) => return Ok(Signed { jwt, leaf_jwt }),
                             Err(e) => tracing::warn!(error = format!("{e:#}"), "ignoring an approval of an ant request"),
                         }
@@ -112,7 +112,7 @@ pub struct Retired {
     pub push_error: Option<String>,
     pub leaf_jwt: Option<String>,
     pub leaf_error: Option<String>,
-    /// The uplink JWT the requests carried, which the signer renewed; none when they carried several.
+    /// The uplink JWT the signer renewed.
     pub leaf_asked: Option<String>,
 }
 
@@ -135,22 +135,15 @@ pub async fn retire(
     let mut asking = AntRequest::new(manager.clone(), asked, thread.clone(), public_key, host, until);
     asking.retire = true;
     asking.credentials = jwt.to_owned();
-    let mut uplink: Option<KeyPair> = None;
-    let mut carried: Vec<String> = Vec::new();
+    let mut uplink = None;
+    let (mut revoked, mut push_error) = (Vec::new(), None);
     let mut repeats = tokio::time::interval(requester.repeat);
     let left = (until - Utc::now()).to_std().unwrap_or_default();
     let deadline = tokio::time::sleep(left);
     tokio::pin!(deadline);
     loop {
         tokio::select! {
-            _ = repeats.tick() => {
-                if let Some((key, jwt)) = requester.publish(&mut asking).await? {
-                    if !carried.contains(&jwt) {
-                        carried.push(jwt);
-                    }
-                    uplink = Some(key);
-                }
-            }
+            _ = repeats.tick() => uplink = requester.publish(&mut asking).await?,
             msg = replies.next() => {
                 let msg = msg.context("the NATS connection closed")?;
                 let reply = match serde_json::from_slice::<AntReply>(&msg.payload) {
@@ -162,15 +155,22 @@ pub async fn retire(
                     }
                 };
                 match reply {
-                    AntReply::Retired { revoked, push_error, leaf_jwt, mut leaf_error, .. } => {
+                    AntReply::Retired { revoked: keys, push_error: error, leaf_jwt, mut leaf_error, .. } => {
+                        revoked.extend(keys);
+                        push_error = push_error.or(error);
+                        // Of uplink credentials that changed since: the next request carries the latest.
+                        if let (Some(renewed), Some(asked)) = (&leaf_jwt, &uplink)
+                            && Finding::renews_uplink(renewed, asked, name).is_ok_and(|renews| !renews)
+                        {
+                            continue;
+                        }
                         // The keys are revoked whatever came of the uplink: renewed credentials failing their checks
                         // are only not used.
                         let leaf_jwt = leaf_jwt.filter(|jwt| {
-                            let checked = check_uplink(&claims.iss, jwt, leaf, uplink.as_ref());
+                            let checked = check_uplink(&claims.iss, jwt, name, leaf, uplink.as_deref());
                             checked.map_err(|e| leaf_error = Some(format!("{e:#}"))).is_ok()
                         });
-                        let leaf_asked = (carried.len() == 1).then(|| carried.remove(0));
-                        return Ok(Retired { revoked, push_error, leaf_jwt, leaf_error, leaf_asked });
+                        return Ok(Retired { revoked, push_error, leaf_jwt, leaf_error, leaf_asked: uplink });
                     }
                     AntReply::Refused { reason, .. } => bail!("the signer refused to retire {name}: {reason}"),
                     AntReply::Approved { .. } => continue,
@@ -181,19 +181,19 @@ pub async fn retire(
     }
 }
 
-/// Check that `jwt`, a renewed uplink JWT, is the account's for the uplink key `uplink` of `leaf`, which the request
-/// named.
-fn check_uplink(account: &str, jwt: &str, leaf: Option<&Leaf>, uplink: Option<&KeyPair>) -> Result<()> {
-    let (Some(leaf), Some(uplink)) = (leaf, uplink) else { bail!("renews uplink credentials no leaf node asked for") };
-    let claims = auth::check_leaf(account, jwt, &leaf.machine).context("the renewed uplink credentials")?;
-    if claims.sub != uplink.public_key() {
-        bail!("the renewed uplink credentials are for the key {}, not for this leaf node's", claims.sub);
+/// Check that `jwt`, a renewed uplink JWT, is the account's, renewing `asked`, that of `leaf`, which the request named,
+/// for ant `name`.
+fn check_uplink(account: &str, jwt: &str, name: &UserId, leaf: Option<&Leaf>, asked: Option<&str>) -> Result<()> {
+    let (Some(leaf), Some(asked)) = (leaf, asked) else { bail!("renews uplink credentials no leaf node asked for") };
+    auth::check_leaf(account, jwt, &leaf.machine).context("the renewed uplink credentials")?;
+    if !Finding::renews_uplink(jwt, asked, name)? {
+        bail!("the renewed uplink credentials are others than this leaf node's");
     }
     Ok(())
 }
 
 /// Check that `jwt` is the user JWT of ant `name` for `public_key`, signed by `account`, and that `leaf_jwt` is there
-/// only when the request named `leaf`, and is then the account's for the uplink key `uplink` and the leaf's machine.
+/// only when the request named `leaf`, and then renews `uplink`, its uplink JWT ([`check_uplink`]).
 fn check_signed(
     account: &str,
     jwt: &str,
@@ -201,7 +201,7 @@ fn check_signed(
     public_key: &str,
     leaf_jwt: Option<&str>,
     leaf: Option<&Leaf>,
-    uplink: Option<&KeyPair>,
+    uplink: Option<&str>,
 ) -> Result<()> {
     let claims = auth::verified(jwt)?;
     if claims.iss != account {
@@ -213,6 +213,6 @@ fn check_signed(
     match (leaf_jwt, leaf, uplink) {
         (None, None, _) => Ok(()),
         (None, Some(leaf), _) => bail!("no renewed uplink credentials for the leaf node {}", leaf.machine),
-        (Some(jwt), leaf, uplink) => check_uplink(account, jwt, leaf, uplink),
+        (Some(jwt), leaf, uplink) => check_uplink(account, jwt, name, leaf, uplink),
     }
 }

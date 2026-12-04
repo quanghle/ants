@@ -16,10 +16,12 @@ use ants_proto::AdminOp;
 use ants_proto::{AdminOrder, AdminOutcome, COLONY_BUCKET, EnrollReply, Machine, UserId};
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use serde_json::json;
 
 use super::add::{Left, check_uplink, leaf_uplink};
-use super::ask::{SIGNER_WAIT, ask};
+use super::ask::{SIGNER_WAIT, Uplink, ask};
 use super::{LeafNode, NO_CONFIG, Orders, Turn, applied, refused};
 use crate::config;
 use crate::records::direct_kv::{DirectKv, Lookup};
@@ -58,45 +60,33 @@ pub(super) async fn apply(
     };
     // The retirement does not wait on the leaf node: without its configuration, the uplink is left as it is.
     let leaf = leaf_uplink(orders.leaf.as_ref()).and_then(|leaf| {
-        leaf.map(|(leaf, uplink)| {
-            let asked = uplink.jwt()?;
-            Ok((leaf, uplink, asked))
-        })
-        .transpose()
+        leaf.as_ref().map(|(_, uplink)| uplink.jwt()).transpose()?;
+        Ok(leaf)
     });
     let (leaf, leaf_error) = match leaf {
         Ok(leaf) => (leaf, None),
-        Err(e) => (None, Some(format!("{e:#}"))),
+        Err(e) => (None, Some(format!("the uplink of the machine's leaf node is left as it is: {e:#}"))),
     };
-    let uplink = leaf.as_ref().map(|(_, uplink, _)| uplink);
-    let (revoked, push_error, shrunk) =
-        match turn.aside(ask(js, host_creds, uplink, order, ant, &key, SIGNER_WAIT)).await {
-            Ok(EnrollReply::Retired { revoked, push_error, leaf_jwt, leaf_error: why, .. }) => {
-                (revoked, push_error, leaf_jwt.ok_or(why))
-            }
-            Ok(EnrollReply::Rejected { reason, .. }) => {
-                let reason = reason.as_deref().unwrap_or("no reason given");
-                return refused(order, &format!("`ants signer` refused to revoke {key}: {reason}; {}", hint(&key)));
-            }
-            Ok(EnrollReply::Approved { .. }) => {
-                return refused(order, &format!("`ants signer` answered with an approval; {}", hint(&key)));
-            }
-            Err(e) => return refused(order, &format!("{e:#}; {}", hint(&key))),
-        };
+    let uplink = leaf.as_ref().map(|(_, uplink)| uplink);
+    let asking = || turn.aside(ask(js, host_creds, uplink, order, ant, &key, SIGNER_WAIT)).boxed();
+    let (revoked, push_error, uplink) = match revoke(leaf.as_ref(), &orders.accounts, ant, asking).await {
+        Ok((EnrollReply::Retired { revoked, push_error, .. }, uplink)) => {
+            (revoked, push_error, leaf_error.unwrap_or_else(|| uplink.unwrap_or_else(|left| left.why)))
+        }
+        Ok((EnrollReply::Rejected { reason, .. }, _)) => {
+            let reason = reason.as_deref().unwrap_or("no reason given");
+            return refused(order, &format!("`ants signer` refused to revoke {key}: {reason}; {}", hint(&key)));
+        }
+        Ok((EnrollReply::Approved { .. }, _)) => {
+            return refused(order, &format!("`ants signer` answered with an approval; {}", hint(&key)));
+        }
+        Err(e) => return refused(order, &format!("{e:#}; {}", hint(&key))),
+    };
     if let Some(creds) = &unlisted.creds
         && let Err(e) = forget(creds)
     {
         tracing::warn!(ant = %ant, error = format!("{e:#}"), "deleting the credentials of a retired ant");
     }
-    let uplink = match (leaf, leaf_error) {
-        (Some((leaf, uplink, asked)), _) => {
-            let shrunk = shrink(leaf, &uplink.machine, &orders.accounts, ant, asked, shrunk).await;
-            Some(shrunk.unwrap_or_else(|left| left.why))
-        }
-        (None, Some(e)) => Some(format!("the uplink of the machine's leaf node is left as it is: {e}")),
-        (None, None) => None,
-    }
-    .filter(|said| !said.is_empty());
     let creds = unlisted.creds.map(|c| c.display().to_string());
     let mut result = json!({
         "stopped": stopped,
@@ -105,16 +95,58 @@ pub(super) async fn apply(
         "creds": creds,
         "home": home,
     });
-    if let Some(uplink) = uplink {
+    if !uplink.is_empty() {
         result["uplink"] = uplink.into();
     }
     applied(order, Some(result))
 }
 
+/// Have `ants signer` revoke a key of `ant`, as `ask` asks it to with the uplink credentials of `leaf`, the machine's
+/// leaf node if it runs one, and have the leaf node use them renewed without the ant, asking again while they change
+/// meanwhile: the first answer, and what came of the uplink ([`shrink`]).
+pub(super) async fn revoke<'f>(
+    leaf: Option<&(&LeafNode, Uplink)>,
+    accounts: &[String],
+    ant: &UserId,
+    ask: impl Fn() -> BoxFuture<'f, Result<EnrollReply>>,
+) -> Result<(EnrollReply, Result<String, Left>)> {
+    let (reply, mut shrunk) = revoke_once(leaf, accounts, ant, ask()).await?;
+    while let Err(Left { changed: true, .. }) = &shrunk {
+        match revoke_once(leaf, accounts, ant, ask()).await {
+            Ok((EnrollReply::Retired { .. }, again)) => shrunk = again,
+            again => {
+                let error = again.err().map(|e| format!("{e:#}"));
+                tracing::warn!(%ant, error, "`ants signer` did not renew the changed uplink credentials");
+                break;
+            }
+        }
+    }
+    Ok((reply, shrunk))
+}
+
+async fn revoke_once(
+    leaf: Option<&(&LeafNode, Uplink)>,
+    accounts: &[String],
+    ant: &UserId,
+    asking: BoxFuture<'_, Result<EnrollReply>>,
+) -> Result<(EnrollReply, Result<String, Left>)> {
+    let asked =
+        leaf.map(|(leaf, uplink)| Ok::<_, anyhow::Error>((leaf, &uplink.machine, uplink.jwt()?))).transpose()?;
+    let reply = asking.await?;
+    let shrunk = match (&reply, asked) {
+        (EnrollReply::Retired { leaf_jwt, leaf_error, .. }, Some((leaf, machine, asked))) => {
+            let shrunk = leaf_jwt.clone().ok_or_else(|| leaf_error.clone());
+            shrink(leaf, machine, accounts, ant, asked, shrunk).await
+        }
+        _ => Ok(String::new()),
+    };
+    Ok((reply, shrunk))
+}
+
 /// Have the leaf node `leaf` of `machine` use `shrunk`, the uplink credentials the signer renewed without `ant` from
 /// `asked`, after checking them, or say why it did not renew them: what came of it, said in the order's outcome; empty
 /// when they did not carry the ant.
-pub(super) async fn shrink(
+async fn shrink(
     leaf: &LeafNode,
     machine: &Machine,
     accounts: &[String],

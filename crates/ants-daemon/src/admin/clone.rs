@@ -24,6 +24,7 @@ use ants_proto::provider::EventKind;
 use ants_proto::{AdminOrder, AdminOutcome, UserId};
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
+use futures::FutureExt as _;
 use serde_json::{Map, Value, json};
 
 use super::add::{leaf_uplink, renew};
@@ -121,10 +122,10 @@ impl Cloning<'_> {
         if !self.orders.restarts.hears_clones(src) {
             bail!("{} serves no inbox of {src} to clone", self.orders.machine);
         }
-        let leaf = leaf_uplink(self.orders.leaf.as_ref())?;
+        leaf_uplink(self.orders.leaf.as_ref())?;
         let snapshot = self.snapshot(done).await?;
         let (trees, branches) = self.turn.aside(copy_files(&plan, &snapshot, new, done)).await?;
-        let signed = self.sign(leaf, &plan, done).await?;
+        let signed = self.sign(&plan, done).await?;
         let (forked, restart, record) = Box::pin(self.turn.aside(self.store(&plan, &snapshot, &trees, done))).await?;
         if let Some(from) = &record.cloned_from {
             let cloned = EventKind::AntCloned { from: from.ant.clone(), from_identity: from.id.clone() };
@@ -137,8 +138,9 @@ impl Cloning<'_> {
         }
         // Before listing the ant, so its first connection finds the uplink carrying it.
         let uplink = match signed.renewal {
-            Some((leaf, machine, renewed)) => {
-                Some(renew(leaf, &machine, new, renewed).await.unwrap_or_else(|left| left.why))
+            Some(renewal) => {
+                let again = || self.ask(&signed.public_key).boxed();
+                Some(renew(renewal, new, again).await.unwrap_or_else(|left| left.why))
             }
             None => None,
         };

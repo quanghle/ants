@@ -7,7 +7,8 @@
 //!
 //! Requests are core NATS messages and stored nowhere, as enrollment requests are ([`crate::credentials::enroll`]): the manager's
 //! machine repeats its request every [`ENROLL_REPEAT`] until an answer comes or it stops waiting
-//! ([`AntRequest::expires_at`]), and the signer answers each repeat of a request it decided the same way.
+//! ([`AntRequest::expires_at`]), and the signer answers each repeat of a request it decided the same way, renewing only the
+//! uplink credentials anew when they changed since.
 //!
 //! The signer answers ants' reactions requests as well ([`reactions::serve`]): an ant's credentials neither read nor
 //! write the reactions bucket, so the signer lists the reactions to a message for the ant, and adds or removes the
@@ -43,7 +44,8 @@ use ants_daemon::teams;
 use ants_daemon::trail::keeper;
 use ants_proto::{
     ACCOUNT_HOLDER_KEY, ANTS_VERSION, AccountHolder, AntReply, AntRequest, ApprovalDecision, ApprovalRequest,
-    ENROLL_REPEAT, JsDomain, MACHINES_BUCKET, Permissions, STREAM, ThreadId, ToolCall, UserId, Verdict, subject,
+    ENROLL_REPEAT, EnrollLeaf, JsDomain, MACHINES_BUCKET, Permissions, STREAM, ThreadId, ToolCall, UserId, Verdict,
+    subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::stream::DirectGetErrorKind;
@@ -103,11 +105,13 @@ pub enum Event {
     Retired { revoked: usize, push_error: Option<String> },
 }
 
-/// What approved a request the signer signs: the template's policy, or a human.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What approved a request the signer signs: the template's policy, a human, or either of them before, when the ant's
+/// user JWT was signed.
+#[derive(PartialEq, Eq)]
 enum ApprovedBy {
     Policy,
     Human,
+    Earlier(String),
 }
 
 /// Print what the signer did with `request`.
@@ -310,9 +314,9 @@ struct Signer<'a> {
     url: &'a str,
     dir: &'a Path,
     options: &'a Options<'a>,
-    /// The answer to each manager, ant, key and whether to retire it: a machine that missed it asks again and gets
-    /// the same.
-    answered: HashMap<Key, (AntReply, DateTime<Utc>)>,
+    /// The answer to each manager, ant, key and whether to retire it, with the leaf node and its uplink credentials the
+    /// request carried: a machine that missed it asks again and gets the same.
+    answered: HashMap<Key, (AntReply, DateTime<Utc>, Option<EnrollLeaf>)>,
     waiting: Vec<Waiting>,
 }
 
@@ -342,8 +346,18 @@ impl Signer<'_> {
             tracing::warn!(manager = %request.manager, ant = %request.name, "ignoring an ant request: {e:#}");
             return Ok(());
         }
-        if let Some((reply, _)) = self.answered.get(&key(&request)) {
-            return answer(approver, reply).await;
+        if let Some((reply, _, asked)) = self.answered.get(&key(&request)) {
+            let changed = asked.as_ref().zip(request.leaf.as_ref());
+            let changed = changed.is_some_and(|(asked, now)| asked.machine == now.machine && asked.jwt != now.jwt);
+            match reply {
+                // Only the uplink is renewed again, for the ant signed already.
+                AntReply::Approved { jwt, .. } if changed => {
+                    let by = ApprovedBy::Earlier(jwt.clone());
+                    return self.sign(approver, &request, by, report).await;
+                }
+                AntReply::Retired { .. } if changed => {}
+                _ => return answer(approver, reply).await,
+            }
         }
         if self.waiting.iter().any(|w| key(&w.request) == key(&request)) {
             return Ok(());
@@ -418,11 +432,13 @@ impl Signer<'_> {
         by: ApprovedBy,
         report: &mut impl FnMut(&AntRequest, &Event),
     ) -> Result<()> {
-        let signed = self.signed(approver, request).await;
+        let signed = self.signed(approver, request, &by).await;
         let (manager, name, public_key) = (request.manager.clone(), request.name.clone(), request.public_key.clone());
         let reply = match signed {
             Ok((jwt, leaf_jwt)) => {
-                report(request, &Event::Approved { human: by == ApprovedBy::Human });
+                if !matches!(by, ApprovedBy::Earlier(_)) {
+                    report(request, &Event::Approved { human: by == ApprovedBy::Human });
+                }
                 AntReply::Approved { manager, name, public_key, jwt, leaf_jwt }
             }
             Err(e) => {
@@ -432,7 +448,7 @@ impl Signer<'_> {
             }
         };
         answer(approver, &reply).await?;
-        self.answered.insert(key(request), (reply, request.expires_at));
+        self.answered.insert(key(request), (reply, request.expires_at, request.leaf.clone()));
         Ok(())
     }
 
@@ -449,13 +465,23 @@ impl Signer<'_> {
             .with_context(|| format!("the uplink of the leaf node {} cannot carry {name}", leaf.machine))
     }
 
-    async fn signed(&self, approver: &Approver, request: &AntRequest) -> Result<(String, Option<String>)> {
+    async fn signed(
+        &self,
+        approver: &Approver,
+        request: &AntRequest,
+        by: &ApprovedBy,
+    ) -> Result<(String, Option<String>)> {
         // The ant runs where its manager does, so it reaches JetStream the same way.
         let manager = ants_daemon::secrets::creds::Finding::from_jwt(&request.credentials)?;
         let (name, domain) = (&request.name, manager.js_domain.as_ref());
         // First, as it records nothing: an uplink the hub would refuse leaves no ant signed.
         let renewed = self.uplink(request)?;
-        let jwt = auth::sign_added(self.dir, name, domain, &request.public_key, &request.template, &request.manager)?;
+        let key = &request.public_key;
+        let jwt = match by {
+            ApprovedBy::Earlier(jwt) if live(self.dir)?.iter().any(|i| i.key == *key) => jwt.clone(),
+            ApprovedBy::Earlier(_) => bail!("the key {key} of {name} was revoked"),
+            _ => auth::sign_added(self.dir, name, domain, key, &request.template, &request.manager)?,
+        };
         let (Some(leaf), Some(renewed)) = (&request.leaf, renewed) else {
             return Ok((jwt, None));
         };
@@ -490,24 +516,20 @@ impl Signer<'_> {
             super::retire::clean_consumers(self.url, approver.js_domain(), self.dir, name).await;
         }
         report(request, &Event::Retired { revoked: revoked.len(), push_error: push_error.clone() });
-        if let Some(line) = crate::teams::drop_ant_or_say(approver.hub(), approver.js_domain(), name).await {
-            tracing::info!(ant = %name, "{line}");
-        }
-        let (leaf_jwt, leaf_error) = match &request.leaf {
-            Some(leaf) => {
-                match ordered::drop_from_leaf(approver, &leaf.jwt, &leaf.machine, name, ants_proto::LeafRole::Ant).await
-                {
-                    Ok(jwt) => (jwt, None),
-                    Err(e) => (None, Some(format!("{e:#}"))),
-                }
-            }
-            None => (None, None),
+        let left = async {
+            leave_team(approver, name).await?;
+            let Some(leaf) = &request.leaf else { return Ok(None) };
+            ordered::drop_from_leaf(approver, &leaf.jwt, &leaf.machine, name, ants_proto::LeafRole::Ant).await
+        };
+        let (leaf_jwt, leaf_error) = match left.await {
+            Ok(jwt) => (jwt, None),
+            Err(e) => (None, Some(format!("{e:#}"))),
         };
         let (manager, name, public_key) = (request.manager.clone(), request.name.clone(), request.public_key.clone());
         let revoked = revoked.into_iter().map(|r| r.key).collect();
         let reply = AntReply::Retired { manager, name, public_key, revoked, push_error, leaf_jwt, leaf_error };
         answer(approver, &reply).await?;
-        self.answered.insert(key(request), (reply, request.expires_at));
+        self.answered.insert(key(request), (reply, request.expires_at, request.leaf.clone()));
         Ok(())
     }
 
@@ -522,7 +544,7 @@ impl Signer<'_> {
         let (manager, name, public_key) = (request.manager.clone(), request.name.clone(), request.public_key.clone());
         let reply = AntReply::Refused { manager, name, public_key, reason };
         answer(approver, &reply).await?;
-        self.answered.insert(key(request), (reply, request.expires_at));
+        self.answered.insert(key(request), (reply, request.expires_at, request.leaf.clone()));
         Ok(())
     }
 
@@ -557,7 +579,7 @@ impl Signer<'_> {
     /// Act on the humans' decisions stored on the requests asked about, and drop answers no machine waits for.
     async fn look(&mut self, approver: &Approver, report: &mut impl FnMut(&AntRequest, &Event)) -> Result<()> {
         let now = Utc::now();
-        self.answered.retain(|_, (_, expires_at)| *expires_at > now);
+        self.answered.retain(|_, (_, expires_at, _)| *expires_at > now);
         if self.waiting.is_empty() {
             return Ok(());
         }
@@ -676,6 +698,18 @@ pub(crate) fn live(dir: &Path) -> Result<Vec<issued::Issued>> {
     let now = auth::now()?;
     let issued = issued::issued(dir)?;
     Ok(issued.into_iter().filter(|i| !revoked.contains(&i.key) && i.expires_at.is_none_or(|exp| exp > now)).collect())
+}
+
+/// Take `ant`, its keys revoked, off its team ([`crate::teams::drop_ant`]). Fails when it holds a live key, as when it
+/// was added again and the request to retire it is heard again: it keeps its team and its leaf node.
+async fn leave_team(approver: &Approver, ant: &UserId) -> Result<()> {
+    if let Some(other) = live(&approver.dir)?.iter().find(|i| i.name == ant.as_str()) {
+        bail!("{ant} holds a live key issued since ({})", other.key);
+    }
+    if let Some(line) = crate::teams::drop_ant_or_say(approver.hub(), approver.js_domain(), ant).await {
+        tracing::info!(%ant, "{line}");
+    }
+    Ok(())
 }
 
 /// The live keys of `ant` to revoke with its key issued at `at` when it is retired: those issued no later and, while one
@@ -1051,5 +1085,69 @@ mod tests {
         assert!(matches!(&events[..], [(_, Event::Refused(_))]), "no human asked: {events:?}");
         assert!(!issued::issued(&team).unwrap().iter().any(|i| i.name == "lead-a"), "nothing signed");
         assert_eq!(std::fs::read_to_string(&uplink).unwrap(), before);
+    }
+
+    /// A manager asking again because the uplink credentials changed has only them renewed: the ant's credentials are
+    /// those signed before, its template no more judged, unless they were revoked; and a retirement takes nothing from
+    /// the ant added again.
+    #[tokio::test]
+    async fn a_request_asked_again_for_a_changed_uplink_renews_only_the_uplink() {
+        let Some(server) = Server::start() else { return };
+        let (team, config) = (server.dir().join("auth"), templates(&server, 1));
+        let (_, js) = server.connect_as(&p("alice"), Role::Human).await;
+        bus::ensure_stream(&js).await.unwrap();
+        let m1: ants_proto::Machine = "m1".parse().unwrap();
+        let leaf = Leaf { machine: m1.clone(), creds: server.dir().join("leaf-m1.creds") };
+        let renew_uplink = || {
+            let on_m1 = auth::members(&[p("lead")], &[]);
+            auth::issue_leaf(&team, &m1, &on_m1, &[], members::EnrollApprover::Without, None, &leaf.creds).unwrap();
+            auth::read_creds(&leaf.creds).unwrap().1.public_key()
+        };
+        renew_uplink();
+        let lead = Manager::new(&server).await;
+        let (jwt, key) = auth::read_creds(&lead.creds).unwrap();
+        let thread = ThreadId::generate();
+        let requester = || Requester {
+            client: &lead.client,
+            jwt: &jwt,
+            key: &key,
+            leaf: Some(&leaf),
+            repeat: REPEAT,
+            until: Utc::now() + WAIT,
+        };
+        let add = async |user: &KeyPair, template: &str| {
+            ask(&requester(), asked("lead-a", template, r#"{"model":"gpt-5"}"#, "more hands"), &thread, user).await
+        };
+        let retire = async |user: &KeyPair| {
+            retire(&requester(), "worker", &thread, &p("lead-a"), &user.public_key()).await.unwrap()
+        };
+        let sub = |jwt: &Option<String>| auth::verified(jwt.as_deref().unwrap()).unwrap().sub;
+
+        let (user, next) = (KeyPair::new_user(), KeyPair::new_user());
+        let asking = async {
+            let first = add(&user, "worker").await.unwrap();
+            let policy = std::fs::read(&config).unwrap();
+            std::fs::write(&config, "").unwrap();
+            let uplink = renew_uplink();
+            let again = add(&user, "other").await.unwrap();
+            assert_eq!((&again.jwt, sub(&again.leaf_jwt)), (&first.jwt, uplink));
+            assert_eq!(members::issued(&team, &m1).unwrap().unwrap().ants, [p("lead"), p("lead-a")]);
+            std::fs::write(&config, policy).unwrap();
+
+            assert_eq!(retire(&user).await.revoked, [user.public_key()]);
+            renew_uplink();
+            let refused = format!("{:#}", add(&user, "worker").await.unwrap_err());
+            assert!(refused.contains(&format!("the key {} of lead-a was revoked", user.public_key())), "{refused}");
+
+            add(&next, "worker").await.unwrap();
+            renew_uplink();
+            let again = retire(&user).await;
+            assert!(again.revoked.is_empty() && again.leaf_jwt.is_none(), "{again:?}");
+            assert!(again.leaf_error.unwrap().contains("lead-a holds a live key issued since"));
+            assert!(live(&team).unwrap().iter().any(|i| i.key == next.public_key()));
+        };
+        let ((), events) = signing(&server, &config, Box::pin(asking)).await;
+        let signed = events.iter().filter(|(_, event)| matches!(event, Event::Approved { .. })).count();
+        assert_eq!(signed, 2, "{events:?}");
     }
 }

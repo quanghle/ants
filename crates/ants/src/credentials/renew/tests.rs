@@ -285,7 +285,7 @@ async fn a_leaf_node_s_uplink_is_renewed_through_a_human_s_credentials() {
 }
 
 /// An ant moves to the machine while `ants renew` waits for the approval of its uplink's renewal: the uplink ends up with
-/// a new key and the ant's rights.
+/// a new key and the ant's rights, the only one signed.
 #[tokio::test]
 async fn an_uplink_widened_while_its_renewal_waits_is_renewed_as_it_is_then() {
     let Some(server) = Server::start() else { return };
@@ -321,6 +321,11 @@ async fn an_uplink_widened_while_its_renewal_waits_is_renewed_as_it_is_then() {
     assert!(!leaf::uplink::replace(&path, Some(&asked), &asked, None).unwrap(), "its former key stays gone");
     let Kind::Leaf { ants, .. } = Finding::from_jwt(&jwt).unwrap().kind else { panic!() };
     assert_eq!(ants, [p("dev-a"), p("dev-b")]);
+    let mut live = crate::signing::signer::live(&team).unwrap();
+    live.retain(|i| i.name == "leaf-m1" && i.kind == issued::Kind::Leaf);
+    live.dedup_by(|a, b| a.key == b.key);
+    let live: Vec<_> = live.into_iter().map(|i| i.key).collect();
+    assert_eq!(live, [key.public_key(), renewed.public_key()], "no live key nobody holds");
 }
 
 #[test]

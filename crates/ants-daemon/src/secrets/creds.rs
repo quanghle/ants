@@ -317,6 +317,21 @@ impl Finding {
             && self.js_domain == other.js_domain
     }
 
+    /// Whether the uplink user JWT `renewed` is `asked` renewed to carry `ant` or no longer carry it: for the same key,
+    /// with the same others behind the leaf node. An answer to a request made before they changed is not.
+    pub fn renews_uplink(renewed: &str, asked: &str, ant: &UserId) -> Result<bool> {
+        let others = |jwt: &str| {
+            let (claims, _) = ants_proto::verified_jwt(jwt)?;
+            let mut finding = Self::from_jwt(jwt)?;
+            if let Kind::Leaf { ants, .. } = &mut finding.kind {
+                ants.retain(|other| other != ant);
+            }
+            Ok::<_, anyhow::Error>((claims.sub, finding))
+        };
+        let ((key, renewed), (asked_key, asked)) = (others(renewed)?, others(asked)?);
+        Ok(key == asked_key && asked.same_credentials(&renewed))
+    }
+
     /// Whether they may ask for their own renewal over NATS at `now` (`ants renew`): those of an ant, a human, a
     /// webhook, the channel manager or a leaf node's uplink, not expired, as the approver renews only credentials still
     /// valid.

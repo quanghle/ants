@@ -15,6 +15,7 @@ use data_encoding::BASE64URL_NOPAD;
 use futures::StreamExt as _;
 use nkeys::KeyPair;
 
+use crate::secrets::creds::Finding;
 use crate::secrets::{creds, keystore};
 
 /// How long the daemon waits for `ants signer` to answer.
@@ -89,7 +90,12 @@ pub(super) async fn ask(
                 match serde_json::from_slice::<EnrollReply>(&msg.payload) {
                     // A rejection of every key of the name is a human's of another request.
                     Ok(EnrollReply::Rejected { public_key: None, .. }) => {}
-                    Ok(reply) if reply.ant() == ant && reply.answers(public_key) => return Ok(reply),
+                    Ok(reply) if reply.ant() == ant && reply.answers(public_key) => {
+                        let asked = request.leaf.as_ref().map(|leaf| leaf.jwt.as_str());
+                        if !outdated(&reply, asked, ant) {
+                            return Ok(reply);
+                        }
+                    }
                     Ok(_) => {}
                     Err(e) => tracing::warn!(error = %e, "ignoring a malformed enrollment answer"),
                 }
@@ -100,4 +106,13 @@ pub(super) async fn ask(
             ),
         }
     }
+}
+
+/// Whether `reply` renews other uplink credentials than `asked`, answering a request sent before they changed.
+fn outdated(reply: &EnrollReply, asked: Option<&str>, ant: &UserId) -> bool {
+    let (EnrollReply::Approved { leaf_jwt, .. } | EnrollReply::Retired { leaf_jwt, .. }) = reply else { return false };
+    leaf_jwt.as_deref().zip(asked).is_some_and(|(renewed, asked)| {
+        // One that does not read is refused with what is wrong with it.
+        Finding::renews_uplink(renewed, asked, ant).is_ok_and(|renews| !renews)
+    })
 }

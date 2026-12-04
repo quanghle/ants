@@ -30,7 +30,7 @@ use ants_proto::{
 use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, TimeDelta, Utc};
 
-use super::{live, live_with};
+use super::{leave_team, live, live_with};
 use crate::auth;
 use crate::credentials::approver::Approver;
 use crate::credentials::issued::{self, Issued, Kind};
@@ -43,10 +43,17 @@ mod moves;
 /// How long the signer answers a repeat of a request the same way, without deciding again.
 const REMEMBER: TimeDelta = TimeDelta::minutes(10);
 
-/// The requests carrying orders that the signer answered.
+/// The requests carrying orders that the signer answered, by the order and the key asked about.
 #[derive(Default)]
 pub(super) struct Ordered {
-    answered: HashMap<(Uuid, String), (EnrollReply, DateTime<Utc>)>,
+    answered: HashMap<(Uuid, String), Answered>,
+}
+
+struct Answered {
+    reply: EnrollReply,
+    at: DateTime<Utc>,
+    /// The uplink user JWT the request carried.
+    uplink: Option<String>,
 }
 
 impl Ordered {
@@ -55,7 +62,7 @@ impl Ordered {
         let Ok(request) = serde_json::from_slice::<EnrollRequest>(&msg.payload) else { return Ok(()) };
         let Some(order) = request.order.as_deref() else { return Ok(()) };
         let now = Utc::now();
-        self.answered.retain(|_, (_, at)| *at + REMEMBER > now);
+        self.answered.retain(|_, answered| answered.at + REMEMBER > now);
         let proven = request
             .check_subject(&msg.subject)
             .map_err(anyhow::Error::from)
@@ -68,11 +75,14 @@ impl Ordered {
             }
         };
         let id = (order.id, request.public_key.clone());
-        // A move goes on between requests: only what was sent before its answer repeats one.
-        if let Some((reply, at)) = self.answered.get(&id)
-            && (request.sent_at <= *at || !matches!(order.op, AdminOp::Move { .. }))
+        let uplink = request.leaf.as_ref().map(|leaf| leaf.jwt.clone());
+        // A move goes on between requests: only what was sent before its answer repeats one. Uplink credentials that
+        // changed since an answer make it another request, decided anew.
+        if let Some(answered) = self.answered.get(&id)
+            && answered.uplink == uplink
+            && (request.sent_at <= answered.at || !matches!(order.op, AdminOp::Move { .. }))
         {
-            return answer(approver, reply).await;
+            return answer(approver, &answered.reply).await;
         }
         let reply = match decide(approver, url, &request, order, &machine, now).await {
             Ok(reply) => reply,
@@ -84,7 +94,7 @@ impl Ordered {
         };
         print(order, &machine, &reply);
         answer(approver, &reply).await?;
-        self.answered.insert(id, (reply, Utc::now()));
+        self.answered.insert(id, Answered { reply, at: Utc::now(), uplink });
         Ok(())
     }
 }
@@ -278,7 +288,7 @@ async fn sign(
 /// Revoke the ant's key `request` names and the live keys of the name that go with it ([`live_with`]), pushing the
 /// account to the hub when any was live: only an ant's or an assistant's key, whose first key (before renewals) was
 /// issued no later than the admin sent the order, so that the order retires no ant added again since. Then drop the ant
-/// from the machine's leaf node ([`leave_leaf`]). The ant leaves its team ([`crate::teams::drop_ant`]).
+/// from its team ([`leave_team`]) and from the machine's leaf node ([`leave_leaf`]).
 async fn retire(
     approver: &Approver,
     url: &str,
@@ -302,10 +312,10 @@ async fn retire(
     if push_error.is_none() {
         crate::signing::retire::clean_consumers(url, approver.js_domain(), dir, ant).await;
     }
-    let (leaf_jwt, leaf_error) = leave_leaf(approver, request, machine, asked, revoked).await;
-    if let Some(line) = crate::teams::drop_ant_or_say(approver.hub(), approver.js_domain(), ant).await {
-        tracing::info!(%ant, "{line}");
-    }
+    let (leaf_jwt, leaf_error) = match leave_team(approver, ant).await {
+        Ok(()) => leave_leaf(approver, request, machine, asked, revoked).await,
+        Err(e) => (None, Some(format!("{e:#}"))),
+    };
     let revoked = newly.into_iter().map(|r| r.key).collect();
     Ok(EnrollReply::Retired { ant: ant.clone(), public_key: key.to_owned(), revoked, push_error, leaf_jwt, leaf_error })
 }

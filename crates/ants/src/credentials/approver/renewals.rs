@@ -144,7 +144,8 @@ impl Approver {
         for _ in 0..3 {
             self.answer_renewal(&reply).await?;
             let still = self.renewals(Some(name)).await?;
-            if !still.iter().any(|r| r.public_key == request.public_key) {
+            // With other credentials, it asks for those renewed, having got the answer.
+            if !still.iter().any(|r| r.public_key == request.public_key && r.current == request.current) {
                 return Ok((request.clone(), renewed));
             }
         }
@@ -168,8 +169,8 @@ pub async fn auto(
     mut renewed: impl FnMut(&RenewRequest, &auth::Renewed),
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
-    // The answer to each name and key: a holder that missed it asks again and gets the same.
-    let mut answered: HashMap<(String, String), RenewReply> = HashMap::new();
+    // The answer for each name, key and credentials to renew: a holder that missed it asks again and gets the same.
+    let mut answered: HashMap<(String, String, String), RenewReply> = HashMap::new();
     tokio::pin!(stop);
     loop {
         let approver = connect().await?;
@@ -189,7 +190,7 @@ pub async fn auto(
                             continue;
                         }
                     };
-                    let key = (request.name.clone(), request.public_key.clone());
+                    let key = (request.name.clone(), request.public_key.clone(), request.current.clone());
                     if let Some(reply) = answered.get(&key) {
                         approver.answer_renewal(reply).await?;
                         continue;
