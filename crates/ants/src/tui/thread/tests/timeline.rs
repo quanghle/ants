@@ -171,6 +171,7 @@ fn step(
     secs: i64,
 ) -> ants_proto::StatusEvent {
     let update = ants_proto::StatusUpdate::Step {
+        phase: None,
         run: "0198c4ab-0000-7000-8000-000000000000".parse().unwrap(),
         call,
         label: Some(format!("review  part\n{call}")),

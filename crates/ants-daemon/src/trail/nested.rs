@@ -393,6 +393,7 @@ mod tests {
         let spent = TrailSpent { steps: 2, turns: 5, running: 0 };
         let mut grant = StepGrant { call: 1, thread: thread.clone(), steps: 3, turns: 4, spent };
         let waiting = PendingCall {
+            phase: None,
             call: 1,
             function: ants_proto::TrailFunction::Agent,
             args: serde_json::Value::Null,

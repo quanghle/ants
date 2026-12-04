@@ -39,7 +39,7 @@ impl Steps {
 
     /// Take a status update: a step update starts the step of its thread, or moves it to its stage.
     pub fn status(&mut self, event: &StatusEvent) {
-        let StatusUpdate::Step { run, call, label, to, step_thread, stage } = &event.update else { return };
+        let StatusUpdate::Step { run, call, label, to, step_thread, stage, .. } = &event.update else { return };
         let steps = self.on(&event.thread_id, event.at);
         if let Some(step) = steps.iter_mut().find(|s| s.thread == *step_thread) {
             step.stage = *stage;
@@ -163,6 +163,7 @@ mod tests {
 
     fn step(thread: &ThreadId, step_thread: &ThreadId, call: u32, stage: StepStage, secs: i64) -> StatusEvent {
         let update = StatusUpdate::Step {
+            phase: None,
             run: "0198c4ab-0000-7000-8000-000000000000".parse().unwrap(),
             call,
             label: (stage == StepStage::Started).then(|| format!("review {call}")),
@@ -246,6 +247,7 @@ mod tests {
         let (own, unindexed, elsewhere) = (ThreadId::generate(), ThreadId::generate(), ThreadId::generate());
         let put = async |key: String, call: u32, run_thread: &ThreadId| {
             let marker = TrailStepThread {
+                phase: None,
                 run: run.clone(),
                 call,
                 to: user("dev-b"),

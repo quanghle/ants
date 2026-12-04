@@ -54,6 +54,12 @@ pub const MAX_TRAIL_ARGS: usize = 64 * 1024;
 pub const MAX_TRAIL_DESCRIPTION: usize = 1000;
 /// Most characters of a step's label ([`TrailStep::label`]), an ellipsis marking a cut aside.
 pub const MAX_STEP_LABEL: usize = 200;
+/// The phase a step was made in ([`TrailStepThread::phase`]), as `phase`, reported by a script or listed in its meta, names
+/// it: one line of at most [`MAX_STEP_LABEL`] characters, none when nothing is left of it.
+pub fn step_phase(phase: &str) -> Option<String> {
+    Some(crate::one_line(phase, MAX_STEP_LABEL)).filter(|phase| !phase.is_empty())
+}
+
 /// Most phases a saved trail names.
 pub const MAX_TRAIL_PHASES: usize = 32;
 /// Most waypoints a saved trail names.

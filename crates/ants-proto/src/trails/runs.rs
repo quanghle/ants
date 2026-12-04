@@ -219,6 +219,9 @@ pub struct TrailLeg {
     /// The waypoint the leg entered the trail at; none for a trail without waypoints, entered at its start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
+    /// The phases the script's meta lists, at most [`crate::MAX_TRAIL_PHASES`], each as [`crate::step_phase`] names it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<String>,
     pub script: String,
     /// The leg's input, JSON of at most [`MAX_TRAIL_ARGS`] bytes: the run's arguments on its first leg, the state of
     /// the goto() that led to it on the others.
@@ -453,6 +456,9 @@ pub struct PendingCall {
     /// human, the recipient's answer after the human's answering it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asked: bool,
+    /// The phase its script reported last before it made the call ([`crate::step_phase`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
 }
 
 impl PendingCall {
@@ -468,6 +474,9 @@ pub struct QueuedCall {
     pub call: u32,
     pub function: TrailFunction,
     pub args: Value,
+    /// The phase its script reported last before it made the call ([`crate::step_phase`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
 }
 
 /// An answered call in [`TRAIL_RUNS_BUCKET`], under [`trail_call_key`], put by the conductor's daemon before it acks
@@ -514,6 +523,9 @@ pub struct TrailStepThread {
     /// `label`, `trail NAME` for a trail() step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The phase its script reported last before it made the call ([`crate::step_phase`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
 }
 
 /// The limit a failed run broke ([`RunState::Failed`]): those of [`TrailLimits`], and the memory of its script.

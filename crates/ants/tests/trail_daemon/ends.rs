@@ -254,6 +254,52 @@ raise ValueError("bad\x1b[2J\nstate: done")
 }
 
 #[tokio::test]
+async fn a_run_tells_its_phase_and_its_steps_the_one_they_were_made_in() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
+    let thread = ThreadId::generate();
+    let mut status = lead.client.subscribe(subject::status(&ant("lead"), &thread)).await.unwrap();
+    let script = r#"
+async def part(title):
+    phase(title)
+    return await agent(f"in {title}", ant="dev")
+
+await parallel(part("one"), part("two"))
+"#;
+    let limits = TrailLimits { concurrency: 1, ..TrailLimits::default() };
+    let run = lead.start_on(script, limits, thread.clone()).await;
+    let step = lead.step().await;
+
+    let phase = loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), status.next()).await.expect("a status").unwrap();
+        if let StatusUpdate::Phase { run: of, phase } =
+            serde_json::from_slice::<StatusEvent>(&event.payload).unwrap().update
+        {
+            assert_eq!(of, run);
+            break phase;
+        }
+    };
+    assert_eq!(phase, "two", "the phase the script is in since");
+    let StatusUpdate::Step { phase, .. } = step_status(&mut status).await.0.update else { unreachable!() };
+    assert_eq!(phase.as_deref(), Some("one"));
+    assert_eq!(lead.header(&run).await.route[0].phases, ["one"], "the phases of its meta");
+    let (session, _) = lead.session(&run).await;
+    assert_eq!(session.pending[0].phase.as_deref(), Some("one"));
+    assert_eq!(session.queued[0].phase.as_deref(), Some("two"));
+
+    assert!(lead.reply(&step, "ok").await);
+    let second = lead.step().await;
+    assert_eq!(step_status(&mut status).await.1, StepStage::Answered);
+    let StatusUpdate::Step { phase, .. } = step_status(&mut status).await.0.update else { unreachable!() };
+    assert_eq!(phase.as_deref(), Some("two"), "a step keeps its phase while it waits for room");
+    let runs = lead.js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    let marker = runs.get(ants_proto::trail_thread_step_key(&ant("lead"), &thread, &second.thread_id)).await.unwrap();
+    let marker: ants_proto::TrailStepThread = serde_json::from_slice(&marker.expect("a marker")).unwrap();
+    assert_eq!(marker.phase.as_deref(), Some("two"));
+}
+
+#[tokio::test]
 async fn a_run_reports_on_its_thread_and_tells_its_owner_the_result() {
     let Some(server) = NatsServer::start() else { return };
     init(&server).await;

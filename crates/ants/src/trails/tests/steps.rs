@@ -17,6 +17,7 @@ fn journal(call: u32, label: &str, answer: CallAnswer) -> JournalEntry {
 
 fn waited(call: u32, thread: &ThreadId) -> PendingCall {
     PendingCall {
+        phase: None,
         call,
         function: TrailFunction::Agent,
         args: json!({"prompt": "review", "label": "review"}),
@@ -39,8 +40,14 @@ fn a_step_is_started_or_asked_until_answered_failed_or_dropped_as_the_records_te
     let marked: Vec<runs::Marked> = [(0, 0), (1, 1), (2, 2), (2, 3), (3, 4)]
         .into_iter()
         .map(|(call, at)| {
-            let marker =
-                TrailStepThread { run: run.clone(), call, to: p("dev-b"), run_thread: run_thread.clone(), label: None };
+            let marker = TrailStepThread {
+                phase: None,
+                run: run.clone(),
+                call,
+                to: p("dev-b"),
+                run_thread: run_thread.clone(),
+                label: None,
+            };
             (threads[at].clone(), marker, now + TimeDelta::seconds(i64::try_from(at).unwrap()))
         })
         .collect();
@@ -77,6 +84,7 @@ fn a_step_keeps_the_label_its_marker_carries_once_its_run_ended() {
     let (child, asked, older) = (ThreadId::generate(), ThreadId::generate(), ThreadId::generate());
     let now = Utc::now();
     let mark = |call: u32, to: &str, label: Option<&str>| TrailStepThread {
+        phase: None,
         run: run.clone(),
         call,
         to: p(to),
@@ -131,6 +139,7 @@ async fn humans_read_the_steps_a_conductor_recorded_on_the_thread_of_its_runs() 
     let (answered, waiting, left) = (ThreadId::generate(), ThreadId::generate(), ThreadId::generate());
     let other = ThreadId::generate();
     let mark = |run: &TrailRun, call: u32, to: &str| TrailStepThread {
+        phase: None,
         run: run.run.clone(),
         call,
         to: p(to),

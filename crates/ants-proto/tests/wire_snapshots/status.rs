@@ -58,11 +58,13 @@ fn status() {
                 run: run(),
                 call: 3,
                 label: Some("review".to_owned()),
+                phase: Some("check".to_owned()),
                 to: user("dev-a"),
                 step_thread: other_thread(),
                 stage: StepStage::Answered,
             },
         ),
+        ("phase", StatusUpdate::Phase { run: run(), phase: "check".to_owned() }),
         (
             "leg",
             StatusUpdate::Leg {

@@ -24,6 +24,7 @@ fn done(result: Done) -> Outcome {
 /// The leg starting a run of `trail` with `script`.
 fn first_leg(trail: &TrailName, script: &str) -> TrailLeg {
     TrailLeg {
+        phases: Vec::new(),
         trail: Some(trail.clone()),
         local: false,
         at: None,

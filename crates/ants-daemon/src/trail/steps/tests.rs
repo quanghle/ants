@@ -175,6 +175,7 @@ fn only_the_recipients_reply_on_the_steps_thread_answers_a_call() {
         bounds: None,
     });
     let call = PendingCall {
+        phase: None,
         call: 1,
         function: TrailFunction::Agent,
         args: json!(["dev-a", "build it"]),
@@ -211,6 +212,7 @@ fn a_self_step_is_told_from_its_reply() {
         bounds: None,
     });
     let call = PendingCall {
+        phase: None,
         call: 2,
         function: TrailFunction::Agent,
         args: json!(null),

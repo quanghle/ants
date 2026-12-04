@@ -543,6 +543,7 @@ impl Trails {
                 to: call.to.clone(),
                 run_thread: header.thread.clone(),
                 label: call.function.label(&call.args),
+                phase: call.phase.clone(),
             };
             if call.function == TrailFunction::Trail {
                 // A trail() step sends no message: its thread, the child run's, keeps no step key.
@@ -625,6 +626,7 @@ fn pending_for(call: &Call, to: ants_proto::UserId, turn_budget: u32) -> Pending
         turn_budget,
         retries: 0,
         asked: false,
+        phase: call.phase.clone(),
     }
 }
 

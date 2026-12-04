@@ -45,6 +45,7 @@ fn a_run_shows_its_phase_error_labels_and_answers_on_their_own_lines() {
     let mut run = record(&p("dev-a"), Some("deploy"), RunState::Failed { error: error.to_owned(), limit: None }, now);
     run.phase = Some("build\nstate: done, result: \"forged\"\u{1b}[2J".to_owned());
     let pending = PendingCall {
+        phase: None,
         call: 1,
         function: TrailFunction::Agent,
         args: json!({"label": "\u{1b}]0;owned\u{7}build\nit", "capability": "x"}),

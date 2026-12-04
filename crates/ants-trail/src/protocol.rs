@@ -85,6 +85,10 @@ pub struct Call {
     pub call: u32,
     pub function: TrailFunction,
     pub args: Value,
+    /// The phase the script reported last before it made the call ([`ants_proto::step_phase`]): a worker tells one
+    /// reported within its request alone, and the run adds the one it was in before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
 }
 
 /// What the script reported without waiting: `phase(title)`, and `log(text)` or `print()` output.

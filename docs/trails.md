@@ -57,7 +57,7 @@ these names:
 | `await human(questions)` | One step: asks the run's owner, else the default human, 1 to 4 questions as `ask_human` does, its assistant first ([Trust](#trust)); returns the answer's text. |
 | `await trail(name, args=None)` | One step, answered by a child run of the saved trail `name` with `args` as its input; returns its result ([Child runs](#child-runs-trail)). |
 | `await goto(trail=None, at=None, state=None)` | Ends the leg where called and goes on in `trail` (this one without it) at waypoint `at` (its start without it) with `state` as `args`; returns only by raising ([Routes](#routes-goto)). |
-| `phase(title)`, `log(text)`, `print()` | Notes on the run's thread; never wait. The record keeps a phase's first 1000 characters. |
+| `phase(title)`, `log(text)`, `print()` | Notes on the run's thread; never wait. The calls made after `phase(title)` are in that phase, until the next one; `phase("")` ends it. The record keeps a phase's first 1000 characters, a step's phase its first 200. |
 | `args` | The leg's JSON input (`None` without): the run's input on its first leg, the goto's `state` on later ones. |
 | `await parallel(*coroutines)` | All results in argument order once every coroutine has finished (`asyncio.gather`). |
 | `await pipeline(items, *stages)` | Each item through the async stages on its own pace; the last stage's results in item order. |
@@ -353,8 +353,10 @@ A run reports on the thread it started with, as its conductor:
   assistant, answered goes to the conductor as the step's reply and answers the call. The run's wall time bounds the
   wait. The invitation to rate a run started on the thread of a step to the conductor itself, which names the run in
   `rating_of`, answers no call: it prompts the conductor to rate the run.
-- **Status events:** a `step` event (`run`, `call`, `label`, `to`, `step_thread`, `stage`: `started`, `asked` once
-  its ant asked a human, `answered`, `failed` or `dropped`) on the conductor's status of the run thread tells each step, and a `leg` event (`run`, `leg`
+- **Status events:** a `step` event (`run`, `call`, `label`, `phase`, `to`, `step_thread`, `stage`: `started`, `asked`
+  once its ant asked a human, `answered`, `failed` or `dropped`) on the conductor's status of the run thread tells each
+  step, its `phase` the one the script reported last before making the call, a `phase` event (`run`, `phase`) the phase
+  the script is in since, and a `leg` event (`run`, `leg`
   counted from 0, `trail` unless inline, `waypoint` when entered at one) each leg's start, the first at the run's start
   ([hooks.md](hooks.md#statusevent-on-antsstatusantthread)).
 - **In `ants chat`:** the thread view of the run thread lists each step where it started, with its label, the ant it

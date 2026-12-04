@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::time::Instant;
 
-use ants_proto::{CallAnswer, MAX_STEP_LABEL, RunLimit, TrailFunction, one_line};
+use ants_proto::{CallAnswer, MAX_STEP_LABEL, RunLimit, TrailFunction, one_line, step_phase};
 use monty::{FunctionCall, OsCall, RunProgress};
 use monty_types::{
     DateTimeSource, ExcType, ExtFunctionResult, MontyException, MontyObject, NameLookupResult, OsFunctionCall,
@@ -318,6 +318,8 @@ struct Session {
     /// Bytes the calls of the current resume cost, against [`CALL_BYTES`].
     called: usize,
     events: Vec<Event>,
+    /// The phase reported last in the request, the calls made next being in it: empty once it has no text.
+    phase: Option<String>,
     notes: Notes,
     /// When the current resume started, the compute limit applying to it.
     resumed: Instant,
@@ -373,6 +375,7 @@ impl Session {
             calls: Vec::new(),
             called: 0,
             events: Vec::new(),
+            phase: None,
             notes: Notes::default(),
             resumed: Instant::now(),
             limit: None,
@@ -466,6 +469,9 @@ impl Session {
                     return call.resume(ExtFunctionResult::Error(e), self.writer());
                 }
                 self.flush(false);
+                if phase {
+                    self.phase = Some(step_phase(&text).unwrap_or_default());
+                }
                 self.events.push(if phase { Event::Phase(text) } else { Event::Log(text) });
                 return call.resume(MontyObject::none(), self.writer());
             }
@@ -495,7 +501,8 @@ impl Session {
                         Err(error) => ExtFunctionResult::Error(MontyException::new(ExcType::RuntimeError, Some(error))),
                         Ok(()) => {
                             self.steps += u32::from(function.is_step());
-                            self.calls.push(Call { call: call.call_id, function, args });
+                            let phase = self.phase.clone();
+                            self.calls.push(Call { call: call.call_id, function, args, phase });
                             return call.resume_pending(self.writer());
                         }
                     }

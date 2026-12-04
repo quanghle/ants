@@ -298,5 +298,12 @@ pub(super) enum Unrestored {
 /// The calls `engine` holds back for room, as its session's record lists them.
 pub(super) fn queued(engine: &Run) -> Vec<QueuedCall> {
     let queued = engine.queued().iter();
-    queued.map(|call| QueuedCall { call: call.call, function: call.function, args: call.args.clone() }).collect()
+    queued
+        .map(|call| QueuedCall {
+            call: call.call,
+            function: call.function,
+            args: call.args.clone(),
+            phase: call.phase.clone(),
+        })
+        .collect()
 }

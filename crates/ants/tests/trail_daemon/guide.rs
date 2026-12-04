@@ -26,7 +26,7 @@ impl Conductor {
         let pending = self.session(&marks.run).await.0.pending;
         let call = pending.into_iter().find(|call| call.call == marks.call).expect("the step's call is pending");
         assert!(matches!(call.function, TrailFunction::Agent | TrailFunction::Human), "a step of {:?}", call.function);
-        Call { call: call.call, function: call.function, args: call.args }
+        Call { phase: None, call: call.call, function: call.function, args: call.args }
     }
 
     /// The step's answer from the fake host: its recipient's reply, or the human's.

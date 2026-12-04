@@ -20,6 +20,7 @@ fn a_child_run_shows_the_call_it_answers_and_a_trail_call_its_child() {
     let mut child = record(&p("dev-a"), Some("review"), RunState::Running, now);
     child.parent = Some(TrailParent { run: parent.run.clone(), call: 1, origin_thread: parent.thread.clone() });
     let call = PendingCall {
+        phase: None,
         call: 1,
         function: TrailFunction::Trail,
         args: json!({"name": "review", "args": {"pr": 7}}),
@@ -59,6 +60,7 @@ fn a_step_whose_ant_asked_a_human_shows_waiting_on_the_human() {
     let run = record(&p("lead"), Some("release"), RunState::Waiting, now);
     let thread = ThreadId::generate();
     let call = PendingCall {
+        phase: None,
         call: 1,
         function: TrailFunction::Agent,
         args: json!({"prompt": "deploy?", "ant": "dev-a"}),
@@ -113,6 +115,7 @@ fn a_run_shows_the_legs_of_its_route_and_the_gotos_it_made() {
     let now = Utc::now();
     let mut run = record(&p("dev-a"), Some("triage"), RunState::Running, now);
     let next = TrailLeg {
+        phases: Vec::new(),
         trail: Some("release".parse().unwrap()),
         local: false,
         at: Some("review".to_owned()),
@@ -200,6 +203,7 @@ async fn humans_list_and_show_the_runs_conductors_keep() {
     let session = TrailSession {
         session: "opaque".to_owned(),
         pending: vec![PendingCall {
+            phase: None,
             call: 2,
             function: TrailFunction::Human,
             args: json!({"questions": "Ship it?"}),
@@ -212,7 +216,12 @@ async fn humans_list_and_show_the_runs_conductors_keep() {
             retries: 0,
             asked: false,
         }],
-        queued: vec![QueuedCall { call: 3, function: TrailFunction::Agent, args: json!({"prompt": "announce"}) }],
+        queued: vec![QueuedCall {
+            phase: None,
+            call: 3,
+            function: TrailFunction::Agent,
+            args: json!({"prompt": "announce"}),
+        }],
         anew: Vec::new(),
     };
     put(&a_js, &trail_session_key(&dev_a, &waiting.run), &session).await;

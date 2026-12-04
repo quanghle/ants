@@ -122,6 +122,7 @@ fn stopping_lists_the_steps_left_with_other_ants_and_how_to_withdraw_them() {
 
 fn pending(call: u32, to: &str, function: TrailFunction) -> PendingCall {
     PendingCall {
+        phase: None,
         call,
         function,
         args: json!({"prompt": format!("step {call}")}),
@@ -142,7 +143,8 @@ fn a_follower_prints_each_change_of_a_run_once() {
     let mut header = record(&p("lead"), Some("deploy"), RunState::Running, Utc::now());
     assert_eq!(follower.header(&header), ["phase: build"]);
     assert!(follower.header(&header).is_empty());
-    let queued = QueuedCall { call: 1, function: TrailFunction::Agent, args: json!({"prompt": "test it"}) };
+    let queued =
+        QueuedCall { phase: None, call: 1, function: TrailFunction::Agent, args: json!({"prompt": "test it"}) };
     let pending0 = pending(0, "dev-a", TrailFunction::Agent);
     let mut session =
         TrailSession { session: String::new(), pending: vec![pending0], queued: vec![queued], anew: Vec::new() };
