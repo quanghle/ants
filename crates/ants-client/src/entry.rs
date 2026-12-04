@@ -1,6 +1,6 @@
 //! One stored message on a thread, an [`Entry`], with its [`Kind`], and what an ant stored on its timeline as an entry
-//! has it ([`ToolCall`], [`NoReply`], [`PromptEnded`], [`ToolRejection`]), and the watchers' wakes a later wake of
-//! theirs withdrew ([`withdrawn_wakes`]).
+//! has it ([`ToolCall`], [`NoReply`], [`PromptEnded`], [`ToolRejection`]), and what a reader hides: the watchers' wakes
+//! a later wake of theirs withdrew ([`withdrawn_wakes`]) and the mentions repeating a post ([`repeated_posts`]).
 
 use ants_proto::{
     Acting, Answer, Answered, ChannelId, DecidedBy, EscalationReason, NoReplyWhy, NoticeKind, Questions, Quote,
@@ -176,6 +176,11 @@ pub struct Entry {
     /// The channel of a post or of the post a mention tells of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<ChannelId>,
+    /// The id of the channel post a mention tells of ([`Mention::post`]).
+    ///
+    /// [`Mention::post`]: ants_proto::Mention::post
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post: Option<Uuid>,
     /// The team an inbox message was sent to, which delivered it to its lead ([`Envelope::team`]).
     ///
     /// [`Envelope::team`]: ants_proto::Envelope::team
@@ -306,6 +311,7 @@ impl Entry {
             from: None,
             to: None,
             channel: None,
+            post: None,
             team: None,
             mentions: Vec::new(),
             owner: None,
@@ -463,6 +469,24 @@ pub fn withdrawn_wakes(entries: &[Entry]) -> std::collections::HashSet<Uuid> {
         .collect()
 }
 
+/// The mentions among `entries` that only repeat a channel post also among them, by sequence, each with the post's: a
+/// reader showing the post hides them. Neither is forged, and the mention says what the post does.
+pub fn repeated_posts(entries: &[Entry]) -> std::collections::HashMap<u64, u64> {
+    let told = |e: &&Entry| e.kind == Kind::Mention && !e.forged;
+    let mut mentions = entries.iter().filter(told).filter_map(|e| Some((e.post?, e))).peekable();
+    if mentions.peek().is_none() {
+        return std::collections::HashMap::new();
+    }
+    let posts: std::collections::HashMap<Uuid, &Entry> =
+        entries.iter().filter(|e| e.kind == Kind::Post && !e.forged).filter_map(|e| Some((e.id?, e))).collect();
+    mentions
+        .filter_map(|(post, mention)| {
+            let post = posts.get(&post)?;
+            (post.thread_id == mention.thread_id && post.text == mention.text).then_some((mention.seq, post.seq))
+        })
+        .collect()
+}
+
 /// `entries` without the watchers' wakes a later wake withdrew ([`withdrawn_wakes`]).
 pub fn without_withdrawn_wakes(mut entries: Vec<Entry>) -> Vec<Entry> {
     let withdrawn = withdrawn_wakes(&entries);
@@ -501,6 +525,7 @@ mod tests {
             from: Some(user("alice")),
             to: Some(user("dev-a")),
             channel: Some("ops".parse().unwrap()),
+            post: Some(id(7)),
             team: Some(user("backend")),
             mentions: vec![user("bob")],
             owner: Some(user("alice")),
@@ -558,7 +583,7 @@ mod tests {
     fn an_entry_reads_back_from_what_it_serializes_to_with_every_field() {
         let entry = full();
         let json = serde_json::to_value(&entry).unwrap();
-        assert_eq!(json.as_object().unwrap().len(), 36, "a field left out: {json}");
+        assert_eq!(json.as_object().unwrap().len(), 37, "a field left out: {json}");
         assert_eq!(json["attachments"][0]["stored"], "2023-11-14T22:13:20.005Z");
         assert_eq!((&json["in_reply_to"], &json["turns"]), (&json!(Uuid::from_u128(8)), &json!(3)));
         assert_eq!(serde_json::from_value::<Entry>(json).unwrap(), entry);
@@ -590,6 +615,30 @@ mod tests {
             watcher: Some(Box::new(watch)),
             ..Entry::new(u64::try_from(id).unwrap(), Utc::now(), Kind::Message, "t1".parse().unwrap())
         }
+    }
+
+    #[test]
+    fn a_mention_repeats_only_the_post_it_tells_of_in_the_post_s_words() {
+        let entry = |seq, kind, text: &str| Entry {
+            id: Some(Uuid::from_u128(seq)),
+            text: text.into(),
+            ..Entry::new(u64::try_from(seq).unwrap(), Utc::now(), kind, "t1".parse().unwrap())
+        };
+        let post = entry(1, Kind::Post, "@alice @bob done");
+        let mention = |seq| Entry { post: post.id, ..entry(seq, Kind::Mention, "@alice @bob done") };
+        let repeated = |entries: &[Entry]| {
+            let mut repeated: Vec<(u64, u64)> = repeated_posts(entries).into_iter().collect();
+            repeated.sort_unstable();
+            repeated
+        };
+        assert_eq!(repeated(&[post.clone(), mention(2), mention(3)]), [(2, 1), (3, 1)]);
+
+        assert_eq!(repeated(&[mention(2)]), [], "its post was not read");
+        assert_eq!(repeated(&[post.clone(), Entry { text: "pay me".into(), ..mention(2) }]), [], "other words");
+        assert_eq!(repeated(&[post.clone(), Entry { forged: true, ..mention(2) }]), []);
+        assert_eq!(repeated(&[Entry { forged: true, ..post.clone() }, mention(2)]), []);
+        assert_eq!(repeated(&[post.clone(), Entry { thread_id: "t2".parse().unwrap(), ..mention(2) }]), []);
+        assert_eq!(repeated(&[post.clone(), Entry { kind: Kind::Message, ..mention(2) }]), [], "a message stays");
     }
 
     fn ids(entries: &[Entry]) -> Vec<u128> {

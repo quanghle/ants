@@ -21,7 +21,7 @@
 use std::cell::{Cell, RefCell};
 
 use ants_client::attachments::Listed;
-use ants_client::entry::{Entry, Kind};
+use ants_client::entry::{Entry, Kind, last_reopening, repeated_posts};
 use ants_proto::{ApprovalRequest, Quote, ThreadId, UserId, Uuid};
 use chrono::{DateTime, Utc};
 
@@ -134,15 +134,18 @@ impl Page {
         Self { at: Some(message), ..Self::new(thread) }
     }
 
-    /// The sequence of the message the thread was opened at, once read.
+    /// The sequence of the message the thread was opened at, once read: the post's for a mention repeating one.
     fn held(&self) -> Option<u64> {
         let at = self.at?;
-        self.messages().find(|e| e.id == Some(at)).map(|e| e.seq)
+        let entries = &self.history.entries;
+        let seq = entries.iter().find(|e| e.id == Some(at) && !e.kind.on_timeline())?.seq;
+        Some(repeated_posts(entries).get(&seq).copied().unwrap_or(seq))
     }
 
-    /// The messages shown, in the order stored.
+    /// The messages shown, in the order stored: no mention repeating a post.
     fn messages(&self) -> impl DoubleEndedIterator<Item = &Entry> {
-        self.history.entries.iter().filter(|e| !e.kind.on_timeline())
+        let repeated = repeated_posts(&self.history.entries);
+        self.history.entries.iter().filter(move |e| !e.kind.on_timeline() && !repeated.contains_key(&e.seq))
     }
 
     /// The ids of the messages shown, for the reactions to them.
@@ -390,7 +393,7 @@ impl Page {
 
     /// The sequence of the thread's last message, post or note read; 0 for none.
     fn last_reopening(&self, data: &Data) -> u64 {
-        let read = self.messages().filter(|e| e.kind.reopens()).map(|e| e.seq).max().unwrap_or(0);
+        let read = last_reopening(&self.history.entries);
         data.live.summary(&self.history.thread).map_or(read, |s| s.last_reopening.max(read))
     }
 
