@@ -723,7 +723,26 @@ impl Hub {
             Some(ReviewVerdict::Changes) => ", asking for changes",
             None => "",
         };
-        Ok(format!("Task {task} is closed as {}{verdict}; its attempt has ended.", resolution.as_str()))
+        let mut text = format!("Task {task} is closed as {}{verdict}; its attempt has ended.", resolution.as_str());
+        if resolution == Resolution::Done
+            && let Some(suggestion) = self.unsaved_trail(thread, &task).await
+        {
+            let _ = write!(text, "\n{suggestion}");
+        }
+        Ok(text)
+    }
+
+    /// The suggestion to save the script that was the trail of `task`, just closed as done ([`Hub::suggest_saving`]);
+    /// none when the task, its runs or the saved trails cannot be read, as the task is closed all the same.
+    async fn unsaved_trail(&self, thread: &ThreadId, task: &TaskId) -> Option<String> {
+        let suggested = match read_task(self.tasks.get()?, task).await {
+            Ok(history) => self.suggest_saving(thread, &history.task).await,
+            Err(e) => Err(e),
+        };
+        suggested.unwrap_or_else(|e| {
+            tracing::warn!(%task, %thread, error = e, "finding whether the trail of a closed task is saved");
+            None
+        })
     }
 
     /// `task_release`: to `to`, else where [`Rights::release_target`] sends it, read from the task, its board and
