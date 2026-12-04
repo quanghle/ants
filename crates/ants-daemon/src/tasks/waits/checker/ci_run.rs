@@ -1,4 +1,4 @@
-//! The wait on a CI run (requirement ants-r0ilb.13): the saved trail `ci-run` (contrib/skills/ants-pr-watch) run as a
+//! The wait on a CI run (requirement ants-r0ilb.43): the saved trail `ci-run` (contrib/skills/ants-pr-watch) run as a
 //! watcher runs it, given the wait's reference, its reads in the ant's workdir under the ant's allow rules (unasked on
 //! a harness running its tools so, but for a task of untrusted origin), every [`CI_EVERY`](super::CI_EVERY), then
 //! every [`CI_SLOWER`](super::CI_SLOWER) once [`CI_UNCHANGED`](super::CI_UNCHANGED) checks found the run running. The
