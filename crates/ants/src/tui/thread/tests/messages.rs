@@ -183,3 +183,41 @@ fn an_image_encoded_draws_under_its_line_and_the_others_keep_theirs() {
     let y = u16::try_from(line).unwrap() + 1;
     assert_eq!(drawn, [(4, y), (5, y), (6, y), (7, y), (4, y + 1), (5, y + 1), (6, y + 1), (7, y + 1)]);
 }
+
+#[test]
+fn a_post_shows_once_however_many_humans_it_mentions() {
+    let thread = ThreadId::generate();
+    let m = model();
+    let post = ants_proto::ChannelPost {
+        thread_id: thread.clone(),
+        ..ants_proto::ChannelPost::new("ops".parse().unwrap(), "dev-a".parse().unwrap(), "@alice @bob deployed")
+    };
+    let notice = |seq: i64, human: &str| {
+        let notice = post.mention_notice(&human.parse().unwrap());
+        let subject = ants_proto::subject::inbox(&notice.to, &notice.from);
+        let payload = serde_json::to_vec(&notice).unwrap();
+        let mut parser = crate::threads::thread::Parser::default();
+        parser.entry(seq.cast_unsigned(), at(seq), &subject, &payload).unwrap()
+    };
+    let posted = crate::tui::test_support::post(1, &post);
+    let (alice, bob) = (notice(2, "alice"), notice(3, "bob"));
+    let opened_at = alice.id.unwrap();
+    let mut page = Page::new(thread.clone());
+    page.history.loaded(&thread, Ok(vec![posted.clone(), alice.clone(), bob])).unwrap();
+    let shown = screen(&page, &m, 100, at(4));
+    assert_eq!(shown.matches("@alice @bob deployed").count(), 1, "{shown}");
+    assert!(shown.contains("dev-a → #ops") && !shown.contains("mention  "), "{shown}");
+    assert_eq!(page.selected_id(), posted.id, "the keys act on the post, not on a notice out of sight");
+    assert_eq!(page.last_reopening(&m.data), 3, "a thread marked done before the notices is open again, as before");
+
+    // Opened at a notice, as from a search, the post is selected.
+    let mut page = Page::at(thread.clone(), opened_at);
+    page.history.loaded(&thread, Ok(vec![posted, alice.clone()])).unwrap();
+    assert_eq!(page.chosen().map(|e| e.seq), Some(1));
+
+    // With its post not read, the notice shows.
+    let mut page = Page::new(thread.clone());
+    page.history.loaded(&thread, Ok(vec![alice])).unwrap();
+    let shown = screen(&page, &m, 100, at(4));
+    assert!(shown.contains("dev-a → alice  mention") && shown.contains("@alice @bob deployed"), "{shown}");
+}

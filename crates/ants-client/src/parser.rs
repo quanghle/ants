@@ -118,12 +118,13 @@ impl Parser {
             (Kind::Message, None, e.text)
         };
         let notice = e.notice.filter(|_| kind == Kind::Message && !forged);
-        let channel = e.mention.map(|m| m.channel);
+        let (channel, post) = e.mention.map(|m| (m.channel, m.post)).unzip();
         Entry {
             id: Some(e.id),
             from: Some(e.from),
             to: Some(e.to),
             channel,
+            post,
             team: e.team,
             owner: e.owner,
             note,
