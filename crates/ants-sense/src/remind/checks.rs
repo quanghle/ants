@@ -34,10 +34,8 @@ pub struct CheckState {
     /// When it is next checked.
     pub next_due: DateTime<Utc>,
     /// Its checks in a row that saw no change, a failed one among them, which slow its checks.
-    #[serde(default)]
     pub unchanged_checks: u64,
     /// Its checks in a row that failed.
-    #[serde(default)]
     pub failed_checks: u64,
     /// Why the latest of them failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]

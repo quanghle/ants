@@ -33,10 +33,8 @@ pub struct TrailStep {
     /// a tip left answering it goes under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tip_key: Option<String>,
-    /// The step's grant: what the runs its recipient starts with `run_trail` while answering it may spend together;
-    /// none from a conductor that tells nothing of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bounds: Option<StepBounds>,
+    /// The step's grant: what the runs its recipient starts with `run_trail` while answering it may spend together.
+    pub bounds: StepBounds,
 }
 
 /// What the runs started with `run_trail` while answering a step may spend together ([`TrailStep::bounds`]): the
@@ -64,7 +62,6 @@ pub struct StepBounds {
 /// [`NoticeKind::RunSpent`] notice there as each such run ends or stops. The step's conductor charges the part it has
 /// not charged yet to the step's run and its ancestors ([`StepGrant::spent`]), so a message told twice charges once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct TrailSpent {
     pub steps: u32,
     pub turns: u32,
@@ -81,13 +78,10 @@ pub struct StepGrant {
     /// The step's thread: a step sent anew, on resuming its run, goes on a new thread with a new grant.
     pub thread: ThreadId,
     /// Steps granted.
-    #[serde(default)]
     pub steps: u32,
     /// Turns granted.
-    #[serde(default)]
     pub turns: u32,
     /// What the runs answering the step told they spent, all charged, and how many of them still run.
-    #[serde(default)]
     pub spent: TrailSpent,
 }
 
@@ -117,7 +111,6 @@ pub struct TrailAnswering {
     /// The step's call.
     pub call: u32,
     /// The runs started answering it, in order.
-    #[serde(default)]
     pub runs: Vec<RunId>,
 }
 
@@ -140,7 +133,7 @@ mod tests {
             trail: None,
             script: None,
             tip_key: None,
-            bounds: None,
+            bounds: StepBounds { steps: 5, turns: 20, until: Utc::now(), route: Vec::new() },
         };
         let sent = message.as_step(step.clone());
         let back: Envelope = serde_json::from_value(serde_json::to_value(&sent).unwrap()).unwrap();

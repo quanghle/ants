@@ -135,12 +135,6 @@ impl Present {
     }
 }
 
-/// What credentials need to read every human's presence ([`Online`]): a human's and an assistant's have it, an ant's
-/// not.
-pub fn online_right() -> String {
-    format!("$JS.API.CONSUMER.CREATE.{}", subject::kv_stream(PRESENCE_BUCKET))
-}
-
 /// The humans with a device following anything, followed through an ordered consumer from the last entry of every key
 /// of the bucket on: a presence is gone once deleted, or not renewed within [`PRESENCE_TTL`], as the bucket drops it, or
 /// once its key's last message is one a stream relayed ([`relayed::stored_relayed`]).

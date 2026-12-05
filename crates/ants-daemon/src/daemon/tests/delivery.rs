@@ -361,7 +361,7 @@ async fn the_reply_to_a_step_tells_what_the_runs_started_answering_it_spent() {
         trail: None,
         script: None,
         tip_key: None,
-        bounds: Some(bounds),
+        bounds,
     };
     let asked = Envelope::new(lead.clone(), bus.dev.clone(), "hold: build it")
         .with_owner(Some(ants_test_support::human()))

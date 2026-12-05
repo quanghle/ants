@@ -58,12 +58,10 @@ const TLDR_LINES: usize = 3;
 pub struct ChatState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<DateTime<Utc>>,
-    #[serde(default)]
     pub tools: Tools,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub channel_tabs: HashMap<ChannelId, super::channel::Tab>,
     /// Whether the nav and the thread's side panel show, as last chosen by key.
-    #[serde(default)]
     pub folds: super::fold::Folds,
 }
 

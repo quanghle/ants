@@ -62,7 +62,6 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
     /// The first call of the leg it is on: those before are of trails it left.
-    #[serde(default)]
     pub first_call: u32,
     /// The run whose trail() call it answers, if it is a child run, as its record names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -328,8 +327,7 @@ fn parse<T: serde::de::DeserializeOwned>(put: &Put) -> Option<T> {
 /// answered or failed as `journal` has its call's answer; dropped for a call sent anew on a thread recorded since;
 /// else started while the run waits on the call on that thread, as `pending`, the calls its session waits on, has it
 /// (not known: started), asked once its recipient asked a human ([`PendingCall::asked`]), and dropped otherwise, as
-/// for a run ended or stopped. Each is labelled as its marker is, or, for a marker recorded without a label, as its
-/// call's arguments in `journal` or `pending` tell.
+/// for a run ended or stopped. Each is labelled as its marker is.
 pub fn staged(
     conductor: &UserId,
     marked: Vec<Marked>,
@@ -350,19 +348,11 @@ pub fn staged(
             (None, Some(Some(call))) if call.thread == *thread => StepStage::Started,
             (None, Some(_)) => StepStage::Dropped,
         };
-        let args = answered.map(|e| (e.function, &e.args)).or_else(|| {
-            let call = pending?.iter().find(|c| c.call == marker.call)?;
-            Some((call.function, &call.args))
-        });
-        let label = marker.label.clone().or_else(|| {
-            let (function, args) = args?;
-            function.label(args)
-        });
         Step {
             run: marker.run.clone(),
             conductor: conductor.clone(),
             call: marker.call,
-            label,
+            label: marker.label.clone(),
             phase: marker.phase.clone(),
             to: marker.to.clone(),
             thread: thread.clone(),

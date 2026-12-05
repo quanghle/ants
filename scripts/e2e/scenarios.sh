@@ -1861,14 +1861,9 @@ G6() {
 
 # --- W. Work on boards ----------------------------------------------------------------------------------------------
 
-# board_up T: the teams of teams_up and board wT of team eng-T, owned by alice. Skips on a bus without the task board,
-# or where the ants' credentials were issued before it (the keeper never hears their task changes): reset the fixture.
+# board_up T: the teams of teams_up and board wT of team eng-T, owned by alice. Skips on a bus without the task board.
 board_up() {
     alice board list >/dev/null 2>&1 || skip "the bus keeps no task board: scripts/e2e.sh reset"
-    local out
-    out=$({ hub ants doctor --no-harness; leaf ants --creds "$auth/leaf-ant.creds" doctor --no-harness; } 2>&1) || true
-    ! grep -qE "task changes fail|refuses the ant's task changes" <<<"$out" \
-        || skip "the ants' task changes fail, their credentials older than the task board: scripts/e2e.sh reset"
     teams_up "$1"
     alice board create "w$1" --title "E2E board $1" --team "eng-$1" >/dev/null
 }

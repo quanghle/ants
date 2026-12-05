@@ -174,7 +174,7 @@ async fn a_revival_puts_off_the_expiry_of_the_reminders_paused() {
         let mut all = Vec::new();
         for write in &writes {
             let item = items.get(write.id()).await.unwrap().unwrap();
-            all.push(remind::Reminder::of(&item).unwrap().expires.unwrap());
+            all.push(remind::Reminder::of(&item).unwrap().expires);
         }
         all
     };

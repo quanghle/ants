@@ -465,9 +465,11 @@ fn reading_marks_read_on_every_device_by_compare_and_set() {
     server.0.borrow_mut().racing.extend(moving);
     let failed = block_on(client.mark_read(MarkRead { seqs: vec![200], ..MarkRead::default() })).unwrap_err();
     assert_eq!(failed, Error { what: "marking read".into(), kind: ErrorKind::Conflict });
-    // One that does not parse is started over from.
+    // One that does not parse is refused rather than overwritten.
     server.put("$KV.ants_read.alice", "not json");
-    assert_eq!(block_on(client.marker()).unwrap().marker, ReadMarker::default());
+    let malformed = block_on(client.marker()).unwrap_err();
+    assert_eq!(malformed.what, "reading the read marker");
+    assert!(matches!(malformed.kind, ErrorKind::Malformed(_)), "{malformed:?}");
 }
 
 #[test]

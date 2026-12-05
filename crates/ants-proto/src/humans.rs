@@ -15,14 +15,13 @@ use crate::{Error, HUMANS_BUCKET, Role, UserId, subject};
 pub struct HumanEntry {
     pub human: UserId,
     /// When the human was registered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registered_at: Option<DateTime<Utc>>,
+    pub registered_at: DateTime<Utc>,
 }
 
 impl HumanEntry {
     /// The entry of `human`, registered now.
     pub fn new(human: UserId) -> Self {
-        Self { human, registered_at: Some(Utc::now()) }
+        Self { human, registered_at: Utc::now() }
     }
 
     /// The KV key of the entry.
@@ -103,13 +102,13 @@ mod tests {
         let json = serde_json::to_string(&entry).unwrap();
         assert_eq!(serde_json::from_str::<HumanEntry>(&json).unwrap(), entry);
         let read = |json: &str| serde_json::from_str::<HumanEntry>(json).unwrap();
-        let bob = read(r#"{"human":"bob","team":"ops"}"#);
-        assert_eq!(bob.registered_at, None);
+        let bob = read(r#"{"human":"bob","registered_at":"2026-01-01T00:00:00Z","team":"ops"}"#);
         assert_eq!(bob.check_key("bob"), Ok(()));
         assert_eq!(bob.check_key("dev-a").unwrap_err().to_string(), "human entry of bob found at key dev-a");
         assert_eq!(subject::human_entry(&p("bob")), "$KV.ants_humans.bob");
 
-        let mut humans = Humans::from_entries([("alice", entry), ("dev-a", read(r#"{"human":"carol"}"#))]);
+        let carol = read(r#"{"human":"carol","registered_at":"2026-01-01T00:00:00Z"}"#);
+        let mut humans = Humans::from_entries([("alice", entry), ("dev-a", carol)]);
         assert!(!humans.contains(&p("human")), "no name is a human without an entry");
         assert!(humans.contains(&p("alice")));
         assert!(!humans.contains(&p("dev-a")) && !humans.contains(&p("carol")), "a mismatched entry is skipped");

@@ -137,7 +137,7 @@ pub struct Handoff {
     #[serde(flatten)]
     pub work: Work,
     /// Its episode memory.
-    pub episode: Option<ItemId>,
+    pub episode: ItemId,
     pub acknowledged: Option<Acknowledgement>,
     pub created: Stamp,
 }
@@ -200,7 +200,7 @@ struct Handed {
     decisions: Vec<String>,
     #[serde(default, with = "listed")]
     files: Vec<String>,
-    episode: Option<ItemId>,
+    episode: ItemId,
     acknowledged: Option<Acknowledgement>,
     writer: CallContext,
 }
@@ -229,9 +229,7 @@ impl Handoff {
         let at = self.created.at.to_rfc3339_opts(SecondsFormat::Secs, true);
         let mut out = format!("Handoff {} of thread {} ({at}):\n", self.id, self.thread);
         out.push_str(&self.work.text());
-        if let Some(episode) = &self.episode {
-            let _ = writeln!(out, "Episode memory: {episode}");
-        }
+        let _ = writeln!(out, "Episode memory: {}", self.episode);
         out
     }
 }
@@ -446,7 +444,7 @@ async fn handoff_call(sense: &Sense, call: &ToolCall) -> Result<Answer, Answer> 
         promises,
         decisions,
         files,
-        episode: Some(episode.clone()),
+        episode: episode.clone(),
         acknowledged: None,
         writer: context.clone(),
     };

@@ -128,21 +128,17 @@ pub struct Seen {
 }
 
 impl Seen {
-    /// The trail's result `{"output": str, "done": bool, "state": str, "act": [str], "commit": str|null}`; a trail saved
-    /// before it told its state is read from its output and `done`.
+    /// The trail's result `{"output": str, "done": bool, "state": str, "act": [str], "commit": str|null}`.
     pub fn read(result: &Value) -> Result<Self> {
         let Some(output) = result.get("output").and_then(Value::as_str) else {
             bail!("the trail returned no output");
         };
-        let done = result.get("done").and_then(Value::as_bool).unwrap_or_default();
         let state = match result.get("state").and_then(Value::as_str) {
             Some("open") => State::Open,
             Some("merged") => State::Merged,
             Some("closed") => State::Closed,
             Some(other) => bail!("the trail told the state {other:?}"),
-            None if !done => State::Open,
-            None if output.trim_end().ends_with(" is merged") => State::Merged,
-            None => State::Closed,
+            None => bail!("the trail returned no state"),
         };
         let act = result.get("act").and_then(Value::as_array).into_iter().flatten();
         let act = act.filter_map(Value::as_str).map(str::to_owned).collect();

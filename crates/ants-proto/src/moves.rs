@@ -37,7 +37,6 @@ pub fn moves_key(machine: &Machine) -> String {
 /// The moves a machine takes part in, in progress or ended lately, under [`moves_key`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Moves {
-    #[serde(default)]
     pub moves: Vec<MoveRecord>,
 }
 
@@ -286,7 +285,6 @@ pub struct MoveReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy: Option<String>,
     /// The bytes of its package; about, for a check.
-    #[serde(default)]
     pub size: u64,
     /// The public key of its new credentials, on the source that of those revoked.
     #[serde(default, skip_serializing_if = "Option::is_none")]

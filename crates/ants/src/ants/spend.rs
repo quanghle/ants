@@ -200,15 +200,6 @@ fn cost(cost: f64, cap: Option<f64>) -> String {
     }
 }
 
-/// What each ant spent on each of `threads` since a human's last message there, for the threads it spent anything on.
-pub async fn on_threads(
-    js: &jetstream::Context,
-    kv: &DirectKv,
-    threads: &HashSet<ThreadId>,
-) -> Result<HashMap<ThreadId, Vec<(UserId, Spent)>>> {
-    spent_on(js, kv, threads, false).await
-}
-
 /// What each ant spent on each of `threads` in all, whatever humans' messages there gave it fresh allowances, for the
 /// threads it spent anything on.
 pub async fn in_all_on(
@@ -216,21 +207,10 @@ pub async fn in_all_on(
     kv: &DirectKv,
     threads: &HashSet<ThreadId>,
 ) -> Result<HashMap<ThreadId, Vec<(UserId, Spent)>>> {
-    spent_on(js, kv, threads, true).await
-}
-
-/// What each ant spent on each of `threads`: in all, or since a human's last message there.
-async fn spent_on(
-    js: &jetstream::Context,
-    kv: &DirectKv,
-    threads: &HashSet<ThreadId>,
-    in_all: bool,
-) -> Result<HashMap<ThreadId, Vec<(UserId, Spent)>>> {
     let found = keys(js, "*.*.spend").await?.into_iter().filter_map(|key| parse_thread_spend_key(&key));
     let reads = futures::stream::iter(found.filter(|(_, thread)| threads.contains(thread)))
         .map(async |(ant, thread)| {
-            let spent = caps::thread_spent_and_total(kv, &ant, &thread).await?;
-            let spent = spent.map(|(since, total)| if in_all { total } else { since });
+            let spent = caps::thread_spent_and_total(kv, &ant, &thread).await?.map(|(_, total)| total);
             Ok::<_, anyhow::Error>((spent, ant, thread))
         })
         .buffer_unordered(CONCURRENT);
@@ -243,13 +223,6 @@ async fn spent_on(
     }
     spent.values_mut().for_each(|by| by.sort_by(|a, b| a.0.cmp(&b.0)));
     Ok(spent)
-}
-
-/// What each ant that spent anything that UTC day spent in it.
-pub async fn today(js: &jetstream::Context, kv: &DirectKv) -> Result<Vec<(UserId, Spent)>> {
-    let days = window(Utc::now().date_naive(), 1);
-    let reports = ants(js, kv, None, &days, &BTreeMap::new()).await?;
-    Ok(reports.into_iter().map(|r| (r.ant, r.total)).collect())
 }
 
 /// `rows` under `header`, columns padded to line up.

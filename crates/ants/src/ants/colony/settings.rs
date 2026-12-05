@@ -14,15 +14,12 @@ use crate::text::ago;
 /// How long `ants colony` waits for the settings before listing the colony without them.
 const READ_WAIT: Duration = Duration::from_secs(5);
 
-/// The settings of `js` as they stand, the defaults on a bus without them; an error saying why they cannot be read,
-/// as with credentials issued before the bucket.
+/// The settings of `js` as they stand, the defaults on a bus without them; an error when they cannot be read in time.
 pub async fn read(js: &jetstream::Context, domain: Option<&JsDomain>) -> Result<ColonySettings> {
     let kv = settings::open(js, domain).await?;
     match tokio::time::timeout(READ_WAIT, settings::read_or_default(&kv)).await {
         Ok(read) => read,
-        Err(_) => Err(anyhow!(
-            "no answer within {READ_WAIT:?}: credentials issued before the colony's settings cannot read them; renew them"
-        )),
+        Err(_) => Err(anyhow!("no answer within {READ_WAIT:?} reading the colony's settings")),
     }
 }
 

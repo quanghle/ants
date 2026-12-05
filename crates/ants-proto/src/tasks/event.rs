@@ -59,7 +59,6 @@ pub struct TaskDraft {
     pub body: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub acceptance: String,
-    #[serde(default)]
     pub kind: TaskKind,
     pub priority: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,7 +221,6 @@ pub enum TaskChange {
         ant: UserId,
         thread: ThreadId,
         machine: Machine,
-        #[serde(default)]
         trails: AttemptTrails,
     },
     /// The live attempt's daemon or session went: the attempt ends lost, the task is open again with its assignee

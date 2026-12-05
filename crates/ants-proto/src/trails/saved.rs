@@ -42,7 +42,6 @@ impl std::fmt::Display for Saver {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedTrail {
     pub name: TrailName,
-    #[serde(default)]
     pub description: String,
     /// The phases the script reports, in order, for showing a run's progress.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

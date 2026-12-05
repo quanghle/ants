@@ -23,9 +23,7 @@ use crate::{auth, channel};
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum AuthCommand {
-    /// Create the operator and accounts of the bus, and the server.conf that makes nats-server trust them. On account
-    /// keys made before the store account, add it and write server.conf again; the hub's streams then move into it
-    /// with `ants auth move-stores`.
+    /// Create the operator and accounts of the bus, and the server.conf that makes nats-server trust them.
     Init {
         /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
         #[arg(long, env = "ANTS_AUTH_DIR")]
@@ -226,25 +224,6 @@ pub(crate) enum AuthCommand {
         #[arg(long, env = "ANTS_AUTH_DIR")]
         dir: Option<PathBuf>,
     },
-    /// Move the streams, buckets and object stores of a stopped nats-server from the bus's account, which held
-    /// JetStream before the store account, into the store account, keeping every entry, sequence and consumer. Run
-    /// once per server (the hub, and each leaf node for its outbox) after `ants auth init` added the store account:
-    /// stop the server, give it the new server.conf, move, start it.
-    MoveStores {
-        /// The `store_dir` of the server's jetstream block.
-        #[arg(long, value_name = "DIR")]
-        store_dir: PathBuf,
-        /// The server.conf the server includes (default: the auth directory's).
-        #[arg(long, value_name = "FILE")]
-        server_conf: Option<PathBuf>,
-        /// Discard streams the store account already holds under the same names, created by a start on the new
-        /// server.conf before the move.
-        #[arg(long)]
-        replace: bool,
-        /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
-        #[arg(long, env = "ANTS_AUTH_DIR")]
-        dir: Option<PathBuf>,
-    },
     /// The humans with the admin role: list them, or drop the role of one.
     #[command(subcommand)]
     Admin(AdminCommand),
@@ -433,13 +412,6 @@ pub(crate) async fn run(conn: &Connection<'_>, command: AuthCommand) -> Result<(
             Ok(())
         }
         AuthCommand::Push { dir } => push_and_report(conn.nats, domain, &team_dir(dir)?, &mut Say::Print).await,
-        AuthCommand::MoveStores { store_dir, server_conf, replace, dir } => {
-            let server_conf = match server_conf {
-                Some(conf) => conf,
-                None => team_dir(dir)?.join(auth::SERVER_CONF),
-            };
-            move_stores(&store_dir, &server_conf, replace)
-        }
         AuthCommand::Backup { file, passphrase_file, dir } => {
             backup::run_backup(&team_dir(dir)?, &file, passphrase_file.as_deref())
         }
@@ -610,15 +582,6 @@ async fn check_name_free(dir: &Path, user: &UserId, kind: issued::Kind, conn: &C
 /// `ants auth init`.
 fn init(dir: Option<PathBuf>) -> Result<()> {
     let dir = team_dir(dir)?;
-    if auth::holds_team(&dir) && !auth::holds_store(&dir) {
-        auth::add_store(&dir)?;
-        println!(
-            "store account added to the account keys in {0}, which now holds JetStream in place of the bus's account; on              the hub, and on each leaf node for its outbox: stop the server, copy {0}/{1} over the one it includes,              run `ants auth move-stores --store-dir DIR` with the store_dir of its jetstream block, then start it.              Leaf nodes also need store uplink credentials: `ants auth leaf`, then `ants leaf config`",
-            dir.display(),
-            auth::SERVER_CONF
-        );
-        return Ok(());
-    }
     auth::init(&dir)?;
     println!(
         "account keys in {0}\ncopy {0}/{1} next to the hub's nats-server configuration and include \"{1}\" from it \
@@ -627,24 +590,6 @@ fn init(dir: Option<PathBuf>) -> Result<()> {
         dir.display(),
         auth::SERVER_CONF
     );
-    Ok(())
-}
-
-/// `ants auth move-stores`.
-fn move_stores(store_dir: &Path, server_conf: &Path, replace: bool) -> Result<()> {
-    let moved = auth::move_stores(store_dir, server_conf, replace)?;
-    if moved.streams.is_empty() {
-        println!("no streams of the bus's account in {}: nothing to move", store_dir.display());
-    } else {
-        println!("moved into the store account: {}", moved.streams.join(", "));
-    }
-    if !moved.replaced.is_empty() {
-        println!("discarded for them, as created before the move: {}", moved.replaced.join(", "));
-    }
-    if let Some(left) = moved.left {
-        println!("{} holds more than streams and stays: check it, then remove it", left.display());
-    }
-    println!("start the server again on {}", server_conf.display());
     Ok(())
 }
 

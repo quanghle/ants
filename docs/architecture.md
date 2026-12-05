@@ -163,8 +163,7 @@ colony` shows it, and a bus without it, or without the bucket, has each setting 
   one of the switches of the trail rule for task attempts; any switch saying `optional` exempts the attempt, the
   colony's weighed before the ant's (`colony::settings::exemption`, `TrailSwitches`). A daemon reads the record at
   each attempt's start, one direct get with no watch or consumer, so an idle daemon holds nothing for it
-  (`colony::settings::Reader`): within 3 s, else as last read, else at the defaults, which require trails, as with
-  credentials issued before the bucket. The rule is decided at the attempt's start (`tasks::dispatch::trail_rule`,
+  (`colony::settings::Reader`): within 3 s, else as last read, else at the defaults, which require trails. The rule is decided at the attempt's start (`tasks::dispatch::trail_rule`,
   after the task's kind and `no_trail`) and kept on the attempt ([Tasks](#tasks)), so a switch changed meanwhile
   applies from the next attempt.
 

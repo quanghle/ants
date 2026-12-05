@@ -23,18 +23,9 @@ use super::invite::end_id;
 use super::{Book, Slot, Trails, driver};
 
 impl Trails {
-    /// `message`, a step of the run of `header` on its thread, carrying the step's grant.
-    pub(super) fn bounded(&self, header: &TrailRun, mut message: Envelope) -> Envelope {
-        let bounds = self.bounds(header, &message.thread_id);
-        if let Some(step) = message.trail_step.as_deref_mut() {
-            step.bounds = Some(bounds);
-        }
-        message
-    }
-
     /// The grant of the step on `thread` of the run of `header`, until the run's wall time ends, taking no trail on the
     /// routes of the run, its ancestors and the runs they spend from.
-    fn bounds(&self, header: &TrailRun, thread: &ThreadId) -> StepBounds {
+    pub(super) fn bounds(&self, header: &TrailRun, thread: &ThreadId) -> StepBounds {
         let mut route: Vec<TrailName> = Vec::new();
         let ancestors = self.ancestors(header).iter().map(|slot| slot.header()).collect::<Vec<_>>();
         for run in std::iter::once(header).chain(&ancestors) {
@@ -272,7 +263,7 @@ impl Trails {
             trail: None,
             script: None,
             tip_key: None,
-            bounds: None,
+            bounds: from.bounds.clone(),
         };
         let Some(spent) = self.spent_answering(&from.conductor, &header.thread, &step).await else { return true };
         let ended = if header.finished() { "ended" } else { "stopped" };
@@ -414,6 +405,7 @@ mod tests {
 
     #[test]
     fn a_trail_on_the_step_s_route_is_refused_naming_it() {
+        let bounds = bounds(3, 3, Utc::now());
         let step = TrailStep {
             run: RunId::generate(),
             call: 1,
@@ -422,9 +414,8 @@ mod tests {
             trail: None,
             script: None,
             tip_key: None,
-            bounds: None,
+            bounds: bounds.clone(),
         };
-        let bounds = bounds(3, 3, Utc::now());
         let refused = refused_on_route(&"review".parse().unwrap(), &step, &bounds).unwrap();
         assert!(refused.contains("deploy, review") && refused.contains(step.run.as_str()), "{refused}");
         assert_eq!(refused_on_route(&"other".parse().unwrap(), &step, &bounds), None);

@@ -117,6 +117,8 @@ fn rejects_what_would_not_make_a_working_local_leaf() {
     let other = scratch_dir("leaf-other-team");
     auth::init(&other).unwrap();
     assert!(err(leaf(&tcp, &creds, &other.join(auth::SERVER_CONF))).contains("does not trust"));
+    fs::remove_file(&system).unwrap();
+    assert!(err(leaf(&tcp, &creds, &server_conf)).contains("system account credentials"));
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&other);
 }

@@ -195,12 +195,15 @@ impl Client {
         }
     }
 
-    /// The human's read marker as stored now; one that does not parse reads as none, to start over from.
+    /// The human's read marker as stored now; none when absent, an error when the stored value does not parse.
     pub async fn marker(&self) -> Result<Marked, Error> {
         const WHAT: &str = "reading the read marker";
         let answer = self.request(WHAT, requests::marker_get(self.domain(), &self.session.human)).await?;
         let entry = requests::kv_entry(WHAT, answer)?;
-        let marker = entry.value.and_then(|value| inbox::marker_of(&value).ok()).unwrap_or_default();
+        let marker = match entry.value {
+            Some(value) => inbox::marker_of(&value).map_err(|e| Error::malformed(WHAT, e))?,
+            None => ReadMarker::default(),
+        };
         Ok(Marked { marker, revision: entry.revision })
     }
 

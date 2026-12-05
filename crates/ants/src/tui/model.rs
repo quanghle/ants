@@ -172,7 +172,7 @@ pub struct Data {
     pub humans: Option<Humans>,
     /// The team directory, once read; none on a bus without `ants_teams`.
     pub teams: Option<TeamDirectory>,
-    /// The task boards and their tasks; none until read, or on a bus or with credentials that do not keep them.
+    /// The task boards and their tasks; none until read, or on a bus without them.
     pub boards: Option<board::Boards>,
     /// The reactions to the messages watched.
     pub reactions: Reactions,

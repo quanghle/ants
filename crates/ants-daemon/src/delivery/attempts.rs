@@ -360,7 +360,6 @@ pub struct Given {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unanswered: Option<(NoReplyWhy, Option<String>)>,
     /// The tokens the prompt spent, for a summary the reply carries.
-    #[serde(default)]
     pub tokens: u64,
     /// The title the turn suggested for the thread, for the reply to carry.
     #[serde(default, skip_serializing_if = "Option::is_none")]

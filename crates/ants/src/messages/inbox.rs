@@ -133,10 +133,9 @@ impl Inbox {
         if entry.operation != Operation::Put {
             return Ok((ReadMarker::default(), entry.revision));
         }
-        let marker = marker_of(&entry.value).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "a malformed read marker; starting over");
-            ReadMarker::default()
-        });
+        let marker = marker_of(&entry.value).with_context(|| {
+            format!("unreadable read marker of {}; migrate or remove the record manually", self.human)
+        })?;
         Ok((marker, entry.revision))
     }
 

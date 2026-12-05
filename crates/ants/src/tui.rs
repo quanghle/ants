@@ -208,8 +208,7 @@ pub async fn run(nats: &crate::connection::Nats<'_>, since: Duration, compact: b
         me.clone(),
         thread_meta::open(nats, &js).await.map(|m| m.checking(feed.behalf())),
     );
-    let may_read = nats.rights.may_publish(&presence::online_right());
-    let people = people::Io::new(js.clone(), me, may_read);
+    let people = people::Io::new(js.clone());
     let searches = Searches::new(js.clone(), feed.keyring(), feed.behalf());
     let trees = tree::Io::new(js.clone(), nats.domain.cloned(), me.clone());
     let ants = ant::Io::new(js.clone(), nats.domain.cloned(), me.clone());

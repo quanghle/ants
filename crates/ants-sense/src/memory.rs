@@ -262,7 +262,6 @@ pub struct Memory {
     pub body: String,
     /// From 1 to 5.
     pub importance: u8,
-    #[serde(default)]
     pub citations: Vec<Citation>,
     /// What a citation recheck could not verify; the original hashes remain unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -270,9 +269,7 @@ pub struct Memory {
     /// Who wrote it, where and when, as ants told for the call writing it: never taken from the ant's text.
     pub writer: CallContext,
     pub trust: Trust,
-    #[serde(default)]
     pub core: bool,
-    #[serde(default)]
     pub status: Status,
     /// The memory it replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -281,7 +278,6 @@ pub struct Memory {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<ItemId>,
     /// The [`digest`] of its body.
-    #[serde(default)]
     pub digest: String,
     #[serde(default, skip_serializing_if = "Votes::is_empty")]
     pub votes: Votes,

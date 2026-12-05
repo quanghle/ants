@@ -144,10 +144,8 @@ pub struct TrailRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
     /// Steps sent so far, re-asks not counted, its child runs' included.
-    #[serde(default)]
     pub steps: u32,
     /// Turns the steps spent so far, its child runs' included.
-    #[serde(default)]
     pub turns: u32,
     pub started_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -228,11 +226,9 @@ pub struct TrailLeg {
     pub args: Value,
     /// The id of the leg's first call: a leg's calls are numbered past those of the legs before, so a call id is
     /// unique within the run and keys one journal entry ([`trail_call_key`]).
-    #[serde(default)]
     pub first_call: u32,
     pub started_at: DateTime<Utc>,
     /// Steps sent during the leg, re-asks not counted, the steps of child runs it called included.
-    #[serde(default)]
     pub steps: u32,
 }
 
@@ -443,14 +439,11 @@ pub struct PendingCall {
     /// Whether that message is published: the conductor's daemon puts the call before publishing its message, under the
     /// message's id, which the stream deduplicates, and marks it sent after, so its restarted daemon publishes again
     /// only what it never did. A stopped run's steps keep it; on resuming they go out anew, on new threads.
-    #[serde(default)]
     pub sent: bool,
     /// The turns the step's thread had left as its last message on it went: what the step spent shows in the answer's
     /// [`Envelope::turn_budget`].
-    #[serde(default)]
     pub turn_budget: u32,
     /// The re-asks for an answer matching the step's schema so far.
-    #[serde(default)]
     pub retries: u32,
     /// Whether the step's recipient asked a human with ask_human ([`crate::NoticeKind::Asked`]): the step waits on the
     /// human, the recipient's answer after the human's answering it.
@@ -502,7 +495,6 @@ pub enum CallAnswer {
 /// once finished.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrailRunIndex {
-    #[serde(default)]
     pub runs: Vec<RunId>,
 }
 

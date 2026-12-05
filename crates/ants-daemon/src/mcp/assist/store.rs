@@ -68,9 +68,12 @@ impl JetStreamStore {
         Ok(match threads.lookup_last(key).await? {
             (crate::records::direct_kv::Lookup::NoBucket, _) => anyhow::bail!("there is no bucket {THREADS_BUCKET}"),
             (crate::records::direct_kv::Lookup::NoValue, last) => (T::default(), last),
-            (crate::records::direct_kv::Lookup::Value(value), last) => {
-                (serde_json::from_slice(&value).unwrap_or_default(), last)
-            }
+            (crate::records::direct_kv::Lookup::Value(value), last) => (
+                serde_json::from_slice(&value).with_context(|| {
+                    format!("unreadable {key} in {THREADS_BUCKET}; migrate or remove the record manually")
+                })?,
+                last,
+            ),
         })
     }
 
@@ -193,7 +196,11 @@ impl HumanStore for JetStreamStore {
     fn done(&self, thread: ThreadId) -> BoxFuture<'_, Result<Option<ThreadDone>>> {
         Box::pin(async move {
             match self.threads().await?.lookup(done_key(&thread)).await? {
-                crate::records::direct_kv::Lookup::Value(value) => Ok(serde_json::from_slice(&value).ok()),
+                crate::records::direct_kv::Lookup::Value(value) => {
+                    serde_json::from_slice(&value).map(Some).with_context(|| {
+                        format!("unreadable done state for {thread}; migrate or remove the record manually")
+                    })
+                }
                 _ => Ok(None),
             }
         })

@@ -139,7 +139,7 @@ fn ant_identity() {
 #[test]
 fn kv_entries() {
     snap("chain_entry", &ChainEntry { ant: user("dev-a"), escalate_to: vec![user("lead")], updated_at: at(0) });
-    snap("human_entry", &HumanEntry { human: user("alice"), registered_at: Some(at(0)) });
+    snap("human_entry", &HumanEntry { human: user("alice"), registered_at: at(0) });
     snap(
         "reaction_entry",
         &ReactionEntry {

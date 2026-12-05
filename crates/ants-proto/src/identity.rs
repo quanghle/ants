@@ -42,7 +42,6 @@ pub struct AntIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     /// The prompts the ant completed since its birth.
-    #[serde(default)]
     pub prompts: u64,
     /// Set when the ant was moved to another bus, or while it moves to another machine, by whom and when; no daemon serves it while set: the daemon serving it
     /// drains it as on a stop and leaves the colony, and a daemon starting it waits for the mark to go.

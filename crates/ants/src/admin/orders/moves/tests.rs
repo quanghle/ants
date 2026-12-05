@@ -102,6 +102,7 @@ async fn a_move_is_one_order_to_two_machines_until_both_decided_it() {
         json!({ "workdir": "/srv/app", "home": "/home/m2/dev-a", "size": 5, "notes": ["its uplink is as it was"] });
     let left = json!({
         "home": "/home/m1/dev-a.moved-1",
+        "size": 0,
         "left": [{ "path": "/home/m1/w", "branch": "ants/dev-a/t", "uncommitted": true, "unpushed": 2 }],
     });
     record(&on_m2, &half, &m2, OrderState::Applied, taken).await;

@@ -392,10 +392,8 @@ fn render(
     if let Some(left) = dream.findings.len().checked_sub(room.findings).filter(|left| *left > 0) {
         let _ = writeln!(text, "{left} more findings left out for room: the next dream offers them again.");
     }
-    if let Some(signs) = &dream.vitals {
-        let per_thread = threads.iter().map(|thread| (&thread.id, &thread.signs));
-        vitals::section(&mut text, dream.number, signs, trend, per_thread, room.per_thread);
-    }
+    let per_thread = threads.iter().map(|thread| (&thread.id, &thread.signs));
+    vitals::section(&mut text, dream.number, &dream.vitals, trend, per_thread, room.per_thread);
     let identity = identity.text(room.titles);
     if !identity.is_empty() {
         text.push_str("\n## Identity\n");

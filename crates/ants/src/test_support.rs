@@ -72,12 +72,12 @@ impl Server {
         log
     }
 
-    /// A server trusting a fresh team on the layout from before the store account: the bus's account holds
-    /// JetStream itself ([`crate::auth::write_server_conf_before_store`]).
-    pub(crate) fn start_before_store() -> Option<Self> {
+    /// A server trusting a misconfigured `server.conf` whose bus account holds JetStream itself
+    /// ([`crate::auth::write_server_conf_team_jetstream`]).
+    pub(crate) fn start_with_team_jetstream() -> Option<Self> {
         NatsServer::spawn_with(|dir| {
             init(&dir.join("auth")).unwrap();
-            crate::auth::write_server_conf_before_store(&dir.join("auth")).unwrap();
+            crate::auth::write_server_conf_team_jetstream(&dir.join("auth")).unwrap();
             format!("jetstream {{ store_dir: {:?} }}\ninclude \"auth/{SERVER_CONF}\"\n", dir.join("js"))
         })
         .map(Self)

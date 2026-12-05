@@ -226,7 +226,6 @@ pub struct RatingSummary {
     #[serde(flatten)]
     pub counts: Counts,
     /// How many of them rate untrusted runs ([`TrailRating::untrusted`]).
-    #[serde(default)]
     pub untrusted: u32,
     /// Latest first.
     pub latest: Vec<TrailRating>,

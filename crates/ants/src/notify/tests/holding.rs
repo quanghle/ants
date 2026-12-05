@@ -219,7 +219,7 @@ fn a_trail_runs_question_that_quiet_hours_held_back_is_pushed_once_they_end_unle
         trail: None,
         script: None,
         tip_key: None,
-        bounds: None,
+        bounds: ants_proto::StepBounds { steps: 10, turns: 50, until: Utc::now(), route: Vec::new() },
     };
     let stepped = asking.clone().as_step(step);
     let notice = question_notice(&stepped).unwrap();

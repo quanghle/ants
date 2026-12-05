@@ -99,18 +99,13 @@ pub struct Maintained {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Maintenance {
     pub ran: DateTime<Utc>,
-    #[serde(default)]
     pub changes: Vec<Maintained>,
     /// The changes due past [`MAX_CHANGES`], left for the next run.
-    #[serde(default)]
     pub left: usize,
     /// Clusters of near duplicates, each of at least two memories by id, up to [`MAX_CLUSTERS`].
-    #[serde(default)]
     pub duplicates: Vec<Vec<ItemId>>,
     /// Citations of the ant's workdir rechecked, and memories they marked needs_review.
-    #[serde(default)]
     pub citations_checked: usize,
-    #[serde(default)]
     pub citations_marked: usize,
 }
 

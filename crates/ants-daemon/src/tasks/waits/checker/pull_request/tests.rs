@@ -330,21 +330,20 @@ fn a_pull_request_is_read_from_its_github_or_forgejo_url_into_the_trail_s_args()
 }
 
 #[test]
-fn the_trail_s_result_is_read_and_one_saved_before_it_told_its_state_from_its_output() {
+fn the_trail_s_result_is_read_and_requires_state_and_output() {
     let seen = Seen::read(&merged("F00D")).unwrap();
     assert_eq!((seen.state, seen.commit.as_deref()), (State::Merged, Some("F00D")));
-    let open = Seen::read(&json!({"output": "o/r#7 is ready to merge\n", "done": false})).unwrap();
+    let open = Seen::read(&json!({"output": "o/r#7 is ready to merge\n", "done": false, "state": "open"})).unwrap();
     assert_eq!((open.output.as_str(), open.state), ("o/r#7 is ready to merge", State::Open));
-    let old = Seen::read(&json!({"output": "o/r#7 is merged", "done": true})).unwrap();
-    assert_eq!((old.state, old.commit), (State::Merged, None));
-    let closed = Seen::read(&json!({"output": "o/r#7 is closed", "done": true})).unwrap();
+    let closed = Seen::read(&json!({"output": "o/r#7 is closed", "done": true, "state": "closed"})).unwrap();
     assert_eq!(closed.state, State::Closed);
     let odd = Seen::read(&json!({"output": "x", "done": true, "state": "merged", "commit": "; rm -rf"})).unwrap();
     assert_eq!(odd.commit, None, "a commit is hex");
     let act = Seen::read(&json!({"output": "x", "state": "open", "act": ["ready to merge"]})).unwrap().act;
     assert_eq!(act, ["ready to merge"]);
+    assert!(Seen::read(&json!({"output": "o/r#7 is merged", "done": true})).is_err(), "state is required");
     assert!(Seen::read(&json!({"output": "x", "state": "draft"})).is_err());
-    assert!(Seen::read(&json!({"done": true})).is_err());
+    assert!(Seen::read(&json!({"done": true, "state": "merged"})).is_err());
 }
 
 #[test]

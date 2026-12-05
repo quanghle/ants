@@ -176,9 +176,7 @@ or stream incarnation or built from a message the log no longer holds unchanged,
 the ant's items open. An unreadable cache or one of another schema is left in place. Migrate or remove that cache
 manually before continuing. Recover any writes not yet appended before removing the cache or its WAL. The cache keeps
 how far the log was read: the last message, the events and bytes read and what fills them, the first break and the JWT
-in force, so a catch-up goes on from there. A cache that keeps neither the JWT in force nor what fills the log, as one
-built before it kept them, needs no migration: before its next read or write, sense reads the log again from its start
-up to where the cache was built, once, leaving its items and the writes waiting for the log as they are.
+in force, so a catch-up goes on from there.
 
 Each event of the log holds its position, the hash of the message before it, when and on which machine it was written,
 the ant's name, its kind and data, and a signature by the key of the ant's credentials. It names the user JWT of those
@@ -834,11 +832,10 @@ or that the item is no longer kept; then the trails it names, saved for it, each
 longer saved.
 Beside a finding applied come the ant's vital signs (below) of the dream it was given in and up to 4 before, and of up
 to 5 dreams since, the one being reviewed included, side by side: the threads, the prompts cancelled by a human, the
-share of tool calls failed, the tool requests rejected and the tokens a thread; a dream keeping none is left out. They
+share of tool calls failed, the tool requests rejected and the tokens a thread. They
 are numbers, not the finding's effect, and the packet tells the sage that a few threads make weak evidence.
 A linked `follow_up` (**The answer**, below) shows the finding it follows (`follow_up of 3.2`), one unlinked why, and
-a finding followed up the follow-ups made of it (`Followed up by 4.1.`). A follow-up recorded before `follows` was
-required shows as a plain `follow_up`.
+a finding followed up the follow-ups made of it (`Followed up by 4.1.`).
 A tally by kind follows, with a line for all: findings made, applied (and how many of those still hold), rejected,
 deferred and unanswered. An applied finding still holds while every item it names is kept, a memory active, superseded
 or in the status it had at the verdict, a proposal pending or confirmed, and every trail it names is still saved in
@@ -896,8 +893,8 @@ findings and before `vitals`:
   the sage's other findings staying trusted;
 - `undone_findings`: 3 applied findings or more undone since (a memory written for one voted wrong or stale, a
   proposal rejected, a trail saved for one removed or rated failed more often than worked), as told over the last 14 active days, naming at most 5;
-- `unlinked_follow_ups`: at least 10 follow-ups of known link status answered over the last 14 active days, at least
-  7 in 10 unlinked. Plain follow-ups recorded before link status was tracked do not count;
+- `unlinked_follow_ups`: at least 10 follow-ups answered over the last 14 active days, at least
+  7 in 10 unlinked;
 - `unanswered_reviews`: an ant reviewed within the last 14 active days that left half or more of the findings of its
   last 3 reviews with findings unanswered, its latest review left out, one finding each;
 - `no_reviewed_relationship`: no relationship record of an ant reviewed 3 times or more, one finding each, the most

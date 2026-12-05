@@ -175,12 +175,12 @@ pub(super) fn retry_tips(board: &TipBoard, step: &TrailStep, now: DateTime<Utc>)
 
 /// The step's [`TrailStep`] for `pending`, a call of `run`: with the trail of the run's leg when the colony saves it
 /// ([`TrailRun::tip_trail`]), and then the [`script_sha256`] of the leg's script.
-pub(super) fn step(run: &TrailRun, pending: &PendingCall) -> TrailStep {
+pub(super) fn step(run: &TrailRun, pending: &PendingCall, bounds: ants_proto::StepBounds) -> TrailStep {
     let args = (pending.function == TrailFunction::Agent).then(|| AgentArgs::of(&pending.args).ok()).flatten();
     let (label, schema, tip_key) = args.map_or_default(|args| (args.label, args.schema, args.tips));
     let trail = run.tip_trail().cloned();
     let script = trail.as_ref().and(run.leg()).map(|leg| script_sha256(&leg.script));
-    TrailStep { run: run.run.clone(), call: pending.call, label, schema, trail, script, tip_key, bounds: None }
+    TrailStep { run: run.run.clone(), call: pending.call, label, schema, trail, script, tip_key, bounds }
 }
 
 /// The message of `pending`, a call of `run`, as first sent: of the same id each time it is made, so a repeat of it is
@@ -188,9 +188,14 @@ pub(super) fn step(run: &TrailRun, pending: &PendingCall) -> TrailStep {
 /// sent ([`tips_block`]). Its thread keeps the run's owner, links to the run's thread (a child run's to its root
 /// run's) and, on a run an untrusted thread started, is narrowed as a webhook's thread is, so it is as trusted as the
 /// run. A trail() call has none: a child run answers it.
-pub(super) fn envelope(run: &TrailRun, pending: &PendingCall, tips: Option<&TipBoard>) -> Result<Envelope, String> {
+pub(super) fn envelope(
+    run: &TrailRun,
+    pending: &PendingCall,
+    bounds: ants_proto::StepBounds,
+    tips: Option<&TipBoard>,
+) -> Result<Envelope, String> {
     let (thread, from, to) = (pending.thread.clone(), run.conductor.clone(), pending.to.clone());
-    let step = step(run, pending);
+    let step = step(run, pending, bounds);
     let message = match pending.function {
         TrailFunction::Agent => {
             let args = AgentArgs::of(&pending.args)?;

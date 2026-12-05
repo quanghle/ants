@@ -89,11 +89,11 @@ fn check_leaf_system(
             system.display()
         );
         let issue = uplink.as_ref().ok().and_then(|f| f.renew().into_iter().next()).unwrap_or(generic);
-        Check::warn("leaf system uplink", detail, vec![issue, rewrite])
+        Check::fail("leaf system uplink", detail, vec![issue, rewrite])
     } else if !leaf::uses_credentials(&leaf.text, &system) {
         let detail =
             format!("{path} does not use {}: revocations pushed to the hub do not reach this leaf", system.display());
-        Check::warn("leaf system uplink", detail, vec![rewrite])
+        Check::fail("leaf system uplink", detail, vec![rewrite])
     } else {
         match creds::check(&system) {
             Ok(finding) if finding.kind == (Kind::LeafSystem { machine: machine.clone() }) => {

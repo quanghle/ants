@@ -70,10 +70,8 @@ pub struct Review {
     /// The id of the packet's message, the same on every try, so the stream keeps one.
     pub message: Uuid,
     /// Whether the packet was sent.
-    #[serde(default)]
     pub sent: bool,
     /// The id of the sage's answer, once taken.
-    #[serde(default)]
     pub answer: Option<Uuid>,
     /// The readable findings of the answer left out past its caps ([`Parsed::over`]).
     #[serde(default, skip_serializing_if = "is_zero")]

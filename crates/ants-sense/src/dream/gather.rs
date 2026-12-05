@@ -81,7 +81,7 @@ pub async fn begin(items: &dyn Items, start: Start<'_>) -> Result<Option<Dream>,
             trails: Vec::new(),
             held: Vec::new(),
             diary: None,
-            vitals: Some(Signs::sum(start.vitals.iter().map(|(_, signs)| signs))),
+            vitals: Signs::sum(start.vitals.iter().map(|(_, signs)| signs)),
         };
         writes.push(Write::Put {
             id: Dream::id(number),

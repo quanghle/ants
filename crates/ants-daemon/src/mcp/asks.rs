@@ -29,13 +29,10 @@ pub(super) struct Stored {
     /// Replies that came after their `ask_ant` call gave up, oldest first.
     pub(super) late: Vec<Envelope>,
     /// Replies a waiting call took, oldest first, until the inbox consumer hands them over.
-    #[serde(default)]
     pub(super) routed: Vec<Uuid>,
     /// Late replies `check_inbox` took, oldest first: their prompt is skipped.
-    #[serde(default)]
     pub(super) taken: Vec<Uuid>,
     /// Late replies whose prompt began, oldest first: a redelivery is prompted again.
-    #[serde(default)]
     pub(super) prompted: Vec<Uuid>,
 }
 

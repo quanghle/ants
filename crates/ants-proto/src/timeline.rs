@@ -176,7 +176,6 @@ pub struct TimelineRejection {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
     /// The call's title as the request showed it: redacted, at most [`MAX_TIMELINE_TITLE`] characters.
-    #[serde(default)]
     pub title: String,
     /// Who rejected it: a human, an ant of the chain, or its expiry.
     pub by: DecidedBy,
@@ -206,7 +205,6 @@ pub struct TimelineCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_kind: Option<String>,
     /// At most [`MAX_TIMELINE_TITLE`] characters, redacted.
-    #[serde(default)]
     pub title: String,
     /// ACP tool call status ([`call_status`](crate::call_status)): pending, in_progress, completed or failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]

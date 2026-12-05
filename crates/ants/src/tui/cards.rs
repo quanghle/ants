@@ -10,14 +10,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ants_daemon::limits::caps::Spent;
-use ants_daemon::records::direct_kv::DirectKv;
-use ants_proto::{Acting, Reminders, SESSIONS_BUCKET, ThreadDone, ThreadId, ThreadSnoozes, ThreadSummary, UserId};
-use anyhow::{Context as _, Result, anyhow};
+use ants_proto::{Acting, Reminders, ThreadDone, ThreadId, ThreadSnoozes, ThreadSummary, UserId};
+use anyhow::{Result, anyhow};
 use async_nats::connection::State;
 use async_nats::jetstream;
 use chrono::Utc;
+use futures::FutureExt as _;
 use futures::future::LocalBoxFuture;
-use futures::{FutureExt as _, StreamExt as _};
 use tokio::time::Instant;
 
 use self::followed::{Change, Followed, Shown};
@@ -26,10 +25,7 @@ use crate::threads::thread_meta::{self, Meta};
 
 /// How often the human's snoozes and reminders are read, and the spend followed is shown.
 const EVERY: Duration = Duration::from_secs(10);
-/// How often, while they cannot be followed, the titles, done states, TL;DRs and spend are read thread by thread and
-/// following them is tried again.
-const UNFOLLOWED: Duration = Duration::from_secs(60);
-/// How soon after it was last tried following is tried again, once it was interrupted.
+/// How soon after a failure following is tried again.
 const AGAIN: Duration = Duration::from_secs(5);
 
 /// What was read of the threads besides their messages.
@@ -139,15 +135,12 @@ pub struct Read {
     pub reminders: Result<Reminders>,
 }
 
-/// Where the reads go: the titles bucket's [`Meta`], and the sessions bucket.
+/// Where the reads go: the titles bucket's [`Meta`], and the JetStream context whose entries are followed.
 #[derive(Clone)]
 pub struct Source {
     js: jetstream::Context,
     /// Why there is none, when ants_threads cannot be read.
     meta: Result<Rc<Meta>, String>,
-    sessions: Result<DirectKv, String>,
-    /// Whether the credentials may follow the threads' entries ([`ants_proto::card_rights`]).
-    follows: bool,
     /// What checks the claims of the done states, marks and snoozes an assistant set for its human.
     behalf: Arc<crate::people::behalf::Checker>,
 }
@@ -155,10 +148,8 @@ pub struct Source {
 impl Source {
     pub async fn open(nats: &crate::connection::Nats<'_>, js: &jetstream::Context) -> Self {
         let meta = thread_meta::open(nats, js).await.map(Rc::new).map_err(|e| format!("{e:#}"));
-        let sessions = DirectKv::new(js, None, SESSIONS_BUCKET).await.map_err(|e| format!("{e:#}"));
         let behalf = Arc::new(crate::people::behalf::Checker::new(nats, js));
-        let follows = meta.is_ok() && ants_proto::card_rights().iter().all(|right| nats.rights.may_publish(right));
-        Self { js: js.clone(), meta, sessions, follows, behalf }
+        Self { js: js.clone(), meta, behalf }
     }
 
     /// The source, checking claims with `behalf` rather than a checker of its own.
@@ -167,39 +158,6 @@ impl Source {
         let meta =
             self.meta.map(|m| Rc::try_unwrap(m).map_or_else(|m| m, |m| Rc::new(m.checking(Some(behalf.clone())))));
         Self { behalf, meta, ..self }
-    }
-
-    /// Read what there is of `threads`, a request for each key of each: their titles, done states and TL;DRs, what was
-    /// spent on them, that day's spend, and the human's snoozes and reminders.
-    pub async fn read(self, threads: HashSet<ThreadId>) -> Read {
-        let titles = async {
-            let titles = self.meta.as_ref().map_err(|e| anyhow!("{e}"))?.titles(&threads).await?;
-            Ok(titles.into_iter().map(|(thread, title)| (thread, title.title)).collect())
-        };
-        let meta = async {
-            let meta = self.meta.as_ref().map_err(|e| anyhow!("{e}"))?;
-            let done = meta.dones(&threads).await?;
-            let reads = futures::stream::iter(&threads).map(async |t| meta.summary(t).await).buffer_unordered(16);
-            let read: Vec<Result<Option<ThreadSummary>>> = reads.collect().await;
-            let mut tldr = HashMap::new();
-            for summary in read {
-                if let Some(summary) = summary? {
-                    tldr.insert(summary.thread_id.clone(), summary);
-                }
-            }
-            Ok((done, tldr))
-        };
-        let spend = async {
-            let kv = self.sessions.as_ref().map_err(|e| anyhow!("{e}"))?;
-            crate::ants::spend::on_threads(&self.js, kv, &threads).await.context("per thread")
-        };
-        let today = async {
-            let kv = self.sessions.as_ref().map_err(|e| anyhow!("{e}"))?;
-            crate::ants::spend::today(&self.js, kv).await.context("of the day")
-        };
-        let (titles, meta, spend, today, reminders) = futures::join!(titles, meta, spend, today, self.reminders());
-        let done_acting = self.done_acting(meta.iter().flat_map(|(done, _)| done.values())).await;
-        Read { titles, meta, done_acting, spend, today, reminders }
     }
 
     /// What `shown`, as followed, reads as, with the human's snoozes and `reminders`.
@@ -232,8 +190,8 @@ impl Source {
     }
 }
 
-/// Brings a [`Read`] every while, and at once as a thread not read yet is listed or what is said of a thread changes: of
-/// the entries followed, or else read every [`UNFOLLOWED`].
+/// Brings a [`Read`] every while, and at once as a thread not read yet is listed or what is said of a thread changes,
+/// from the entries followed.
 pub struct Io {
     source: Source,
     /// The threads to read.
@@ -246,8 +204,6 @@ pub struct Io {
     followed: Option<Followed>,
     /// When following is tried next, without it.
     follow_at: Instant,
-    /// Whether following was possible once: it is tried again after [`AGAIN`] then.
-    follows: bool,
     /// Whether failing to follow was told: only the first failure is.
     told: bool,
     /// The human's snoozes and reminders, read before the entries followed are taken: a change the human made before the
@@ -267,7 +223,6 @@ impl Io {
             opening: None,
             followed: None,
             follow_at: Instant::now(),
-            follows: false,
             told: false,
             reminders: None,
             read: None,
@@ -292,12 +247,8 @@ impl Io {
     pub async fn next(&mut self) -> Read {
         loop {
             if self.followed.is_none() && self.opening.is_none() && self.may_follow() {
-                let (js, follows) = (self.source.js.clone(), self.source.follows);
-                let open = async move {
-                    anyhow::ensure!(follows, "credentials issued by an older ants may not follow them: renew them");
-                    Followed::open(js).await
-                };
-                self.opening = Some(open.boxed_local());
+                let js = self.source.js.clone();
+                self.opening = Some(Followed::open(js).boxed_local());
             }
             if self.wanted && self.opening.is_none() && self.reminders.is_none() && self.read.is_none() {
                 self.start();
@@ -345,34 +296,29 @@ impl Io {
     fn opened(&mut self, opened: Result<Followed>) -> Option<Followed> {
         let e = match opened {
             Ok(followed) => {
-                self.follows = true;
                 self.follow_at = Instant::now() + AGAIN;
                 return Some(followed);
             }
             Err(e) => e,
         };
-        self.follow_at = Instant::now() + if self.follows { AGAIN } else { UNFOLLOWED };
+        self.follow_at = Instant::now() + AGAIN;
         if std::mem::replace(&mut self.told, true) {
             tracing::debug!("not following the threads' titles and spend: {e:#}");
         } else {
-            tracing::warn!("reading the threads' titles and spend one by one, each minute: {e:#}");
+            tracing::warn!("not following the threads' titles and spend: {e:#}");
         }
         None
     }
 
-    /// Start a read, unless the entries stored before following them are still coming.
+    /// Start a read, once following has caught up with the entries stored before it.
     fn start(&mut self) {
-        if self.followed.as_mut().is_some_and(|followed| !followed.complete()) {
+        if !self.followed.as_mut().is_some_and(Followed::complete) {
             return;
         }
         self.wanted = false;
         self.read_threads.clone_from(&self.threads);
         let source = self.source.clone();
-        if self.followed.is_some() {
-            self.reminders = Some(async move { source.reminders().await }.boxed_local());
-        } else {
-            self.read = Some(source.read(self.threads.clone()).boxed_local());
-        }
+        self.reminders = Some(async move { source.reminders().await }.boxed_local());
     }
 }
 
@@ -385,7 +331,8 @@ async fn next_change(followed: Option<&mut Followed>) -> Change {
 
 #[cfg(test)]
 mod tests {
-    use ants_proto::{Role, THREADS_BUCKET, ThreadTitle, thread_spend_key};
+    use ants_proto::{Role, SESSIONS_BUCKET, THREADS_BUCKET, ThreadTitle, thread_spend_key};
+    use futures::StreamExt as _;
 
     use super::*;
     use crate::connection::Nats;
@@ -459,7 +406,6 @@ mod tests {
         meta.put_title(&title("Deploy")).await.unwrap();
 
         let source = Source::open(&nats, &js).await;
-        assert!(source.follows);
         let mut io = Io::new(source);
         io.threads([&thread]);
         read_until(&mut io, 5, |read| titled(read, &thread, "Deploy")).await;

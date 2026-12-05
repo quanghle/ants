@@ -23,11 +23,6 @@ state manually. For example, an unreadable `ants_sessions` entry, `chat-state.js
 Recover pending sense writes before replacing a cache. An incompatible trail snapshot is kept and its run fails;
 manually migrate the run's records or start a new run. Do not remove a whole store to repair one record.
 
-On this permissions upgrade, enable `js_ack_fc_v2: true` in the hub and leaf configurations, restart the NATS servers
-on 2.15.3 or later, and [renew or reissue credentials](auth.md#credentials-across-upgrades). Update the harnesses and
-configured MCP providers to MCP `2026-07-28`. Re-export an installed web page with current bootstrap credentials.
-Use `ants doctor` after the migration.
-
 - **What it does:** resolves the release through the GitHub API, downloads the archive for the compiled target (`x86_64`/`aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`; other targets are refused) and the release's `SHA256SUMS`, checks the archive's SHA-256 digest, unpacks it with the system `tar` (Windows 10+ ships one that reads zip), runs the new binary with `--version`, then renames it over the real path of the executable in one step. A failed download, a missing asset, a digest mismatch or a failed `--version` leaves the executable untouched. On Windows the running `ants.exe` is first renamed aside to `ants.exe.old`, deleted by a later run of `ants`.
 - **nats-server:** the [nats-server of the archive](#bundled-nats-server), once its `--version` answers, goes beside the executable first, when none is there or the one there reports an older version; a newer one, or one not telling its version, stays. On Windows a running `nats-server.exe` is renamed aside to `nats-server.exe.old` the same way.
 - **Network:** the requests go through the HTTP CONNECT proxy `HTTPS_PROXY` names (`http://[user:password@]host:port`), except to hosts `NO_PROXY` lists.
@@ -59,24 +54,6 @@ credentials.
 The first poll comes within 10 minutes of the start, then about every 24 hours (± 1 hour, at random, so a bus's machines do not poll together). Only stable releases count and an older release is never installed. A failed poll or install logs a warning and is retried after 1 hour, doubling up to 24 hours. A change to `auto_update` takes effect on a daemon restart. With `auto_update` on, `ants doctor` asks GitHub for the latest release too, and reports it as the `update` check with the version the bus runs, read with the CLI's credentials (a human's read it), where the machine stands to it (behind, ahead or the same) and, with `"install"`, the release `"install"` would take: it warns of a newer release (fix `ants update`, or, while the machine runs the bus's version, `ants update` on the signer's machine first), of a machine behind the bus (fix `ants update --version VERSION`, the bus's) and of one ahead of it (fix updating the signer's machine to the machine's version).
 
 The version the bus runs is the one `ants signer` records running in `ants_machines` (`_account`, with the machine holding the account key), each time it connects. The daemon's host connection ([host credentials](auth.md), `ants auth host`) reads it on connecting and every hour. Until 1.0 a release may change the wire, so a bus moves by its operator updating the hub and the signer's machine first, the other machines following: on a bus whose signer runs 0.4.0, `"install"` does not take 0.5.0, and takes it at the first poll after the signer runs it. A machine behind the bus catches up to the bus's version, even with a newer release out. Without host credentials, or before `ants signer` recorded a version, `"install"` installs nothing and says why in its warning. Both `"check"` and `"install"` log a warning at each poll while the machine runs behind or ahead of the bus.
-
-### Moving the streams into the store account
-
-A bus set up before the store account kept its streams, KV buckets and object stores in the bus's account; the store account ([transport.md](transport.md)) is now the only one with JetStream, and a server on the new `server.conf` finds none of them until they move. The move is a one-time step per server (the hub, and each leaf node for its outbox), on the files of the stopped server, so every entry keeps its sequence (and KV revision), timestamp and headers, and every durable consumer its position:
-
-```sh
-ants auth init                                    # on the machine holding the account keys: adds store.nk, rewrites server.conf
-# stop the server (systemctl --user stop ants-nats, or the ants daemon running it)
-cp ~/.config/ants/auth/server.conf /etc/nats/     # over the server.conf the server includes
-ants auth move-stores --store-dir /var/lib/ants/js --server-conf /etc/nats/server.conf
-# start the server again
-ants auth push --nats URL                         # leaf nodes connected through the system account uplink apply it
-```
-
-- **What moves:** `<store_dir>/jetstream/<account>/streams/*` into `<store_dir>/jetstream/<store account>/streams/`, the accounts' keys read from the `server.conf` given (default: the auth directory's). `--store-dir` is the `store_dir` of the server's `jetstream` block; with no stream of the bus's account there, nothing moves.
-- **Streams created since:** a server started on the new `server.conf` before the move creates empty streams and buckets in the store account; the move then refuses, naming them, and `--replace` discards them for the bus's account's. Run it before any writes to them matter.
-- **Leaf nodes:** each also needs `leaf-<machine>.store.creds` (`ants auth leaf`, then `ants leaf config`); its outbox (`ANTS_OUT`) moves like the hub's streams, with `--store-dir` the leaf's `jetstream` directory beside `leaf.conf`.
-- **Checks:** `ants doctor` on the machine holding the account keys fails `store account` while the account keys hold no store account or the bus's account on the hub holds JetStream, and passes once the store account holds it.
 
 ## Services
 

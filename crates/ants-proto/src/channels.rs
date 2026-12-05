@@ -21,7 +21,6 @@ use crate::{CHANNELS_BUCKET, HUMANS_BUCKET, WEBHOOK_ALLOW};
 pub struct ChannelEntry {
     pub channel: ChannelId,
     /// The users in the channel, ants and humans, in the order they were added.
-    #[serde(default)]
     pub members: Vec<UserId>,
     /// The ant that triages humans' posts that @mention nobody, when not the default `messenger`
     /// ([`ChannelEntry::messenger`]).

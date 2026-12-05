@@ -178,10 +178,10 @@ fn mutation(
             if !matches!(reminder.status, Status::Active | Status::Expired) {
                 return Err(Answer::invalid("Only an active or expired reminder can be renewed."));
             }
-            reminder.expires = Some(reminder.renewed_expiry(now).map_err(refused)?);
+            reminder.expires = reminder.renewed_expiry(now).map_err(refused)?;
             if reminder.status == Status::Expired || expired {
                 let next = match reminder.trigger {
-                    Trigger::After { .. } => reminder.first_due.unwrap_or(now),
+                    Trigger::After { .. } => reminder.first_due,
                     _ => reminder.trigger.first(now).map_err(refused)?,
                 };
                 reminder.status = Status::Active;

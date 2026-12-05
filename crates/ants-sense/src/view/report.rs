@@ -370,22 +370,19 @@ fn dreams_lines(text: &mut String, data: &Data) {
     for (kind, counts) in &kinds {
         let _ = writeln!(text, "  {kind}: {} ({}).", counts.iter().sum::<usize>(), judgements(counts));
     }
-    let kept: Vec<_> = dreams.iter().filter_map(|dream| Some((dream, dream.vitals.as_ref()?))).collect();
-    if kept.is_empty() {
-        return;
-    }
-    let _ = writeln!(text, "  Vital signs of their periods, the last {TREND} dreams keeping them:");
     let shown = usize::try_from(TREND).unwrap_or(usize::MAX);
-    for (dream, signs) in &kept[kept.len().saturating_sub(shown)..] {
-        let _ = writeln!(text, "  dream {}, began {}: {}.", dream.number, day(dream.at), signs.line());
+    let _ = writeln!(text, "  Vital signs of their periods, the last {TREND} dreams:");
+    for dream in &dreams[dreams.len().saturating_sub(shown)..] {
+        let _ = writeln!(text, "  dream {}, began {}: {}.", dream.number, day(dream.at), dream.vitals.line());
     }
-    let Some((last, signs)) = kept.last() else { return };
+    let Some(last) = dreams.last() else { return };
     let before = crate::dream::before(last.number);
-    let trend: Vec<_> = (kept.iter())
-        .filter(|(dream, _)| before.contains(&dream.number))
-        .map(|(dream, signs)| (dream.number, (*signs).clone()))
+    let trend: Vec<_> = dreams
+        .iter()
+        .filter(|dream| before.contains(&dream.number))
+        .map(|dream| (dream.number, dream.vitals.clone()))
         .collect();
-    if let Some(changes) = crate::dream::changes(signs, &trend) {
+    if let Some(changes) = crate::dream::changes(&last.vitals, &trend) {
         let _ = writeln!(text, "  dream {} against {changes}.", last.number);
     }
 }
@@ -720,7 +717,7 @@ Dreams: 2 (1 fallback, 1 done), 0 sent to a sage; 0 writes on dream threads.
   needs_review: 1 (1 deferred).
   distill: 1 (1 unanswered).
   proposal: 1 (1 applied).
-  Vital signs of their periods, the last 5 dreams keeping them:
+  Vital signs of their periods, the last 5 dreams:
   dream 1, began {first_dream}: 2 prompts (2 replied), 5 sense tool calls.
   dream 2, began {next_dream}: no prompt measured.
   dream 2 against the mean of the dream before: threads worked 0 (mean 1, -100%); prompts replied 0 (mean 2, \

@@ -42,10 +42,9 @@ impl ChannelReads {
         if entry.operation != Operation::Put {
             return Ok((ChannelReadMarkers::default(), entry.revision));
         }
-        let markers = serde_json::from_slice(&entry.value).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "malformed channel read markers; starting over");
-            ChannelReadMarkers::default()
-        });
+        let markers = serde_json::from_slice(&entry.value).with_context(|| {
+            format!("unreadable channel read markers at {}; migrate or remove the record manually", self.key)
+        })?;
         Ok((markers, entry.revision))
     }
 

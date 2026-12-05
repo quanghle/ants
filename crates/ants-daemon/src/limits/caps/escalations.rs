@@ -16,7 +16,6 @@ pub struct Pending {
     /// The escalation as it last went out.
     pub escalation: Escalation,
     /// Whom it went to, its leader first; empty when it went to the thread's owner, else the default human.
-    #[serde(default)]
     pub to: Vec<UserId>,
     /// The leader's message that gave the thread a fresh budget and allowance at this level, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,7 +34,6 @@ pub struct Pending {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_thread: Option<ThreadId>,
     /// What the escalation is about, for the escalations that follow it up.
-    #[serde(default)]
     pub summary: String,
     /// The channel of the thread, when the ant got stuck on a post there: the leader's answer is posted back to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,14 +109,12 @@ pub struct Reminder {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_thread: Option<ThreadId>,
     /// What the escalation is about.
-    #[serde(default)]
     pub summary: String,
     /// When an escalation of the thread first reached a human, in Unix milliseconds.
     pub since: i64,
     /// When the next reminder is due, in Unix milliseconds.
     pub at: i64,
     /// Reminders sent so far.
-    #[serde(default)]
     pub sent: u32,
     /// The hub stream's sequences of the escalation and the reminders as they reached the human, oldest first: what
     /// the human's read marker and the thread's done state are checked against ([`crate::records::heed`]).

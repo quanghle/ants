@@ -186,15 +186,12 @@ impl Signs {
     }
 }
 
-/// The vital signs of the dreams before dream `number` that kept some, at most [`TREND`], oldest first, each with its
-/// number.
+/// The vital signs of the dreams before dream `number`, at most [`TREND`], oldest first, each with its number.
 pub async fn trend(items: &dyn Items, number: u64) -> Result<Vec<(u64, Signs)>, StoreError> {
     let mut trend = Vec::new();
     for earlier in before(number) {
-        if let Some((dream, _)) = get(items, earlier).await?
-            && let Some(vitals) = dream.vitals
-        {
-            trend.push((earlier, vitals));
+        if let Some((dream, _)) = get(items, earlier).await? {
+            trend.push((earlier, dream.vitals));
         }
     }
     Ok(trend)

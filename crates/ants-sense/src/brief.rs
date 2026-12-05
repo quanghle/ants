@@ -263,7 +263,7 @@ async fn sections(
     sections.extend(in_flight_section(siblings, context.at));
     sections.extend(work_sections(items, context).await?);
     sections.extend(relationships_section(&records::relationships(items, &participants(context)).await?));
-    let episodes: Vec<_> = handoffs.into_iter().filter_map(|handoff| handoff.episode).collect();
+    let episodes: Vec<_> = handoffs.into_iter().map(|handoff| handoff.episode).collect();
     sections.extend(memories_section(items, context, &episodes).await?);
     sections.extend(skills_section(&skill::skills(items).await?));
     sections.push(core_loop());

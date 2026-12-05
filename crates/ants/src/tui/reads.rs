@@ -59,8 +59,7 @@ pub enum Read {
     Directory(Result<Directory>),
     /// The team directory; none on a bus without `ants_teams`.
     Teams(Result<Option<TeamDirectory>>),
-    /// The task boards and their tasks, once read: never on a bus without them, or with credentials that may not read
-    /// them.
+    /// The task boards and their tasks, once read: never on a bus without them.
     Boards(Boards),
     /// The human's notify levels of the channels.
     Levels(Levels),
@@ -219,7 +218,7 @@ impl Reads {
                     self.boards = None;
                     match read {
                         Ok(boards) => return Read::Boards(boards),
-                        // A bus without the boards, or credentials from before them: nothing to show, nothing to say.
+                        // A bus without the boards: nothing to show, nothing to say.
                         Err(e) => tracing::debug!("reading the task boards: {e:#}"),
                     }
                 }

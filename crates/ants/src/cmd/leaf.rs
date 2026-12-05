@@ -51,9 +51,9 @@ pub(crate) struct ConfigArgs {
     /// Uplink credentials from `ants auth leaf` (default: <dir>/leaf-<machine>.creds).
     #[arg(long)]
     pub(crate) uplink_creds: Option<PathBuf>,
-    /// System account credentials from `ants auth leaf`, for a second uplink bringing the account updates
+    /// System account credentials from `ants auth leaf`, for the third uplink bringing the account updates
     /// `ants auth push` sends the hub, revocations included (default: leaf-<machine>.system.creds beside the
-    /// uplink credentials, when there).
+    /// uplink credentials).
     #[arg(long)]
     pub(crate) system_creds: Option<PathBuf>,
     /// The bus's server.conf from `ants auth init` (default: <dir>/server.conf).
@@ -100,14 +100,7 @@ fn config(domain: Option<&JsDomain>, args: ConfigArgs) -> Result<()> {
         args;
     let dir = team_dir(dir)?;
     let creds = uplink_creds.unwrap_or_else(|| dir.join(format!("leaf-{machine}.creds")));
-    let system_creds = system_creds.or_else(|| Some(auth::leaf_system_creds(&creds)).filter(|p| p.is_file()));
-    if system_creds.is_none() {
-        println!(
-            "no system account credentials at {}: revocations pushed to the hub do not reach this leaf; issue \
-             them with `ants auth leaf` and run this again",
-            auth::leaf_system_creds(&creds).display()
-        );
-    }
+    let system_creds = system_creds.unwrap_or_else(|| auth::leaf_system_creds(&creds));
     let server_conf = server_conf.unwrap_or_else(|| dir.join(auth::SERVER_CONF));
     let default_out = out.is_none();
     let out = match out {
@@ -119,7 +112,7 @@ fn config(domain: Option<&JsDomain>, args: ConfigArgs) -> Result<()> {
         hub_domain: domain,
         uplinks: &uplinks,
         creds: &creds,
-        system_creds: system_creds.as_deref(),
+        system_creds: Some(&system_creds),
         server_conf: &server_conf,
         ca_file: ca_file.as_deref(),
         proxy: proxy.as_deref(),
@@ -130,7 +123,7 @@ fn config(domain: Option<&JsDomain>, args: ConfigArgs) -> Result<()> {
     write(&config, &out)?;
     ants_daemon::secrets::creds::warn(&creds);
     ants_daemon::secrets::creds::warn(&auth::leaf_store_creds(&creds));
-    system_creds.as_deref().map(ants_daemon::secrets::creds::warn);
+    ants_daemon::secrets::creds::warn(&system_creds);
     let new = std::fs::read_to_string(&out).with_context(|| format!("reading {}", out.display()))?;
     let taken = leaf::take(&out, old.as_deref(), &new, |action| natsd::apply(&out, action));
     let pages = if web { pages(&listen)? } else { String::new() };

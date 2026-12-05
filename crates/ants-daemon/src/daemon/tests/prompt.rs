@@ -625,7 +625,8 @@ async fn the_next_prompt_mentions_late_replies_waiting_on_its_thread() {
         let ask = Envelope::on_thread(t1.clone(), bus.dev.clone(), dev_b.clone(), "?");
         ask.reply(dev_b.clone(), "late", Role::Ant).unwrap()
     });
-    with_mcp_state(&mut bus, &serde_json::json!({"asks": [], "late": late})).await;
+    with_mcp_state(&mut bus, &serde_json::json!({"asks": [], "routed": [], "late": late, "taken": [], "prompted": []}))
+        .await;
     bus.send(&t1, "a").await;
     bus.send(&t2, "b").await;
 
@@ -656,7 +657,11 @@ async fn a_late_reply_arriving_as_the_asking_turn_ends_is_prompted_after_it_to_p
     let [ask, read] = [1, 2].map(|_| Envelope::on_thread(thread.clone(), bus.dev.clone(), dev_b.clone(), "?"));
     let taken = read.reply(dev_b.clone(), "read already", Role::Ant).unwrap();
     let asks = [(ask.id, &ask.to)];
-    with_mcp_state(&mut bus, &serde_json::json!({"asks": asks, "late": [], "taken": [taken.id]})).await;
+    with_mcp_state(
+        &mut bus,
+        &serde_json::json!({"asks": asks, "routed": [], "late": [], "taken": [taken.id], "prompted": []}),
+    )
+    .await;
 
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {

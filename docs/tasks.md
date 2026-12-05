@@ -360,8 +360,8 @@ one running.
   `/colony` showing the colony's settings and `/colony set --trails RULE` changing them; Home lists the tasks assigned to the human and, for
   the boards the human owns, the stalled tasks and whether a board runs empty or is paused
   ([cli.md](cli.md#terminal-uis-and-reactions)). The web client has no board yet.
-- **`ants doctor`:** whether the keeper answers ants' and the human's task changes, credentials issued before the board
-  (lacking its rights, to renew), boards whose team has no lead, tasks assigned to ants no daemon serves, and stalled and
+- **`ants doctor`:** whether the keeper answers ants' and the human's task changes, credentials lacking the board's rights
+  (to renew), boards whose team has no lead, tasks assigned to ants no daemon serves, and stalled and
   overdue tasks; and, as warnings, the trail rule switched off: `trail rule` when the colony's settings say trails
   optional (who set them, fix `ants colony set --trails required`), `ant NAME trails` for each ant of the config file
   whose `trails = "optional"` (fix `ants ant set NAME trails=required`), and `ant NAME trail skips` for an ant that gave

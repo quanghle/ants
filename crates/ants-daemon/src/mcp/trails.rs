@@ -254,11 +254,11 @@ impl Hub {
     }
 }
 
-/// The step a run started with `trail` on a thread handling `current` spends from: `current` when it is a step telling
-/// its grant, whose daemon cuts the run's limits to what the grant leaves; refused for a trail on the step's route.
+/// The step a run started with `trail` on a thread handling `current` spends from, whose daemon cuts the run's limits
+/// to what the grant leaves; refused for a trail on the step's route.
 fn spending(current: &Envelope, trail: &TrailSource) -> Result<Option<SpendsFrom>, String> {
     let Some(step) = current.trail_step.as_deref() else { return Ok(None) };
-    let Some(bounds) = &step.bounds else { return Ok(None) };
+    let bounds = &step.bounds;
     if let TrailSource::Saved(name) = trail
         && let Some(refused) = crate::trail::refused_on_route(name, step, bounds)
     {

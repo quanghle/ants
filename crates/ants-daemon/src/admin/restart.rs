@@ -30,7 +30,6 @@ pub struct Restarted {
     /// The working harnesses, which stop once their current prompt ends.
     pub after_prompt: usize,
     /// The prompts of those cancelled, with `now`.
-    #[serde(default)]
     pub cancelled: usize,
 }
 

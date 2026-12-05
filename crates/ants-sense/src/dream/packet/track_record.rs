@@ -166,7 +166,7 @@ struct Vitals<'a> {
 
 impl<'a> Vitals<'a> {
     fn new(items: &'a dyn Items, dream: &Dream, earlier: &[Dream]) -> Self {
-        let known = earlier.iter().chain([dream]).map(|dream| (dream.number, dream.vitals.clone())).collect();
+        let known = earlier.iter().chain([dream]).map(|dream| (dream.number, Some(dream.vitals.clone()))).collect();
         Self { items, last: dream.number, known }
     }
 
@@ -174,7 +174,7 @@ impl<'a> Vitals<'a> {
         if let Some(signs) = self.known.get(&number) {
             return Ok(signs.clone());
         }
-        let signs = get(self.items, number).await?.and_then(|(dream, _)| dream.vitals);
+        let signs = get(self.items, number).await?.map(|(dream, _)| dream.vitals);
         self.known.insert(number, signs.clone());
         Ok(signs)
     }

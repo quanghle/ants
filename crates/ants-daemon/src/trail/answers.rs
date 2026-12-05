@@ -229,11 +229,10 @@ impl Trails {
             let error = format!("the reply did not match the schema, with no turns left to ask again: {why}");
             return Ok(Some(CallAnswer::Error(error)));
         };
-        let step = steps::step(header, pending);
+        let step = steps::step(header, pending, self.bounds(header, &again.thread_id));
         let tips = self.step_tips(header).await;
         let tips = tips.and_then(|board| steps::retry_tips(&board, &step, Utc::now()));
         let again = Envelope { text: steps::again(why, &schema, tips.as_deref()), ..again }.as_step(step);
-        let again = self.bounded(header, again);
         let asked = PendingCall {
             message: again.id,
             sent_at: again.sent_at,

@@ -104,20 +104,17 @@ impl Owners {
         let value = match kv.lookup(key.clone()).await {
             Ok(Lookup::Value(value)) => value,
             Ok(Lookup::NoValue) => return Ok(Read::NoOwner),
-            Err(e) if crate::bus::hub_out_of_reach(&e) => return Err(e),
-            // A missing bucket, or credentials not reading it, leave a direct get through a leaf node unanswered.
-            missing @ (Ok(Lookup::NoBucket) | Err(_)) => {
+            Ok(Lookup::NoBucket) => {
                 if !self.missing.swap(true, Ordering::Relaxed) {
-                    let error = missing.err().map(|e| format!("{e:#}"));
                     tracing::warn!(
                         %thread,
-                        ?error,
-                        "reading the owners bucket; until `ants init` creates it and `ants auth user` issues \
-                         credentials reading it, ants' messages on threads no channel post started have no owner"
+                        "no owners bucket: until `ants init` creates it, ants' messages on threads no channel post \
+                         started have no owner"
                     );
                 }
                 return Ok(Read::NoBucket);
             }
+            Err(e) => return Err(e),
         };
         let Some(owner) = std::str::from_utf8(&value).ok().and_then(|v| v.parse::<UserId>().ok()) else {
             return Ok(Read::NoOwner);

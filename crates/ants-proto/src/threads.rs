@@ -74,7 +74,6 @@ pub struct ThreadSummary {
     pub asker: UserId,
     pub at: DateTime<Utc>,
     pub upto: u64,
-    #[serde(default)]
     pub tokens: u64,
 }
 

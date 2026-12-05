@@ -187,7 +187,6 @@ async fn waits_for_a_locked_credential_store_but_not_for_a_seed_it_lacks() {
     connected.unwrap().expect("connected once unlocked");
 }
 
-/// The `ANTS` stream of a version before channels: it captures no `ants.chan.>`.
 fn post() -> ants_proto::ChannelPost {
     ants_proto::ChannelPost::new("ops".parse().unwrap(), dev(), "hi")
 }

@@ -97,16 +97,15 @@ impl AssistantGrant {
     }
 
     /// What the device signs: every field but the JWT, which the signing key is checked against, and the signature.
-    /// The device and key of [`AssistantGrant::sealing`] follow on lines of their own when it enrolls one.
+    /// The device and key of [`AssistantGrant::sealing`] follow on lines of their own, empty when absent.
     pub fn signed(&self) -> Vec<u8> {
         let issued_at = self.issued_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         let assistant = self.assistant.as_ref().map_or("", UserId::as_str);
-        let mut lines =
-            vec!["ants-assistant-grant".to_owned(), self.human.to_string(), assistant.to_owned(), issued_at];
-        if let Some(sealing) = &self.sealing {
-            lines.extend([sealing.device.to_string(), sealing.xkey.to_string()]);
-        }
-        lines.join("\n").into_bytes()
+        let (device, xkey) = match &self.sealing {
+            Some(sealing) => (sealing.device.to_string(), sealing.xkey.to_string()),
+            None => (String::new(), String::new()),
+        };
+        ["ants-assistant-grant", self.human.as_str(), assistant, &issued_at, &device, &xkey].join("\n").into_bytes()
     }
 
     /// Check the grant, read from `key`, for a reader on the bus whose account is `account` (`A...`, the issuer of

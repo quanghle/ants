@@ -110,7 +110,7 @@ async fn runs_started_answering_a_step_share_its_grant_and_tell_all_they_spent_a
     };
     let root = lead.trails.start(start).await.unwrap();
     let step = lead.step().await;
-    let bounds = step.trail_step.as_deref().and_then(|step| step.bounds.clone()).expect("the step tells its grant");
+    let bounds = step.trail_step.as_deref().map(|step| step.bounds.clone()).expect("the step tells its grant");
     assert_eq!(
         (bounds.steps, bounds.turns, bounds.route.len()),
         (3, 400, 1),
@@ -196,7 +196,7 @@ await parallel(first(), agent("b", ant="dev"))
     let (one, two) = (lead.step().await, lead.step().await);
     let (a, b) = if one.text == "a" { (one, two) } else { (two, one) };
     let grant = |step: &Envelope| {
-        let bounds = step.trail_step.as_deref().unwrap().bounds.clone().unwrap();
+        let bounds = step.trail_step.as_deref().unwrap().bounds.clone();
         (bounds.steps, bounds.turns)
     };
     assert_eq!(grant(&a), (3, 150), "half of the 7 steps and 300 turns left once both went");
@@ -384,7 +384,7 @@ async fn next_sent(sent: &mut mpsc::UnboundedReceiver<Envelope>, step: bool) -> 
 
 /// The grant `step` carries.
 fn grant(step: &Envelope) -> ants_proto::StepBounds {
-    step.trail_step.as_deref().unwrap().bounds.clone().unwrap()
+    step.trail_step.as_deref().unwrap().bounds.clone()
 }
 
 #[tokio::test]

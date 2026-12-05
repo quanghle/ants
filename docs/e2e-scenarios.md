@@ -1218,10 +1218,6 @@ alice board create w$t --title "E2E board $t" --team eng-$t
 # undo: alice task close ID --reason "end of the e2e scenario" for each open task; alice board pause w$t; delete the teams
 ```
 
-The ants' credentials must be issued after the bus holds the task board: older ones lack the rights to ask the keeper,
-whose answer never comes. The scripted scenarios skip, saying so, when `ants doctor` on the hub or the leaf reports
-that task changes fail; `scripts/e2e.sh reset` issues them again.
-
 ### W1 · An assignment starts with no message and ends declared (P0, 2 prompts)
 
 ```sh

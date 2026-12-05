@@ -65,7 +65,8 @@ pub struct Leaf<'a> {
     pub uplinks: &'a [String],
     /// Uplink credentials from `ants auth leaf`.
     pub creds: &'a Path,
-    /// System account credentials from `ants auth leaf`, for a second uplink bringing the hub's account updates.
+    /// System account credentials from `ants auth leaf`, for the third uplink bringing the hub's account updates;
+    /// defaults to `leaf-<machine>.system.creds` beside [`Leaf::creds`] when `None`.
     pub system_creds: Option<&'a Path>,
     /// The team's `server.conf` from `ants auth init`.
     pub server_conf: &'a Path,
@@ -350,8 +351,8 @@ struct Accounts {
     /// The store account's credentials and the account, for the second uplink.
     store: (PathBuf, String),
     server_conf: PathBuf,
-    /// The system account's credentials and the account, for a second uplink.
-    system: Option<(PathBuf, String)>,
+    /// The system account's credentials and the account, for the third uplink.
+    system: (PathBuf, String),
 }
 
 impl Accounts {
@@ -377,21 +378,16 @@ impl Accounts {
         if store_account == account || !trust.contains(&store_account) {
             bail!("{} are not for the store account of {}", store.display(), server_conf.display());
         }
-        let system = match leaf.system_creds {
-            Some(path) => {
-                let path = existing(path, "system account credentials (`ants auth leaf` writes them)")?;
-                let account = leaf_account(&path, scheme)?;
-                if !trust
-                    .lines()
-                    .any(|line| line.trim().strip_prefix("system_account:").map(str::trim) == Some(&account))
-                {
-                    bail!("{} are not for the system account of {}", path.display(), server_conf.display());
-                }
-                Some((path, account))
-            }
-            None => None,
-        };
-        Ok(Self { creds, account, store: (store, store_account), server_conf, system })
+        let system_path = leaf.system_creds.map_or_else(|| crate::auth::leaf_system_creds(&creds), Path::to_path_buf);
+        let system = existing(&system_path, "system account credentials (`ants auth leaf` writes them)")?;
+        let system_account = leaf_account(&system, scheme)?;
+        if !trust
+            .lines()
+            .any(|line| line.trim().strip_prefix("system_account:").map(str::trim) == Some(&system_account))
+        {
+            bail!("{} are not for the system account of {}", system.display(), server_conf.display());
+        }
+        Ok(Self { creds, account, store: (store, store_account), server_conf, system: (system, system_account) })
     }
 }
 
@@ -424,9 +420,7 @@ fn remotes(leaf: &Leaf, uplinks: &[Uplink], secure: bool, accounts: &Accounts) -
     // The uplink comes first: `read_uplink` takes the first credentials.
     let mut remotes = remote(&accounts.account, &accounts.creds);
     remotes += &remote(&accounts.store.1, &accounts.store.0);
-    if let Some((creds, account)) = &accounts.system {
-        remotes += &remote(account, creds);
-    }
+    remotes += &remote(&accounts.system.1, &accounts.system.0);
     Ok(remotes)
 }
 

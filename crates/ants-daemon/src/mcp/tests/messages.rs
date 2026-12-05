@@ -302,7 +302,7 @@ async fn complete_is_refused_for_a_message_always_answered() {
         trail: None,
         script: None,
         tip_key: None,
-        bounds: None,
+        bounds: ants_proto::StepBounds { steps: 10, turns: 50, until: chrono::Utc::now(), route: Vec::new() },
     };
     let cases = [
         (Envelope::new(user("alice"), user("dev-a"), "x"), "a human's"),

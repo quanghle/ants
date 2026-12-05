@@ -23,9 +23,8 @@
 //!   JWT names the human ([`crate::AssistantOf`]). The daemon holds such an order ([`OrderState::Held`]) and carries it
 //!   out only once the human, an admin, confirms it ([`crate::Act::Order`]) or a pre-allow rule of the human covers it
 //!   ([`covers_order`]), while the human's grant names the assistant; a denial, a withdrawal or [`ORDER_HOLD`] passing
-//!   refuses it. It never adds, retires, clones or moves an ant for an assistant. Who it acts for is a signed line appended
-//!   only when there is one, so the signatures of other orders stay what they were; a daemon not knowing the field
-//!   fails to verify such an order.
+//!   refuses it. It never adds, retires, clones or moves an ant for an assistant. Who it acts for is signed as an
+//!   eighth line, empty when absent.
 
 use std::fmt::Write as _;
 
@@ -97,13 +96,11 @@ pub enum AdminOp {
     Resume,
     /// Stop the ant's harnesses: idle ones at once, working ones after their current prompt, or at once with `now`.
     Restart {
-        #[serde(default)]
         now: bool,
     },
     /// Add the ant on the machine with these settings: the keys of its `[[ant]]` table in the config file, its name the
     /// order's ant; with `assistant_of`, as the assistant of that human, who must be the order's admin.
     Add {
-        #[serde(default)]
         settings: Map<String, Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         assistant_of: Option<UserId>,
@@ -343,14 +340,15 @@ impl AdminOrder {
     }
 
     /// What the admin's key signs: lines joined by `\n`, [`ORDER_SIGNING_CONTEXT`], the id, the admin, the machine, the
-    /// ant, `sent_at` in RFC 3339 with nanoseconds and `Z`, the op as canonical JSON ([`canonical_json`]), and, only
-    /// when there is one, `on_behalf_of`. Every field but the JWT, which the signing key is checked against, and the
+    /// ant, `sent_at` in RFC 3339 with nanoseconds and `Z`, the op as canonical JSON ([`canonical_json`]), and
+    /// `on_behalf_of` (empty when absent). Every field but the JWT, which the signing key is checked against, and the
     /// signature.
     pub fn signed(&self) -> Vec<u8> {
         let sent_at = self.sent_at.to_rfc3339_opts(SecondsFormat::Nanos, true);
         let op = canonical_json(&serde_json::to_value(&self.op).expect("an op serializes"));
         let id = self.id.to_string();
-        let mut lines = vec![
+        let on_behalf_of = self.on_behalf_of.as_ref().map_or("", UserId::as_str);
+        [
             ORDER_SIGNING_CONTEXT,
             &id,
             self.admin.as_str(),
@@ -358,9 +356,10 @@ impl AdminOrder {
             self.ant.as_str(),
             &sent_at,
             &op,
-        ];
-        lines.extend(self.on_behalf_of.as_ref().map(UserId::as_str));
-        lines.join("\n").into_bytes()
+            on_behalf_of,
+        ]
+        .join("\n")
+        .into_bytes()
     }
 
     /// The public key (`U...`) of the credentials that signed, as their JWT says before anything checks it: the key

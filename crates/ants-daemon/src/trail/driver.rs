@@ -409,7 +409,8 @@ impl Trails {
             }
             let pending = pending_for(call, to, turn_budget);
             if call.function != TrailFunction::Trail {
-                if let Err(error) = steps::envelope(&header, &pending, None) {
+                let bounds = self.bounds(&header, &pending.thread);
+                if let Err(error) = steps::envelope(&header, &pending, bounds, None) {
                     issued.answers.push(self.raise(&header.run, call, error).await?);
                     continue;
                 }
@@ -551,8 +552,8 @@ impl Trails {
                 self.publish_child(slot, &header, call).await?;
                 continue;
             }
-            let message = steps::envelope(&header, call, tips.as_ref()).map_err(|e| anyhow!(e))?;
-            let message = self.bounded(&header, message);
+            let bounds = self.bounds(&header, &call.thread);
+            let message = steps::envelope(&header, call, bounds, tips.as_ref()).map_err(|e| anyhow!(e))?;
             self.inner.store.put_step(&call.thread, &thread).await?;
             self.send_step(call, message).await?;
             {

@@ -82,7 +82,6 @@ impl Default for Hold {
 /// The machine's held orders ([`held_orders_key`]).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Held {
-    #[serde(default)]
     orders: Vec<HeldOrder>,
 }
 
@@ -118,13 +117,11 @@ pub(super) async fn hold(
     Ok(AdminOutcome::of(order, OrderState::Held, None, None))
 }
 
-/// The held orders stored under `key`; none when there is nothing, or nothing that reads.
+/// The held orders stored under `key`; none when there is nothing, an error when unreadable.
 async fn read(machines: &DirectKv, key: &str) -> Result<Held> {
     Ok(match machines.lookup(key).await? {
-        Lookup::Value(value) => serde_json::from_slice(&value).unwrap_or_else(|e| {
-            tracing::warn!(key, error = %e, "dropping a held orders list that does not read");
-            Held::default()
-        }),
+        Lookup::Value(value) => serde_json::from_slice(&value)
+            .with_context(|| format!("unreadable held orders at {key}; migrate or remove the record manually"))?,
         Lookup::NoValue | Lookup::NoBucket => Held::default(),
     })
 }

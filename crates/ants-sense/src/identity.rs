@@ -121,10 +121,8 @@ pub struct Card {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier_names: Vec<UserId>,
     /// The id of its current ants identity record ([`ants_proto::AntIdentity::id`]).
-    #[serde(default)]
     pub identity: String,
     /// Every ants identity id linked to it, in the order they were.
-    #[serde(default)]
     pub identities: Vec<String>,
     /// When the sense identity was made: the ant's addition or cloning, else its first use of sense.
     pub born: DateTime<Utc>,

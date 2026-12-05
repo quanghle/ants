@@ -140,6 +140,8 @@ fn a_packet_over_its_budget_leaves_out_threads_before_it_cuts_the_identity_to_ti
     let bare = within(whole.len() - 8_500);
     assert!(!bare.contains("message ") && bare.contains(&identity.whole), "{bare}");
     assert!(bare.contains("Finding number 5"), "{bare}");
+    let bare = within(bare.len() - 1);
+    assert!(!bare.contains("By thread:") && bare.contains(&identity.whole), "{bare}");
 
     let titles = within(bare.len() - 1);
     assert!(titles.len() < bare.len() && !titles.contains("Voice: plain."), "{titles}");

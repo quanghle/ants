@@ -15,7 +15,7 @@ fn step_of(bus: &Bus, lead: &UserId, text: &str) -> Envelope {
         trail: None,
         script: None,
         tip_key: None,
-        bounds: None,
+        bounds: ants_proto::StepBounds { steps: 10, turns: 50, until: chrono::Utc::now(), route: Vec::new() },
     };
     Envelope::new(lead.clone(), bus.dev.clone(), text).with_owner(Some(ants_test_support::human())).as_step(step)
 }

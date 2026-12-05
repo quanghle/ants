@@ -19,13 +19,10 @@ use crate::{Machine, UserId};
 pub struct MachineRecord {
     pub machine: Machine,
     /// The ants the daemon serves, sorted, the built-in messenger and sage left out.
-    #[serde(default)]
     pub ants: Vec<UserId>,
     /// Host name of the machine, as the colony entries of its ants name it.
-    #[serde(default)]
     pub hostname: String,
     /// The version of ants the daemon runs ([`ANTS_VERSION`]).
-    #[serde(default)]
     pub version: String,
     /// When the daemon put the record.
     pub updated_at: DateTime<Utc>,
@@ -55,10 +52,8 @@ pub struct AccountHolder {
     /// name, else the first label of its host name.
     pub machine: Machine,
     /// Host name of the machine.
-    #[serde(default)]
     pub hostname: String,
     /// The version of ants the signer runs ([`ANTS_VERSION`]).
-    #[serde(default)]
     pub version: String,
     /// When the signer last put the record: it does so every time it connects.
     pub updated_at: DateTime<Utc>,
@@ -113,8 +108,8 @@ mod tests {
     }
 
     #[test]
-    fn a_record_reads_with_fields_missing_or_added() {
-        let text = r#"{"machine":"m1","updated_at":"2025-01-01T00:00:00Z","later":1}"#;
+    fn a_record_ignores_added_fields() {
+        let text = r#"{"machine":"m1","ants":[],"hostname":"m1.local","version":"0.8.0","updated_at":"2025-01-01T00:00:00Z","later":1}"#;
         let record: MachineRecord = serde_json::from_str(text).unwrap();
         assert_eq!((record.key(), record.ants.len()), ("m1", 0));
     }

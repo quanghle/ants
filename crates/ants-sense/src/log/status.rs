@@ -34,11 +34,9 @@ pub const SCHEDULER: &str = "sense:scheduler";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Contents {
     /// The bytes of the JWTs events name ([`Event::credentials`]).
-    #[serde(default)]
     pub credentials: u64,
     /// The bytes of item events past their JWT, by who they were written for ([`Event::by`]): sense's own writers by
     /// name, such as [`SCHEDULER`], and the ant's tool calls as [`ANT_CALLS`].
-    #[serde(default)]
     pub writers: BTreeMap<String, u64>,
 }
 
@@ -114,10 +112,8 @@ pub struct ChainStatus {
     /// The events read that verified.
     pub events: u64,
     /// The bytes of the messages read ([`Chain::bytes`]).
-    #[serde(default)]
     pub bytes: u64,
     /// What fills them ([`Chain::contents`]).
-    #[serde(default)]
     pub contents: Contents,
     /// The furthest event verified, now or before.
     #[serde(default, skip_serializing_if = "Option::is_none")]

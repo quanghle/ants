@@ -75,7 +75,7 @@ fn step_to(to: &str, tip_key: Option<&str>, script: &str) -> Envelope {
         trail: Some(deploy()),
         script: Some(script_sha256(script)),
         tip_key: tip_key.map(str::to_owned),
-        bounds: None,
+        bounds: ants_proto::StepBounds { steps: 10, turns: 50, until: chrono::Utc::now(), route: Vec::new() },
     };
     Envelope::new(ant("lead"), ant(to), "build it").with_owner(Some(ants_test_support::human())).as_step(step)
 }

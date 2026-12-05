@@ -58,9 +58,7 @@ struct Search {
 #[serde(deny_unknown_fields)]
 struct Kept {
     /// The texts, latest first.
-    #[serde(default)]
     sent: Vec<String>,
-    #[serde(default)]
     drafts: Vec<KeptDraft>,
 }
 

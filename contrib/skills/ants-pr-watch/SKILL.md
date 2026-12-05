@@ -25,8 +25,7 @@ running checks or other text that changes on its own. `done` is true once the pu
 wakes the ant a last time and retires the watcher. A task's wait on the pull request reads more
 ([architecture.md](../../../docs/architecture.md#waits)): its `state` (`open`, `merged` or `closed`), its merge `commit`
 once merged, and `act`, the parts of `output` the ant acts on rather than waits out, worded as in `output`: the wait's
-first check wakes the ant for one it was not told of yet. A `pr-blocked` saved without `act` never wakes it at a first
-check: save this one again.
+first check wakes the ant for one it was not told of yet.
 
 This trail reads a GitHub pull request through `gh`, or a Forgejo one through its API with `curl` when its args name
 the API:

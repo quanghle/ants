@@ -374,7 +374,7 @@ fn reviewing(threads: u8, findings: usize) -> Dream {
         trails: Vec::new(),
         held: Vec::new(),
         diary: None,
-        vitals: None,
+        vitals: Signs::default(),
     }
 }
 
@@ -459,6 +459,8 @@ fn over_its_budget_the_verdicts_on_the_last_dream_shrink_to_their_tally_before_t
 
     let bare = within(whole.len() - 8_500);
     assert!(!bare.contains(" of a thread") && bare.contains("- 1.10 (needs_review)"), "{bare}");
+    let bare = within(bare.len() - 1);
+    assert!(!bare.contains("By thread:") && bare.contains("- 1.10 (needs_review)"), "{bare}");
 
     let shrunk = within(bare.len() - 1);
     assert!(shrunk.contains("- 1.9 (needs_review)") && !shrunk.contains("- 1.10 ("), "{shrunk}");

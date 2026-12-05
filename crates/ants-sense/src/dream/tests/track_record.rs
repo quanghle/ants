@@ -187,26 +187,25 @@ async fn a_finding_applied_three_dreams_ago_shows_the_signs_of_the_dreams_before
         |number, at, vitals, findings, verdicts| Dream { vitals, ..reviewed(number, at, "sage", findings, verdicts) };
     let earlier = [
         // Beyond the 30 active days the track record covers, yet among the dreams before the finding.
-        dream(1, now - Duration::days(40), Some(signs(2, 3, (10, 5), 2, 20_000)), Vec::new(), Vec::new()),
-        dream(2, hours(96), None, Vec::new(), Vec::new()),
-        dream(3, hours(72), Some(signs(4, 1, (0, 0), 0, 40_000)), Vec::new(), Vec::new()),
+        dream(1, now - Duration::days(40), signs(2, 3, (10, 5), 2, 20_000), Vec::new(), Vec::new()),
+        dream(3, hours(72), signs(4, 1, (0, 0), 0, 40_000), Vec::new(), Vec::new()),
         dream(
             4,
             hours(48),
-            Some(signs(1, 2, (4, 1), 1, 5_000)),
+            signs(1, 2, (4, 1), 1, 5_000),
             vec![advised("4.1", "lesson", "Ask before a long run."), advised("4.2", "mistake", "Wrong branch.")],
             vec![
                 verdict("4.1", Judgement::Applied, "Remembered.", &[], judged),
                 verdict("4.2", Judgement::Rejected, "It was right.", &[], judged),
             ],
         ),
-        dream(5, hours(36), Some(signs(3, 0, (20, 1), 0, 30_000)), Vec::new(), Vec::new()),
-        dream(6, hours(24), Some(Signs::default()), Vec::new(), Vec::new()),
+        dream(5, hours(36), signs(3, 0, (20, 1), 0, 30_000), Vec::new(), Vec::new()),
+        dream(6, hours(24), Signs::default(), Vec::new(), Vec::new()),
     ];
     for dream in &earlier {
         keep(&*items, dream).await;
     }
-    let current = dream(7, now, Some(signs(2, 1, (10, 0), 0, 8_000)), Vec::new(), Vec::new());
+    let current = dream(7, now, signs(2, 1, (10, 0), 0, 8_000), Vec::new(), Vec::new());
 
     let read = packet(&*items, &current, &Reader::Sage(user("dev-a")), &[], &ColonyTrails::UNREAD).await.unwrap();
     let record = part(&read, "\n## Earlier findings of sage\n");
@@ -218,10 +217,10 @@ async fn a_finding_applied_three_dreams_ago_shows_the_signs_of_the_dreams_before
     assert_eq!(record.matches("  Signs of dreams").count(), 1, "only the applied finding shows signs: {record}");
     assert!(read.contains("a few threads make weak evidence"), "the instructions say so: {read}");
 
-    let early = dream(5, hours(36), None, Vec::new(), Vec::new());
+    let early = dream(5, hours(36), signs(3, 0, (20, 1), 0, 30_000), Vec::new(), Vec::new());
     let record = track_record(&*items, &early, &user("sage"), &user("dev-a"), &ColonyTrails::UNREAD).await.unwrap();
     let text = record.text(record.entries.len());
-    assert!(text.contains("before it was applied | none since: threads 2, 4, 1 | none;"), "{text}");
+    assert!(text.contains("before it was applied | 5 since: threads 2, 4, 1 | 3;"), "{text}");
 }
 
 #[tokio::test]
@@ -329,6 +328,8 @@ fn over_its_budget_the_earlier_findings_shrink_to_their_tally_before_the_identit
     let bare = within(whole.len() - 8_500);
     assert!(!bare.contains(" of a thread") && bare.contains(&identity.whole), "{bare}");
     assert!(bare.contains("- 0.10 (lesson)") && !bare.contains("earlier finding left out"), "{bare}");
+    let bare = within(bare.len() - 1);
+    assert!(!bare.contains("By thread:") && bare.contains("- 0.10 (lesson)"), "{bare}");
 
     let shrunk = within(bare.len() - 1);
     assert!(shrunk.contains("- 0.9 (lesson)") && !shrunk.contains("- 0.10 (lesson)"), "{shrunk}");

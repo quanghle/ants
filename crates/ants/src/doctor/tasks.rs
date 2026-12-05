@@ -45,15 +45,15 @@ fn renewal(path: &Path) -> Vec<String> {
     }
 }
 
-/// The warning of credentials at `path`, of `holder`, lacking the right to ask the keeper on `asks`: issued before the
-/// task board, so the server drops each task change they ask, whatever `ants signer` does.
+/// The warning of credentials at `path`, of `holder`, lacking the right to ask the keeper on `asks`: the server drops
+/// each task change they ask, whatever `ants signer` does.
 pub(super) fn lacking(check: String, holder: &str, path: &Path, asks: &str) -> Check {
     Check::warn(
         check,
         format!(
             "the credentials of {holder} ({}) lack the task board's rights (asking the keeper on {asks}, reading \
-             {TASKS_BUCKET}, {BOARDS_BUCKET} and {TASK_QUEUE_BUCKET}): issued before the board, so the server drops each \
-             task change asked with them, whatever ants signer does; renew the credentials",
+             {TASKS_BUCKET}, {BOARDS_BUCKET} and {TASK_QUEUE_BUCKET}), so the server drops each task change asked \
+             with them, whatever ants signer does; renew the credentials",
             path.display()
         ),
         renewal(path),

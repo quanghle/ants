@@ -102,7 +102,7 @@ fn channel_entries_list_members_and_wake_those_mentioned() {
     let json = serde_json::to_string(&entry).unwrap();
     assert!(!json.contains("messenger"), "{json}");
     assert_eq!(serde_json::from_str::<ChannelEntry>(&json).unwrap(), entry);
-    let minimal: ChannelEntry = serde_json::from_str(r#"{"channel":"ops","topic":"new"}"#).unwrap();
+    let minimal: ChannelEntry = serde_json::from_str(r#"{"channel":"ops","members":[],"topic":"new"}"#).unwrap();
     assert_eq!(minimal, ChannelEntry::new(c.clone()));
 
     let human = crate::human();

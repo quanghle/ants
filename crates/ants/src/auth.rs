@@ -41,7 +41,6 @@ pub use self::issuing::{
     Issue, Registered, issue_builtin, issue_channel_manager, issue_host, sign_added, sign_builtin,
     sign_channel_manager, sign_host, sign_ordered, sign_user, sign_with,
 };
-pub use self::relocate::move_stores;
 pub use self::renewal::{Renewed, renew, renew_registered};
 pub use self::short_lived::{approver_creds, issue_bootstrap, issue_enrollment, revoker_creds, signer_creds};
 pub(crate) use self::short_lived::{
@@ -54,7 +53,6 @@ pub use self::uplink::{
 mod claims;
 mod files;
 mod issuing;
-mod relocate;
 mod renewal;
 mod short_lived;
 mod store;
@@ -100,9 +98,6 @@ struct Keys {
 
 impl Keys {
     fn load(dir: &Path) -> Result<Self> {
-        if holds_team(dir) && !holds_store(dir) {
-            bail!("the account keys in {} hold no store account: `ants auth init` adds it", dir.display());
-        }
         Ok(Self {
             operator: load(&dir.join(OPERATOR_SEED))?,
             system: load(&dir.join(SYSTEM_SEED))?,
@@ -129,20 +124,6 @@ pub fn init(dir: &Path) -> Result<()> {
     write_secret(&dir.join(STORE_SEED), &seed(&keys.store)?)?;
     write_secret(&dir.join(ACCOUNT_SEED), &seed(&keys.account)?)?;
     fs::write(dir.join(SERVER_CONF), server_conf(&keys, None, &Revocations::default())?)?;
-    Ok(())
-}
-
-/// Add the store account to the bus in `dir`, made before there was one, and write its `server.conf` again with the
-/// revocations still in effect ([`revoke::apply`]), the operator JWT kept.
-pub fn add_store(dir: &Path) -> Result<()> {
-    if !holds_team(dir) || !dir.join(ACCOUNT_SEED).is_file() {
-        bail!("no account keys in {}", dir.display());
-    }
-    if holds_store(dir) {
-        bail!("{} already holds account keys with a store account", dir.display());
-    }
-    write_secret(&dir.join(STORE_SEED), &seed(&KeyPair::new_account())?)?;
-    revoke::apply(dir)?;
     Ok(())
 }
 
@@ -188,33 +169,9 @@ pub fn holds_team(dir: &Path) -> bool {
     dir.join(SYSTEM_SEED).is_file()
 }
 
-/// Whether the bus in `dir` has its store account.
-pub fn holds_store(dir: &Path) -> bool {
-    dir.join(STORE_SEED).is_file()
-}
-
 /// The public key of the store account in `dir`.
 pub fn store_key(dir: &Path) -> Result<String> {
     Ok(load(&dir.join(STORE_SEED))?.public_key())
-}
-
-/// The public keys of the bus's account and of the store account a `server.conf` of `ants auth init` preloads, by
-/// their names; the store account's None in one written before there was one.
-fn preloaded_accounts(server_conf: &str) -> Result<(String, Option<String>)> {
-    let (mut account, mut store) = (None, None);
-    for line in server_conf.lines() {
-        let Some((key, jwt)) = line.trim().split_once(": ") else { continue };
-        let Ok(claims) = verified(jwt) else { continue };
-        if claims.sub != key {
-            continue;
-        }
-        match claims.name.as_str() {
-            TEAM => account = Some(claims.sub),
-            STORE => store = Some(claims.sub),
-            _ => {}
-        }
-    }
-    Ok((account.context("no account of the bus preloaded: not a server.conf of `ants auth init`")?, store))
 }
 
 /// The public key of the bus's account in `dir`.
@@ -419,10 +376,10 @@ fn account_jwt(keys: &Keys, revocations: &BTreeMap<String, u64>) -> Result<Strin
     jwt(&keys.operator, &keys.account.public_key(), TEAM, nats, None)
 }
 
-/// Write the `server.conf` of the bus in `dir` as `ants auth init` wrote it before the store account: the bus's
-/// account holding JetStream itself, and no store account.
+/// Write a misconfigured `server.conf` for `dir` whose bus account holds JetStream itself and has no store account,
+/// to test `ants doctor`'s store-account check.
 #[cfg(test)]
-pub(crate) fn write_server_conf_before_store(dir: &Path) -> Result<()> {
+pub(crate) fn write_server_conf_team_jetstream(dir: &Path) -> Result<()> {
     let keys = Keys::load(dir)?;
     let nats = json!({
         "limits": limits(true),

@@ -433,15 +433,6 @@ pub(super) async fn check_store_account(setup: &Setup, through_leaf: bool) -> Ch
     let check = "store account";
     let team = setup.team.display();
     let conf = setup.team.join(auth::SERVER_CONF);
-    let move_stores = format!(
-        "stop the hub, copy {} over the server.conf it includes, run `ants auth move-stores --store-dir DIR` with \
-         the store_dir of its jetstream block, and start it",
-        conf.display()
-    );
-    if auth::holds_team(&setup.team) && !auth::holds_store(&setup.team) {
-        let detail = format!("the account keys in {team} hold no store account: it was made before there was one");
-        return Check::fail(check, detail, vec![format!("ants auth init --dir {team}"), move_stores]);
-    }
     let client = match connect_hub_system(setup, through_leaf, check).await {
         Ok(client) => client,
         Err(check) if check.status == Status::Skip => return check,
@@ -456,10 +447,14 @@ pub(super) async fn check_store_account(setup: &Setup, through_leaf: bool) -> Ch
     match account {
         Ok(Some(true)) => {
             let detail = format!(
-                "the bus's account holds JetStream on server {server}: it runs a server.conf from before the store \
-                 account, through which no reply subject can name a stored subject"
+                "the bus's account holds JetStream on server {server}, through which no reply subject can name a \
+                 stored subject"
             );
-            return Check::fail(check, detail, vec![move_stores]);
+            return Check::fail(
+                check,
+                detail,
+                vec![copy_server_conf(&conf, "migrate or remove the JetStream store manually and restart it")],
+            );
         }
         Ok(Some(false)) => {}
         Ok(None) => {
@@ -476,7 +471,10 @@ pub(super) async fn check_store_account(setup: &Setup, through_leaf: bool) -> Ch
         Ok(Some(false)) => Check::fail(
             check,
             format!("the store account has no JetStream on server {server}: its streams and buckets cannot be reached"),
-            vec![format!("check that the hub's nats-server configuration has a jetstream block; {move_stores}")],
+            vec![format!(
+                "check that the hub's nats-server configuration has a jetstream block and includes {}, then restart it",
+                conf.display()
+            )],
         ),
         Ok(None) => Check::fail(
             check,

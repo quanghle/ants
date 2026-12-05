@@ -423,7 +423,6 @@ pub struct Lifecycle {
 struct Retired {
     id: Uuid,
     at: DateTime<Utc>,
-    #[serde(default)]
     told: bool,
 }
 

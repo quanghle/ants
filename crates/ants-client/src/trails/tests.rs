@@ -46,16 +46,18 @@ fn a_step_is_started_or_asked_until_answered_failed_or_dropped_as_the_records_te
     let (run, run_thread) = (RunId::generate(), ThreadId::generate());
     let threads: Vec<ThreadId> = (0..5).map(|_| ThreadId::generate()).collect();
     let now = Utc::now();
+    let labels = ["build", "test", "review", "review", ""];
     let marked: Vec<Marked> = [(0, 0), (1, 1), (2, 2), (2, 3), (3, 4)]
         .into_iter()
         .map(|(call, at)| {
+            let label = (!labels[at].is_empty()).then(|| labels[at].to_owned());
             let marker = TrailStepThread {
                 phase: None,
                 run: run.clone(),
                 call,
                 to: p("dev-b"),
                 run_thread: run_thread.clone(),
-                label: None,
+                label,
             };
             (threads[at].clone(), marker, now + TimeDelta::seconds(i64::try_from(at).unwrap()))
         })
@@ -82,7 +84,7 @@ fn a_step_is_started_or_asked_until_answered_failed_or_dropped_as_the_records_te
     let asked = [PendingCall { asked: true, ..waited(2, &threads[3]) }];
     assert_eq!(stages(Some(&asked))[3], (2, label("review"), StepStage::Asked), "its ant asked a human");
     let ended = stages(Some(&[]));
-    assert_eq!(ended[3], (2, None, StepStage::Dropped), "an ended or stopped run waits on none");
+    assert_eq!(ended[3], (2, label("review"), StepStage::Dropped), "an ended or stopped run waits on none");
     let unknown = stages(None);
     assert_eq!((unknown[3].2, unknown[4].2), (StepStage::Started, StepStage::Started), "a session not read");
 }
@@ -124,10 +126,10 @@ fn a_step_keeps_the_label_its_marker_carries_once_its_run_ended() {
         [
             (0, "lead", Some("trail echo"), StepStage::Answered),
             (1, "dev-b", Some("review"), StepStage::Dropped),
-            (2, "dev-b", Some("trail broken"), StepStage::Failed),
+            (2, "dev-b", None, StepStage::Failed),
         ],
         "a trail() step reads back with its label and stage, an unanswered one of a stopped run keeps its label, and a \
-         marker without one takes it from its call's arguments"
+         marker without one stays unlabelled"
     );
 }
 

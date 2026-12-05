@@ -182,7 +182,6 @@ struct Mark {
     /// The id of its message ([`Envelope::id`]).
     message: Uuid,
     /// Whether the message was stored: until it is, a repeat of the request sends it again, under the same id.
-    #[serde(default)]
     sent: bool,
     /// What withdrawing the message of the request it replaces did, once tried, so a repeat sends the same message.
     #[serde(default, skip_serializing_if = "Option::is_none")]

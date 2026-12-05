@@ -300,12 +300,12 @@ fn trail_step() -> TrailStep {
         trail: Some("release".parse().unwrap()),
         script: Some(script_sha256("agent('dev-a', 'build it')")),
         tip_key: Some("review".to_owned()),
-        bounds: Some(StepBounds {
+        bounds: StepBounds {
             steps: 12,
             turns: 40,
             until: at(9),
             route: vec!["triage".parse().unwrap(), "release".parse().unwrap()],
-        }),
+        },
     }
 }
 

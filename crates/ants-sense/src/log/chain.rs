@@ -76,17 +76,8 @@ pub struct Position {
     /// The user JWT in force by then ([`Chain::credentials`]), which the next events that name none are signed with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<String>,
-    /// What fills the bytes read ([`Chain::contents`]); none in a position kept before positions counted it and held
-    /// the JWT in force, from which [`super::AntLog::resume`] reads the log again from its start.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub contents: Option<Contents>,
-}
-
-impl Position {
-    /// Whether the position tells all a reader needs to go on from it: the JWT in force and what fills the log.
-    pub fn whole(&self) -> bool {
-        self.contents.is_some()
-    }
+    /// What fills the bytes read ([`Chain::contents`]).
+    pub contents: Contents,
 }
 
 /// The verified part of a sense identity's log, read in order ([`Chain::check`]): each message must be an event of the
@@ -228,7 +219,7 @@ impl Chain {
     pub fn position(&self) -> Option<Position> {
         let (sequence, tip) = self.tip.clone()?;
         let (events, bytes, broken, ant) = (self.events, self.bytes, self.broken.clone(), self.named.clone());
-        let (credentials, contents) = (self.credentials.clone(), Some(self.contents.clone()));
+        let (credentials, contents) = (self.credentials.clone(), self.contents.clone());
         Some(Position { sequence, tip, events, bytes, broken, ant, credentials, contents })
     }
 
@@ -249,7 +240,7 @@ impl Chain {
         }
         (self.tip, self.events, self.bytes, self.broken, self.named) =
             (Some((sequence, tip)), events, bytes, broken, ant);
-        (self.credentials, self.contents) = (credentials, contents.unwrap_or_default());
+        (self.credentials, self.contents) = (credentials, contents);
     }
 
     /// Go on checking with `anchor`, found ahead in the log after [`Verdict::Unanchored`]; with none, events not signed

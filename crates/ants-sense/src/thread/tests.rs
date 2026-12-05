@@ -87,7 +87,7 @@ async fn a_handoff_keeps_the_work_and_an_episode_memory_written_by_the_call_s_co
     );
     assert_eq!(writer["origin"]["by"], json!({"kind": "webhook", "user": "hook"}));
 
-    let episode = items.get(&handoff.episode.unwrap()).await.unwrap().unwrap();
+    let episode = items.get(&handoff.episode).await.unwrap().unwrap();
     let memory = crate::memory::Memory::of(&episode).unwrap();
     assert_eq!((memory.kind, memory.trust), (MemoryKind::Episode, crate::memory::Trust::Untrusted));
     assert_eq!(memory.title, "Handoff of thread t1: wrote the parser");
@@ -227,7 +227,7 @@ async fn texts_pass_the_sanitizer_and_their_limits() {
     let id: ItemId = handed.json["handoff"]["id"].as_str().unwrap().parse().unwrap();
     let handoff = Handoff::of(&items.get(&id).await.unwrap().unwrap()).unwrap();
     assert_eq!(handoff.work.done, ["pushed with [redacted:github-token]"]);
-    let episode = crate::memory::Memory::of(&items.get(&handoff.episode.unwrap()).await.unwrap().unwrap()).unwrap();
+    let episode = crate::memory::Memory::of(&items.get(&handoff.episode).await.unwrap().unwrap()).unwrap();
     assert!(!episode.title.contains("ghp_") && !episode.body.contains("ghp_"));
 }
 

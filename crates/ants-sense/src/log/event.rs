@@ -37,7 +37,6 @@ pub struct Event {
     pub machine: Machine,
     /// What the event is, such as an item's change, which tells how to read `data`.
     pub kind: String,
-    #[serde(default)]
     pub data: Value,
     /// The user JWT of the ant's credentials whose key signed the event, when it is not the JWT in force at the event
     /// before: named by the last event before naming one ([`super::Chain::credentials`]). So the log names a JWT at its

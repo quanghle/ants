@@ -53,17 +53,6 @@ impl Team {
 
 pub(crate) struct KeySigner(String, KeyPair);
 
-impl KeySigner {
-    /// The same credentials, for another writer.
-    pub(crate) fn again(&self) -> Self {
-        Self(self.0.clone(), KeyPair::from_seed(&self.1.seed().unwrap()).unwrap())
-    }
-
-    pub(crate) fn jwt(&self) -> &str {
-        &self.0
-    }
-}
-
 impl Signer for KeySigner {
     fn sign(&self, bytes: &[u8]) -> Result<Option<Signature>, String> {
         let signature = self.1.sign(bytes).map_err(|e| e.to_string())?;
@@ -405,7 +394,7 @@ async fn what_fills_a_log_is_counted_by_writer_and_kept() {
     assert_eq!(total, len(&first) + len(&batch) + len(&scheduled) + len(&other));
     let mut reader = ant_log(&log, Unsigned, team.verifier(), &sense, None);
     reader.catch_up().await.unwrap();
-    assert_eq!(reader.chain().position().unwrap().contents, Some(expected), "kept with the position read");
+    assert_eq!(reader.chain().position().unwrap().contents, expected, "kept with the position read");
     status_written(&home).await;
     ants_test_support::remove_scratch(&home);
 }

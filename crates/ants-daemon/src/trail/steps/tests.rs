@@ -40,6 +40,10 @@ fn board(tips: &[(&TrailTip, usize)]) -> TipBoard {
     TipBoard::new("deploy".parse().unwrap(), entries)
 }
 
+fn test_bounds() -> ants_proto::StepBounds {
+    ants_proto::StepBounds { steps: 10, turns: 50, until: chrono::Utc::now(), route: Vec::new() }
+}
+
 fn step(tip_key: Option<&str>, script: &str) -> TrailStep {
     TrailStep {
         run: RunId::generate(),
@@ -49,7 +53,7 @@ fn step(tip_key: Option<&str>, script: &str) -> TrailStep {
         trail: Some("deploy".parse().unwrap()),
         script: Some(script.to_owned()),
         tip_key: tip_key.map(str::to_owned),
-        bounds: None,
+        bounds: test_bounds(),
     }
 }
 
@@ -172,7 +176,7 @@ fn only_the_recipients_reply_on_the_steps_thread_answers_a_call() {
         trail: None,
         script: None,
         tip_key: None,
-        bounds: None,
+        bounds: test_bounds(),
     });
     let call = PendingCall {
         phase: None,
@@ -209,7 +213,7 @@ fn a_self_step_is_told_from_its_reply() {
         trail: None,
         script: None,
         tip_key: None,
-        bounds: None,
+        bounds: test_bounds(),
     });
     let call = PendingCall {
         phase: None,

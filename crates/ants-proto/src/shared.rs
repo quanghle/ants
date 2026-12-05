@@ -75,7 +75,6 @@ pub struct SharedSettings {
     pub ant: UserId,
     /// The settings, by key of the ant's table, valued as admin orders carry them; a key left out stands for the
     /// setting's default.
-    #[serde(default)]
     pub fields: Map<String, Value>,
     /// The machine whose daemon last wrote it.
     pub machine: Machine,

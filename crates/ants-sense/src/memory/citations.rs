@@ -272,7 +272,7 @@ impl Repository {
     }
 
     fn matches(&self, citation: &Citation) -> bool {
-        citation.remote.as_deref().and_then(normalize_remote).as_ref() == Some(&self.remote)
+        citation.remote.as_deref() == Some(self.remote.as_str())
     }
 
     async fn snapshot(&self, citation: &Citation) -> Result<Snapshot, CitationProblem> {

@@ -660,8 +660,8 @@ mod tests {
         assert_ne!(humans.max_consumers, MAX_CONSUMERS, "other settings stay");
     }
 
-    /// `ants signer` creates the buckets held in memory every few seconds: those already there answer no error, also as
-    /// an earlier version left them, and one a KV client created allowing rollups gets them denied.
+    /// `ants signer` creates the buckets held in memory every few seconds: those already there answer no error, and one
+    /// a KV client created allowing rollups gets them denied.
     #[tokio::test]
     async fn creating_the_buckets_held_in_memory_again_fails_no_request() {
         let Some(server) = NatsServer::start() else { return };

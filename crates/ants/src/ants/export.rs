@@ -82,7 +82,6 @@ pub struct Export {
     /// Its identity record, unmarked: its id, birth, avatar, colour and prompts.
     pub identity: AntIdentity,
     pub settings: Settings,
-    #[serde(default)]
     pub files: Vec<Packed>,
     /// What the ant's provider holds of it, as the provider exported it, for a provider of the same name only.
     #[serde(default, skip_serializing_if = "Option::is_none")]

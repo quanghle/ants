@@ -50,8 +50,7 @@ pub struct Record {
     pub file: PathBuf,
     /// The public key of the bus's account.
     pub account: String,
-    /// The public key of the store account; empty in the record of a backup made before there was one.
-    #[serde(default)]
+    /// The public key of the store account.
     pub store: String,
     /// The entries of `issued.jsonl` it holds.
     pub issued: usize,

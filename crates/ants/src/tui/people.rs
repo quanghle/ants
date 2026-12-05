@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use ants_proto::{PRESENCE_HEARTBEAT, UserId};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use async_nats::jetstream;
 use futures::FutureExt as _;
 use futures::future::LocalBoxFuture;
@@ -73,31 +73,22 @@ pub enum Event {
 /// The presences followed, tried again every [`PRESENCE_HEARTBEAT`] while they cannot be.
 pub struct Io {
     js: jetstream::Context,
-    /// Why the presences are not read, to tell once; None when they are.
-    refused: Option<String>,
-    may_read: bool,
     ticks: tokio::time::Interval,
     opening: Option<LocalBoxFuture<'static, Result<Option<Online>>>>,
     online: Option<Online>,
 }
 
 impl Io {
-    /// Reading as `me`; `may_read` tells whether its credentials may read every human's presence
-    /// ([`crate::people::presence::online_right`]).
-    pub fn new(js: jetstream::Context, me: &UserId, may_read: bool) -> Self {
-        let refused = (!may_read).then(|| format!("the credentials of {me} may not read humans' presence"));
+    pub fn new(js: jetstream::Context) -> Self {
         let ticks = tokio::time::interval(PRESENCE_HEARTBEAT);
-        Self { js, refused, may_read, ticks, opening: None, online: None }
+        Self { js, ticks, opening: None, online: None }
     }
 
     /// The next thing read. Cancel-safe, so it can race the terminal's keys and the live feed.
     pub async fn next(&mut self) -> Event {
-        if let Some(refused) = self.refused.take() {
-            return Event::Online(Err(anyhow!(refused)));
-        }
         loop {
             tokio::select! {
-                _ = self.ticks.tick(), if self.may_read => {
+                _ = self.ticks.tick() => {
                     self.online.take_if(|online| online.interrupted());
                     if self.online.is_none() && self.opening.is_none() {
                         let js = self.js.clone();
@@ -151,11 +142,11 @@ mod tests {
     fn presences_are_unknown_until_read_and_a_failure_is_told_once() {
         let mut people = People::default();
         assert_eq!(people.online(&user("bob")), None);
-        assert!(people.read(Err(anyhow!("denied"))).is_some_and(|t| t.contains("not showing who is online")));
-        assert_eq!(people.read(Err(anyhow!("denied"))), None, "told once");
+        assert!(people.read(Err(anyhow::anyhow!("denied"))).is_some_and(|t| t.contains("not showing who is online")));
+        assert_eq!(people.read(Err(anyhow::anyhow!("denied"))), None, "told once");
         people.read(Ok(HashSet::from([user("bob")])));
         assert_eq!((people.online(&user("bob")), people.online(&user("carol"))), (Some(true), Some(false)));
-        people.read(Err(anyhow!("timed out")));
+        people.read(Err(anyhow::anyhow!("timed out")));
         assert_eq!(people.online(&user("bob")), Some(true), "what was read stays");
     }
 
@@ -184,7 +175,7 @@ mod tests {
         let (alice, bob) = (user("alice"), user("bob"));
         let device = DeviceId::generate();
         kv.put(key(&alice, device), "{}").await.unwrap();
-        let mut io = Io::new(js, &alice, true);
+        let mut io = Io::new(js);
         told(&mut io, 5, &[&alice]).await;
         kv.put(key(&bob, device), "{}").await.unwrap();
         told(&mut io, 5, &[&alice, &bob]).await;
@@ -207,7 +198,7 @@ mod tests {
         presence::ensure_bucket(&laptop).await.unwrap();
         let kv = DirectKv::new(&laptop, None, PRESENCE_BUCKET).await.unwrap();
         kv.put(key(&bob, device), "{}").await.unwrap();
-        let mut io = Io::new(phone, &alice, true);
+        let mut io = Io::new(phone);
         told(&mut io, 5, &[&bob]).await;
         let log = server.restart_logging();
         let back = async {

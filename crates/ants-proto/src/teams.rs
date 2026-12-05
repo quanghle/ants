@@ -36,7 +36,6 @@ pub struct Team {
     pub description: Option<String>,
     /// The team's direct members, each an ant or a team (a member is a team when the directory holds a team of its
     /// name), in the order they were added.
-    #[serde(default)]
     pub members: Vec<UserId>,
     /// The team's own lead, one of its direct ant members, if it has one; without one, the team takes the lead of the
     /// nearest team above it that has one ([`TeamDirectory::lead_of`]).
@@ -156,7 +155,6 @@ pub enum TeamRefusal {
 /// Readers should treat unknown fields as additions, not errors.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamDirectory {
-    #[serde(default)]
     pub teams: Vec<Team>,
 }
 

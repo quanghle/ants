@@ -143,7 +143,7 @@ async fn a_watcher_on_a_harness_running_its_tools_unasked_runs_its_command_unask
     assert_eq!((state.failed_checks, state.error.as_deref()), (0, None), "checked unasked");
     assert!(checked.digest().is_some());
 
-    let source = checked.source_context.clone().unwrap();
+    let source = checked.source_context.clone();
     let untrusted = ants_proto::provider::Origin {
         by: ants_proto::provider::Starter::Webhook { user: "github".parse().unwrap() },
         channel: None,

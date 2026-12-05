@@ -106,10 +106,8 @@ pub struct Finding {
     pub kind: FindingKind,
     pub text: String,
     /// The items it is about: memories, proposals, or the persona, self-model or a skill.
-    #[serde(default)]
     pub items: Vec<ItemId>,
     /// Whether it rests on untrusted text: an untrusted memory or thread.
-    #[serde(default)]
     pub untrusted: bool,
     /// Its kind and what it is about, `<kind>:<about>`, the same in every dream gathering it; none for a sage's. A
     /// rejected finding rests under it ([`Rested`]).
@@ -176,7 +174,6 @@ pub struct Verdict {
     pub verdict: Judgement,
     pub reason: String,
     /// With [`Judgement::Applied`]: the items written or changed.
-    #[serde(default)]
     pub items: Vec<ItemId>,
     /// With [`Judgement::Applied`]: the trails saved on the dream thread for the finding ([`Dream::trails`](super::Dream::trails)).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

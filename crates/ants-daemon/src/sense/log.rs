@@ -226,7 +226,7 @@ impl AntSigner {
     pub fn load(ant: &UserId, creds: Option<&Path>, accounts: &[String]) -> Result<Self> {
         match creds {
             Some(creds) => {
-                let (jwt, key) = crate::secrets::creds::load(creds, crate::secrets::keystore::os())?;
+                let (jwt, key) = crate::secrets::creds::load_current(creds, crate::secrets::keystore::os())?;
                 Ok(Self::new(&jwt, key))
             }
             None if accounts.is_empty() => Ok(Self(None)),

@@ -601,38 +601,9 @@ impl DirectKv {
     /// direct gets of each key's last message (`multi_last`), for credentials allowed them ([`DirectKv::whole`]). A
     /// filter matching more keys than one such get may ([`MULTI_LAST_MAX`]) has its keys listed from the stream's info
     /// first (`STREAM.INFO`, which the credentials must allow too). A key whose last message a stream relayed reads as
-    /// the last its writer put before, from that key's earlier messages alone. Fails when the bucket does not exist.
-    ///
-    /// When the server refuses such a get, or the listing of the keys, the read says why in the log and reads every
-    /// message of the keys instead ([`DirectKv::entries_after`]).
+    /// the last its writer put before, from that key's earlier messages alone. Fails when the bucket does not exist or
+    /// when the server refuses the get or key listing.
     pub async fn lasts(&self, filter: &str) -> Result<LastPuts> {
-        match self.read_lasts(filter).await? {
-            Ok(read) => Ok(read),
-            Err(why) => {
-                tracing::warn!(
-                    bucket = self.bucket,
-                    filter,
-                    why,
-                    "the last message of each key could not be read alone: reading every message of the keys"
-                );
-                let mut lasts: HashMap<String, KeyMessage> = HashMap::new();
-                let mut upto = 0;
-                for entry in self.entries_after(filter, 0).await? {
-                    upto = upto.max(entry.seq());
-                    if let Entry::Put { seq, key, value } = entry {
-                        lasts.insert(key.clone(), KeyMessage { seq, key, value });
-                    }
-                }
-                let mut messages: Vec<_> = lasts.into_values().collect();
-                messages.sort_unstable_by_key(|m| m.seq);
-                Ok(LastPuts { messages, upto })
-            }
-        }
-    }
-
-    /// [`DirectKv::lasts`] by gets of last messages alone; why not, when the server refused them or the listing of the
-    /// keys.
-    async fn read_lasts(&self, filter: &str) -> Result<Result<LastPuts, String>> {
         let (bucket, stream, prefix) = (&self.bucket, subject::kv_stream(&self.bucket), self.subject(""));
         let client = self.js.client();
         let inbox = client.new_inbox();
@@ -667,10 +638,9 @@ impl DirectKv {
                     }
                     Ok(LastGot::Ended) => break,
                     Ok(LastGot::TooMany) => {
-                        match self.subjects(filter).await {
-                            Ok((subjects, upto)) => read.listed(subjects, upto),
-                            Err(e) => return Ok(Err(format!("listing the keys: {e:#}"))),
-                        }
+                        let (subjects, upto) =
+                            self.subjects(filter).await.with_context(|| format!("listing keys of {bucket}"))?;
+                        read.listed(subjects, upto);
                         break;
                     }
                     Err(_) if status == Some(StatusCode::NO_RESPONDERS) => {
@@ -685,7 +655,7 @@ impl DirectKv {
                         asked_again = true;
                         break;
                     }
-                    Err(e) => return Ok(Err(e.to_string())),
+                    Err(e) => bail!("reading {filter} of {bucket}: {e}"),
                 }
             }
         }
@@ -704,7 +674,7 @@ impl DirectKv {
             messages.extend(last);
         }
         messages.sort_unstable_by_key(|m| m.seq);
-        Ok(Ok(LastPuts { messages, upto }))
+        Ok(LastPuts { messages, upto })
     }
 
     /// The keys' subjects of the stream matching `filter` that hold a message, from the stream's info, with the

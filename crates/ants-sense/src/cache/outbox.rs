@@ -18,7 +18,6 @@ pub(crate) struct Pending {
     pub data: Value,
     pub at: DateTime<Utc>,
     pub machine: Machine,
-    #[serde(default)]
     pub guards: Vec<(ItemId, u64)>,
 }
 

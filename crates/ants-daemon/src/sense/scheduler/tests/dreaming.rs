@@ -234,7 +234,7 @@ async fn a_dreams_vital_signs_move_with_the_ant_and_nothing_is_written_for_them_
     signs.rejected = 1;
     fake.threads.locked()[0].signs = signs.clone();
     cycle(&Sense::new(), &*first, &host, &dreaming(&fake), now).await.unwrap();
-    assert_eq!(last(&*first).await.unwrap().vitals, Some(signs));
+    assert_eq!(last(&*first).await.unwrap().vitals, signs);
 
     let written = log.0.last_sequence(&identity).await.unwrap();
     for hours in [1, 12, 23] {

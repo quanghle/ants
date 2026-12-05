@@ -37,9 +37,6 @@ pub struct AntLog<L, S, V> {
     home: Option<PathBuf>,
     /// The status last kept in the home.
     kept: Option<ChainStatus>,
-    /// A position resumed from that does not tell the JWT in force nor what fills the log ([`Position::whole`]): the
-    /// log is read again from its start up to it before reading on or appending ([`AntLog::recount`]).
-    uncounted: Option<Position>,
 }
 
 impl<L, S, V> AntLog<L, S, V> {
@@ -73,7 +70,7 @@ impl<L: EventLog, S: Signer, V: Verifier> AntLog<L, S, V> {
         };
         let seen = kept.as_ref().filter(|status| status.sense == sense).and_then(|status| status.seen.clone());
         let chain = Chain::new(sense, ant, seen);
-        Ok(Self { log, signer, verifier, machine, chain, home, kept, uncounted: None })
+        Ok(Self { log, signer, verifier, machine, chain, home, kept })
     }
 
     /// The log of an ant once named `earlier` too, whose events under those names it reads as its own
@@ -105,7 +102,6 @@ impl<L: EventLog, S: Signer, V: Verifier> AntLog<L, S, V> {
     /// or none at the log's end, where the status is kept. On failing, the events of the batch verified before are
     /// lost: [`AntLog::resume`] reads them again.
     pub async fn read_next(&mut self) -> Result<Option<Vec<Checked>>, LogError> {
-        self.recount().await?;
         let read = self.log.read_after(self.chain.sense(), self.chain.last_sequence(), READ_BATCH).await?;
         if read.is_empty() {
             self.chain.end();
@@ -133,34 +129,6 @@ impl<L: EventLog, S: Signer, V: Verifier> AntLog<L, S, V> {
             }
         }
         Ok(checked)
-    }
-
-    /// Read the log again from its start up to the position resumed from, when it did not tell the JWT in force nor
-    /// what fills the log ([`AntLog::uncounted`]), verifying each message as any read does but returning none, as what
-    /// was built from them has them already. On failing, the position stays to resume from, to read again later.
-    async fn recount(&mut self) -> Result<(), LogError> {
-        let Some(position) = self.uncounted.take() else { return Ok(()) };
-        self.chain.resume(None);
-        let recounted = async {
-            while self.chain.last_sequence() < position.sequence {
-                let read = self.log.read_after(self.chain.sense(), self.chain.last_sequence(), READ_BATCH).await?;
-                let read: Vec<Stored> =
-                    read.into_iter().filter(|stored| stored.sequence <= position.sequence).collect();
-                if read.is_empty() {
-                    let message = format!("the log ends before message {}, read before", position.sequence);
-                    return Err(LogError::integrity(message));
-                }
-                self.check_all(read).await?;
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(e) = recounted {
-            self.chain.resume(Some(position.clone()));
-            self.uncounted = Some(position);
-            return Err(e);
-        }
-        Ok(())
     }
 
     /// The first [`Anchor`] past the last read, signed for the bus by the ant, that vouches for the event at `index`.
@@ -208,12 +176,8 @@ impl<L: EventLog, S: Signer, V: Verifier> AntLog<L, S, V> {
         Ok(messages)
     }
 
-    /// Go on reading from `position`, as read before, or with none from the log's start ([`Chain::resume`]). A position
-    /// that does not tell the JWT in force nor what fills the log ([`Position::whole`]), as one kept before positions
-    /// held them, is gone on from once the log is read again from its start up to it, as the next read or append does
-    /// first.
+    /// Go on reading from `position`, as read before, or with none from the log's start ([`Chain::resume`]).
     pub fn resume(&mut self, position: Option<Position>) {
-        self.uncounted = position.clone().filter(|position| !position.whole());
         self.chain.resume(position);
     }
 
@@ -237,7 +201,6 @@ impl<L: EventLog, S: Signer, V: Verifier> AntLog<L, S, V> {
     /// the log's events are of an earlier name of the ant, it appends the ant's rename ([`RENAMED`]) instead and returns
     /// that as read, for the caller to decide again.
     pub async fn try_append(&mut self, kind: &str, data: Value) -> Result<Result<Checked, Vec<Checked>>, LogError> {
-        self.recount().await?;
         if let Some(from) = self.chain.named().filter(|named| *named != self.chain.ant()) {
             let renamed = json!({ "from": from });
             return Ok(Err(match self.append_once(RENAMED, renamed).await? {

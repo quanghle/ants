@@ -177,7 +177,6 @@ impl fmt::Display for State {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Covered {
     pub thread: ThreadId,
-    #[serde(default)]
     pub untrusted: bool,
     /// A review asked of the ant: the packet lists it by its record (`packet::reviewing()`), its text,
     /// another ant's work, left out.
@@ -199,7 +198,6 @@ pub struct Commit {
     pub repo: String,
     pub commit: String,
     /// The thread whose worktree is at it; none for the ant's workdir.
-    #[serde(default)]
     pub thread: Option<ThreadId>,
 }
 
@@ -231,20 +229,14 @@ pub struct Dream {
     /// The sage its packet went to.
     pub sage: Option<UserId>,
     /// Its review by the sage, when the packet went to one.
-    #[serde(default)]
     pub review: Option<Review>,
     /// The dream thread the ant was woken on: the review thread when the sage's findings prompted it.
     pub thread: Option<ThreadId>,
-    #[serde(default)]
     pub threads: Vec<Covered>,
-    #[serde(default)]
     pub commits: Vec<Commit>,
-    #[serde(default)]
     pub findings: Vec<Finding>,
-    #[serde(default)]
     pub verdicts: Vec<Verdict>,
     /// The items written on the dream thread ([`counted`]), one per write.
-    #[serde(default)]
     pub(crate) writes: Vec<ItemId>,
     /// The trails saved on the dream thread (`count::trail_saved`), each counted as a write.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -256,10 +248,8 @@ pub struct Dream {
     pub held: Vec<Finding>,
     /// Its diary episode, once written.
     pub diary: Option<ItemId>,
-    /// The vital signs of the work it reviews, as the daemon measured them when it began: none for a dream before
-    /// they were kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vitals: Option<Signs>,
+    /// The vital signs of the work it reviews, as the daemon measured them when it began.
+    pub vitals: Signs,
 }
 
 impl Dream {

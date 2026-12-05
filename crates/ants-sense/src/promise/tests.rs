@@ -110,7 +110,7 @@ async fn automatic_reminders_remain_schedulable_until_a_commitment_due_in_forty_
     let reminder = commitment.reminder.unwrap();
     let expiry = due + chrono::Duration::days(30);
     let item = items.get(&reminder).await.unwrap().unwrap();
-    assert_eq!(crate::remind::Reminder::of(&item).unwrap().expires, Some(expiry));
+    assert_eq!(crate::remind::Reminder::of(&item).unwrap().expires, expiry);
 
     let mut renew = call(json!({"action":"renew","id":reminder}));
     renew.context.at = now + chrono::Duration::days(1);

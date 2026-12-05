@@ -486,7 +486,6 @@ pub struct Ending {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Branch {
     pub name: String,
-    #[serde(default)]
     pub unpushed: bool,
 }
 
@@ -565,7 +564,6 @@ pub struct Attempt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Ending>,
     /// Whether it uses a trail before `task_done` done, set at its start.
-    #[serde(default)]
     pub trails: AttemptTrails,
     /// The trail runs started with `run_trail` from its thread while it was live, the first [`MAX_TRAIL_RUNS`]
     /// ([`TaskChange::AttemptTrailRun`]).
@@ -713,7 +711,6 @@ pub struct Task {
     /// What must hold for the task to be done.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub acceptance: String,
-    #[serde(default)]
     pub kind: TaskKind,
     /// 0 (the highest) to [`MAX_PRIORITY`].
     pub priority: u8,
@@ -741,11 +738,9 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<Attempt>,
     /// How many attempts were started.
-    #[serde(default)]
     pub attempts: u32,
     /// How many attempts ended lost or stalled since it was created, or a human or its board's lead last reopened or
     /// assigned it: at [`MAX_MISSES`] it stalls.
-    #[serde(default)]
     pub misses: u32,
     /// The wait its live attempt is parked on, or the last one, fired.
     #[serde(default, skip_serializing_if = "Option::is_none")]

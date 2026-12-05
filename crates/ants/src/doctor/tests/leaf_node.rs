@@ -66,12 +66,27 @@ async fn a_leaf_reports_an_ant_its_uplink_misses_and_a_node_not_listening() {
     assert_eq!(store.status, Status::Ok, "{store}");
     assert!(store.detail.starts_with("the store account uplink of the leaf node of m1"), "{store}");
     assert!(store.detail.ends_with("never expiring"), "{store}");
-    assert_eq!(named(&checks, "leaf system uplink")[0].status, Status::Warn, "{checks:#?}");
+    assert_eq!(named(&checks, "leaf system uplink")[0].status, Status::Ok, "{checks:#?}");
     let node = named(&checks, "leaf node")[0];
     assert_eq!(node.status, Status::Fail, "{node}");
     assert!(node.detail.starts_with("nothing listens on 127.0.0.1:1"), "{node}");
     assert_eq!(named(&checks, "outbox")[0].status, Status::Skip, "{checks:#?}");
     assert!(named(&checks, "leaf uplink ants").is_empty(), "{checks:#?}");
+
+    let system_path = auth::leaf_system_creds(&uplink);
+    std::fs::remove_file(&system_path).unwrap();
+    let missing_sys = check_leaf(&setup, Leaf::read(&leaf_config), &[], None, None, None, 0).await;
+    assert_eq!(named(&missing_sys, "leaf system uplink")[0].status, Status::Fail, "{missing_sys:#?}");
+    auth::issue_leaf(
+        &dir,
+        &machine,
+        &[("dev-a".parse().unwrap(), Role::Ant)],
+        &[],
+        EnrollApprover::Without,
+        None,
+        &uplink,
+    )
+    .unwrap();
 
     let none = check_leaf(&setup, Leaf::read(&leaf_config), &[], None, None, None, 0).await;
     assert_eq!(named(&none, "leaf uplink")[0].status, Status::Ok, "{none:#?}");

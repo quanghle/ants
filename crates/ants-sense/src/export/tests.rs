@@ -258,7 +258,7 @@ async fn only_an_anchor_signed_on_the_bus_for_the_events_imported_vouches_for_th
     let (index, reason) = broken(&store).unwrap();
     assert!(index == 1 && reason.contains("the signing credentials"), "{reason}");
     let anchor = |accounts: Vec<String>, through: Mark| json!(Anchor { accounts, through });
-    let (credentials, contents) = (None, Some(Contents::default()));
+    let (credentials, contents) = (None, Contents::default());
     let named = Some(ant("dev-a"));
     let position =
         Position { sequence, tip: tip.clone(), events: 2, bytes: 0, broken: None, ant: named, credentials, contents };
@@ -287,7 +287,7 @@ async fn only_an_anchor_signed_on_the_bus_for_the_events_imported_vouches_for_th
         broken: None,
         ant: Some(ant("dev-a")),
         credentials: None,
-        contents: Some(Contents::default()),
+        contents: Contents::default(),
     }));
     let other = Mark { index: 2, sha256: "0".repeat(64) };
     log.append(IMPORTED, anchor(vec![a.account()], other)).await.unwrap();

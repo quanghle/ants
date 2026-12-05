@@ -96,26 +96,24 @@ impl From<RemindError> for StoreError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Reminder {
     pub title: String,
-    /// The thread its firings wake.
+    /// The thread its firings wake; none wakes on a new thread.
     pub thread: Option<ThreadId>,
     pub trigger: Trigger,
     pub status: Status,
     /// When it is next due or delivered again; none once it fires no more. A condition or watcher is checked by the
     /// schedule its daemon keeps out of the log from then on ([`Checks`]).
     pub next_due: Option<DateTime<Utc>>,
-    pub first_due: Option<DateTime<Utc>>,
+    pub first_due: DateTime<Utc>,
     /// How many times it fired, numbering its firings.
-    #[serde(default)]
     pub number: u64,
     /// How many times its current occurrence fired: its first delivery, then the refires.
-    #[serde(default)]
     pub occurrence_firings: u64,
     /// The context of the latest tool call changing it.
     pub writer: CallContext,
     /// The context of the tool call creating it.
-    pub source_context: Option<CallContext>,
+    pub source_context: CallContext,
     /// When it expires unless renewed, a pending firing delivered still.
-    pub expires: Option<DateTime<Utc>>,
+    pub expires: DateTime<Utc>,
     /// The working directory of the thread creating it, on machine `workdir_machine`.
     pub workdir: Option<PathBuf>,
     pub workdir_machine: Option<String>,
@@ -188,12 +186,12 @@ impl Reminder {
             trigger,
             status: Status::Active,
             next_due: Some(first_due),
-            first_due: Some(first_due),
+            first_due,
             number: 0,
             occurrence_firings: 0,
             writer: writer.clone(),
-            source_context: Some(writer.clone()),
-            expires: Some(expires),
+            source_context: writer.clone(),
+            expires,
             workdir: workdir.map(|workdir| PathBuf::from(workdir.to_string_lossy().into_owned())),
             workdir_machine: workdir.map(|_| writer.machine.clone()),
             promise: None,
@@ -207,7 +205,7 @@ impl Reminder {
 
     /// Whether it expired: past its expiry with no firing pending.
     pub fn expired(&self, now: DateTime<Utc>) -> bool {
-        self.pending.is_none() && self.expires.is_some_and(|at| at <= now)
+        self.pending.is_none() && self.expires <= now
     }
 
     /// The condition still to be checked before its occurrence fires: none once it fired or was postponed.
@@ -229,11 +227,11 @@ impl Reminder {
     /// The context its condition is checked in: that of its creation, in the thread it wakes.
     pub fn source(&self) -> Option<CallContext> {
         let thread = self.thread.clone()?;
-        Some(CallContext { thread, ..self.source_context.clone().unwrap_or_else(|| self.writer.clone()) })
+        Some(CallContext { thread, ..self.source_context.clone() })
     }
 
     fn renewed_expiry(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>, RemindError> {
-        let due = self.promise.as_ref().and(self.first_due).unwrap_or(now);
+        let due = if self.promise.is_some() { self.first_due } else { now };
         add(now.max(due), Duration::days(CONDITION_DAYS))
     }
 
@@ -561,10 +559,7 @@ async fn schedule(items: &dyn Items, now: DateTime<Utc>) -> Result<Vec<Due>, Sto
             Some(now)
         } else {
             let next = checked(items, &item, &reminder).map(|checks| checks.next_due).or(reminder.next_due);
-            match (next, reminder.expires) {
-                (Some(at), Some(expires)) => Some(at.min(expires)),
-                (at, _) => at,
-            }
+            next.map(|at| at.min(reminder.expires))
         };
         let Some(at) = at else { continue };
         due.push(Due {
@@ -903,7 +898,7 @@ pub async fn failing(items: &dyn Items, id: &ItemId) -> Result<Option<Failing>, 
     }
     let reminder = Reminder::of(&item)?;
     let why = checks.error.as_deref().unwrap_or("unknown");
-    let expires = reminder.expires.map_or_else(|| "its expiry".to_owned(), stamp);
+    let expires = stamp(reminder.expires);
     let text = format!(
         "{}\n\nThe condition of reminder {id} has failed its last {} checks, since {}, the latest because: {why}. It fires \
          nothing while its checks fail, and is checked on until {expires}. Fix what fails it, such as a repository gh \
@@ -1095,8 +1090,10 @@ pub(crate) async fn resumed(
     }
     let mut writes = Vec::new();
     for (item, mut reminder) in readable(list_active(items).await?, Reminder::of) {
-        let Some(expires) = reminder.expires.filter(|at| *at > since) else { continue };
-        reminder.expires = Some(add(expires, paused)?);
+        if reminder.expires <= since {
+            continue;
+        }
+        reminder.expires = add(reminder.expires, paused)?;
         writes.push(change_to(&item, &reminder)?);
     }
     Ok(writes)

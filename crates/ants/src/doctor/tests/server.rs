@@ -235,11 +235,11 @@ async fn the_hub_resolver_check_warns_of_a_hub_keeping_pushed_accounts_in_memory
     }
 }
 
-/// The store account check fails on a hub whose bus's account holds JetStream, as before the store account, and
-/// passes once its streams are moved into the store account; a bus without a store account fails it locally.
+/// The store account check fails on a hub whose bus's account holds JetStream and passes once it runs the store
+/// account's `server.conf`.
 #[tokio::test]
 async fn the_store_account_check_fails_until_the_hub_keeps_jetstream_in_the_store_account() {
-    let Some(mut hub) = Server::start_before_store() else { return };
+    let Some(mut hub) = Server::start_with_team_jetstream() else { return };
     let setup = |hub: &Server| Setup {
         nats: hub.url.clone(),
         creds: None,
@@ -262,21 +262,16 @@ async fn the_store_account_check_fails_until_the_hub_keeps_jetstream_in_the_stor
     let check = check_store_account(&setup(&hub), false).await;
     assert_eq!(check.status, Status::Fail, "{check}");
     assert!(check.detail.contains("the bus's account holds JetStream"), "{check}");
-    assert!(check.fix[0].contains("ants auth move-stores --store-dir DIR"), "{check}");
+    assert!(check.fix[0].contains("migrate or remove the JetStream store manually"), "{check}");
     assert_eq!(check_store_account(&setup(&hub), true).await.status, Status::Skip, "through the leaf node");
 
     drop(client);
     hub.stop();
     let team = hub.dir().join("auth");
     auth::write_server_conf(&team, &auth::Revocations::default()).unwrap();
-    auth::move_stores(&hub.dir().join("js"), &team.join(auth::SERVER_CONF), false).unwrap();
+    let _ = std::fs::remove_dir_all(hub.dir().join("js"));
     hub.start_again();
     let (_client, _js) = hub.connect(&human).await;
     let check = check_store_account(&setup(&hub), false).await;
     assert_eq!(check.status, Status::Ok, "{check}");
-
-    std::fs::remove_file(team.join(auth::STORE_SEED)).unwrap();
-    let check = check_store_account(&setup(&hub), false).await;
-    assert_eq!(check.status, Status::Fail, "{check}");
-    assert!(check.detail.contains("hold no store account") && check.fix[0].starts_with("ants auth init"), "{check}");
 }

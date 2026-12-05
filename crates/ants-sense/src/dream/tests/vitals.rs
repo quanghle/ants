@@ -49,13 +49,13 @@ async fn a_dream_keeps_the_vital_signs_of_its_period_and_its_packet_shows_them_b
     let finished = Signs { done: 1, escalations: 1, ..replied(1) };
     let vitals = vec![(on(3).thread, worked.clone()), (on(4).thread, finished.clone())];
     let third = begun(&*items, day(2), vitals).await;
-    let kept = third.vitals.clone().unwrap();
+    let kept = third.vitals.clone();
     assert_eq!((kept.threads, kept.done), (2, 1));
     assert_eq!(kept.prompts, Ends { replied: 3, cancelled: 1, capped: 1, ..Ends::default() });
     assert_eq!(kept.all_calls(), Tally { calls: 12, failed: 3 });
     assert_eq!((kept.rejected, kept.asked, kept.escalations), (1, 2, 1));
     assert!(third.findings.is_empty(), "no sign turned sharply: {:?}", third.findings);
-    assert_eq!(get(&*items, 3).await.unwrap().unwrap().0.vitals, Some(kept), "the dream's item keeps them");
+    assert_eq!(get(&*items, 3).await.unwrap().unwrap().0.vitals, kept, "the dream's item keeps them");
 
     let threads = [
         packet::Thread { signs: worked, ..thread(3, 200, false) },
@@ -95,7 +95,7 @@ async fn a_dream_keeps_the_vital_signs_of_its_period_and_its_packet_shows_them_b
 #[test]
 fn a_packet_leaves_out_the_vital_signs_by_thread_after_the_threads() {
     let mut dream = reviewing(2, 0);
-    dream.vitals = Some(replied(2));
+    dream.vitals = replied(2);
     let threads = [
         packet::Thread { signs: replied(1), ..thread(1, 3_000, false) },
         packet::Thread { signs: replied(1), ..thread(2, 3_000, false) },

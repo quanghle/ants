@@ -94,7 +94,7 @@ fn an_order_travels_as_json_and_signs_canonical_lines() {
     assert_eq!(canonical_json(&value), r#"{"a":true,"b":[1,{"c":"x\"y","d":null}]}"#);
     assert_eq!(set().describe(), r#"set model = "gpt-5", caps.daily removed"#);
     assert_eq!(AdminOp::Restart { now: true }.describe(), "restart now");
-    let restart: AdminOp = serde_json::from_str(r#"{"kind":"restart"}"#).unwrap();
+    let restart: AdminOp = serde_json::from_str(r#"{"kind":"restart","now":false}"#).unwrap();
     assert_eq!(restart, AdminOp::Restart { now: false });
 }
 
@@ -144,8 +144,8 @@ fn a_daemon_carries_out_only_what_an_admin_signed() {
     assert_matches!(expired, Err(OrderError::Credentials(JwtError::Expired(_))), "stored after it expired");
 }
 
-/// An assistant's order for its human is signed by credentials naming the human, and signs a line naming it too, which
-/// an admin's own order goes without, so its signature stays what it was.
+/// An assistant's order for its human is signed by credentials naming the human, and every order signs `on_behalf_of`
+/// (empty when absent).
 #[test]
 fn an_assistant_signs_an_order_for_its_human() {
     let team = Team::new();
@@ -169,9 +169,10 @@ fn an_assistant_signs_an_order_for_its_human() {
     let own = team.signed(AdminOrder { credentials: tagged.credentials.clone(), ..own });
     assert_matches!(check(&own), Err(OrderError::Credentials(_)), "an assistant is no admin");
 
-    let lines = |order: &AdminOrder| String::from_utf8(order.signed()).unwrap().lines().count();
-    assert_eq!((lines(&own), lines(&tagged)), (7, 8));
-    assert_eq!(String::from_utf8(tagged.signed()).unwrap().lines().last(), Some("alice"));
+    let lines = |order: &AdminOrder| String::from_utf8(order.signed()).unwrap().split('\n').count();
+    assert_eq!((lines(&own), lines(&tagged)), (8, 8));
+    assert_eq!(String::from_utf8(own.signed()).unwrap().split('\n').next_back(), Some(""));
+    assert_eq!(String::from_utf8(tagged.signed()).unwrap().split('\n').next_back(), Some("alice"));
     let json = serde_json::to_value(&own).unwrap();
     assert_eq!(json.get("on_behalf_of"), None);
     let outcome = AdminOutcome::of(&tagged, OrderState::Held, None, None);

@@ -213,11 +213,9 @@ async fn dream_entry(items: &dyn Items) -> Result<Option<MemoryEntry>, StoreErro
         let _ = write!(content, "; diary {diary}");
     }
     content.push('.');
-    if let Some(vitals) = &dream.vitals {
-        let _ = write!(content, "\nVital signs: {}.", vitals.line());
-        if let Some(changes) = dream::changes(vitals, &dream::trend(items, dream.number).await?) {
-            let _ = write!(content, "\nAgainst {changes}.");
-        }
+    let _ = write!(content, "\nVital signs: {}.", dream.vitals.line());
+    if let Some(changes) = dream::changes(&dream.vitals, &dream::trend(items, dream.number).await?) {
+        let _ = write!(content, "\nAgainst {changes}.");
     }
     let id = Dream::id(dream.number);
     let fields = MemoryFields {
