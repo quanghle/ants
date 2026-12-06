@@ -32,13 +32,24 @@ use crate::tasks::keeper::tests::bus_with_board;
 async fn serving(home: &Path, ant: &str, server: &NatsServer) -> (Mcp, Asker, Stores) {
     let (client, js) = bus_with_board(server).await;
     let outbox: Outbox = Arc::new(|_| Box::pin(async { Ok(()) }));
+    let mcp = task_tools(home, ant, &client, &js, outbox).await;
+    let stores = Stores::open(&js, None).await.unwrap();
+    let asker = Asker::local(client, &js, None).await.unwrap();
+    (mcp, asker, stores)
+}
+
+async fn task_tools(
+    home: &Path,
+    ant: &str,
+    client: &async_nats::Client,
+    js: &async_nats::jetstream::Context,
+    outbox: Outbox,
+) -> Mcp {
     let colony: Colony = Arc::new(|| Box::pin(async { Ok(Vec::new()) }));
     let humans = Registry::new(ants_test_support::human());
     let mcp = Mcp::start(user(ant), home, outbox, colony, Arc::<MemoryNotes>::default(), humans, None).await.unwrap();
-    let stores = Stores::open(&js, None).await.unwrap();
-    mcp.with_tasks(TaskAccess::local(stores.clone(), client.clone(), js.clone(), None));
-    let asker = Asker::local(client, &js, None).await.unwrap();
-    (mcp, asker, stores)
+    mcp.with_tasks(TaskAccess::local(Stores::open(js, None).await.unwrap(), client.clone(), js.clone(), None));
+    mcp
 }
 
 fn applied(outcome: Option<TaskOutcome>) -> (TaskId, u64) {
@@ -120,6 +131,63 @@ async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
     assert!(ok && text.contains("reason: merged as #7") && text.contains("closed done: merged as #7"), "{text}");
     let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "again", "task": task.to_string()})).await;
     assert!(!ok && text.starts_with(&format!("dev-a holds no live attempt at task {task}")), "{text}");
+}
+
+#[tokio::test]
+async fn wait_notices_open_the_task_thread_and_a_lead_can_supply_input_from_another_thread() {
+    let Some(server) = NatsServer::start() else { return };
+    let (nats, js) = bus_with_board(&server).await;
+    let (sent, mut notices) = tokio::sync::mpsc::unbounded_channel();
+    let outbox: Outbox = Arc::new(move |message| {
+        sent.send(message).unwrap();
+        Box::pin(async { Ok(()) })
+    });
+    let worker = task_tools(&home("tasks-input-worker"), "dev-b", &nats, &js, outbox).await;
+    let lead =
+        task_tools(&home("tasks-input-lead"), "dev-a", &nats, &js, Arc::new(|_| Box::pin(async { Ok(()) }))).await;
+    let asker = Asker::local(nats, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let current = from_human();
+    let _turn = worker.begin(&current);
+    let (url, token) = http_server(&worker, &current.thread_id);
+    let worker = http_client(&url, &token).await;
+    let original = from_human();
+    let _lead_turn = lead.begin(&original);
+    let (url, token) = http_server(&lead, &original.thread_id);
+    let lead = http_client(&url, &token).await;
+    assert_ne!(original.thread_id, current.thread_id);
+
+    let request = crate::tasks::keeper::tests::create(&Requester::Human(current.from.clone()), "Needs SVG", |d| {
+        d.assignee = Some(Assignee::Ant { ant: user("dev-b") });
+    });
+    let (id, _) = applied(asker.ask(&request).await.unwrap());
+    start_attempt(&asker, "dev-b", &id, &current.thread_id).await;
+    let wait = |kind| serde_json::json!({"kind": kind, "on": current.from});
+    let supply = |revision: Option<u64>| serde_json::json!({"action": "supply_input", "task": id, "input": "assets/icon.svg", "wait_revision": revision});
+
+    let (ok, text) = call(&worker, "task_wait", wait("person")).await;
+    assert!(ok && text.contains("Reply on task"), "{text}");
+    let notice = notices.try_recv().unwrap();
+    assert_eq!(notice.notice, Some(ants_proto::NoticeKind::TaskWaiting));
+    assert_eq!((&notice.thread_id, &notice.to), (&current.thread_id, &current.from));
+    assert!(!notice.text.contains("Supply input"), "a reply is not delegable");
+    let (ok, text) = call(&lead, "task", supply(None)).await;
+    assert!(!ok && text.contains("no delegable input wait"), "{text}");
+
+    let (ok, text) = call(&worker, "task_wait", wait("input")).await;
+    assert!(ok && text.contains("Supply input"), "{text}");
+    let notice = notices.try_recv().unwrap();
+    let task = stores.last(&id).await.unwrap().unwrap();
+    let revision = task.input_wait().unwrap().revision.unwrap();
+    assert_eq!(notice.thread_id, current.thread_id);
+    assert!(notice.text.contains(&format!("supply-input {id} --wait-revision {revision}")));
+    let (ok, text) = call(&lead, "task", supply(Some(revision))).await;
+    assert!(ok && text.contains("resumes on the task thread"), "{text}");
+    let history = stores.task(&id).await.unwrap().unwrap();
+    assert_eq!(history.task.attempt, task.attempt);
+    let last = &history.events.last().unwrap().1;
+    assert_eq!(last.by, user("dev-a"));
+    assert_eq!(last.change, TaskChange::InputSupplied { revision, input: "assets/icon.svg".to_owned() });
 }
 
 #[tokio::test]

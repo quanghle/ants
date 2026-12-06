@@ -17,9 +17,9 @@ use std::fmt::Write as _;
 use ants_client::tasks::TaskHistory;
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
-    Assignee, BoardPrefix, DepKind, Dependency, DueReason, Envelope, NotReady, Requester, Resolution, ReviewVerdict,
-    Rights, RunId, TASKADM_WAIT, Task, TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp,
-    TaskOutcome, TaskRefusal, TaskRequest, TaskSet, ThreadId, UserId, WaitKind, WaitSpec,
+    Assignee, BoardPrefix, DepKind, Dependency, DueReason, Envelope, NotReady, NoticeKind, Requester, Resolution,
+    ReviewVerdict, Rights, RunId, TASKADM_WAIT, Task, TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind,
+    TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskSet, ThreadId, UserId, WaitKind, WaitSpec,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -124,9 +124,10 @@ impl TaskAccess {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct TaskArgs {
     /// `list` (without `board`, what this ant holds and what is due to it, and the boards; with `board`, its tasks),
-    /// `show` a task with its latest events, `create` one, `assign` one, `note` on one, or `why` one is not ready.
+    /// `show` a task with its latest events, `create` one, `assign` one, `note` on one, `supply_input` to a parked
+    /// attempt, or `why` one is not ready.
     action: String,
-    /// The task, such as `sq-1rm.2`: for show, assign, note and why.
+    /// The task, such as `sq-1rm.2`: for show, assign, note, supply_input and why.
     #[serde(default)]
     task: Option<String>,
     /// The board, by its prefix such as `sq`: for list, and for create without `parent`.
@@ -172,13 +173,21 @@ struct TaskArgs {
     /// note: the note, kept in the task's log.
     #[serde(default)]
     note: Option<String>,
+    /// supply_input: the missing input (a path or other text of up to 2000 characters), kept in the task's log.
+    #[serde(default)]
+    input: Option<String>,
+    /// supply_input: the wait revision shown by `task show` or in its notice; if omitted, read the current wait.
+    #[serde(default)]
+    wait_revision: Option<u64>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct TaskWait {
     /// What the task waits on: `task` (another task closing), `pull_request`, `ci_run`, `command` (a background
-    /// command of this session exiting), `person` (an ant or a human answering), `time`, or `review` (the reviews the
-    /// board's review policy names, which the keeper creates as children of the task and assigns).
+    /// command of this session exiting), `person` (only the named person replying on the task thread), `input`
+    /// (missing input the named person or a board lead can explicitly supply), `time`, or `review` (the reviews the
+    /// board's review policy names, which the keeper creates as children of the task and assigns). Use `person`
+    /// for personal decisions or approvals, not `input`.
     kind: String,
     /// What it waits on: a task's id, a pull request's URL (GitHub or Forgejo), a CI run's URL (GitHub or Forgejo
     /// Actions, or what the colony's trail ci-run reads), a background command's name or part of its command line (none: every command the turn leaves running), a
@@ -197,7 +206,7 @@ struct TaskWait {
     #[serde(default)]
     pull_request: Option<String>,
     /// When the wait gives up and the task is this ant's again: a duration from now (`90m`, `2h`, `3d`) or an RFC
-    /// 3339 time; by default 3d on a task or a pull request, 2h on a CI run, 1d on a person, as the daemon's config
+    /// 3339 time; by default 3d on a task or a pull request, 2h on a CI run, 1d on a person or input, as the daemon's config
     /// sets; on review as on a task. A wait on a time fires then, and needs it.
     #[serde(default)]
     deadline: Option<String>,
@@ -330,7 +339,7 @@ impl Hub {
     /// Ask the keeper for `op` as the ant from `thread`, under the attempt of `fence` if given: the task changed, or
     /// a sentence saying why not and what to do.
     async fn ask_task(&self, thread: &ThreadId, op: TaskOp, fence: Option<u64>) -> Result<TaskId, String> {
-        self.ask_task_as(thread, op, fence, fence.is_some()).await
+        self.ask_task_as(thread, op, fence, fence.is_some()).await.map(|(task, _)| task)
     }
 
     /// [`Self::ask_task`], a refusal of an attempt ended meanwhile telling that nothing was declared when `declaring`.
@@ -340,23 +349,28 @@ impl Hub {
         op: TaskOp,
         fence: Option<u64>,
         declaring: bool,
-    ) -> Result<TaskId, String> {
-        let access = self.task_access()?;
-        let subject = match &op {
-            TaskOp::Create { .. } => None,
-            TaskOp::Change { task, .. } => Some(task.clone()),
-        };
+    ) -> Result<(TaskId, u64), String> {
         let mut request = TaskRequest::new(&Requester::Ant(self.ant.clone()), op);
         request.fence = fence;
         request.thread_id = Some(thread.clone());
-        let outcome = access.ask(&request).await.map_err(|e| format!("the change was not asked: {e:#}"))?;
+        self.ask_task_request(&request, declaring).await
+    }
+
+    async fn ask_task_request(&self, request: &TaskRequest, declaring: bool) -> Result<(TaskId, u64), String> {
+        let outcome = self.task_access()?.ask(request).await.map_err(|e| format!("the change was not asked: {e:#}"))?;
         match outcome {
-            Some(TaskOutcome::Applied { task, .. }) => Ok(task),
+            Some(TaskOutcome::Applied { task, last }) => Ok((task, last)),
             Some(TaskOutcome::Changed { task }) => {
                 Err(format!("task {task} changed meanwhile, so nothing changed: `task show {task}`, then call again"))
             }
+            Some(TaskOutcome::Refused { refusal })
+                if matches!(&request.op, TaskOp::Change { change: TaskChange::InputSupplied { .. }, .. })
+                    && matches!(refusal, TaskRefusal::NotAllowed { .. }) =>
+            {
+                Err(refusal.to_string())
+            }
             Some(TaskOutcome::Refused { refusal }) => Err(refused(&refusal, declaring)),
-            None => Err(silent(subject.as_ref())),
+            None => Err(silent(request.task())),
         }
     }
 
@@ -460,7 +474,7 @@ impl Hub {
         };
         let change = TaskChange::AttemptTrailRun { run: run.clone() };
         match self.ask_task_as(thread, TaskOp::Change { task: held.task.clone(), change }, held.fence, false).await {
-            Ok(task) => format!(" It is linked to the live attempt at task {task} on this thread, as its trail."),
+            Ok((task, _)) => format!(" It is linked to the live attempt at task {task} on this thread, as its trail."),
             Err(e) => {
                 tracing::warn!(task = %held.task, %thread, %run, error = e, "linking a trail run to its attempt");
                 unlinked(&format!("linking it to the attempt at task {} failed: {e}", held.task))
@@ -560,7 +574,24 @@ impl Hub {
                 let task = self.ask_task(thread, TaskOp::Change { task: id, change: TaskChange::Noted { note } }, None);
                 Ok(format!("Noted on task {}.", task.await?))
             }
-            other => Err(format!("{other}: the action is list, show, create, assign, note or why")),
+            "supply_input" => {
+                let id = needed()?;
+                let input = args.input.filter(|text| !text.trim().is_empty()).ok_or("supply_input takes `input`")?;
+                self.may_write(thread).await?;
+                let task = access
+                    .stores
+                    .last(&id)
+                    .await
+                    .map_err(|e| format!("cannot read task {id}: {e:#}"))?
+                    .ok_or_else(|| refused(&TaskRefusal::NoSuchTask { task: id }, false))?;
+                let mut request =
+                    TaskRequest::supply_input(&Requester::Ant(self.ant.clone()), &task, args.wait_revision, input)
+                        .map_err(|why| refused(&why, false))?;
+                request.thread_id = Some(thread.clone());
+                let (task, _) = self.ask_task_request(&request, false).await?;
+                Ok(format!("Input supplied to task {task}. Its attempt resumes on the task thread."))
+            }
+            other => Err(format!("{other}: the action is list, show, create, assign, note, supply_input or why")),
         }
     }
 
@@ -644,7 +675,8 @@ impl Hub {
 
     /// `task_wait`.
     async fn task_wait(&self, thread: &ThreadId, args: TaskWait) -> Result<String, String> {
-        let kind: WaitKind = named("wait", &args.kind, "task, pull_request, ci_run, command, person, time or review")?;
+        let kind: WaitKind =
+            named("wait", &args.kind, "task, pull_request, ci_run, command, person, input, time or review")?;
         let now = Utc::now();
         let lasting = self.task_access()?.deadlines.of(kind);
         let deadline = match (args.deadline.as_deref(), lasting) {
@@ -678,8 +710,10 @@ impl Hub {
         if let Some(url) = &pull_request {
             self.link_result(thread, &held, url).await?;
         }
-        let change = TaskChange::WaitSet { wait };
-        let task = self.ask_task(thread, TaskOp::Change { task: held.task.clone(), change }, held.fence).await?;
+        let change = TaskChange::WaitSet { wait: wait.clone() };
+        let (task, revision) =
+            self.ask_task_as(thread, TaskOp::Change { task: held.task.clone(), change }, held.fence, true).await?;
+        let route = self.task_wait_route(&held, &wait, revision).await;
         let reviews = if kind == WaitKind::Review {
             let reviewed = match pull_request {
                 Some(url) => format!(" They review the pull request {url}."),
@@ -700,8 +734,37 @@ impl Hub {
             String::new()
         };
         Ok(format!(
-            "Task {task} is parked, waiting on {shown}{replaced}; it holds no slot of this ant meanwhile.{reviews}"
+            "Task {task} is parked, waiting on {shown}{replaced}; it holds no slot of this ant meanwhile.{reviews}{route}"
         ))
+    }
+
+    async fn task_wait_route(&self, held: &TaskDue, wait: &WaitSpec, revision: u64) -> String {
+        let Some(thread) = held.thread.as_ref() else { return String::new() };
+        let who = wait.on.as_deref().and_then(|on| on.parse::<UserId>().ok());
+        let route = match (&wait.kind, who.as_ref()) {
+            (WaitKind::Person, Some(who)) => {
+                format!("Reply on task: {who} must reply to {} on thread {thread}.", self.ant)
+            }
+            (WaitKind::Input, Some(who)) => format!(
+                "Reply on task: open thread {thread} for context. Supply input: {who} or a board lead can run \
+                 `ants task supply-input {} --wait-revision {revision} TEXT` (or `/task supply-input` in chat, \
+                 or `task` with `action: supply_input`, `task: {}` and `wait_revision: {revision}` in MCP). \
+                 Messages do not satisfy this wait.",
+                held.task, held.task
+            ),
+            _ => return String::new(),
+        };
+        let mut result = format!(" {route}");
+        if let Some(human) = who.filter(|who| self.humans.is_human(who)) {
+            let text = format!("[ants] Task {} waits on {}. {route}", held.task, waited(wait));
+            let notice =
+                Envelope::on_thread(thread.clone(), self.ant.clone(), human, text).as_notice(NoticeKind::TaskWaiting);
+            if let Err(e) = (self.outbox)(notice).await {
+                tracing::warn!(task = %held.task, %thread, error = %e, "sending a task wait notice");
+                result.push_str(" The wait notice was not sent; send the route on the task thread.");
+            }
+        }
+        result
     }
 
     /// Link the pull request at `url` to the task of `held` as its result, unless it is already.
@@ -919,6 +982,9 @@ fn show(history: &TaskHistory) -> String {
         let state =
             wait.fired.as_ref().map_or_else(|| "armed".to_owned(), |f| format!("{:?}", f.outcome).to_lowercase());
         let _ = writeln!(text, "wait: {} ({state})", waited(&spec));
+        if let Some(revision) = wait.revision.filter(|_| wait.is_armed()) {
+            let _ = writeln!(text, "input wait revision: {revision}");
+        }
     }
     if !task.body.is_empty() {
         let _ = writeln!(text, "\n{}", task.body);
@@ -942,6 +1008,7 @@ fn event_line(event: &TaskEvent) -> String {
         TaskChange::Assigned { to: None } | TaskChange::Released { to: None, .. } => " to none".to_owned(),
         TaskChange::AttemptStarted { thread, .. } => format!(" on thread {thread}"),
         TaskChange::WaitSet { wait } => format!(": {}", waited(wait)),
+        TaskChange::InputSupplied { input, .. } => format!(": {input:?}"),
         TaskChange::Noted { note } => format!(": {note}"),
         TaskChange::Closed { resolution, reason, verdict, no_trail } => {
             let no_trail = no_trail.as_deref().map_or_default(|why| format!(" (no trail: {why})"));
@@ -977,6 +1044,7 @@ fn waited(wait: &WaitSpec) -> String {
     let until = wait.deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     match &wait.on {
         Some(on) if wait.kind == WaitKind::Review => format!("its reviews of the head {on} until {until}"),
+        Some(on) if wait.kind == WaitKind::Input => format!("input from {on} or a board lead until {until}"),
         Some(on) => format!("{} {on} until {until}", wait.kind.as_str().replace('_', " ")),
         None if wait.kind == WaitKind::PullRequest => format!("its own pull request until {until}"),
         None if wait.kind == WaitKind::Review => format!("its reviews until {until}"),
@@ -1040,8 +1108,10 @@ impl Tools {
         boards; with `board`, its open tasks, `all` for the closed too), `show` (a task, its attempt, wait and latest \
         events), `why` (every reason a task is not ready), `create` (on `board`, or as a child of `parent`: `title`, \
         `body`, `acceptance`, `kind`, `priority`, `area`, `assignee`, `blocked_by`, `discovered_from`, `no_trail` \
-        exempting its attempts from using a trail), `assign` (`assignee`, or none back to the board's pool) or `note` \
-        (a `note` kept in the task's log). The keeper decides each change: this ant changes its own tasks, creates \
+        exempting its attempts from using a trail), `assign` (`assignee`, or none back to the board's pool), `note` \
+        (a `note` kept in the task's log), or `supply_input` (`input` for the named `task` and optional \
+        `wait_revision`; only the named person or a board lead can resume a task parked on an input wait this way). \
+        The keeper decides each change: this ant changes its own tasks, creates \
         tasks unassigned, for itself or as a request to another ant, and a lead those of its team's boards. On a \
         thread a webhook or schedule started, or one an attempt at a task of untrusted origin works or worked on, a task \
         created goes to the board lead's triage, and other changes are refused.")]
@@ -1055,7 +1125,8 @@ impl Tools {
     }
 
     #[tool(description = "Park the task in hand on this thread on a wait: another task closing, a pull request, a \
-        CI run, a background command, a person answering, a time, or its reviews (`review`: the keeper creates the \
+        CI run, a background command, a person replying on the task thread (`person`), missing `input` the named \
+        person or a board lead can supply, a time, or its reviews (`review`: the keeper creates the \
         review tasks the board's review policy names, or asks them again for a new head `on`, naming the pull request \
         `pull_request` under review, which is linked as the task's result), until `deadline` (a \
         default per kind), when the task is this ant's again. A pull request wakes the ant as what blocks it changes and as it closes; one that is \

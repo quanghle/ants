@@ -360,6 +360,7 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> 
 /// What a wait waits on: `pull_request https://…`, or `time`.
 pub fn waits_on(kind: WaitKind, on: Option<&str>) -> String {
     match on {
+        Some(on) if kind == WaitKind::Input => format!("input from {on} or a board lead"),
         Some(on) => format!("{} {on}", kind.as_str()),
         None => kind.as_str().to_owned(),
     }
@@ -368,12 +369,21 @@ pub fn waits_on(kind: WaitKind, on: Option<&str>) -> String {
 fn wait_text(wait: &ants_proto::Wait, now: DateTime<Utc>) -> String {
     let what = waits_on(wait.kind, wait.on.as_deref());
     match &wait.fired {
-        Some(fired) => format!("{what}, fired ({:?}) {} ago", fired.outcome, short(since(fired.at, now))),
-        None => format!(
-            "{what}, for {}, deadline {}",
-            short(since(wait.set_at, now)),
-            crate::text::left(wait.deadline, now)
-        ),
+        Some(fired) => {
+            let how = fired
+                .supplier
+                .as_ref()
+                .map_or_else(|| format!("fired ({:?})", fired.outcome), |by| format!("supplied by {by}"));
+            format!("{what}, {how} {} ago", short(since(fired.at, now)))
+        }
+        None => {
+            let revision = wait.revision.map_or_default(|rev| format!(", wait revision {rev}"));
+            format!(
+                "{what}, for {}, deadline {}{revision}",
+                short(since(wait.set_at, now)),
+                crate::text::left(wait.deadline, now)
+            )
+        }
     }
 }
 
@@ -416,6 +426,7 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
             format!("waits on {} until {}", waits_on(wait.kind, wait.on.as_deref()), wait.deadline.to_rfc3339())
         }
         TaskChange::WaitFired { outcome, .. } => format!("wait fired ({outcome:?})"),
+        TaskChange::InputSupplied { input, .. } => format!("input supplied: {input:?}"),
         TaskChange::Stalled { reason } => format!("stalled: {}", crate::text::one_line(reason, REASON_WIDTH)),
         TaskChange::Closed { resolution, reason, verdict, no_trail } => format!(
             "closed {}{}: {}{}",

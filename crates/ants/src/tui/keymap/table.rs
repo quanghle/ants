@@ -428,6 +428,22 @@ pub(super) const BOARD: &[Entry] = &[
     Entry::new(UP_DOWN, "↑↓", "task", "select a task of the board", 10, always),
     Entry::new(&[Key::Enter], "Enter", "show", "show the selected task as /task show does, in the pager", 5, always),
     Entry::new(
+        &[Key::Char('r')],
+        "r",
+        "reply on task",
+        "open the selected task's attempt thread for a reply or input wait on the current human",
+        9,
+        always,
+    ),
+    Entry::new(
+        &[Key::Char('i')],
+        "i",
+        "supply input",
+        "supply input to the selected task's wait: /task supply-input written in the bar with its wait revision",
+        9,
+        always,
+    ),
+    Entry::new(
         &[Key::Char('a')],
         "a",
         "assign",

@@ -619,6 +619,7 @@ pub(super) fn action_notice(envelope: &Envelope) -> Option<Notice> {
         NoticeKind::NoFallback => "no fallback left",
         NoticeKind::McpSignIn => "MCP sign-in needed",
         NoticeKind::TaskAssigned => "task assigned",
+        NoticeKind::TaskWaiting => "task waiting",
         NoticeKind::TaskStalled => "task stalled",
         NoticeKind::BoardEmpty => "board running empty",
         _ => "gave up",

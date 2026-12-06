@@ -1,6 +1,6 @@
 ---
 name: ants-tasks
-description: Work the tasks of an ants board, which the ant's daemon starts by itself on the task's thread, ending every turn on that thread with task_done, task_wait or task_release; wait on a pull request, a CI run, another task, a person, a time or reviews instead of polling; ask for a review or a ruling; release what cannot be finished; and, for a lead, act on the digest and triage. Use in place of a tracker's claim, lease, heartbeat and pull request watching rules, whenever a prompt starts with "[ants] Task" or the work note names a task in hand.
+description: Work the tasks of an ants board, which the ant's daemon starts by itself on the task's thread, ending every turn on that thread with task_done, task_wait or task_release; wait on a pull request, a CI run, another task, a reply, missing input, a time or reviews instead of polling; ask for a review or a ruling; release what cannot be finished; and, for a lead, act on the digest and triage or supply missing input. Use in place of a tracker's claim, lease, heartbeat and pull request watching rules, whenever a prompt starts with "[ants] Task" or the work note names a task in hand.
 ---
 
 # Working tasks on an ants board
@@ -80,13 +80,14 @@ on this thread says how the wait ended, and the turn it starts ends with a decla
 | The pull request this task produced | `{"kind": "pull_request", "on": "https://…/pull/7", "result": true}`: wakes as what blocks it changes (checks, reviews, conflicts), at once when it is ready to merge or blocked by something no wake told yet, and closes the task as done once merged, with no turn. Work left after the merge? Say "after the merge" in the acceptance |
 | A CI run | `{"kind": "ci_run", "on": "<the run's URL>"}`: GitHub (`https://github.com/OWNER/REPO/actions/runs/ID`) or Forgejo Actions (`https://HOST/OWNER/REPO/actions/runs/N`); wakes as the run ends, the wake naming its conclusion. Checked by the colony's saved trail `ci-run` ([ants-pr-watch](../ants-pr-watch/SKILL.md#a-ci-run-the-trail-ci-run)): a wake saying it cannot fire because none is saved, or the reference is unknown, means asking a human to save or extend it, not polling |
 | Another task | `{"kind": "task", "on": "sq-2ab"}`: wakes as it closes |
-| A person's answer | send the question as a message on this thread, then `{"kind": "person", "on": "alice"}`: the answer is the next prompt |
+| A personal answer, decision or approval | send the question on the task thread and wait with `{"kind": "person", "on": "alice"}`: only Alice's answer on this thread is the next prompt |
+| A file path or other missing input a lead may relay | name the missing input on the task thread and wait with `{"kind": "input", "on": "alice"}`: the named person or a board lead must explicitly supply it |
 | Reviews | `{"kind": "review", "on": "<head commit>", "pull_request": "<its URL>"}` (below) |
 | A background command (a build, a test run) | start it in the background, then `{"kind": "command", "on": "scripts/check.sh"}` and end the turn: wakes as it ends, with its exit status where the harness reports it, or saying it was killed when its harness stopped; `on` is a part of its command line, and a wake saying the command is not seen running means reading its output, not that it ended |
 | A time | `{"kind": "time", "deadline": "2h"}` |
 
 `deadline` (`90m`, `3d` or RFC 3339) bounds every wait, by default 3 days for a task, a pull request or reviews, 2 hours
-for a CI run, 1 day for a person, and the prompt time limit (else 1 day) for a background command. At the deadline, or
+for a CI run, 1 day for a reply or missing input, and the prompt time limit (else 1 day) for a background command. At the deadline, or
 when the wait can never fire (a task that does not exist), the ant is woken to decide again. With
 `publish = "draft-pr"` the daemon opens the draft pull request itself after the turn: wait with
 `{"kind": "pull_request"}` and no `on`.
@@ -136,6 +137,11 @@ holds no task: its turn needs no declaration. On each item:
   needs a human: assign it to the human only when the human is the one to act.
 - **Assignee held** (paused, signed out, limited, unserved): assign it to another member, or back to the pool
   (`assign` with no `assignee`).
+- **Missing input:** when a task is parked on `input`, supply a verified path or other data with `task`
+  `{"action": "supply_input", "task": "sq-1rm", "input": "assets/icon.svg"}`. Use `wait_revision` from `task show`
+  or a wait notice when acting on a specific wait. The same attempt wakes on its own thread with the input and
+  supplier. A message on the request thread or a task note does not supply input, and a `person` wait cannot be
+  answered for the named person.
 - **Unrouted** (in the pool, idle members, none pulled it, often for an area no one's capabilities name): assign it to
   a member.
 - **Triage** (untrusted origin: a webhook's or an untrusted thread's task, listed by `ants board show`): read it as

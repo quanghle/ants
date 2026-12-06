@@ -1,8 +1,8 @@
 //! Tests of the checker of the waits an ant declares, over a server with the task board and dev-b's daemon: a wait on a
 //! time fires at its deadline and one on a task still open fires `deadline`; a wait on a task fires as the task closes,
 //! heard from the log, and one on no such task, or on the waiting task itself, can no longer fire; a message of the
-//! person waited on fires the wait as answered and one of another user does not; a child task assigned to the person
-//! closing fires the wait (the waits checked by a trail are tested in [`super::pull_request`] and [`super::ci_run`]);
+//! person waited on fires the strict wait as answered but a child task closing does not, and ordinary messages do
+//! not supply input (the waits checked by a trail are tested in [`super::pull_request`] and [`super::ci_run`]);
 //! a wait replaced while armed fires no more, even when its firing races the replacement.
 //! Then the parts each relies on: the id of the wake a new wait replaces, and the deadlines' defaults.
 
@@ -161,20 +161,24 @@ async fn the_person_answering_on_the_thread_fires_the_wait_as_answered_and_anoth
 }
 
 #[tokio::test]
-async fn a_child_task_of_the_person_closing_fires_the_wait_on_the_person() {
+async fn a_child_task_closing_does_not_replace_a_personal_reply() {
     let Some(fx) = Fixture::start().await else { return };
     let none = BTreeMap::new();
     let (task, fence, _) = fx.started("Needs a key", "m1").await;
     let child = made(&fx, "Make the key", Assignee::Human { human: person() }, Some(&task)).await;
-    park(&fx, &task, fence, wait(WaitKind::Person, Some(person().as_str()), TimeDelta::days(1))).await;
+    park(&fx, &task, fence, wait(WaitKind::Person, Some(person().as_str()), TimeDelta::seconds(1))).await;
+    close(&fx, &child).await;
+    assert_eq!(checked(&fx, &task, &none).await, Some(WaitOutcome::Deadline));
+}
 
-    let closing = async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(fired(&fx.task(&task).await), None, "waits while the child is open");
-        close(&fx, &child).await;
-    };
-    let (outcome, ()) = tokio::join!(checked(&fx, &task, &none), closing);
-    assert_eq!(outcome, Some(WaitOutcome::Fired));
+#[tokio::test]
+async fn even_the_named_person_s_ordinary_message_does_not_supply_input() {
+    let Some(fx) = Fixture::start().await else { return };
+    let (task, fence, thread) = fx.started("Needs an SVG", "m1").await;
+    park(&fx, &task, fence, wait(WaitKind::Input, Some(person().as_str()), TimeDelta::seconds(1))).await;
+    prompted(&fx.attempts(), &thread, &person(), SystemTime::now() + Duration::from_millis(5)).await;
+    assert_eq!(fired(&fx.task(&task).await), None);
+    assert_eq!(checked(&fx, &task, &BTreeMap::new()).await, Some(WaitOutcome::Deadline));
 }
 
 #[tokio::test]

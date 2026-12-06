@@ -6,9 +6,8 @@
 //! - **On a task:** it fires as the task is closed (done or failed), heard from the log by one ordered consumer of the
 //!   keys of every task waited on, no polling; it can no longer fire when the log holds no such task, or it is the
 //!   waiting task itself.
-//! - **On a person:** a message of the person prompting the ant on the attempt's thread fires it as answered
-//!   (`waits::prompted`); here, a task assigned to the person among the waiting task's blockers and dotted children
-//!   closed since the wait was set fires it, heard from the log as above.
+//! - **On a person or missing input:** only the deadline is checked here. A reply on the attempt's thread
+//!   (`waits::prompted`) fires the former as answered; an explicit handoff through the keeper fires the latter.
 //! - **On a CI run:** the saved trail `ci-run` run as a watcher runs it, given the wait's reference, every
 //!   [`CI_EVERY`], [`CI_SLOWER`] after [`CI_UNCHANGED`] checks finding it running, firing as the run ends with its
 //!   conclusion ([`ci_run`]).
@@ -241,9 +240,8 @@ impl Checker<'_> {
         }
         let on = wait.wait.on.as_deref().unwrap_or_default();
         match wait.wait.kind {
-            WaitKind::Time | WaitKind::Command => Ok(Look::Waits),
+            WaitKind::Time | WaitKind::Command | WaitKind::Person | WaitKind::Input => Ok(Look::Waits),
             WaitKind::Task => self.on_task(wait, on, pass).await,
-            WaitKind::Person => self.on_person(wait, on, pass).await,
             WaitKind::CiRun => crate::sync::boxed(|| self.on_ci_run(wait, on, now, memory, pass)).await,
             WaitKind::PullRequest => crate::sync::boxed(|| self.on_pull_request(wait, now, memory, pass)).await,
             WaitKind::Review => self.on_review(wait, pass).await,
@@ -279,31 +277,6 @@ impl Checker<'_> {
             return Ok(Look::Fire(WaitOutcome::Fired));
         }
         pass.follow.insert(id.key());
-        Ok(Look::Waits)
-    }
-
-    /// A wait on the person `on`: here, a task assigned to the person among the waiting task's blockers and dotted
-    /// children closing since the wait was set.
-    async fn on_person(&self, wait: &Watched, on: &str, pass: &mut Pass) -> Result<Look> {
-        let stores = &self.attempts.stores;
-        let Some(waiting) = stores.last(&wait.task).await? else { return Ok(Look::Waits) };
-        let Some(set_at) = waiting.wait.as_ref().filter(|w| w.fence == wait.fence).map(|w| w.set_at) else {
-            return Ok(Look::Waits);
-        };
-        let theirs = |task: &ants_proto::Task| task.assignee.as_ref().is_some_and(|a| a.user().as_str() == on);
-        let closed = |task: &ants_proto::Task| task.state.is_closed() && task.updated_at >= set_at;
-        for blocker in waiting.blockers() {
-            if let Some(task) = stores.last(blocker).await?.filter(|t| theirs(t)) {
-                if closed(&task) {
-                    return Ok(Look::Fire(WaitOutcome::Fired));
-                }
-                pass.follow.insert(blocker.key());
-            }
-        }
-        if stores.descendants(&wait.task).await?.iter().any(|t| theirs(t) && closed(t)) {
-            return Ok(Look::Fire(WaitOutcome::Fired));
-        }
-        pass.follow.insert(format!("{}.>", wait.task.key()));
         Ok(Look::Waits)
     }
 

@@ -30,6 +30,23 @@ fn wait_spec() -> WaitSpec {
     WaitSpec { kind: WaitKind::PullRequest, on: Some("udp/solid-squid#7".to_owned()), deadline: at(50) }
 }
 
+fn supplied_wait() -> Wait {
+    Wait {
+        kind: WaitKind::Input,
+        on: Some("alice".to_owned()),
+        deadline: at(50),
+        fence: 12,
+        set_at: at(5),
+        revision: Some(32),
+        fired: Some(WaitFiring {
+            outcome: WaitOutcome::Supplied,
+            at: at(6),
+            supplier: Some(user("lead")),
+            output: Some("assets/icon.svg".to_owned()),
+        }),
+    }
+}
+
 #[test]
 fn a_task_as_folded_from_its_log() {
     let task = Task {
@@ -70,14 +87,7 @@ fn a_task_as_folded_from_its_log() {
         }),
         attempts: 2,
         misses: 1,
-        wait: Some(Wait {
-            kind: WaitKind::PullRequest,
-            on: Some("udp/solid-squid#7".to_owned()),
-            deadline: at(50),
-            fence: 12,
-            set_at: at(5),
-            fired: Some(WaitFiring { outcome: WaitOutcome::Deadline, at: at(50), output: None }),
-        }),
+        wait: Some(supplied_wait()),
         origin: Some(other_thread()),
         untrusted: true,
         accepted: Some(Acceptance { by: user("lead"), at: at(2) }),
@@ -158,6 +168,7 @@ fn task_events_and_every_change() {
         TaskChange::AttemptBranch { branch: Branch { name: "nav/tab-bar".to_owned(), unpushed: false } },
         TaskChange::WaitSet { wait: wait_spec() },
         TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None },
+        TaskChange::InputSupplied { revision: 32, input: "assets/icon.svg".to_owned() },
         TaskChange::Released { reason: "not my area".to_owned(), to: Some(Assignee::Ant { ant: user("lead") }) },
         TaskChange::Stalled { reason: "the build hangs".to_owned() },
         TaskChange::Closed {

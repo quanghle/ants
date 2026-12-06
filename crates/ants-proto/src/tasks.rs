@@ -599,8 +599,10 @@ pub enum WaitKind {
     CiRun,
     /// A background command of the attempt's session exiting; the reference names it.
     Command,
-    /// A person answering; the reference is the human's or ant's id.
+    /// A person answering on the attempt's thread; the reference is the human's or ant's id.
     Person,
+    /// Missing input supplied explicitly by the named human or ant, or by a lead of the board.
+    Input,
     /// A time: the wait fires at its deadline, and has no reference.
     Time,
     /// The review tasks its board's review policy names ([`Board::reviews`]), which the keeper creates as the task's
@@ -618,6 +620,7 @@ impl WaitKind {
             Self::CiRun => "ci_run",
             Self::Command => "command",
             Self::Person => "person",
+            Self::Input => "input",
             Self::Time => "time",
             Self::Review => "review",
         }
@@ -632,6 +635,8 @@ pub enum WaitOutcome {
     Fired,
     /// The person waited on answered on the attempt's thread: the answer is the ant's prompt, so no wake follows.
     Answered,
+    /// The missing input was explicitly supplied; the dispatcher wakes the attempt with it.
+    Supplied,
     /// Its deadline passed first.
     Deadline,
     /// It can no longer fire: what it waited on is gone.
@@ -657,7 +662,7 @@ impl WaitSpec {
             (WaitKind::PullRequest | WaitKind::Review, None) => Ok(()),
             (kind, None) => Err(format!("a wait on a {} names what it waits on", kind.as_str())),
             (WaitKind::Task, Some(on)) => on.parse::<TaskId>().map(drop).map_err(|e| e.to_string()),
-            (WaitKind::Person, Some(on)) => on.parse::<UserId>().map(drop).map_err(|e| e.to_string()),
+            (WaitKind::Person | WaitKind::Input, Some(on)) => on.parse::<UserId>().map(drop).map_err(|e| e.to_string()),
             (_, Some(on)) => check_field("wait reference", on),
         }
     }
@@ -673,6 +678,9 @@ pub struct Wait {
     /// The attempt it was set under.
     pub fence: u64,
     pub set_at: DateTime<Utc>,
+    /// For an input wait, the stream sequence of its declaration, settled when the record is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     /// When and how it fired; None while it is armed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fired: Option<WaitFiring>,
@@ -689,10 +697,13 @@ impl Wait {
 pub struct WaitFiring {
     pub outcome: WaitOutcome,
     pub at: DateTime<Utc>,
+    /// Who supplied the input, for [`WaitOutcome::Supplied`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplier: Option<UserId>,
     /// What the check that fired it saw, as the daemon tells the ant: a pull request's state, from the saved trail
     /// `pr-blocked`; a CI run's conclusion, from the saved trail `ci-run`; the reviews' verdicts, or that one was not
     /// made; or why it can never
-    /// fire. Data from the check, not instructions; at most [`MAX_TASK_REASON`] characters.
+    /// fire. For supplied input, the input itself. Data, not instructions; at most [`MAX_TASK_REASON`] characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
 }

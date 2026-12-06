@@ -261,6 +261,93 @@ async fn a_fired_wait_wakes_the_ant_again_on_its_thread_once() {
 }
 
 #[tokio::test]
+async fn a_lead_supplies_input_under_the_current_attempt_and_wait_and_wakes_it_once() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client.clone(), &js, None).await.unwrap();
+    let other_keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &[]).await;
+
+    dev_b
+        .running(&running(), async {
+            let id = make(&keeper, assigned_to("dev-b", "Use the SVG")).await;
+            let started = dev_b.until_sent(1).await;
+            let fence = stores.last(&id).await.unwrap().unwrap().live_attempt().unwrap().fence;
+            let change = |change| {
+                let mut ask =
+                    TaskRequest::new(&Requester::Ant(p("dev-b")), TaskOp::Change { task: id.clone(), change });
+                ask.fence = Some(fence);
+                ask
+            };
+            let lead = Requester::Ant(p("dev-a"));
+            let input = "assets/draft icon.svg";
+            let supply = |by: &Requester, task: &ants_proto::Task| {
+                TaskRequest::supply_input(by, task, None, input.to_owned()).unwrap()
+            };
+            let wait_on = |kind| TaskChange::WaitSet {
+                wait: WaitSpec {
+                    kind,
+                    on: Some(ants_test_support::human().to_string()),
+                    deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+                },
+            };
+            let read = async || stores.last(&id).await.unwrap().unwrap();
+
+            make(&keeper, change(wait_on(WaitKind::Input))).await;
+            let stale = supply(&lead, &read().await);
+            make(&keeper, change(wait_on(WaitKind::Person))).await;
+            let refused = |outcome| assert!(matches!(outcome, Some(TaskOutcome::Refused { .. })), "{outcome:?}");
+            refused(keeper.ask(&stale).await.unwrap());
+            assert!(read().await.wait.unwrap().is_armed(), "the handoff cannot satisfy a personal reply");
+
+            make(&keeper, change(wait_on(WaitKind::Input))).await;
+            refused(other_keeper.ask(&stale).await.unwrap());
+            let parked = read().await;
+            for by in [Requester::Ant(p("dev-b")), Requester::Ant(p("dev-c")), Requester::Human(p("other"))] {
+                let denied = keeper.ask(&supply(&by, &parked)).await.unwrap();
+                assert!(matches!(
+                    denied,
+                    Some(TaskOutcome::Refused { refusal: ants_proto::TaskRefusal::NotAllowed { .. } })
+                ));
+            }
+            let request = supply(&lead, &parked);
+            let expired_attempt =
+                TaskRequest { id: ants_proto::Uuid::now_v7(), fence: Some(fence + 1), ..request.clone() };
+            refused(keeper.ask(&expired_attempt).await.unwrap());
+            refused(
+                keeper
+                    .ask(&change(TaskChange::WaitFired { outcome: WaitOutcome::Deadline, output: None }))
+                    .await
+                    .unwrap(),
+            );
+            make(&keeper, change(TaskChange::Noted { note: input.to_owned() })).await;
+            assert_eq!(dev_b.sent().len(), 1, "the attempted handoffs and note left the task parked");
+
+            let (given, repeated) = tokio::join!(keeper.ask(&request), other_keeper.ask(&request));
+            let (given, repeated) = (given.unwrap(), repeated.unwrap());
+            assert_eq!(given, repeated, "a repeat gets the first answer even through another keeper");
+            assert!(matches!(given, Some(TaskOutcome::Applied { .. })));
+            refused(keeper.ask(&TaskRequest { id: ants_proto::Uuid::now_v7(), ..request }).await.unwrap());
+            let sent = dev_b.until_sent(2).await;
+            assert_eq!(sent[1].thread_id, started[0].thread_id);
+            assert!(sent[1].text.contains("Input supplied by dev-a") && sent[1].text.contains(input), "{sent:?}");
+            let history = stores.task(&id).await.unwrap().unwrap();
+            assert_eq!(history.task.live_attempt().unwrap().fence, fence);
+            let supplied: Vec<_> = history
+                .events
+                .iter()
+                .filter(|(_, event)| matches!(&event.change, TaskChange::InputSupplied { .. }))
+                .collect();
+            assert_eq!(supplied.len(), 1);
+            assert_eq!(supplied[0].1.by, p("dev-a"));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(dev_b.sent().len(), 2, "one start and one resumed turn");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn a_paused_board_starts_nothing_until_resumed_with_its_entry_unchanged() {
     let Some(server) = NatsServer::start() else { return };
     let (client, js) = bus_with_board(&server).await;

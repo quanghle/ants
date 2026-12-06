@@ -4,9 +4,10 @@
 //! the tasks due to it ([`ants_daemon::tasks::dispatch`]).
 
 use ants_daemon::tasks::Stores;
+use ants_daemon::tasks::keeper::Asker;
 use ants_proto::{
-    BoardPrefix, DepKind, Dependency, Resolution, ReviewVerdict, TaskChange, TaskDraft, TaskId, TaskKind, TaskOp,
-    TaskRefusal, TaskState, TeamDirectory, UserId,
+    BoardPrefix, DepKind, Dependency, Requester, Resolution, ReviewVerdict, TaskChange, TaskDraft, TaskId, TaskKind,
+    TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskState, TeamDirectory, UserId,
 };
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
@@ -128,6 +129,17 @@ pub(crate) enum TaskCommand {
         /// One JSON object per change: the stream sequence of its record as `seq`, and the `event`.
         #[arg(long)]
         json: bool,
+    },
+    /// Supply missing input as the named person. Resume the live attempt on its task thread.
+    SupplyInput {
+        /// The task waiting on input.
+        id: TaskId,
+        /// The path or other input, up to 2000 characters, kept in the task's log.
+        #[arg(value_name = "TEXT")]
+        input: String,
+        /// Use the revision from a wait notice or task show; otherwise target the current input wait.
+        #[arg(long)]
+        wait_revision: Option<u64>,
     },
 }
 
@@ -317,6 +329,10 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
             }
             return Ok(lines);
         }
+        TaskCommand::SupplyInput { id, input, wait_revision } => {
+            let asker = tasks::asker(nats, &client, &js).await?;
+            return supply_input(&stores, &asker, &nats.me.id, id, wait_revision, input).await;
+        }
         TaskCommand::Create(args) => create_op(nats, &js, &stores, *args).await?,
         TaskCommand::Update(args) => TaskOp::Change { task: args.id.clone(), change: args.change() },
         TaskCommand::Assign { id, who, no_assignee: _ } => {
@@ -343,6 +359,26 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
         None => id.to_string(),
     };
     Ok(vec![if created { format!("created {line}") } else { line }])
+}
+
+async fn supply_input(
+    stores: &Stores,
+    asker: &Asker,
+    human: &UserId,
+    id: TaskId,
+    wait_revision: Option<u64>,
+    input: String,
+) -> Result<Vec<String>> {
+    let Some(task) = stores.last(&id).await? else { bail!(tasks::refusal(&TaskRefusal::NoSuchTask { task: id })) };
+    let by = Requester::Human(human.clone());
+    let request = TaskRequest::supply_input(&by, &task, wait_revision, input)
+        .map_err(|why| anyhow::anyhow!(tasks::refusal(&why)))?;
+    let answer = asker.ask(&request).await?;
+    if let Some(TaskOutcome::Refused { refusal: why @ TaskRefusal::NotAllowed { .. } }) = &answer {
+        bail!("{why}");
+    }
+    tasks::outcome(answer)?;
+    Ok(vec![format!("input supplied to task {id}; its attempt resumes on the task thread")])
 }
 
 /// The lines saying which task records cannot be read, ahead of a listing.

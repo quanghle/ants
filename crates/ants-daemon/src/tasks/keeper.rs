@@ -170,6 +170,9 @@ impl Keeper {
             if let Err(refusal) = self.catch_up(view).await? {
                 return refused(refusal);
             }
+            if let Some(stored) = view.stored(&request.id, &request.by) {
+                return Ok(TaskOutcome::Applied { task: stored.task.clone(), last: stored.seq });
+            }
             if let (Some(id), Some(last)) = (request.task(), request.last)
                 && view.last(id) != last
             {

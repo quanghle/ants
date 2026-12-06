@@ -114,6 +114,11 @@ expression: value
     "outcome": "fired"
   },
   {
+    "op": "input_supplied",
+    "revision": 32,
+    "input": "assets/icon.svg"
+  },
+  {
     "op": "released",
     "reason": "not my area",
     "to": {

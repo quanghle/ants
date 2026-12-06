@@ -137,6 +137,52 @@ fn enter_shows_the_task_selected_and_a_c_p_write_the_slash_command() {
 }
 
 #[test]
+fn task_board_reply_opens_the_attempt_thread_and_supply_input_pins_its_wait() {
+    let mut m = showing(false);
+    let board = m.data.boards.as_ref().unwrap().boards[0].clone();
+    let mut task = task("sq-a", "Needs an SVG");
+    let ant = user("dev-a");
+    let thread = ants_proto::ThreadId::generate();
+    task.state = TaskState::Waiting;
+    task.assignee = Some(Assignee::Ant { ant: ant.clone() });
+    task.attempt = Some(ants_proto::Attempt {
+        fence: 7,
+        ant,
+        thread: thread.clone(),
+        machine: "mac".parse().unwrap(),
+        started_at: at(-300),
+        branch: None,
+        ended: None,
+        trails: Default::default(),
+        trail_runs: Vec::new(),
+        no_trail: None,
+    });
+    task.wait = Some(Wait {
+        kind: WaitKind::Person,
+        on: Some("alice".to_owned()),
+        deadline: at(9),
+        fence: 7,
+        set_at: at(0),
+        revision: None,
+        fired: None,
+    });
+    let mut page = Page::new(board.prefix.clone());
+    m.read(Read::Boards(Boards { boards: vec![board.clone()], set: TaskSet::new([task.clone()]) }), at(1));
+    assert_eq!(page.key(Key::Char('r'), &m.data, at(1)), Some(To::Reply(thread.clone())));
+    assert!(matches!(page.key(Key::Char('i'), &m.data, at(1)), Some(To::Refused(_))));
+
+    let wait = task.wait.as_mut().unwrap();
+    wait.kind = WaitKind::Input;
+    wait.revision = Some(12);
+    m.read(Read::Boards(Boards { boards: vec![board], set: TaskSet::new([task]) }), at(1));
+    assert_eq!(page.key(Key::Char('r'), &m.data, at(1)), Some(To::Thread(thread)));
+    assert_eq!(
+        page.key(Key::Char('i'), &m.data, at(1)),
+        Some(To::Bar("/task supply-input sq-a --wait-revision 12 ".to_owned())),
+    );
+}
+
+#[test]
 fn home_tells_the_tasks_assigned_to_the_human_and_what_is_wrong_on_its_boards() {
     let m = showing(true);
     let line = home_line(&m.data, at(1)).expect("a line");

@@ -102,6 +102,7 @@ const CLI: &[(&str, Chat)] = &[
     ("task reopen", Slash("task")),
     ("task accept", Slash("task")),
     ("task history", Slash("task")),
+    ("task supply-input", Press(View::Board, Key::Char('i'), "supply input")),
     ("board create", Slash("board")),
     ("board set", Slash("board")),
     (

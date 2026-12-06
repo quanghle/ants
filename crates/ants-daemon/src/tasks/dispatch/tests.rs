@@ -254,7 +254,8 @@ fn the_wake_names_the_task_why_and_the_turn_end_rule() {
         deadline: at(9),
         fence: 2,
         set_at: at(1),
-        fired: Some(WaitFiring { outcome: WaitOutcome::Deadline, at: at(9), output: None }),
+        revision: None,
+        fired: Some(WaitFiring { outcome: WaitOutcome::Deadline, at: at(9), supplier: None, output: None }),
     });
     let text = wake_text(&fired, &waited, AttemptTrails::Required);
     assert!(text.contains("ci run ci-7") && text.contains("deadline passed"), "{text}");
@@ -275,7 +276,13 @@ fn a_pull_request_wake_names_the_task_s_own_and_fences_what_the_check_saw() {
         deadline: at(9),
         fence: 2,
         set_at: at(1),
-        fired: Some(WaitFiring { outcome: WaitOutcome::Fired, at: at(5), output: Some(output.clone()) }),
+        revision: None,
+        fired: Some(WaitFiring {
+            outcome: WaitOutcome::Fired,
+            at: at(5),
+            supplier: None,
+            output: Some(output.clone()),
+        }),
     });
     let text = wake_text(&fired, &waited, AttemptTrails::Required);
     assert!(text.contains("waited on its own pull request, and it happened"), "{text}");
@@ -347,7 +354,8 @@ fn a_fired_wait_s_wake_repeats_the_trail_rule_only_while_the_attempt_lacks_a_tra
         deadline: at(9),
         fence: 4,
         set_at: at(1),
-        fired: Some(WaitFiring { outcome: WaitOutcome::Fired, at: at(9), output: None }),
+        revision: None,
+        fired: Some(WaitFiring { outcome: WaitOutcome::Fired, at: at(9), supplier: None, output: None }),
     });
     assert!(wake_text(&fired, &task, AttemptTrails::Required).contains("\nTrail rule: find_trails first"));
     let attempt = task.attempt.as_mut().unwrap();
@@ -370,7 +378,8 @@ fn wake_ids_are_one_per_attempt_and_one_per_wait() {
         deadline: at(60),
         fence: 1,
         set_at: at(1),
-        fired: Some(WaitFiring { outcome: WaitOutcome::Fired, at: at(60), output: None }),
+        revision: None,
+        fired: Some(WaitFiring { outcome: WaitOutcome::Fired, at: at(60), supplier: None, output: None }),
     };
     let first = crate::tasks::waits::wake_id(&task, 1, &wait);
     wait.set_at = at(2);
@@ -421,12 +430,13 @@ fn history(changes: &[(i64, TaskChange)]) -> TaskHistory {
                     deadline: wait.deadline,
                     fence: 4,
                     set_at: at(*minute),
+                    revision: None,
                     fired: None,
                 });
             }
             TaskChange::WaitFired { outcome, .. } => {
                 task.wait.as_mut().unwrap().fired =
-                    Some(WaitFiring { outcome: *outcome, at: at(*minute), output: None });
+                    Some(WaitFiring { outcome: *outcome, at: at(*minute), supplier: None, output: None });
             }
             TaskChange::AttemptLost => {
                 let ending = ants_proto::Ending { end: ants_proto::AttemptEnd::Lost, at: at(*minute) };

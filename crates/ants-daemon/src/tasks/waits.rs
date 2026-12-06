@@ -16,10 +16,11 @@
 //! killed those commands, which fails the wait rather than reading as nothing running (`Left::Killed`). The
 //! dispatcher leaves the fired waits of this kind to this module ([`is_watched_here`]).
 //!
-//! The waits the ant declares with `task_wait` on another task closing, on a pull request, on a person, on a CI run and
-//! on a time are watched by one loop for all of them ([`checker::Checker`]), each until its deadline, past which it fires
+//! The waits the ant declares with `task_wait` other than on commands are watched by one loop for all of them
+//! ([`checker::Checker`]), each until its deadline, past which it fires
 //! `deadline` (a wait on a time fires then). A person answering on the attempt's thread fires its wait `answered` as
-//! the answer prompts the ant (`prompted`), no wake following. Every other firing is woken by the dispatcher on the
+//! the answer prompts the ant (`prompted`), no wake following. A wait on missing input fires only when supplied
+//! explicitly through the keeper or at its deadline. Every other firing is woken by the dispatcher on the
 //! attempt's thread, a wait that can no longer fire at once; a wait's wake replaces the wake of the wait before it under
 //! the same attempt while that one still waits in the ant's queue ([`wake_id`], [`replaced_wake`]).
 //!
@@ -34,9 +35,9 @@ use std::time::{Duration, SystemTime};
 
 use ants_client::tasks::TaskHistory;
 use ants_proto::{
-    DueReason, Task, TaskChange, TaskDue, TaskEvent, TaskId, ThreadId, UserId, Wait, WaitKind, WaitOutcome, WaitSpec,
+    DueReason, Task, TaskChange, TaskDue, TaskId, ThreadId, UserId, Wait, WaitKind, WaitOutcome, WaitSpec,
 };
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 
 use super::attempts::{Attempts, Event, Events, Held, asked_since, fit};
@@ -65,7 +66,7 @@ pub struct Deadlines {
     /// A wait on a CI run ending.
     #[serde(deserialize_with = "ants_proto::duration::deserialize")]
     pub ci_run: Duration,
-    /// A wait on a person answering.
+    /// A wait on a person answering or on missing input.
     #[serde(deserialize_with = "ants_proto::duration::deserialize")]
     pub person: Duration,
     /// A wait on background commands: not of the table, but the ant's `prompt_timeout`.
@@ -92,7 +93,7 @@ impl Deadlines {
             WaitKind::Task | WaitKind::Review => self.task,
             WaitKind::PullRequest => self.pull_request,
             WaitKind::CiRun => self.ci_run,
-            WaitKind::Person => self.person,
+            WaitKind::Person | WaitKind::Input => self.person,
             WaitKind::Command => self.command,
             WaitKind::Time => return None,
         };
@@ -122,23 +123,30 @@ impl Deadlines {
 /// The id of the wake of the wait `wait` of `task` under the attempt of fence `fence`: one per wait, whichever part
 /// of the daemon sends it, the same across restarts and machines.
 pub fn wake_id(task: &TaskId, fence: u64, wait: &Wait) -> String {
-    format!("task:{task}:{fence}:wait:{}", wait.set_at.timestamp_micros())
+    wait_wake_id(task, fence, wait.set_at, wait.revision)
+}
+
+fn wait_wake_id(task: &TaskId, fence: u64, set_at: DateTime<Utc>, revision: Option<u64>) -> String {
+    match revision {
+        Some(revision) => format!("task:{task}:{fence}:input:{revision}"),
+        None => format!("task:{task}:{fence}:wait:{}", set_at.timestamp_micros()),
+    }
 }
 
 /// The id of the wake of the wait that fired last before the task's current one was set, under the attempt of fence
 /// `fence`, which the current one's wake replaces while it still waits in the ant's queue; none when no wait of the
 /// attempt fired before. A wait replaced while armed never fired, so it has no wake.
 pub fn replaced_wake(history: &TaskHistory, fence: u64) -> Option<String> {
-    let mut changes = history.events.iter().rev().map(|(_, e)| e).filter(|e| e.fence == Some(fence));
-    let set = |event: &&TaskEvent| matches!(event.change, TaskChange::WaitSet { .. });
-    let _current = changes.find(set)?;
-    changes.find(|event| matches!(event.change, TaskChange::WaitFired { .. }))?;
-    let (at, spec) = changes.find_map(|event| match &event.change {
-        TaskChange::WaitSet { wait } => Some((event.at, wait.clone())),
+    let mut changes = history.events.iter().rev().filter(|(_, e)| e.fence == Some(fence));
+    changes.find(|(_, e)| matches!(e.change, TaskChange::WaitSet { .. }))?;
+    changes.find(|(_, e)| matches!(e.change, TaskChange::WaitFired { .. } | TaskChange::InputSupplied { .. }))?;
+    changes.find_map(|(seq, event)| match &event.change {
+        TaskChange::WaitSet { wait } => {
+            let revision = (wait.kind == WaitKind::Input).then_some(*seq);
+            Some(wait_wake_id(&history.task.id, fence, event.at, revision))
+        }
         _ => None,
-    })?;
-    let earlier = Wait { kind: spec.kind, on: spec.on, deadline: spec.deadline, fence, set_at: at, fired: None };
-    Some(wake_id(&history.task.id, fence, &earlier))
+    })
 }
 
 /// Whether the wait of `task` fired as the person waited on answered, the answer being the ant's prompt: the dispatcher

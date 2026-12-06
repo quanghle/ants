@@ -141,6 +141,18 @@ impl Rights<'_> {
                 return Err(not_allowed(id, &format!("change the attempt of {live}")));
             }
             TaskChange::AttemptLost if by.ant().is_some() && by.ant() == live_ant => return Ok(()),
+            TaskChange::InputSupplied { .. } => {
+                let wait = task.input_wait().ok_or_else(|| task.wrong_state("no delegable input wait is armed"))?;
+                if wait.on.as_deref() == Some(id.as_str())
+                    || by.ant().is_some_and(|ant| self.directory.manages(ant, &self.board.team))
+                {
+                    return Ok(());
+                }
+                return Err(not_allowed(
+                    id,
+                    &format!("supply input to {}: only the named person or a lead of its board may", task.id),
+                ));
+            }
             TaskChange::ReviewAsked { .. } => return Err(not_allowed(id, REVIEWS_KEPT)),
             TaskChange::Closed { .. } if task.kind == TaskKind::Decision => {
                 let ruler = match &task.assignee {

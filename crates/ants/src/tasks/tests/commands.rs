@@ -3,7 +3,8 @@
 //! changes asked on `ants.taskadm.<human>.person`, the three buckets read), each refusal said as what to do, an
 //! ant's credentials reading but changing nothing, a board paused and resumed by a human with an ant's start refused
 //! meanwhile, a task an ant creates from an untrusted thread waiting in triage until the lead accepts it, and a task's
-//! trail flag set by `create --no-trail`, changed by `update` and shown.
+//! trail flag set by `create --no-trail`, changed by `update` and shown. The named human supplies input with the
+//! observed wait revision, and the task's history records the real supplier.
 
 use std::time::Duration;
 
@@ -192,7 +193,49 @@ async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
     assert!(refused.contains("MCP tools `task`, `task_wait`, `task_done` and `task_release`"), "{refused}");
     let refused = run_board(&as_ant, "set sq --title Mine").await.unwrap_err();
     assert!(refused.starts_with("writing a board needs a human's credentials"), "{refused}");
+
+    supply_input_with_human_credentials(&nats, &as_ant).await;
     signer.abort();
+}
+
+async fn supply_input_with_human_credentials(nats: &Nats<'_>, as_ant: &Nats<'_>) {
+    let waiting = created(&run_task(nats, "create 'Use the SVG' --board sq --assign dev-a").await.unwrap());
+    let (client, _) = as_ant.connect("test").await.unwrap();
+    let ask = keeper::Asker::signer(client);
+    let change = |change, fence| {
+        let mut request =
+            TaskRequest::new(&Requester::Ant(p("dev-a")), TaskOp::Change { task: waiting.parse().unwrap(), change });
+        request.fence = fence;
+        request
+    };
+    let start = TaskChange::AttemptStarted {
+        ant: p("dev-a"),
+        thread: ants_proto::ThreadId::generate(),
+        machine: "mac".parse().unwrap(),
+        trails: Default::default(),
+    };
+    let Some(TaskOutcome::Applied { last: fence, .. }) = ask.ask(&change(start, None)).await.unwrap() else {
+        panic!("start the attempt")
+    };
+    let wait = ants_proto::WaitSpec {
+        kind: ants_proto::WaitKind::Input,
+        on: Some("alice".to_owned()),
+        deadline: Utc::now() + chrono::TimeDelta::hours(1),
+    };
+    let Some(TaskOutcome::Applied { last: revision, .. }) =
+        ask.ask(&change(TaskChange::WaitSet { wait }, Some(fence))).await.unwrap()
+    else {
+        panic!("park the attempt")
+    };
+    let stale = run_task(nats, &format!("supply-input {waiting} 'wrong' --wait-revision {fence}")).await.unwrap_err();
+    assert!(stale.contains("input wait changed since it was read"), "{stale}");
+    let command = format!("supply-input {waiting} --wait-revision {revision} 'assets/the icon.svg'");
+    assert!(run_task(nats, &command).await.unwrap().contains("attempt resumes on the task thread"));
+    let history = run_task(nats, &format!("history {waiting}")).await.unwrap();
+    assert!(
+        history.contains(&format!("alice (attempt {fence}): input supplied: \"assets/the icon.svg\"")),
+        "{history}"
+    );
 }
 
 /// What the keeper answers `request` asked on `client`.

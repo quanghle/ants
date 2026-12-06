@@ -92,6 +92,7 @@ fn tasks() -> TaskSet {
         deadline: now() + TimeDelta::hours(3),
         fence: 7,
         set_at: ago(60),
+        revision: None,
         fired: None,
     });
     waiting.attempt.as_mut().unwrap().branch = Some(Branch { name: "fields/port".to_owned(), unpushed: true });

@@ -1,12 +1,15 @@
 //! A task board's view, under Work in the nav: the board as `ants board show` prints it ([`BoardView`]), its triage,
 //! its pause and its stalled tasks among it, read every while ([`super::reads`]). A task's line is selected: Enter shows
-//! the task (`/task show`), `a` writes `/task assign` for it in the command bar, `c` writes `/task create` on the
-//! board, `p` writes `/board pause` or `/board resume`. Home's line ([`home_line`]) tells the tasks assigned to the
+//! the task (`/task show`), `a` writes `/task assign`, `i` writes `/task supply-input` for a named input wait, `r`
+//! opens the thread of a wait on this human, `c` writes `/task create`, and `p` writes `/board pause` or `/board resume`.
+//! Home's line ([`home_line`]) tells the tasks assigned to the
 //! human, and what is wrong on the boards it owns: stalled tasks, a board running empty, a paused board.
 
 use std::fmt::Write as _;
 
-use ants_proto::{Assignee, Board, BoardPrefix, TaskId, TaskSet, TaskState, TeamDirectory};
+use ants_proto::{
+    Assignee, Board, BoardPrefix, Task, TaskId, TaskSet, TaskState, TeamDirectory, UserId, Wait, WaitKind,
+};
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -94,6 +97,10 @@ impl Page {
         ids.get(self.selected.at(&ids)).cloned()
     }
 
+    fn selected_task<'a>(&self, data: &'a Data, now: DateTime<Utc>) -> Option<&'a Task> {
+        data.boards.as_ref()?.set.get(&self.selected(data, now)?)
+    }
+
     pub fn key(&mut self, key: Key, data: &Data, now: DateTime<Utc>) -> Option<To> {
         let prefix = &self.prefix;
         let Some(view) = self.view(data, now) else {
@@ -109,6 +116,22 @@ impl Page {
                     return Some(To::Refused(format!("no task of board {prefix} selected")));
                 };
                 Some(To::Bar(format!("/task assign {id} ")))
+            }
+            Key::Char('r') => {
+                let task = self.selected_task(data, now)?;
+                let Some(wait) = waits_on_human(task, data.me(), now) else {
+                    return Some(To::Refused(format!("task {} has no reply or input wait for {}", task.id, data.me())));
+                };
+                let thread = task.live_attempt()?.thread.clone();
+                if wait.kind == WaitKind::Person { Some(To::Reply(thread)) } else { Some(To::Thread(thread)) }
+            }
+            Key::Char('i') => {
+                let task = self.selected_task(data, now)?;
+                let revision = waits_on_human(task, data.me(), now).and_then(|wait| wait.revision);
+                let Some(revision) = revision else {
+                    return Some(To::Refused(format!("task {} has no input wait for {}", task.id, data.me())));
+                };
+                Some(To::Bar(format!("/task supply-input {} --wait-revision {revision} ", task.id)))
             }
             Key::Char('c') => Some(To::Bar(format!("/task create --board {prefix} "))),
             Key::Char('p') => {
@@ -154,13 +177,32 @@ impl Page {
             })
             .collect();
         let at = at.unwrap_or_default();
-        let keys = Line::styled(" Enter show · a assign · c create · p (un)pause ", style::dim()).right_aligned();
+        let task = selected.as_ref().and_then(|id| data.boards.as_ref()?.set.get(id));
+        let wait = task.and_then(|task| waits_on_human(task, data.me(), now));
+        let actions = match wait.map(|w| w.kind) {
+            Some(WaitKind::Person) => " · r reply on task",
+            Some(WaitKind::Input) => " · r open task thread · i supply input",
+            _ => "",
+        };
+        let keys = Line::styled(format!(" Enter show · a assign · c create · p (un)pause{actions} "), style::dim())
+            .right_aligned();
         let paused = if view.board.paused.is_some() { " · paused" } else { "" };
         let block = style::block(format!(" board {prefix}{paused} "), focused).title_bottom(keys);
         let room = usize::from(area.height.saturating_sub(2)).max(1);
         let top = u16::try_from((at + 1).saturating_sub(room)).unwrap_or(u16::MAX);
         frame.render_widget(Paragraph::new(shown).block(block).scroll((top, 0)), area);
     }
+}
+
+fn waits_on_human<'a>(task: &'a Task, human: &UserId, now: DateTime<Utc>) -> Option<&'a Wait> {
+    let fence = task.live_attempt()?.fence;
+    task.wait.as_ref().filter(|wait| {
+        matches!(wait.kind, WaitKind::Person | WaitKind::Input)
+            && wait.fence == fence
+            && wait.is_armed()
+            && now < wait.deadline
+            && wait.on.as_deref() == Some(human.as_str())
+    })
 }
 
 /// A line of the view: a heading bold, a stalled task's row and the pause in the colour of an error, a triage row in

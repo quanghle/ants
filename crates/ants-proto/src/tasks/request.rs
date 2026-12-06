@@ -79,6 +79,21 @@ impl TaskRequest {
         }
     }
 
+    /// Supply input to `task` under the attempt and wait as read. A revision from a displayed wait, when given,
+    /// prevents a later read from silently retargeting the action.
+    pub fn supply_input(
+        by: &Requester,
+        task: &super::Task,
+        revision: Option<u64>,
+        input: String,
+    ) -> Result<Self, TaskRefusal> {
+        let (fence, revision) = task.check_input_wait(revision)?;
+        let change = TaskChange::InputSupplied { revision, input };
+        let mut request = Self::new(by, TaskOp::Change { task: task.id.clone(), change });
+        request.fence = Some(fence);
+        Ok(request)
+    }
+
     pub fn requester(&self) -> Requester {
         match (self.human, self.webhook) {
             (true, _) => Requester::Human(self.by.clone()),

@@ -8,8 +8,8 @@ use uuid::Uuid;
 use super::{
     Acceptance, Assignee, Attempt, AttemptEnd, AttemptTrails, Branch, Dependency, Ending, Link, MAX_MISSES,
     MAX_TASK_ACCEPTANCE, MAX_TASK_BODY, MAX_TASK_REASON, MAX_TASK_THREADS, MAX_TRAIL_RUNS, NoTrail, ReviewOf,
-    ReviewVerdict, Task, TaskId, TaskKind, TaskRefusal, TaskState, TaskThread, Wait, WaitFiring, WaitOutcome, WaitSpec,
-    check_area, check_field, check_no_trail, check_priority, check_reason, check_text, check_title,
+    ReviewVerdict, Task, TaskId, TaskKind, TaskRefusal, TaskState, TaskThread, Wait, WaitFiring, WaitKind, WaitOutcome,
+    WaitSpec, check_area, check_field, check_no_trail, check_priority, check_reason, check_text, check_title,
 };
 #[cfg(doc)]
 use crate::TASKS_BUCKET;
@@ -247,6 +247,11 @@ pub enum TaskChange {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
     },
+    /// The named person or a lead supplied the input requested by the armed wait of this revision.
+    InputSupplied {
+        revision: u64,
+        input: String,
+    },
     /// The task is released to `to`, or to none, with a reason: any live attempt ends released and the task is open.
     Released {
         reason: String,
@@ -303,7 +308,7 @@ pub enum TaskChange {
 }
 
 impl TaskChange {
-    /// Whether the change is made only under the live attempt, by its daemon, and so names its fence.
+    /// Whether the change is made only under the live attempt and so names its fence.
     pub fn needs_fence(&self) -> bool {
         matches!(
             self,
@@ -312,6 +317,7 @@ impl TaskChange {
                 | Self::AttemptTrailRun { .. }
                 | Self::WaitSet { .. }
                 | Self::WaitFired { .. }
+                | Self::InputSupplied { .. }
         )
     }
 
@@ -333,6 +339,7 @@ impl TaskChange {
             Self::AttemptTrailRun { .. } => "attempt_trail_run",
             Self::WaitSet { .. } => "wait_set",
             Self::WaitFired { .. } => "wait_fired",
+            Self::InputSupplied { .. } => "input_supplied",
             Self::Released { .. } => "released",
             Self::Stalled { .. } => "stalled",
             Self::Closed { .. } => "closed",
@@ -373,7 +380,7 @@ pub struct TaskRecord {
 
 impl TaskRecord {
     /// The record `bytes` hold, found at stream sequence `seq` under key `key`: of the task the key names, its fields
-    /// in bounds, and its attempt's fence settled ([`TaskRecord::settle`]).
+    /// in bounds, and its attempt fence or input wait revision settled ([`TaskRecord::settle`]).
     pub fn read(bytes: &[u8], key: &str, seq: u64) -> Result<Self, TaskRefusal> {
         let unreadable = |why: String| TaskRefusal::Unreadable { key: key.to_owned(), why };
         let mut record: Self = serde_json::from_slice(bytes).map_err(|e| unreadable(e.to_string()))?;
@@ -393,19 +400,82 @@ impl TaskRecord {
         Ok(())
     }
 
-    /// Give the attempt the record starts its fencing number, `seq`, the stream sequence of the record, which the
-    /// record cannot hold itself; any other record is left as it is.
+    /// Settle the attempt fence or input wait revision from the record's stream sequence, which it cannot hold itself.
     pub fn settle(&mut self, seq: u64) {
-        if !matches!(self.event.change, TaskChange::AttemptStarted { .. }) {
-            return;
-        }
-        if let Some(attempt) = self.task.attempt.as_mut().filter(|a| a.fence == 0) {
-            attempt.fence = seq;
+        match &self.event.change {
+            TaskChange::AttemptStarted { .. } => {
+                if let Some(attempt) = self.task.attempt.as_mut().filter(|a| a.fence == 0) {
+                    attempt.fence = seq;
+                }
+            }
+            TaskChange::WaitSet { wait } if wait.kind == WaitKind::Input => {
+                if let Some(wait) = self.task.wait.as_mut() {
+                    wait.revision = Some(seq);
+                }
+            }
+            _ => {}
         }
     }
 }
 
 impl Task {
+    /// The live attempt's armed input wait, if any.
+    pub fn input_wait(&self) -> Option<&Wait> {
+        let attempt = self.live_attempt()?;
+        self.wait.as_ref().filter(|w| {
+            self.state == TaskState::Waiting && w.kind == WaitKind::Input && w.is_armed() && w.fence == attempt.fence
+        })
+    }
+
+    pub(super) fn check_input_wait(&self, expected: Option<u64>) -> Result<(u64, u64), TaskRefusal> {
+        let (wait, revision) = self
+            .input_wait()
+            .and_then(|w| Some((w, w.revision?)))
+            .ok_or_else(|| self.wrong_state("no delegable input wait is armed"))?;
+        if expected.is_some_and(|expected| expected != revision) {
+            return Err(self.wrong_state("the input wait changed since it was read"));
+        }
+        Ok((wait.fence, revision))
+    }
+
+    fn fire_wait(&mut self, outcome: WaitOutcome, output: Option<&str>, at: DateTime<Utc>) -> Result<(), TaskRefusal> {
+        let invalid = |why: String| TaskRefusal::Invalid { why };
+        if outcome == WaitOutcome::Supplied {
+            return Err(invalid("input is supplied by an explicit supply-input request".to_owned()));
+        }
+        if let Some(output) = output {
+            check_text("wait's output", output, MAX_TASK_REASON).map_err(invalid)?;
+        }
+        let armed = self.wait.as_mut().filter(|w| w.is_armed() && self.state == TaskState::Waiting);
+        let Some(wait) = armed else { return Err(self.wrong_state("no wait is armed")) };
+        if wait.kind == WaitKind::Input && (outcome != WaitOutcome::Deadline || at < wait.deadline) {
+            return Err(invalid("an input wait takes an explicit supply-input request or its deadline".to_owned()));
+        }
+        wait.fired = Some(WaitFiring { outcome, at, supplier: None, output: output.map(str::to_owned) });
+        self.state = TaskState::Active;
+        Ok(())
+    }
+
+    fn supply_input(&mut self, revision: u64, input: &str, by: &UserId, at: DateTime<Utc>) -> Result<(), TaskRefusal> {
+        self.check_input_wait(Some(revision))?;
+        let wait = self.wait.as_mut().expect("an input wait is armed");
+        if at >= wait.deadline {
+            return Err(self.wrong_state("the input wait's deadline passed"));
+        }
+        if input.trim().is_empty() {
+            return Err(TaskRefusal::Invalid { why: "input is needed".to_owned() });
+        }
+        check_text("supplied input", input, MAX_TASK_REASON).map_err(|why| TaskRefusal::Invalid { why })?;
+        wait.fired = Some(WaitFiring {
+            outcome: WaitOutcome::Supplied,
+            at,
+            supplier: Some(by.clone()),
+            output: Some(input.to_owned()),
+        });
+        self.state = TaskState::Active;
+        Ok(())
+    }
+
     /// The task as `event` leaves `prev`, the task before it (None before its creation), or why the change cannot be
     /// made of it: a task created twice or changed before its creation, a change under an attempt no longer live, a
     /// second live attempt, a change its state does not take, or one leaving a field out of bounds. An attempt
@@ -451,7 +521,7 @@ impl Task {
         Ok(task)
     }
 
-    fn wrong_state(&self, why: &str) -> TaskRefusal {
+    pub(super) fn wrong_state(&self, why: &str) -> TaskRefusal {
         TaskRefusal::WrongState { task: self.id.clone(), state: self.state, why: why.to_owned() }
     }
 
@@ -552,6 +622,7 @@ impl Task {
             | TaskChange::AttemptTrailRun { .. }
             | TaskChange::WaitSet { .. }
             | TaskChange::WaitFired { .. }
+            | TaskChange::InputSupplied { .. }
             | TaskChange::Released { .. }
             | TaskChange::Stalled { .. }
             | TaskChange::Closed { .. }
@@ -678,18 +749,16 @@ impl Task {
                     deadline: wait.deadline,
                     fence,
                     set_at: at,
+                    revision: None,
                     fired: None,
                 });
                 self.state = TaskState::Waiting;
             }
             TaskChange::WaitFired { outcome, output } => {
-                if let Some(output) = output {
-                    check_text("wait's output", output, MAX_TASK_REASON).map_err(invalid)?;
-                }
-                let armed = self.wait.as_mut().filter(|w| w.is_armed() && self.state == TaskState::Waiting);
-                let Some(wait) = armed else { return Err(self.wrong_state("no wait is armed")) };
-                wait.fired = Some(WaitFiring { outcome: *outcome, at, output: output.clone() });
-                self.state = TaskState::Active;
+                self.fire_wait(*outcome, output.as_deref(), at)?;
+            }
+            TaskChange::InputSupplied { revision, input } => {
+                self.supply_input(*revision, input, &event.by, at)?;
             }
             TaskChange::Released { reason, to } => {
                 self.check_open("released")?;

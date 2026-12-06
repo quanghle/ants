@@ -71,7 +71,7 @@ the ants of a team), `wait_fired` (due again to the attempt's ant), `running` or
   request to another ant, and children only under a task of its own; it assigns to no team or human. The ant a request
   is assigned to may release it, with a reason, to the requester's lead (for a human's request, back to the pool).
 - **Attempts** are the daemon's: only the attempt's ant starts and changes it (its branch, its waits); a lead may also
-  end it as lost.
+  end it as lost. Only the named person or a lead of the board can supply missing input to an `input` wait.
 - **A decision** assigned to an ant or a human is closed only by that assignee or a human.
 - **A webhook** naming a board only creates tasks there, always of untrusted origin
   ([webhooks.md](webhooks.md#tasks-on-a-board)).
@@ -199,6 +199,8 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 - `deadline`: its deadline passed first.
 - `cannot_fire`: what it names can never happen. This wakes the ant at once.
 - `answered`: the person waited on wrote on the thread. That message is the ant's next prompt, with no wake.
+- `supplied`: the named person or a board lead explicitly supplied the missing input. The wake names the supplier and
+  carries the input as data.
 
 | Kind | `on` | Default deadline | Fires |
 |---|---|---|---|
@@ -206,7 +208,8 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 | `pull_request` | a GitHub (`…/pull/N`) or Forgejo (`…/pulls/N`) URL; none for the task's own | 3 d | as what blocks it changes, and as it merges or closes; at its first check when the pull request is ready to merge or blocked by something the ant acts on that no wake of the attempt told yet; through the saved trail `pr-blocked` ([ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md)) every 5 min (30 min once unchanged ten times) |
 | `ci_run` | a CI run's URL: GitHub Actions (`https://github.com/OWNER/REPO/actions/runs/ID`) or Forgejo Actions (`https://HOST/OWNER/REPO/actions/runs/N`) with the shipped trail | 2 h | as the run ends, with its conclusion, through the saved trail `ci-run` ([below](#ci-runs-through-the-trail-ci-run)) every 5 min (30 min once found running ten times); `cannot_fire` for a reference the trail cannot read, or with no `ci-run` saved |
 | `command` | a command's name, part of its command line, to wait on those of the turn's background commands it names (all with no `on`, and on Windows, which tells no command lines, when none matches); set by the daemon at a turn's end, each command with its pid | `prompt_timeout`, else 24 h, at most a day | as the commands exit, with their exit status where the harness reports it (`claude`, `codex`); `cannot_fire` at once when none it names is seen running as the turn ends, the wake saying so rather than that they ended, and when their harness stops first |
-| `person` | an ant's or human's name | 1 d | `answered` as the person writes on the thread; `fired` as a task assigned to the person among the task's blockers or children closes |
+| `person` | an ant's or human's name | 1 d | `answered` only as that person replies on the attempt's thread; to wait for a child to close, use `task` instead |
+| `input` | the person expected to provide a file path or other missing input | 1 d (`person`'s) | `supplied` by the named person or a lead of the board, through the keeper; ordinary messages and notes do not satisfy it |
 | `time` | none | needs one | at its deadline |
 | `review` | the head commit under review, optional; `pull_request` names the pull request under review, linked as the task's result | 3 d (`task`'s) | once every review of the round is closed, or one asks for changes or is closed failed ([Reviews](#reviews-and-rulings)) |
 
@@ -226,6 +229,22 @@ a turn's end is linked so, and a `pull_request` wait with no `on` waits on it.
 A daemon that runs no trails, or a colony with no trail `pr-blocked` saved, fails every `pull_request` wait at once
 (`cannot_fire`, saying why); a check failing otherwise (`gh` signed out, the forge out of reach) is tried again later,
 until the deadline.
+
+### Supplying missing input
+
+Use `task_wait` with `{"kind": "input", "on": "alice"}` for a path or other text that a lead may relay. Use `person`
+for a personal answer, decision or approval instead. When a wait names a human, the daemon posts a **Reply on task**
+notice on the attempt's thread. Open it for context or, for a `person` wait, reply there as the named person.
+
+- **Named human:** `ants task supply-input sq-1rm 'assets/menu icon.svg'` or `/task supply-input` in chat. Under Work,
+  select the task on its board: `r` opens its thread, and `i` prepares **Supply input** with the displayed revision.
+- **Board lead or named ant:** call MCP `task` with `{"action": "supply_input", "task": "sq-1rm", "input":
+  "assets/menu icon.svg"}` from a trusted thread. No reply from the named person is needed when a lead supplies it.
+
+The keeper applies the action only to the same live attempt and still-armed wait. To act on a particular notice
+instead of the current wait, include its `--wait-revision` (MCP `wait_revision`), also shown by `task show`.
+`ants task history` records the supplier and the input, and the same attempt resumes once with that data on its
+original thread. Input is text of up to 2000 characters and stays in the task log; do not include secrets.
 
 ### CI runs through the trail ci-run
 
@@ -323,7 +342,7 @@ one running.
   and waits in the triage of its board's lead, due to no one, until the lead or a human accepts it (`ants task
   accept`, or the tool's `assign` with no assignee) or assigns it. Every prompt showing it marks its title, body and
   acceptance as data from outside trust. Its attempt's thread is untrusted for the task and team tools as a webhook's
-  thread is: a `task` `create` there makes a task of untrusted origin, for the lead's triage, and `assign`, `note`,
+  thread is: a `task` `create` there makes a task of untrusted origin, for the lead's triage, and `assign`, `note`, `supply_input`,
   `manage_team`'s changes and a `task_wait`, `task_done` or `task_release` naming another task are refused, naming
   the task; the attempt still declares where its own task stands with `task_wait`, `task_done` and `task_release`,
   even when the task cannot be read, while whether the thread holds such an attempt failing to be read counts it
@@ -334,7 +353,7 @@ one running.
 
 ## Where it shows
 
-- **CLI:** `ants task` creates, updates, shows, lists, assigns, defers, closes, reopens and accepts tasks, says which
+- **CLI:** `ants task` creates, updates, shows, lists, assigns, defers, closes, reopens, accepts and supplies input to tasks, says which
   are ready and why one is not, and prints a task's history; `ants board` creates, sets, pauses and resumes boards,
   lists them, and shows who on the team holds what, what waits on whom and for how long, the triage, the ready tasks no
   one holds, the stalled tasks and the idle members, `-f`/`--follow` reading it again every 5 s
@@ -350,7 +369,7 @@ one running.
   and `[trail optional]` when its live attempt is exempt by the colony or its ant (`--json`: `trail`: `no_trail`,
   `skipped` or `optional`); `ants task list` marks nothing, its columns kept. `ants colony` shows the colony's
   setting and `ants colony set --trails` changes it, as `/colony` does in `ants chat`.
-- **MCP tools** of an ant: `task` (`list`, `show`, `why`, `create`, `assign`, `note`; `create` takes `no_trail`),
+- **MCP tools** of an ant: `task` (`list`, `show`, `why`, `create`, `assign`, `note`, `supply_input`; `create` takes `no_trail`),
   `task_wait`, `task_done` (a review's `verdict`, the attempt's `no_trail`) and `task_release` (allowlist rule
   `other:task*`). A daemon on a bus without the task queue serves none of them and adds
   no work note.

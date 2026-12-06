@@ -54,6 +54,8 @@ pub enum NoticeKind {
     /// A task of a board was assigned to the human and is ready: the human's step, which no ant's queue takes
     /// ([`NoticeKind::is_task`]).
     TaskAssigned,
+    /// An attempt is waiting for a reply or input from the human, on this thread.
+    TaskWaiting,
     /// A task stalled past its clock and no lead acted on it: it climbed the team forest to the board's owner.
     TaskStalled,
     /// A board the human owns has fewer ready tasks than idle members.
@@ -83,6 +85,7 @@ impl NoticeKind {
             Self::Unanswered => "unanswered",
             Self::Asked => "asked",
             Self::TaskAssigned => "task_assigned",
+            Self::TaskWaiting => "task_waiting",
             Self::TaskStalled => "task_stalled",
             Self::BoardEmpty => "board_empty",
         }
@@ -94,10 +97,10 @@ impl NoticeKind {
         self.holds_thread() || self == Self::McpSignIn || self.is_task()
     }
 
-    /// Whether it tells a human of the task board: a task assigned to the human, a stall that climbed to the board's
-    /// owner, or a board running empty. It holds no thread: the ants go on.
+    /// Whether it tells a human of the task board: a task assigned to or waiting for the human, a stall that climbed
+    /// to the board's owner, or a board running empty. It holds no thread: the ants go on.
     pub fn is_task(self) -> bool {
-        matches!(self, Self::TaskAssigned | Self::TaskStalled | Self::BoardEmpty)
+        matches!(self, Self::TaskAssigned | Self::TaskWaiting | Self::TaskStalled | Self::BoardEmpty)
     }
 
     /// Whether the ant answers nothing on the thread until a human acts ([`NoticeKind::needs_action`]): what the

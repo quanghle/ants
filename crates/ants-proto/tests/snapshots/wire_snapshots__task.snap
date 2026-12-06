@@ -88,14 +88,17 @@ expression: value
   "attempts": 2,
   "misses": 1,
   "wait": {
-    "kind": "pull_request",
-    "on": "udp/solid-squid#7",
+    "kind": "input",
+    "on": "alice",
     "deadline": "2025-01-01T12:50:00Z",
     "fence": 12,
     "set_at": "2025-01-01T12:05:00Z",
+    "revision": 32,
     "fired": {
-      "outcome": "deadline",
-      "at": "2025-01-01T12:50:00Z"
+      "outcome": "supplied",
+      "at": "2025-01-01T12:06:00Z",
+      "supplier": "lead",
+      "output": "assets/icon.svg"
     }
   },
   "origin": "019a7d2c-0000-7000-8000-000000000002",
