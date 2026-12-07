@@ -18,8 +18,8 @@
 //!   ([`pull_request`]).
 //!
 //! A firing is asked of the keeper as the ant under the attempt's fence, while the wait is still the task's
-//! (`Attempts::ask_of_wait`), which the dispatcher then
-//! wakes on the attempt's thread. A firing the keeper did not take is asked again after [`RETRY`].
+//! (`Attempts::ask_of_wait`). The dispatcher wakes the attempt, except that a command deadline uses the same wake
+//! path as a command exit. A firing the keeper did not take is asked again after [`RETRY`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -95,9 +95,8 @@ struct Watched {
 impl Watched {
     fn of(due: &TaskDue) -> Option<Self> {
         let wait = due.wait.clone()?;
-        let checked = due.reason == DueReason::Parked && wait.kind != WaitKind::Command;
         let fence = due.fence?;
-        checked.then(|| Self { task: due.task.clone(), fence, wait })
+        (due.reason == DueReason::Parked).then(|| Self { task: due.task.clone(), fence, wait })
     }
 }
 
@@ -295,8 +294,15 @@ impl Checker<'_> {
             let same = w.kind == spec.kind && w.on == spec.on && w.deadline == spec.deadline;
             w.is_armed() && w.fence == held.fence && same
         });
+        if !armed {
+            return;
+        }
+        if spec.kind == WaitKind::Command {
+            super::command_deadline(attempts, &held).await;
+            return;
+        }
         let name = change.name();
-        if armed && attempts.ask_of_wait(&held, change).await.is_some() {
+        if attempts.ask_of_wait(&held, change).await.is_some() {
             tracing::info!(task = %wait.task, kind = wait.wait.kind.as_str(), change = name, "a wait fired");
         }
     }

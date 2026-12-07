@@ -1,6 +1,7 @@
 //! Tests of the checker of the waits an ant declares, over a server with the task board and dev-b's daemon: a wait on a
-//! time fires at its deadline and one on a task still open fires `deadline`; a wait on a task fires as the task closes,
-//! heard from the log, and one on no such task, or on the waiting task itself, can no longer fire; a message of the
+//! time fires at its deadline, and a wait on a task still open or a command with no watcher fires `deadline`; a wait
+//! on a task fires as the task closes, heard from the log, and one on no such task, or on the waiting task itself, can
+//! no longer fire; a message of the
 //! person waited on fires the strict wait as answered but a child task closing does not, and ordinary messages do
 //! not supply input (the waits checked by a trail are tested in [`super::pull_request`] and [`super::ci_run`]);
 //! a wait replaced while armed fires no more, even when its firing races the replacement.
@@ -114,6 +115,26 @@ async fn a_wait_on_a_time_fires_at_its_deadline_and_one_on_an_open_task_fires_de
     let (waiting, fence, _) = fx.started("Wait on it", "m1").await;
     park(&fx, &waiting, fence, wait(WaitKind::Task, Some(open.as_str()), TimeDelta::seconds(1))).await;
     assert_eq!(checked(&fx, &waiting, &none).await, Some(WaitOutcome::Deadline));
+}
+
+#[tokio::test]
+async fn an_unwatched_command_wait_wakes_the_attempt_once_at_its_deadline() {
+    let Some(fx) = Fixture::start().await else { return };
+    let (task, fence, thread) = fx.started("Run the checks", "m1").await;
+    let spec = wait(WaitKind::Command, Some("scripts/check.sh"), TimeDelta::seconds(1));
+    let (_, token) = applied(fx.ask(&task, fence, TaskChange::WaitSet { wait: spec }).await);
+
+    let history = checked_with(&fx, &task, &BTreeMap::new(), Remote::default(), |_| !fx.sent().is_empty())
+        .await
+        .expect("the deadline wakes the attempt even without a harness watcher");
+    assert_eq!(fired(&history), Some(WaitOutcome::Deadline));
+    assert_eq!(history.task.live_attempt().unwrap().fence, fence);
+
+    crate::tasks::waits::background_ended(&fx.attempts(), &thread, token, crate::pool::BackgroundEnd::Ended).await;
+    let sent = fx.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].thread_id, thread);
+    assert!(sent[0].text.contains("deadline") && sent[0].text.contains("scripts/check.sh"), "{sent:?}");
 }
 
 #[tokio::test]

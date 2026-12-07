@@ -149,7 +149,7 @@ A turn on a thread holding a live attempt ends by declaring where the task stand
   requester's lead, anything else to the board's pool, unless `to` names someone the ant may choose.
 
 Each acts on the task whose attempt works on the calling thread, or on another the ant holds when `task` names it.
-A turn ending otherwise is decided by the daemon:
+A `command` wait must be set on the attempt's thread. A turn ending otherwise is decided by the daemon:
 
 - **Background commands still running** (a build, a test run started in the background): the daemon parks the task on
   them itself, a wait of kind `command`, and wakes the ant once they end. Declaring that wait with `task_wait` is
@@ -238,6 +238,10 @@ still waits in the ant's queue.
 
 An ant woken on a parked task by something else (a message, a reminder) may call `task_wait` again: the new wait
 replaces the armed one, which fires no more. A refused `task_wait` leaves the armed one in place.
+
+Set a `command` wait on the task's attempt thread, where the daemon can watch that session's background commands.
+The deadline still wakes the attempt if no command end was reported. Use a `time` wait to check work running on
+another thread.
 
 **A pull request as the task's result.** With `result: true` (or no `on`, waiting on the task's latest linked pull
 request), the pull request is linked to the task as its result; once merged, the daemon closes the task `done` with

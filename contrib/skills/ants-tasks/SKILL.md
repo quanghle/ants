@@ -96,7 +96,7 @@ on this thread says how the wait ended, and the turn it starts ends with a decla
 | A personal answer, decision or approval | send the question on the task thread and wait with `{"kind": "person", "on": "alice"}`: only Alice's answer on this thread is the next prompt |
 | A file path or other missing input a lead may relay | name the missing input on the task thread and wait with `{"kind": "input", "on": "alice"}`: the named person or a board lead must explicitly supply it |
 | Reviews | `{"kind": "review", "on": "<head commit>", "pull_request": "<its URL>"}` (below) |
-| A background command (a build, a test run) | start it in the background, then `{"kind": "command", "on": "scripts/check.sh"}` and end the turn: wakes as it ends, with its exit status where the harness reports it, or saying it was killed when its harness stopped; `on` is a part of its command line, and a wake saying the command is not seen running means reading its output, not that it ended |
+| A background command (a build, a test run) | on the attempt's thread, start the command in the background, then `{"kind": "command", "on": "scripts/check.sh"}` and end the turn. Use a `time` wait for work running on another thread. `on` is part of the command line. The wake reports an exit status where available, or says the command was killed if the harness stopped. If the command was not seen running or the deadline passed first, check the output before retrying |
 | A time | `{"kind": "time", "deadline": "2h"}` |
 
 `deadline` (`90m`, `3d` or RFC 3339) bounds every wait, by default 3 days for a task, a pull request or reviews, 2 hours

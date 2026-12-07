@@ -16,9 +16,9 @@
 //! killed those commands, which fails the wait rather than reading as nothing running (`Left::Killed`). The
 //! dispatcher leaves the fired waits of this kind to this module ([`is_watched_here`]).
 //!
-//! The waits the ant declares with `task_wait` other than on commands are watched by one loop for all of them
-//! ([`checker::Checker`]), each until its deadline, past which it fires
-//! `deadline` (a wait on a time fires then). A person answering on the attempt's thread fires its wait `answered` as
+//! One loop ([`checker::Checker`]) checks every armed wait's deadline, including command waits the pool did not see.
+//! Past the deadline a wait fires `deadline` (a wait on a time fires then). A command deadline wakes the ant through
+//! this module, like a command exit. A person answering on the attempt's thread fires its wait `answered` as
 //! the answer prompts the ant (`prompted`), no wake following. A wait on missing input fires only when supplied
 //! explicitly through the keeper or at its deadline. Every other firing is woken by the dispatcher on the
 //! attempt's thread, a wait that can no longer fire at once; a wait's wake replaces the wake of the wait before it under
@@ -330,20 +330,30 @@ async fn end_wait(
     if armed_on_commands(&held) != Some(token) {
         return;
     }
-    if attempts.ask_of_wait(&held, TaskChange::WaitFired { outcome, output: None }).await.is_some() {
-        wake(attempts, &held, token, &text(&held)).await;
-    }
+    finish_command_wait(attempts, &held, token, outcome, text).await;
 }
 
 /// The daemon running the harness of `held`'s wait on background commands is gone: fail the wait and wake the ant.
 pub(super) async fn harness_gone(attempts: &Attempts<'_>, held: &Held) {
     let Some(token) = armed_on_commands(held) else { return };
-    if attempts
-        .ask_of_wait(held, TaskChange::WaitFired { outcome: WaitOutcome::CannotFire, output: None })
-        .await
-        .is_some()
-    {
-        wake(attempts, held, token, &stopped_text(held)).await;
+    finish_command_wait(attempts, held, token, WaitOutcome::CannotFire, stopped_text).await;
+}
+
+/// The deadline passed before a wait on background commands reported an end.
+pub(super) async fn command_deadline(attempts: &Attempts<'_>, held: &Held) {
+    let Some(token) = armed_on_commands(held) else { return };
+    finish_command_wait(attempts, held, token, WaitOutcome::Deadline, deadline_text).await;
+}
+
+async fn finish_command_wait(
+    attempts: &Attempts<'_>,
+    held: &Held,
+    token: u64,
+    outcome: WaitOutcome,
+    text: fn(&Held) -> String,
+) {
+    if attempts.ask_of_wait(held, TaskChange::WaitFired { outcome, output: None }).await.is_some() {
+        wake(attempts, held, token, &text(held)).await;
     }
 }
 
@@ -463,6 +473,15 @@ fn stopped_text(held: &Held) -> String {
          them: {}. The wait failed, and their end will not be known; run them again if still needed. The attempt goes \
          on.\n\n{TURN_END_RULE}",
         task.id,
+        waited_on(held)
+    )
+}
+
+fn deadline_text(held: &Held) -> String {
+    format!(
+        "[ants] Task {}'s wait on background commands reached its deadline: {}. No exit status was reported. \
+         Check the command's output before retrying. The attempt goes on.\n\n{TURN_END_RULE}",
+        held.task().id,
         waited_on(held)
     )
 }

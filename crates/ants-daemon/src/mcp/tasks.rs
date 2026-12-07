@@ -718,6 +718,14 @@ impl Hub {
         self.may_write_thread(thread).await?;
         let held = self.in_hand(thread, args.task.as_deref()).await?;
         self.may_declare(thread, &held).await?;
+        if kind == WaitKind::Command && held.thread.as_ref() != Some(thread) {
+            let there =
+                held.thread.as_ref().map_or_else(|| "the attempt's thread".to_owned(), |id| format!("thread {id}"));
+            return Err(format!(
+                "a command wait can only watch background commands on {there}; run the command and set the wait \
+                 there, or wait on time to check work running elsewhere"
+            ));
+        }
         self.record_branch(&held).await;
         let shown = waited(&wait);
         let before = held.wait.as_ref().filter(|_| held.reason == DueReason::Parked);
@@ -1161,7 +1169,7 @@ impl Tools {
         the task's result (`result`, or the task's own named by no `on`) closes the task as done once merged, unless \
         its acceptance asks for work after the merge. One of the three ways a turn holding a task ends; the task frees its slot \
         meanwhile. A task waiting already waits on this instead, and its wait before fires no more. `task` names another \
-        task this ant holds instead.")]
+        task this ant holds instead, but a `command` wait must be set on the attempt's thread.")]
     async fn task_wait(
         &self,
         Parameters(args): Parameters<TaskWait>,

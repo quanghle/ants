@@ -170,6 +170,39 @@ async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
 }
 
 #[tokio::test]
+async fn a_command_wait_requires_the_attempt_thread_and_leaves_an_existing_wait_unchanged() {
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, stores) = serving(&home("tasks-command-thread"), "dev-a", &server).await;
+    let current = from_human();
+    let original = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+
+    let args = serde_json::json!({"action": "create", "board": "sq", "title": "Run checks", "assignee": "me"});
+    let (ok, text) = call(&client, "task", args).await;
+    assert!(ok, "{text}");
+    let task: TaskId = text["Created task ".len()..text.find(',').unwrap()].parse().unwrap();
+    start_attempt(&asker, "dev-a", &task, &original.thread_id).await;
+
+    let (ok, text) =
+        call(&client, "task_wait", serde_json::json!({"kind": "time", "deadline": "1h", "task": task})).await;
+    assert!(ok, "{text}");
+    let before = stores.last(&task).await.unwrap().unwrap().wait;
+    let command = serde_json::json!({"kind": "command", "on": "scripts/check.sh", "task": task});
+    let (ok, text) = call(&client, "task_wait", command.clone()).await;
+    assert!(!ok && text.contains(original.thread_id.as_str()), "{text}");
+    assert_eq!(stores.last(&task).await.unwrap().unwrap().wait, before);
+
+    let _original_turn = mcp.begin(&original);
+    let (url, token) = http_server(&mcp, &original.thread_id);
+    let client = http_client(&url, &token).await;
+    let (ok, text) = call(&client, "task_wait", command).await;
+    assert!(ok, "{text}");
+    assert_eq!(stores.last(&task).await.unwrap().unwrap().wait.unwrap().kind, WaitKind::Command);
+}
+
+#[tokio::test]
 async fn wait_notices_open_the_task_thread_and_a_lead_can_supply_input_from_another_thread() {
     let Some(server) = NatsServer::start() else { return };
     let (nats, js) = bus_with_board(&server).await;
