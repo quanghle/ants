@@ -616,7 +616,7 @@ Credentials a registration granted (a device registered with `ants login`, whose
 
 ## Credentials across upgrades
 
-Each user JWT carries `ants-perms:<n>` (current: `2`), and live daemons, webhooks, schedules and `ants channel serve` publish their running `ants` and `perms` versions. Normal CLI, daemon and browser connections require the current permissions version. Use `ants doctor` to diagnose incompatible files, and explicitly run `ants renew` for eligible older credentials or reissue them with `ants auth`. Leaf uplinks whose members' rights changed also need `ants leaf outbox`. A newer permissions version requires the corresponding Ants release. Credentials expiring within 7 days still log a renewal warning.
+Each user JWT carries `ants-perms:<n>` (current: `1`), and live daemons, webhooks, schedules and `ants channel serve` publish their running `ants` and `perms` versions. Normal CLI, daemon and browser connections require the current permissions version. Use `ants doctor` to diagnose incompatible files, and explicitly run `ants renew` for eligible older credentials or reissue them with `ants auth`. Leaf uplinks whose members' rights changed also need `ants leaf outbox`. A newer permissions version requires the corresponding Ants release. Credentials expiring within 7 days still log a renewal warning.
 
 ## Private keys in the OS credential store
 
