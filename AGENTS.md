@@ -26,6 +26,7 @@ keep TODO lists in markdown.
 
 ## Code
 
+- Before v1.0, backward compatibility is not required except for the documented [hooks contract](docs/hooks.md).
 - Rust 2024, one workspace: `ants-proto` (wire contract, no I/O), `ants-sense` (built-in identity, memory and work
   provider, no daemon dependency), `ants-trail` (trails: Monty runs, the one-shot `ants subprocess` worker and its
   runner, no NATS), `ants-process` (the start of a child process in the blocking pool and the wait for it that the
