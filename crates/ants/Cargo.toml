@@ -14,7 +14,7 @@ ants-client.workspace = true
 ants-sense.workspace = true
 ants-trail.workspace = true
 ants-daemon.workspace = true
-clap = { version = "4.6.7", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 anyhow.workspace = true
 chrono = { workspace = true, features = ["clock", "std"] }
 async-nats = { workspace = true, features = ["ring", "jetstream", "nkeys", "websockets", "nuid"] }
@@ -34,12 +34,12 @@ serde_json.workspace = true
 toml.workspace = true
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 tokio = { workspace = true, features = ["rt", "macros", "signal", "time", "net", "io-util", "sync", "process"] }
-clap_complete = { version = "4.6.11", features = ["unstable-dynamic"] }
+clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 scrypt = { version = "0.12.0", default-features = false }
 crypto_secretbox.workspace = true
 unicode-width = "0.2.3"
-ratatui-image = { version = "11.1.0", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [features]

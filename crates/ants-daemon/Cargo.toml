@@ -23,7 +23,7 @@ data-encoding.workspace = true
 futures.workspace = true
 # Copilot CLI's server protocol (crate::harness::native::copilot), without features: no bundled CLI, TLS or HTTP. Pinned
 # exactly, the SDK and the CLI agreeing on a protocol version; SDK_VERSION in copilot.rs names it.
-copilot-sdk = { version = "=2.0.0", default-features = false }
+copilot-sdk = { version = "=2.0.8", default-features = false }
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
@@ -35,7 +35,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "process", "io-util", "io-std", "net", "sync", "time", "signal", "fs"] }
 toml.workspace = true
-toml_edit = { version = "0.25.19", default-features = false, features = ["parse", "display"] }
+toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
 tower-service = "0.3.3"
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }

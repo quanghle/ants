@@ -39,6 +39,7 @@ pub(crate) fn tls_connector() -> Result<TlsConnector> {
 
 /// A TLS client trusting `roots`, speaking HTTP/1.1.
 pub(crate) fn client_config(roots: rustls::RootCertStore) -> Result<TlsConnector> {
+    #[expect(deprecated, reason = "keep the explicit ring provider without adding a second TLS backend")]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?

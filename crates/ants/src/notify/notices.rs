@@ -737,7 +737,7 @@ pub(super) fn digest_notice(
 ) -> Notice {
     let zone = human.quiet.as_ref().map_or(TimeZone::UTC, |quiet| quiet.zone.clone());
     let since = jiff::Timestamp::from_second(held.since.timestamp())
-        .map_or_default(|at| at.to_zoned(zone).strftime("%Y-%m-%d %H:%M %Z").to_string());
+        .map_or_default(|at| at.to_zoned_datetime(zone).strftime("%Y-%m-%d %H:%M %Z").to_string());
     let counts: Vec<String> = held.counts.iter().map(|(kind, n)| counted(kind, *n)).collect();
     let mut text = format!(
         "{} held back by quiet hours or a snooze since {since}; nothing was marked read: ants inbox shows the \

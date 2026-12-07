@@ -2,9 +2,10 @@
 //! resumes under their own limits, the caps on output, notes, calls and steps, and bad requests.
 
 use ants_proto::{CallAnswer, MAX_STEP_LABEL, RunLimit, TrailFunction};
+use data_encoding::BASE64;
 use serde_json::{Value, json};
 
-use super::{CALL_BYTES, MAX_ERROR, MAX_NOTE, MAX_RESULT, NOTE_BYTES, serve};
+use super::{CALL_BYTES, MAX_ERROR, MAX_NOTE, MAX_RESULT, NOTE_BYTES, serve, snapshot};
 use crate::protocol::{Call, Event, Limits, Request, Response};
 
 const META: &str = "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\n";
@@ -357,17 +358,23 @@ fn bad_requests_are_refused_and_foreign_snapshots_unrestorable() {
     };
     let own: Value = serde_json::from_str(snapshot.get()).unwrap();
     assert!(matches!(resume(own.clone()), Response::Suspended { .. }), "the worker's own snapshot is restored");
-    let mut other = own;
-    let suspended = other.as_object_mut().and_then(|o| o.values_mut().next()).and_then(Value::as_object_mut).unwrap();
-    let field = suspended.keys().next().unwrap().clone();
-    suspended.remove(&field);
-    let ended = serde_json::to_value(monty::RunProgress::Complete(monty_types::MontyObject::none())).unwrap();
-    // A snapshot of no Monty session, one of another Monty version's form, lacking a field of this one's, and the form
-    // of a session ended rather than suspended.
+    let mut bytes = BASE64.decode(own.as_str().unwrap().as_bytes()).unwrap();
+    assert!(matches!(
+        monty::Dump::load(&bytes).unwrap().state,
+        monty::Session::Running(progress) if matches!(*progress, monty::RunProgress::ResolveFutures(_))
+    ));
+    let mut newer = bytes.clone();
+    let version = b"MONTY\0".len();
+    newer[version..version + size_of::<u16>()].copy_from_slice(&u16::MAX.to_le_bytes());
+    bytes.pop();
+    let ended = monty::RunProgress::Complete(monty_types::MontyObject::none());
+    let ended = snapshot::dump(&ended, Limits::MAX_DUMP_BYTES).unwrap();
     for (foreign, why) in [
-        (json!({"nope": 1}), "unreadable snapshot"),
-        (other, "unreadable snapshot"),
-        (ended, "the snapshot is not a suspended session"),
+        (json!({"ResolveFutures": {}}), "unreadable snapshot"),
+        (json!("not base64"), "unreadable snapshot"),
+        (json!(BASE64.encode(&newer)), "unreadable snapshot"),
+        (json!(BASE64.encode(&bytes)), "unreadable snapshot"),
+        (serde_json::from_str(ended.get()).unwrap(), "the snapshot is not a suspended session"),
     ] {
         let response = resume(foreign.clone());
         assert!(

@@ -46,10 +46,11 @@ async fn bootstrap_credentials_only_ask_the_signer_to_register_and_hear_its_answ
     let _sub = client.subscribe(subject::login(&alice)).await.unwrap();
     let v = next_violation(&client, &mut errors).await;
     assert!(v.contains(&format!("Subscription to \"{}\"", subject::login(&alice))), "{v}");
-    let big = vec![b'x'; usize::try_from(ants_proto::BOOTSTRAP_MAX_PAYLOAD).unwrap() + 1];
-    client.publish(subject::login(&alice), big.into()).await.unwrap();
-    let v = next_violation(&client, &mut errors).await;
-    assert!(v.to_lowercase().contains("payload"), "{v}");
+    let limit = usize::try_from(ants_proto::BOOTSTRAP_MAX_PAYLOAD).unwrap();
+    assert_eq!(client.max_payload(), limit);
+    let big = vec![b'x'; limit + 1];
+    let refused = client.publish(subject::login(&alice), big.into()).await.unwrap_err();
+    assert_eq!(refused.kind(), async_nats::PublishErrorKind::MaxPayloadExceeded);
 }
 
 #[tokio::test]

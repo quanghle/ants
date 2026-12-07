@@ -666,7 +666,7 @@ async fn a_signed_out_or_mismatched_copilot_cli_fails_to_start() {
     assert_eq!(signed_out.sign_in.as_deref(), Some("copilot login"));
 
     let Readiness::Failed { detail } = handshake(&launch).await.readiness else { panic!("a CLI of another protocol") };
-    assert!(detail.contains("Copilot CLI 1.0.200 speaks SDK protocol 5, copilot-sdk 2.0.0"), "{detail}");
+    assert!(detail.contains("Copilot CLI 1.0.200 speaks SDK protocol 5, copilot-sdk 2.0.8"), "{detail}");
 }
 
 #[tokio::test]

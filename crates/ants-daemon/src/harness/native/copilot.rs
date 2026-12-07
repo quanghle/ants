@@ -50,7 +50,7 @@ mod permissions;
 mod turn;
 
 /// The release of copilot-sdk linked, as pinned in ants-daemon's Cargo.toml: the CLI must speak its protocol.
-const SDK_VERSION: &str = "2.0.0";
+const SDK_VERSION: &str = "2.0.8";
 
 /// The CLI's own arguments, before the definition's: its JSON-RPC server on stdio, neither updating itself nor sending
 /// its client telemetry.

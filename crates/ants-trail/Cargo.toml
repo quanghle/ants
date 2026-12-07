@@ -11,15 +11,17 @@ description = "trails, Python scripts that orchestrate ants, run by Monty in one
 [dependencies]
 ants-process.workspace = true
 ants-proto.workspace = true
-monty = "1.5.0"
+data-encoding.workspace = true
+minicbor-serde = { version = "0.7.2", features = ["alloc"] }
+monty = "=1.7.0"
 # The worker's memory limit: the `ants` binary's global allocator counts live bytes for Monty and caps a worker.
-monty-alloc = { version = "1.5.0", features = ["exit-code"] }
-monty-types = "1.5.0"
+monty-alloc = { version = "=1.7.0", features = ["exit-code"] }
+monty-types = "=1.7.0"
 num-bigint = { version = "0.4", default-features = false }
 # Monty's own parser, at Monty's version: reads a trail's meta without running it.
-ruff_python_ast = "0.0.14"
-ruff_python_parser = "0.0.14"
-ruff_text_size = "0.0.14"
+ruff_python_ast = "0.0.21"
+ruff_python_parser = "0.0.21"
+ruff_text_size = "0.0.21"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true

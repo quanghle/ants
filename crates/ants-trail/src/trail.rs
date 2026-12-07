@@ -451,12 +451,10 @@ pass
             ("if args:\n    LIMIT = 1", 4),
             ("for i in range(2):\n    pass", 4),
             ("log('hi')", 4),
-            ("class C:\n    x = await agent('a')", 4),
             ("async def go(state, x=await agent('a')):\n    pass", 4),
             ("async def go(state, *, x=await agent('a')):\n    pass", 4),
             ("@deco(await agent('a'))\nasync def go(state):\n    pass", 4),
             ("@deco(await agent('a'))\nclass C:\n    pass", 4),
-            ("class C:\n    def go(self, x=await agent('a')):\n        pass", 4),
         ] {
             let script = WAYPOINTS.replacen("import json\n", &format!("import json\n{statement}\n"), 1);
             let error = refused(&script);
@@ -470,6 +468,8 @@ pass
             "def go(x) -> await agent('a'):\n    pass",
             "class C(await agent('a')):\n    pass",
             "class C(metaclass=await agent('a')):\n    pass",
+            "class C:\n    x = await agent('a')",
+            "class C:\n    def go(self, x=await agent('a')):\n        pass",
             "class C:\n    if True:\n        def go(self, x=await agent('a')):\n            pass",
         ] {
             let script = WAYPOINTS.replacen("import json\n", &format!("import json\n{statement}\n"), 1);

@@ -1,7 +1,6 @@
 //! The `ants subprocess` worker: serves one [`Request`] from stdin with one [`Response`] on stdout, then exits.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::time::Instant;
 
@@ -17,6 +16,8 @@ use serde_json::value::RawValue;
 use crate::protocol::{Call, Event, Limits, Request, Response};
 use crate::trail;
 use crate::value::{from_monty, to_monty};
+
+mod snapshot;
 
 /// The worker thread's stack: Monty recurses on the native stack, up to [`Limits::MAX_RECURSION`] Python frames.
 const STACK_BYTES: usize = 16 * 1024 * 1024;
@@ -196,12 +197,9 @@ fn resume(
 ) -> Response {
     let (seed, steps) = made;
     let mut session = Session::new(limits, seed, steps, watcher);
-    let limited = with_limits(snapshot, &resource_limits(&limits));
-    let snapshot = limited.as_deref().unwrap_or(snapshot);
-    let mut waiting = match serde_json::from_str(snapshot.get()) {
-        Ok(RunProgress::ResolveFutures(waiting)) => waiting,
-        Ok(_) => return Response::Unrestorable { error: "the snapshot is not a suspended session".to_owned() },
-        Err(e) => return Response::Unrestorable { error: format!("unreadable snapshot: {e}") },
+    let mut waiting = match snapshot::restore(snapshot, &resource_limits(&limits)) {
+        Ok(waiting) => waiting,
+        Err(error) => return Response::Unrestorable { error },
     };
     for (call, answer) in answers {
         // A call of a coroutine that ended, as a gather sibling of a step that raised, waits no more.
@@ -237,23 +235,6 @@ fn resource_limits(limits: &Limits) -> ResourceLimits {
     }
 }
 
-/// `snapshot`, a dumped [`RunProgress::ResolveFutures`], with its tracker's limits replaced by `limits`; any other
-/// snapshot as it is, for Monty to refuse.
-///
-/// Monty restores a suspended session's tracker as dumped and lends no mutable one while the session waits, so a
-/// resume's limits go into the dump itself; every other part of it stays as written.
-fn with_limits(snapshot: &RawValue, limits: &ResourceLimits) -> Option<Box<RawValue>> {
-    fn replace(object: &RawValue, path: &[&str], value: Box<RawValue>) -> Option<Box<RawValue>> {
-        let Some((key, rest)) = path.split_first() else { return Some(value) };
-        let mut fields: BTreeMap<String, Box<RawValue>> = serde_json::from_str(object.get()).ok()?;
-        let field = fields.get_mut(*key)?;
-        *field = replace(field, rest, value)?;
-        serde_json::value::to_raw_value(&fields).ok()
-    }
-    let limits = serde_json::value::to_raw_value(limits).ok()?;
-    replace(snapshot, &["ResolveFutures", "heap", "tracker", "limits"], limits)
-}
-
 /// The clock, the timezone and the random seed are fixed by the request, so the same request makes the same calls.
 fn policy(clock: i64, seed: u64) -> OsPolicy {
     OsPolicy {
@@ -280,28 +261,11 @@ impl Outcome {
             Self::Failed(error) => Response::Failed { error, calls, events, limit },
             Self::Waiting(waiting) => {
                 let pending = waiting.pending_call_ids().to_vec();
-                let snapshot = match serde_json::to_string(&RunProgress::ResolveFutures(*waiting)) {
-                    Ok(snapshot) => snapshot,
-                    Err(e) => {
-                        let error = format!("cannot dump the session: {e}");
-                        return Response::Failed { error, calls, events, limit: None };
-                    }
-                };
-                let most = limits.dump_bytes;
-                if snapshot.len() > most {
-                    let size = snapshot.len();
-                    return Response::Failed {
-                        error: format!("the dumped session of {size} bytes passes the limit of {most} bytes"),
-                        calls,
-                        events,
-                        limit: Some(RunLimit::Session),
-                    };
-                }
-                match RawValue::from_string(snapshot) {
+                match snapshot::dump(&RunProgress::ResolveFutures(*waiting), limits.dump_bytes) {
                     Ok(snapshot) => Response::Suspended { snapshot, calls, pending, events },
                     Err(e) => {
-                        let error = format!("cannot dump the session: {e}");
-                        Response::Failed { error, calls, events, limit: None }
+                        let limit = matches!(e, snapshot::DumpError::TooLarge { .. }).then_some(RunLimit::Session);
+                        Response::Failed { error: e.to_string(), calls, events, limit }
                     }
                 }
             }

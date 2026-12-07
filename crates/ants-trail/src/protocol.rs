@@ -144,7 +144,7 @@ pub enum Request {
 pub enum Response {
     /// Every live coroutine waits on a step.
     Suspended {
-        /// The session, MontyRun's serde form (`RunProgress::ResolveFutures`) as JSON.
+        /// The session, a versioned Monty dump encoded as a base64 string in JSON.
         snapshot: Box<RawValue>,
         /// The calls made during this request, in call order.
         calls: Vec<Call>,
@@ -173,8 +173,7 @@ pub enum Response {
     },
     /// The request could not be served: unreadable, or under limits the worker does not take.
     Refused { error: String },
-    /// The snapshot of a resume is not a suspended session this build of Monty restores, as one another Monty
-    /// version dumped: the session can be rebuilt only by replaying the run's journal.
+    /// The snapshot of a resume is not a suspended session this build restores.
     Unrestorable { error: String },
 }
 

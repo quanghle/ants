@@ -2,8 +2,8 @@
 //! `ants subprocess` workers. No NATS: the daemon drives a [`Run`], performs the calls it hands out and stores its
 //! [`Session`] and journal.
 //!
-//! A run's session lives between steps as a snapshot, Monty's serde form as JSON. Each start or resume spawns a
-//! fresh worker ([`Worker`]) with an empty environment, under the run's compute limit; the worker restores the
+//! A run's session lives between steps as a versioned Monty dump encoded in base64. Each start or resume spawns
+//! a fresh worker ([`Worker`]) with an empty environment, under the run's compute limit; the worker restores the
 //! snapshot, runs the script until every live coroutine waits on a step, dumps it again and exits.
 
 mod protocol;

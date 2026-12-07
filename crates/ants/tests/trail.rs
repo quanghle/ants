@@ -419,10 +419,9 @@ async fn the_clock_is_the_runs_and_the_environment_empty() {
 
 #[tokio::test]
 async fn a_worker_past_its_allocator_s_cap_is_told_out_of_memory() {
-    // Under Monty's memory limit, the string escaped six times over as the session is dumped passes the cap the worker
-    // sets its allocator, the limit and 4 MiB.
+    // The compiler's allocations are outside the VM's memory checks but still subject to the allocator cap.
     let limits = Limits { memory_bytes: 2 << 20, ..Limits::default() };
-    let script = "big = \"\\x01\" * 1500000\nawait agent(\"x\")\n";
+    let script = "x = 0\n".repeat(36_000);
     let request = ants_trail::Request::Start {
         script: format!("{META}{script}"),
         entry: None,
@@ -435,7 +434,7 @@ async fn a_worker_past_its_allocator_s_cap_is_told_out_of_memory() {
     let response = worker().call(&request, std::time::Duration::from_secs(30)).await;
     assert_eq!(response.unwrap_err(), ants_trail::WorkerError::OutOfMemory, "the worker's exit status tells it");
 
-    let mut run = run(script, json!(null), limits);
+    let mut run = run(&script, json!(null), limits);
     run.start(&worker()).await.unwrap();
     assert_eq!(failed_on(&run), ("the trail ran out of memory (2097152 bytes)", Some(RunLimit::Memory)));
 }

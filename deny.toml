@@ -9,16 +9,12 @@ all-features = true
 version = 2
 yanked = "deny"
 ignore = [
-    # chrono is unmaintained, no fix or replacement release. rmcp (3.10) and schemars need it unconditionally, so
-    # moving ants' own crates to jiff or time would not drop it; tracked by ants-no9u1 until rmcp moves.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; required by rmcp and schemars, no alternative yet" },
-    # atomic-polyfill is unmaintained, no fix release: monty needs postcard 1, which needs heapless 0.7, which needs
-    # it; on ants' targets it only re-exports core's atomics. Tracked by ants-90j73.
-    { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill unmaintained; required by monty through postcard 1" },
+    # chrono is unmaintained, no fix release. Moving the workspace's own uses to jiff is tracked by ants-no9u1.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migrating workspace uses is tracked by ants-no9u1" },
     # curve25519-dalek 4.1.3 has a scalar multiplication bug in its AVX-512 backend, which 4.0.0 to 4.1.3 select only
     # when built with a nightly compiler; rust-toolchain.toml pins a stable one, so no build of ants uses it. The fix
-    # is 5.1.0, which nkeys 0.4.5 does not take (through ed25519-dalek 2 and crypto_box 0.9). Tracked by ants-7hmp4
-    # until nkeys moves.
+    # is 5.1.0, but async-nats still takes nkeys 0.4 and nkeys 0.6 still uses crypto_box 0.9 for XKeys.
+    # Tracked by ants-7hmp4.
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4 uses AVX-512 only on nightly; toolchain pinned stable" },
 ]
 
@@ -37,6 +33,8 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.9
+# Monty includes Python-derived code under the permissive Python License 2.0.1.
+exceptions = [{ crate = "monty", allow = ["Python-2.0.1"] }]
 
 [licenses.private]
 # The workspace crates are not published.
