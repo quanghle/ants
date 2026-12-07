@@ -58,6 +58,11 @@ expression: value
       "kind": "external",
       "system": "bd",
       "id": "solid-squid-zrno.93"
+    },
+    {
+      "kind": "reference",
+      "label": "Design draft",
+      "url": "https://example.com/design"
     }
   ],
   "attempt": {

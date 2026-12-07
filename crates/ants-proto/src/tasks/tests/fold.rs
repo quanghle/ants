@@ -23,6 +23,49 @@ fn fenced(mut event: TaskEvent, fence: u64) -> TaskEvent {
 }
 
 #[test]
+fn named_references_are_unique_by_exact_url_and_removal_leaves_other_links() {
+    let url = "https://example.com/design?version=1#notes";
+    let add = |label, url: &str| {
+        event("sq-a", "dev-a", 2, TaskChange::Linked { link: Link::Reference { label, url: url.into() } })
+    };
+    let pr = Link::PullRequest { url: url.into(), number: None };
+    let open = Task::apply(None, &created("sq-a", "dev-a", None)).unwrap();
+    let open = Task::apply(Some(&open), &event("sq-a", "dev-a", 2, TaskChange::Linked { link: pr.clone() })).unwrap();
+    let linked = Task::apply(Some(&open), &add("Design draft".into(), url)).unwrap();
+    assert!(matches!(
+        &linked.links[1],
+        Link::Reference { label, url: kept } if label == "Design draft" && kept == url
+    ));
+    assert!(Task::apply(Some(&linked), &add("Same target".into(), url)).is_err());
+    let another = "https://example.com/design?version=2#notes";
+    let both = Task::apply(Some(&linked), &add("Design draft".into(), another)).unwrap();
+    let remove = event("sq-a", "dev-a", 3, TaskChange::ReferenceRemoved { url: url.into() });
+    let removed = Task::apply(Some(&both), &remove).unwrap();
+    assert_eq!(removed.links, [pr, Link::Reference { label: "Design draft".into(), url: another.into() }]);
+    assert!(Task::apply(Some(&removed), &remove).is_err());
+}
+
+#[test]
+fn only_named_absolute_https_references_without_credentials_are_kept() {
+    let open = Task::apply(None, &created("sq-a", "dev-a", None)).unwrap();
+    for (label, url) in [
+        ("", "https://example.com"),
+        ("two\nlines", "https://example.com"),
+        ("Design", "http://example.com/design"),
+        ("Design", "javascript:void(0)"),
+        ("Design", "/docs/design"),
+        ("Design", "https:///docs/design"),
+        ("Design", "https://user:pass@example.com"),
+        ("Design", "https://example.com:invalid-port"),
+        ("Design", "https://example.com/with spaces"),
+    ] {
+        let link = Link::Reference { label: label.into(), url: url.into() };
+        let change = event("sq-a", "dev-a", 2, TaskChange::Linked { link });
+        assert!(matches!(Task::apply(Some(&open), &change), Err(TaskRefusal::Invalid { .. })), "{label:?}, {url}");
+    }
+}
+
+#[test]
 fn an_attempt_waits_wakes_and_closes_the_task_its_fence_the_sequence_of_its_start() {
     let wait = WaitSpec { kind: WaitKind::PullRequest, on: Some("https://x/pulls/7".to_owned()), deadline: at(50) };
     let events = [

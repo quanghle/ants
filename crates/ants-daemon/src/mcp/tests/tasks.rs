@@ -1,4 +1,5 @@
-//! The task tools against a keeper of the daemon's own on a throwaway bus: `task` creates, lists and shows tasks,
+//! The task tools against a keeper of the daemon's own on a throwaway bus: `task` creates, lists and shows tasks and
+//! adds and removes labeled references,
 //! `task_wait` parks the task in hand on the session's thread and `task_done` closes it once its wait fired and a
 //! trail run is linked to its attempt, a thread holding no task has nothing to declare, a review's `task_done` done
 //! carries its verdict and waits for a trail or a reason for none, a pull request wait links the pull request named as
@@ -73,6 +74,41 @@ async fn start_attempt(asker: &Asker, ant: &str, task: &TaskId, thread: &ThreadI
 
 async fn entry(stores: &Stores, holder: &str, task: &TaskId) -> Option<TaskDue> {
     stores.due(&user(holder)).await.unwrap().into_iter().find(|d| d.task == *task)
+}
+
+#[tokio::test]
+async fn an_ant_adds_and_removes_references_on_its_task_before_any_attempt() {
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, stores) = serving(&home("tasks-references"), "dev-b", &server).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let create = |ant| {
+        let draft = TaskDraft { assignee: Some(Assignee::Ant { ant: user(ant) }), ..TaskDraft::new("Parse dates", 2) };
+        TaskRequest::new(
+            &Requester::Human(ants_test_support::human()),
+            TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft },
+        )
+    };
+    let (mine, _) = applied(asker.ask(&create("dev-b")).await.unwrap());
+    let (other, _) = applied(asker.ask(&create("dev-a")).await.unwrap());
+    let target = "https://example.com/design";
+    let add = |task: &TaskId| serde_json::json!({"action": "add_reference", "task": task, "label": "Design draft", "url": target});
+    let (ok, text) = call(&client, "task", add(&other)).await;
+    assert!(!ok && text.contains("neither assigned to it nor its own"), "{text}");
+    let (ok, text) = call(&client, "task", add(&mine)).await;
+    assert!(ok, "{text}");
+    let show = serde_json::json!({"action": "show", "task": mine});
+    let (ok, text) = call(&client, "task", show.clone()).await;
+    assert!(ok && text.contains(&format!("\nreference: Design draft: {target}\n")), "{text}");
+    let remove = serde_json::json!({"action": "remove_reference", "task": mine, "url": target});
+    let (ok, text) = call(&client, "task", remove).await;
+    assert!(ok, "{text}");
+    let (ok, text) = call(&client, "task", show).await;
+    assert!(ok && !text.contains("\nreference:") && text.contains("dev-b reference_removed:"), "{text}");
+    let task = stores.last(&mine).await.unwrap().unwrap();
+    assert!(task.attempt.is_none() && task.links.is_empty());
 }
 
 #[tokio::test]
@@ -625,6 +661,8 @@ async fn an_attempt_at_a_task_of_untrusted_origin_creates_only_into_triage_and_c
     for args in [
         serde_json::json!({"action": "note", "task": task.as_str(), "note": "x"}),
         serde_json::json!({"action": "note", "task": trusted.as_str(), "note": "x"}),
+        serde_json::json!({"action": "add_reference", "task": task, "label": "x", "url": "https://example.com"}),
+        serde_json::json!({"action": "remove_reference", "task": trusted, "url": "https://example.com"}),
         serde_json::json!({"action": "assign", "task": trusted.as_str(), "assignee": "dev-b"}),
     ] {
         let (ok, text) = call(&client, "task", args).await;

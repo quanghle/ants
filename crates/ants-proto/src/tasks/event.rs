@@ -9,7 +9,8 @@ use super::{
     Acceptance, Assignee, Attempt, AttemptEnd, AttemptTrails, Branch, Dependency, Ending, Link, MAX_MISSES,
     MAX_TASK_ACCEPTANCE, MAX_TASK_BODY, MAX_TASK_REASON, MAX_TASK_THREADS, MAX_TRAIL_RUNS, NoTrail, ReviewOf,
     ReviewVerdict, Task, TaskId, TaskKind, TaskRefusal, TaskState, TaskThread, Wait, WaitFiring, WaitKind, WaitOutcome,
-    WaitSpec, check_area, check_field, check_no_trail, check_priority, check_reason, check_text, check_title,
+    WaitSpec, check_area, check_field, check_no_trail, check_priority, check_reason, check_reference_url, check_text,
+    check_title,
 };
 #[cfg(doc)]
 use crate::TASKS_BUCKET;
@@ -287,6 +288,10 @@ pub enum TaskChange {
     Unlinked {
         link: Link,
     },
+    /// Remove the named reference by exact URL, without removing any other kind of link.
+    ReferenceRemoved {
+        url: String,
+    },
     /// A note on the task, kept in its log only.
     Noted {
         note: String,
@@ -346,6 +351,7 @@ impl TaskChange {
             Self::Reopened { .. } => "reopened",
             Self::Linked { .. } => "linked",
             Self::Unlinked { .. } => "unlinked",
+            Self::ReferenceRemoved { .. } => "reference_removed",
             Self::Noted { .. } => "noted",
             Self::Accepted => "accepted",
             Self::ReviewAsked { .. } => "review_asked",
@@ -640,10 +646,21 @@ impl Task {
                     return Err(invalid("the task has no such link".to_owned()));
                 }
             }
+            TaskChange::ReferenceRemoved { url } => self.remove_reference(url)?,
             TaskChange::Noted { note } => check_reason(note).map_err(invalid)?,
             TaskChange::ReviewAsked { head, pull_request, round } => {
                 self.ask_review(head.as_ref(), pull_request.as_ref(), *round)?;
             }
+        }
+        Ok(())
+    }
+
+    fn remove_reference(&mut self, url: &str) -> Result<(), TaskRefusal> {
+        check_reference_url(url).map_err(|why| TaskRefusal::Invalid { why })?;
+        let before = self.links.len();
+        self.links.retain(|link| link.reference_url() != Some(url));
+        if self.links.len() == before {
+            return Err(TaskRefusal::Invalid { why: "the task has no reference with that URL".to_owned() });
         }
         Ok(())
     }

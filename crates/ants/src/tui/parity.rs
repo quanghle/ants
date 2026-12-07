@@ -91,6 +91,8 @@ const CLI: &[(&str, Chat)] = &[
     ("team show", Shown("a team's view, which a team of the nav opens: its header and members tree")),
     ("task create", Press(View::Board, Key::Char('c'), "create")),
     ("task update", Slash("task")),
+    ("task add-reference", Slash("task")),
+    ("task remove-reference", Slash("task")),
     ("task show", Press(View::Board, Key::Enter, "show")),
     ("task list", Slash("task")),
     ("task ready", Slash("task")),

@@ -14,6 +14,7 @@
 //! [`TASK_QUEUE_BUCKET`] ([`TaskDue`]), keyed by holder then task, which a daemon follows.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -419,9 +420,21 @@ pub enum Link {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
     },
+    /// A named HTTPS reference, unique on its task by the exact URL.
+    Reference {
+        label: String,
+        url: String,
+    },
 }
 
 impl Link {
+    fn reference_url(&self) -> Option<&str> {
+        match self {
+            Self::Reference { url, .. } => Some(url),
+            _ => None,
+        }
+    }
+
     fn check(&self) -> Result<(), String> {
         match self {
             Self::Branch { name } => check_field("branch name", name),
@@ -430,6 +443,10 @@ impl Link {
                 check_field("external system", system)?;
                 check_field("external id", id)?;
                 url.as_deref().map_or(Ok(()), |url| check_field("external url", url))
+            }
+            Self::Reference { label, url } => {
+                check_field("reference label", label)?;
+                check_reference_url(url)
             }
         }
     }
@@ -888,7 +905,15 @@ impl Task {
         if self.links.len() > MAX_TASK_LINKS {
             return Err(invalid(format!("{} links; at most {MAX_TASK_LINKS}", self.links.len())));
         }
-        self.links.iter().try_for_each(Link::check).map_err(invalid)?;
+        let mut references = BTreeSet::new();
+        for link in &self.links {
+            link.check().map_err(invalid)?;
+            if let Some(url) = link.reference_url()
+                && !references.insert(url)
+            {
+                return Err(invalid("the task has that reference URL already".to_owned()));
+            }
+        }
         if self.threads.len() > MAX_TASK_THREADS {
             return Err(invalid(format!("{} threads; at most {MAX_TASK_THREADS}", self.threads.len())));
         }
@@ -1052,6 +1077,23 @@ fn check_field(what: &str, text: &str) -> Result<(), String> {
     let len = text.chars().count();
     if text.trim().is_empty() || len > MAX_TASK_FIELD || !text.chars().all(shown_in_line) {
         return Err(format!("a {what} is one line of 1-{MAX_TASK_FIELD} characters"));
+    }
+    Ok(())
+}
+
+fn check_reference_url(url: &str) -> Result<(), String> {
+    check_field("reference URL", url)?;
+    let authority = url
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+        .unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('@')
+        || url.chars().any(|c| c.is_whitespace() || c == '\\')
+        || !url::Url::parse(url).is_ok_and(|parsed| parsed.has_host())
+    {
+        return Err("a reference URL must be an absolute HTTPS URL without credentials".to_owned());
     }
     Ok(())
 }

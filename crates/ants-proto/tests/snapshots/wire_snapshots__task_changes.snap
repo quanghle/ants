@@ -171,6 +171,10 @@ expression: value
     }
   },
   {
+    "op": "reference_removed",
+    "url": "https://example.com/design"
+  },
+  {
     "op": "noted",
     "note": "found the cause"
   },

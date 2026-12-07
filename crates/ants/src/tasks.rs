@@ -340,7 +340,11 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> 
         field("attempts", format!("{} ({} missed)", task.attempts, task.misses));
     }
     for link in &task.links {
-        field("link", link_text(link));
+        if let ants_proto::Link::Reference { label, url } = link {
+            field("reference", format!("{label}: {url}"));
+        } else {
+            field("link", link_text(link));
+        }
     }
     field("created", format!("{} by {}", task.created_at.to_rfc3339(), task.created_by));
     let body =
@@ -394,6 +398,7 @@ fn link_text(link: &ants_proto::Link) -> String {
         ants_proto::Link::External { system, id, url } => {
             format!("{system} {id}{}", url.as_ref().map_or_default(|u| format!(" {u}")))
         }
+        ants_proto::Link::Reference { label, url } => format!("reference {label}: {url}"),
     }
 }
 
@@ -444,6 +449,7 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         },
         TaskChange::Linked { link } => format!("linked {}", link_text(link)),
         TaskChange::Unlinked { link } => format!("unlinked {}", link_text(link)),
+        TaskChange::ReferenceRemoved { url } => format!("removed reference {url}"),
         TaskChange::Noted { note } => format!("note: {}", crate::text::one_line(note, REASON_WIDTH)),
         TaskChange::Edited { no_trail: Some(true), .. } => "edited: no_trail set".to_owned(),
         TaskChange::Edited { no_trail: Some(false), .. } => "edited: no_trail cleared".to_owned(),

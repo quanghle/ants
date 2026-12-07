@@ -235,6 +235,17 @@ fn task_and_board_run_as_the_cli_reads_their_words_and_a_follow_is_refused() {
     let create = "/task create Fix --board sq --no-trail";
     let want = Some(Action::Run(Job::Task(cli("task create Fix --board sq --no-trail")), create.to_owned()));
     assert_eq!(submitted(&mut m, create), want);
+    let url = "https://example.com/design";
+    let add = format!("/task add-reference sq-a 'Design draft' {url}");
+    let command = TaskCommand::AddReference {
+        id: "sq-a".parse().unwrap(),
+        label: "Design draft".to_owned(),
+        url: url.to_owned(),
+    };
+    assert_eq!(submitted(&mut m, &add), Some(Action::Run(Job::Task(command), add)));
+    let remove = format!("/task remove-reference sq-a {url}");
+    let command = cli(&format!("task remove-reference sq-a {url}"));
+    assert_eq!(submitted(&mut m, &remove), Some(Action::Run(Job::Task(command), remove)));
 
     assert_eq!(submitted(&mut m, "/colony"), Some(Action::Run(Job::Colony(None), "/colony".to_owned())));
     let set = "/colony set --trails optional";

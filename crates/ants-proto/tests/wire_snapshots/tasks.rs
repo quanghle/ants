@@ -72,6 +72,7 @@ fn a_task_as_folded_from_its_log() {
             Link::Branch { name: "nav/tab-bar".to_owned() },
             Link::PullRequest { url: "https://dev.quangle.net/udp/solid-squid/pulls/7".to_owned(), number: Some(7) },
             Link::External { system: "bd".to_owned(), id: "solid-squid-zrno.93".to_owned(), url: None },
+            Link::Reference { label: "Design draft".to_owned(), url: "https://example.com/design".to_owned() },
         ],
         attempt: Some(Attempt {
             fence: 12,
@@ -198,6 +199,7 @@ fn task_events_and_every_change() {
         TaskChange::Reopened { reason: Some("it regressed".to_owned()) },
         TaskChange::Linked { link: Link::Branch { name: "nav/tab-bar".to_owned() } },
         TaskChange::Unlinked { link: Link::Branch { name: "nav/old".to_owned() } },
+        TaskChange::ReferenceRemoved { url: "https://example.com/design".to_owned() },
         TaskChange::Noted { note: "found the cause".to_owned() },
         TaskChange::Accepted,
         TaskChange::ReviewAsked {

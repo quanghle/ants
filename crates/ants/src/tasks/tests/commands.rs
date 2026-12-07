@@ -4,7 +4,7 @@
 //! ant's credentials reading but changing nothing, a board paused and resumed by a human with an ant's start refused
 //! meanwhile, a task an ant creates from an untrusted thread waiting in triage until the lead accepts it, and a task's
 //! trail flag set by `create --no-trail`, changed by `update` and shown. The named human supplies input with the
-//! observed wait revision, and the task's history records the real supplier.
+//! observed wait revision, and the task's history records the real supplier and changes to its labeled references.
 
 use std::time::Duration;
 
@@ -183,19 +183,40 @@ async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
     let absent = run_board(&nats, "show xx").await.unwrap_err();
     assert!(absent.starts_with("no board xx: `ants board list`"), "{absent}");
 
-    // An ant's credentials read the tasks and the boards, and change none.
     let ant = server.creds_as(&p("dev-a"), Role::Ant);
     let as_ant = Nats::new(&server.url, Some(&ant), None, None).unwrap();
-    assert!(run_task(&as_ant, "ready").await.unwrap().contains(&docs));
-    assert!(run_board(&as_ant, "show sq").await.unwrap().starts_with("board sq: Solid squid"));
-    let refused = run_task(&as_ant, &format!("close {ship} --reason mine")).await.unwrap_err();
-    assert!(refused.starts_with("changing tasks with `ants task` needs a human's credentials"), "{refused}");
-    assert!(refused.contains("MCP tools `task`, `task_wait`, `task_done` and `task_release`"), "{refused}");
-    let refused = run_board(&as_ant, "set sq --title Mine").await.unwrap_err();
-    assert!(refused.starts_with("writing a board needs a human's credentials"), "{refused}");
-
+    ant_credentials_read_but_do_not_write(&as_ant, &docs, &ship).await;
+    references_with_human_credentials(&nats, &ship).await;
     supply_input_with_human_credentials(&nats, &as_ant).await;
     signer.abort();
+}
+
+async fn ant_credentials_read_but_do_not_write(as_ant: &Nats<'_>, docs: &str, ship: &str) {
+    assert!(run_task(as_ant, "ready").await.unwrap().contains(docs));
+    assert!(run_board(as_ant, "show sq").await.unwrap().starts_with("board sq: Solid squid"));
+    let refused = run_task(as_ant, &format!("close {ship} --reason mine")).await.unwrap_err();
+    assert!(refused.starts_with("changing tasks with `ants task` needs a human's credentials"), "{refused}");
+    assert!(refused.contains("MCP tools `task`, `task_wait`, `task_done` and `task_release`"), "{refused}");
+    let refused = run_board(as_ant, "set sq --title Mine").await.unwrap_err();
+    assert!(refused.starts_with("writing a board needs a human's credentials"), "{refused}");
+}
+
+async fn references_with_human_credentials(nats: &Nats<'_>, id: &str) {
+    let url = "https://docs.example.com/design#workflow";
+    run_task(nats, &format!("add-reference {id} 'Design draft' {url}")).await.unwrap();
+    let shown = run_task(nats, &format!("show {id}")).await.unwrap();
+    assert!(shown.contains(&format!("  reference: Design draft: {url}")), "{shown}");
+    let json: serde_json::Value =
+        serde_json::from_str(&run_task(nats, &format!("show {id} --json")).await.unwrap()).unwrap();
+    assert_eq!(json["task"]["links"], serde_json::json!([{"kind": "reference", "label": "Design draft", "url": url}]));
+    assert!(json["task"]["attempt"].is_null());
+
+    run_task(nats, &format!("remove-reference {id} {url}")).await.unwrap();
+    let shown = run_task(nats, &format!("show {id}")).await.unwrap();
+    assert!(!shown.contains(url), "{shown}");
+    let history = run_task(nats, &format!("history {id}")).await.unwrap();
+    assert!(history.contains(&format!("alice: linked reference Design draft: {url}")), "{history}");
+    assert!(history.contains(&format!("alice: removed reference {url}")), "{history}");
 }
 
 async fn supply_input_with_human_credentials(nats: &Nats<'_>, as_ant: &Nats<'_>) {

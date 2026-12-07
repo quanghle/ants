@@ -16,6 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+url.workspace = true
 uuid = { workspace = true, features = ["v4", "v7", "serde"] }
 
 # A browser's clock and randomness (ants-client builds for wasm32-unknown-unknown): chrono's and uuid's come from

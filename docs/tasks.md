@@ -15,7 +15,7 @@ an ant works its tasks, and how a lead triages, is the skill
 [contrib/skills/ants-tasks/SKILL.md](../contrib/skills/ants-tasks/SKILL.md), which stands in a project's
 `AGENTS.md` for tracker, lease and pull request watching rules.
 
-- [The model](#the-model) · [States](#states) · [Who may change what](#who-may-change-what) ·
+- [The model](#the-model) · [States](#states) · [Who may change what](#who-may-change-what) · [References](#references) ·
   [Starting tasks](#starting-tasks) · [The turn-end rule](#the-turn-end-rule) · [Attempts](#attempts) ·
   [Waits](#waits) · [Reviews and rulings](#reviews-and-rulings) · [Clocks, stalls and the lead's
   digest](#clocks-stalls-and-the-leads-digest) · [Tasks for a person](#tasks-for-a-person) · [Guards](#guards) ·
@@ -29,8 +29,9 @@ an ant works its tasks, and how a lead triages, is the skill
 - **Task:** an id under the board's prefix (`sq-1rm`), with up to three levels of dotted children (`sq-1rm.2`), a
   title, a body, an acceptance (what must hold for it to be done), a kind (`task`, `bug`, `review`, `decision`,
   `epic`), a priority from 0 (most urgent) to 4, an area (the kind of work, matched against ants' capabilities), an
-  assignee, dependencies and links (a branch, a pull request, an issue elsewhere). Its `no_trail` flag, set at its
-  creation (`ants task create --no-trail`) and changed by an update (`ants task update ID --no-trail` or `--trail`),
+  assignee, dependencies and links (a branch, a pull request, an issue elsewhere, or a labeled reference). Its
+  `no_trail` flag, set at creation (`ants task create --no-trail`) and changed by an update
+  (`ants task update ID --no-trail` or `--trail`),
   exempts its attempts from using a trail, as the colony's setting and the ant's own `trails` key may
   ([Attempts](#attempts)).
 - **Dependencies:** `blocks` and `parent_child` (a dotted parent counts as one) gate readiness; `discovered_from` and
@@ -78,6 +79,24 @@ the ants of a team), `wait_fired` (due again to the attempt's ant), `running` or
 
 Refusals come back as sentences saying what to do (`not_allowed` naming the rule, `cycle` naming the path,
 `board_paused`, `stale` for a change under an attempt that ended).
+
+## References
+
+Keep a design doc, specification or other resource on a task by its label and HTTPS URL, independently of the task
+body and any attempt. The usual task write rights apply. Add and remove references from the CLI or with the same
+commands under `/task` in `ants chat`:
+
+```sh
+ants task add-reference sq-1rm 'Design draft' 'https://docs.example.com/design'
+ants task remove-reference sq-1rm 'https://docs.example.com/design'
+```
+
+In the ant's `task` tool, use `add_reference` with `task`, `label` and `url`, and `remove_reference` with `task` and
+`url`. The task detail (`ants task show`, the board's `Enter` in chat, or MCP `task show`) lists each current reference.
+`ants task history` records additions and removals with their actors. Removal matches the exact URL; adding the
+same URL twice is refused. Labels and URLs are single-line fields of up to 500 characters each, within the task's
+32-link limit. A reference does not change file access or lifetime, and Ants neither stores nor fetches the linked
+content. Use a URL reachable by its intended readers; do not put credentials in the task log.
 
 ## Starting tasks
 
@@ -369,7 +388,8 @@ one running.
   and `[trail optional]` when its live attempt is exempt by the colony or its ant (`--json`: `trail`: `no_trail`,
   `skipped` or `optional`); `ants task list` marks nothing, its columns kept. `ants colony` shows the colony's
   setting and `ants colony set --trails` changes it, as `/colony` does in `ants chat`.
-- **MCP tools** of an ant: `task` (`list`, `show`, `why`, `create`, `assign`, `note`, `supply_input`; `create` takes `no_trail`),
+- **MCP tools** of an ant: `task` (`list`, `show`, `why`, `create`, `assign`, `note`, `add_reference`,
+  `remove_reference`, `supply_input`; `create` takes `no_trail`),
   `task_wait`, `task_done` (a review's `verdict`, the attempt's `no_trail`) and `task_release` (allowlist rule
   `other:task*`). A daemon on a bus without the task queue serves none of them and adds
   no work note.

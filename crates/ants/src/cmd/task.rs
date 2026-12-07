@@ -6,8 +6,8 @@
 use ants_daemon::tasks::Stores;
 use ants_daemon::tasks::keeper::Asker;
 use ants_proto::{
-    BoardPrefix, DepKind, Dependency, Requester, Resolution, ReviewVerdict, TaskChange, TaskDraft, TaskId, TaskKind,
-    TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskState, TeamDirectory, UserId,
+    BoardPrefix, DepKind, Dependency, Link, Requester, Resolution, ReviewVerdict, TaskChange, TaskDraft, TaskId,
+    TaskKind, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskState, TeamDirectory, UserId,
 };
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
@@ -24,6 +24,22 @@ pub(crate) enum TaskCommand {
     /// Change a task's title, body, acceptance or kind, or whether its attempts need a trail; the attempts started
     /// after take a change of the trail flag.
     Update(Box<UpdateArgs>),
+    /// Add a labeled HTTPS reference to a task.
+    AddReference {
+        /// The task.
+        id: TaskId,
+        /// A short name for the reference.
+        label: String,
+        /// The absolute HTTPS URL.
+        url: String,
+    },
+    /// Remove a labeled reference from a task by its exact URL.
+    RemoveReference {
+        /// The task.
+        id: TaskId,
+        /// The URL as shown on the task.
+        url: String,
+    },
     /// Show a task: its fields, its trail flag, dependencies, children, attempt with its trail rule and trail runs or
     /// reason for none, wait and links, and why it is not ready.
     Show {
@@ -315,26 +331,19 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
             }
             return Ok(tasks::why_lines(&read.set, &task, now));
         }
-        TaskCommand::History { id, json } => {
-            let Some(history) = stores.task(&id).await? else {
-                bail!(tasks::refusal(&TaskRefusal::NoSuchTask { task: id }))
-            };
-            let mut lines = Vec::new();
-            for (seq, event) in &history.events {
-                lines.push(if json {
-                    serde_json::json!({ "seq": seq, "event": event }).to_string()
-                } else {
-                    tasks::event_line(*seq, event)
-                });
-            }
-            return Ok(lines);
-        }
+        TaskCommand::History { id, json } => return history(&stores, id, json).await,
         TaskCommand::SupplyInput { id, input, wait_revision } => {
             let asker = tasks::asker(nats, &client, &js).await?;
             return supply_input(&stores, &asker, &nats.me.id, id, wait_revision, input).await;
         }
         TaskCommand::Create(args) => create_op(nats, &js, &stores, *args).await?,
         TaskCommand::Update(args) => TaskOp::Change { task: args.id.clone(), change: args.change() },
+        TaskCommand::AddReference { id, label, url } => {
+            TaskOp::Change { task: id, change: TaskChange::Linked { link: Link::Reference { label, url } } }
+        }
+        TaskCommand::RemoveReference { id, url } => {
+            TaskOp::Change { task: id, change: TaskChange::ReferenceRemoved { url } }
+        }
         TaskCommand::Assign { id, who, no_assignee: _ } => {
             let to = match who {
                 Some(who) => Some(who.resolve(&directory(&stores).await?, &humans::load(&js, &nats.me).await)),
@@ -408,6 +417,21 @@ async fn show(stores: &Stores, id: &TaskId, json: bool, now: DateTime<Utc>) -> R
         return Ok(vec![shown.to_string()]);
     }
     Ok(tasks::show_lines(&read.set, &history.task, history.last, now))
+}
+
+async fn history(stores: &Stores, id: TaskId, json: bool) -> Result<Vec<String>> {
+    let Some(history) = stores.task(&id).await? else { bail!(tasks::refusal(&TaskRefusal::NoSuchTask { task: id })) };
+    Ok(history
+        .events
+        .iter()
+        .map(|(seq, event)| {
+            if json {
+                serde_json::json!({ "seq": seq, "event": event }).to_string()
+            } else {
+                tasks::event_line(*seq, event)
+            }
+        })
+        .collect())
 }
 
 /// The team directory of `stores`, empty when the bus keeps none.

@@ -40,6 +40,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 tracing = "0.1.44"
+url = "2.5.9"
 uuid = "1.29.3"
 windows-sys = "0.101.0"
 

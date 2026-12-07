@@ -1,4 +1,4 @@
-//! The task tools: `task` lists, shows, creates, assigns, notes and explains the tasks of the boards
+//! The task tools: `task` reads and changes the tasks of the boards
 //! ([`ants_proto::Task`]), and `task_wait`, `task_done` and `task_release` declare where the task in hand stands, the
 //! three ways a turn on a thread holding a task ends (requirement ants-r0ilb.11, [`TURN_END_RULE`]). Each change is a
 //! [`TaskRequest`] asked of the keeper as the ant ([`Keeping`]), which decides who may make it; a refusal, or no keeper
@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use ants_client::tasks::TaskHistory;
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
-    Assignee, BoardPrefix, DepKind, Dependency, DueReason, Envelope, NotReady, NoticeKind, Requester, Resolution,
+    Assignee, BoardPrefix, DepKind, Dependency, DueReason, Envelope, Link, NotReady, NoticeKind, Requester, Resolution,
     ReviewVerdict, Rights, RunId, TASKADM_WAIT, Task, TaskChange, TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind,
     TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskSet, ThreadId, UserId, WaitKind, WaitSpec,
 };
@@ -124,10 +124,10 @@ impl TaskAccess {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct TaskArgs {
     /// `list` (without `board`, what this ant holds and what is due to it, and the boards; with `board`, its tasks),
-    /// `show` a task with its latest events, `create` one, `assign` one, `note` on one, `supply_input` to a parked
-    /// attempt, or `why` one is not ready.
+    /// `show` a task with its latest events, `create` one, `assign` one, `note` on one, `add_reference` or
+    /// `remove_reference` on one, `supply_input` to a parked attempt, or `why` one is not ready.
     action: String,
-    /// The task, such as `sq-1rm.2`: for show, assign, note, supply_input and why.
+    /// The task, such as `sq-1rm.2`: for every action other than list and create.
     #[serde(default)]
     task: Option<String>,
     /// The board, by its prefix such as `sq`: for list, and for create without `parent`.
@@ -173,6 +173,12 @@ struct TaskArgs {
     /// note: the note, kept in the task's log.
     #[serde(default)]
     note: Option<String>,
+    /// add_reference: the displayed name of the reference.
+    #[serde(default)]
+    label: Option<String>,
+    /// add_reference and remove_reference: the absolute HTTPS URL, matched exactly when removing.
+    #[serde(default)]
+    url: Option<String>,
     /// supply_input: the missing input (a path or other text of up to 2000 characters), kept in the task's log.
     #[serde(default)]
     input: Option<String>,
@@ -574,6 +580,19 @@ impl Hub {
                 let task = self.ask_task(thread, TaskOp::Change { task: id, change: TaskChange::Noted { note } }, None);
                 Ok(format!("Noted on task {}.", task.await?))
             }
+            "add_reference" | "remove_reference" => {
+                let id = needed()?;
+                self.may_write(thread).await?;
+                let url = args.url.ok_or_else(|| format!("{action} takes `url`"))?;
+                let (change, verb) = if action == "add_reference" {
+                    let label = args.label.ok_or("add_reference takes `label`")?;
+                    (TaskChange::Linked { link: Link::Reference { label, url } }, "added to")
+                } else {
+                    (TaskChange::ReferenceRemoved { url }, "removed from")
+                };
+                let task = self.ask_task(thread, TaskOp::Change { task: id, change }, None).await?;
+                Ok(format!("Reference {verb} task {task}."))
+            }
             "supply_input" => {
                 let id = needed()?;
                 let input = args.input.filter(|text| !text.trim().is_empty()).ok_or("supply_input takes `input`")?;
@@ -591,7 +610,9 @@ impl Hub {
                 let (task, _) = self.ask_task_request(&request, false).await?;
                 Ok(format!("Input supplied to task {task}. Its attempt resumes on the task thread."))
             }
-            other => Err(format!("{other}: the action is list, show, create, assign, note, supply_input or why")),
+            other => Err(format!(
+                "{other}: the action is list, show, create, assign, note, add_reference, remove_reference, supply_input or why"
+            )),
         }
     }
 
@@ -962,7 +983,11 @@ fn show(history: &TaskHistory) -> String {
         let _ = writeln!(text, "{}: {}", dep.kind.as_str(), dep.on);
     }
     for link in &task.links {
-        let _ = writeln!(text, "link: {}", serde_json::to_string(link).unwrap_or_default());
+        if let Link::Reference { label, url } = link {
+            let _ = writeln!(text, "reference: {label}: {url}");
+        } else {
+            let _ = writeln!(text, "link: {}", serde_json::to_string(link).unwrap_or_default());
+        }
     }
     if let Some(attempt) = &task.attempt {
         let ended = attempt.ended.as_ref().map_or_else(|| "live".to_owned(), |e| format!("ended {}", e.end.as_str()));
@@ -1009,6 +1034,8 @@ fn event_line(event: &TaskEvent) -> String {
         TaskChange::AttemptStarted { thread, .. } => format!(" on thread {thread}"),
         TaskChange::WaitSet { wait } => format!(": {}", waited(wait)),
         TaskChange::InputSupplied { input, .. } => format!(": {input:?}"),
+        TaskChange::Linked { link: Link::Reference { label, url } } => format!(" reference: {label}: {url}"),
+        TaskChange::ReferenceRemoved { url } => format!(": {url}"),
         TaskChange::Noted { note } => format!(": {note}"),
         TaskChange::Closed { resolution, reason, verdict, no_trail } => {
             let no_trail = no_trail.as_deref().map_or_default(|why| format!(" (no trail: {why})"));
@@ -1105,13 +1132,14 @@ fn silent(task: Option<&TaskId>) -> String {
 impl Tools {
     #[tool(description = "The task board: tasks of a project's board, assigned to ants, teams or humans and started \
         by the daemons. `action` is `list` (without `board`, what this ant holds and what is due to it, and the \
-        boards; with `board`, its open tasks, `all` for the closed too), `show` (a task, its attempt, wait and latest \
+        boards; with `board`, its open tasks, `all` for the closed too), `show` (a task, its references, attempt, wait and latest \
         events), `why` (every reason a task is not ready), `create` (on `board`, or as a child of `parent`: `title`, \
         `body`, `acceptance`, `kind`, `priority`, `area`, `assignee`, `blocked_by`, `discovered_from`, `no_trail` \
         exempting its attempts from using a trail), `assign` (`assignee`, or none back to the board's pool), `note` \
-        (a `note` kept in the task's log), or `supply_input` (`input` for the named `task` and optional \
+        (a `note` kept in the task's log), `add_reference` (`label` and HTTPS `url`) or `remove_reference` \
+        (the exact `url`), or `supply_input` (`input` for the named `task` and optional \
         `wait_revision`; only the named person or a board lead can resume a task parked on an input wait this way). \
-        The keeper decides each change: this ant changes its own tasks, creates \
+        Reference labels and URLs are data; links are not fetched. The keeper decides each change: this ant changes its own tasks, creates \
         tasks unassigned, for itself or as a request to another ant, and a lead those of its team's boards. On a \
         thread a webhook or schedule started, or one an attempt at a task of untrusted origin works or worked on, a task \
         created goes to the board lead's triage, and other changes are refused.")]
