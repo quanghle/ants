@@ -40,8 +40,16 @@ pub(super) fn restore(snapshot: &RawValue, limits: &ResourceLimits) -> Result<Re
 
     let encoded = serde_json::from_str::<&str>(snapshot.get()).map_err(unreadable)?;
     let mut bytes = BASE64.decode(encoded.as_bytes()).map_err(unreadable)?;
-    let range = limits_range(&bytes);
-    let replaced = if let Some(range) = range {
+    let version = bytes
+        .strip_prefix(MAGIC)
+        .and_then(<[u8]>::first_chunk)
+        .map(|&version| u16::from_le_bytes(version))
+        .ok_or_else(|| unreadable("not a Monty dump"))?;
+    if version != monty::DUMP_VERSION {
+        return Err(unreadable(format_args!("Monty dump version {version} does not match {}", monty::DUMP_VERSION)));
+    }
+
+    let replaced = if let Some(range) = limits_range(&bytes) {
         minicbor_serde::from_slice::<ResourceLimits>(&bytes[range.clone()]).map_err(unreadable)?;
         let limits = minicbor_serde::to_vec(limits).map_err(unreadable)?;
         bytes.splice(range, limits);
@@ -62,10 +70,6 @@ pub(super) fn restore(snapshot: &RawValue, limits: &ResourceLimits) -> Result<Re
 /// Monty lends no mutable tracker while futures are pending. Find just the limits' CBOR value to replace it;
 /// the surrounding dump, including byte strings and version framing, is passed intact to Monty's loader.
 fn limits_range(bytes: &[u8]) -> Option<Range<usize>> {
-    let version = u16::from_le_bytes(bytes.strip_prefix(MAGIC)?.get(..size_of::<u16>())?.try_into().ok()?);
-    if !(monty::MIN_SUPPORTED_DUMP_VERSION..=monty::DUMP_VERSION).contains(&version) {
-        return None;
-    }
     let mut decoder = minicbor_serde::Deserializer::new(bytes).into_decoder();
     decoder.set_position(MAGIC.len() + size_of::<u16>());
     for key in ["state", "Running", "ResolveFutures", "heap", "tracker", "limits"] {

@@ -715,9 +715,8 @@ the longest wall time, so a finished run stays at least 30 days. The full layout
 - **Replay:** an absent snapshot is rebuilt from the current leg's pinned script, input, clock, seed and journal.
   The run fails on the first step that differs from the journal. A snapshot is Monty's versioned CBOR dump
   encoded as a base64 string in the JSON session record; the size cap applies to that JSON string.
-  An existing snapshot the worker cannot read is preserved and the run fails without replay. Snapshots from
-  Monty 1.5 and earlier used raw JSON and cannot resume after the upgrade. Finish suspended runs before upgrading,
-  migrate their records manually, or start new runs.
+  The worker restores only its current Monty dump version. An existing snapshot it cannot read, including
+  an older binary dump or a legacy JSON snapshot, is preserved and the run fails without replay.
 - **Stop:** `ants trail stop RUN` stops a run and its running child runs: no further step goes out and the replies of
   the steps waited on answer
   nothing. The conductor withdraws the steps sent to itself; the command lists those still in other ants' queues, each

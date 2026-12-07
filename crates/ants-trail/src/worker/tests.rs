@@ -363,16 +363,24 @@ fn bad_requests_are_refused_and_foreign_snapshots_unrestorable() {
         monty::Dump::load(&bytes).unwrap().state,
         monty::Session::Running(progress) if matches!(*progress, monty::RunProgress::ResolveFutures(_))
     ));
-    let mut newer = bytes.clone();
-    let version = b"MONTY\0".len();
-    newer[version..version + size_of::<u16>()].copy_from_slice(&u16::MAX.to_le_bytes());
+    let with_version = |version: u16| {
+        let mut bytes = bytes.clone();
+        let start = b"MONTY\0".len();
+        bytes[start..start + size_of::<u16>()].copy_from_slice(&version.to_le_bytes());
+        json!(BASE64.encode(&bytes))
+    };
+    for version in [monty::DUMP_VERSION - 1, monty::DUMP_VERSION + 1] {
+        let response = resume(with_version(version));
+        let expected =
+            format!("unreadable snapshot: Monty dump version {version} does not match {}", monty::DUMP_VERSION);
+        assert!(matches!(&response, Response::Unrestorable { error } if error == &expected), "{response:?}");
+    }
     bytes.pop();
     let ended = monty::RunProgress::Complete(monty_types::MontyObject::none());
     let ended = snapshot::dump(&ended, Limits::MAX_DUMP_BYTES).unwrap();
     for (foreign, why) in [
         (json!({"ResolveFutures": {}}), "unreadable snapshot"),
         (json!("not base64"), "unreadable snapshot"),
-        (json!(BASE64.encode(&newer)), "unreadable snapshot"),
         (json!(BASE64.encode(&bytes)), "unreadable snapshot"),
         (serde_json::from_str(ended.get()).unwrap(), "the snapshot is not a suspended session"),
     ] {
