@@ -39,7 +39,7 @@ ratatui = { version = "0.30.2", default-features = false, features = ["crossterm
 scrypt = { version = "0.12.0", default-features = false }
 crypto_secretbox.workspace = true
 unicode-width = "0.2.3"
-ratatui-image = { version = "11.1.0", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [features]
