@@ -9,17 +9,24 @@ async fn a_restart_stops_idle_harnesses_at_once_and_busy_ones_after_their_prompt
     pool.prompt(&t1, "a").await.unwrap();
     let busy = pool.prompt(&t2, "hold b");
     let restart = async {
-        settle().await;
+        ants_test_support::eventually_every(
+            Duration::from_millis(5),
+            Duration::from_secs(30),
+            "the held prompt to run",
+            async || log.locked().prompted == 2,
+        )
+        .await;
         assert_eq!(pool.restart(), Restarting { stopped: 1, working: vec![t2.clone()] });
         assert_eq!(pool.live(), 1, "the busy harness runs on");
-        let next = pool.prompt(&t2, "c");
-        let release = async {
-            settle().await;
-            assert_eq!(log.locked().starts, 2, "the next prompt waits for the busy harness to stop");
-            gate.add_permits(1);
-        };
-        let (reply, ()) = tokio::join!(next, release);
-        reply.unwrap()
+        let (began_tx, mut began) = oneshot::channel();
+        let mut next = pin!(pool.run(&t2, Prompt { began: Some(began_tx), ..Prompt::new("c") }));
+        assert!(futures::poll!(&mut next).is_pending());
+        assert!(
+            matches!(began.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "the next prompt waits for the busy harness to stop"
+        );
+        gate.add_permits(1);
+        next.await.unwrap().text
     };
     let (b, c) = tokio::join!(busy, restart);
     assert_eq!((b.unwrap().as_str(), c.as_str()), ("s2: hold b", "s2: c"));
