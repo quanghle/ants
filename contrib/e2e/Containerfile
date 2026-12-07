@@ -18,9 +18,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM nats:${NATS_VERSION}-alpine AS nats
 
 FROM node:24-bookworm-slim
-ARG CLAUDE_VERSION=2.1.334
+ARG CLAUDE_VERSION=2.1.337
 # The ACP adapter the built-in `claude` harness starts: what `ants setup` finds on a scratch node (group B).
-ARG CLAUDE_ACP_VERSION=0.114.0
+ARG CLAUDE_ACP_VERSION=0.115.0
 ENV DO_NOT_TRACK=1 DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 npm_config_audit=false npm_config_fund=false \
     HOME=/demo/home ANTS_JS_DOMAIN=hub

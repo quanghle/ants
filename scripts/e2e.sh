@@ -26,9 +26,9 @@ Usage: scripts/e2e.sh COMMAND [ARGS...]
 Environment:
   ANTS_E2E_CLAUDE_ENV     Env file holding CLAUDE_CODE_OAUTH_TOKEN (default: ~/.config/ants-e2e/claude.env)
   ANTS_E2E_STATE          Run logs (default: ~/.local/share/ants/e2e)
-  ANTS_E2E_CLAUDE_VERSION Claude Code npm version for build (default: 2.1.334)
+  ANTS_E2E_CLAUDE_VERSION Claude Code npm version for build (default: 2.1.337)
   ANTS_E2E_CLAUDE_ACP_VERSION
-                          claude-agent-acp npm version for build (default: 0.114.0)
+                          claude-agent-acp npm version for build (default: 0.115.0)
   ANTS_E2E_JOBS           Default of run's -j (default: 1)
   ANTS_E2E_IMAGE          Image that build tags and up creates missing nodes from (default: ants-e2e:local)
 
@@ -165,8 +165,8 @@ build() (
     cp -R "$root/contrib/e2e" "$root/contrib/launchd" "$root/contrib/systemd" "$context/contrib/"
     container build --cpus 4 --memory 8g --tag "$image" --file "$context/contrib/e2e/Containerfile" \
         --build-arg "RUST_VERSION=$rust_version" --build-arg "NATS_VERSION=$nats_version" \
-        --build-arg "CLAUDE_VERSION=${ANTS_E2E_CLAUDE_VERSION:-2.1.334}" \
-        --build-arg "CLAUDE_ACP_VERSION=${ANTS_E2E_CLAUDE_ACP_VERSION:-0.114.0}" "$context"
+        --build-arg "CLAUDE_VERSION=${ANTS_E2E_CLAUDE_VERSION:-2.1.337}" \
+        --build-arg "CLAUDE_ACP_VERSION=${ANTS_E2E_CLAUDE_ACP_VERSION:-0.115.0}" "$context"
 )
 
 # Creates a node's container, or starts it when stopped. ENV_FILE overrides the Claude env file (H1 uses it).
