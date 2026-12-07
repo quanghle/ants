@@ -84,7 +84,7 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use self::acts::Acts;
-use self::exec::Exec;
+use self::exec::{Exec, Finished};
 use self::model::{Action, Key, Level, Model};
 use self::reads::Reads;
 use self::search::Searches;
@@ -515,17 +515,23 @@ impl Chat {
                 self.model.read(read, Utc::now());
                 Vec::new()
             }
-            outcome = self.exec.next() => {
-                // A title set through the bar shows once read back.
-                self.watched.cards.refresh();
-                if outcome.result.as_ref().is_ok_and(|done| done.channel.is_some() || done.teams) {
-                    self.reads.read_directory();
+            finished = self.exec.next() => match finished {
+                Finished::Command(outcome) => {
+                    // A title set through the bar shows once read back.
+                    self.watched.cards.refresh();
+                    if outcome.result.as_ref().is_ok_and(|done| done.channel.is_some() || done.teams) {
+                        self.reads.read_directory();
+                    }
+                    if outcome.result.as_ref().is_ok_and(|done| done.boards) {
+                        self.reads.read_boards();
+                    }
+                    self.model.outcome(*outcome).into_iter().collect()
                 }
-                if outcome.result.as_ref().is_ok_and(|done| done.boards) {
-                    self.reads.read_boards();
+                Finished::Warnings { line, warnings } => {
+                    self.model.send_warnings(line, warnings, Utc::now());
+                    Vec::new()
                 }
-                self.model.outcome(outcome).into_iter().collect()
-            }
+            },
             event = self.watched.next() => self.model.view_event(event, Utc::now()),
         }
     }

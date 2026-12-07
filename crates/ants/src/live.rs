@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use ants_client::entry::{Entry, Kind};
 use ants_client::text::spelling;
-use ants_daemon::bus::relayed;
+use ants_daemon::bus::{self, relayed};
 use ants_daemon::stream::reading::{self, Reading};
 use ants_proto::{ApprovalRequest, ColonyEntry, STREAM, StatusEvent, ThreadId, ThreadMarks, UserId, Verdict, subject};
 use anyhow::{Context as _, Result};
@@ -79,6 +79,10 @@ pub fn state_with(me: &UserId, marks: Result<ThreadMarks>, since: Duration) -> R
 /// What the [`Feed`] read or heard.
 #[derive(Debug)]
 pub enum Event {
+    /// The hub's JetStream answered stream info, possibly reporting an error.
+    HubReached(Result<()>),
+    /// The hub's JetStream did not answer stream info.
+    HubUnanswered,
     /// Messages read from the stream since the last read, or why reading failed.
     Stored(Result<Vec<Entry>>),
     /// An ant's progress on a thread.
@@ -100,24 +104,42 @@ pub enum Event {
 /// What a timeline record holding an end with no reply has in its JSON.
 const NO_REPLY: &[u8] = br#""no_reply""#;
 
+type StreamInfo = LocalBoxFuture<'static, Result<u64, jetstream::context::GetStreamError>>;
 type Tail = LocalBoxFuture<'static, (Parser, Result<(Vec<Entry>, u64)>)>;
 
+async fn last_sequence(js: &jetstream::Context) -> Result<u64, jetstream::context::GetStreamError> {
+    Ok(js.get_stream(STREAM).await?.cached_info().state.last_sequence)
+}
+
+/// Read the live stream once, including stream info.
+pub(crate) async fn tail(
+    js: jetstream::Context,
+    parser: Parser,
+    after: Option<u64>,
+    since: Duration,
+    timelines: bool,
+) -> (Parser, Result<(Vec<Entry>, u64)>) {
+    match last_sequence(&js).await.context("opening the ANTS stream") {
+        Ok(last) => read_tail(js, parser, last, after, since, timelines).await,
+        Err(e) => (parser, Err(e)),
+    }
+}
+
 /// Read the messages stored after sequence `after`, or else those of the window `since`, with `parser`, which keeps
-/// the threads of the tool requests read for their decisions and opens sealed messages. Returns them and the sequence read up to. With
-/// `timelines`, the tool calls and ends with no reply of the timeline records stored after `after` come as entries of
-/// kind tool and no reply too ([`thread::timeline_entries`]); the first read, of the window, brings only the ends, which
-/// tell a message answered, parsing only the records that may hold one.
-pub(crate) fn tail(
+/// the threads of the tool requests read for their decisions and opens sealed messages. Returns them and the sequence
+/// read up to. With `timelines`, tool calls and ends with no reply stored after `after` are included as entries too
+/// ([`thread::timeline_entries`]); the first read, of the window, brings only the ends, parsing only records that may
+/// hold one.
+fn read_tail(
     js: jetstream::Context,
     mut parser: Parser,
+    mut last: u64,
     after: Option<u64>,
     since: Duration,
     timelines: bool,
 ) -> Tail {
     async move {
         let read = async {
-            let stream = js.get_stream(STREAM).await.context("opening the ANTS stream")?;
-            let mut last = stream.cached_info().state.last_sequence;
             let start = match after {
                 Some(after) if after >= last => return Ok((Vec::new(), after)),
                 Some(after) => consumer::DeliverPolicy::ByStartSequence { start_sequence: after + 1 },
@@ -151,6 +173,16 @@ pub(crate) fn tail(
         (parser, read)
     }
     .boxed_local()
+}
+
+/// An unanswered read is retried or refreshed independently; only stream info controls the connection banner.
+pub(crate) fn read_error(what: &str, e: &anyhow::Error) -> Option<String> {
+    if bus::unanswered(e) {
+        tracing::debug!("{what}: {e:#}");
+        None
+    } else {
+        Some(format!("{what}: {e:#}"))
+    }
 }
 
 /// Why `verdict` cannot answer `request`, in the state it was last known in; None when it can.
@@ -261,7 +293,9 @@ pub struct Feed {
     behalf: Option<Arc<crate::people::behalf::Checker>>,
     /// Keeps `behalf`'s checks fresh while the feed lives ([`crate::people::behalf::Checker::follow`]).
     _following: Option<crate::people::behalf::Following>,
-    /// The parser for the next read of the stream, None while one is in flight.
+    /// The stream info that starts the live read and tells whether the hub answered.
+    stream_info: Option<StreamInfo>,
+    /// The parser for the next read of the stream, None while the messages are being read.
     parser: Option<Parser>,
     tail: Option<Tail>,
     /// Something was heard that may have been stored.
@@ -295,6 +329,7 @@ impl Feed {
             keyring: None,
             behalf: None,
             _following: None,
+            stream_info: None,
             parser: Some(Parser::default()),
             tail: None,
             tail_wanted: true,
@@ -344,8 +379,7 @@ impl Feed {
         &self.js
     }
 
-    /// Whether the client is connected to its server. Through a leaf node, the hub beyond it shows in the reads it
-    /// answers or not ([`State::failed`], [`State::reached`]).
+    /// Whether the client is connected to its server. Through a leaf node, stream info checks the hub beyond it.
     pub fn connected(&self) -> bool {
         self.client.connection_state() == Connection::Connected
     }
@@ -355,12 +389,10 @@ impl Feed {
     pub async fn next(&mut self) -> Event {
         loop {
             let connected = self.connected();
-            if connected
-                && self.tail_wanted
-                && let Some(parser) = self.parser.take()
-            {
+            if connected && self.tail_wanted && self.parser.is_some() && self.stream_info.is_none() {
                 self.tail_wanted = false;
-                self.tail = Some(tail(self.js.clone(), parser, self.stored_seq, self.since, self.timelines));
+                let js = self.js.clone();
+                self.stream_info = Some(async move { last_sequence(&js).await }.boxed_local());
             }
             if connected && self.follow.is_none() && Instant::now() >= self.follow_at {
                 self.follow_tools();
@@ -375,6 +407,29 @@ impl Feed {
                 Some(update) = self.updated.recv() => return Event::Approval(update),
                 _ = self.rereads.tick() => self.tail_wanted = true,
                 _ = self.colonies.tick() => self.read_colony(),
+                info = maybe(&mut self.stream_info) => {
+                    self.stream_info = None;
+                    match info {
+                        Ok(last) => {
+                            let parser = self.parser.take().expect("stream info starts with a parser ready");
+                            self.tail = Some(read_tail(
+                                self.js.clone(), parser, last, self.stored_seq, self.since, self.timelines,
+                            ));
+                            return Event::HubReached(Ok(()));
+                        }
+                        Err(error) => {
+                            let answered = matches!(error.kind(), jetstream::context::GetStreamErrorKind::JetStream(_));
+                            let error = anyhow::Error::from(error).context("opening the ANTS stream");
+                            return if answered {
+                                Event::HubReached(Err(error))
+                            } else if bus::unanswered(&error) {
+                                Event::HubUnanswered
+                            } else {
+                                Event::Stored(Err(error))
+                            };
+                        }
+                    }
+                }
                 (parser, read) = maybe(&mut self.tail) => {
                     self.tail = None;
                     self.parser = Some(parser);

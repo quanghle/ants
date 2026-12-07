@@ -297,6 +297,8 @@ pub struct Done {
     pub line: String,
     /// What the CLI warns of.
     pub warnings: Vec<String>,
+    /// Whose colony status to check after the message is stored.
+    pub(super) check_unserved: Option<UserId>,
     /// The thread it started, to show.
     pub open: Option<ThreadId>,
     /// The message it withdrew.
@@ -333,15 +335,29 @@ pub struct Outcome {
     pub answered: Option<Uuid>,
 }
 
+pub enum Finished {
+    Command(Box<Outcome>),
+    Warnings { line: String, warnings: Vec<String> },
+}
+
+#[cfg(test)]
+impl Finished {
+    pub(super) fn command(self) -> Outcome {
+        let Self::Command(outcome) = self else { panic!("expected command outcome") };
+        *outcome
+    }
+}
+
 /// The jobs running.
 pub struct Exec {
     ctx: Rc<Ctx>,
     jobs: FuturesUnordered<LocalBoxFuture<'static, Outcome>>,
+    checks: FuturesUnordered<LocalBoxFuture<'static, (String, Vec<String>)>>,
 }
 
 impl Exec {
     pub fn new(ctx: Ctx) -> Self {
-        Self { ctx: Rc::new(ctx), jobs: FuturesUnordered::new() }
+        Self { ctx: Rc::new(ctx), jobs: FuturesUnordered::new(), checks: FuturesUnordered::new() }
     }
 
     /// Run `job`, which the bar's `text` asked for.
@@ -351,11 +367,29 @@ impl Exec {
         self.jobs.push(async move { Outcome { result: job.run(&ctx).await, text, quoting, answered } }.boxed_local());
     }
 
-    /// The next job to end; pending while none runs.
-    pub async fn next(&mut self) -> Outcome {
-        match self.jobs.next().await {
-            Some(outcome) => outcome,
-            None => std::future::pending().await,
+    /// The next job or advisory check to end; pending while none runs.
+    pub async fn next(&mut self) -> Finished {
+        loop {
+            tokio::select! {
+                Some(mut outcome) = self.jobs.next() => {
+                    if let Ok(done) = &mut outcome.result
+                        && let Some(ant) = done.check_unserved.take()
+                    {
+                        let (js, line) = (self.ctx.js.clone(), done.line.clone());
+                        self.checks.push(async move {
+                            let warnings = crate::ants::colony::unserved_warnings(&js, &[&ant]).await;
+                            (line, warnings)
+                        }.boxed_local());
+                    }
+                    return Finished::Command(Box::new(outcome));
+                }
+                Some((line, warnings)) = self.checks.next() => {
+                    if !warnings.is_empty() {
+                        return Finished::Warnings { line, warnings };
+                    }
+                }
+                else => std::future::pending().await,
+            }
         }
     }
 }
@@ -697,6 +731,47 @@ mod tests {
     use crate::connection::Nats;
     use crate::messages::attachments;
     use crate::test_support::live::user;
+
+    #[tokio::test]
+    async fn a_send_reports_storage_before_its_recipient_warning() {
+        let Some(server) = crate::test_support::Server::start() else { return };
+        let alice = user("alice");
+        let ant = user("dev-a");
+        let creds = server.creds_as(&alice, ants_proto::Role::Human);
+        let nats = Nats::new(&server.url, Some(&creds), None, None).unwrap();
+        let (client, js) = nats.connect("test").await.unwrap();
+        bus::ensure_stream(&js).await.unwrap();
+        bus::ensure_owners(&js).await.unwrap();
+        bus::ensure_colony(&js, ants_proto::COLONY_TTL).await.unwrap();
+        let ctx = Ctx {
+            client,
+            js: js.clone(),
+            me: nats.me.clone(),
+            domain: None,
+            meta: Err("unused".into()),
+            sealing: Sealing::of(&nats),
+            account: None,
+            keyring: None,
+            admin: Err("unused".into()),
+            reach: nats.reach(),
+        };
+        let mut exec = Exec::new(ctx);
+        let job = Job::Ask { to: ant.clone(), thread: None, text: "work".into(), quote: None, team: None };
+        exec.run(job, "work".into());
+        let next = async |exec: &mut Exec| tokio::time::timeout(Duration::from_secs(5), exec.next()).await.unwrap();
+        let Finished::Command(outcome) = next(&mut exec).await else { panic!("warning before send outcome") };
+        let done = outcome.result.unwrap();
+        assert!(done.warnings.is_empty(), "{:?}", done.warnings);
+        let thread = done.open.unwrap();
+        let entries = thread::history(&js, &thread, None, thread::Activity::None, None).await.unwrap();
+        assert!(entries.iter().any(|entry| entry.text == "work"));
+        let owners = ants_daemon::records::owners::Owners::new(js);
+        assert_eq!(owners.recorded(&thread, &ant).await.unwrap(), Some(alice));
+
+        let Finished::Warnings { line, warnings } = next(&mut exec).await else { panic!("no advisory warning") };
+        assert_eq!(line, done.line);
+        assert!(warnings.iter().any(|warning| warning.contains("lists no ant")), "{warnings:?}");
+    }
 
     /// What the bar sends to another human, a reply on their thread with a file attached and its title are sealed for
     /// both; a reply to an ant quoting a sealed message carries no excerpt of it, and notes posted there go in the

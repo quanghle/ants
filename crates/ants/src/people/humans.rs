@@ -227,6 +227,33 @@ pub async fn load(js: &jetstream::Context, me: &Me) -> Humans {
     humans
 }
 
+/// Whether one recipient is a human, without listing the directory. As with [`load`], an unreadable directory
+/// leaves only the sender known as human.
+pub(crate) async fn contains(
+    js: &jetstream::Context,
+    domain: Option<&ants_proto::JsDomain>,
+    me: &Me,
+    user: &UserId,
+) -> bool {
+    use ants_daemon::records::direct_kv::{DirectKv, Lookup};
+
+    if me.role.is_human() && user == &me.id {
+        return true;
+    }
+    let read = async {
+        let kv = DirectKv::new(js, domain, HUMANS_BUCKET).await?;
+        anyhow::Ok(match kv.lookup(user.as_str()).await? {
+            Lookup::Value(value) => {
+                serde_json::from_slice::<HumanEntry>(&value).is_ok_and(|entry| entry.check_key(user.as_str()).is_ok())
+            }
+            Lookup::NoValue | Lookup::NoBucket => false,
+        })
+    };
+    read.await
+        .inspect_err(|e| tracing::warn!("reading the human entry of {user} in {HUMANS_BUCKET}: {e:#}"))
+        .unwrap_or(false)
+}
+
 pub(crate) async fn read(js: &jetstream::Context) -> Result<Humans> {
     let Ok(kv) = js.get_key_value(HUMANS_BUCKET).await else { return Ok(Humans::default()) };
     read_from(&kv).await

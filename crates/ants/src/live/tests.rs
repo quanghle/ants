@@ -101,6 +101,31 @@ async fn tell(js: &jetstream::Context, thread: &ThreadId, text: &str) {
     bus::publish_json(js, subject::inbox(&envelope.to, &envelope.from), &envelope, None).await.unwrap();
 }
 
+#[tokio::test]
+async fn stream_info_distinguishes_no_responder_from_an_answer_about_a_missing_stream() {
+    let Some(server) = ants_test_support::NatsServer::start() else { return };
+    let client = async_nats::connect(&server.url).await.unwrap();
+    let read = async |js| {
+        let mut feed = Feed::new(client.clone(), js, Duration::from_secs(60)).await.unwrap();
+        until(&mut feed, |e| match e {
+            Event::HubUnanswered | Event::HubReached(_) | Event::Stored(_) => Some(e),
+            _ => None,
+        })
+        .await
+    };
+
+    let absent = read(jetstream::with_domain(client.clone(), "absent")).await;
+    assert!(matches!(absent, Event::HubUnanswered), "{absent:?}");
+
+    let missing = read(jetstream::new(client.clone())).await;
+    assert!(matches!(missing, Event::HubReached(Err(_))), "{missing:?}");
+
+    let js = jetstream::new(client.clone());
+    bus::ensure_stream(&js).await.unwrap();
+    let ready = read(js).await;
+    assert!(matches!(ready, Event::HubReached(Ok(()))), "{ready:?}");
+}
+
 /// The texts of the messages on `thread` among `entries`.
 fn texts<'a>(entries: &'a [Entry], thread: &ThreadId) -> Vec<&'a str> {
     entries.iter().filter(|e| e.thread_id == *thread).map(|e| e.text.as_str()).collect()

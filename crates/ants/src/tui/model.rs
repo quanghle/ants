@@ -862,10 +862,8 @@ mod tests {
         assert!(m.notice_at(at(4)).is_some_and(|n| n.text.starts_with("reconnected")));
     }
 
-    /// Reads the hub's JetStream does not answer, as through a leaf node whose uplink is down, show the hub out of
-    /// reach rather than errors; the next stream read it answers brings it back and reads what was missed.
     #[test]
-    fn the_hub_out_of_reach_shows_in_the_header_not_as_errors() {
+    fn only_a_failed_stream_info_request_marks_the_hub_out_of_reach() {
         use async_nats::jetstream::context::{GetStreamError, GetStreamErrorKind, RequestError, RequestErrorKind};
         let unanswered = || {
             let e = GetStreamError::with_source(
@@ -879,16 +877,21 @@ mod tests {
         m.read(Read::Directory(Err(unanswered())), at(2));
         m.read(Read::Marker(Err(unanswered())), at(3));
         m.take(live::Event::Stored(Err(unanswered())), at(3));
-        assert_eq!(m.data.live.link, Link::Unreached(at(2)));
+        assert_eq!(m.data.live.link, Link::Connected, "auxiliary and batch reads can fail with the hub reachable");
+        m.take(live::Event::HubUnanswered, at(3));
+        assert_eq!(m.data.live.link, Link::Unreached(at(3)));
         assert!(m.notice_at(at(3)).is_none(), "{:?}", m.notice_at(at(3)));
         assert_eq!(m.link(true, at(4)), None, "the server connected does not bring the hub back");
         let shown = format!("{}", crate::tui::style::link(m.data.live.link, at(9), ""));
-        assert!(shown.contains("hub out of reach 7s, retrying"), "{shown}");
+        assert!(shown.contains("hub out of reach 6s, retrying"), "{shown}");
 
-        assert!(m.take(live::Event::Stored(Ok(Vec::new())), at(6)).contains(&Action::Refresh));
+        assert!(
+            m.take(live::Event::HubReached(Ok(())), at(6)).contains(&Action::Refresh),
+            "stream info answered, before reading any messages"
+        );
         assert_eq!(m.data.live.link, Link::Connected);
         assert!(m.notice_at(at(6)).is_some_and(|n| n.text.starts_with("hub reached again")));
-        assert!(!m.take(live::Event::Stored(Ok(Vec::new())), at(7)).contains(&Action::Refresh));
+        assert!(!m.take(live::Event::Stored(Err(unanswered())), at(7)).contains(&Action::Refresh));
         m.read(Read::Directory(Err(anyhow::anyhow!("permissions violation"))), at(8));
         assert!(m.notice_at(at(8)).is_some_and(|n| n.text == "reading the channels: permissions violation"));
         assert_eq!(m.data.live.link, Link::Connected);

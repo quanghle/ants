@@ -14,7 +14,7 @@ use anyhow::{Result, anyhow, bail};
 use async_nats::jetstream;
 
 use crate::messages::attachments;
-use crate::people::{assistant, humans, sealed};
+use crate::people::{assistant, humans};
 use crate::{ants::colony, channel};
 
 /// The message or post a send replies to, quoting it ([`Envelope::quoting`]).
@@ -52,22 +52,6 @@ pub(crate) async fn unserved(js: &jetstream::Context, me: &humans::Me, to: &User
     let warnings = colony::unserved_warnings(js, &[to]).await;
     let to_human = (me.role.is_human() || !warnings.is_empty()) && humans::load(js, me).await.contains(to);
     (if to_human { Vec::new() } else { warnings }, to_human)
-}
-
-/// Seal `envelope` as `ants chat` sends it, when from a human to another human, with what `sealing` reads, and
-/// `files`, those it carries, which become what to store: refused when it cannot be sealed, as `ants chat` has no
-/// `--plaintext`.
-pub(crate) async fn seal_to_human(
-    js: &jetstream::Context,
-    me: &humans::Me,
-    sealing: &sealed::Sealing,
-    envelope: &mut Envelope,
-    files: &mut [attachments::File],
-) -> Result<()> {
-    if me.role.is_human() && humans::load(js, me).await.contains(&envelope.to) {
-        sealing.sealer(js, &envelope.to, sealed::PLAINTEXT_ASK).await?.seal(envelope, files)?;
-    }
-    Ok(())
 }
 
 /// What `ants ask` sends as `me`: a thread `me` owns, as it starts it or continues it, when `me` is a human. A thread

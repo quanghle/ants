@@ -134,11 +134,16 @@ impl Dash {
     fn take(&mut self, event: live::Event) -> Option<Action> {
         let (model, now) = (&mut self.model, Utc::now());
         match event {
-            live::Event::Stored(Ok(entries)) => {
+            live::Event::HubReached(info) => {
                 let reached = model.reached(now);
-                return model.stored(entries, now).or(reached);
+                if let Err(e) = info {
+                    model.failed("reading stream info", &e, now);
+                }
+                return reached;
             }
-            live::Event::Stored(Err(e)) => model.failed("", &e, now),
+            live::Event::HubUnanswered => model.live.unreached(now),
+            live::Event::Stored(Ok(entries)) => return model.stored(entries, now),
+            live::Event::Stored(Err(e)) => model.failed("reading the stream", &e, now),
             live::Event::Status(event) => model.live.status(&event, now),
             live::Event::Following => model.approvals_reset(),
             live::Event::Approval(update) => model.approval(update),

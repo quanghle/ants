@@ -175,3 +175,19 @@ fn a_message_withdrawn_to_edit_comes_back_into_the_bar_with_its_files() {
     assert_eq!(m.ui.bar.text(), "deploy the docs too");
     assert!(m.ui.bar.status.as_ref().unwrap().text.starts_with("the bar holds a draft"));
 }
+
+#[test]
+fn a_late_send_warning_does_not_replace_a_new_command_status() {
+    let mut m = model();
+    let line = "sent to dev-a";
+    let warning = "dev-a is served by no daemon";
+    m.ui.bar.set_status(line, Tone::Done);
+    m.send_warnings(line.into(), vec![warning.into()], at(1));
+    let status = m.ui.bar.status.as_ref().unwrap();
+    assert_eq!((status.text.as_str(), status.tone), ("sent to dev-a · dev-a is served by no daemon", Tone::Warn));
+
+    m.ui.bar.set_status("sending…", Tone::Busy);
+    m.send_warnings(line.into(), vec![warning.into()], at(2));
+    assert_eq!(m.ui.bar.status, Some(Status { text: "sending…".into(), tone: Tone::Busy }));
+    assert!(m.notice_at(at(2)).is_some_and(|notice| notice.text.contains(warning)));
+}

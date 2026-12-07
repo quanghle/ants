@@ -220,10 +220,9 @@ impl Model {
         Some(Action::Refresh)
     }
 
-    /// Tell that `what` failed with `e` at `now`, unless the hub's JetStream did not answer: the header shows it out of
-    /// reach instead, and the read is tried again on its own.
+    /// Tell that `what` failed with `e` at `now`, excluding unanswered reads retried on their own.
     pub fn failed(&mut self, what: &str, e: &anyhow::Error, now: DateTime<Utc>) {
-        if let Some(text) = self.live.failed(what, e, now) {
+        if let Some(text) = crate::live::read_error(what, e) {
             self.notify(text, Level::Error, now);
         }
     }

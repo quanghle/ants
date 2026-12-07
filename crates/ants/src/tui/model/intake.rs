@@ -17,11 +17,16 @@ impl Model {
     /// Take in what the live feed read or heard.
     pub fn take(&mut self, event: live::Event, now: DateTime<Utc>) -> Vec<Action> {
         match event {
-            live::Event::Stored(Ok(entries)) => {
+            live::Event::HubReached(info) => {
                 let reached = self.reached(now);
-                return reached.into_iter().chain(self.stored(entries, now)).collect();
+                if let Err(e) = info {
+                    self.failed("reading stream info", &e, now);
+                }
+                return reached.into_iter().collect();
             }
-            live::Event::Stored(Err(e)) => self.failed("", &e, now),
+            live::Event::HubUnanswered => self.data.live.unreached(now),
+            live::Event::Stored(Ok(entries)) => return self.stored(entries, now),
+            live::Event::Stored(Err(e)) => self.failed("reading the stream", &e, now),
             live::Event::Status(event) => {
                 self.data.live.status(&event, now);
                 self.data.calls.status(&event);
@@ -232,10 +237,9 @@ impl Model {
         Some(Action::Refresh)
     }
 
-    /// Tell that `what` failed with `e` at `now`, unless the hub's JetStream did not answer: the header shows it out of
-    /// reach instead, and the read is tried again on its own.
+    /// Tell that `what` failed with `e` at `now`, excluding unanswered reads retried on their own.
     pub(in crate::tui) fn failed(&mut self, what: &str, e: &anyhow::Error, now: DateTime<Utc>) {
-        if let Some(text) = self.data.live.failed(what, e, now) {
+        if let Some(text) = live::read_error(what, e) {
             self.notify(text, Level::Error, now);
         }
     }

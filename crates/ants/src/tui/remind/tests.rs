@@ -71,7 +71,7 @@ async fn the_reminders_job_lists_every_reminder_as_ants_remind_list_does() {
     };
     let mut exec = Exec::new(ctx);
     exec.run(Job::Reminders, String::new());
-    let none = exec.next().await.result.unwrap();
+    let none = exec.next().await.command().result.unwrap();
     assert_eq!((none.line.as_str(), none.page), ("no reminders", None));
 
     let (due, later) = (ThreadId::generate(), ThreadId::generate());
@@ -86,7 +86,7 @@ async fn the_reminders_job_lists_every_reminder_as_ants_remind_list_does() {
     .unwrap();
     meta.put_title(&ThreadTitle::new(later.clone(), "Deploy", alice).unwrap()).await.unwrap();
     exec.run(Job::Reminders, String::new());
-    let listed = exec.next().await.result.unwrap();
+    let listed = exec.next().await.command().result.unwrap();
     assert_eq!(listed.line, "2 reminders, 1 due: the pager lists them");
     let page = listed.page.unwrap();
     let lines: Vec<&str> = page.lines().collect();

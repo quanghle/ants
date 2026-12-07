@@ -11,7 +11,7 @@ use super::{Ctx, Done, Quoted};
 use crate::messages::attachments::{self, File};
 use crate::messages::forward;
 use crate::messages::send;
-use crate::people::humans;
+use crate::people::{humans, sealed};
 use crate::threads::thread;
 use crate::tui::work::entries::stuck;
 
@@ -79,21 +79,22 @@ async fn deliver(
         envelope = envelope.quoting(q.id, q.quote.clone());
     }
     envelope.attachments = attachments::references(files);
-    // Sealed to a human, what is stored is each file's ciphertext.
     let mut stored = files.to_vec();
-    send::seal_to_human(&ctx.js, &ctx.me, &ctx.sealing, &mut envelope, &mut stored).await?;
+    let human = humans::contains(&ctx.js, ctx.domain.as_ref(), &ctx.me, &envelope.to).await;
+    if ctx.me.role.is_human() && human {
+        ctx.sealing.sealer(&ctx.js, &envelope.to, sealed::PLAINTEXT_ASK).await?.seal(&mut envelope, &mut stored)?;
+    }
     // Sealing took the quote into the sealed body; one left is in the clear.
     if let Some(q) = quote.filter(|_| envelope.quote.is_some()) {
         envelope.quote = Some(q.quote(false));
     }
     send::check_fits(&ctx.js, &envelope, ATTACH)?;
-    let (mut warnings, _) = send::unserved(&ctx.js, &ctx.me, &envelope.to).await;
     attachments::store(&ctx.js, &stored, |id| envelope.attachment_handle(id)).await?;
     let stored = send::deliver(&ctx.js, ctx.domain.as_ref(), &envelope).await?;
-    warnings.extend(outbox(stored));
     Ok(Done {
         line: format!("{} {to} on thread {}{}", sent(envelope.queue), envelope.thread_id, with(files)),
-        warnings,
+        warnings: outbox(stored),
+        check_unserved: (!human && stored == bus::Stored::Hub).then_some(envelope.to),
         open: new.then_some(envelope.thread_id),
         ..Done::default()
     })

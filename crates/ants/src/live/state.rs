@@ -241,19 +241,6 @@ impl State {
         }
     }
 
-    /// Take `e`, why `what` failed at `now`: when the hub's JetStream did not answer, the hub out of reach and None, as
-    /// the header shows it and the read is tried again on its own; else the error to tell.
-    pub fn failed(&mut self, what: &str, e: &anyhow::Error, now: DateTime<Utc>) -> Option<String> {
-        if ants_daemon::bus::unanswered(e) {
-            self.unreached(now);
-            None
-        } else if what.is_empty() {
-            Some(format!("{e:#}"))
-        } else {
-            Some(format!("{what}: {e:#}"))
-        }
-    }
-
     /// Take a read the hub's JetStream did not answer at `now`, the server connected.
     pub fn unreached(&mut self, now: DateTime<Utc>) {
         if self.link == Link::Connected {

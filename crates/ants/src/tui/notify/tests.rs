@@ -81,7 +81,7 @@ async fn the_notify_jobs_snooze_show_and_resume_as_ants_notify_does() {
     let mut exec = Exec::new(ctx);
     let mut done = async |job| {
         exec.run(job, String::new());
-        exec.next().await.result
+        exec.next().await.command().result
     };
 
     assert_eq!(done(exec::Job::Notify(Job::Status)).await.unwrap().line, "not snoozed");

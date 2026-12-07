@@ -1,9 +1,11 @@
 //! How what the bar ran went: the outcome of a job on the status line, in the bar and in the view, of a decision on a
 //! tool request, and of the text edited in the editor.
 
+use chrono::{DateTime, Utc};
+
 use super::{Draft, Note, Tone};
 use crate::tui::exec::Outcome;
-use crate::tui::model::{Action, Model, Page, Prompt};
+use crate::tui::model::{Action, Level, Model, Page, Prompt};
 use crate::tui::thread;
 
 impl Model {
@@ -63,6 +65,18 @@ impl Model {
                 }
                 None
             }
+        }
+    }
+
+    /// A warning for a stored send never replaces a different command's status.
+    pub fn send_warnings(&mut self, line: String, warnings: Vec<String>, now: DateTime<Utc>) {
+        let current =
+            self.ui.bar.status.as_ref().is_some_and(|status| status.tone == Tone::Done && status.text == line);
+        let text = std::iter::once(line).chain(warnings).collect::<Vec<_>>().join(" · ");
+        if current {
+            self.ui.bar.set_status(text, Tone::Warn);
+        } else {
+            self.notify(text, Level::Info, now);
         }
     }
 

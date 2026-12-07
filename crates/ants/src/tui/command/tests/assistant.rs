@@ -108,7 +108,7 @@ async fn the_assistant_jobs_show_allow_clear_and_refuse_as_ants_assistant_does()
     let mut said = async |text: &str| {
         let Some(Action::Run(job, text)) = submitted(&mut m, text) else { panic!("{text} runs a job") };
         exec.run(job, text);
-        let action = m.outcome(exec.next().await);
+        let action = m.outcome(exec.next().await.command());
         let status = m.ui.bar.status.take().unwrap();
         (status.tone, status.text, action)
     };

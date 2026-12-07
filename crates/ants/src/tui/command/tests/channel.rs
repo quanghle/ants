@@ -74,7 +74,7 @@ async fn the_channel_jobs_create_change_and_delete_as_ants_channel_does() {
         m.ui.bar.set_text(text);
         let Some(Action::Run(job, text)) = m.submit(text.to_owned(), at(0)) else { panic!("{text} runs a job") };
         exec.run(job, text);
-        let outcome = exec.next().await;
+        let outcome = exec.next().await.command();
         let named = outcome.result.as_ref().ok().and_then(|done| done.channel.clone());
         m.outcome(outcome);
         let status = m.ui.bar.status.take().unwrap();
