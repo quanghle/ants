@@ -42,6 +42,8 @@ use tokio::task::JoinHandle;
 mod asked_first;
 #[path = "trail_daemon/children.rs"]
 mod children;
+#[path = "trail_daemon/detours.rs"]
+mod detours;
 #[path = "trail_daemon/ends.rs"]
 mod ends;
 #[path = "trail_daemon/forks.rs"]
