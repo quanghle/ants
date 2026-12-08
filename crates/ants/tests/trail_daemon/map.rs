@@ -1,5 +1,7 @@
 //! The trail map as the conductor keeps it: a move per leg of a run of the colony's saved trails, recorded as the leg
-//! starts, and the conductor's `rate_trail` crediting the run's moves.
+//! starts, and the conductor's `rate_trail` crediting the run's moves; and `find_trails` over MCP given `from`, a place
+//! or the start, and `outcome`, ranking the edges leaving it with their records and reasons, refusing an outcome the
+//! place does not declare, a place its trail lacks and an outcome without a place.
 
 use ants_proto::{CreditSource, MapRecord, MoveKind, Place, RatingOutcome, TRAIL_MAP_BUCKET, trail_map_move_key};
 
@@ -66,5 +68,89 @@ async fn each_leg_of_a_run_is_a_move_on_the_map_and_rating_the_run_credits_them(
     let from_triage = lead.trails.edges_from(Some(&place("triage")), None, &thread).await.unwrap();
     let summary = &from_triage[0].summary;
     assert_eq!((summary.credited, summary.credits.partly, summary.last_used), (1, 1.0, Some(moves[1].at)));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+const TRIAGE: &str = r#"meta = {
+    "name": "triage",
+    "description": "Triages an issue",
+    "phases": [],
+    "waypoints": {
+        "classify": {
+            "description": "Tells a bug from a question",
+            "outcomes": {"bug": "the code misbehaves", "question": "how to use it"},
+        },
+        "answer": {"description": "Answers a question"},
+    },
+}
+
+async def classify(issue):
+    kind = await agent(f"what is {issue}?", ant="dev")
+    if kind == "bug":
+        await goto("fix", state=issue, outcome="bug", reason="a crash to fix")
+    await goto(at="answer", state=issue, outcome="question", reason="asks how to use it")
+
+async def answer(issue):
+    return await agent(f"answer {issue}", ant="dev")
+"#;
+
+#[tokio::test]
+async fn find_trails_from_a_place_ranks_the_edges_leaving_it_after_an_outcome() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    save_for_colony(&server, "triage", TRIAGE).await;
+    save_for_colony(&server, "fix", &trail("fix", "await agent(f\"fix {args}\", ant=\"dev\")\n")).await;
+    let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
+    let mut runs = Vec::new();
+    for (kind, done) in [("bug", "patched"), ("question", "answered")] {
+        let run = lead.start_saved("triage", human_origin(), TrailLimits::default(), ThreadId::generate()).await;
+        for answer in [kind, done] {
+            let step = lead.step().await;
+            assert!(lead.reply(&step, answer).await);
+        }
+        assert_eq!(lead.result(&run).await, json!(done));
+        runs.push(run);
+    }
+
+    let dir = scratch_dir("trail-map-find");
+    let mcp = lead_mcp(&dir, &lead.js, &lead.trails).await;
+    let human = ants_test_support::human();
+    let asked = Envelope::new(human.clone(), ant("lead"), "where next").with_owner(Some(human));
+    let _turn = mcp.begin(&asked);
+    let client = mcp_client(&mcp, &asked.thread_id).await;
+    let args = json!({"run": runs[0].as_str(), "outcome": "worked", "task": "fix a crash", "why": "fixed"});
+    let (ok, text) = call(&client, "rate_trail", args).await;
+    assert!(ok, "{text}");
+
+    let (ok, text) = call(&client, "find_trails", json!({"from": "triage@classify", "outcome": "bug"})).await;
+    assert!(ok, "{text}");
+    assert!(text.starts_with("Edges of the trail map leaving triage@classify after outcome \"bug\", ranked"), "{text}");
+    assert!(text.contains("\n1. triage@classify -[bug]-> fix: \"a test\""), "the edge and the place it enters: {text}");
+    assert!(text.contains("1 run, 1 credited") && text.contains("100% worked"), "its record: {text}");
+    assert!(text.contains(": \"a crash to fix\""), "its latest reason: {text}");
+    assert!(!text.contains("-[question]->"), "an edge after another outcome: {text}");
+
+    let (ok, text) = call(&client, "find_trails", json!({"from": "triage@classify"})).await;
+    assert!(ok && text.contains("-[bug]-> fix") && text.contains("-[question]-> triage@answer"), "{text}");
+    assert!(text.contains("\"Answers a question\"") && text.contains("1 run, none credited"), "{text}");
+
+    let (ok, text) = call(&client, "find_trails", json!({"from": "start", "limit": 1})).await;
+    assert!(ok && text.starts_with("Edges of the trail map leaving start"), "{text}");
+    assert!(text.contains("\n1. triage@classify: \"Tells a bug from a question\"\n   2 runs"), "{text}");
+
+    let (ok, text) = call(&client, "find_trails", json!({"from": "triage@answer"})).await;
+    assert!(ok && text.starts_with("No edge of the trail map leaves triage@answer"), "{text}");
+
+    for (args, refused) in [
+        (
+            json!({"from": "triage@classify", "outcome": "chore"}),
+            "declares no outcome \"chore\": it ends with bug, question",
+        ),
+        (json!({"from": "triage@report"}), "triage@report is no place of trail triage"),
+        (json!({"query": "triage issues", "outcome": "bug"}), "`outcome` narrows the edges leaving a place"),
+    ] {
+        let (ok, text) = call(&client, "find_trails", args.clone()).await;
+        assert!(!ok && text.contains(refused), "{args}: {text}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

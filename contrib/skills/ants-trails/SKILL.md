@@ -1,6 +1,6 @@
 ---
 name: ants-trails
-description: Write trails, Python scripts that orchestrate ants step by step (fan out over many items, verify findings with a second ant, loop until nothing new turns up, ask a human mid-run). Use when asked to write, review or fix a trail, or when work needs many fresh-context steps whose order, concurrency and merging a script should decide rather than one ant's judgment.
+description: Write trails, Python scripts that orchestrate ants step by step (fan out over many items, verify findings with a second ant, loop until nothing new turns up, ask a human mid-run), describe their places and outcomes for the colony's trail map, and navigate runs at forks and freehand places. Use when asked to write, review or fix a trail, when work needs many fresh-context steps whose order, concurrency and merging a script should decide rather than one ant's judgment, or when woken as a trail run's navigator.
 ---
 
 # Writing trails
@@ -16,6 +16,12 @@ no item is skipped out of laziness, no ant verifies its own work and no goal dri
 an ant's own identity (its persona, skills and memories, learned by itself): no trail's script, tip or rating ever
 enters it, though a memory may name a saved trail to take. Trails are
 colony-wide, written by humans or ants.
+
+A trail is made of described [places](#places), and a run moves between them. Where the script knows the next place,
+`goto()` takes the run there; where it does not, `fork(outcome)` hands the choice to the run's navigator, an ant, which
+reads the colony's trail map and answers with `navigate`, giving a reason ([Navigating](#navigating)). Every move
+between places of saved trails is an edge of that map, credited with how its run served what it was for, so detached
+trails join over time into a map whose record tells each navigator where runs went well from a place.
 
 Write a trail when work splits into many steps that each deserve a clean context, when findings need a verifier other
 than their author, or when discovery must repeat until it runs dry. For a task one ant finishes on one thread, send a
@@ -114,7 +120,7 @@ meta = {
 
 async def start(args):
     if args.get("returning"):
-        await goto(at="welcome", state=args)
+        await goto(at="welcome", state=args, outcome="returning", reason="a known contributor")
     return await agent(f"Greet {args['who']}, a new contributor to {args['repo']}, in one sentence.", label="greet")
 
 
@@ -183,8 +189,8 @@ TypeError.
 
 A saved trail can be a watcher's check (`sense_remind`'s `watch` trigger, `{"kind":"trail","name":...}`): the ant's
 daemon runs it on the watcher's interval, for at most its `limit_seconds` (30 s by default), and wakes the ant when its
-result's `output` changes. Such a run prompts no ant: `agent()`, `human()`, `trail()`, `goto()`, `phase()` and `log()`
-raise `RuntimeError`. It reads instead, and only it may:
+result's `output` changes. Such a run prompts no ant: `agent()`, `human()`, `trail()`, `goto()`, `fork()`, `phase()` and
+`log()` raise `RuntimeError`. It reads instead, and only it may:
 
 - `await command(cmd)`: runs `cmd` in the ant's workdir under the ant's tool allow rules, for at most 30 s; returns
   `{"status": exit status, "stdout": text}`.
@@ -317,35 +323,61 @@ refused too: the refusal comes back as a note on the step's thread, and the scri
 ## Navigating
 
 A run's navigator chooses where the run goes where its script does not say: after a `fork()`, at a freehand place,
-where a run started for a goal starts, and for a route change asked under `"route_changes": "ask"`. It is the run's conductor, or the colony's navigator when a
-human named one (`ants colony set --navigator ANT`). The conductor's daemon wakes it once with a message on the run's
-thread: the run's journey (at most 4 KiB), the place with its description, outcomes and, if freehand, instructions,
-the map's ranked edges from there with their reasons, the tips left at that fork, and how to answer. Answer with the
-`navigate` tool on that thread, always with a `reason` (at most 500 characters), which the route and the map keep:
+where a run started for a goal starts, and for a route change asked under `"route_changes": "ask"`. It is the run's
+conductor, or the colony's navigator when a human named one (`ants colony set --navigator ANT`). The conductor's
+daemon wakes it once with a message on the run's thread, which holds all a navigator needs, so any ant can take the
+journey over from it:
+
+- the journey so far, at most 4 KiB: how the run started, its route with each move's outcome, mover and reason, its
+  latest detours, the state the next place would take, and what is left of its limits;
+- the place it waits at: its description, what it takes, its outcomes and, for a freehand place, its instructions;
+- what `find_trails(from: place, outcome: …)` tells from there: the map's edges leaving the place after that outcome,
+  ranked, each with the place it enters, its runs, credits and latest reasons, then the tips left at that fork;
+- whether to explore, and the explore budget left;
+- how to answer.
+
+Answer with the `navigate` tool on that thread, always with a `reason` (at most 500 characters):
 
 - `action: "go"`: enter saved trail `trail` (the leg's own without it) at waypoint `at`, with `state` as its input (by
-  default the fork's state or the freehand place's input). A run enters each place once.
+  default the fork's state, the freehand place's input or a goal start's args). A run enters each place once.
 - `action: "detour"`: run saved trail `trail` first as a child run; the navigator is woken again with its result.
 - `action: "finish"`: end the run, `state` its result.
 - `action: "take"` or `"refuse"`: decide a route change put to the navigator; refused, the script takes the step's
   answer and the asking ant is told why.
 
-At a freehand place, do the work its instructions ask in the turn, then answer naming the `outcome` it ended with, one
-it declares. Before choosing, `find_trails(from="trail@waypoint", outcome=…)` ranks where runs went from the place and
-`trail_tips` lists the tips left at the fork; after choosing, `leave_tip` there leaves what the choice taught, under
-the fork's tip key `fork:<place>`, for later navigators; steps never carry those tips. A refused `navigate` says why;
-answer again.
+A refused `navigate` says why; answer again.
 
-- **Goal starts.** `run_trail(goal: "triage the new issues")` (or `ants trail run --goal`, a schedule's `goal =`)
-  starts a run with no place: its navigator is woken with the goal and the places the map ranks to start at for it,
-  and answers `go` naming the saved `trail` and `at` to start at, or `finish` when none serves. The run's `args` are
-  its first place's input unless `state` says otherwise.
-- **Autopilot.** At a fork, the conductor takes a pinned edge, or one with at least 5 credited runs and 80% worked,
-  without waking the navigator, while the run's `autopilot` limit is on (the default); the route shows the move as by
-  autopilot, with why. Banned edges and retired places are never taken.
-- **Exploration.** A `go` to a place no credited edge of the map leads to from where the run is spends the run's
-  `explore` budget (default 2); past it the move is refused, so go where a credited edge leads or finish. Where no
-  edge has a good record, the wake asks to explore: find a place with `find_trails`, or save one with `save_trail`.
+**Choosing.** Read the place's outcomes and the state first: they say what the run came to. Then weigh the ranked
+edges: an edge whose credited runs mostly worked is the default choice, one marked `worth exploring` has no record yet,
+and a reason quoted from an earlier navigator may say when an edge fits and when not. Take another edge, or explore,
+when the state shows why the usual one does not fit, and say so in the reason. The reason is kept on the route and on
+the map, and later navigators read it at this fork: write what decided the move (`a crash with a stack trace:
+reproduce first`), not that a move was made. Before choosing, `trail_tips` lists the tips left at the fork; after
+choosing, `leave_tip` leaves what the choice taught under the fork's tip key `fork:<place>` (`fork:triage@classify`),
+for later navigators: steps never carry those tips.
+
+**Freehand places.** At a freehand place, do the work its instructions ask in the turn, then answer naming the
+`outcome` it ended with, one it declares, and where the run goes next, passing on in `state` what the next place takes
+(the place's input by default).
+
+**Goal starts.** `run_trail(goal: "triage the new issues")` (or `ants trail run --goal`, a schedule's `goal =`) starts
+a run with no place: its navigator is woken with the goal and the places the map ranks to start at for it, and answers
+`go` naming the saved `trail` and `at` to start at, or `finish` when no place serves the goal. The run's `args` are its
+first place's input unless `state` says otherwise. Start a run for a goal when the task is clear but the trail to take
+is not; name the trail with `run_trail(name: …)` when it is.
+
+**Exploring.** A `go` to a place no credited edge of the map leads to from where the run is spends the run's `explore`
+budget (default 2, `limits.explore` up to 10); past it such a move is refused, so go where a credited edge leads, or
+finish. Where no edge from the place has a good record, the wake asks to explore: search for a fitting place with
+`find_trails(query: …)`, which ranks the places to start such a task at after the trails, or write one with
+`save_trail`, a trail whose place is described with its outcomes, scripted or freehand with instructions saying what
+to do, then `go` there. Explore when the map knows nothing good, not when a credited edge fits: an exploration that
+works becomes the record the next navigator follows.
+
+**Autopilot.** At a fork, the conductor takes a pinned edge, or one with at least 5 credited runs and 80% worked,
+without waking the navigator, while the run's `autopilot` limit is on (the default); the route shows the move as by
+autopilot, with why. Banned edges and retired places are never taken. Freehand places, goal starts and route changes
+always wake the navigator.
 
 ## Tips
 
@@ -480,7 +512,13 @@ and the `args` it takes, so another ant picks it from `ants trail list` and runs
   meta when the ants answering its steps must not change its route with `change_route`. Keep a shared verifier or approval in a small trail of
   its own, for any trail to call.
 - **Describe places for strangers.** A place's description, what it takes and its outcomes are what an ant choosing
-  the next place reads: say what the place does and what each outcome means, not how the code does it.
+  the next place reads: say what the place does and what each outcome means, not how the code does it, and where an
+  outcome usually goes (`the code misbehaves: fix takes it`).
+- **Fork where the map should decide.** `goto()` where the code knows the next place; `fork()` at a declared outcome
+  where several places could follow and what earlier runs taught should choose, such as a classification or a failure
+  whose cause varies. Name the `outcome` on a `goto()` too: the route and the map record it.
+- **Freehand first, script later.** A step whose shape is not settled yet can be a freehand place its navigator works
+  in its own turns; once runs take it often with good outcomes, a dream offers to script it.
 - **Loops inside one waypoint.** A run enters a waypoint once: a fix-and-review loop is a `for` loop in one waypoint,
   under a round cap, not gotos back and forth.
 - **Carry the state.** A goto's `state` is all the next leg knows: pass on the repository, the item and the earlier
@@ -493,7 +531,8 @@ and the `args` it takes, so another ant picks it from `ants trail list` and runs
 ## Examples
 
 Each example below is a complete trail, run with the args after it by the repository's tests. A `goto()` or
-`trail()` of an example leads to the example of that name, as it would to a saved trail.
+`trail()` of an example leads to the example of that name, as it would to a saved trail; at a fork or a freehand
+place, the tests' navigator goes where the outcome's meaning says, as a navigator following it would.
 
 ### Review every changed file, with adversarial verify
 
@@ -784,27 +823,41 @@ Args:
 {"repo": "/src/ants", "change": "rename the retired term persona to ant in docs/", "ant": "dev-a"}
 ```
 
-### Triage an issue, through a fix and back
+### Triage an issue, through a fix and back: a small map
 
-`triage` classifies an issue. A bug goes on in `fix`, which reproduces it, patches it under review and rejoins
-`triage` at its `report` waypoint: `triage@classify -> fix@reproduce -> fix@patch -> triage@report`. A question stays
-in its leg, `classify` awaiting `report` as a function. The patch-review loop is a `for` loop inside `patch`, under a
-round cap.
+`triage` classifies an issue and forks: its `classify` place ends with the outcome `bug` or `question`, and the run's
+navigator chooses where it goes next, reading the places' descriptions, the map's edges from `triage@classify` and the
+tips left at that fork. A bug usually goes on in `fix`, which reproduces it, patches it under review and rejoins
+`triage` at its `report` waypoint: `triage@classify -[bug]-> fix@reproduce -> fix@patch -> triage@report`. A question
+usually goes to `answer`, a freehand place: the navigator answers it in its own turns, then goes on to `report`,
+`triage@classify -[question]-> triage@answer -[answered]-> triage@report`. Each outcome's meaning says where it usually
+goes, for the navigator to weigh against the map. The patch-review loop is a `for` loop inside `patch`, under a round
+cap.
 
 ```python
 meta = {
     "name": "triage",
-    "description": "Classifies an issue, routes a bug to the fix trail, answers a question, and reports on the issue",
+    "description": "Classifies an issue, forks to fix a bug or answer a question, and reports on the issue",
     "phases": ["classify", "report"],
     "waypoints": {
         "classify": {
-            "description": "Classifies an issue as a bug or a question, and answers a question",
+            "description": "Classifies an issue as a bug or a question, summarized in one sentence",
             "takes": "repo, issue",
-            "outcomes": {"bug": "the code misbehaves: fix takes it", "question": "answered here, then reported"},
+            "outcomes": {
+                "bug": "the code misbehaves: fix, or another trail that fixes bugs, takes it",
+                "question": "the issue asks how to use the code: answer takes it",
+            },
+        },
+        "answer": {
+            "description": "Answers a question from the repository's docs",
+            "takes": "repo, issue, summary",
+            "outcomes": {"answered": "the answer is written: report posts it"},
+            "freehand": "Answer the question the summary asks from the docs of the repository at repo. Then go to "
+            "report with the state taken here, adding the answer as outcome.",
         },
         "report": {
             "description": "Comments on the issue with the outcome, closing it when the outcome settles it",
-            "takes": "repo, issue, summary, outcome",
+            "takes": "repo, issue, summary, and outcome, what the run came to",
         },
     },
 }
@@ -824,30 +877,24 @@ async def classify(args):
         schema=ISSUE,
         label="classify",
     )
-    state = {**args, "summary": issue["summary"]}
-    if issue["kind"] == "bug":
-        await goto("fix", state=state)
-    answer = await agent(
-        f"Answer this question from the docs of the repository at {args['repo']}: {issue['summary']}",
-        label="answer",
-    )
-    return await report({**state, "outcome": answer})
+    await fork(issue["kind"], state={**args, "summary": issue["summary"]})
 
 
 async def report(args):
     phase("report")
+    outcome = args.get("outcome", f"Answered on the issue's thread: {args['summary']}")
     await agent(
         f"Comment on issue {args['issue']} of the repository at {args['repo']} with this outcome, and close the "
-        f"issue if the outcome settles it:\n{args['outcome']}",
+        f"issue if the outcome settles it:\n{outcome}",
         label="report",
     )
-    return {"issue": args["issue"], "outcome": args["outcome"]}
+    return {"issue": args["issue"], "outcome": outcome}
 ```
 
 Args:
 
 ```json
-{"repo": "/src/app", "issue": 413}
+{"repo": "/src/app", "issue": 7}
 ```
 
 ```python
@@ -893,8 +940,8 @@ async def reproduce(args):
     )
     if not found["reproduced"]:
         outcome = "Could not reproduce the bug; more detail is needed."
-        await goto("triage", at="report", state={**args, "outcome": outcome})
-    await goto(at="patch", state={**args, "test": found["test"]})
+        await goto("triage", at="report", state={**args, "outcome": outcome}, outcome="unreproduced")
+    await goto(at="patch", state={**args, "test": found["test"]}, outcome="reproduced")
 
 
 async def patch(args):
@@ -916,11 +963,11 @@ async def patch(args):
             label=f"review {n}",
         )
         if review["approved"]:
-            await goto("triage", at="report", state={**args, "outcome": f"Fixed on branch {branch}."})
+            await goto("triage", at="report", state={**args, "outcome": f"Fixed on branch {branch}."}, outcome="fixed")
         comments = review["comments"]
     log(f"no approval after 3 rounds: {comments}")
     outcome = f"Not fixed yet; the review still asks: {comments}"
-    await goto("triage", at="report", state={**args, "outcome": outcome})
+    await goto("triage", at="report", state={**args, "outcome": outcome}, outcome="unfixed")
 ```
 
 Args:
@@ -981,7 +1028,7 @@ async def findings(args):
     )
     issues = [f["issue"] for f in found["findings"]]
     if any(f["security"] for f in found["findings"]):
-        await goto("security-audit", state={**args, "findings": issues})
+        await goto("security-audit", state={**args, "findings": issues}, outcome="security")
     return await verdict({**args, "findings": issues, "threats": []})
 
 

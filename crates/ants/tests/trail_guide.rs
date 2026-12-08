@@ -1,17 +1,18 @@
 //! The examples of the trail authoring guide, contrib/skills/ants-trails/SKILL.md, and of docs/trails.md, each run to
 //! its end with the real worker and a fake host answering its steps, its gotos and trail() steps leading to the same
-//! document's other examples. The fake refuses gotos and trail() calls as the conductor does; the trail_daemon tests
-//! run the same examples through a conductor, which refuses them itself. The watcher trail of
+//! document's other examples, and a fake navigator taking its forks and working its freehand places, going on to the
+//! place an outcome's meaning names. The fake refuses gotos, forks and trail() calls as the conductor does; the
+//! trail_daemon tests run the same examples through a conductor, which refuses them itself. The watcher trail of
 //! contrib/skills/ants-pr-watch/SKILL.md runs as a watcher's check ([`pr_watch`]), and so does its trail ci-run, as a
 //! task's wait on a CI run runs it ([`ci_run`]).
 
 use std::collections::{HashMap, VecDeque};
 
 use ants_proto::{CallAnswer, TrailFunction};
-use ants_trail::{Call, Event, Limits, Progress, Run, Status, Worker};
+use ants_trail::{Call, Event, Limits, Meta, Progress, Run, Status, Worker};
 use serde_json::Value;
 
-use host::{DOCS, GUIDE, answer, examples, hash};
+use host::{DOCS, GUIDE, answer, examples, finished, freehand_outcome, hash};
 
 #[path = "trail_guide/ci_run.rs"]
 mod ci_run;
@@ -22,8 +23,18 @@ mod pr_watch;
 
 const FAILED: &str = "the fake host failed this step";
 
+/// The legs of a run so far: each leg's trail and the waypoint it entered, if any.
+type Route = [(String, Option<String>)];
+
+/// Where a leg goes once it ends: on to a place of a trail, with its input, or nowhere, the run ending.
+enum Next {
+    Place(String, Option<String>, Value),
+    End(Status),
+}
+
 /// Runs examples to their ends, each `goto()` and `trail()` leading to the example of the trail it names as a
-/// conductor's daemon leads to a saved trail; with `faults`, a seed, about one step in three fails.
+/// conductor's daemon leads to a saved trail, and each `fork()` and freehand place to where the fake navigator chooses
+/// ([`host::navigate`]); with `faults`, a seed, about one step in three fails.
 struct Drive<'a> {
     worker: &'a Worker,
     /// The script of each example, by its meta's name.
@@ -33,6 +44,10 @@ struct Drive<'a> {
     steps: usize,
     /// The gotos refused for a waypoint entered before.
     refused: usize,
+    /// The forks taken, each handed to the fake navigator.
+    forks: usize,
+    /// The freehand places entered, each worked by the fake navigator.
+    freehand: usize,
     /// The route of each run ended, as its thread tells it.
     routes: Vec<String>,
     /// The child runs started.
@@ -42,36 +57,101 @@ struct Drive<'a> {
 
 impl<'a> Drive<'a> {
     fn new(worker: &'a Worker, trails: &'a HashMap<String, String>, faults: Option<u64>) -> Self {
-        Self { worker, trails, faults, steps: 0, refused: 0, routes: Vec::new(), children: 0, events: Vec::new() }
+        Self {
+            worker,
+            trails,
+            faults,
+            steps: 0,
+            refused: 0,
+            forks: 0,
+            freehand: 0,
+            routes: Vec::new(),
+            children: 0,
+            events: Vec::new(),
+        }
+    }
+
+    /// The meta of the example `trail`.
+    fn meta(&self, trail: &str) -> Meta {
+        let script = self.trails.get(trail).unwrap_or_else(|| panic!("no example of the document is trail {trail}"));
+        ants_trail::check(script).unwrap()
     }
 
     /// Runs `trail` with `args` to its end, `callers` the trails on the routes of the runs whose trail() steps it
     /// answers.
     async fn run(&mut self, trail: &str, args: Value, callers: &[String]) -> Status {
-        let mut leg = trail.to_owned();
-        let mut run = self.leg(trail, None, args, 0);
-        let mut route = vec![(leg.clone(), run.state().entry().map(str::to_owned))];
+        let mut route: Vec<(String, Option<String>)> = Vec::new();
+        let (mut trail, mut at, mut state, mut first) = (trail.to_owned(), None, args, 0);
+        let status = loop {
+            let meta = self.meta(&trail);
+            let entry = meta.entry(at.as_deref()).unwrap_or_else(|e| panic!("{e}")).map(str::to_owned);
+            route.push((trail.clone(), entry.clone()));
+            let next = if meta.place(entry.as_deref()).is_some_and(|place| place.freehand.is_some()) {
+                self.freehand += 1;
+                let (outcome, meaning) = freehand_outcome(&meta, entry.as_deref())
+                    .unwrap_or_else(|| panic!("{trail}@{entry:?}: a freehand place declaring no outcome"));
+                self.navigate(&trail, &route, &outcome, &meaning, state)
+            } else {
+                self.leg(&trail, entry, state, &mut first, &route, callers).await
+            };
+            match next {
+                Next::Place(next, next_at, input) => (trail, at, state) = (next, next_at, input),
+                Next::End(status) => break status,
+            }
+        };
+        let legs: Vec<String> = route
+            .iter()
+            .map(|(trail, at)| at.as_ref().map_or_else(|| trail.clone(), |at| format!("{trail}@{at}")))
+            .collect();
+        self.routes.push(legs.join(" -> "));
+        status
+    }
+
+    /// Runs the leg at the scripted place of `trail` at `at` with `args` until it ends or moves on, its calls numbered
+    /// from `first`, then left the next leg's first; `route` holds the run's legs so far, this one last.
+    async fn leg(
+        &mut self,
+        trail: &str,
+        at: Option<String>,
+        args: Value,
+        first: &mut u32,
+        route: &Route,
+        callers: &[String],
+    ) -> Next {
+        let script = &self.trails[trail];
+        let mut run = Run::with_clock(script, at.as_deref(), args, Limits::default(), 1_700_000_000, 7)
+            .unwrap_or_else(|e| panic!("entering trail {trail} at {at:?}: {e}"))
+            .numbered_from(*first);
         let progress = run.start(self.worker).await.unwrap();
         let mut calls = VecDeque::new();
         self.take(&run, progress, &mut calls);
-        // A goto first, as the conductor takes them before sending steps; then the newest step first: an example must
-        // not depend on the order its steps are answered in.
-        while let Some(call) = match calls.iter().position(|call| call.function == TrailFunction::Goto) {
-            Some(goto) => calls.remove(goto),
-            None => calls.pop_back(),
-        } {
+        // A goto first, then a fork, as the conductor takes them before sending steps; then the newest step first: an
+        // example must not depend on the order its steps are answered in.
+        let next = |calls: &mut VecDeque<Call>| {
+            let moving = [TrailFunction::Goto, TrailFunction::Fork]
+                .iter()
+                .find_map(|function| calls.iter().position(|call| call.function == *function));
+            match moving {
+                Some(at) => calls.remove(at),
+                None => calls.pop_back(),
+            }
+        };
+        while let Some(call) = next(&mut calls) {
             let answer = match call.function {
-                TrailFunction::Goto => match self.goto(&leg, &route, &run, &call) {
-                    Ok((trail, next)) => {
-                        route.push((trail.clone(), next.state().entry().map(str::to_owned)));
-                        (leg, run) = (trail, next);
-                        calls.clear();
-                        let progress = run.start(self.worker).await.unwrap();
-                        self.take(&run, progress, &mut calls);
-                        continue;
+                TrailFunction::Goto | TrailFunction::Fork => {
+                    let moved = if call.function == TrailFunction::Goto {
+                        self.goto(trail, route, &run, &call)
+                    } else {
+                        self.fork(trail, route, &run, &call)
+                    };
+                    match moved {
+                        Ok(next) => {
+                            *first = run.state().next_call();
+                            return next;
+                        }
+                        Err(why) => CallAnswer::Error(why),
                     }
-                    Err(why) => CallAnswer::Error(why),
-                },
+                }
                 TrailFunction::Trail => {
                     let mut callers = callers.to_vec();
                     callers.extend(route.iter().map(|(trail, _)| trail.clone()));
@@ -82,31 +162,18 @@ impl<'a> Drive<'a> {
                     if self.faults.is_some_and(|seed| hash(seed, &call.args.to_string()).is_multiple_of(3)) {
                         CallAnswer::Error(FAILED.to_owned())
                     } else {
-                        answer(&leg, &call)
+                        answer(trail, &call)
                     }
                 }
                 TrailFunction::Command | TrailFunction::ReadFile | TrailFunction::Bd | TrailFunction::Thread => {
-                    unreachable!("{leg}: a watcher's read in a run")
+                    unreachable!("{trail}: a watcher's read in a run")
                 }
-                TrailFunction::Fork => unreachable!("{leg}: no example forks yet"),
             };
             let progress = run.resolve(self.worker, call.call, answer).await.unwrap();
             self.take(&run, progress, &mut calls);
         }
-        let legs: Vec<String> = route
-            .iter()
-            .map(|(trail, at)| at.as_ref().map_or_else(|| trail.clone(), |at| format!("{trail}@{at}")))
-            .collect();
-        self.routes.push(legs.join(" -> "));
-        run.status().clone()
-    }
-
-    /// A run of the example `trail` entered at `at`, its calls numbered from `first`.
-    fn leg(&self, trail: &str, at: Option<&str>, args: Value, first: u32) -> Run {
-        let script = self.trails.get(trail).unwrap_or_else(|| panic!("no example of the document is trail {trail}"));
-        Run::with_clock(script, at, args, Limits::default(), 1_700_000_000, 7)
-            .unwrap_or_else(|e| panic!("entering trail {trail} at {at:?}: {e}"))
-            .numbered_from(first)
+        *first = run.state().next_call();
+        Next::End(run.status().clone())
     }
 
     /// The calls and events `progress` brings to the run of `run`, its phases checked against its meta.
@@ -122,32 +189,69 @@ impl<'a> Drive<'a> {
         self.events.extend(progress.events);
     }
 
-    /// The trail and run of the leg `call`, a goto() of the leg `leg` of a run whose route is `route`, leads to; or
-    /// why the conductor refuses it: a waypoint the route entered before.
-    fn goto(
-        &mut self,
-        leg: &str,
-        route: &[(String, Option<String>)],
-        run: &Run,
-        call: &Call,
-    ) -> Result<(String, Run), String> {
+    /// Whether the run whose legs are `route` entered `trail` at `at` before.
+    fn entered(&self, route: &Route, trail: &str, at: Option<&str>) -> bool {
+        let meta = self.meta(trail);
+        let at = meta.entry(at).ok().flatten();
+        route.iter().any(|entered| entered.0 == trail && entered.1.as_deref() == at)
+    }
+
+    /// Where `call`, a goto() of the leg of `leg` of `run`, whose route is `route`, leads; or why the conductor refuses
+    /// it: an outcome its place does not declare, or a place the route entered before.
+    fn goto(&mut self, leg: &str, route: &Route, run: &Run, call: &Call) -> Result<Next, String> {
         let args = call.args.as_object().unwrap_or_else(|| panic!("{leg}: goto args {}", call.args));
         for key in args.keys() {
-            assert!(["trail", "at", "state"].contains(&key.as_str()), "{leg}: goto {key}");
+            assert!(["trail", "at", "state", "outcome", "reason"].contains(&key.as_str()), "{leg}: goto {key}");
         }
         let text = |key: &str| args.get(key).map(|v| v.as_str().unwrap_or_else(|| panic!("{leg}: goto {key} {v}")));
+        if let Some(outcome) = text("outcome") {
+            let at = run.state().entry();
+            let place = at.map_or_else(|| leg.to_owned(), |at| format!("{leg}@{at}"));
+            run.state()
+                .meta()
+                .check_outcome(at, outcome)
+                .map_err(|why| format!("goto() takes an outcome its place declares: place {place} {why}"))?;
+        }
         let trail = text("trail").unwrap_or(leg);
-        let state = args.get("state").cloned().unwrap_or(Value::Null);
-        let next = self.leg(trail, text("at"), state, run.state().next_call());
-        let at = next.state().entry().map(str::to_owned);
-        if route.iter().any(|entered| entered.0 == trail && entered.1 == at) {
+        let at = text("at");
+        self.meta(trail).entry(at).unwrap_or_else(|e| panic!("{leg}: {e}"));
+        if self.entered(route, trail, at) {
             self.refused += 1;
             let at = at.map_or_else(|| "its start".to_owned(), |at| format!("waypoint {at}"));
             return Err(format!(
                 "the run entered trail {trail} at {at} before; a run enters a trail at each waypoint only once"
             ));
         }
-        Ok((trail.to_owned(), next))
+        let state = args.get("state").cloned().unwrap_or(Value::Null);
+        Ok(Next::Place(trail.to_owned(), at.map(str::to_owned), state))
+    }
+
+    /// Where `call`, a fork() of the leg of `leg` of `run`, whose route is `route`, leads, as the fake navigator
+    /// chooses; or why the conductor refuses it: an outcome its place does not declare.
+    fn fork(&mut self, leg: &str, route: &Route, run: &Run, call: &Call) -> Result<Next, String> {
+        let args = call.args.as_object().unwrap_or_else(|| panic!("{leg}: fork args {}", call.args));
+        for key in args.keys() {
+            assert!(["outcome", "state"].contains(&key.as_str()), "{leg}: fork {key}");
+        }
+        let outcome = args["outcome"].as_str().unwrap_or_else(|| panic!("{leg}: fork outcome {}", call.args));
+        let (meta, at) = (run.state().meta(), run.state().entry());
+        let place = at.map_or_else(|| leg.to_owned(), |at| format!("{leg}@{at}"));
+        meta.check_outcome(at, outcome)
+            .map_err(|why| format!("fork() takes an outcome its place declares: place {place} {why}"))?;
+        self.forks += 1;
+        let meaning = meta.place(at).unwrap().outcomes[outcome].clone();
+        let state = args.get("state").cloned().unwrap_or(Value::Null);
+        Ok(self.navigate(leg, route, outcome, &meaning, state))
+    }
+
+    /// Where the fake navigator takes a run whose place of `leg`, the last of `route`, ended with `outcome`, meaning
+    /// `meaning`, `state` the next place's input: to the place the meaning names, unless the run entered it before;
+    /// else the run finishes.
+    fn navigate(&self, leg: &str, route: &Route, outcome: &str, meaning: &str, state: Value) -> Next {
+        match host::navigate(self.trails, leg, meaning) {
+            Some((trail, at)) if !self.entered(route, &trail, at.as_deref()) => Next::Place(trail, at, state),
+            _ => Next::End(Status::Done { result: finished(state, outcome) }),
+        }
     }
 
     /// The answer to `call`, a trail() of the run of the last of `callers`: the result of a child run of the example it
@@ -171,9 +275,13 @@ impl<'a> Drive<'a> {
     }
 }
 
-/// What running every example of a document showed: the gotos refused, the routes taken and the child runs started.
+/// What running every example of a document showed: the gotos refused, the forks taken, the freehand places entered,
+/// the routes taken and the child runs started.
+#[derive(Default)]
 struct Ran {
     refused: usize,
+    forks: usize,
+    freehand: usize,
     routes: Vec<String>,
     children: usize,
 }
@@ -190,15 +298,18 @@ async fn run_examples(markdown: &str, at_least: usize) -> Ran {
         assert!(trails.insert(meta.name.clone(), script).is_none(), "two examples are trail {}", meta.name);
         checked.push((meta.name, args));
     }
-    let (mut refused, mut routes, mut children) = (0, Vec::new(), 0);
+    let mut ran = Ran::default();
     for (name, args) in &checked {
         let mut drive = Drive::new(&worker, &trails, None);
         let status = drive.run(name, args.clone(), &[]).await;
         let events = &drive.events;
         let Status::Done { result } = status else { panic!("{name}: {status:?}\nevents: {events:?}") };
         assert!(drive.steps > 0 && !result.is_null(), "{name}: {} steps, result {result}", drive.steps);
-        (refused, children) = (refused + drive.refused, children + drive.children);
-        routes.extend(drive.routes);
+        ran.refused += drive.refused;
+        ran.forks += drive.forks;
+        ran.freehand += drive.freehand;
+        ran.children += drive.children;
+        ran.routes.extend(drive.routes);
 
         // With failing steps, an example either handles them or fails on one it lets raise, never on a bug of its
         // own in the code handling them.
@@ -211,18 +322,21 @@ async fn run_examples(markdown: &str, at_least: usize) -> Ran {
             }
         }
     }
-    Ran { refused, routes, children }
+    ran
 }
 
 #[tokio::test]
 async fn every_example_of_the_guide_runs_to_its_end() {
-    let Ran { refused, routes, children } = run_examples(GUIDE, 5).await;
+    let Ran { refused, forks, freehand, routes, children } = run_examples(GUIDE, 5).await;
     assert!(refused > 0, "no example has a goto refused: {routes:#?}");
+    assert!(forks > 0, "no example forks: {routes:#?}");
+    assert!(freehand > 0, "no example enters a freehand place: {routes:#?}");
     assert!(routes.iter().any(|route| route.matches(" -> ").count() >= 3), "no route of 4 legs: {routes:#?}");
     assert!(children > 0, "no example starts a child run: {routes:#?}");
 }
 
 #[tokio::test]
 async fn every_example_of_the_trails_docs_runs_to_its_end() {
-    run_examples(DOCS, 2).await;
+    let Ran { forks, freehand, routes, .. } = run_examples(DOCS, 2).await;
+    assert!(forks + freehand > 0, "no example of the docs forks or enters a freehand place: {routes:#?}");
 }

@@ -1,11 +1,16 @@
 //! The examples of the trail authoring guide and of docs/trails.md, saved on the conductor's machine and each run by
 //! name to its end, the conductor following their gotos and trail() calls and refusing those it cannot follow, the
-//! fake host of `trail_guide` answering their steps.
+//! fake host of `trail_guide` answering their steps and its fake navigator their forks and freehand places, with the
+//! navigate the conductor takes from a run's navigator.
 
-use ants_proto::{CallAnswer, JournalEntry, TrailFunction, TrailName, trail_call_key};
+use std::collections::HashMap;
+
+use ants_proto::{
+    CallAnswer, JournalEntry, Navigate, NavigateAction, NavigationKind, TrailFunction, TrailName, trail_call_key,
+};
 use ants_trail::Call;
 
-use super::guide_host::{DOCS, GUIDE, answer, examples};
+use super::guide_host::{DOCS, GUIDE, answer, examples, finished, freehand_outcome};
 use super::*;
 
 /// What running every example of a document through a conductor showed.
@@ -17,6 +22,10 @@ struct Ran {
     legs: Vec<usize>,
     /// The child runs started.
     children: usize,
+    /// The forks the navigator took.
+    forks: usize,
+    /// The freehand places the navigator worked.
+    freehand: usize,
 }
 
 impl Conductor {
@@ -42,6 +51,49 @@ impl Conductor {
             self.reply(step, &text).await
         };
         assert!(taken, "{example}: the conductor took the answer to {}", call.args);
+    }
+
+    /// Answer the wait of `run` on its navigator, the conductor, as the fake navigator of `trail_guide` does, the
+    /// examples' scripts by name in `scripts`: go to the place the meaning of the outcome the place ended with names,
+    /// else finish the run; what it waited at.
+    async fn navigate_as_the_guide(&self, scripts: &HashMap<String, String>, run: &RunId) -> NavigationKind {
+        let header = self.header(run).await;
+        let navigation = header.navigation.expect("the run waits on its navigator");
+        let leg = &header.route[usize::try_from(navigation.leg).unwrap()];
+        let trail = leg.trail.as_ref().expect("a saved trail's leg").to_string();
+        let meta = ants_trail::check(&scripts[&trail]).unwrap();
+        let (outcome, meaning, state, left) = match navigation.kind {
+            NavigationKind::Fork => {
+                let outcome = leg.outcome.clone().expect("the outcome the leg forked at");
+                let meaning = meta.place(leg.at.as_deref()).unwrap().outcomes[&outcome].clone();
+                (outcome, meaning, Value::Null, None)
+            }
+            NavigationKind::Freehand => {
+                let (outcome, meaning) = freehand_outcome(&meta, leg.at.as_deref()).expect("an outcome declared");
+                (outcome.clone(), meaning, leg.args.clone(), Some(outcome))
+            }
+            kind => panic!("{trail}: an example waits on its navigator at a {kind:?}"),
+        };
+        let answer = |action, reason: &str| Navigate {
+            run: run.clone(),
+            action,
+            trail: None,
+            at: None,
+            state: None,
+            outcome: left.clone(),
+            reason: reason.to_owned(),
+        };
+        if let Some((to, at)) = super::guide_host::navigate(scripts, &trail, &meaning) {
+            let go =
+                Navigate { trail: Some(to.parse().unwrap()), at, ..answer(NavigateAction::Go, "named by the outcome") };
+            if self.trails.navigate(&ant("lead"), go).await.is_ok() {
+                return navigation.kind;
+            }
+        }
+        let finish =
+            Navigate { state: Some(finished(state, &outcome)), ..answer(NavigateAction::Finish, "nowhere to go on") };
+        self.trails.navigate(&ant("lead"), finish).await.unwrap();
+        navigation.kind
     }
 
     /// The goto() calls of `run` the conductor refused, as its journal holds them.
@@ -70,9 +122,11 @@ async fn run_examples(markdown: &str, dir: &str) -> Ran {
     init(&server).await;
     let dir = scratch_dir(dir);
     let examples = examples(markdown);
+    let mut scripts = HashMap::new();
     for (script, _) in &examples {
         let meta = ants_trail::check(script).unwrap();
         std::fs::write(dir.join(format!("{}.py", meta.name)), script).unwrap();
+        scripts.insert(meta.name, script.clone());
     }
     let colony = vec![colony_entry("worker", &["ops", "review", "rust", "security"])];
     let mut lead = conductor_saving(&server, &ants_binary(), colony, Some(dir.clone())).await;
@@ -94,6 +148,13 @@ async fn run_examples(markdown: &str, dir: &str) -> Ran {
         while !lead.header(&run).await.finished() {
             let Ok(sent) = tokio::time::timeout(Duration::from_millis(200), lead.sent.recv()).await else { continue };
             let sent = sent.unwrap();
+            if let Some(wake) = &sent.navigates {
+                match lead.navigate_as_the_guide(&scripts, &wake.run).await {
+                    NavigationKind::Fork => ran.forks += 1,
+                    _ => ran.freehand += 1,
+                }
+                continue;
+            }
             let Some(marks) = &sent.trail_step else {
                 lead.aside(sent);
                 continue;
@@ -118,16 +179,18 @@ async fn run_examples(markdown: &str, dir: &str) -> Ran {
 
 #[tokio::test]
 async fn every_example_of_the_guide_runs_to_its_end_in_a_conductor() {
-    let Ran { refused, legs, children } = Box::pin(run_examples(GUIDE, "trail-guide-examples")).await;
+    let Ran { refused, legs, children, forks, freehand } = Box::pin(run_examples(GUIDE, "trail-guide-examples")).await;
     if legs.is_empty() {
         return;
     }
     assert!(refused > 0, "the conductor refused no goto: {legs:?}");
+    assert!(forks > 0 && freehand > 0, "{forks} forks and {freehand} freehand places navigated");
     assert!(legs.iter().any(|legs| *legs >= 4), "no route of 4 legs: {legs:?}");
     assert!(children > 0, "no example starts a child run");
 }
 
 #[tokio::test]
 async fn every_example_of_the_trails_docs_runs_to_its_end_in_a_conductor() {
-    Box::pin(run_examples(DOCS, "trail-docs-examples")).await;
+    let Ran { legs, forks, freehand, .. } = Box::pin(run_examples(DOCS, "trail-docs-examples")).await;
+    assert!(legs.is_empty() || forks + freehand > 0, "no example of the docs waited on its navigator");
 }

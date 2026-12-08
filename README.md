@@ -14,6 +14,7 @@ Standalone coding agent CLIs run one session in one terminal on one machine. `an
 - **Isolation & guardrails:** per-thread git worktrees, role-scoped NKey/JWT credentials, end-to-end sealed human direct messages, tool allowlists and approvals, prompt and spend caps, and secret redaction.
 - **Resilient transport:** works over `wss://`, `tls://`, private Dev Tunnels, or an HTTP/1.1 fallback bridge (`ants bridge`), with optional per-machine store-and-forward leaf nodes for offline operation.
 - **Personal context & work:** built-in sense keeps private memories, fenced task claims, commitments and reminders; the active daemon delivers timed and condition-triggered wake-ups ([sense](docs/sense.md#work-and-reminders)). [Dreams](docs/sense.md#dreams) review recent work, track sage findings and their follow-ups, and proceed without a sage when no review is available.
+- **Trails & the trail map:** Python scripts whose code orchestrates ants step by step (fan-outs, verification rounds, human approvals), each run surviving restarts within its spending limits; a trail's places are described with their outcomes, every move of a run records who made it and why, and the moves between saved trails form one colony-wide map, credited with each run's outcome, that the run's navigator, an ant, reads at a fork to choose where the run goes next ([trails](docs/trails.md)).
 - **Lean single binary:** one `ants` executable provides the CLI, terminal UIs (`ants chat`, `ants dash`), ant daemon, credential signer, channel manager, webhook/notification server, hook runner, and HTTPS bridge. Idle `ants daemon` keeps under 10 MB of private memory with its ant's sense data open, enforced in CI ([footprint](docs/operations.md#footprint)).
 
 ## Architecture
@@ -96,6 +97,7 @@ ants channel create ops --member dev-a
 ants post --wait '#ops' "@dev-a check the failing build"
 ants trail save deploy.py                           # a trail: a Python script orchestrating ants
 ants trail run deploy --follow                      # start and follow a run, its spending limits shown first
+ants trail map                                      # where runs went from each place, credited with their outcomes
 ants                                                # full-screen chat with mouse, clipboard and background alerts (also: ants chat)
 ```
 
@@ -136,7 +138,7 @@ ants ask --wait @dev-b "run the test suite"
 | [docs/architecture.md](docs/architecture.md) | Wire stores and subjects, delivery retries, worktrees, colony, MCP tools, channels, escalations, dead letters |
 | [docs/sense.md](docs/sense.md) | Built-in sense: an ant's brief, memories, resume registers and handoffs, tasks, commitments, reminders, persona, skills and dreams, what operators see of them, limits |
 | [docs/tasks.md](docs/tasks.md) | Tasks and boards: the model, states, rights, how daemons start tasks, the turn-end rule, attempts, waits, reviews and rulings, clocks and the lead's digest, tasks for a person, guards, limits |
-| [docs/trails.md](docs/trails.md) | Trails: Python scripts a conductor's daemon runs to coordinate ants and humans; saving (`ants trail save`, ants' `save_trail`), starting (CLI, `run_trail`, schedules), following, stopping and resuming runs, limits, trust, the tips steps leave for later runs, ratings, the trail map of moves credited with their runs' outcomes (`ants trail credit`), runs started for a goal, autopilot and exploration, storage, workers |
+| [docs/trails.md](docs/trails.md) | Trails: Python scripts a conductor's daemon runs to coordinate ants and humans; places and their outcomes, saving (`ants trail save`, ants' `save_trail`), starting (CLI, `run_trail`, schedules, goals), routes (`goto()`, `fork()`, `change_route`), navigation at forks and freehand places, the trail map of moves credited with their runs' outcomes (`ants trail map`, `ants trail credit`), autopilot, exploration, paving and pruning, following, stopping and resuming runs, limits, trust, the tips steps leave for later runs, ratings, storage, workers |
 | [docs/cli.md](docs/cli.md) | Full CLI command reference, environment variables, thread search/marks, `ants chat` and `ants dash` |
 | [docs/config.md](docs/config.md) | `config.toml`, shared settings, harnesses, fallbacks, templates, manager ants, spend caps, permissions, redaction, schedules |
 | [docs/auth.md](docs/auth.md) | NKey/JWT credentials, revocations, backups, device encryption and sealed messages, admin orders, assistants, GitHub login, OS keystores, ACLs |
@@ -146,7 +148,7 @@ ants ask --wait @dev-b "run the test suite"
 | [docs/operations.md](docs/operations.md) | Platform specifics, upgrades, service units, managed `nats-server`, Prometheus monitoring for ants and services, daemon footprint |
 | [docs/container-demo.md](docs/container-demo.md) | Isolated three-node local demo in Apple container, Docker, Podman or wslc |
 | [contrib/skills/ants/SKILL.md](contrib/skills/ants/SKILL.md) | Agent skill teaching external coding agents to use the `ants` CLI |
-| [contrib/skills/ants-trails/SKILL.md](contrib/skills/ants-trails/SKILL.md) | Trail authoring guide for ants and humans: the API, sandbox, limits, patterns and complete example trails |
+| [contrib/skills/ants-trails/SKILL.md](contrib/skills/ants-trails/SKILL.md) | Trail authoring guide for ants and humans: the API, places and outcomes, routes, navigating a run at a fork or a freehand place, the sandbox, limits, patterns and complete example trails |
 | [contrib/skills/ants-tasks/SKILL.md](contrib/skills/ants-tasks/SKILL.md) | Agent skill teaching an ant to work board tasks (`task_done`, `task_wait`, `task_release`, reviews, rulings) and a lead to triage, in place of tracker claim, heartbeat and pull request watching rules |
 | [contrib/skills/ants-pr-watch/SKILL.md](contrib/skills/ants-pr-watch/SKILL.md) | Agent skill teaching an ant to follow a pull request to its merge with a `pr-blocked` trail watcher (gh or Forgejo) |
 

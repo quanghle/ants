@@ -1,8 +1,11 @@
 //! What the tests running the trail examples of contrib/skills/ants-trails/SKILL.md and docs/trails.md share: the
-//! examples, and a fake host's answers to their steps.
+//! examples, a fake host's answers to their steps, and a fake navigator choosing where a run goes from a fork or a
+//! freehand place.
+
+use std::collections::HashMap;
 
 use ants_proto::{CallAnswer, TrailFunction};
-use ants_trail::Call;
+use ants_trail::{Call, Meta};
 use serde_json::{Map, Value, json};
 
 pub const GUIDE: &str = include_str!("../../../../contrib/skills/ants-trails/SKILL.md");
@@ -44,6 +47,39 @@ pub fn examples(markdown: &str) -> Vec<(String, Value)> {
         examples.push((script.clone(), args));
     }
     examples
+}
+
+/// Where the fake navigator takes a run whose place of trail `trail` ended with an outcome meaning `meaning`, the
+/// examples' scripts by name in `scripts`: to the first place the meaning names, an example by its name (`fix`,
+/// `triage@report`) or a waypoint of `trail` (`answer`); none when it names none, the navigator then finishing the run.
+pub fn navigate(scripts: &HashMap<String, String>, trail: &str, meaning: &str) -> Option<(String, Option<String>)> {
+    let meta = |name: &str| scripts.get(name).map(|script| ants_trail::check(script).unwrap());
+    let has = |meta: &Meta, at: &str| meta.waypoints().any(|waypoint| waypoint == at);
+    for word in meaning.split(|c: char| !(c.is_ascii_alphanumeric() || "@-_".contains(c))) {
+        let (name, at) = word.split_once('@').map_or((word, None), |(name, at)| (name, Some(at)));
+        if let Some(named) = meta(name)
+            && at.is_none_or(|at| has(&named, at))
+        {
+            return Some((name.to_owned(), at.map(str::to_owned)));
+        }
+        if at.is_none() && meta(trail).is_some_and(|own| has(&own, word)) {
+            return Some((trail.to_owned(), Some(word.to_owned())));
+        }
+    }
+    None
+}
+
+/// The outcome the fake navigator leaves a freehand place with, its first declared, with what it means; none for a
+/// place declaring none.
+pub fn freehand_outcome(meta: &Meta, at: Option<&str>) -> Option<(String, String)> {
+    let place = meta.place(at)?;
+    place.outcomes.iter().next().map(|(outcome, meaning)| (outcome.clone(), meaning.clone()))
+}
+
+/// The result of a run the fake navigator finishes with `state`: the state, or the outcome its place ended with when
+/// it holds none.
+pub fn finished(state: Value, outcome: &str) -> Value {
+    if state.is_null() { json!(outcome) } else { state }
 }
 
 /// FNV-1a: the fake host's answers depend only on what a step asks.

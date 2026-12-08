@@ -2720,6 +2720,101 @@ X8() {
         || fail "leaf-ant did not answer on two threads"
 }
 
+# The trail of X9, saved as x9-T: its place classify forks at once with outcome bug, for the run's navigator to choose
+# where it goes, fix or answer, two scripted places that end the run with no step. The token in its name keeps the
+# map's edges from its places this scenario's alone.
+save_map_trail() {
+    local t=$1
+    container exec --interactive "$name-client" sh -c "cat >/tmp/x9-$t.py" <<EOF
+meta = {
+    "name": "x9-$t",
+    "description": "An end-to-end test of the trail map of ants: classify forks, the navigator chooses where to go on",
+    "phases": [],
+    "waypoints": {
+        "classify": {
+            "description": "Classifies the issue of an end-to-end test, always a bug, and forks for the navigator",
+            "takes": "t, the token of the test",
+            "outcomes": {"bug": "the issue is a bug: fix takes it"},
+        },
+        "fix": {"description": "Fixes a bug: where a bug goes after classify", "takes": "t, the token of the test"},
+        "answer": {"description": "Answers a question, which is no bug", "takes": "t, the token of the test"},
+    },
+}
+
+
+async def classify(state):
+    await fork("bug", state=state)
+
+
+async def fix(state):
+    return "FIXED-" + state["t"]
+
+
+async def answer(state):
+    return "ANSWERED-" + state["t"]
+EOF
+    alice trail save "/tmp/x9-$t.py" >/dev/null
+}
+
+# start_map_run T: starts a run of x9-T conducted, and so navigated, by hub-ant; prints {"run","conductor","thread"}.
+# Autopilot off: the fork always wakes the navigator, whatever the map holds.
+start_map_run() {
+    alice trail run "x9-$1" --ant hub-ant --args "$(jq -cn --arg t "$1" '{t: $t}')" --autopilot off --wall 30m --yes --json
+}
+run_over() { case "$(run_state "$1")" in done | failed | stopped) return 0 ;; *) return 1 ;; esac; } # run_over RUN
+# forked_by_navigator RUN: the run's second leg was entered by a fork of hub-ant, its navigator, after outcome bug of
+# classify, with a reason: the facts recorded, whatever the model's wording or the place it chose.
+forked_by_navigator() {
+    run_field "$1" --exit-status '.run.route[0].outcome == "bug" and (.run.route[1].via | .kind == "fork"
+        and .by.who == "ant" and .by.ant == "hub-ant" and .outcome == "bug" and ((.reason // "") | length > 0))' >/dev/null
+}
+
+scenario X9 P1 "A fork the navigator decides with a reason, on the trail map for the next run"
+X9() {
+    local t out place to edge th2
+    t=$(tok)
+    run= run2=
+    trap 'stop_unended "$run"; stop_unended "$run2"; alice trail rm "x9-'"$t"'" >/dev/null 2>&1 || true' EXIT
+    save_map_trail "$t"
+    place="x9-$t@classify"
+    out=$(start_map_run "$t")
+    printf '%s\n' "$out"
+    run=$(jq -r '.run // empty' <<<"$out")
+    [ -n "$run" ] || fail "no run started"
+    eventually 300 run_over "$run"
+    alice trail show "$run"
+    [ "$(run_state "$run")" = done ] || fail "the first run is $(run_state "$run"), not done"
+    forked_by_navigator "$run" || fail "the first run went on by no fork of its navigator's with a reason"
+    to=$(run_field "$run" '.run.route[1] | .trail + (if .at then "@" + .at else "" end)')
+    edge="$place -[bug]-> $to"
+    note "the navigator went on to $to: $(run_field "$run" .run.route[1].via.reason)"
+    alice trail show "$run" | has "-[bug: fork by hub-ant: " "the route in ants trail show"
+    out=$(alice trail map "$place" --outcome bug --json)
+    printf '%s\n' "$out"
+    jq --slurp --exit-status --arg to "$to" 'length == 1 and (.[0] | (.to.trail + (if .to.at then "@" + .to.at else "" end)) == $to
+        and .runs == 1 and .reasons[0].kind == "fork" and .reasons[0].by.ant == "hub-ant")' <<<"$out" >/dev/null \
+        || fail "the trail map holds no edge $edge of one run with the navigator's reason"
+    alice trail map "$place" | has "$edge" "ants trail map"
+    alice trail credit "$run" worked --why "e2e X9-$t: the fork went where it should" | has "credited run $run"
+
+    # The second run's fork wakes the navigator with the map's edges from the place, the first run's among them,
+    # credited: what find_trails(from, outcome) tells.
+    out=$(start_map_run "$t")
+    printf '%s\n' "$out"
+    run2=$(jq -r '.run // empty' <<<"$out")
+    th2=$(jq -r '.thread // empty' <<<"$out")
+    [ -n "$run2" ] && [ -n "$th2" ] || fail "no second run started"
+    woken() { ant_texts "$th2" | grep -qF "Edges of the trail map leaving $place after outcome \"bug\""; }
+    eventually 240 woken
+    ant_texts "$th2" | has "1. $edge" "the edge ranked in the navigator's wake"
+    ant_texts "$th2" | has "1 run, 1 credited" "the edge's record in the navigator's wake"
+    eventually 300 run_over "$run2"
+    alice trail show "$run2"
+    [ "$(run_state "$run2")" = done ] || fail "the second run is $(run_state "$run2"), not done"
+    forked_by_navigator "$run2" || fail "the second run went on by no fork of its navigator's with a reason"
+    note "the second navigator went on to $(run_field "$run2" '.run.route[1] | .trail + (if .at then "@" + .at else "" end)')"
+}
+
 # --- K. Credentials and sealing -------------------------------------------------------------------------------------
 
 scenario K1 P1 "Revoked credentials are cut off at the hub and behind a leaf"

@@ -1,13 +1,14 @@
 A trail is a Python script (Monty's subset) that orchestrates ants: its code decides which ant takes each step, how
 many run at once and how results merge. Its first statement is a literal
 `meta = {"name": "...", "description": "...", "phases": ["..."]}`; `await` works at the top level, and the value of
-the last expression (JSON) is the run's result. A trail's places: meta's `"waypoints"`, a dict literal of at most 32
-places in order, `{"a": {"description": "what it is for", "takes": "its state", "outcomes": {"done": "what it
-means"}}, ...}`, each naming a top-level `async def a(state)`; a run enters at a waypoint (the first unless a goto
-names one), whose return value is the result, and the top level then holds only meta, imports, definitions and
-constants. A place giving `"freehand": "instructions"` names no def: a run entering it waits there for its navigator
-to work it in its own turns and leave it with navigate, naming one of its outcomes. A trail without waypoints is one place, its start: its meta may declare
-`"outcomes"` beside its description.
+the last expression (JSON) is the run's result.
+Places: a trail is made of described places, which a navigator choosing where a run goes reads instead of the script.
+Meta's `"waypoints"` is a dict literal of at most 32 places in order, the first the start: `{"a": {"description":
+"what it is for", "takes": "its state", "outcomes": {"done": "what it means, where it usually goes"}}, ...}`. A scripted
+place names a top-level `async def a(state)`, whose return value is the run's result; the top level then holds only
+meta, imports, definitions and constants. A place giving `"freehand": "instructions"` names no def: a run entering it
+waits for its navigator to work it in its own turns. A trail without waypoints is one place, its start: its meta may
+declare `"outcomes"` beside its description.
 - `await agent(prompt, ant=None, capability=None, team=None, schema=None, label=None, tips=None)`: one step, a
   message on a fresh thread with no context, to the ant named, to an ant with the capability, to the lead of the team
   named (at most one of ant=, capability= and team=), or else to the conductor itself.
@@ -21,17 +22,17 @@ to work it in its own turns and leave it with navigate, naming one of its outcom
   on a calling run's route); returns its result; its steps and turns count against the root run's limits.
 - `await goto(trail=None, at=None, state=None, outcome=None, reason=None)`: ends this leg where called (its steps
   waited on dropped) and goes on in saved trail `trail` (this one without it) at waypoint `at` (its start without it),
-  `state` (JSON) its `args`; the route records the move with `outcome`, how this place ended (one it
-  declares, else RuntimeError), and `reason` (at most 500 characters). A run enters each (trail, waypoint) once: a goto to one entered before, or to
-  one missing, raises RuntimeError, to catch and take another exit. Loops belong inside one waypoint. An ant
-  answering a step may ask a detour or a switch with change_route, applied as its step is answered unless meta's
-  `"route_changes"` is `"off"` (or `"ask"`, put to the run's navigator); `"auto"` by default.
-- `await fork(outcome, state=None)`: ends this leg at a fork, with an `outcome` its place declares, for the run's
-  navigator to choose where to go next with `state`; an outcome the place does not declare raises RuntimeError naming
-  those it does. A fork taken records the outcome on the leg and, unless autopilot takes a pinned or well-credited
-  edge of the map, wakes the run's navigator (its conductor, or the colony's), which answers with navigate: go to a
-  place, take a detour first, or finish the run, with a reason. run_trail(goal=…) starts a run its navigator places.
-  find_trails(from="trail@waypoint", outcome=…) ranks where runs went next from a place.
+  `state` (JSON) its `args`; the route records the move with `outcome`, how this place ended (one it declares, else
+  RuntimeError), and `reason` (at most 500 characters). A run enters each place once: a goto to one entered before,
+  or to one missing, raises RuntimeError, to catch and take another exit. Loops belong inside one waypoint.
+- `await fork(outcome, state=None)`: ends this leg at a fork, with an `outcome` its place declares (else RuntimeError
+  naming those it does), for the run's navigator (its conductor, or the colony's) to choose where to go next with
+  `state`. Use it where several places could follow and earlier runs should decide; goto() where the code knows.
+  Unless autopilot takes a pinned or well-credited edge of the trail map, the navigator is woken on the run's thread
+  with the journey so far, the place, the map's ranked edges from there and the tips left at that fork, and answers
+  with navigate (go to a place, detour, finish), always with a reason, which the route and the map keep.
+- An ant answering a step may ask its run for a detour or a switch with change_route, applied as the step is answered
+  unless meta's `"route_changes"` is `"off"` (`"ask"` puts it to the navigator; `"auto"` by default).
 - `phase(title)`, `log(text)`, `print()`: notes on the run's thread; they never wait. `args`: the leg's JSON input.
 - A watcher's trail (sense_remind's `watch` trigger) prompts no ant and writes no note: it reads with
   `await command(cmd)` (`{"status", "stdout"}`, under the ant's allow rules), `await read_file(path)` (workdir text or
@@ -47,8 +48,12 @@ to work it in its own turns and leave it with navigate, naming one of its outcom
   `explore` (2 navigator moves to places no credited edge leads to) and `autopilot` (on).
   Per resume, 64 KiB of print(), log() and phase() text and 1 MiB of call arguments (past either the call raises
   RuntimeError); notes over 4000 bytes are cut; a result over 768 KiB fails the run.
+The map: every move between places of saved trails is an edge, credited with how its run went.
+find_trails(from="trail@waypoint", outcome=…) ranks where runs went next from a place; find_trails(query=…) ranks
+trails and places to start a task at. run_trail(goal=…) starts a run its navigator places.
 Patterns: pipeline by default, parallel only when a stage needs every result; verify each finding with a skeptic step
 on another ant than its author; repeat discovery until a round finds nothing new, under a round cap; log whatever is
 skipped or capped; schema= for every reply whose fields are read; self-contained prompts; try/except RuntimeError
-around a step the run can do without; small saved trails composed with goto() and trail() over one large script.
+around a step the run can do without; small saved trails composed with goto(), fork() and trail() over one large
+script; describe each place and outcome for a reader who never saw the script.
 The full guide, with complete examples: contrib/skills/ants-trails/SKILL.md in the ants repository.

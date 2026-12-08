@@ -220,7 +220,7 @@ uplink() {  # uplink leaf|client down|up: point the node's leaf at a dead addres
   of prose. A scenario passes when every line under **Expect** holds; where a model's wording may vary, the
   expectation names what is stored (`ants thread show`, `ants thread search`), not the wording.
 - **Priority:** P0 must pass before a release, P1 should, P2 is worth a look. **Prompts:** the model turns a scenario
-  spends, to budget a run; a full run of P0 and P1 spends about 135.
+  spends, to budget a run; a full run of P0 and P1 spends about 140.
 - Scenarios run one after the other, in the order given within a group; a group leaves the fixture as it found it.
   `ants thread show last` and `ants ask --thread last` name the latest thread of the human asking.
 - Wait bounds: `--timeout 3m` on every `--wait`; `live` in the colony within 30 s of a start; an admin order's outcome
@@ -1709,6 +1709,64 @@ is too late); `leaf-ant`'s reply arrives on the step's thread and changes nothin
 journal holds no answer for the step; the resume sends the step anew on a new thread, so `leaf-ant` answers
 `SECOND-$t` on two threads, and the run ends `done:` with both tokens.
 
+### X9 · A fork the navigator decides with a reason, on the trail map for the next run (P1, 4 prompts)
+
+`/tmp/x9-$t.py` on the client, saved as `x9-$t` so that the map's edges from its places are this scenario's alone. Its
+place `classify` forks at once with outcome `bug`; `fix` and `answer` are scripted places that end the run with no
+step, so the only turns are the navigator's and the rating invitations':
+
+```python
+meta = {
+    "name": "x9-$t",
+    "description": "An end-to-end test of the trail map of ants: classify forks, the navigator chooses where to go on",
+    "phases": [],
+    "waypoints": {
+        "classify": {
+            "description": "Classifies the issue of an end-to-end test, always a bug, and forks for the navigator",
+            "takes": "t, the token of the test",
+            "outcomes": {"bug": "the issue is a bug: fix takes it"},
+        },
+        "fix": {"description": "Fixes a bug: where a bug goes after classify", "takes": "t, the token of the test"},
+        "answer": {"description": "Answers a question, which is no bug", "takes": "t, the token of the test"},
+    },
+}
+
+
+async def classify(state):
+    await fork("bug", state=state)
+
+
+async def fix(state):
+    return "FIXED-" + state["t"]
+
+
+async def answer(state):
+    return "ANSWERED-" + state["t"]
+```
+
+```sh
+t=$(tok); alice trail save /tmp/x9-$t.py
+alice trail run x9-$t --ant hub-ant --args "{\"t\":\"$t\"}" --autopilot off --wall 30m --yes --json
+alice trail show RUN; alice trail show RUN --json        # until done
+alice trail map x9-$t@classify --outcome bug --json; alice trail map x9-$t@classify
+alice trail credit RUN worked --why "e2e X9-$t"
+alice trail run x9-$t --ant hub-ant --args "{\"t\":\"$t\"}" --autopilot off --wall 30m --yes --json
+alice thread show THREAD2                               # the second run's thread, until the navigator is woken
+alice trail show RUN2 --json; alice trail rm x9-$t
+```
+
+`hub-ant` conducts both runs, and so navigates them, the colony naming no navigator; `--autopilot off` keeps every
+fork for the navigator.
+
+**Expect** the first run ends `done`; its record (`ants trail show --json`) holds the outcome `bug` on its first leg
+and a second leg entered by a move of kind `fork`, by `hub-ant`, after outcome `bug`, with a reason; `ants trail show`
+prints the route `x9-$t@classify -[bug: fork by hub-ant: …]-> x9-$t@PLACE`. `ants trail map x9-$t@classify --outcome
+bug --json` lists that one edge, of one run, its latest reason the navigator's fork. The credit is taken (`credited run
+RUN`). The second run's fork wakes `hub-ant` on its thread with the map's edges from `x9-$t@classify` after outcome
+`bug` (what `find_trails(from, outcome)` tells): the first run's edge ranked `1.`, its record `1 run, 1 credited`.
+The second run ends `done`, its second leg a fork by `hub-ant` with a reason too. Which place the navigator chooses,
+and its words, are the model's: only the recorded facts are checked.
+
 ## K. Credentials and sealing
 
 ### K1 · Revoked credentials are cut off at the hub and behind a leaf (P1)
@@ -1838,6 +1896,7 @@ alice thread search --to ghost-$t --since 2h
 | `ants chat`: live state, sending, cards, ant view, reconnect, marks and replies | U1–U10 |
 | Sense memories, reminders and wake-ups | X1, X2 |
 | Trails across machines; stops, withdrawals, resumes (by CLI, admin order and `ants chat`), limit failures | X3–X8 |
+| The trail map: a fork its navigator decides with a reason, the edge on the map, a human's credit, the edge ranked for the next run | X9 |
 | Revocation, sealed messages between humans | K1, K2, U9 |
 | Dreams alone and reviewed by a sage, the sage's records, a sage no daemon serves | D1, D2, D3 |
 
@@ -1862,7 +1921,8 @@ produced on demand:
   `config.toml`, 30 minutes and 4 hours by default, which `ants ant set` does not reach.
 - What of dreams and sage reviews needs a day or more: a sage silent for 6 hours, a late answer offered in the next
   dream, follow-up findings, a sage's own dream, a second dream a day later (one a day at most).
-- Personas and skills; trail routes, child runs, tips, ratings and schedules; a stop order waiting for a conductor
+- Personas and skills; trail gotos, route changes, freehand places, goal starts, autopilot, child runs, tips, ratings and
+  schedules; a stop order waiting for a conductor
   whose machine is down, a resume raising `--wall` after a run failed on its wall time (each worth a scenario, left
   for the cost of a stopped node or a long wait).
 - Ant templates and manager ants, clone, export and import, `ants dash`, `ants hook run`.
