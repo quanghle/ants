@@ -1,5 +1,5 @@
-//! The trail runs reporting on a thread, as its side panel lists them: each run's phases, with the steps of those it is
-//! at, who answers each and what that ant does now, and the runs started for a step under it.
+//! The trail runs reporting on a thread, as its side panel lists them: each run's latest moves and phases, with the
+//! steps of those it is at, who answers each and what that ant does now, and the runs started for a step under it.
 
 use ants_client::trails::{MAX_NESTED, Phase, Reached, Run, Step};
 use ants_proto::{RunEnd, StepStage, ThreadId};
@@ -17,6 +17,8 @@ use crate::tui::style;
 const ENDED_STEPS: usize = 4;
 /// How many ended runs show, the latest.
 const ENDED_RUNS: usize = 3;
+/// How many of the moves of a run going on show, the latest: where each led, who made it and why.
+const MOVES: usize = 3;
 
 /// A line of the panel, and the thread a click on it opens.
 pub(super) type Row = (Line<'static>, Option<ThreadId>);
@@ -68,6 +70,9 @@ impl Section<'_> {
                 Span::styled(format!(" · {}", run.conductor), Style::new().fg(Color::Magenta)),
             ];
             self.row(indent, name, &self.age(run.started_at), None);
+            for line in &run.moves[run.moves.len().saturating_sub(MOVES)..] {
+                self.row(indent + 2, vec![Span::styled(one_line(line, 200), style::dim())], "", None);
+            }
             for phase in run.outline(trails.steps(thread)) {
                 self.phase(&phase, indent + 2, depth);
             }

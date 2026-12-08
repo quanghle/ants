@@ -172,6 +172,17 @@ expression: value
     "turns": 7,
     "running": 1
   },
+  "route_change": {
+    "kind": "switch_and_return",
+    "trail": "bisect",
+    "at": "narrow",
+    "state": {
+      "test": "login"
+    },
+    "return_at": "report",
+    "reason": "flaky test, bisect first",
+    "run": "019a7d2f-0000-7000-8000-000000000001"
+  },
   "trail_start": {
     "trail": "nightly-audit",
     "args": {

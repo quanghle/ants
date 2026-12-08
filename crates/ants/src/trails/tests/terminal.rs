@@ -91,6 +91,7 @@ fn a_run_shows_its_phase_error_labels_and_answers_on_their_own_lines() {
         pending: vec![pending],
         queued: Vec::new(),
         anew: Vec::new(),
+        changes: Vec::new(),
     };
     lines.extend(follower.session(&session));
     lines.extend(follower.entry(&journal[0]));

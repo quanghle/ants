@@ -285,9 +285,12 @@ impl Printer {
             StatusUpdate::Phase { run, phase } => {
                 return self.line(&format!("[{thread}] {named}{forged}: trail run {run} phase: {phase}"));
             }
-            StatusUpdate::Leg { run, leg, trail, waypoint } => {
+            StatusUpdate::Leg { run, leg, trail, waypoint, via } => {
                 let entry = ants_proto::leg_entry(trail.as_ref(), waypoint.as_deref());
-                return self.line(&format!("[{thread}] {named}{forged}: trail run {run} leg {leg} {entry} started"));
+                let via =
+                    via.as_ref().and_then(ants_proto::LegVia::label).map_or_default(|label| format!(" [{label}]"));
+                return self
+                    .line(&format!("[{thread}] {named}{forged}: trail run {run} leg {leg} {entry} started{via}"));
             }
             update @ (StatusUpdate::RunEnded { .. }
             | StatusUpdate::OrderSettled { .. }

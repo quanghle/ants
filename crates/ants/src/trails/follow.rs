@@ -40,7 +40,8 @@ impl Follower {
     pub(super) fn header(&mut self, run: &TrailRun) -> Vec<String> {
         let mut lines = Vec::new();
         for leg in run.route.iter().skip(self.legs.max(1)) {
-            lines.push(format!("went on to {}", entered(leg)));
+            let via = leg.via.label().map_or_default(|label| format!(" [{label}]"));
+            lines.push(format!("went on to {}{via}", entered(leg)));
         }
         self.legs = self.legs.max(run.route.len());
         if run.phase != self.phase {

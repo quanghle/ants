@@ -279,8 +279,9 @@ pub enum StatusUpdate {
         phase: String,
     },
     /// A leg of the trail run `run`, which the ant conducts and which reports on the thread, started: the leg `leg` of
-    /// its route, counted from 0, the first at the run's start and each next one a goto() led to, entering the saved
-    /// trail `trail` (absent for an inline script) at the waypoint `waypoint` (absent for the trail's start).
+    /// its route, counted from 0, the first at the run's start and each next one the move ending the one before led to
+    /// (`via`, absent for the first), entering the saved trail `trail` (absent for an inline script) at the waypoint
+    /// `waypoint` (absent for the trail's start).
     Leg {
         run: RunId,
         leg: u32,
@@ -288,6 +289,8 @@ pub enum StatusUpdate {
         trail: Option<TrailName>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         waypoint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<crate::LegVia>,
     },
     /// The trail run `run`, which the ant conducts and which reports on the thread, ended `state`: started on the
     /// saved trail `trail` (absent for an inline script), as a child of the run `parent`, if one, having sent `steps`

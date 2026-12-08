@@ -57,8 +57,14 @@ impl Trails {
         let Some(leg) = run.leg() else { return };
         let index = u32::try_from(run.route.len() - 1).unwrap_or(u32::MAX);
         tracing::info!(run = %run.run, leg = index, trail = ?leg.trail, at = ?leg.at, "trail leg");
-        let update =
-            StatusUpdate::Leg { run: run.run.clone(), leg: index, trail: leg.trail.clone(), waypoint: leg.at.clone() };
+        let via = (index > 0).then(|| leg.via.clone());
+        let update = StatusUpdate::Leg {
+            run: run.run.clone(),
+            leg: index,
+            trail: leg.trail.clone(),
+            waypoint: leg.at.clone(),
+            via,
+        };
         crate::monitoring::status::publish(&self.inner.client, &self.inner.ant, &run.thread, update);
     }
 
@@ -183,12 +189,12 @@ impl Trails {
         }
     }
 
-    async fn note(&self, run: &TrailRun, text: &str, title: Option<String>) {
+    pub(super) async fn note(&self, run: &TrailRun, text: &str, title: Option<String>) {
         self.note_on(&run.run, &run.thread, text, title).await;
     }
 
     /// Post `text` to the notes of the thread of `run` with the turns they have left: a report spends none.
-    async fn note_on(&self, run: &RunId, thread: &ThreadId, text: &str, title: Option<String>) {
+    pub(super) async fn note_on(&self, run: &RunId, thread: &ThreadId, text: &str, title: Option<String>) {
         let notes = &self.inner.notes;
         for _ in 0..NOTE_TRIES {
             let read = match notes.read(thread).await {

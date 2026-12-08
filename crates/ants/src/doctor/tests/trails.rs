@@ -291,6 +291,7 @@ async fn the_runs_check_reads_every_conductor_s_runs_with_a_human_s_credentials(
         pending: vec![step("dev-b")],
         queued: Vec::new(),
         anew: Vec::new(),
+        changes: Vec::new(),
     };
     put(&a_js, &trail_session_key(&dev_a, &run.run), &session).await;
     let checks = check_runs(Some(&served), now).await;

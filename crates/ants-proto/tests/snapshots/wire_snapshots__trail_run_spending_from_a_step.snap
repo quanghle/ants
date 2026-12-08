@@ -37,6 +37,26 @@ expression: value
       }
     }
   ],
+  "returns": [
+    {
+      "leg": 0,
+      "at": "report",
+      "by": "dev-a",
+      "reason": "flaky test, bisect first"
+    }
+  ],
+  "detours": [
+    {
+      "leg": 1,
+      "call": 3,
+      "trail": "lint",
+      "by": "dev-a",
+      "reason": "style first",
+      "run": "019a7d2e-0000-7000-8000-000000000007",
+      "nested": true,
+      "result": "done: clean"
+    }
+  ],
   "owner": "alice",
   "thread": "019a7d2c-0000-7000-8000-000000000001",
   "spends_from": {

@@ -60,6 +60,8 @@ mod limits;
 mod map;
 #[path = "trail_daemon/mcp.rs"]
 mod mcp;
+#[path = "trail_daemon/moves.rs"]
+mod moves;
 #[path = "trail_daemon/nested.rs"]
 mod nested;
 #[path = "trail_daemon/ratings.rs"]

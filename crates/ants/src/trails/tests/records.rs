@@ -1,8 +1,9 @@
 //! The runs conductors keep: `ants trail runs` and `ants trail show RUN`.
 
 use ants_proto::{
-    CallAnswer, JournalEntry, PendingCall, QueuedCall, Role, RunId, RunState, ThreadId, TrailFunction, TrailLeg,
-    TrailParent, TrailRun, TrailRunIndex, TrailSession, Uuid, trail_call_key, trail_runs_index_key, trail_session_key,
+    CallAnswer, JournalEntry, LegVia, MoveKind, Mover, PendingCall, QueuedCall, ReturnPoint, Role, RunDetour, RunId,
+    RunState, ThreadId, TrailFunction, TrailLeg, TrailParent, TrailRun, TrailRunIndex, TrailSession, Uuid,
+    trail_call_key, trail_runs_index_key, trail_session_key,
 };
 use chrono::{TimeDelta, Utc};
 use serde_json::json;
@@ -111,7 +112,7 @@ fn a_run_started_answering_a_step_shows_the_run_it_spends_from() {
 }
 
 #[test]
-fn a_run_shows_the_legs_of_its_route_and_the_gotos_it_made() {
+fn a_run_shows_the_legs_of_its_route_the_moves_that_led_there_and_the_gotos_it_made() {
     let now = Utc::now();
     let mut run = record(&p("dev-a"), Some("triage"), RunState::Running, now);
     let next = TrailLeg {
@@ -124,10 +125,28 @@ fn a_run_shows_the_legs_of_its_route_and_the_gotos_it_made() {
         first_call: 2,
         started_at: now,
         steps: 1,
-        via: Default::default(),
+        via: LegVia {
+            kind: MoveKind::Switch,
+            by: Mover::Ant { ant: p("dev-b") },
+            reason: Some(format!("flaky test,\nbisect first{}", "!".repeat(300))),
+            outcome: Some("bug".to_owned()),
+        },
         outcome: None,
     };
     run.route.push(next);
+    let detour = RunId::generate();
+    run.detours.push(RunDetour {
+        leg: 1,
+        call: 3,
+        trail: Some("lint".parse().unwrap()),
+        by: p("dev-b"),
+        reason: "style first".to_owned(),
+        run: detour.clone(),
+        nested: false,
+        result: Some("done: clean".to_owned()),
+    });
+    let back = ReturnPoint { leg: 0, at: "report".to_owned(), by: p("dev-b"), reason: "report the bisect".to_owned() };
+    run.returns.push(back);
     let goto = |args, answer| JournalEntry { call: 1, function: TrailFunction::Goto, args, answer };
     let refused = goto(json!({"trail": "triage"}), CallAnswer::Error("the run entered trail triage before".into()));
     let detail = runs::Detail {
@@ -141,12 +160,25 @@ fn a_run_shows_the_legs_of_its_route_and_the_gotos_it_made() {
     };
     let text = runs::render(&detail, now);
     assert!(text.starts_with(&format!("run {} of trail triage\n", run.run)), "the trail it started: {text}");
-    let (_, route) = text.split_once("\nroute: triage -> release@review\n").unwrap_or_else(|| panic!("{text}"));
+    let arrow = format!(" -[bug: switch by dev-b: flaky test, bisect first{}…]-> ", "!".repeat(76));
+    let line = format!("\nroute: triage{arrow}release@review (detour lint by dev-b: style first)\n");
+    let (_, route) = text.split_once(&line).unwrap_or_else(|| panic!("{text}"));
     let legs: Vec<&str> = route.lines().take(2).collect();
-    assert!(legs[0].starts_with("  0  triage   start   started ") && legs[0].ends_with("  steps 2"), "{text}");
-    assert!(legs[1].starts_with("  1  release  review  started ") && legs[1].contains("  steps 1  "), "{text}");
+    assert!(
+        legs[0].starts_with("  0  triage   start   via start by script  ") && legs[0].ends_with("  steps 2"),
+        "{text}"
+    );
+    let via = format!("via switch by dev-b, outcome bug: flaky test, bisect first{}…", "!".repeat(176));
+    assert!(legs[1].starts_with(&format!("  1  release  review  {via}  started ")), "{text}");
+    assert!(legs[1].contains("  steps 1  "), "{text}");
     assert!(legs[1].ends_with("  state {\"version\":\"1.2\"}"), "{text}");
     assert!(text.contains("args: {\"branch\":\"main\"}\n"), "the run's input is its first leg's: {text}");
+    let detours = format!("\ndetours:\n  leg 1 call 3  lint  by dev-b: style first  run {detour}  done: clean\n");
+    assert!(text.contains(&detours), "{text}");
+    assert!(
+        text.contains("\nreturns to trail triage at report once its route ends, by dev-b: report the bisect\n"),
+        "{text}"
+    );
     let row = "  1  goto  dev-a  trail triage at its start  error: the run entered trail triage before\n";
     assert!(text.contains(row), "{text}");
     let table = runs::table(std::slice::from_ref(&run), &runs::Rated::default(), now);
@@ -160,7 +192,7 @@ fn a_run_shows_the_legs_of_its_route_and_the_gotos_it_made() {
     let route = header["route"].as_array().unwrap();
     assert!(route.len() == 2 && route.iter().all(|leg| leg.get("script").is_none()), "{header}");
     let inline = runs::render(&runs::Detail { run: record(&p("dev-a"), None, RunState::Running, now), ..detail }, now);
-    assert!(inline.contains("\nroute: inline\n  0  inline  start  started "), "{inline}");
+    assert!(inline.contains("\nroute: inline\n  0  inline  start  via start by script  started "), "{inline}");
 }
 
 #[test]
@@ -213,6 +245,7 @@ fn waiting_on(human: &ants_proto::UserId, step: &ThreadId, now: chrono::DateTime
             args: json!({"prompt": "announce"}),
         }],
         anew: Vec::new(),
+        changes: Vec::new(),
     }
 }
 

@@ -72,9 +72,15 @@ fn status() {
                 leg: 1,
                 trail: Some("release".parse().unwrap()),
                 waypoint: Some("review".to_owned()),
+                via: Some(LegVia {
+                    kind: MoveKind::Switch,
+                    by: Mover::Ant { ant: user("dev-a") },
+                    reason: Some("flaky test, bisect first".to_owned()),
+                    outcome: Some("bug".to_owned()),
+                }),
             },
         ),
-        ("leg_inline", StatusUpdate::Leg { run: run(), leg: 0, trail: None, waypoint: None }),
+        ("leg_inline", StatusUpdate::Leg { run: run(), leg: 0, trail: None, waypoint: None, via: None }),
     ];
     for (kind, update) in updates {
         let event = StatusEvent { ant: user("dev-a"), thread_id: thread(), update, at: at(0) };

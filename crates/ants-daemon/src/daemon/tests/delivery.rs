@@ -373,10 +373,12 @@ async fn the_reply_to_a_step_tells_what_the_runs_started_answering_it_spent() {
         until("the step's prompt to run", || log.locked().prompted == 1).await;
         let script =
             "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\nawait agent(\"x\", ant=\"x\")\n";
-        let started =
-            call_tool(bus.mcp.as_ref().unwrap(), &asked.thread_id, "run_trail", serde_json::json!({"script": script}))
-                .await;
+        let args = serde_json::json!({"script": script, "reason": "build first"});
+        let started = call_tool(bus.mcp.as_ref().unwrap(), &asked.thread_id, "run_trail", args).await;
         assert_ne!(started.is_error, Some(true), "{started:?}");
+        let told = next_envelope(&mut to_lead).await;
+        assert_eq!(told.notice, Some(ants_proto::NoticeKind::RouteChange), "the run is told as a detour: {told:?}");
+        assert_eq!(told.route_change.as_ref().map(|change| change.reason.as_str()), Some("build first"));
         gate.add_permits(1);
         let reply = next_envelope(&mut to_lead).await;
         assert_eq!((&reply.thread_id, reply.in_reply_to), (&asked.thread_id, Some(asked.id)));

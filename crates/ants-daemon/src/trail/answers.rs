@@ -10,7 +10,7 @@ use chrono::Utc;
 
 use super::report::Stray;
 use super::steps::Taken;
-use super::{Slot, Step, Trails, locked, nested, steps};
+use super::{Slot, Step, Trails, locked, moves, nested, steps};
 
 impl Trails {
     /// Take `message` when it arrived on a step's thread: the reply answering the step's call, resolving it; a
@@ -40,6 +40,10 @@ impl Trails {
                 return Ok(false);
             }
             self.store_told(&slot, pending.call, &pending.to, message).await?;
+            if let Some(held) = moves::asked(pending.call, &pending.to, message) {
+                self.take_change(&slot, held, true).await?;
+                return Ok(true);
+            }
             let call = Some(pending.call);
             let stray = Stray { run: &run, run_thread: &header.thread, call, to: &pending.to, waited: true };
             self.report_stray(stray, message).await;
@@ -96,15 +100,28 @@ impl Trails {
         broke: Option<RunLimit>,
     ) -> Result<()> {
         let run = &header.run;
+        let answered = answer.clone();
         let entry = JournalEntry { call: pending.call, function: pending.function, args: pending.args.clone(), answer };
-        self.inner.store.put_entry(run, &entry).await?;
+        // A detour's end hands the script the step's answer it held, whatever the detour's own, and breaks no limit.
+        let entry = self.held_answer(slot, header, pending, entry).await;
+        let detour = entry.as_ref().is_some_and(|entry| entry.function != pending.function);
+        let broke = broke.filter(|_| !detour);
+        if let Some(entry) = &entry {
+            self.inner.store.put_entry(run, entry).await?;
+        }
         {
             let mut book = slot.book();
             book.pending.retain(|call| call.call != pending.call);
             book.header.turns = book.header.turns.saturating_add(spent);
-            book.answers.push((entry.call, entry.answer.clone()));
+            if let Some(entry) = &entry {
+                book.answers.push((entry.call, entry.answer.clone()));
+            }
             book.broke = book.broke.or(broke);
             nested::tidy(&mut book);
+        }
+        if entry.is_none() {
+            // Held for the change its ant asked: stored before the reply is acked, handed out by a pass applying it.
+            self.save_session(slot).await?;
         }
         self.charge(header, 0, spent);
         self.retire(run, pending);
@@ -117,7 +134,7 @@ impl Trails {
         if let Err(e) = stored.await {
             tracing::warn!(run = %run, call = pending.call, error = format!("{e:#}"), "storing what a reply charged");
         }
-        self.report_answered(header, pending, &entry.answer);
+        self.report_answered(header, pending, &answered);
         self.wake(run);
         self.wake_starved(header);
         Ok(())
@@ -161,6 +178,10 @@ impl Trails {
         let call = self.inner.store.step(&message.thread_id).await.ok().flatten().map(|step| step.call);
         if let Some(call) = call {
             self.store_told(&slot, call, to, message).await?;
+            if let Some(held) = moves::asked(call, to, message) {
+                self.take_change(&slot, held, false).await?;
+                return Ok(true);
+            }
         }
         let run_thread = slot.header().thread;
         let stray = Stray { run, run_thread: &run_thread, call, to, waited: false };

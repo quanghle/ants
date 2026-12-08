@@ -56,7 +56,7 @@ these names:
 | `await agent(prompt, ant=None, capability=None, team=None, schema=None, label=None, tips=None)` | One step: `prompt` to the ant `ant` names, to an ant other than the conductor advertising `capability` (picked as `route` picks one), to the lead of the team `team` names (the step carries the team, as a message to a team does, and a team with no lead, nor any above it, no such team or a directory that cannot be read raises), or to the conductor itself: at most one of `ant`, `capability` and `team`, the call raising given two. Returns the reply's text, or with `schema` (a JSON Schema, of which `type`, `properties`, `required`, `items`, `enum` and `additionalProperties: false` are checked, any other keyword passing unchecked) its JSON, asked for again at most twice on a mismatch. `tips` is the step's tip key ([Tips](#tips)). |
 | `await human(questions)` | One step: asks the run's owner, else the default human, 1 to 4 questions as `ask_human` does, its assistant first ([Trust](#trust)); returns the answer's text. |
 | `await trail(name, args=None)` | One step, answered by a child run of the saved trail `name` with `args` as its input; returns its result ([Child runs](#child-runs-trail)). |
-| `await goto(trail=None, at=None, state=None)` | Ends the leg where called and goes on in `trail` (this one without it) at waypoint `at` (its start without it) with `state` as `args`; returns only by raising ([Routes](#routes-goto)). |
+| `await goto(trail=None, at=None, state=None, outcome=None, reason=None)` | Ends the leg where called and goes on in `trail` (this one without it) at waypoint `at` (its start without it) with `state` as `args`, the route recording the move with `outcome`, one its place declares, and `reason`; returns only by raising ([Routes](#routes-goto)). |
 | `await fork(outcome, state=None)` | Ends the leg where called at a fork, with `outcome`, one its place declares, for the run's navigator to choose the next place, `state` its `args`; returns only by raising ([Forks](#forks-fork)). |
 | `phase(title)`, `log(text)`, `print()` | Notes on the run's thread; never wait. The calls made after `phase(title)` are in that phase, until the next one; `phase("")` ends it. The record keeps a phase's first 1000 characters, a step's phase its first 200. |
 | `args` | The leg's JSON input (`None` without): the run's input on its first leg, the goto's `state` on later ones. |
@@ -249,7 +249,8 @@ A run is started three ways; each names a conductor, an owner and a thread to re
   description matches saved trails rated worked more often than failed, the answer adds `Saved trails with good records
   for such tasks: NAME (N worked, N partly, N failed), …; run_trail(name: …) runs one.`, naming up to three.
   `trail_status` tells the ant how a run it conducts stands (an ended one's with the `rate_trail` line), or lists those
-  not ended, and `stop_trail` stops one ([Restarts, stops and resumes](#restarts-stops-and-resumes)). The tools are
+  not ended, and `stop_trail` stops one ([Restarts, stops and resumes](#restarts-stops-and-resumes)). An ant answering
+  a step asks the step's run to change its route with `change_route` ([Moves](#moves-change_route)). The tools are
   offered only while the bus keeps trail runs.
 
   A run an ant starts with `run_trail` while answering a step spends from the step's run, within the step's grant
@@ -266,7 +267,11 @@ A run is started three ways; each names a conductor, an owner and a thread to re
   within what the grant leaves after the other runs answering the step, and is refused when that leaves it nothing
   beyond what it spent. `run_trail`'s answer names the run it spends from, and so do `trail_status` and `ants trail
   show` (`started answering call N of run RUN of ANT, spending from that run's grant of S steps and T turns`).
-  Neither `trail()` nor a run started answering a step takes a trail on the routes it spends from.
+  Neither `trail()` nor a run started answering a step takes a trail on the routes it spends from. Such a run takes a
+  `reason` (1 to 500 characters, else refused: `a run started answering a trail step takes a \`reason\`: …`), and
+  its ant's daemon tells the step's conductor of it in a `route_change` notice on the step's thread, so the step's run
+  shows it on its route as a detour of that ant's ([Moves](#moves-change_route)); the run still spends from the grant
+  alone, not as a step of the step's run.
 
   A run an ant starts with `run_trail` from the thread of a live attempt of its own at a [task](tasks.md#attempts)
   counts as the attempt's trail, whatever its end: as the run starts, before `run_trail` answers, the ant's daemon
@@ -318,9 +323,11 @@ The conductor refuses limits over the maxima, a script over 256 KiB and args ove
 
 ## Routes: goto()
 
-`await goto(trail=None, at=None, state=None)` ends the run's leg where it is called and starts the next: in the trail
-`trail` names, else the leg's own, at its waypoint `at`, else at its start (its first waypoint), with `state` (JSON, at
-most 64 KiB) as `args`. The leg left is given up as a stop gives up a run's steps: its session is dropped, the steps it
+`await goto(trail=None, at=None, state=None, outcome=None, reason=None)` ends the run's leg where it is called and
+starts the next: in the trail `trail` names, else the leg's own, at its waypoint `at`, else at its start (its first
+waypoint), with `state` (JSON, at most 64 KiB) as `args`. `outcome` names how the place left ended, one its place
+declares ([Places](#places)), which the leg left records as a fork's; `reason` (at most 500 characters) says why. The
+route keeps both with the move ([Moves](#moves-change_route)). The leg left is given up as a stop gives up a run's steps: its session is dropped, the steps it
 waits on and queued (those of a `parallel()` beside the goto too) are dropped, and its child runs stopped. The run keeps
 its id, conductor, owner, origin, thread, limits and spending, and its new leg starts with no phase. A goto is no step:
 it sends no message and spends nothing. The legs a run went through are its route; the result of the leg that ends is
@@ -331,8 +338,9 @@ A named trail is read as saved when the goto is taken, the colony's else the con
 anew mid-run changes no leg started.
 
 The conductor refuses a goto it cannot follow: `goto()` raises `RuntimeError` where it is awaited, naming why, and the
-script may catch it and take another exit. It refuses a trail not saved or a waypoint the trail does not list, a
-`state` over 64 KiB, a leg the run's record (1 MiB) has no room for, an inline script for an untrusted run
+script may catch it and take another exit. It refuses a trail not saved or a waypoint the trail does not list, an
+`outcome` the place does not declare (`goto() takes an outcome its place declares: place triage@classify declares no
+outcome "chore"; its outcomes are bug, question`), a `reason` over 500 characters, a `state` over 64 KiB, a leg the run's record (1 MiB) has no room for, an inline script for an untrusted run
 ([Trust](#trust)), and a trail and waypoint the run entered before:
 
 ```text
@@ -343,8 +351,12 @@ A run enters each waypoint of each trail at most once, so every route ends: a lo
 belongs in one waypoint, bounded by its code. Of several gotos waiting at once, the first called that the conductor
 takes ends the leg; those refused before it raise.
 
-The route shows on the run thread as `triage@classify -> fix@reproduce -> fix@patch -> triage@report`: each leg's trail
-(`inline` for an inline script), with `@<waypoint>` when entered at a waypoint ([The run thread](#the-run-thread)).
+The route shows on the run thread as `triage@classify -[bug: a crash]-> fix@reproduce -> fix@patch -> triage@report`:
+each leg's trail (`inline` for an inline script), with `@<waypoint>` when entered at a waypoint, joined by the move
+entering the next. A move shows in brackets what it records: the outcome of the place left, its kind and who made it
+but for a script's goto() (`switch by dev-a`, `return by dev-a`), and its reason cut to 100 characters, joined by `: `;
+a goto() naming neither outcome nor reason shows as ` -> `. Each detour taken on a leg follows it in parentheses,
+`(detour lint by dev-a: style first)` ([The run thread](#the-run-thread)).
 
 ## Forks: fork()
 
@@ -364,6 +376,50 @@ The leg records the outcome of a fork taken (`outcome` in the run record's leg, 
 takes a fork yet: a fork taken fails the run, saying where it forked,
 `the run forked at triage@classify with outcome bug, and no navigator takes a fork yet (ants-f2aqy.5)`. Of several
 forks waiting at once, the first called that the conductor takes ends the leg; gotos waiting beside them go first.
+
+## Moves: change_route
+
+Each leg of a run's route records the move that entered it (`via` in the run record's leg, [Storage](#storage)): its
+kind (`start`, `goto`, `switch`, `return`, `detour`), who made it (the script, an ant, a human or the conductor's
+autopilot), its reason and the outcome of the place left. A script moves with `goto()`. An ant answering a step moves
+the step's run with the MCP tool `change_route` ([architecture.md](architecture.md#mcp-tools)), on the step's thread
+while its turn on the step runs (`change_route is for an ant answering a trail step, …` elsewhere):
+
+| `kind` | What the run does once the step is answered |
+|---|---|
+| `detour` | Runs the saved trail `trail` from waypoint `at`, with `state` as input (the step's answer without it), as a child run answering the step's call, as `trail()` does: it counts one step. Once it ends, the script takes the step's answer unchanged, and the detour's end is noted on the run thread and kept on the run's record. |
+| `switch` | Ends the leg as a goto() does and enters `trail` at `at`, with `state`, else the step's answer, as its input. |
+| `switch_and_return` | A switch that leaves a return point, waypoint `return_at` of the trail the run is on: once the route it switched to ends with a result, the run enters that trail again at `return_at` with the result as its input (a move of kind `return`, by the asking ant and with its reason). |
+
+`reason` (1 to 500 characters) is required, and `return_at` goes with `switch_and_return` alone. The tool sends the
+step's conductor a `route_change` notice on the step's thread, carrying the request (`route_change` in the envelope,
+[architecture.md](architecture.md#daemon-notices)). The conductor keeps it in the run's session until the step is
+answered, a restart included, a later request on the same step replacing it; then it holds the step's answer from the
+script and applies the change before the script goes on, under the `route_changes` of the leg's trail's meta:
+
+| `route_changes` | Effect |
+|---|---|
+| `"auto"` | The default: the change applies. |
+| `"off"` | Every change is refused. |
+| `"ask"` | The change goes to the run's navigator, which no run has yet, so it is refused. |
+
+A change goes through a goto()'s checks: a trail not saved or a waypoint it does not list, a trail and waypoint the run
+entered before, a detour's trail on the run's route, the run's limits and record, and an inline script for an untrusted
+run are refused. A refused change, or one asked on a step that failed or was answered first, is told the asking ant in
+a note on the step's thread and noted on the run thread (`The detour to lint that dev-a asked answering step 3 of run
+RUN is refused: …`); the script then takes the step's answer. Each request, detour and end is noted on the run thread.
+Every step sent after a detour carries the latest five (at most 2000 characters), each with who took it, why and its
+result:
+
+```text
+Detours taken on this run, by the ants answering its steps:
+- trail lint by dev-a, answering step 3: style first. Result: done: clean
+```
+
+A run an ant starts with `run_trail` while answering a step ([Starting a run](#starting-a-run)) shows on the step's
+run as a detour of that ant's with its reason, marked as a run of its own: it does not answer the step, and its
+spending goes through the step's grant. A run keeps at most 64 detours; `ants trail show` lists them with the return
+points the run keeps.
 
 ## Child runs: trail()
 
@@ -391,8 +447,10 @@ A run reports on the thread it started with, as its conductor:
   title `trail <name>: <description>`, `<name>` the name the trail is saved under (`(meta name <meta>)` follows it
   when its meta's `name` differs); a run of an inline script posts
   `Run <run> of an inline script (meta name <meta>) started: <description>`, suggesting `inline <meta>: <description>`;
-  a resume posts `Run <run> resumed by <human>.`; each goto taken posts
-  `route: <route>`, the legs so far, such as `route: triage@classify -> fix@reproduce`. The `phase()`, `log()` and
+  a resume posts `Run <run> resumed by <human>.`; each move taken posts
+  `route: <route>`, the legs so far with the moves between them, such as `route: triage@classify -[bug]->
+  fix@reproduce` ([Routes](#routes-goto)); a route change asked, refused, a detour taken and ended each post a note
+  ([Moves](#moves-change_route)). The `phase()`, `log()` and
   `print()` output of each resume of the script becomes one note of `phase: …` and `log: …` lines (at most 4000
   characters). Notices and escalations arriving on a step's thread, and replies the run no longer waits on, are
   quoted in notes too. Notes wake nobody and spend no turn.
@@ -428,8 +486,9 @@ A run reports on the thread it started with, as its conductor:
   thread after a resume. A run's thread opened after its steps ran lists them all the same, for as long as the run's
   records are kept.
 - **In the side panel of `ants chat`:** `TRAILS` lists each run going on that reports on the thread, with its trail,
-  its conductor and its age, and under it the phases its trail's `meta` lists: `✓` passed (`✕` with a failed step),
-  `▸` the one the run is in or one with calls not answered yet, `○` to come. A phase under way lists its steps, `◐`
+  its conductor and its age, then its latest 3 moves (`→ fix@patch (bug: switch by dev-a: flaky test)`, a detour
+  as `↷ detour lint by dev-b: style first`; the client keeps the latest 8), and under it the phases its trail's `meta`
+  lists: `✓` passed (`✕` with a failed step), `▸` the one the run is in or one with calls not answered yet, `○` to come. A phase under way lists its steps, `◐`
   answering, `?` waiting on a human, `✓` answered, `✕` failed, `–` dropped, each with its ant, its age and what the
   ant does now, all those waited on and the latest 4 ended, then how many calls are queued. A run started for a
   step, by `trail()` or by the step's ant, shows under it, up to 3 runs deep, and the latest 3 runs that ended take
@@ -461,8 +520,9 @@ A run reports on the thread it started with, as its conductor:
 
 `ants trail runs` lists the runs of every conductor, or `--ant CONDUCTOR`'s, each with the trail it started (its route
 once it went on by `goto()`); `ants trail show RUN` prints a run (its id or a unique start of one): state, phase,
-spending, what it spent, args, its route (each leg's trail, waypoint, start and steps), its child runs with their
-states, the calls waiting and queued (none once the run is done or failed), and its journal; `--follow` follows it as
+spending, what it spent, args, its route (each leg's trail, waypoint, the move that entered it with its kind, who made
+it, the outcome of the place left and its reason cut to 200 characters, start and steps), the detours it took (leg,
+call, trail, who and why, run and result) and the return points it keeps, its child runs with their states, the calls waiting and queued (none once the run is done or failed), and its journal; `--follow` follows it as
 `ants trail run --follow` does. What it spent is what its step threads spent, read from each ant's thread spend in
 `ants_sessions` as `ants spend --thread` reads it, in all rather than since a human's last message: tokens and cost in
 all and by ant, an ant a step's ant asked on the step's thread counting too (`spent on its step threads: N tokens, cost
@@ -571,7 +631,7 @@ step counts against ([config.md](config.md#prompt-limits-and-spending-caps)).
 Only humans start, stop and resume runs by request (`ants.trail.<ant>`, answered by the conductor's daemon while up),
 admins stop and resume them by [admin order](auth.md#admin-orders) as well, save and remove any trail, and read every
 run's records; an ant reads and writes only the runs it conducts, starts runs only with `run_trail`, reads and stops
-those it conducts with `trail_status` and `stop_trail`, resumes none, and saves and removes only its own trails, with
+those it conducts with `trail_status` and `stop_trail`, changes another's route only by asking with `change_route` from a step it answers, resumes none, and saves and removes only its own trails, with
 `save_trail` and `remove_trail` ([auth.md](auth.md)). A `human()` step goes to the run's
 owner, and a step's thread keeps that owner, so replies and escalations of the step's recipient reach the human who owns
 the run.

@@ -115,8 +115,13 @@ async fn a_human_reads_what_the_step_threads_of_a_run_spent() {
         retries: 0,
         asked: false,
     };
-    let session =
-        TrailSession { session: "opaque".to_owned(), pending: vec![asking], queued: Vec::new(), anew: Vec::new() };
+    let session = TrailSession {
+        session: "opaque".to_owned(),
+        pending: vec![asking],
+        queued: Vec::new(),
+        anew: Vec::new(),
+        changes: Vec::new(),
+    };
     put(&lead_js, &trail_session_key(&lead, &run.run), &session).await;
 
     let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();

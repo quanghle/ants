@@ -154,10 +154,11 @@ Nothing else of the host is reachable: these names are defined before the script
   steps and turns count against the run's limits. A trail on the route of a calling run, whichever of its legs entered it,
   is refused: no trail calls itself, directly, through others or through a goto(). A child run that fails raises
   `RuntimeError: trail <name> failed: …`.
-- `await goto(trail=None, at=None, state=None)`: ends the run's leg here and goes on in the saved trail `trail` (the
-  leg's own script without it), at its waypoint `at` (its start, its first waypoint, without it), with `state` as
-  `args`. It never returns: a goto taken ends the leg, and one refused raises `RuntimeError` naming why
-  ([Routes](#routes)).
+- `await goto(trail=None, at=None, state=None, outcome=None, reason=None)`: ends the run's leg here and goes on in the
+  saved trail `trail` (the leg's own script without it), at its waypoint `at` (its start, its first waypoint, without
+  it), with `state` as `args`. `outcome`, one its place declares, says how the place ended, and `reason` (at most 500
+  characters) why: the route shows both. It never returns: a goto taken ends the leg, and one refused raises
+  `RuntimeError` naming why ([Routes](#routes)).
 - `await fork(outcome, state=None)`: ends the run's leg here at a fork, with `outcome`, one its place declares, for
   the run's navigator to choose the place the run goes on at, with `state` as its `args`. Where the script knows the
   next place, `goto()` it instead. It never returns: a fork naming an outcome its place does not declare raises
@@ -251,7 +252,8 @@ A run's legs share its limits and what it spent, and a goto spends nothing. A ch
 against the limits of its root run, the one no `trail()` started, and its wall time ends with its parent's. A run
 started with `run_trail` while answering a step spends from the step's grant, a share of what the step's run has left:
 its limits are cut to what the grant leaves after the runs already started answering the step, what it spends counts
-against the step's run, and a trail on that run's route is refused. A run failed on a limit
+against the step's run, and a trail on that run's route is refused. Such a run takes a `reason`, and the step's run
+shows it on its route as a detour of the answering ant's. A run failed on a limit
 continues from its stored record with `ants trail resume`; a `TimeoutError` or `MemoryError` the script raises itself
 is no limit, and fails the run as any exception does. Keep the script's own work small: only the compute between steps
 (parsing, sorting, building prompts) counts against the compute limit, and large variables (whole files, long lists of
@@ -288,9 +290,29 @@ async def classify(args):
 ```
 
 A goto without `trail` goes on in the leg's own script as it was when the leg started; a trail a goto names is read as
-saved then, so saving a trail anew changes only the legs started after. The run's thread notes each goto taken with
-the route so far (`route: triage@classify -> fix@reproduce`), its end message names the route, and
-`ants trail show` lists the legs and the child runs.
+saved then, so saving a trail anew changes only the legs started after. The run's thread notes each move taken with
+the route so far (`route: triage@classify -[bug: a crash]-> fix@reproduce`: each move in brackets with the outcome of
+the place left, who made it but for the script's own goto() and its reason), its end message names the route, and
+`ants trail show` lists the legs with the move that entered each, the detours and the child runs.
+
+### Changing a run's route from a step
+
+An ant answering a step may see that the run should go elsewhere: `change_route` asks the step's run, on the step's
+thread while the turn runs, with a required `reason` (at most 500 characters):
+
+- `kind: "detour"`: a run of saved trail `trail` (from waypoint `at`, `state` its input, else the step's answer)
+  before the script goes on, with the step's answer unchanged. Later steps of the run list the detours taken, with
+  who took each, why and its result.
+- `kind: "switch"`: the leg ends and the run enters `trail` at `at`, with `state`, else the step's answer, as a goto()
+  would.
+- `kind: "switch_and_return"`: a switch that comes back to waypoint `return_at` of the trail left once the route it
+  switched to ends, with its result as input.
+
+Then answer the step as usual: the conductor holds the request until the answer comes and applies it before the
+script goes on. A later `change_route` on the same step replaces the earlier one. A trail whose meta has
+`"route_changes": "off"` refuses every change (`"ask"` waits for a navigator, which runs do not have yet; `"auto"`, the
+default, applies them), and a change a goto() could not make, such as a trail and waypoint the run entered before, is
+refused too: the refusal comes back as a note on the step's thread, and the script takes the step's answer.
 
 ## Tips
 
@@ -405,8 +427,9 @@ and the `args` it takes, so another ant picks it from `ants trail list` and runs
 - **Handle a step's error.** Wrap a step in `try`/`except RuntimeError` when the run can go on without it; let it
   raise when nothing after it makes sense.
 - **Hand on, or take a detour.** `goto()` hands the run on for good, to another trail or to a later waypoint of its
-  own; `fork()` hands it on to wherever its navigator chooses, at a declared outcome; `trail()` takes a detour that
-  comes back with a result. Keep a shared verifier or approval in a small trail of
+  own, naming the `outcome` and `reason` the route shows; `fork()` hands it on to wherever its navigator chooses, at a
+  declared outcome; `trail()` takes a detour that comes back with a result. Set `"route_changes": "off"` in a trail's
+  meta when the ants answering its steps must not change its route with `change_route`. Keep a shared verifier or approval in a small trail of
   its own, for any trail to call.
 - **Describe places for strangers.** A place's description, what it takes and its outcomes are what an ant choosing
   the next place reads: say what the place does and what each outcome means, not how the code does it.

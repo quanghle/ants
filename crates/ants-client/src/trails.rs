@@ -10,9 +10,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use ants_proto::{
-    CallAnswer, JournalEntry, PendingCall, RunEnd, RunId, RunState, StatusEvent, StatusUpdate, StepStage, ThreadId,
-    TrailParent, TrailRun, TrailRunIndex, TrailSession, TrailStepThread, UserId, leg_entry, step_phase, trail_run_key,
-    trail_runs_index_key, trail_session_key, trail_step_key, trail_thread_steps_prefix,
+    CallAnswer, JournalEntry, LegVia, PendingCall, RunEnd, RunId, RunState, StatusEvent, StatusUpdate, StepStage,
+    ThreadId, TrailParent, TrailRun, TrailRunIndex, TrailSession, TrailStepThread, UserId, leg_entry, step_phase,
+    trail_run_key, trail_runs_index_key, trail_session_key, trail_step_key, trail_thread_steps_prefix,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 const MAX_THREADS: usize = 64;
 /// How many runs deep the runs started for the steps of a run are read and shown.
 pub const MAX_NESTED: usize = 3;
+/// How many of a run's moves are kept, the latest ([`Run::moves`]).
+pub const MAX_MOVES: usize = 8;
 
 /// A step of a trail run: the script's call `call`, labelled `label` and made in its phase `phase`, sent to `to` on its
 /// own thread `thread`, at `stage` since.
@@ -77,6 +79,10 @@ pub struct Run {
     pub ended_at: Option<DateTime<Utc>>,
     /// When its conductor last told of it, by its record or a status update.
     pub told_at: DateTime<Utc>,
+    /// Its moves after its start, the latest last, at most [`MAX_MOVES`]: where each led and how ([`move_line`]), a
+    /// detour an ant took answering one of its steps among them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<String>,
 }
 
 impl Run {
@@ -100,8 +106,43 @@ impl Run {
             started_at: header.started_at,
             ended_at: header.ended_at,
             told_at: header.updated_at,
+            moves: moves(header),
         }
     }
+
+    /// Take the move to `trail`, the leg it entered, keeping the latest [`MAX_MOVES`].
+    fn moved(&mut self, trail: &str, via: Option<&LegVia>) {
+        let Some(via) = via else { return };
+        self.moves.push(move_line(trail, via));
+        let over = self.moves.len().saturating_sub(MAX_MOVES);
+        self.moves.drain(..over);
+    }
+}
+
+/// A move to `entry`, a leg's trail and waypoint ([`leg_entry`]), and what it records ([`LegVia::label`]): `fix@patch
+/// (bug: switch by dev-a: flaky test)`.
+pub fn move_line(entry: &str, via: &LegVia) -> String {
+    match via.label() {
+        Some(label) => format!("→ {entry} ({label})"),
+        None => format!("→ {entry}"),
+    }
+}
+
+/// The moves of the run `header` records after its start, its detours each after the leg it was taken on, the
+/// latest [`MAX_MOVES`].
+fn moves(header: &TrailRun) -> Vec<String> {
+    let mut moves = Vec::new();
+    for (index, leg) in header.route.iter().enumerate() {
+        if index > 0 {
+            moves.push(move_line(&leg_entry(leg.trail.as_ref(), leg.at.as_deref()), &leg.via));
+        }
+        let taken = header.detours.iter().filter(|detour| detour.leg as usize == index);
+        moves.extend(
+            taken.map(|detour| format!("↷ {}", detour.aside().trim().trim_start_matches('(').trim_end_matches(')'))),
+        );
+    }
+    let over = moves.len().saturating_sub(MAX_MOVES);
+    moves.split_off(over)
 }
 
 /// Where a run stands at a phase ([`Phase`]).
@@ -466,17 +507,19 @@ impl Trails {
                     had.phase = Some(phase.clone());
                 }
             }
-            StatusUpdate::Leg { trail, waypoint, .. } => {
+            StatusUpdate::Leg { trail, waypoint, via, .. } => {
                 let trail = leg_entry(trail.as_ref(), waypoint.as_deref());
                 let next_call = steps.iter().filter(|s| s.run == *run).map(|s| s.call + 1).max().unwrap_or(0);
                 match had {
                     Some(had) if had.trail == trail => {}
                     Some(had) => {
+                        had.moved(&trail, via.as_ref());
                         (had.trail, had.phases, had.phase) = (trail, Vec::new(), None);
                         had.first_call = next_call;
                         had.queued.clear();
                     }
                     None => runs.push(Run {
+                        moves: via.as_ref().map_or_default(|via| vec![move_line(&trail, via)]),
                         run: run.clone(),
                         conductor: event.ant.clone(),
                         trail,

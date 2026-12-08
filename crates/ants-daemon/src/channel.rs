@@ -106,6 +106,7 @@ pub fn as_envelope(post: &ChannelPost, ant: &UserId) -> Envelope {
         review_commits: Vec::new(),
         trail_step: None,
         trail_spent: None,
+        route_change: None,
         trail_start: None,
         rating_of: None,
         trail_end: None,

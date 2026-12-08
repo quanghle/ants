@@ -2,8 +2,9 @@
 //! cannot drift from the wire.
 
 use ants_proto::{
-    Activity, AttemptEnd, ChannelNotify, DecidedBy, DepKind, DueReason, EscalationReason, Following, NoticeKind,
-    OrderState, PromptEnd, RatingOutcome, State, StepStage, TaskKind, TaskState, TipVerdict, Verdict, WaitKind,
+    Activity, AttemptEnd, ChangeKind, ChannelNotify, DecidedBy, DepKind, DueReason, EscalationReason, Following,
+    MoveKind, NoticeKind, OrderState, PromptEnd, RatingOutcome, State, StepStage, TaskKind, TaskState, TipVerdict,
+    Verdict, WaitKind,
 };
 
 /// Asserts that `as_str` of each variant listed is what serde writes for it. A variant missing from the list fails to
@@ -33,11 +34,13 @@ fn every_wire_enum_s_as_str_is_the_name_serde_writes() {
     named_as_on_the_wire!(Following: Inbox, Approvals);
     named_as_on_the_wire!(NoticeKind:
         Spend, SignedOut, Quota, Failing, NoFallback, GaveUp, Withdrawn, Expired, Unserved, Assistant, InPlace,
-        RequestExpired, RequestCancelled, Steered, McpSignIn, RunSpent, Unanswered, Asked, TaskAssigned, TaskWaiting,
-        TaskStalled, BoardEmpty
+        RequestExpired, RequestCancelled, Steered, McpSignIn, RunSpent, RouteChange, Unanswered, Asked, TaskAssigned,
+        TaskWaiting, TaskStalled, BoardEmpty
     );
     named_as_on_the_wire!(OrderState: Pending, Held, Underway, Applied, Refused);
     named_as_on_the_wire!(PromptEnd: Replied, NoReply, Cancelled, Capped, Failed, Unknown);
+    named_as_on_the_wire!(ChangeKind: Detour, Switch, SwitchAndReturn);
+    named_as_on_the_wire!(MoveKind: Start, Goto, Fork, Switch, Detour, Return);
     named_as_on_the_wire!(RatingOutcome: Worked, Partly, Failed);
     named_as_on_the_wire!(State: Working, WaitingApproval, Idle, Failed, SignedOut);
     named_as_on_the_wire!(StepStage: Started, Asked, Answered, Failed, Dropped);

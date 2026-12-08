@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{LegVia, SpendsFrom, StepGrant};
+use super::{HeldChange, LegVia, ReturnPoint, RunDetour, SpendsFrom, StepGrant};
 use crate::provider::Origin;
 #[cfg(doc)]
 use crate::{
@@ -110,9 +110,16 @@ pub struct TrailRun {
     pub run: RunId,
     /// The ant running the script, under whose keys the run is kept.
     pub conductor: UserId,
-    /// The legs the run went, in order: the first the trail it started, each next one a goto() of the one before led
-    /// to, the last the one it is on.
+    /// The legs the run went, in order: the first the trail it started, each next one the move ending the one before
+    /// led to ([`TrailLeg::via`]), the last the one it is on.
     pub route: Vec<TrailLeg>,
+    /// Where the run comes back to once the route it is on ends with a result, the latest last: what each switch and
+    /// return left ([`ReturnPoint`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returns: Vec<ReturnPoint>,
+    /// The detours taken while its steps were answered, in order ([`RunDetour`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detours: Vec<RunDetour>,
     /// The human the run answers to, the owner of the thread that started it: its steps' threads carry it on. None when
     /// that thread had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,9 +197,27 @@ impl TrailRun {
         self.route.first().and_then(|leg| leg.trail.as_ref())
     }
 
-    /// The run's route in a line: each leg's [`TrailLeg::entry`], in order, joined by ` -> `, as in
-    /// `triage -> fix@patch -> triage@report`.
+    /// The run's route in a line: each leg's [`TrailLeg::entry`], in order, with the detours taken on it
+    /// ([`RunDetour::aside`]), joined by the move entering the next ([`LegVia::arrow`]), as in `triage@classify
+    /// -[bug: switch by dev-a: flaky test, bisect first]-> bisect (detour lint by dev-b: style) -[return by dev-a:
+    /// flaky test, bisect first]-> triage@report`.
     pub fn route_text(&self) -> String {
+        let mut text = String::new();
+        for (at, leg) in self.route.iter().enumerate() {
+            if at > 0 {
+                text.push_str(&leg.via.arrow());
+            }
+            text.push_str(&leg.entry());
+            for detour in self.detours.iter().filter(|detour| usize::try_from(detour.leg).ok() == Some(at)) {
+                text.push_str(&detour.aside());
+            }
+        }
+        text
+    }
+
+    /// The run's route in a line without its moves: each leg's [`TrailLeg::entry`] joined by ` -> `, as in
+    /// `triage@classify -> bisect -> triage@report`.
+    pub fn legs_text(&self) -> String {
         self.route.iter().map(TrailLeg::entry).collect::<Vec<_>>().join(" -> ")
     }
 
@@ -365,8 +390,9 @@ pub enum TrailFunction {
     Human,
     /// `trail(name, args=None)`: args `{"name", "args"?}`, answered by a run of the trail saved as `name`.
     Trail,
-    /// `goto(trail=None, at=None, state=None)`: args `{"trail"?, "at"?, "state"?}`. No step: the conductor ends the
-    /// run's leg there and goes on in a run of the next leg, or answers the call with an error naming why not.
+    /// `goto(trail=None, at=None, state=None, outcome=None, reason=None)`: args `{"trail"?, "at"?, "state"?,
+    /// "outcome"?, "reason"?}`. No step: the conductor ends the run's leg there and goes on in a run of the next leg,
+    /// its move recording the outcome and reason ([`LegVia`]), or answers the call with an error naming why not.
     Goto,
     /// `fork(outcome, state=None)`: args `{"outcome", "state"?}`. No step: the conductor ends the run's leg at the
     /// outcome its place declares, for the run's navigator to choose where it goes next, or answers the call with an
@@ -432,6 +458,9 @@ pub struct TrailSession {
     /// out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anew: Vec<u32>,
+    /// The route changes the ants answering its steps asked, held until applied or refused ([`HeldChange`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<HeldChange>,
 }
 
 /// A call of the script sent as a step, waiting for its answer ([`TrailSession::pending`]).

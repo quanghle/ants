@@ -5,7 +5,10 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{TrailFunction, check_tip_key};
+#[cfg(doc)]
+use super::MAX_MOVE_REASON;
+use super::moves::move_reason;
+use super::{MAX_OUTCOME_NAME, TrailFunction, check_tip_key, is_outcome_name};
 
 /// The arguments of an agent() call.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -43,12 +46,15 @@ impl AgentArgs {
     }
 }
 
-/// The arguments of a trail() call.
+/// The arguments of a trail() call, or of the call a detour answers in its place: then its waypoint too.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TrailArgs {
     pub name: String,
     #[serde(default)]
     pub args: Value,
+    /// The waypoint a detour enters the trail at; a trail() call's child run enters at its start.
+    #[serde(default)]
+    pub at: Option<String>,
 }
 
 impl TrailArgs {
@@ -66,11 +72,27 @@ pub struct GotoArgs {
     pub at: Option<String>,
     #[serde(default)]
     pub state: Value,
+    /// The outcome the place left ended with ([`is_outcome_name`]).
+    #[serde(default)]
+    pub outcome: Option<String>,
+    /// Why the script goes there, trimmed, at most [`MAX_MOVE_REASON`] characters ([`move_reason`]).
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 impl GotoArgs {
+    /// The arguments in `args`, refused with an outcome that is no outcome's name or a reason past
+    /// [`MAX_MOVE_REASON`] characters; a blank reason is none.
     pub fn of(args: &Value) -> Result<Self, String> {
-        serde_json::from_value(args.clone()).map_err(|e| format!("goto() takes a trail and a waypoint by name: {e}"))
+        let mut args: Self = serde_json::from_value(args.clone())
+            .map_err(|e| format!("goto() takes a trail and a waypoint by name: {e}"))?;
+        if let Some(outcome) = args.outcome.as_deref().filter(|outcome| !is_outcome_name(outcome)) {
+            return Err(format!(
+                "goto() names no outcome as {outcome:?}: an outcome is 1 to {MAX_OUTCOME_NAME} letters, digits, - and _"
+            ));
+        }
+        args.reason = move_reason(args.reason.as_deref()).map_err(|e| format!("goto(): {e}"))?;
+        Ok(args)
     }
 }
 
@@ -105,7 +127,18 @@ impl TrailFunction {
 mod tests {
     use serde_json::json;
 
-    use super::AgentArgs;
+    use super::{AgentArgs, GotoArgs};
+
+    #[test]
+    fn a_goto_names_an_outcome_by_name_and_a_bounded_reason() {
+        let args = GotoArgs::of(&json!({"trail": "fix", "outcome": "bug", "reason": "  crashes on start "})).unwrap();
+        assert_eq!((args.outcome.as_deref(), args.reason.as_deref()), (Some("bug"), Some("crashes on start")));
+        assert_eq!(GotoArgs::of(&json!({"reason": " "})).unwrap().reason, None);
+        let e = GotoArgs::of(&json!({"outcome": "two words"})).unwrap_err();
+        assert!(e.starts_with("goto() names no outcome as \"two words\""), "{e}");
+        let e = GotoArgs::of(&json!({"reason": "r".repeat(501)})).unwrap_err();
+        assert!(e.contains("at most 500"), "{e}");
+    }
 
     #[test]
     fn an_agent_call_s_tip_key_is_one_line() {

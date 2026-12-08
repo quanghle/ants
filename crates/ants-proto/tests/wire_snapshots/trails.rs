@@ -33,6 +33,8 @@ fn trail_child_runs() {
         parent: Some(TrailParent { run: run(), call: 2, origin_thread: thread() }),
         spends_from: None,
         grants: Vec::new(),
+        returns: Vec::new(),
+        detours: Vec::new(),
         origin: provider::Origin { by: provider::Starter::Human { user: user("alice") }, channel: Some(channel()) },
         work_branch: None,
         limits: TrailLimits { steps: 20, ..TrailLimits::DEFAULT },
@@ -61,6 +63,19 @@ fn trail_child_runs() {
     };
     assert_eq!(call.child(), Some(child.run), "a trail() call's message is its child run's id");
     snap("trail_child_call", &call);
+}
+
+/// A switch and return an ant asks of a run answering its step.
+pub(super) fn route_change() -> RouteChange {
+    RouteChange {
+        kind: ChangeKind::SwitchAndReturn,
+        trail: Some("bisect".parse().unwrap()),
+        at: Some("narrow".to_owned()),
+        state: Some(serde_json::json!({"test": "login"})),
+        return_at: Some("report".to_owned()),
+        reason: "flaky test, bisect first".to_owned(),
+        run: Some(run()),
+    }
 }
 
 /// A run that went from triage's start to release's review waypoint.
@@ -106,6 +121,22 @@ fn routed_run() -> TrailRun {
         parent: None,
         spends_from: None,
         grants: Vec::new(),
+        returns: vec![ReturnPoint {
+            leg: 0,
+            at: "report".to_owned(),
+            by: user("dev-a"),
+            reason: "flaky test, bisect first".to_owned(),
+        }],
+        detours: vec![RunDetour {
+            leg: 1,
+            call: 3,
+            trail: Some("lint".parse().unwrap()),
+            by: user("dev-a"),
+            reason: "style first".to_owned(),
+            run: "019a7d2e-0000-7000-8000-000000000007".parse().unwrap(),
+            nested: true,
+            result: Some("done: clean".to_owned()),
+        }],
         origin: provider::Origin { by: provider::Starter::Human { user: user("alice") }, channel: Some(channel()) },
         work_branch: Some(WorkBranch { name: format!("ants/dev-a/{}", other_thread()), by: user("dev-a") }),
         limits: TrailLimits { steps: 20, ..TrailLimits::DEFAULT },
@@ -116,6 +147,56 @@ fn routed_run() -> TrailRun {
         started_at: at(0),
         updated_at: at(9),
         ended_at: Some(at(9)),
+    }
+}
+
+#[test]
+fn a_route_reads_with_its_moves_and_detours_or_its_legs_alone() {
+    let header = routed_run();
+    assert_eq!(
+        header.route_text(),
+        "triage -[fixed: the bug is fixed]-> release@review (detour lint by dev-a: style first)"
+    );
+    assert_eq!(header.legs_text(), "triage -> release@review");
+}
+
+/// A run's session with a call pending, one queued, one sent anew and a route change held with its step's answer.
+fn trail_session() -> TrailSession {
+    TrailSession {
+        session: r#"{"monty":"dump"}"#.to_owned(),
+        pending: vec![PendingCall {
+            phase: None,
+            call: 3,
+            function: TrailFunction::Agent,
+            args: serde_json::json!(["dev-a", "review it"]),
+            to: user("dev-a"),
+            thread: other_thread(),
+            message: id(5),
+            sent_at: at(4),
+            sent: true,
+            turn_budget: 4,
+            retries: 1,
+            asked: false,
+        }],
+        queued: vec![QueuedCall {
+            phase: None,
+            call: 4,
+            function: TrailFunction::Human,
+            args: serde_json::json!(["ship it?"]),
+        }],
+        anew: vec![2],
+        changes: vec![HeldChange {
+            call: 3,
+            by: user("dev-a"),
+            thread: other_thread(),
+            change: route_change(),
+            answer: Some(JournalEntry {
+                call: 3,
+                function: TrailFunction::Agent,
+                args: serde_json::json!(["dev-a", "review it"]),
+                answer: CallAnswer::Ok(serde_json::json!("flaky")),
+            }),
+        }],
     }
 }
 
@@ -161,7 +242,6 @@ fn trails() {
         &SavedTrail { saved_by: Saver::Ant { user: user("dev-a") }, saved_from: Some(run()), ..saved },
     );
     let header = routed_run();
-    assert_eq!(header.route_text(), "triage -> release@review");
     snap("trail_run", &header);
     let mut newer = serde_json::to_value(&header).unwrap();
     newer["paused_at"] = serde_json::json!("2025-01-01T12:05:00Z");
@@ -174,33 +254,7 @@ fn trails() {
     ];
     let runs: Vec<_> = states.into_iter().map(|state| TrailRun { state, ended_at: None, ..header.clone() }).collect();
     snap("trail_run_states", &runs);
-    snap(
-        "trail_session",
-        &TrailSession {
-            session: r#"{"monty":"dump"}"#.to_owned(),
-            pending: vec![PendingCall {
-                phase: None,
-                call: 3,
-                function: TrailFunction::Agent,
-                args: serde_json::json!(["dev-a", "review it"]),
-                to: user("dev-a"),
-                thread: other_thread(),
-                message: id(5),
-                sent_at: at(4),
-                sent: true,
-                turn_budget: 4,
-                retries: 1,
-                asked: false,
-            }],
-            queued: vec![QueuedCall {
-                phase: None,
-                call: 4,
-                function: TrailFunction::Human,
-                args: serde_json::json!(["ship it?"]),
-            }],
-            anew: vec![2],
-        },
-    );
+    snap("trail_session", &trail_session());
     let args = serde_json::json!(["dev-a", "build it"]);
     let answer = |call, answer| JournalEntry { call, function: TrailFunction::Agent, args: args.clone(), answer };
     let refused = JournalEntry {

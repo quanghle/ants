@@ -146,8 +146,13 @@ fn a_follower_prints_each_change_of_a_run_once() {
     let queued =
         QueuedCall { phase: None, call: 1, function: TrailFunction::Agent, args: json!({"prompt": "test it"}) };
     let pending0 = pending(0, "dev-a", TrailFunction::Agent);
-    let mut session =
-        TrailSession { session: String::new(), pending: vec![pending0], queued: vec![queued], anew: Vec::new() };
+    let mut session = TrailSession {
+        session: String::new(),
+        pending: vec![pending0],
+        queued: vec![queued],
+        anew: Vec::new(),
+        changes: Vec::new(),
+    };
     assert_eq!(follower.session(&session), ["step 1 queued: test it", "step 0 sent to dev-a: step 0"]);
     assert!(follower.session(&session).is_empty());
     session.pending[0].retries = 1;
@@ -182,10 +187,15 @@ fn a_follower_prints_each_change_of_a_run_once() {
     };
     let line = "call 2 to go to the same trail at waypoint build refused: entered before";
     assert_eq!(follower.entry(&refused).as_deref(), Some(line));
-    let next =
-        TrailLeg { trail: Some("release".parse().unwrap()), at: Some("review".to_owned()), ..header.route[0].clone() };
+    let via = ants_proto::LegVia { outcome: Some("built".to_owned()), ..ants_proto::LegVia::default() };
+    let next = TrailLeg {
+        trail: Some("release".parse().unwrap()),
+        at: Some("review".to_owned()),
+        via,
+        ..header.route[0].clone()
+    };
     header.route.push(next);
-    assert_eq!(follower.header(&header), ["went on to trail release at waypoint review"]);
+    assert_eq!(follower.header(&header), ["went on to trail release at waypoint review [built]"]);
     assert!(follower.header(&header).is_empty());
 }
 

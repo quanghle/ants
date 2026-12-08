@@ -19,10 +19,13 @@ constants. A place giving `"freehand": "instructions"` names no def: the run's n
   returns the answer's text, for one question the label picked.
 - `await trail(name, args=None)`: one step answered by a child run of saved trail `name` on a spin-off thread (none
   on a calling run's route); returns its result; its steps and turns count against the root run's limits.
-- `await goto(trail=None, at=None, state=None)`: ends this leg where called (its steps waited on dropped) and goes on
-  in saved trail `trail` (this one without it) at waypoint `at` (its start without it), `state` (JSON) its `args`. A
-  run enters each (trail, waypoint) once: a goto to one entered before, or to one missing, raises RuntimeError, to
-  catch and take another exit. Loops belong inside one waypoint.
+- `await goto(trail=None, at=None, state=None, outcome=None, reason=None)`: ends this leg where called (its steps
+  waited on dropped) and goes on in saved trail `trail` (this one without it) at waypoint `at` (its start without it),
+  `state` (JSON) its `args`; the route records the move with `outcome`, how this place ended (one it
+  declares, else RuntimeError), and `reason` (at most 500 characters). A run enters each (trail, waypoint) once: a goto to one entered before, or to
+  one missing, raises RuntimeError, to catch and take another exit. Loops belong inside one waypoint. An ant
+  answering a step may ask a detour or a switch with change_route, applied as its step is answered unless meta's
+  `"route_changes"` is `"off"` (or `"ask"`, for a navigator); `"auto"` by default.
 - `await fork(outcome, state=None)`: ends this leg at a fork, with an `outcome` its place declares, for the run's
   navigator to choose where to go next with `state`; an outcome the place does not declare raises RuntimeError naming
   those it does. No navigator takes a fork yet: a fork taken fails the run, its leg recording the outcome.

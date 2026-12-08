@@ -185,7 +185,7 @@ pub(super) fn step(run: &TrailRun, pending: &PendingCall, bounds: ants_proto::St
 
 /// The message of `pending`, a call of `run`, as first sent: of the same id each time it is made, so a repeat of it is
 /// a duplicate the stream drops. An agent() step of a saved trail carries the trail's tips on `tips`, read when it is
-/// sent ([`tips_block`]). Its thread keeps the run's owner, links to the run's thread (a child run's to its root
+/// sent ([`tips_block`]), and the detours the run took ([`super::moves::detours_block`]). Its thread keeps the run's owner, links to the run's thread (a child run's to its root
 /// run's) and, on a run an untrusted thread started, is narrowed as a webhook's thread is, so it is as trusted as the
 /// run. A trail() call has none: a child run answers it.
 pub(super) fn envelope(
@@ -201,10 +201,11 @@ pub(super) fn envelope(
             let args = AgentArgs::of(&pending.args)?;
             let tips = tips.and_then(|board| tips_block(board, &step, &args.prompt, run.origin.trusted(), Utc::now()));
             let team = args.team.as_deref().and_then(|team| team.parse().ok());
-            let text = match super::work::work_line(run) {
+            let mut text = match super::work::work_line(run) {
                 Some(work) => format!("{}\n\n{work}", prompt(&args, tips.as_deref())),
                 None => prompt(&args, tips.as_deref()),
             };
+            text.push_str(&super::moves::detours_block(&run.detours).unwrap_or_default());
             Envelope { team, ..Envelope::on_thread(thread, from, to, text) }
         }
         TrailFunction::Human => Envelope::asking(thread, from, to, crate::mcp::asked_questions(pending.args.clone())?),

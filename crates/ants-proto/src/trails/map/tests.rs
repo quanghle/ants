@@ -44,6 +44,8 @@ fn run(route: Vec<TrailLeg>, by: Starter) -> TrailRun {
         run: RunId::generate(),
         conductor: p("dev-a"),
         route,
+        returns: Vec::new(),
+        detours: Vec::new(),
         owner: None,
         thread: ThreadId::generate(),
         parent: None,

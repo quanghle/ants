@@ -30,8 +30,8 @@ async def trail(name, args=None):
     request = {"name": name, "args": args}
     return await __ants_trail({k: v for k, v in request.items() if v is not None})
 
-async def goto(trail=None, at=None, state=None):
-    request = {"trail": trail, "at": at, "state": state}
+async def goto(trail=None, at=None, state=None, outcome=None, reason=None):
+    request = {"trail": trail, "at": at, "state": state, "outcome": outcome, "reason": reason}
     return await __ants_goto({k: v for k, v in request.items() if v is not None})
 
 async def fork(outcome, state=None):

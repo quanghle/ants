@@ -10,5 +10,14 @@ expression: value
   "leg": 1,
   "trail": "release",
   "waypoint": "review",
+  "via": {
+    "kind": "switch",
+    "by": {
+      "who": "ant",
+      "ant": "dev-a"
+    },
+    "reason": "flaky test, bisect first",
+    "outcome": "bug"
+  },
   "at": "2025-01-01T12:00:00Z"
 }

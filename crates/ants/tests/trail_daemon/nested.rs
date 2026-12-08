@@ -122,10 +122,13 @@ async fn runs_started_answering_a_step_share_its_grant_and_tell_all_they_spent_a
     let (ok, text) = call(&client, "run_trail", json!({"name": "deploy"})).await;
     assert!(!ok && text.contains(&format!("on the route of run {root}")) && text.contains("(deploy)"), "{text}");
     let four = format!("{META}{FOUR}");
-    let (ok, text) = call(&client, "run_trail", json!({"script": four, "limits": {"steps": 2, "turns": 10}})).await;
+    let (ok, text) =
+        call(&client, "run_trail", json!({"reason": "a test", "script": four, "limits": {"steps": 2, "turns": 10}}))
+            .await;
     assert!(ok && text.contains(&format!("It spends from run {root} of lead")), "{text}");
     let first = started(&text);
-    let (ok, text) = call(&client, "run_trail", json!({"script": four, "limits": {"steps": 100}})).await;
+    let (ok, text) =
+        call(&client, "run_trail", json!({"reason": "a test", "script": four, "limits": {"steps": 100}})).await;
     assert!(ok, "{text}");
     let second = started(&text);
     let header = dev_trails.run(&second).await.unwrap().unwrap();
@@ -136,7 +139,7 @@ async fn runs_started_answering_a_step_share_its_grant_and_tell_all_they_spent_a
     );
     let from = header.spends_from.expect("the run spends from the step");
     assert_eq!((&from.conductor, &from.run, from.call), (&ant("lead"), &root, step.trail_step.as_ref().unwrap().call));
-    let (ok, text) = call(&client, "run_trail", json!({"script": four})).await;
+    let (ok, text) = call(&client, "run_trail", json!({"reason": "a test", "script": four})).await;
     assert!(!ok && text.contains("no steps left"), "the grant is all taken: {text}");
     let (ok, text) = call(&client, "trail_status", json!({"run": first.as_str()})).await;
     assert!(ok && text.contains(&format!("Started answering call {} of run {root} of lead", from.call)), "{text}");
@@ -290,10 +293,10 @@ async fn a_stopped_run_answering_a_step_tells_what_it_spent_until_the_notice_goe
     let step = lead.step().await;
     let _held = dev.begin(&step);
     let client = mcp_client(&dev, &step.thread_id).await;
-    let (ok, text) = call(&client, "run_trail", json!({"script": format!("{META}{FOUR}")})).await;
+    let (ok, text) = call(&client, "run_trail", json!({"reason": "a test", "script": format!("{META}{FOUR}")})).await;
     assert!(ok, "{text}");
     let run = started(&text);
-    let first = tokio::time::timeout(Duration::from_secs(30), dev_sent.recv()).await.unwrap().unwrap();
+    let first = next_sent(&mut dev_sent, true).await;
     assert!(first.trail_step.is_some(), "the run's first step goes out");
     dev_trails.stop(&run, &ants_test_support::human()).await.unwrap();
 
@@ -342,7 +345,7 @@ async fn a_nested_run_s_trail_call_on_the_route_of_its_step_s_run_is_refused_and
     let client = mcp_client(&dev, &step.thread_id).await;
     let script =
         format!("{META}try:\n    await trail(\"deploy\")\nexcept RuntimeError as e:\n    result = str(e)\nresult\n");
-    let (ok, text) = call(&client, "run_trail", json!({"script": script})).await;
+    let (ok, text) = call(&client, "run_trail", json!({"reason": "a test", "script": script})).await;
     assert!(ok, "{text}");
     let nested = started(&text);
     let ended = loop {
@@ -408,7 +411,7 @@ async fn a_run_started_answering_a_step_of_a_nested_run_is_bound_by_both_grants_
     let _outer_held = dev.begin(&outer);
     let client = mcp_client(&dev, &outer.thread_id).await;
     let script = format!("{META}await agent(\"go\", ant=\"ops\")\n");
-    let (ok, text) = call(&client, "run_trail", json!({"script": script})).await;
+    let (ok, text) = call(&client, "run_trail", json!({"reason": "a test", "script": script})).await;
     assert!(ok, "{text}");
     let middle = started(&text);
     let header = dev_trails.run(&middle).await.unwrap().unwrap();
@@ -422,8 +425,12 @@ async fn a_run_started_answering_a_step_of_a_nested_run_is_bound_by_both_grants_
     assert!(inner_until <= outer_until + second, "within the outer step's wall time, to the second: {inner_until}");
     let _inner_held = ops.begin(&inner);
     let client = mcp_client(&ops, &inner.thread_id).await;
-    let (ok, text) =
-        call(&client, "run_trail", json!({"script": format!("{META}{FOUR}"), "limits": {"steps": 100}})).await;
+    let (ok, text) = call(
+        &client,
+        "run_trail",
+        json!({"reason": "a test", "script": format!("{META}{FOUR}"), "limits": {"steps": 100}}),
+    )
+    .await;
     assert!(ok, "{text}");
     let last = started(&text);
     let header = ops_trails.run(&last).await.unwrap().unwrap();

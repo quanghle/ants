@@ -216,6 +216,7 @@ fn envelope() -> Envelope {
         }],
         trail_step: Some(Box::new(trail_step())),
         trail_spent: Some(TrailSpent { steps: 3, turns: 7, running: 1 }),
+        route_change: Some(Box::new(trails::route_change())),
         trail_start: Some(Box::new(TrailStart {
             trail: "nightly-audit".parse().unwrap(),
             args: serde_json::json!({"repo": "app"}),
@@ -278,6 +279,7 @@ fn plain_envelope() -> Envelope {
         review_commits: Vec::new(),
         trail_step: None,
         trail_spent: None,
+        route_change: None,
         trail_start: None,
         rating_of: None,
         trail_end: None,

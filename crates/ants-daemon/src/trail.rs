@@ -18,6 +18,7 @@ mod lifecycle;
 mod limits;
 mod load;
 mod map;
+mod moves;
 mod nested;
 mod ratings;
 mod report;
@@ -35,8 +36,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ants_proto::provider::Origin;
 use ants_proto::{
-    CallAnswer, JsDomain, PendingCall, QueuedCall, RunId, RunLimit, RunState, SpendsFrom, ThreadId, TrailFunction,
-    TrailLimits, TrailRun, TrailSession, TrailSource, UserId,
+    CallAnswer, HeldChange, JsDomain, PendingCall, QueuedCall, RunId, RunLimit, RunState, SpendsFrom, ThreadId,
+    TrailFunction, TrailLimits, TrailRun, TrailSession, TrailSource, UserId,
 };
 use ants_trail::{Limits, Run, Worker};
 use anyhow::Result;
@@ -241,6 +242,8 @@ struct Book {
     /// The calls whose steps counted against the run's steps before it stopped or failed on a limit and go out anew
     /// since its resume, counting no step again ([`TrailSession::anew`]).
     anew: Vec<u32>,
+    /// The route changes asked answering its steps, held until applied or refused ([`TrailSession::changes`]).
+    changes: Vec<HeldChange>,
     /// Answers whose journal entries are stored, for the next pass to hand the script.
     answers: Vec<(u32, CallAnswer)>,
     /// The limit one of those answers raises for: a child run's, failed on it.
@@ -523,6 +526,7 @@ impl Trails {
                 pending,
                 queued: book.queued.clone(),
                 anew: book.anew.clone(),
+                changes: book.changes.clone(),
             };
             (book.header.run.clone(), session)
         };

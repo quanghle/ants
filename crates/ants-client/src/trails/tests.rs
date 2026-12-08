@@ -4,7 +4,10 @@
 use std::cell::RefCell;
 
 use ants_proto::provider::{Origin, Starter};
-use ants_proto::{QueuedCall, TrailFunction, TrailLeg, TrailLimits, Uuid, trail_call_key, trail_thread_step_key};
+use ants_proto::{
+    MoveKind, Mover, QueuedCall, RunDetour, TrailFunction, TrailLeg, TrailLimits, Uuid, trail_call_key,
+    trail_thread_step_key,
+};
 use chrono::TimeDelta;
 use futures::executor::block_on;
 use serde_json::json;
@@ -244,6 +247,8 @@ fn header(conductor: &str, trail: &str, thread: &ThreadId, phase: Option<&str>, 
         parent: None,
         spends_from: None,
         grants: Vec::new(),
+        returns: Vec::new(),
+        detours: Vec::new(),
         origin: Origin { by: Starter::Human { user: p("alice") }, channel: None },
         work_branch: None,
         limits: TrailLimits::default(),
@@ -284,7 +289,8 @@ impl Bucket {
             self.put(trail_thread_step_key(&run.conductor, &run.thread, &call.thread), &marker, 5);
         }
         self.put(run.key(), run, 5);
-        let session = TrailSession { session: "opaque".to_owned(), pending, queued, anew: Vec::new() };
+        let session =
+            TrailSession { session: "opaque".to_owned(), pending, queued, anew: Vec::new(), changes: Vec::new() };
         self.put(trail_session_key(&run.conductor, &run.run), &session, 5);
     }
 
@@ -403,6 +409,7 @@ fn a_run_heard_of_stands_as_last_told_whichever_of_its_record_and_updates_is_lat
         leg,
         trail: Some(trail.parse().unwrap()),
         waypoint: None,
+        via: None,
     };
     let read = |record: &TrailRun| OnThread { runs: vec![Run::of(record, None)], ..OnThread::default() };
     let mut trails = Trails::default();
@@ -431,6 +438,57 @@ fn a_run_heard_of_stands_as_last_told_whichever_of_its_record_and_updates_is_lat
     trails.status(&StatusEvent { ant: p("dev-b"), ..told(&thread, leg("forged", 0), 13) });
     let shown: Vec<_> = trails.runs(&thread).iter().map(|r| (r.conductor.as_str(), r.trail.as_str())).collect();
     assert_eq!(shown, [("lead", "fix"), ("dev-b", "forged")], "another ant changes no run of lead's");
+}
+
+#[test]
+fn a_run_keeps_its_latest_moves_with_who_made_each_and_why_as_read_or_heard() {
+    let thread = ThreadId::generate();
+    let mut record = header("lead", "triage", &thread, None, 1);
+    let run = record.run.clone();
+    let switch = LegVia {
+        kind: MoveKind::Switch,
+        by: Mover::Ant { ant: p("dev-a") },
+        reason: Some("flaky test".to_owned()),
+        outcome: Some("bug".to_owned()),
+    };
+    let mut leg = record.route[0].clone();
+    (leg.trail, leg.at, leg.via) = (Some("bisect".parse().unwrap()), Some("narrow".to_owned()), switch);
+    record.route.push(leg);
+    record.detours.push(RunDetour {
+        leg: 1,
+        call: 2,
+        trail: Some("lint".parse().unwrap()),
+        by: p("dev-b"),
+        reason: "style first".to_owned(),
+        run: RunId::generate(),
+        nested: false,
+        result: None,
+    });
+    let read = Run::of(&record, None);
+    assert_eq!(
+        read.moves,
+        ["→ bisect@narrow (bug: switch by dev-a: flaky test)", "↷ detour lint by dev-b: style first"],
+        "a record's moves, a detour after the leg it was taken on"
+    );
+
+    let mut trails = Trails::default();
+    trails.read(&thread, OnThread { runs: vec![read], ..OnThread::default() }, at(2));
+    let goto = |leg, trail: &str| StatusUpdate::Leg {
+        run: run.clone(),
+        leg,
+        trail: Some(trail.parse().unwrap()),
+        waypoint: None,
+        via: Some(LegVia {
+            reason: Some(format!("to {trail}")),
+            ..LegVia { kind: MoveKind::Goto, ..LegVia::default() }
+        }),
+    };
+    for leg in 2..12 {
+        trails.status(&told(&thread, goto(leg, &format!("t{leg}")), 2 + i64::from(leg)));
+    }
+    let moves = &trails.runs(&thread)[0].moves;
+    assert_eq!(moves.len(), MAX_MOVES, "the latest only: {moves:?}");
+    assert_eq!(moves.last().map(String::as_str), Some("→ t11 (to t11)"), "a script's goto() tells its reason alone");
 }
 
 #[test]

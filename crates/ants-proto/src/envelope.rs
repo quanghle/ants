@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     Answer, ApprovalDecision, ApprovalRequest, Attachment, DEFAULT_TURN_BUDGET, Error, Escalation, Humans, Questions,
-    Role, RunId, Sealed, ThreadId, TrailEnd, TrailSpent, TrailStart, TrailStep, UserId, subject,
+    Role, RouteChange, RunId, Sealed, ThreadId, TrailEnd, TrailSpent, TrailStart, TrailStep, UserId, subject,
 };
 #[cfg(doc)]
 use crate::{
@@ -188,6 +188,12 @@ pub struct Envelope {
     /// [`Envelope::follow_up`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trail_spent: Option<TrailSpent>,
+    /// On its sender's [`NoticeKind::RouteChange`] notice on a trail step's thread, to the step's conductor, the route
+    /// change the sender, the step's recipient, asks of the step's run with change_route, or the run it started
+    /// answering the step that the step's run takes as a detour ([`RouteChange`]). The conductor takes it from the
+    /// step's recipient alone. Never copied by [`Envelope::reply`] or [`Envelope::follow_up`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_change: Option<Box<RouteChange>>,
     /// The trail run a schedule asks its recipient to start, the message's thread the run's: the recipient's daemon
     /// starts it, without a prompt, only from a webhook's message ([`Envelope::webhook`]). Never copied by
     /// [`Envelope::reply`] or [`Envelope::follow_up`].
@@ -303,6 +309,7 @@ impl Envelope {
             review_commits: Vec::new(),
             trail_step: None,
             trail_spent: None,
+            route_change: None,
             trail_start: None,
             rating_of: None,
             trail_end: None,
@@ -534,6 +541,7 @@ impl Envelope {
             review_commits: Vec::new(),
             trail_step: None,
             trail_spent: None,
+            route_change: None,
             trail_start: None,
             rating_of: None,
             trail_end: None,

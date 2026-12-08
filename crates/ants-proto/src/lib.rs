@@ -210,6 +210,11 @@ pub use trails::{
     TrailSource, TrailSpent, TrailStart, TrailStep, TrailStepThread, WaitingStep, WorkBranch, leg_entry, step_phase,
 };
 pub use trails::{
+    ChangeKind, HeldChange, LegVia, MAX_DETOUR_RESULT, MAX_FREEHAND, MAX_MOVE_REASON, MAX_OUTCOME_NAME,
+    MAX_PLACE_OUTCOMES, MAX_ROUTE_REASON, MoveKind, Mover, Place, PlaceSpec, ReturnPoint, RouteChange, RouteChanges,
+    RunDetour, TrailPlace, is_outcome_name, move_reason,
+};
+pub use trails::{
     Counts, FIND_TRAILS_LIMIT, Finder, Found, LATEST_RATINGS, MAX_FIND_TRAILS, MAX_RATING_TASK, MAX_RATING_WHY, Query,
     RATING_FULL_WEIGHT, RATING_MATCH_WORDS, RatingOutcome, RatingSummary, TrailRating, serves, stem,
 };
@@ -222,10 +227,6 @@ pub use trails::{
     Ranked, Retirement, Similarity, TIP_HALF_LIFE, TIP_RELEVANCE, TIP_RELEVANT_WORDS, TIP_SIMILARITY, TIP_UNUSED,
     Tally, TipBoard, TipRetired, TipStatus, TipVerdict, TipVote, TrailTip, check_tip_key, script_sha256, search_words,
     tip_words,
-};
-pub use trails::{
-    LegVia, MAX_FREEHAND, MAX_MOVE_REASON, MAX_OUTCOME_NAME, MAX_PLACE_OUTCOMES, MoveKind, Mover, Place, PlaceSpec,
-    RouteChanges, TrailPlace, is_outcome_name,
 };
 pub use trails::{SAVE_TRAIL_REPEAT, SAVE_TRAIL_WAIT, SaveTrailOutcome, SaveTrailReply, SaveTrailRequest, TrailChange};
 

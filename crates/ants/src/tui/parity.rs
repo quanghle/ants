@@ -232,6 +232,10 @@ const MCP: &[(&str, Chat)] = &[
     ("run_trail", Slash("trail")),
     ("trail_status", Shown("/trail runs, and the steps a run's thread lists")),
     ("stop_trail", Slash("trail")),
+    (
+        "change_route",
+        Shown("a run's route, with each move's kind, mover and reason: /trail show RUN and the side panel"),
+    ),
     ("leave_tip", Shown("a trail's tips, beside its runs: /trail tips NAME")),
     ("vote_tip", Shown("the votes of a trail's tips, beside its runs: /trail tips NAME")),
     ("trail_tips", Slash("trail")),

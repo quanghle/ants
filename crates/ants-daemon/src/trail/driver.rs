@@ -132,12 +132,19 @@ impl Trails {
                 engine.fail(format!("the run ran past its wall time limit of {}", wall(&header)))
             } else if matches!(header.state, RunState::Stopped { .. }) {
                 return Ok(());
+            } else if self.take_changes(slot, &mut engine).await? {
+                continue;
             } else {
                 self.compute(slot, &mut engine).await?
             };
             self.progressed(slot, &progress).await;
             match engine.status().clone() {
-                Status::Done { result } => return self.end(slot, RunState::Done { result }).await,
+                Status::Done { result } => {
+                    if self.take_return(slot, &mut engine, &result).await? {
+                        continue;
+                    }
+                    return self.end(slot, RunState::Done { result }).await;
+                }
                 Status::Failed { error, limit } => {
                     let limit = limit.or(broke);
                     if limit.is_some() {
@@ -373,6 +380,7 @@ impl Trails {
             let book = slot.book();
             book.pending.iter().any(|pending| pending.call == call.call)
                 || book.answers.iter().any(|(answered, _)| *answered == call.call)
+                || book.changes.iter().any(|held| held.call == call.call && held.answer.is_some())
         };
         for call in engine.outstanding().iter().filter(|call| call.function.is_step() && !has_step(call)) {
             // A call sent anew on resuming counted its step already.
@@ -617,7 +625,7 @@ fn turn_budget_for(function: TrailFunction, turns: u32) -> u32 {
 }
 
 /// The step of `call`, for `to` to answer within `turn_budget` turns, on a thread of its own and not sent yet.
-fn pending_for(call: &Call, to: ants_proto::UserId, turn_budget: u32) -> PendingCall {
+pub(super) fn pending_for(call: &Call, to: ants_proto::UserId, turn_budget: u32) -> PendingCall {
     PendingCall {
         call: call.call,
         function: call.function,
@@ -740,12 +748,12 @@ fn hand_answers(slot: &Slot, engine: &mut Run) -> Option<RunLimit> {
 /// The session record of the run of `slot` as `engine` waits: its calls asked anew pruned of those answered.
 fn session_record(slot: &Slot, engine: &Run) -> Result<TrailSession> {
     let session = serde_json::to_string(engine.state())?;
-    let (pending, anew) = {
+    let (pending, anew, changes) = {
         let mut book = slot.book();
         book.anew.retain(|call| engine.outstanding().iter().any(|c| c.call == *call));
-        (book.pending.clone(), book.anew.clone())
+        (book.pending.clone(), book.anew.clone(), book.changes.clone())
     };
-    Ok(TrailSession { session, pending, queued: load::queued(engine), anew })
+    Ok(TrailSession { session, pending, queued: load::queued(engine), anew, changes })
 }
 
 /// Whether the run of `header` ran past its wall time.

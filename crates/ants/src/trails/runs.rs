@@ -9,9 +9,9 @@ use ants_daemon::limits::caps::Spent;
 use ants_daemon::records::direct_kv::DirectKv;
 use ants_proto::provider::Starter;
 use ants_proto::{
-    CallAnswer, GotoArgs, JournalEntry, PendingCall, QueuedCall, RatingOutcome, RunId, RunState, SESSIONS_BUCKET,
-    TRAIL_RUNS_BUCKET, ThreadId, TrailFunction, TrailLeg, TrailName, TrailRating, TrailRun, TrailSession,
-    TrailStepThread, UserId, Uuid, parse_trail_run_key, subject, trail_run_key, trail_session_key,
+    CallAnswer, GotoArgs, JournalEntry, LegVia, PendingCall, QueuedCall, RatingOutcome, RunDetour, RunId, RunState,
+    SESSIONS_BUCKET, TRAIL_RUNS_BUCKET, ThreadId, TrailFunction, TrailLeg, TrailName, TrailRating, TrailRun,
+    TrailSession, TrailStepThread, UserId, Uuid, parse_trail_run_key, subject, trail_run_key, trail_session_key,
     trail_thread_steps_prefix,
 };
 use anyhow::{Result, bail};
@@ -23,6 +23,9 @@ use serde_json::Value;
 use crate::buckets::latest_in;
 use crate::text::ago;
 use crate::text::{after_colon, one_line};
+
+/// Most characters of a move's reason, or a detour's result, `ants trail show` shows in a line.
+const MAX_SHOWN_REASON: usize = 200;
 
 /// The runs `conductor` keeps, else those of every conductor, oldest first.
 pub(crate) async fn list(js: &jetstream::Context, conductor: Option<&UserId>) -> Result<Vec<TrailRun>> {
@@ -262,7 +265,7 @@ fn local(at: DateTime<Utc>) -> String {
 /// `triage -> fix@patch`.
 fn trail(run: &TrailRun) -> String {
     if run.route.len() > 1 {
-        return run.route_text();
+        return run.legs_text();
     }
     run.first_trail().map_or_else(|| "inline".to_owned(), ToString::to_string)
 }
@@ -342,9 +345,9 @@ fn starter(by: &Starter) -> String {
     }
 }
 
-/// A row per leg of a run's route, counted from 0: its trail, the waypoint it entered at, when it started, the steps
-/// it sent, and the state it took after the first.
-fn legs(route: &[TrailLeg]) -> Vec<[String; 6]> {
+/// A row per leg of a run's route, counted from 0: its trail, the waypoint it entered at, the move that led there
+/// ([`via`]), when it started, the steps it sent, and the state it took after the first.
+fn legs(route: &[TrailLeg]) -> Vec<[String; 7]> {
     route
         .iter()
         .enumerate()
@@ -354,9 +357,46 @@ fn legs(route: &[TrailLeg]) -> Vec<[String; 6]> {
                 at.to_string(),
                 leg.trail.as_ref().map_or_else(|| "inline".to_owned(), ToString::to_string),
                 leg.at.clone().unwrap_or_else(|| "start".to_owned()),
+                via(&leg.via),
                 format!("started {}", local(leg.started_at)),
                 format!("steps {}", leg.steps),
                 input,
+            ]
+        })
+        .collect()
+}
+
+/// The move that led to a leg: its kind and who made it, the outcome of the place left, and its reason in a line of
+/// at most [`MAX_SHOWN_REASON`] characters, as in `via switch by dev-a, outcome bug: flaky test, bisect first`.
+fn via(via: &LegVia) -> String {
+    let mut out = format!("via {} by {}", via.kind.as_str(), via.by);
+    if let Some(outcome) = &via.outcome {
+        let _ = write!(out, ", outcome {outcome}");
+    }
+    if let Some(reason) = &via.reason {
+        let _ = write!(out, ": {}", one_line(reason, MAX_SHOWN_REASON));
+    }
+    out
+}
+
+/// A row per detour of a run: the leg and step it was taken answering, its trail, who took it and why, its run, and
+/// what came of it.
+fn detours(detours: &[RunDetour]) -> Vec<[String; 5]> {
+    detours
+        .iter()
+        .map(|d| {
+            let trail = d.trail.as_ref().map_or_else(|| "inline".to_owned(), ToString::to_string);
+            let result = match (&d.result, d.nested) {
+                (Some(result), _) => one_line(result, MAX_SHOWN_REASON),
+                (None, true) => "its own run".to_owned(),
+                (None, false) => "under way".to_owned(),
+            };
+            [
+                format!("leg {} call {}", d.leg, d.call),
+                trail,
+                format!("by {}: {}", d.by, one_line(&d.reason, MAX_SHOWN_REASON)),
+                format!("run {}", d.run),
+                result,
             ]
         })
         .collect()
@@ -368,9 +408,31 @@ fn children(children: &[TrailRun]) -> Vec<[String; 4]> {
         .iter()
         .map(|child| {
             let call = child.parent.as_ref().map_or_default(|parent| format!("call {}", parent.call));
-            [child.run.to_string(), child.route_text(), child.state.name().to_owned(), call]
+            [child.run.to_string(), child.legs_text(), child.state.name().to_owned(), call]
         })
         .collect()
+}
+
+/// The route of the run `r`: in a line, then a row per leg, its detours and the return points it keeps.
+fn route(r: &TrailRun) -> String {
+    let mut out = format!("\nroute: {}\n", r.route_text());
+    out.push_str(&indented(&crate::text::columns(&legs(&r.route))));
+    if !r.detours.is_empty() {
+        out.push_str("\ndetours:\n");
+        out.push_str(&indented(&crate::text::columns(&detours(&r.detours))));
+    }
+    for point in r.returns.iter().rev() {
+        let back = r.route.get(point.leg as usize).and_then(|leg| leg.trail.as_ref());
+        let trail = back.map_or_else(|| "the inline script".to_owned(), |t| format!("trail {t}"));
+        let _ = writeln!(
+            out,
+            "returns to {trail} at {} once its route ends, by {}: {}",
+            point.at,
+            point.by,
+            one_line(&point.reason, MAX_SHOWN_REASON)
+        );
+    }
+    out
 }
 
 /// The run's header, limits, route, child runs, pending and queued calls and journal.
@@ -438,8 +500,7 @@ pub(super) fn render(detail: &Detail, now: DateTime<Utc>) -> String {
     if !args.is_null() {
         let _ = writeln!(out, "args: {}", one_line(&args.to_string(), 200));
     }
-    let _ = writeln!(out, "\nroute: {}", r.route_text());
-    out.push_str(&indented(&crate::text::columns(&legs(&r.route))));
+    out.push_str(&route(r));
     if !kids.is_empty() {
         out.push_str("\nchild runs:\n");
         out.push_str(&indented(&crate::text::columns(&children(kids))));

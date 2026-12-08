@@ -2,15 +2,17 @@
 //! and links it to the live task attempt working on that thread, if any, before answering, an attempt at a task of
 //! untrusted origin making the run untrusted ([`Hub::run_origin`]); `trail_status` reads how one stands, or lists
 //! those not ended; `stop_trail` stops one. An ant reaches only the runs it conducts, which its daemon keeps under its
-//! own keys.
+//! own keys. An ant answering a trail step asks the step's run for a route change with `change_route`, and a run it
+//! starts answering one is a detour of the step's run: both reach the step's conductor as a
+//! [`NoticeKind::RouteChange`] notice on the step's thread ([`crate::trail`] holds and applies it).
 
 use std::fmt::Write as _;
 use std::time::Duration;
 
 use ants_proto::provider::Origin;
 use ants_proto::{
-    Envelope, RunId, RunState, SpendsFrom, ThreadId, TrailFunction, TrailName, TrailRun, TrailSource, TrailSpent,
-    WorkBranch,
+    ChangeKind, Envelope, NoticeKind, RouteChange, RunId, RunState, SpendsFrom, ThreadId, TrailFunction, TrailName,
+    TrailRun, TrailSource, TrailSpent, WorkBranch, move_reason,
 };
 use chrono::{DateTime, Utc};
 use rmcp::handler::server::wrapper::Parameters;
@@ -33,6 +35,9 @@ const WELL_RATED: usize = 3;
 const MAX_RESULT: usize = 4000;
 /// Why the trail tools are refused when the ant conducts no runs.
 const NO_TRAILS: &str = "this ant conducts no trails: the bus keeps no trail runs";
+/// Why `change_route` is refused on a thread not answering a trail step.
+const NOT_A_STEP: &str = "change_route is for an ant answering a trail step, on the step's thread while its turn \
+                          runs: this thread answers none";
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct RunTrail {
@@ -54,6 +59,49 @@ struct RunTrail {
     /// What the run may spend; each limit left out takes its default, and one over its maximum is refused.
     #[serde(default)]
     limits: Option<AskedLimits>,
+    /// Why, at most 500 characters: required while answering a trail step, whose run shows the run on its route as a
+    /// detour of this ant's with this reason.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ChangeRoute {
+    /// `detour`: a run of the trail, after which the step's run goes on where it was, with this step's answer
+    /// unchanged; `switch`: the step's run leaves its trail for this one, as a goto() would; `switch_and_return`: a
+    /// switch, the run coming back to `return_at` of the trail it is on once the route it switched to ends.
+    kind: ChangeKindArg,
+    /// The saved trail to go to.
+    trail: String,
+    /// The waypoint to enter it at; its start without it.
+    #[serde(default)]
+    at: Option<String>,
+    /// The JSON input of the trail at `at`; this step's answer without it.
+    #[serde(default)]
+    state: Option<Value>,
+    /// For `switch_and_return`, the waypoint of the trail the step's run is on to come back to.
+    #[serde(default)]
+    return_at: Option<String>,
+    /// Why, at most 500 characters: shown on the run's route.
+    reason: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ChangeKindArg {
+    Detour,
+    Switch,
+    SwitchAndReturn,
+}
+
+impl From<ChangeKindArg> for ChangeKind {
+    fn from(kind: ChangeKindArg) -> Self {
+        match kind {
+            ChangeKindArg::Detour => Self::Detour,
+            ChangeKindArg::Switch => Self::Switch,
+            ChangeKindArg::SwitchAndReturn => Self::SwitchAndReturn,
+        }
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -117,10 +165,16 @@ impl Hub {
             (turn.current.clone(), turn.attempt.clone())
         };
         let spends_from = spending(&current, &trail)?;
+        let reason = move_reason(args.reason.as_deref()).map_err(|e| format!("reason: {e}"))?;
+        if spends_from.is_some() && reason.is_none() {
+            return Err("a run started answering a trail step takes a `reason`: why the step needs it, which the \
+                        step's run shows on its route as a detour of this ant's"
+                .to_owned());
+        }
         let (origin, untrusted) = self.checked_run_origin(thread, &current, &trail).await?;
-        let described = match &trail {
-            TrailSource::Script(script) => crate::trail::script_description(script),
-            TrailSource::Saved(_) => None,
+        let (described, detour) = match &trail {
+            TrailSource::Script(script) => (crate::trail::script_description(script), None),
+            TrailSource::Saved(name) => (None, Some(name.clone())),
         };
         let spends = async |run: &RunId| {
             let Some(from) = &spends_from else { return String::new() };
@@ -128,9 +182,10 @@ impl Hub {
                 Ok(Some(header)) => format!("its limits are {}", header.limits),
                 _ => "its limits are cut to the step's grant".to_owned(),
             };
+            let told = self.tell_detour(&current, detour.clone(), run, reason.clone().unwrap_or_default()).await;
             format!(
                 " It spends from run {} of {}, whose step this thread answers: {limits}, within what the step's grant \
-                 leaves, and what it spends counts against that run.",
+                 leaves, and what it spends counts against that run.{told}",
                 from.run, from.conductor
             )
         };
@@ -188,6 +243,76 @@ impl Hub {
             RunState::Stopped { by } => format!("Run {run} was stopped by {by}.{linked}{suggested}"),
             RunState::Running | RunState::Waiting => unended("It is still running.".to_owned()),
         })
+    }
+
+    /// Ask the conductor of the trail step `thread` answers for the route change `args` says, in a
+    /// [`NoticeKind::RouteChange`] notice on the step's thread, which the conductor holds until the step is answered.
+    async fn change_route(&self, thread: &ThreadId, args: ChangeRoute) -> Result<String, String> {
+        let current = self.sessions.locked().current(thread).cloned().ok_or(NOT_A_STEP)?;
+        let step = current.trail_step.as_deref().ok_or(NOT_A_STEP)?;
+        let trail = args.trail.trim().parse::<TrailName>().map_err(|e| format!("trail {:?}: {e}", args.trail))?;
+        let change = RouteChange {
+            kind: args.kind.into(),
+            trail: Some(trail),
+            at: args.at.map(|at| at.trim().to_owned()).filter(|at| !at.is_empty()),
+            state: args.state,
+            return_at: args.return_at.map(|at| at.trim().to_owned()).filter(|at| !at.is_empty()),
+            reason: move_reason(Some(&args.reason)).map_err(|e| format!("reason: {e}"))?.unwrap_or_default(),
+            run: None,
+        };
+        change.check()?;
+        if change.kind == ChangeKind::Detour
+            && let Some(trail) = &change.trail
+            && let Some(refused) = crate::trail::refused_on_route(trail, step, &step.bounds)
+        {
+            return Err(refused);
+        }
+        let place = change.place();
+        let kind = change.kind.as_str();
+        let text = format!("[ants] {} asks a {kind} to {place} once the step is answered: {}", self.ant, change.reason);
+        let mut notice = current.step_notice(self.ant.clone(), NoticeKind::RouteChange, text);
+        notice.route_change = Some(Box::new(change));
+        self.check_fits(&notice)?;
+        self.send(&notice).await?;
+        tracing::info!(%thread, run = %step.run, kind, "route change asked");
+        let then = match kind {
+            "detour" => "runs the detour once this step is answered, then goes on with this step's answer unchanged",
+            "switch" => "leaves its trail for that place once this step is answered",
+            _ => {
+                "leaves its trail for that place once this step is answered and comes back to return_at once that \
+                  route ends"
+            }
+        };
+        Ok(format!(
+            "Asked run {} of {} for a {kind} to {place}. Its conductor holds the request and, as the trail's \
+             route_changes allow, {then}; a refusal comes back on this thread. Answer the step as usual: a later \
+             change_route on this step replaces this one.",
+            step.run, current.from
+        ))
+    }
+
+    /// Tell the conductor of the trail step `current` that run `run` of `trail`, started answering it for `reason`, is
+    /// a detour of this ant's, which its run shows on its route: what the tool's answer then says.
+    async fn tell_detour(&self, current: &Envelope, trail: Option<TrailName>, run: &RunId, reason: String) -> String {
+        let change = RouteChange {
+            kind: ChangeKind::Detour,
+            trail,
+            at: None,
+            state: None,
+            return_at: None,
+            reason,
+            run: Some(run.clone()),
+        };
+        let text = format!("[ants] {} started run {run} answering the step, a detour: {}", self.ant, change.reason);
+        let mut notice = current.step_notice(self.ant.clone(), NoticeKind::RouteChange, text);
+        notice.route_change = Some(Box::new(change));
+        match self.send(&notice).await {
+            Ok(()) => " The step's run shows it on its route as a detour of this ant's.".to_owned(),
+            Err(e) => {
+                tracing::warn!(%run, error = e, "telling a step's conductor of a detour");
+                format!(" The step's run was not told of it as a detour: {e}.")
+            }
+        }
     }
 
     async fn checked_run_origin(
@@ -496,5 +621,25 @@ impl Tools {
     ) -> Result<CallToolResult, ErrorData> {
         self.thread(&cx)?;
         Ok(text(self.hub.stop_trail(&args.run).await))
+    }
+
+    #[tool(
+        description = "While answering a trail step, ask its run to change route once the step is answered, giving \
+                       a `reason` it shows on its route: `detour` runs saved trail `trail` (from waypoint `at`, with \
+                       `state` as input) as the run's child, after which the run goes on with this step's answer \
+                       unchanged and its next steps see the detour's result; `switch` leaves the run's trail for \
+                       `trail` at `at`, with `state` or else this step's answer as input, as a goto() would; \
+                       `switch_and_return` switches, then comes back to waypoint `return_at` of the trail it left \
+                       once that route ends, with its result as input. The trail's meta `route_changes` decides: \
+                       `off` refuses, `ask` needs a navigator (not yet), `auto` applies. A route that revisits a \
+                       trail is refused. Refusals come back on the step's thread. Answer the step as usual."
+    )]
+    async fn change_route(
+        &self,
+        Parameters(args): Parameters<ChangeRoute>,
+        cx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let thread = self.thread(&cx)?;
+        Ok(text(self.hub.change_route(&thread, args).await))
     }
 }

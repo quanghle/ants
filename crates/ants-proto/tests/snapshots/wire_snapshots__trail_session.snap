@@ -32,5 +32,34 @@ expression: value
   ],
   "anew": [
     2
+  ],
+  "changes": [
+    {
+      "call": 3,
+      "by": "dev-a",
+      "thread": "019a7d2c-0000-7000-8000-000000000002",
+      "change": {
+        "kind": "switch_and_return",
+        "trail": "bisect",
+        "at": "narrow",
+        "state": {
+          "test": "login"
+        },
+        "return_at": "report",
+        "reason": "flaky test, bisect first",
+        "run": "019a7d2f-0000-7000-8000-000000000001"
+      },
+      "answer": {
+        "call": 3,
+        "function": "agent",
+        "args": [
+          "dev-a",
+          "review it"
+        ],
+        "answer": {
+          "ok": "flaky"
+        }
+      }
+    }
   ]
 }

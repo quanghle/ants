@@ -22,6 +22,7 @@ fn run(trail: &str, conductor: &str, phase: Option<&str>) -> Run {
         started_at: at(0),
         ended_at: None,
         told_at: at(0),
+        moves: Vec::new(),
     }
 }
 
@@ -96,6 +97,28 @@ fn the_panel_lists_each_run_with_its_phases_and_who_works_on_each_step() {
     let short = section(&m, &thread, 12);
     assert!(short.last().unwrap().ends_with("more lines"), "{short:#?}");
     assert!(short.len() < expected.len(), "{short:#?}");
+}
+
+#[test]
+fn a_run_going_on_shows_its_latest_moves_under_its_name() {
+    let thread = ThreadId::generate();
+    let mut m = model();
+    let moves =
+        ["→ a (goto)", "→ b (switch by dev-a: flaky)", "↷ detour lint by dev-b: style", "→ c (return by dev-a)"];
+    let going = Run { moves: moves.map(str::to_owned).to_vec(), ..run("fix", "lead", None) };
+    let ended = Run { ended: Some(RunEnd::Done), ..going.clone() };
+    let ended = Run { run: RunId::generate(), ..ended };
+    m.data.trails.read(&thread, OnThread { runs: vec![going, ended], steps: Vec::new(), step_of: None }, at(50));
+
+    let shown = section(&m, &thread, 20);
+    let expected = [
+        "◆ fix · lead                1m",
+        "  → b (switch by dev-a: flaky)",
+        "  ↷ detour lint by dev-b: sty…",
+        "  → c (return by dev-a)",
+        "✓ fix · lead              done",
+    ];
+    assert_eq!(shown, expected, "{shown:#?}");
 }
 
 #[test]

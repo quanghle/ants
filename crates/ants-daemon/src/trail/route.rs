@@ -3,9 +3,10 @@
 //! leg's input. The run keeps its id, conductor, owner, origin, thread, limits and spending; the leg it left is given
 //! up as a stop gives up a run's steps. The conductor refuses a goto() it cannot follow, raising in the script, where
 //! it can take another exit: one to a trail or waypoint that does not exist, to one the run entered before, or, for a
-//! run an untrusted thread started, to an inline script.
+//! run an untrusted thread started, to an inline script. Each leg records the move entering it ([`LegVia`]): a goto()'s
+//! outcome and reason, and the route changes ants ask ([`super::moves`]) go through the same checks.
 
-use ants_proto::{GotoArgs, TrailFunction, TrailLeg, TrailName, TrailRun};
+use ants_proto::{GotoArgs, LegVia, MoveKind, Mover, TrailFunction, TrailLeg, TrailName, TrailRun};
 use ants_trail::{Call, Run};
 use anyhow::Result;
 
@@ -39,20 +40,53 @@ impl Trails {
     /// conductor refuses it.
     async fn next_leg(&self, header: &TrailRun, engine: &Run, call: &Call) -> Result<(TrailLeg, Run, String), String> {
         let args = GotoArgs::of(&call.args)?;
+        let script = match args.trail {
+            None => To::Current,
+            Some(name) => To::Saved(name.parse().map_err(|e| format!("goto() names no trail as {name:?}: {e}"))?),
+        };
+        if let Some(outcome) = &args.outcome {
+            let leg = header.leg().ok_or("the run is on no leg")?;
+            engine
+                .state()
+                .meta()
+                .check_outcome(leg.at.as_deref(), outcome)
+                .map_err(|why| format!("goto() takes an outcome its place declares: place {} {why}", leg.entry()))?;
+        }
+        let via = LegVia { kind: MoveKind::Goto, by: Mover::Script, reason: args.reason, outcome: args.outcome };
+        self.leg_to(header, engine, script, args.at, args.state, via).await
+    }
+
+    /// The leg the run of `header`, `engine`, goes on to by the move `via`: `to`'s script entered at waypoint `at`,
+    /// else at its start, with `state` as its input; its run and its session as JSON; or why the conductor refuses it:
+    /// a trail or waypoint that does not exist, one the run entered before, a record with no room for it, or an inline
+    /// script for a run an untrusted thread started.
+    pub(super) async fn leg_to(
+        &self,
+        header: &TrailRun,
+        engine: &Run,
+        to: To,
+        at: Option<String>,
+        state: serde_json::Value,
+        via: LegVia,
+    ) -> Result<(TrailLeg, Run, String), String> {
         let current = header.leg().ok_or("the run is on no leg")?;
-        let (trail, script, local) = match args.trail {
-            None => (current.trail.clone(), current.script.clone(), current.local),
-            Some(name) => {
-                let name: TrailName = name.parse().map_err(|e| format!("goto() names no trail as {name:?}: {e}"))?;
+        let (trail, script, local) = match to {
+            To::Current => (current.trail.clone(), current.script.clone(), current.local),
+            To::Saved(name) => {
                 let found = self.inner.saved.script(&name).await?;
                 (Some(name), found.script, found.local)
+            }
+            To::Pinned(leg) => {
+                let leg = header.route.get(leg).ok_or("the run has no such leg")?;
+                (leg.trail.clone(), leg.script.clone(), leg.local)
             }
         };
         if trail.is_none() && !header.origin.trusted() {
             return Err("a run started from a webhook's thread goes only to saved trails".to_owned());
         }
         let first_call = engine.state().next_call();
-        let next = Leg { trail, local, script, at: args.at, args: args.state, first_call }.prepare(&header.limits)?;
+        let mut next = Leg { trail, local, script, at, args: state, first_call }.prepare(&header.limits)?;
+        next.0.via = via;
         let leg = &next.0;
         if let Some(entered) = header.route.iter().find(|entered| entered.trail == leg.trail && entered.at == leg.at) {
             let entered = place(entered);
@@ -70,11 +104,14 @@ impl Trails {
 
     /// End the leg the run of `slot`, `engine`, is on, and go on with `next`: the leg, its run and session. The steps
     /// of the leg ended are given up once the run's header lists the next.
-    async fn go_on(&self, slot: &Slot, engine: &mut Run, next: (TrailLeg, Run, String)) -> Result<()> {
+    pub(super) async fn go_on(&self, slot: &Slot, engine: &mut Run, next: (TrailLeg, Run, String)) -> Result<()> {
         let (leg, run, session) = next;
         tracing::info!(run = %slot.header().run, trail = ?leg.trail, at = ?leg.at, "a trail run goes on to its next leg");
         let (header, dropped) = {
             let mut book = slot.book();
+            if let Some(left) = book.header.route.last_mut().filter(|_| leg.via.outcome.is_some()) {
+                left.outcome.clone_from(&leg.via.outcome);
+            }
             book.header.route.push(leg);
             book.header.phase = None;
             book.session = session;
@@ -126,8 +163,18 @@ impl Trails {
     }
 }
 
+/// The script a move goes to ([`Trails::leg_to`]).
+pub(super) enum To {
+    /// The leg's own: its trail, or inline script, as pinned.
+    Current,
+    /// A saved trail's, as saved now.
+    Saved(TrailName),
+    /// That of a leg of the route, as pinned: a return goes back to it.
+    Pinned(usize),
+}
+
 /// Where `leg` entered its trail, for telling.
-fn place(leg: &TrailLeg) -> String {
+pub(super) fn place(leg: &TrailLeg) -> String {
     let trail = leg.trail.as_ref().map_or_else(|| "its inline script".to_owned(), |trail| format!("trail {trail}"));
     match &leg.at {
         Some(at) => format!("{trail} at waypoint {at}"),

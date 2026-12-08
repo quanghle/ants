@@ -322,9 +322,9 @@ impl Mcp {
         let _ = self.hub.worktrees.set(worktrees);
     }
 
-    /// Reach the ant's trail runs through `trails` for `run_trail`, `trail_status` and `stop_trail`, the trails' tips
-    /// for `leave_tip`, `vote_tip` and `trail_tips`, the colony's saved trails for `save_trail` and `remove_trail`,
-    /// and their ratings for `rate_trail` and `find_trails`, offered only then.
+    /// Reach the ant's trail runs through `trails` for `run_trail`, `trail_status`, `stop_trail` and `change_route`,
+    /// the trails' tips for `leave_tip`, `vote_tip` and `trail_tips`, the colony's saved trails for `save_trail` and
+    /// `remove_trail`, and their ratings for `rate_trail` and `find_trails`, offered only then.
     pub fn with_trails(&self, trails: crate::trail::Trails) {
         let _ = self.hub.trails.set(trails);
     }

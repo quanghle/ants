@@ -12,8 +12,8 @@
 use std::sync::Arc;
 
 use ants_proto::{
-    CallAnswer, PendingCall, RunId, RunState, TrailArgs, TrailLeg, TrailLimits, TrailName, TrailParent, TrailRun,
-    UserId, WaitingStep,
+    CallAnswer, LegVia, MoveKind, Mover, PendingCall, RunId, RunState, TrailArgs, TrailLeg, TrailLimits, TrailName,
+    TrailParent, TrailRun, UserId, WaitingStep,
 };
 use ants_trail::{Call, Run};
 use anyhow::Result;
@@ -39,7 +39,7 @@ impl Trails {
     /// trail on the route of the run or of one of its ancestors, any leg of it, which would recurse, or a child run that
     /// cannot start, as of a trail not saved or arguments that do not fit.
     pub(super) async fn refuse_trail(&self, header: &TrailRun, call: &Call) -> Option<String> {
-        let (name, args) = match trail_args(&call.args) {
+        let (name, args, at) = match trail_args(&call.args) {
             Ok(called) => called,
             Err(e) => return Some(e),
         };
@@ -58,7 +58,7 @@ impl Trails {
                 from.run, root.run
             ));
         }
-        self.child_leg(name, args, &child_limits(header, Utc::now())).await.err()
+        self.child_leg(name, args, at, &child_limits(header, Utc::now())).await.err()
     }
 
     /// Start the child run answering `call`, a trail() call of the run of `parent`, unless it started already: an
@@ -72,15 +72,24 @@ impl Trails {
             }
             return Ok(Ok(()));
         }
-        let (name, args) = match trail_args(&call.args) {
+        let (name, args, at) = match trail_args(&call.args) {
             Ok(called) => called,
             Err(e) => return Ok(Err(e)),
         };
         let limits = child_limits(parent, Utc::now());
-        let (leg, engine, session) = match self.child_leg(name, args, &limits).await {
+        let (mut leg, engine, session) = match self.child_leg(name, args, at, &limits).await {
             Ok(prepared) => prepared,
             Err(e) => return Ok(Err(e)),
         };
+        // A detour's run is entered by the move of the ant that asked it.
+        if let Some(detour) = parent.detours.iter().find(|detour| detour.run == run) {
+            leg.via = LegVia {
+                kind: MoveKind::Detour,
+                by: Mover::Ant { ant: detour.by.clone() },
+                reason: Some(detour.reason.clone()),
+                outcome: None,
+            };
+        }
         let now = leg.started_at;
         let origin_thread = parent.parent.as_ref().map_or(&parent.thread, |link| &link.origin_thread).clone();
         let header = TrailRun {
@@ -92,6 +101,8 @@ impl Trails {
             parent: Some(TrailParent { run: parent.run.clone(), call: call.call, origin_thread }),
             spends_from: None,
             grants: Vec::new(),
+            returns: Vec::new(),
+            detours: Vec::new(),
             origin: parent.origin.clone(),
             work_branch: parent.work_branch.clone(),
             limits,
@@ -113,11 +124,11 @@ impl Trails {
         &self,
         name: TrailName,
         args: Value,
+        at: Option<String>,
         limits: &TrailLimits,
     ) -> Result<(TrailLeg, Run, String), String> {
         let found = self.inner.saved.script(&name).await?;
-        Leg { trail: Some(name), local: found.local, script: found.script, at: None, args, first_call: 0 }
-            .prepare(limits)
+        Leg { trail: Some(name), local: found.local, script: found.script, at, args, first_call: 0 }.prepare(limits)
     }
 
     /// Give back to the run of `slot` and its ancestors the steps `calls` of it counted and never sent ([`unsent`]), as
@@ -394,11 +405,12 @@ pub(super) fn unsent(book: &Book, calls: &[PendingCall]) -> u32 {
     u32::try_from(unsent).unwrap_or(u32::MAX)
 }
 
-/// The saved trail the arguments `args` of a trail() call name, and the input they give its run.
-fn trail_args(args: &Value) -> Result<(TrailName, Value), String> {
+/// The saved trail the arguments `args` of a trail() call name, the input they give its run, and, for a detour, the
+/// waypoint it enters at.
+fn trail_args(args: &Value) -> Result<(TrailName, Value, Option<String>), String> {
     let args = TrailArgs::of(args)?;
     let name = args.name.parse().map_err(|e| format!("trail() names no trail as {:?}: {e}", args.name))?;
-    Ok((name, args.args))
+    Ok((name, args.args, args.at))
 }
 
 /// The limits of a child run of the run of `parent` started at `at`: the parent's, its wall time cut to what the parent

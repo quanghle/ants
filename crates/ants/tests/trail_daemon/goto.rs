@@ -354,7 +354,7 @@ async fn legs_and_steps(status: &mut async_nats::Subscriber, run: &RunId, count:
         let event = tokio::time::timeout(Duration::from_secs(10), status.next()).await.expect("a status").unwrap();
         let event: StatusEvent = serde_json::from_slice(&event.payload).unwrap();
         match event.update {
-            StatusUpdate::Leg { run: of, leg, trail, waypoint } => {
+            StatusUpdate::Leg { run: of, leg, trail, waypoint, .. } => {
                 assert_eq!(&of, run);
                 seen.push(format!("leg {leg}: {}", ants_proto::leg_entry(trail.as_ref(), waypoint.as_deref())));
             }
@@ -424,9 +424,19 @@ async fn a_run_tells_its_route_on_its_thread_in_its_end_and_in_ants_trail_show()
     assert!(shown.status.success(), "{}", String::from_utf8_lossy(&shown.stderr));
     let (_, legs) = text.split_once(&format!("\nroute: {route}\n")).unwrap_or_else(|| panic!("{text}"));
     let legs: Vec<&str> = legs.lines().take(3).collect();
-    assert!(legs[0].starts_with("  0  triage  intake  started ") && legs[0].ends_with("  steps 2"), "{text}");
-    assert!(legs[1].starts_with("  1  fix     start   started ") && legs[1].contains("  steps 1  state \"fine\""));
-    assert!(legs[2].starts_with("  2  triage  report  started ") && legs[2].contains("  steps 0  state "), "{text}");
+    assert!(
+        legs[0].starts_with("  0  triage  intake  via start by script  started ") && legs[0].ends_with("  steps 2"),
+        "{text}"
+    );
+    assert!(
+        legs[1].starts_with("  1  fix     start   via goto by script   started ")
+            && legs[1].contains("  steps 1  state \"fine\"")
+    );
+    assert!(
+        legs[2].starts_with("  2  triage  report  via goto by script   started ")
+            && legs[2].contains("  steps 0  state "),
+        "{text}"
+    );
     assert!(text.contains(&format!("\nchild runs:\n  {child}  review  done  call 0\n")), "{text}");
     let shown = show(true).await.unwrap();
     let json: Value = serde_json::from_slice(&shown.stdout).unwrap();

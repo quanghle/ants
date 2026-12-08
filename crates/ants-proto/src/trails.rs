@@ -35,8 +35,9 @@ pub use map::{
     MapCredit, MapEdge, MapMark, MapMove, MapRecord, RankedEdge, TRAIL_MAP_FADE, TRAIL_MAP_KEPT, TrailMap, leg_place,
 };
 pub use moves::{
-    LegVia, MAX_FREEHAND, MAX_MOVE_REASON, MAX_OUTCOME_NAME, MAX_PLACE_OUTCOMES, MoveKind, Mover, Place, PlaceSpec,
-    RouteChanges, TrailPlace, is_outcome_name,
+    ChangeKind, HeldChange, LegVia, MAX_DETOUR_RESULT, MAX_FREEHAND, MAX_MOVE_REASON, MAX_OUTCOME_NAME,
+    MAX_PLACE_OUTCOMES, MAX_ROUTE_REASON, MoveKind, Mover, Place, PlaceSpec, ReturnPoint, RouteChange, RouteChanges,
+    RunDetour, TrailPlace, is_outcome_name, move_reason,
 };
 pub use ratings::{
     Counts, FIND_TRAILS_LIMIT, Finder, Found, LATEST_RATINGS, MAX_FIND_TRAILS, MAX_RATING_TASK, MAX_RATING_WHY, Query,

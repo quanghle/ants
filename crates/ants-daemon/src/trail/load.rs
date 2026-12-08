@@ -72,6 +72,11 @@ impl Trails {
             }
         }
         let queued = queued(&engine);
+        // A step sent anew on resuming is answered anew: what its ant asked before is left with the answer it gave.
+        let mut changes = stored.changes;
+        changes.retain(|held| {
+            (!resumed || held.answer.is_some()) && engine.outstanding().iter().any(|c| c.call == held.call)
+        });
         let session = stored.session;
         let book = Book {
             header,
@@ -80,6 +85,7 @@ impl Trails {
             queued,
             left: Vec::new(),
             anew,
+            changes,
             answers: Vec::new(),
             broke: None,
             late: false,
@@ -110,6 +116,7 @@ impl Trails {
             queued: Vec::new(),
             left: stored.pending,
             anew: Vec::new(),
+            changes: Vec::new(),
             answers: Vec::new(),
             broke: None,
             late: false,
