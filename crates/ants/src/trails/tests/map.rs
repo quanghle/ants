@@ -310,6 +310,15 @@ async fn humans_see_the_proposals_of_the_ants_dreams_touching_the_places_shown()
     let none = MapArgs { place: None, outcome: Some("bug".to_owned()) };
     let shown = map::show(&js, &none, now).await.unwrap();
     assert_eq!(shown.summary(), "no edges on the trail map after outcome bug");
+
+    // A proposal touching a place of a removed trail still shows, naming that place.
+    let dir = ants_test_support::scratch_dir("trail-map-proposals-removed");
+    saved::remove(&js, &dir, &"fix".parse().unwrap()).await.unwrap();
+    let text = map::render(&map::show(&js, &MapArgs::default(), now).await.unwrap(), now);
+    let merge =
+        "finding 2.1: Make triage@report go on to fix by goto().\n    of removed trails: fix\n  pave: summary of 4.1\n";
+    assert!(text.contains(merge), "{text}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]
