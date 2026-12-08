@@ -337,6 +337,7 @@ fn finding(n: usize) -> Finding {
         count: None,
         advice: None,
         late: false,
+        map: None,
     }
 }
 

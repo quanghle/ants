@@ -221,6 +221,7 @@ pub(super) fn gather(threads: &[(ThreadId, Signs)], trend: &[(u64, Signs)]) -> V
         count: None,
         text,
         untrusted: false,
+        map: None,
     };
     let mut found = Vec::new();
     let cancelled = period.prompts.cancelled;

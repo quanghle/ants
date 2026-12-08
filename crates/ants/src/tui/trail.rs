@@ -385,7 +385,7 @@ async fn mapped(ctx: &Ctx, args: &MapArgs) -> Result<Done> {
     let now = Utc::now();
     let shown = cli_map::show(&ctx.js, args, now).await?;
     let line = shown.summary();
-    if shown.edges.is_empty() && shown.retired.is_empty() {
+    if shown.edges.is_empty() && shown.retired.is_empty() && shown.proposals.is_empty() {
         return Ok(Done { line, ..Done::default() });
     }
     let line = format!("{line}: the pager lists them");

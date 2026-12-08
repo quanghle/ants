@@ -58,7 +58,8 @@ task one ant finishes on one thread, send a message instead.
   strong edge, pinned or well credited, is taken without a navigator's turn. A navigator's moves to places no credited
   edge leads to spend a small explore budget, and where the map knows nothing good the navigator is asked to explore.
 - **Paving and pruning** ([Paving and pruning](#paving-and-pruning)). Dreams offer to script freehand places and routes
-  that runs take often with good outcomes, to merge places alike and to drop places no run enters.
+  that runs take often with good outcomes, to merge places alike and to drop places no run enters; the colony's
+  navigator proposes those on trails humans saved to humans, and `ants trail map` shows the open proposals.
 
 Over time, detached trails written by humans and ants join through the moves their runs make, and a run may start at a
 place with no fixed route, going wherever the outcome of each place and the map's record lead.
@@ -671,8 +672,9 @@ of the start edge into each, pinned first, banned last, retired places left out.
 `ants trail map [PLACE] [--outcome OUTCOME] [--json]` lists the edges with their runs, credits, last
 use and marks, grouped by the place they leave and the outcome, pinned first, banned last, the rest by the mean of
 their credits' Beta, so a listing does not change between reads; with `PLACE`, only the edges leaving it, with their
-latest reasons, the places they enter and the tips left at that fork. Then the retired places. `/trail map` in `ants
-chat` shows the same, and `/trail credit` credits a run as `ants trail credit` does.
+latest reasons, the places they enter and the tips left at that fork. Then the retired places, and the proposals of
+the ants' dreams touching the places shown ([Paving and pruning](#paving-and-pruning)). `/trail map` in `ants chat`
+shows the same, and `/trail credit` credits a run as `ants trail credit` does.
 
 ### Paving and pruning
 
@@ -683,15 +685,26 @@ findings on them ([sense.md](sense.md#dreams)), at most 5 a dream:
   weighted 80% of them or more worked, to script with an `async def`; or a route, the places a run entered in order
   with the outcomes between them, taken by such runs with a navigator choosing a move between its places in half of
   them or more, no edge banned and no place retired, to code as a scripted trail going on by `goto()`;
-- `merge_places`, to the saver of a trail: one of its places and another place alike by their descriptions and
-  declared outcomes, to save the trail anew so its place goes on to the other or the two become one;
-- `unused_places`, to the saver of a trail saved 30 days ago or more: its places no run entered since, and the edges at
-  its places last taken 60 days ago or more, fading out of the map at 90 days, to save it anew without them or remove
-  it.
+- `merge_places`, to the saver of a trail, or the colony's navigator for a trail a human saved: one of its places and
+  another place alike by their descriptions and declared outcomes, to save the trail anew so its place goes on to the
+  other or the two become one;
+- `unused_places`, to the saver of a trail saved 30 days ago or more, or the colony's navigator for one a human saved:
+  its places no run entered since, and the edges at its places last taken 60 days ago or more, fading out of the map at
+  90 days, to save it anew without them or remove it.
 
 The ant applies one by saving a trail with `save_trail` naming the finding in `finding` ([Saved trails](#saved-trails)),
-and names the trail in its verdict. Dreams change nothing of the map: pins, bans and retired places stay a human's,
-with the commands above.
+and names the trail in its verdict. No ant replaces a trail a human saved: the navigator (`ants colony set
+--navigator`) applies a finding on one by proposing it to humans, its verdict's reason saying what to change; without a
+navigator set, no ant hears of those trails. Dreams change nothing of the map: pins, bans, retired places and the trails
+humans saved stay a human's, with the commands above and `ants trail save` and `ants trail rm`.
+
+Each ant's daemon puts the proposals of its dreams on the map for humans to see ([sense.md](sense.md#dreams)): the open
+and deferred findings of its last dream, and those it proposed to humans as the navigator while they hold. `ants trail
+map` lists those touching the places shown (every one without `PLACE` or `--outcome`), after the edges: the proposals to
+humans first, then the open, then the deferred, each with its kind and summary, then the ant, how long ago, its finding
+and its reason (`proposed to humans by the navigator nav 2h ago, finding 3.1: …`). Only that ant answers its finding;
+a human carries a proposal out with `ants trail save FILE`, `ants trail rm NAME`, `ants trail place retire PLACE` or
+`ants trail map pin EDGE`. The summary line counts them, and `ants doctor`'s `trail map` check too.
 
 ## The run thread
 

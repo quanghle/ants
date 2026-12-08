@@ -269,6 +269,7 @@ async fn offer(items: &dyn Items, dream: &Dream, offered: &[(&str, bool)]) {
         count: None,
         advice: None,
         late: false,
+        map: None,
     }));
     let mut values = Values::new();
     values.insert("findings".into(), json!(findings));

@@ -106,9 +106,11 @@ pub(crate) enum TrailCommand {
     /// List the edges of the trail map, the moves runs made between the colony's saved trails, grouped by the place
     /// they leave (the start of runs first) and the outcome it ended with: each edge with its id, the runs that took
     /// it within 90 days, how many were credited, their weighted credits (worked/partly/failed), the share that worked,
-    /// its last use and its marks (pinned, banned, retired place); then the places retired. Given a place, only the
-    /// edges leaving it, with their latest reasons, the places they enter and the tips left at that fork. pin, ban and
-    /// unpin mark an edge.
+    /// its last use and its marks (pinned, banned, retired place); then the places retired, and the paving and pruning
+    /// proposals of the ants' dreams touching the places shown, each with the ant, its finding and where it stands
+    /// (open, deferred, or proposed to humans by the colony's navigator). Given a place, only the edges leaving it,
+    /// with their latest reasons, the places they enter and the tips left at that fork. pin, ban and unpin mark an
+    /// edge.
     #[command(args_conflicts_with_subcommands = true)]
     Map {
         #[command(subcommand)]
@@ -116,7 +118,7 @@ pub(crate) enum TrailCommand {
         #[command(flatten)]
         args: map::MapArgs,
         /// One JSON object per edge: its places, outcome, runs, credits, latest reasons and marks, with its id and the
-        /// share that worked.
+        /// share that worked; then one {"proposal": …} per proposal of the ants' dreams shown.
         #[arg(long)]
         json: bool,
     },
@@ -249,6 +251,9 @@ async fn show_map(nats: &Nats<'_>, args: &map::MapArgs, json: bool) -> Result<()
     if json {
         for edge in &shown.edges {
             println!("{}", serde_json::to_string(edge)?);
+        }
+        for proposed in &shown.proposals {
+            println!("{}", serde_json::json!({ "proposal": proposed }));
         }
     } else {
         print!("{}", map::render(&shown, now));

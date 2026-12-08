@@ -8,7 +8,8 @@
 //! [`TRAIL_MAP_FADE`]; it ranks the edges from a place by a seeded draw from Beta(1 + worked + partly/2, 1 + failed +
 //! partly/2) of their weighted credits, as a search for trails ranks them by their ratings. Humans retire places too
 //! ([`PlaceRetired`]): the edges into a retired place show, marked, but no search ranks them. The map folds each run's
-//! moves into its route too ([`RouteSummary`]), for a dream to find the routes runs take often with good outcomes.
+//! moves into its route too ([`RouteSummary`]), for a dream to find the routes runs take often with good outcomes. Each
+//! ant's daemon puts the proposals of its dreams on the map beside its moves ([`MapProposals`]), for humans to see.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -23,14 +24,18 @@ use super::ratings::{Query, beta_draw};
 #[cfg(doc)]
 use crate::TRAIL_MAP_BUCKET;
 use crate::{
-    Error, MAP_CREDIT, MAP_HUMAN_CREDIT, MAP_MARK, MAP_RETIRED, MAX_MOVE_REASON, MAX_RATING_TASK, MAX_RATING_WHY,
-    MAX_TITLE, MoveKind, Mover, Place, RatingOutcome, RunId, TRAIL_CLOCK_SKEW, ThreadId, TrailLeg, TrailName,
-    TrailPlace, TrailRun, UserId, is_outcome_name, trail_map_credit_key, trail_map_human_credit_key,
+    Error, MAP_CREDIT, MAP_DREAM, MAP_HUMAN_CREDIT, MAP_MARK, MAP_RETIRED, MAX_MOVE_REASON, MAX_RATING_TASK,
+    MAX_RATING_WHY, MAX_TITLE, MoveKind, Mover, Place, RatingOutcome, RunId, TRAIL_CLOCK_SKEW, ThreadId, TrailLeg,
+    TrailName, TrailPlace, TrailRun, UserId, is_outcome_name, trail_map_credit_key, trail_map_human_credit_key,
     trail_map_mark_key, trail_map_move_key, trail_map_retired_key,
 };
 
+mod proposals;
 mod routes;
 
+pub use proposals::{
+    MAX_MAP_PROPOSALS, MAX_PROPOSAL_PLACES, MAX_PROPOSAL_TEXT, MapProposal, MapProposals, ProposalKind, ProposalState,
+};
 pub use routes::RouteSummary;
 
 /// How long a move counts on the map: an older one has faded out of it.
@@ -423,12 +428,15 @@ pub enum MapRecord {
     Credit(MapCredit),
     Mark(MapMark),
     Retired(PlaceRetired),
+    Proposals(MapProposals),
 }
 
 impl MapRecord {
     /// The record `value` stored under `key`: none when it does not read, or is not stored under its own key.
     pub fn read(key: &str, value: &[u8]) -> Option<Self> {
-        let record = if key.starts_with(&format!("{MAP_MARK}.")) {
+        let record = if key.ends_with(&format!(".{MAP_DREAM}.proposals")) {
+            Self::Proposals(serde_json::from_slice(value).ok()?)
+        } else if key.starts_with(&format!("{MAP_MARK}.")) {
             Self::Mark(serde_json::from_slice(value).ok()?)
         } else if key.starts_with(&format!("{MAP_RETIRED}.")) {
             Self::Retired(serde_json::from_slice(value).ok()?)
@@ -442,6 +450,7 @@ impl MapRecord {
             Self::Credit(found) => found.check_key(key),
             Self::Mark(found) => found.check_key(key),
             Self::Retired(found) => found.check_key(key),
+            Self::Proposals(found) => found.check_key(key),
         };
         checked.is_ok().then_some(record)
     }
@@ -606,11 +615,20 @@ pub struct TrailMap {
     credits: HashMap<(UserId, RunId), MapCredit>,
     marks: BTreeMap<MapEdge, MapMark>,
     retired: BTreeMap<Place, PlaceRetired>,
+    /// The latest proposals of each ant's dreams.
+    proposals: BTreeMap<UserId, MapProposals>,
 }
 
 impl TrailMap {
     pub fn new(now: DateTime<Utc>) -> Self {
-        Self { now, moves: Vec::new(), credits: HashMap::new(), marks: BTreeMap::new(), retired: BTreeMap::new() }
+        Self {
+            now,
+            moves: Vec::new(),
+            credits: HashMap::new(),
+            marks: BTreeMap::new(),
+            retired: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+        }
     }
 
     /// Fold in the record `value` under `key` of the bucket, unless it does not read ([`MapRecord::read`]).
@@ -649,12 +667,23 @@ impl TrailMap {
                     self.retired.insert(retired.place.clone(), retired);
                 }
             },
+            MapRecord::Proposals(proposals) => match self.proposals.get(&proposals.ant) {
+                Some(kept) if kept.at >= proposals.at => {}
+                _ => {
+                    self.proposals.insert(proposals.ant.clone(), proposals);
+                }
+            },
         }
     }
 
     /// The places humans retired, by place.
     pub fn retired(&self) -> impl Iterator<Item = &PlaceRetired> {
         self.retired.values()
+    }
+
+    /// The proposals of each ant's dreams on the map, by ant.
+    pub fn proposals(&self) -> impl Iterator<Item = &MapProposals> {
+        self.proposals.values()
     }
 
     /// The retirement of `place`, if a human retired it.

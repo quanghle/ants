@@ -374,6 +374,25 @@ fn the_map_reads_with_its_marks_and_warns_of_marks_left_on_places_no_saved_trail
         shown(&marks(&map, &places)),
         [(Status::Ok, "reads: 1 edge, 1 pinned, 1 place retired".to_owned(), vec![])]
     );
+    let proposal = ants_proto::MapProposal {
+        finding: "2.1".to_owned(),
+        kind: ants_proto::ProposalKind::Pave,
+        places: vec![place("fix")],
+        summary: "script freehand place fix".to_owned(),
+        state: ants_proto::ProposalState::Open,
+        reason: None,
+        since: now,
+        humans: false,
+    };
+    map.add(MapRecord::Proposals(ants_proto::MapProposals {
+        ant: p("dev-a"),
+        dream: 2,
+        at: now,
+        proposals: vec![proposal],
+    }));
+    let detail =
+        "reads: 1 edge, 1 pinned, 1 place retired; 1 proposal of the ants' dreams, which `ants trail map` lists";
+    assert_eq!(shown(&marks(&map, &places)), [(Status::Ok, detail.to_owned(), vec![])]);
     let gone = edge("triage@classify", "bisect");
     map.add(mark(gone.clone(), EdgeMark::Banned));
     map.add(MapRecord::Retired(PlaceRetired { place: place("old"), by: p("alice"), why: None, at: now }));

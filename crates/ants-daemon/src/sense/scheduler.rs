@@ -6,7 +6,7 @@
 //! before ([`super::imports`]). It also runs sense's daily memory maintenance and begins the ant's dreams
 //! ([`dreams`]), whose last ones are kept in sense data, so a replacement daemon runs them no sooner either. Each read
 //! of the ant's items also publishes the profile of its confirmed persona ([`super::published::profile`]), dormant or
-//! not.
+//! not, and puts the proposals of its dreams on the trail map as they change, for humans to see.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -175,6 +175,9 @@ fn start(sense: Arc<Sense>, host: Arc<dyn Host>, settings: Settings) -> Serving 
                     imported = true;
                 }
                 super::published::profile(&*items, &settings.ant, &settings.workload).await;
+                if let Some(dreams) = &settings.dreams {
+                    dreams.publish(&*items, &settings.ant).await;
+                }
                 cycle(&sense, &*items, &*host, &settings, Utc::now()).await
             }
             .await;

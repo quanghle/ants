@@ -1,15 +1,15 @@
 //! The trail map as a conductor keeps and reads it, in [`TRAIL_MAP_BUCKET`]: the move entering each leg of its runs,
 //! put as the leg starts ([`Trails::record_move`]), and its credit of a run, from its own rating (`rate_trail`) or the
 //! outcome of the task attempt the run is linked to ([`Trails::credit`], [`task_credit`]), each put for
-//! [`TRAIL_MAP_KEPT`]; and the edges from a place, folded from the whole bucket on each read and ranked
+//! [`TRAIL_MAP_KEPT`], as are the proposals of its dreams on the map ([`Map::put_proposals`]); and the edges from a place, folded from the whole bucket on each read and ranked
 //! ([`Trails::edges_from`]). A failed write is logged, never failing the run; a write again puts the same record, so a
 //! restart repeats any.
 
 use ants_client::tasks::TaskHistory;
 use ants_proto::{
-    CreditSource, JsDomain, MAX_CREDIT_WHY, MAX_MAP_GOAL, MapCredit, MapMove, MapRecord, Place, RankedEdge,
-    RatingOutcome, Resolution, TRAIL_MAP_BUCKET, TRAIL_MAP_KEPT, TaskChange, TaskEvent, ThreadId, TrailMap, TrailRun,
-    UserId, WaitKind, leg_place, one_line, trail_map_credit_key,
+    CreditSource, JsDomain, MAX_CREDIT_WHY, MAX_MAP_GOAL, MapCredit, MapMove, MapProposals, MapRecord, Place,
+    RankedEdge, RatingOutcome, Resolution, TRAIL_MAP_BUCKET, TRAIL_MAP_KEPT, TaskChange, TaskEvent, ThreadId, TrailMap,
+    TrailRun, UserId, WaitKind, leg_place, one_line, trail_map_credit_key,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -68,6 +68,16 @@ impl Map {
         let key = credit.key();
         self.kv.put_for(&key, serde_json::to_vec(credit)?, TRAIL_MAP_KEPT).await?;
         Ok(true)
+    }
+
+    /// Store `proposals`, those of this ant's dreams, under its key, replacing those put before, for [`TRAIL_MAP_KEPT`].
+    pub async fn put_proposals(&self, proposals: &MapProposals) -> Result<()> {
+        if proposals.ant != self.ant {
+            bail!("{} puts only the proposals of its own dreams, not {}'s", self.ant, proposals.ant);
+        }
+        let key = proposals.key();
+        proposals.check_key(&key)?;
+        self.kv.put_for(&key, serde_json::to_vec(proposals)?, TRAIL_MAP_KEPT).await
     }
 
     /// The whole map at `now`.

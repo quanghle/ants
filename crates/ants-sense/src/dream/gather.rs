@@ -139,13 +139,15 @@ pub(super) struct Gathered {
     pub(super) count: Option<u64>,
     pub(super) text: String,
     pub(super) untrusted: bool,
+    /// For a finding on the trail map: what humans see of it.
+    pub(super) map: Option<OnMap>,
 }
 
 impl Gathered {
     /// A finding of `kind` about `items`.
     fn on(kind: FindingKind, items: Vec<ItemId>, text: String, untrusted: bool) -> Self {
         let about = items.iter().map(ItemId::as_str).collect::<Vec<_>>().join(",");
-        Self { kind, about, items, count: None, text, untrusted }
+        Self { kind, about, items, count: None, text, untrusted, map: None }
     }
 
     pub(super) fn key(&self) -> String {
@@ -183,7 +185,8 @@ impl Gathered {
 /// identity, the practice, the vital signs or the map holds while its ground does, taking the text, count and trust
 /// gathered now; one on the trail map holds as it was when the map was not read. One of the `rested` stays out while
 /// what it is about is unchanged and the ant was active less than [`REST_DAYS`] since the verdict, as `ages` counts;
-/// `rested` keeps those resting on.
+/// `rested` keeps those resting on, a proposal to humans among them ([`Rested::proposed`]) only while the map, read,
+/// still gathers it.
 async fn findings(
     items: &dyn Items,
     previous: Option<&Dream>,
@@ -223,6 +226,7 @@ async fn findings(
                 let now = regathered.find(|gathered| open.key.as_ref() == Some(&gathered.key()));
                 if let Some(now) = now {
                     (open.text, open.items, open.count) = (now.text.clone(), now.items.clone(), now.count);
+                    open.map.clone_from(&now.map);
                     open.untrusted = now.untrusted;
                 }
                 now.is_some()
@@ -231,6 +235,15 @@ async fn findings(
         };
         if holds {
             found.push(open);
+        }
+    }
+    if start.map.is_read() {
+        for rested in rested.iter_mut().filter(|rested| rested.proposed.is_some()) {
+            let regathered = mapped.iter().find(|gathered| gathered.key() == rested.key);
+            match regathered.and_then(|gathered| gathered.map.clone()).filter(|map| map.humans) {
+                Some(map) => rested.proposed.iter_mut().for_each(|proposed| proposed.map = map.clone()),
+                None => rested.proposed = None,
+            }
         }
     }
     let diary = previous.and_then(|previous| previous.diary.as_ref());
@@ -242,12 +255,13 @@ async fn findings(
     let covered: BTreeSet<_> = found.iter().filter_map(|finding| finding.key.clone()).collect();
     let resting = |at| ages.since(at) < Duration::days(REST_DAYS);
     let mut n = 0;
+    let mut on_map = found.iter().filter(|finding| finding.kind.map()).count();
     for gathered in fresh {
         if found.len() >= MAX_FINDINGS {
             break;
         }
         let key = gathered.key();
-        if covered.contains(&key) {
+        if covered.contains(&key) || (gathered.kind.map() && on_map >= map_findings::MAX_MAP_FINDINGS) {
             continue;
         }
         if let Some(index) = rested.iter().position(|rested| rested.key == key) {
@@ -257,6 +271,7 @@ async fn findings(
             rested.remove(index);
         }
         n += 1;
+        on_map += usize::from(gathered.kind.map());
         found.push(Finding {
             id: format!("{number}.{n}"),
             kind: gathered.kind,
@@ -267,6 +282,7 @@ async fn findings(
             count: gathered.count,
             advice: None,
             late: false,
+            map: gathered.map,
         });
     }
     found.truncate(MAX_FINDINGS);

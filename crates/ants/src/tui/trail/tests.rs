@@ -578,6 +578,35 @@ async fn the_trail_jobs_list_the_map_mark_its_edges_retire_its_places_and_credit
 
     let empty = mapped(&ctx, &MapArgs::default()).await.unwrap();
     assert_eq!((empty.line.as_str(), empty.page), ("no edges on the trail map", None));
+
+    // The proposals of an ant's dreams show in the pager, until the ant puts none.
+    let creds = server.creds_as(&lead, ants_proto::Role::Ant);
+    let lead_js = crate::connection::Nats::new(&server.url, Some(&creds), None, None).unwrap();
+    let lead_js = lead_js.connect("test").await.unwrap().1;
+    let propose = async |proposals: Vec<ants_proto::MapProposal>| {
+        let held = ants_proto::MapProposals { ant: lead.clone(), dream: 1, at: Utc::now(), proposals };
+        let subject = format!("$KV.{}.{}", ants_proto::TRAIL_MAP_BUCKET, held.key());
+        lead_js.publish(subject, serde_json::to_vec(&held).unwrap().into()).await.unwrap().await.unwrap();
+    };
+    propose(vec![ants_proto::MapProposal {
+        finding: "1.1".to_owned(),
+        kind: ants_proto::ProposalKind::UnusedPlaces,
+        places: vec![name.as_str().parse().unwrap()],
+        summary: "prune trail chat-test-map: no run entered any of its places within 30 days".to_owned(),
+        state: ants_proto::ProposalState::Open,
+        reason: None,
+        since: Utc::now(),
+        humans: false,
+    }])
+    .await;
+    let proposed = mapped(&ctx, &MapArgs::default()).await.unwrap();
+    assert_eq!(proposed.line, "no edges on the trail map; 1 proposal: the pager lists them");
+    let page = proposed.page.unwrap();
+    assert!(page.contains("\n  unused_places: prune trail chat-test-map: no run entered"), "{page}");
+    assert!(page.contains("\n    open with lead 0s ago, finding 1.1"), "{page}");
+    propose(Vec::new()).await;
+    assert_eq!(mapped(&ctx, &MapArgs::default()).await.unwrap().line, "no edges on the trail map");
+
     let edge = EdgeName { edge: "start".to_owned(), to: Some(name.as_str().parse().unwrap()), outcome: None };
     let pin = MapCommand::Pin { edge: edge.clone(), why: None };
     let line = marked(&ctx, &pin).await.unwrap().line;

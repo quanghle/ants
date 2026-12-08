@@ -27,7 +27,18 @@ fn finding(id: &str, sage: bool) -> Finding {
     });
     let kind = if sage { FindingKind::Sage } else { FindingKind::Distill };
     let text = format!("Finding {id}.");
-    Finding { id: id.into(), kind, text, items: vec![], untrusted: false, key: None, count: None, advice, late: false }
+    Finding {
+        id: id.into(),
+        kind,
+        text,
+        items: vec![],
+        untrusted: false,
+        key: None,
+        count: None,
+        advice,
+        late: false,
+        map: None,
+    }
 }
 
 fn verdict(finding: &str, verdict: Judgement) -> Verdict {

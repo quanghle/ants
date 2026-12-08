@@ -99,7 +99,7 @@ pub(super) async fn check_map(connected: Option<&Connected>, now: DateTime<Utc>)
 const MAP: &str = "trail map";
 
 /// What `map` holds, given `places`, the places of the colony's saved trails: how many edges, pinned, banned and
-/// places retired; a warning for each pin or ban of an edge whose places no saved trail has, and each place retired
+/// places retired, and the proposals of the ants' dreams; a warning for each pin or ban of an edge whose places no saved trail has, and each place retired
 /// that no saved trail has, with the command lifting it.
 pub(super) fn marks(map: &TrailMap, places: &[Place]) -> Vec<Check> {
     let edges = map.edges();
@@ -140,6 +140,11 @@ pub(super) fn marks(map: &TrailMap, places: &[Place]) -> Vec<Check> {
     let retired = map.retired().count();
     if retired > 0 {
         let _ = write!(detail, ", {} retired", count(retired, "place", "places"));
+    }
+    let proposals: usize = map.proposals().map(|held| held.proposals.len()).sum();
+    if proposals > 0 {
+        let proposals = count(proposals, "proposal", "proposals");
+        let _ = write!(detail, "; {proposals} of the ants' dreams, which `ants trail map` lists");
     }
     vec![Check::ok(MAP, detail)]
 }

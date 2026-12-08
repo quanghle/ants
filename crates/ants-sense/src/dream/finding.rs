@@ -2,7 +2,7 @@
 
 use std::fmt::{self, Write as _};
 
-use ants_proto::TrailName;
+use ants_proto::{Place, TrailName};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -139,10 +139,25 @@ pub struct Finding {
     /// gave it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub late: bool,
+    /// A finding on the trail map: what humans see of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<OnMap>,
 }
 
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+/// What a finding on the trail map touches and proposes, as humans see it ([`ants_proto::MapProposal`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnMap {
+    pub places: Vec<Place>,
+    /// What it proposes, in a line.
+    pub summary: String,
+    /// Whether it is on a trail a human saved, which only humans change: offered to the colony's navigator, which
+    /// applies it by proposing it to humans, its verdict's reason saying how, rather than by saving a trail.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub humans: bool,
 }
 
 impl Finding {
@@ -161,9 +176,15 @@ impl Finding {
         self.advice.as_ref().is_some_and(|advice| advice.kind == TRAIL)
     }
 
-    /// Whether it is applied by saving a trail: a sage's [`TRAIL`] finding, or one on the trail map.
+    /// Whether it is applied by saving a trail: a sage's [`TRAIL`] finding, or one on the trail map but for one on a
+    /// trail a human saved ([`Finding::for_humans`]).
     pub(crate) fn saves_trail(&self) -> bool {
-        self.suggests_trail() || self.kind.map()
+        self.suggests_trail() || (self.kind.map() && !self.for_humans())
+    }
+
+    /// Whether it is on a trail a human saved, applied by proposing it to humans ([`OnMap::humans`]).
+    pub fn for_humans(&self) -> bool {
+        self.map.as_ref().is_some_and(|map| map.humans)
     }
 }
 
@@ -240,4 +261,17 @@ pub struct Rested {
     /// The count it rested on ([`Finding::count`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u64>,
+    /// A finding on a trail a human saved the ant applied by proposing it to humans: shown to them while it rests and
+    /// its ground holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed: Option<Proposed>,
+}
+
+/// A finding on a trail a human saved, as the ant proposed it to humans ([`Rested::proposed`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proposed {
+    pub kind: FindingKind,
+    pub map: OnMap,
+    /// The verdict's reason: how humans would apply it.
+    pub reason: String,
 }

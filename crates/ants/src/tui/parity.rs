@@ -5,7 +5,8 @@
 //! or tool added comes with its place in ants chat, the reason it has none, or the bd issue of the gap.
 //!
 //! A tool is mapped to where a human does or sees in ants chat what it does for an ant: `ask_human` to answering
-//! questions. The tools of an ant's provider are left out: sense asks nothing of humans (requirement ants-x39hk.1).
+//! questions. The tools of an ant's provider are left out: sense asks nothing of humans (requirement ants-x39hk.1); the
+//! proposals of its dreams on the trail map show in `/trail map`, as `ants trail map` lists them.
 
 use clap::CommandFactory as _;
 
@@ -258,7 +259,13 @@ const MCP: &[(&str, Chat)] = &[
     ("save_trail", Shown("who saved a trail, and from which run: /trail list, /trail show NAME")),
     ("remove_trail", Shown("the saved trails: /trail list")),
     ("rate_trail", Shown("a trail's ratings, beside its runs: /trail show NAME, /trail runs")),
-    ("find_trails", Shown("the trails with their ratings: /trail list; the edges leaving a place: /trail map PLACE")),
+    (
+        "find_trails",
+        Shown(
+            "the trails with their ratings: /trail list; the edges leaving a place, and the proposals of the ants' \
+             dreams touching it: /trail map PLACE",
+        ),
+    ),
     ("human_queue", Shown("home: what waits on the human")),
     ("answer_for_human", Slash("answer")),
     ("send_for_human", Shown(SEND)),

@@ -208,7 +208,15 @@ async fn skills(items: &dyn Items, ground: &Ground) -> Result<Vec<Gathered>, Sto
 
 /// A finding of `kind` about `about`, which has no item yet.
 pub(super) fn subject(kind: FindingKind, about: &str, count: u32, text: String) -> Gathered {
-    Gathered { kind, about: about.into(), items: Vec::new(), count: Some(count.into()), text, untrusted: false }
+    Gathered {
+        kind,
+        about: about.into(),
+        items: Vec::new(),
+        count: Some(count.into()),
+        text,
+        untrusted: false,
+        map: None,
+    }
 }
 
 /// A finding of `kind` about `about`, held by `item`.

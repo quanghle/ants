@@ -1,8 +1,9 @@
 //! Tests of dreams as the scheduler runs them: when a dream begins, takeovers, vital signs, and the sage's review of
-//! the packet, its findings, declines and the ants it serves.
+//! the packet, its findings, declines and the ants it serves, and the proposals of its dreams put on the trail map.
 
 use ants_proto::{
-    ColonyEntry, Envelope, FindingOutcome, FindingVerdict, NoticeKind, ReviewCommit, ReviewOutcomes, ThreadId,
+    ColonyEntry, Envelope, FindingOutcome, FindingVerdict, MapProposals, NoticeKind, ProposalState, ReviewCommit,
+    ReviewOutcomes, ThreadId,
 };
 use ants_sense::dream::{
     self, ColonyMap, ColonyTrail, ColonyTrails, Commit, Dream, REVIEW_BEGIN, Review, Signs, Tally, Thread,
@@ -29,6 +30,10 @@ struct Fake {
     trails: Mutex<Option<Vec<ColonyTrail>>>,
     /// The trail map and the colony's saved trails; none when they cannot be read.
     map: Mutex<Option<ColonyMap>>,
+    /// The proposals put on the trail map, in turn.
+    proposed: Mutex<Vec<MapProposals>>,
+    /// Whether putting them fails.
+    unproposed: std::sync::atomic::AtomicBool,
 }
 
 impl Dreaming for Fake {
@@ -64,6 +69,14 @@ impl Dreaming for Fake {
     fn map(&self) -> BoxFuture<'_, ColonyMap> {
         let map = self.map.locked().clone().unwrap_or(ColonyMap::UNREAD);
         Box::pin(async move { map })
+    }
+
+    fn propose(&self, proposals: MapProposals) -> BoxFuture<'_, Result<()>> {
+        if self.unproposed.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(anyhow::anyhow!("the trail map is not reached")) });
+        }
+        self.proposed.locked().push(proposals);
+        Box::pin(async { Ok(()) })
     }
 
     fn review<'a>(&'a self, sage: &'a UserId, dream: &'a Dream, text: String) -> BoxFuture<'a, Result<()>> {
@@ -646,7 +659,7 @@ async fn a_dream_gathers_its_findings_on_the_trail_map_the_daemon_read_and_goes_
         let items = open(SharedLog::default(), SenseId::new()).await;
         let fake = Arc::new(Fake::default());
         if read {
-            *fake.map.locked() = Some(ColonyMap::read(&ants_proto::TrailMap::new(now), vec![unused.clone()]));
+            *fake.map.locked() = Some(ColonyMap::read(&ants_proto::TrailMap::new(now), vec![unused.clone()], None));
         }
         fake.set(Some(now - chrono::Duration::hours(1)), &[("worked-thread", false)]);
         let host = Wakes::default();
@@ -657,4 +670,50 @@ async fn a_dream_gathers_its_findings_on_the_trail_map_the_daemon_read_and_goes_
         let text = &host.requests.locked()[0].text;
         assert_eq!(text.contains("Trail old-notes, saved by the ant"), read, "{text}");
     }
+}
+
+#[tokio::test]
+async fn the_proposals_of_the_ant_s_dreams_are_put_on_the_trail_map_once_a_start_and_as_they_change() {
+    let now = Utc::now();
+    let unused = ants_proto::SavedTrail {
+        name: "old-notes".parse().unwrap(),
+        description: "Draft notes the old way".into(),
+        phases: Vec::new(),
+        places: Vec::new(),
+        script: String::new(),
+        saved_by: ants_proto::Saver::Human { user: "alice".parse().unwrap() },
+        saved_from: None,
+        saved_at: now - chrono::Duration::days(dream::UNUSED_DAYS + 1),
+    };
+    let items = open(SharedLog::default(), SenseId::new()).await;
+    let fake = Arc::new(Fake::default());
+    let settings = dreaming(&fake);
+    let dreams = settings.dreams.as_ref().unwrap();
+    dreams.publish(&*items, &ant()).await;
+    assert!(fake.proposed.locked().is_empty(), "nothing before the first dream");
+
+    // The colony's navigator hears of the trail alice saved.
+    let map = ColonyMap::read(&ants_proto::TrailMap::new(now), vec![unused], Some(ant()));
+    *fake.map.locked() = Some(map);
+    fake.set(Some(now - chrono::Duration::hours(1)), &[("worked-thread", false)]);
+    cycle(&Sense::new(), &*items, &Wakes::default(), &settings, now).await.unwrap();
+    let begun = last(&*items).await.unwrap();
+    assert!(begun.findings.iter().any(dream::Finding::for_humans), "{:?}", begun.findings);
+    fake.unproposed.store(true, Ordering::SeqCst);
+    dreams.publish(&*items, &ant()).await;
+    assert!(fake.proposed.locked().is_empty(), "the map not reached");
+    fake.unproposed.store(false, Ordering::SeqCst);
+    dreams.publish(&*items, &ant()).await;
+    dreams.publish(&*items, &ant()).await;
+    {
+        let put = fake.proposed.locked();
+        assert_eq!(put.len(), 1, "the same put once: {put:?}");
+        assert_eq!((&put[0].ant, put[0].dream), (&ant(), begun.number));
+        let shown: Vec<_> = put[0].proposals.iter().map(|shown| (shown.state, shown.humans)).collect();
+        assert_eq!(shown, [(ProposalState::Open, true)]);
+    }
+
+    // A daemon started anew puts them once again.
+    Dreams::new(fake.clone()).publish(&*items, &ant()).await;
+    assert_eq!(fake.proposed.locked().len(), 2);
 }

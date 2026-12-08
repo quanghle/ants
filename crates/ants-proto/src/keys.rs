@@ -20,7 +20,7 @@ use crate::{
     TrailSession, TrailStepThread, TrailTip,
 };
 #[cfg(doc)]
-use crate::{MapCredit, MapMark, MapMove, PlaceRetired, TRAIL_MAP_BUCKET};
+use crate::{MapCredit, MapMark, MapMove, MapProposals, PlaceRetired, TRAIL_MAP_BUCKET};
 use crate::{
     MapEdge, PERMISSIONS_VERSION, PermissionsVersion, Place, Reaction, RunId, ThreadId, TipId, TrailName, UserId,
     place_id, subject,
@@ -521,6 +521,16 @@ pub const MAP_MARK: &str = "_mark";
 /// The key token, in a conductor's place, under which humans retire places from the trail map
 /// ([`trail_map_retired_key`]): no ant's either.
 pub const MAP_RETIRED: &str = "_retired";
+
+/// The key token, in a run's place, under which an ant puts the proposals of its dreams on the map in
+/// [`TRAIL_MAP_BUCKET`] ([`trail_map_proposals_key`]): no run's id, as `_` is in none.
+pub const MAP_DREAM: &str = "_dream";
+
+/// Key of `ant`'s [`MapProposals`] in [`TRAIL_MAP_BUCKET`]: the ant first, so credentials confine it to its own as they
+/// do its moves, then [`MAP_DREAM`] and `proposals`.
+pub fn trail_map_proposals_key(ant: &UserId) -> String {
+    format!("{ant}.{MAP_DREAM}.proposals")
+}
 
 /// Key of the [`MapMove`] that entered leg `leg` (its index in the run's route) of `conductor`'s run `run` in
 /// [`TRAIL_MAP_BUCKET`]: the conductor first, so credentials can confine an ant to its own moves.

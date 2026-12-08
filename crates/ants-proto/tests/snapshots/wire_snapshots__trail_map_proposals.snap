@@ -1,0 +1,39 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "ant": "nav",
+  "dream": 4,
+  "at": "2025-01-01T12:10:00Z",
+  "proposals": [
+    {
+      "finding": "4.1",
+      "kind": "pave",
+      "places": [
+        {
+          "trail": "triage",
+          "at": "fix"
+        }
+      ],
+      "summary": "script freehand place triage@fix: 6 runs entered it, 6 credited",
+      "state": "open",
+      "since": "2025-01-01T12:10:00Z"
+    },
+    {
+      "finding": "3.2",
+      "kind": "unused_places",
+      "places": [
+        {
+          "trail": "release",
+          "at": "announce"
+        }
+      ],
+      "summary": "prune trail release: no run entered release@announce within 40 days",
+      "state": "proposed",
+      "reason": "drop the announce waypoint: the release trail posts it already",
+      "since": "2025-01-01T12:09:00Z",
+      "humans": true
+    }
+  ]
+}

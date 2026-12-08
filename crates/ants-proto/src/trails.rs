@@ -40,6 +40,9 @@ pub use map::{
     PlaceRetired, RankedEdge, TRAIL_MAP_FADE, TRAIL_MAP_KEPT, TrailMap, fork_tip_key, is_fork_tip_key, leg_place,
     place_id, trail_places,
 };
+pub use map::{
+    MAX_MAP_PROPOSALS, MAX_PROPOSAL_PLACES, MAX_PROPOSAL_TEXT, MapProposal, MapProposals, ProposalKind, ProposalState,
+};
 pub use moves::{
     ChangeKind, HeldChange, LegVia, MAX_DETOUR_RESULT, MAX_FREEHAND, MAX_MOVE_REASON, MAX_OUTCOME_NAME,
     MAX_PLACE_OUTCOMES, MAX_ROUTE_REASON, MoveKind, Mover, Place, PlaceSpec, ReturnPoint, RouteChange, RouteChanges,

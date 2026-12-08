@@ -410,6 +410,36 @@ fn trail_map() {
         "trail_map_retired",
         &PlaceRetired { place: place("triage", Some("classify")), by: user("alice"), why, at: at(9) },
     );
+    snap(
+        "trail_map_proposals",
+        &MapProposals {
+            ant: user("nav"),
+            dream: 4,
+            at: at(10),
+            proposals: vec![
+                MapProposal {
+                    finding: "4.1".to_owned(),
+                    kind: ProposalKind::Pave,
+                    places: vec![place("triage", Some("fix"))],
+                    summary: "script freehand place triage@fix: 6 runs entered it, 6 credited".to_owned(),
+                    state: ProposalState::Open,
+                    reason: None,
+                    since: at(10),
+                    humans: false,
+                },
+                MapProposal {
+                    finding: "3.2".to_owned(),
+                    kind: ProposalKind::UnusedPlaces,
+                    places: vec![place("release", Some("announce"))],
+                    summary: "prune trail release: no run entered release@announce within 40 days".to_owned(),
+                    state: ProposalState::Proposed,
+                    reason: Some("drop the announce waypoint: the release trail posts it already".to_owned()),
+                    since: at(9),
+                    humans: true,
+                },
+            ],
+        },
+    );
 }
 
 #[test]

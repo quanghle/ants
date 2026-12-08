@@ -193,6 +193,48 @@ fn records_read_back_under_their_own_keys_only() {
     assert!(long.check_key(&long.key()).is_err());
 }
 
+fn proposals(ant: &str, at: DateTime<Utc>, findings: &[&str]) -> MapProposals {
+    let proposal = |finding: &&str| MapProposal {
+        finding: (*finding).to_owned(),
+        kind: ProposalKind::MergePlaces,
+        places: vec![place("triage@fix"), place("bugfix")],
+        summary: "merge places triage@fix and bugfix".to_owned(),
+        state: ProposalState::Open,
+        reason: None,
+        since: at,
+        humans: false,
+    };
+    MapProposals { ant: p(ant), dream: 3, at, proposals: findings.iter().map(proposal).collect() }
+}
+
+#[test]
+fn an_ant_s_proposals_read_back_under_its_own_key_the_latest_standing() {
+    let first = proposals("dev-a", day(1), &["3.1", "2.4"]);
+    assert_eq!(first.key(), "dev-a._dream.proposals");
+    let bytes = serde_json::to_vec(&first).unwrap();
+    assert_eq!(MapRecord::read(&first.key(), &bytes), Some(MapRecord::Proposals(first.clone())));
+    assert_eq!(MapRecord::read("dev-b._dream.proposals", &bytes), None, "dev-a's under dev-b's key");
+    for bad in ["3", "3.x", ".1", "3.1.2", " 3.1"] {
+        let named = proposals("dev-a", day(1), &[bad]);
+        assert!(named.check().is_err(), "{bad:?} is no finding's id");
+    }
+    let many: Vec<String> = (0..=MAX_MAP_PROPOSALS).map(|n| format!("3.{n}")).collect();
+    let many = proposals("dev-a", day(1), &many.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(many.check().is_err());
+    let mut long = proposals("dev-a", day(1), &["3.1"]);
+    long.proposals[0].reason = Some("x".repeat(MAX_PROPOSAL_TEXT + 1));
+    assert!(long.check().is_err());
+
+    let mut map = TrailMap::new(day(2));
+    let later = proposals("dev-a", day(2), &[]);
+    map.add(MapRecord::Proposals(later));
+    map.add(MapRecord::Proposals(first));
+    map.add(MapRecord::Proposals(proposals("dev-b", day(1), &["1.1"])));
+    let held: Vec<_> = map.proposals().map(|held| (held.ant.as_str(), held.proposals.len())).collect();
+    assert_eq!(held, [("dev-a", 0), ("dev-b", 1)], "the later put stands, an empty list among them");
+    assert!(map.edges().is_empty(), "no proposal is an edge");
+}
+
 #[test]
 fn edges_count_trusted_moves_within_ninety_days_and_their_strongest_credits() {
     let now = day(100);

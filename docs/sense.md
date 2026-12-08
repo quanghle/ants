@@ -928,29 +928,43 @@ dreams before among the last 5 that made calls and at least 10%, so a failure or
 finding. These come last among the findings; rejected, one rests 14 days of the ant's active time. The thresholds are
 first guesses, to tune on the signs of real ants.
 
-**Findings on the trail map:** as a dream begins, the daemon reads the [trail map](trails.md#the-map) and the places
-of the colony's saved trails, their scripts left out, and hands them to sense with the dream's start; unread, the dream
-goes on without them, and its open findings on the map hold as they were. Sense gathers from them alone, never thread
-text, so none is untrusted, at most 5 a dream, after `vitals`:
+**Findings on the trail map:** as a dream begins, the daemon reads the [trail map](trails.md#the-map), the places
+of the colony's saved trails, their scripts left out, and the colony's navigator (`ants colony set --navigator`), and
+hands them to sense with the dream's start; unread, the dream goes on without them, and its open findings on the map
+hold as they were. An ant keeps the trails it saved and, as the colony's navigator, the trails humans saved. Sense
+gathers from them alone, never thread text, so none is untrusted, at most 5 a dream, after `vitals`:
 
 - `pave`: a freehand place that runs entered with at least 5 runs credited of which a weighted 80% or more worked, or a
   route (the places a run entered, in order, with the outcomes between them) taken by such runs, a navigator or human
   choosing a move between its places in half of them or more, no edge of it banned and no place of it retired; offered
   to the conductors of its runs and the ants that navigated them: to script the place with an `async def`, or to code
   the route as a scripted trail going on by `goto()`;
-- `merge_places`: a place of a trail the ant saved and another place alike, their descriptions sharing 60% of their
+- `merge_places`: a place of a trail the ant keeps and another place alike, their descriptions sharing 60% of their
   words or more and their declared outcomes half of their names or more (two declaring none alike), each shown with its
-  description, outcomes, the runs that entered it and who saved it: to save the ant's trail anew so its place goes on to
+  description, outcomes, the runs that entered it and who saved it: to save the trail anew so its place goes on to
   the other or the two become one;
-- `unused_places`: a trail the ant saved 30 days ago or more with places no run entered since (within the 90 days the
-  map counts), or with edges at its places, not pinned, last taken 60 days ago or more, which fade out of the map at 90
-  days: to save it anew without them, or remove it with `remove_trail`, which takes the finding with it.
+- `unused_places`: a trail the ant keeps, saved 30 days ago or more, with places no run entered since (within the 90
+  days the map counts), or with edges at its places, not pinned, last taken 60 days ago or more, which fade out of the
+  map at 90 days: to save it anew without them, or remove it with `remove_trail`, which takes the finding with it.
 
 Each is applied by saving a trail with `save_trail`, naming the finding in `finding`, and naming the trail in the
-verdict's `trails`. None changes the map: pinning, banning and retiring stay with humans (`ants trail map pin|ban`,
-`ants trail place retire`), whose commands the findings name. A `pave` finding rests on its credited runs, rounded down
+verdict's `trails`, but for a `merge_places` or `unused_places` finding on a trail a human saved: no ant replaces such a
+trail, so the navigator judges it for humans, applying it by proposing it to them, the verdict's reason saying in a
+line what to change, with no trail named; without a navigator set, no ant hears of those trails. None changes the map:
+pinning, banning and retiring stay with humans (`ants trail map pin|ban`, `ants trail place retire`), whose commands
+the findings name. A `pave` finding rests on its credited runs, rounded down
 to 5 doubled any number of times, an `unused_places` finding on its places and edges told, rounded down to a power of
 2; one applied rests as one rejected does, as the runs it rests on stay on the map for 90 days.
+
+**What humans see of them:** with each read of the ant's sense data, the daemon puts the proposals of its dreams on the
+trail map, under its own key `<ant>._dream.proposals` of `ants_trail_map` (`MapProposals`, kept 91 days), once after
+it starts and then as they change: the last dream's findings on the map unanswered or deferred (with the deferral's
+reason), and those on trails humans saved the navigator proposed to them, each with the places it touches, a line saying
+what it proposes, and its reason, at most 20. A proposal to humans shows while it rests and each dream reading the map
+still gathers it: a human changing the trail so its ground goes, or another ant becoming the navigator, takes it off;
+after its rest it is offered to the navigator again. `ants trail map` lists those touching the places shown
+([trails.md](trails.md#paving-and-pruning)); only the ant that dreamed answers them, and humans carry them out with
+their own commands. `ants ant memories ANT` shows them among the open findings as before.
 
 **The sage's review:** the packet asks for a review that reads only, with read-only tools, reading code only in the
 checkouts made for it, never the ant's workdir or worktrees, and messaging no one, answered by one reply holding a

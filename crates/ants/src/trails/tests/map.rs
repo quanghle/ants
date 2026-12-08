@@ -2,13 +2,13 @@
 //! replacing the credit, and a run that took none is refused; `ants trail map` lists the edges, leaving a place or
 //! anywhere, with their records, reasons, the places entered and the tips left at the fork; `ants trail map
 //! pin|ban|unpin` marks an edge named by id or by its places, and `ants trail place retire|restore` takes a place off
-//! the map's searches and puts it back.
+//! the map's searches and puts it back; the proposals of the ants' dreams show beside the edges.
 
 use ants_client::trails::map::Leaving;
 use ants_proto::{
-    CreditSource, MapCredit, MapEdge, MapMove, MapRecord, MoveKind, Mover, Place, PlaceSpec, RatingOutcome, Role,
-    RunId, RunState, SavedTrail, TRAIL_MAP_BUCKET, TRAIL_TIPS_BUCKET, TrailPlace, TrailTip, fork_tip_key,
-    script_sha256, trail_map_human_credit_key,
+    CreditSource, MapCredit, MapEdge, MapMove, MapProposal, MapProposals, MapRecord, MoveKind, Mover, Place, PlaceSpec,
+    ProposalKind, ProposalState, RatingOutcome, Role, RunId, RunState, SavedTrail, TRAIL_MAP_BUCKET, TRAIL_TIPS_BUCKET,
+    TrailPlace, TrailTip, fork_tip_key, script_sha256, trail_map_human_credit_key,
 };
 use async_nats::jetstream;
 use chrono::{TimeDelta, Utc};
@@ -233,6 +233,82 @@ async fn humans_list_the_map_mark_its_edges_and_retire_its_places() {
     assert!(error.contains("deploy is no place of a trail the colony saved"), "{error}");
     let error = map::retire(&js, &place("triage@sort"), None, &alice, now).await.unwrap_err().to_string();
     assert!(error.contains("triage@sort is no place of trail triage"), "{error}");
+}
+
+#[tokio::test]
+async fn humans_see_the_proposals_of_the_ants_dreams_touching_the_places_shown() {
+    let Some(server) = Server::start() else { return };
+    let js = human(&server, &p("alice")).await;
+    save(&js, "triage", vec![waypoint("classify", &["bug"]), waypoint("report", &[])]).await;
+    save(&js, "fix", Vec::new()).await;
+    let now = Utc::now();
+    let ant = async |name: &str| {
+        let creds = server.creds_as(&p(name), Role::Ant);
+        Nats::new(&server.url, Some(&creds), None, None).unwrap().connect("test").await.unwrap().1
+    };
+    let (dev_a, nav) = (ant("dev-a").await, ant("nav").await);
+    let start = MapMove {
+        conductor: p("dev-a"),
+        run: RunId::generate(),
+        leg: 0,
+        edge: edge(None, None, "triage@classify"),
+        kind: MoveKind::Start,
+        by: Mover::Script,
+        reason: None,
+        at: now - TimeDelta::hours(2),
+        untrusted: false,
+        goal: None,
+    };
+    put(&dev_a, &start.key(), &start).await;
+    let proposal = |finding: &str, kind, places: &[&str], state, reason: Option<&str>| MapProposal {
+        finding: finding.to_owned(),
+        kind,
+        places: places.iter().map(|at| place(at)).collect(),
+        summary: format!("summary of {finding}"),
+        state,
+        reason: reason.map(str::to_owned),
+        since: now - TimeDelta::hours(3),
+        humans: state == ProposalState::Proposed,
+    };
+    let paving = MapProposals {
+        ant: p("dev-a"),
+        dream: 4,
+        at: now,
+        proposals: vec![proposal("4.1", ProposalKind::Pave, &["triage@classify"], ProposalState::Open, None)],
+    };
+    put(&dev_a, &paving.key(), &paving).await;
+    let how = Some("Make triage@report go on to fix by goto().");
+    let merging = MapProposals {
+        ant: p("nav"),
+        dream: 2,
+        at: now,
+        proposals: vec![proposal(
+            "2.1",
+            ProposalKind::MergePlaces,
+            &["triage@report", "fix"],
+            ProposalState::Proposed,
+            how,
+        )],
+    };
+    put(&nav, &merging.key(), &merging).await;
+
+    let all = map::show(&js, &MapArgs::default(), now).await.unwrap();
+    assert_eq!(all.summary(), "1 edge; 2 proposals");
+    let text = map::render(&all, now);
+    let listed = "\n\npaving and pruning proposals of the ants' dreams:\n  merge_places: summary of 2.1\n    proposed to \
+                  humans by the navigator nav 3h ago, finding 2.1: Make triage@report go on to fix by goto().\n  pave: \
+                  summary of 4.1\n    open with dev-a 3h ago, finding 4.1\nonly the ant answers its finding";
+    assert!(text.contains(listed), "{text}");
+    assert!(text.ends_with("or `ants trail map pin EDGE`\n"), "{text}");
+    for (from, shown) in [("start", vec!["4.1"]), ("triage@report", vec!["2.1"]), ("fix", vec!["2.1"])] {
+        let args = MapArgs { place: Some(from.parse().unwrap()), outcome: None };
+        let shown_from = map::show(&js, &args, now).await.unwrap();
+        let ids: Vec<_> = shown_from.proposals.iter().map(|p| p.proposal.finding.as_str()).collect();
+        assert_eq!(ids, shown, "leaving {from}");
+    }
+    let none = MapArgs { place: None, outcome: Some("bug".to_owned()) };
+    let shown = map::show(&js, &none, now).await.unwrap();
+    assert_eq!(shown.summary(), "no edges on the trail map after outcome bug");
 }
 
 #[tokio::test]

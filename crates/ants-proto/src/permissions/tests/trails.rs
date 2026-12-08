@@ -204,14 +204,18 @@ fn each_ant_maps_only_its_own_runs_and_only_humans_credit_any_run_pin_or_ban_edg
     let pin = key(crate::trail_map_mark_key(&edge));
     let retire = key(crate::trail_map_retired_key(&edge.to));
     let read = "$JS.API.DIRECT.GET.KV_ants_trail_map";
+    let own_proposals = key(crate::trail_map_proposals_key(&p("dev-a")));
+    let others_proposals = key(crate::trail_map_proposals_key(&p("dev-b")));
     let ant = Permissions::for_user(&p("dev-a"), Role::Ant);
-    assert!(may(&ant, &own_move) && may(&ant, &own_credit) && may(&ant, read));
-    for denied in [&others_move, &others_credit, &human_credit, &pin, &retire, &format!("{own_move}.x")] {
+    assert!(may(&ant, &own_move) && may(&ant, &own_credit) && may(&ant, &own_proposals) && may(&ant, read));
+    let denied =
+        [&others_move, &others_credit, &others_proposals, &human_credit, &pin, &retire, &format!("{own_move}.x")];
+    for denied in denied {
         assert!(!may(&ant, denied), "an ant may publish {denied}");
     }
     let human = Permissions::for_user(&p("alice"), Role::Human);
     assert!(may(&human, &human_credit) && may(&human, &pin) && may(&human, &retire) && may(&human, read));
-    for denied in [&own_move, &own_credit] {
+    for denied in [&own_move, &own_credit, &own_proposals] {
         assert!(!may(&human, denied), "a human may publish {denied}: a conductor's moves and credits are its own");
     }
     // An assistant maps its own runs as an ant, and credits, pins, bans and retires nothing for its human.

@@ -1,7 +1,8 @@
 //! The trail map as a human's client lists it (`ants trail map`, `/trail map` in `ants chat`, the web client): read
 //! from the records of [`ants_proto::TRAIL_MAP_BUCKET`] ([`read`]), the edges leaving a place, the run's start or
 //! anywhere, each with its id, which names it to pin, ban or unpin, and how its credits went ([`listed`]), with the
-//! words each surface tells an edge's record and reasons in ([`record`], [`reason`]).
+//! words each surface tells an edge's record and reasons in ([`record`], [`reason`]); and beside them the paving and
+//! pruning proposals of the ants' dreams ([`proposals`]).
 //!
 //! A human's listing ranks the edges by what their credits say, not by a search's draw: pinned first, banned last, the
 //! others by the mean of their Beta(1 + worked + partly/2, 1 + failed + partly/2), so the same map lists the same.
@@ -186,6 +187,8 @@ pub fn marks(summary: &EdgeSummary) -> Vec<&'static str> {
 pub fn reason(reason: &EdgeReason) -> String {
     format!("{} by {}", reason.kind.as_str(), reason.by)
 }
+
+pub mod proposals;
 
 #[cfg(test)]
 mod tests;

@@ -474,6 +474,7 @@ async fn sage_findings(
             count: None,
             advice: Some(advice),
             late: false,
+            map: None,
         });
     }
     Ok(findings)

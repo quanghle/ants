@@ -1,12 +1,13 @@
 //! Tests of the findings on the trail map: paving a freehand place and a route taken often with good outcomes,
 //! merging places alike, reporting places no run enters and edges fading out of the map, applying them by saving a
-//! trail, and how they rest and hold.
+//! trail, those on trails a human saved going to the colony's navigator, which proposes them to humans, how they rest
+//! and hold, and what humans see of them.
 
 use std::collections::BTreeMap;
 
 use ants_proto::{
     CreditSource, MapCredit, MapEdge, MapMove, MapRecord, MoveKind, Mover, Place, PlaceRetired, PlaceSpec,
-    RatingOutcome, RunId, SavedTrail, Saver, TrailMap, TrailName, TrailPlace,
+    ProposalKind, ProposalState, RatingOutcome, RunId, SavedTrail, Saver, TrailMap, TrailName, TrailPlace,
 };
 
 use super::*;
@@ -121,7 +122,7 @@ fn triage_map(now: DateTime<Utc>, worked: usize, failed: usize) -> ColonyMap {
             now - Duration::days(i64::try_from(n).unwrap() + 1),
         );
     }
-    ColonyMap::read(&map, vec![trail])
+    ColonyMap::read(&map, vec![trail], None)
 }
 
 fn kinds(found: &[Gathered]) -> Vec<(FindingKind, &str)> {
@@ -151,6 +152,19 @@ async fn a_dream_over_a_map_with_a_repeated_freehand_route_proposes_a_scripted_t
     let route = &paving[1].text;
     assert!(route.contains("a navigator choosing its moves in 6") && route.contains("goto()"), "{route}");
     assert!(paving.iter().all(|finding| !finding.untrusted && finding.items.is_empty()));
+    let shown = paving[0].map.as_ref().unwrap();
+    assert_eq!(shown.places, [self::place("triage@fix")]);
+    assert!(shown.summary.starts_with("script freehand place triage@fix: 6 runs entered it, 6 credited"), "{shown:?}");
+    assert!(!shown.humans);
+    let route = paving[1].map.as_ref().unwrap();
+    assert_eq!(route.places, [self::place("triage@classify"), self::place("triage@fix")]);
+    let open = map_proposals(&*items, &user("dev-a"), now).await.unwrap().unwrap();
+    let states: Vec<_> = open.proposals.iter().map(|shown| (shown.kind, shown.state, shown.since)).collect();
+    assert_eq!(
+        states,
+        [(ProposalKind::Pave, ProposalState::Open, now), (ProposalKind::Pave, ProposalState::Open, now)]
+    );
+    assert_eq!((open.ant.as_str(), open.dream), ("dev-a", 1));
 
     let other = |ant: &str| gather(&map, &user(ant), now);
     assert!(other("dev-b").is_empty(), "no run of dev-b took it");
@@ -217,7 +231,7 @@ fn places_alike_by_their_descriptions_and_outcomes_are_proposed_for_merging() {
         ),
         flaky("release", Some("draft"), "Draft the release notes", &["fixed", "gave_up"], ant_saver("dev-b")),
     ];
-    let map = ColonyMap::read(&TrailMap::new(now), trails);
+    let map = ColonyMap::read(&TrailMap::new(now), trails, None);
 
     let found = gather(&map, &user("dev-a"), now);
     assert_eq!(
@@ -264,7 +278,7 @@ fn places_no_run_enters_and_edges_fading_out_of_the_map_are_reported_to_the_trai
         None,
         now - Duration::days(FADING_DAYS + 10),
     );
-    let read = ColonyMap::read(&map, vec![release.clone(), fresh.clone()]);
+    let read = ColonyMap::read(&map, vec![release.clone(), fresh.clone()], None);
 
     let found = gather(&read, &user("dev-a"), now);
     assert_eq!(kinds(&found), [(FindingKind::UnusedPlaces, "release")], "fresh is too new to tell");
@@ -296,11 +310,13 @@ fn places_no_run_enters_and_edges_fading_out_of_the_map_are_reported_to_the_trai
         why: None,
         at: now,
     }));
-    assert!(gather(&ColonyMap::read(&map, vec![release, fresh]), &user("dev-a"), now).is_empty());
+    assert!(gather(&ColonyMap::read(&map, vec![release, fresh], None), &user("dev-a"), now).is_empty());
 }
 
-#[test]
-fn a_map_unread_gathers_nothing_and_findings_stop_at_their_cap() {
+#[tokio::test]
+async fn a_map_unread_gathers_nothing_and_a_dream_takes_findings_on_the_map_up_to_their_cap() {
+    let (_sense, kept) = sense().await;
+    let items: Arc<dyn Items> = kept.clone();
     let now = Utc::now();
     assert!(gather(&ColonyMap::UNREAD, &user("dev-a"), now).is_empty());
     let trails: Vec<_> = (0..MAX_MAP_FINDINGS + 2)
@@ -313,11 +329,109 @@ fn a_map_unread_gathers_nothing_and_findings_stop_at_their_cap() {
             )
         })
         .collect();
-    let found = gather(&ColonyMap::read(&TrailMap::new(now), trails), &user("dev-a"), now);
-    assert_eq!(found.len(), MAX_MAP_FINDINGS);
+    let map = ColonyMap::read(&TrailMap::new(now), trails, None);
+    let found = gather(&map, &user("dev-a"), now);
+    assert_eq!(found.len(), MAX_MAP_FINDINGS + 2);
     assert!(
         found.iter().all(|gathered| gathered.text.contains("no run entered any of its places within")),
         "{}",
         found[0].text
     );
+    let writer = on(9);
+    let begun = begin(&*items, Start { map: &map, ..start(now, &writer) }).await.unwrap().unwrap();
+    let on_map = begun.findings.iter().filter(|finding| finding.kind == FindingKind::UnusedPlaces).count();
+    assert_eq!(on_map, MAX_MAP_FINDINGS);
+}
+
+/// Two trails alice saved long ago and no run took, `triage`, whose fix place is described as `fix`, and `bugfix`.
+fn human_trails(now: DateTime<Utc>, fix: &str) -> Vec<SavedTrail> {
+    let alice = || Saver::Human { user: user("alice") };
+    let mut start = waypoint("start", "Fix the bug the issue reports", &["fixed"], false);
+    start.at = None;
+    vec![
+        saved("triage", vec![waypoint("fix", fix, &["fixed"], false)], alice(), now - Duration::days(100)),
+        saved("bugfix", vec![start], alice(), now - Duration::days(100)),
+    ]
+}
+
+#[tokio::test]
+async fn findings_on_trails_a_human_saved_go_to_the_colony_s_navigator_which_proposes_them_to_humans() {
+    let (sense, kept) = sense().await;
+    let items: Arc<dyn Items> = kept.clone();
+    let (writer, now) = (on(9), Utc::now());
+    let alike = "Fix the bug the issue reports";
+    let navigated = |trails, navigator: Option<&str>| ColonyMap::read(&TrailMap::new(now), trails, navigator.map(user));
+
+    let map = navigated(human_trails(now, alike), Some("dev-a"));
+    let found = gather(&map, &user("dev-a"), now);
+    assert_eq!(
+        kinds(&found),
+        [
+            (FindingKind::MergePlaces, "bugfix,triage@fix"),
+            (FindingKind::UnusedPlaces, "bugfix"),
+            (FindingKind::UnusedPlaces, "triage")
+        ]
+    );
+    for gathered in &found {
+        assert!(gathered.text.contains("No ant replaces a trail a human saved"), "{}", gathered.text);
+        assert!(!gathered.text.contains("save_trail and replace"), "{}", gathered.text);
+        assert!(gathered.map.as_ref().is_some_and(|map| map.humans), "{:?}", gathered.map);
+    }
+    assert!(found[0].text.contains(", and alice saved triage."), "{}", found[0].text);
+    assert!(
+        found[2].text.starts_with("Trail triage, saved by alice 100 days ago: no run entered"),
+        "{}",
+        found[2].text
+    );
+    let merge = found[0].map.as_ref().unwrap();
+    assert_eq!(merge.places, [place("bugfix"), place("triage@fix")]);
+    assert_eq!(merge.summary, "merge places bugfix and triage@fix, alike by description and outcomes");
+    assert!(gather(&navigated(human_trails(now, alike), None), &user("dev-a"), now).is_empty(), "no navigator");
+    assert!(gather(&map, &user("dev-b"), now).is_empty(), "dev-b is not the navigator");
+
+    // The navigator proposes one to humans, naming no trail, and rejects and defers the others.
+    let begun = begin(&*items, Start { map: &map, ..start(now, &writer) }).await.unwrap().unwrap();
+    let ids: Vec<_> = begun.findings.iter().map(|finding| finding.id.as_str()).collect();
+    assert_eq!(ids, ["1.1", "1.2", "1.3"]);
+    let open = map_proposals(&*items, &user("dev-a"), now).await.unwrap().unwrap();
+    let states: Vec<_> = open.proposals.iter().map(|shown| (shown.finding.as_str(), shown.state)).collect();
+    assert_eq!(states, [("1.1", ProposalState::Open), ("1.2", ProposalState::Open), ("1.3", ProposalState::Open)]);
+    assert!(open.proposals.iter().all(|shown| shown.humans));
+    woken(&*items, 1, &on(1).thread).await.unwrap();
+    let how = "Make triage@fix go on to bugfix by goto(), or drop it.";
+    let verdicts = json!({"verdicts": [
+        {"finding": "1.1", "verdict": "applied", "reason": how},
+        {"finding": "1.2", "verdict": "rejected", "reason": "Bugfix stays."},
+        {"finding": "1.3", "verdict": "deferred", "reason": "Ask alice first."},
+    ], "done": true});
+    let answered = answer(&sense, 1, verdicts).await;
+    assert!(!answered.is_error, "{answered:?}");
+    let shown = map_proposals(&*items, &user("dev-a"), now).await.unwrap().unwrap();
+    let states: Vec<_> = shown
+        .proposals
+        .iter()
+        .map(|shown| (shown.finding.as_str(), shown.state, shown.reason.as_deref().unwrap_or_default()))
+        .collect();
+    assert_eq!(states, [("1.1", ProposalState::Proposed, how), ("1.3", ProposalState::Deferred, "Ask alice first.")]);
+    assert_eq!(shown.proposals[0].kind, ProposalKind::MergePlaces);
+    assert!(shown.check().is_ok());
+
+    // The proposal holds while it rests: on a map unread, and on one still gathering it, the deferred one offered again.
+    let next = |days: i64| now + Duration::hours(24 * days);
+    for (days, read) in [(1, false), (2, true)] {
+        let map = if read { navigated(human_trails(now, alike), Some("dev-a")) } else { ColonyMap::UNREAD };
+        let begun = begin(&*items, Start { map: &map, ..start(next(days), &writer) }).await.unwrap().unwrap();
+        let ids: Vec<_> = begun.findings.iter().map(|finding| finding.id.as_str()).collect();
+        assert_eq!(ids, ["1.3"], "day {days}");
+        let shown = map_proposals(&*items, &user("dev-a"), next(days)).await.unwrap().unwrap();
+        let states: Vec<_> = shown.proposals.iter().map(|shown| (shown.finding.as_str(), shown.state)).collect();
+        assert_eq!(states, [("1.3", ProposalState::Open), ("1.1", ProposalState::Proposed)], "day {days}");
+    }
+
+    // A human rewrote triage@fix: the places no longer alike, the proposal goes.
+    let changed = navigated(human_trails(now, "Write the release notes for the version"), Some("dev-a"));
+    begin(&*items, Start { map: &changed, ..start(next(3), &writer) }).await.unwrap().unwrap();
+    let shown = map_proposals(&*items, &user("dev-a"), next(3)).await.unwrap().unwrap();
+    let states: Vec<_> = shown.proposals.iter().map(|shown| (shown.finding.as_str(), shown.state)).collect();
+    assert_eq!(states, [("1.3", ProposalState::Open)]);
 }

@@ -484,7 +484,10 @@ and the `args` it takes, so another ant picks it from `ants trail list` and runs
   by `goto()` where they chose; reject it naming the trail when a saved one already codes the route.
   `merge_places`: save the trail anew so its place goes on to the other place by `goto()`, or the two become one.
   `unused_places`: save the trail anew without the places no run enters, or remove it with `remove_trail`. Pins, bans
-  and retiring a place stay with humans.
+  and retiring a place stay with humans. As the colony's navigator, an ant also hears of `merge_places` and
+  `unused_places` on trails humans saved, which no ant replaces: apply one by proposing it to humans, `applied` with the
+  reason saying in a line what to change and no `trails`; humans see it in `ants trail map`, with the open findings of
+  each ant's last dream.
 
 ## Patterns
 

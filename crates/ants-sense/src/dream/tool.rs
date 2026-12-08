@@ -1,6 +1,7 @@
 //! `sense_dream`: the ant's verdicts on the findings of its dream, on the dream thread, and finishing the dream. A
 //! verdict on a proposal decides it ([`proposal::decide`]): applied confirms it, rejected discards it. One applying a
-//! sage's [`TRAIL`] finding names the trail saved for it on the thread ([`Dream::trails`]).
+//! sage's [`TRAIL`] finding, or one on the trail map, names the trail saved for it on the thread ([`Dream::trails`]),
+//! but for one on a trail a human saved ([`Finding::for_humans`]), applied by proposing it to humans in its reason.
 
 use std::fmt::Write as _;
 
@@ -48,7 +49,8 @@ pub fn schema() -> Value {
                             "type": "array",
                             "items": {"type": "string"},
                             "description": "With applied: the trails saved with save_trail on this dream's thread \
-                                            for the finding.",
+                                            for the finding; none for a finding on a trail a \
+                                            human saved, which applied proposes to humans, the reason saying how.",
                         },
                     },
                     "required": ["finding", "verdict", "reason"],
@@ -185,6 +187,8 @@ async fn verdicts(items: &dyn Items, dream: &Dream, given: Vec<GivenVerdict>) ->
         let mut written: Vec<_> = named.iter().map(|item| item.id.clone()).collect();
         if known.kind == FindingKind::Proposal {
             written.clone_from(&known.items);
+        } else if known.for_humans() {
+            // Applied, it is proposed to humans, the reason saying how: nothing for the ant to write or save.
         } else if verdict == Judgement::Applied && known.saves_trail() && trails.is_empty() {
             let kind = if known.suggests_trail() { TRAIL.to_owned() } else { known.kind.to_string() };
             return Err(Answer::invalid(format!(

@@ -1,12 +1,14 @@
 //! The trail map ([`TRAIL_MAP_BUCKET`]) as `ants trail map` and `/trail map` in `ants chat` show it, listed as every
 //! client lists it ([`ants_client::trails::map`]): its edges, leaving a place or anywhere, with their records, marks,
-//! latest reasons and the tips left at the fork. And a human's hand on it, under keys no ant writes: `ants trail
+//! latest reasons and the tips left at the fork, and the paving and pruning proposals of the ants' dreams touching the
+//! places shown, which only the ant that dreamed answers. And a human's hand on it, under keys no ant writes: `ants trail
 //! credit` credits a run, which outweighs the conductor's own rating of the run and its task's outcome on every move
 //! the run took; `ants trail map pin|ban|unpin` marks an edge; `ants trail place retire|restore` takes a place off the
 //! map's searches and puts it back.
 
 use std::fmt::Write as _;
 
+use ants_client::trails::map::proposals::{self, Proposed};
 use ants_client::trails::map::{self as listing, Leaving, Listed};
 use ants_proto::{
     CreditSource, EdgeMark, MAX_CREDIT_WHY, MapCredit, MapEdge, MapMark, MapRecord, Place, PlaceRetired, RatingOutcome,
@@ -24,6 +26,8 @@ use crate::text::{ago, columns, one_line};
 const FORK_TIPS: usize = 5;
 /// Most characters of a tip's text, a reason or a description `ants trail map` shows.
 const EXCERPT: usize = 100;
+/// Most characters of a proposal's summary or reason `ants trail map` shows.
+const PROPOSAL_EXCERPT: usize = 300;
 
 /// `ants trail map`: which edges it lists.
 #[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
@@ -146,6 +150,8 @@ pub(crate) struct Shown {
     pub(crate) places: Vec<(Place, String)>,
     /// The live tips left at the fork of the place given, best first: id, writer, votes and text.
     pub(crate) tips: Vec<[String; 4]>,
+    /// The proposals of the ants' dreams touching the places shown: every one when the whole map is.
+    pub(crate) proposals: Vec<Proposed>,
 }
 
 /// What `ants trail map` shows of `args` at `now`.
@@ -167,7 +173,20 @@ pub(crate) async fn show(js: &jetstream::Context, args: &MapArgs, now: DateTime<
             tips.push([tip.id.to_string(), tip.writer.to_string(), super::tips::votes(ranked), text]);
         }
     }
-    Ok(Shown { args: args.clone(), edges, retired: map.retired().cloned().collect(), places: places(&colony), tips })
+    let shown_places: Option<Vec<Place>> = (args.place.is_some() || args.outcome.is_some()).then(|| {
+        let given = args.place.as_ref().and_then(Leaving::place).cloned();
+        let edges = edges.iter().flat_map(|listed| listed.summary.edge.from.iter().chain([&listed.summary.edge.to]));
+        given.into_iter().chain(edges.cloned()).collect()
+    });
+    let proposals = proposals::listed(&map, shown_places.as_deref());
+    Ok(Shown {
+        args: args.clone(),
+        edges,
+        retired: map.retired().cloned().collect(),
+        places: places(&colony),
+        tips,
+        proposals,
+    })
 }
 
 impl Shown {
@@ -180,11 +199,17 @@ impl Shown {
         scope
     }
 
-    /// The line `/trail map` tells it in: how many edges, marked or into retired places.
+    /// The line `/trail map` tells it in: how many edges, marked or into retired places, and the proposals of the ants'
+    /// dreams.
     pub(crate) fn summary(&self) -> String {
         let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+        let proposed = if self.proposals.is_empty() {
+            String::new()
+        } else {
+            format!("; {}", count(self.proposals.len(), "proposal", "proposals"))
+        };
         if self.edges.is_empty() {
-            return format!("no edges on the trail map{}", self.scope());
+            return format!("no edges on the trail map{}{proposed}", self.scope());
         }
         let mut line = format!("{}{}", count(self.edges.len(), "edge", "edges"), self.scope());
         let pinned = self.edges.iter().filter(|e| e.summary.pinned).count();
@@ -197,12 +222,14 @@ impl Shown {
         if !self.retired.is_empty() {
             let _ = write!(line, "; {} retired", count(self.retired.len(), "place", "places"));
         }
+        line.push_str(&proposed);
         line
     }
 }
 
 /// What `ants trail map` prints of `shown` at `now`: how many edges, a row per edge, and given a place, the latest
-/// reasons, the places entered and the tips left at the fork; then the places retired.
+/// reasons, the places entered and the tips left at the fork; then the places retired, and the proposals of the ants'
+/// dreams touching the places shown.
 pub(crate) fn render(shown: &Shown, now: DateTime<Utc>) -> String {
     let mut out = shown.summary();
     if !shown.edges.is_empty() {
@@ -264,6 +291,20 @@ pub(crate) fn render(shown: &Shown, now: DateTime<Utc>) -> String {
             let why = retired.why.as_deref().map_or_default(|why| format!(": {}", one_line(why, EXCERPT)));
             let _ = write!(out, "\n  {}, by {} {}{why}", retired.place, retired.by, ago(retired.at, now));
         }
+    }
+    if !shown.proposals.is_empty() {
+        out.push_str("\n\npaving and pruning proposals of the ants' dreams:");
+        for proposed in &shown.proposals {
+            let proposal = &proposed.proposal;
+            let _ = write!(out, "\n  {}: {}", proposal.kind, one_line(&proposal.summary, PROPOSAL_EXCERPT));
+            let why = proposal.reason.as_deref().map_or_default(|why| format!(": {}", one_line(why, PROPOSAL_EXCERPT)));
+            let (standing, since) = (proposals::standing(proposed), ago(proposal.since, now));
+            let _ = write!(out, "\n    {standing} {since}, finding {}{why}", proposal.finding);
+        }
+        out.push_str(
+            "\nonly the ant answers its finding (sense_dream); a human carries out a proposal with `ants trail save \
+             FILE`, `ants trail rm NAME`, `ants trail place retire PLACE` or `ants trail map pin EDGE`",
+        );
     }
     out.push('\n');
     out

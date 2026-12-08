@@ -120,8 +120,8 @@ pub use keys::{
     webhook_seen_key,
 };
 pub use keys::{
-    MAP_CREDIT, MAP_HUMAN_CREDIT, MAP_MARK, MAP_RETIRED, trail_map_credit_key, trail_map_human_credit_key,
-    trail_map_mark_key, trail_map_move_key, trail_map_retired_key,
+    MAP_CREDIT, MAP_DREAM, MAP_HUMAN_CREDIT, MAP_MARK, MAP_RETIRED, trail_map_credit_key, trail_map_human_credit_key,
+    trail_map_mark_key, trail_map_move_key, trail_map_proposals_key, trail_map_retired_key,
 };
 pub use keys::{
     TIP_RETIRED, TRAIL_STEPS_ON, trail_rating_key, trail_thread_step_key, trail_thread_steps_prefix, trail_tip_key,
@@ -235,6 +235,9 @@ pub use trails::{
     Ranked, Retirement, Similarity, TIP_HALF_LIFE, TIP_RELEVANCE, TIP_RELEVANT_WORDS, TIP_SIMILARITY, TIP_UNUSED,
     Tally, TipBoard, TipRetired, TipStatus, TipVerdict, TipVote, TrailTip, check_tip_key, script_sha256, search_words,
     tip_words,
+};
+pub use trails::{
+    MAX_MAP_PROPOSALS, MAX_PROPOSAL_PLACES, MAX_PROPOSAL_TEXT, MapProposal, MapProposals, ProposalKind, ProposalState,
 };
 pub use trails::{SAVE_TRAIL_REPEAT, SAVE_TRAIL_WAIT, SaveTrailOutcome, SaveTrailReply, SaveTrailRequest, TrailChange};
 
@@ -474,7 +477,8 @@ pub const TRAIL_RATINGS_BUCKET: &str = "ants_trail_ratings";
 /// outcome that place ended with to the place it entered, and how each run served what it was for, its credit, which
 /// the colony's ants navigate by ([`TrailMap`]). Each [`MapMove`] is keyed by its conductor, run and leg
 /// ([`trail_map_move_key`]), and the conductor's [`MapCredit`] of the run sits beside them ([`trail_map_credit_key`]),
-/// so an ant puts only keys naming itself (`$KV.ants_trail_map.<ant>.*.*`, one subject per ant). A human credits any
+/// so an ant puts only keys naming itself (`$KV.ants_trail_map.<ant>.*.*`, one subject per ant), the proposals of its
+/// dreams on the map among them ([`MapProposals`], [`trail_map_proposals_key`]). A human credits any
 /// run under [`MAP_HUMAN_CREDIT`] ([`trail_map_human_credit_key`]), pins or bans an edge under [`MAP_MARK`]
 /// ([`trail_map_mark_key`]) and retires a place under [`MAP_RETIRED`] ([`trail_map_retired_key`]), keys no ant
 /// writes. Every ant and human reads them all, by direct gets naming no subject

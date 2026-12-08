@@ -18,7 +18,9 @@
 //! records of its reviews alone (`practice_findings`), then the vital signs of the work turned sharply for the worse
 //! (`vitals`), then paving and pruning the trail map ([`ColonyMap`], `map_findings`): freehand places and routes runs
 //! take often with good outcomes to script, places alike to merge, places no run enters and edges fading out of the
-//! map, each applied by saving a trail. The ant answers each with `sense_dream` (`dream`) as applied (naming the items
+//! map, each applied by saving a trail, but for those on trails humans saved, which go to the colony's navigator and
+//! are applied by proposing them to humans; what humans see of them the daemon puts on the map ([`map_proposals`]).
+//! The ant answers each with `sense_dream` (`dream`) as applied (naming the items
 //! it wrote), rejected or deferred, with a reason, applied confirming a proposal and rejected discarding it; the
 //! deferred and unanswered come again in the next dream while they still hold. A rejected finding rests ([`Rested`]),
 //! as does an applied one on a sage's practice or the trail map, which no write changes: no dream gathers it again
@@ -69,7 +71,7 @@ mod vitals;
 use count::capped;
 pub(crate) use count::counted;
 pub use count::{TrailGround, TrailRefused};
-pub use finding::{Finding, FindingKind, Judgement, Rested, SavedTrail, Verdict};
+pub use finding::{Finding, FindingKind, Judgement, OnMap, Proposed, Rested, SavedTrail, Verdict};
 use gather::Gathered;
 pub use gather::{Start, begin, proposal_due};
 pub use ground::Refused;
@@ -79,7 +81,7 @@ pub(crate) use identity_findings::{
 };
 pub use map_findings::{
     ColonyMap, FADING_DAYS, MAX_MAP_FINDINGS, MERGE_DESCRIPTIONS, MERGE_OUTCOMES, PAVE_CREDITED, PAVE_WORKED,
-    UNUSED_DAYS,
+    UNUSED_DAYS, map_proposals,
 };
 pub(crate) use packet::finding_line;
 pub use packet::{Action, ColonyTrail, ColonyTrails, PACKET_BUDGET, Reader, Thread, packet};
@@ -371,11 +373,13 @@ impl Dream {
                 Judgement::Deferred => false,
             };
             rests.then_some(())?;
+            let proposed = finding.map.clone().filter(|map| map.humans && verdict.verdict == Judgement::Applied);
             Some(Rested {
                 key: finding.key.clone()?,
                 finding: finding.id.clone(),
                 at: verdict.at,
                 count: finding.count,
+                proposed: proposed.map(|map| Proposed { kind: finding.kind, map, reason: verdict.reason.clone() }),
             })
         })
     }

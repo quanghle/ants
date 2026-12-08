@@ -18,7 +18,10 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use ants_proto::provider::{BoxFuture, CallContext, Host, Origin, Starter, WakeRequest};
-use ants_proto::{ColonyEntry, Envelope, JsDomain, NoticeKind, REVIEW_ALLOW, ReviewCommit, ThreadId, UserId};
+use ants_proto::{
+    ColonyEntry, Envelope, JsDomain, MapProposal, MapProposals, NoticeKind, REVIEW_ALLOW, ReviewCommit, ThreadId,
+    UserId,
+};
 use ants_sense::dream::{
     self, ColonyMap, ColonyTrail, ColonyTrails, Commit, Covered, Dream, IDLE_MINUTES, PACKET_BUDGET, Reader,
     ReviewSpend, Reviewed, SAGE_TIMEOUT_HOURS, Start, Thread,
@@ -59,8 +62,10 @@ pub(crate) trait Dreaming: Send + Sync {
     fn colony(&self) -> BoxFuture<'_, Result<Vec<ColonyEntry>>>;
     /// The colony's saved trails with their ratings, or, logged, that they could not be read.
     fn trails(&self) -> BoxFuture<'_, ColonyTrails>;
-    /// The trail map and the colony's saved trails, or, logged, that they could not be read.
+    /// The trail map, the colony's saved trails and the colony's navigator, or, logged, that they could not be read.
     fn map(&self) -> BoxFuture<'_, ColonyMap>;
+    /// Put `proposals`, the ant's own of its dreams, on the trail map for humans to see.
+    fn propose(&self, proposals: MapProposals) -> BoxFuture<'_, Result<()>>;
     /// Send the review packet `text` of `dream` to `sage` as its review's message on its thread, naming the dream's
     /// commits for the sage's daemon to check out and telling what is new in the verdicts and outcomes of the sage's
     /// earlier findings ([`Dream::review_outcomes`]).
@@ -71,11 +76,38 @@ pub(super) struct Dreams {
     daemon: Arc<dyn Dreaming>,
     /// The idle time from which an earlier look found no thread active: none is until a prompt runs again.
     quiet: Mutex<Option<DateTime<Utc>>>,
+    /// The ant's proposals on the map last put, by its last dream: none put yet since the daemon started.
+    proposed: Mutex<Option<(u64, Vec<MapProposal>)>>,
 }
 
 impl Dreams {
     pub(super) fn new(daemon: Arc<dyn Dreaming>) -> Self {
-        Self { daemon, quiet: Mutex::new(None) }
+        Self { daemon, quiet: Mutex::new(None), proposed: Mutex::new(None) }
+    }
+
+    /// Put on the trail map the proposals of the ant's dreams in `items` ([`dream::map_proposals`]) as humans see
+    /// them, unless the same were put last: once after the daemon starts, then as they change. A failure is logged,
+    /// tried again at the next read of the ant's items.
+    pub(super) async fn publish(&self, items: &dyn Items, ant: &UserId) {
+        let found = match dream::map_proposals(items, ant, Utc::now()).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::debug!(%ant, %error, "the proposals of the ant's dreams on the trail map are not read");
+                return;
+            }
+        };
+        let current = (found.dream, found.proposals.clone());
+        if self.proposed.locked().as_ref() == Some(&current) {
+            return;
+        }
+        match self.daemon.propose(found).await {
+            Ok(()) => *self.proposed.locked() = Some(current),
+            Err(error) => {
+                let error = format!("{error:#}");
+                tracing::warn!(%ant, error, "the proposals of the ant's dreams are not put on the trail map");
+            }
+        }
     }
 }
 
@@ -441,13 +473,22 @@ impl Dreaming for Daemon {
                 let map = crate::trail::Map::new(&self.js, self.js_domain.as_ref(), self.ant.clone()).await?;
                 let map = map.read(Utc::now()).await?;
                 let saved = crate::trail::colony_saved(&self.js, self.js_domain.as_ref()).await?;
-                anyhow::Ok(ColonyMap::read(&map, saved))
+                let settings = crate::colony::settings::open(&self.js, self.js_domain.as_ref()).await?;
+                let navigator = crate::colony::settings::read_or_default(&settings).await?.navigator;
+                anyhow::Ok(ColonyMap::read(&map, saved, navigator))
             };
             read.await.unwrap_or_else(|e| {
                 let error = format!("{e:#}");
                 tracing::warn!(ant = %self.ant, error, "the dream gathers no findings on the trail map");
                 ColonyMap::UNREAD
             })
+        })
+    }
+
+    fn propose(&self, proposals: MapProposals) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let map = crate::trail::Map::new(&self.js, self.js_domain.as_ref(), self.ant.clone()).await?;
+            map.put_proposals(&proposals).await
         })
     }
 

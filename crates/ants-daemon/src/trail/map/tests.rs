@@ -1,5 +1,6 @@
 //! The conductor's side of the trail map: how a task attempt's end credits its runs, and the moves and credits it puts
-//! on a throwaway bus, a stronger credit standing over a weaker one whenever either comes and only its own written.
+//! on a throwaway bus, a stronger credit standing over a weaker one whenever either comes and only its own written,
+//! as are the proposals of its dreams.
 
 use ants_proto::{
     EdgeMark, MapEdge, MapMark, MoveKind, Mover, RunId, TaskId, WaitOutcome, WaitSpec, trail_map_human_credit_key,
@@ -118,9 +119,35 @@ async fn a_conductor_puts_its_own_moves_and_credits_the_stronger_standing() {
     kv.put(pin.key(), serde_json::to_vec(&pin).unwrap().into()).await.unwrap();
     kv.put(format!("dev-a.{run}.7"), b"not a move".to_vec().into()).await.unwrap();
 
+    // The proposals of its dreams, its own only, the later put replacing the earlier.
+    let proposals = |ant: &str, findings: &[&str]| MapProposals {
+        ant: user(ant),
+        dream: 2,
+        at: Utc::now(),
+        proposals: findings
+            .iter()
+            .map(|finding| ants_proto::MapProposal {
+                finding: (*finding).to_owned(),
+                kind: ants_proto::ProposalKind::UnusedPlaces,
+                places: vec![to.clone()],
+                summary: "prune trail deploy".to_owned(),
+                state: ants_proto::ProposalState::Open,
+                reason: None,
+                since: Utc::now(),
+                humans: false,
+            })
+            .collect(),
+    };
+    map.put_proposals(&proposals("dev-a", &["2.1", "2.2"])).await.unwrap();
+    map.put_proposals(&proposals("dev-a", &["2.2"])).await.unwrap();
+    assert!(map.put_proposals(&proposals("dev-b", &["2.1"])).await.is_err(), "the proposals of another's dreams");
+    assert!(map.put_proposals(&proposals("dev-a", &["two"])).await.is_err(), "no finding's id");
+
     let read = map.read(Utc::now()).await.unwrap();
     let edges = read.edges_from(None, None);
     assert_eq!(edges.len(), 1, "{edges:?}");
     assert_eq!((edges[0].runs, edges[0].credited, edges[0].pinned), (1, 1, true));
     assert_eq!(edges[0].credits.failed, 3.0, "the human's credit, weighing 3");
+    let shown: Vec<_> = read.proposals().flat_map(|held| held.proposals.iter().map(|p| p.finding.as_str())).collect();
+    assert_eq!(shown, ["2.2"]);
 }
