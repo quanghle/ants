@@ -246,6 +246,7 @@ async fn left_by_a_goto(server: &NatsServer, dir: &str) -> (PathBuf, RunId, Thre
         first_call: 10,
         started_at,
         steps: 0,
+        via: Default::default(),
     });
     let runs = DirectKv::new(&lead.js, None, TRAIL_RUNS_BUCKET).await.unwrap();
     runs.put(trail_run_key(&ant("lead"), &run), serde_json::to_vec(&header).unwrap()).await.unwrap();

@@ -1,5 +1,6 @@
 //! A trail's script: its literal meta, read without running it, and the prelude every script runs after.
 
+use ants_proto::RouteChanges;
 use monty::MontyRun;
 use monty_types::{CompileOptions, MontyException, StackFrame};
 use ruff_python_ast::visitor::{Visitor, walk_comprehension, walk_expr, walk_stmt};
@@ -92,6 +93,10 @@ pub struct Meta {
     /// None for a trail entered only at its start, the script's top level.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waypoints: Vec<String>,
+    /// How the trail takes route changes the ants answering its steps ask for: meta's `"route_changes"`, `"auto"`
+    /// when not given.
+    #[serde(default)]
+    pub route_changes: RouteChanges,
 }
 
 impl Meta {
@@ -182,6 +187,7 @@ fn meta(script: &str) -> Result<Meta, String> {
         return Err(SHAPE.to_owned());
     }
     let (mut name, mut description, mut phases, mut waypoints) = (None, None, None, Vec::new());
+    let mut route_changes = RouteChanges::default();
     for item in &dict.items {
         let Some(Expr::StringLiteral(key)) = &item.key else {
             return Err(format!("{SHAPE}: its keys are literal strings"));
@@ -191,6 +197,12 @@ fn meta(script: &str) -> Result<Meta, String> {
             "description" => description = Some(string(&item.value, "description")?),
             "phases" => phases = Some(strings(&item.value, "phases")?),
             "waypoints" => waypoints = strings(&item.value, "waypoints")?,
+            "route_changes" => {
+                let given = string(&item.value, "route_changes")?;
+                route_changes = RouteChanges::parse(&given).ok_or_else(|| {
+                    format!("meta's route_changes {given:?} is none of \"auto\", \"ask\" and \"off\"")
+                })?;
+            }
             other => return Err(format!("meta has no key {other:?}: {SHAPE}")),
         }
     }
@@ -203,7 +215,7 @@ fn meta(script: &str) -> Result<Meta, String> {
     if !waypoints.is_empty() {
         self::waypoints(script, body, &waypoints)?;
     }
-    Ok(Meta { name, description, phases, waypoints })
+    Ok(Meta { name, description, phases, waypoints, route_changes })
 }
 
 /// Checks a trail's waypoints: each the name of a top-level `async def` taking one argument, the state, at the top
@@ -348,6 +360,17 @@ mod tests {
         assert_eq!(meta.name, "review");
         assert_eq!(meta.description, "Reviews files");
         assert_eq!(meta.phases, ["scan", "check"]);
+    }
+
+    #[test]
+    fn route_changes_default_to_auto_and_take_only_auto_ask_or_off() {
+        let meta = |extra: &str| {
+            check(&format!("meta = {{\"name\": \"a\", \"description\": \"b\", \"phases\": []{extra}}}\n"))
+        };
+        assert_eq!(meta("").unwrap().route_changes, RouteChanges::Auto);
+        assert_eq!(meta(", \"route_changes\": \"ask\"").unwrap().route_changes, RouteChanges::Ask);
+        let e = meta(", \"route_changes\": \"often\"").unwrap_err().to_string();
+        assert!(e.contains("route_changes \"often\""), "{e}");
     }
 
     #[test]

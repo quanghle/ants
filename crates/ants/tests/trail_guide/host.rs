@@ -133,6 +133,7 @@ pub fn answer(example: &str, call: &Call) -> CallAnswer {
         }
         TrailFunction::Trail
         | TrailFunction::Goto
+        | TrailFunction::Fork
         | TrailFunction::Command
         | TrailFunction::ReadFile
         | TrailFunction::Bd

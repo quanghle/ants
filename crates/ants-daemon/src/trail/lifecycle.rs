@@ -371,7 +371,18 @@ impl Leg {
         let at = engine.state().entry().map(str::to_owned);
         let phases = &engine.state().meta().phases;
         let phases = phases.iter().take(MAX_TRAIL_PHASES).filter_map(|phase| step_phase(phase)).collect();
-        let leg = TrailLeg { trail, local, at, phases, script, args, first_call, started_at: Utc::now(), steps: 0 };
+        let leg = TrailLeg {
+            trail,
+            local,
+            at,
+            phases,
+            script,
+            args,
+            first_call,
+            started_at: Utc::now(),
+            steps: 0,
+            via: Default::default(),
+        };
         Ok((leg, engine, session))
     }
 }

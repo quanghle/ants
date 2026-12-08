@@ -33,6 +33,7 @@ fn first_leg(trail: &TrailName, script: &str) -> TrailLeg {
         first_call: 0,
         started_at: Utc::now(),
         steps: 0,
+        via: Default::default(),
     }
 }
 

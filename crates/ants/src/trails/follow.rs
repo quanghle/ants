@@ -112,6 +112,7 @@ fn sent(call: &PendingCall) -> String {
             None => format!("step {} runs {}", call.call, gist(call.function, &call.args)),
         },
         TrailFunction::Goto => format!("call {} goes to {}", call.call, destination(&call.args)),
+        TrailFunction::Fork => format!("call {} forks at {}", call.call, call.args["outcome"].as_str().unwrap_or("?")),
         TrailFunction::Command | TrailFunction::ReadFile | TrailFunction::Bd | TrailFunction::Thread => {
             format!("call {} reads with {}()", call.call, call.function.name())
         }

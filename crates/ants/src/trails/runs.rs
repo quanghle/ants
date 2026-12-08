@@ -525,6 +525,7 @@ fn answered(run: &TrailRun, journal: &[JournalEntry]) -> Vec<[String; 5]> {
                 TrailFunction::Human => run.owner.as_ref().map_or_else(|| "-".to_owned(), ToString::to_string),
                 TrailFunction::Trail
                 | TrailFunction::Goto
+                | TrailFunction::Fork
                 | TrailFunction::Command
                 | TrailFunction::ReadFile
                 | TrailFunction::Bd

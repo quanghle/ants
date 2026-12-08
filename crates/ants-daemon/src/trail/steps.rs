@@ -210,6 +210,7 @@ pub(super) fn envelope(
         TrailFunction::Human => Envelope::asking(thread, from, to, crate::mcp::asked_questions(pending.args.clone())?),
         TrailFunction::Trail => return Err("a trail() call sends no message".to_owned()),
         TrailFunction::Goto => return Err("a goto() call sends no message".to_owned()),
+        TrailFunction::Fork => return Err("a fork() call sends no message".to_owned()),
         TrailFunction::Command | TrailFunction::ReadFile | TrailFunction::Bd | TrailFunction::Thread => {
             return Err(format!("{}() is a watcher's call and sends no message", pending.function.name()));
         }

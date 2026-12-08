@@ -197,7 +197,7 @@ pub use timeline::{
     MergedCall, MergedEnd, MergedNoReply, MergedRejection, NoReplyWhy, PromptEnd, TIMELINE_EVERY, Timeline,
     TimelineCall, TimelineEnd, TimelineEntry, TimelineRejection, Timelines,
 };
-pub use trails::{AgentArgs, GotoArgs, RunLimit, TrailArgs, Unresumable};
+pub use trails::{AgentArgs, ForkArgs, GotoArgs, RunLimit, TrailArgs, Unresumable};
 pub use trails::{
     CallAnswer, JournalEntry, MAX_STEP_LABEL, MAX_TRAIL_ARGS, MAX_TRAIL_DESCRIPTION, MAX_TRAIL_PHASES,
     MAX_TRAIL_SCRIPT, MAX_TRAIL_WAYPOINTS, PendingCall, QueuedCall, RunState, SavedTrail, Saver, SpendsFrom,
@@ -214,6 +214,10 @@ pub use trails::{
     Ranked, Retirement, Similarity, TIP_HALF_LIFE, TIP_RELEVANCE, TIP_RELEVANT_WORDS, TIP_SIMILARITY, TIP_UNUSED,
     Tally, TipBoard, TipRetired, TipStatus, TipVerdict, TipVote, TrailTip, check_tip_key, script_sha256, search_words,
     tip_words,
+};
+pub use trails::{
+    LegVia, MAX_MOVE_REASON, MAX_OUTCOME_NAME, MAX_PLACE_OUTCOMES, MoveKind, Mover, Place, PlaceSpec, RouteChanges,
+    is_outcome_name,
 };
 pub use trails::{SAVE_TRAIL_REPEAT, SAVE_TRAIL_WAIT, SaveTrailOutcome, SaveTrailReply, SaveTrailRequest, TrailChange};
 

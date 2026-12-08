@@ -74,6 +74,20 @@ impl GotoArgs {
     }
 }
 
+/// The arguments of a fork() call: the outcome its place ended with and the state it hands on.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ForkArgs {
+    pub outcome: String,
+    #[serde(default)]
+    pub state: Value,
+}
+
+impl ForkArgs {
+    pub fn of(args: &Value) -> Result<Self, String> {
+        serde_json::from_value(args.clone()).map_err(|e| format!("fork() takes an outcome by name: {e}"))
+    }
+}
+
 impl TrailFunction {
     /// The label of a call of the function with `args`, as its step's `step` status updates and its
     /// [`TrailStepThread`](crate::TrailStepThread) carry it: an agent() call's `label`, `trail NAME` for a trail()
@@ -82,7 +96,7 @@ impl TrailFunction {
         match self {
             Self::Agent => args.get("label")?.as_str().map(str::to_owned),
             Self::Trail => args.get("name")?.as_str().map(|name| format!("trail {name}")),
-            Self::Human | Self::Goto | Self::Command | Self::ReadFile | Self::Bd | Self::Thread => None,
+            Self::Human | Self::Goto | Self::Fork | Self::Command | Self::ReadFile | Self::Bd | Self::Thread => None,
         }
     }
 }

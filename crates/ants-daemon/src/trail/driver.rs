@@ -608,7 +608,7 @@ fn turn_budget_for(function: TrailFunction, turns: u32) -> u32 {
     match function {
         TrailFunction::Agent => DEFAULT_TURN_BUDGET.min(turns),
         TrailFunction::Human => DEFAULT_TURN_BUDGET,
-        TrailFunction::Trail | TrailFunction::Goto => 0,
+        TrailFunction::Trail | TrailFunction::Goto | TrailFunction::Fork => 0,
         TrailFunction::Command | TrailFunction::ReadFile | TrailFunction::Bd | TrailFunction::Thread => 0,
     }
 }
@@ -667,7 +667,7 @@ fn retry_or_fail(slot: &Slot, engine: &mut Run, e: WorkerError, doing: &'static 
 pub(super) fn reserved(call: &PendingCall) -> u32 {
     match call.function {
         TrailFunction::Agent => call.turn_budget,
-        TrailFunction::Human | TrailFunction::Trail | TrailFunction::Goto => 0,
+        TrailFunction::Human | TrailFunction::Trail | TrailFunction::Goto | TrailFunction::Fork => 0,
         TrailFunction::Command | TrailFunction::ReadFile | TrailFunction::Bd | TrailFunction::Thread => 0,
     }
 }

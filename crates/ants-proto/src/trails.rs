@@ -19,6 +19,7 @@ use crate::{Envelope, TRAIL_RUNS_BUCKET, TRAILS_BUCKET};
 
 mod calls;
 mod control;
+mod moves;
 mod ratings;
 mod runs;
 mod saved;
@@ -26,8 +27,12 @@ mod saving;
 mod steps;
 mod tips;
 
-pub use calls::{AgentArgs, GotoArgs, TrailArgs};
+pub use calls::{AgentArgs, ForkArgs, GotoArgs, TrailArgs};
 pub use control::{TrailAction, TrailOutcome, TrailReply, TrailRequest, TrailSource, TrailStart, WaitingStep};
+pub use moves::{
+    LegVia, MAX_MOVE_REASON, MAX_OUTCOME_NAME, MAX_PLACE_OUTCOMES, MoveKind, Mover, Place, PlaceSpec, RouteChanges,
+    is_outcome_name,
+};
 pub use ratings::{
     Counts, FIND_TRAILS_LIMIT, Finder, Found, LATEST_RATINGS, MAX_FIND_TRAILS, MAX_RATING_TASK, MAX_RATING_WHY, Query,
     RATING_FULL_WEIGHT, RATING_MATCH_WORDS, RatingOutcome, RatingSummary, TrailRating, serves, stem,

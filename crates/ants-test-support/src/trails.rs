@@ -18,6 +18,7 @@ pub fn trail_leg(trail: Option<&str>, at: DateTime<Utc>) -> TrailLeg {
         first_call: 0,
         started_at: at,
         steps: 1,
+        via: Default::default(),
     }
 }
 

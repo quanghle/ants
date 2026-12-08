@@ -88,6 +88,7 @@ impl<'a> Drive<'a> {
                 TrailFunction::Command | TrailFunction::ReadFile | TrailFunction::Bd | TrailFunction::Thread => {
                     unreachable!("{leg}: a watcher's read in a run")
                 }
+                TrailFunction::Fork => unreachable!("{leg}: no example forks yet"),
             };
             let progress = run.resolve(self.worker, call.call, answer).await.unwrap();
             self.take(&run, progress, &mut calls);

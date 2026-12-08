@@ -14,7 +14,10 @@ expression: value
       },
       "first_call": 0,
       "started_at": "2025-01-01T12:00:00Z",
-      "steps": 2
+      "steps": 2,
+      "via": {
+        "kind": "start"
+      }
     },
     {
       "trail": "release",
@@ -25,7 +28,12 @@ expression: value
       },
       "first_call": 3,
       "started_at": "2025-01-01T12:02:00Z",
-      "steps": 1
+      "steps": 1,
+      "via": {
+        "kind": "goto",
+        "reason": "the bug is fixed",
+        "outcome": "fixed"
+      }
     }
   ],
   "owner": "alice",

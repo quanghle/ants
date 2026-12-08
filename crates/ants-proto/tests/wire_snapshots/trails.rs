@@ -24,6 +24,7 @@ fn trail_child_runs() {
             first_call: 0,
             started_at: at(4),
             steps: 1,
+            via: LegVia::default(),
         }],
         owner: Some(user("alice")),
         thread: other_thread(),
@@ -76,6 +77,7 @@ fn routed_run() -> TrailRun {
                 first_call: 0,
                 started_at: at(0),
                 steps: 2,
+                via: LegVia::default(),
             },
             TrailLeg {
                 phases: Vec::new(),
@@ -87,6 +89,12 @@ fn routed_run() -> TrailRun {
                 first_call: 3,
                 started_at: at(2),
                 steps: 1,
+                via: LegVia {
+                    kind: MoveKind::Goto,
+                    by: Mover::Script,
+                    reason: Some("the bug is fixed".to_owned()),
+                    outcome: Some("fixed".to_owned()),
+                },
             },
         ],
         owner: Some(user("alice")),

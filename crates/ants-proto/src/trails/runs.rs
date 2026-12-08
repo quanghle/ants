@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{SpendsFrom, StepGrant};
+use super::{LegVia, SpendsFrom, StepGrant};
 use crate::provider::Origin;
 #[cfg(doc)]
 use crate::{
@@ -230,6 +230,9 @@ pub struct TrailLeg {
     pub started_at: DateTime<Utc>,
     /// Steps sent during the leg, re-asks not counted, the steps of child runs it called included.
     pub steps: u32,
+    /// The move that entered the leg.
+    #[serde(default)]
+    pub via: LegVia,
 }
 
 impl TrailLeg {
@@ -361,6 +364,10 @@ pub enum TrailFunction {
     /// `goto(trail=None, at=None, state=None)`: args `{"trail"?, "at"?, "state"?}`. No step: the conductor ends the
     /// run's leg there and goes on in a run of the next leg, or answers the call with an error naming why not.
     Goto,
+    /// `fork(outcome, state=None)`: args `{"outcome", "state"?}`. No step: the conductor ends the run's leg at the
+    /// outcome its place declares, for the run's navigator to choose where it goes next, or answers the call with an
+    /// error naming why not.
+    Fork,
     /// `command(command)` of a watcher: args `{"command"}`, answered with `{"status", "stdout"}` by the daemon running
     /// it as a command watcher's check runs, under the ant's tool allow rules.
     Command,
@@ -383,6 +390,7 @@ impl TrailFunction {
             Self::Human => "human",
             Self::Trail => "trail",
             Self::Goto => "goto",
+            Self::Fork => "fork",
             Self::Command => "command",
             Self::ReadFile => "read_file",
             Self::Bd => "bd",
