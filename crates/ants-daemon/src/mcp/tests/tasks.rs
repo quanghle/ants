@@ -618,9 +618,10 @@ async fn closing_a_task_credits_the_runs_linked_to_its_attempt_with_its_outcome_
 
     let (_, failed) = close("failed").await;
     assert_eq!(credited(&failed).await.0, RatingOutcome::Failed);
-    let edges = trails.edges_from(None, None, &current.thread_id).await.unwrap();
+    // The map as stored: no trail parse is saved, so searches would leave its edges out.
+    let edges = trails.map().read(chrono::Utc::now()).await.unwrap().edges_from(None, None);
     assert_eq!(edges.len(), 1, "{edges:?}");
-    let summary = &edges[0].summary;
+    let summary = &edges[0];
     assert_eq!((summary.runs, summary.credits.worked, summary.credits.failed), (2, 2.0, 2.0));
 }
 

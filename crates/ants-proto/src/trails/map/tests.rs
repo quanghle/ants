@@ -409,7 +409,7 @@ fn the_edges_of_a_removed_trail_show_marked_but_no_search_offers_them_until_it_i
     assert_eq!(ranked(&map, Some("triage@classify")).len(), 2, "untold, every trail counts as saved");
     assert!(map.is_saved(&place("bisect")));
 
-    let mut told = map.clone();
+    let mut told = map;
     told.saved(["triage", "fix"].map(|name| name.parse().unwrap()));
     assert!(!told.is_saved(&place("bisect")) && told.is_saved(&place("triage@classify")));
     let removed: Vec<(String, bool)> = told.edges().iter().map(|e| (e.edge.to_string(), e.removed)).collect();
