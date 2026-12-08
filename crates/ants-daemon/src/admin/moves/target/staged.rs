@@ -38,9 +38,7 @@ impl Staged {
     /// Keep `plan`, which may hold secrets.
     pub(super) fn keep(&self, plan: &Plan) -> Result<()> {
         fs::create_dir_all(&self.dir).with_context(|| format!("creating {}", self.dir.display()))?;
-        let (file, new) = (self.plan_file(), self.dir.join("plan.new"));
-        write_secret(&new, &serde_json::to_string(plan)?)?;
-        fs::rename(&new, &file).with_context(|| format!("writing {}", file.display()))
+        write_secret(&self.plan_file(), &serde_json::to_string(plan)?)
     }
 
     pub(super) fn plan(&self) -> Result<Plan> {

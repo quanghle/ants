@@ -388,15 +388,58 @@ pub(super) fn entry_text(text: &str, entry: &str) -> String {
     text
 }
 
-/// Write `contents` to `path`, readable by its owner only.
+/// Write `contents` to `path`, readable by its owner only. The file is written beside it, then renamed over it: a
+/// daemon killed meanwhile leaves `path` as it was, never empty or cut short, as a key or credentials read back after a
+/// restart must be whole.
 pub(super) fn write_secret(path: &Path, contents: &str) -> Result<()> {
     use std::io::Write as _;
+    let mut new = path.as_os_str().to_owned();
+    new.push(".new");
+    let new = PathBuf::from(new);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path).with_context(|| format!("writing {}", path.display()))?;
-    #[cfg(unix)]
-    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    file.write_all(contents.as_bytes()).with_context(|| format!("writing {}", path.display()))
+    let written = (|| {
+        let mut file = options.open(&new)?;
+        #[cfg(unix)]
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&new, path)
+    })();
+    written.with_context(|| format!("writing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_replaces_the_file_whole_and_only_its_owner_reads_it() {
+        let dir = ants_test_support::scratch_dir("write-secret");
+        let path = dir.join("dev-a.creds");
+        std::fs::write(&path, "old credentials").unwrap();
+        write_secret(&path, "new credentials").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new credentials");
+        assert!(!dir.join("dev-a.creds.new").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        ants_test_support::remove_scratch(&dir);
+    }
+
+    #[test]
+    fn a_new_key_is_kept_whole_whatever_a_kill_left_beside_it() {
+        let dir = ants_test_support::scratch_dir("waiting-key");
+        let seed = dir.join("key.nk");
+        // A daemon killed while writing a new key leaves only the file beside it.
+        std::fs::write(dir.join("key.nk.new"), "").unwrap();
+        let key = waiting_key(&seed).unwrap();
+        assert_eq!(waiting_key(&seed).unwrap().public_key(), key.public_key(), "the key kept is read back");
+        assert!(!dir.join("key.nk.new").exists());
+        ants_test_support::remove_scratch(&dir);
+    }
 }
