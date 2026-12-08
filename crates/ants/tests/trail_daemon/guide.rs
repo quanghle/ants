@@ -118,7 +118,7 @@ async fn run_examples(markdown: &str, dir: &str) -> Ran {
 
 #[tokio::test]
 async fn every_example_of_the_guide_runs_to_its_end_in_a_conductor() {
-    let Ran { refused, legs, children } = run_examples(GUIDE, "trail-guide-examples").await;
+    let Ran { refused, legs, children } = Box::pin(run_examples(GUIDE, "trail-guide-examples")).await;
     if legs.is_empty() {
         return;
     }
@@ -129,5 +129,5 @@ async fn every_example_of_the_guide_runs_to_its_end_in_a_conductor() {
 
 #[tokio::test]
 async fn every_example_of_the_trails_docs_runs_to_its_end_in_a_conductor() {
-    run_examples(DOCS, "trail-docs-examples").await;
+    Box::pin(run_examples(DOCS, "trail-docs-examples")).await;
 }

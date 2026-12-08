@@ -35,6 +35,7 @@ fn trail_child_runs() {
         grants: Vec::new(),
         returns: Vec::new(),
         detours: Vec::new(),
+        navigation: None,
         origin: provider::Origin { by: provider::Starter::Human { user: user("alice") }, channel: Some(channel()) },
         work_branch: None,
         limits: TrailLimits { steps: 20, ..TrailLimits::DEFAULT },
@@ -75,6 +76,41 @@ pub(super) fn route_change() -> RouteChange {
         return_at: Some("report".to_owned()),
         reason: "flaky test, bisect first".to_owned(),
         run: Some(run()),
+    }
+}
+
+/// The message waking a run's navigator at a fork of triage@classify.
+pub(super) fn navigator_wake() -> NavigatorWake {
+    NavigatorWake {
+        run: run(),
+        kind: NavigationKind::Fork,
+        place: Some(Place { trail: "triage".parse().unwrap(), at: Some("classify".to_owned()) }),
+    }
+}
+
+/// A navigator's answer going on to fix@patch.
+pub(super) fn navigate() -> Navigate {
+    Navigate {
+        run: run(),
+        action: NavigateAction::Go,
+        trail: Some("fix".parse().unwrap()),
+        at: Some("patch".to_owned()),
+        state: Some(serde_json::json!({"issue": 7})),
+        outcome: Some("bug".to_owned()),
+        reason: "a bug the map says fix patches best".to_owned(),
+    }
+}
+
+/// The run waiting on its navigator, lead, at a fork of its second leg, a detour under way.
+fn navigation() -> Navigation {
+    Navigation {
+        kind: NavigationKind::Fork,
+        navigator: user("lead"),
+        leg: 1,
+        call: Some(4),
+        since: at(3),
+        woken: true,
+        detour: Some("019a7d2e-0000-7000-8000-000000000007".parse().unwrap()),
     }
 }
 
@@ -127,6 +163,7 @@ fn routed_run() -> TrailRun {
             by: user("dev-a"),
             reason: "flaky test, bisect first".to_owned(),
         }],
+        navigation: Some(navigation()),
         detours: vec![RunDetour {
             leg: 1,
             call: 3,

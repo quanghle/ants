@@ -5,8 +5,8 @@ the last expression (JSON) is the run's result. A trail's places: meta's `"waypo
 places in order, `{"a": {"description": "what it is for", "takes": "its state", "outcomes": {"done": "what it
 means"}}, ...}`, each naming a top-level `async def a(state)`; a run enters at a waypoint (the first unless a goto
 names one), whose return value is the result, and the top level then holds only meta, imports, definitions and
-constants. A place giving `"freehand": "instructions"` names no def: the run's navigator works it in its own turns
-(none takes one yet: entering it fails). A trail without waypoints is one place, its start: its meta may declare
+constants. A place giving `"freehand": "instructions"` names no def: a run entering it waits there for its navigator
+to work it in its own turns and leave it with navigate, naming one of its outcomes. A trail without waypoints is one place, its start: its meta may declare
 `"outcomes"` beside its description.
 - `await agent(prompt, ant=None, capability=None, team=None, schema=None, label=None, tips=None)`: one step, a
   message on a fresh thread with no context, to the ant named, to an ant with the capability, to the lead of the team
@@ -25,10 +25,11 @@ constants. A place giving `"freehand": "instructions"` names no def: the run's n
   declares, else RuntimeError), and `reason` (at most 500 characters). A run enters each (trail, waypoint) once: a goto to one entered before, or to
   one missing, raises RuntimeError, to catch and take another exit. Loops belong inside one waypoint. An ant
   answering a step may ask a detour or a switch with change_route, applied as its step is answered unless meta's
-  `"route_changes"` is `"off"` (or `"ask"`, for a navigator); `"auto"` by default.
+  `"route_changes"` is `"off"` (or `"ask"`, put to the run's navigator); `"auto"` by default.
 - `await fork(outcome, state=None)`: ends this leg at a fork, with an `outcome` its place declares, for the run's
   navigator to choose where to go next with `state`; an outcome the place does not declare raises RuntimeError naming
-  those it does. No navigator takes a fork yet: a fork taken fails the run, its leg recording the outcome.
+  those it does. A fork taken records the outcome on the leg and wakes the run's navigator (its conductor, or the
+  colony's), which answers with navigate: go to a place, take a detour first, or finish the run, with a reason.
   find_trails(from="trail@waypoint", outcome=…) ranks where runs went next from a place.
 - `phase(title)`, `log(text)`, `print()`: notes on the run's thread; they never wait. `args`: the leg's JSON input.
 - A watcher's trail (sense_remind's `watch` trigger) prompts no ant and writes no note: it reads with

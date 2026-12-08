@@ -223,6 +223,8 @@ fn envelope() -> Envelope {
             limits: TrailLimits { steps: 100, wall_secs: 2 * 24 * 3600, ..TrailLimits::DEFAULT },
         })),
         rating_of: Some(run()),
+        navigates: Some(Box::new(trails::navigator_wake())),
+        navigate: Some(Box::new(trails::navigate())),
         trail_end: Some(Box::new(TrailEnd {
             run: run(),
             trail: Some("release".parse().unwrap()),
@@ -282,6 +284,8 @@ fn plain_envelope() -> Envelope {
         route_change: None,
         trail_start: None,
         rating_of: None,
+        navigates: None,
+        navigate: None,
         trail_end: None,
         review_outcomes: None,
         team: None,

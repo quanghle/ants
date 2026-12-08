@@ -134,6 +134,8 @@ impl Trails {
                 return Ok(());
             } else if self.take_changes(slot, &mut engine).await? {
                 continue;
+            } else if self.navigating(slot, &engine).await? {
+                return Ok(());
             } else {
                 self.compute(slot, &mut engine).await?
             };
@@ -305,6 +307,7 @@ impl Trails {
         {
             let mut book = slot.book();
             book.header.state = state;
+            book.header.navigation = None;
             book.header.ended_at = Some(Utc::now());
             fit_end(&mut book.header);
         }
@@ -535,7 +538,7 @@ impl Trails {
 
     /// Publish the steps stored and not sent yet, then store them sent. The agent() steps of a saved trail carry its
     /// tips, read once for them all.
-    async fn publish(&self, slot: &Slot) -> Result<()> {
+    pub(super) async fn publish(&self, slot: &Slot) -> Result<()> {
         let (header, unsent) = {
             let book = slot.book();
             (book.header.clone(), book.pending.iter().filter(|call| !call.sent).cloned().collect::<Vec<_>>())

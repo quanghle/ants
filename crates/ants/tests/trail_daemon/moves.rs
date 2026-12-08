@@ -12,7 +12,7 @@ use super::*;
 
 /// Save `script` as the trail `name` with `waypoints` in `dir`, each place with the outcomes listed, separated by commas, taking route
 /// changes as `route_changes` says.
-fn save(dir: &Path, name: &str, waypoints: &[(&str, &str)], route_changes: Option<&str>, script: &str) {
+pub(super) fn save(dir: &Path, name: &str, waypoints: &[(&str, &str)], route_changes: Option<&str>, script: &str) {
     let mut meta = json!({"name": name, "description": "a test", "phases": []});
     if !waypoints.is_empty() {
         let places = waypoints.iter().map(|(at, outcomes)| {
@@ -31,14 +31,14 @@ fn save(dir: &Path, name: &str, waypoints: &[(&str, &str)], route_changes: Optio
 }
 
 /// The notice the recipient of `step` sends asking its run for `change`.
-fn asking(step: &Envelope, change: RouteChange) -> Envelope {
+pub(super) fn asking(step: &Envelope, change: RouteChange) -> Envelope {
     let mut notice = step.step_notice(step.to.clone(), NoticeKind::RouteChange, "[ants] a route change");
     notice.route_change = Some(Box::new(change));
     notice
 }
 
 /// A change of `kind` to the saved trail `trail`, for `reason`.
-fn change(kind: ChangeKind, trail: &str, reason: &str) -> RouteChange {
+pub(super) fn change(kind: ChangeKind, trail: &str, reason: &str) -> RouteChange {
     RouteChange {
         kind,
         trail: Some(trail.parse().unwrap()),
@@ -243,7 +243,7 @@ async fn a_switch_and_return_comes_back_at_its_return_point_with_the_route_s_res
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-const ASKS: &str = r#"
+pub(super) const ASKS: &str = r#"
 a = await agent("a", ant="dev")
 b = await agent("b", ant="dev")
 [a, b]
@@ -255,15 +255,11 @@ async fn a_route_change_the_trail_or_route_does_not_take_is_refused_and_the_scri
     init(&server).await;
     let dir = scratch_dir("trail-moves-refused");
     save(&dir, "fixed", &[], Some("off"), ASKS);
-    save(&dir, "navigated", &[], Some("ask"), ASKS);
     save(&dir, "open", &[("start", "")], None, "async def start(args):\n    return await agent(\"a\", ant=\"dev\")\n");
     save(&dir, "lint", &[], None, "await agent(\"lint\", ant=\"ops\")\n");
     let mut lead = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
 
-    for (trail, why) in [
-        ("fixed", "takes no route changes: its meta's route_changes is off"),
-        ("navigated", "puts route changes to the run's navigator (its meta's route_changes is ask), which runs do not"),
-    ] {
+    for (trail, why) in [("fixed", "takes no route changes: its meta's route_changes is off")] {
         let run = lead.start_saved(trail, human_origin(), TrailLimits::default(), ThreadId::generate()).await;
         let step = lead.step().await;
         assert!(lead.trails.take(&asking(&step, change(ChangeKind::Detour, "lint", "style"))).await.unwrap());

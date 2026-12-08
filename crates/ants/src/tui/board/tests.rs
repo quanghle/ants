@@ -250,7 +250,7 @@ fn task_and_board_run_as_the_cli_reads_their_words_and_a_follow_is_refused() {
 
     assert_eq!(submitted(&mut m, "/colony"), Some(Action::Run(Job::Colony(None), "/colony".to_owned())));
     let set = "/colony set --trails optional";
-    let optional = ColonyCommand::Set { trails: Some(ants_proto::TrailRule::Optional), json: false };
+    let optional = ColonyCommand::Set { trails: Some(ants_proto::TrailRule::Optional), navigator: None, json: false };
     assert_eq!(submitted(&mut m, set), Some(Action::Run(Job::Colony(Some(optional)), set.to_owned())));
     assert_eq!(submitted(&mut m, "/colony set --trails sometimes"), None);
     assert!(m.ui.bar.status.as_ref().unwrap().text.contains("sometimes"), "{:?}", m.ui.bar.status);

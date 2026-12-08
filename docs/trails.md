@@ -112,12 +112,9 @@ name, in order, the first the trail's start. Each place is a dict literal of:
 | `freehand` | For a freehand place: instructions of 1–4000 characters, lines and tabs allowed. |
 
 A scripted place names a top-level `async def <name>(state)` of the script, which takes the leg's input and returns
-the leg's result. A freehand place names no def: the run's navigator, an ant, is to work it in its own turns,
-following its instructions. No navigator takes one yet, so a run or a goto entering a freehand place fails:
-
-```text
-triage@answer is a freehand place, which no script runs: its navigator works it in its own turns, and no navigator takes a freehand place yet (ants-f2aqy.5)
-```
+the leg's result. A freehand place names no def: the run's navigator, an ant, works it in its own turns, following its
+instructions, then leaves it with `navigate`, naming the outcome it ended with ([Navigation](#navigation)). A run
+starting at a freehand place, or a goto() or route change entering one, waits there on its navigator.
 
 A run of a trail with waypoints starts at its first, a [`goto()`](#routes-goto) enters it at any. The top level of
 such a trail holds only its meta, imports, definitions and constants, its steps in its waypoints: a top-level `await`,
@@ -372,10 +369,56 @@ awaited, naming the outcomes the place declares, and the script may catch it and
 RuntimeError: fork() takes an outcome its place declares: place triage@classify declares no outcome "chore"; its outcomes are bug, question
 ```
 
-The leg records the outcome of a fork taken (`outcome` in the run record's leg, [Storage](#storage)). No navigator
-takes a fork yet: a fork taken fails the run, saying where it forked,
-`the run forked at triage@classify with outcome bug, and no navigator takes a fork yet (ants-f2aqy.5)`. Of several
-forks waiting at once, the first called that the conductor takes ends the leg; gotos waiting beside them go first.
+The leg records the outcome of a fork taken (`outcome` in the run record's leg, [Storage](#storage)), the steps it
+still waits on are given up, and the run waits on its navigator ([Navigation](#navigation)), noted on the run thread
+(`The run forked at triage@classify with outcome bug: lead chooses where it goes next.`). Of several forks waiting at
+once, the first called that the conductor takes ends the leg; gotos waiting beside them go first, and a route change
+held for a step is refused (`the leg forked first`).
+
+## Navigation
+
+A run's navigator is the ant choosing where the run goes where its script does not say: after a fork(), at a freehand
+place, and for a route change its trail's `route_changes` puts to it (`"ask"`, [Moves](#moves-change_route)). It is
+the run's conductor, or the colony's navigator when the colony's settings name one (`ants colony set --navigator ANT`,
+[cli.md](cli.md#colony-settings)) that a live daemon serves; a navigator named but not served, or naming a human,
+leaves the runs to their conductors. The run records the turn it waits on (`navigation` in the run record,
+[Storage](#storage)): why (`fork`, `freehand` or `request`), the navigator, the leg and since when.
+
+The conductor's daemon wakes the navigator once, with a message on the run's thread naming the run (`navigates` in the
+envelope, [architecture.md](architecture.md#daemon-notices)); its id derives from the run and the time the navigator
+was asked, so a daemon restarted before or after sending it sends it once. The message holds:
+
+- the run's journey, at most 4 KiB however long its route: its start and input, its route with each move's outcome,
+  mover and reason (the latest legs kept), its latest three detours with their results, the state the next place
+  would take, and what is left of its limits;
+- the place it waits at: its description, what it takes, its outcomes, and a freehand place's instructions;
+- what `find_trails(from: place, outcome)` tells: the trail map's ranked edges leaving the place after the fork's
+  outcome, with their records and reasons, and the tips left at that fork ([Fork tips](#fork-tips));
+- how to answer, or for a route change, who asked which change.
+
+A run an untrusted thread started wakes its navigator narrowed as a webhook's thread is, `navigate` allowed. The
+navigator answers with the MCP tool `navigate` on the run's thread, always giving a `reason` (1 to 500 characters):
+
+| `action` | Effect |
+|---|---|
+| `go` | Enters a place: saved trail `trail` at waypoint `at` (a waypoint of the leg's own trail without `trail`), with `state` as its input, by default the fork's state or the freehand place's input. The move is recorded on the route and the map as a `fork` by the navigator, with its reason and the outcome of the place left. |
+| `detour` | Runs saved trail `trail` (from `at`, with `state`) as a child run, counted as a step; once it ends, the navigator is woken again with its result in the journey. |
+| `finish` | Ends the run with `state` as its result, or goes back where a switch and return left it. |
+| `take` / `refuse` | For a route change put to the navigator: takes it as asked, or refuses it, the script going on with the step's answer and the asking ant told why. |
+
+Leaving a freehand place, `outcome` names the outcome it ended with, one it declares, required when it declares any;
+after a fork, `outcome` may only repeat the fork's. A move goes through a goto()'s checks. The conductor refuses a
+navigate from any ant but the run's navigator, for a run waiting on none, stopped, or waiting on the navigator's
+detour, and an action the run does not wait on, as `run RUN waits on lead as its navigator, not on dev-a`. A navigator
+other than the conductor sends its answer in a `navigate` notice on the run's thread (`navigate` in the envelope); a
+refusal comes back to it there, naming the run again. A stopped run waiting on its navigator wakes it anew once
+resumed.
+
+### Fork tips
+
+At a fork, the navigator's `leave_tip` leaves a tip on the trail of the place the run waits at, under the tip key
+`fork:<place>` (`fork:triage@classify`), and `trail_tips` searches those tips by default; `find_trails(from: place)`
+and `ants trail map PLACE` show the three best, and so does the next wake at that fork ([Tips](#tips)).
 
 ## Moves: change_route
 
@@ -401,7 +444,7 @@ script and applies the change before the script goes on, under the `route_change
 |---|---|
 | `"auto"` | The default: the change applies. |
 | `"off"` | Every change is refused. |
-| `"ask"` | The change goes to the run's navigator, which no run has yet, so it is refused. |
+| `"ask"` | The change waits for the run's navigator, woken with it, to take or refuse ([Navigation](#navigation)). |
 
 A change goes through a goto()'s checks: a trail not saved or a waypoint it does not list, a trail and waypoint the run
 entered before, a detour's trail on the run's route, the run's limits and record, and an inline script for an untrusted
@@ -878,7 +921,7 @@ whole map ([auth.md](auth.md#wire-acls-and-verification-invariants)).
 | Store | Kept | Holds |
 |---|---|---|
 | KV `ants_trails` | never expires | Saved trails, keyed by name: name, description, phases, places (each waypoint's description, what it takes, its outcomes and a freehand place's instructions, or the outcomes of a trail without waypoints), script, who saved it (a human or an ant) and when, and the run an ant saved it from. |
-| KV `ants_trail_runs` | 37 days after the last write | Each conductor's runs, keyed under the conductor: `<ant>.<run>` the run's header (its route: each leg's trail or inline script, waypoint, the outcome its place ended with, args, first call id, start and steps; owner, origin, limits, state (a failed one's broken `limit`), spending, the grants its steps hold or whose runs told spending, thread, parent run, the step it spends from and its grant, times), `<ant>.<run>.session` the current leg's dumped session with the calls waiting and queued, `<ant>.<run>.call.<n>` one journal entry per answered call (`{call, function, args, answer}`, call ids numbered on across legs), `<ant>.runs` the conductor's unfinished runs, `<ant>.steps.<thread>` a marker per step's thread (`{run, call, to, run_thread, label?}`), and `<ant>.on.<thread>.<step thread>` the same marker under the thread of the step's run, put with it before the step goes out; a `trail()` step, whose thread is its child run's, keeps the latter alone. An ant answering a step keeps `<ant>.answering.<thread>`, the runs it started answering the step on that thread. |
+| KV `ants_trail_runs` | 37 days after the last write | Each conductor's runs, keyed under the conductor: `<ant>.<run>` the run's header (its route: each leg's trail or inline script, waypoint, the outcome its place ended with, args, first call id, start and steps; owner, origin, limits, state (a failed one's broken `limit`), spending, the grants its steps hold or whose runs told spending, thread, parent run, the step it spends from and its grant, the turn it waits on its navigator for (`navigation`: why, the navigator, the leg, since when, whether woken, a detour under way), times), `<ant>.<run>.session` the current leg's dumped session with the calls waiting and queued, `<ant>.<run>.call.<n>` one journal entry per answered call (`{call, function, args, answer}`, call ids numbered on across legs), `<ant>.runs` the conductor's unfinished runs, `<ant>.steps.<thread>` a marker per step's thread (`{run, call, to, run_thread, label?}`), and `<ant>.on.<thread>.<step thread>` the same marker under the thread of the step's run, put with it before the step goes out; a `trail()` step, whose thread is its child run's, keeps the latter alone. An ant answering a step keeps `<ant>.answering.<thread>`, the runs it started answering the step on that thread. |
 | KV `ants_trail_tips` | never expires | The [tips](#tips) left on saved trails and their votes, each under the trail and the ant that wrote it: `<trail>.<writer>.<id>` a tip (trail, id, writer, text, tip key, run, script's SHA-256, time written), `<trail>.<voter>.<writer>.<id>` a vote on it (voter, verdict, reason, the SHA-256 of the tip's text it judged, the SHA-256 of the script voted on, time), `<trail>._retired.<writer>.<id>` a human's retirement of it (the human, time), a key no ant writes. |
 | KV `ants_trail_ratings` | never expires | The [ratings](#rating-and-finding-trails) conductors gave saved trails, `<trail>.<conductor>.<run>` one per run and trail: trail, conductor, run, outcome, task, reason, the SHA-256 of the script rated, time. |
 | KV `ants_trail_map` | a conductor's records 91 days after their write; a human's never | [The map](#the-map): `<conductor>.<run>.<leg>` the move that entered each leg of a run (conductor, run, leg, place left, outcome, place entered, kind, mover, reason, time, untrusted, goal), `<conductor>.<run>.credit` the conductor's credit of the run (outcome, source `own` or `task`, task, reason, time), `_credit.<conductor>.<run>` a human's credit of it, `_mark.<edge id>` a human's pin or ban of an edge, `_retired.<place id>` a human's retirement of a place (place, human, reason, time), the id 16 hex digits of the place's SHA-256. |

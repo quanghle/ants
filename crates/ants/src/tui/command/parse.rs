@@ -168,8 +168,9 @@ pub const COMMANDS: &[Row] = &[
     ),
     row(
         "colony",
-        "[set --trails RULE]",
-        "show the colony's settings, or change them as ants colony set does, RULE required or optional",
+        "[set --trails RULE] | [set --navigator ANT]",
+        "show the colony's settings, or change them as ants colony set does, RULE required or optional, ANT an ant \
+         or none",
         Needs::Nothing,
     ),
     row(

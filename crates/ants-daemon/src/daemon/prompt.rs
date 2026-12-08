@@ -461,13 +461,18 @@ impl Inbox<'_> {
 
     /// Narrow the tool rules on the thread of `envelope` to those it carries while the returned guard is held, unless
     /// it joins a running prompt, whose rules hold. The turn of a run's rating invitation, which the inbox checked
-    /// ([`Envelope::rating_of`]), rates the run whatever the thread's rules.
+    /// ([`Envelope::rating_of`]), rates the run whatever the thread's rules, and the turn of a message waking a run's
+    /// navigator ([`Envelope::navigates`]) answers the run with navigate.
     fn narrow_turn(&self, envelope: &Envelope, joining: bool) -> Option<crate::permission::Narrowing> {
         let policy = self.pool.launch().policy();
         let narrowed = (!joining).then(|| policy.narrow(&envelope.thread_id, envelope.allow.as_deref()));
         if envelope.rating_of.is_some() {
             // The tool rule letting the invitation rate the run on a narrowed thread.
             policy.widen(&envelope.thread_id, &format!("other:{}", crate::mcp::RATE_TRAIL));
+        }
+        if envelope.navigates.is_some() {
+            // The tool rule letting the navigator answer the run on a narrowed thread: its conductor checks the answer.
+            policy.widen(&envelope.thread_id, &format!("other:{}", crate::mcp::NAVIGATE));
         }
         narrowed
     }

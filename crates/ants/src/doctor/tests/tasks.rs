@@ -230,7 +230,8 @@ fn the_trail_rule_holds_unless_the_colony_or_an_ant_here_says_optional() {
     assert_eq!(checks.len(), 1, "{checks:?}");
     assert_eq!((checks[0].check.as_str(), checks[0].status), ("trail rule", Status::Ok), "{}", checks[0]);
 
-    let optional = ColonySettings { trails: TrailRule::Optional, by: Some(p("alice")), updated_at: Some(now()) };
+    let optional =
+        ColonySettings { trails: TrailRule::Optional, navigator: None, by: Some(p("alice")), updated_at: Some(now()) };
     let switches = [(&dev_a, TrailRule::Required), (&dev_b, TrailRule::Optional)];
     let checks = trail_findings(Ok(optional), &switches, None);
     let colony = named(&checks, "trail rule")[0];

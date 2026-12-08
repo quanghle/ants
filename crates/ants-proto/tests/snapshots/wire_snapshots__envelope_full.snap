@@ -198,6 +198,25 @@ expression: value
     }
   },
   "rating_of": "019a7d2f-0000-7000-8000-000000000001",
+  "navigates": {
+    "run": "019a7d2f-0000-7000-8000-000000000001",
+    "kind": "fork",
+    "place": {
+      "trail": "triage",
+      "at": "classify"
+    }
+  },
+  "navigate": {
+    "run": "019a7d2f-0000-7000-8000-000000000001",
+    "action": "go",
+    "trail": "fix",
+    "at": "patch",
+    "state": {
+      "issue": 7
+    },
+    "outcome": "bug",
+    "reason": "a bug the map says fix patches best"
+  },
   "trail_end": {
     "run": "019a7d2f-0000-7000-8000-000000000001",
     "trail": "release",

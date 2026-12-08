@@ -21,6 +21,7 @@ mod calls;
 mod control;
 mod map;
 mod moves;
+mod navigation;
 mod ratings;
 mod runs;
 mod saved;
@@ -40,6 +41,7 @@ pub use moves::{
     MAX_PLACE_OUTCOMES, MAX_ROUTE_REASON, MoveKind, Mover, Place, PlaceSpec, ReturnPoint, RouteChange, RouteChanges,
     RunDetour, TrailPlace, is_outcome_name, move_reason,
 };
+pub use navigation::{MAX_JOURNEY_SUMMARY, Navigate, NavigateAction, Navigation, NavigationKind, NavigatorWake};
 pub use ratings::{
     Counts, FIND_TRAILS_LIMIT, Finder, Found, LATEST_RATINGS, MAX_FIND_TRAILS, MAX_RATING_TASK, MAX_RATING_WHY, Query,
     RATING_FULL_WEIGHT, RATING_MATCH_WORDS, RatingOutcome, RatingSummary, TrailRating, serves, stem,

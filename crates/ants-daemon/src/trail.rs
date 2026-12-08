@@ -19,6 +19,7 @@ mod limits;
 mod load;
 mod map;
 mod moves;
+mod navigation;
 mod nested;
 mod ratings;
 mod report;
@@ -185,6 +186,8 @@ struct Inner {
     tips: Tips,
     ratings: Ratings,
     map: Map,
+    /// The colony's settings, naming its navigator, if any ([`Trails::navigator`]); none when they cannot be reached.
+    settings: Option<crate::colony::settings::Reader>,
     humans: Registry,
     colony: Colony,
     outbox: Outbox,
@@ -318,6 +321,7 @@ impl Trails {
         let tips = Tips::new(&js, js_domain.as_ref()).await?;
         let ratings = Ratings::new(&js, js_domain.as_ref(), ant.clone()).await?;
         let map = Map::new(&js, js_domain.as_ref(), ant.clone()).await?;
+        let settings = crate::colony::settings::Reader::open(&js, js_domain.as_ref()).await.ok();
         let teams = crate::teams::open(&js, js_domain.as_ref()).await.ok();
         let (wake, woken) = mpsc::unbounded_channel();
         let inner = Inner {
@@ -329,6 +333,7 @@ impl Trails {
             tips,
             ratings,
             map,
+            settings,
             humans,
             colony,
             outbox,

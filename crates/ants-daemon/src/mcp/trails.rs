@@ -631,8 +631,8 @@ impl Tools {
                        `trail` at `at`, with `state` or else this step's answer as input, as a goto() would; \
                        `switch_and_return` switches, then comes back to waypoint `return_at` of the trail it left \
                        once that route ends, with its result as input. The trail's meta `route_changes` decides: \
-                       `off` refuses, `ask` needs a navigator (not yet), `auto` applies. A route that revisits a \
-                       trail is refused. Refusals come back on the step's thread. Answer the step as usual."
+                       `off` refuses, `ask` puts the change to the run's navigator, `auto` applies. A route that \
+                       revisits a trail is refused. Refusals come back on the step's thread. Answer the step as usual."
     )]
     async fn change_route(
         &self,

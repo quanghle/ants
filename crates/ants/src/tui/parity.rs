@@ -239,6 +239,10 @@ const MCP: &[(&str, Chat)] = &[
         "change_route",
         Shown("a run's route, with each move's kind, mover and reason: /trail show RUN and the side panel"),
     ),
+    (
+        "navigate",
+        Shown("a run's route, each fork with its navigator, outcome and reason: /trail show RUN and the side panel"),
+    ),
     ("leave_tip", Shown("a trail's tips, beside its runs: /trail tips NAME")),
     ("vote_tip", Shown("the votes of a trail's tips, beside its runs: /trail tips NAME")),
     ("trail_tips", Slash("trail")),

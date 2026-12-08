@@ -114,6 +114,7 @@ impl Trails {
             }
             book.header.route.push(leg);
             book.header.phase = None;
+            book.header.navigation = None;
             book.session = session;
             book.queued.clear();
             book.answers.clear();

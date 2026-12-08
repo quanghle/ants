@@ -179,8 +179,9 @@ async fn starts(
 }
 
 /// What `find_trails(from)` tells: the edges of the map leaving `from`, the start for none, after `outcome`, any
-/// without, ranked for a search on `thread`, at most `limit`, with the tips left at the fork.
-async fn edges(
+/// without, ranked for a search on `thread`, at most `limit`, with the tips left at the fork; also what waking a run's
+/// navigator at `from` tells ([`crate::trail`]).
+pub(crate) async fn edges(
     trails: &Trails,
     thread: &ThreadId,
     from: Option<&Place>,

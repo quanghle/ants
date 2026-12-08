@@ -64,6 +64,11 @@ pub struct ColonySettings {
     /// ant's own key says.
     #[serde(default)]
     pub trails: TrailRule,
+    /// The ant that navigates every trail run of the colony, choosing where a run goes at its forks, working its
+    /// freehand places and deciding the route changes its trail puts to a navigator, in place of each run's conductor;
+    /// none, the default, leaves each run to its conductor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigator: Option<UserId>,
     /// The human who last changed the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<UserId>,
@@ -90,6 +95,9 @@ mod tests {
         assert!(ColonySettings::read(br#"{"trails":"sometimes"}"#).is_err());
         let written = serde_json::to_value(ColonySettings { trails: TrailRule::Optional, ..Default::default() });
         assert_eq!(written.unwrap(), serde_json::json!({"trails": "optional"}));
+        let navigated = ColonySettings::read(br#"{"navigator":"lead"}"#).unwrap();
+        assert_eq!(navigated.navigator, Some("lead".parse().unwrap()));
+        assert_eq!(ColonySettings::read(b"{}").unwrap().navigator, None, "no navigator unless named");
     }
 
     #[test]

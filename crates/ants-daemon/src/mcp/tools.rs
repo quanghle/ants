@@ -50,6 +50,7 @@ impl Tools {
         }
         if hub.trails.get().is_some() {
             tool_router.merge(Self::trails_router());
+            tool_router.merge(Self::navigation_router());
             tool_router.merge(Self::tips_router());
             tool_router.merge(Self::saving_router());
             tool_router.merge(Self::ratings_router());
@@ -105,6 +106,7 @@ pub fn own_names() -> &'static HashSet<String> {
             + Tools::managers_router()
             + Tools::assist_router()
             + Tools::trails_router()
+            + Tools::navigation_router()
             + Tools::tips_router()
             + Tools::saving_router()
             + Tools::ratings_router()

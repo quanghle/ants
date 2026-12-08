@@ -21,6 +21,9 @@ impl Trails {
         if self.escalator_takes(message) {
             return Ok(false);
         }
+        if message.notice == Some(ants_proto::NoticeKind::Navigate) {
+            return self.take_navigate(message).await;
+        }
         let step = locked(&self.inner.threads).get(&message.thread_id).cloned();
         let answerer = self.answerer(message);
         let run = match step {
@@ -100,6 +103,9 @@ impl Trails {
         broke: Option<RunLimit>,
     ) -> Result<()> {
         let run = &header.run;
+        if self.navigator_detour_ended(slot, pending, &answer).await? {
+            return Ok(());
+        }
         let answered = answer.clone();
         let entry = JournalEntry { call: pending.call, function: pending.function, args: pending.args.clone(), answer };
         // A detour's end hands the script the step's answer it held, whatever the detour's own, and breaks no limit.

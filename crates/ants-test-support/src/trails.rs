@@ -39,6 +39,7 @@ pub fn trail_run(conductor: &UserId, trail: Option<&str>, state: RunState, at: D
         grants: Vec::new(),
         returns: Vec::new(),
         detours: Vec::new(),
+        navigation: None,
         origin: Origin { by: Starter::Human { user: crate::human() }, channel: None },
         work_branch: None,
         limits: TrailLimits::default(),

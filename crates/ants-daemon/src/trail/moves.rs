@@ -4,7 +4,8 @@
 //! A change arrives in its ant's [`ants_proto::NoticeKind::RouteChange`] notice on the step's thread and is held in the
 //! run's session ([`HeldChange`]) until the step is answered; the answer is then held with it, from the script, until
 //! the run's next pass applies the change under the meta's `route_changes` of the leg's trail: `auto` applies it, `off`
-//! refuses it, and `ask`, which needs the run's navigator, refuses it too for now. A detour is a child run of the trail
+//! refuses it, and `ask` puts it to the run's navigator, which takes or refuses it ([`super::navigation`]), one change
+//! at a time, the others waiting their turn. A detour is a child run of the trail
 //! answering the step's call in its place: once it ends, its result is kept on the run's header ([`RunDetour`]) and the
 //! script takes the step's answer unchanged. A switch ends the leg as a goto() does, entering the trail with the change's
 //! state, else the step's answer; a switch and return also leaves a return point ([`ReturnPoint`]), which the run goes
@@ -210,29 +211,51 @@ impl Trails {
                 self.refuse_held(slot, engine, &held, &answer, &why).await?;
                 continue;
             }
-            let state = match (&held.change.state, &answer.answer) {
-                (Some(state), _) => state.clone(),
-                (None, CallAnswer::Ok(value)) => value.clone(),
-                (None, CallAnswer::Error(_)) => Value::Null,
-            };
-            let refused = match held.change.kind {
-                ChangeKind::Detour => self.start_detour(slot, &header, &held, state).await.err(),
-                ChangeKind::Switch | ChangeKind::SwitchAndReturn => {
-                    match self.switch(slot, engine, &header, &held, state).await? {
-                        Ok(()) => return Ok(true),
-                        Err(why) => Some(why),
-                    }
-                }
-            };
-            if let Some(why) = refused {
-                self.refuse_held(slot, engine, &held, &answer, &why).await?;
+            if route_changes == RouteChanges::Ask {
+                self.ask_navigator(slot, engine, &held).await?;
+                continue;
+            }
+            if self.apply_held(slot, engine, &header, &held, &answer).await? == Ok(true) {
+                return Ok(true);
             }
         }
         Ok(false)
     }
 
+    /// Apply `held`, a change the run of `slot`, `engine`, holds with `answer`, its step's answer: a detour started, or
+    /// a switch ending the leg. Whether the leg ended; or why the change is refused, refused already, the script taking
+    /// the step's answer.
+    pub(super) async fn apply_held(
+        &self,
+        slot: &Slot,
+        engine: &mut Run,
+        header: &TrailRun,
+        held: &HeldChange,
+        answer: &JournalEntry,
+    ) -> Result<Result<bool, String>> {
+        let state = match (&held.change.state, &answer.answer) {
+            (Some(state), _) => state.clone(),
+            (None, CallAnswer::Ok(value)) => value.clone(),
+            (None, CallAnswer::Error(_)) => Value::Null,
+        };
+        let refused = match held.change.kind {
+            ChangeKind::Detour => match self.start_detour(slot, header, held, state).await {
+                Ok(()) => return Ok(Ok(false)),
+                Err(why) => why,
+            },
+            ChangeKind::Switch | ChangeKind::SwitchAndReturn => {
+                match self.switch(slot, engine, header, held, state).await? {
+                    Ok(()) => return Ok(Ok(true)),
+                    Err(why) => why,
+                }
+            }
+        };
+        self.refuse_held(slot, engine, held, answer, &refused).await?;
+        Ok(Err(refused))
+    }
+
     /// Refuse `held` for `why`: the script takes the step's `answer`, stored first.
-    async fn refuse_held(
+    pub(super) async fn refuse_held(
         &self,
         slot: &Slot,
         engine: &mut Run,
@@ -402,16 +425,13 @@ fn refused_by_trail(header: &TrailRun, change: &RouteChange) -> Result<(), Strin
     Ok(())
 }
 
-/// Why a trail whose meta takes route changes as `route_changes` refuses one asked of the run of `header`.
+/// Why a trail whose meta takes route changes as `route_changes` refuses one asked of the run of `header`: only
+/// `off` does, `ask` putting it to the run's navigator.
 fn refused_under(route_changes: RouteChanges, header: &TrailRun) -> Option<String> {
     let at = header.leg().map_or_else(|| "the run".to_owned(), place);
     match route_changes {
-        RouteChanges::Auto => None,
+        RouteChanges::Auto | RouteChanges::Ask => None,
         RouteChanges::Off => Some(format!("{at} takes no route changes: its meta's route_changes is off")),
-        RouteChanges::Ask => Some(format!(
-            "{at} puts route changes to the run's navigator (its meta's route_changes is ask), which runs do not have \
-             yet"
-        )),
     }
 }
 
@@ -526,8 +546,7 @@ mod tests {
         assert_eq!(refused_under(RouteChanges::Auto, &header), None);
         let off = refused_under(RouteChanges::Off, &header).unwrap();
         assert!(off.contains("takes no route changes"), "{off}");
-        let ask = refused_under(RouteChanges::Ask, &header).unwrap();
-        assert!(ask.contains("navigator"), "{ask}");
+        assert_eq!(refused_under(RouteChanges::Ask, &header), None, "put to the run's navigator");
         header.route[0].at = Some("report".to_owned());
         let again = entered_before(&header, Some(&"triage".parse().unwrap()), "report").unwrap_err();
         assert!(again.contains("entered trail triage at waypoint report before"), "{again}");

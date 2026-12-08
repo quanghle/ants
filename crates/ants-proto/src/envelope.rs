@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Answer, ApprovalDecision, ApprovalRequest, Attachment, DEFAULT_TURN_BUDGET, Error, Escalation, Humans, Questions,
-    Role, RouteChange, RunId, Sealed, ThreadId, TrailEnd, TrailSpent, TrailStart, TrailStep, UserId, subject,
+    Answer, ApprovalDecision, ApprovalRequest, Attachment, DEFAULT_TURN_BUDGET, Error, Escalation, Humans, Navigate,
+    NavigatorWake, Questions, Role, RouteChange, RunId, Sealed, ThreadId, TrailEnd, TrailSpent, TrailStart, TrailStep,
+    UserId, subject,
 };
 #[cfg(doc)]
 use crate::{
@@ -205,6 +206,18 @@ pub struct Envelope {
     /// sets it. Never copied by [`Envelope::reply`] or [`Envelope::follow_up`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rating_of: Option<RunId>,
+    /// The trail run whose navigator the message wakes, on the run's conductor's message to the navigator on the run's
+    /// thread, and where the run waits ([`NavigatorWake`]): the navigator's `navigate` answers that run. The
+    /// conductor's daemon, finding a message to itself is that wake, lets `navigate` through the thread's narrowed tool
+    /// rules ([`Envelope::allow`]) for its turn. Only the conductor's daemon sets it. Never copied by
+    /// [`Envelope::reply`] or [`Envelope::follow_up`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigates: Option<Box<NavigatorWake>>,
+    /// On its sender's [`NoticeKind::Navigate`] notice on a trail run's thread, to the run's conductor, the sender's
+    /// answer to the run waiting on it as its navigator ([`Navigate`]). The conductor takes it from the run's navigator
+    /// alone. Never copied by [`Envelope::reply`] or [`Envelope::follow_up`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigate: Option<Box<Navigate>>,
     /// The trail run whose end the message tells its owner of, on the conductor's message on the run's thread: a
     /// human's notifier pushes it as a run's end rather than as a reply. Only the conductor's daemon sets it, with
     /// [`Envelope::ending`]; a reader takes it as the sender's claim only. Never copied by [`Envelope::reply`] or
@@ -312,6 +325,8 @@ impl Envelope {
             route_change: None,
             trail_start: None,
             rating_of: None,
+            navigates: None,
+            navigate: None,
             trail_end: None,
             review_outcomes: None,
             team: None,
@@ -544,6 +559,8 @@ impl Envelope {
             route_change: None,
             trail_start: None,
             rating_of: None,
+            navigates: None,
+            navigate: None,
             trail_end: None,
             review_outcomes: None,
             team: None,

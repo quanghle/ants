@@ -58,6 +58,15 @@ expression: value
         "result": "done: clean"
       }
     ],
+    "navigation": {
+      "kind": "fork",
+      "navigator": "lead",
+      "leg": 1,
+      "call": 4,
+      "since": "2025-01-01T12:03:00Z",
+      "woken": true,
+      "detour": "019a7d2e-0000-7000-8000-000000000007"
+    },
     "owner": "alice",
     "thread": "019a7d2c-0000-7000-8000-000000000001",
     "origin": {
@@ -141,6 +150,15 @@ expression: value
         "result": "done: clean"
       }
     ],
+    "navigation": {
+      "kind": "fork",
+      "navigator": "lead",
+      "leg": 1,
+      "call": 4,
+      "since": "2025-01-01T12:03:00Z",
+      "woken": true,
+      "detour": "019a7d2e-0000-7000-8000-000000000007"
+    },
     "owner": "alice",
     "thread": "019a7d2c-0000-7000-8000-000000000001",
     "origin": {
@@ -224,6 +242,15 @@ expression: value
         "result": "done: clean"
       }
     ],
+    "navigation": {
+      "kind": "fork",
+      "navigator": "lead",
+      "leg": 1,
+      "call": 4,
+      "since": "2025-01-01T12:03:00Z",
+      "woken": true,
+      "detour": "019a7d2e-0000-7000-8000-000000000007"
+    },
     "owner": "alice",
     "thread": "019a7d2c-0000-7000-8000-000000000001",
     "origin": {
@@ -308,6 +335,15 @@ expression: value
         "result": "done: clean"
       }
     ],
+    "navigation": {
+      "kind": "fork",
+      "navigator": "lead",
+      "leg": 1,
+      "call": 4,
+      "since": "2025-01-01T12:03:00Z",
+      "woken": true,
+      "detour": "019a7d2e-0000-7000-8000-000000000007"
+    },
     "owner": "alice",
     "thread": "019a7d2c-0000-7000-8000-000000000001",
     "origin": {

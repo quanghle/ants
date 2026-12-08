@@ -44,9 +44,12 @@ impl Trails {
             journal.extend(store.entry(&run, call).await?);
         }
         let engine = Run::restore(session, journal);
+        // The detour its navigator took answers no call of the script's.
+        let navigator_detour = header.navigation.as_ref().and_then(|navigation| navigation.detour.clone());
         let outstanding = |pending: &PendingCall| {
+            let detour = navigator_detour.is_some() && pending.child() == navigator_detour;
             (!resumed || pending.function == TrailFunction::Trail)
-                && engine.outstanding().iter().any(|c| c.call == pending.call)
+                && (detour || engine.outstanding().iter().any(|c| c.call == pending.call))
         };
         let (pending, dropped): (Vec<_>, Vec<_>) = stored.pending.into_iter().partition(outstanding);
         let mut anew = stored.anew;

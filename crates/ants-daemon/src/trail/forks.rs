@@ -1,9 +1,9 @@
 //! A run's forks: a fork() call ends the run's leg at an outcome its place declares, for the run's navigator to choose
 //! where the run goes next. The conductor refuses a fork naming an outcome the place does not declare, raising in the
-//! script with the outcomes it declares, where it can take another exit. The leg records the outcome of a fork taken.
-//! No navigator takes a fork yet (ants-f2aqy.5): a run taking one fails, saying where and how it forked.
+//! script with the outcomes it declares, where it can take another exit. The leg records the outcome of a fork taken,
+//! and the run waits on its navigator ([`super::navigation`]).
 
-use ants_proto::{ForkArgs, TrailFunction, TrailLeg, TrailRun, leg_entry};
+use ants_proto::{ForkArgs, TrailFunction, TrailRun, leg_entry};
 use ants_trail::{Call, Run};
 use anyhow::Result;
 
@@ -11,8 +11,8 @@ use super::{Slot, Trails};
 
 impl Trails {
     /// Take the fork() calls the run of `slot`, `engine`, waits on, in call order: each refused is answered with why,
-    /// raising in the script, until one ends the leg at its outcome, which fails the run. Whether there was one, for
-    /// the run to compute again.
+    /// raising in the script, until one ends the leg at its outcome, the run then waiting on its navigator. Whether
+    /// there was one, for the run to go on.
     pub(super) async fn take_forks(&self, slot: &Slot, engine: &mut Run) -> Result<bool> {
         let mut forks: Vec<Call> =
             engine.outstanding().iter().filter(|call| call.function == TrailFunction::Fork).cloned().collect();
@@ -21,15 +21,7 @@ impl Trails {
         for call in &forks {
             match outcome(&header, engine, call) {
                 Ok(outcome) => {
-                    let place = header.leg().map_or_else(String::new, TrailLeg::entry);
-                    tracing::info!(run = %header.run, call = call.call, %place, outcome, "a trail run forks");
-                    if let Some(leg) = slot.book().header.route.last_mut() {
-                        leg.outcome = Some(outcome.clone());
-                    }
-                    engine.fail(format!(
-                        "the run forked at {place} with outcome {outcome}, and no navigator takes a fork yet \
-                         (ants-f2aqy.5)"
-                    ));
+                    self.fork_taken(slot, engine, call, outcome).await?;
                     return Ok(true);
                 }
                 Err(why) => {

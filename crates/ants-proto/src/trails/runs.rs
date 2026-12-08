@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{HeldChange, LegVia, ReturnPoint, RunDetour, SpendsFrom, StepGrant};
+use super::{HeldChange, LegVia, Navigation, ReturnPoint, RunDetour, SpendsFrom, StepGrant};
 use crate::provider::Origin;
 #[cfg(doc)]
 use crate::{
@@ -117,9 +117,13 @@ pub struct TrailRun {
     /// return left ([`ReturnPoint`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returns: Vec<ReturnPoint>,
-    /// The detours taken while its steps were answered, in order ([`RunDetour`]).
+    /// The detours taken while its steps were answered, or by its navigator, in order ([`RunDetour`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detours: Vec<RunDetour>,
+    /// The turn the run waits on its navigator for, at a fork, a freehand place or a route change under `ask`
+    /// ([`Navigation`]); none while it waits on no navigator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation: Option<Navigation>,
     /// The human the run answers to, the owner of the thread that started it: its steps' threads carry it on. None when
     /// that thread had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]

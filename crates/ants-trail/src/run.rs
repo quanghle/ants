@@ -187,10 +187,11 @@ impl Run {
     /// A run of `script` entering it at the waypoint `entry`, else at its start, with `args` as its input, reading
     /// the current time and a fresh seed.
     pub fn new(script: &str, entry: Option<&str>, args: Value, limits: Limits) -> Result<Self, RunError> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        let clock = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
-        let seed = u64::from(now.subsec_nanos()) ^ (u64::from(std::process::id()) << 32) ^ now.as_secs();
-        Self::with_clock(script, entry, args, limits, clock, seed)
+        let run = Self::at_place(script, entry, args, limits)?;
+        if let Some(at) = run.freehand() {
+            return Err(RunError::Freehand(trail::freehand(&run.state.meta.name, at)));
+        }
+        Ok(run)
     }
 
     /// A run of `script` as [`Run::new`] makes one, whose clock reads `clock` (Unix seconds) and whose `random` is
@@ -203,13 +204,43 @@ impl Run {
         clock: i64,
         seed: u64,
     ) -> Result<Self, RunError> {
+        let run = Self::entering(script, entry, args, limits, clock, seed)?;
+        if let Some(at) = run.freehand() {
+            return Err(RunError::Freehand(trail::freehand(&run.state.meta.name, at)));
+        }
+        Ok(run)
+    }
+
+    /// A run of `script` entering it at `entry`, else at its start, as [`Run::new`] makes one, but for a freehand place
+    /// too: such a run never starts, its script running nothing there ([`Run::freehand`]), and its host works the place
+    /// otherwise, ending the run as it goes on to another place.
+    pub fn at_place(script: &str, entry: Option<&str>, args: Value, limits: Limits) -> Result<Self, RunError> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let clock = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+        let seed = u64::from(now.subsec_nanos()) ^ (u64::from(std::process::id()) << 32) ^ now.as_secs();
+        Self::entering(script, entry, args, limits, clock, seed)
+    }
+
+    /// The freehand place the run enters its trail at, which no script runs: [`Run::start`] and [`Run::resume`] refuse
+    /// it. None for a place a script runs.
+    #[must_use]
+    pub fn freehand(&self) -> Option<&str> {
+        let at = self.state.entry.as_deref()?;
+        self.state.meta.place(Some(at)).is_some_and(|place| place.freehand.is_some()).then_some(at)
+    }
+
+    fn entering(
+        script: &str,
+        entry: Option<&str>,
+        args: Value,
+        limits: Limits,
+        clock: i64,
+        seed: u64,
+    ) -> Result<Self, RunError> {
         limits.check().map_err(RunError::Limits)?;
         check_depth(&args).map_err(RunError::Args)?;
         let meta = trail::check(script)?;
         let entry = meta.entry(entry).map_err(RunError::Entry)?.map(str::to_owned);
-        if let Some(at) = entry.as_deref().filter(|&at| meta.place(Some(at)).is_some_and(|p| p.freehand.is_some())) {
-            return Err(RunError::Freehand(trail::freehand(&meta.name, at)));
-        }
         let state = Session {
             script: script.to_owned(),
             entry,
@@ -327,6 +358,9 @@ impl Run {
     pub async fn start(&mut self, worker: &Worker) -> Result<Progress, RunError> {
         if self.started() {
             return Err(RunError::Started);
+        }
+        if let Some(at) = self.freehand() {
+            return Err(RunError::Freehand(trail::freehand(&self.state.meta.name, at)));
         }
         let state = &self.state;
         let request = Request::Start {
@@ -650,6 +684,23 @@ mod tests {
         run.start(&fake("run-oom", "exit 65")).await.unwrap();
         let error = format!("the trail ran out of memory ({} bytes)", Limits::DEFAULT_MEMORY_BYTES);
         assert_eq!(*run.status(), Status::Failed { error, limit: Some(RunLimit::Memory) });
+    }
+
+    #[tokio::test]
+    async fn a_run_at_a_freehand_place_is_made_but_never_starts() {
+        let script = r#"meta = {"name": "fix", "description": "", "phases": [], "waypoints": {"report": {"description": "Reports", "freehand": "Say what was done."}, "patch": {"description": "Patches"}}}
+async def patch(state):
+    pass
+"#;
+        let refused = Run::new(script, None, json!(null), Limits::default()).unwrap_err();
+        assert!(matches!(&refused, RunError::Freehand(why) if why.contains("fix@report is a freehand place")));
+        let mut run = Run::at_place(script, None, json!({"bug": 7}), Limits::default()).unwrap();
+        assert_eq!((run.freehand(), run.state().entry()), (Some("report"), Some("report")));
+        let refused = run.resume(&fake("run-freehand", "exit 1")).await;
+        assert!(matches!(refused, Err(RunError::Freehand(_))), "{refused:?}");
+        assert!(!run.started() && run.outstanding().is_empty());
+        let patch = Run::at_place(script, Some("patch"), json!(null), Limits::default()).unwrap();
+        assert_eq!(patch.freehand(), None);
     }
 
     #[tokio::test]

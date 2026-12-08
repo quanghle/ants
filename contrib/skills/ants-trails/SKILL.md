@@ -85,7 +85,7 @@ places by name, in the order a reader should take them, the first the trail's st
 
 A scripted place names a top-level `async def <name>(state)`, which takes the leg's input and returns the leg's
 result. A freehand place names no def: the run's navigator, an ant, works it in its own turns, following its
-instructions. No navigator takes one yet, so a run or goto entering a freehand place fails, naming it. A run starts a
+instructions, then leaves it with `navigate`, naming the outcome it ended with ([Navigating](#navigating)). A run starts a
 trail with waypoints at its first, and a `goto()` enters it at any. Its top level then holds only the meta, imports,
 definitions and constants, its steps in its waypoints: a top-level `await`, `if`, loop or expression is refused, as
 is an `await` in a def's decorators, defaults or annotations or in a class's decorators, bases, keywords or body. A
@@ -162,8 +162,8 @@ Nothing else of the host is reachable: these names are defined before the script
 - `await fork(outcome, state=None)`: ends the run's leg here at a fork, with `outcome`, one its place declares, for
   the run's navigator to choose the place the run goes on at, with `state` as its `args`. Where the script knows the
   next place, `goto()` it instead. It never returns: a fork naming an outcome its place does not declare raises
-  `RuntimeError` naming those it declares, and the leg records the outcome of a fork taken. No navigator takes a fork
-  yet: a fork taken fails the run, naming its place and outcome.
+  `RuntimeError` naming those it declares, and the leg records the outcome of a fork taken; the run then waits on its
+  navigator ([Navigating](#navigating)).
 - `phase(title)`: starts a phase, named as in meta's `phases`, shown as a note on the run's thread; the run's record
   keeps it as one line, control characters left out.
 - `log(text)`: a note on the run's thread; `print()` writes notes too. Neither waits.
@@ -310,9 +310,30 @@ thread while the turn runs, with a required `reason` (at most 500 characters):
 
 Then answer the step as usual: the conductor holds the request until the answer comes and applies it before the
 script goes on. A later `change_route` on the same step replaces the earlier one. A trail whose meta has
-`"route_changes": "off"` refuses every change (`"ask"` waits for a navigator, which runs do not have yet; `"auto"`, the
-default, applies them), and a change a goto() could not make, such as a trail and waypoint the run entered before, is
+`"route_changes": "off"` refuses every change (`"ask"` puts each to the run's navigator, which takes or refuses it;
+`"auto"`, the default, applies them), and a change a goto() could not make, such as a trail and waypoint the run entered before, is
 refused too: the refusal comes back as a note on the step's thread, and the script takes the step's answer.
+
+## Navigating
+
+A run's navigator chooses where the run goes where its script does not say: after a `fork()`, at a freehand place, and
+for a route change asked under `"route_changes": "ask"`. It is the run's conductor, or the colony's navigator when a
+human named one (`ants colony set --navigator ANT`). The conductor's daemon wakes it once with a message on the run's
+thread: the run's journey (at most 4 KiB), the place with its description, outcomes and, if freehand, instructions,
+the map's ranked edges from there with their reasons, the tips left at that fork, and how to answer. Answer with the
+`navigate` tool on that thread, always with a `reason` (at most 500 characters), which the route and the map keep:
+
+- `action: "go"`: enter saved trail `trail` (the leg's own without it) at waypoint `at`, with `state` as its input (by
+  default the fork's state or the freehand place's input). A run enters each place once.
+- `action: "detour"`: run saved trail `trail` first as a child run; the navigator is woken again with its result.
+- `action: "finish"`: end the run, `state` its result.
+- `action: "take"` or `"refuse"`: decide a route change put to the navigator; refused, the script takes the step's
+  answer and the asking ant is told why.
+
+At a freehand place, do the work its instructions ask in the turn, then answer naming the `outcome` it ended with, one
+it declares. Before choosing, `find_trails(from="trail@waypoint", outcome=…)` ranks where runs went from the place and
+`trail_tips` lists the tips left at the fork; after choosing, `leave_tip` there leaves what the choice taught, under
+the fork's tip key `fork:<place>`, for later navigators. A refused `navigate` says why; answer again.
 
 ## Tips
 

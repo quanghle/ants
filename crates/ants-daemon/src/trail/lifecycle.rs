@@ -7,7 +7,7 @@ use ants_proto::{
     ThreadId, TrailFunction, TrailLeg, TrailLimits, TrailName, TrailRun, TrailSource, TrailStart, Unresumable, UserId,
     WaitingStep, step_phase,
 };
-use ants_trail::{Run, RunError};
+use ants_trail::Run;
 use anyhow::Result;
 use chrono::Utc;
 use serde_json::Value;
@@ -89,6 +89,7 @@ impl Trails {
             grants: Vec::new(),
             returns: Vec::new(),
             detours: Vec::new(),
+            navigation: None,
             origin,
             work_branch,
             limits,
@@ -319,6 +320,11 @@ impl Trails {
         header.state = RunState::Running;
         header.ended_at = None;
         header.updated_at = Utc::now();
+        // Its navigator is woken anew, the wake before the stop given up with its steps.
+        if let Some(navigation) = header.navigation.as_mut() {
+            navigation.since = header.updated_at;
+            navigation.woken = false;
+        }
         let slot = self.load(header, true).await.map_err(stored)?;
         if let Some(held) = held {
             for call in &held.book().pending {
@@ -358,7 +364,8 @@ pub(super) struct Leg {
 }
 
 impl Leg {
-    /// The leg, checked to fit, as the run's route records it, its run, and its session as JSON.
+    /// The leg, checked to fit, as the run's route records it, its run, and its session as JSON. A leg at a freehand
+    /// place has a run that never starts.
     pub(super) fn prepare(self, limits: &TrailLimits) -> Result<(TrailLeg, Run, String), String> {
         let Self { trail, local, script, at, args, first_call } = self;
         if script.len() > MAX_TRAIL_SCRIPT {
@@ -368,11 +375,9 @@ impl Leg {
         if size > MAX_TRAIL_ARGS {
             return Err(format!("the arguments have {size} bytes of JSON; a run takes at most {MAX_TRAIL_ARGS}"));
         }
-        let engine = Run::new(&script, at.as_deref(), args.clone(), engine_limits(limits))
-            .map_err(|e| match e {
-                RunError::Freehand(why) => format!("{why}, and no navigator takes a freehand place yet (ants-f2aqy.5)"),
-                e => e.to_string(),
-            })?
+        // A freehand place's run never starts: the run's navigator works the place ([`super::navigation`]).
+        let engine = Run::at_place(&script, at.as_deref(), args.clone(), engine_limits(limits))
+            .map_err(|e| e.to_string())?
             .numbered_from(first_call);
         let session = serde_json::to_string(engine.state()).map_err(|e| e.to_string())?;
         let at = engine.state().entry().map(str::to_owned);

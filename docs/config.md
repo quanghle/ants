@@ -1116,3 +1116,5 @@ catch_up = true                               # optional: send latest missed fir
 ## Trails
 
 `[trails]` applies to every ant in the file ([trails.md](trails.md)): `workers` (default 4, 1 to 16; others fail config loading) caps the trail workers computing at once across the daemon process's runs ([architecture.md](architecture.md#trails)), the first ant to start setting it for the process. Each worker is an `ants subprocess` process alive only while a run's script computes, so the cap bounds the memory and CPU trails take beside the harnesses. Changing it takes a restart of the daemon.
+
+The navigator of trail runs, the ant choosing where a run goes after a fork(), at a freehand place and for a route change its trail puts to it, is no key of the config file: each run's conductor navigates it, unless the [colony's settings](cli.md#colony-settings) name a colony navigator (`ants colony set --navigator ANT`, `--navigator none` to clear it), which a live daemon must serve to take over ([trails.md](trails.md#navigation)). A conductor reads the setting each time one of its runs starts waiting on a navigator, so a change applies from the next wait.

@@ -62,6 +62,8 @@ mod map;
 mod mcp;
 #[path = "trail_daemon/moves.rs"]
 mod moves;
+#[path = "trail_daemon/navigation.rs"]
+mod navigation;
 #[path = "trail_daemon/nested.rs"]
 mod nested;
 #[path = "trail_daemon/ratings.rs"]
@@ -159,7 +161,7 @@ async fn save_for_colony(server: &NatsServer, name: &str, script: &str) {
         name: name.parse().unwrap(),
         description: "a test".to_owned(),
         phases: Vec::new(),
-        places: Vec::new(),
+        places: ants_trail::check(script).map_or_default(|meta| meta.places),
         script: script.to_owned(),
         saved_by: ants_proto::Saver::Human { user: ants_test_support::human() },
         saved_from: None,

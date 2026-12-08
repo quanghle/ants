@@ -20,10 +20,26 @@ pub(crate) enum ColonyCommand {
         /// `trails` key says; `required`, the default, leaves the rule to each ant's key and each task's flag.
         #[arg(long, value_name = "RULE", value_parser = trail_rule())]
         trails: Option<TrailRule>,
+        /// The ant that navigates every trail run, choosing where a run goes at its forks, working its freehand places
+        /// and deciding the route changes its trail puts to a navigator, in place of each run's conductor; `none`, the
+        /// default, leaves each run to its conductor.
+        #[arg(long, value_name = "ANT", value_parser = navigator_setting)]
+        navigator: Option<NavigatorSetting>,
         /// Print the settings as one JSON object, `{"settings": {…}}`, as `ants colony --json` does first.
         #[arg(long)]
         json: bool,
     },
+}
+
+/// What `--navigator` sets: an ant, or none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NavigatorSetting(pub(crate) Option<UserId>);
+
+fn navigator_setting(value: &str) -> Result<NavigatorSetting, String> {
+    match value.trim() {
+        "none" => Ok(NavigatorSetting(None)),
+        ant => ant.parse().map(|ant| NavigatorSetting(Some(ant))).map_err(|e| format!("{e}: name an ant, or none")),
+    }
 }
 
 fn trail_rule() -> impl TypedValueParser<Value = TrailRule> {
@@ -58,12 +74,12 @@ pub(crate) async fn settings_lines(
 ) -> Result<Vec<String>> {
     let (shown, json) = match command {
         None => (settings::read(js, domain).await?, false),
-        Some(ColonyCommand::Set { trails, json }) => {
+        Some(ColonyCommand::Set { trails, navigator, json }) => {
             me.must_be_human("changing the colony's settings")?;
-            if trails.is_none() {
-                bail!("nothing to change: give --trails");
+            if trails.is_none() && navigator.is_none() {
+                bail!("nothing to change: give --trails or --navigator");
             }
-            (settings::set(js, domain, &me.id, trails).await?, json)
+            (settings::set(js, domain, &me.id, trails, navigator.map(|setting| setting.0)).await?, json)
         }
     };
     Ok(vec![if json { settings::json(&shown)? } else { settings::line(&shown, Utc::now()) }])
@@ -88,19 +104,25 @@ mod tests {
             "{shown:?}"
         );
 
-        let set = ColonyCommand::Set { trails: Some(TrailRule::Optional), json: true };
+        let set = ColonyCommand::Set { trails: Some(TrailRule::Optional), navigator: None, json: true };
         let stored = settings_lines(&h_js, None, &human, Some(set)).await.unwrap();
         let json: serde_json::Value = serde_json::from_str(&stored[0]).unwrap();
         assert_eq!(json["settings"]["trails"], "optional", "{json}");
-        let nothing = ColonyCommand::Set { trails: None, json: false };
+        let nothing = ColonyCommand::Set { trails: None, navigator: None, json: false };
         let refused = settings_lines(&h_js, None, &human, Some(nothing)).await.unwrap_err();
-        assert!(refused.to_string().contains("give --trails"), "{refused}");
+        assert!(refused.to_string().contains("give --trails or --navigator"), "{refused}");
+        let lead = NavigatorSetting(Some("lead".parse().unwrap()));
+        let set = ColonyCommand::Set { trails: None, navigator: Some(lead), json: false };
+        let stored = settings_lines(&h_js, None, &human, Some(set)).await.unwrap();
+        assert!(stored[0].contains("trail rule; runs navigated by lead (set by human"), "{stored:?}");
+        assert_eq!(navigator_setting("none"), Ok(NavigatorSetting(None)));
+        assert!(navigator_setting("not an ant").is_err());
 
         let ant = Me { id: "dev-a".parse().unwrap(), role: Role::Ant, assistant_of: None };
         let (_, a_js) = server.connect(&ant.id).await;
         let shown = settings_lines(&a_js, None, &ant, None).await.unwrap();
         assert!(shown[0].starts_with("colony settings: trails optional"), "{shown:?}");
-        let set = ColonyCommand::Set { trails: Some(TrailRule::Required), json: false };
+        let set = ColonyCommand::Set { trails: Some(TrailRule::Required), navigator: None, json: false };
         let refused = settings_lines(&a_js, None, &ant, Some(set)).await.unwrap_err();
         assert!(refused.to_string().contains("needs a human's credentials"), "{refused}");
     }

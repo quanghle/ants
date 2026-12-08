@@ -48,6 +48,9 @@ pub enum NoticeKind {
     /// started answering the step with run_trail, a detour: the notice, on the step's thread to its conductor, carries
     /// the change ([`Envelope::route_change`]).
     RouteChange,
+    /// A run's navigator, another ant than its conductor, answers the run waiting on it with navigate: the notice, on
+    /// the run's thread to its conductor, carries the answer ([`Envelope::navigate`]).
+    Navigate,
     /// The ant turned a trail step away unanswered: it reached a spending cap, or the step's thread has no turns left.
     /// The notice, on the step's thread to its conductor ([`Envelope::step_notice`]), fails the step's call.
     Unanswered,
@@ -87,6 +90,7 @@ impl NoticeKind {
             Self::McpSignIn => "mcp_sign_in",
             Self::RunSpent => "run_spent",
             Self::RouteChange => "route_change",
+            Self::Navigate => "navigate",
             Self::Unanswered => "unanswered",
             Self::Asked => "asked",
             Self::TaskAssigned => "task_assigned",
