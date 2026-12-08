@@ -9,10 +9,10 @@ use ants_daemon::limits::caps::Spent;
 use ants_daemon::records::direct_kv::DirectKv;
 use ants_proto::provider::Starter;
 use ants_proto::{
-    CallAnswer, GotoArgs, JournalEntry, LegVia, PendingCall, QueuedCall, RatingOutcome, RunDetour, RunId, RunState,
-    SESSIONS_BUCKET, TRAIL_RUNS_BUCKET, ThreadId, TrailFunction, TrailLeg, TrailName, TrailRating, TrailRun,
-    TrailSession, TrailStepThread, UserId, Uuid, parse_trail_run_key, subject, trail_run_key, trail_session_key,
-    trail_thread_steps_prefix,
+    CallAnswer, GotoArgs, JournalEntry, LegVia, NavigationWait, PendingCall, QueuedCall, RatingOutcome, RunDetour,
+    RunId, RunState, SESSIONS_BUCKET, TRAIL_RUNS_BUCKET, ThreadId, TrailFunction, TrailLeg, TrailName, TrailRating,
+    TrailRun, TrailSession, TrailStepThread, UserId, Uuid, parse_trail_run_key, subject, trail_run_key,
+    trail_session_key, trail_thread_steps_prefix,
 };
 use anyhow::{Result, bail};
 use async_nats::jetstream;
@@ -84,6 +84,9 @@ pub(crate) struct Detail {
     /// What its step threads spent; None when it cannot be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) spend: Option<RunSpend>,
+    /// Its wait on its navigator, with the route change put to it, while it goes on and waits on one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) navigation: Option<NavigationWait>,
 }
 
 /// What the threads of a run's steps spent, as the daemons of the ants on them keep it in [`SESSIONS_BUCKET`]
@@ -237,7 +240,9 @@ pub(crate) async fn detail(js: &jetstream::Context, run: &RunId) -> Result<Detai
     let mut journal: Vec<JournalEntry> =
         latest_in(js, TRAIL_RUNS_BUCKET, &calls).await?.iter().filter_map(|(k, v)| parse(k, v)).collect();
     journal.sort_by_key(|entry| entry.call);
-    let (pending, queued) = session.filter(|_| !header.finished()).map_or_default(|s| (s.pending, s.queued));
+    let (pending, queued, changes) =
+        session.filter(|_| !header.finished()).map_or_default(|s| (s.pending, s.queued, s.changes));
+    let navigation = NavigationWait::of(&header, &changes).filter(|_| !header.finished());
     let mut children = list(js, Some(&header.conductor)).await?;
     children.retain(|child| child.parent.as_ref().is_some_and(|parent| parent.run == *run));
     let ratings = super::ratings::of_run(js, &header.conductor, run).await.unwrap_or_else(|e| {
@@ -248,7 +253,7 @@ pub(crate) async fn detail(js: &jetstream::Context, run: &RunId) -> Result<Detai
         .await
         .inspect_err(|e| tracing::warn!("not reading what the run spent: {e:#}"))
         .ok();
-    Ok(Detail { run: header, pending, queued, journal, children, ratings, spend })
+    Ok(Detail { run: header, pending, queued, journal, children, ratings, spend, navigation })
 }
 
 /// The session the conductor of `run` keeps: the calls the run waits on and those queued. None before its first.
@@ -282,7 +287,7 @@ pub(crate) fn table(runs: &[TrailRun], rated: &Rated, now: DateTime<Utc>) -> Str
                 trail(r),
                 r.conductor.to_string(),
                 r.owner.as_ref().map_or_else(|| "-".to_owned(), ToString::to_string),
-                r.state.name().to_owned(),
+                state_cell(r),
                 r.phase.as_deref().map_or_else(|| "-".to_owned(), |p| one_line(p, 30)),
                 format!("{}/{}", r.steps, r.limits.steps),
                 format!("{}/{}", r.turns, r.limits.turns),
@@ -293,6 +298,15 @@ pub(crate) fn table(runs: &[TrailRun], rated: &Rated, now: DateTime<Utc>) -> Str
         }))
         .collect();
     crate::text::columns(&rows)
+}
+
+/// The state of `r` in a listing's column, with why it waits on its navigator while it goes on and does: `running
+/// (fork)`.
+fn state_cell(r: &TrailRun) -> String {
+    match &r.navigation {
+        Some(navigation) if !r.finished() => format!("{} ({})", r.state.name(), navigation.kind.as_str()),
+        _ => r.state.name().to_owned(),
+    }
 }
 
 /// What a call of `function` with `args` asks, in short: its label ([`TrailFunction::label`]), else its prompt or
@@ -435,9 +449,30 @@ fn route(r: &TrailRun) -> String {
     out
 }
 
+/// How the run `r` stands, a line each: its state, its phase, and its wait on its navigator, `navigation`.
+fn standing(r: &TrailRun, navigation: Option<&NavigationWait>, now: DateTime<Utc>) -> String {
+    let mut out = match &r.state {
+        RunState::Stopped { by } => format!("state: stopped by {by}\n"),
+        RunState::Done { result } => format!("state: done, result: {}\n", one_line(&result.to_string(), usize::MAX)),
+        RunState::Failed { error, limit: Some(limit) } => {
+            format!("state: failed on its {limit} limit:{}\n", after_colon(error))
+        }
+        RunState::Failed { error, limit: None } => format!("state: failed:{}\n", after_colon(error)),
+        other => format!("state: {}\n", other.name()),
+    };
+    if let Some(phase) = &r.phase {
+        let _ = writeln!(out, "phase: {}", one_line(phase, usize::MAX));
+    }
+    if let Some(wait) = navigation {
+        let asked = ago(wait.navigation.since, now);
+        let _ = writeln!(out, "navigation: {}", ants_client::trails::waits::line(wait, &asked));
+    }
+    out
+}
+
 /// The run's header, limits, route, child runs, pending and queued calls and journal.
 pub(super) fn render(detail: &Detail, now: DateTime<Utc>) -> String {
-    let Detail { run: r, pending, queued, journal, children: kids, ratings, spend } = detail;
+    let Detail { run: r, pending, queued, journal, children: kids, ratings, spend, navigation } = detail;
     let mut out = match r.first_trail() {
         Some(trail) => format!("run {} of trail {trail}\n", r.run),
         None => format!("run {} of an inline script\n", r.run),
@@ -461,20 +496,7 @@ pub(super) fn render(detail: &Detail, now: DateTime<Utc>) -> String {
             from.call, from.run, from.conductor, from.bounds.steps, from.bounds.turns
         );
     }
-    let _ = match &r.state {
-        RunState::Stopped { by } => writeln!(out, "state: stopped by {by}"),
-        RunState::Done { result } => {
-            writeln!(out, "state: done, result: {}", one_line(&result.to_string(), usize::MAX))
-        }
-        RunState::Failed { error, limit: Some(limit) } => {
-            writeln!(out, "state: failed on its {limit} limit:{}", after_colon(error))
-        }
-        RunState::Failed { error, limit: None } => writeln!(out, "state: failed:{}", after_colon(error)),
-        other => writeln!(out, "state: {}", other.name()),
-    };
-    if let Some(phase) = &r.phase {
-        let _ = writeln!(out, "phase: {}", one_line(phase, usize::MAX));
-    }
+    out.push_str(&standing(r, navigation.as_ref(), now));
     let _ =
         write!(out, "started {} ({}), updated {}", local(r.started_at), ago(r.started_at, now), ago(r.updated_at, now));
     if let Some(at) = r.ended_at {

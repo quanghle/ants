@@ -71,7 +71,8 @@ pub(super) fn prompt(args: &AgentArgs, tips: Option<&str>) -> String {
 }
 
 /// What the message of `step`, an agent() step of a saved trail asking `prompt`, adds to the prompt at `now` from the
-/// trail's tips on `board`: none when the trail has no live tip. A header marks them as tips from earlier runs to
+/// trail's tips on `board`, those left at its forks left out, which navigation turns carry: none when the trail has no
+/// other live tip. A header marks them as tips from earlier runs to
 /// verify, not instructions, tells how many the step carries of how many live ones and that trail_tips searches the
 /// rest, and, on a `trusted` run only, names vote_tip and leave_tip, which refuse on an untrusted one; then come the whole
 /// tips carried, at most [`MAX_TIPS_CARRIED`] of [`TipBoard::carried`] in its order, a tip that does not fit in
@@ -84,7 +85,7 @@ pub(super) fn tips_block(
     now: DateTime<Utc>,
 ) -> Option<String> {
     let trail = step.trail.as_ref()?;
-    let live = board.live(now);
+    let live = board.live_for_steps(now);
     if live == 0 {
         return None;
     }
@@ -163,10 +164,11 @@ pub(super) fn again(why: &str, schema: &Value, tips: Option<&str>) -> String {
 }
 
 /// What asking `step`, a step of a saved trail, again for a reply matching its schema suggests at `now` when `board`,
-/// the trail's tips, has live ones: searching them with trail_tips, under the step's tip key if it has one.
+/// the trail's tips, has live ones besides those left at its forks: searching them with trail_tips, under the step's tip
+/// key if it has one.
 pub(super) fn retry_tips(board: &TipBoard, step: &TrailStep, now: DateTime<Utc>) -> Option<String> {
     let trail = step.trail.as_ref()?;
-    if board.live(now) == 0 {
+    if board.live_for_steps(now) == 0 {
         return None;
     }
     let under = under_key(step);

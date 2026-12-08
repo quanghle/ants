@@ -130,6 +130,20 @@ fn a_step_carrying_none_of_its_trail_s_live_tips_says_so_and_points_to_trail_tip
 }
 
 #[test]
+fn a_step_leaves_the_tips_left_at_its_trail_s_forks_out_of_its_block_and_its_count() {
+    let fork = tip("aaaaaaaa", Some("fork:deploy@check"), "Bisect before patching a flaky check.");
+    let keyed = tip("bbbbbbbb", Some("build"), "Run the migrations first.");
+    let only_forks = board(&[(&fork, 3)]);
+    assert_eq!(tips_block(&only_forks, &step(Some("build"), "old"), "build", true, day(1)), None);
+    let forked = step(Some("fork:deploy@check"), "old");
+    assert_eq!(tips_block(&only_forks, &forked, "bisect patching flaky check", true, day(1)), None);
+    let block = tips_block(&board(&[(&fork, 3), (&keyed, 0)]), &step(Some("build"), "old"), "build", true, day(1));
+    let block = block.unwrap();
+    assert!(block.contains(": 1 of 1 live tips carried."), "{block}");
+    assert!(block.contains("bbbbbbbb") && !block.contains("aaaaaaaa"), "{block}");
+}
+
+#[test]
 fn a_step_carries_no_block_without_live_tips_or_a_saved_trail() {
     let left = tip("aaaaaaaa", Some("build"), "Run the migrations first.");
     assert_eq!(tips_block(&board(&[]), &step(Some("build"), "old"), "build", true, day(1)), None);

@@ -88,6 +88,43 @@ fn status() {
     }
 }
 
+/// What a conductor tells of a run's wait on its navigator.
+#[test]
+fn navigation_status() {
+    let updates = [
+        (
+            "navigation",
+            StatusUpdate::Navigation {
+                run: run(),
+                navigation: Some(NavigationWait {
+                    navigation: Navigation {
+                        kind: NavigationKind::Request,
+                        navigator: user("nav"),
+                        leg: 1,
+                        call: Some(4),
+                        since: at(0),
+                        woken: true,
+                        detour: None,
+                    },
+                    outcome: None,
+                    change: Some(AskedChange {
+                        kind: ChangeKind::Detour,
+                        trail: Some("bisect".parse().unwrap()),
+                        at: Some("narrow".to_owned()),
+                        by: user("dev-a"),
+                        reason: "flaky test, bisect first".to_owned(),
+                    }),
+                }),
+            },
+        ),
+        ("navigation_ended", StatusUpdate::Navigation { run: run(), navigation: None }),
+    ];
+    for (kind, update) in updates {
+        let event = StatusEvent { ant: user("dev-a"), thread_id: thread(), update, at: at(0) };
+        snap(&format!("status_event_{kind}"), &event);
+    }
+}
+
 /// What observers hear of the bus besides an ant's work: a trail run's end, an admin order settled, a team changed.
 #[test]
 fn observed_status() {

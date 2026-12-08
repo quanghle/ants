@@ -228,6 +228,12 @@ impl TipBoard {
         self.live_ranked(now, None).count()
     }
 
+    /// How many tips are live at `now` that a step may carry: all but those left at a fork
+    /// ([`crate::is_fork_tip_key`]), which navigation turns carry.
+    pub fn live_for_steps(&self, now: DateTime<Utc>) -> usize {
+        self.live_ranked(now, None).filter(|r| !r.tip.tip_key.as_deref().is_some_and(crate::is_fork_tip_key)).count()
+    }
+
     fn live_ranked(&self, now: DateTime<Utc>, script: Option<&str>) -> impl Iterator<Item = Ranked<'_>> {
         self.dated(now).map(move |(tip, votes)| rank(tip, votes, now, script)).filter(|r| r.status.is_live())
     }
@@ -235,7 +241,8 @@ impl TipBoard {
     /// The tips a step under `tip_key` with `prompt` may carry, in the order to carry them, each a live tip of a
     /// score of 0 or more: those under the step's tip key, then the trail-wide ones relevant to the prompt (sharing at
     /// least [`TIP_RELEVANCE`] and [`TIP_RELEVANT_WORDS`] of their words, [`tip_words`]), each in rank order; never
-    /// tips under another key. The caller takes at most [`MAX_TIPS_CARRIED`] within [`MAX_TIPS_BLOCK`].
+    /// tips under another key, nor those left at a fork ([`crate::is_fork_tip_key`]). The caller takes at most
+    /// [`MAX_TIPS_CARRIED`] within [`MAX_TIPS_BLOCK`].
     pub fn carried(
         &self,
         tip_key: Option<&str>,
@@ -254,6 +261,7 @@ impl TipBoard {
             .filter(|r| r.score >= 0.0)
             .filter(|r| match r.tip.tip_key.as_deref() {
                 None => relevant(r.tip),
+                Some(key) if crate::is_fork_tip_key(key) => false,
                 key => tip_key.is_some() && key == tip_key,
             })
             .collect();

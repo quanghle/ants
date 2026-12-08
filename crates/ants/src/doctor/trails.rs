@@ -1,6 +1,7 @@
 //! Trails: whether a daemon here can start its `ants subprocess` worker, the runs of trails stuck: failed on a
-//! limit, stopped, waiting on ants gone from the colony, or past its wall time; and whether the trail map reads, with
-//! the human marks left on places no saved trail has.
+//! limit, stopped, waiting on ants gone from the colony, or past its wall time; whether the trail map reads, with
+//! the human marks left on places no saved trail has; and whether the colony's navigator, when its settings name one,
+//! is an ant a daemon of the colony serves.
 
 use std::fmt::Write as _;
 
@@ -8,13 +9,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ants_proto::{
-    ColonyEntry, PendingCall, Place, RunId, RunLimit, RunState, TRAIL_MAP_BUCKET, TRAIL_RUNS_BUCKET, TrailFunction,
-    TrailLimits, TrailMap, TrailRun, subject, trail_places,
+    ColonyEntry, Humans, PendingCall, Place, RunId, RunLimit, RunState, TRAIL_MAP_BUCKET, TRAIL_RUNS_BUCKET,
+    TrailFunction, TrailLimits, TrailMap, TrailRun, UserId, subject, trail_places,
 };
 use ants_trail::{Limits, Request, Response, Worker};
 use chrono::{DateTime, Utc};
 
-use super::{Check, Connected, NETWORK_TIMEOUT};
+use super::{Check, Connected, NETWORK_TIMEOUT, Setup};
 use crate::service::{Service, Services};
 use crate::text::one_line;
 use crate::text::{short, since};
@@ -141,6 +142,67 @@ pub(super) fn marks(map: &TrailMap, places: &[Place]) -> Vec<Check> {
         let _ = write!(detail, ", {} retired", count(retired, "place", "places"));
     }
     vec![Check::ok(MAP, detail)]
+}
+
+/// The colony's navigator as its settings name it, against the colony's entries and the bus's humans, as the CLI's
+/// credentials read them ([`navigator`]).
+pub(super) async fn check_navigator(connected: Option<&Connected>, setup: &Setup) -> Vec<Check> {
+    let Some(connected) = connected else { return vec![Check::skip(NAVIGATOR, "the hub is not reached")] };
+    let colony = match &connected.colony {
+        Ok(colony) => colony,
+        Err(why) => return vec![Check::skip(NAVIGATOR, why.clone())],
+    };
+    let read = crate::ants::colony::settings::read(&connected.js, setup.js_domain.as_ref());
+    let settings = match tokio::time::timeout(NETWORK_TIMEOUT, read).await {
+        Ok(Ok(settings)) => settings,
+        Ok(Err(e)) => return vec![Check::skip(NAVIGATOR, format!("the colony's settings unread: {e:#}"))],
+        Err(_) => return vec![Check::skip(NAVIGATOR, "the colony's settings not read within 5s")],
+    };
+    let Some(named) = settings.navigator else { return navigator(None, colony, None) };
+    let humans = async {
+        let kv = connected.js.get_key_value(ants_proto::HUMANS_BUCKET).await?;
+        crate::people::humans::read_from(&kv).await
+    };
+    let humans = match tokio::time::timeout(NETWORK_TIMEOUT, humans).await {
+        Ok(Ok(humans)) => Some(humans),
+        Ok(Err(e)) => {
+            tracing::debug!("not reading the humans for the colony's navigator: {e:#}");
+            None
+        }
+        Err(_) => None,
+    };
+    navigator(Some(&named), colony, humans.as_ref())
+}
+
+/// The name of the check of the colony's navigator.
+const NAVIGATOR: &str = "trail navigator";
+
+/// What the colony's navigator, `named` by its settings, comes to given the entries of `colony` and the bus's
+/// `humans`, when read: a warning when it is a human, or an ant no entry serves, as each run's conductor then
+/// navigates its runs in its place, with the commands naming another or none; else who navigates.
+pub(super) fn navigator(named: Option<&UserId>, colony: &[ColonyEntry], humans: Option<&Humans>) -> Vec<Check> {
+    let Some(named) = named else {
+        return vec![Check::ok(NAVIGATOR, "none set: each run's conductor navigates it")];
+    };
+    let fixes = |first: Option<String>| {
+        first
+            .into_iter()
+            .chain(["ants colony set --navigator ANT".to_owned(), "ants colony set --navigator none".to_owned()])
+            .collect()
+    };
+    if humans.is_some_and(|humans| humans.contains(named)) {
+        let detail =
+            format!("the colony's navigator {named} is a human: each run's conductor navigates its runs in its place");
+        return vec![Check::warn(NAVIGATOR, detail, fixes(None))];
+    }
+    if !colony.iter().any(|entry| entry.ant == *named) {
+        let detail = format!(
+            "the colony's navigator {named} is served by no daemon of the colony: each run's conductor navigates its \
+             runs in its place"
+        );
+        return vec![Check::warn(NAVIGATOR, detail, fixes(Some(format!("start the daemon serving {named}"))))];
+    }
+    vec![Check::ok(NAVIGATOR, format!("{named} navigates the colony's trail runs"))]
 }
 
 /// The runs of trails stuck ([`stuck`]), read with a human's credentials, which read every conductor's runs.

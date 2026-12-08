@@ -1,9 +1,9 @@
 //! The runs conductors keep: `ants trail runs` and `ants trail show RUN`.
 
 use ants_proto::{
-    CallAnswer, JournalEntry, LegVia, MoveKind, Mover, PendingCall, QueuedCall, ReturnPoint, Role, RunDetour, RunId,
-    RunState, ThreadId, TrailFunction, TrailLeg, TrailParent, TrailRun, TrailRunIndex, TrailSession, Uuid,
-    trail_call_key, trail_runs_index_key, trail_session_key,
+    CallAnswer, JournalEntry, LegVia, MoveKind, Mover, Navigation, NavigationKind, NavigationWait, PendingCall,
+    QueuedCall, ReturnPoint, Role, RunDetour, RunId, RunState, ThreadId, TrailFunction, TrailLeg, TrailParent,
+    TrailRun, TrailRunIndex, TrailSession, Uuid, trail_call_key, trail_runs_index_key, trail_session_key,
 };
 use chrono::{TimeDelta, Utc};
 use serde_json::json;
@@ -43,6 +43,7 @@ fn a_child_run_shows_the_call_it_answers_and_a_trail_call_its_child() {
             children,
             ratings: Vec::new(),
             spend: None,
+            navigation: None,
         };
         runs::render(&detail, now)
     };
@@ -82,6 +83,7 @@ fn a_step_whose_ant_asked_a_human_shows_waiting_on_the_human() {
         children: Vec::new(),
         ratings: Vec::new(),
         spend: None,
+        navigation: None,
     };
     let text = runs::render(&detail, now);
     let row = format!("  1  agent  to dev-a, waiting on a human it asked  sent 0s ago  thread {thread}  ");
@@ -103,6 +105,7 @@ fn a_run_started_answering_a_step_shows_the_run_it_spends_from() {
         children: Vec::new(),
         ratings: Vec::new(),
         spend: None,
+        navigation: None,
     };
     let text = runs::render(&detail, now);
     let line = format!(
@@ -157,6 +160,7 @@ fn a_run_shows_the_legs_of_its_route_the_moves_that_led_there_and_the_gotos_it_m
         children: Vec::new(),
         ratings: Vec::new(),
         spend: None,
+        navigation: None,
     };
     let text = runs::render(&detail, now);
     assert!(text.starts_with(&format!("run {} of trail triage\n", run.run)), "the trail it started: {text}");
@@ -209,6 +213,7 @@ fn a_run_failed_on_a_limit_shows_which() {
                 children: Vec::new(),
                 ratings: Vec::new(),
                 spend: None,
+                navigation: None,
             },
             now,
         )
@@ -218,6 +223,41 @@ fn a_run_failed_on_a_limit_shows_which() {
     assert!(text.contains(&format!("\nstate: failed on its turns limit: {error}\n")), "{text}");
     let text = shown(RunState::Failed { error: error.clone(), limit: None });
     assert!(text.contains(&format!("\nstate: failed: {error}\n")), "{text}");
+}
+
+#[test]
+fn a_run_waiting_on_its_navigator_shows_why_on_whom_since_when_and_whether_woken() {
+    let now = Utc::now();
+    let mut run = record(&p("dev-a"), Some("triage"), RunState::Running, now);
+    run.route[0].outcome = Some("bug".to_owned());
+    run.navigation = Some(Navigation {
+        kind: NavigationKind::Fork,
+        navigator: p("nav"),
+        leg: 0,
+        call: Some(1),
+        since: now - TimeDelta::minutes(3),
+        woken: true,
+        detour: None,
+    });
+    let navigation = NavigationWait::of(&run, &[]);
+    let detail = runs::Detail {
+        run: run.clone(),
+        pending: Vec::new(),
+        queued: Vec::new(),
+        journal: Vec::new(),
+        children: Vec::new(),
+        ratings: Vec::new(),
+        spend: None,
+        navigation,
+    };
+    let text = runs::render(&detail, now);
+    let line = "\nnavigation: waits on its navigator nav at a fork with outcome bug, asked 3m ago, woken\n";
+    assert!(text.contains(line), "{text}");
+    let table = runs::table(std::slice::from_ref(&run), &runs::Rated::default(), now);
+    assert!(table.contains(" running (fork) "), "{table}");
+    let done = TrailRun { state: RunState::Done { result: json!(null) }, ..run };
+    let table = runs::table(std::slice::from_ref(&done), &runs::Rated::default(), now);
+    assert!(!table.contains("(fork)"), "{table}");
 }
 
 /// The session of a run waiting since a minute before `now` on `human` to answer its step on `step`, a call queued.

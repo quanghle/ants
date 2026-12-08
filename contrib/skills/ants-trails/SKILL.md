@@ -333,7 +333,8 @@ the map's ranked edges from there with their reasons, the tips left at that fork
 At a freehand place, do the work its instructions ask in the turn, then answer naming the `outcome` it ended with, one
 it declares. Before choosing, `find_trails(from="trail@waypoint", outcome=…)` ranks where runs went from the place and
 `trail_tips` lists the tips left at the fork; after choosing, `leave_tip` there leaves what the choice taught, under
-the fork's tip key `fork:<place>`, for later navigators. A refused `navigate` says why; answer again.
+the fork's tip key `fork:<place>`, for later navigators; steps never carry those tips. A refused `navigate` says why;
+answer again.
 
 ## Tips
 
@@ -1417,7 +1418,7 @@ result; a `[[schedule]]` entry with `trail =` (and `args =`, a table) starts a s
 and a `[[webhook]]` entry with `trail =` at each event, the event's text in `args["text"]`. `run_trail`'s `limits`
 (`{"steps", "at_once", "turns", "wall"}`) and a schedule's or webhook's `limits` table set the same limits as those
 flags. `trail_status` tells how a run the ant conducts stands (state, steps and turns spent of its limits, the
-steps it waits on, the result), and `stop_trail` stops one, which only a human resumes. `find_trails` finds saved
+steps it waits on, the turn it waits on its navigator for, the result), and `stop_trail` stops one, which only a human resumes. `find_trails` finds saved
 trails for a task by their ratings, and `rate_trail` rates a run once it ends ([Finding and
 rating](#finding-and-rating)). Saved trails are colony-wide:
 humans put and remove any, and an ant puts and removes its own with `save_trail` and `remove_trail` ([Saving](#saving));

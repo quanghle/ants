@@ -34,7 +34,7 @@ use self::summaries::check_summary_tokens;
 use self::tasks::{check_task_changes, check_tasks};
 use self::teams::{check_team_changes, check_teams};
 pub use self::trails::trail_worker;
-use self::trails::{check_map, check_runs, check_worker};
+use self::trails::{check_map, check_navigator, check_runs, check_worker};
 use self::transports::{check_transports, installed_transports, same_address};
 use self::updates::{check_update, latest_release};
 use self::web::{check_exported_page, check_web_listeners};
@@ -254,6 +254,7 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
     checks.push(worker);
     checks.extend(check_runs(connected.as_ref(), chrono::Utc::now()).await);
     checks.extend(check_map(connected.as_ref(), chrono::Utc::now()).await);
+    checks.extend(check_navigator(connected.as_ref(), setup).await);
     if let Ok(local) = crate::trails::saved::local_dir() {
         checks.extend(check_webhook_trails(webhooks, connected.as_ref(), &local).await);
     }

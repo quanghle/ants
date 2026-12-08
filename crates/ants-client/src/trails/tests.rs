@@ -5,8 +5,8 @@ use std::cell::RefCell;
 
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
-    MoveKind, Mover, QueuedCall, RunDetour, TrailFunction, TrailLeg, TrailLimits, Uuid, trail_call_key,
-    trail_thread_step_key,
+    ChangeKind, HeldChange, MoveKind, Mover, Navigation, NavigationKind, QueuedCall, RouteChange, RunDetour,
+    TrailFunction, TrailLeg, TrailLimits, Uuid, trail_call_key, trail_thread_step_key,
 };
 use chrono::TimeDelta;
 use futures::executor::block_on;
@@ -490,6 +490,63 @@ fn a_run_keeps_its_latest_moves_with_who_made_each_and_why_as_read_or_heard() {
     let moves = &trails.runs(&thread)[0].moves;
     assert_eq!(moves.len(), MAX_MOVES, "the latest only: {moves:?}");
     assert_eq!(moves.last().map(String::as_str), Some("→ t11 (to t11)"), "a script's goto() tells its reason alone");
+}
+
+#[test]
+fn a_run_waits_on_its_navigator_as_its_record_and_session_tell_and_updates_change() {
+    let thread = ThreadId::generate();
+    let mut record = header("lead", "triage", &thread, None, 1);
+    let run = record.run.clone();
+    record.navigation = Some(Navigation {
+        kind: NavigationKind::Request,
+        navigator: p("nav"),
+        leg: 0,
+        call: Some(2),
+        since: at(1),
+        woken: true,
+        detour: None,
+    });
+    let change = RouteChange {
+        kind: ChangeKind::Detour,
+        trail: Some("bisect".parse().unwrap()),
+        at: None,
+        state: Some(json!({"big": "input"})),
+        return_at: None,
+        reason: "flaky test".to_owned(),
+        run: None,
+    };
+    let held = HeldChange { call: 2, by: p("dev-a"), thread: ThreadId::generate(), change, answer: None };
+    let session = TrailSession {
+        session: String::new(),
+        pending: Vec::new(),
+        queued: Vec::new(),
+        anew: Vec::new(),
+        changes: vec![held],
+    };
+    let read = Run::of(&record, Some(&session));
+    let wait = read.waits.clone().expect("the run waits on its navigator");
+    assert_eq!(waits::why(&wait), "to take or refuse the detour to bisect dev-a asked: flaky test");
+    assert_eq!(Run::of(&record, None).waits.and_then(|wait| wait.change), None, "no session read, no change told");
+    let ended = TrailRun { state: RunState::Done { result: json!(null) }, ..record.clone() };
+    assert_eq!(Run::of(&ended, Some(&session)).waits, None, "an ended run waits on nothing");
+
+    let mut trails = Trails::default();
+    trails.read(&thread, OnThread { runs: vec![read], ..OnThread::default() }, at(2));
+    let fork = NavigationWait {
+        navigation: Navigation { kind: NavigationKind::Fork, woken: false, ..wait.navigation },
+        outcome: Some("bug".to_owned()),
+        change: None,
+    };
+    let navigating = |navigation| StatusUpdate::Navigation { run: run.clone(), navigation };
+    trails.status(&told(&thread, navigating(Some(fork.clone())), 3));
+    assert_eq!(trails.runs(&thread)[0].waits.as_ref(), Some(&fork), "a wait heard replaces the one read");
+    trails.read(&thread, OnThread { runs: vec![Run::of(&record, Some(&session))], ..OnThread::default() }, at(4));
+    assert_eq!(trails.runs(&thread)[0].waits.as_ref(), Some(&fork), "an older record does not take it back");
+    trails.status(&told(&thread, navigating(None), 5));
+    assert_eq!(trails.runs(&thread)[0].waits, None, "the run stopped waiting");
+    trails.status(&told(&thread, navigating(Some(fork)), 6));
+    trails.status(&told(&thread, stopped(&run), 7));
+    assert_eq!(trails.runs(&thread)[0].waits, None, "a run ended or stopped waits on nothing");
 }
 
 #[test]

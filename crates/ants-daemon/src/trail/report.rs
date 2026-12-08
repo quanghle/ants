@@ -1,15 +1,16 @@
 //! Where a run reports what it does, on its own thread: its start, what its script reports (phase(), log()), its route
 //! at each goto() and what arrives on its steps' threads answering no call, as thread notes of the conductor; its phases,
-//! each step starting and ending and each leg starting, as status events of the conductor on the run's thread
-//! ([`StatusUpdate::Phase`], [`StatusUpdate::Step`], [`StatusUpdate::Leg`]); and its end, as a status event there ([`StatusUpdate::RunEnded`])
+//! each step starting and ending, each leg starting and each change of its wait on its navigator, as status events of
+//! the conductor on the run's thread ([`StatusUpdate::Phase`], [`StatusUpdate::Step`], [`StatusUpdate::Leg`],
+//! [`StatusUpdate::Navigation`]); and its end, as a status event there ([`StatusUpdate::RunEnded`])
 //! and as a message to its owner, or, for a child run, whose parent reports, as a note. Reports are best effort: one
 //! that fails is logged, never failing the run.
 
 use std::fmt::Write as _;
 
 use ants_proto::{
-    CallAnswer, DEFAULT_TURN_BUDGET, Envelope, MAX_TITLE, NotesPost, PendingCall, RunId, RunLimit, RunState,
-    StatusUpdate, StepStage, ThreadId, TrailEnd, TrailLimits, TrailRun, UserId, step_phase,
+    CallAnswer, DEFAULT_TURN_BUDGET, Envelope, MAX_TITLE, NavigationWait, NotesPost, PendingCall, RunId, RunLimit,
+    RunState, StatusUpdate, StepStage, ThreadId, TrailEnd, TrailLimits, TrailRun, UserId, step_phase,
 };
 use ants_trail::{Event, Meta};
 
@@ -65,6 +66,13 @@ impl Trails {
             waypoint: leg.at.clone(),
             via,
         };
+        crate::monitoring::status::publish(&self.inner.client, &self.inner.ant, &run.thread, update);
+    }
+
+    /// Tell `wait`, the wait of `run` on its navigator as its header was stored, none once it waits on none, on the
+    /// run's thread.
+    pub(super) fn report_navigation(&self, run: &TrailRun, wait: Option<NavigationWait>) {
+        let update = StatusUpdate::Navigation { run: run.run.clone(), navigation: wait };
         crate::monitoring::status::publish(&self.inner.client, &self.inner.ant, &run.thread, update);
     }
 

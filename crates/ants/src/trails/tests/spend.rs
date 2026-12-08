@@ -52,6 +52,7 @@ fn a_run_adds_up_its_step_threads_by_ant_and_names_the_ants_that_counted_none() 
             children: Vec::new(),
             ratings: Vec::new(),
             spend,
+            navigation: None,
         };
         runs::render(&detail, now)
     };

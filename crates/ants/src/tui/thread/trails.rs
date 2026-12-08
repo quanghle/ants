@@ -1,8 +1,9 @@
-//! The trail runs reporting on a thread, as its side panel lists them: each run's latest moves and phases, with the
-//! steps of those it is at, who answers each and what that ant does now, and the runs started for a step under it.
+//! The trail runs reporting on a thread, as its side panel lists them: each run's latest moves, its wait on its
+//! navigator, and its phases, with the steps of those it is at, who answers each and what that ant does now, and the
+//! runs started for a step under it.
 
-use ants_client::trails::{MAX_NESTED, Phase, Reached, Run, Step};
-use ants_proto::{RunEnd, StepStage, ThreadId};
+use ants_client::trails::{MAX_NESTED, Phase, Reached, Run, Step, waits};
+use ants_proto::{NavigationWait, RunEnd, StepStage, ThreadId};
 use chrono::{DateTime, Utc};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -40,7 +41,10 @@ pub(super) fn brief(data: &Data, thread: &ThreadId) -> Vec<String> {
             let phase = run.phase.as_ref().map_or_default(|phase| format!(": {}", one_line(phase, 40)));
             let running =
                 steps.iter().filter(|s| s.run == run.run && s.conductor == run.conductor && s.waits()).count();
-            format!("◆ {}{phase}, {running} running", run.trail)
+            let navigator = run.waits.as_ref().map_or_default(|wait| {
+                format!(", waits on navigator {} ({})", wait.navigation.navigator, waits::marker(wait))
+            });
+            format!("◆ {}{phase}, {running} running{navigator}", run.trail)
         })
         .collect()
 }
@@ -72,6 +76,9 @@ impl Section<'_> {
             self.row(indent, name, &self.age(run.started_at), None);
             for line in &run.moves[run.moves.len().saturating_sub(MOVES)..] {
                 self.row(indent + 2, vec![Span::styled(one_line(line, 200), style::dim())], "", None);
+            }
+            if let Some(wait) = &run.waits {
+                self.navigation(wait, indent + 2);
             }
             for phase in run.outline(trails.steps(thread)) {
                 self.phase(&phase, indent + 2, depth);
@@ -135,6 +142,19 @@ impl Section<'_> {
         }
         if *queued > 0 {
             self.row(inner, vec![Span::styled(format!("· {queued} queued"), style::dim())], "", None);
+        }
+    }
+
+    /// The run's wait on its navigator: who and why, since when, and how the navigator stands unless woken.
+    fn navigation(&mut self, wait: &NavigationWait, indent: usize) {
+        let row = vec![
+            Span::styled("⇢ ", Style::new().fg(style::PENDING)),
+            Span::styled(wait.navigation.navigator.to_string(), Style::new().fg(Color::Magenta)),
+            Span::raw(format!(" {}", waits::why(wait))),
+        ];
+        self.row(indent, row, &self.age(wait.navigation.since), None);
+        if !wait.navigation.woken || wait.navigation.detour.is_some() {
+            self.row(indent + 2, vec![Span::styled(waits::woken(wait), style::dim())], "", None);
         }
     }
 

@@ -171,9 +171,15 @@ fn channel_line(post: &ChannelPost, acting: &Acting, forged: &str) -> String {
     format!("[{thread}] {from} -> #{channel} ({left} turns left{created}){forged}: {}", post.text)
 }
 
-/// A run's end, an order settled or a team changed, as `ants watch` prints it after who told it.
-fn observed(update: &StatusUpdate) -> String {
+/// A run's wait on its navigator, its end, an order settled or a team changed, as `ants watch` prints it after who
+/// told it `at`.
+fn observed(update: &StatusUpdate, at: chrono::DateTime<chrono::Utc>) -> String {
     match update {
+        StatusUpdate::Navigation { run, navigation: Some(wait) } => {
+            let asked = crate::text::ago(wait.navigation.since, at);
+            format!("trail run {run} {}", ants_client::trails::waits::line(wait, &asked))
+        }
+        StatusUpdate::Navigation { run, navigation: None } => format!("trail run {run} waits on no navigator"),
         StatusUpdate::RunEnded { run, state, error, by, steps, turns, .. } => {
             let why = match (error, by) {
                 (Some(error), _) => format!(": {error}"),
@@ -292,10 +298,11 @@ impl Printer {
                 return self
                     .line(&format!("[{thread}] {named}{forged}: trail run {run} leg {leg} {entry} started{via}"));
             }
-            update @ (StatusUpdate::RunEnded { .. }
+            update @ (StatusUpdate::Navigation { .. }
+            | StatusUpdate::RunEnded { .. }
             | StatusUpdate::OrderSettled { .. }
             | StatusUpdate::TeamChanged { .. }) => {
-                return self.line(&format!("[{thread}] {named}{forged}: {}", observed(update)));
+                return self.line(&format!("[{thread}] {named}{forged}: {}", observed(update, event.at)));
             }
         };
         let key = (who.clone(), thread.clone(), verb);
@@ -491,5 +498,29 @@ mod tests {
             parent: None,
         };
         assert_eq!(line("alice", deleted), "[t1] alice: team backend deleted\n");
+    }
+
+    #[test]
+    fn watched_navigation_waits_print_why_on_whom_and_whether_woken() {
+        let p = |s: &str| -> UserId { s.parse().unwrap() };
+        let mut printer = Printer::default();
+        let event = |update| StatusEvent::new(p("lead"), "t1".parse().unwrap(), update);
+        let navigation = ants_proto::Navigation {
+            kind: ants_proto::NavigationKind::Freehand,
+            navigator: p("nav"),
+            leg: 1,
+            call: None,
+            since: chrono::Utc::now() - chrono::TimeDelta::minutes(2),
+            woken: false,
+            detour: None,
+        };
+        let wait = ants_proto::NavigationWait { navigation, outcome: None, change: None };
+        let waits = StatusUpdate::Navigation { run: "r1".parse().unwrap(), navigation: Some(wait) };
+        assert_eq!(
+            printer.status(&event(waits), ""),
+            "[t1] lead: trail run r1 waits on its navigator nav at a freehand place, asked 2m ago, not woken yet\n"
+        );
+        let over = StatusUpdate::Navigation { run: "r1".parse().unwrap(), navigation: None };
+        assert_eq!(printer.status(&event(over), ""), "[t1] lead: trail run r1 waits on no navigator\n");
     }
 }

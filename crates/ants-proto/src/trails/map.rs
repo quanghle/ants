@@ -76,7 +76,15 @@ pub fn place_id(place: &Place) -> String {
 /// The tip key of the tips left at a fork of `place`, in the tips of the place's trail: `fork:` and the place as
 /// shown, `fork:triage@classify`.
 pub fn fork_tip_key(place: &Place) -> String {
-    format!("fork:{place}")
+    format!("{FORK_TIP_PREFIX}{place}")
+}
+
+/// What the tip key of a tip left at a fork starts with ([`fork_tip_key`]).
+pub const FORK_TIP_PREFIX: &str = "fork:";
+
+/// Whether `tip_key` is that of tips left at a fork ([`fork_tip_key`]), which navigation turns carry, not steps.
+pub fn is_fork_tip_key(tip_key: &str) -> bool {
+    tip_key.starts_with(FORK_TIP_PREFIX)
 }
 
 /// The places of the saved trail `trail`, described as `description` with `places` its meta's, each with what it is

@@ -264,6 +264,7 @@ impl Status {
         if let StatusUpdate::Step { .. }
         | StatusUpdate::Phase { .. }
         | StatusUpdate::Leg { .. }
+        | StatusUpdate::Navigation { .. }
         | StatusUpdate::RunEnded { .. }
         | StatusUpdate::OrderSettled { .. }
         | StatusUpdate::TeamChanged { .. } = event.update
@@ -331,6 +332,7 @@ impl Status {
             | StatusUpdate::Step { .. }
             | StatusUpdate::Phase { .. }
             | StatusUpdate::Leg { .. }
+            | StatusUpdate::Navigation { .. }
             | StatusUpdate::RunEnded { .. }
             | StatusUpdate::OrderSettled { .. }
             | StatusUpdate::TeamChanged { .. } => return,
@@ -355,6 +357,7 @@ impl Status {
             | StatusUpdate::Step { .. }
             | StatusUpdate::Phase { .. }
             | StatusUpdate::Leg { .. }
+            | StatusUpdate::Navigation { .. }
             | StatusUpdate::RunEnded { .. }
             | StatusUpdate::OrderSettled { .. }
             | StatusUpdate::TeamChanged { .. } => false,

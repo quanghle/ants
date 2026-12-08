@@ -292,6 +292,14 @@ pub enum StatusUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         via: Option<crate::LegVia>,
     },
+    /// The trail run `run`, which the ant conducts and which reports on the thread, started waiting on its navigator,
+    /// or its wait changed (its navigator woken, a detour of the navigator's under way or ended), or it stopped
+    /// waiting: `navigation` as its record holds it, absent once it waits on none. Not sent as the run ends.
+    Navigation {
+        run: RunId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        navigation: Option<crate::NavigationWait>,
+    },
     /// The trail run `run`, which the ant conducts and which reports on the thread, ended `state`: started on the
     /// saved trail `trail` (absent for an inline script), as a child of the run `parent`, if one, having sent `steps`
     /// steps and spent `turns` turns. A failed run tells its `error`, cut to [`MAX_RUN_ERROR`] characters, and the

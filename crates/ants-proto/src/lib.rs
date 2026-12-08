@@ -204,6 +204,10 @@ pub use timeline::{
 pub use trails::RouteSummary;
 pub use trails::{AgentArgs, ForkArgs, GotoArgs, RunLimit, TrailArgs, Unresumable};
 pub use trails::{
+    AskedChange, MAX_JOURNEY_SUMMARY, Navigate, NavigateAction, Navigation, NavigationKind, NavigationWait,
+    NavigatorWake,
+};
+pub use trails::{
     CallAnswer, JournalEntry, MAX_STEP_LABEL, MAX_TRAIL_ARGS, MAX_TRAIL_DESCRIPTION, MAX_TRAIL_PHASES,
     MAX_TRAIL_SCRIPT, MAX_TRAIL_WAYPOINTS, PendingCall, QueuedCall, RunState, SavedTrail, Saver, SpendsFrom,
     StepBounds, StepGrant, TRAIL_CLOCK_SKEW, TRAIL_RUN_RETENTION, TrailAction, TrailAnswering, TrailFunction, TrailLeg,
@@ -220,9 +224,9 @@ pub use trails::{
     RATING_FULL_WEIGHT, RATING_MATCH_WORDS, RatingOutcome, RatingSummary, TrailRating, serves, stem,
 };
 pub use trails::{
-    CreditSource, Credits, EdgeMark, EdgeReason, EdgeSummary, MAP_LATEST_REASONS, MAX_CREDIT_WHY, MAX_MAP_GOAL,
-    MapCredit, MapEdge, MapMark, MapMove, MapRecord, PlaceRetired, RankedEdge, TRAIL_MAP_FADE, TRAIL_MAP_KEPT,
-    TrailMap, fork_tip_key, leg_place, place_id, trail_places,
+    CreditSource, Credits, EdgeMark, EdgeReason, EdgeSummary, FORK_TIP_PREFIX, MAP_LATEST_REASONS, MAX_CREDIT_WHY,
+    MAX_MAP_GOAL, MapCredit, MapEdge, MapMark, MapMove, MapRecord, PlaceRetired, RankedEdge, TRAIL_MAP_FADE,
+    TRAIL_MAP_KEPT, TrailMap, fork_tip_key, is_fork_tip_key, leg_place, place_id, trail_places,
 };
 pub use trails::{
     DEFAULT_TIPS_FOUND, MAX_LIVE_TIPS, MAX_TIP_REASON, MAX_TIP_TEXT, MAX_TIPS_BLOCK, MAX_TIPS_CARRIED, MAX_TIPS_FOUND,
@@ -230,7 +234,6 @@ pub use trails::{
     Tally, TipBoard, TipRetired, TipStatus, TipVerdict, TipVote, TrailTip, check_tip_key, script_sha256, search_words,
     tip_words,
 };
-pub use trails::{MAX_JOURNEY_SUMMARY, Navigate, NavigateAction, Navigation, NavigationKind, NavigatorWake};
 pub use trails::{SAVE_TRAIL_REPEAT, SAVE_TRAIL_WAIT, SaveTrailOutcome, SaveTrailReply, SaveTrailRequest, TrailChange};
 
 /// JetStream stream holding every durable ants message.

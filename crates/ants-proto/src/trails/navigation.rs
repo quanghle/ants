@@ -9,10 +9,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Place, move_reason};
+use super::{ChangeKind, HeldChange, Place, move_reason};
 #[cfg(doc)]
-use crate::{Envelope, TrailRun};
-use crate::{RunId, TrailName, UserId};
+use crate::{Envelope, StatusUpdate, TrailSession};
+use crate::{RunId, TrailName, TrailRun, UserId};
 
 /// Most bytes of a run's compact journey summary, which waking its navigator carries.
 pub const MAX_JOURNEY_SUMMARY: usize = 4096;
@@ -62,6 +62,67 @@ pub struct Navigation {
     /// The detour the navigator took, under way: the run comes back to the navigator once it ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detour: Option<RunId>,
+}
+
+/// A run's wait on its navigator as humans see it: what its record holds ([`TrailRun::navigation`]), with the outcome
+/// its leg forked at and the route change put to the navigator, from the run's session ([`TrailSession::changes`]).
+/// Its conductor's daemon tells each change of it on the run's thread ([`StatusUpdate::Navigation`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavigationWait {
+    #[serde(flatten)]
+    pub navigation: Navigation,
+    /// The outcome the leg forked at, for a fork.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// The route change the navigator takes or refuses, for a request, while the run's session holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<AskedChange>,
+}
+
+impl NavigationWait {
+    /// The wait of `run` on its navigator, `changes` the route changes its session holds; none while it waits on none.
+    pub fn of(run: &TrailRun, changes: &[HeldChange]) -> Option<Self> {
+        let navigation = run.navigation.clone()?;
+        let leg = usize::try_from(navigation.leg).ok().and_then(|leg| run.route.get(leg));
+        let outcome = leg.and_then(|leg| leg.outcome.clone()).filter(|_| navigation.kind == NavigationKind::Fork);
+        let change = match (navigation.kind, navigation.call) {
+            (NavigationKind::Request, Some(call)) => {
+                changes.iter().find(|held| held.call == call).map(|held| AskedChange {
+                    kind: held.change.kind,
+                    trail: held.change.trail.clone(),
+                    at: held.change.at.clone(),
+                    by: held.by.clone(),
+                    reason: held.change.reason.clone(),
+                })
+            }
+            _ => None,
+        };
+        Some(Self { navigation, outcome, change })
+    }
+}
+
+/// A route change an ant asked answering a step, put to the run's navigator ([`NavigationWait::change`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskedChange {
+    pub kind: ChangeKind,
+    /// The saved trail it goes to; none for a run the ant started with an inline script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail: Option<TrailName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// The ant asking: the step's recipient.
+    pub by: UserId,
+    pub reason: String,
+}
+
+impl AskedChange {
+    /// Where it goes: `trail@waypoint`, `trail`, or `an inline script`.
+    pub fn place(&self) -> String {
+        match &self.trail {
+            Some(trail) => Place { trail: trail.clone(), at: self.at.clone() }.to_string(),
+            None => "an inline script".to_owned(),
+        }
+    }
 }
 
 /// What a message waking a run's navigator names ([`Envelope::navigates`]): the run and where it waits, so that the

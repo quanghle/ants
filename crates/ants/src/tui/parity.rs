@@ -233,7 +233,10 @@ const MCP: &[(&str, Chat)] = &[
     ("request_ant", Slash("add")),
     ("retire_ant", Slash("retire")),
     ("run_trail", Slash("trail")),
-    ("trail_status", Shown("/trail runs, and the steps a run's thread lists")),
+    (
+        "trail_status",
+        Shown("/trail runs, and the steps a run's thread lists, with its wait on its navigator in the side panel"),
+    ),
     ("stop_trail", Slash("trail")),
     (
         "change_route",
@@ -241,7 +244,10 @@ const MCP: &[(&str, Chat)] = &[
     ),
     (
         "navigate",
-        Shown("a run's route, each fork with its navigator, outcome and reason: /trail show RUN and the side panel"),
+        Shown(
+            "a run's route, each fork with its navigator, outcome and reason, and the wait on its navigator: /trail \
+             show RUN and the side panel",
+        ),
     ),
     ("leave_tip", Shown("a trail's tips, beside its runs: /trail tips NAME")),
     ("vote_tip", Shown("the votes of a trail's tips, beside its runs: /trail tips NAME")),

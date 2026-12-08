@@ -7,16 +7,18 @@
 //! The reads name keys of the bucket alone: how they are made is the caller's, a function from a key filter to the
 //! last entry of each key.
 //!
-//! The trail map, as a human's client lists it, is [`map`].
+//! The trail map, as a human's client lists it, is [`map`]; a run's wait on its navigator, as each surface tells it,
+//! [`waits`].
 
 pub mod map;
+pub mod waits;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use ants_proto::{
-    CallAnswer, JournalEntry, LegVia, PendingCall, RunEnd, RunId, RunState, StatusEvent, StatusUpdate, StepStage,
-    ThreadId, TrailParent, TrailRun, TrailRunIndex, TrailSession, TrailStepThread, UserId, leg_entry, step_phase,
-    trail_run_key, trail_runs_index_key, trail_session_key, trail_step_key, trail_thread_steps_prefix,
+    CallAnswer, JournalEntry, LegVia, NavigationWait, PendingCall, RunEnd, RunId, RunState, StatusEvent, StatusUpdate,
+    StepStage, ThreadId, TrailParent, TrailRun, TrailRunIndex, TrailSession, TrailStepThread, UserId, leg_entry,
+    step_phase, trail_run_key, trail_runs_index_key, trail_session_key, trail_step_key, trail_thread_steps_prefix,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -87,11 +89,16 @@ pub struct Run {
     /// detour an ant took answering one of its steps among them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<String>,
+    /// Its wait on its navigator, while it goes on and waits on one ([`waits`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<NavigationWait>,
 }
 
 impl Run {
     fn of(header: &TrailRun, session: Option<&TrailSession>) -> Self {
         let leg = header.leg();
+        let going = matches!(header.state, RunState::Running | RunState::Waiting);
+        let changes = session.map_or(&[][..], |session| &session.changes[..]);
         Self {
             run: header.run.clone(),
             conductor: header.conductor.clone(),
@@ -111,6 +118,7 @@ impl Run {
             ended_at: header.ended_at,
             told_at: header.updated_at,
             moves: moves(header),
+            waits: NavigationWait::of(header, changes).filter(|_| going),
         }
     }
 
@@ -467,6 +475,7 @@ impl Trails {
             StatusUpdate::Step { run, .. }
             | StatusUpdate::Leg { run, .. }
             | StatusUpdate::Phase { run, .. }
+            | StatusUpdate::Navigation { run, .. }
             | StatusUpdate::RunEnded { run, .. } => run,
             _ => return,
         };
@@ -536,13 +545,20 @@ impl Trails {
                         started_at: event.at,
                         ended_at: None,
                         told_at: event.at,
+                        waits: None,
                     }),
+                }
+            }
+            StatusUpdate::Navigation { navigation, .. } => {
+                if let Some(had) = had {
+                    had.waits.clone_from(navigation);
                 }
             }
             StatusUpdate::RunEnded { state, .. } => {
                 if let Some(had) = had {
                     (had.ended, had.ended_at) = (Some(*state), Some(event.at));
                     had.queued.clear();
+                    had.waits = None;
                 }
             }
             _ => {}

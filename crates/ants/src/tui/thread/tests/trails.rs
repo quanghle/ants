@@ -2,7 +2,7 @@
 //! and the run a step's own thread names.
 
 use ants_client::trails::{OnThread, Run, Step, StepOf};
-use ants_proto::{RunEnd, RunId, StepStage};
+use ants_proto::{Navigation, NavigationKind, NavigationWait, RunEnd, RunId, StepStage};
 
 use super::*;
 use crate::test_support::live::user;
@@ -23,6 +23,7 @@ fn run(trail: &str, conductor: &str, phase: Option<&str>) -> Run {
         ended_at: None,
         told_at: at(0),
         moves: Vec::new(),
+        waits: None,
     }
 }
 
@@ -119,6 +120,30 @@ fn a_run_going_on_shows_its_latest_moves_under_its_name() {
         "✓ fix · lead              done",
     ];
     assert_eq!(shown, expected, "{shown:#?}");
+}
+
+#[test]
+fn a_run_waiting_on_its_navigator_shows_who_why_since_when_and_whether_woken() {
+    let thread = ThreadId::generate();
+    let mut m = model();
+    let navigation = Navigation {
+        kind: NavigationKind::Fork,
+        navigator: user("nav"),
+        leg: 0,
+        call: Some(2),
+        since: at(0),
+        woken: false,
+        detour: None,
+    };
+    let wait = NavigationWait { navigation, outcome: Some("bug".to_owned()), change: None };
+    let going = Run { waits: Some(wait), ..run("triage", "lead", None) };
+    m.data.trails.read(&thread, OnThread { runs: vec![going], steps: Vec::new(), step_of: None }, at(50));
+
+    let shown = section(&m, &thread, 20);
+    let expected = ["◆ triage · lead             1m", "  ⇢ nav at a fork with out… 1m", "    not woken yet"];
+    assert_eq!(shown, expected, "{shown:#?}");
+    let brief = Page::new(thread).brief(&m.data, 120).to_string();
+    assert!(brief.contains("◆ triage, 0 running, waits on navigator nav (fork)"), "{brief}");
 }
 
 #[test]

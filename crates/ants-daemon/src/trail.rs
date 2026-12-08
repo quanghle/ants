@@ -37,8 +37,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ants_proto::provider::Origin;
 use ants_proto::{
-    CallAnswer, HeldChange, JsDomain, PendingCall, QueuedCall, RunId, RunLimit, RunState, SpendsFrom, ThreadId,
-    TrailFunction, TrailLimits, TrailRun, TrailSession, TrailSource, UserId,
+    CallAnswer, HeldChange, JsDomain, NavigationWait, PendingCall, QueuedCall, RunId, RunLimit, RunState, SpendsFrom,
+    ThreadId, TrailFunction, TrailLimits, TrailRun, TrailSession, TrailSource, UserId,
 };
 use ants_trail::{Limits, Run, Worker};
 use anyhow::Result;
@@ -149,6 +149,8 @@ pub struct RunStatus {
     pub waiting: Vec<Waited>,
     /// The calls of its script waiting for room to go out as steps.
     pub queued: usize,
+    /// Its wait on its navigator, if it waits on one.
+    pub navigation: Option<NavigationWait>,
 }
 
 /// A step a run waits on.
@@ -231,6 +233,9 @@ struct Slot {
     engine: tokio::sync::Mutex<Run>,
     /// Held while the run's records are put, so a later state never loses to an earlier one.
     writes: tokio::sync::Mutex<()>,
+    /// The run's wait on its navigator as its stored header last told it, on its thread
+    /// ([`StatusUpdate::Navigation`](ants_proto::StatusUpdate::Navigation)).
+    told: Mutex<Option<NavigationWait>>,
 }
 
 /// What a run's records hold.
@@ -261,10 +266,12 @@ struct Book {
 
 impl Slot {
     fn new(engine: Run, book: Book) -> Arc<Self> {
+        let told = NavigationWait::of(&book.header, &book.changes);
         Arc::new(Self {
             book: Mutex::new(book),
             engine: tokio::sync::Mutex::new(engine),
             writes: tokio::sync::Mutex::new(()),
+            told: Mutex::new(told),
         })
     }
 
@@ -409,10 +416,14 @@ impl Trails {
         if let Some(slot) = held {
             let book = slot.book();
             let waiting = book.pending.iter().map(Waited::of).collect();
-            return Ok(RunStatus { header: book.header.clone(), waiting, queued: book.queued.len() });
+            let navigation = NavigationWait::of(&book.header, &book.changes);
+            return Ok(RunStatus { header: book.header.clone(), waiting, queued: book.queued.len(), navigation });
         }
         match self.inner.store.header(run).await {
-            Ok(Some(header)) => Ok(RunStatus { header, waiting: Vec::new(), queued: 0 }),
+            Ok(Some(header)) => {
+                let navigation = NavigationWait::of(&header, &[]);
+                Ok(RunStatus { header, waiting: Vec::new(), queued: 0, navigation })
+            }
             Ok(None) => Err(format!("{} conducts no run {run}", self.inner.ant)),
             Err(e) => Err(format!("reading the run: {e:#}")),
         }
@@ -539,14 +550,24 @@ impl Trails {
         self.inner.store.put_bytes(key, serde_json::to_vec(&session)?).await
     }
 
+    /// Store the header of the run of `slot`, then tell on the run's thread how its wait on its navigator changed,
+    /// if it did and the run goes on.
     async fn save_header(&self, slot: &Slot) -> Result<()> {
         let _held = slot.writes.lock().await;
-        let header = {
+        let (header, wait) = {
             let mut book = slot.book();
             book.header.updated_at = Utc::now();
-            book.header.clone()
+            (book.header.clone(), NavigationWait::of(&book.header, &book.changes))
         };
-        self.inner.store.put_header(&header).await
+        self.inner.store.put_header(&header).await?;
+        let mut told = slot.told.lock().unwrap_or_else(PoisonError::into_inner);
+        if *told != wait {
+            told.clone_from(&wait);
+            if !header.finished() {
+                self.report_navigation(&header, wait);
+            }
+        }
+        Ok(())
     }
 }
 

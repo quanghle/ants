@@ -3,7 +3,7 @@
 
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
-    ColonyEntry, PendingCall, Role, RunLimit, RunState, TRAIL_RUNS_BUCKET, ThreadId, TrailFunction, TrailLeg,
+    ColonyEntry, Humans, PendingCall, Role, RunLimit, RunState, TRAIL_RUNS_BUCKET, ThreadId, TrailFunction, TrailLeg,
     TrailLimits, TrailParent, TrailRun, TrailSession, Uuid, trail_session_key,
 };
 use ants_test_support::user as p;
@@ -13,7 +13,7 @@ use serde_json::json;
 
 #[cfg(unix)]
 use super::super::trails::check_worker;
-use super::super::trails::{MAX_LISTED, check_runs, marks, stuck};
+use super::super::trails::{MAX_LISTED, check_runs, marks, navigator, stuck};
 use super::*;
 use crate::test_support::colony::entry;
 
@@ -389,5 +389,38 @@ fn the_map_reads_with_its_marks_and_warns_of_marks_left_on_places_no_saved_trail
                 "ants trail place restore old".to_owned()
             ),
         ]
+    );
+}
+
+#[test]
+fn the_colony_s_navigator_warns_when_a_human_or_no_daemon_of_the_colony_serves_it() {
+    let now = Utc::now();
+    let colony = colony(&["lead", "nav"], now);
+    let humans = Humans::of([p("alice")]);
+    let fixes = |first: Option<&str>| -> Vec<String> {
+        first
+            .into_iter()
+            .chain(["ants colony set --navigator ANT", "ants colony set --navigator none"])
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(
+        shown(&navigator(None, &colony, None)),
+        [(Status::Ok, "none set: each run's conductor navigates it".to_owned(), Vec::new())]
+    );
+    assert_eq!(
+        shown(&navigator(Some(&p("nav")), &colony, Some(&humans))),
+        [(Status::Ok, "nav navigates the colony's trail runs".to_owned(), Vec::new())]
+    );
+    let gone = "the colony's navigator away is served by no daemon of the colony: each run's conductor navigates its \
+                runs in its place";
+    assert_eq!(
+        shown(&navigator(Some(&p("away")), &colony, None)),
+        [(Status::Warn, gone.to_owned(), fixes(Some("start the daemon serving away")))]
+    );
+    let human = "the colony's navigator alice is a human: each run's conductor navigates its runs in its place";
+    assert_eq!(
+        shown(&navigator(Some(&p("alice")), &colony, Some(&humans))),
+        [(Status::Warn, human.to_owned(), fixes(None))]
     );
 }

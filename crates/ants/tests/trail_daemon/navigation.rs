@@ -1,10 +1,10 @@
 //! A run's navigator across restarts and ants: a fork wakes it once, a restarted conductor waking it when the first
 //! could not and never again once it did; a route change asked under the trail's `route_changes` ask is put to it, to
-//! take or refuse; the colony's navigator takes over from the conductor, answering with the navigate tool in a notice
+//! take or refuse, trail_status and status updates on the run's thread telling the wait; the colony's navigator takes over from the conductor, answering with the navigate tool in a notice
 //! to the conductor, a refusal coming back on the run's thread; and navigate on a thread where no run waits is refused.
 
 use ants_daemon::colony::settings;
-use ants_proto::{ChangeKind, MoveKind, Mover, Navigate, NavigateAction, NavigationKind};
+use ants_proto::{ChangeKind, MoveKind, Mover, Navigate, NavigateAction, NavigationKind, NavigationWait};
 
 use super::children::human_origin;
 use super::forks::{navigate, start_triage, write_triage};
@@ -54,7 +54,9 @@ async fn a_route_change_under_ask_waits_for_its_navigator_to_take_or_refuse_it()
     save(&dir, "navigated", &[], Some("ask"), ASKS);
     save(&dir, "lint", &[], None, "await agent(\"lint\", ant=\"ops\")\n");
     let mut lead = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
-    let run = lead.start_saved("navigated", human_origin(), TrailLimits::default(), ThreadId::generate()).await;
+    let thread = ThreadId::generate();
+    let mut status = lead.client.subscribe(subject::status(&ant("lead"), &thread)).await.unwrap();
+    let run = lead.start_saved("navigated", human_origin(), TrailLimits::default(), thread).await;
 
     let a = lead.step().await;
     assert!(lead.trails.take(&asking(&a, change(ChangeKind::Detour, "lint", "style first"))).await.unwrap());
@@ -64,11 +66,36 @@ async fn a_route_change_under_ask_waits_for_its_navigator_to_take_or_refuse_it()
     assert!(woken.text.contains("to decide a route change asked at navigated"), "{}", woken.text);
     assert!(woken.text.contains("dev asks a detour to lint once step 0 is answered: style first"), "{}", woken.text);
     assert!(lead.sends_no_step(Duration::from_millis(300)).await, "the run waits on its navigator");
+    let mcp = lead_mcp(&dir, &lead.js, &lead.trails).await;
+    let asked =
+        Envelope::new(ants_test_support::human(), ant("lead"), "status").with_owner(Some(ants_test_support::human()));
+    let _turn = mcp.begin(&asked);
+    let client = mcp_client(&mcp, &asked.thread_id).await;
+    let (ok, text) = call(&client, "trail_status", json!({"run": run.as_str()})).await;
+    let waits = "It waits on its navigator lead to take or refuse the detour to lint dev asked: style first, asked ";
+    assert!(ok && text.contains(waits) && text.contains(", woken; its navigator answers with navigate."), "{text}");
+    let (ok, text) = call(&client, "trail_status", json!({})).await;
+    assert!(ok && text.contains("; waits on its navigator lead (request)"), "{text}");
     let go = Navigate { trail: Some("lint".parse().unwrap()), ..navigate(&run, NavigateAction::Go, "lint") };
     let refused = lead.trails.navigate(&ant("lead"), go).await.unwrap_err();
     assert!(refused.contains("take or refuse it"), "{refused}");
     let done = lead.trails.navigate(&ant("lead"), navigate(&run, NavigateAction::Refuse, "not now")).await.unwrap();
     assert_eq!(done, "Refused the detour to lint.");
+    let mut told: Vec<Option<NavigationWait>> = Vec::new();
+    while told.len() < 3 {
+        let event = tokio::time::timeout(Duration::from_secs(10), status.next()).await.expect("a status").unwrap();
+        let event: StatusEvent = serde_json::from_slice(&event.payload).unwrap();
+        if let StatusUpdate::Navigation { run: of, navigation } = event.update {
+            assert_eq!(of, run);
+            told.push(navigation);
+        }
+    }
+    let asked = told[0].as_ref().expect("the run starts waiting");
+    let put = asked.change.as_ref().expect("the route change put to the navigator");
+    assert_eq!((asked.navigation.kind, asked.navigation.woken), (NavigationKind::Request, false));
+    assert_eq!((put.kind, put.place(), put.by.as_str()), (ChangeKind::Detour, "lint".to_owned(), "dev"));
+    assert!(told[1].as_ref().is_some_and(|woken| woken.navigation.woken), "its navigator woken: {told:?}");
+    assert_eq!(told[2], None, "it no longer waits once its navigator refused");
     let told = lead.notes(&a.thread_id, 1).await;
     assert!(told[0].contains("is refused: its navigator lead refused it: not now"), "the asking ant is told: {told:?}");
 

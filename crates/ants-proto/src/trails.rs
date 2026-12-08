@@ -33,16 +33,19 @@ pub use calls::{AgentArgs, ForkArgs, GotoArgs, TrailArgs};
 pub use control::{TrailAction, TrailOutcome, TrailReply, TrailRequest, TrailSource, TrailStart, WaitingStep};
 pub use map::RouteSummary;
 pub use map::{
-    CreditSource, Credits, EdgeMark, EdgeReason, EdgeSummary, MAP_LATEST_REASONS, MAX_CREDIT_WHY, MAX_MAP_GOAL,
-    MapCredit, MapEdge, MapMark, MapMove, MapRecord, PlaceRetired, RankedEdge, TRAIL_MAP_FADE, TRAIL_MAP_KEPT,
-    TrailMap, fork_tip_key, leg_place, place_id, trail_places,
+    CreditSource, Credits, EdgeMark, EdgeReason, EdgeSummary, FORK_TIP_PREFIX, MAP_LATEST_REASONS, MAX_CREDIT_WHY,
+    MAX_MAP_GOAL, MapCredit, MapEdge, MapMark, MapMove, MapRecord, PlaceRetired, RankedEdge, TRAIL_MAP_FADE,
+    TRAIL_MAP_KEPT, TrailMap, fork_tip_key, is_fork_tip_key, leg_place, place_id, trail_places,
 };
 pub use moves::{
     ChangeKind, HeldChange, LegVia, MAX_DETOUR_RESULT, MAX_FREEHAND, MAX_MOVE_REASON, MAX_OUTCOME_NAME,
     MAX_PLACE_OUTCOMES, MAX_ROUTE_REASON, MoveKind, Mover, Place, PlaceSpec, ReturnPoint, RouteChange, RouteChanges,
     RunDetour, TrailPlace, is_outcome_name, move_reason,
 };
-pub use navigation::{MAX_JOURNEY_SUMMARY, Navigate, NavigateAction, Navigation, NavigationKind, NavigatorWake};
+pub use navigation::{
+    AskedChange, MAX_JOURNEY_SUMMARY, Navigate, NavigateAction, Navigation, NavigationKind, NavigationWait,
+    NavigatorWake,
+};
 pub use ratings::{
     Counts, FIND_TRAILS_LIMIT, Finder, Found, LATEST_RATINGS, MAX_FIND_TRAILS, MAX_RATING_TASK, MAX_RATING_WHY, Query,
     RATING_FULL_WEIGHT, RATING_MATCH_WORDS, RatingOutcome, RatingSummary, TrailRating, serves, stem,

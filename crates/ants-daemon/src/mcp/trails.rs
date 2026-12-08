@@ -464,14 +464,25 @@ fn ran(header: &TrailRun, now: DateTime<Utc>) -> String {
     ants_proto::duration::format(Duration::from_secs(ran.as_secs()))
 }
 
-/// What `trail_status` tells of one run: its state and phase, what it spent of its limits, the steps it waits on and
-/// its result.
+/// What `trail_status` tells of one run: its state and phase, its wait on its navigator, what it spent of its limits,
+/// the steps it waits on and its result.
 fn status_text(status: &RunStatus, now: DateTime<Utc>) -> String {
-    let RunStatus { header, waiting, queued } = status;
+    let RunStatus { header, waiting, queued, navigation } = status;
     let limits = &header.limits;
     let mut out = format!("{}: {}.", named(header), state(header));
     if let Some(phase) = &header.phase {
         let _ = write!(out, " Phase: {phase}.");
+    }
+    if let Some(wait) = navigation.as_ref().filter(|_| !header.finished()) {
+        let asked = match seconds_since(wait.navigation.since, now) {
+            since if since == "0" => "just now".to_owned(),
+            since => format!("{since} ago"),
+        };
+        let _ = write!(
+            out,
+            "\nIt {}; its navigator answers with navigate.",
+            ants_client::trails::waits::line(wait, &asked)
+        );
     }
     let _ = write!(
         out,
@@ -537,7 +548,12 @@ fn status_text(status: &RunStatus, now: DateTime<Utc>) -> String {
 
 /// How long ago `header`'s run started, to the second.
 fn ran_since(header: &TrailRun, now: DateTime<Utc>) -> String {
-    let since = (now - header.started_at).to_std().unwrap_or_default();
+    seconds_since(header.started_at, now)
+}
+
+/// How long ago `at` was, to the second.
+fn seconds_since(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let since = (now - at).to_std().unwrap_or_default();
     ants_proto::duration::format(Duration::from_secs(since.as_secs()))
 }
 
@@ -559,6 +575,9 @@ fn listing(runs: &[TrailRun], now: DateTime<Utc>) -> String {
             header.limits.turns,
             ran_since(header, now),
         );
+        if let Some(navigation) = &header.navigation {
+            let _ = write!(out, "; waits on its navigator {} ({})", navigation.navigator, navigation.kind.as_str());
+        }
     }
     out
 }
@@ -595,7 +614,8 @@ impl Tools {
 
     #[tool(
         description = "Tell how a trail run this ant conducts stands: its state and phase, the steps and turns it spent \
-                       of its limits and its wall time, the steps it waits on, and its result or error once over. \
+                       of its limits and its wall time, the steps it waits on, its wait on its navigator (why, on \
+                       whom, since when, whether woken), and its result or error once over. \
                        Without `run`, list the runs this ant conducts that have not ended. Runs of other conductors \
                        are not this ant's to read."
     )]

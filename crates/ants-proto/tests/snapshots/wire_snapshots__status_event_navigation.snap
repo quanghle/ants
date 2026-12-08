@@ -1,0 +1,26 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "ant": "dev-a",
+  "thread_id": "019a7d2c-0000-7000-8000-000000000001",
+  "type": "navigation",
+  "run": "019a7d2f-0000-7000-8000-000000000001",
+  "navigation": {
+    "kind": "request",
+    "navigator": "nav",
+    "leg": 1,
+    "call": 4,
+    "since": "2025-01-01T12:00:00Z",
+    "woken": true,
+    "change": {
+      "kind": "detour",
+      "trail": "bisect",
+      "at": "narrow",
+      "by": "dev-a",
+      "reason": "flaky test, bisect first"
+    }
+  },
+  "at": "2025-01-01T12:00:00Z"
+}

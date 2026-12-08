@@ -383,8 +383,16 @@ A run's navigator is the ant choosing where the run goes where its script does n
 place, and for a route change its trail's `route_changes` puts to it (`"ask"`, [Moves](#moves-change_route)). It is
 the run's conductor, or the colony's navigator when the colony's settings name one (`ants colony set --navigator ANT`,
 [cli.md](cli.md#colony-settings)) that a live daemon serves; a navigator named but not served, or naming a human,
-leaves the runs to their conductors. The run records the turn it waits on (`navigation` in the run record,
-[Storage](#storage)): why (`fork`, `freehand` or `request`), the navigator, the leg and since when.
+leaves the runs to their conductors; `ants doctor` warns of such a setting (`trail navigator`, naming `ants colony set
+--navigator ANT|none`). The run records the turn it waits on (`navigation` in the run record, [Storage](#storage)):
+why (`fork`, `freehand` or `request`), the navigator, the leg and since when.
+
+A run waiting on its navigator shows so: `ants trail show RUN` prints a `navigation:` line (why, with a fork's outcome
+or the route change asked, who asked it and why; the navigator; how long ago it was asked; and whether it was woken
+or its detour is under way), `ants trail runs` marks the state (`running (fork)`), `trail_status` tells it to the
+conductor, and the side panel of `ants chat` shows it under the run's moves. The conductor tells each change of the
+wait, its start, its navigator woken, a detour of the navigator's under way or ended, and its end, in a `navigation`
+status event on the run's thread ([The run thread](#the-run-thread)).
 
 The conductor's daemon wakes the navigator once, with a message on the run's thread naming the run (`navigates` in the
 envelope, [architecture.md](architecture.md#daemon-notices)); its id derives from the run and the time the navigator
@@ -420,7 +428,8 @@ resumed.
 
 At a fork, the navigator's `leave_tip` leaves a tip on the trail of the place the run waits at, under the tip key
 `fork:<place>` (`fork:triage@classify`), and `trail_tips` searches those tips by default; `find_trails(from: place)`
-and `ants trail map PLACE` show the three best, and so does the next wake at that fork ([Tips](#tips)).
+and `ants trail map PLACE` show the three best, and so does the next wake at that fork ([Tips](#tips)). A step's
+tips block leaves them out, and out of its count of live tips: they are for navigators.
 
 ## Moves: change_route
 
@@ -517,9 +526,11 @@ A run reports on the thread it started with, as its conductor:
 - **Status events:** a `step` event (`run`, `call`, `label`, `phase`, `to`, `step_thread`, `stage`: `started`, `asked`
   once its ant asked a human, `answered`, `failed` or `dropped`) on the conductor's status of the run thread tells each
   step, its `phase` the one the script reported last before making the call, a `phase` event (`run`, `phase`) the phase
-  the script is in since, and a `leg` event (`run`, `leg`
-  counted from 0, `trail` unless inline, `waypoint` when entered at one) each leg's start, the first at the run's start
-  ([hooks.md](hooks.md#statusevent-on-antsstatusantthread)).
+  the script is in since, a `leg` event (`run`, `leg`
+  counted from 0, `trail` unless inline, `waypoint` when entered at one) each leg's start, the first at the run's start,
+  and a `navigation` event (`run`, `navigation` as the run record holds it, with the fork's `outcome` and the route
+  change put to the navigator, `change`; no `navigation` once the run waits on none) each change of its wait on its
+  navigator, not told as the run ends ([hooks.md](hooks.md#statusevent-on-antsstatusantthread)).
 - **In `ants chat`:** the thread view of the run thread lists each step where it started, with its label, the ant it
   went to, its stage (`waiting on a human` once its ant asked one) and its thread, which `Enter` on the step opens
   ([cli.md](cli.md#ants-chat)). Status events are never stored, so the view also reads the steps from the records of
