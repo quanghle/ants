@@ -56,6 +56,8 @@ mod guide_host;
 mod lifecycle;
 #[path = "trail_daemon/limits.rs"]
 mod limits;
+#[path = "trail_daemon/map.rs"]
+mod map;
 #[path = "trail_daemon/mcp.rs"]
 mod mcp;
 #[path = "trail_daemon/nested.rs"]
@@ -136,9 +138,13 @@ impl Drop for Conductor {
 async fn init(server: &NatsServer) {
     let (_, js) =
         ants_daemon::bus::connect(&server.url, None, None, &ants_test_support::human(), "init").await.unwrap();
-    for config in
-        [hub::trails_config(), hub::trail_runs_config(), hub::trail_tips_config(), hub::trail_ratings_config()]
-    {
+    for config in [
+        hub::trails_config(),
+        hub::trail_runs_config(),
+        hub::trail_tips_config(),
+        hub::trail_ratings_config(),
+        hub::trail_map_config(),
+    ] {
         js.create_stream(config).await.unwrap();
     }
 }

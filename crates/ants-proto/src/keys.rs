@@ -19,7 +19,11 @@ use crate::{
     JournalEntry, TRAIL_RATINGS_BUCKET, TRAIL_TIPS_BUCKET, TipRetired, TipVote, TrailRating, TrailRun, TrailRunIndex,
     TrailSession, TrailStepThread, TrailTip,
 };
-use crate::{PERMISSIONS_VERSION, PermissionsVersion, Reaction, RunId, ThreadId, TipId, TrailName, UserId, subject};
+#[cfg(doc)]
+use crate::{MapCredit, MapMark, MapMove, TRAIL_MAP_BUCKET};
+use crate::{
+    MapEdge, PERMISSIONS_VERSION, PermissionsVersion, Reaction, RunId, ThreadId, TipId, TrailName, UserId, subject,
+};
 
 /// Durable JetStream consumer name of a user's inbox. The CLI with an ant's credentials reads the ant's inbox back
 /// through one of its [`spare_readers`], with no ack, while the ant's daemon takes the inbox from it.
@@ -498,6 +502,42 @@ pub fn trail_tip_retired_key(trail: &TrailName, writer: &UserId, id: &TipId) -> 
 /// ant to its own ratings, then the run rated.
 pub fn trail_rating_key(trail: &TrailName, conductor: &UserId, run: &RunId) -> String {
     format!("{trail}.{conductor}.{run}")
+}
+
+/// The last token of the key of a conductor's credit of a run's moves in [`TRAIL_MAP_BUCKET`]
+/// ([`trail_map_credit_key`]): no leg's number.
+pub const MAP_CREDIT: &str = "credit";
+
+/// The key token, in a conductor's place, under which humans credit runs in [`TRAIL_MAP_BUCKET`]
+/// ([`trail_map_human_credit_key`]): no [`UserId`], as `_` is in none, so no ant's credentials
+/// (`$KV.ants_trail_map.<ant>.*.*`) write under it.
+pub const MAP_HUMAN_CREDIT: &str = "_credit";
+
+/// The key token, in a conductor's place, under which humans pin and ban the edges of the trail map
+/// ([`trail_map_mark_key`]): no ant's either.
+pub const MAP_MARK: &str = "_mark";
+
+/// Key of the [`MapMove`] that entered leg `leg` (its index in the run's route) of `conductor`'s run `run` in
+/// [`TRAIL_MAP_BUCKET`]: the conductor first, so credentials can confine an ant to its own moves.
+pub fn trail_map_move_key(conductor: &UserId, run: &RunId, leg: u32) -> String {
+    format!("{conductor}.{run}.{leg}")
+}
+
+/// Key of the conductor's [`MapCredit`] of its run `run` in [`TRAIL_MAP_BUCKET`], beside the run's moves.
+pub fn trail_map_credit_key(conductor: &UserId, run: &RunId) -> String {
+    format!("{conductor}.{run}.{MAP_CREDIT}")
+}
+
+/// Key of a human's [`MapCredit`] of `conductor`'s run `run` in [`TRAIL_MAP_BUCKET`]: [`MAP_HUMAN_CREDIT`] first, so
+/// only humans write it, then the run's conductor and the run.
+pub fn trail_map_human_credit_key(conductor: &UserId, run: &RunId) -> String {
+    format!("{MAP_HUMAN_CREDIT}.{conductor}.{run}")
+}
+
+/// Key of a human's [`MapMark`] of `edge` in [`TRAIL_MAP_BUCKET`]: [`MAP_MARK`] first, so only humans write it, then
+/// the edge's id ([`MapEdge::id`]), one mark per edge.
+pub fn trail_map_mark_key(edge: &MapEdge) -> String {
+    format!("{MAP_MARK}.{}", edge.id())
 }
 
 /// The conductor and run a key of [`trail_run_key`] names, or `None` for any other key of [`crate::TRAIL_RUNS_BUCKET`], as

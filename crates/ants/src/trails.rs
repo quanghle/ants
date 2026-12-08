@@ -6,12 +6,14 @@
 //! `~/.ants/trails/*.py` on this machine ([`saved`]); the tips are those of [`ants_proto::TRAIL_TIPS_BUCKET`], which
 //! humans retire and purge with their trail ([`tips`]); the ratings are those of
 //! [`ants_proto::TRAIL_RATINGS_BUCKET`], which conductors give their runs and humans purge with their trail
-//! ([`ratings`]); the runs are the records conductors keep in
+//! ([`ratings`]); the trail map is [`ants_proto::TRAIL_MAP_BUCKET`], whose runs humans credit ([`map`]); the runs are
+//! the records conductors keep in
 //! [`ants_proto::TRAIL_RUNS_BUCKET`], which humans read ([`runs`], [`follow`]), and humans ask a run's conductor to
 //! start, stop and resume one ([`control`], [`start`]).
 
 pub(crate) mod control;
 pub(crate) mod follow;
+pub(crate) mod map;
 pub(crate) mod ratings;
 pub(crate) mod runs;
 pub(crate) mod saved;

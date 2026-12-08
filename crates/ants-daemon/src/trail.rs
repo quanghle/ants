@@ -17,6 +17,7 @@ pub mod keeper;
 mod lifecycle;
 mod limits;
 mod load;
+mod map;
 mod nested;
 mod ratings;
 mod report;
@@ -56,6 +57,7 @@ pub use driver::MAX_RECORD;
 pub(crate) use invite::invitation;
 pub use invite::{EndWait, rating_hint};
 pub use limits::AskedLimits;
+pub use map::Map;
 pub use nested::{refused_on_route, within};
 pub use ratings::{Rated, RatedTrail, Ratings, colony_rated};
 pub(crate) use report::clip;
@@ -181,6 +183,7 @@ struct Inner {
     saved: Saved,
     tips: Tips,
     ratings: Ratings,
+    map: Map,
     humans: Registry,
     colony: Colony,
     outbox: Outbox,
@@ -311,6 +314,7 @@ impl Trails {
         let saved = Saved::new(&js, js_domain.as_ref(), trails_dir, ant.clone(), saves).await;
         let tips = Tips::new(&js, js_domain.as_ref()).await?;
         let ratings = Ratings::new(&js, js_domain.as_ref(), ant.clone()).await?;
+        let map = Map::new(&js, js_domain.as_ref(), ant.clone()).await?;
         let teams = crate::teams::open(&js, js_domain.as_ref()).await.ok();
         let (wake, woken) = mpsc::unbounded_channel();
         let inner = Inner {
@@ -321,6 +325,7 @@ impl Trails {
             saved,
             tips,
             ratings,
+            map,
             humans,
             colony,
             outbox,

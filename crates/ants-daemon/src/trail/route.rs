@@ -99,6 +99,7 @@ impl Trails {
         let stored = stored.await;
         if stored.is_ok() {
             self.report_route(&header).await;
+            self.record_move(&header).await;
         }
         self.wake_starved(&header);
         stored

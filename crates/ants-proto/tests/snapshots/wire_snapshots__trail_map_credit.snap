@@ -1,0 +1,14 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "conductor": "dev-a",
+  "run": "019a7d2f-0000-7000-8000-000000000001",
+  "outcome": "worked",
+  "source": "task",
+  "by": "dev-a",
+  "task": "Parse dates",
+  "why": "task sq-12 closed as done",
+  "at": "2025-01-01T12:08:00Z"
+}

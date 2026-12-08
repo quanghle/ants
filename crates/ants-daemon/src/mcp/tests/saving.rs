@@ -22,6 +22,7 @@ pub(super) async fn conducting(server: &NatsServer) -> (Trails, async_nats::jets
         crate::hub::trail_runs_config(),
         crate::hub::trail_tips_config(),
         crate::hub::trail_ratings_config(),
+        crate::hub::trail_map_config(),
     ];
     for config in configs {
         js.create_stream(config).await.unwrap();

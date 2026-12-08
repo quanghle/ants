@@ -80,6 +80,11 @@ pub enum Error {
     ForeignRating { key: String, at: String },
     #[error("invalid rating: {0}")]
     InvalidRating(String),
+    /// A record of the trail map found under another key than its own.
+    #[error("trail map record {key} found at {at}")]
+    ForeignMapRecord { key: String, at: String },
+    #[error("invalid trail map record: {0}")]
+    InvalidMapRecord(String),
     #[error("invalid board prefix {0:?}: use 1-16 of a-z and 0-9, starting with a letter")]
     InvalidBoardPrefix(String),
     #[error(

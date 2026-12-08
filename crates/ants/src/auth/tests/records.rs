@@ -547,13 +547,61 @@ async fn humans_save_the_trails_and_each_ant_keeps_only_the_runs_it_conducts() {
     );
 }
 
+/// Each ant puts the moves of its own runs and its credits of them on the trail map, a human credits any run and pins
+/// or bans edges, under keys no ant writes, and every one reads them all.
+#[tokio::test]
+async fn each_ant_maps_its_own_runs_and_only_humans_credit_any_run_or_pin_an_edge() {
+    use ants_proto::{
+        MapEdge, Place, RunId, TRAIL_MAP_BUCKET, trail_map_credit_key, trail_map_human_credit_key, trail_map_mark_key,
+        trail_map_move_key,
+    };
+    let Some(server) = Server::start() else { return };
+    let (human, dev_a, dev_b) = (ants_test_support::human(), p("dev-a"), p("dev-b"));
+    let (_a, a_js) = server.connect(&dev_a).await;
+    let (_b, b_js) = server.connect(&dev_b).await;
+    let (_h, h_js) = server.connect(&human).await;
+    let config = ants_daemon::hub::trail_map_config();
+    assert!(a_js.create_stream(config.clone()).await.is_err(), "only a human creates {}", config.name);
+    h_js.create_stream(config).await.unwrap();
+
+    let run = RunId::generate();
+    let edge = MapEdge { from: None, outcome: None, to: Place { trail: "deploy".parse().unwrap(), at: None } };
+    let as_a = DirectKv::whole(&a_js, None, TRAIL_MAP_BUCKET).await.unwrap();
+    as_a.put_for(trail_map_move_key(&dev_a, &run, 0), b"{}".to_vec(), Duration::from_secs(60)).await.unwrap();
+    as_a.put(trail_map_credit_key(&dev_a, &run), b"{}".to_vec()).await.unwrap();
+    for (forged, why) in [
+        (trail_map_move_key(&dev_b, &run, 0), "dev-a records no move of dev-b's runs"),
+        (trail_map_credit_key(&dev_b, &run), "nor credits them"),
+        (trail_map_human_credit_key(&dev_a, &run), "nor credits a run as a human"),
+        (trail_map_mark_key(&edge), "nor pins an edge"),
+    ] {
+        assert!(as_a.put(&forged, b"{}".to_vec()).await.is_err(), "{why}");
+    }
+    let as_human = DirectKv::whole(&h_js, None, TRAIL_MAP_BUCKET).await.unwrap();
+    as_human.put(trail_map_human_credit_key(&dev_a, &run), b"{}".to_vec()).await.unwrap();
+    as_human.put(trail_map_mark_key(&edge), b"{}".to_vec()).await.unwrap();
+    assert!(as_human.delete(trail_map_mark_key(&edge)).await.is_ok(), "a human lifts a mark");
+    assert!(as_human.put(trail_map_move_key(&dev_a, &run, 1), b"{}".to_vec()).await.is_err(), "a human moves no run");
+    let mut keys = Vec::new();
+    let read = DirectKv::whole(&b_js, None, TRAIL_MAP_BUCKET).await.unwrap();
+    read.scan(">", |key, _| keys.push(key.to_owned())).await.unwrap();
+    keys.sort();
+    let mut expected = vec![
+        trail_map_move_key(&dev_a, &run, 0),
+        trail_map_credit_key(&dev_a, &run),
+        trail_map_human_credit_key(&dev_a, &run),
+    ];
+    expected.sort();
+    assert_eq!(keys, expected, "an ant reads all of them");
+}
+
 /// One message with a `Nats-Rollup` header to a key an ant may write would remove every other entry of the bucket:
 /// the trail buckets `ants init` creates refuse it, under an ant's rights or a human's, and keep the entries of others.
 #[tokio::test]
 async fn a_rollup_under_an_ant_s_rights_leaves_the_trail_entries_of_others() {
     use ants_proto::{
-        RunId, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, TipId, trail_rating_key,
-        trail_session_key, trail_tip_key,
+        RunId, TRAIL_MAP_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, TipId,
+        trail_map_credit_key, trail_rating_key, trail_session_key, trail_tip_key,
     };
     let Some(server) = Server::start() else { return };
     let (human, dev_a, dev_b) = (ants_test_support::human(), p("dev-a"), p("dev-b"));
@@ -570,6 +618,7 @@ async fn a_rollup_under_an_ant_s_rights_leaves_the_trail_entries_of_others() {
         (TRAIL_RUNS_BUCKET, trail_session_key(&dev_a, &run), trail_session_key(&dev_b, &run)),
         (TRAIL_TIPS_BUCKET, trail_tip_key(&deploy, &dev_a, &tip), trail_tip_key(&deploy, &dev_b, &tip)),
         (TRAIL_RATINGS_BUCKET, rating_a, rating_b),
+        (TRAIL_MAP_BUCKET, trail_map_credit_key(&dev_a, &run), trail_map_credit_key(&dev_b, &run)),
     ];
     let rollup = async |js: &jetstream::Context, subject: String| {
         let mut headers = async_nats::HeaderMap::new();

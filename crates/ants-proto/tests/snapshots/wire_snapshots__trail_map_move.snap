@@ -1,0 +1,25 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "conductor": "dev-a",
+  "run": "019a7d2f-0000-7000-8000-000000000001",
+  "leg": 1,
+  "from": {
+    "trail": "triage",
+    "at": "classify"
+  },
+  "outcome": "bug",
+  "to": {
+    "trail": "fix"
+  },
+  "kind": "fork",
+  "by": {
+    "who": "ant",
+    "ant": "dev-a"
+  },
+  "reason": "a crash in the parser: a bug to fix",
+  "at": "2025-01-01T12:07:00Z",
+  "goal": "fix the date parser"
+}

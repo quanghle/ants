@@ -351,6 +351,10 @@ draw on those ratings.
   either: a `rate_trail` of the run made after the save rates the saved trail too, so rate the run again once saved.
 - On a thread a webhook or schedule started, `rate_trail` rates only the run reporting on that thread; `find_trails`
   works on any thread.
+- The rating also credits the run on the trail map, where each move between saved trails is an edge ants navigate by.
+  A run started from a task attempt's thread is credited by the task's end as well, which weighs more: `task_done`
+  done credits it `worked` (`partly` after a review asked for changes), failed `failed`; a human's
+  `ants trail credit` weighs most (the repository's `docs/trails.md`, The map).
 
 ## Saving
 

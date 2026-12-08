@@ -866,8 +866,18 @@ impl Hub {
             None => "",
         };
         let mut text = format!("Task {task} is closed as {}{verdict}; its attempt has ended.", resolution.as_str());
+        let closed = match self.tasks.get() {
+            Some(access) => read_task(access, &task).await.inspect_err(|e| {
+                tracing::warn!(%task, %thread, error = e, "reading a task closed as its attempt ended");
+            }),
+            None => Err(String::new()),
+        };
+        let Ok(closed) = closed else { return Ok(text) };
+        if let (Some(trails), Some(fence)) = (self.trails.get(), held.fence) {
+            trails.credit_task_runs(&closed, fence).await;
+        }
         if resolution == Resolution::Done
-            && let Some(suggestion) = self.unsaved_trail(thread, &task).await
+            && let Some(suggestion) = self.unsaved_trail(thread, &closed.task).await
         {
             let _ = write!(text, "\n{suggestion}");
         }
@@ -875,14 +885,10 @@ impl Hub {
     }
 
     /// The suggestion to save the script that was the trail of `task`, just closed as done ([`Hub::suggest_saving`]);
-    /// none when the task, its runs or the saved trails cannot be read, as the task is closed all the same.
-    async fn unsaved_trail(&self, thread: &ThreadId, task: &TaskId) -> Option<String> {
-        let suggested = match read_task(self.tasks.get()?, task).await {
-            Ok(history) => self.suggest_saving(thread, &history.task).await,
-            Err(e) => Err(e),
-        };
-        suggested.unwrap_or_else(|e| {
-            tracing::warn!(%task, %thread, error = e, "finding whether the trail of a closed task is saved");
+    /// none when its runs or the saved trails cannot be read, as the task is closed all the same.
+    async fn unsaved_trail(&self, thread: &ThreadId, task: &Task) -> Option<String> {
+        self.suggest_saving(thread, task).await.unwrap_or_else(|e| {
+            tracing::warn!(task = %task.id, %thread, error = e, "finding whether the trail of a closed task is saved");
             None
         })
     }

@@ -1,0 +1,301 @@
+//! Tests of the trail map: the moves of a run's route, the keys and wire form of its records, how they are read back,
+//! how the map folds them (fading, trust, credit weights, pins and bans) and how it ranks the edges from a place.
+
+use chrono::TimeDelta;
+use serde_json::json;
+
+use super::*;
+use crate::provider::{Origin, Starter};
+use crate::{LegVia, RunState, TrailLimits, p};
+
+fn day(n: i64) -> DateTime<Utc> {
+    "2026-06-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap() + TimeDelta::days(n)
+}
+
+fn place(text: &str) -> Place {
+    match text.split_once('@') {
+        Some((trail, at)) => Place { trail: trail.parse().unwrap(), at: Some(at.to_owned()) },
+        None => Place { trail: text.parse().unwrap(), at: None },
+    }
+}
+
+fn edge(from: Option<&str>, outcome: Option<&str>, to: &str) -> MapEdge {
+    MapEdge { from: from.map(place), outcome: outcome.map(str::to_owned), to: place(to) }
+}
+
+fn leg(trail: Option<&str>, at: Option<&str>, via: LegVia, started_at: DateTime<Utc>) -> TrailLeg {
+    TrailLeg {
+        trail: trail.map(|trail| trail.parse().unwrap()),
+        local: false,
+        at: at.map(str::to_owned),
+        phases: Vec::new(),
+        script: "1".to_owned(),
+        args: json!({}),
+        first_call: 0,
+        started_at,
+        steps: 0,
+        via,
+        outcome: None,
+    }
+}
+
+fn run(route: Vec<TrailLeg>, by: Starter) -> TrailRun {
+    TrailRun {
+        run: RunId::generate(),
+        conductor: p("dev-a"),
+        route,
+        owner: None,
+        thread: ThreadId::generate(),
+        parent: None,
+        spends_from: None,
+        grants: Vec::new(),
+        origin: Origin { by, channel: None },
+        work_branch: None,
+        limits: TrailLimits::default(),
+        state: RunState::Running,
+        phase: None,
+        steps: 0,
+        turns: 0,
+        started_at: day(0),
+        updated_at: day(0),
+        ended_at: None,
+    }
+}
+
+fn human_starter() -> Starter {
+    Starter::Human { user: p("alice") }
+}
+
+/// A move of a run of its own by `conductor`, taking `edge` at `at`.
+fn took(conductor: &str, edge: &MapEdge, at: DateTime<Utc>) -> MapMove {
+    MapMove {
+        conductor: p(conductor),
+        run: RunId::generate(),
+        leg: 1,
+        edge: edge.clone(),
+        kind: MoveKind::Goto,
+        by: Mover::Script,
+        reason: None,
+        at,
+        untrusted: false,
+        goal: None,
+    }
+}
+
+fn credit(taken: &MapMove, outcome: RatingOutcome, source: CreditSource, at: DateTime<Utc>) -> MapCredit {
+    let by = if source == CreditSource::Human { p("alice") } else { taken.conductor.clone() };
+    MapCredit {
+        conductor: taken.conductor.clone(),
+        run: taken.run.clone(),
+        outcome,
+        source,
+        by,
+        task: None,
+        why: None,
+        at,
+    }
+}
+
+fn mark(edge: &MapEdge, mark: EdgeMark, at: DateTime<Utc>) -> MapMark {
+    MapMark { edge: edge.clone(), mark, by: p("alice"), why: None, at }
+}
+
+#[test]
+fn each_leg_of_a_saved_trail_is_a_move_from_the_place_before_and_an_inline_or_local_leg_is_none() {
+    let bug = LegVia {
+        kind: MoveKind::Fork,
+        by: Mover::Ant { ant: p("dev-a") },
+        reason: Some("a crash, so a bug".to_owned()),
+        outcome: Some("bug".to_owned()),
+    };
+    let route = vec![
+        leg(Some("triage"), Some("classify"), LegVia::default(), day(0)),
+        leg(Some("fix"), None, bug.clone(), day(1)),
+        leg(Some("release"), None, LegVia { kind: MoveKind::Goto, ..LegVia::default() }, day(2)),
+    ];
+    let mut taken = run(route, human_starter());
+    let start = MapMove::of(&taken, 0).unwrap();
+    assert_eq!(
+        (start.edge.clone(), start.kind, start.leg, start.at),
+        (edge(None, None, "triage@classify"), MoveKind::Start, 0, day(0))
+    );
+    let fork = MapMove::of(&taken, 1).unwrap();
+    assert_eq!(fork.edge, edge(Some("triage@classify"), Some("bug"), "fix"));
+    assert_eq!((fork.kind, &fork.by, fork.reason.as_deref()), (MoveKind::Fork, &bug.by, Some("a crash, so a bug")));
+    assert_eq!(fork.key(), format!("dev-a.{}.1", taken.run));
+    assert!(!fork.untrusted && fork.counts(day(1)));
+    assert_eq!(MapMove::of(&taken, 2).unwrap().edge.to_string(), "fix -> release");
+    assert_eq!(MapMove::of(&taken, 3), None, "no such leg");
+
+    taken.route[1].local = true;
+    assert_eq!(MapMove::of(&taken, 1), None, "a trail only the conductor's machine has is no place");
+    assert_eq!(MapMove::of(&taken, 2).unwrap().edge, edge(None, None, "release"), "entered as at a start");
+    taken.route[0].trail = None;
+    assert_eq!(MapMove::of(&taken, 0), None, "an inline script is no place");
+
+    let hooked = run(vec![leg(Some("triage"), None, LegVia::default(), day(0))], Starter::Webhook { user: p("hook") });
+    let untrusted = MapMove::of(&hooked, 0).unwrap();
+    assert!(untrusted.untrusted && !untrusted.counts(day(0)), "an untrusted run's moves count for nothing");
+}
+
+#[test]
+fn records_read_back_under_their_own_keys_only() {
+    let fork = edge(Some("triage@classify"), Some("bug"), "fix");
+    let taken = MapMove { reason: Some("bisect first".to_owned()), ..took("dev-a", &fork, day(0)) };
+    let value = serde_json::to_value(&taken).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "conductor": "dev-a", "run": taken.run.as_str(), "leg": 1,
+            "from": {"trail": "triage", "at": "classify"}, "outcome": "bug", "to": {"trail": "fix"},
+            "kind": "goto", "reason": "bisect first", "at": "2026-06-01T00:00:00Z"
+        })
+    );
+    let bytes = serde_json::to_vec(&taken).unwrap();
+    assert_eq!(MapRecord::read(&taken.key(), &bytes), Some(MapRecord::Move(taken.clone())));
+    let foreign = format!("dev-b.{}.1", taken.run);
+    assert_eq!(MapRecord::read(&foreign, &bytes), None, "a move of dev-a's under dev-b's key");
+
+    let own = credit(&taken, RatingOutcome::Worked, CreditSource::Own, day(1));
+    assert_eq!(own.key(), format!("dev-a.{}.credit", taken.run));
+    let bytes = serde_json::to_vec(&own).unwrap();
+    assert_eq!(MapRecord::read(&own.key(), &bytes), Some(MapRecord::Credit(own.clone())));
+    let claimed = MapCredit { source: CreditSource::Human, ..own.clone() };
+    let bytes = serde_json::to_vec(&claimed).unwrap();
+    assert_eq!(MapRecord::read(&own.key(), &bytes), None, "a conductor claims no human's weight");
+    let forged = MapCredit { by: p("dev-b"), ..own.clone() };
+    assert!(forged.check().is_err(), "a conductor's credit is given by the conductor");
+
+    let human = credit(&taken, RatingOutcome::Failed, CreditSource::Human, day(2));
+    assert_eq!(human.key(), format!("_credit.dev-a.{}", taken.run));
+    let bytes = serde_json::to_vec(&human).unwrap();
+    assert_eq!(MapRecord::read(&human.key(), &bytes), Some(MapRecord::Credit(human)));
+    assert_eq!(MapRecord::read(&own.key(), &bytes), None, "a human's credit under the conductor's key");
+
+    let pin = mark(&fork, EdgeMark::Pinned, day(3));
+    assert_eq!(pin.key(), format!("_mark.{}", fork.id()));
+    assert_eq!(fork.id().len(), 16);
+    assert_ne!(fork.id(), edge(Some("triage@classify"), None, "fix").id());
+    assert_ne!(fork.id(), edge(None, Some("bug"), "fix").id());
+    let bytes = serde_json::to_vec(&pin).unwrap();
+    assert_eq!(MapRecord::read(&pin.key(), &bytes), Some(MapRecord::Mark(pin)));
+    let other = mark(&edge(None, None, "fix"), EdgeMark::Pinned, day(3)).key();
+    assert_eq!(MapRecord::read(&other, &bytes), None, "a mark of another edge's key");
+
+    let bad = MapMove { edge: edge(Some("triage"), Some("two words"), "fix"), ..taken.clone() };
+    assert!(bad.check_key(&bad.key()).is_err(), "an outcome is a name");
+    let long = MapMove { reason: Some("x".repeat(MAX_MOVE_REASON + 1)), ..taken };
+    assert!(long.check_key(&long.key()).is_err());
+}
+
+#[test]
+fn edges_count_trusted_moves_within_ninety_days_and_their_strongest_credits() {
+    let now = day(100);
+    let fix = edge(Some("triage@classify"), Some("bug"), "fix");
+    let mut map = TrailMap::new(now);
+    // Fresh enough: credited by its conductor, then by its task, then by a human, the strongest counting.
+    let a = MapMove { reason: Some("first".to_owned()), ..took("dev-a", &fix, day(20)) };
+    let b = MapMove { reason: Some("second".to_owned()), ..took("dev-b", &fix, day(30)) };
+    let c = MapMove { reason: Some("third".to_owned()), ..took("dev-a", &fix, day(40)) };
+    let d = MapMove { reason: Some("fourth".to_owned()), ..took("dev-a", &fix, day(50)) };
+    let faded = took("dev-a", &fix, day(9));
+    let untrusted = MapMove { untrusted: true, ..took("dev-a", &fix, day(60)) };
+    let ahead = took("dev-a", &fix, day(101));
+    for taken in [&a, &b, &c, &d, &faded, &untrusted, &ahead] {
+        map.add(MapRecord::Move(taken.clone()));
+    }
+    for credit in [
+        credit(&a, RatingOutcome::Worked, CreditSource::Task, day(21)),
+        credit(&a, RatingOutcome::Failed, CreditSource::Own, day(22)),
+        credit(&b, RatingOutcome::Partly, CreditSource::Own, day(31)),
+        credit(&c, RatingOutcome::Worked, CreditSource::Own, day(41)),
+        credit(&c, RatingOutcome::Failed, CreditSource::Human, day(42)),
+        credit(&c, RatingOutcome::Worked, CreditSource::Task, day(43)),
+        credit(&faded, RatingOutcome::Worked, CreditSource::Human, day(10)),
+        credit(&untrusted, RatingOutcome::Worked, CreditSource::Human, day(61)),
+    ] {
+        map.add(MapRecord::Credit(credit));
+    }
+    assert_eq!(map.credit(&a.conductor, &a.run).unwrap().source, CreditSource::Task, "a weaker credit replaces none");
+    assert_eq!(map.credit(&c.conductor, &c.run).unwrap().outcome, RatingOutcome::Failed, "the human's");
+
+    let edges = map.edges();
+    assert_eq!(edges.len(), 1, "{edges:?}");
+    let summary = &edges[0];
+    assert_eq!((&summary.edge, summary.runs, summary.credited), (&fix, 4, 3));
+    assert_eq!(summary.credits, Credits { worked: 2.0, partly: 1.0, failed: 3.0 });
+    assert_eq!((summary.credits.alpha(), summary.credits.beta()), (3.5, 4.5));
+    let reasons: Vec<&str> = summary.reasons.iter().map(|r| r.reason.as_str()).collect();
+    assert_eq!(reasons, ["fourth", "third", "second"], "the latest three, latest first");
+    assert_eq!(summary.last_used, Some(day(50)));
+    assert!(!summary.pinned && !summary.banned);
+
+    // Same source again: the later replaces it.
+    let mut again = map.clone();
+    again.add(MapRecord::Credit(credit(&b, RatingOutcome::Worked, CreditSource::Own, day(32))));
+    assert_eq!(again.edges()[0].credits, Credits { worked: 3.0, partly: 0.0, failed: 3.0 });
+}
+
+#[test]
+fn edges_from_a_place_or_the_start_take_one_outcome_or_any_and_marks_show_without_runs() {
+    let now = day(10);
+    let mut map = TrailMap::new(now);
+    let start = edge(None, None, "triage@classify");
+    let bug = edge(Some("triage@classify"), Some("bug"), "fix");
+    let question = edge(Some("triage@classify"), Some("question"), "answer");
+    let planned = edge(Some("triage@classify"), Some("bug"), "bisect");
+    for edge in [&start, &bug, &question] {
+        map.add(MapRecord::Move(took("dev-a", edge, day(1))));
+    }
+    map.add(MapRecord::Mark(mark(&planned, EdgeMark::Banned, day(1))));
+    map.add(MapRecord::Mark(mark(&planned, EdgeMark::Pinned, day(2))));
+    map.add(MapRecord::Mark(mark(&planned, EdgeMark::Banned, day(0))));
+
+    let to = |edges: Vec<EdgeSummary>| edges.into_iter().map(|e| e.edge.to.to_string()).collect::<Vec<_>>();
+    assert_eq!(to(map.edges_from(None, None)), ["triage@classify"]);
+    let classify = place("triage@classify");
+    assert_eq!(to(map.edges_from(Some(&classify), None)), ["bisect", "fix", "answer"], "by outcome, then place");
+    assert_eq!(to(map.edges_from(Some(&classify), Some("bug"))), ["bisect", "fix"]);
+    assert_eq!(to(map.edges_from(Some(&place("fix")), None)), Vec::<String>::new());
+    let marked = map.edges_from(Some(&classify), Some("bug")).remove(0);
+    assert!(marked.pinned && !marked.banned && marked.runs == 0 && marked.last_used.is_none(), "the latest mark");
+    assert_eq!(bug.to_string(), "triage@classify -[bug]-> fix");
+    assert_eq!(start.to_string(), "start -> triage@classify");
+}
+
+#[test]
+fn edges_rank_pinned_first_banned_last_and_the_rest_by_a_seeded_draw_of_their_weighted_credits() {
+    let now = day(10);
+    let classify = place("triage@classify");
+    let targets = ["bisect", "fix", "ask", "drop", "wait"];
+    let mut map = TrailMap::new(now);
+    // fix works for every run; bisect fails; ask is untried.
+    for (to, outcome, runs) in [("fix", RatingOutcome::Worked, 6), ("bisect", RatingOutcome::Failed, 6)] {
+        for _ in 0..runs {
+            let taken = took("dev-a", &edge(Some("triage@classify"), Some("bug"), to), day(1));
+            map.add(MapRecord::Credit(credit(&taken, outcome, CreditSource::Task, day(2))));
+            map.add(MapRecord::Move(taken));
+        }
+    }
+    map.add(MapRecord::Move(took("dev-a", &edge(Some("triage@classify"), Some("bug"), "ask"), day(1))));
+    map.add(MapRecord::Mark(mark(&edge(Some("triage@classify"), Some("bug"), "drop"), EdgeMark::Banned, day(1))));
+    map.add(MapRecord::Mark(mark(&edge(Some("triage@classify"), Some("bug"), "wait"), EdgeMark::Pinned, day(1))));
+
+    let order = |thread: &ThreadId| {
+        map.ranked(Some(&classify), Some("bug"), thread)
+            .into_iter()
+            .map(|e| e.summary.edge.to.to_string())
+            .collect::<Vec<_>>()
+    };
+    let mut fix_over_bisect = 0;
+    for _ in 0..50 {
+        let thread = ThreadId::generate();
+        let ranked = order(&thread);
+        assert_eq!(ranked.len(), targets.len());
+        assert_eq!((ranked[0].as_str(), ranked[4].as_str()), ("wait", "drop"), "{ranked:?}");
+        assert_eq!(ranked, order(&thread), "the same search on a thread ranks the same");
+        let at = |to: &str| ranked.iter().position(|r| r == to).unwrap();
+        fix_over_bisect += usize::from(at("fix") < at("bisect"));
+    }
+    assert!(fix_over_bisect >= 48, "Beta(7, 1) against Beta(1, 13): {fix_over_bisect} of 50");
+}

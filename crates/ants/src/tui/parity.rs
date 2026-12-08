@@ -28,7 +28,6 @@ enum Chat {
     /// Why ants chat has none.
     Exempt(&'static str),
     /// A gap to close: the bd issue tracking it.
-    #[expect(dead_code, reason = "no gap is open now: drop this once a row names one")]
     Missing(&'static str),
 }
 
@@ -139,6 +138,7 @@ const CLI: &[(&str, Chat)] = &[
     ("trail runs", Slash("trail")),
     ("trail stop", Slash("trail")),
     ("trail resume", Slash("trail")),
+    ("trail credit", Missing("ants-f2aqy.4")),
     ("digest", Slash("digest")),
     ("attachment get", Slash("save")),
     ("notify", Slash("notify")),

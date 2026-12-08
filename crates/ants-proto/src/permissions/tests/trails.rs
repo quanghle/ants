@@ -53,13 +53,15 @@ fn humans_save_trails_ants_ask_the_keeper_and_each_ant_writes_only_the_runs_it_c
             "$JS.API.DIRECT.GET.KV_ants_trails",
             "$JS.API.DIRECT.GET.KV_ants_trail_tips",
             "$JS.API.DIRECT.GET.KV_ants_trail_ratings",
+            "$JS.API.DIRECT.GET.KV_ants_trail_map",
             "$JS.API.DIRECT.GET.KV_ants_trail_runs.$KV.ants_trail_runs.dev-a.>",
             "$JS.API.CONSUMER.CREATE.KV_ants_trail_runs.runsread-dev-a.$KV.ants_trail_runs.dev-a.>",
             "$JS.API.CONSUMER.MSG.NEXT.KV_ants_trail_runs.runsread-dev-a",
             "$JS.API.CONSUMER.DELETE.KV_ants_trail_runs.runsread-dev-a",
             "$KV.ants_trail_runs.dev-a.>",
             "$KV.ants_trail_tips.*.dev-a.>",
-            "$KV.ants_trail_ratings.*.dev-a.*"
+            "$KV.ants_trail_ratings.*.dev-a.*",
+            "$KV.ants_trail_map.dev-a.*.*"
         ]
     );
     assert_eq!(
@@ -68,6 +70,7 @@ fn humans_save_trails_ants_ask_the_keeper_and_each_ant_writes_only_the_runs_it_c
             "$JS.API.DIRECT.GET.KV_ants_trails",
             "$JS.API.DIRECT.GET.KV_ants_trail_tips",
             "$JS.API.DIRECT.GET.KV_ants_trail_ratings",
+            "$JS.API.DIRECT.GET.KV_ants_trail_map",
             "$JS.API.STREAM.CREATE.KV_ants_trails",
             "$JS.API.STREAM.INFO.KV_ants_trails",
             "$KV.ants_trails.*",
@@ -81,10 +84,15 @@ fn humans_save_trails_ants_ask_the_keeper_and_each_ant_writes_only_the_runs_it_c
             "$JS.API.STREAM.CREATE.KV_ants_trail_ratings",
             "$JS.API.STREAM.INFO.KV_ants_trail_ratings",
             "$JS.API.STREAM.PURGE.KV_ants_trail_ratings",
+            "$JS.API.STREAM.CREATE.KV_ants_trail_map",
+            "$JS.API.STREAM.INFO.KV_ants_trail_map",
+            "$KV.ants_trail_map._credit.*.*",
+            "$KV.ants_trail_map._mark.*",
             "$JS.API.STREAM.UPDATE.KV_ants_trails",
             "$JS.API.STREAM.UPDATE.KV_ants_trail_runs",
             "$JS.API.STREAM.UPDATE.KV_ants_trail_tips",
-            "$JS.API.STREAM.UPDATE.KV_ants_trail_ratings"
+            "$JS.API.STREAM.UPDATE.KV_ants_trail_ratings",
+            "$JS.API.STREAM.UPDATE.KV_ants_trail_map"
         ]
     );
     let may = |perms: &Permissions, s: &str| perms.publish.iter().any(|have| covers(have, s));
@@ -178,6 +186,46 @@ fn each_ant_rates_only_its_own_runs_and_humans_only_purge_ratings() {
     let leaf = ant.with_js_domain(Some(&"hub".parse().unwrap()));
     assert!(may(&leaf, "$JS.hub.API.DIRECT.GET.KV_ants_trail_ratings"));
     assert!(may(&leaf, &format!("$JS.hub.API.{own}")) && !may(&leaf, &format!("$JS.hub.API.{others}")));
+}
+
+#[test]
+fn each_ant_maps_only_its_own_runs_and_only_humans_credit_any_run_and_pin_or_ban_edges() {
+    let may = |perms: &Permissions, s: &str| perms.publish.iter().any(|have| covers(have, s));
+    let run: crate::RunId = "019a7d2f-0000-7000-8000-000000000001".parse().unwrap();
+    let edge =
+        crate::MapEdge { from: None, outcome: None, to: crate::Place { trail: "deploy".parse().unwrap(), at: None } };
+    let key = |key: String| format!("$KV.ants_trail_map.{key}");
+    let own_move = key(crate::trail_map_move_key(&p("dev-a"), &run, 0));
+    let own_credit = key(crate::trail_map_credit_key(&p("dev-a"), &run));
+    let others_move = key(crate::trail_map_move_key(&p("dev-b"), &run, 0));
+    let others_credit = key(crate::trail_map_credit_key(&p("dev-b"), &run));
+    let human_credit = key(crate::trail_map_human_credit_key(&p("dev-a"), &run));
+    let pin = key(crate::trail_map_mark_key(&edge));
+    let read = "$JS.API.DIRECT.GET.KV_ants_trail_map";
+    let ant = Permissions::for_user(&p("dev-a"), Role::Ant);
+    assert!(may(&ant, &own_move) && may(&ant, &own_credit) && may(&ant, read));
+    for denied in [&others_move, &others_credit, &human_credit, &pin, &format!("{own_move}.x")] {
+        assert!(!may(&ant, denied), "an ant may publish {denied}");
+    }
+    let human = Permissions::for_user(&p("alice"), Role::Human);
+    assert!(may(&human, &human_credit) && may(&human, &pin) && may(&human, read));
+    for denied in [&own_move, &own_credit] {
+        assert!(!may(&human, denied), "a human may publish {denied}: a conductor's moves and credits are its own");
+    }
+    // An assistant maps its own runs as an ant, and credits, pins and bans nothing for its human.
+    let assistant = Permissions::for_assistant(&p("pa"), &p("alice"));
+    assert!(may(&assistant, &key(crate::trail_map_move_key(&p("pa"), &run, 0))) && may(&assistant, read));
+    for denied in [&human_credit, &pin, &own_move, "$JS.API.STREAM.CREATE.KV_ants_trail_map"] {
+        assert!(!may(&assistant, denied), "an assistant may publish {denied}");
+    }
+    let leaf = ant.with_js_domain(Some(&"hub".parse().unwrap()));
+    assert!(may(&leaf, "$JS.hub.API.DIRECT.GET.KV_ants_trail_map"));
+    assert!(may(&leaf, &format!("$JS.hub.API.{own_move}")) && !may(&leaf, &format!("$JS.hub.API.{others_move}")));
+    let observer = Permissions::for_observer(&p("watcher"));
+    let webhook = Permissions::for_webhook(&p("hook"), &[Destination::Ant(p("dev-a"))]);
+    for none in [observer, webhook] {
+        assert!(!may(&none, read) && !may(&none, &own_move), "{none:?}");
+    }
 }
 
 #[test]

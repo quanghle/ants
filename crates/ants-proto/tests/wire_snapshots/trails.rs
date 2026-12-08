@@ -1,4 +1,5 @@
-//! Snapshots of trails: their admin orders, runs and child runs, ratings, control requests, limits and answers.
+//! Snapshots of trails: their admin orders, runs and child runs, ratings, the map's records, control requests, limits and
+//! answers.
 
 use super::*;
 
@@ -266,6 +267,48 @@ fn trail_ratings() {
             untrusted: false,
             at: at(6),
         },
+    );
+}
+
+#[test]
+fn trail_map() {
+    let place = |trail: &str, at: Option<&str>| Place { trail: trail.parse().unwrap(), at: at.map(str::to_owned) };
+    let edge = MapEdge {
+        from: Some(place("triage", Some("classify"))),
+        outcome: Some("bug".to_owned()),
+        to: place("fix", None),
+    };
+    snap(
+        "trail_map_move",
+        &MapMove {
+            conductor: user("dev-a"),
+            run: run(),
+            leg: 1,
+            edge: edge.clone(),
+            kind: MoveKind::Fork,
+            by: Mover::Ant { ant: user("dev-a") },
+            reason: Some("a crash in the parser: a bug to fix".to_owned()),
+            at: at(7),
+            untrusted: false,
+            goal: Some("fix the date parser".to_owned()),
+        },
+    );
+    snap(
+        "trail_map_credit",
+        &MapCredit {
+            conductor: user("dev-a"),
+            run: run(),
+            outcome: RatingOutcome::Worked,
+            source: CreditSource::Task,
+            by: user("dev-a"),
+            task: Some("Parse dates".to_owned()),
+            why: Some("task sq-12 closed as done".to_owned()),
+            at: at(8),
+        },
+    );
+    snap(
+        "trail_map_mark",
+        &MapMark { edge, mark: EdgeMark::Pinned, by: user("alice"), why: Some("bugs go to fix".to_owned()), at: at(9) },
     );
 }
 

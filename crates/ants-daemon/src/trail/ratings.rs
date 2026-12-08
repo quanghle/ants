@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use ants_proto::{
-    Counts, Finder, Found, JsDomain, Query, RatingOutcome, SavedTrail, Saver, TRAIL_RATINGS_BUCKET, TRAILS_BUCKET,
-    ThreadId, TrailName, TrailRating, TrailRun, UserId, script_sha256, serves,
+    Counts, CreditSource, Finder, Found, JsDomain, Query, RatingOutcome, SavedTrail, Saver, TRAIL_RATINGS_BUCKET,
+    TRAILS_BUCKET, ThreadId, TrailName, TrailRating, TrailRun, UserId, script_sha256, serves,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -141,7 +141,8 @@ impl Trails {
     /// `outcome` for `task`, because of `why`: one rating per trail, replacing an earlier rating of the run. A trail
     /// taken is rated of the script the run ran, one saved from the run of its script now; a trail taken but no longer
     /// saved is not rated, nor one saved from the run by another than its conductor. A rating of an untrusted run says
-    /// so ([`TrailRating::untrusted`]).
+    /// so ([`TrailRating::untrusted`]). The run is credited on the trail map with its rating too ([`Trails::credit`]),
+    /// unless its task's outcome credited it already.
     pub async fn rate(&self, run: &TrailRun, outcome: RatingOutcome, task: &str, why: &str) -> Result<Rated, String> {
         let at = Utc::now();
         let saved = self.saved_trails().await?;
@@ -196,6 +197,9 @@ impl Trails {
                 replaced: earlier.map(|earlier| earlier.outcome),
                 saved_from,
             });
+        }
+        if let Err(e) = self.credit(run, outcome, CreditSource::Own, Some(task), Some(why)).await {
+            tracing::warn!(run = %run.run, error = e, "crediting a rated run on the trail map");
         }
         Ok(Rated { trails: rated, unsaved })
     }

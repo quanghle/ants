@@ -128,6 +128,7 @@ impl Trails {
         self.save_header(&slot).await?;
         self.report_start(&started, &meta).await;
         self.report_leg(&started);
+        self.record_move(&started).await;
         locked(&self.inner.runs).insert(run.clone(), slot);
         self.wake(&run);
         tracing::info!(run = %run, parent = ?started.parent.map(|parent| parent.run), "trail run started");

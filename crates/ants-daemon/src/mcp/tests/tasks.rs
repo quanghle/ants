@@ -14,12 +14,12 @@
 //! only into the lead's triage, of untrusted origin, and is refused every other task and team change but the attempt's
 //! own `task_wait`, `task_done` and `task_release`, as is a thread whose attempt cannot be read, whose own declarations
 //! still reach the keeper. The thread stays untrusted so once the attempt ended, across a restart too. Closing a task as done suggests saving the script its attempt ran as its trail, when that
-//! worked and is not saved.
+//! worked and is not saved, and credits the runs linked to its attempt with its outcome on the trail map.
 
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
-    Assignee, DueReason, Requester, RunState, TaskChange, TaskDraft, TaskDue, TaskId, TaskOp, TaskOutcome, TaskRequest,
-    WaitKind, WaitOutcome,
+    Assignee, CreditSource, DueReason, RatingOutcome, Requester, RunState, TaskChange, TaskDraft, TaskDue, TaskId,
+    TaskOp, TaskOutcome, TaskRequest, WaitKind, WaitOutcome,
 };
 use ants_test_support::NatsServer;
 
@@ -562,6 +562,64 @@ async fn a_run_started_from_the_attempt_s_thread_is_linked_to_it_and_one_from_an
     assert!(!ok && text.contains("has ended meanwhile"), "{text}");
     let attempt = stores.task(&task).await.unwrap().unwrap().task.attempt.unwrap();
     assert!(attempt.lacks_trail(), "{attempt:?}");
+}
+
+/// Closing a task credits the runs linked to its attempt on the trail map with its outcome, over the conductor's own
+/// rating of them, whenever that comes.
+#[tokio::test]
+async fn closing_a_task_credits_the_runs_linked_to_its_attempt_with_its_outcome_on_the_trail_map() {
+    let Some(server) = NatsServer::start() else { return };
+    let home = home("tasks-trail-credit");
+    let (mcp, asker, stores) = serving(&home, "dev-a", &server).await;
+    let (trails, js) = super::saving::conducting(&server).await;
+    mcp.with_trails(trails.clone());
+    let runs = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    let current = from_human();
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    // Closes a task whose attempt has a run of the saved trail `parse` linked, as `resolution`: that run.
+    let close = async |resolution: &str| {
+        let create =
+            TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft: TaskDraft::new("Parse dates", 2) };
+        let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
+        let assign = TaskChange::Assigned { to: Some(Assignee::Ant { ant: user("dev-a") }) };
+        let op = TaskOp::Change { task: task.clone(), change: assign };
+        applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
+        start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+        let _turn = mcp.begin_checked(&current).await.unwrap();
+        let fence = entry(&stores, "dev-a", &task).await.unwrap().fence;
+        let done = RunState::Done { result: serde_json::json!(1) };
+        let run = ants_test_support::trail_run(&user("dev-a"), Some("parse"), done, chrono::Utc::now());
+        runs.put(run.key(), serde_json::to_vec(&run).unwrap().into()).await.unwrap();
+        trails.map().put_move(&ants_proto::MapMove::of(&run, 0).unwrap()).await.unwrap();
+        let op = TaskOp::Change { task: task.clone(), change: TaskChange::AttemptTrailRun { run: run.run.clone() } };
+        let mut request = TaskRequest::new(&Requester::Ant(user("dev-a")), op);
+        request.fence = fence;
+        request.thread_id = Some(current.thread_id.clone());
+        applied(asker.ask(&request).await.unwrap());
+        let (ok, text) =
+            call(&client, "task_done", serde_json::json!({"reason": "parsed", "resolution": resolution})).await;
+        assert!(ok, "{text}");
+        (task, run)
+    };
+    let credited = async |run: &ants_proto::TrailRun| {
+        let credit = trails.map().own_credit(&run.run).await.unwrap().expect("a credit");
+        (credit.outcome, credit.source, credit.task, credit.why)
+    };
+    let (task, worked) = close("done").await;
+    let why = Some(format!("task {task} closed as worked: parsed"));
+    let task_credit = (RatingOutcome::Worked, CreditSource::Task, Some("Parse dates".to_owned()), why);
+    assert_eq!(credited(&worked).await, task_credit);
+    let rated = trails.credit(&worked, RatingOutcome::Failed, CreditSource::Own, Some("parse"), Some("no")).await;
+    assert_eq!(rated, Ok(false), "the conductor's own rating weighs less than its task's outcome");
+    assert_eq!(credited(&worked).await, task_credit);
+
+    let (_, failed) = close("failed").await;
+    assert_eq!(credited(&failed).await.0, RatingOutcome::Failed);
+    let edges = trails.edges_from(None, None, &current.thread_id).await.unwrap();
+    assert_eq!(edges.len(), 1, "{edges:?}");
+    let summary = &edges[0].summary;
+    assert_eq!((summary.runs, summary.credits.worked, summary.credits.failed), (2, 2.0, 2.0));
 }
 
 #[tokio::test]

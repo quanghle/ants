@@ -238,7 +238,9 @@ impl Tools {
                        failed for `task`, the task it served in a line, because of `why`, a concrete reason. It rates \
                        each saved trail the run took that is still saved and each this ant saved from its script, one rating per run and trail: \
                        rating the run again replaces it. A child run a trail() call started is rated by its own id. \
-                       Ants choosing a trail with find_trails draw on these ratings, so rate every run. On a thread a \
+                       The rating also credits the run's moves on the trail map, unless the end of the task attempt \
+                       the run is linked to credited them. Ants choosing a trail with find_trails draw on these \
+                       ratings, so rate every run. On a thread a \
                        webhook or schedule started, only the run reporting on that thread is rated."
     )]
     async fn rate_trail(

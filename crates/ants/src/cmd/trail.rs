@@ -1,9 +1,9 @@
-//! `ants trail`: save, list, show and remove saved trails, list and retire the tips ants left on their steps, and
-//! start, list, show, follow, stop and resume the runs of trails ([`crate::trails`]).
+//! `ants trail`: save, list, show and remove saved trails, list and retire the tips ants left on their steps, start,
+//! list, show, follow, stop and resume the runs of trails, and credit them on the trail map ([`crate::trails`]).
 
 use std::path::PathBuf;
 
-use ants_proto::{RunId, TrailName, UserId};
+use ants_proto::{RatingOutcome, RunId, TrailName, UserId};
 use anyhow::{Result, bail};
 use async_nats::jetstream;
 use chrono::Utc;
@@ -13,7 +13,7 @@ use clap_complete::engine::ArgValueCandidates;
 use crate::completions;
 use crate::connection::Nats;
 use crate::trails::{
-    Found, LimitArgs, ResumeLimitArgs, RunArgs, Shown, TipsArgs, control, find, follow, ratings, run_shown, runs,
+    Found, LimitArgs, ResumeLimitArgs, RunArgs, Shown, TipsArgs, control, find, follow, map, ratings, run_shown, runs,
     saved, saved_trails, start, tips,
 };
 
@@ -89,6 +89,19 @@ pub(crate) enum TrailCommand {
         #[arg(long)]
         follow: bool,
     },
+    /// Credit a run on the trail map: how it served what it was for, worked, partly or failed. A human's credit
+    /// outweighs the conductor's own rating of the run (`rate_trail`) and the outcome of the task attempt it is linked
+    /// to, on every move the run took between the colony's saved trails; crediting the run again replaces it. Takes a
+    /// run's id or a unique start of one. Needs a human's credentials.
+    Credit {
+        /// The run's id, or a unique start of one.
+        run: runs::Pick,
+        /// worked, partly or failed.
+        outcome: RatingOutcome,
+        /// Why, in a line: at most 500 characters.
+        #[arg(long, value_name = "TEXT")]
+        why: Option<String>,
+    },
     /// List the runs of trails conductors recorded, oldest first: run id, trail, conductor, owner, state, phase, steps
     /// and turns spent of their limits, and when each started and ended. Needs a human's credentials.
     Runs {
@@ -162,6 +175,14 @@ pub(crate) async fn run(nats: &Nats<'_>, command: TrailCommand) -> Result<()> {
             }
         }
         TrailCommand::Tips { tips: args, json } => show_tips(nats, &args, json).await?,
+        TrailCommand::Credit { run, outcome, why } => {
+            nats.me.must_be_human("crediting a run")?;
+            let (_, js) = nats.connect("ants-cli").await?;
+            let header = runs::pick(&js, &run).await?;
+            let now = Utc::now();
+            let credited = map::credit(&js, &header, outcome, why.as_deref(), &nats.me.id, now).await?;
+            println!("{}", map::credited(&credited, now));
+        }
         TrailCommand::Rm { name } => {
             nats.me.must_be_human("removing a trail")?;
             let (_, js) = nats.connect("ants-cli").await?;

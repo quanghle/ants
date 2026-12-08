@@ -8,8 +8,8 @@ use ants_proto::{
     COLONY_SETTINGS_BUCKET, DEVICES_BUCKET, FILES_BUCKET, FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET,
     MACHINES_BUCKET, NOTIFY_BUCKET, OWNERS_BUCKET, PRESENCE_BUCKET, PRESENCE_TTL, REACTIONS_BUCKET, READ_BUCKET,
     STORED_INBOX_DESTINATION, STORED_INBOX_SOURCE, STREAM, STREAM_SUBJECTS, TASK_QUEUE_BUCKET, TASKS_BUCKET,
-    TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUN_RETENTION, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET,
-    TRAILS_BUCKET, TrailLimits, WEBHOOK_RETENTION, WEBHOOKS_BUCKET, subject,
+    TEAMS_BUCKET, THREADS_BUCKET, TRAIL_MAP_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUN_RETENTION, TRAIL_RUNS_BUCKET,
+    TRAIL_TIPS_BUCKET, TRAILS_BUCKET, TrailLimits, WEBHOOK_RETENTION, WEBHOOKS_BUCKET, subject,
 };
 use async_nats::jetstream::{kv, stream};
 
@@ -182,6 +182,19 @@ pub fn trail_tips_config() -> stream::Config {
 /// The trails' ratings ([`TRAIL_RATINGS_BUCKET`]): a rating lasts until a human purges its trail's.
 pub fn trail_ratings_config() -> stream::Config {
     trails_bucket_config(TRAIL_RATINGS_BUCKET, "Trail ratings, each written by its run's conductor", Duration::ZERO)
+}
+
+/// The trail map ([`TRAIL_MAP_BUCKET`]): it takes per-message TTLs, by which a conductor's moves and credits go
+/// [`ants_proto::TRAIL_MAP_KEPT`] after their put, once faded from the map; a human's credits and marks last.
+pub fn trail_map_config() -> stream::Config {
+    stream::Config {
+        allow_message_ttl: true,
+        ..trails_bucket_config(
+            TRAIL_MAP_BUCKET,
+            "The trail map: each run's moves and its credits, written by its conductor, and humans' credits and marks",
+            Duration::ZERO,
+        )
+    }
 }
 
 /// The team directory ([`TEAMS_BUCKET`]): one key, every team, lasting until a human changes it.

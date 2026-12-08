@@ -19,6 +19,7 @@ use crate::{Envelope, TRAIL_RUNS_BUCKET, TRAILS_BUCKET};
 
 mod calls;
 mod control;
+mod map;
 mod moves;
 mod ratings;
 mod runs;
@@ -29,6 +30,10 @@ mod tips;
 
 pub use calls::{AgentArgs, ForkArgs, GotoArgs, TrailArgs};
 pub use control::{TrailAction, TrailOutcome, TrailReply, TrailRequest, TrailSource, TrailStart, WaitingStep};
+pub use map::{
+    CreditSource, Credits, EdgeMark, EdgeReason, EdgeSummary, MAP_LATEST_REASONS, MAX_CREDIT_WHY, MAX_MAP_GOAL,
+    MapCredit, MapEdge, MapMark, MapMove, MapRecord, RankedEdge, TRAIL_MAP_FADE, TRAIL_MAP_KEPT, TrailMap, leg_place,
+};
 pub use moves::{
     LegVia, MAX_FREEHAND, MAX_MOVE_REASON, MAX_OUTCOME_NAME, MAX_PLACE_OUTCOMES, MoveKind, Mover, Place, PlaceSpec,
     RouteChanges, TrailPlace, is_outcome_name,

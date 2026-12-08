@@ -23,8 +23,8 @@ use ants_proto::{
     ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, COLONY_SETTINGS_BUCKET, COLONY_TTL,
     DEVICES_BUCKET, FILES_BUCKET, FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET, INCARNATION_KEY, JsDomain,
     LINKS_BUCKET, MACHINES_BUCKET, NOTIFY_BUCKET, OWNERS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET, READ_BUCKET,
-    SESSIONS_BUCKET, STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RATINGS_BUCKET,
-    TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, WEBHOOKS_BUCKET, subject,
+    SESSIONS_BUCKET, STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_MAP_BUCKET,
+    TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, WEBHOOKS_BUCKET, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::context::{
@@ -39,8 +39,8 @@ pub use configs::{
     MAX_CONSUMERS, TASK_QUEUE_HISTORY, boards_config, chains_config, channels_config, colony_config,
     colony_settings_config, devices_config, files_config, humans_config, identities_config, kept_config,
     machines_config, notify_config, owners_config, presence_config, reactions_config, read_config, stored_inbox,
-    stream_config, task_queue_config, tasks_config, teams_config, threads_config, trail_ratings_config,
-    trail_runs_config, trail_tips_config, trails_config, webhooks_config,
+    stream_config, task_queue_config, tasks_config, teams_config, threads_config, trail_map_config,
+    trail_ratings_config, trail_runs_config, trail_tips_config, trails_config, webhooks_config,
 };
 
 /// A JetStream object `ants init` sets up.
@@ -69,6 +69,8 @@ pub enum Object {
     TrailRuns,
     TrailTips,
     TrailRatings,
+    /// The trail map ([`TRAIL_MAP_BUCKET`]).
+    TrailMap,
     Teams,
     /// The task log ([`TASKS_BUCKET`]).
     Tasks,
@@ -83,7 +85,7 @@ pub enum Object {
 
 impl Object {
     /// Every object, the stream first.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Stream,
         Self::Colony,
         Self::Sessions,
@@ -106,6 +108,7 @@ impl Object {
         Self::TrailRuns,
         Self::TrailTips,
         Self::TrailRatings,
+        Self::TrailMap,
         Self::Teams,
         Self::Tasks,
         Self::Boards,
@@ -139,6 +142,7 @@ impl Object {
             Self::TrailRuns => TRAIL_RUNS_BUCKET,
             Self::TrailTips => TRAIL_TIPS_BUCKET,
             Self::TrailRatings => TRAIL_RATINGS_BUCKET,
+            Self::TrailMap => TRAIL_MAP_BUCKET,
             Self::Teams => TEAMS_BUCKET,
             Self::Tasks => TASKS_BUCKET,
             Self::Boards => BOARDS_BUCKET,
@@ -186,6 +190,7 @@ impl Object {
             Self::TrailRuns => Spec::Stream(Box::new(trail_runs_config())),
             Self::TrailTips => Spec::Stream(Box::new(trail_tips_config())),
             Self::TrailRatings => Spec::Stream(Box::new(trail_ratings_config())),
+            Self::TrailMap => Spec::Stream(Box::new(trail_map_config())),
             Self::Teams => Spec::Stream(Box::new(teams_config())),
             Self::Tasks => Spec::Stream(Box::new(tasks_config())),
             Self::Boards => Spec::Stream(Box::new(boards_config())),
@@ -545,6 +550,7 @@ mod tests {
             Object::TrailRuns,
             Object::TrailTips,
             Object::TrailRatings,
+            Object::TrailMap,
             Object::Teams,
             Object::Tasks,
             Object::Boards,
@@ -566,6 +572,7 @@ mod tests {
                 Object::TrailRuns,
                 Object::TrailTips,
                 Object::TrailRatings,
+                Object::TrailMap,
                 Object::Teams,
                 Object::Tasks,
                 Object::Boards,

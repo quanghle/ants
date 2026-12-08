@@ -179,6 +179,9 @@ fn reviewer(set: &TaskSet, directory: &TeamDirectory, task: &Task, by: &Assignee
     Some(Assignee::Ant { ant: ant.clone() })
 }
 
+/// How a review asking for changes is named in the output of the wait on review it fires ([`verdict`]).
+pub const CHANGES_ASKED: &str = "changes asked";
+
 /// How the wait on review of `task`, set at `round`, stands with its children `children` (its descendants will do):
 /// the output it fires with once each review answering it is closed, or one asks for changes or is closed as failed,
 /// not made; None while it waits. Each review's line names its verdict, or that it was not made, with the reason.
@@ -198,7 +201,7 @@ pub fn verdict(task: &TaskId, children: &[Task], round: DateTime<Utc>) -> Option
             let aspect = r.review.as_ref().map_or("-", |o| o.aspect.as_str());
             let by = r.assignee.as_ref().map_or_else(|| "unassigned".to_owned(), ToString::to_string);
             let verdict = match (r.state, r.verdict) {
-                (TaskState::Done, Some(ReviewVerdict::Changes)) => "changes asked",
+                (TaskState::Done, Some(ReviewVerdict::Changes)) => CHANGES_ASKED,
                 (TaskState::Done, _) => "approved",
                 (TaskState::Failed, _) => "not made",
                 _ => "still open",

@@ -1,0 +1,571 @@
+//! The trail map: every move a run of a saved trail took is an edge ([`MapEdge`]) from the place it left, or the run's
+//! start, and the outcome that place ended with, to the place it entered. The conductor's daemon keeps one
+//! [`MapMove`] per run and leg in [`TRAIL_MAP_BUCKET`], written as the leg starts, and credits the run once it is known
+//! how the run served what it was for ([`MapCredit`]): its own rating (weight 1), the outcome of the task attempt the
+//! run is linked to (2), or a human's credit (3), the strongest given counting. Humans pin and ban edges
+//! ([`MapMark`]). A [`TrailMap`] folds the bucket on read: per edge the runs that took it, their weighted credits,
+//! the latest reasons, its last use and its marks, leaving out the moves of untrusted runs and those older than
+//! [`TRAIL_MAP_FADE`]; it ranks the edges from a place by a seeded draw from Beta(1 + worked + partly/2, 1 + failed +
+//! partly/2) of their weighted credits, as a search for trails ranks them by their ratings.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use super::ratings::beta_draw;
+#[cfg(doc)]
+use crate::TRAIL_MAP_BUCKET;
+use crate::{
+    Error, MAP_CREDIT, MAP_HUMAN_CREDIT, MAP_MARK, MAX_MOVE_REASON, MAX_RATING_TASK, MAX_RATING_WHY, MoveKind, Mover,
+    Place, RatingOutcome, RunId, TRAIL_CLOCK_SKEW, ThreadId, TrailLeg, TrailRun, UserId, is_outcome_name,
+    trail_map_credit_key, trail_map_human_credit_key, trail_map_mark_key, trail_map_move_key,
+};
+
+/// How long a move counts on the map: an older one has faded out of it.
+pub const TRAIL_MAP_FADE: Duration = Duration::from_hours(90 * 24);
+/// How long [`TRAIL_MAP_BUCKET`] keeps a conductor's move or credit after its put: a day past [`TRAIL_MAP_FADE`].
+pub const TRAIL_MAP_KEPT: Duration = Duration::from_hours(91 * 24);
+/// Most of an edge's latest reasons an [`EdgeSummary`] keeps.
+pub const MAP_LATEST_REASONS: usize = 3;
+/// Most characters of a move's goal and a credit's task: what the run was for.
+pub const MAX_MAP_GOAL: usize = MAX_RATING_TASK;
+/// Most characters of a credit's reason.
+pub const MAX_CREDIT_WHY: usize = MAX_RATING_WHY;
+
+/// An edge of the map: from a place, or a run's start (`from` none), and the outcome that place ended with (none when
+/// the move named none), to a place. Shown as `start -> fix`, `triage@classify -> fix` or
+/// `triage@classify -[bug]-> fix`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct MapEdge {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Place>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    pub to: Place,
+}
+
+impl MapEdge {
+    /// The edge's id in a key ([`trail_map_mark_key`]): 16 lowercase hex digits of the SHA-256 of its places and
+    /// outcome.
+    pub fn id(&self) -> String {
+        let from = self.from.as_ref().map_or_default(ToString::to_string);
+        let hash = Sha256::new()
+            .chain_update(from)
+            .chain_update([0])
+            .chain_update(self.outcome.as_deref().unwrap_or_default())
+            .chain_update([0])
+            .chain_update(self.to.to_string())
+            .finalize();
+        hash[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// Check its outcome: a name ([`is_outcome_name`]).
+    pub fn check(&self) -> Result<(), Error> {
+        match &self.outcome {
+            Some(outcome) if !is_outcome_name(outcome) => {
+                Err(Error::InvalidMapRecord(format!("an outcome {outcome:?} is no name")))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl fmt::Display for MapEdge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.from {
+            Some(from) => write!(f, "{from}")?,
+            None => f.write_str("start")?,
+        }
+        match &self.outcome {
+            Some(outcome) => write!(f, " -[{outcome}]-> {}", self.to),
+            None => write!(f, " -> {}", self.to),
+        }
+    }
+}
+
+/// The place a leg is at, as the map knows it: none for an inline script's, and none for a trail only the conductor's
+/// machine has ([`TrailLeg::local`]).
+pub fn leg_place(leg: &TrailLeg) -> Option<Place> {
+    let trail = leg.trail.clone().filter(|_| !leg.local)?;
+    Some(Place { trail, at: leg.at.clone() })
+}
+
+/// A move of a run in [`TRAIL_MAP_BUCKET`], under [`MapMove::key`]: how leg `leg` of the run was entered, put by the
+/// run's conductor as the leg starts. Readers should treat unknown fields as additions, not errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapMove {
+    pub conductor: UserId,
+    pub run: RunId,
+    /// The leg's index in the run's route.
+    pub leg: u32,
+    #[serde(flatten)]
+    pub edge: MapEdge,
+    pub kind: MoveKind,
+    #[serde(default, skip_serializing_if = "Mover::is_script")]
+    pub by: Mover,
+    /// Why, as the mover said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// When the leg started.
+    pub at: DateTime<Utc>,
+    /// Whether the run was untrusted ([`crate::TrailRating::untrusted`]): its moves count for nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untrusted: bool,
+    /// What the run was for, when it was started for a goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+}
+
+impl MapMove {
+    /// The move that entered leg `leg` of `run`'s route: none when that leg is at no place ([`leg_place`]). A leg
+    /// after one at no place, an inline script's, enters the map there, as a start does.
+    pub fn of(run: &TrailRun, leg: usize) -> Option<Self> {
+        let entered = run.route.get(leg)?;
+        let to = leg_place(entered)?;
+        let from = leg.checked_sub(1).and_then(|left| run.route.get(left)).and_then(leg_place);
+        let outcome = entered.via.outcome.clone().filter(|_| from.is_some());
+        Some(Self {
+            conductor: run.conductor.clone(),
+            run: run.run.clone(),
+            leg: u32::try_from(leg).ok()?,
+            edge: MapEdge { from, outcome, to },
+            kind: entered.via.kind,
+            by: entered.via.by.clone(),
+            reason: entered.via.reason.clone(),
+            at: entered.started_at,
+            untrusted: !run.origin.trusted(),
+            goal: None,
+        })
+    }
+
+    /// Its key in [`TRAIL_MAP_BUCKET`] ([`trail_map_move_key`]).
+    pub fn key(&self) -> String {
+        trail_map_move_key(&self.conductor, &self.run, self.leg)
+    }
+
+    /// Check what a reader takes from the bucket: the move is stored under its own key, and within its bounds: an
+    /// outcome that is a name, a reason of at most [`MAX_MOVE_REASON`] characters and a goal of at most
+    /// [`MAX_MAP_GOAL`].
+    pub fn check_key(&self, key: &str) -> Result<(), Error> {
+        if key != self.key() {
+            return Err(Error::ForeignMapRecord { key: self.key(), at: key.to_owned() });
+        }
+        self.edge.check()?;
+        if self.reason.as_ref().is_some_and(|reason| reason.chars().count() > MAX_MOVE_REASON) {
+            return Err(Error::InvalidMapRecord(format!("a reason has at most {MAX_MOVE_REASON} characters")));
+        }
+        if self.goal.as_ref().is_some_and(|goal| goal.chars().count() > MAX_MAP_GOAL) {
+            return Err(Error::InvalidMapRecord(format!("a goal has at most {MAX_MAP_GOAL} characters")));
+        }
+        Ok(())
+    }
+
+    /// Whether it counts on the map at `now`: of a trusted run, no older than [`TRAIL_MAP_FADE`] and dated no more than
+    /// [`TRAIL_CLOCK_SKEW`] ahead.
+    pub fn counts(&self, now: DateTime<Utc>) -> bool {
+        let age = (now - self.at).to_std().unwrap_or_default();
+        !self.untrusted && self.at <= now + TRAIL_CLOCK_SKEW && age <= TRAIL_MAP_FADE
+    }
+}
+
+/// Where a run's credit came from, weakest first: the source of the strongest credit given counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreditSource {
+    /// The conductor's own rating of the run (`rate_trail`).
+    Own,
+    /// The outcome of the task attempt the run is linked to.
+    Task,
+    /// A human's credit (`ants trail credit`).
+    Human,
+}
+
+impl CreditSource {
+    /// What a credit of this source weighs on the map: 1, 2 or 3.
+    pub fn weight(self) -> f64 {
+        match self {
+            Self::Own => 1.0,
+            Self::Task => 2.0,
+            Self::Human => 3.0,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Own => "own",
+            Self::Task => "task",
+            Self::Human => "human",
+        }
+    }
+}
+
+impl fmt::Display for CreditSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How a run served what it was for, crediting each of its moves on the map: in [`TRAIL_MAP_BUCKET`] under
+/// [`MapCredit::key`], the conductor's beside its run's moves, a human's under a key only humans write. Crediting the
+/// run again from the same place replaces it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapCredit {
+    pub conductor: UserId,
+    pub run: RunId,
+    pub outcome: RatingOutcome,
+    pub source: CreditSource,
+    /// Who gave it: the conductor, of its own rating or its task's outcome, or the human.
+    pub by: UserId,
+    /// What the run was for: the rating's task, or the title of the task the run is linked to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+impl MapCredit {
+    /// Its key in [`TRAIL_MAP_BUCKET`]: [`trail_map_human_credit_key`] for a human's, else [`trail_map_credit_key`].
+    pub fn key(&self) -> String {
+        match self.source {
+            CreditSource::Human => trail_map_human_credit_key(&self.conductor, &self.run),
+            CreditSource::Own | CreditSource::Task => trail_map_credit_key(&self.conductor, &self.run),
+        }
+    }
+
+    /// Check its bounds: a task of at most [`MAX_MAP_GOAL`] characters, a reason of at most [`MAX_CREDIT_WHY`], and a
+    /// conductor's credit given by the conductor.
+    pub fn check(&self) -> Result<(), Error> {
+        if self.task.as_ref().is_some_and(|task| task.chars().count() > MAX_MAP_GOAL) {
+            return Err(Error::InvalidMapRecord(format!("a task has at most {MAX_MAP_GOAL} characters")));
+        }
+        if self.why.as_ref().is_some_and(|why| why.chars().count() > MAX_CREDIT_WHY) {
+            return Err(Error::InvalidMapRecord(format!("a reason has at most {MAX_CREDIT_WHY} characters")));
+        }
+        if self.source != CreditSource::Human && self.by != self.conductor {
+            return Err(Error::InvalidMapRecord(format!("{} credits only its own runs", self.by)));
+        }
+        Ok(())
+    }
+
+    /// [`MapCredit::check`], and that it is stored under its own key: a human's credit under a key only humans
+    /// write.
+    pub fn check_key(&self, key: &str) -> Result<(), Error> {
+        if key != self.key() {
+            return Err(Error::ForeignMapRecord { key: self.key(), at: key.to_owned() });
+        }
+        self.check()
+    }
+
+    /// Whether it outweighs `other`, a credit of the same run: of a stronger source, or of the same and later.
+    pub fn outweighs(&self, other: &Self) -> bool {
+        (self.source, self.at) > (other.source, other.at)
+    }
+}
+
+/// A human's mark on an edge ([`MapMark`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeMark {
+    /// To be taken: it ranks first.
+    Pinned,
+    /// Not to be taken: it ranks last.
+    Banned,
+}
+
+/// A human's pin or ban of an edge in [`TRAIL_MAP_BUCKET`], under [`MapMark::key`]: one per edge, a later mark
+/// replacing it, a delete lifting it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapMark {
+    #[serde(flatten)]
+    pub edge: MapEdge,
+    pub mark: EdgeMark,
+    pub by: UserId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+impl MapMark {
+    /// Its key in [`TRAIL_MAP_BUCKET`] ([`trail_map_mark_key`]).
+    pub fn key(&self) -> String {
+        trail_map_mark_key(&self.edge)
+    }
+
+    /// Check that it is stored under its own key, with a reason of at most [`MAX_CREDIT_WHY`] characters.
+    pub fn check_key(&self, key: &str) -> Result<(), Error> {
+        if key != self.key() {
+            return Err(Error::ForeignMapRecord { key: self.key(), at: key.to_owned() });
+        }
+        self.edge.check()?;
+        if self.why.as_ref().is_some_and(|why| why.chars().count() > MAX_CREDIT_WHY) {
+            return Err(Error::InvalidMapRecord(format!("a reason has at most {MAX_CREDIT_WHY} characters")));
+        }
+        Ok(())
+    }
+}
+
+/// A record of [`TRAIL_MAP_BUCKET`], told apart by its key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MapRecord {
+    Move(MapMove),
+    Credit(MapCredit),
+    Mark(MapMark),
+}
+
+impl MapRecord {
+    /// The record `value` stored under `key`: none when it does not read, or is not stored under its own key.
+    pub fn read(key: &str, value: &[u8]) -> Option<Self> {
+        let record = if key.starts_with(&format!("{MAP_MARK}.")) {
+            Self::Mark(serde_json::from_slice(value).ok()?)
+        } else if key.starts_with(&format!("{MAP_HUMAN_CREDIT}.")) || key.ends_with(&format!(".{MAP_CREDIT}")) {
+            Self::Credit(serde_json::from_slice(value).ok()?)
+        } else {
+            Self::Move(serde_json::from_slice(value).ok()?)
+        };
+        let checked = match &record {
+            Self::Move(found) => found.check_key(key),
+            Self::Credit(found) => found.check_key(key),
+            Self::Mark(found) => found.check_key(key),
+        };
+        checked.is_ok().then_some(record)
+    }
+}
+
+/// The credits of the runs that took an edge, each weighing its source's weight ([`CreditSource::weight`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Credits {
+    pub worked: f64,
+    pub partly: f64,
+    pub failed: f64,
+}
+
+impl Credits {
+    pub fn add(&mut self, outcome: RatingOutcome, weight: f64) {
+        match outcome {
+            RatingOutcome::Worked => self.worked += weight,
+            RatingOutcome::Partly => self.partly += weight,
+            RatingOutcome::Failed => self.failed += weight,
+        }
+    }
+
+    /// The first parameter of the edge's draw: 1 + worked + partly/2.
+    pub fn alpha(&self) -> f64 {
+        1.0 + self.worked + self.partly / 2.0
+    }
+
+    /// The second parameter of the edge's draw: 1 + failed + partly/2.
+    pub fn beta(&self) -> f64 {
+        1.0 + self.failed + self.partly / 2.0
+    }
+
+    /// The weighted share that worked, a partly counting half; none without credits.
+    pub fn rate(&self) -> Option<f64> {
+        let total = self.worked + self.partly + self.failed;
+        (total > 0.0).then(|| (self.worked + self.partly / 2.0) / total)
+    }
+}
+
+/// One of an edge's latest reasons: why a run took it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeReason {
+    pub reason: String,
+    pub kind: MoveKind,
+    #[serde(default, skip_serializing_if = "Mover::is_script")]
+    pub by: Mover,
+    pub run: RunId,
+    pub at: DateTime<Utc>,
+}
+
+/// What the map knows of an edge: the runs that took it within [`TRAIL_MAP_FADE`], trusted ones only, and how they
+/// were credited.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EdgeSummary {
+    #[serde(flatten)]
+    pub edge: MapEdge,
+    /// Runs that took it.
+    pub runs: u32,
+    /// Of those, the runs credited.
+    pub credited: u32,
+    pub credits: Credits,
+    /// Its [`MAP_LATEST_REASONS`] latest reasons, latest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<EdgeReason>,
+    /// When a run last took it; none for an edge only marked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub banned: bool,
+}
+
+impl EdgeSummary {
+    fn new(edge: MapEdge) -> Self {
+        Self {
+            edge,
+            runs: 0,
+            credited: 0,
+            credits: Credits::default(),
+            reasons: Vec::new(),
+            last_used: None,
+            pinned: false,
+            banned: false,
+        }
+    }
+
+    fn took(&mut self, taken: &MapMove, credit: Option<&MapCredit>) {
+        self.runs += 1;
+        if let Some(credit) = credit {
+            self.credited += 1;
+            self.credits.add(credit.outcome, credit.source.weight());
+        }
+        self.last_used = self.last_used.max(Some(taken.at));
+        let Some(reason) = &taken.reason else { return };
+        let reason = EdgeReason {
+            reason: reason.clone(),
+            kind: taken.kind,
+            by: taken.by.clone(),
+            run: taken.run.clone(),
+            at: taken.at,
+        };
+        let at = self.reasons.partition_point(|kept| (kept.at, &kept.run) > (reason.at, &reason.run));
+        if at < MAP_LATEST_REASONS {
+            self.reasons.insert(at, reason);
+            self.reasons.truncate(MAP_LATEST_REASONS);
+        }
+    }
+}
+
+/// An edge as [`TrailMap::ranked`] ranks it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RankedEdge {
+    #[serde(flatten)]
+    pub summary: EdgeSummary,
+    /// Its draw, which ranks it among the edges neither pinned nor banned.
+    pub draw: f64,
+}
+
+/// The map as [`TRAIL_MAP_BUCKET`] holds it at `now`, given its records as they come. Pure: the time is given.
+#[derive(Debug, Clone)]
+pub struct TrailMap {
+    now: DateTime<Utc>,
+    moves: Vec<MapMove>,
+    /// The strongest credit of each run, by conductor and run.
+    credits: HashMap<(UserId, RunId), MapCredit>,
+    marks: BTreeMap<MapEdge, MapMark>,
+}
+
+impl TrailMap {
+    pub fn new(now: DateTime<Utc>) -> Self {
+        Self { now, moves: Vec::new(), credits: HashMap::new(), marks: BTreeMap::new() }
+    }
+
+    /// Fold in the record `value` under `key` of the bucket, unless it does not read ([`MapRecord::read`]).
+    pub fn read(&mut self, key: &str, value: &[u8]) {
+        if let Some(record) = MapRecord::read(key, value) {
+            self.add(record);
+        }
+    }
+
+    /// Fold in `record`: a move that does not count ([`MapMove::counts`]) is left out, a credit dated ahead too, and of
+    /// a run's credits the one that outweighs the others ([`MapCredit::outweighs`]) is kept, as is an edge's latest
+    /// mark.
+    pub fn add(&mut self, record: MapRecord) {
+        match record {
+            MapRecord::Move(taken) if taken.counts(self.now) => self.moves.push(taken),
+            MapRecord::Move(_) => {}
+            MapRecord::Credit(credit) if credit.at <= self.now + TRAIL_CLOCK_SKEW => {
+                let run = (credit.conductor.clone(), credit.run.clone());
+                match self.credits.get(&run) {
+                    Some(kept) if !credit.outweighs(kept) => {}
+                    _ => {
+                        self.credits.insert(run, credit);
+                    }
+                }
+            }
+            MapRecord::Credit(_) => {}
+            MapRecord::Mark(mark) => match self.marks.get(&mark.edge) {
+                Some(kept) if kept.at >= mark.at => {}
+                _ => {
+                    self.marks.insert(mark.edge.clone(), mark);
+                }
+            },
+        }
+    }
+
+    /// The credit counting for `conductor`'s run `run`, if any.
+    pub fn credit(&self, conductor: &UserId, run: &RunId) -> Option<&MapCredit> {
+        self.credits.get(&(conductor.clone(), run.clone()))
+    }
+
+    /// Every edge a counted move took or a human marked, by edge.
+    pub fn edges(&self) -> Vec<EdgeSummary> {
+        self.summaries(|_| true)
+    }
+
+    /// The edges from `from`, a place or the start (none), and of the outcome `outcome`, or of any outcome when it is
+    /// none, by edge.
+    pub fn edges_from(&self, from: Option<&Place>, outcome: Option<&str>) -> Vec<EdgeSummary> {
+        self.summaries(|edge| {
+            edge.from.as_ref() == from && outcome.is_none_or(|outcome| edge.outcome.as_deref() == Some(outcome))
+        })
+    }
+
+    /// [`TrailMap::edges_from`], ranked for a search on `thread`: the pinned edges first, then the others neither
+    /// pinned nor banned by a draw from Beta([`Credits::alpha`], [`Credits::beta`]) seeded by the thread, the place
+    /// and the outcome, highest first, then the banned ones; ties by edge.
+    pub fn ranked(&self, from: Option<&Place>, outcome: Option<&str>, thread: &ThreadId) -> Vec<RankedEdge> {
+        let from_text = from.map_or_default(ToString::to_string);
+        let seed: [u8; 32] = Sha256::new()
+            .chain_update(thread.as_str())
+            .chain_update([0])
+            .chain_update(from_text)
+            .chain_update([0])
+            .chain_update(outcome.unwrap_or("*"))
+            .finalize()
+            .into();
+        let mut ranked: Vec<RankedEdge> = self
+            .edges_from(from, outcome)
+            .into_iter()
+            .map(|summary| {
+                let (alpha, beta) = (summary.credits.alpha(), summary.credits.beta());
+                let draw = beta_draw(&seed, &summary.edge.to_string(), alpha, beta);
+                RankedEdge { summary, draw }
+            })
+            .collect();
+        let tier = |edge: &RankedEdge| match (edge.summary.pinned, edge.summary.banned) {
+            (_, true) => 2,
+            (true, false) => 0,
+            (false, false) => 1,
+        };
+        ranked.sort_by(|a, b| {
+            tier(a)
+                .cmp(&tier(b))
+                .then_with(|| b.draw.total_cmp(&a.draw))
+                .then_with(|| a.summary.edge.cmp(&b.summary.edge))
+        });
+        ranked
+    }
+
+    fn summaries(&self, wanted: impl Fn(&MapEdge) -> bool) -> Vec<EdgeSummary> {
+        let mut edges: BTreeMap<&MapEdge, EdgeSummary> = BTreeMap::new();
+        for taken in self.moves.iter().filter(|taken| wanted(&taken.edge)) {
+            let credit = self.credit(&taken.conductor, &taken.run);
+            edges.entry(&taken.edge).or_insert_with(|| EdgeSummary::new(taken.edge.clone())).took(taken, credit);
+        }
+        for (edge, mark) in self.marks.iter().filter(|(edge, _)| wanted(edge)) {
+            let summary = edges.entry(edge).or_insert_with(|| EdgeSummary::new(edge.clone()));
+            summary.pinned = mark.mark == EdgeMark::Pinned;
+            summary.banned = mark.mark == EdgeMark::Banned;
+        }
+        edges.into_values().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests;

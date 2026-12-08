@@ -6,9 +6,9 @@ use super::{Permissions, covers, kv_stream};
 use crate::{
     ATTEMPTS_BUCKET, BOARDS_BUCKET, CHANNELS_BUCKET, COLONY_SETTINGS_BUCKET, COLONY_SETTINGS_KEY, FILES_BUCKET,
     FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET, INTAKE_STREAM, OUTBOX_STREAM, OWNERS_BUCKET, Role,
-    TEAM_DIRECTORY_KEY, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, UserId,
-    assisted_marks_key, assisted_reminders_key, chan_reader, inbox_consumer, inbox_prefix, notes_consumer,
-    notify_consumer, sent_reader, spare_readers, subject,
+    TEAM_DIRECTORY_KEY, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_MAP_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_TIPS_BUCKET,
+    TRAILS_BUCKET, UserId, assisted_marks_key, assisted_reminders_key, chan_reader, inbox_consumer, inbox_prefix,
+    notes_consumer, notify_consumer, sent_reader, spare_readers, subject,
 };
 #[cfg(doc)]
 use crate::{AssistantOf, assisted_owner_key, assisted_withdrawal_key, unserved_key};
@@ -40,7 +40,9 @@ impl Permissions {
     /// [`subject::ALL_MEMORIES_REQUESTS`] (it reads them by admin order for its human), creating message marks in [`ATTEMPTS_BUCKET`], recording an owner under any key, putting dead letters,
     /// answering an ant's reactions requests or another's renewal, setting another ant's avatar
     /// ([`IDENTITIES_BUCKET`]), retiring or purging tips ([`TRAIL_TIPS_BUCKET`]), whose ants vote as themselves, or
-    /// purging ratings ([`TRAIL_RATINGS_BUCKET`]), which it puts as itself of its own runs, or saving and removing
+    /// purging ratings ([`TRAIL_RATINGS_BUCKET`]), which it puts as itself of its own runs, or crediting runs and pinning
+    /// or banning edges of the trail map ([`TRAIL_MAP_BUCKET`]), whose moves and credits it puts as itself of its own
+    /// runs, or saving and removing
     /// trails itself ([`TRAILS_BUCKET`]), which no subject ties to their saver: it saves them as an ant does, asking
     /// `ants signer`, which records it as their saver, never its human; nor writing the team directory
     /// ([`TEAMS_BUCKET`]), whose teams it changes as an ant does, through `ants signer`, those it leads alone. Nor does it decide approval requests on [`subject::ALL_APPROVAL_DECISIONS`]: it decides one for its human in a message to
@@ -92,6 +94,8 @@ impl Permissions {
             subject::kv(IDENTITIES_BUCKET, "*"),
             subject::kv_all(TRAIL_TIPS_BUCKET),
             subject::kv_all(TRAIL_RATINGS_BUCKET),
+            subject::kv(TRAIL_MAP_BUCKET, format_args!("{}.*.*", crate::MAP_HUMAN_CREDIT)),
+            subject::kv(TRAIL_MAP_BUCKET, format_args!("{}.*", crate::MAP_MARK)),
             subject::kv(TRAILS_BUCKET, "*"),
             subject::kv(TEAMS_BUCKET, TEAM_DIRECTORY_KEY),
             subject::kv(BOARDS_BUCKET, "*"),

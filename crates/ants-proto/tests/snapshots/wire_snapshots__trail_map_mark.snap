@@ -1,0 +1,18 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "from": {
+    "trail": "triage",
+    "at": "classify"
+  },
+  "outcome": "bug",
+  "to": {
+    "trail": "fix"
+  },
+  "mark": "pinned",
+  "by": "alice",
+  "why": "bugs go to fix",
+  "at": "2025-01-01T12:09:00Z"
+}

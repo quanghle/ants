@@ -120,6 +120,10 @@ pub use keys::{
     webhook_seen_key,
 };
 pub use keys::{
+    MAP_CREDIT, MAP_HUMAN_CREDIT, MAP_MARK, trail_map_credit_key, trail_map_human_credit_key, trail_map_mark_key,
+    trail_map_move_key,
+};
+pub use keys::{
     TIP_RETIRED, TRAIL_STEPS_ON, trail_rating_key, trail_thread_step_key, trail_thread_steps_prefix, trail_tip_key,
     trail_tip_retired_key, trail_tip_vote_key,
 };
@@ -208,6 +212,10 @@ pub use trails::{
 pub use trails::{
     Counts, FIND_TRAILS_LIMIT, Finder, Found, LATEST_RATINGS, MAX_FIND_TRAILS, MAX_RATING_TASK, MAX_RATING_WHY, Query,
     RATING_FULL_WEIGHT, RATING_MATCH_WORDS, RatingOutcome, RatingSummary, TrailRating, serves, stem,
+};
+pub use trails::{
+    CreditSource, Credits, EdgeMark, EdgeReason, EdgeSummary, MAP_LATEST_REASONS, MAX_CREDIT_WHY, MAX_MAP_GOAL,
+    MapCredit, MapEdge, MapMark, MapMove, MapRecord, RankedEdge, TRAIL_MAP_FADE, TRAIL_MAP_KEPT, TrailMap, leg_place,
 };
 pub use trails::{
     DEFAULT_TIPS_FOUND, MAX_LIVE_TIPS, MAX_TIP_REASON, MAX_TIP_TEXT, MAX_TIPS_BLOCK, MAX_TIPS_CARRIED, MAX_TIPS_FOUND,
@@ -453,6 +461,15 @@ pub const TRAIL_TIPS_BUCKET: &str = "ants_trail_tips";
 /// no subject ([`Permissions::for_user`]); humans purge a trail's ratings when removing the trail. Entries never
 /// expire.
 pub const TRAIL_RATINGS_BUCKET: &str = "ants_trail_ratings";
+/// KV bucket of the trail map: every move a run of a saved trail took, from the place it left (or its start) and the
+/// outcome that place ended with to the place it entered, and how each run served what it was for, its credit, which
+/// the colony's ants navigate by ([`TrailMap`]). Each [`MapMove`] is keyed by its conductor, run and leg
+/// ([`trail_map_move_key`]), and the conductor's [`MapCredit`] of the run sits beside them ([`trail_map_credit_key`]),
+/// so an ant puts only keys naming itself (`$KV.ants_trail_map.<ant>.*.*`, one subject per ant). A human credits any
+/// run under [`MAP_HUMAN_CREDIT`] ([`trail_map_human_credit_key`]) and pins or bans an edge under [`MAP_MARK`]
+/// ([`trail_map_mark_key`]), keys no ant writes. Every ant and human reads them all, by direct gets naming no subject
+/// ([`Permissions::for_user`]). A conductor's entries expire [`TRAIL_MAP_KEPT`] after their put, a human's never.
+pub const TRAIL_MAP_BUCKET: &str = "ants_trail_map";
 /// KV bucket of the colony's settings: one entry, [`COLONY_SETTINGS_KEY`], holding the [`ColonySettings`] that hold for
 /// every ant, such as whether their task attempts need a trail ([`ColonySettings::trails`]). Humans create it and put
 /// the entry by compare-and-set (`ants colony set`); every ant, assistant and human reads it, by direct gets naming no

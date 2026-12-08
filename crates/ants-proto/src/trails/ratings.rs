@@ -321,7 +321,7 @@ impl<T> Finder<T> {
             .into_iter()
             .filter(|(_, evidence)| evidence.described || evidence.matching.counts.total() > 0)
             .map(|(name, evidence)| {
-                let draw = draws(&seed, &name).beta(evidence.alpha, evidence.beta);
+                let draw = beta_draw(&seed, name.as_str(), evidence.alpha, evidence.beta);
                 Found { name, item: evidence.item, draw, matching: evidence.matching }
             })
             .collect();
@@ -331,13 +331,13 @@ impl<T> Finder<T> {
     }
 }
 
-/// The draws of `trail` from `seed`: a stream of its own, so adding or removing another trail leaves its draw as it
-/// was.
-fn draws(seed: &[u8; 32], trail: &TrailName) -> sample::SplitMix64 {
-    let hash = Sha256::new().chain_update(seed).chain_update(trail.as_str()).finalize();
+/// A draw from Beta(`alpha`, `beta`), both 1 or more, for `item` from `seed`: a stream of its own, so adding or
+/// removing another item leaves its draw as it was. The trails a search finds and the edges of the trail map rank by it.
+pub(super) fn beta_draw(seed: &[u8; 32], item: &str, alpha: f64, beta: f64) -> f64 {
+    let hash = Sha256::new().chain_update(seed).chain_update(item).finalize();
     let mut first = [0; 8];
     first.copy_from_slice(&hash[..8]);
-    sample::SplitMix64::new(u64::from_be_bytes(first))
+    sample::SplitMix64::new(u64::from_be_bytes(first)).beta(alpha, beta)
 }
 
 #[cfg(test)]

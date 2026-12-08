@@ -11,9 +11,9 @@ use crate::{
     ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, COLONY_SETTINGS_BUCKET,
     DEVICES_BUCKET, FILES_BUCKET, FILES_STREAM, HUMANS_BUCKET, IDENTITIES_BUCKET, LINKS_BUCKET, NOTIFY_BUCKET,
     OWNERS_BUCKET, READ_BUCKET, Role, SESSIONS_BUCKET, STORAGE_WARNING_PREFIX, STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET,
-    TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, UserId,
-    chan_consumer, chan_reader, dead_reader, done_reader, inbox_consumer, inbox_prefix, notes_consumer, sent_reader,
-    spare_readers, subject, trail_runs_reader,
+    TEAMS_BUCKET, THREADS_BUCKET, TRAIL_MAP_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET,
+    TRAILS_BUCKET, UserId, chan_consumer, chan_reader, dead_reader, done_reader, inbox_consumer, inbox_prefix,
+    notes_consumer, sent_reader, spare_readers, subject, trail_runs_reader,
 };
 #[cfg(doc)]
 use crate::{
@@ -141,7 +141,9 @@ impl Permissions {
     /// direct gets naming no subject; an ant puts only its own tips and its own votes, under keys naming it; a human
     /// retires any tip, under a key no ant writes ([`crate::trail_tip_retired_key`]), and purges a trail's. Every ant and human reads the trails' ratings
     /// ([`TRAIL_RATINGS_BUCKET`]) the same way; an ant puts only its own, under keys naming it, and a human writes none
-    /// but purges a removed trail's.
+    /// but purges a removed trail's. Every ant and human reads the trail map ([`TRAIL_MAP_BUCKET`]) the same way; an
+    /// ant puts only the moves of its own runs and its credits of them, under keys naming it, and a human credits any
+    /// run and pins or bans edges, under keys no ant writes.
     ///
     /// A human asks the daemon serving an ant for its core and provider memories ([`crate::MemoriesRequest`], on
     /// [`subject::memories`], which the ant alone hears and answers on [`subject::memoried`]), with no admin order.
@@ -255,6 +257,8 @@ impl Permissions {
             format!("$JS.API.DIRECT.GET.{}", kv_stream(TRAIL_TIPS_BUCKET)),
             // And the trails' ratings, the same way.
             format!("$JS.API.DIRECT.GET.{}", kv_stream(TRAIL_RATINGS_BUCKET)),
+            // And the trail map, the same way.
+            format!("$JS.API.DIRECT.GET.{}", kv_stream(TRAIL_MAP_BUCKET)),
             // And the team directory, the same way, past a message a stream relayed onto its key.
             format!("$JS.API.DIRECT.GET.{}", kv_stream(TEAMS_BUCKET)),
             // And the task log, the boards and what is due to whom, the same way.
@@ -357,6 +361,8 @@ impl Permissions {
             subject::kv(TRAIL_TIPS_BUCKET, format_args!("*.{user}.>")),
             // Put of its own ratings of the trails its runs took.
             subject::kv(TRAIL_RATINGS_BUCKET, format_args!("*.{user}.*")),
+            // Put of the moves its runs took and its credits of them on the trail map.
+            subject::kv(TRAIL_MAP_BUCKET, format_args!("{user}.*.*")),
             // Exactly its requests subject: an ant cannot answer its own requests one level below.
             subject::approvals(user),
             // Reading the decision stored on one of its requests: a direct get naming the subject in its own

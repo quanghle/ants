@@ -7,8 +7,8 @@ use crate::{
     COLONY_SETTINGS_KEY, DEVICES_BUCKET, HUMANS_BUCKET, IDENTITIES_BUCKET, INTAKE_STREAM, LINKS_BUCKET,
     MACHINES_BUCKET, NOTIFY_BUCKET, OUTBOX_CONSUMER, OUTBOX_STREAM, OWNERS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET,
     READ_BUCKET, SESSIONS_BUCKET, STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET,
-    THREADS_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, UserId, WEBHOOKS_BUCKET,
-    notify_consumer, subject,
+    THREADS_BUCKET, TRAIL_MAP_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET,
+    UserId, WEBHOOKS_BUCKET, notify_consumer, subject,
 };
 #[cfg(doc)]
 use {
@@ -44,16 +44,18 @@ pub(super) fn identity_rights() -> [String; 3] {
 }
 
 /// What a human's credentials need of the trails: creating and looking up [`TRAILS_BUCKET`], [`TRAIL_RUNS_BUCKET`],
-/// [`TRAIL_TIPS_BUCKET`] and [`TRAIL_RATINGS_BUCKET`], whose stream info lists the saved trails, every conductor's
-/// runs, the trails' tips and their ratings,
+/// [`TRAIL_TIPS_BUCKET`], [`TRAIL_RATINGS_BUCKET`] and [`TRAIL_MAP_BUCKET`], whose stream info lists the saved trails,
+/// every conductor's runs, the trails' tips, their ratings and the map,
 /// putting and deleting every saved trail, which every user reads, and reading every run's records by direct gets
 /// naming no subject (`ants trail runs`, and in `ants chat` the steps a conductor keeps under one thread), writing
 /// none: a run's conductor alone writes them, and stops or resumes a run on a human's request. Of the tips, which
 /// every user reads, it retires any under the tip's retirement key, which no ant writes, and purges a removed trail's. Of the ratings, which every user
-/// reads and only their conductors write, it purges a removed trail's.
-pub(super) fn trail_rights() -> [String; 13] {
+/// reads and only their conductors write, it purges a removed trail's. Of the map, which every user reads and whose
+/// moves only their conductors write, it credits any run under [`crate::MAP_HUMAN_CREDIT`] and pins or bans an edge
+/// under [`crate::MAP_MARK`], keys no ant writes.
+pub(super) fn trail_rights() -> [String; 17] {
     let (trails, runs, tips) = (kv_stream(TRAILS_BUCKET), kv_stream(TRAIL_RUNS_BUCKET), kv_stream(TRAIL_TIPS_BUCKET));
-    let ratings = kv_stream(TRAIL_RATINGS_BUCKET);
+    let (ratings, map) = (kv_stream(TRAIL_RATINGS_BUCKET), kv_stream(TRAIL_MAP_BUCKET));
     [
         format!("$JS.API.STREAM.CREATE.{trails}"),
         format!("$JS.API.STREAM.INFO.{trails}"),
@@ -68,6 +70,10 @@ pub(super) fn trail_rights() -> [String; 13] {
         format!("$JS.API.STREAM.CREATE.{ratings}"),
         format!("$JS.API.STREAM.INFO.{ratings}"),
         format!("$JS.API.STREAM.PURGE.{ratings}"),
+        format!("$JS.API.STREAM.CREATE.{map}"),
+        format!("$JS.API.STREAM.INFO.{map}"),
+        subject::kv(TRAIL_MAP_BUCKET, format_args!("{}.*.*", crate::MAP_HUMAN_CREDIT)),
+        subject::kv(TRAIL_MAP_BUCKET, format_args!("{}.*", crate::MAP_MARK)),
     ]
 }
 
@@ -377,6 +383,7 @@ pub(super) fn rollup_denial_rights() -> Vec<String> {
         TRAIL_RUNS_BUCKET,
         TRAIL_TIPS_BUCKET,
         TRAIL_RATINGS_BUCKET,
+        TRAIL_MAP_BUCKET,
     ]
     .into_iter()
     .map(|bucket| format!("$JS.API.STREAM.UPDATE.{}", kv_stream(bucket)))
