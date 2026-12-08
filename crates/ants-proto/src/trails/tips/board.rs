@@ -290,6 +290,15 @@ impl TipBoard {
         found.into_iter().take(limit.clamp(1, MAX_TIPS_FOUND)).map(|(_, _, r)| r).collect()
     }
 
+    /// The live tips under `tip_key` alone at `now`, for the current script `script`, in rank order: the tips left at
+    /// a fork ([`crate::fork_tip_key`]).
+    pub fn under(&self, tip_key: &str, now: DateTime<Utc>, script: Option<&str>) -> Vec<Ranked<'_>> {
+        let mut found: Vec<Ranked<'_>> =
+            self.live_ranked(now, script).filter(|r| r.tip.tip_key.as_deref() == Some(tip_key)).collect();
+        found.sort_by(rank_order);
+        found
+    }
+
     /// How a new tip of `text` under `tip_key` compares with the live tips under the same key at `now`, trail-wide
     /// ones with trail-wide ones: one of the same words, in the same order, tips sharing at least [`TIP_SIMILARITY`]
     /// of its words ([`tip_words`]), or none.

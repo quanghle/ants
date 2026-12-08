@@ -1,14 +1,15 @@
 //! Rating the runs an ant conducts and finding the colony's saved trails by those ratings ([`crate::trail::Ratings`]):
 //! `rate_trail` rates each saved trail a run took, or was saved from, for the task it served; `find_trails` ranks the
-//! saved trails for a task by a draw from their ratings on matching tasks. A thread a webhook or schedule started, or
+//! saved trails for a task by a draw from their ratings on matching tasks, and the places of the trail map to start such
+//! a task at, or, from a place, the map's edges leaving it (`map`). A thread a webhook or schedule started, or
 //! one an attempt at a task of untrusted origin works or worked on, rates only the run reporting on it, the one its run's end invites a rating of, and the turn of that invitation
 //! ([`ants_proto::Envelope::rating_of`]) that run alone; it finds trails as any thread does.
 
 use std::fmt::Write as _;
 
 use ants_proto::{
-    FIND_TRAILS_LIMIT, Found, LATEST_RATINGS, MAX_FIND_TRAILS, MAX_RATING_TASK, MAX_RATING_WHY, Query, RatingOutcome,
-    RunState, ThreadId, TrailName, TrailRun,
+    FIND_TRAILS_LIMIT, Found, LATEST_RATINGS, MAX_FIND_TRAILS, MAX_RATING_TASK, MAX_RATING_WHY, Place, Query,
+    RankedEdge, RatingOutcome, RunState, ThreadId, TrailName, TrailRun, fork_tip_key, is_outcome_name,
 };
 use chrono::{DateTime, Utc};
 use rmcp::handler::server::wrapper::Parameters;
@@ -19,7 +20,10 @@ use serde::Deserialize;
 
 use super::Hub;
 use super::tools::{Tools, text};
-use crate::trail::{Rated, RatedTrail, SavedEntry, age, clip};
+use crate::trail::{Rated, RatedTrail, SavedEntry, Trails, age, clip};
+use ants_client::trails::map::START;
+
+mod map;
 
 /// The name of the tool rating a trail run, which a narrowed thread's tool rules allow for a run's rating invitation.
 pub const RATE_TRAIL: &str = "rate_trail";
@@ -47,9 +51,17 @@ struct RateTrail {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct FindTrails {
-    /// The task, in a few words, such as `review rust changes`.
-    query: String,
-    /// How many trails to list: default 5, at most 20.
+    /// The task, in a few words, such as `review rust changes`: needed without `from`.
+    #[serde(default)]
+    query: Option<String>,
+    /// A place of the trail map, `trail@waypoint` or `trail`, or `start`: lists the map's edges leaving it rather than
+    /// trails.
+    #[serde(default)]
+    from: Option<String>,
+    /// With `from`, the outcome the place ended with: only the edges taken after it. Any outcome without it.
+    #[serde(default)]
+    outcome: Option<String>,
+    /// How many trails, places or edges to list: default 5, at most 20.
     #[serde(default)]
     limit: Option<usize>,
 }
@@ -102,25 +114,106 @@ impl Hub {
         Ok(out)
     }
 
-    /// The saved trails for the task `args.query` names, ranked for a search on `thread`.
+    /// The saved trails for the task `args.query` names, and the places to start it at, ranked for a search on
+    /// `thread`; or, given `args.from`, the edges of the map leaving that place.
     async fn find_trails(&self, thread: &ThreadId, args: FindTrails) -> Result<String, String> {
         let trails = self.trails.get().ok_or(NO_TRAILS)?;
-        let query = args.query.trim();
-        if Query::new(query).is_empty() {
-            return Err("the query has no words to search for: name the task in a few words".to_owned());
-        }
         let limit = args.limit.unwrap_or(FIND_TRAILS_LIMIT);
         if !(1..=MAX_FIND_TRAILS).contains(&limit) {
             return Err(format!("limit {limit}: from 1 to {MAX_FIND_TRAILS}"));
         }
+        let outcome = args.outcome.as_deref().map(str::trim).filter(|outcome| !outcome.is_empty());
+        if let Some(outcome) = outcome.filter(|outcome| !is_outcome_name(outcome)) {
+            return Err(format!("outcome {outcome:?} is no outcome's name: letters, digits, '-' and '_'"));
+        }
+        if let Some(from) = args.from.as_deref().map(str::trim).filter(|from| !from.is_empty()) {
+            let from = match from {
+                START => None,
+                place => Some(place.parse::<Place>()?),
+            };
+            return edges(trails, thread, from.as_ref(), outcome, limit).await;
+        }
+        if outcome.is_some() {
+            return Err("`outcome` narrows the edges leaving a place: give the place with `from`".to_owned());
+        }
+        let query = args.query.as_deref().map_or_default(str::trim);
+        if Query::new(query).is_empty() {
+            return Err("the query has no words to search for: name the task in a few words".to_owned());
+        }
         let found = trails.find(query, thread, limit).await?;
+        let now = Utc::now();
+        let mut out = found_text(query, &found, now);
+        match starts(trails, query, thread, limit).await {
+            Ok((starts, places)) => out.push_str(&map::starts_text(query, &starts, &places, now)),
+            Err(e) => tracing::warn!(%thread, error = e, "finding no places to start at on the trail map"),
+        }
         // run_trail(script) and save_trail are refused on an untrusted thread.
         let trusted = match self.handling(thread) {
             Some(current) => self.trail_trusted(thread, &current).await.unwrap_or(false),
             None => false,
         };
-        Ok(found_text(query, &found, trusted, Utc::now()))
+        if trusted {
+            out.push_str(
+                "\nA script of this ant's own runs with run_trail(script: …); once it works, save_trail saves it for \
+                 the colony.",
+            );
+        }
+        Ok(out)
     }
+}
+
+/// The places to start a run for `query` at, ranked for a search on `thread`, at most `limit`, with the places of the
+/// colony's saved trails described.
+async fn starts(
+    trails: &Trails,
+    query: &str,
+    thread: &ThreadId,
+    limit: usize,
+) -> Result<(Vec<RankedEdge>, Vec<(Place, String)>), String> {
+    let places = map::places(&trails.saved_trails().await?);
+    let read = trails.map().read(Utc::now()).await.map_err(|e| format!("{e:#}"))?;
+    let given = places.iter().map(|(place, description)| (place, description.as_str()));
+    let mut starts = read.starts(given, &Query::new(query), thread);
+    starts.truncate(limit);
+    Ok((starts, places))
+}
+
+/// What `find_trails(from)` tells: the edges of the map leaving `from`, the start for none, after `outcome`, any
+/// without, ranked for a search on `thread`, at most `limit`, with the tips left at the fork.
+async fn edges(
+    trails: &Trails,
+    thread: &ThreadId,
+    from: Option<&Place>,
+    outcome: Option<&str>,
+    limit: usize,
+) -> Result<String, String> {
+    let saved = trails.saved_trails().await?;
+    if let Some(from) = from {
+        map::checked(from, outcome, &saved)?;
+    }
+    let places = map::places(&saved);
+    let mut ranked = trails.edges_from(from, outcome, thread).await?;
+    ranked.truncate(limit);
+    let now = Utc::now();
+    let tip_key = from.map_or_default(fork_tip_key);
+    let colony = from.and_then(|from| saved.iter().find(|entry| entry.name == from.trail && !entry.local));
+    let board = match (from, colony) {
+        (Some(from), Some(_)) => match trails.tips().board(&from.trail).await {
+            Ok(board) => Some(board),
+            Err(e) => {
+                tracing::warn!(%from, error = format!("{e:#}"), "reading no tips left at a fork");
+                None
+            }
+        },
+        _ => None,
+    };
+    let script = colony.map(|entry| entry.script.as_str());
+    let tips = board.as_ref().map_or_default(|board| {
+        let mut tips = board.under(&tip_key, now, script);
+        tips.truncate(map::FORK_TIPS_SHOWN);
+        tips
+    });
+    Ok(map::edges_text(from, outcome, &ranked, &places, &tips, &tip_key, now))
 }
 
 fn bounded(what: &str, text: &str, max: usize) -> Result<(), String> {
@@ -178,9 +271,9 @@ fn rated_text(
     out
 }
 
-/// What `find_trails` tells of the trails `found` for `query`, with the hint to write a script when `trusted`: a
-/// description and a reason quoted as a task is, so their line breaks and control characters show escaped on one line.
-fn found_text(query: &str, found: &[Found<SavedEntry>], trusted: bool, now: DateTime<Utc>) -> String {
+/// What `find_trails` tells of the trails `found` for `query`: a description and a reason quoted as a task is, so their
+/// line breaks and control characters show escaped on one line.
+fn found_text(query: &str, found: &[Found<SavedEntry>], now: DateTime<Utc>) -> String {
     let mut out = if found.is_empty() {
         format!("No saved trail matches {query:?}.")
     } else {
@@ -222,12 +315,6 @@ fn found_text(query: &str, found: &[Found<SavedEntry>], trusted: bool, now: Date
             );
         }
     }
-    if trusted {
-        out.push_str(
-            "\nA script of this ant's own runs with run_trail(script: …); once it works, save_trail saves it for the \
-             colony.",
-        );
-    }
     out
 }
 
@@ -258,8 +345,13 @@ impl Tools {
                        description or rated tasks match, ranked by a draw from each one's ratings on matching tasks: \
                        better-rated trails come first more often, and those not yet rated still get tried. Each comes \
                        with who saved it, its success on matching tasks and its latest ratings, those of runs a \
-                       webhook or schedule started marked untrusted. Run one with \
-                       run_trail(name: …), then rate the run with rate_trail."
+                       webhook or schedule started marked untrusted. Then the places of the trail map whose \
+                       descriptions match, ranked by the credits of the runs that started there. Run one with \
+                       run_trail(name: …), then rate the run with rate_trail. Given `from`, a place \
+                       (`trail@waypoint` or `trail`, or `start`) and optionally the `outcome` it ended with, lists \
+                       instead the map's edges leaving it: where runs went next, pinned by a human first, then by a \
+                       draw from each edge's credits, banned last, each with its runs, weighted credits and latest \
+                       reasons, and the tips left at that fork."
     )]
     async fn find_trails(
         &self,

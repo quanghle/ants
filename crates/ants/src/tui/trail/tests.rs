@@ -450,3 +450,37 @@ async fn the_trail_jobs_list_and_retire_tips_and_show_the_top_ones_beside_the_ru
     assert!(top[1].starts_with("  ") && !page.contains("aaaaaaaa"), "{page}");
     assert!(page.contains("bbbbbbbb  trail-wide  +0 ~0 !0, older script  run the migrations first"), "{page}");
 }
+
+#[tokio::test]
+async fn the_trail_jobs_list_the_map_mark_its_edges_retire_its_places_and_credit_runs_as_ants_trail_does() {
+    use crate::trails::map::{EdgeName, MapArgs, MapCommand, PlaceCommand};
+    let Some(server) = crate::test_support::Server::start() else { return };
+    let (alice, lead) = (user("alice"), user("lead"));
+    let ctx = human(&server, &alice).await;
+    let name: TrailName = "chat-test-map".parse().unwrap();
+    save(&ctx, &name).await;
+
+    let empty = mapped(&ctx, &MapArgs::default()).await.unwrap();
+    assert_eq!((empty.line.as_str(), empty.page), ("no edges on the trail map", None));
+    let edge = EdgeName { edge: "start".to_owned(), to: Some(name.as_str().parse().unwrap()), outcome: None };
+    let pin = MapCommand::Pin { edge: edge.clone(), why: None };
+    let line = marked(&ctx, &pin).await.unwrap().line;
+    assert!(line.starts_with("pinned edge start -> chat-test-map ("), "{line}");
+    let listed = mapped(&ctx, &MapArgs::default()).await.unwrap();
+    assert_eq!(listed.line, "1 edge, 1 pinned: the pager lists them");
+    let page = listed.page.unwrap();
+    assert!(page.lines().any(|row| row.starts_with("start -> chat-test-map") && row.ends_with("pinned")), "{page}");
+    let line = marked(&ctx, &MapCommand::Unpin { edge }).await.unwrap().line;
+    assert!(line.starts_with("lifted the pin of edge start -> chat-test-map"), "{line}");
+
+    let place = name.as_str().parse().unwrap();
+    let line = placed(&ctx, PlaceCommand::Retire { place, why: None }).await.unwrap().line;
+    assert_eq!(line, "retired place chat-test-map: searches and navigators no longer offer it");
+    let line = placed(&ctx, PlaceCommand::Restore { place: name.as_str().parse().unwrap() }).await.unwrap().line;
+    assert!(line.starts_with("restored place chat-test-map, retired by alice"), "{line}");
+
+    let record = record(&server, &lead, &alice, &name, ThreadId::generate()).await;
+    let pick = "0190aaaa".parse().unwrap();
+    let line = credited(&ctx, &pick, RatingOutcome::Worked, Some("shipped")).await.unwrap().line;
+    assert!(line.starts_with(&format!("credited run {} of lead worked on the trail map", record.run)), "{line}");
+}

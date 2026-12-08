@@ -40,8 +40,8 @@ impl Permissions {
     /// [`subject::ALL_MEMORIES_REQUESTS`] (it reads them by admin order for its human), creating message marks in [`ATTEMPTS_BUCKET`], recording an owner under any key, putting dead letters,
     /// answering an ant's reactions requests or another's renewal, setting another ant's avatar
     /// ([`IDENTITIES_BUCKET`]), retiring or purging tips ([`TRAIL_TIPS_BUCKET`]), whose ants vote as themselves, or
-    /// purging ratings ([`TRAIL_RATINGS_BUCKET`]), which it puts as itself of its own runs, or crediting runs and pinning
-    /// or banning edges of the trail map ([`TRAIL_MAP_BUCKET`]), whose moves and credits it puts as itself of its own
+    /// purging ratings ([`TRAIL_RATINGS_BUCKET`]), which it puts as itself of its own runs, or crediting runs, pinning
+    /// or banning edges and retiring places of the trail map ([`TRAIL_MAP_BUCKET`]), whose moves and credits it puts as itself of its own
     /// runs, or saving and removing
     /// trails itself ([`TRAILS_BUCKET`]), which no subject ties to their saver: it saves them as an ant does, asking
     /// `ants signer`, which records it as their saver, never its human; nor writing the team directory
@@ -94,8 +94,6 @@ impl Permissions {
             subject::kv(IDENTITIES_BUCKET, "*"),
             subject::kv_all(TRAIL_TIPS_BUCKET),
             subject::kv_all(TRAIL_RATINGS_BUCKET),
-            subject::kv(TRAIL_MAP_BUCKET, format_args!("{}.*.*", crate::MAP_HUMAN_CREDIT)),
-            subject::kv(TRAIL_MAP_BUCKET, format_args!("{}.*", crate::MAP_MARK)),
             subject::kv(TRAILS_BUCKET, "*"),
             subject::kv(TEAMS_BUCKET, TEAM_DIRECTORY_KEY),
             subject::kv(BOARDS_BUCKET, "*"),
@@ -108,6 +106,8 @@ impl Permissions {
         ];
         let withheld = |s: &str| {
             subject::kv_key(HUMANS_BUCKET, s).is_some()
+                // A human's credits, marks and retirements on the trail map, under keys starting with `_`.
+                || subject::kv_key(TRAIL_MAP_BUCKET, s).is_some_and(|key| key.starts_with('_'))
                 || [
                     "$JS.API.STREAM.CREATE.",
                     "$JS.API.STREAM.UPDATE.",

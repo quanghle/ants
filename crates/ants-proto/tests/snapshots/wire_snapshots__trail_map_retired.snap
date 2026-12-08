@@ -1,0 +1,13 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "place": {
+    "trail": "triage",
+    "at": "classify"
+  },
+  "by": "alice",
+  "why": "merged into fix",
+  "at": "2025-01-01T12:09:00Z"
+}

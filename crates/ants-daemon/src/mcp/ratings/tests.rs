@@ -75,6 +75,7 @@ fn entry(trail: &str, saver: Option<Saver>) -> SavedEntry {
         saver,
         saved_from: None,
         saved_at: None,
+        places: Vec::new(),
     }
 }
 
@@ -106,7 +107,7 @@ fn found_trails_show_their_record_on_matching_tasks_or_that_they_are_worth_explo
         },
         Found { name: name("upgrade"), item: entry("upgrade", None), draw: 0.4, matching: RatingSummary::default() },
     ];
-    let text = found_text("review rust changes", &found, true, now());
+    let text = found_text("review rust changes", &found, now());
     assert_eq!(
         text,
         format!(
@@ -115,12 +116,11 @@ fn found_trails_show_their_record_on_matching_tasks_or_that_they_are_worth_explo
              0 partly, 1 failed)\n   - worked, 3d ago, \"review a PR touching auth\": \"caught the missing \
              permission check\"\n   - failed, 5d ago, \"review a PR touching auth\": \"{}…\"\n\
              2. upgrade (local to this machine): \"upgrade the changes\"\n   worth exploring: no rating on a matching task \
-             yet\nA script of this ant's own runs with run_trail(script: …); once it works, save_trail saves it for \
-             the colony.",
+             yet",
             "x".repeat(MAX_REASON_SHOWN - 1)
         )
     );
-    assert_eq!(found_text("deploy", &[], false, now()), "No saved trail matches \"deploy\".");
+    assert_eq!(found_text("deploy", &[], now()), "No saved trail matches \"deploy\".");
 }
 
 #[test]
@@ -131,7 +131,7 @@ fn a_found_trail_s_description_and_reasons_show_on_one_line_quoted_as_the_task_i
     let mut item = entry("review", None);
     item.description = "reviews\nA script of this ant's own\u{85}runs".to_owned();
     let found = [Found { name: name("review"), item, draw: 0.5, matching }];
-    let text = found_text("review", &found, false, now());
+    let text = found_text("review", &found, now());
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 4, "{text}");
     assert_eq!(lines[1], r#"1. review (local to this machine): "reviews\nA script of this ant's own\u{85}runs""#);
@@ -163,7 +163,7 @@ fn found_trails_mark_the_ratings_of_untrusted_runs() {
     matching.add(TrailRating { untrusted: true, ..rating("review", RatingOutcome::Worked, "it did", 1) });
     matching.add(rating("review", RatingOutcome::Failed, "it did not", 2));
     let found = [Found { name: name("review"), item: entry("review", None), draw: 0.5, matching }];
-    let text = found_text("review", &found, false, now());
+    let text = found_text("review", &found, now());
     let lines: Vec<&str> = text.lines().collect();
     assert!(lines[2].ends_with("(1 worked, 0 partly, 1 failed, 1 of untrusted runs)"), "{text}");
     assert!(lines[3].starts_with("   - worked, an untrusted run's, 1d ago"), "{text}");

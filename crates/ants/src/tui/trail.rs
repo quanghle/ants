@@ -4,9 +4,12 @@
 //! top tips of their trails; `/trail tips --retire` retires a tip as `ants trail tips --retire` does; `/trail run`
 //! shows what `ants trail run` prints of the run before it starts, the trail and what the run may spend, over the view,
 //! until `y` starts it, on a new thread then shown, or another key leaves it unstarted; `/trail stop` and `/trail
-//! resume` ask the run's conductor as `ants trail stop` and `ants trail resume` do.
+//! resume` ask the run's conductor as `ants trail stop` and `ants trail resume` do. `/trail map` shows what `ants trail
+//! map` prints in the pager, and `/trail map pin|ban|unpin`, `/trail place retire|restore` and `/trail credit` mark the
+//! map's edges, retire its places and credit a run as `ants trail map pin|ban|unpin`, `ants trail place` and `ants trail
+//! credit` do.
 
-use ants_proto::{ThreadId, TipBoard, TrailLimits, TrailName, UserId};
+use ants_proto::{EdgeMark, RatingOutcome, ThreadId, TipBoard, TrailLimits, TrailName, UserId};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
@@ -23,6 +26,7 @@ use super::keymap::{self, View};
 use super::model::{Action, Key, Model, Overlay};
 use super::style::{block, dim};
 use crate::messages::send;
+use crate::trails::map::{self as cli_map, MapArgs, MapCommand, PlaceCommand};
 use crate::trails::runs::{self, Pick};
 use crate::trails::{self as cli, LimitArgs, Shown, TipsArgs, control, saved, start, tips as cli_tips};
 
@@ -141,6 +145,18 @@ pub enum Job {
         run: Pick,
         limits: LimitArgs,
     },
+    /// List the edges of the trail map `args` names.
+    Map(MapArgs),
+    /// Pin, ban or unpin an edge of the trail map.
+    Mark(MapCommand),
+    /// Retire or restore a place of the trail map.
+    Place(PlaceCommand),
+    /// Credit the run `run` as `outcome`, because of `why`.
+    Credit {
+        run: Pick,
+        outcome: RatingOutcome,
+        why: Option<String>,
+    },
 }
 
 impl Job {
@@ -156,6 +172,10 @@ impl Job {
             Self::Start(start) => started(ctx, &start).await,
             Self::Stop(run) => stopped(ctx, &run).await,
             Self::Resume { run, limits } => resumed(ctx, &run, limits).await,
+            Self::Map(args) => mapped(ctx, &args).await,
+            Self::Mark(command) => marked(ctx, &command).await,
+            Self::Place(command) => placed(ctx, command).await,
+            Self::Credit { run, outcome, why } => credited(ctx, &run, outcome, why.as_deref()).await,
         }
     }
 }
@@ -316,6 +336,54 @@ async fn resumed(ctx: &Ctx, pick: &Pick, limits: LimitArgs) -> Result<Done> {
     let run = runs::pick(&ctx.js, pick).await?;
     let limits = if limits.given() { Some(limits.over(run.limits)?) } else { None };
     Ok(Done { line: control::resume(&ctx.client, &ctx.me.id, &run, limits).await?, ..Done::default() })
+}
+
+/// The edges of the trail map `args` names, as `ants trail map` lists them, for the pager.
+async fn mapped(ctx: &Ctx, args: &MapArgs) -> Result<Done> {
+    let now = Utc::now();
+    let shown = cli_map::show(&ctx.js, args, now).await?;
+    let line = shown.summary();
+    if shown.edges.is_empty() && shown.retired.is_empty() {
+        return Ok(Done { line, ..Done::default() });
+    }
+    let line = format!("{line}: the pager lists them");
+    Ok(Done { line, page: Some(cli_map::render(&shown, now)), ..Done::default() })
+}
+
+/// Pin, ban or unpin an edge of the trail map, as `ants trail map pin|ban|unpin` does.
+async fn marked(ctx: &Ctx, command: &MapCommand) -> Result<Done> {
+    ctx.me.must_be_human("marking an edge of the trail map")?;
+    let now = Utc::now();
+    let (edge, mark, why) = match command {
+        MapCommand::Pin { edge, why } => (edge, Some(EdgeMark::Pinned), why.as_deref()),
+        MapCommand::Ban { edge, why } => (edge, Some(EdgeMark::Banned), why.as_deref()),
+        MapCommand::Unpin { edge } => (edge, None, None),
+    };
+    let marked = cli_map::mark(&ctx.js, edge, mark, why, &ctx.me.id, now).await?;
+    Ok(Done { line: cli_map::marked(&marked, now), ..Done::default() })
+}
+
+/// Retire or restore a place of the trail map, as `ants trail place retire|restore` does.
+async fn placed(ctx: &Ctx, command: PlaceCommand) -> Result<Done> {
+    ctx.me.must_be_human("retiring or restoring a place")?;
+    let now = Utc::now();
+    let line = match command {
+        PlaceCommand::Retire { place, why } => {
+            let earlier = cli_map::retire(&ctx.js, &place, why.as_deref(), &ctx.me.id, now).await?;
+            cli_map::retired(&place, earlier.as_ref(), now)
+        }
+        PlaceCommand::Restore { place } => cli_map::restored(&cli_map::restore(&ctx.js, &place).await?, now),
+    };
+    Ok(Done { line, ..Done::default() })
+}
+
+/// Credit the run `pick` names on the trail map as `outcome`, because of `why`, as `ants trail credit` does.
+async fn credited(ctx: &Ctx, pick: &Pick, outcome: RatingOutcome, why: Option<&str>) -> Result<Done> {
+    ctx.me.must_be_human("crediting a run")?;
+    let run = runs::pick(&ctx.js, pick).await?;
+    let now = Utc::now();
+    let credited = cli_map::credit(&ctx.js, &run, outcome, why, &ctx.me.id, now).await?;
+    Ok(Done { line: cli_map::credited(&credited, now), ..Done::default() })
 }
 
 #[cfg(test)]

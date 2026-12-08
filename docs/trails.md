@@ -770,7 +770,7 @@ run is rated by its own id. A run of an inline script rates no trail until its s
 answer names a saved trail already serving such tasks, else, on a trusted thread, suggests `save_trail`. A `partly` or
 `failed` rating's answer points to `find_trails` for the task. The rating credits the run on [the map](#the-map) too.
 
-**`find_trails(query, limit?)`** lists the saved trails (the colony's and the conductor machine's) for a task: those
+**`find_trails(query?, from?, outcome?, limit?)`** lists the saved trails (the colony's and the conductor machine's) for a task: those
 whose name and description match `query`, and those rated on a task matching it. Matching takes the words of each text
 as [tips' search](#searching) does (lowercase, three characters or more, common English words left out), each reduced
 to a stem by a light English stemmer (a plural, `-ing` or `-ed`, then a suffix such as `-ation`, `-ment`, `-ness`, `-er`
@@ -784,7 +784,8 @@ ranks alike. It lists `limit` trails (5 by default, at most 20), each with its d
 worked over its matching ratings with the counts, how many of them are untrusted runs', or `worth exploring` without
 any, and its 3 latest matching ratings with their outcome, `an untrusted run's` where it applies, age, task and reason;
 a rating dated more than a minute ahead counts for nothing, here and in every listing, until then; the description, task and reason show quoted, their line breaks and control
-characters escaped, so each stays on its line. On a trusted thread it ends noting that a script of the ant's own runs
+characters escaped, so each stays on its line. Then it lists the places of [the map](#the-map) to start such
+a task at. On a trusted thread it ends noting that a script of the ant's own runs
 with `run_trail(script: …)` and `save_trail` saves it once it works.
 
 `ants trail list` adds the columns `RATINGS` (worked/partly/failed) and `LATEST` (the latest reason) when any trail has
@@ -839,7 +840,34 @@ the thread, the place and the outcome, as `find_trails` ranks trails: edges that
 and edges with few credits get tried.
 
 **Pins and bans.** A human pins an edge, which then ranks first, or bans it, which ranks last; one mark per edge, a
-later one replacing it, under keys only humans write. Marked edges show even when no run took them.
+later one replacing it, under keys only humans write. Marked edges show even when no run took them. `ants trail map
+pin|ban|unpin` marks an edge or lifts its mark, naming it by the 16-hex-digit id `ants trail map` lists, or by its
+places, `FROM TO [--outcome OUTCOME]` (`start` as `FROM` for a start edge), so an edge no run took yet can be marked;
+`/trail map pin|ban|unpin` in `ants chat` does the same ([cli.md](cli.md#trails)).
+
+**Retired places.** A human retires a place with `ants trail place retire PLACE [--why TEXT]`, under a key only humans
+write: searches and navigators offer it no more, neither the edges into it nor as a place to start, while the listing
+below still shows those edges, marked `retired place`. Runs whose scripts go there still do; `ants trail place restore
+PLACE` lifts the retirement. A retired place stays retired after its trail is removed or saved again; `ants doctor`
+warns of a retirement, pin or ban left on a place no saved trail has, naming the command lifting it.
+
+**Searching the map.** `find_trails` with `from`, a place (`trail@waypoint` or `trail`) or `start`, and optionally
+`outcome`, the outcome the place ended with, lists the edges leaving it ranked by the draw above, seeded by the
+thread, the place and the outcome (`limit` of them, 5 by default): each with its marks, the description of the place
+it enters (or that the place is no longer saved), its runs, its weighted credits and the share that worked, or `worth
+exploring` without any credit, its last use and its 3 latest reasons, each with the move's kind and who made it.
+Edges into retired places are left out. A place no saved trail of the colony has, or an outcome the place does not
+declare, is refused, naming those it has; `outcome` without `from` is refused. After the edges come the live tips
+left at that fork: tips of the place's trail under the tip key `fork:PLACE` (`fork:triage@classify`), the 3 best, as
+hints to verify. Without `from`, after the trails it ranks the places to start the task at: the places of the
+colony's saved trails whose waypoint or trail description matches `query` as trails match, by a draw from the credits
+of the start edge into each, pinned first, banned last, retired places left out.
+
+**Listing it.** `ants trail map [PLACE] [--outcome OUTCOME] [--json]` lists the edges with their runs, credits, last
+use and marks, grouped by the place they leave and the outcome, pinned first, banned last, the rest by the mean of
+their credits' Beta, so a listing does not change between reads; with `PLACE`, only the edges leaving it, with their
+latest reasons, the places they enter and the tips left at that fork. Then the retired places. `/trail map` in `ants
+chat` shows the same, and `/trail credit` credits a run as `ants trail credit` does.
 
 **Trust.** The moves of an untrusted run ([Trust](#trust)) are recorded, marked so, and count for nothing: only
 trusted runs teach the map. Each ant writes only the moves and credits of its own runs; every ant and human reads the
@@ -853,7 +881,7 @@ whole map ([auth.md](auth.md#wire-acls-and-verification-invariants)).
 | KV `ants_trail_runs` | 37 days after the last write | Each conductor's runs, keyed under the conductor: `<ant>.<run>` the run's header (its route: each leg's trail or inline script, waypoint, the outcome its place ended with, args, first call id, start and steps; owner, origin, limits, state (a failed one's broken `limit`), spending, the grants its steps hold or whose runs told spending, thread, parent run, the step it spends from and its grant, times), `<ant>.<run>.session` the current leg's dumped session with the calls waiting and queued, `<ant>.<run>.call.<n>` one journal entry per answered call (`{call, function, args, answer}`, call ids numbered on across legs), `<ant>.runs` the conductor's unfinished runs, `<ant>.steps.<thread>` a marker per step's thread (`{run, call, to, run_thread, label?}`), and `<ant>.on.<thread>.<step thread>` the same marker under the thread of the step's run, put with it before the step goes out; a `trail()` step, whose thread is its child run's, keeps the latter alone. An ant answering a step keeps `<ant>.answering.<thread>`, the runs it started answering the step on that thread. |
 | KV `ants_trail_tips` | never expires | The [tips](#tips) left on saved trails and their votes, each under the trail and the ant that wrote it: `<trail>.<writer>.<id>` a tip (trail, id, writer, text, tip key, run, script's SHA-256, time written), `<trail>.<voter>.<writer>.<id>` a vote on it (voter, verdict, reason, the SHA-256 of the tip's text it judged, the SHA-256 of the script voted on, time), `<trail>._retired.<writer>.<id>` a human's retirement of it (the human, time), a key no ant writes. |
 | KV `ants_trail_ratings` | never expires | The [ratings](#rating-and-finding-trails) conductors gave saved trails, `<trail>.<conductor>.<run>` one per run and trail: trail, conductor, run, outcome, task, reason, the SHA-256 of the script rated, time. |
-| KV `ants_trail_map` | a conductor's records 91 days after their write; a human's never | [The map](#the-map): `<conductor>.<run>.<leg>` the move that entered each leg of a run (conductor, run, leg, place left, outcome, place entered, kind, mover, reason, time, untrusted, goal), `<conductor>.<run>.credit` the conductor's credit of the run (outcome, source `own` or `task`, task, reason, time), `_credit.<conductor>.<run>` a human's credit of it, `_mark.<edge id>` a human's pin or ban of an edge. |
+| KV `ants_trail_map` | a conductor's records 91 days after their write; a human's never | [The map](#the-map): `<conductor>.<run>.<leg>` the move that entered each leg of a run (conductor, run, leg, place left, outcome, place entered, kind, mover, reason, time, untrusted, goal), `<conductor>.<run>.credit` the conductor's credit of the run (outcome, source `own` or `task`, task, reason, time), `_credit.<conductor>.<run>` a human's credit of it, `_mark.<edge id>` a human's pin or ban of an edge, `_retired.<place id>` a human's retirement of a place (place, human, reason, time), the id 16 hex digits of the place's SHA-256. |
 
 `ants init` creates the five buckets, and `ants doctor` checks them. Each bucket keeps every message of a key, not
 only the last, so a message a stream relayed onto a key ([auth.md](auth.md#wire-acls-and-verification-invariants))

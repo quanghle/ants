@@ -6,6 +6,10 @@
 //!
 //! The reads name keys of the bucket alone: how they are made is the caller's, a function from a key filter to the
 //! last entry of each key.
+//!
+//! The trail map, as a human's client lists it, is [`map`].
+
+pub mod map;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 

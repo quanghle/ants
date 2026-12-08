@@ -28,6 +28,7 @@ enum Chat {
     /// Why ants chat has none.
     Exempt(&'static str),
     /// A gap to close: the bd issue tracking it.
+    #[expect(dead_code, reason = "no gap is open while every row names a place in ants chat or a reason")]
     Missing(&'static str),
 }
 
@@ -138,7 +139,9 @@ const CLI: &[(&str, Chat)] = &[
     ("trail runs", Slash("trail")),
     ("trail stop", Slash("trail")),
     ("trail resume", Slash("trail")),
-    ("trail credit", Missing("ants-f2aqy.4")),
+    ("trail credit", Slash("trail")),
+    ("trail map", Slash("trail")),
+    ("trail place", Slash("trail")),
     ("digest", Slash("digest")),
     ("attachment get", Slash("save")),
     ("notify", Slash("notify")),
@@ -242,7 +245,7 @@ const MCP: &[(&str, Chat)] = &[
     ("save_trail", Shown("who saved a trail, and from which run: /trail list, /trail show NAME")),
     ("remove_trail", Shown("the saved trails: /trail list")),
     ("rate_trail", Shown("a trail's ratings, beside its runs: /trail show NAME, /trail runs")),
-    ("find_trails", Shown("the trails with their ratings: /trail list")),
+    ("find_trails", Shown("the trails with their ratings: /trail list; the edges leaving a place: /trail map PLACE")),
     ("human_queue", Shown("home: what waits on the human")),
     ("answer_for_human", Slash("answer")),
     ("send_for_human", Shown(SEND)),

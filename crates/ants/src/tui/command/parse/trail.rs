@@ -1,11 +1,13 @@
 //! What `/trail` asks of the saved trails and the runs of trails, read from the words after it as `ants trail` reads
 //! its arguments.
 
-use ants_proto::{ThreadId, TrailLimits, TrailName, UserId};
+use ants_proto::{RatingOutcome, ThreadId, TrailLimits, TrailName, UserId};
 use serde_json::Value;
 
-use super::{first_word, flags};
+use super::{first_word, flags, subcommand};
 use crate::trails::LimitArgs;
+use crate::trails::map::MapArgs;
+use crate::trails::runs::Pick;
 use crate::tui::trail::Job;
 
 /// What `/trail` asks of the saved trails and the runs of trails, as `ants trail` does.
@@ -63,6 +65,18 @@ pub(super) fn read(args: &str) -> Result<Trail, Option<String>> {
             run.parse().map(|run| Trail::Job(Job::Stop(run))).map_err(|e: String| Some(e))
         }
         ("resume", rest) if !rest.is_empty() => resume(rest),
+        ("map", "") => Ok(Trail::Job(Job::Map(MapArgs::default()))),
+        ("map", rest) => match first_word(rest) {
+            ("pin" | "ban" | "unpin", _) => subcommand("/trail map", rest).map(|mark| Trail::Job(Job::Mark(mark))),
+            _ => flags("/trail map", rest).map(|args| Trail::Job(Job::Map(args))),
+        },
+        ("place", rest) if !rest.is_empty() => {
+            subcommand("/trail place", rest).map(|place| Trail::Job(Job::Place(place)))
+        }
+        ("credit", rest) if !rest.is_empty() => {
+            let CreditArgs { run, outcome, why } = flags("/trail credit", rest)?;
+            Ok(Trail::Job(Job::Credit { run, outcome, why }))
+        }
         _ => Err(None),
     }
 }
@@ -93,6 +107,15 @@ fn resume(args: &str) -> Result<Trail, Option<String>> {
     }
     limits.over(TrailLimits::DEFAULT).map_err(|e| Some(e.to_string()))?;
     Ok(Trail::Job(Job::Resume { run, limits }))
+}
+
+/// What `/trail credit` takes, as `ants trail credit` does.
+#[derive(clap::Args, Debug)]
+struct CreditArgs {
+    run: Pick,
+    outcome: RatingOutcome,
+    #[arg(long)]
+    why: Option<String>,
 }
 
 /// The options of `/trail run`, else of `/trail resume`.
@@ -204,7 +227,10 @@ mod tests {
         let usage = "usage: /trail list | show NAME|RUN | tips NAME [--key KEY] [--all] | tips NAME --retire ID \
                      [--writer ANT] | runs | run NAME [@ANT] [--steps N] [--at-once N] [--turns N] [--wall DUR] \
                      [--thread THREAD] [ARGS] | stop RUN | resume RUN [--steps N] [--at-once N] [--turns N] [--wall \
-                     DUR]";
+                     DUR] | credit RUN worked|partly|failed [--why REASON] | map [PLACE] [--outcome OUTCOME] | map \
+                     pin|ban EDGE [--why REASON] | map pin|ban FROM TO [--outcome OUTCOME] [--why REASON] | map unpin \
+                     EDGE | map unpin FROM TO [--outcome OUTCOME] | place retire PLACE [--why REASON] | place restore \
+                     PLACE";
         for refused in [
             "/trail",
             "/trail tips",
@@ -217,6 +243,8 @@ mod tests {
             "/trail resume 0190ab @lead",
             "/trail list all",
             "/trail show",
+            "/trail credit",
+            "/trail place",
         ] {
             assert_eq!(parse(refused).unwrap_err(), usage, "{refused}");
         }
@@ -237,6 +265,60 @@ mod tests {
         assert!(parse("/trail tips deploy --retire abcdefgh --all").unwrap_err().contains("cannot be used with"));
         assert!(parse("/trail tips deploy --json").unwrap_err().contains("--json"));
         assert!(parse("/trail tips Not_A_Name").unwrap_err().contains("trail name"));
+    }
+
+    #[test]
+    fn trail_map_lists_marks_and_retires_as_ants_trail_map_and_place_do_and_credit_credits_a_run() {
+        use crate::trails::map::{EdgeName, MapCommand, PlaceCommand};
+        let trail = |text: &str| match parse(text) {
+            Ok(Command::Slash(Slash::Trail(Trail::Job(job)))) => job,
+            other => panic!("{text}: {other:?}"),
+        };
+        assert_eq!(trail("/trail map"), Job::Map(MapArgs::default()));
+        let args = MapArgs { place: Some("triage@classify".parse().unwrap()), outcome: Some("bug".to_owned()) };
+        assert_eq!(trail("/trail map triage@classify --outcome bug"), Job::Map(args));
+        let edge = EdgeName {
+            edge: "triage@classify".to_owned(),
+            to: Some("fix".parse().unwrap()),
+            outcome: Some("bug".to_owned()),
+        };
+        let why = Some("bugs go to fix".to_owned());
+        assert_eq!(
+            trail(r#"/trail map pin triage@classify fix --outcome bug --why "bugs go to fix""#),
+            Job::Mark(MapCommand::Pin { edge: edge.clone(), why })
+        );
+        assert_eq!(
+            trail("/trail map ban triage@classify fix --outcome bug"),
+            Job::Mark(MapCommand::Ban { edge, why: None })
+        );
+        let by_id = EdgeName { edge: "0123456789abcdef".to_owned(), to: None, outcome: None };
+        assert_eq!(trail("/trail map unpin 0123456789abcdef"), Job::Mark(MapCommand::Unpin { edge: by_id }));
+        assert_eq!(
+            trail("/trail place retire fix --why merged"),
+            Job::Place(PlaceCommand::Retire { place: "fix".parse().unwrap(), why: Some("merged".to_owned()) })
+        );
+        assert_eq!(
+            trail("/trail place restore fix"),
+            Job::Place(PlaceCommand::Restore { place: "fix".parse().unwrap() })
+        );
+        assert_eq!(
+            trail("/trail credit 0190AB partly --why slow"),
+            Job::Credit {
+                run: "0190ab".parse().unwrap(),
+                outcome: RatingOutcome::Partly,
+                why: Some("slow".to_owned())
+            }
+        );
+        for refused in [
+            "/trail map Triage",
+            "/trail map fix --json",
+            "/trail map pin",
+            "/trail place retire",
+            "/trail place drop fix",
+            "/trail credit 0190ab fine",
+        ] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

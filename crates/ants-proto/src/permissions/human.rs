@@ -51,9 +51,9 @@ pub(super) fn identity_rights() -> [String; 3] {
 /// none: a run's conductor alone writes them, and stops or resumes a run on a human's request. Of the tips, which
 /// every user reads, it retires any under the tip's retirement key, which no ant writes, and purges a removed trail's. Of the ratings, which every user
 /// reads and only their conductors write, it purges a removed trail's. Of the map, which every user reads and whose
-/// moves only their conductors write, it credits any run under [`crate::MAP_HUMAN_CREDIT`] and pins or bans an edge
-/// under [`crate::MAP_MARK`], keys no ant writes.
-pub(super) fn trail_rights() -> [String; 17] {
+/// moves only their conductors write, it credits any run under [`crate::MAP_HUMAN_CREDIT`], pins or bans an edge
+/// under [`crate::MAP_MARK`] and retires a place under [`crate::MAP_RETIRED`], keys no ant writes.
+pub(super) fn trail_rights() -> [String; 18] {
     let (trails, runs, tips) = (kv_stream(TRAILS_BUCKET), kv_stream(TRAIL_RUNS_BUCKET), kv_stream(TRAIL_TIPS_BUCKET));
     let (ratings, map) = (kv_stream(TRAIL_RATINGS_BUCKET), kv_stream(TRAIL_MAP_BUCKET));
     [
@@ -74,6 +74,7 @@ pub(super) fn trail_rights() -> [String; 17] {
         format!("$JS.API.STREAM.INFO.{map}"),
         subject::kv(TRAIL_MAP_BUCKET, format_args!("{}.*.*", crate::MAP_HUMAN_CREDIT)),
         subject::kv(TRAIL_MAP_BUCKET, format_args!("{}.*", crate::MAP_MARK)),
+        subject::kv(TRAIL_MAP_BUCKET, format_args!("{}.*", crate::MAP_RETIRED)),
     ]
 }
 

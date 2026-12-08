@@ -182,9 +182,13 @@ pub const COMMANDS: &[Row] = &[
         "trail",
         "list | show NAME|RUN | tips NAME [--key KEY] [--all] | tips NAME --retire ID [--writer ANT] | runs | run \
          NAME [@ANT] [--steps N] [--at-once N] [--turns N] [--wall DUR] [--thread THREAD] [ARGS] | stop RUN | resume \
-         RUN [--steps N] [--at-once N] [--turns N] [--wall DUR]",
+         RUN [--steps N] [--at-once N] [--turns N] [--wall DUR] | credit RUN worked|partly|failed [--why REASON] | map \
+         [PLACE] [--outcome OUTCOME] | map pin|ban EDGE [--why REASON] | map pin|ban FROM TO [--outcome OUTCOME] \
+         [--why REASON] | map unpin EDGE | map unpin FROM TO [--outcome OUTCOME] | place retire PLACE [--why REASON] \
+         | place restore PLACE",
         "list or show saved trails and runs, list or retire a trail's tips, start a run of a saved trail once y \
-         confirms it, stop or resume a run",
+         confirms it, stop, resume or credit a run, list the trail map, pin, ban or unpin its edges, retire or restore \
+         its places",
         Needs::Nothing,
     ),
     row("quit", "", "leave ants chat", Needs::Nothing),
@@ -822,6 +826,10 @@ pub(super) mod tests {
             "TEAM" => "squid",
             "TITLE" => "'Port the button'",
             "REASON" => "'merged in #7'",
+            "EDGE" => "0123456789abcdef",
+            "FROM" | "PLACE" => "triage@classify",
+            "TO" => "fix",
+            "OUTCOME" => "bug",
             literal if literal.starts_with("--") || literal.chars().all(|c| c.is_ascii_lowercase()) => literal,
             other => panic!("no sample for {other}"),
         }

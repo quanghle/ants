@@ -1,12 +1,15 @@
-//! Trails: whether a daemon here can start its `ants subprocess` worker, and the runs of trails stuck: failed on a
-//! limit, stopped, waiting on ants gone from the colony, or past its wall time.
+//! Trails: whether a daemon here can start its `ants subprocess` worker, the runs of trails stuck: failed on a
+//! limit, stopped, waiting on ants gone from the colony, or past its wall time; and whether the trail map reads, with
+//! the human marks left on places no saved trail has.
+
+use std::fmt::Write as _;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ants_proto::{
-    ColonyEntry, PendingCall, RunId, RunLimit, RunState, TRAIL_RUNS_BUCKET, TrailFunction, TrailLimits, TrailRun,
-    subject,
+    ColonyEntry, PendingCall, Place, RunId, RunLimit, RunState, TRAIL_MAP_BUCKET, TRAIL_RUNS_BUCKET, TrailFunction,
+    TrailLimits, TrailMap, TrailRun, subject, trail_places,
 };
 use ants_trail::{Limits, Request, Response, Worker};
 use chrono::{DateTime, Utc};
@@ -66,6 +69,78 @@ pub(super) async fn check_worker(program: &Path, deadline: Duration) -> Check {
         ),
         Err(e) => Check::fail(check, format!("`{shown} subprocess`: {e}"), fix()),
     }
+}
+
+/// The trail map ([`TRAIL_MAP_BUCKET`]) as the CLI's credentials read it, with the colony's saved trails ([`marks`]).
+pub(super) async fn check_map(connected: Option<&Connected>, now: DateTime<Utc>) -> Vec<Check> {
+    let Some(connected) = connected else { return vec![Check::skip(MAP, "the hub is not reached")] };
+    if !connected.rights.may_publish(&format!("$JS.API.DIRECT.GET.{}", subject::kv_stream(TRAIL_MAP_BUCKET))) {
+        return vec![Check::skip(MAP, "the credentials do not read the trail map")];
+    }
+    let read = async {
+        let map = crate::trails::map::read(&connected.js, now).await?;
+        let colony = crate::trails::saved::colony(&connected.js).await?;
+        let places: Vec<Place> = colony
+            .iter()
+            .flat_map(|trail| trail_places(&trail.name, &trail.description, &trail.places))
+            .map(|(place, _)| place)
+            .collect();
+        anyhow::Ok((map, places))
+    };
+    match tokio::time::timeout(NETWORK_TIMEOUT * 2, read).await {
+        Ok(Ok((map, places))) => marks(&map, &places),
+        Ok(Err(e)) => vec![Check::warn(MAP, format!("unread: {e:#}"), vec!["ants init".to_owned()])],
+        Err(_) => vec![Check::warn(MAP, "not read within 10s", Vec::new())],
+    }
+}
+
+/// The name of the check of the trail map.
+const MAP: &str = "trail map";
+
+/// What `map` holds, given `places`, the places of the colony's saved trails: how many edges, pinned, banned and
+/// places retired; a warning for each pin or ban of an edge whose places no saved trail has, and each place retired
+/// that no saved trail has, with the command lifting it.
+pub(super) fn marks(map: &TrailMap, places: &[Place]) -> Vec<Check> {
+    let edges = map.edges();
+    let known = |place: &Place| places.contains(place);
+    let mut found = Vec::new();
+    for summary in edges.iter().filter(|summary| summary.pinned || summary.banned) {
+        let edge = &summary.edge;
+        let gone: Vec<String> =
+            edge.from.iter().chain([&edge.to]).filter(|place| !known(place)).map(ToString::to_string).collect();
+        if !gone.is_empty() {
+            let mark = if summary.pinned { "pinned" } else { "banned" };
+            found.push(Check::warn(
+                MAP,
+                format!("edge {edge} is {mark}, but no saved trail has {}", gone.join(" or ")),
+                vec![format!("ants trail map unpin {}", edge.id())],
+            ));
+        }
+    }
+    for retired in map.retired().filter(|retired| !known(&retired.place)) {
+        found.push(Check::warn(
+            MAP,
+            format!("place {} is retired, but no saved trail has it", retired.place),
+            vec![format!("ants trail place restore {}", retired.place)],
+        ));
+    }
+    if !found.is_empty() {
+        return found;
+    }
+    let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+    let mut detail = format!("reads: {}", count(edges.len(), "edge", "edges"));
+    let pinned = edges.iter().filter(|summary| summary.pinned).count();
+    let banned = edges.iter().filter(|summary| summary.banned).count();
+    for (n, what) in [(pinned, "pinned"), (banned, "banned")] {
+        if n > 0 {
+            let _ = write!(detail, ", {n} {what}");
+        }
+    }
+    let retired = map.retired().count();
+    if retired > 0 {
+        let _ = write!(detail, ", {} retired", count(retired, "place", "places"));
+    }
+    vec![Check::ok(MAP, detail)]
 }
 
 /// The runs of trails stuck ([`stuck`]), read with a human's credentials, which read every conductor's runs.

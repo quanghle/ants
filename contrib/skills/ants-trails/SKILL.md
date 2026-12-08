@@ -361,7 +361,14 @@ draw on those ratings.
   (`find_trails(query: "review a pull request")`). It lists the saved trails whose name, description or rated tasks
   match, each with its saver, its success on matching tasks and its latest ratings, ranked by a draw from those
   ratings: well-rated trails come first more often, and `worth exploring` ones, not yet rated for such tasks, still
-  get tried. Run a fitting one with `run_trail(name: …)`; write a script only when none fits.
+  get tried. Run a fitting one with `run_trail(name: …)`; write a script only when none fits. After the trails it
+  lists the places of the trail map to start such a task at (`trail@waypoint` or `trail`), ranked by the credits of
+  the runs that started there.
+- **Ask the map where to go from a place.** `find_trails(from: "triage@classify", outcome: "bug")` lists the edges
+  runs took leaving that place after that outcome (`from: "start"` for where runs start), ranked by a draw from their
+  credits, pinned edges first and banned ones last, each with the place it enters, its runs, credits and latest
+  reasons; then the tips left at that fork, under the tip key `fork:triage@classify` of the place's trail, as hints to
+  verify. Places a human retired are left out.
 - **Rate every run conducted.** When a run ends done or failed, the conductor gets a message on the run's thread (or,
   having waited on it with `run_trail`, the answer) with the `rate_trail` line: call `rate_trail(run, outcome, task,
   why)` with `worked`, `partly` or `failed`, the task the run served in a line as a later search would name it, and a

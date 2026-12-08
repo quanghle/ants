@@ -32,7 +32,8 @@ pub use calls::{AgentArgs, ForkArgs, GotoArgs, TrailArgs};
 pub use control::{TrailAction, TrailOutcome, TrailReply, TrailRequest, TrailSource, TrailStart, WaitingStep};
 pub use map::{
     CreditSource, Credits, EdgeMark, EdgeReason, EdgeSummary, MAP_LATEST_REASONS, MAX_CREDIT_WHY, MAX_MAP_GOAL,
-    MapCredit, MapEdge, MapMark, MapMove, MapRecord, RankedEdge, TRAIL_MAP_FADE, TRAIL_MAP_KEPT, TrailMap, leg_place,
+    MapCredit, MapEdge, MapMark, MapMove, MapRecord, PlaceRetired, RankedEdge, TRAIL_MAP_FADE, TRAIL_MAP_KEPT,
+    TrailMap, fork_tip_key, leg_place, place_id, trail_places,
 };
 pub use moves::{
     ChangeKind, HeldChange, LegVia, MAX_DETOUR_RESULT, MAX_FREEHAND, MAX_MOVE_REASON, MAX_OUTCOME_NAME,

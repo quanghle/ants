@@ -6,23 +6,26 @@
 //! ([`MapMark`]). A [`TrailMap`] folds the bucket on read: per edge the runs that took it, their weighted credits,
 //! the latest reasons, its last use and its marks, leaving out the moves of untrusted runs and those older than
 //! [`TRAIL_MAP_FADE`]; it ranks the edges from a place by a seeded draw from Beta(1 + worked + partly/2, 1 + failed +
-//! partly/2) of their weighted credits, as a search for trails ranks them by their ratings.
+//! partly/2) of their weighted credits, as a search for trails ranks them by their ratings. Humans retire places too
+//! ([`PlaceRetired`]): the edges into a retired place show, marked, but no search ranks them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::str::FromStr;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::ratings::beta_draw;
+use super::ratings::{Query, beta_draw};
 #[cfg(doc)]
 use crate::TRAIL_MAP_BUCKET;
 use crate::{
-    Error, MAP_CREDIT, MAP_HUMAN_CREDIT, MAP_MARK, MAX_MOVE_REASON, MAX_RATING_TASK, MAX_RATING_WHY, MoveKind, Mover,
-    Place, RatingOutcome, RunId, TRAIL_CLOCK_SKEW, ThreadId, TrailLeg, TrailRun, UserId, is_outcome_name,
-    trail_map_credit_key, trail_map_human_credit_key, trail_map_mark_key, trail_map_move_key,
+    Error, MAP_CREDIT, MAP_HUMAN_CREDIT, MAP_MARK, MAP_RETIRED, MAX_MOVE_REASON, MAX_RATING_TASK, MAX_RATING_WHY,
+    MAX_TITLE, MoveKind, Mover, Place, RatingOutcome, RunId, TRAIL_CLOCK_SKEW, ThreadId, TrailLeg, TrailName,
+    TrailPlace, TrailRun, UserId, is_outcome_name, trail_map_credit_key, trail_map_human_credit_key,
+    trail_map_mark_key, trail_map_move_key, trail_map_retired_key,
 };
 
 /// How long a move counts on the map: an older one has faded out of it.
@@ -48,19 +51,72 @@ pub struct MapEdge {
     pub to: Place,
 }
 
+/// 16 lowercase hex digits of the SHA-256 of `parts`, a 0 byte between each two.
+fn short_hash(parts: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    for (n, part) in parts.iter().enumerate() {
+        if n > 0 {
+            hash.update([0]);
+        }
+        hash.update(part);
+    }
+    hash.finalize()[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A place's id in a key ([`trail_map_retired_key`]): 16 lowercase hex digits of the SHA-256 of the place as shown.
+pub fn place_id(place: &Place) -> String {
+    short_hash(&[&place.to_string()])
+}
+
+/// The tip key of the tips left at a fork of `place`, in the tips of the place's trail: `fork:` and the place as
+/// shown, `fork:triage@classify`.
+pub fn fork_tip_key(place: &Place) -> String {
+    format!("fork:{place}")
+}
+
+/// The places of the saved trail `trail`, described as `description` with `places` its meta's, each with what it is
+/// for: its waypoints, or its start for a trail without waypoints, a place without a description of its own taking
+/// the trail's.
+pub fn trail_places(trail: &TrailName, description: &str, places: &[TrailPlace]) -> Vec<(Place, String)> {
+    let described = |spec: &str| if spec.trim().is_empty() { description.to_owned() } else { spec.to_owned() };
+    if places.is_empty() {
+        return vec![(Place { trail: trail.clone(), at: None }, description.to_owned())];
+    }
+    places
+        .iter()
+        .map(|place| (Place { trail: trail.clone(), at: place.at.clone() }, described(&place.spec.description)))
+        .collect()
+}
+
+/// A place as shown, `trail@waypoint` or `trail`: a trail's name, and a waypoint of 1 to [`MAX_TITLE`] letters,
+/// digits and `_`.
+impl FromStr for Place {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (trail, at) = match s.split_once('@') {
+            Some((trail, at)) => (trail, Some(at)),
+            None => (s, None),
+        };
+        let trail = trail.parse().map_err(|e| format!("{s:?} is no place, trail or trail@waypoint: {e}"))?;
+        let named = |at: &str| {
+            !at.is_empty() && at.len() <= MAX_TITLE && at.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        if let Some(at) = at.filter(|at| !named(at)) {
+            return Err(format!(
+                "{s:?} is no place: waypoint {at:?} is no name of 1-{MAX_TITLE} letters, digits and '_'"
+            ));
+        }
+        Ok(Self { trail, at: at.map(str::to_owned) })
+    }
+}
+
 impl MapEdge {
     /// The edge's id in a key ([`trail_map_mark_key`]): 16 lowercase hex digits of the SHA-256 of its places and
     /// outcome.
     pub fn id(&self) -> String {
         let from = self.from.as_ref().map_or_default(ToString::to_string);
-        let hash = Sha256::new()
-            .chain_update(from)
-            .chain_update([0])
-            .chain_update(self.outcome.as_deref().unwrap_or_default())
-            .chain_update([0])
-            .chain_update(self.to.to_string())
-            .finalize();
-        hash[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+        short_hash(&[&from, self.outcome.as_deref().unwrap_or_default(), &self.to.to_string()])
     }
 
     /// Check its outcome: a name ([`is_outcome_name`]).
@@ -309,12 +365,44 @@ impl MapMark {
     }
 }
 
+/// A human's retirement of a place from the map in [`TRAIL_MAP_BUCKET`], under [`PlaceRetired::key`]: one per place, a
+/// later one replacing it, a delete restoring the place. A retired place is no longer offered: the edges into it show,
+/// marked, but no search ranks them, nor a search for a goal's start the place itself. Runs whose scripts go there
+/// still do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceRetired {
+    pub place: Place,
+    pub by: UserId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+impl PlaceRetired {
+    /// Its key in [`TRAIL_MAP_BUCKET`] ([`trail_map_retired_key`]).
+    pub fn key(&self) -> String {
+        trail_map_retired_key(&self.place)
+    }
+
+    /// Check that it is stored under its own key, with a reason of at most [`MAX_CREDIT_WHY`] characters.
+    pub fn check_key(&self, key: &str) -> Result<(), Error> {
+        if key != self.key() {
+            return Err(Error::ForeignMapRecord { key: self.key(), at: key.to_owned() });
+        }
+        if self.why.as_ref().is_some_and(|why| why.chars().count() > MAX_CREDIT_WHY) {
+            return Err(Error::InvalidMapRecord(format!("a reason has at most {MAX_CREDIT_WHY} characters")));
+        }
+        Ok(())
+    }
+}
+
 /// A record of [`TRAIL_MAP_BUCKET`], told apart by its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MapRecord {
     Move(MapMove),
     Credit(MapCredit),
     Mark(MapMark),
+    Retired(PlaceRetired),
 }
 
 impl MapRecord {
@@ -322,6 +410,8 @@ impl MapRecord {
     pub fn read(key: &str, value: &[u8]) -> Option<Self> {
         let record = if key.starts_with(&format!("{MAP_MARK}.")) {
             Self::Mark(serde_json::from_slice(value).ok()?)
+        } else if key.starts_with(&format!("{MAP_RETIRED}.")) {
+            Self::Retired(serde_json::from_slice(value).ok()?)
         } else if key.starts_with(&format!("{MAP_HUMAN_CREDIT}.")) || key.ends_with(&format!(".{MAP_CREDIT}")) {
             Self::Credit(serde_json::from_slice(value).ok()?)
         } else {
@@ -331,6 +421,7 @@ impl MapRecord {
             Self::Move(found) => found.check_key(key),
             Self::Credit(found) => found.check_key(key),
             Self::Mark(found) => found.check_key(key),
+            Self::Retired(found) => found.check_key(key),
         };
         checked.is_ok().then_some(record)
     }
@@ -370,6 +461,13 @@ impl Credits {
     }
 }
 
+/// The weighted credits as told: `8 worked, 1.5 partly, 0 failed`.
+impl fmt::Display for Credits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} worked, {} partly, {} failed", self.worked, self.partly, self.failed)
+    }
+}
+
 /// One of an edge's latest reasons: why a run took it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EdgeReason {
@@ -402,6 +500,9 @@ pub struct EdgeSummary {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub banned: bool,
+    /// Whether a human retired the place it enters ([`PlaceRetired`]): no search ranks it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
 }
 
 impl EdgeSummary {
@@ -415,6 +516,7 @@ impl EdgeSummary {
             last_used: None,
             pinned: false,
             banned: false,
+            retired: false,
         }
     }
 
@@ -458,11 +560,12 @@ pub struct TrailMap {
     /// The strongest credit of each run, by conductor and run.
     credits: HashMap<(UserId, RunId), MapCredit>,
     marks: BTreeMap<MapEdge, MapMark>,
+    retired: BTreeMap<Place, PlaceRetired>,
 }
 
 impl TrailMap {
     pub fn new(now: DateTime<Utc>) -> Self {
-        Self { now, moves: Vec::new(), credits: HashMap::new(), marks: BTreeMap::new() }
+        Self { now, moves: Vec::new(), credits: HashMap::new(), marks: BTreeMap::new(), retired: BTreeMap::new() }
     }
 
     /// Fold in the record `value` under `key` of the bucket, unless it does not read ([`MapRecord::read`]).
@@ -474,7 +577,7 @@ impl TrailMap {
 
     /// Fold in `record`: a move that does not count ([`MapMove::counts`]) is left out, a credit dated ahead too, and of
     /// a run's credits the one that outweighs the others ([`MapCredit::outweighs`]) is kept, as is an edge's latest
-    /// mark.
+    /// mark and a place's latest retirement.
     pub fn add(&mut self, record: MapRecord) {
         match record {
             MapRecord::Move(taken) if taken.counts(self.now) => self.moves.push(taken),
@@ -495,7 +598,28 @@ impl TrailMap {
                     self.marks.insert(mark.edge.clone(), mark);
                 }
             },
+            MapRecord::Retired(retired) => match self.retired.get(&retired.place) {
+                Some(kept) if kept.at >= retired.at => {}
+                _ => {
+                    self.retired.insert(retired.place.clone(), retired);
+                }
+            },
         }
+    }
+
+    /// The places humans retired, by place.
+    pub fn retired(&self) -> impl Iterator<Item = &PlaceRetired> {
+        self.retired.values()
+    }
+
+    /// The retirement of `place`, if a human retired it.
+    pub fn retirement(&self, place: &Place) -> Option<&PlaceRetired> {
+        self.retired.get(place)
+    }
+
+    /// The mark a human put on `edge`, if any.
+    pub fn mark(&self, edge: &MapEdge) -> Option<&MapMark> {
+        self.marks.get(edge)
     }
 
     /// The credit counting for `conductor`'s run `run`, if any.
@@ -516,9 +640,10 @@ impl TrailMap {
         })
     }
 
-    /// [`TrailMap::edges_from`], ranked for a search on `thread`: the pinned edges first, then the others neither
-    /// pinned nor banned by a draw from Beta([`Credits::alpha`], [`Credits::beta`]) seeded by the thread, the place
-    /// and the outcome, highest first, then the banned ones; ties by edge.
+    /// [`TrailMap::edges_from`], ranked for a search on `thread`, the edges into a retired place left out: the
+    /// pinned edges first, then the others neither pinned nor banned by a draw from Beta([`Credits::alpha`],
+    /// [`Credits::beta`]) seeded by the thread, the place and the outcome, highest first, then the banned ones; ties by
+    /// edge.
     pub fn ranked(&self, from: Option<&Place>, outcome: Option<&str>, thread: &ThreadId) -> Vec<RankedEdge> {
         let from_text = from.map_or_default(ToString::to_string);
         let seed: [u8; 32] = Sha256::new()
@@ -529,27 +654,33 @@ impl TrailMap {
             .chain_update(outcome.unwrap_or("*"))
             .finalize()
             .into();
-        let mut ranked: Vec<RankedEdge> = self
-            .edges_from(from, outcome)
-            .into_iter()
-            .map(|summary| {
-                let (alpha, beta) = (summary.credits.alpha(), summary.credits.beta());
-                let draw = beta_draw(&seed, &summary.edge.to_string(), alpha, beta);
-                RankedEdge { summary, draw }
-            })
-            .collect();
-        let tier = |edge: &RankedEdge| match (edge.summary.pinned, edge.summary.banned) {
-            (_, true) => 2,
-            (true, false) => 0,
-            (false, false) => 1,
-        };
-        ranked.sort_by(|a, b| {
-            tier(a)
-                .cmp(&tier(b))
-                .then_with(|| b.draw.total_cmp(&a.draw))
-                .then_with(|| a.summary.edge.cmp(&b.summary.edge))
-        });
-        ranked
+        rank(&seed, self.edges_from(from, outcome).into_iter().filter(|summary| !summary.retired))
+    }
+
+    /// The places a run for the goal `query` may start at, ranked for a search on `thread`: of `places`, each given
+    /// with its description, those that no human retired and whose trail's name, waypoint and description match the
+    /// goal ([`Query::matches_trail`]), each as the start edge into it, one no run took yet when none did, ranked as
+    /// [`TrailMap::ranked`] ranks edges, by a draw seeded by the thread and the goal's words.
+    pub fn starts<'a>(
+        &self,
+        places: impl IntoIterator<Item = (&'a Place, &'a str)>,
+        query: &Query,
+        thread: &ThreadId,
+    ) -> Vec<RankedEdge> {
+        let mut known: BTreeMap<Place, EdgeSummary> =
+            self.edges_from(None, None).into_iter().map(|summary| (summary.edge.to.clone(), summary)).collect();
+        let mut matching = BTreeMap::new();
+        for (place, description) in places {
+            let described = format!("{} {description}", place.at.as_deref().unwrap_or_default());
+            if self.retired.contains_key(place) || !query.matches_trail(&place.trail, &described) {
+                continue;
+            }
+            let start = MapEdge { from: None, outcome: None, to: place.clone() };
+            let summary = known.remove(place).unwrap_or_else(|| EdgeSummary::new(start));
+            matching.insert(place.clone(), summary);
+        }
+        let seed: [u8; 32] = Sha256::new().chain_update(query.seed(thread)).chain_update(b"start").finalize().into();
+        rank(&seed, matching.into_values())
     }
 
     fn summaries(&self, wanted: impl Fn(&MapEdge) -> bool) -> Vec<EdgeSummary> {
@@ -563,8 +694,34 @@ impl TrailMap {
             summary.pinned = mark.mark == EdgeMark::Pinned;
             summary.banned = mark.mark == EdgeMark::Banned;
         }
-        edges.into_values().collect()
+        let mut edges: Vec<EdgeSummary> = edges.into_values().collect();
+        for summary in &mut edges {
+            summary.retired = self.retired.contains_key(&summary.edge.to);
+        }
+        edges
     }
+}
+
+/// `edges` ranked by their draws from `seed`: the pinned ones first, then the others neither pinned nor banned by a
+/// draw from Beta([`Credits::alpha`], [`Credits::beta`]), highest first, then the banned ones; ties by edge.
+fn rank(seed: &[u8; 32], edges: impl IntoIterator<Item = EdgeSummary>) -> Vec<RankedEdge> {
+    let mut ranked: Vec<RankedEdge> = edges
+        .into_iter()
+        .map(|summary| {
+            let (alpha, beta) = (summary.credits.alpha(), summary.credits.beta());
+            let draw = beta_draw(seed, &summary.edge.to_string(), alpha, beta);
+            RankedEdge { summary, draw }
+        })
+        .collect();
+    let tier = |edge: &RankedEdge| match (edge.summary.pinned, edge.summary.banned) {
+        (_, true) => 2,
+        (true, false) => 0,
+        (false, false) => 1,
+    };
+    ranked.sort_by(|a, b| {
+        tier(a).cmp(&tier(b)).then_with(|| b.draw.total_cmp(&a.draw)).then_with(|| a.summary.edge.cmp(&b.summary.edge))
+    });
+    ranked
 }
 
 #[cfg(test)]

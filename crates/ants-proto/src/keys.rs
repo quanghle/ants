@@ -20,9 +20,10 @@ use crate::{
     TrailSession, TrailStepThread, TrailTip,
 };
 #[cfg(doc)]
-use crate::{MapCredit, MapMark, MapMove, TRAIL_MAP_BUCKET};
+use crate::{MapCredit, MapMark, MapMove, PlaceRetired, TRAIL_MAP_BUCKET};
 use crate::{
-    MapEdge, PERMISSIONS_VERSION, PermissionsVersion, Reaction, RunId, ThreadId, TipId, TrailName, UserId, subject,
+    MapEdge, PERMISSIONS_VERSION, PermissionsVersion, Place, Reaction, RunId, ThreadId, TipId, TrailName, UserId,
+    place_id, subject,
 };
 
 /// Durable JetStream consumer name of a user's inbox. The CLI with an ant's credentials reads the ant's inbox back
@@ -517,6 +518,10 @@ pub const MAP_HUMAN_CREDIT: &str = "_credit";
 /// ([`trail_map_mark_key`]): no ant's either.
 pub const MAP_MARK: &str = "_mark";
 
+/// The key token, in a conductor's place, under which humans retire places from the trail map
+/// ([`trail_map_retired_key`]): no ant's either.
+pub const MAP_RETIRED: &str = "_retired";
+
 /// Key of the [`MapMove`] that entered leg `leg` (its index in the run's route) of `conductor`'s run `run` in
 /// [`TRAIL_MAP_BUCKET`]: the conductor first, so credentials can confine an ant to its own moves.
 pub fn trail_map_move_key(conductor: &UserId, run: &RunId, leg: u32) -> String {
@@ -538,6 +543,12 @@ pub fn trail_map_human_credit_key(conductor: &UserId, run: &RunId) -> String {
 /// the edge's id ([`MapEdge::id`]), one mark per edge.
 pub fn trail_map_mark_key(edge: &MapEdge) -> String {
     format!("{MAP_MARK}.{}", edge.id())
+}
+
+/// Key of a human's [`PlaceRetired`] of `place` in [`TRAIL_MAP_BUCKET`]: [`MAP_RETIRED`] first, so only humans write
+/// it, then the place's id ([`place_id`]), one retirement per place.
+pub fn trail_map_retired_key(place: &Place) -> String {
+    format!("{MAP_RETIRED}.{}", place_id(place))
 }
 
 /// The conductor and run a key of [`trail_run_key`] names, or `None` for any other key of [`crate::TRAIL_RUNS_BUCKET`], as

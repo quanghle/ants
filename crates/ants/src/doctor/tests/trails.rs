@@ -13,7 +13,7 @@ use serde_json::json;
 
 #[cfg(unix)]
 use super::super::trails::check_worker;
-use super::super::trails::{MAX_LISTED, check_runs, stuck};
+use super::super::trails::{MAX_LISTED, check_runs, marks, stuck};
 use super::*;
 use crate::test_support::colony::entry;
 
@@ -356,4 +356,38 @@ async fn the_worker_check_starts_the_worker_as_a_daemon_does() {
     assert_eq!(check.status, Status::Fail, "{check}");
     assert!(check.detail.contains("cannot start the worker"), "{check}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_map_reads_with_its_marks_and_warns_of_marks_left_on_places_no_saved_trail_has() {
+    use ants_proto::{EdgeMark, MapEdge, MapMark, MapRecord, Place, PlaceRetired, TrailMap};
+    let now = Utc::now();
+    let place = |text: &str| text.parse::<Place>().unwrap();
+    let edge = |from: &str, to: &str| MapEdge { from: Some(place(from)), outcome: None, to: place(to) };
+    let mark = |edge: MapEdge, mark| MapRecord::Mark(MapMark { edge, mark, by: p("alice"), why: None, at: now });
+    let places = [place("triage@classify"), place("fix")];
+    let mut map = TrailMap::new(now);
+    assert_eq!(shown(&marks(&map, &places)), [(Status::Ok, "reads: 0 edges".to_owned(), vec![])]);
+    map.add(mark(edge("triage@classify", "fix"), EdgeMark::Pinned));
+    map.add(MapRecord::Retired(PlaceRetired { place: place("fix"), by: p("alice"), why: None, at: now }));
+    assert_eq!(
+        shown(&marks(&map, &places)),
+        [(Status::Ok, "reads: 1 edge, 1 pinned, 1 place retired".to_owned(), vec![])]
+    );
+    let gone = edge("triage@classify", "bisect");
+    map.add(mark(gone.clone(), EdgeMark::Banned));
+    map.add(MapRecord::Retired(PlaceRetired { place: place("old"), by: p("alice"), why: None, at: now }));
+    assert_eq!(
+        shown(&marks(&map, &places)),
+        [
+            warn(
+                "edge triage@classify -> bisect is banned, but no saved trail has bisect".to_owned(),
+                format!("ants trail map unpin {}", gone.id())
+            ),
+            warn(
+                "place old is retired, but no saved trail has it".to_owned(),
+                "ants trail place restore old".to_owned()
+            ),
+        ]
+    );
 }

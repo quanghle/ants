@@ -364,6 +364,11 @@ fn trail_map() {
         "trail_map_mark",
         &MapMark { edge, mark: EdgeMark::Pinned, by: user("alice"), why: Some("bugs go to fix".to_owned()), at: at(9) },
     );
+    let why = Some("merged into fix".to_owned());
+    snap(
+        "trail_map_retired",
+        &PlaceRetired { place: place("triage", Some("classify")), by: user("alice"), why, at: at(9) },
+    );
 }
 
 #[test]

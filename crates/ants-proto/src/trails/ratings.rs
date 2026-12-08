@@ -170,7 +170,7 @@ impl Query {
     }
 
     /// The seed of the draws of a search for it on `thread`.
-    fn seed(&self, thread: &ThreadId) -> [u8; 32] {
+    pub(super) fn seed(&self, thread: &ThreadId) -> [u8; 32] {
         let words = self.words.iter().map(String::as_str).collect::<Vec<_>>().join(" ");
         Sha256::new().chain_update(thread.as_str()).chain_update([0]).chain_update(words).finalize().into()
     }

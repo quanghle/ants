@@ -34,7 +34,7 @@ use self::summaries::check_summary_tokens;
 use self::tasks::{check_task_changes, check_tasks};
 use self::teams::{check_team_changes, check_teams};
 pub use self::trails::trail_worker;
-use self::trails::{check_runs, check_worker};
+use self::trails::{check_map, check_runs, check_worker};
 use self::transports::{check_transports, installed_transports, same_address};
 use self::updates::{check_update, latest_release};
 use self::web::{check_exported_page, check_web_listeners};
@@ -173,6 +173,7 @@ async fn check_changes(ants: &[config::Ant], setup: &Setup) -> Vec<Check> {
 /// no daemon serves), the harnesses of the summary ant served here reporting the tokens `summaries = "ahead"` counts,
 /// and the Dev
 /// Tunnel and HTTPS bridge services installed.
+#[expect(clippy::too_many_lines, reason = "each check of ants doctor in turn")]
 pub async fn run(setup: &Setup) -> Vec<Check> {
     let now = auth::now().unwrap_or_default();
     let mut checks = Vec::new();
@@ -252,6 +253,7 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
     }
     checks.push(worker);
     checks.extend(check_runs(connected.as_ref(), chrono::Utc::now()).await);
+    checks.extend(check_map(connected.as_ref(), chrono::Utc::now()).await);
     if let Ok(local) = crate::trails::saved::local_dir() {
         checks.extend(check_webhook_trails(webhooks, connected.as_ref(), &local).await);
     }

@@ -127,7 +127,7 @@ pub(crate) async fn get(js: &jetstream::Context, name: &TrailName) -> Result<Opt
 }
 
 /// The colony's trails, by name.
-pub(super) async fn colony(js: &jetstream::Context) -> Result<Vec<SavedTrail>> {
+pub(crate) async fn colony(js: &jetstream::Context) -> Result<Vec<SavedTrail>> {
     let found = latest_in(js, TRAILS_BUCKET, &subject::kv(TRAILS_BUCKET, "*")).await?;
     let mut trails: Vec<SavedTrail> = found.iter().filter_map(|(key, payload)| parse(key, payload)).collect();
     trails.sort_by(|a, b| a.name.cmp(&b.name));

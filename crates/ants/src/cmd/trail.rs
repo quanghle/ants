@@ -1,9 +1,10 @@
 //! `ants trail`: save, list, show and remove saved trails, list and retire the tips ants left on their steps, start,
-//! list, show, follow, stop and resume the runs of trails, and credit them on the trail map ([`crate::trails`]).
+//! list, show, follow, stop and resume the runs of trails, credit them on the trail map, list the map, pin, ban and
+//! unpin its edges and retire and restore its places ([`crate::trails`]).
 
 use std::path::PathBuf;
 
-use ants_proto::{RatingOutcome, RunId, TrailName, UserId};
+use ants_proto::{EdgeMark, RatingOutcome, RunId, TrailName, UserId};
 use anyhow::{Result, bail};
 use async_nats::jetstream;
 use chrono::Utc;
@@ -102,6 +103,26 @@ pub(crate) enum TrailCommand {
         #[arg(long, value_name = "TEXT")]
         why: Option<String>,
     },
+    /// List the edges of the trail map, the moves runs made between the colony's saved trails, grouped by the place
+    /// they leave (the start of runs first) and the outcome it ended with: each edge with its id, the runs that took
+    /// it within 90 days, how many were credited, their weighted credits (worked/partly/failed), the share that worked,
+    /// its last use and its marks (pinned, banned, retired place); then the places retired. Given a place, only the
+    /// edges leaving it, with their latest reasons, the places they enter and the tips left at that fork. pin, ban and
+    /// unpin mark an edge.
+    #[command(args_conflicts_with_subcommands = true)]
+    Map {
+        #[command(subcommand)]
+        mark: Option<map::MapCommand>,
+        #[command(flatten)]
+        args: map::MapArgs,
+        /// One JSON object per edge: its places, outcome, runs, credits, latest reasons and marks, with its id and the
+        /// share that worked.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Retire or restore a place of the trail map.
+    #[command(subcommand)]
+    Place(map::PlaceCommand),
     /// List the runs of trails conductors recorded, oldest first: run id, trail, conductor, owner, state, phase, steps
     /// and turns spent of their limits, and when each started and ended. Needs a human's credentials.
     Runs {
@@ -175,14 +196,10 @@ pub(crate) async fn run(nats: &Nats<'_>, command: TrailCommand) -> Result<()> {
             }
         }
         TrailCommand::Tips { tips: args, json } => show_tips(nats, &args, json).await?,
-        TrailCommand::Credit { run, outcome, why } => {
-            nats.me.must_be_human("crediting a run")?;
-            let (_, js) = nats.connect("ants-cli").await?;
-            let header = runs::pick(&js, &run).await?;
-            let now = Utc::now();
-            let credited = map::credit(&js, &header, outcome, why.as_deref(), &nats.me.id, now).await?;
-            println!("{}", map::credited(&credited, now));
-        }
+        TrailCommand::Credit { run, outcome, why } => credit_run(nats, &run, outcome, why.as_deref()).await?,
+        TrailCommand::Map { mark: Some(command), .. } => mark_edge(nats, &command).await?,
+        TrailCommand::Map { mark: None, args, json } => show_map(nats, &args, json).await?,
+        TrailCommand::Place(command) => place(nats, command).await?,
         TrailCommand::Rm { name } => {
             nats.me.must_be_human("removing a trail")?;
             let (_, js) = nats.connect("ants-cli").await?;
@@ -210,6 +227,63 @@ pub(crate) async fn run(nats: &Nats<'_>, command: TrailCommand) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Credit `run` on the trail map as `outcome`, for `why`.
+async fn credit_run(nats: &Nats<'_>, run: &runs::Pick, outcome: RatingOutcome, why: Option<&str>) -> Result<()> {
+    nats.me.must_be_human("crediting a run")?;
+    let (_, js) = nats.connect("ants-cli").await?;
+    let header = runs::pick(&js, run).await?;
+    let now = Utc::now();
+    let credited = map::credit(&js, &header, outcome, why, &nats.me.id, now).await?;
+    println!("{}", map::credited(&credited, now));
+    Ok(())
+}
+
+/// List the edges of the trail map `args` asks for, as a table or, with `json`, one object per edge.
+async fn show_map(nats: &Nats<'_>, args: &map::MapArgs, json: bool) -> Result<()> {
+    let (_, js) = nats.connect("ants-cli").await?;
+    let now = Utc::now();
+    let shown = map::show(&js, args, now).await?;
+    if json {
+        for edge in &shown.edges {
+            println!("{}", serde_json::to_string(edge)?);
+        }
+    } else {
+        print!("{}", map::render(&shown, now));
+    }
+    Ok(())
+}
+
+/// Retire or restore a place of the trail map, as `command` asks.
+async fn place(nats: &Nats<'_>, command: map::PlaceCommand) -> Result<()> {
+    nats.me.must_be_human("retiring or restoring a place")?;
+    let (_, js) = nats.connect("ants-cli").await?;
+    let now = Utc::now();
+    match command {
+        map::PlaceCommand::Retire { place, why } => {
+            let earlier = map::retire(&js, &place, why.as_deref(), &nats.me.id, now).await?;
+            println!("{}", map::retired(&place, earlier.as_ref(), now));
+        }
+        map::PlaceCommand::Restore { place } => {
+            println!("{}", map::restored(&map::restore(&js, &place).await?, now));
+        }
+    }
+    Ok(())
+}
+
+/// Pin, ban or unpin an edge of the trail map, as `command` asks.
+async fn mark_edge(nats: &Nats<'_>, command: &map::MapCommand) -> Result<()> {
+    nats.me.must_be_human("marking an edge of the trail map")?;
+    let (_, js) = nats.connect("ants-cli").await?;
+    let now = Utc::now();
+    let (edge, mark, why) = match command {
+        map::MapCommand::Pin { edge, why } => (edge, Some(EdgeMark::Pinned), why.as_deref()),
+        map::MapCommand::Ban { edge, why } => (edge, Some(EdgeMark::Banned), why.as_deref()),
+        map::MapCommand::Unpin { edge } => (edge, None, None),
+    };
+    println!("{}", map::marked(&map::mark(&js, edge, mark, why, &nats.me.id, now).await?, now));
     Ok(())
 }
 

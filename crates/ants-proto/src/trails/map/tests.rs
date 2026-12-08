@@ -301,3 +301,82 @@ fn edges_rank_pinned_first_banned_last_and_the_rest_by_a_seeded_draw_of_their_we
     }
     assert!(fix_over_bisect >= 48, "Beta(7, 1) against Beta(1, 13): {fix_over_bisect} of 50");
 }
+
+#[test]
+fn places_read_as_shown_and_their_ids_and_fork_tip_keys_name_them() {
+    assert_eq!("triage@classify".parse::<Place>(), Ok(place("triage@classify")));
+    assert_eq!("fix".parse::<Place>(), Ok(place("fix")));
+    for refused in ["Fix", "fix@", "fix@a b", "fix@a.b", "@classify", "fix@x@y"] {
+        assert!(refused.parse::<Place>().is_err(), "{refused}");
+    }
+    let classify = place("triage@classify");
+    assert_eq!(place_id(&classify).len(), 16);
+    assert_ne!(place_id(&classify), place_id(&place("triage")));
+    assert_eq!(trail_map_retired_key(&classify), format!("_retired.{}", place_id(&classify)));
+    assert_eq!(fork_tip_key(&classify), "fork:triage@classify");
+}
+
+#[test]
+fn a_retired_place_shows_marked_but_no_search_ranks_the_edges_into_it_and_a_later_retirement_stands() {
+    let now = day(10);
+    let fix = place("fix");
+    let retired = |at| PlaceRetired { place: fix.clone(), by: p("alice"), why: Some("merged into patch".into()), at };
+    let key = retired(day(1)).key();
+    let value = serde_json::to_vec(&retired(day(1))).unwrap();
+    assert_eq!(MapRecord::read(&key, &value), Some(MapRecord::Retired(retired(day(1)))));
+    assert_eq!(MapRecord::read(&trail_map_retired_key(&place("patch")), &value), None, "under its own key only");
+
+    let mut map = TrailMap::new(now);
+    map.add(MapRecord::Move(took("dev-a", &edge(Some("triage"), None, "fix"), day(1))));
+    map.add(MapRecord::Move(took("dev-a", &edge(Some("triage"), None, "patch"), day(1))));
+    map.add(MapRecord::Retired(retired(day(2))));
+    map.add(MapRecord::Retired(retired(day(1))));
+    assert_eq!(map.retirement(&fix).map(|r| r.at), Some(day(2)), "the later retirement stands");
+    let shown: Vec<(String, bool)> =
+        map.edges_from(Some(&place("triage")), None).iter().map(|e| (e.edge.to.to_string(), e.retired)).collect();
+    assert_eq!(shown, [("fix".to_owned(), true), ("patch".to_owned(), false)]);
+    let ranked = map.ranked(Some(&place("triage")), None, &ThreadId::generate());
+    assert_eq!(ranked.iter().map(|e| e.summary.edge.to.to_string()).collect::<Vec<_>>(), ["patch"]);
+    assert_eq!(map.retired().count(), 1);
+}
+
+#[test]
+fn starts_for_a_goal_are_the_places_described_so_ranked_by_their_start_edges() {
+    let now = day(10);
+    let places = [
+        (place("triage@classify"), "Sort a bug report by what its fix needs"),
+        (place("fix"), "Fix a bug from a failing test"),
+        (place("release"), "Cut a release"),
+        (place("bisect"), "Find the commit a bug came with, before a fix"),
+        (place("old"), "Fix a bug the old way"),
+    ];
+    let mut map = TrailMap::new(now);
+    for (to, outcome) in [("fix", RatingOutcome::Worked), ("triage@classify", RatingOutcome::Failed)] {
+        for _ in 0..6 {
+            let taken = took("dev-a", &edge(None, None, to), day(1));
+            map.add(MapRecord::Credit(credit(&taken, outcome, CreditSource::Task, day(2))));
+            map.add(MapRecord::Move(taken));
+        }
+    }
+    map.add(MapRecord::Mark(mark(&edge(None, None, "bisect"), EdgeMark::Banned, day(1))));
+    map.add(MapRecord::Retired(PlaceRetired { place: place("old"), by: p("alice"), why: None, at: day(1) }));
+    let query = Query::new("fix a bug");
+    let order = |thread: &ThreadId| {
+        let given = places.iter().map(|(place, description)| (place, *description));
+        map.starts(given, &query, thread).into_iter().map(|e| e.summary.edge.to.to_string()).collect::<Vec<_>>()
+    };
+    let mut fix_first = 0;
+    for _ in 0..50 {
+        let thread = ThreadId::generate();
+        let ranked = order(&thread);
+        assert_eq!(ranked.len(), 3, "release does not match, old is retired: {ranked:?}");
+        assert_eq!(ranked[2], "bisect", "banned last");
+        assert_eq!(ranked, order(&thread), "the same search on a thread ranks the same");
+        fix_first += usize::from(ranked[0] == "fix");
+    }
+    assert!(fix_first >= 48, "Beta(13, 1) against Beta(1, 13): {fix_first} of 50");
+    let ranked =
+        map.starts(places.iter().map(|(place, description)| (place, *description)), &query, &ThreadId::generate());
+    let fix = ranked.iter().find(|e| e.summary.edge.to == place("fix")).unwrap();
+    assert_eq!((fix.summary.runs, fix.summary.credited, fix.summary.edge.from.as_ref()), (6, 6, None));
+}

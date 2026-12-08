@@ -143,7 +143,7 @@ impl Permissions {
     /// ([`TRAIL_RATINGS_BUCKET`]) the same way; an ant puts only its own, under keys naming it, and a human writes none
     /// but purges a removed trail's. Every ant and human reads the trail map ([`TRAIL_MAP_BUCKET`]) the same way; an
     /// ant puts only the moves of its own runs and its credits of them, under keys naming it, and a human credits any
-    /// run and pins or bans edges, under keys no ant writes.
+    /// run, pins or bans edges and retires places, under keys no ant writes.
     ///
     /// A human asks the daemon serving an ant for its core and provider memories ([`crate::MemoriesRequest`], on
     /// [`subject::memories`], which the ant alone hears and answers on [`subject::memoried`]), with no admin order.

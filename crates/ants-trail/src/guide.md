@@ -29,6 +29,7 @@ constants. A place giving `"freehand": "instructions"` names no def: the run's n
 - `await fork(outcome, state=None)`: ends this leg at a fork, with an `outcome` its place declares, for the run's
   navigator to choose where to go next with `state`; an outcome the place does not declare raises RuntimeError naming
   those it does. No navigator takes a fork yet: a fork taken fails the run, its leg recording the outcome.
+  find_trails(from="trail@waypoint", outcome=…) ranks where runs went next from a place.
 - `phase(title)`, `log(text)`, `print()`: notes on the run's thread; they never wait. `args`: the leg's JSON input.
 - A watcher's trail (sense_remind's `watch` trigger) prompts no ant and writes no note: it reads with
   `await command(cmd)` (`{"status", "stdout"}`, under the ant's allow rules), `await read_file(path)` (workdir text or

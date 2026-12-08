@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use ants_proto::{
     JsDomain, RunId, RunState, SaveTrailOutcome, SaveTrailRequest, SavedTrail, Saver, TRAIL_RUNS_BUCKET, TRAILS_BUCKET,
-    TrailChange, TrailName, UserId, script_sha256,
+    TrailChange, TrailName, TrailPlace, UserId, script_sha256,
 };
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
@@ -112,6 +112,9 @@ pub struct SavedEntry {
     pub saved_at: Option<DateTime<Utc>>,
     /// Whether it is this machine's, in `~/.ants/trails`, the colony having none of its name.
     pub local: bool,
+    /// The places its meta declares ([`SavedTrail::places`]); none for a trail local to this machine, which is no place
+    /// of the map.
+    pub places: Vec<TrailPlace>,
 }
 
 impl Saved {
@@ -248,6 +251,7 @@ impl Saved {
                     name: trail.name,
                     description: trail.description,
                     local: false,
+                    places: trail.places,
                 }),
                 _ => tracing::debug!(key, "skipping a saved trail that does not read"),
             })
@@ -417,6 +421,7 @@ async fn listed_locally(dir: &std::path::Path, colony: &[SavedEntry]) -> Vec<Sav
             saved_from: None,
             saved_at: None,
             local: true,
+            places: Vec::new(),
         });
     }
     found
