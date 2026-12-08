@@ -67,6 +67,7 @@ async fn start_attempt(asker: &Asker, ant: &str, task: &TaskId, thread: &ThreadI
         thread: thread.clone(),
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
+        channel: None,
     };
     let request = TaskRequest::new(&Requester::Ant(user(ant)), TaskOp::Change { task: task.clone(), change: started });
     applied(asker.ask(&request).await.unwrap());
@@ -160,6 +161,7 @@ async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
     applied(asker.ask(&request).await.unwrap());
     let (ok, text) = call(&client, "task", serde_json::json!({"action": "show", "task": task.to_string()})).await;
     assert!(ok && text.contains("trail required; trail runs: run-7"), "{text}");
+    assert!(text.contains(&format!("\nthread {} for dev-a (the ant's own)\n", current.thread_id)), "{text}");
     let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "merged as #7"})).await;
     assert_eq!((ok, text), (true, format!("Task {task} is closed as done; its attempt has ended.")));
     assert!(entry(&stores, "dev-a", &task).await.is_none(), "nothing held or due");

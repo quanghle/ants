@@ -1,10 +1,11 @@
 //! Tests of `ants task` and `ants board` end to end on a server that enforces permissions: the keeper served with the
 //! signer's own credentials, the commands run with a human's real credentials (a board written by compare-and-set,
-//! changes asked on `ants.taskadm.<human>.person`, the three buckets read), each refusal said as what to do, an
-//! ant's credentials reading but changing nothing, a board paused and resumed by a human with an ant's start refused
+//! changes asked on `ants.taskadm.<human>.person`, the three buckets read), each refusal said as what to do, an ant's
+//! credentials reading but changing nothing, a board paused and resumed by a human with an ant's start refused
 //! meanwhile, a task an ant creates from an untrusted thread waiting in triage until the lead accepts it, and a task's
-//! trail flag set by `create --no-trail`, changed by `update` and shown. The named human supplies input with the
-//! observed wait revision, and the task's history records the real supplier and changes to its labeled references.
+//! trail flag set by `create --no-trail`, changed by `update` and shown; a board's channel named, its team's ants added
+//! to it, and cleared. The named human supplies input with the observed wait revision, and the task's history records
+//! the real supplier and changes to its labeled references.
 
 use std::time::Duration;
 
@@ -118,6 +119,7 @@ async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
     assert!(again.starts_with("a board sq exists already"), "{again}");
     let set = run_board(&nats, "set sq --description 'the port to Solid'").await.unwrap();
     assert_eq!(set, "board sq: Solid squid; team squid, owner alice");
+    board_channel(&nats, &js).await;
 
     // Tasks, each change asked of the keeper as alice.
     let button = run_task(&nats, "create 'Port the button' --board sq -p 1 --assign dev-a --area ui").await.unwrap();
@@ -170,9 +172,8 @@ async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
     let docs = run_task(&nats, "create 'Write the docs' --board sq --area docs --assign @squid").await.unwrap();
     let docs = created(&docs);
     let listed = run_board(&nats, "list").await.unwrap();
-    assert!(
-        listed.lines().nth(1).unwrap().split_whitespace().eq(["sq", "Solid", "squid", "squid", "alice", "3", "2", "-"])
-    );
+    let row: Vec<&str> = listed.lines().nth(1).unwrap().split_whitespace().collect();
+    assert_eq!(row, ["sq", "Solid", "squid", "squid", "alice", "-", "3", "2", "-"], "{listed}");
     let shown = run_board(&nats, "show sq").await.unwrap();
     assert!(shown.contains("  zelda ★ lead: idle\n  dev-a: idle; 1 ready assigned"), "{shown}");
     assert!(
@@ -189,6 +190,25 @@ async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
     references_with_human_credentials(&nats, &ship).await;
     supply_input_with_human_credentials(&nats, &as_ant).await;
     signer.abort();
+}
+
+/// A board's channel has to exist; naming it adds the ants under the board's team, those not members yet, and
+/// `--no-channel` clears it.
+async fn board_channel(nats: &Nats<'_>, js: &jetstream::Context) {
+    let missing = run_board(nats, "set sq --channel ops").await.unwrap_err();
+    assert!(missing.starts_with("no channel #ops: `ants channel list`"), "{missing}");
+    let ops = crate::channel::Change { add: vec![p("alice"), p("dev-a")], ..Default::default() };
+    crate::channel::Manage::Create(ops).run(js, &nats.me, None, &"ops".parse().unwrap()).await.unwrap();
+    let set = run_board(nats, "set sq --channel ops").await.unwrap();
+    let added = "added to #ops, the board's channel: zelda";
+    assert_eq!(set, format!("board sq: Solid squid; team squid, owner alice, channel #ops\n{added}"));
+    let entry = crate::channel::get(&crate::channel::open(js).await.unwrap(), &"ops".parse().unwrap()).await.unwrap();
+    assert_eq!(entry.unwrap().members, [p("alice"), p("dev-a"), p("zelda")]);
+    let listed = run_board(nats, "list").await.unwrap();
+    assert!(listed.lines().nth(1).unwrap().split_whitespace().nth(5) == Some("#ops"), "{listed}");
+    assert!(run_board(nats, "show sq").await.unwrap().contains("; tasks' threads start in #ops\n"));
+    let cleared = run_board(nats, "set sq --no-channel").await.unwrap();
+    assert_eq!(cleared, "board sq: Solid squid; team squid, owner alice");
 }
 
 async fn ant_credentials_read_but_do_not_write(as_ant: &Nats<'_>, docs: &str, ship: &str) {
@@ -234,6 +254,7 @@ async fn supply_input_with_human_credentials(nats: &Nats<'_>, as_ant: &Nats<'_>)
         thread: ants_proto::ThreadId::generate(),
         machine: "mac".parse().unwrap(),
         trails: Default::default(),
+        channel: None,
     };
     let Some(TaskOutcome::Applied { last: fence, .. }) = ask.ask(&change(start, None)).await.unwrap() else {
         panic!("start the attempt")
@@ -294,6 +315,7 @@ async fn a_human_pauses_a_board_and_the_lead_accepts_what_an_untrusted_thread_cr
             thread: ants_proto::ThreadId::generate(),
             machine: "m1".parse().unwrap(),
             trails: Default::default(),
+            channel: None,
         };
         TaskRequest::new(&Requester::Ant(p("dev-a")), TaskOp::Change { task: task.parse().unwrap(), change })
     };

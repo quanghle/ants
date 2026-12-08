@@ -1,6 +1,7 @@
 //! Handling a message: retries, withdrawals before the prompt, wakes of an attempt at a task whose turn passed dropped
 //! before it (the attempt ended, or moved past them, or ended by the takeover they wait for), and attempts cut off,
-//! recorded or leaving the harness's answer on the machine before a crash, or answered before their consumer was lost.
+//! recorded or leaving the harness's answer on the machine before a crash, or answered before their consumer was lost;
+//! the answer to the wake of a task's thread started in a channel posted on that thread.
 
 use super::*;
 
@@ -868,6 +869,7 @@ async fn the_wake_of_an_attempt_no_longer_live_is_acked_unprompted() {
         thread: t1.clone(),
         machine: "m".parse().unwrap(),
         trails: Default::default(),
+        channel: None,
     };
     let (_, lost) = applied(keeping.ask(&as_dev(started(), None)).await.unwrap());
     applied(keeping.ask(&as_dev(TaskChange::AttemptLost, Some(lost))).await.unwrap());
@@ -923,6 +925,7 @@ async fn the_wake_of_an_attempt_the_takeover_ends_waits_for_it_and_is_acked_unpr
         thread: thread.clone(),
         machine: "m".parse().unwrap(),
         trails: Default::default(),
+        channel: None,
     };
     let (_, held) = applied(keeping.ask(&as_dev(started, None)).await.unwrap());
     let before = crate::tasks::attempts::lost::Before::none("this-run");
@@ -977,6 +980,7 @@ async fn the_wakes_of_a_live_attempt_whose_turn_passed_are_acked_unprompted() {
         thread: thread.clone(),
         machine: "m".parse().unwrap(),
         trails: Default::default(),
+        channel: None,
     };
     let (_, fence) = applied(keeping.ask(&as_dev(started, None)).await.unwrap());
     let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
@@ -1015,5 +1019,54 @@ async fn the_wakes_of_a_live_attempt_whose_turn_passed_are_acked_unprompted() {
     let prompts = log.locked().prompts.clone();
     assert_eq!(prompts.len(), 1, "the last wait's wake alone: {prompts:?}");
     assert!(prompts[0].contains("the last wait fired"), "{prompts:?}");
+    assert_eq!(bus.unacked().await, 0);
+}
+
+/// Ants' start wake of a task's attempt on a thread the task records as started in #ops: the prompt tells that the
+/// answer goes there, and the answer is posted on that thread of #ops, the ant its creator, not left on the thread.
+#[tokio::test]
+async fn the_answer_to_the_wake_of_a_task_s_thread_started_in_a_channel_is_posted_there() {
+    use ants_proto::{Assignee, Requester, TaskChange, TaskOp, TaskRequest};
+
+    use crate::tasks::keeper::tests::{applied, create, human, with_board};
+
+    let Some((bus, _)) = Bus::start().await else { return };
+    with_board(&bus.js).await;
+    let (ops, mut posts) = bus.channel("ops", &["dev-a"]).await;
+    let stores = crate::tasks::Stores::open(&bus.js, None).await.unwrap();
+    let mut board = stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.channel = Some(ops.clone());
+    stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    let keeping = crate::tasks::keeper::Keeping::local(bus.client.clone(), bus.js.clone(), None);
+    let assigned = create(&human(), "Fix the build", |d| d.assignee = Some(Assignee::Ant { ant: bus.dev.clone() }));
+    let (task, _) = applied(keeping.ask(&assigned).await.unwrap());
+    let thread = ThreadId::generate();
+    let started = TaskChange::AttemptStarted {
+        ant: bus.dev.clone(),
+        thread: thread.clone(),
+        machine: "m".parse().unwrap(),
+        trails: Default::default(),
+        channel: Some(ops.clone()),
+    };
+    let change = TaskOp::Change { task: task.clone(), change: started };
+    let (_, fence) = applied(keeping.ask(&TaskRequest::new(&Requester::Ant(bus.dev.clone()), change)).await.unwrap());
+    let envelope = Envelope::on_thread(thread.clone(), bus.dev.clone(), bus.dev.clone(), "the attempt starts")
+        .woken_by(crate::provider::ANTS)
+        .waking(crate::tasks::dispatch::start_wake_id(&task, fence));
+    bus::publish_json(&bus.js, envelope.subject(), &envelope, None).await.unwrap();
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let post = next_post(&mut posts).await;
+        assert_eq!((&post.channel, &post.thread_id), (&ops, &thread));
+        assert_eq!(post.creator.as_ref(), Some(&bus.dev));
+        assert!(post.text.contains("the attempt starts"), "{}", post.text);
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    let prompts = log.locked().prompts.clone();
+    assert!(prompts[0].contains(&crate::channel::task_note(&ops, &thread)), "{prompts:?}");
     assert_eq!(bus.unacked().await, 0);
 }

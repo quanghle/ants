@@ -3,8 +3,10 @@
 //! one attempt starts and one ant is woken; an ant with nothing due, or paused, is sent nothing; a fired wait wakes the
 //! ant again on its attempt's thread, once, and one the person waited on answered wakes it not at all; and a start
 //! refused on a paused board leaves the board's tasks unstarted until it reads unpaused, within a retry, its queue entry
-//! unchanged; and an attempt started while the colony's settings or the ant's own key say trails optional is exempt,
-//! closed done with neither a trail run nor a reason.
+//! unchanged; an attempt started while the colony's settings or the ant's own key say trails optional is exempt,
+//! closed done with neither a trail run nor a reason; and a new thread starts in the channel its board names, the ant
+//! joined by the channel manager and its top-level post stored before the wake, or, the channel missing, is an
+//! ordinary one, the wake and the task's log saying why.
 
 use std::sync::{Arc, Mutex};
 
@@ -27,6 +29,7 @@ type Sent = Arc<Mutex<Vec<Envelope>>>;
 /// One ant's daemon: its connection, its keeper of its own, its dispatcher's settings, its wakes and what they sent.
 struct Daemon {
     ant: UserId,
+    client: async_nats::Client,
     js: jetstream::Context,
     stores: Stores,
     keeping: Keeping,
@@ -53,10 +56,10 @@ impl Daemon {
         let wakes = OwnWakes::of(&p(ant), &js, outbox, SessionStore::memory(), marks);
         let capabilities = capabilities.iter().map(|c| (*c).to_owned()).collect();
         let stores = Stores::served(&js, None, &p(ant)).await.expect("a bus keeping the task queue");
-        let keeping = Keeping::local(client, js.clone(), None);
+        let keeping = Keeping::local(client.clone(), js.clone(), None);
         let settings = Settings { capabilities, ..Settings::default() };
         let trails = crate::colony::settings::TrailSwitches::default();
-        Self { ant: p(ant), js, stores, keeping, settings, trails, wakes, sent }
+        Self { ant: p(ant), client, js, stores, keeping, settings, trails, wakes, sent }
     }
 
     /// Run its dispatcher, paused or not as `pause` says, while `body` runs.
@@ -82,6 +85,7 @@ impl Daemon {
             trails: self.trails.clone(),
             retry: Duration::from_millis(200),
             entries: None,
+            channels: crate::chanadm::nats_admin(self.client.clone(), self.js.clone()),
         };
         tokio::select! {
             () = dispatcher.run(|| None) => unreachable!("the dispatcher runs until dropped"),
@@ -437,4 +441,88 @@ async fn a_colony_or_an_ant_saying_trails_optional_starts_attempts_closed_done_w
     let (trails, closed) = started_and_done(&dev_b, &keeper, &stores, "Ant exempt").await;
     assert_eq!(trails, AttemptTrails::Exempt { by: TrailExemption::Ant });
     assert!(closed);
+}
+
+/// Make the board sq name `channel`.
+async fn board_names(stores: &Stores, channel: &str) {
+    let mut board = stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.channel = Some(channel.parse().unwrap());
+    stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_new_thread_starts_in_the_channel_its_board_names_the_ant_joined_by_the_channel_manager() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let ops: ants_proto::ChannelId = "ops".parse().unwrap();
+    let stream = bus::ensure_stream(&js).await.unwrap();
+    let channels = bus::ensure_channels(&js).await.unwrap();
+    let entry = ants_proto::ChannelEntry::new(ops.clone());
+    channels.put(entry.key(), serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+    let colony = bus::ensure_colony(&js, ants_proto::COLONY_TTL).await.unwrap();
+    let listed = ants_test_support::colony_entry("dev-b", "m1");
+    colony.put("dev-b", serde_json::to_vec(&listed).unwrap().into()).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    board_names(&stores, "ops").await;
+    let manager = tokio::spawn(crate::chanadm::serve(
+        client.clone(),
+        js.clone(),
+        crate::mcp::jetstream_colony(js.clone()),
+        crate::people::humans::Registry::new(ants_test_support::human()),
+        crate::people::behalf::Records::new(js.clone(), None, None),
+        stores.clone(),
+    ));
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &[]).await;
+
+    let (task, root) = dev_b
+        .running(&running(), async {
+            let task = make(&keeper, assigned_to("dev-b", "Port the slider")).await;
+            dev_b.until_sent(1).await;
+            // Stored before the wake went.
+            let root = stream.direct_get_last_for_subject(ants_proto::subject::chan(&ops, &p("dev-b"))).await.unwrap();
+            (task, serde_json::from_slice::<ants_proto::ChannelPost>(&root.payload).unwrap())
+        })
+        .await;
+    manager.abort();
+
+    let wake = &dev_b.sent()[0];
+    assert_eq!((&root.thread_id, root.task.as_ref(), &root.from), (&wake.thread_id, Some(&task), &p("dev-b")));
+    assert!(root.mentions.is_empty() && root.text == format!("Working on {task}: Port the slider"), "{root:?}");
+    assert!(!wake.text.contains("ordinary"), "{}", wake.text);
+    let history = stores.task(&task).await.unwrap().unwrap();
+    assert_eq!(history.task.live_attempt().unwrap().thread, wake.thread_id);
+    assert_eq!(history.task.thread_channel(&wake.thread_id), Some(&ops), "the channel recorded at the start");
+    let joined: ants_proto::ChannelEntry =
+        serde_json::from_slice(&channels.get("ops").await.unwrap().unwrap()).unwrap();
+    assert_eq!(joined.members, vec![p("dev-b")]);
+}
+
+#[tokio::test]
+async fn a_board_naming_a_missing_channel_starts_an_ordinary_thread_and_says_why() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    bus::ensure_channels(&js).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    board_names(&stores, "gone").await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &[]).await;
+
+    let task = dev_b
+        .running(&running(), async {
+            let task = make(&keeper, assigned_to("dev-b", "Port the slider")).await;
+            dev_b.until_sent(1).await;
+            task
+        })
+        .await;
+
+    let wake = &dev_b.sent()[0];
+    let why = format!(
+        "The thread of {task} is an ordinary one, not in #gone, which board sq names: the channel does not exist."
+    );
+    assert!(wake.text.ends_with(&format!("[ants] {why}")), "{}", wake.text);
+    let history = stores.task(&task).await.unwrap().unwrap();
+    assert_eq!(history.task.thread_channel(&wake.thread_id), None);
+    let noted = history.events.iter().any(|(_, e)| matches!(&e.change, TaskChange::Noted { note } if *note == why));
+    assert!(noted, "the task's log says why: {:?}", history.events);
 }

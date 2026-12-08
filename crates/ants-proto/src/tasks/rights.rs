@@ -65,6 +65,17 @@ impl Rights<'_> {
         self.directory.ants_under(team).contains(ant)
     }
 
+    /// Whether `ant` may start an attempt of `task`, whatever its state: the task is assigned to it, or the ant may
+    /// pull it from its pool ([`Rights::may_pull`]).
+    pub fn may_start(&self, ant: &UserId, task: &Task) -> Result<(), TaskRefusal> {
+        match &task.assignee {
+            Some(Assignee::Ant { ant: assigned }) if assigned == ant => Ok(()),
+            None | Some(Assignee::Team { .. }) if self.may_pull(ant, task) => Ok(()),
+            Some(Assignee::Human { .. }) => Err(not_allowed(ant, "start a task assigned to a human")),
+            _ => Err(not_allowed(ant, &format!("start {}, neither assigned to it nor in its pools", task.id))),
+        }
+    }
+
     /// Where `ant` releases `task`, a request of another ant assigned to it: to the requester's lead, the lead of its
     /// team or, for a lead, of the nearest team above with another lead; else, for a human's task, a requester on no
     /// team or a release by that lead itself, to none, back to the board's pool, which its lead triages.
@@ -123,12 +134,7 @@ impl Rights<'_> {
                 if by.ant() != Some(ant) {
                     return Err(not_allowed(id, "start an attempt for another ant"));
                 }
-                return match &task.assignee {
-                    Some(Assignee::Ant { ant: assigned }) if assigned == ant => Ok(()),
-                    None | Some(Assignee::Team { .. }) if self.may_pull(ant, task) => Ok(()),
-                    Some(Assignee::Human { .. }) => Err(not_allowed(id, "start a task assigned to a human")),
-                    _ => Err(not_allowed(id, &format!("start {}, neither assigned to it nor in its pools", task.id))),
-                };
+                return self.may_start(ant, task);
             }
             TaskChange::AttemptBranch { .. }
             | TaskChange::AttemptTrailRun { .. }

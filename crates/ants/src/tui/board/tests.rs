@@ -42,6 +42,7 @@ fn boards(paused: bool) -> Boards {
         created_at: at(-3600),
         paused: paused.then(|| BoardPause { by: user("alice"), at: at(-60) }),
         reviews: Vec::new(),
+        channel: None,
     };
     let mut pool = task("sq-a", "Port the button");
     pool.no_trail = true;

@@ -13,7 +13,13 @@ fn started(ant: &str, minute: u32) -> TaskEvent {
         "sq-a",
         ant,
         minute,
-        TaskChange::AttemptStarted { ant: p(ant), thread: thread(), machine: machine(), trails: Default::default() },
+        TaskChange::AttemptStarted {
+            ant: p(ant),
+            thread: thread(),
+            machine: machine(),
+            trails: Default::default(),
+            channel: None,
+        },
     )
 }
 
@@ -218,6 +224,37 @@ fn a_lost_attempt_reopens_the_task_with_its_assignee_and_counts_a_miss() {
 }
 
 #[test]
+fn a_new_thread_records_the_channel_it_starts_in_and_a_thread_kept_keeps_its_own() {
+    let ops: ChannelId = "ops".parse().unwrap();
+    let start = |ant: &str, minute, thread: ThreadId, channel: Option<&ChannelId>| {
+        let change = TaskChange::AttemptStarted {
+            ant: p(ant),
+            thread,
+            machine: machine(),
+            trails: Default::default(),
+            channel: channel.cloned(),
+        };
+        event("sq-a", ant, minute, change)
+    };
+    let open = Task::apply(None, &created("sq-a", "dev-a", Some(ant("dev-b")))).unwrap();
+    let mut active = Task::apply(Some(&open), &start("dev-b", 2, thread(), Some(&ops))).unwrap();
+    assert_eq!(active.thread_channel(&thread()), Some(&ops));
+    active.attempt.as_mut().unwrap().fence = 12;
+    let lost = Task::apply(Some(&active), &fenced(event("sq-a", "dev-b", 3, TaskChange::AttemptLost), 12)).unwrap();
+    let again = Task::apply(Some(&lost), &start("dev-b", 4, thread(), None)).unwrap();
+    assert_eq!(again.thread_channel(&thread()), Some(&ops), "the thread keeps the channel it started in");
+
+    let other: ThreadId = "019a7d2c-0000-7000-8000-000000000002".parse().unwrap();
+    let mut active = again;
+    active.attempt.as_mut().unwrap().fence = 20;
+    let released = TaskChange::Released { reason: "over to dev-c".into(), to: Some(ant("dev-c")) };
+    let released = Task::apply(Some(&active), &fenced(event("sq-a", "dev-b", 5, released), 20)).unwrap();
+    let elsewhere = Task::apply(Some(&released), &start("dev-c", 6, other.clone(), None)).unwrap();
+    assert_eq!(elsewhere.thread_channel(&other), None, "a thread started in no channel");
+    assert_eq!(elsewhere.thread_channel(&thread()), Some(&ops));
+}
+
+#[test]
 fn each_change_takes_only_the_states_it_is_for() {
     let open = Task::apply(None, &created("sq-a", "dev-a", None)).unwrap();
     assert_eq!(
@@ -245,7 +282,8 @@ fn each_change_takes_only_the_states_it_is_for() {
             ant: p("dev-b"),
             thread: thread(),
             machine: machine(),
-            trails: Default::default()
+            trails: Default::default(),
+            channel: None,
         }
     ));
     let early = event(
@@ -257,6 +295,7 @@ fn each_change_takes_only_the_states_it_is_for() {
             thread: thread(),
             machine: machine(),
             trails: Default::default(),
+            channel: None,
         },
     );
     assert!(Task::apply(Some(&deferred), &early).is_ok(), "its time came");
@@ -273,7 +312,8 @@ fn each_change_takes_only_the_states_it_is_for() {
             ant: p("dev-b"),
             thread: thread(),
             machine: machine(),
-            trails: Default::default()
+            trails: Default::default(),
+            channel: None,
         }
     ));
     let done =

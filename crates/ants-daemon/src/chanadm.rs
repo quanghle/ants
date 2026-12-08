@@ -1,12 +1,16 @@
-//! The channel manager (`ants channel serve`): it applies the changes the owner of a channel asks for, and those a
-//! human's assistant asks for it.
+//! The channel manager (`ants channel serve`): it applies the changes the owner of a channel asks for, those a human's
+//! assistant asks for it, and adds an ant to the channel of a task's board as its daemon starts the task's thread
+//! there.
 //!
 //! Only humans and the channel manager write the channels bucket. An ant that owns a channel ([`ChannelEntry::owner`],
 //! set by a human) asks for changes to its members and messenger with a [`ChannelAdminRequest`] on
 //! [`subject::chanadm`], core NATS, from its MCP tool `manage_channel` ([`Admin`]). A human's assistant asks, from its
 //! tool `describe_channel_for_human`, to set or clear the description of any channel for its human
 //! ([`ChannelAdminRequest::on_behalf_of`]), which the manager honours only while the human's grant names the ant and
-//! the ant's record names the human ([`Records::acting`]); no owner sets a description. The manager answers only on the
+//! the ant's record names the human ([`Records::acting`]); no owner sets a description. An ant's daemon starting an
+//! attempt asks to join the channel the task's board names ([`ChannelAdminRequest::for_task`]), which the manager
+//! honours while the board names the channel and the ant holds the task's live attempt or may start one, read from
+//! the task stores. The manager answers only on the
 //! requester's own reply inboxes, and applies the change by compare-and-swap, checking the owner again on every
 //! attempt, so a request racing a human's transfer of the channel is refused rather than applied to the new owner's
 //! channel. Each change applied is announced in the channel by [`UserId::channel_manager`], mentioning nobody.
@@ -17,7 +21,7 @@ use std::sync::Arc;
 
 use ants_proto::{
     Acting, CHANADM_REPEAT, CHANADM_WAIT, CHANNELS_BUCKET, ChannelAdminOutcome, ChannelAdminReply, ChannelAdminRequest,
-    ChannelEntry, ChannelPost, Humans, Refusal, UserId, subject,
+    ChannelEntry, ChannelId, ChannelPost, Humans, Refusal, Rights, TaskId, UserId, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::{self, kv};
@@ -30,6 +34,7 @@ use crate::channel::{self, Stored};
 use crate::mcp::Colony;
 use crate::people::behalf::Records;
 use crate::people::humans::Registry;
+use crate::tasks::Stores;
 
 /// Queue group of the channel managers: one of them takes each request.
 const QUEUE: &str = "chanadm";
@@ -40,13 +45,15 @@ const MAX_ANSWERED: usize = 1024;
 
 /// Serve channel management requests on `client` until its subscription ends. `js` reads and writes the channels
 /// bucket, reads the `colony` and posts the announcements; `humans` should be watched, verifying the assistant grants,
-/// which `behalf` checks an assistant's request for its human against.
+/// which `behalf` checks an assistant's request for its human against; `tasks` tells whether an ant asking to join a
+/// channel for a task may.
 pub async fn serve(
     client: async_nats::Client,
     js: jetstream::Context,
     colony: Colony,
     humans: Registry,
     behalf: Records,
+    tasks: Stores,
 ) -> Result<()> {
     let kv = js.get_key_value(CHANNELS_BUCKET).await.context(
         "opening the channels bucket; `ants channel create` as a human makes it, then the channel manager can start",
@@ -54,7 +61,7 @@ pub async fn serve(
     let mut requests = relayed::queue_subscribe(&client, subject::ALL_CHANADM, QUEUE.to_owned())
         .await
         .context("subscribing to requests")?;
-    let mut manager = Manager { client, js, kv, colony, humans, behalf, answered: VecDeque::new() };
+    let mut manager = Manager { client, js, kv, colony, humans, behalf, tasks, answered: VecDeque::new() };
     tracing::info!("serving channel management requests");
     while let Some(msg) = requests.next().await {
         manager.handle(msg).await;
@@ -69,6 +76,7 @@ struct Manager {
     colony: Colony,
     humans: Registry,
     behalf: Records,
+    tasks: Stores,
     /// Answers sent, by request id and requester, oldest first.
     answered: VecDeque<(ants_proto::Uuid, UserId, Vec<u8>)>,
 }
@@ -154,6 +162,14 @@ impl Manager {
                 Acting::Own | Acting::Forged(_) => return refused(Refusal::NotAssistant(human.clone())),
             },
         };
+        if let Some(task) = &request.for_task {
+            if for_human.is_some() {
+                return refused(Refusal::Invalid("an assistant asks for its human or for a task, not both".to_owned()));
+            }
+            if let Err(why) = self.may_join(ant, channel, task).await {
+                return refused(Refusal::NotForTask { task: task.clone(), why });
+            }
+        }
         let humans = self.humans.humans();
         for _ in 0..ATTEMPTS {
             let (mut entry, revision) = match channel::load(&self.kv, channel).await? {
@@ -162,9 +178,10 @@ impl Manager {
                 Stored::Entry(entry, revision) => (entry, revision),
             };
             let before = entry.clone();
-            let applied = match &for_human {
-                Some(_) => entry.apply_for_human(&request.ops),
-                None => entry.apply(ant, &request.ops, &humans),
+            let applied = match (&for_human, &request.for_task) {
+                (Some(_), _) => entry.apply_for_human(&request.ops),
+                (None, Some(task)) => entry.apply_for_task(ant, task, &request.ops),
+                (None, None) => entry.apply(ant, &request.ops, &humans),
             };
             let changed = match applied {
                 Ok(changed) => changed,
@@ -179,7 +196,8 @@ impl Manager {
             let value = serde_json::to_vec(&entry)?;
             match self.kv.update(entry.key(), value.into(), revision).await {
                 Ok(revision) => {
-                    let post = announcement(&changer(ant, for_human.as_ref()), &entry, &changed);
+                    let by = changer(ant, for_human.as_ref(), request.for_task.as_ref());
+                    let post = announcement(&by, &entry, &changed);
                     return Ok((ChannelAdminOutcome::Applied { entry, revision, changed }, Some(post)));
                 }
                 Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {
@@ -189,6 +207,31 @@ impl Manager {
             }
         }
         refused(Refusal::Busy)
+    }
+
+    /// Why `ant` may not join `channel` for `task`, if it may not: the task's board names another channel, or none, or
+    /// the ant neither holds the task's live attempt nor may start one. A task or board that cannot be read refuses
+    /// too, so the ant's daemon starts the thread elsewhere rather than waits.
+    async fn may_join(&self, ant: &UserId, channel: &ChannelId, task: &TaskId) -> Result<(), String> {
+        let unread = |what: &str, e: anyhow::Error| format!("reading {what}: {e:#}");
+        let prefix = task.board();
+        let board = self.tasks.board(&prefix).await.map_err(|e| unread("the board", e))?;
+        let board = board.ok_or_else(|| format!("no board {prefix}"))?;
+        if board.channel.as_ref() != Some(channel) {
+            let named = board.channel.as_ref().map_or_else(|| "no channel".to_owned(), |c| format!("#{c}"));
+            return Err(format!("board {prefix} names {named}, not #{channel}"));
+        }
+        let read = self.tasks.last(task).await.map_err(|e| unread("the task", e))?;
+        let task = read.ok_or_else(|| format!("no task {task}"))?;
+        if task.live_attempt().is_some_and(|attempt| attempt.ant == *ant) {
+            return Ok(());
+        }
+        let directory = match crate::teams::read(&self.tasks.teams).await.map_err(|e| unread("the teams", e))? {
+            None => ants_proto::TeamDirectory::default(),
+            Some(read) => read.directory.map_err(|refusal| format!("reading the teams: {refusal}"))?,
+        };
+        let rights = Rights { board: &board, directory: &directory };
+        rights.may_start(ant, &task).map_err(|refusal| refusal.to_string())
     }
 
     /// The first user that `after` makes a member or the messenger and `before` did not, when it is neither one of the
@@ -210,11 +253,13 @@ impl Manager {
     }
 }
 
-/// Who made a change, as its announcement names it: `ant`, the channel's owner, or the assistant of `for_human`.
-fn changer(ant: &UserId, for_human: Option<&UserId>) -> String {
-    match for_human {
-        Some(human) => format!("{ant}, as the assistant of {human},"),
-        None => format!("{ant}, the channel's owner,"),
+/// Who made a change, as its announcement names it: `ant`, the channel's owner, the assistant of `for_human`, or
+/// joining to work on `for_task`.
+fn changer(ant: &UserId, for_human: Option<&UserId>, for_task: Option<&TaskId>) -> String {
+    match (for_human, for_task) {
+        (Some(human), _) => format!("{ant}, as the assistant of {human},"),
+        (None, Some(task)) => format!("{ant}, to work on {task},"),
+        (None, None) => format!("{ant}, the channel's owner,"),
     }
 }
 

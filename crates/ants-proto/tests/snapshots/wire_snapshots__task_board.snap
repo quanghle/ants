@@ -36,5 +36,6 @@ expression: value
         "human": "alice"
       }
     }
-  ]
+  ],
+  "channel": "backend"
 }

@@ -1,15 +1,15 @@
 //! The task log under the credentials each holds: a human writes a board by compare-and-set and asks for tasks, an ant
-//! asks to start, park and close an attempt, and the keeper in `ants signer`, with the signer's own credentials,
-//! checks and appends each change, reading the team directory, the identities and the humans' entries, writes and
-//! deletes the queue's entries, and answers each on its requester's inbox; the ant and the human read the tasks and
-//! the queue with their own, a board of more tasks than one direct get of last messages may name among them, from the
-//! keys the log's stream info lists, as the keeper starts its view; and the dispatcher of an ant, on the ant's
-//! credentials, watches its queue and its team's, starts the attempt of a task a human assigns it and of a pool task
-//! of its area, by the signer's keeper, and wakes the ant in its inbox on each attempt's thread; and the daemon of an
-//! ant, on the ant's credentials, reads the colony entry of the daemon before it, ends as lost an attempt of a daemon
-//! gone and one whose message is never answered, prompts the ant once more and marks a task stalled, fires a wait on
-//! background commands, one on a task as the task closes, heard from the log, and one on the human as the human
-//! answers.
+//! asks to start, park and close an attempt, and the keeper in `ants signer`, with the signer's own credentials, checks
+//! and appends each change, reading the team directory, the identities and the humans' entries, writes and deletes the
+//! queue's entries, and answers each on its requester's inbox; the ant and the human read the tasks and the queue with
+//! their own, a board of more tasks than one direct get of last messages may name among them, from the keys the log's
+//! stream info lists, as the keeper starts its view; and the dispatcher of an ant, on the ant's credentials, watches
+//! its queue and its team's, starts the attempt of a task a human assigns it and of a pool task of its area, by the
+//! signer's keeper, and wakes the ant in its inbox on each attempt's thread, a thread started in the channel the task's
+//! board names once the channel manager, on its own credentials, added the ant; and the daemon of an ant, on the ant's
+//! credentials, reads the colony entry of the daemon before it, ends as lost an attempt of a daemon gone and one whose
+//! message is never answered, prompts the ant once more and marks a task stalled, fires a wait on background commands,
+//! one on a task as the task closes, heard from the log, and one on the human as the human answers.
 
 use ants_daemon::pause::Pause;
 use ants_daemon::pool::SessionStore;
@@ -77,6 +77,7 @@ async fn with_board(
         created_at: chrono::Utc::now(),
         paused: None,
         reviews: Vec::new(),
+        channel: None,
     };
     let boards = DirectKv::whole(h_js, None, BOARDS_BUCKET).await.unwrap().past_relays();
     assert!(boards.update("sq", serde_json::to_vec(&board).unwrap(), 0).await.unwrap());
@@ -89,6 +90,22 @@ async fn signer_keeper(server: &Server) -> tokio::task::JoinHandle<anyhow::Resul
             .await
             .unwrap();
     tokio::spawn(async move { keeper::serve(approver.client.clone(), approver.hub().clone(), None).await })
+}
+
+/// The channel manager serving on its own credentials (`ants auth channel-manager`), the grants of `human` checked.
+async fn channel_manager(server: &Server, human: &UserId) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    let creds = server.dir().join("channel-manager.creds");
+    issue_channel_manager(&server.dir().join("auth"), None, &creds).unwrap();
+    let manager = UserId::channel_manager();
+    let (m_client, m_js) = bus::connect(&server.url, Some(&creds), None, &manager, "test").await.unwrap();
+    tokio::spawn(ants_daemon::chanadm::serve(
+        m_client,
+        m_js.clone(),
+        ants_daemon::mcp::jetstream_colony(m_js.clone()),
+        Registry::new(human.clone()),
+        ants_daemon::people::behalf::Records::new(m_js.clone(), None, None),
+        Stores::open(&m_js, None).await.unwrap(),
+    ))
 }
 
 #[tokio::test]
@@ -129,6 +146,7 @@ async fn the_signer_keeps_the_task_log_ants_and_humans_ask_it_to_change() {
         thread: ants_proto::ThreadId::generate(),
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
+        channel: None,
     };
     let (_, fence) = applied(&a_client, &change(start, None)).await;
     assert_eq!(reason(&a_stores, &dev_a, &task).await, Some(DueReason::Running));
@@ -188,6 +206,20 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
     let serving = signer_keeper(&server).await;
     let h_stores = Stores::open(&h_js, None).await.unwrap();
 
+    // The human's channel #ops, dev-a listed in the colony by its own credentials, and the channel manager with its
+    // own.
+    let ops: ChannelId = "ops".parse().unwrap();
+    let entry = ChannelEntry::new(ops.clone());
+    let channels = bus::ensure_channels(&h_js).await.unwrap();
+    channels.put(entry.key(), serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+    bus::ensure_colony(&h_js, ants_proto::COLONY_TTL).await.unwrap();
+    let a_colony = bus::ensure_colony(&a_js, ants_proto::COLONY_TTL).await.unwrap();
+    let listed = ants_test_support::colony_entry("dev-a", "m1");
+    a_colony.put("dev-a", serde_json::to_vec(&listed).unwrap().into()).await.unwrap();
+    let managing = channel_manager(&server, &human).await;
+    let mut room = h_client.subscribe(subject::chan_room(&ops)).await.unwrap();
+    subscribed(&h_js, &human).await;
+
     // dev-a's daemon, with dev-a's credentials: its stores, the signer keeping the log, its own wakes sent to its
     // inbox, and its dispatcher pulling pool tasks of area rust.
     let stores = Stores::served(&a_js, None, &dev_a).await.expect("a bus keeping the task queue");
@@ -211,6 +243,7 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
         // Never within the test: each start follows a change the watch of the queue saw, under dev-a's credentials.
         retry: Duration::from_hours(1),
         entries: None,
+        channels: ants_daemon::chanadm::nats_admin(a_client.clone(), a_js.clone()),
     };
     let stream = bus::open_stream(&a_js, &dev_a).await.unwrap();
     let mut inbox = bus::inbox_consumer(&stream, &dev_a, WAIT, 5, 2).await.unwrap();
@@ -229,26 +262,55 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
         woken_on_attempt(&stores, &dev_a, &task, &wake).await;
 
         // dev-a closes it; a pool task of its team, of an area among its capabilities, is pulled the same way.
-        let fence = stores.due(&dev_a).await.unwrap().into_iter().find(|d| d.task == task).unwrap().fence;
-        let close = TaskChange::Closed {
-            resolution: Resolution::Done,
-            reason: "merged".to_owned(),
-            verdict: None,
-            no_trail: Some("a typo".to_owned()),
+        let close = async |task: TaskId| {
+            let fence = stores.due(&dev_a).await.unwrap().into_iter().find(|d| d.task == task).unwrap().fence;
+            let close = TaskChange::Closed {
+                resolution: Resolution::Done,
+                reason: "merged".to_owned(),
+                verdict: None,
+                no_trail: Some("a typo".to_owned()),
+            };
+            let by_ant = Requester::Ant(dev_a.clone());
+            let closing = TaskRequest { fence, ..TaskRequest::new(&by_ant, TaskOp::Change { task, change: close }) };
+            applied(&a_client, &closing).await;
         };
-        let by_ant = Requester::Ant(dev_a.clone());
-        let closing = TaskRequest { fence, ..TaskRequest::new(&by_ant, TaskOp::Change { task, change: close }) };
-        applied(&a_client, &closing).await;
+        close(task).await;
         let (pooled, _) = applied(&h_client, &create("Pool work", &|d| d.area = Some("rust".to_owned()))).await;
         let wake = next_in_inbox(&mut inbox).await;
         woken_on_attempt(&stores, &dev_a, &pooled, &wake).await;
         assert_eq!(reason(&h_stores, &dev_a, &pooled).await, Some(DueReason::Running), "the human reads it too");
+
+        // The human names #ops on the board: dev-a's next task starts its thread there, dev-a's top-level post stored
+        // before the wake, once the channel manager added dev-a.
+        close(pooled).await;
+        let mut board = h_stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+        board.channel = Some(ops.clone());
+        let boards = DirectKv::whole(&h_js, None, BOARDS_BUCKET).await.unwrap().past_relays();
+        let (_, last) = boards.lookup_last("sq").await.unwrap();
+        assert!(boards.update("sq", serde_json::to_vec(&board).unwrap(), last).await.unwrap());
+        let (task, _) = applied(&h_client, &create("Port the walls", &assign)).await;
+        let wake = next_in_inbox(&mut inbox).await;
+        woken_on_attempt(&stores, &dev_a, &task, &wake).await;
+        let root = loop {
+            let msg = timeout(WAIT, room.next()).await.expect("a post in #ops").unwrap();
+            let post: ChannelPost = serde_json::from_slice(&msg.payload).unwrap();
+            if post.from == dev_a {
+                break post;
+            }
+            assert!(post.from == UserId::channel_manager() && post.text.contains("added dev-a"), "{post:?}");
+        };
+        assert_eq!((&root.thread_id, root.task.as_ref()), (&wake.thread_id, Some(&task)));
+        let history = h_stores.task(&task).await.unwrap().unwrap();
+        assert_eq!(history.task.thread_channel(&wake.thread_id), Some(&ops));
+        let joined: ChannelEntry = serde_json::from_slice(&channels.get("ops").await.unwrap().unwrap()).unwrap();
+        assert_eq!(joined.members, vec![dev_a.clone()]);
     };
     tokio::select! {
         () = dispatcher.run(|| None) => unreachable!("the dispatcher runs until dropped"),
         () = steps => {}
     }
     serving.abort();
+    managing.abort();
 }
 
 /// What `client` received so far, in messages.
@@ -373,7 +435,7 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
     };
     let start = |task: &TaskId, thread: &ants_proto::ThreadId| {
         let (machine, thread, trails) = ("m1".parse().unwrap(), thread.clone(), Default::default());
-        change(task, TaskChange::AttemptStarted { ant: dev_a.clone(), thread, machine, trails }, None)
+        change(task, TaskChange::AttemptStarted { ant: dev_a.clone(), thread, machine, trails, channel: None }, None)
     };
 
     // An attempt dev-a's daemon on m1 started, with its branch, before the daemon was killed.
@@ -522,6 +584,7 @@ async fn waits_fire(
             thread: thread.clone(),
             machine: "m1".parse().unwrap(),
             trails: Default::default(),
+            channel: None,
         };
         applied(a_client, &TaskRequest::new(&by_ant, TaskOp::Change { task: task.clone(), change: start })).await.1
     };

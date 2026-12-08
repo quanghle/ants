@@ -1,6 +1,6 @@
 //! The messages the inbox answers, as it holds them.
 
-use ants_proto::{Attachment, AttachmentHandle, ChannelEntry, ChannelId, ChannelPost, Envelope};
+use ants_proto::{Attachment, AttachmentHandle, ChannelEntry, ChannelId, ChannelPost, Envelope, TaskId};
 use async_nats::jetstream;
 
 pub(super) type InHand = (Incoming, jetstream::Message);
@@ -22,6 +22,9 @@ pub(super) struct Incoming {
     /// The channel the answer goes to instead of the sender's inbox: that of the thread, when the message is the
     /// escalation leader's reply that renewed it ([`super::Inbox::arrived`]).
     pub(super) resume: Option<ChannelId>,
+    /// The channel the answer is posted to instead of left on the thread: that of the task's thread, when the message
+    /// is ants' wake of an attempt on a thread that started in a channel ([`ants_proto::TaskThread::channel`]).
+    pub(super) task_channel: Option<ChannelId>,
     /// How the message steered its thread.
     pub(super) steered: Steered,
     /// Whether it is a reply to an `ask_ant` or `route` call that gave up ([`crate::mcp::Claim::Late`]).
@@ -45,10 +48,11 @@ pub(super) enum Steered {
 }
 
 impl Incoming {
-    /// The channel of the thread the message came on, as its origin names it: a post's, or the channel of a thread it
-    /// renewed ([`Incoming::resume`]).
+    /// The channel of the thread the message came on, as its origin names it: a post's, the channel of a thread it
+    /// renewed ([`Incoming::resume`]), or that of the task's thread it wakes ([`Incoming::task_channel`]).
     pub(super) fn channel(&self) -> Option<&ChannelId> {
-        self.post.as_ref().map(|posted| &posted.post.channel).or(self.resume.as_ref())
+        let post = self.post.as_ref().map(|posted| &posted.post.channel);
+        post.or(self.resume.as_ref()).or(self.task_channel.as_ref())
     }
 
     /// The files attached to the message, each with its handle: a channel post's under the post's channel, as the
@@ -76,4 +80,7 @@ pub(super) struct Posted {
     pub(super) owned: bool,
     /// What the channel is for, as its entry said when the post arrived.
     pub(super) description: Option<String>,
+    /// The task whose thread the post is on, when it is for the ant as the one that started that thread
+    /// ([`crate::channel::Wake::Task`]).
+    pub(super) task: Option<TaskId>,
 }

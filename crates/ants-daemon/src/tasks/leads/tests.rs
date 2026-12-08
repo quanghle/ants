@@ -49,6 +49,7 @@ fn board(team: &str) -> Board {
         created_at: ago(6000),
         paused: None,
         reviews: Vec::new(),
+        channel: None,
     }
 }
 

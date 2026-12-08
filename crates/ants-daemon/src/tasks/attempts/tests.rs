@@ -26,6 +26,7 @@ type Sent = Arc<Mutex<Vec<Envelope>>>;
 /// fake harnesses.
 pub(crate) struct Fixture {
     _server: NatsServer,
+    pub(crate) client: async_nats::Client,
     pub(crate) js: jetstream::Context,
     /// The board's lead, a human, making tasks.
     pub(crate) lead: Asker,
@@ -55,11 +56,11 @@ impl Fixture {
         let marks = bus::ensure_attempts(&js, None, &p("dev-b")).await.unwrap();
         let wakes = OwnWakes::of(&p("dev-b"), &js, outbox, SessionStore::memory(), marks);
         let stores = Stores::served(&js, None, &p("dev-b")).await.expect("a bus keeping the task queue");
-        let keeping = Keeping::local(client, js.clone(), None);
+        let keeping = Keeping::local(client.clone(), js.clone(), None);
         let (launch, _, _) = crate::pool::fake::launch();
         let pool = Pool::new(launch, SessionStore::memory(), 1, Duration::from_secs(60));
         let before = lost::Before::none("run-m1");
-        Some(Self { _server: server, js, lead, stores, keeping, wakes, sent, pool, before })
+        Some(Self { _server: server, client, js, lead, stores, keeping, wakes, sent, pool, before })
     }
 
     pub(crate) fn attempts(&self) -> Attempts<'_> {
@@ -87,6 +88,7 @@ impl Fixture {
             thread: thread.clone(),
             machine: machine.parse().unwrap(),
             trails: Default::default(),
+            channel: None,
         };
         let request =
             TaskRequest::new(&Requester::Ant(p("dev-b")), TaskOp::Change { task: task.clone(), change: start });
@@ -271,6 +273,7 @@ async fn an_attempt_whose_daemon_is_gone_ends_lost_and_starts_again_on_its_threa
         trails: crate::colony::settings::TrailSwitches::default(),
         retry: Duration::from_millis(200),
         entries: None,
+        channels: crate::chanadm::nats_admin(fx.client.clone(), fx.js.clone()),
     };
     let woken = async {
         for _ in 0..200 {

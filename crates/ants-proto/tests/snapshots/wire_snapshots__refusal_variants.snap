@@ -42,5 +42,12 @@ expression: value
   {
     "refusal": "not_assistant",
     "detail": "alice"
+  },
+  {
+    "refusal": "not_for_task",
+    "detail": {
+      "task": "sq-1",
+      "why": "board sq names #dev, not #ops"
+    }
   }
 ]

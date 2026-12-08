@@ -1,4 +1,5 @@
-//! A board as `ants board show` prints it ([`BoardView`]): whether it is paused, each member of the board's team with
+//! A board as `ants board show` prints it ([`BoardView`]): whether it is paused, the channel where the threads of its
+//! tasks start, each member of the board's team with
 //! the tasks in its hand, their state, what each waits on and for how long; then the tasks of untrusted origin in the
 //! lead's triage, the ready tasks nobody holds, the stalled tasks and the idle members; a task exempt from the trail
 //! rule by its flag, or whose attempt skipped a trail or is exempt by the colony or its ant, marked so. A pure function of the board,
@@ -194,9 +195,10 @@ impl BoardView {
     pub fn lines(&self, now: DateTime<Utc>) -> Vec<(Option<TaskId>, String)> {
         let board = &self.board;
         let lead = self.lead.as_ref().map_or_else(|| "no lead".to_owned(), |l| format!("lead {l}"));
+        let channel = board.channel.as_ref().map_or_default(|c| format!("; tasks' threads start in #{c}"));
         let mut lines = vec![
             (None, format!("board {}: {}", board.prefix, board.title)),
-            (None, format!("  team {} ({lead}); owner {}", board.team, board.owner)),
+            (None, format!("  team {} ({lead}); owner {}{channel}", board.team, board.owner)),
         ];
         if let Some(description) = &board.description {
             lines.push((None, format!("  description:{}", crate::text::after_colon(description))));

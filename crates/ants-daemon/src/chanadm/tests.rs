@@ -1,4 +1,5 @@
-//! Tests of the channel manager: only a human's assistant describes a channel for it.
+//! Tests of the channel manager: only a human's assistant describes a channel for it, and an ant joins the channel of
+//! its task's board only as its task allows.
 
 use std::time::Duration;
 
@@ -40,7 +41,8 @@ async fn only_a_human_s_assistant_describes_a_channel_for_it() {
     }
     let behalf = Records::new(h_js.clone(), None, Some(device.account()));
     let colony = crate::mcp::jetstream_colony(h_js.clone());
-    let serving = tokio::spawn(serve(h_client.clone(), h_js.clone(), colony, humans, behalf));
+    let tasks = Stores::open(&h_js, None).await.unwrap();
+    let serving = tokio::spawn(serve(h_client.clone(), h_js.clone(), colony, humans, behalf, tasks));
     let mut room = h_client.subscribe(subject::chan_room(&ops)).await.unwrap();
     h_client.flush().await.unwrap();
 
@@ -83,5 +85,71 @@ async fn only_a_human_s_assistant_describes_a_channel_for_it() {
         panic!("refused")
     };
     assert_eq!((entry.description, changed), (None, vec!["description cleared".to_owned()]));
+    serving.abort();
+}
+
+/// An ant joins the channel its task's board names while it may start the task or holds its attempt, the join
+/// announced as for the task; a channel the board does not name, an ant that may not start the task, and more than the
+/// ant's own membership are refused.
+#[tokio::test]
+async fn an_ant_joins_the_channel_of_its_task_s_board_and_only_as_its_task_allows() {
+    use crate::tasks::keeper::Asker;
+    use crate::tasks::keeper::tests::{applied, bus_with_board, create, human};
+
+    let Some(server) = Server::start() else { return };
+    let (dev_b, dev_c) = (p("dev-b"), p("dev-c"));
+    let (ops, dev): (ChannelId, ChannelId) = ("ops".parse().unwrap(), "dev".parse().unwrap());
+    let (h_client, h_js) = bus_with_board(&server).await;
+    bus::ensure_stream(&h_js).await.unwrap();
+    let channels = bus::ensure_channels(&h_js).await.unwrap();
+    for channel in [&ops, &dev] {
+        let entry = ChannelEntry::new(channel.clone());
+        channels.put(entry.key(), serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+    }
+    let colony = bus::ensure_colony(&h_js, ants_proto::COLONY_TTL).await.unwrap();
+    for ant in [&dev_b, &dev_c] {
+        let listed = ants_test_support::colony_entry(ant.as_str(), "m1");
+        colony.put(ant.as_str(), serde_json::to_vec(&listed).unwrap().into()).await.unwrap();
+    }
+    let stores = Stores::open(&h_js, None).await.unwrap();
+    let mut board = stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.channel = Some(ops.clone());
+    stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    let asker = Asker::local(h_client.clone(), &h_js, None).await.unwrap();
+    let assigned =
+        create(&human(), "Port the slider", |d| d.assignee = Some(ants_proto::Assignee::Ant { ant: p("dev-b") }));
+    let (task, _) = applied(asker.ask(&assigned).await.unwrap());
+
+    let humans = Registry::new(ants_test_support::human());
+    let behalf = Records::new(h_js.clone(), None, None);
+    let listed = crate::mcp::jetstream_colony(h_js.clone());
+    let serving = tokio::spawn(serve(h_client.clone(), h_js.clone(), listed, humans, behalf, stores));
+    let mut room = h_client.subscribe(subject::chan_room(&ops)).await.unwrap();
+    h_client.flush().await.unwrap();
+    let ask = async |ant: &UserId, channel: &ChannelId, ops_: Option<Vec<ChannelOp>>| {
+        let (client, js) = bus::connect(&server.url, None, None, ant, "test").await.unwrap();
+        let mut request =
+            ChannelAdminRequest::join_for_task(channel.clone(), ant.clone(), task.clone(), ThreadId::generate());
+        if let Some(ops_) = ops_ {
+            request.ops = ops_;
+        }
+        nats_admin(client, js).request(request).await.unwrap().expect("an answer").outcome
+    };
+    let why = |outcome: ChannelAdminOutcome| match outcome {
+        ChannelAdminOutcome::Refused { refusal: Refusal::NotForTask { why, .. } } => why,
+        other => panic!("{other:?}"),
+    };
+
+    assert_eq!(why(ask(&dev_b, &dev, None).await), "board sq names #ops, not #dev");
+    let not_allowed = why(ask(&dev_c, &ops, None).await);
+    assert!(not_allowed.contains("neither assigned to it nor in its pools"), "{not_allowed}");
+    let more = Some(vec![ChannelOp::AddMember { ant: dev_b.clone() }, ChannelOp::AddMember { ant: dev_c.clone() }]);
+    assert_eq!(why(ask(&dev_b, &ops, more).await), "a request for a task only adds the asking ant as a member");
+
+    let ChannelAdminOutcome::Applied { entry, changed, .. } = ask(&dev_b, &ops, None).await else { panic!("refused") };
+    assert_eq!((entry.members, changed), (vec![dev_b.clone()], vec!["added dev-b".to_owned()]));
+    let msg = timeout(WAIT, room.next()).await.unwrap().unwrap();
+    let post: ChannelPost = serde_json::from_slice(&msg.payload).unwrap();
+    assert_eq!(post.text, format!("dev-b, to work on {task}, changed #ops: added dev-b."));
     serving.abort();
 }

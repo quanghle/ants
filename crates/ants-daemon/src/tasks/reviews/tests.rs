@@ -33,6 +33,7 @@ fn board(reviews: Vec<ReviewRule>) -> Board {
         created_at: at(0),
         paused: None,
         reviews,
+        channel: None,
     }
 }
 
@@ -57,7 +58,7 @@ fn waiting(head: Option<&str>, minute: i64) -> Task {
         "dev-b",
         1,
         None,
-        TaskChange::AttemptStarted { ant: p("dev-b"), thread, machine, trails: Default::default() },
+        TaskChange::AttemptStarted { ant: p("dev-b"), thread, machine, trails: Default::default(), channel: None },
     );
     task.attempt.as_mut().unwrap().fence = 5;
     let wait = WaitSpec { kind: WaitKind::Review, on: head.map(str::to_owned), deadline: at(600) };

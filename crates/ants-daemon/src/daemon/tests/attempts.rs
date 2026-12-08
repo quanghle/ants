@@ -85,6 +85,7 @@ impl Attempted {
             thread: self.thread.clone(),
             machine,
             trails: Default::default(),
+            channel: None,
         };
         let change = TaskOp::Change { task: self.task.clone(), change: start };
         applied(self.keeping.ask(&TaskRequest::new(&Requester::Ant(ant.clone()), change)).await.unwrap());

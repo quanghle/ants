@@ -1,7 +1,8 @@
 //! Tasks: every user reads the task log, the boards and the queue; only the keeper in `ants signer` writes the log and
 //! the queue, asked by each ant on its own subject and by each human on its own a token longer, which no ant's or
 //! assistant's credentials carry, and by a webhook delivering to a board on a subject naming the board; humans create
-//! the buckets and write the boards; an ant follows the queue.
+//! the buckets and write the boards; an ant follows the queue; the channel manager reads the log, the boards and the
+//! teams.
 
 use super::*;
 
@@ -48,6 +49,15 @@ fn every_user_reads_the_tasks_and_only_the_keeper_writes_the_log() {
     assert!(!keeper.publishes("$JS.API.STREAM.INFO.KV_ants_task_queue"));
     assert!(!human.publishes("$KV.ants_boards.sq.a"), "a board is one key");
     assert!(!keeper.publishes("$KV.ants_boards.sq"), "the keeper writes no board");
+    // The channel manager reads a task, its board and the teams to check an ant's join for the task, and writes none.
+    let manager = Permissions::for_channel_manager();
+    for bucket in ["KV_ants_tasks", "KV_ants_boards", "KV_ants_teams"] {
+        assert!(manager.publishes(&format!("$JS.API.DIRECT.GET.{bucket}")), "{bucket} is read");
+    }
+    for s in ["$KV.ants_tasks.sq.a", "$KV.ants_boards.sq", "$KV.ants_teams.directory", "$KV.ants_task_queue.dev-a.sq.a"]
+    {
+        assert!(!manager.publishes(s), "{s} is no channel manager's");
+    }
 }
 
 #[test]

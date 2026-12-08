@@ -1,10 +1,10 @@
 //! `ants board`: create, change, pause, resume, list and show the boards, a board's entry in `ants_boards` written by
 //! a human by compare-and-set; `show` prints who on the board's team is on what
-//! ([`crate::tasks::board::BoardView`]).
+//! ([`crate::tasks::board::BoardView`]). Naming a board's channel adds the ants under its team to the channel.
 
 use ants_daemon::records::direct_kv::Lookup;
 use ants_daemon::tasks::Stores;
-use ants_proto::{Assignee, Board, BoardPause, BoardPrefix, ReviewRule, TaskRefusal, TeamDirectory, UserId};
+use ants_proto::{Assignee, Board, BoardPause, BoardPrefix, ChannelId, ReviewRule, TaskRefusal, TeamDirectory, UserId};
 use anyhow::{Context as _, Result, bail};
 use chrono::Utc;
 use clap::Subcommand;
@@ -49,9 +49,13 @@ pub(crate) enum BoardCommand {
         /// gets a review task of each rule.
         #[arg(long = "review", value_name = "ASPECT=WHO", value_parser = tasks::parse_review)]
         reviews: Vec<ReviewRule>,
+        /// The channel where the threads of its tasks start, which has to exist; the ants under the team are added to
+        /// it.
+        #[arg(long, value_name = "CHANNEL", add = ArgValueCandidates::new(completions::channels))]
+        channel: Option<ChannelId>,
     },
-    /// Change the title, the team, the owner, the description or the review policy of a board; what is not given
-    /// stays.
+    /// Change the title, the team, the owner, the description, the review policy or the channel of a board; what is
+    /// not given stays. A thread a task started keeps its channel.
     Set {
         /// The board's prefix.
         prefix: BoardPrefix,
@@ -76,6 +80,18 @@ pub(crate) enum BoardCommand {
         /// Leave the board without a review policy: a wait on review is then refused.
         #[arg(long)]
         no_reviews: bool,
+        /// The channel where the threads of its tasks start from now, which has to exist; the ants under the team are
+        /// added to it.
+        #[arg(
+            long,
+            value_name = "CHANNEL",
+            conflicts_with = "no_channel",
+            add = ArgValueCandidates::new(completions::channels)
+        )]
+        channel: Option<ChannelId>,
+        /// Leave the board without a channel: the threads of its tasks start from now as an ant's own.
+        #[arg(long)]
+        no_channel: bool,
     },
     /// Pause a board: no new attempt starts on its tasks, the keeper refusing each from the first asked after the pause
     /// and the queue offering them to no daemon within a minute; attempts already live go on to their end, their fired
@@ -89,8 +105,8 @@ pub(crate) enum BoardCommand {
         /// The board's prefix.
         prefix: BoardPrefix,
     },
-    /// List the boards: prefix, title, team, owner, how many of their tasks are open and ready, and who paused one
-    /// paused.
+    /// List the boards: prefix, title, team, owner, channel, how many of their tasks are open and ready, and who paused
+    /// one paused.
     List {
         /// One JSON object per board.
         #[arg(long)]
@@ -132,7 +148,8 @@ async fn list(stores: &Stores, json: bool, now: chrono::DateTime<Utc>) -> Result
         return Ok(vec!["no boards".to_owned()]);
     }
     let ready = read.set.ready(now);
-    let mut rows = vec![["BOARD", "TITLE", "TEAM", "OWNER", "OPEN", "READY", "PAUSED"].map(str::to_owned).to_vec()];
+    let header = ["BOARD", "TITLE", "TEAM", "OWNER", "CHANNEL", "OPEN", "READY", "PAUSED"];
+    let mut rows = vec![header.map(str::to_owned).to_vec()];
     for board in &boards {
         let on = |t: &ants_proto::Task| t.id.board() == board.prefix;
         let open = read.set.tasks().filter(|t| on(t) && !t.state.is_closed()).count();
@@ -141,6 +158,7 @@ async fn list(stores: &Stores, json: bool, now: chrono::DateTime<Utc>) -> Result
             crate::text::excerpt(&board.title, 40),
             board.team.to_string(),
             board.owner.to_string(),
+            board.channel.as_ref().map_or_else(|| "-".to_owned(), |c| format!("#{c}")),
             open.to_string(),
             ready.iter().filter(|t| on(t)).count().to_string(),
             board.paused.as_ref().map_or_else(
@@ -166,7 +184,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
             }
             Ok(vec![view.text(now)])
         }
-        BoardCommand::Create { prefix, title, team, owner, description, reviews } => {
+        BoardCommand::Create { prefix, title, team, owner, description, reviews, channel } => {
             must_be_human(nats)?;
             let owner = match owner {
                 Some(owner) => owner,
@@ -182,8 +200,12 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
                 created_at: now,
                 paused: None,
                 reviews,
+                channel,
             };
             check(nats, &js, &stores, &board).await?;
+            if let Some(channel) = &board.channel {
+                check_channel(&js, channel).await?;
+            }
             let value = serde_json::to_vec(&board)?;
             if !stores.boards.create(board.prefix.as_str(), value).await.context("writing the board")? {
                 bail!(
@@ -191,16 +213,32 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
                     board.prefix
                 );
             }
-            Ok(vec![format!("created {}", describe(&board))])
+            let mut lines = vec![format!("created {}", describe(&board))];
+            lines.extend(join_team(nats, &js, &stores, &board).await);
+            Ok(lines)
         }
-        BoardCommand::Set { prefix, title, team, owner, description, no_description, reviews, no_reviews } => {
+        BoardCommand::Set {
+            prefix,
+            title,
+            team,
+            owner,
+            description,
+            no_description,
+            reviews,
+            no_reviews,
+            channel,
+            no_channel,
+        } => {
             must_be_human(nats)?;
             let unchanged = title.is_none() && team.is_none() && owner.is_none() && description.is_none();
-            if unchanged && !no_description && reviews.is_empty() && !no_reviews {
+            if unchanged && !no_description && reviews.is_empty() && !no_reviews && channel.is_none() && !no_channel {
                 bail!(
-                    "nothing to change: give --title, --team, --owner, --description, --no-description, --review or \
-                     --no-reviews"
+                    "nothing to change: give --title, --team, --owner, --description, --no-description, --review, \
+                     --no-reviews, --channel or --no-channel"
                 );
+            }
+            if let Some(channel) = &channel {
+                check_channel(&js, channel).await?;
             }
             for _ in 0..TRIES {
                 let (mut board, last) = read_last(&stores, &prefix).await?;
@@ -213,10 +251,17 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
                 if !reviews.is_empty() || no_reviews {
                     board.reviews.clone_from(&reviews);
                 }
+                if channel.is_some() || no_channel {
+                    board.channel.clone_from(&channel);
+                }
                 check(nats, &js, &stores, &board).await?;
                 let value = serde_json::to_vec(&board)?;
                 if stores.boards.update(prefix.as_str(), value, last).await.context("writing the board")? {
-                    return Ok(vec![describe(&board)]);
+                    let mut lines = vec![describe(&board)];
+                    if channel.is_some() {
+                        lines.extend(join_team(nats, &js, &stores, &board).await);
+                    }
+                    return Ok(lines);
                 }
             }
             bail!("board {prefix} kept changing meanwhile; try again")
@@ -370,6 +415,61 @@ async fn check(nats: &Nats<'_>, js: &async_nats::jetstream::Context, stores: &St
     Ok(())
 }
 
+/// Refuse a board's channel that does not exist.
+async fn check_channel(js: &async_nats::jetstream::Context, channel: &ChannelId) -> Result<()> {
+    if crate::channel::get(&crate::channel::open(js).await?, channel).await?.is_none() {
+        bail!(
+            "no channel #{channel}: `ants channel list` lists the channels, `ants channel create {channel}` makes it"
+        );
+    }
+    Ok(())
+}
+
+/// Add the ants under the team of `board` to the channel it names, those not members yet: a line saying whom, if any.
+/// The board is written by then, so a failure is only warned of: the channel manager adds an ant still missing when
+/// the ant starts a task of the board.
+async fn join_team(
+    nats: &Nats<'_>,
+    js: &async_nats::jetstream::Context,
+    stores: &Stores,
+    board: &Board,
+) -> Option<String> {
+    let channel = board.channel.as_ref()?;
+    let joined = async {
+        let kv = crate::channel::open(js).await?;
+        let Some(entry) = crate::channel::get(&kv, channel).await? else { return Ok(Vec::new()) };
+        let ants = directory(stores).await?.ants_under(&board.team);
+        let add: Vec<UserId> = ants.into_iter().filter(|ant| !entry.is_member(ant)).collect();
+        if add.is_empty() {
+            return Ok(Vec::new());
+        }
+        let humans = humans::load(js, &nats.me).await;
+        let teams = crate::channel::teams(js, nats.domain).await;
+        let change = crate::channel::Change { add, ..Default::default() };
+        let changed = change.write(js, &kv, channel, &humans, teams.as_ref()).await?;
+        for warning in &changed.warnings {
+            tracing::warn!("{warning}");
+        }
+        anyhow::Ok(changed.added)
+    };
+    match joined.await {
+        Ok(added) if added.is_empty() => None,
+        Ok(added) => {
+            let names = added.iter().map(UserId::as_str).collect::<Vec<_>>().join(", ");
+            Some(format!("added to #{channel}, the board's channel: {names}"))
+        }
+        Err(e) => {
+            tracing::warn!(
+                "adding the ants of team {} to #{channel}: {e:#}; `ants channel add {channel} ANT…` adds them, or the \
+                 channel manager adds each as it starts a task of board {}",
+                board.team,
+                board.prefix
+            );
+            None
+        }
+    }
+}
+
 /// The team directory of `stores`, empty when the bus keeps none.
 async fn directory(stores: &Stores) -> Result<TeamDirectory> {
     Ok(crate::teams::read(&stores.teams).await?.unwrap_or_default())
@@ -381,5 +481,6 @@ fn describe(board: &Board) -> String {
         [] => String::new(),
         rules => format!("; reviews {}", tasks::reviews_text(rules)),
     };
-    format!("board {}: {}; team {}, owner {}{reviews}", board.prefix, board.title, board.team, board.owner)
+    let channel = board.channel.as_ref().map_or_else(String::new, |c| format!(", channel #{c}"));
+    format!("board {}: {}; team {}, owner {}{channel}{reviews}", board.prefix, board.title, board.team, board.owner)
 }

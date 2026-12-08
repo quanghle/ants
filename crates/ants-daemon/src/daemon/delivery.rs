@@ -111,19 +111,19 @@ impl Inbox<'_> {
     /// thread, sent to nobody ([`NoReplyWhy::Unowned`]).
     pub(super) fn unowned_wake(&self, incoming: &Incoming) -> bool {
         let envelope = &incoming.envelope;
-        incoming.post.is_none()
-            && incoming.resume.is_none()
+        incoming.channel().is_none()
             && envelope.trail_step.is_none()
             && envelope.wake_provider().is_some()
             && self.humans.human_owner(envelope.owner.as_ref()).is_none()
     }
 
     /// Who the answer to `incoming` goes to when it goes as a message, outside a channel, as [`Inbox::reply_for`]
-    /// addresses it: none for a channel post's or a resumed channel thread's, a trail step's the ant sent itself, a
-    /// webhook's with no owner, a provider's wake on a thread no human owns, and one going to an escalation's notes.
+    /// addresses it: none for a channel post's, a resumed channel thread's or a wake's on a task's channel thread, a
+    /// trail step's the ant sent itself, a webhook's with no owner, a provider's wake on a thread no human owns, and
+    /// one going to an escalation's notes.
     pub(super) fn answered_to(&self, incoming: &Incoming) -> Option<UserId> {
         let envelope = &incoming.envelope;
-        if incoming.post.is_some() || incoming.resume.is_some() || self.unowned_wake(incoming) {
+        if incoming.channel().is_some() || self.unowned_wake(incoming) {
             return None;
         }
         if envelope.trail_step.is_some() && envelope.from == *self.ant {
@@ -172,6 +172,12 @@ impl Inbox<'_> {
             _ if let Some(channel) = &incoming.resume => {
                 let post = ChannelPost::on_thread(channel.clone(), thread.clone(), self.ant.clone(), text);
                 let post = post.with_owner(envelope.owner.clone()).with_creator(envelope.creator.clone());
+                Reply::Post(Box::new(post.spend(envelope.turn_budget)?))
+            }
+            // Ants' wake of a task's attempt on a thread the ant started in a channel, with the task's root post.
+            _ if let Some(channel) = &incoming.task_channel => {
+                let post = ChannelPost::on_thread(channel.clone(), thread.clone(), self.ant.clone(), text);
+                let post = post.with_owner(envelope.owner.clone()).with_creator(Some(self.ant.clone()));
                 Reply::Post(Box::new(post.spend(envelope.turn_budget)?))
             }
             // A step of a trail the ant conducts, sent itself: the answer returns to the run in the ant's inbox.

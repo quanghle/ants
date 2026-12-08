@@ -18,6 +18,7 @@ fn started(task: &Task, minute: u32, fence: u64) -> Task {
         thread: thread(),
         machine: machine(),
         trails: Default::default(),
+        channel: None,
     };
     let mut active = Task::apply(Some(task), &event(task.id.as_str(), "dev-b", minute, start)).unwrap();
     active.attempt.as_mut().unwrap().fence = fence;
@@ -73,6 +74,7 @@ fn every_reader_folding_the_log_counts_the_same_misses() {
             thread: thread(),
             machine: machine(),
             trails: Default::default(),
+            channel: None,
         };
         events.push((seq, event("sq-a", "dev-b", 2 + 2 * n, start)));
         events.push((seq + 1, fenced(event("sq-a", "dev-b", 3 + 2 * n, TaskChange::AttemptLost), seq)));

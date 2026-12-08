@@ -11,7 +11,8 @@ fn attempted(trails: AttemptTrails, untrusted: bool) -> Task {
     let draft = TaskDraft { assignee: Some(ant("dev-b")), untrusted: false, ..TaskDraft::new("Port the tabs", 1) };
     let mut task = draft.task(tid("sq-a"), &p("dev-a"), at(1)).unwrap();
     task.untrusted = untrusted;
-    let start = TaskChange::AttemptStarted { ant: p("dev-b"), thread: thread(), machine: machine(), trails };
+    let start =
+        TaskChange::AttemptStarted { ant: p("dev-b"), thread: thread(), machine: machine(), trails, channel: None };
     let mut task = Task::apply(Some(&task), &event("sq-a", "dev-b", 2, start)).unwrap();
     task.attempt.as_mut().unwrap().fence = 12;
     task

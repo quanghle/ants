@@ -390,6 +390,7 @@ fn decide(view: &View, context: &Context, request: &TaskRequest, now: DateTime<U
             let changed = Task::apply(Some(task), &event).map_err(refused)?;
             if matches!(change, TaskChange::AttemptStarted { .. }) {
                 check_unpaused(&context.board).map_err(refused)?;
+                check_channel(&context.board, task, change).map_err(refused)?;
                 check_ready(&view.set, task, now).map_err(refused)?;
             }
             if changed.deps != task.deps {
@@ -409,6 +410,20 @@ fn check_unpaused(board: &Board) -> Result<(), TaskRefusal> {
             Err(TaskRefusal::BoardPaused { board: board.prefix.clone(), by: pause.by.clone(), since: pause.at })
         }
     }
+}
+
+/// Refuse an attempt `change` starts on `task` on a new thread in a channel other than the one `board` names, as the
+/// keeper reads the board at each request; a thread the task had already keeps its own channel, whatever `change`
+/// says.
+fn check_channel(board: &Board, task: &Task, change: &TaskChange) -> Result<(), TaskRefusal> {
+    let TaskChange::AttemptStarted { ant, thread, channel: Some(channel), .. } = change else { return Ok(()) };
+    let kept = task.thread_for(&Assignee::Ant { ant: ant.clone() }) == Some(thread);
+    if kept || board.channel.as_ref() == Some(channel) {
+        return Ok(());
+    }
+    let named = board.channel.as_ref().map_or_else(|| "no channel".to_owned(), |c| format!("channel {c}"));
+    let why = format!("board {} names {named}, not {channel}, where a new thread of its tasks starts", board.prefix);
+    Err(TaskRefusal::Invalid { why })
 }
 
 /// Refuse an attempt started on `task` while it is not ready at `now`: blocked, or waiting for a child.

@@ -63,6 +63,7 @@ pub(crate) async fn with_board(js: &jetstream::Context) {
         created_at: Utc::now(),
         paused: None,
         reviews: Vec::new(),
+        channel: None,
     };
     let boards = Stores::open(js, None).await.unwrap().boards;
     boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
@@ -106,6 +107,7 @@ fn started(ant: &str) -> TaskChange {
         thread: thread(),
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
+        channel: None,
     }
 }
 
@@ -327,6 +329,43 @@ async fn started_on(asker: &Asker, stores: &Stores, title: &str) -> (TaskId, u64
     let (_, fence) = applied(asker.ask(&change(&ant("dev-b"), &task, started("dev-b"))).await.unwrap());
     assert_eq!(due_of(stores, "dev-b", &task).await, Some(DueReason::Running));
     (task, fence)
+}
+
+#[tokio::test]
+async fn a_new_thread_starts_only_in_the_channel_its_board_names_and_a_thread_kept_keeps_its_own() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let asker = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let (ops, dev): (ants_proto::ChannelId, ants_proto::ChannelId) = ("ops".parse().unwrap(), "dev".parse().unwrap());
+    let name = async |channel: &ants_proto::ChannelId| {
+        let mut board = stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+        board.channel = Some(channel.clone());
+        stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    };
+    let start = |task: &TaskId, channel: &ants_proto::ChannelId| {
+        let mut started = started("dev-b");
+        if let TaskChange::AttemptStarted { channel: on, .. } = &mut started {
+            *on = Some(channel.clone());
+        }
+        change(&ant("dev-b"), task, started)
+    };
+    name(&ops).await;
+    let assigned = create(&human(), "Channelled", |d| d.assignee = Some(Assignee::Ant { ant: p("dev-b") }));
+    let (task, _) = applied(asker.ask(&assigned).await.unwrap());
+
+    let TaskRefusal::Invalid { why } = refusal(asker.ask(&start(&task, &dev)).await.unwrap()) else { panic!() };
+    assert_eq!(why, "board sq names channel ops, not dev, where a new thread of its tasks starts");
+    let (_, fence) = applied(asker.ask(&start(&task, &ops)).await.unwrap());
+    let channel = |history: ants_client::tasks::TaskHistory| history.task.thread_channel(&thread()).cloned();
+    assert_eq!(channel(stores.task(&task).await.unwrap().unwrap()), Some(ops.clone()));
+
+    name(&dev).await;
+    let mut lost = change(&ant("dev-b"), &task, TaskChange::AttemptLost);
+    lost.fence = Some(fence);
+    applied(asker.ask(&lost).await.unwrap());
+    applied(asker.ask(&start(&task, &ops)).await.unwrap());
+    assert_eq!(channel(stores.task(&task).await.unwrap().unwrap()), Some(ops), "its thread keeps its channel");
 }
 
 #[tokio::test]

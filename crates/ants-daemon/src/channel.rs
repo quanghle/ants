@@ -7,17 +7,20 @@
 //! there. The reply is posted on the same thread, spending one of its turns.
 //!
 //! A post of a human or a webhook that @mentions nobody goes to the channel's messenger instead, to triage: its answer @mentions
-//! the members the post is relevant to, which wakes them ([`triage_prompt`]). Who is a human is the daemon's
+//! the members the post is relevant to, which wakes them ([`triage_prompt`]). On the thread an ant started for a task
+//! there, such a post goes to that ant instead, while a member ([`on_task_thread`]). Who is a human is the daemon's
 //! [`crate::people::humans::Registry`]'s to say.
 
 mod entries;
 mod prompt;
 mod threads;
 
-use ants_proto::{ChannelEntry, ChannelPost, Envelope, Humans, UserId, Uuid};
+use ants_proto::{ChannelEntry, ChannelPost, Envelope, Humans, ThreadOrigin, UserId, Uuid};
 
 pub use entries::{Channels, Stored, list, load};
-pub use prompt::{TRIAGE_RULES, description_note, owner_note, prompt, quoted, resume_note, triage_prompt};
+pub use prompt::{
+    TRIAGE_RULES, description_note, owner_note, prompt, quoted, resume_note, task_note, task_prompt, triage_prompt,
+};
 pub(crate) use threads::from_start;
 pub use threads::{CLOCK_SLACK, Context, Earlier, Threads, read_back, thread_start};
 
@@ -32,6 +35,9 @@ pub enum Wake {
     Mentioned,
     /// A triage: the post is a human's or a webhook's, mentions nobody, and the ant is the channel's messenger.
     Triage,
+    /// An answer: the post is a human's or a webhook's, mentions nobody, and is on the thread the ant, a member,
+    /// started for a task there ([`on_task_thread`]).
+    Task,
 }
 
 /// What `post` asks of `ant`, given the entry of its channel and the `humans`: a prompt only when it @mentions the
@@ -46,6 +52,19 @@ pub fn wake(ant: &UserId, entry: Option<&ChannelEntry>, post: &ChannelPost, huma
         Wake::Triage
     } else {
         Wake::Mentioned
+    }
+}
+
+/// What a post of a human or a webhook that mentions nobody, on a thread whose `origin` was read, asks of `ant`, given
+/// the entry of its channel and what [`wake`] said, `woken`. On the thread an ant started for a task
+/// ([`ThreadOrigin::task`]) the post is for that ant while a member, not for the messenger to triage; on any other
+/// thread, or once that ant is no member, it is as [`wake`] said.
+pub fn on_task_thread(ant: &UserId, entry: &ChannelEntry, origin: &ThreadOrigin, woken: Wake) -> Wake {
+    let started = origin.creator.as_ref().filter(|creator| origin.task.is_some() && entry.is_member(creator));
+    match started {
+        Some(creator) if creator == ant => Wake::Task,
+        Some(_) if woken == Wake::Triage => Wake::Skip,
+        _ => woken,
     }
 }
 
@@ -162,6 +181,23 @@ mod tests {
         let hook = post("github", "@dev-a push").from_webhook(Vec::new());
         assert_eq!(wakes(&p("dev-b"), Some(&entry), &hook), Wake::Triage, "a webhook's");
         assert_eq!(wakes(&p("dev-a"), Some(&entry), &hook), Wake::Skip, "its text mentions nobody");
+    }
+
+    #[test]
+    fn a_post_mentioning_nobody_on_a_task_s_thread_is_for_the_ant_that_started_it_while_a_member() {
+        let (mut entry, messenger) = (ops(), UserId::messenger());
+        let root =
+            ChannelPost::task_root(entry.channel.clone(), p("dev-a"), "sq-1".parse().unwrap(), "Working on sq-1");
+        let task = ThreadOrigin::of_root(&root, &humans());
+        let ordinary = ThreadOrigin::of_root(&post("dev-a", "a thread of its own"), &humans());
+        assert_eq!(on_task_thread(&p("dev-a"), &entry, &task, Wake::Skip), Wake::Task, "the ant that started it");
+        assert_eq!(on_task_thread(&messenger, &entry, &task, Wake::Triage), Wake::Skip, "not the messenger");
+        assert_eq!(on_task_thread(&p("dev-b"), &entry, &task, Wake::Skip), Wake::Skip, "nor another member");
+        assert_eq!(on_task_thread(&p("dev-a"), &entry, &ordinary, Wake::Skip), Wake::Skip, "no task's thread");
+        assert_eq!(on_task_thread(&messenger, &entry, &ordinary, Wake::Triage), Wake::Triage);
+        entry.remove_member(&p("dev-a"));
+        assert_eq!(on_task_thread(&p("dev-a"), &entry, &task, Wake::Skip), Wake::Skip, "no member any longer");
+        assert_eq!(on_task_thread(&messenger, &entry, &task, Wake::Triage), Wake::Triage, "the messenger's again");
     }
 
     #[test]

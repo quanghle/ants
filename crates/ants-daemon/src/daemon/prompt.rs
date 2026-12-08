@@ -750,7 +750,7 @@ impl Inbox<'_> {
             js: self.js.clone(),
             ant: self.ant.clone(),
             thread: incoming.envelope.thread_id.clone(),
-            channel: incoming.post.as_ref().map(|posted| posted.post.channel.clone()).or(incoming.resume.clone()),
+            channel: incoming.channel().cloned(),
             before: seq,
             reading: self.reading,
             home: Some(self.settings.home.to_owned()),

@@ -24,8 +24,9 @@ an ant works its tasks, and how a lead triages, is the skill
 ## The model
 
 - **Board** (`ants board create PREFIX --title TEXT --team TEAM`): the tasks of one project under a prefix (`sq`),
-  belonging to a team whose lead triages it and answering to a human owner. It may carry a review policy and be paused.
-  Humans create and change boards.
+  belonging to a team whose lead triages it and answering to a human owner. It may carry a review policy, name the
+  channel where the threads of its tasks start ([A board's channel](#a-boards-channel)), and be paused. Humans create
+  and change boards.
 - **Task:** an id under the board's prefix (`sq-1rm`), with up to three levels of dotted children (`sq-1rm.2`), a
   title, a body, an acceptance (what must hold for it to be done), a kind (`task`, `bug`, `review`, `decision`,
   `epic`), a priority from 0 (most urgent) to 4, an area (the kind of work, matched against ants' capabilities), an
@@ -135,6 +136,32 @@ The trail rule ([Attempts](#attempts)), as it applies to the attempt:
   A decision's wake says nothing of trails.
 
 A fired wait's wake repeats the rule only while the attempt needs a trail and has neither a run linked nor a reason.
+
+### A board's channel
+
+A board may name a channel (`ants board create|set --channel CHANNEL`, cleared by `ants board set --no-channel`), which
+a human sets, changes or clears at any time. The channel has to exist; naming it adds the ants under the board's team
+that are not members yet. A task's thread started while its board names a channel that exists starts in that channel:
+
+1. When the ant is no member, its daemon asks the channel manager (`ants channel serve`) to add it, on
+   `ants.chanadm.<channel>.<ant>`. The manager adds it only when the task's board names that channel and the ant holds
+   or may start an attempt at the task, and announces the change in the channel as any other.
+2. The keeper records the attempt with the channel (`attempt_started` `channel`), refusing a new thread in a channel
+   other than the one the board names as it reads the board then.
+3. The daemon posts, as the ant, the thread's top-level post, `Working on ID: TITLE`, marked as the task's
+   (`ChannelPost.task`) and mentioning nobody, so it wakes no one.
+4. The start wake follows on that thread.
+
+The task records the channel of each of its threads (`TaskThread.channel`, from `attempt_started`), and a thread keeps
+it whatever the board names later, its session and worktree with it: a channel set or changed applies to the threads
+started after. The answers of the ant's turns on its wakes from `ants` (the start, reminders, fired waits) are posted
+on the channel thread, where their @mentions wake and notify members as any post's do. A human's or a webhook's post
+mentioning nobody on that thread prompts the ant that started it, while a member, rather than the messenger's triage;
+a post mentioning someone works as on any thread.
+
+When the channel does not exist, or the manager refuses or does not answer, the thread is an ordinary one, the ant's
+own, and the wake and a note on the task say why (`The thread of ID is an ordinary one, not in #CHANNEL, which board
+PREFIX names: …`). `ants doctor` warns of a board naming a channel that does not exist.
 
 ## The turn-end rule
 
@@ -381,6 +408,12 @@ one running.
   lists them, and shows who on the team holds what, what waits on whom and for how long, the triage, the ready tasks no
   one holds, the stalled tasks and the idle members, `-f`/`--follow` reading it again every 5 s
   ([cli.md](cli.md#commands)). Changes need a human's credentials.
+- **A board's channel:** `ants board create|set --channel` names it and `ants board set --no-channel` clears it;
+  `ants board list` prints it (`CHANNEL`), `ants board show` and the board's view in `ants chat` name it on the team's
+  line (`tasks' threads start in #CHANNEL`), and `--json` carries it as the board's `channel`. `ants task show` lists
+  each thread of the task (`thread: THREAD for WHO in #CHANNEL`, or `(the ant's own)`) and names the channel of the
+  attempt's thread, as MCP `task show` does; `ants task show --json` carries it as each thread's `channel`, and
+  `ants task history` says `attempt started by ANT on THREAD in #CHANNEL`. The web client shows none of it yet.
 - **The trail rule:** `ants task create --no-trail` sets a task's flag and `ants task update ID --no-trail` or
   `--trail` sets or clears it; `ants task show` prints `no_trail: …` for a task with the flag and, under its attempt,
   `trail: …`: the rule (`trail required`, or `trail optional (exempt by the kind|task|colony|ant)`), then the runs
@@ -404,7 +437,8 @@ one running.
   the boards the human owns, the stalled tasks and whether a board runs empty or is paused
   ([cli.md](cli.md#terminal-uis-and-reactions)). The web client has no board yet.
 - **`ants doctor`:** whether the keeper answers ants' and the human's task changes, credentials lacking the board's rights
-  (to renew), boards whose team has no lead, tasks assigned to ants no daemon serves, and stalled and
+  (to renew), boards whose team has no lead, boards naming a channel that does not exist, tasks assigned to ants no
+  daemon serves, and stalled and
   overdue tasks; and, as warnings, the trail rule switched off: `trail rule` when the colony's settings say trails
   optional (who set them, fix `ants colony set --trails required`), `ant NAME trails` for each ant of the config file
   whose `trails = "optional"` (fix `ants ant set NAME trails=required`), and `ant NAME trail skips` for an ant that gave

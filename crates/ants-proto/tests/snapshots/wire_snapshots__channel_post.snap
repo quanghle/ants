@@ -41,5 +41,6 @@ expression: value
     }
   ],
   "on_behalf_of": "alice",
+  "task": "sq-1",
   "sent_at": "2025-01-01T12:00:00Z"
 }

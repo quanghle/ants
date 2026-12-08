@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::{
     Attachment, ChannelId, ChannelOp, DEFAULT_TURN_BUDGET, Envelope, Error, Humans, MAX_CHANNEL_DESCRIPTION, Mention,
-    Quote, Refusal, TeamDirectory, TeamRefusal, ThreadId, UserId, parse_mentions, subject,
+    Quote, Refusal, TaskId, TeamDirectory, TeamRefusal, ThreadId, UserId, parse_mentions, subject,
 };
 #[cfg(doc)]
 use crate::{CHANNELS_BUCKET, HUMANS_BUCKET, WEBHOOK_ALLOW};
@@ -103,7 +103,9 @@ impl ChannelEntry {
     /// The ants `post` wakes: the members it @mentions, except its author and the `humans`; mentions of anyone
     /// else wake nobody. A post of a human or a webhook that mentions nobody wakes the channel's
     /// [`ChannelEntry::messenger`] instead, to triage it ([`ChannelPost::to_triage`]); an ant's post that mentions
-    /// nobody wakes nobody. A post to another channel wakes nobody here.
+    /// nobody wakes nobody. A post to another channel wakes nobody here. A daemon makes one exception the stored
+    /// posts decide: a reply that mentions nobody on a task's thread ([`ThreadOrigin::task`]) goes to the ant that
+    /// started the thread while it is a member, not to the messenger.
     pub fn woken(&self, post: &ChannelPost, humans: &Humans) -> Vec<UserId> {
         if post.channel != self.channel {
             return Vec::new();
@@ -178,6 +180,22 @@ impl ChannelEntry {
             }
         }
         Ok(changed)
+    }
+
+    /// Apply `ops` asked by `requester` to join the channel for `task`, its claim verified by the caller: they may only
+    /// add the requester as a member. Returns what changed, empty when nothing did; on a refusal the entry is
+    /// unchanged.
+    pub fn apply_for_task(
+        &mut self,
+        requester: &UserId,
+        task: &TaskId,
+        ops: &[ChannelOp],
+    ) -> Result<Vec<String>, Refusal> {
+        if !ops.iter().all(|op| matches!(op, ChannelOp::AddMember { ant } if ant == requester)) {
+            let why = "a request for a task only adds the asking ant as a member".to_owned();
+            return Err(Refusal::NotForTask { task: task.clone(), why });
+        }
+        Ok(if self.add_member(requester.clone()) { vec![format!("added {requester}")] } else { Vec::new() })
     }
 
     /// Apply `ops` asked by the assistant of a human for it, its claim verified by the caller: they may only set or
@@ -310,6 +328,11 @@ pub struct ChannelPost {
     /// [`crate::Acting`] tells. Never copied by [`ChannelPost::reply`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf_of: Option<UserId>,
+    /// The task whose thread the post starts, on the top-level post of a task's thread started in its board's channel
+    /// ([`ChannelPost::task_root`]). A reader takes it from a top-level post an ant wrote only
+    /// ([`ThreadOrigin::task`]). Never copied by [`ChannelPost::reply`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskId>,
     pub sent_at: DateTime<Utc>,
 }
 
@@ -318,6 +341,14 @@ impl ChannelPost {
     pub fn new(channel: ChannelId, from: UserId, text: impl Into<String>) -> Self {
         let id = Uuid::now_v7();
         Self::build(id, channel, ThreadId::of_post(id), from, text.into())
+    }
+
+    /// The top-level post by which `from`, an ant, starts the thread of its attempt of `task` in `channel`, its board's
+    /// ([`crate::TaskThread::channel`]): the thread's id is the post's, and it mentions nobody, whatever its text says,
+    /// so it wakes no one.
+    pub fn task_root(channel: ChannelId, from: UserId, task: TaskId, text: impl Into<String>) -> Self {
+        let post = Self::new(channel, from, text);
+        Self { mentions: Vec::new(), task: Some(task), ..post }
     }
 
     /// A post on an existing thread, with a fresh budget and no owner, as a human posts.
@@ -345,6 +376,7 @@ impl ChannelPost {
             title: None,
             attachments: Vec::new(),
             on_behalf_of: None,
+            task: None,
             sent_at: Utc::now(),
         }
     }
@@ -595,6 +627,8 @@ pub struct ThreadOrigin {
     seen: bool,
     pub owner: Option<UserId>,
     pub creator: Option<UserId>,
+    /// The task whose thread it is: the one its top-level post names when an ant wrote it ([`ChannelPost::task`]).
+    pub task: Option<TaskId>,
 }
 
 impl ThreadOrigin {
@@ -612,6 +646,7 @@ impl ThreadOrigin {
         if root {
             self.root = true;
             self.creator = post.thread_creator(humans);
+            self.task = self.creator.as_ref().and(post.task.clone());
         }
         if self.owner.is_none() {
             self.owner = if post.by_human(humans) {

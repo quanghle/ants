@@ -4,11 +4,16 @@
 //! here locally of who starts a task: every start is the keeper's `attempt_started`, the first of two daemons winning.
 //! A start the keeper refuses because the task's board is paused leaves that board's tasks unstarted, its live attempts
 //! going on, until the board reads unpaused, read again every [`RETRY`] and at each change of the queue.
+//! A task's new thread starts in the channel its board names, the ant added to it by the channel manager when not a
+//! member, by the ant's top-level post there before the wake; when it cannot, the thread is an ordinary one and the
+//! wake and a note on the task say why.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use ants_proto::{
-    Assignee, BoardPrefix, DueReason, Machine, Requester, TASK_QUEUE_BUCKET, Task, TaskChange, TaskDue, TaskOp,
+    Assignee, BoardPrefix, CHANNELS_BUCKET, ChannelAdminOutcome, ChannelAdminRequest, ChannelId, ChannelPost,
+    DueReason, MAX_TASK_REASON, Machine, Requester, TASK_QUEUE_BUCKET, Task, TaskChange, TaskDue, TaskId, TaskOp,
     TaskOutcome, TaskRefusal, TaskRequest, ThreadId, UserId,
 };
 use anyhow::{Context as _, Result};
@@ -50,6 +55,8 @@ pub struct Dispatcher<'a> {
     /// Where it tells what the ant holds and is due, as each read of the queue finds it, for the checker of its waits
     /// ([`waits::checker::Checker`]).
     pub entries: Option<tokio::sync::watch::Sender<Vec<TaskDue>>>,
+    /// How it asks the channel manager to add the ant to the channel of a task's board.
+    pub channels: Arc<dyn crate::chanadm::Admin>,
 }
 
 /// What the dispatcher remembers between two reads of the queue, none of which decides a start: the fired waits it
@@ -70,6 +77,17 @@ struct Unsent {
     id: String,
     thread: ThreadId,
     text: String,
+    /// The top-level post opening the thread in its board's channel, posted before the wake.
+    root: Option<ChannelPost>,
+}
+
+/// The thread an attempt starts on.
+struct Opening {
+    thread: ThreadId,
+    /// The thread's top-level post, for a new thread in the channel its board names.
+    root: Option<ChannelPost>,
+    /// Why a new thread is an ordinary one though its board names a channel.
+    outside: Option<String>,
 }
 
 /// How one step of the dispatcher went.
@@ -247,7 +265,10 @@ impl Dispatcher<'_> {
             memory.passed.push(due.clone());
             return Ok(Step::Again);
         };
-        let thread = self.thread_of(&history.task).unwrap_or_else(ThreadId::generate);
+        let Opening { thread, root, outside } = match self.thread_of(&history.task) {
+            Some(thread) => Opening { thread, root: None, outside: None },
+            None => self.open(&due.task, &history.task).await?,
+        };
         let colony = self.trails.colony().await;
         let trails = super::trail_rule(&history.task, colony, self.trails.ant);
         let change = TaskChange::AttemptStarted {
@@ -255,6 +276,7 @@ impl Dispatcher<'_> {
             thread: thread.clone(),
             machine: self.machine.clone(),
             trails,
+            channel: root.as_ref().map(|root| root.channel.clone()),
         };
         let request =
             TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task: due.task.clone(), change });
@@ -284,10 +306,15 @@ impl Dispatcher<'_> {
                 return Ok(Step::Later);
             }
         };
-        tracing::info!(task = %due.task, %thread, fence, "started an attempt");
-        let unsent =
-            Unsent { id: start_wake_id(&due.task, fence), thread, text: wake_text(due, &history.task, trails) };
-        memory.unsent.push(unsent);
+        let channel = root.as_ref().map(|root| root.channel.as_str());
+        tracing::info!(task = %due.task, %thread, fence, channel, "started an attempt");
+        let mut text = wake_text(due, &history.task, trails);
+        if let Some(outside) = outside {
+            text.push_str("\n\n[ants] ");
+            text.push_str(&outside);
+            self.note(&due.task, outside).await;
+        }
+        memory.unsent.push(Unsent { id: start_wake_id(&due.task, fence), thread, text, root });
         Ok(if self.send_unsent(memory).await { Step::Again } else { Step::Later })
     }
 
@@ -296,7 +323,21 @@ impl Dispatcher<'_> {
     /// ([`crate::tasks::attempts::lost`]), and started again on its thread.
     async fn send_unsent(&self, memory: &mut Memory) -> bool {
         let mut kept = Vec::new();
-        for unsent in std::mem::take(&mut memory.unsent) {
+        for mut unsent in std::mem::take(&mut memory.unsent) {
+            if let Some(root) = &unsent.root {
+                if let Err(e) = crate::bus::store(self.js, root.subject(), root, &root.id.to_string()).await {
+                    tracing::warn!(
+                        wake = unsent.id,
+                        error = format!("{e:#}"),
+                        "posting the top-level post of an attempt's thread; trying again later"
+                    );
+                    kept.push(unsent);
+                    continue;
+                }
+                let thread = &unsent.thread;
+                tracing::info!(channel = %root.channel, %thread, "posted the top-level post of a thread");
+                unsent.root = None;
+            }
             match self.wakes.wake(&unsent.id, unsent.thread.clone(), &unsent.text).await {
                 Ok(thread) => tracing::info!(%thread, wake = unsent.id, "woke the ant: an attempt started"),
                 Err(e) => {
@@ -325,6 +366,71 @@ impl Dispatcher<'_> {
     /// The thread of `task` for the ant, from an attempt before.
     fn thread_of(&self, task: &Task) -> Option<ThreadId> {
         task.thread_for(&Assignee::Ant { ant: self.ant.clone() }).cloned()
+    }
+
+    /// The new thread of an attempt at `task`, `id`: in the channel its board names, opened by the ant's top-level post
+    /// there, once the ant is a member; or an ordinary one, saying why when the board names a channel.
+    async fn open(&self, id: &TaskId, task: &Task) -> Result<Opening> {
+        let board = id.board();
+        let channel = self.stores.board(&board).await.context("reading the task's board")?.and_then(|b| b.channel);
+        let Some(channel) = channel else {
+            return Ok(Opening { thread: ThreadId::generate(), root: None, outside: None });
+        };
+        let text = format!("Working on {id}: {}", task.title);
+        let root = ChannelPost::task_root(channel.clone(), self.ant.clone(), id.clone(), text);
+        Ok(match self.join(&channel, id, &root.thread_id).await {
+            Ok(()) => Opening { thread: root.thread_id.clone(), root: Some(root), outside: None },
+            Err(why) => {
+                tracing::warn!(task = %id, %channel, why, "starting the task's thread outside its board's channel");
+                let outside = format!(
+                    "The thread of {id} is an ordinary one, not in #{channel}, which board {board} names: {why}."
+                );
+                Opening { thread: ThreadId::generate(), root: None, outside: Some(outside) }
+            }
+        })
+    }
+
+    /// Make the ant a member of `channel`, the one the board of `task` names, for the thread `thread`: asked of the
+    /// channel manager when it is not one; why not when it cannot.
+    async fn join(&self, channel: &ChannelId, task: &TaskId, thread: &ThreadId) -> Result<(), String> {
+        let read = async {
+            let kv = self.js.get_key_value(CHANNELS_BUCKET).await.context("opening the channels")?;
+            crate::channel::load(&kv, channel).await
+        };
+        match read.await {
+            Ok(crate::channel::Stored::Entry(entry, _)) if entry.is_member(self.ant) => return Ok(()),
+            Ok(crate::channel::Stored::Entry(..)) => {}
+            Ok(crate::channel::Stored::Missing) => return Err("the channel does not exist".to_owned()),
+            Ok(crate::channel::Stored::Unreadable(_)) => return Err("the channel's entry is unreadable".to_owned()),
+            Err(e) => return Err(format!("the channel could not be read ({e:#})")),
+        }
+        let request =
+            ChannelAdminRequest::join_for_task(channel.clone(), self.ant.clone(), task.clone(), thread.clone());
+        match self.channels.request(request).await {
+            Ok(Some(reply)) => match reply.outcome {
+                ChannelAdminOutcome::Applied { .. } => Ok(()),
+                ChannelAdminOutcome::Refused { refusal } => {
+                    Err(format!("the channel manager refused to add {} ({refusal})", self.ant))
+                }
+            },
+            Ok(None) => Err(format!("the channel manager did not answer adding {}", self.ant)),
+            Err(e) => Err(format!("asking the channel manager to add {} failed ({e:#})", self.ant)),
+        }
+    }
+
+    /// Note `note` on `task` as the ant, if the keeper takes it: the note is told on the wake too.
+    async fn note(&self, task: &TaskId, note: String) {
+        let note = note.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_TASK_REASON).collect();
+        let change = TaskChange::Noted { note };
+        let request =
+            TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task: task.clone(), change });
+        let failed = match self.keeping.ask(&request).await {
+            Ok(Some(TaskOutcome::Applied { .. } | TaskOutcome::Changed { .. })) => return,
+            Ok(Some(TaskOutcome::Refused { refusal })) => refusal.to_string(),
+            Ok(None) => "no keeper answered".to_owned(),
+            Err(e) => format!("{e:#}"),
+        };
+        tracing::warn!(%task, error = failed, "noting why the task's thread is outside its board's channel");
     }
 }
 

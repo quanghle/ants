@@ -184,6 +184,7 @@ fn channels() {
             requested_at: at(0),
             expires_at: at(1),
             on_behalf_of: Some(user("alice")),
+            for_task: Some("sq-1".parse().unwrap()),
         },
     );
     snap(
@@ -218,6 +219,7 @@ fn channels() {
             Refusal::Description,
             Refusal::NotForHuman,
             Refusal::NotAssistant(user("alice")),
+            Refusal::NotForTask { task: "sq-1".parse().unwrap(), why: "board sq names #dev, not #ops".to_owned() },
         ],
     );
     snap(
@@ -241,6 +243,7 @@ fn channels() {
             title: Some("Fix CI".to_owned()),
             attachments: vec![attachment()],
             on_behalf_of: Some(user("alice")),
+            task: Some("sq-1".parse().unwrap()),
             sent_at: at(0),
         },
     );

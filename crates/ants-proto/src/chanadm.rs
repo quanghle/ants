@@ -1,6 +1,7 @@
-//! Changes an ant asks for to a channel it owns: the [`ChannelAdminRequest`] on [`crate::subject::chanadm`]
-//! (`ants.chanadm.<channel>.<ant>`, core NATS, not stored), which the channel manager (`ants channel serve`) applies to
-//! the channel's entry, and the manager's [`ChannelAdminReply`]: the entry as changed, or why it changed nothing.
+//! Changes an ant asks for to a channel it owns, or to join the channel of a task's board: the [`ChannelAdminRequest`]
+//! on [`crate::subject::chanadm`] (`ants.chanadm.<channel>.<ant>`, core NATS, not stored), which the channel manager
+//! (`ants channel serve`) applies to the channel's entry, and the manager's [`ChannelAdminReply`]: the entry as
+//! changed, or why it changed nothing.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,9 @@ use uuid::Uuid;
 
 #[cfg(doc)]
 use crate::CHANADM_REPEAT;
-use crate::{CHANADM_TTL, ChannelEntry, ChannelId, Error, MAX_CHANNEL_OPS, ThreadId, UserId, inbox_prefix, subject};
+use crate::{
+    CHANADM_TTL, ChannelEntry, ChannelId, Error, MAX_CHANNEL_OPS, TaskId, ThreadId, UserId, inbox_prefix, subject,
+};
 
 /// One change an owner asks for in a [`ChannelAdminRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,8 +52,9 @@ impl ChannelOp {
     }
 }
 
-/// An ant's request to the channel manager for changes to a channel it owns, or to the description of any channel for
-/// the human it is the assistant of ([`ChannelAdminRequest::on_behalf_of`]), on [`subject::chanadm`]: core NATS, not
+/// An ant's request to the channel manager for changes to a channel it owns, to the description of any channel for
+/// the human it is the assistant of ([`ChannelAdminRequest::on_behalf_of`]), or to join the channel of a task's board
+/// ([`ChannelAdminRequest::for_task`]), on [`subject::chanadm`]: core NATS, not
 /// stored. The ant repeats it with the same id while no answer arrives ([`CHANADM_REPEAT`]); the manager answers a
 /// repeat with its first answer. Only the requester's reply inboxes get the answer ([`ChannelAdminRequest::answers_on`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +67,12 @@ pub struct ChannelAdminRequest {
     /// record: such a request only sets or clears the description ([`ChannelEntry::apply_for_human`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf_of: Option<UserId>,
+    /// The task the ant asks to join the channel for, its daemon as it starts an attempt: the manager honours it only
+    /// while the task's board names the channel ([`crate::Board::channel`]) and the ant holds the task's live attempt
+    /// or may start one ([`crate::Rights::may_start`]), and such a request only adds the ant as a member
+    /// ([`ChannelEntry::apply_for_task`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_task: Option<TaskId>,
     /// The thread the ant was handling when it asked, for the record.
     pub thread_id: ThreadId,
     /// What to change, in order: 1 to [`MAX_CHANNEL_OPS`] operations.
@@ -76,7 +86,15 @@ impl ChannelAdminRequest {
     pub fn new(channel: ChannelId, ant: UserId, thread_id: ThreadId, ops: Vec<ChannelOp>) -> Self {
         let requested_at = Utc::now();
         let expires_at = requested_at + chrono::TimeDelta::from_std(CHANADM_TTL).expect("a short duration");
-        Self { id: Uuid::now_v7(), channel, ant, on_behalf_of: None, thread_id, ops, requested_at, expires_at }
+        let id = Uuid::now_v7();
+        Self { id, channel, ant, on_behalf_of: None, for_task: None, thread_id, ops, requested_at, expires_at }
+    }
+
+    /// The request by which `ant` joins `channel`, the one the board of `task` names, to start the thread of its
+    /// attempt `thread_id` there ([`ChannelAdminRequest::for_task`]).
+    pub fn join_for_task(channel: ChannelId, ant: UserId, task: TaskId, thread_id: ThreadId) -> Self {
+        let ops = vec![ChannelOp::AddMember { ant: ant.clone() }];
+        Self { for_task: Some(task), ..Self::new(channel, ant, thread_id, ops) }
     }
 
     /// The same, asked for `human` by its assistant ([`ChannelAdminRequest::on_behalf_of`]).
@@ -171,6 +189,9 @@ pub enum Refusal {
     NotForHuman,
     #[error("the asking ant does not act for {0} now: the grant of {0} names another assistant, or none")]
     NotAssistant(UserId),
+    /// A request for a task ([`ChannelAdminRequest::for_task`]) the manager does not take.
+    #[error("not for task {task}: {why}")]
+    NotForTask { task: TaskId, why: String },
 }
 
 #[cfg(test)]

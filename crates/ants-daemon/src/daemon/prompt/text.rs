@@ -60,12 +60,13 @@ impl Inbox<'_> {
                 }
             },
         };
-        let text = match &incoming.resume {
-            Some(channel) => {
+        let text = match (&incoming.resume, &incoming.task_channel) {
+            (Some(channel), _) => {
                 let left = envelope.turn_budget.saturating_sub(1);
                 format!("{text}\n\n{}", channel::resume_note(channel, thread, left))
             }
-            None => text,
+            (None, Some(channel)) => format!("{text}\n\n{}", channel::task_note(channel, thread)),
+            (None, None) => text,
         };
         let text = match envelope.team.as_ref().filter(|_| incoming.post.is_none()) {
             Some(team) => format!(
@@ -126,12 +127,15 @@ impl Inbox<'_> {
     }
 
     /// What the prompt for `incoming`, on a channel's thread, adds should it be the first of a session: the channel's
-    /// description, as the post's entry said, or as stored now for the escalation leader's answer.
+    /// description, as the post's entry said, or as stored now for the escalation leader's answer and ants' wake of a
+    /// task's attempt.
     pub(super) async fn channel_note(&self, incoming: &Incoming) -> Option<String> {
-        let (channel, description) = match (&incoming.post, &incoming.resume) {
-            (Some(posted), _) => (&posted.post.channel, posted.description.clone()),
-            (None, Some(channel)) => (channel, self.stored_description(channel).await),
-            (None, None) => return None,
+        let (channel, description) = match &incoming.post {
+            Some(posted) => (&posted.post.channel, posted.description.clone()),
+            None => {
+                let channel = incoming.channel()?;
+                (channel, self.stored_description(channel).await)
+            }
         };
         description.map(|description| channel::description_note(channel, &description))
     }
@@ -163,9 +167,10 @@ impl Inbox<'_> {
     pub(super) async fn channel_prompt(&self, posted: &Posted, read: &Context, humans: &Humans, own: bool) -> String {
         let post = &posted.post;
         let left = post.turns_left(&read.later, humans).saturating_sub(1);
-        let mut text = match &posted.triage {
-            None => channel::prompt(self.ant, post, read, (!own).then_some(left)),
-            Some(entry) => {
+        let mut text = match (&posted.triage, &posted.task) {
+            (None, Some(task)) => channel::task_prompt(post, read, task, (!own).then_some(left)),
+            (None, None) => channel::prompt(self.ant, post, read, (!own).then_some(left)),
+            (Some(entry), _) => {
                 let colony = (self.colony)().await.unwrap_or_else(|e| {
                     tracing::warn!(error = format!("{e:#}"), "reading the colony; members show as offline");
                     Vec::new()

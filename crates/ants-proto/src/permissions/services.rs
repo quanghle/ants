@@ -18,7 +18,8 @@ use crate::{
 impl Permissions {
     /// What the credentials of the channel manager (`ants channel serve`) allow: hearing every channel management
     /// request, reading the colony and the humans, the assistants' records and the revocations (to check what an
-    /// assistant asks for its human), reading and writing the channels bucket, posting in any channel
+    /// assistant asks for its human), the tasks, the boards and the teams (to check an ant's request to join the
+    /// channel of a task's board), reading and writing the channels bucket, posting in any channel
     /// as [`UserId::channel_manager`], and putting the version it runs ([`channel_manager_serving_key`]). Its JWT also
     /// lets it answer each request it hears once, on the request's reply subject, so it needs no right to publish on
     /// any ant's reply inboxes. It asks for its own renewal ([`subject::renew`]) and hears the answer.
@@ -43,6 +44,10 @@ impl Permissions {
             format!("$JS.API.DIRECT.GET.{devices}.{}", subject::assistant_records()),
             format!("$JS.API.DIRECT.GET.{devices}.{}", subject::revoked_devices()),
         ]);
+        // Direct gets naming no subject, as the task keeper reads them, to check a join for a task.
+        for bucket in [TASKS_BUCKET, BOARDS_BUCKET, TEAMS_BUCKET] {
+            publish.push(format!("$JS.API.DIRECT.GET.{}", kv_stream(bucket)));
+        }
         publish.push(subject::renew(user.as_str()));
         let subscribe = vec![
             subject::ALL_CHANADM.to_owned(),

@@ -999,9 +999,10 @@ fn show(history: &TaskHistory) -> String {
     }
     if let Some(attempt) = &task.attempt {
         let ended = attempt.ended.as_ref().map_or_else(|| "live".to_owned(), |e| format!("ended {}", e.end.as_str()));
+        let place = task.thread_channel(&attempt.thread).map_or_default(|c| format!(" in channel {c}"));
         let _ = writeln!(
             text,
-            "attempt {} of {}: {} on thread {}, {ended}",
+            "attempt {} of {}: {} on thread {}{place}, {ended}",
             task.attempts, attempt.ant, attempt.machine, attempt.thread
         );
         if let Some(branch) = &attempt.branch {
@@ -1009,6 +1010,11 @@ fn show(history: &TaskHistory) -> String {
             let _ = writeln!(text, "branch: {}{unpushed}", branch.name);
         }
         let _ = writeln!(text, "{}", ants_client::tasks::trail_text(attempt));
+    }
+    for thread in &task.threads {
+        let place =
+            thread.channel.as_ref().map_or_else(|| " (the ant's own)".to_owned(), |c| format!(" in channel {c}"));
+        let _ = writeln!(text, "thread {} for {}{place}", thread.thread, thread.assignee);
     }
     if let Some(wait) = &task.wait {
         let spec = WaitSpec { kind: wait.kind, on: wait.on.clone(), deadline: wait.deadline };
@@ -1039,7 +1045,10 @@ fn event_line(event: &TaskEvent) -> String {
     let detail = match &event.change {
         TaskChange::Assigned { to: Some(to) } => format!(" to {to}"),
         TaskChange::Assigned { to: None } | TaskChange::Released { to: None, .. } => " to none".to_owned(),
-        TaskChange::AttemptStarted { thread, .. } => format!(" on thread {thread}"),
+        TaskChange::AttemptStarted { thread, channel: None, .. } => format!(" on thread {thread}"),
+        TaskChange::AttemptStarted { thread, channel: Some(channel), .. } => {
+            format!(" on thread {thread} in channel {channel}")
+        }
         TaskChange::WaitSet { wait } => format!(": {}", waited(wait)),
         TaskChange::InputSupplied { input, .. } => format!(": {input:?}"),
         TaskChange::Linked { link: Link::Reference { label, url } } => format!(" reference: {label}: {url}"),

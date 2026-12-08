@@ -324,10 +324,11 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> 
         let branch = attempt.branch.as_ref().map_or_default(|b| {
             format!(", branch {}{}", b.name, if b.unpushed { " (commits not pushed)" } else { "" })
         });
+        let place = task.thread_channel(&attempt.thread).map_or_default(|channel| format!(" in #{channel}"));
         field(
             "attempt",
             format!(
-                "{} by {} on {} from {}, {ended}{branch}",
+                "{} by {} on {}{place} from {}, {ended}{branch}",
                 attempt.fence, attempt.ant, attempt.thread, attempt.machine
             ),
         );
@@ -335,6 +336,10 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> 
     }
     if let Some(wait) = &task.wait {
         field("wait", wait_text(wait, now));
+    }
+    for thread in &task.threads {
+        let place = thread.channel.as_ref().map_or_else(|| " (the ant's own)".to_owned(), |c| format!(" in #{c}"));
+        field("thread", format!("{} for {}{place}", thread.thread, thread.assignee));
     }
     if task.attempts > 0 {
         field("attempts", format!("{} ({} missed)", task.attempts, task.misses));
@@ -419,12 +424,13 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         TaskChange::AreaSet { area } => format!("area set to {}", area.as_deref().unwrap_or("none")),
         TaskChange::DependencyAdded { dep } => format!("dependency added: {} {}", dep.kind.as_str(), dep.on),
         TaskChange::DependencyRemoved { dep } => format!("dependency removed: {} {}", dep.kind.as_str(), dep.on),
-        TaskChange::AttemptStarted { ant, thread, machine, trails } => {
+        TaskChange::AttemptStarted { ant, thread, machine, trails, channel } => {
             let rule = match trails {
                 ants_proto::AttemptTrails::Required => "trail required".to_owned(),
                 ants_proto::AttemptTrails::Exempt { by } => format!("trail optional, exempt by the {}", by.as_str()),
             };
-            format!("attempt started by {ant} on {thread} from {machine} ({rule})")
+            let place = channel.as_ref().map_or_default(|channel| format!(" in #{channel}"));
+            format!("attempt started by {ant} on {thread}{place} from {machine} ({rule})")
         }
         TaskChange::AttemptBranch { branch } => format!("attempt on branch {}", branch.name),
         TaskChange::WaitSet { wait } => {

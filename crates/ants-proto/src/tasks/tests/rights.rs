@@ -91,6 +91,7 @@ fn attempts_are_their_ant_s_and_a_pool_task_is_pulled_by_an_ant_under_its_team()
         thread: thread(),
         machine: machine(),
         trails: Default::default(),
+        channel: None,
     };
     let pool = task("sq-a", "alice", 1, 1, None);
     assert!(allowed(rights.may_change(&by("dev-b"), &pool, &start("dev-b"))), "on the board's team");

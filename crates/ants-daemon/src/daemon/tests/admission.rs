@@ -1,5 +1,5 @@
 //! Admitting messages and channel posts: forged senders and claims, approval decisions, the owner and creator a
-//! message may name, posts that wake the ant and the mention notices they send.
+//! message may name, posts that wake the ant (a task's thread's ant among them) and the mention notices they send.
 
 use super::*;
 
@@ -610,6 +610,58 @@ async fn a_post_whose_webhook_flag_disagrees_with_its_subject_is_forged() {
     let answered = log.locked().answered.clone();
     assert_eq!(answered.len(), 1, "neither forged post is prompted: {answered:?}");
     assert!(answered[0].contains("Post from github (a webhook) mentioning nobody"), "{answered:?}");
+}
+
+/// A human's reply mentioning nobody on the thread dev-a started in #ops for a task is dev-a's to answer, as that
+/// task's ant, on that thread; as the messenger, dev-a leaves one on dev-b's task thread to dev-b, and triages one on a
+/// thread started for no task.
+#[tokio::test]
+async fn a_human_s_reply_mentioning_nobody_on_a_task_s_thread_is_for_the_ant_that_started_it() {
+    let Some((bus, _)) = Bus::start().await else { return };
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let [dev_b] = ants(["dev-b"]);
+    let human = ants_test_support::human();
+    // dev-a is a member and the messenger.
+    let mut entry = ChannelEntry::new("ops".parse().unwrap());
+    entry.add_member(bus.dev.clone());
+    entry.add_member(dev_b.clone());
+    entry.messenger = Some(bus.dev.clone());
+    bus.channels.put(entry.key(), serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+    let ops = entry.channel;
+    let own = ChannelPost::task_root(ops.clone(), bus.dev.clone(), "sq-1".parse().unwrap(), "Working on sq-1");
+    let theirs = ChannelPost::task_root(ops.clone(), dev_b.clone(), "sq-2".parse().unwrap(), "Working on sq-2");
+    let ordinary = ChannelPost::new(ops.clone(), dev_b.clone(), "a thread for no task");
+    for root in [&own, &theirs, &ordinary] {
+        bus.post(root).await;
+    }
+    let mut replies = bus.client.subscribe(subject::chan(&ops, &bus.dev)).await.unwrap();
+    bus.client.flush().await.unwrap();
+    let reply = |root: &ChannelPost, text: &str| {
+        ChannelPost::on_thread(ops.clone(), root.thread_id.clone(), human.clone(), text)
+    };
+    bus.post(&reply(&theirs, "left to dev-b")).await;
+    bus.post(&reply(&ordinary, "to triage")).await;
+    let seq = bus.post(&reply(&own, "how is it going?")).await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let answers = [next_post(&mut replies).await, next_post(&mut replies).await];
+        let on_own = answers.iter().find(|a| a.thread_id == own.thread_id).expect("an answer on the task's thread");
+        assert_eq!(on_own.creator.as_ref(), Some(&bus.dev), "the thread's creator");
+        assert!(answers.iter().any(|a| a.thread_id == ordinary.thread_id), "the triage's");
+        bus.until_posts_acked(seq).await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    let answered = log.locked().answered.clone();
+    assert_eq!(answered.len(), 2, "not the reply left to dev-b: {answered:?}");
+    let task = "Post from human on the thread of task sq-1, which this ant works on:\nhow is it going?";
+    assert!(answered.iter().any(|a| a.contains(task)), "{answered:?}");
+    assert!(
+        answered.iter().any(|a| a.contains(crate::channel::TRIAGE_RULES) && a.contains("to triage")),
+        "{answered:?}"
+    );
 }
 
 /// A post a stream relayed onto a channel subject, with the stream's headers after what its asker stored, is dropped:

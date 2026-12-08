@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use ants_proto::{ChannelEntry, ChannelId, ChannelPost, ColonyEntry, Humans, Quote, ThreadId, UserId};
+use ants_proto::{ChannelEntry, ChannelId, ChannelPost, ColonyEntry, Humans, Quote, TaskId, ThreadId, UserId};
 
 use super::Context;
 
@@ -33,9 +33,6 @@ pub fn description_note(channel: &ChannelId, description: &str) -> String {
 /// mentions `ant` for, their lead ([`ChannelPost::teams`]). `left` is the turns the thread keeps after the reply;
 /// none when the final answer is not posted, as for a post answering one of the ant's own.
 pub fn prompt(ant: &UserId, post: &ChannelPost, context: &Context, left: Option<u32>) -> String {
-    let channel = &post.channel;
-    let mut text = format!("[ants] Channel #{channel}, thread {}.\n\n", post.thread_id);
-    text.push_str(&context_text(context));
     let teams: Vec<String> = post.teams_led_by(ant).map(|team| format!("team {team}")).collect();
     let mentioned = match teams.as_slice() {
         [] => ant.to_string(),
@@ -44,12 +41,21 @@ pub fn prompt(ant: &UserId, post: &ChannelPost, context: &Context, left: Option<
             teams.join(" and ")
         ),
     };
-    let _ = write!(
-        text,
-        "[ants] Post from {} mentioning {mentioned}:\n{}",
-        poster(post),
-        quoted(post.quote.as_ref(), &post.text)
-    );
+    post_prompt(post, context, &format!("mentioning {mentioned}"), left)
+}
+
+/// The prompt for `post`, a human's or a webhook's that mentions nobody on the thread of `task`, which the ant started
+/// in the post's channel ([`super::Wake::Task`]), after the `context` of its thread. `left` as for [`prompt`].
+pub fn task_prompt(post: &ChannelPost, context: &Context, task: &TaskId, left: Option<u32>) -> String {
+    post_prompt(post, context, &format!("on the thread of task {task}, which this ant works on"), left)
+}
+
+/// The prompt for `post` after the `context` of its thread, saying `why` it is for the ant.
+fn post_prompt(post: &ChannelPost, context: &Context, why: &str, left: Option<u32>) -> String {
+    let channel = &post.channel;
+    let mut text = format!("[ants] Channel #{channel}, thread {}.\n\n", post.thread_id);
+    text.push_str(&context_text(context));
+    let _ = write!(text, "[ants] Post from {} {why}:\n{}", poster(post), quoted(post.quote.as_ref(), &post.text));
     if let Some(left) = left {
         let _ = write!(
             text,
@@ -86,6 +92,16 @@ pub fn resume_note(channel: &ChannelId, thread: &ThreadId, left: u32) -> String 
         "[ants] The escalation's leader answered with fresh turns for thread {thread} of #{channel}. The final answer \
          of this turn is posted to #{channel} on that thread and spends one of its turns ({left} left after it). An \
          @mention in it wakes that member of the channel, or notifies it if a human; mentioning nobody wakes nobody."
+    )
+}
+
+/// What the prompt of ants' wake of a task's attempt on `thread`, started in `channel`, adds: the answer is posted on
+/// that thread, whose humans see it and may answer there.
+pub fn task_note(channel: &ChannelId, thread: &ThreadId) -> String {
+    format!(
+        "[ants] This task's thread {thread} is a thread of #{channel}: the final answer of this turn is posted there, \
+         and a human's post there that mentions nobody comes to this ant. An @mention in it wakes that member of the \
+         channel, or notifies it if a human; mentioning nobody wakes nobody."
     )
 }
 

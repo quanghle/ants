@@ -1,6 +1,7 @@
 //! Tasks: whether the keeper in `ants signer` answers each ant's task changes and the CLI's human's, whether the
 //! credentials asking carry the task board's rights at all, what the boards hold that nothing moves: a board whose
-//! team has no lead (so no clocks), tasks assigned to ants no daemon serves, and the stalled and overdue tasks; and the
+//! team has no lead (so no clocks) or that names a channel that does not exist, tasks assigned to ants no daemon
+//! serves, and the stalled and overdue tasks; and the
 //! trail rule switched off, by the colony's settings or an ant's config here, or skipped by an ant in most of its
 //! recent attempts ([`trail_findings`]).
 
@@ -15,7 +16,7 @@ use ants_daemon::secrets::creds;
 use ants_daemon::tasks::leads::{self, Clocks};
 use ants_daemon::tasks::{Stores, keeper};
 use ants_proto::{
-    Assignee, AttemptEnd, BOARDS_BUCKET, Board, ColonyEntry, ColonySettings, Requester, TASK_QUEUE_BUCKET,
+    Assignee, AttemptEnd, BOARDS_BUCKET, Board, ChannelId, ColonyEntry, ColonySettings, Requester, TASK_QUEUE_BUCKET,
     TASKS_BUCKET, TaskChange, TaskDue, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskState, TeamDirectory,
     TrailRule, UserId, subject,
 };
@@ -191,12 +192,15 @@ async fn check_boards(
         let (boards, read) = crate::tasks::read_all(&stores).await?;
         let directory = crate::teams::read(&stores.teams).await?.unwrap_or_default();
         let entries = entries(&stores, &boards, &read.tasks).await;
-        anyhow::Ok((boards, read.tasks, directory, entries))
+        let channels = if boards.iter().any(|b| b.channel.is_some()) { channels(&connected.js).await } else { None };
+        anyhow::Ok((boards, read.tasks, directory, entries, channels))
     };
     match tokio::time::timeout(NETWORK_TIMEOUT * 2, read).await {
-        Ok(Ok((boards, tasks, directory, entries))) => {
+        Ok(Ok((boards, tasks, directory, entries, channels))) => {
             let colony = connected.colony.as_ref().ok().map(Vec::as_slice);
-            let look = Look { boards: &boards, tasks: &tasks, directory: &directory, entries: &entries, colony };
+            let channels = channels.as_deref();
+            let look =
+                Look { boards: &boards, tasks: &tasks, directory: &directory, entries: &entries, colony, channels };
             (findings(&look, clocks, Utc::now()), Some(tasks))
         }
         Ok(Err(e)) => (vec![Check::skip(CHECK, format!("no boards read: {e:#}"))], None),
@@ -282,6 +286,18 @@ pub(super) fn trail_findings(
     checks
 }
 
+/// The channels of the bus, None when they cannot be read.
+async fn channels(js: &async_nats::jetstream::Context) -> Option<Vec<ChannelId>> {
+    let read = async { crate::channel::list(&crate::channel::open(js).await?).await };
+    match read.await {
+        Ok(entries) => Some(entries.into_iter().map(|e| e.channel).collect()),
+        Err(e) => {
+            tracing::debug!("not reading the channels: {e:#}");
+            None
+        }
+    }
+}
+
 /// The queue's entries of the holders of the tasks of `boards`, as a lead's daemon reads them for its clocks: their
 /// teams, the assignees of their open tasks and the ants of their live attempts. A holder whose entries cannot be read
 /// is left out.
@@ -310,12 +326,15 @@ pub(super) struct Look<'a> {
     pub entries: &'a [TaskDue],
     /// The colony's entries, when read.
     pub colony: Option<&'a [ColonyEntry]>,
+    /// The channels of the bus, when read.
+    pub channels: Option<&'a [ChannelId]>,
 }
 
 /// What is wrong with the boards of `look` at `now`, a check per board and finding: a team with no lead, nor any team
-/// above it, whose tasks get no clocks, stalls, digest or owner's notices; open tasks assigned to an ant no daemon
-/// serves, when the colony was read; stalled tasks; and tasks past their clock in `clocks` not stalled yet, which no
-/// lead's daemon stalls. Else one check counting the boards and their open tasks.
+/// above it, whose tasks get no clocks, stalls, digest or owner's notices; a channel named that does not exist, when
+/// the channels were read, so the threads of its tasks start as their ants' own; open tasks assigned to an ant no
+/// daemon serves, when the colony was read; stalled tasks; and tasks past their clock in `clocks` not stalled yet,
+/// which no lead's daemon stalls. Else one check counting the boards and their open tasks.
 pub(super) fn findings(look: &Look<'_>, clocks: &Clocks, now: DateTime<Utc>) -> Vec<Check> {
     let mut checks = Vec::new();
     let mut open = 0;
@@ -337,6 +356,21 @@ pub(super) fn findings(look: &Look<'_>, clocks: &Clocks, now: DateTime<Utc>) -> 
                     board.team
                 ),
                 vec![format!("ants team set {} --lead ANT", board.team)],
+            ));
+        }
+        if let (Some(channel), Some(channels)) = (&board.channel, look.channels)
+            && !channels.contains(channel)
+        {
+            checks.push(Check::warn(
+                &check,
+                format!(
+                    "the board names #{channel}, which does not exist: the threads of its tasks start as their ants' \
+                     own"
+                ),
+                vec![
+                    format!("ants channel create {channel}"),
+                    format!("ants board set {} --channel CHANNEL, or --no-channel", board.prefix),
+                ],
             ));
         }
         if let Some(colony) = look.colony {
@@ -393,8 +427,8 @@ pub(super) fn findings(look: &Look<'_>, clocks: &Clocks, now: DateTime<Utc>) -> 
         let detail = match look.boards.len() {
             0 => "no boards".to_owned(),
             n => format!(
-                "{n} board{}, {open} open task{}: each team with a lead, no task stalled, overdue or assigned to an \
-                 ant no daemon serves",
+                "{n} board{}, {open} open task{}: each team with a lead, each channel named existing, no task \
+                 stalled, overdue or assigned to an ant no daemon serves",
                 plural(n),
                 plural(open)
             ),

@@ -1,7 +1,7 @@
 //! Admitting what arrives: inbox messages and channel posts checked, and what they claim of their sender, owner and
 //! creator checked against stored state ([`Claims`]).
 
-use ants_proto::{Acting, ChannelPost, Envelope, Humans, ThreadId, ThreadOrigin, UserId};
+use ants_proto::{Acting, ChannelEntry, ChannelPost, Envelope, Humans, TaskId, ThreadId, ThreadOrigin, UserId};
 use anyhow::Result;
 use async_nats::jetstream;
 
@@ -201,7 +201,7 @@ impl Inbox<'_> {
             Some(late) => late,
             None => return None,
         };
-        Some(Incoming { envelope, post: None, resume: None, steered: Steered::No, late })
+        Some(Incoming { envelope, post: None, resume: None, task_channel: None, steered: Steered::No, late })
     }
 
     /// Check the `on_behalf_of` of `envelope`, which arrived on its sender's subject: a forged one is cleared, so the
@@ -275,6 +275,16 @@ impl Inbox<'_> {
             channels.refresh(&post.channel).await;
             wake = channel::wake(self.ant, channels.get(&post.channel), &post, &humans);
         }
+        let (wake, task) = match self.task_thread(msg, &post, channels.get(&post.channel), wake, &humans).await {
+            Ok(woken) => woken,
+            Err(e) => {
+                let thread = &post.thread_id;
+                let error = format!("{e:#}");
+                tracing::warn!(channel = %post.channel, %thread, error, "reading the thread's origin");
+                bus::nak(msg, Some(self.pacing.retry_delay)).await;
+                return None;
+            }
+        };
         if wake == Wake::Skip {
             bus::ack(msg).await;
             return None;
@@ -288,8 +298,31 @@ impl Inbox<'_> {
             post.turn_budget = self.escalator.turn_budget();
         }
         let envelope = channel::as_envelope(&post, self.ant);
-        let posted = Some(Box::new(Posted { post, triage, owned, description }));
-        Some(Incoming { envelope, post: posted, resume: None, steered: Steered::No, late: false })
+        let posted = Some(Box::new(Posted { post, triage, owned, description, task }));
+        Some(Incoming { envelope, post: posted, resume: None, task_channel: None, steered: Steered::No, late: false })
+    }
+
+    /// What `post`, in `msg`, asks of the ant, [`channel::wake`] having said `woken`, given the channel's `entry`: a
+    /// human's or a webhook's reply mentioning nobody is for the ant that started its thread for a task, a member, not
+    /// for the messenger ([`channel::on_task_thread`]), with that task. The thread's origin is read only when that may
+    /// change what the post asks: of the messenger and of the members; failing to read it fails.
+    async fn task_thread(
+        &self,
+        msg: &jetstream::Message,
+        post: &ChannelPost,
+        entry: Option<&ChannelEntry>,
+        woken: Wake,
+        humans: &Humans,
+    ) -> Result<(Wake, Option<TaskId>)> {
+        let Some(entry) = entry.filter(|_| post.to_triage(humans) && !post.starts_thread()) else {
+            return Ok((woken, None));
+        };
+        let Some(seq) = stream_seq(msg).filter(|_| woken == Wake::Triage || entry.is_member(self.ant)) else {
+            return Ok((woken, None));
+        };
+        let origin = self.threads.origin(post, seq, humans).await?;
+        let wake = channel::on_task_thread(self.ant, entry, &origin, woken);
+        Ok((wake, origin.task.filter(|_| wake == Wake::Task)))
     }
 
     /// Notify the human members `post`, in `msg`, @mentions ([`Threads::notify_mentioned`]) before the post is acked,

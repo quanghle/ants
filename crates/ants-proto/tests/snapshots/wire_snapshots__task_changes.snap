@@ -85,7 +85,8 @@ expression: value
     "trails": {
       "rule": "exempt",
       "by": "ant"
-    }
+    },
+    "channel": "backend"
   },
   {
     "op": "attempt_trail_run",

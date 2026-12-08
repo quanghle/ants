@@ -381,6 +381,7 @@ async fn a_board_s_webhook_has_the_signer_s_keeper_create_one_untrusted_task_per
         created_at: chrono::Utc::now(),
         paused: None,
         reviews: Vec::new(),
+        channel: None,
     };
     let boards = DirectKv::whole(&js, None, BOARDS_BUCKET).await.unwrap().past_relays();
     assert!(boards.update("sq", serde_json::to_vec(&board).unwrap(), 0).await.unwrap());

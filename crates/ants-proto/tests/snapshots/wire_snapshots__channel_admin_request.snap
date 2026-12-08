@@ -7,6 +7,7 @@ expression: value
   "channel": "backend",
   "ant": "lead",
   "on_behalf_of": "alice",
+  "for_task": "sq-1",
   "thread_id": "019a7d2c-0000-7000-8000-000000000001",
   "ops": [
     {

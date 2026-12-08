@@ -3,7 +3,7 @@
 
 use std::time::SystemTime;
 
-use ants_proto::{Envelope, Hold, Role, State, ThreadId, TrailStart, UserId, WEBHOOK_ALLOW};
+use ants_proto::{ChannelId, Envelope, Hold, Role, State, ThreadId, TrailStart, UserId, WEBHOOK_ALLOW};
 use anyhow::Result;
 use async_nats::jetstream;
 
@@ -69,6 +69,14 @@ enum Arrival {
     DeclineReview,
 }
 
+/// What a message is as ants' own wake of an attempt at a task ([`Inbox::task_wake`]).
+enum TaskWake {
+    /// A wake whose turn passed, acked unprompted.
+    Passed,
+    /// Any other message, with the channel of the task's thread for a current wake on one.
+    Current(Option<ChannelId>),
+}
+
 impl Inbox<'_> {
     /// Answer one message. A failed attempt is redelivered after a delay, and the last one becomes a dead letter; one
     /// the harness failed for want of signing in, or for a provider limit, is no attempt, and is handed back to wait,
@@ -89,8 +97,7 @@ impl Inbox<'_> {
     async fn handle_delivery(&self, mut incoming: Incoming, msg: jetstream::Message) -> (ThreadId, Handled) {
         let _working = self.workload.working();
         let arrived = incoming.clone();
-        let envelope = &incoming.envelope;
-        let thread = envelope.thread_id.clone();
+        let thread = incoming.envelope.thread_id.clone();
         let (delivered, seq, stored) = match msg.info() {
             Ok(info) => (info.delivered, info.stream_sequence, info.published.into()),
             Err(e) => {
@@ -106,17 +113,18 @@ impl Inbox<'_> {
             Ok(false) => {}
             Err(e) => return self.stall(&arrived, msg, &e).await,
         }
-        if crate::sync::boxed(|| self.late_taken(Handling { incoming: &incoming, msg: &msg, seq })).await
-            || crate::sync::boxed(|| self.stale_task_wake(Handling { incoming: &incoming, msg: &msg, seq })).await
-        {
+        if crate::sync::boxed(|| self.late_taken(Handling { incoming: &incoming, msg: &msg, seq })).await {
             return (thread, Handled::Done);
         }
-        let envelope = &incoming.envelope;
+        match crate::sync::boxed(|| self.task_wake(Handling { incoming: &incoming, msg: &msg, seq })).await {
+            TaskWake::Passed => return (thread, Handled::Done),
+            TaskWake::Current(channel) => incoming.task_channel = channel,
+        }
         // Deliveries made while a copy was in hand are no attempt, but the server gives none past MAX_DELIVER.
         let (counted, delivered) = self.holds.uncounted.standing(seq, delivered);
         let attempt = Attempt::of(counted.max(delivered - (MAX_DELIVER - MAX_ATTEMPTS)), MAX_ATTEMPTS);
         // Taken up before anything is done for it, unless a human withdrew it first (`ants withdraw`).
-        let result = match crate::sync::boxed(|| self.take_up(envelope, stored)).await {
+        let result = match crate::sync::boxed(|| self.take_up(&incoming.envelope, stored)).await {
             Ok(Taken::Withdrawn(by)) => self.withdrawn(Handling { incoming: &incoming, msg: &msg, seq }, &by).await,
             Ok(Taken::Finished) => self.done(&msg, seq).await,
             Ok(Taken::Up) => crate::sync::boxed(|| self.take(&mut incoming, &msg, seq, attempt)).await,
@@ -262,7 +270,7 @@ impl Inbox<'_> {
         }
     }
 
-    /// Whether `incoming` is ants' own wake of an attempt at a task whose turn passed, now acked unprompted: the
+    /// What `incoming` is as ants' own wake of an attempt at a task. One whose turn passed is acked unprompted: the
     /// attempt is no longer live, or moved past what the wake is for ([`crate::tasks::dispatch::wake_is_current`]).
     /// So goes the start wake of an attempt a stopped daemon held, redelivered once the daemon after it ended that
     /// attempt lost and started the next one on the same thread, whose own wake starts the ant's work: its turn would
@@ -270,23 +278,28 @@ impl Inbox<'_> {
     /// redelivered with its attempt still live, once the ant acted on it: a start wake or a reminder after the ant set
     /// a wait, a wait's wake after it set another. The wake is judged once the attempts held as the daemon started are
     /// settled ([`crate::tasks::attempts::lost`]), as until then an attempt the daemon before held is still live.
-    /// Failing to tell, it is prompted.
-    async fn stale_task_wake(&self, Handling { incoming, msg, seq }: Handling<'_>) -> bool {
+    /// Failing to tell, it is prompted. A current wake comes with the channel its thread started in, if it did, where
+    /// its answer is posted ([`Incoming::task_channel`]).
+    async fn task_wake(&self, Handling { incoming, msg, seq }: Handling<'_>) -> TaskWake {
         use crate::tasks::attempts::lost::SETTLE_LONGEST;
         let envelope = &incoming.envelope;
-        let Some(stores) = &self.tasks else { return false };
+        let Some(stores) = &self.tasks else { return TaskWake::Current(None) };
         let wake = envelope.wake_id().filter(|_| envelope.wake_provider() == Some(crate::provider::ANTS));
-        let Some((task, fence, what)) = wake.and_then(crate::tasks::dispatch::wake_attempt) else { return false };
+        let Some((task, fence, what)) = wake.and_then(crate::tasks::dispatch::wake_attempt) else {
+            return TaskWake::Current(None);
+        };
         let thread = &envelope.thread_id;
         if !self.takeover.wait(SETTLE_LONGEST).await {
             tracing::warn!(%thread, %task, "the attempts held as the daemon started are not settled; judging the wake");
         }
         match stores.task(&task).await {
-            Ok(Some(history)) if crate::tasks::dispatch::wake_is_current(&history, fence, what) => return false,
+            Ok(Some(history)) if crate::tasks::dispatch::wake_is_current(&history, fence, what) => {
+                return TaskWake::Current(history.task.thread_channel(thread).cloned());
+            }
             Ok(_) => {}
             Err(e) => {
                 tracing::warn!(%thread, %task, error = format!("{e:#}"), "reading the task of a wake; prompting it");
-                return false;
+                return TaskWake::Current(None);
             }
         }
         tracing::info!(%thread, %task, fence, wake, "the turn of the wake passed; not prompting it");
@@ -294,7 +307,7 @@ impl Inbox<'_> {
             Ok(()) => self.marks.attempts.finish(envelope).await,
             Err(e) => tracing::warn!(%thread, error = format!("{e:#}"), "acking the wake of an attempt that moved on"),
         }
-        true
+        TaskWake::Passed
     }
 
     /// Handle the message at stream sequence `seq`, taken up: answer it, or bury it when overdue, unless an earlier

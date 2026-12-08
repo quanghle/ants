@@ -1,7 +1,7 @@
-//! Tests of tasks as humans run them: a board as `ants board show` prints it, paused or not, with its triage, who `WHO` names, the tasks' lines and
-//! tables, a task's trail flag and its attempt's trail rule as shown and marked, the refusals said as what to do
-//! (here); and `ants task` and `ants board` driven end to end on a server that
-//! enforces permissions (`commands`).
+//! Tests of tasks as humans run them: a board as `ants board show` prints it, paused or not, with its triage, who `WHO`
+//! names, the tasks' lines and tables, a task's trail flag and its attempt's trail rule as shown and marked, the
+//! channels of a task's threads and of a board, the refusals said as what to do (here); and `ants task` and `ants
+//! board` driven end to end on a server that enforces permissions (`commands`).
 
 mod commands;
 
@@ -54,6 +54,7 @@ fn board() -> Board {
         created_at: ago(600),
         paused: None,
         reviews: Vec::new(),
+        channel: None,
     }
 }
 
@@ -316,4 +317,32 @@ fn a_task_shows_its_no_trail_flag_and_its_attempt_s_trail_rule_and_the_board_mar
     skipped.state = TaskState::Open;
     let text = BoardView::of(&board(), &TaskSet::new([skipped]), &directory(), now()).text(now());
     assert!(text.contains("Rename a module [trail skipped]"), "{text}");
+}
+
+#[test]
+fn a_task_shows_the_channel_of_each_thread_and_a_board_the_one_its_tasks_start_in() {
+    let mut task = started(task("a", "Port the button", 2, 30), "dev-a", 5);
+    let ops: ants_proto::ChannelId = "ops".parse().unwrap();
+    task.threads = vec![
+        ants_proto::TaskThread {
+            assignee: Assignee::Ant { ant: p("dev-b") },
+            thread: "t-0".parse().unwrap(),
+            channel: None,
+        },
+        ants_proto::TaskThread {
+            assignee: Assignee::Ant { ant: p("dev-a") },
+            thread: "t-1".parse().unwrap(),
+            channel: Some(ops.clone()),
+        },
+    ];
+    let set = TaskSet::new([task.clone()]);
+    let shown = show_lines(&set, &task, 4, now());
+    assert!(shown.iter().any(|l| l.starts_with("  attempt: 7 by dev-a on t-1 in #ops from mac")), "{shown:?}");
+    assert!(shown.contains(&"  thread: t-0 for dev-b (the ant's own)".to_owned()), "{shown:?}");
+    assert!(shown.contains(&"  thread: t-1 for dev-a in #ops".to_owned()), "{shown:?}");
+
+    let mut board = board();
+    board.channel = Some(ops);
+    let text = BoardView::of(&board, &set, &directory(), now()).text(now());
+    assert!(text.contains("  team squid (lead zelda); owner alice; tasks' threads start in #ops\n"), "{text}");
 }

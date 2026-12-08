@@ -275,7 +275,8 @@ fn without(entry: &mut ChannelEntry, ant: &UserId) -> Vec<String> {
 }
 
 /// Run the channel manager until it fails: connect with `creds`, the channel manager's, retrying until the hub
-/// answers, and apply the changes owners, and humans' assistants for them, ask for ([`ants_daemon::chanadm::serve`]). Meanwhile, publish the version of
+/// answers, and apply the changes owners, and humans' assistants for them, ask for, and add ants to the channels of
+/// their tasks' boards ([`ants_daemon::chanadm::serve`]). Meanwhile, publish the version of
 /// ants it runs ([`ants_proto::channel_manager_serving_key`]).
 pub async fn serve(url: &str, creds: Option<&std::path::Path>, domain: Option<&ants_proto::JsDomain>) -> Result<()> {
     let me = UserId::channel_manager();
@@ -289,8 +290,9 @@ pub async fn serve(url: &str, creds: Option<&std::path::Path>, domain: Option<&a
     let _watching = humans.watch(js.clone(), ants_daemon::people::humans::RETRY);
     let colony = ants_daemon::mcp::jetstream_colony(js.clone());
     let behalf = ants_daemon::people::behalf::Records::new(js.clone(), domain.cloned(), account);
+    let tasks = ants_daemon::tasks::Stores::open(&js, domain).await?;
     tokio::select! {
-        served = ants_daemon::chanadm::serve(client, js, colony, humans, behalf) => served,
+        served = ants_daemon::chanadm::serve(client, js, colony, humans, behalf, tasks) => served,
         () = publishing => unreachable!("it keeps publishing"),
     }
 }

@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::text::{shown_in_line, shown_in_lines};
 #[cfg(doc)]
 use crate::{BOARDS_BUCKET, TASK_QUEUE_BUCKET, TASKS_BUCKET};
-use crate::{Error, Machine, RunId, ThreadId, UserId};
+use crate::{ChannelId, Error, Machine, RunId, ThreadId, UserId};
 
 mod event;
 mod ready;
@@ -457,6 +457,11 @@ impl Link {
 pub struct TaskThread {
     pub assignee: Assignee,
     pub thread: ThreadId,
+    /// The channel the thread started in, the one its board named then ([`Board::channel`]): its top-level post there
+    /// is the ant's, and the answers to the ant's wakes on it are posted there. It keeps it whatever the board names
+    /// later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<ChannelId>,
 }
 
 /// How an attempt ended.
@@ -873,7 +878,17 @@ impl Task {
 
     /// The thread of the task for `assignee`, if it has one.
     pub fn thread_for(&self, assignee: &Assignee) -> Option<&ThreadId> {
-        self.threads.iter().rev().find(|t| t.assignee == *assignee).map(|t| &t.thread)
+        self.task_thread(assignee).map(|t| &t.thread)
+    }
+
+    /// The thread of the task for `assignee`, with the channel it started in, if it has one.
+    pub fn task_thread(&self, assignee: &Assignee) -> Option<&TaskThread> {
+        self.threads.iter().rev().find(|t| t.assignee == *assignee)
+    }
+
+    /// The channel `thread`, one of the task's threads, started in, if any ([`TaskThread::channel`]).
+    pub fn thread_channel(&self, thread: &ThreadId) -> Option<&ChannelId> {
+        self.threads.iter().rev().find(|t| t.thread == *thread)?.channel.as_ref()
     }
 
     /// The tasks it is blocked by.
@@ -963,6 +978,10 @@ pub struct Board {
     /// task of each rule, in this order, at most [`MAX_REVIEW_RULES`], each aspect once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviews: Vec<ReviewRule>,
+    /// The channel where the threads of its tasks start, if any: a thread started while the board names one that
+    /// exists starts there and keeps it ([`TaskThread::channel`]), whatever the board names later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<ChannelId>,
 }
 
 /// Who paused a board, and since when.

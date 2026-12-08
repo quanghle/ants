@@ -67,7 +67,11 @@ fn a_task_as_folded_from_its_log() {
         state: TaskState::Waiting,
         defer_until: Some(at(30)),
         reason: Some("waits for review".to_owned()),
-        threads: vec![TaskThread { assignee: Assignee::Ant { ant: user("dev-a") }, thread: thread() }],
+        threads: vec![TaskThread {
+            assignee: Assignee::Ant { ant: user("dev-a") },
+            thread: thread(),
+            channel: Some(channel()),
+        }],
         links: vec![
             Link::Branch { name: "nav/tab-bar".to_owned() },
             Link::PullRequest { url: "https://dev.quangle.net/udp/solid-squid/pulls/7".to_owned(), number: Some(7) },
@@ -120,6 +124,7 @@ fn a_task_as_folded_from_its_log() {
             ReviewRule { aspect: "code".to_owned(), by: Assignee::Team { team: user("backend") } },
             ReviewRule { aspect: "design".to_owned(), by: Assignee::Human { human: user("alice") } },
         ],
+        channel: Some(channel()),
     };
     snap("task_board", &board);
     let review = ReviewOf {
@@ -163,6 +168,7 @@ fn task_events_and_every_change() {
             thread: thread(),
             machine: machine(),
             trails: AttemptTrails::Exempt { by: TrailExemption::Ant },
+            channel: Some(channel()),
         },
         TaskChange::AttemptTrailRun { run: run() },
         TaskChange::AttemptLost,

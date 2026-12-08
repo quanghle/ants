@@ -14,7 +14,7 @@ use super::{
 };
 #[cfg(doc)]
 use crate::TASKS_BUCKET;
-use crate::{Machine, RunId, ThreadId, UserId};
+use crate::{ChannelId, Machine, RunId, ThreadId, UserId};
 
 /// How a task is closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -217,12 +217,15 @@ pub enum TaskChange {
     /// The daemon serving `ant` started an attempt on `thread`: the task is active, assigned to the ant when it was
     /// in a pool, and `thread` is its thread for the ant. The attempt's fence is the stream sequence of this event's
     /// record ([`TaskRecord::settle`]). `trails` is whether the attempt uses a trail, as the daemon decided from the
-    /// task and its switches.
+    /// task and its switches. `channel` is the channel a new thread starts in, the board's ([`TaskThread::channel`]),
+    /// the keeper refusing any other; a thread the task had already keeps its own.
     AttemptStarted {
         ant: UserId,
         thread: ThreadId,
         machine: Machine,
         trails: AttemptTrails,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<ChannelId>,
     },
     /// The live attempt's daemon or session went: the attempt ends lost, the task is open again with its assignee
     /// kept, and counts a miss.
@@ -733,8 +736,8 @@ impl Task {
         let invalid = |why: String| TaskRefusal::Invalid { why };
         let at = event.at;
         match &event.change {
-            TaskChange::AttemptStarted { ant, thread, machine, trails } => {
-                self.start(ant, thread, machine, *trails, at)?;
+            TaskChange::AttemptStarted { ant, thread, machine, trails, channel } => {
+                self.start(ant, (thread, channel.as_ref()), machine, *trails, at)?;
             }
             TaskChange::AttemptLost => {
                 self.end_attempt(AttemptEnd::Lost, at);
@@ -888,11 +891,12 @@ impl Task {
     }
 
     /// Start an attempt of `ant` on `thread`, from `machine`'s daemon, under the trail rule `trails`, of an open task or
-    /// a deferred one whose time came: one assigned to the ant, or in a pool (none or a team), which the ant takes.
+    /// a deferred one whose time came: one assigned to the ant, or in a pool (none or a team), which the ant takes. A
+    /// thread new to the task starts in `channel`; one it had keeps its own.
     fn start(
         &mut self,
         ant: &UserId,
-        thread: &ThreadId,
+        (thread, channel): (&ThreadId, Option<&ChannelId>),
         machine: &Machine,
         trails: AttemptTrails,
         at: DateTime<Utc>,
@@ -916,7 +920,7 @@ impl Task {
         let assignee = Assignee::Ant { ant: ant.clone() };
         if self.thread_for(&assignee) != Some(thread) {
             self.threads.retain(|t| t.assignee != assignee);
-            self.threads.push(TaskThread { assignee, thread: thread.clone() });
+            self.threads.push(TaskThread { assignee, thread: thread.clone(), channel: channel.cloned() });
             if self.threads.len() > MAX_TASK_THREADS {
                 self.threads.remove(0);
             }

@@ -307,6 +307,29 @@ fn a_thread_s_origin_comes_from_its_posts_not_from_what_a_later_post_carries() {
 }
 
 #[test]
+fn a_task_s_thread_is_known_by_an_ant_s_top_level_post_only() {
+    let (c, alice) = ("ops".parse::<ChannelId>().unwrap(), p("alice"));
+    let mut humans = crate::humans();
+    humans.add(alice.as_str(), HumanEntry::new(alice.clone())).unwrap();
+    let task: crate::TaskId = "sq-a".parse().unwrap();
+    let root = ChannelPost::task_root(c.clone(), p("dev-a"), task.clone(), "Working on sq-a, cc @dev-b");
+    assert!(root.starts_thread() && root.mentions.is_empty(), "it wakes no one");
+    let origin = ThreadOrigin::of_root(&root, &humans);
+    assert_eq!((origin.creator, origin.task), (Some(p("dev-a")), Some(task.clone())));
+    let reply = root.reply(alice.clone(), "how is it going?", &[], &humans).unwrap();
+    assert_eq!(reply.task, None, "never copied");
+
+    let by_human = ChannelPost::task_root(c.clone(), alice, task.clone(), "sq-a");
+    assert_eq!(ThreadOrigin::of_root(&by_human, &humans).task, None, "a human's post starts no task's thread");
+    let by_hook = ChannelPost { webhook: true, ..ChannelPost::task_root(c.clone(), p("ci"), task.clone(), "sq-a") };
+    assert_eq!(ThreadOrigin::of_root(&by_hook, &humans).task, None);
+    let mut later = ThreadOrigin::default();
+    later
+        .push(&ChannelPost { task: Some(task), ..ChannelPost::on_thread(c, root.thread_id, p("dev-a"), "x") }, &humans);
+    assert_eq!(later.task, None, "a later post only claims it");
+}
+
+#[test]
 fn threads_keep_the_ant_that_created_them_and_only_its_own_post_makes_it_so() {
     let (c, alice) = ("ops".parse::<ChannelId>().unwrap(), p("alice"));
     let mut humans = crate::humans();

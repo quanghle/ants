@@ -77,5 +77,6 @@ fn board() -> Board {
         created_at: at(0),
         paused: None,
         reviews: Vec::new(),
+        channel: None,
     }
 }

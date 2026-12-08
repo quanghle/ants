@@ -1,6 +1,7 @@
 //! Tests of the doctor's task checks: whether the keeper in `ants signer` answers each ant's task changes, whether the
 //! bus keeps the task log it writes, credentials lacking the board's rights told apart and named for renewal, and what
-//! the boards hold that nothing moves: a team with no lead, tasks of ants no daemon serves, stalled and overdue tasks;
+//! the boards hold that nothing moves: a team with no lead, a channel named that does not exist, tasks of ants no
+//! daemon serves, stalled and overdue tasks;
 //! and the trail rule switched off by the colony or an ant here, or skipped by an ant in most of its recent attempts.
 
 use ants_client::tasks::StoredTask;
@@ -43,6 +44,7 @@ fn board(prefix: &str, team: &str) -> Board {
         created_at: now() - TimeDelta::days(1),
         paused: None,
         reviews: Vec::new(),
+        channel: None,
     }
 }
 
@@ -77,20 +79,30 @@ fn sound_boards_are_ok_and_no_boards_too() {
     let colony = [entry("dev-a", 60, 5, now())];
     let tasks = [task("sq-a", "dev-a", TaskState::Open)];
     let entries = [due("sq-a", "dev-a", 1)];
-    let boards = [board("sq", "squid")];
-    let look = Look { boards: &boards, tasks: &tasks, directory: &directory, entries: &entries, colony: Some(&colony) };
+    let mut sq = board("sq", "squid");
+    sq.channel = Some("ops".parse().unwrap());
+    let boards = [sq];
+    let channels = ["ops".parse().unwrap()];
+    let look = Look {
+        boards: &boards,
+        tasks: &tasks,
+        directory: &directory,
+        entries: &entries,
+        colony: Some(&colony),
+        channels: Some(&channels),
+    };
     let checks = findings(&look, &Clocks::default(), now());
     assert_eq!(checks.len(), 1, "{checks:?}");
     assert_eq!(checks[0].status, Status::Ok, "{}", checks[0]);
     assert!(checks[0].detail.starts_with("1 board, 1 open task:"), "{}", checks[0]);
 
-    let look = Look { boards: &[], tasks: &[], directory: &directory, entries: &[], colony: None };
+    let look = Look { boards: &[], tasks: &[], directory: &directory, entries: &[], colony: None, channels: None };
     let checks = findings(&look, &Clocks::default(), now());
     assert_eq!((checks[0].status, checks[0].detail.as_str()), (Status::Ok, "no boards"));
 }
 
 #[test]
-fn a_team_without_a_lead_unserved_assignees_stalled_and_overdue_tasks_warn() {
+fn a_team_without_a_lead_a_missing_channel_unserved_assignees_stalled_and_overdue_tasks_warn() {
     let directory = directory();
     let colony = [entry("dev-a", 60, 5, now())];
     let tasks = [
@@ -101,14 +113,25 @@ fn a_team_without_a_lead_unserved_assignees_stalled_and_overdue_tasks_warn() {
     ];
     // sq-a ready for 3 hours, past the 2 hours of an assigned task; sq-b's entry is fresh.
     let entries = [due("sq-a", "dev-a", 3), due("sq-b", "dev-b", 1)];
-    let boards = [board("sq", "squid"), board("ot", "orphans")];
-    let look = Look { boards: &boards, tasks: &tasks, directory: &directory, entries: &entries, colony: Some(&colony) };
+    let mut sq = board("sq", "squid");
+    sq.channel = Some("gone".parse().unwrap());
+    let boards = [sq, board("ot", "orphans")];
+    let channels = ["ops".parse().unwrap()];
+    let look = Look {
+        boards: &boards,
+        tasks: &tasks,
+        directory: &directory,
+        entries: &entries,
+        colony: Some(&colony),
+        channels: Some(&channels),
+    };
     let checks = findings(&look, &Clocks::default(), now());
     let sq = named(&checks, "board sq");
     let details: Vec<&str> = sq.iter().map(|c| c.detail.as_str()).collect();
     assert_eq!(
         details,
         [
+            "the board names #gone, which does not exist: the threads of its tasks start as their ants' own",
             "1 open task (sq-b) assigned to dev-b, which no daemon serves, waiting",
             "1 stalled task (sq-c): nothing starts a stalled task again by itself",
             "1 task (sq-a) past the clock, not stalled: no daemon of a lead of team squid or above runs the clocks",
@@ -120,9 +143,10 @@ fn a_team_without_a_lead_unserved_assignees_stalled_and_overdue_tasks_warn() {
     assert!(ot[0].detail.starts_with("team orphans has no lead"), "{}", ot[0]);
     assert_eq!(ot[0].fix, ["ants team set orphans --lead ANT"]);
 
-    // Without the colony read, no ant is said unserved.
-    let look = Look { colony: None, ..look };
-    assert!(!findings(&look, &Clocks::default(), now()).iter().any(|c| c.detail.contains("no daemon serves")));
+    // Without the colony read, no ant is said unserved; without the channels read, no channel missing.
+    let look = Look { colony: None, channels: None, ..look };
+    let checks = findings(&look, &Clocks::default(), now());
+    assert!(!checks.iter().any(|c| c.detail.contains("no daemon serves") || c.detail.contains("#gone")), "{checks:?}");
 }
 
 #[tokio::test]
