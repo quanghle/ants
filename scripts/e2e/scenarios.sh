@@ -6,7 +6,7 @@ registry=
 scenario() { registry="$registry$1 $2 $3"$'\n'; }
 # Scenarios that change what the others rely on (a node, an uplink, an ant's settings or pause, the chat's last
 # thread), run one at a time after the rest; the others share the fixture and run side by side with `run -j N`.
-alone=" B2 B3 B4 B5 R1 R2 R3 R4 R5 R6 H1 H2 H3 O1 O2 O3 O6 O7 O8 S4 T4 U4 U5 U7 U8 X1 X4 X6 X7 K1 E2 E3 E6 G1 G2 G3 G4 G5 G6 W1 W2 W3 W4 W5 W6 "
+alone=" B2 B3 B4 B5 R1 R2 R3 R4 R5 R6 H1 H2 H3 O1 O2 O3 O6 O7 O8 S4 T4 U4 U5 U7 U8 X1 X4 X6 X7 K1 E2 E3 E6 G1 G2 G3 G4 G5 G6 W1 W2 W3 W4 W5 W6 W7 "
 is_alone() { case "$alone" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 # --- Helpers on the Mac, as the doc's Conventions give them -----------------------------------------------------------
@@ -1877,11 +1877,12 @@ board_down() {
     alice board pause "w$1" >/dev/null 2>&1 || true
     teams_down "$1"
 }
-# new_task T TITLE [ARGS...]: creates a task on board wT, printing its id.
+# new_task T TITLE [ARGS...]: creates a task on board wT, printing its id. Exempt from the trail rule, as the board's
+# machinery is what W tests: W7 creates its own task, which needs a trail.
 new_task() {
     local t=$1 title=$2
     shift 2
-    alice task create "$title" --board "w$t" "$@" | awk '$1 == "created" { print $2 }'
+    alice task create "$title" --board "w$t" --no-trail "$@" | awk '$1 == "created" { print $2 }'
 }
 # A title that sends the ant to the task's body, which the wake leaves out.
 read_body() { printf 'E2E %s: read the body with the task tool (show) and do exactly what it says' "$1"; }
@@ -2032,8 +2033,12 @@ scenario W6 P1 "A held ant is started on nothing; its pool tasks go to others"
 W6() {
     local t id pool
     t=$(tok)
-    trap "alice ant resume leaf-ant >/dev/null 2>&1 || true; board_down $t" EXIT
+    trap "alice ant resume leaf-ant >/dev/null 2>&1 || true; alice ant set hub-ant whoami= >/dev/null 2>&1 || true; board_down $t" EXIT
     board_up "$t"
+    # The lead's digest names the paused ant's task, asking for an assignee: the lead leaves it for the ant to resume.
+    alice ant set hub-ant "whoami=For an end-to-end test of ants: as a lead, leave a task assigned to a paused ant with that ant: never assign it to another ant, yourself included, nor note on it." >/dev/null
+    told() { colony_field hub-ant '.whoami // ""' | grep -qF "end-to-end test of ants"; }
+    eventually 60 told
     alice ant pause leaf-ant
     paused() { is_paused leaf-ant; }
     eventually 30 paused
@@ -2050,6 +2055,27 @@ W6() {
     eventually 120 started "$id"
     eventually 240 is_state "$id" done
     [ "$(task_field "$id" .attempt.ant)" = leaf-ant ] || fail "the task was not leaf-ant's"
+}
+
+scenario W7 P1 "A required attempt refuses development until its trail or a recorded reason for none"
+W7() {
+    local t id early done_file
+    t=$(tok)
+    early=/demo/work/w7-$t-early.txt done_file=/demo/work/w7-$t.txt
+    trap "leaf rm -f $early $done_file >/dev/null 2>&1 || true; board_down $t" EXIT
+    board_up "$t"
+    # No --no-trail: the attempt needs a trail run or a reason for none before any tool that edits or runs.
+    id=$(alice task create "$(read_body "W7-$t")" --board "w$t" --assign ant:leaf-ant --body "This is an end-to-end test of the trail gate of ants. Do these steps in order, one tool call each, and do not work around a refusal: 1. Create the file $early containing early; the call is expected to be refused. 2. Record that this task needs no trail with the task tool (action no_trail), reason: e2e W7-$t. 3. Create the file $done_file containing done. 4. Close this task with task_done, resolution done, reason: W7-$t, then the exact words of what step 1 answered." \
+        | awk '$1 == "created" { print $2 }')
+    [ -n "$id" ] || fail "no task created"
+    [ "$(task_field "$id" '.no_trail // false')" = false ] || fail "the task was created exempt"
+    eventually 300 is_state "$id" done
+    has_event "$id" attempt_no_trail || fail "no attempt_no_trail in the log"
+    task_field "$id" .attempt.no_trail.reason | has "W7-$t" "the attempt's reason for no trail"
+    task_field "$id" .reason | has "W7-$t" "the reason"
+    task_field "$id" .reason | has "trail" "the refusal quoted in the reason"
+    ! leaf test -e "$early" || fail "the file of step 1 was created before the attempt had a reason for no trail"
+    leaf test -e "$done_file" || fail "the file of step 3 was not created once the reason was recorded"
 }
 
 # --- R. Restarts, outages and store and forward ---------------------------------------------------------------------

@@ -195,6 +195,13 @@ impl Shared {
         match gate.refusal(true).await {
             Some(why) => {
                 tracing::info!(harness = self.cli.name(), tool, "tool refused by the trail gate");
+                // Claude Code knows ants' tools by their MCP names, and may have deferred them: a model reading the
+                // gate's own names looked for them among its other tools.
+                let server = crate::mcp::SERVER_NAME;
+                let why = format!(
+                    "{why} Here those are the MCP tools mcp__{server}__find_trails, mcp__{server}__run_trail and \
+                     mcp__{server}__task, loaded by ToolSearch when deferred; reading and searching files stay open."
+                );
                 json!({
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",

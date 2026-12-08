@@ -222,7 +222,8 @@ pub(crate) struct CreateArgs {
     /// Create it deferred until then: a duration from now (`2h`, `3d`) or an RFC 3339 time.
     #[arg(long, value_name = "UNTIL", value_parser = parse_time)]
     defer_until: Option<DateTime<Utc>>,
-    /// Exempt its attempts from the trail rule: `task_done` done needs neither a trail run nor a reason for none.
+    /// Exempt its attempts from the trail rule: neither development nor `task_done` done waits for a trail run or a
+    /// reason for none.
     #[arg(long)]
     no_trail: bool,
 }

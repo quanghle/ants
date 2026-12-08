@@ -667,8 +667,9 @@ version.
 - **Trail gate:** a session serving a task attempt that needs a trail registers a `PreToolUse` hook in its
   `initialize` request; Claude Code calls it back (`hook_callback`) before each tool call, and the translator denies
   every call but `Read`, `Glob`, `Grep`, `ToolSearch`, `TodoWrite` and the ants tools (`mcp__ants__*`) with the gate's
-  reason until the attempt has its trail, under any `mode` ([Trail-gated attempts](#trail-gated-attempts)). Other
-  sessions register no hook.
+  reason, naming the tools to call by their MCP names (`mcp__ants__find_trails`, `mcp__ants__run_trail`,
+  `mcp__ants__task`), until the attempt has its trail, under any `mode`
+  ([Trail-gated attempts](#trail-gated-attempts)). Other sessions register no hook.
 - **MCP:** the ants MCP server is given over streamable HTTP on stdin (Claude Code's `mcp_set_servers`), never on the
   command line. `--strict-mcp-config` keeps other MCP servers out: those of `~/.claude.json`, the project's `.mcp.json`,
   plugins and claude.ai connectors. Add servers with `--mcp-config` in `args`, and allow their tools there

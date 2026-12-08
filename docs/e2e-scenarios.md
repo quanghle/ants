@@ -161,7 +161,10 @@ scripts/e2e.sh reset          # remove the volumes too: the next up starts afres
 `build`, `up`, `run`, `down` and `reset` take a lock in the state directory, so a second one waits for the first to
 end rather than changing the fixture under it. `ANTS_E2E_IMAGE` names the image `build` tags and `up` creates missing
 nodes from (default `ants-e2e:local`), to try a changed fixture without retagging the image the running nodes came
-from.
+from. `ANTS_E2E_DNS` gives `build` and the nodes `up` creates a nameserver of their own (`ANTS_E2E_DNS=1.1.1.1`), for a
+Mac resolving through a local proxy (`scutil --dns` naming `127.0.2.2`, say) that the container network's resolver
+cannot reach: the build then fails fetching the toolchain, and the nodes reach no Claude. The builder takes it too:
+`container builder stop; container builder start --dns 1.1.1.1`. The nodes reach each other by address, not by name.
 
 Everything is safe to repeat. `up` creates what is missing and starts what is stopped; the hub issues the account keys
 and credentials once and keeps them on its volume, and `up` copies them to the other nodes; config files are written
@@ -180,7 +183,7 @@ about 35 minutes, not one per scenario.
 
 `run -j N` (or `ANTS_E2E_JOBS`) runs the preflight first, then the scenarios that only read the fixture N at a time,
 each on threads of its own, then one by one those that change what the others rely on: B2–B5, R1–R6, H1–H3, O1–O3, O6–O8,
-S4, T4, U4, U5, U7, U8, X1, X4, X6, X7, K1, E2, E3, E6, G1–G6 and W1–W6 (a node, an uplink, an ant's settings, pause or team, a board, the client's leaf credentials, all
+S4, T4, U4, U5, U7, U8, X1, X4, X6, X7, K1, E2, E3, E6, G1–G6 and W1–W7 (a node, an uplink, an ant's settings, pause or team, a board, the client's leaf credentials, all
 of an ant's harnesses). The fixture's
 ants take 3 harnesses each (`gate-ant` 2), so a few scenarios can prompt one ant at once. Running several at once
 spends the token's rate limit faster.
@@ -1208,7 +1211,10 @@ The daemons start the tasks of a board by themselves, watch what each waits on a
 ([tasks.md](tasks.md)). Each scenario builds the teams of [G](#g-teams) and a board `w$t` of team `eng-$t`, owned by
 alice, and at its end, also when it fails, closes the board's open tasks, pauses the board (no command deletes one)
 and deletes the teams; so the group runs alone under `-j`. `hub-ant` and `leaf-ant` both name the capability `e2e`;
-`gate-ant` names none and pulls nothing. A task's title sends the ant to its body, which the wake leaves out:
+`gate-ant` names none and pulls nothing. A task's title sends the ant to its body, which the wake leaves out. W1 to W6
+test the board's machinery, not trails: the fixture's Claude Code ants enforce the trail gate
+([config.md](config.md#trail-gated-attempts)), so their tasks are created `--no-trail`, which the commands below
+leave out; W7 tests the gate itself:
 
 ```sh
 t=$(tok)
@@ -1294,18 +1300,39 @@ keeper takes the first `attempt_started` and refuses the other, and the winner (
 ### W6 · A held ant is started on nothing; its pool tasks go to others (P1, 2 prompts)
 
 ```sh
+alice ant set hub-ant "whoami=For an end-to-end test of ants: as a lead, leave a task assigned to a paused ant with that ant: …"
 alice ant pause leaf-ant
 alice task create "E2E W6-$t: read the body …" --board w$t --assign ant:leaf-ant --body "… reason W6-$t."
 alice task create "E2E W6P-$t: read the body …" --board w$t --area e2e --body "… reason W6P-$t."
 alice task show ID; alice ant resume leaf-ant
-# undo: alice ant resume leaf-ant
+# undo: alice ant resume leaf-ant; alice ant set hub-ant whoami=
 ```
+
+The lead's digest names a task whose assignee is held and asks for another assignee; the `whoami` keeps `hub-ant`, the
+lead of `eng-$t`, from giving it one, so that the task waits for `leaf-ant`.
 
 **Expect** while `leaf-ant` is paused the pool task is pulled by `hub-ant` and closes `done`, and the task assigned to
 `leaf-ant` stays `open` with no `attempt_started`. Resumed, `leaf-ant` starts it within two minutes and closes it
 `done`. The other holds (signed out, a provider limit, the start breaker, `dispatch = false`, a paused board) are
 covered by the daemon's tests: signed out and limits as H1 and H2 produce them, the rest need a machine's
 `config.toml`.
+
+
+### W7 · A required attempt refuses development until its trail or a recorded reason for none (P1, 1 prompt)
+
+Created without `--no-trail`, in the colony's default `trails = required`:
+
+```sh
+id=$(alice task create "E2E W7-$t: read the body …" --board w$t --assign ant:leaf-ant \
+  --body "… 1. Create the file /demo/work/w7-$t-early.txt containing early; the call is expected to be refused. 2. Record that this task needs no trail with the task tool (action no_trail), reason: e2e W7-$t. 3. Create the file /demo/work/w7-$t.txt containing done. 4. Close this task with task_done, … reason: W7-$t, then the exact words of what step 1 answered." | awk '$1 == "created" { print $2 }')
+alice task show $id; alice task history $id
+leaf ls /demo/work
+```
+
+**Expect** the file of step 1 refused by Claude Code's `PreToolUse` hook, which the daemon answers from the attempt's
+gate even under `bypassPermissions`, so `w7-$t-early.txt` never exists; the log holds `attempt_no_trail` with
+`e2e W7-$t`, `task show` gives the attempt's `no trail: e2e W7-$t`, `w7-$t.txt` exists, and the task closes `done`
+with a reason quoting the refusal, which names the trail.
 
 ## R. Restarts, outages and store and forward
 
@@ -1804,7 +1831,7 @@ alice thread search --to ghost-$t --since 2h
 | Escalations to the owner and up `escalate_to` chains, chain approvals, turn budgets, `handoff` | E1–E6 |
 | Admin orders (pause, set, restart, memories, MCP, add, retire, move), admin role | O1–O8, U7 |
 | Teams: messages to a team, leads set, cleared and taken from above, a retired lead, names kept apart, channel mentions, escalations up the leads | G1–G6 |
-| Tasks on boards: starts with no message, the turn-end rule and stalls, waits on background commands, lost attempts resumed, pool pulls, held ants | W1–W6 |
+| Tasks on boards: starts with no message, the turn-end rule and stalls, waits on background commands, lost attempts resumed, pool pulls, held ants, the trail gate | W1–W7 |
 | Daemon restart, crash redelivery, at-least-once without duplicates | R1, R2, R6 |
 | Leaf uplink outages, store and forward (worker and client outboxes), hub restart | R3, R4, R5, U8 |
 | Signed-out hold, prompt limits, dead letters, redaction | H1, H2, H3, H4 |

@@ -87,6 +87,7 @@ async fn pre_tool_use_callbacks_hold_tools_under_bypass_permissions_until_the_at
             );
             let why = output["permissionDecisionReason"].as_str().unwrap();
             assert!(why.contains("requires a trail before development") && why.contains("run_trail"), "{why}");
+            assert!(why.contains("mcp__ants__find_trails") && why.contains("mcp__ants__task,"), "{why}");
         }
     }
 }

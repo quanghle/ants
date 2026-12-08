@@ -31,6 +31,8 @@ Environment:
                           claude-agent-acp npm version for build (default: 0.115.0)
   ANTS_E2E_JOBS           Default of run's -j (default: 1)
   ANTS_E2E_IMAGE          Image that build tags and up creates missing nodes from (default: ants-e2e:local)
+  ANTS_E2E_DNS            Nameserver for build and for the nodes up creates, in place of the container network's
+                          (for a host resolving through a local proxy containers cannot reach)
 
 build, up, run, down and reset take a lock on the state directory: a second one waits for the first to end.
 EOF
@@ -63,6 +65,8 @@ name=ants-e2e
 image=${ANTS_E2E_IMAGE:-$name:local}
 label=net.quangle.ants.e2e
 claude_env=${ANTS_E2E_CLAUDE_ENV:-$HOME/.config/ants-e2e/claude.env}
+dns_args=()
+[ -z "${ANTS_E2E_DNS:-}" ] || dns_args=(--dns "$ANTS_E2E_DNS")
 state=${ANTS_E2E_STATE:-$HOME/.local/share/ants/e2e}
 mkdir -p "$state"
 # Two of these at once would undo each other's fixture: the second waits, re-run under the lock.
@@ -163,7 +167,7 @@ build() (
     cp -R "$root/.cargo" "$root/crates" "$context/"
     mkdir -p "$context/contrib"
     cp -R "$root/contrib/e2e" "$root/contrib/launchd" "$root/contrib/systemd" "$context/contrib/"
-    container build --cpus 4 --memory 8g --tag "$image" --file "$context/contrib/e2e/Containerfile" \
+    container build --cpus 4 --memory 8g ${dns_args[@]+"${dns_args[@]}"} --tag "$image" --file "$context/contrib/e2e/Containerfile" \
         --build-arg "RUST_VERSION=$rust_version" --build-arg "NATS_VERSION=$nats_version" \
         --build-arg "CLAUDE_VERSION=${ANTS_E2E_CLAUDE_VERSION:-2.1.337}" \
         --build-arg "CLAUDE_ACP_VERSION=${ANTS_E2E_CLAUDE_ACP_VERSION:-0.115.0}" "$context"
@@ -185,7 +189,7 @@ start_node() {
         container volume create --label "$label=1" -s 8g "$name-$node" >/dev/null
     fi
     container run --detach --name "$name-$node" --network "$name" --label "$label=1" \
-        --cpus 2 --memory "$memory" \
+        --cpus 2 --memory "$memory" ${dns_args[@]+"${dns_args[@]}"} \
         --mount "type=volume,source=$name-$node,target=/demo" ${env_args[@]+"${env_args[@]}"} \
         "$image" "$node" >/dev/null
 }
@@ -205,7 +209,7 @@ scratch_node() {
     remove_scratch "$node"
     check_claude_env
     container run --detach --name "$name-$node" --network "$name" --label "$label=1" --label "$label.scratch=1" \
-        --cpus 2 --memory 3g --env-file "$claude_env" --env IS_SANDBOX=1 --env ANTHROPIC_MODEL=claude-haiku-4-5 \
+        --cpus 2 --memory 3g ${dns_args[@]+"${dns_args[@]}"} --env-file "$claude_env" --env IS_SANDBOX=1 --env ANTHROPIC_MODEL=claude-haiku-4-5 \
         "$image" scratch >/dev/null
 }
 

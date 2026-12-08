@@ -585,13 +585,13 @@ pub struct Attempt {
     /// How it ended; None while it is live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Ending>,
-    /// Whether it uses a trail before `task_done` done, set at its start.
+    /// Whether it needs a trail before development and `task_done` done, set at its start.
     pub trails: AttemptTrails,
     /// The trail runs started with `run_trail` from its thread while it was live, the first [`MAX_TRAIL_RUNS`]
     /// ([`TaskChange::AttemptTrailRun`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trail_runs: Vec<RunId>,
-    /// Why it used no trail, as its `task_done` said.
+    /// Why it uses no trail, as `task(action: "no_trail")` recorded it on its thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_trail: Option<NoTrail>,
 }
