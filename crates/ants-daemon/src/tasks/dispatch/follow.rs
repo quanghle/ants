@@ -1,6 +1,8 @@
 //! The dispatcher's loop for one ant: it follows the queue's keys of the ant and of the teams it is under by an ordered
 //! consumer delivering only changes, as a signal, and on each reads what they hold again ([`Stores::due`]), so it keeps
-//! nothing the queue cannot give again; it decides ([`super::next`]), asks the keeper, and wakes. Nothing is decided
+//! nothing the queue cannot give again; it decides ([`super::next`]), asks the keeper, and wakes. The teams it is under
+//! are read again at least every [`RETRY`], as nothing tells of their change, so the pool of a team the ant joined is
+//! followed within one. Nothing is decided
 //! here locally of who starts a task: every start is the keeper's `attempt_started`, the first of two daemons winning.
 //! A start the keeper refuses because the task's board is paused leaves that board's tasks unstarted, its live attempts
 //! going on, until the board reads unpaused, read again every [`RETRY`] and at each change of the queue.
@@ -117,8 +119,8 @@ impl Dispatcher<'_> {
         }
     }
 
-    /// Follow the queue's keys of the ant and of the teams it is under, until those teams change (Ok) or the watch
-    /// fails.
+    /// Follow the queue's keys of the ant and of the teams it is under, until those teams change (Ok), as read again
+    /// at least every [`Dispatcher::retry`], or the watch fails.
     async fn follow(
         &self,
         held: &impl Fn() -> Option<Held>,
@@ -142,23 +144,28 @@ impl Dispatcher<'_> {
                     true
                 }
             };
-            if self.teams(stores).await != teams {
-                return Ok(());
-            }
-            let paused = async {
-                if pause.changed().await.is_err() {
-                    std::future::pending::<()>().await;
+            // Nothing tells of a change of the teams: they are read again at least every retry, so that a team the
+            // ant joined has its pool followed within one.
+            loop {
+                if self.teams(stores).await != teams {
+                    return Ok(());
                 }
-            };
-            tokio::select! {
-                change = changes.next() => {
-                    end_of(change)?;
-                    while let Some(change) = changes.next().now_or_never() {
-                        end_of(change)?;
+                let paused = async {
+                    if pause.changed().await.is_err() {
+                        std::future::pending::<()>().await;
                     }
+                };
+                tokio::select! {
+                    change = changes.next() => {
+                        end_of(change)?;
+                        while let Some(change) = changes.next().now_or_never() {
+                            end_of(change)?;
+                        }
+                    }
+                    () = paused => {}
+                    () = tokio::time::sleep(self.retry) => if !later { continue },
                 }
-                () = paused => {}
-                () = tokio::time::sleep(self.retry), if later => {}
+                break;
             }
         }
     }

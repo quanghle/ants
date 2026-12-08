@@ -1,6 +1,7 @@
 //! Tests of the dispatcher's loop over a server: a task assigned to an idle ant starts its attempt, the keeper's, and
 //! wakes the ant from ants on the attempt's thread, with no message sent by anyone; of two daemons pulling one pool task
-//! one attempt starts and one ant is woken; an ant with nothing due, or paused, is sent nothing; a fired wait wakes the
+//! one attempt starts and one ant is woken, and an ant joining a team pulls from its pool within a retry, nothing else
+//! changing on the queue; an ant with nothing due, or paused, is sent nothing; a fired wait wakes the
 //! ant again on its attempt's thread, once, and one the person waited on answered wakes it not at all; and a start
 //! refused on a paused board leaves the board's tasks unstarted until it reads unpaused, within a retry, its queue entry
 //! unchanged; an attempt started while the colony's settings or the ant's own key say trails optional is exempt,
@@ -519,4 +520,24 @@ async fn a_board_naming_a_missing_channel_starts_an_ordinary_thread_and_says_why
     assert_eq!(history.task.thread_channel(&wake.thread_id), None);
     let noted = history.events.iter().any(|(_, e)| matches!(&e.change, TaskChange::Noted { note } if *note == why));
     assert!(noted, "the task's log says why: {:?}", history.events);
+}
+
+#[tokio::test]
+async fn an_ant_joining_a_team_pulls_from_its_pool_within_a_retry() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let dev_c = Daemon::of(&server, "dev-c", &["rust"]).await;
+
+    dev_c
+        .running(&running(), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let teams = crate::teams::open(&js, None).await.unwrap();
+            let (mut directory, last) = crate::teams::read_checked(&teams).await.unwrap();
+            directory.add(&p("backend"), &p("dev-c")).unwrap();
+            assert!(crate::teams::write(&teams, &directory, last).await.unwrap());
+            make(&keeper, create(&human(), "Pool work", |d| d.area = Some("rust".to_owned()))).await;
+            dev_c.until_sent(1).await;
+        })
+        .await;
 }
