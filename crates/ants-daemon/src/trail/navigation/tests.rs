@@ -1,17 +1,19 @@
 //! What waking a run's navigator says: the compact journey summary stays within its bound however long the route, and
-//! the wake tells the place, its outcomes and freehand instructions, and how to answer with navigate.
+//! the wake tells the place, its outcomes and freehand instructions, or a run's goal, whether to explore and the
+//! explore budget left, and how to answer with navigate.
 
 use std::collections::BTreeMap;
 
 use ants_proto::{
-    ChangeKind, HeldChange, LegVia, MAX_JOURNEY_SUMMARY, MoveKind, Mover, Navigation, NavigationKind, PlaceSpec,
-    RouteChange, RunDetour, RunId, RunState, ThreadId, UserId,
+    ChangeKind, Credits, EdgeSummary, HeldChange, LegVia, MAX_JOURNEY_SUMMARY, MapEdge, MoveKind, Mover, Navigation,
+    NavigationKind, Place, PlaceSpec, RankedEdge, RouteChange, RunDetour, RunId, RunState, ThreadId, TrailLimits,
+    UserId,
 };
 use ants_test_support::{trail_leg, trail_run};
 use chrono::{DateTime, Duration};
 use serde_json::json;
 
-use super::wake::{how_to_answer, journey, place_text};
+use super::wake::{explore_text, how_to_answer, journey, place_text};
 
 fn ant(name: &str) -> UserId {
     name.parse().unwrap()
@@ -134,4 +136,51 @@ fn how_to_answer_names_the_actions_of_each_wait() {
     let request = how_to_answer(NavigationKind::Request, Some(&held), None);
     assert!(request.starts_with("dev-a asks a switch to fix once step 3 is answered: a bug to fix first"), "{request}");
     assert!(request.contains("\"take\"") && request.contains("\"refuse\""), "{request}");
+}
+
+#[test]
+fn a_run_for_a_goal_tells_its_goal_and_that_it_is_at_no_place_yet() {
+    let start = DateTime::UNIX_EPOCH + Duration::days(20_000);
+    let mut header = trail_run(&ant("planner"), None, RunState::Running, start);
+    header.route.clear();
+    header.goal = Some("triage the new issues".to_owned());
+    header.explored = 1;
+    let summary = journey(&header, Some(&json!({"repo": "app"})), start + Duration::minutes(5));
+    assert!(summary.contains("- Started for the goal \"triage the new issues\" 5m ago"), "{summary}");
+    assert!(summary.contains("- Route: no place yet.") && summary.contains("State: {\"repo\":\"app\"}"), "{summary}");
+    assert!(summary.contains(", 1 of 2 explorations."), "{summary}");
+    let answer = how_to_answer(NavigationKind::Start, None, None);
+    assert!(answer.contains("\"go\" enters the run's first place") && answer.contains("\"finish\""), "{answer}");
+    assert!(!answer.contains("\"detour\""), "{answer}");
+}
+
+#[test]
+fn the_wake_asks_to_explore_where_no_edge_has_a_good_record_and_tells_the_budget_left() {
+    let summary = |credited: u32, worked: f64| EdgeSummary {
+        edge: MapEdge { from: None, outcome: None, to: Place { trail: "fix".parse().unwrap(), at: None } },
+        runs: credited,
+        credited,
+        credits: Credits { worked, partly: 0.0, failed: f64::from(credited) - worked },
+        reasons: Vec::new(),
+        last_used: None,
+        pinned: false,
+        banned: false,
+        retired: false,
+    };
+    let ranked = |credited, worked| vec![RankedEdge { summary: summary(credited, worked), draw: 0.5 }];
+    let limits = TrailLimits::DEFAULT;
+    let fresh = explore_text(Some(&[]), &limits, 0);
+    assert!(
+        fresh.starts_with("No edge from here has a good record (3 credited runs, more than half worked): explore.")
+    );
+    let budget = "Explore budget: 2 of 2 moves left to places no credited edge of the map leads to from where the run \
+                  is; a move past it is refused.";
+    assert!(fresh.ends_with(budget), "{fresh}");
+    assert!(explore_text(None, &limits, 0).starts_with("No edge from here"), "an unread map asks to explore");
+    assert!(explore_text(Some(&ranked(2, 2.0)), &limits, 0).starts_with("No edge"), "2 credited runs are too few");
+    assert!(explore_text(Some(&ranked(4, 2.0)), &limits, 0).starts_with("No edge"), "half worked is not more");
+    let proven = explore_text(Some(&ranked(3, 2.0)), &limits, 1);
+    assert!(proven.starts_with("Explore budget: 1 of 2 moves left"), "{proven}");
+    let spent = explore_text(Some(&ranked(3, 2.0)), &limits, 2);
+    assert!(spent.starts_with("The run spent its explore budget of 2 moves") && spent.contains("refused"), "{spent}");
 }

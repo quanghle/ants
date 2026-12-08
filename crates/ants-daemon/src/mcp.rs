@@ -104,6 +104,7 @@ pub use navigation::NAVIGATE;
 pub(crate) use provider::Directories;
 pub use ratings::RATE_TRAIL;
 pub(crate) use ratings::edges as map_edges;
+pub(crate) use ratings::goal_starts;
 pub use reactions::{ReactionAsker, local_reaction_asker, nats_reaction_asker};
 pub(crate) use routing::why_unserved;
 pub use routing::{Colony, ColonyLookup, jetstream_colony, jetstream_lookup};

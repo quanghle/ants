@@ -26,7 +26,7 @@ async fn run_trail_starts_a_saved_or_inline_trail_and_a_webhook_s_thread_runs_on
     let header = lead.header(&run).await;
     assert_eq!((&header.thread, header.owner.as_ref()), (&asked.thread_id, Some(&ants_test_support::human())));
     let (ok, text) = run_trail(&client, json!({"name": "count", "script": script})).await;
-    assert!(!ok && text.contains("either `name` or `script`"), "{text}");
+    assert!(!ok && text.contains("exactly one of `name`, `script` and `goal`"), "{text}");
     let limits = json!({"steps": 9, "at_once": 2, "turns": 30, "wall": "2h"});
     let (ok, text) = run_trail(&client, json!({"name": "count", "args": {"n": 1}, "limits": limits})).await;
     assert!(ok, "{text}");

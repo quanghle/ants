@@ -202,6 +202,12 @@ pub use timeline::{
     TimelineCall, TimelineEnd, TimelineEntry, TimelineRejection, Timelines,
 };
 pub use trails::RouteSummary;
+pub use trails::{
+    AUTOPILOT_RUNS, AUTOPILOT_WORKED, CreditSource, Credits, EdgeMark, EdgeReason, EdgeSummary, FORK_TIP_PREFIX,
+    MAP_LATEST_REASONS, MAX_CREDIT_WHY, MAX_MAP_GOAL, MapCredit, MapEdge, MapMark, MapMove, MapRecord, PROVEN_RUNS,
+    PlaceRetired, RankedEdge, TRAIL_MAP_FADE, TRAIL_MAP_KEPT, TrailMap, fork_tip_key, is_fork_tip_key, leg_place,
+    place_id, trail_places,
+};
 pub use trails::{AgentArgs, ForkArgs, GotoArgs, RunLimit, TrailArgs, Unresumable};
 pub use trails::{
     AskedChange, MAX_JOURNEY_SUMMARY, Navigate, NavigateAction, Navigation, NavigationKind, NavigationWait,
@@ -212,7 +218,8 @@ pub use trails::{
     MAX_TRAIL_SCRIPT, MAX_TRAIL_WAYPOINTS, PendingCall, QueuedCall, RunState, SavedTrail, Saver, SpendsFrom,
     StepBounds, StepGrant, TRAIL_CLOCK_SKEW, TRAIL_RUN_RETENTION, TrailAction, TrailAnswering, TrailFunction, TrailLeg,
     TrailLimits, TrailOutcome, TrailParent, TrailReply, TrailRequest, TrailRun, TrailRunIndex, TrailSession,
-    TrailSource, TrailSpent, TrailStart, TrailStep, TrailStepThread, WaitingStep, WorkBranch, leg_entry, step_phase,
+    TrailSource, TrailSpent, TrailStart, TrailStep, TrailStepThread, WaitingStep, WorkBranch, check_goal, leg_entry,
+    step_phase,
 };
 pub use trails::{
     ChangeKind, HeldChange, LegVia, MAX_DETOUR_RESULT, MAX_FREEHAND, MAX_MOVE_REASON, MAX_OUTCOME_NAME,
@@ -222,11 +229,6 @@ pub use trails::{
 pub use trails::{
     Counts, FIND_TRAILS_LIMIT, Finder, Found, LATEST_RATINGS, MAX_FIND_TRAILS, MAX_RATING_TASK, MAX_RATING_WHY, Query,
     RATING_FULL_WEIGHT, RATING_MATCH_WORDS, RatingOutcome, RatingSummary, TrailRating, serves, stem,
-};
-pub use trails::{
-    CreditSource, Credits, EdgeMark, EdgeReason, EdgeSummary, FORK_TIP_PREFIX, MAP_LATEST_REASONS, MAX_CREDIT_WHY,
-    MAX_MAP_GOAL, MapCredit, MapEdge, MapMark, MapMove, MapRecord, PlaceRetired, RankedEdge, TRAIL_MAP_FADE,
-    TRAIL_MAP_KEPT, TrailMap, fork_tip_key, is_fork_tip_key, leg_place, place_id, trail_places,
 };
 pub use trails::{
     DEFAULT_TIPS_FOUND, MAX_LIVE_TIPS, MAX_TIP_REASON, MAX_TIP_TEXT, MAX_TIPS_BLOCK, MAX_TIPS_CARRIED, MAX_TIPS_FOUND,

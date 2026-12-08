@@ -200,7 +200,9 @@ expression: value
         "turns": 500,
         "wall_secs": 172800,
         "compute_ms": 10000,
-        "session_bytes": 786432
+        "session_bytes": 786432,
+        "explore": 2,
+        "autopilot": true
       }
     },
     "rating_of": "019a7d2f-0000-7000-8000-000000000001",

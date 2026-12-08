@@ -41,14 +41,14 @@ pub fn trail_text(trails: AttemptTrails, review: bool, untrusted: bool) -> Optio
         AttemptTrails::Required if untrusted => {
             return Some(format!(
                 "Trail rule: a task of untrusted origin may run only saved trails: find_trails for a match, then \
-                 run_trail. Development and {done} are blocked until a run from this thread is linked, or, when \
+                 run_trail, or run_trail(goal: …) for the trail map to choose where to start. Development and {done} are blocked until a run from this thread is linked, or, when \
                  none serves, task(action: \"no_trail\", reason: ...) records the reason, marked untrusted."
             ));
         }
         AttemptTrails::Required => {
             return Some(format!(
-                "Trail rule: find_trails first for a saved trail that serves the task, else write a script for \
-                 run_trail. Development and {done} are blocked until a run from this thread is linked, or \
+                "Trail rule: find_trails first for a saved trail that serves the task, or run_trail(goal: …) for \
+                 the trail map to choose where to start, else write a script for run_trail. Development and {done} are blocked until a run from this thread is linked, or \
                  task(action: \"no_trail\", reason: ...) records why none serves, fair when the work is too small \
                  or one-off for steps to help."
             ));
@@ -298,7 +298,7 @@ mod tests {
         let required = trail_text(AttemptTrails::Required, false, false).unwrap();
         for part in [
             "find_trails first",
-            "run_trail",
+            "run_trail(goal: …) for the trail map to choose where to start",
             "Development and task_done done are blocked",
             "no_trail",
             "too small or one-off",

@@ -127,7 +127,8 @@ on the thread with its attempt's trail rule, up to 8 more of what the ant holds 
 The trail rule ([Attempts](#attempts)), as it applies to the attempt:
 
 - **Required:** inspect the task and look for a saved trail with `find_trails`. Start a match or an inline script with
-  `run_trail` before development. File edits, shell commands and other development tools stay blocked until a run from
+  `run_trail` before development, or `run_trail(goal: …)` for the trail map to choose where to start
+  ([trails.md](trails.md#goal-starts)). File edits, shell commands and other development tools stay blocked until a run from
   the attempt's thread is linked or `task(action: "no_trail", reason: "...")` records why none serves. A skip is fair
   when the work is too small or one-off for steps to help.
 - **Required, of untrusted origin:** only saved trails may run, as untrusted runs. When none serves, record the
@@ -228,7 +229,8 @@ meanwhile; nothing to retry").
   first saying optional is named as the exemption. A decision never does. The rule is set as the attempt starts, the
   daemon reading the colony's setting then, and kept on it, so a switch changed meanwhile applies from the next
   attempt. The daemon checks the live attempt's fence before allowing development. A `run_trail` call from the
-  attempt's thread links the started run (saved or inline, whatever the run's end) under that fence before answering.
+  attempt's thread links the started run (saved, inline or for a goal, whatever the run's end) under that fence before
+  answering.
   Child runs count through the root; runs from another thread or an expired attempt do not open the gate. A failed
   link leaves the run going unlinked and the answer explains why ([trails.md](trails.md#starting-a-run)).
   Alternatively, `task(action: "no_trail", reason: "...")` records a 1–500 character reason before development,

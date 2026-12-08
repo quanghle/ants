@@ -36,6 +36,8 @@ fn trail_child_runs() {
         returns: Vec::new(),
         detours: Vec::new(),
         navigation: None,
+        goal: None,
+        explored: 0,
         origin: provider::Origin { by: provider::Starter::Human { user: user("alice") }, channel: Some(channel()) },
         work_branch: None,
         limits: TrailLimits { steps: 20, ..TrailLimits::DEFAULT },
@@ -164,6 +166,8 @@ fn routed_run() -> TrailRun {
             reason: "flaky test, bisect first".to_owned(),
         }],
         navigation: Some(navigation()),
+        goal: Some("ship the release".to_owned()),
+        explored: 1,
         detours: vec![RunDetour {
             leg: 1,
             call: 3,
@@ -426,6 +430,12 @@ fn trail_control() {
                 thread: thread(),
                 limits: TrailLimits::DEFAULT,
             }),
+            request(TrailAction::Start {
+                trail: TrailSource::Goal("triage the issues opened today".to_owned()),
+                args: serde_json::json!({"repo": "app"}),
+                thread: thread(),
+                limits: TrailLimits { explore: 0, autopilot: false, ..TrailLimits::DEFAULT },
+            }),
             request(TrailAction::Stop { run: run() }),
             request(TrailAction::Resume {
                 run: run(),
@@ -433,6 +443,13 @@ fn trail_control() {
             }),
         ],
     );
+    let goal = TrailStart {
+        trail: None,
+        goal: Some("triage the issues opened today".to_owned()),
+        args: serde_json::Value::Null,
+        limits: TrailLimits::DEFAULT,
+    };
+    snap("trail_start_goal", &goal);
     let reply = |outcome| TrailReply { request_id: id(1), ant: user("planner"), outcome };
     snap(
         "trail_replies",

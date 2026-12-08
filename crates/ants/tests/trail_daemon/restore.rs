@@ -177,7 +177,7 @@ async fn a_missing_snapshot_is_replayed_but_an_incompatible_snapshot_is_preserve
     init(&server).await;
     for snapshot in [json!({"ResolveFutures": {"dump_version": 99}}), Value::Null] {
         let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
-        let (run, b) = second_step_stored(&mut lead, TWO_STEPS).await;
+        let (run, b) = Box::pin(second_step_stored(&mut lead, TWO_STEPS)).await;
         let (stored, mut state) = lead.session(&run).await;
         assert!(!state["snapshot"].is_null());
         state["snapshot"] = snapshot.clone();
@@ -203,7 +203,7 @@ async fn a_replay_of_a_changed_script_fails_the_run_naming_the_call_that_differs
     let Some(server) = NatsServer::start() else { return };
     init(&server).await;
     let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
-    let (run, b) = second_step_stored(&mut lead, TWO_STEPS).await;
+    let (run, b) = Box::pin(second_step_stored(&mut lead, TWO_STEPS)).await;
     let (stored, mut state) = lead.session(&run).await;
     let script = state["script"].as_str().unwrap().replace(r#"agent("a""#, r#"agent("z""#);
     state["script"] = json!(script);
@@ -228,7 +228,7 @@ async fn a_fired_run_stored_but_not_listed_is_continued_by_its_firing_delivered_
     let dir = scratch_dir("trail-fired-unlisted");
     std::fs::write(dir.join("ask.py"), format!("{META}await agent(\"a\", ant=\"dev\")\n")).unwrap();
     let mut lead = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
-    let start = TrailStart { trail: "ask".parse().unwrap(), args: Value::Null, limits: TrailLimits::DEFAULT };
+    let start = TrailStart::saved("ask".parse().unwrap(), Value::Null, TrailLimits::DEFAULT);
     let fire = || {
         Envelope::new(ant("nightly"), ant("lead"), "Scheduled run of trail.")
             .with_owner(Some(ants_test_support::human()))

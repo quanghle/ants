@@ -163,11 +163,11 @@ fn the_box_of_a_run_to_start_cuts_a_long_description_and_keeps_the_conductor_thr
     let short = planned_review("Reviews each file");
     let shown = crate::test_support::render::rendered(100, 24, |f| short.draw(f));
     assert!(shown.contains("Reviews each file") && !shown.contains("of the description"), "{shown}");
-    let shown = crate::test_support::render::rendered(100, 12, |f| short.draw(f));
-    for line in ["conductor lead", "turns:", "wall time:", "compute:"] {
-        assert!(shown.contains(line), "{line} at 12 rows: {shown}");
+    let shown = crate::test_support::render::rendered(100, 14, |f| short.draw(f));
+    for line in ["conductor lead", "turns:", "wall time:", "explore:", "autopilot:", "compute:"] {
+        assert!(shown.contains(line), "{line} at 14 rows: {shown}");
     }
-    let shown = crate::test_support::render::rendered(100, 9, |f| short.draw(f));
+    let shown = crate::test_support::render::rendered(100, 11, |f| short.draw(f));
     assert!(shown.contains("compute:") && !shown.contains("conductor"), "the limits go last: {shown}");
 }
 

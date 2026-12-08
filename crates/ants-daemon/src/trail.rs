@@ -12,6 +12,7 @@ mod children;
 mod control;
 mod driver;
 mod forks;
+mod goals;
 mod invite;
 pub mod keeper;
 mod lifecycle;

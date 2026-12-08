@@ -104,6 +104,8 @@ impl Trails {
             returns: Vec::new(),
             detours: Vec::new(),
             navigation: None,
+            goal: None,
+            explored: 0,
             origin: parent.origin.clone(),
             work_branch: parent.work_branch.clone(),
             limits,

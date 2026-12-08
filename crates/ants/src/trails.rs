@@ -36,8 +36,14 @@ use crate::threads::thread;
 /// `ants trail run`.
 #[derive(clap::Args, Debug)]
 pub(crate) struct RunArgs {
-    /// A saved trail's name, or a file ending in .py.
-    pub(crate) trail: start::Trail,
+    /// A saved trail's name, or a file ending in .py; or --goal instead.
+    #[arg(required_unless_present = "goal")]
+    pub(crate) trail: Option<start::Trail>,
+    /// What the run is for, in a line, instead of a trail: the run starts at no place, and its navigator (the
+    /// conductor, or the colony's navigator) chooses its first among the places of the colony's saved trails, as the
+    /// trail map ranks them for the goal.
+    #[arg(long, value_name = "TEXT", conflicts_with = "trail")]
+    pub(crate) goal: Option<String>,
     /// The script's `args`, a JSON value.
     #[arg(long, value_name = "JSON", value_parser = start::json_args)]
     pub(crate) args: Option<serde_json::Value>,
@@ -97,6 +103,14 @@ pub(crate) struct LimitArgs {
     /// Time from the run's start to its end, stopped time included, such as 2h or 3d (24h by default, at most 7d).
     #[arg(long, value_name = "DUR", value_parser = ants_proto::duration::parse)]
     pub(crate) wall: Option<std::time::Duration>,
+    /// Moves of the run's navigator to places no credited edge of the trail map leads to from where the run is (2 by
+    /// default, at most 10; 0 allows none).
+    #[arg(long, value_name = "N")]
+    pub(crate) explore: Option<u32>,
+    /// Whether the run takes a strong edge of the trail map at a fork without its navigator's turn: on (the default)
+    /// or off.
+    #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new())]
+    pub(crate) autopilot: Option<bool>,
 }
 
 /// What a resumed run may spend: [`LimitArgs`], each limit left out keeping the run's own.
@@ -115,17 +129,30 @@ pub(crate) struct ResumeLimitArgs {
     /// own limit.
     #[arg(long, value_name = "DUR", value_parser = ants_proto::duration::parse)]
     pub(crate) wall: Option<std::time::Duration>,
+    /// Moves of the run's navigator to places no credited edge of the trail map leads to, at most 10; left out, the
+    /// run's own budget.
+    #[arg(long, value_name = "N")]
+    pub(crate) explore: Option<u32>,
+    /// Whether the run takes a strong edge of the trail map at a fork without its navigator's turn, on or off; left
+    /// out, as the run had it.
+    #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new())]
+    pub(crate) autopilot: Option<bool>,
 }
 
 impl From<ResumeLimitArgs> for LimitArgs {
-    fn from(ResumeLimitArgs { steps, at_once, turns, wall }: ResumeLimitArgs) -> Self {
-        Self { steps, at_once, turns, wall }
+    fn from(ResumeLimitArgs { steps, at_once, turns, wall, explore, autopilot }: ResumeLimitArgs) -> Self {
+        Self { steps, at_once, turns, wall, explore, autopilot }
     }
 }
 
 impl LimitArgs {
     pub(crate) fn given(&self) -> bool {
-        self.steps.is_some() || self.at_once.is_some() || self.turns.is_some() || self.wall.is_some()
+        self.steps.is_some()
+            || self.at_once.is_some()
+            || self.turns.is_some()
+            || self.wall.is_some()
+            || self.explore.is_some()
+            || self.autopilot.is_some()
     }
 
     /// `base` with the limits given instead: refused when one is 0 or over its maximum.
@@ -145,11 +172,16 @@ impl LimitArgs {
                 _ => {}
             }
         }
+        if self.explore.is_some_and(|explore| explore > max.explore) {
+            bail!("--explore is over the most a run may take, {}", max.explore);
+        }
         Ok(TrailLimits {
             steps: self.steps.unwrap_or(base.steps),
             concurrency: self.at_once.unwrap_or(base.concurrency),
             turns: self.turns.unwrap_or(base.turns),
             wall_secs: wall.unwrap_or(base.wall_secs),
+            explore: self.explore.unwrap_or(base.explore),
+            autopilot: self.autopilot.unwrap_or(base.autopilot),
             ..base
         })
     }

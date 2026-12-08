@@ -182,7 +182,7 @@ async fn an_event_of_a_webhook_naming_a_trail_asks_its_ant_for_one_run_with_the_
     assert_eq!((message.owner.as_ref(), message.webhook), (Some(&p("alice")), true));
     assert_eq!(message.text, "Run of trail triage for an event of webhook triage.");
     let start = message.trail_start.as_deref().expect("the run to start");
-    assert_eq!(start.trail.as_str(), "triage");
+    assert_eq!(start.trail.as_ref().map(ants_proto::TrailName::as_str), Some("triage"));
     assert_eq!(start.args, serde_json::json!({"repo": "app", "text": "issue 7"}), "the event's text an argument");
     assert_eq!(start.limits.steps, 100);
 }

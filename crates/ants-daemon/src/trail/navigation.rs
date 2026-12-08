@@ -1,16 +1,21 @@
 //! A run's navigator: the ant choosing where a run goes where its script does not say. A fork() ends a leg at an
-//! outcome its place declares, a freehand place leaves its work to the navigator, and a route change asked under the
-//! trail's `route_changes` ask waits for its decision: then the run waits on its navigator ([`Navigation`], on the
-//! run's header). The navigator is the run's conductor, or the colony's navigator when the colony's settings name one
-//! that a live colony entry serves ([`Trails::navigator`]). The conductor's daemon wakes it once on the run's thread
-//! with the run's compact journey summary, the place, and what `find_trails` tells from there: the map's ranked edges
-//! and the tips left at that fork ([`wake`]); the message's id derives from the run and when the navigator was asked, so a restarted daemon sends the
-//! same message, which the bus keeps once. The navigator answers with `navigate` ([`Trails::navigate`]): go enters a
-//! place, the move recorded on the route and the map as a fork by the navigator with its reason and the outcome of the
-//! place left; detour runs a saved trail as a child run, after which the navigator is asked again with its result;
-//! finish ends the run with a result; take and refuse decide a route change. A navigator other than the conductor
+//! outcome its place declares, a freehand place leaves its work to the navigator, a route change asked under the
+//! trail's `route_changes` ask waits for its decision, and a run started for a goal has no first place yet
+//! ([`super::goals`]): then the run waits on its navigator ([`Navigation`], on the run's header). The navigator is the
+//! run's conductor, or the colony's navigator when the colony's settings name one that a live colony entry serves
+//! ([`Trails::navigator`]). The conductor's daemon wakes it once on the run's thread with the run's compact journey
+//! summary, the place or the goal, and what `find_trails` tells from there: the map's ranked edges and the tips left
+//! at that fork, or the places to start at for the goal, and whether to explore ([`wake`]); the message's id derives
+//! from the run and when the navigator was asked, so a restarted daemon sends the same message, which the bus keeps
+//! once. The navigator answers with `navigate` ([`Trails::navigate`]): go enters a place, the move recorded on the
+//! route and the map as a fork, or the run's start, by the navigator with its reason and the outcome of the place
+//! left, a move to a place no credited edge leads to spending the run's explore budget ([`edges`]); detour runs a
+//! saved trail as a child run, after which the navigator is asked again with its result; finish ends the run with a
+//! result; take and refuse decide a route change. At a fork, while the run's autopilot is on, the conductor's daemon
+//! takes a strong edge of the map itself, with no navigator's turn ([`edges`]). A navigator other than the conductor
 //! answers in a notice on the run's thread ([`ants_proto::NoticeKind::Navigate`]), and a refusal comes back to it there.
 
+mod edges;
 mod wake;
 
 use ants_proto::{
@@ -205,15 +210,31 @@ impl Trails {
             NavigationKind::Fork => format!("at a fork of {entry}"),
             NavigationKind::Freehand => format!("at freehand place {entry}"),
             NavigationKind::Request => format!("to decide a route change asked at {entry}"),
+            NavigationKind::Start => "to choose where it starts, for its goal".to_owned(),
         };
         let mut sections = vec![
             format!("[ants] Run {} waits on its navigator, {}, {why}.", header.run, navigation.navigator),
             wake::journey(header, state.as_ref(), now),
         ];
-        let meta = engine.state().meta();
-        sections.push(wake::place_text(&entry, meta.place(engine.state().entry()), navigation, outcome.as_deref()));
         let tip_key = place.as_ref().map(fork_tip_key);
-        if navigation.kind != NavigationKind::Request
+        // The edges the navigator may take from where the run is, telling whether it is to explore.
+        let mut edges = None;
+        if navigation.kind == NavigationKind::Start {
+            let goal = header.goal.as_deref().unwrap_or_default();
+            sections.push(format!("The run's goal: {goal}"));
+            match crate::mcp::goal_starts(self, goal, &header.thread, FIND_TRAILS_LIMIT).await {
+                Ok((text, starts)) => {
+                    sections.push(text);
+                    edges = Some(starts);
+                }
+                Err(e) => tracing::warn!(run = %header.run, error = e, "reading the map for a run's navigator"),
+            }
+        } else {
+            let meta = engine.state().meta();
+            let spec = meta.place(engine.state().entry());
+            sections.push(wake::place_text(&entry, spec, navigation, outcome.as_deref()));
+        }
+        if matches!(navigation.kind, NavigationKind::Fork | NavigationKind::Freehand)
             && let Some(place) = &place
         {
             // What find_trails(from: place, outcome) tells: the map's ranked edges and the tips left at the fork.
@@ -222,6 +243,13 @@ impl Trails {
                 Ok(text) => sections.push(text),
                 Err(e) => tracing::warn!(run = %header.run, error = e, "reading the map for a run's navigator"),
             }
+            match self.edges_from(Some(place), on, &header.thread).await {
+                Ok(from) => edges = Some(from),
+                Err(e) => tracing::warn!(run = %header.run, error = e, "reading the map for a run's navigator"),
+            }
+        }
+        if navigation.kind != NavigationKind::Request {
+            sections.push(wake::explore_text(edges.as_deref(), &header.limits, header.explored));
         }
         sections.push(wake::how_to_answer(navigation.kind, request, tip_key.as_deref()));
         let allow = (!header.origin.trusted()).then(|| WEBHOOK_ALLOW.map(str::to_owned).to_vec());
@@ -249,6 +277,9 @@ impl Trails {
             let navigation = header.navigation.as_ref().filter(|n| n.navigator == *navigator)?;
             if header.thread != *thread {
                 return None;
+            }
+            if navigation.kind == NavigationKind::Start {
+                return Some(NavigatorWake { run: header.run.clone(), kind: navigation.kind, place: None });
             }
             let leg = usize::try_from(navigation.leg).ok().and_then(|leg| header.route.get(leg))?;
             Some(NavigatorWake { run: header.run.clone(), kind: navigation.kind, place: leg_place(leg) })
@@ -292,6 +323,12 @@ impl Trails {
                     "run {run} waits on its navigator for a route change: take or refuse it, or finish the run"
                 ));
             }
+            (NavigationKind::Start, NavigateAction::Detour | NavigateAction::Take | NavigateAction::Refuse) => {
+                return Err(format!(
+                    "run {run} waits on its navigator for its first place: go there, or finish the run when no place \
+                     serves its goal"
+                ));
+            }
             (_, NavigateAction::Take | NavigateAction::Refuse) => {
                 return Err(format!(
                     "run {run} waits on no route change but at {}: go, detour or finish",
@@ -319,21 +356,44 @@ impl Trails {
     ) -> Result<String, String> {
         let header = slot.header();
         let outcome = left_outcome(engine, &header, navigation, answer.outcome.as_deref())?;
+        let start = navigation.kind == NavigationKind::Start;
         let to = match &answer.trail {
             Some(trail) => To::Saved(trail.clone()),
+            None if start => return Err("a run's first place is a saved trail: navigate names `trail`".to_owned()),
             None => To::Current,
         };
         let state = answer.state.clone().or_else(|| navigation_state(engine, navigation, header.leg()));
         let via = LegVia {
-            kind: MoveKind::Fork,
+            kind: if start { MoveKind::Start } else { MoveKind::Fork },
             by: Mover::Ant { ant: by.clone() },
             reason: Some(answer.reason.trim().to_owned()),
             outcome,
         };
         let next = self.leg_to(&header, engine, to, answer.at.clone(), state.unwrap_or(Value::Null), via).await?;
         let place = next.0.entry();
+        let budget = header.limits.explore;
+        let explores = self.explores(&header, &next.0).await;
+        if explores && header.explored >= budget {
+            return Err(format!(
+                "run {} spent its explore budget, {budget} moves to places no credited edge of the trail map leads to \
+                 from where it is, and {place} is one: go where a credited edge leads (find_trails from here ranks \
+                 them), or finish the run",
+                header.run
+            ));
+        }
+        if explores {
+            slot.book().header.explored += 1;
+        }
         self.go_on(slot, engine, next).await.map_err(|e| format!("storing the run: {e:#}"))?;
-        Ok(format!("Run {} goes on to {place}.", header.run))
+        let explored = if explores {
+            format!(
+                " No credited edge leads there: an exploration, {} of its explore budget of {budget} left.",
+                budget.saturating_sub(header.explored + 1)
+            )
+        } else {
+            String::new()
+        };
+        Ok(format!("Run {} goes on to {place}.{explored}", header.run))
     }
 
     /// Run the detour `answer` asks, a child run of its trail answering the navigation in its place: once it ends, the
@@ -534,7 +594,7 @@ impl Trails {
 }
 
 /// The input the next place takes by default while the run waits at `leg` for `navigation` of its run `engine`: the
-/// fork's state, or a freehand place's own input.
+/// fork's state, a freehand place's own input, or the input of a run for a goal for its first place.
 fn navigation_state(engine: &Run, navigation: &Navigation, leg: Option<&TrailLeg>) -> Option<Value> {
     match navigation.kind {
         NavigationKind::Fork => {
@@ -542,6 +602,7 @@ fn navigation_state(engine: &Run, navigation: &Navigation, leg: Option<&TrailLeg
             ForkArgs::of(&call.args).ok().map(|args| args.state).filter(|state| !state.is_null())
         }
         NavigationKind::Freehand => leg.map(|leg| leg.args.clone()).filter(|args| !args.is_null()),
+        NavigationKind::Start => Some(engine.state().args().clone()).filter(|args| !args.is_null()),
         NavigationKind::Request => None,
     }
 }
@@ -583,7 +644,7 @@ fn left_outcome(
                 },
             }
         }
-        NavigationKind::Request => Ok(None),
+        NavigationKind::Request | NavigationKind::Start => Ok(None),
     }
 }
 

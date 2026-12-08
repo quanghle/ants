@@ -252,7 +252,7 @@ async fn a_run_its_firing_continues_beside_a_resume_or_a_stop_of_it_is_continued
     let dir = scratch_dir("trail-fired-beside");
     let meta = json!({"name": "fan", "description": "a test", "phases": []});
     std::fs::write(dir.join("fan.py"), format!("meta = {meta}\n{FAN_OUT}\n")).unwrap();
-    let start = TrailStart { trail: "fan".parse().unwrap(), args: Value::Null, limits: TrailLimits::DEFAULT };
+    let start = TrailStart::saved("fan".parse().unwrap(), Value::Null, TrailLimits::DEFAULT);
     let firing = Envelope::new(ant("nightly"), ant("lead"), "Scheduled run of trail.")
         .with_owner(Some(ants_test_support::human()))
         .from_webhook()
@@ -665,7 +665,7 @@ async fn a_schedule_s_firing_starts_its_saved_trail_once_on_its_thread() {
             .starting(Some(start.clone()))
     };
     let limits = TrailLimits { steps: 7, wall_secs: 3600, ..TrailLimits::DEFAULT };
-    let start = TrailStart { trail: "count".parse().unwrap(), args: json!({"n": 1}), limits };
+    let start = TrailStart::saved("count".parse().unwrap(), json!({"n": 1}), limits);
     let firing = fire(&start);
 
     let run = lead.trails.start_fired(&firing, &start).await.unwrap();
@@ -673,12 +673,12 @@ async fn a_schedule_s_firing_starts_its_saved_trail_once_on_its_thread() {
     assert_eq!(lead.ended(&run).await, RunState::Done { result: json!(2) });
     let header = lead.header(&run).await;
     assert_eq!((&header.thread, header.owner.as_ref()), (&firing.thread_id, Some(&ants_test_support::human())));
-    assert_eq!((header.trail(), header.limits), (Some(&start.trail), limits), "under the limits asked for");
+    assert_eq!((header.trail(), header.limits), (start.trail.as_ref(), limits), "under the limits asked for");
     assert!(!header.origin.trusted(), "a schedule's run is as untrusted as a webhook's: {:?}", header.origin);
     assert_eq!(lead.trails.start_fired(&firing, &start).await.unwrap(), run, "delivered again");
     assert_eq!(lead.header(&run).await.started_at, header.started_at, "no run starts again");
 
-    let missing = TrailStart { trail: "gone".parse().unwrap(), args: Value::Null, limits: TrailLimits::DEFAULT };
+    let missing = TrailStart::saved("gone".parse().unwrap(), Value::Null, TrailLimits::DEFAULT);
     let error = lead.trails.start_fired(&fire(&missing), &missing).await.unwrap_err();
     assert!(error.contains("no trail is saved as gone"), "{error}");
     std::fs::remove_dir_all(&dir).unwrap();

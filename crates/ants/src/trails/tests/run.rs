@@ -35,10 +35,10 @@ fn run_args(args: &[&str]) -> RunArgs {
 #[test]
 fn run_takes_a_saved_trail_or_a_py_file_and_json_args() {
     let args = run_args(&["deploy", "--args", r#"{"branch": "main"}"#, "--ant", "lead", "--yes", "--steps", "9"]);
-    assert_eq!(args.trail, Trail::Saved("deploy".parse().unwrap()));
+    assert_eq!(args.trail, Some(Trail::Saved("deploy".parse().unwrap())));
     assert_eq!(args.args, Some(json!({"branch": "main"})));
     assert_eq!((args.ant, args.yes, args.limits.steps), (Some(p("lead")), true, Some(9)));
-    assert_eq!(run_args(&["ship/it.py"]).trail, Trail::File("ship/it.py".into()));
+    assert_eq!(run_args(&["ship/it.py"]).trail, Some(Trail::File("ship/it.py".into())));
     assert_eq!(run_args(&["ship.py", "--wall", "2h"]).limits.wall, Some(Duration::from_secs(7200)));
     let error = parsed(&["run", "deploy", "--args", "{branch"]).unwrap_err().to_string();
     assert!(error.contains("not JSON"), "{error}");
@@ -51,6 +51,49 @@ fn run_takes_a_saved_trail_or_a_py_file_and_json_args() {
         panic!("not a resume")
     };
     assert_eq!((limits.turns, follow), (Some(400), true));
+}
+
+#[test]
+fn run_takes_a_goal_instead_of_a_trail_and_the_explore_and_autopilot_limits() {
+    let args = run_args(&["--goal", "triage the new issues", "--explore", "0", "--autopilot", "off"]);
+    assert_eq!((args.trail, args.goal.as_deref()), (None, Some("triage the new issues")));
+    assert_eq!((args.limits.explore, args.limits.autopilot), (Some(0), Some(false)));
+    let limits = args.limits.over(TrailLimits::DEFAULT).unwrap();
+    assert_eq!((limits.explore, limits.autopilot), (0, false));
+    assert_eq!(run_args(&["deploy", "--autopilot", "on"]).limits.autopilot, Some(true));
+    assert!(parsed(&["run", "deploy", "--goal", "ship"]).is_err(), "a trail or a goal, not both");
+    assert!(parsed(&["run"]).is_err(), "a trail or a goal");
+    assert!(parsed(&["run", "deploy", "--autopilot", "maybe"]).is_err());
+    let over = LimitArgs { explore: Some(11), ..LimitArgs::default() }.over(TrailLimits::DEFAULT);
+    assert_eq!(over.unwrap_err().to_string(), "--explore is over the most a run may take, 10");
+    let Ok(TrailCommand::Resume { limits, .. }) = parsed(&["resume", "0190ab", "--explore", "4"]) else {
+        panic!("not a resume")
+    };
+    let limits = LimitArgs::from(limits);
+    assert!(limits.given());
+    assert_eq!(limits.over(TrailLimits::DEFAULT).unwrap().explore, 4);
+}
+
+#[test]
+fn the_summary_of_a_goal_start_shows_the_goal_and_its_explore_and_autopilot_limits() {
+    let plan = Plan {
+        name: String::new(),
+        from: "its first place chosen by its navigator, as the trail map ranks places for it".to_owned(),
+        description: "triage the new issues".to_owned(),
+        phases: Vec::new(),
+        source: TrailSource::Goal("triage the new issues".to_owned()),
+    };
+    let limits = TrailLimits { explore: 1, autopilot: false, ..TrailLimits::DEFAULT };
+    let text = start::summary(&plan, &p("lead"), None, &limits);
+    for line in [
+        "goal: triage the new issues\n  its first place chosen by its navigator",
+        "conductor lead, reporting on a new thread\n",
+        "  explore:    1 moves of its navigator to places no credited edge",
+        "  autopilot:  off, strong edges of the trail map",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    assert!(!text.starts_with("trail "), "{text}");
 }
 
 #[test]

@@ -27,19 +27,35 @@ const MAX_RESULT: usize = 8000;
 
 impl Trails {
     /// Tell the start of `run`, whose script `meta` describes, in the notes of its thread, suggesting a title for the
-    /// thread: the run named by the trail it started as, else as an inline script, the meta's name told when it differs.
+    /// thread: the run named by its goal, by the trail it started as, else as an inline script, the meta's name told
+    /// when it differs.
     pub(super) async fn report_start(&self, run: &TrailRun, meta: &Meta) {
         let answering = run
             .parent
             .as_ref()
             .map_or_else(String::new, |parent| format!(", answering call {} of run {}", parent.call, parent.run));
-        let (what, title) = match run.first_trail() {
-            Some(trail) if trail.as_str() == meta.name => (format!("trail {trail}"), format!("trail {trail}")),
-            Some(trail) => (format!("trail {trail} (meta name {})", meta.name), format!("trail {trail}")),
-            None => (format!("an inline script (meta name {})", meta.name), format!("inline {}", meta.name)),
+        let (text, title) = match (&run.goal, run.first_trail()) {
+            (Some(goal), _) => {
+                let navigator =
+                    run.navigation.as_ref().map_or_else(String::new, |n| format!(": {} chooses", n.navigator));
+                let text = format!(
+                    "Run {} for the goal {goal:?} started{answering}, at no place yet{navigator} where \
+                                    it starts",
+                    run.run
+                );
+                (text, format!("goal: {goal}"))
+            }
+            (None, first) => {
+                let (what, title) = match first {
+                    Some(trail) if trail.as_str() == meta.name => (format!("trail {trail}"), format!("trail {trail}")),
+                    Some(trail) => (format!("trail {trail} (meta name {})", meta.name), format!("trail {trail}")),
+                    None => (format!("an inline script (meta name {})", meta.name), format!("inline {}", meta.name)),
+                };
+                let text = format!("Run {} of {what} started{answering}: {}", run.run, meta.description);
+                (text, format!("{title}: {}", meta.description))
+            }
         };
-        let text = format!("Run {} of {what} started{answering}: {}", run.run, meta.description);
-        let title: String = format!("{title}: {}", meta.description)
+        let title: String = title
             .chars()
             .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c })
             .collect();
@@ -58,7 +74,8 @@ impl Trails {
         let Some(leg) = run.leg() else { return };
         let index = u32::try_from(run.route.len() - 1).unwrap_or(u32::MAX);
         tracing::info!(run = %run.run, leg = index, trail = ?leg.trail, at = ?leg.at, "trail leg");
-        let via = (index > 0).then(|| leg.via.clone());
+        // A run's first leg was entered by a move worth telling when its navigator chose it, for its goal.
+        let via = (index > 0 || !leg.via.by.is_script()).then(|| leg.via.clone());
         let update = StatusUpdate::Leg {
             run: run.run.clone(),
             leg: index,
@@ -237,17 +254,14 @@ pub(super) struct Stray<'a> {
 /// one leg, its last line is the run's route.
 fn end_text(run: &TrailRun, resume: Option<&RunId>) -> Option<String> {
     let mut text = end_state(run, resume)?;
-    if run.route.len() > 1 {
+    if run.route.len() > 1 || (run.goal.is_some() && !run.route.is_empty()) {
         let _ = write!(text, "\nroute: {}", run.route_text());
     }
     Some(text)
 }
 
 fn end_state(run: &TrailRun, resume: Option<&RunId>) -> Option<String> {
-    let name = match run.first_trail() {
-        Some(trail) => format!("Run {} of trail {trail}", run.run),
-        None => format!("Run {} of an inline script", run.run),
-    };
+    let name = run.named();
     let spent = format!("{} steps, {} turns", run.steps, run.turns);
     Some(match (&run.state, resume) {
         (RunState::Running | RunState::Waiting, _) => return None,

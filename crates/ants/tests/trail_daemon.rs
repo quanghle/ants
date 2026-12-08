@@ -46,6 +46,8 @@ mod children;
 mod ends;
 #[path = "trail_daemon/forks.rs"]
 mod forks;
+#[path = "trail_daemon/goals.rs"]
+mod goals;
 #[path = "trail_daemon/goto.rs"]
 mod goto;
 #[path = "trail_daemon/guide.rs"]

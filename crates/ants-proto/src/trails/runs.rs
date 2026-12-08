@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+#[cfg(doc)]
+use super::TrailSource;
 use super::{HeldChange, LegVia, Navigation, ReturnPoint, RunDetour, SpendsFrom, StepGrant};
 use crate::provider::Origin;
 #[cfg(doc)]
@@ -35,6 +37,12 @@ pub struct TrailLimits {
     pub compute_ms: u64,
     /// Most bytes of the dumped session ([`TrailSession::session`]).
     pub session_bytes: u32,
+    /// Moves of the run's navigator to places no credited edge of the trail map leads to from where the run is
+    /// ([`TrailRun::explored`]): a move past them is refused. May be 0.
+    pub explore: u32,
+    /// Whether the conductor's daemon takes a strong edge of the trail map at a fork without a navigator's turn
+    /// ([`crate::EdgeSummary::autopilot`]).
+    pub autopilot: bool,
 }
 
 impl TrailLimits {
@@ -49,6 +57,8 @@ impl TrailLimits {
         wall_secs: 24 * 3600,
         compute_ms: 10_000,
         session_bytes: 768 * 1024,
+        explore: 2,
+        autopilot: true,
     };
     /// The most any run may spend. A run waiting for humans may take days, so a week of wall time, which bounds how
     /// long [`TRAIL_RUNS_BUCKET`] keeps a run's entries ([`TRAIL_RUN_RETENTION`]). The dumped session must leave room
@@ -60,6 +70,8 @@ impl TrailLimits {
         wall_secs: 7 * 24 * 3600,
         compute_ms: 10_000,
         session_bytes: 768 * 1024,
+        explore: 10,
+        autopilot: true,
     };
 
     pub fn wall_time(&self) -> Duration {
@@ -70,9 +82,16 @@ impl TrailLimits {
         Duration::from_millis(self.compute_ms)
     }
 
-    /// Check each limit is at least 1 and at most its [`TrailLimits::MAX`].
+    /// Check each limit is at least 1, the explore budget at least 0, and at most its [`TrailLimits::MAX`].
     pub fn check(&self) -> Result<(), Error> {
         let max = Self::MAX;
+        if self.explore > max.explore {
+            return Err(Error::TrailLimit {
+                limit: "explore",
+                value: u64::from(self.explore),
+                max: u64::from(max.explore),
+            });
+        }
         let limits = [
             ("steps", u64::from(self.steps), u64::from(max.steps)),
             ("concurrency", u64::from(self.concurrency), u64::from(max.concurrency)),
@@ -124,6 +143,14 @@ pub struct TrailRun {
     /// ([`Navigation`]); none while it waits on no navigator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigation: Option<Navigation>,
+    /// What the run is for, when it was started for a goal ([`TrailSource::Goal`]): its navigator chose its first
+    /// place, and the map's moves keep it ([`crate::MapMove::goal`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// The moves of its navigator to places no credited edge led to from where the run was: what it spent of
+    /// [`TrailLimits::explore`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub explored: u32,
     /// The human the run answers to, the owner of the thread that started it: its steps' threads carry it on. None when
     /// that thread had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,6 +191,10 @@ pub struct TrailRun {
     pub ended_at: Option<DateTime<Utc>>,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// A branch an agent() step's reply told its work is on: with worktrees, the recipient's daemon names the branch of
 /// the step's thread when it holds commits the repository's `HEAD` lacks. Each step works in a checkout of its own, so
 /// a later step merges it to build on that work.
@@ -199,6 +230,16 @@ impl TrailRun {
     /// The saved trail the run started; none for a script given inline.
     pub fn first_trail(&self) -> Option<&TrailName> {
         self.route.first().and_then(|leg| leg.trail.as_ref())
+    }
+
+    /// The run named for telling: `Run <id> for the goal "…"`, `Run <id> of trail <name>` for the trail it started, or
+    /// `Run <id> of an inline script`.
+    pub fn named(&self) -> String {
+        match (&self.goal, self.first_trail()) {
+            (Some(goal), _) => format!("Run {} for the goal {goal:?}", self.run),
+            (None, Some(trail)) => format!("Run {} of trail {trail}", self.run),
+            (None, None) => format!("Run {} of an inline script", self.run),
+        }
     }
 
     /// The run's route in a line: each leg's [`TrailLeg::entry`], in order, with the detours taken on it
@@ -652,6 +693,9 @@ mod tests {
         let over = TrailLimits { concurrency: 17, ..TrailLimits::DEFAULT };
         assert_eq!(over.check(), Err(Error::TrailLimit { limit: "concurrency", value: 17, max: 16 }));
         assert!(TrailLimits { steps: 0, ..TrailLimits::DEFAULT }.check().is_err());
+        assert_eq!(TrailLimits { explore: 0, autopilot: false, ..TrailLimits::DEFAULT }.check(), Ok(()));
+        let explore = TrailLimits { explore: 11, ..TrailLimits::DEFAULT };
+        assert_eq!(explore.check(), Err(Error::TrailLimit { limit: "explore", value: 11, max: 10 }));
         assert!(TrailLimits::MAX.wall_time() >= TrailLimits::DEFAULT.wall_time());
     }
 }

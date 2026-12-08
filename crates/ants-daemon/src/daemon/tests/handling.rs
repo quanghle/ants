@@ -815,7 +815,8 @@ async fn a_schedule_s_trail_firing_is_never_prompted_and_its_failed_start_is_tol
     let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
     let [hook, dev_b] = ants(["nightly", "dev-b"]);
     let start = ants_proto::TrailStart {
-        trail: "review".parse().unwrap(),
+        trail: Some("review".parse().unwrap()),
+        goal: None,
         args: serde_json::Value::Null,
         limits: ants_proto::TrailLimits::DEFAULT,
     };

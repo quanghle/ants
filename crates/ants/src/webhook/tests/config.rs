@@ -206,7 +206,7 @@ fn a_webhook_naming_a_trail_starts_it_with_its_args_under_its_limits() {
     ))
     .unwrap();
     let start = config.webhooks[0].trail.as_ref().expect("a trail");
-    assert_eq!(start.trail.as_str(), "triage");
+    assert_eq!(start.trail.as_ref().map(ants_proto::TrailName::as_str), Some("triage"));
     assert_eq!(start.args, serde_json::json!({"repo": "app"}));
     let asked = ants_proto::TrailLimits { steps: 100, wall_secs: 2 * 86400, ..ants_proto::TrailLimits::DEFAULT };
     assert_eq!(start.limits, asked, "the limits given, the others their defaults");

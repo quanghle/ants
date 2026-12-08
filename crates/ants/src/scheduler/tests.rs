@@ -176,7 +176,8 @@ async fn a_trail_schedule_s_firing_asks_its_ant_for_a_run() {
     let creds = creds(&server, &weekly, to.clone());
     let mut schedule = schedule("weekly", Some(creds.clone()), to);
     let start = ants_proto::TrailStart {
-        trail: "review".parse().unwrap(),
+        trail: Some("review".parse().unwrap()),
+        goal: None,
         args: serde_json::json!({"repo": "app"}),
         limits: ants_proto::TrailLimits::DEFAULT,
     };

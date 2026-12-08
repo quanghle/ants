@@ -47,6 +47,8 @@ fn run(route: Vec<TrailLeg>, by: Starter) -> TrailRun {
         returns: Vec::new(),
         detours: Vec::new(),
         navigation: None,
+        goal: None,
+        explored: 0,
         owner: None,
         thread: ThreadId::generate(),
         parent: None,
@@ -418,4 +420,53 @@ fn routes_fold_each_runs_moves_in_leg_order_with_their_credits_steering_and_ants
     assert_eq!(route.last_used, day(80));
     assert!(route.enters(&place("fix")) && !route.enters(&place("triage@report")));
     assert_eq!((routes[1].runs, routes[1].steered, routes[1].to_string().as_str()), (1, 0, "start -> fix"));
+}
+
+#[test]
+fn a_run_for_a_goal_keeps_it_on_each_of_its_moves() {
+    let start = LegVia {
+        kind: MoveKind::Start,
+        by: Mover::Ant { ant: p("dev-a") },
+        reason: Some("triage serves new issues".to_owned()),
+        outcome: None,
+    };
+    let goal = run(vec![leg(Some("triage"), None, start, day(0))], human_starter());
+    let goal = TrailRun { goal: Some("triage today's issues".to_owned()), ..goal };
+    let taken = MapMove::of(&goal, 0).unwrap();
+    assert_eq!((taken.edge.to_string(), taken.goal.as_deref()), ("start -> triage".to_owned(), goal.goal.as_deref()));
+    assert_eq!((taken.kind, taken.by.clone()), (MoveKind::Start, Mover::Ant { ant: p("dev-a") }));
+    assert_eq!(taken.check_key(&taken.key()), Ok(()));
+}
+
+/// The summary of `edge` once its runs were credited with `outcomes`, from `source`.
+fn summary(edge: &MapEdge, outcomes: &[RatingOutcome], source: CreditSource) -> EdgeSummary {
+    let mut map = TrailMap::new(day(10));
+    for outcome in outcomes {
+        let taken = took("dev-a", edge, day(9));
+        map.add(MapRecord::Credit(credit(&taken, *outcome, source, day(9))));
+        map.add(MapRecord::Move(taken));
+    }
+    map.edges().into_iter().find(|summary| summary.edge == *edge).unwrap_or_else(|| EdgeSummary::new(edge.clone()))
+}
+
+#[test]
+fn autopilot_takes_a_pinned_edge_or_one_of_five_credited_runs_four_fifths_worked() {
+    use RatingOutcome::{Failed, Partly, Worked};
+    let bug = edge(Some("triage@classify"), Some("bug"), "fix");
+    let strong = summary(&bug, &[Worked, Worked, Worked, Worked, Failed], CreditSource::Own);
+    assert_eq!(strong.autopilot().as_deref(), Some("5 credited runs, 80% worked"));
+    assert!(strong.proven());
+    let few = summary(&bug, &[Worked, Worked, Worked, Worked], CreditSource::Task);
+    assert_eq!(few.autopilot(), None, "4 credited runs are too few, however they went");
+    assert!(few.proven(), "3 credited runs, more than half worked, are a good record");
+    let weak = summary(&bug, &[Worked, Worked, Worked, Partly, Partly, Failed], CreditSource::Own);
+    assert_eq!(weak.autopilot(), None, "4 of 6 worked, the partly runs half: 67%");
+    let mixed = summary(&bug, &[Worked, Failed, Failed], CreditSource::Own);
+    assert!(!mixed.proven(), "a third worked");
+    assert!(!summary(&bug, &[], CreditSource::Own).proven());
+    let pinned = EdgeSummary { pinned: true, ..summary(&bug, &[], CreditSource::Own) };
+    assert_eq!(pinned.autopilot().as_deref(), Some("pinned"));
+    assert_eq!(EdgeSummary { banned: true, ..strong.clone() }.autopilot(), None, "never a banned edge");
+    assert_eq!(EdgeSummary { retired: true, ..pinned }.autopilot(), None, "never into a retired place");
+    assert!(!EdgeSummary { banned: true, ..strong }.proven());
 }

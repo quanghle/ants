@@ -218,7 +218,8 @@ fn envelope() -> Envelope {
         trail_spent: Some(TrailSpent { steps: 3, turns: 7, running: 1 }),
         route_change: Some(Box::new(trails::route_change())),
         trail_start: Some(Box::new(TrailStart {
-            trail: "nightly-audit".parse().unwrap(),
+            trail: Some("nightly-audit".parse().unwrap()),
+            goal: None,
             args: serde_json::json!({"repo": "app"}),
             limits: TrailLimits { steps: 100, wall_secs: 2 * 24 * 3600, ..TrailLimits::DEFAULT },
         })),

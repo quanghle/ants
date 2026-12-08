@@ -537,8 +537,11 @@ mod tests {
         assert_eq!(names, ["github", "alerts"]);
         assert_eq!(loaded.webhooks[0].creds.as_deref(), Some(team.join("github.creds").as_path()));
         assert_eq!(loaded.webhooks[1].destination, Destination::Channel("ops".parse().unwrap()));
-        let trails: Vec<Option<&str>> =
-            loaded.webhooks.iter().map(|w| w.trail.as_ref().map(|t| t.trail.as_str())).collect();
+        let trails: Vec<Option<&str>> = loaded
+            .webhooks
+            .iter()
+            .map(|w| w.trail.as_ref().and_then(|t| t.trail.as_ref()).map(TrailName::as_str))
+            .collect();
         assert_eq!(trails, [Some("triage"), None], "--trail names the trail each event starts");
 
         let err = add(args("github", &config, &team), "nats://127.0.0.1:4222", None).await.unwrap_err();

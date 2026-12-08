@@ -247,3 +247,30 @@ async fn a_run_stopped_from_the_cli_resumes_with_raised_limits_and_is_followed_t
     assert_eq!(lines.last().map(String::as_str), Some("done: built"), "{lines:#?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn a_run_for_a_goal_started_from_the_cli_waits_on_its_navigator_for_its_first_place() {
+    let Some(server) = NatsServer::start() else { return };
+    let mut lead = Conductor::start(&server).await;
+    let dir = scratch_dir("trail-cli-goal");
+    let both = output(ants(&server, &dir, &["trail", "run", "ship", "--goal", "ship v1", "--yes"])).await;
+    assert!(!both.status.success() && text(&both.stderr).contains("--goal"), "{}", text(&both.stderr));
+
+    let run = ["trail", "run", "--goal", "ship v1", "--yes", "--ant", "lead", "--explore", "1", "--autopilot", "off"];
+    let started = output(ants(&server, &dir, &run)).await;
+    assert!(started.status.success(), "{}", text(&started.stderr));
+    let stdout = text(&started.stdout);
+    assert!(stdout.starts_with("goal: ship v1\n"), "{stdout}");
+    assert!(stdout.contains("  explore:    1 ") && stdout.contains("  autopilot:  off"), "{stdout}");
+    let run = stdout.lines().find_map(|line| line.strip_prefix("started run ")).expect("started").split(' ').next();
+    let woken = loop {
+        let sent = tokio::time::timeout(Duration::from_secs(30), lead.sent.recv()).await.expect("a wake").unwrap();
+        if sent.navigates.is_some() {
+            break sent;
+        }
+    };
+    let wake = woken.navigates.as_deref().unwrap();
+    assert_eq!((Some(wake.run.as_str()), wake.kind), (run, ants_proto::NavigationKind::Start));
+    assert!(woken.text.contains("The run's goal: ship v1") && woken.text.contains("Explore budget: 1 of 1"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

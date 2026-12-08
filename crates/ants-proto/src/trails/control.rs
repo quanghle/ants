@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::TrailLimits;
+use super::{MAX_MAP_GOAL, TrailLimits};
 #[cfg(doc)]
 use crate::Envelope;
+use crate::questions::breaks_line;
 use crate::{Error, RunId, ThreadId, TrailName, UserId, subject};
 
 /// A human asking `ant`'s daemon, the conductor of the run, to start, stop or resume one, on [`subject::trail`] with core
@@ -27,7 +28,7 @@ pub struct TrailRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum TrailAction {
-    /// Start a run of `trail` with `args`, reporting on `thread`, which the asking human owns: its owner record names
+    /// Start a run of `trail`, or for its goal, with `args`, reporting on `thread`, which the asking human owns: its owner record names
     /// the human for the conductor ([`crate::owner_key`]) before the request goes, so the steps' recipients trust it.
     /// The run takes the request's id, so a start asked again under the same id starts one run.
     Start {
@@ -49,22 +50,70 @@ pub enum TrailAction {
 }
 
 /// The run a schedule's message asks its recipient to start, as the run's conductor ([`Envelope::trail_start`]): the
-/// saved trail `trail` with `args`, under `limits`, which the conductor refuses over [`TrailLimits::MAX`].
+/// saved trail `trail`, or a run for the goal `goal`, whose navigator chooses its first place, with `args`, under
+/// `limits`, which the conductor refuses over [`TrailLimits::MAX`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrailStart {
-    pub trail: TrailName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail: Option<TrailName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
     #[serde(default)]
     pub args: Value,
     #[serde(default)]
     pub limits: TrailLimits,
 }
 
-/// The script a run starts: a saved trail's, by name, or one given inline.
+impl TrailStart {
+    /// A start of the saved trail `trail`.
+    pub fn saved(trail: TrailName, args: Value, limits: TrailLimits) -> Self {
+        Self { trail: Some(trail), goal: None, args, limits }
+    }
+
+    /// What the run starts: its saved trail, or its goal; refused unless the start names exactly one, a goal checked
+    /// ([`check_goal`]).
+    pub fn source(&self) -> Result<TrailSource, String> {
+        match (&self.trail, &self.goal) {
+            (Some(trail), None) => Ok(TrailSource::Saved(trail.clone())),
+            (None, Some(goal)) => Ok(TrailSource::Goal(check_goal(goal)?)),
+            _ => Err("a trail start names exactly one of a saved trail and a goal".to_owned()),
+        }
+    }
+
+    /// What it starts, for telling: `trail review`, or `the goal "…"`.
+    pub fn what(&self) -> String {
+        match (&self.trail, &self.goal) {
+            (Some(trail), _) => format!("trail {trail}"),
+            (None, Some(goal)) => format!("the goal {goal:?}"),
+            (None, None) => "nothing".to_owned(),
+        }
+    }
+}
+
+/// What a run starts: a saved trail's script, by name, one given inline, or a goal, for which its navigator chooses
+/// the run's first place among the saved trails ([`crate::NavigationKind::Start`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrailSource {
     Saved(TrailName),
     Script(String),
+    Goal(String),
+}
+
+/// `goal`, trimmed, as a run's goal: one line of 1 to [`MAX_MAP_GOAL`] characters.
+pub fn check_goal(goal: &str) -> Result<String, String> {
+    let goal = goal.trim();
+    if goal.is_empty() {
+        return Err("the goal is empty: say in a line what the run is for".to_owned());
+    }
+    if goal.chars().any(breaks_line) {
+        return Err("the goal is one line".to_owned());
+    }
+    let chars = goal.chars().count();
+    if chars > MAX_MAP_GOAL {
+        return Err(format!("the goal has {chars} characters; a goal has at most {MAX_MAP_GOAL}"));
+    }
+    Ok(goal.to_owned())
 }
 
 impl TrailRequest {
@@ -156,6 +205,21 @@ mod tests {
 
     use super::*;
     use crate::p;
+
+    #[test]
+    fn a_trail_start_names_a_saved_trail_or_a_goal_of_one_line() {
+        let saved = TrailStart::saved("review".parse().unwrap(), Value::Null, TrailLimits::DEFAULT);
+        assert_eq!(saved.source(), Ok(TrailSource::Saved("review".parse().unwrap())));
+        assert_eq!(saved.what(), "trail review");
+        let goal = TrailStart { trail: None, goal: Some(" triage the new issues ".to_owned()), ..saved.clone() };
+        assert_eq!(goal.source(), Ok(TrailSource::Goal("triage the new issues".to_owned())));
+        let both = TrailStart { goal: goal.goal, ..saved };
+        assert!(both.source().unwrap_err().contains("exactly one"));
+        assert!(check_goal("  ").unwrap_err().contains("empty"));
+        assert!(check_goal("two\nlines").unwrap_err().contains("one line"));
+        assert!(check_goal(&"g".repeat(MAX_MAP_GOAL + 1)).unwrap_err().contains("at most 300"));
+        assert_eq!(check_goal(&"g".repeat(MAX_MAP_GOAL)).map(|goal| goal.len()), Ok(MAX_MAP_GOAL));
+    }
 
     #[test]
     fn a_trail_request_and_its_answer_go_on_the_conductors_subjects() {

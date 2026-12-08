@@ -30,6 +30,8 @@ pub struct Listed {
     pub to: Destination,
     /// The saved trail its firings start, if they start one.
     pub trail: Option<String>,
+    /// The goal its firings start a run for, if they start one.
+    pub goal: Option<String>,
     pub catch_up: bool,
     /// None once it fires no more.
     pub next: Option<DateTime<Utc>>,
@@ -63,6 +65,7 @@ fn with_sent(listed: Vec<ListedSchedule>, sent: Option<&Sent>) -> Vec<Listed> {
                 when: schedule.when,
                 to: schedule.to,
                 trail: schedule.trail,
+                goal: schedule.goal,
                 catch_up: schedule.catch_up,
                 next: schedule.next,
                 last,
@@ -132,6 +135,9 @@ pub fn table(listed: &[Listed]) -> String {
         if let Some(trail) = &schedule.trail {
             let _ = write!(to, ", trail {trail}");
         }
+        if let Some(goal) = &schedule.goal {
+            let _ = write!(to, ", goal {goal:?}");
+        }
         let mut when = schedule.when.clone();
         if schedule.catch_up {
             when.push_str(", catch_up");
@@ -155,6 +161,7 @@ pub fn json_line(schedule: &Listed) -> Value {
         "when": schedule.when,
         to_kind: to,
         "trail": schedule.trail,
+        "goal": schedule.goal,
         "catch_up": schedule.catch_up,
         "next": schedule.next,
         "last_due": schedule.last.as_ref().map(|last| last.due),

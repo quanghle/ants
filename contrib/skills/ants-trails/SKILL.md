@@ -316,8 +316,8 @@ refused too: the refusal comes back as a note on the step's thread, and the scri
 
 ## Navigating
 
-A run's navigator chooses where the run goes where its script does not say: after a `fork()`, at a freehand place, and
-for a route change asked under `"route_changes": "ask"`. It is the run's conductor, or the colony's navigator when a
+A run's navigator chooses where the run goes where its script does not say: after a `fork()`, at a freehand place,
+where a run started for a goal starts, and for a route change asked under `"route_changes": "ask"`. It is the run's conductor, or the colony's navigator when a
 human named one (`ants colony set --navigator ANT`). The conductor's daemon wakes it once with a message on the run's
 thread: the run's journey (at most 4 KiB), the place with its description, outcomes and, if freehand, instructions,
 the map's ranked edges from there with their reasons, the tips left at that fork, and how to answer. Answer with the
@@ -335,6 +335,17 @@ it declares. Before choosing, `find_trails(from="trail@waypoint", outcome=…)` 
 `trail_tips` lists the tips left at the fork; after choosing, `leave_tip` there leaves what the choice taught, under
 the fork's tip key `fork:<place>`, for later navigators; steps never carry those tips. A refused `navigate` says why;
 answer again.
+
+- **Goal starts.** `run_trail(goal: "triage the new issues")` (or `ants trail run --goal`, a schedule's `goal =`)
+  starts a run with no place: its navigator is woken with the goal and the places the map ranks to start at for it,
+  and answers `go` naming the saved `trail` and `at` to start at, or `finish` when none serves. The run's `args` are
+  its first place's input unless `state` says otherwise.
+- **Autopilot.** At a fork, the conductor takes a pinned edge, or one with at least 5 credited runs and 80% worked,
+  without waking the navigator, while the run's `autopilot` limit is on (the default); the route shows the move as by
+  autopilot, with why. Banned edges and retired places are never taken.
+- **Exploration.** A `go` to a place no credited edge of the map leads to from where the run is spends the run's
+  `explore` budget (default 2); past it the move is refused, so go where a credited edge leads or finish. Where no
+  edge has a good record, the wake asks to explore: find a place with `find_trails`, or save one with `save_trail`.
 
 ## Tips
 
@@ -1412,12 +1423,14 @@ Args:
 ## Running a trail
 
 A human starts a run with `ants trail run`, which shows what the run may spend before it starts and takes the limit
-flags `--steps`, `--at-once`, `--turns` and `--wall`; an ant starts one with the `run_trail` MCP tool, from a saved
-trail's `name` or a `script` of its own, on its current thread, getting the run's id at once or, with `wait`, its
-result; a `[[schedule]]` entry with `trail =` (and `args =`, a table) starts a saved trail on its `ant` at each firing,
+flags `--steps`, `--at-once`, `--turns`, `--wall`, `--explore` and `--autopilot`; an ant starts one with the `run_trail`
+MCP tool, from a saved trail's `name`, a `script` of its own or a `goal` ([Navigating](#navigating)), on its current
+thread, getting the run's id at once or, with `wait`, its
+result; a `[[schedule]]` entry with `trail =` (and `args =`, a table) starts a saved trail on its `ant` at each firing
+(with `goal =`, a run for the goal),
 and a `[[webhook]]` entry with `trail =` at each event, the event's text in `args["text"]`. `run_trail`'s `limits`
-(`{"steps", "at_once", "turns", "wall"}`) and a schedule's or webhook's `limits` table set the same limits as those
-flags. `trail_status` tells how a run the ant conducts stands (state, steps and turns spent of its limits, the
+(`{"steps", "at_once", "turns", "wall", "explore", "autopilot"}`) and a schedule's or webhook's `limits` table set the
+same limits as those flags. `trail_status` tells how a run the ant conducts stands (state, steps and turns spent of its limits, the
 steps it waits on, the turn it waits on its navigator for, the result), and `stop_trail` stops one, which only a human resumes. `find_trails` finds saved
 trails for a task by their ratings, and `rate_trail` rates a run once it ends ([Finding and
 rating](#finding-and-rating)). Saved trails are colony-wide:

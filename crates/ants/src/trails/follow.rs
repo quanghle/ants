@@ -217,9 +217,13 @@ pub(crate) async fn follow(js: &jetstream::Context, run: TrailRun, json: bool) -
 /// [`follow`] the run `run` in `records`, bearing with them as `patience` says.
 pub(super) async fn following(mut records: impl Records, run: TrailRun, json: bool, patience: Patience) -> Result<()> {
     if !json {
-        let trail = run.first_trail().map_or_else(|| "an inline script".to_owned(), |t| format!("trail {t}"));
+        let trail = match (&run.goal, run.first_trail()) {
+            (Some(goal), _) => format!("for the goal {goal:?}"),
+            (None, Some(trail)) => format!("of trail {trail}"),
+            (None, None) => "of an inline script".to_owned(),
+        };
         println!(
-            "following run {} of {trail} on {} (interrupting stops the following, not the run)",
+            "following run {} {trail} on {} (interrupting stops the following, not the run)",
             run.run, run.conductor
         );
     }

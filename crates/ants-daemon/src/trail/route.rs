@@ -69,9 +69,11 @@ impl Trails {
         state: serde_json::Value,
         via: LegVia,
     ) -> Result<(TrailLeg, Run, String), String> {
-        let current = header.leg().ok_or("the run is on no leg")?;
         let (trail, script, local) = match to {
-            To::Current => (current.trail.clone(), current.script.clone(), current.local),
+            To::Current => {
+                let current = header.leg().ok_or("the run is on no leg")?;
+                (current.trail.clone(), current.script.clone(), current.local)
+            }
             To::Saved(name) => {
                 let found = self.inner.saved.script(&name).await?;
                 (Some(name), found.script, found.local)

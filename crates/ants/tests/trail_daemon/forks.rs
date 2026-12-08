@@ -9,7 +9,7 @@ use ants_proto::{LegVia, MAX_JOURNEY_SUMMARY, MoveKind, Mover, Navigate, Navigat
 use super::children::human_origin;
 use super::*;
 
-const TRIAGE: &str = r#"meta = {
+pub(super) const TRIAGE: &str = r#"meta = {
     "name": "triage",
     "description": "Triages an issue",
     "phases": [],
@@ -38,7 +38,7 @@ async def classify(issue):
     await fork(kind, state={"issue": issue})
 "#;
 
-const FIX: &str = r#"meta = {"name": "fix", "description": "Fixes a bug", "phases": []}
+pub(super) const FIX: &str = r#"meta = {"name": "fix", "description": "Fixes a bug", "phases": []}
 await agent(f"fix {args['issue']}", ant="dev")
 "#;
 
@@ -161,7 +161,8 @@ async fn a_fork_at_an_undeclared_outcome_raises_and_one_at_a_declared_outcome_wa
     assert!(ok && text.contains("A crash report is a bug: fix it"), "the navigator finds the fork's tips: {text}");
     let (ok, text) =
         call(&client, "navigate", json!({"action": "go", "trail": "fix", "reason": "a crash to fix"})).await;
-    assert_eq!((ok, text), (true, format!("Run {run} goes on to fix.")));
+    let explored = "No credited edge leads there: an exploration, 1 of its explore budget of 2 left.";
+    assert_eq!((ok, text), (true, format!("Run {run} goes on to fix. {explored}")));
     drop(handling);
     let step = lead.step().await;
     assert_eq!(step.text, "fix ants-1", "the fork's state is the place's input");

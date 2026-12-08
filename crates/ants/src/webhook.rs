@@ -635,7 +635,7 @@ impl Hook {
                     );
                     return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, &why));
                 }
-                (format!("Run of trail {} for an event of webhook {}.", start.trail, hook.name), Some(start))
+                (format!("Run of {} for an event of webhook {}.", start.what(), hook.name), Some(start))
             }
         };
         let delivered = bus

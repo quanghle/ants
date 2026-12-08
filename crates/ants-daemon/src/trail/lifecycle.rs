@@ -1,11 +1,11 @@
-//! A run's lifecycle: starting it, from a saved trail or a script, by a human, a schedule's firing or a step; stopping
-//! it; and resuming it, stopped or failed on a limit.
+//! A run's lifecycle: starting it, from a saved trail, a script or a goal ([`super::goals`]), by a human, a schedule's
+//! firing or a step; stopping it; and resuming it, stopped or failed on a limit.
 
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
-    Envelope, MAX_TRAIL_ARGS, MAX_TRAIL_PHASES, MAX_TRAIL_SCRIPT, PendingCall, RunId, RunLimit, RunState, StepStage,
-    ThreadId, TrailFunction, TrailLeg, TrailLimits, TrailName, TrailRun, TrailSource, TrailStart, Unresumable, UserId,
-    WaitingStep, step_phase,
+    Envelope, MAX_TRAIL_ARGS, MAX_TRAIL_PHASES, MAX_TRAIL_SCRIPT, Navigation, NavigationKind, PendingCall, RunId,
+    RunLimit, RunState, StepStage, ThreadId, TrailFunction, TrailLeg, TrailLimits, TrailName, TrailRun, TrailSource,
+    TrailStart, Unresumable, UserId, WaitingStep, check_goal, step_phase,
 };
 use ants_trail::Run;
 use anyhow::Result;
@@ -20,7 +20,8 @@ impl Trails {
         self.start_as(RunId::generate(), start).await
     }
 
-    /// Start the run of the saved trail `start` that `firing`, a schedule's message to the conductor, asks for: on the
+    /// Start the run of the saved trail, or for the goal, `start` that `firing`, a schedule's message to the conductor,
+    /// asks for: on the
     /// firing's thread, answering to its owner, under the limits it asks for. The run takes the firing's id, so a firing
     /// delivered again starts none.
     pub async fn start_fired(&self, firing: &Envelope, start: &TrailStart) -> Result<RunId, String> {
@@ -39,7 +40,7 @@ impl Trails {
             None => {}
         }
         let start = StartRun {
-            trail: TrailSource::Saved(start.trail.clone()),
+            trail: start.source()?,
             args: start.args.clone(),
             owner: firing.owner.clone(),
             origin: crate::provider::context::origin(firing, None, &self.inner.humans.humans()),
@@ -62,26 +63,46 @@ impl Trails {
             Some(_) => Some(self.inner.answering.lock().await),
             None => None,
         };
-        let (name, script, local) = match trail {
+        let (name, script, local, goal) = match trail {
             TrailSource::Saved(name) => {
                 let found = self.inner.saved.script(&name).await?;
-                (Some(name), found.script, found.local)
+                (Some(name), found.script, found.local, None)
             }
             TrailSource::Script(_) if !origin.trusted() => {
                 return Err("a run started from a webhook's thread runs only saved trails".to_owned());
             }
-            TrailSource::Script(script) => (None, script, false),
+            TrailSource::Script(script) => (None, script, false, None),
+            TrailSource::Goal(goal) => (None, String::new(), false, Some(check_goal(&goal)?)),
         };
         if let Some(from) = &spends_from {
             limits = self.start_answering(&run, &thread, from, limits).await?;
         }
-        let (leg, engine, session) =
-            Leg { trail: name, local, script, at: None, args, first_call: 0 }.prepare(&limits)?;
-        let now = leg.started_at;
+        let (route, engine, session, navigation) = match &goal {
+            // A run for a goal waits on its navigator for its first place.
+            Some(_) => {
+                let (engine, session) = super::goals::waiting(args, &limits)?;
+                let navigation = Navigation {
+                    kind: NavigationKind::Start,
+                    navigator: self.navigator().await,
+                    leg: 0,
+                    call: None,
+                    since: Utc::now(),
+                    woken: false,
+                    detour: None,
+                };
+                (Vec::new(), engine, session, Some(navigation))
+            }
+            None => {
+                let (leg, engine, session) =
+                    Leg { trail: name, local, script, at: None, args, first_call: 0 }.prepare(&limits)?;
+                (vec![leg], engine, session, None)
+            }
+        };
+        let now = Utc::now();
         let header = TrailRun {
             run,
             conductor: self.inner.ant.clone(),
-            route: vec![leg],
+            route,
             owner,
             thread,
             parent: None,
@@ -89,7 +110,9 @@ impl Trails {
             grants: Vec::new(),
             returns: Vec::new(),
             detours: Vec::new(),
-            navigation: None,
+            navigation,
+            goal,
+            explored: 0,
             origin,
             work_branch,
             limits,

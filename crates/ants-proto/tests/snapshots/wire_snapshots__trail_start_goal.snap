@@ -1,0 +1,18 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "goal": "triage the issues opened today",
+  "args": null,
+  "limits": {
+    "steps": 50,
+    "concurrency": 4,
+    "turns": 500,
+    "wall_secs": 86400,
+    "compute_ms": 10000,
+    "session_bytes": 786432,
+    "explore": 2,
+    "autopilot": true
+  }
+}

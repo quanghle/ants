@@ -130,10 +130,7 @@ pub fn rating_hint(run: &TrailRun) -> String {
 /// rate it whatever tool rules narrow the thread.
 pub(crate) fn invitation(ant: &UserId, run: &TrailRun) -> Option<Envelope> {
     let ended_at = run.ended_at?;
-    let name = match run.first_trail() {
-        Some(trail) => format!("Run {} of trail {trail}", run.run),
-        None => format!("Run {} of an inline script", run.run),
-    };
+    let name = run.named();
     let spent = format!("{} steps, {} turns", run.steps, run.turns);
     let mut text = match &run.state {
         RunState::Done { result } => {
@@ -153,7 +150,7 @@ pub(crate) fn invitation(ant: &UserId, run: &TrailRun) -> Option<Envelope> {
     {
         let _ = write!(text, "\nArgs: {}", clip(&leg.args.to_string(), MAX_ARGS));
     }
-    if run.route.len() > 1 {
+    if run.route.len() > 1 || (run.goal.is_some() && !run.route.is_empty()) {
         let _ = write!(text, "\nRoute: {}", run.route_text());
     }
     if let Some(parent) = &run.parent {

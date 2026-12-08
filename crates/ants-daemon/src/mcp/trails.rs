@@ -12,7 +12,7 @@ use std::time::Duration;
 use ants_proto::provider::Origin;
 use ants_proto::{
     ChangeKind, Envelope, NoticeKind, RouteChange, RunId, RunState, SpendsFrom, ThreadId, TrailFunction, TrailName,
-    TrailRun, TrailSource, TrailSpent, WorkBranch, move_reason,
+    TrailRun, TrailSource, TrailSpent, WorkBranch, check_goal, move_reason,
 };
 use chrono::{DateTime, Utc};
 use rmcp::handler::server::wrapper::Parameters;
@@ -41,12 +41,17 @@ const NOT_A_STEP: &str = "change_route is for an ant answering a trail step, on 
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct RunTrail {
-    /// A saved trail's name; give it or `script`.
+    /// A saved trail's name; give it, `script` or `goal`.
     #[serde(default)]
     name: Option<String>,
-    /// A trail script to run once, starting with its `meta` literal; give it or `name`.
+    /// A trail script to run once, starting with its `meta` literal; give it, `name` or `goal`.
     #[serde(default)]
     script: Option<String>,
+    /// What the run is for, one line of at most 300 characters, instead of `name` or `script`: the run starts at no
+    /// place, and its navigator chooses the first among the places of the colony's saved trails, as the trail map
+    /// ranks them for the goal.
+    #[serde(default)]
+    goal: Option<String>,
     /// The run's JSON input, the script's `args`.
     #[serde(default)]
     args: Value,
@@ -120,10 +125,12 @@ struct StopTrail {
 /// What `run_trail` teaches: how to call it, then how to write a trail.
 fn description() -> String {
     format!(
-        "Start a trail run conducted by this ant: a saved trail by `name`, or a `script` of its own (refused on a \
+        "Start a trail run conducted by this ant: a saved trail by `name`, a `goal` in a line, whose navigator (this \
+         ant, or the colony's) chooses the run's first place among the saved trails' places as the trail map ranks \
+         them, or a `script` of its own (refused on a \
          thread a webhook started or one an attempt at a task of untrusted origin works or worked on, where a saved trail runs \
          untrusted), with `args` as its JSON input and `limits` raising or lowering what it may spend \
-         (`steps`, `at_once`, `turns`, `wall`). The run reports on the current thread and answers to the thread's \
+         (`steps`, `at_once`, `turns`, `wall`, `explore`, `autopilot`). The run reports on the current thread and answers to the thread's \
          owner, who gets its end there. Returns the run id at once, or with `wait` the run's result or error (waiting \
          at most `timeout`). Started while answering a trail step, the run spends from the step's run: its limits are \
          cut to what the step's grant leaves after the runs already started answering it, what it spends counts \
@@ -138,6 +145,22 @@ fn description() -> String {
     )
 }
 
+/// What `run_trail`'s answer adds for a run started for a goal.
+const NAVIGATED: &str =
+    " It has no place yet: its navigator is woken on the thread to choose where it starts, and answers with navigate.";
+
+/// What `run_trail` runs: exactly one of a saved trail's `name`, a `script` and a `goal`.
+fn run_source(name: Option<String>, script: Option<String>, goal: Option<String>) -> Result<TrailSource, String> {
+    Ok(match (name, script, goal) {
+        (Some(name), None, None) => {
+            TrailSource::Saved(name.trim().parse::<TrailName>().map_err(|e| format!("name {name:?}: {e}"))?)
+        }
+        (None, Some(script), None) => TrailSource::Script(script),
+        (None, None, Some(goal)) => TrailSource::Goal(check_goal(&goal).map_err(|e| format!("goal: {e}"))?),
+        _ => return Err("give exactly one of `name`, `script` and `goal`".to_owned()),
+    })
+}
+
 impl Hub {
     /// Start the run `args` asks for on `thread`, and wait for its end when they say so.
     async fn run_trail(
@@ -147,13 +170,7 @@ impl Hub {
         cancelled: impl Future<Output = ()>,
     ) -> Result<String, String> {
         let trails = self.trails.get().ok_or(NO_TRAILS)?;
-        let trail = match (args.name, args.script) {
-            (Some(name), None) => {
-                TrailSource::Saved(name.trim().parse::<TrailName>().map_err(|e| format!("name {name:?}: {e}"))?)
-            }
-            (None, Some(script)) => TrailSource::Script(script),
-            _ => return Err("give either `name` or `script`".to_owned()),
-        };
+        let trail = run_source(args.name, args.script, args.goal)?;
         let wait = if args.wait { Some(ask_wait(args.timeout.as_deref())?) } else { None };
         let limits = args.limits.unwrap_or_default().limits().map_err(|e| format!("limits: {e}"))?;
         let (current, task_attempt) = {
@@ -175,7 +192,9 @@ impl Hub {
         let (described, detour) = match &trail {
             TrailSource::Script(script) => (crate::trail::script_description(script), None),
             TrailSource::Saved(name) => (None, Some(name.clone())),
+            TrailSource::Goal(_) => (None, None),
         };
+        let navigated = if matches!(trail, TrailSource::Goal(_)) { NAVIGATED } else { "" };
         let spends = async |run: &RunId| {
             let Some(from) = &spends_from else { return String::new() };
             let limits = match trails.run(run).await {
@@ -210,7 +229,7 @@ impl Hub {
             let spends = spends(&run).await;
             let started = format!(
                 "Started run {run} on thread {thread}; its end goes to the thread's owner there, and invites this \
-                 ant's rating of it.{untrusted}{linked}{spends}"
+                 ant's rating of it.{navigated}{untrusted}{linked}{spends}"
             );
             return Ok(format!("{started}{}", well_rated(trails, described.as_deref()).await));
         };
@@ -220,7 +239,8 @@ impl Hub {
         let linked = self.link_trail_run(thread, task_attempt.as_deref(), &run).await;
         let spends = spends(&run).await;
         let started = format!(
-            "Started run {run} on thread {thread}; its end goes to the thread's owner there.{untrusted}{linked}{spends}"
+            "Started run {run} on thread {thread}; its end goes to the thread's owner there.{navigated}{untrusted}\
+             {linked}{spends}"
         );
         let suggested = well_rated(trails, described.as_deref()).await;
         let unended = |why: String| format!("{started} {why} Its end invites this ant's rating of it.{suggested}");
@@ -440,14 +460,6 @@ fn run_id(run: &str) -> Result<RunId, String> {
     run.trim().parse().map_err(|e| format!("run {run:?}: {e}"))
 }
 
-/// The run's name: the trail it started, or an inline script.
-fn named(header: &TrailRun) -> String {
-    match header.first_trail() {
-        Some(trail) => format!("Run {} of trail {trail}", header.run),
-        None => format!("Run {} of an inline script", header.run),
-    }
-}
-
 fn state(header: &TrailRun) -> String {
     match &header.state {
         RunState::Waiting => "waiting on humans".to_owned(),
@@ -469,7 +481,7 @@ fn ran(header: &TrailRun, now: DateTime<Utc>) -> String {
 fn status_text(status: &RunStatus, now: DateTime<Utc>) -> String {
     let RunStatus { header, waiting, queued, navigation } = status;
     let limits = &header.limits;
-    let mut out = format!("{}: {}.", named(header), state(header));
+    let mut out = format!("{}: {}.", header.named(), state(header));
     if let Some(phase) = &header.phase {
         let _ = write!(out, " Phase: {phase}.");
     }
@@ -567,7 +579,7 @@ fn listing(runs: &[TrailRun], now: DateTime<Utc>) -> String {
         let _ = write!(
             out,
             "\n- {}: {}; {} of {} steps, {} of {} turns; started {} ago",
-            named(header),
+            header.named(),
             state(header),
             header.steps,
             header.limits.steps,

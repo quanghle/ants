@@ -43,6 +43,13 @@ pub const MAP_LATEST_REASONS: usize = 3;
 pub const MAX_MAP_GOAL: usize = MAX_RATING_TASK;
 /// Most characters of a credit's reason.
 pub const MAX_CREDIT_WHY: usize = MAX_RATING_WHY;
+/// Fewest credited runs of an edge autopilot takes without a human's pin ([`EdgeSummary::autopilot`]).
+pub const AUTOPILOT_RUNS: u32 = 5;
+/// Least weighted share of an edge's credits that worked for autopilot to take it ([`EdgeSummary::autopilot`]).
+pub const AUTOPILOT_WORKED: f64 = 0.8;
+/// Fewest credited runs of an edge with a good record ([`EdgeSummary::proven`]): where none leaves a place, its
+/// navigator is asked to explore.
+pub const PROVEN_RUNS: u32 = 3;
 
 /// An edge of the map: from a place, or a run's start (`from` none), and the outcome that place ended with (none when
 /// the move named none), to a place. Shown as `start -> fix`, `triage@classify -> fix` or
@@ -207,7 +214,7 @@ impl MapMove {
             reason: entered.via.reason.clone(),
             at: entered.started_at,
             untrusted: !run.origin.trusted(),
-            goal: None,
+            goal: run.goal.as_deref().map(|goal| crate::one_line(goal, MAX_MAP_GOAL)).filter(|goal| !goal.is_empty()),
         })
     }
 
@@ -531,6 +538,31 @@ impl EdgeSummary {
             banned: false,
             retired: false,
         }
+    }
+
+    /// Why autopilot takes the edge without a navigator's turn, as the move's reason: `pinned` for one a human pinned,
+    /// or its record, `7 credited runs, 86% worked`, for one with at least [`AUTOPILOT_RUNS`] credited runs of which
+    /// at least [`AUTOPILOT_WORKED`] worked by weight ([`Credits::rate`], a partly counting half). None for any other,
+    /// and for one banned or into a retired place.
+    pub fn autopilot(&self) -> Option<String> {
+        if self.banned || self.retired {
+            return None;
+        }
+        if self.pinned {
+            return Some("pinned".to_owned());
+        }
+        let rate = self.credits.rate()?;
+        (self.credited >= AUTOPILOT_RUNS && rate >= AUTOPILOT_WORKED)
+            .then(|| format!("{} credited runs, {:.0}% worked", self.credited, rate * 100.0))
+    }
+
+    /// Whether the edge has a good record: at least [`PROVEN_RUNS`] credited runs, of which more than half worked by
+    /// weight, neither banned nor into a retired place.
+    pub fn proven(&self) -> bool {
+        !self.banned
+            && !self.retired
+            && self.credited >= PROVEN_RUNS
+            && self.credits.rate().is_some_and(|rate| rate > 0.5)
     }
 
     fn took(&mut self, taken: &MapMove, credit: Option<&MapCredit>) {

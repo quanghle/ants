@@ -1,13 +1,14 @@
-//! A run's wait on its navigator, as a human's client tells it ([`NavigationWait`]): why it waits (a fork with its
-//! outcome, a freehand place, a route change asked), on which navigator, since when, and whether the navigator was
+//! A run's wait on its navigator, as a human's client tells it ([`NavigationWait`]): why it waits (a goal start, a
+//! fork with its outcome, a freehand place, a route change asked), on which navigator, since when, and whether the navigator was
 //! woken or its detour is under way.
 
 use ants_proto::{MAX_MOVE_REASON, NavigationKind, NavigationWait, one_line};
 
-/// Why the run waits: `at a fork with outcome bug`, `at a freehand place`, or `to take or refuse the detour to
-/// bisect dev-a asked: flaky test`.
+/// Why the run waits: `to choose where it starts, for its goal`, `at a fork with outcome bug`, `at a freehand place`,
+/// or `to take or refuse the detour to bisect dev-a asked: flaky test`.
 pub fn why(wait: &NavigationWait) -> String {
     match wait.navigation.kind {
+        NavigationKind::Start => "to choose where it starts, for its goal".to_owned(),
         NavigationKind::Fork => match &wait.outcome {
             Some(outcome) => format!("at a fork with outcome {outcome}"),
             None => "at a fork".to_owned(),
@@ -41,7 +42,7 @@ pub fn line(wait: &NavigationWait, asked: &str) -> String {
     format!("waits on its navigator {} {}, asked {asked}, {}", wait.navigation.navigator, why(wait), woken(wait))
 }
 
-/// The wait in a word, for a column of a listing: `fork`, `freehand` or `request`.
+/// The wait in a word, for a column of a listing: `start`, `fork`, `freehand` or `request`.
 pub fn marker(wait: &NavigationWait) -> &'static str {
     wait.navigation.kind.as_str()
 }
@@ -91,5 +92,11 @@ mod tests {
         let request = NavigationWait { change: Some(change), ..wait(NavigationKind::Request) };
         assert_eq!(why(&request), "to take or refuse the detour to bisect dev-a asked: flaky test");
         assert_eq!(why(&wait(NavigationKind::Request)), "to take or refuse a route change");
+        let start = wait(NavigationKind::Start);
+        assert_eq!(
+            line(&start, "1m ago"),
+            "waits on its navigator nav-a to choose where it starts, for its goal, asked 1m ago, woken"
+        );
+        assert_eq!(marker(&start), "start");
     }
 }

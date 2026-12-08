@@ -11,6 +11,8 @@ expression: value
     "turns": 500,
     "wall_secs": 172800,
     "compute_ms": 10000,
-    "session_bytes": 786432
+    "session_bytes": 786432,
+    "explore": 2,
+    "autopilot": true
   }
 }

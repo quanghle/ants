@@ -38,6 +38,9 @@ pub struct ListedSchedule {
     pub to: Destination,
     /// The saved trail its firings start, if they start one.
     pub trail: Option<String>,
+    /// The goal its firings start a run for, if they start one ([`crate::TrailStart::goal`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
     pub catch_up: bool,
     /// Its next firing; none once it fires no more.
     pub next: Option<DateTime<Utc>>,

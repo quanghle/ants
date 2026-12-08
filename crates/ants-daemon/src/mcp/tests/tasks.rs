@@ -531,8 +531,10 @@ async fn a_run_started_from_the_attempt_s_thread_is_linked_to_it_and_one_from_an
     let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "parsed"})).await;
     assert!(!ok && text.contains("find_trails and run_trail"), "{text}");
 
-    let (ok, text) = call(&client, "run_trail", script.clone()).await;
+    let goal = serde_json::json!({"goal": "parse the dates"});
+    let (ok, text) = call(&client, "run_trail", goal).await;
     assert!(ok && text.contains(&format!("It is linked to the live attempt at task {task} on this thread")), "{text}");
+    assert!(text.contains("It has no place yet"), "a goal start counts for the trail gate: {text}");
     let run: ants_proto::RunId = text.strip_prefix("Started run ").unwrap().split_once(' ').unwrap().0.parse().unwrap();
     let attempt = stores.task(&task).await.unwrap().unwrap().task.attempt.unwrap();
     assert_eq!(attempt.trail_runs, vec![run]);

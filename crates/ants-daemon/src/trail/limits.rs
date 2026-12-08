@@ -18,6 +18,11 @@ pub struct AskedLimits {
     pub turns: Option<u32>,
     /// Time from the run's start to its end, stopped time included, such as `2h` or `3d`: 24h by default, at most 7d.
     pub wall: Option<String>,
+    /// Moves of the run's navigator to places no credited edge of the trail map leads to from where the run is: 2 by
+    /// default, at most 10; 0 allows none.
+    pub explore: Option<u32>,
+    /// Whether the run takes a strong edge of the trail map at a fork without its navigator's turn: on by default.
+    pub autopilot: Option<bool>,
 }
 
 impl AskedLimits {
@@ -41,12 +46,17 @@ impl AskedLimits {
                 _ => {}
             }
         }
+        if let Some(explore) = self.explore.filter(|&explore| explore > max.explore) {
+            return Err(format!("explore is over the most a run may take, {}: {explore}", max.explore));
+        }
         let base = TrailLimits::DEFAULT;
         Ok(TrailLimits {
             steps: self.steps.unwrap_or(base.steps),
             concurrency: self.at_once.unwrap_or(base.concurrency),
             turns: self.turns.unwrap_or(base.turns),
             wall_secs: wall.unwrap_or(base.wall_secs),
+            explore: self.explore.unwrap_or(base.explore),
+            autopilot: self.autopilot.unwrap_or(base.autopilot),
             ..base
         })
     }
@@ -59,8 +69,22 @@ mod tests {
     #[test]
     fn each_limit_asked_replaces_its_default_up_to_its_maximum() {
         assert_eq!(AskedLimits::default().limits(), Ok(TrailLimits::DEFAULT));
-        let asked = AskedLimits { steps: Some(500), at_once: Some(8), turns: None, wall: Some("7d".to_owned()) };
-        let limits = TrailLimits { steps: 500, concurrency: 8, wall_secs: 7 * 24 * 3600, ..TrailLimits::DEFAULT };
+        let asked = AskedLimits {
+            steps: Some(500),
+            at_once: Some(8),
+            wall: Some("7d".to_owned()),
+            explore: Some(0),
+            autopilot: Some(false),
+            ..AskedLimits::default()
+        };
+        let limits = TrailLimits {
+            steps: 500,
+            concurrency: 8,
+            wall_secs: 7 * 24 * 3600,
+            explore: 0,
+            autopilot: false,
+            ..TrailLimits::DEFAULT
+        };
         assert_eq!(asked.limits(), Ok(limits));
         for (asked, why) in [
             (AskedLimits { steps: Some(501), ..AskedLimits::default() }, "steps is over the most a run may take, 500"),
@@ -74,6 +98,10 @@ mod tests {
                 "wall is over the most a run may take, 7d",
             ),
             (AskedLimits { wall: Some("soon".to_owned()), ..AskedLimits::default() }, "wall: "),
+            (
+                AskedLimits { explore: Some(11), ..AskedLimits::default() },
+                "explore is over the most a run may take, 10",
+            ),
         ] {
             let refused = asked.limits().unwrap_err();
             assert!(refused.starts_with(why), "{asked:?}: {refused}");

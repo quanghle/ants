@@ -142,6 +142,18 @@ impl Session {
         &self.limits
     }
 
+    /// The script the run runs.
+    #[must_use]
+    pub fn script(&self) -> &str {
+        &self.script
+    }
+
+    /// The run's input, the script's `args`.
+    #[must_use]
+    pub fn args(&self) -> &Value {
+        &self.args
+    }
+
     /// The answered calls, in the order the session receives their answers.
     #[must_use]
     pub fn answered(&self) -> &[u32] {

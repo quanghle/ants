@@ -42,7 +42,7 @@ fn every_wire_enum_s_as_str_is_the_name_serde_writes() {
     named_as_on_the_wire!(ChangeKind: Detour, Switch, SwitchAndReturn);
     named_as_on_the_wire!(MoveKind: Start, Goto, Fork, Switch, Detour, Return);
     named_as_on_the_wire!(NavigateAction: Go, Detour, Finish, Take, Refuse);
-    named_as_on_the_wire!(NavigationKind: Fork, Freehand, Request);
+    named_as_on_the_wire!(NavigationKind: Fork, Freehand, Request, Start);
     named_as_on_the_wire!(RatingOutcome: Worked, Partly, Failed);
     named_as_on_the_wire!(State: Working, WaitingApproval, Idle, Failed, SignedOut);
     named_as_on_the_wire!(StepStage: Started, Asked, Answered, Failed, Dropped);

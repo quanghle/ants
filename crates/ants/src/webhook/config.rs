@@ -465,7 +465,7 @@ impl Webhook {
             Some(trail) => {
                 let args = serde_json::Value::Object(entry.args.unwrap_or_default());
                 let limits = entry.limits.unwrap_or_default().limits().map_err(|e| anyhow!("limits: {e}"))?;
-                Some(TrailStart { trail, args, limits })
+                Some(TrailStart::saved(trail, args, limits))
             }
         };
         let (owner, allow) = (entry.owner, entry.allow);

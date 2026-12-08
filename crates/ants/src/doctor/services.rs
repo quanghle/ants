@@ -182,8 +182,8 @@ pub(super) async fn check_webhook_trails(
 ) -> Vec<Check> {
     let mut checks = Vec::new();
     for hook in webhooks {
-        let Some(start) = &hook.trail else { continue };
-        let (check, trail) = (format!("webhook {} trail", hook.name), &start.trail);
+        let Some(trail) = hook.trail.as_ref().and_then(|start| start.trail.as_ref()) else { continue };
+        let check = format!("webhook {} trail", hook.name);
         let file = local.join(format!("{trail}.py"));
         let colony = match connected {
             Some(connected) => crate::trails::saved::get(&connected.js, trail).await.map_err(|e| format!("{e:#}")),

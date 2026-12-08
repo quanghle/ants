@@ -267,10 +267,13 @@ fn local(at: DateTime<Utc>) -> String {
 }
 
 /// The trail a run started, `inline` for a script given inline; its route once it went on by goto(), as in
-/// `triage -> fix@patch`.
+/// `triage -> fix@patch`; `goal` for a run started for a goal that has no place yet.
 fn trail(run: &TrailRun) -> String {
     if run.route.len() > 1 {
         return run.legs_text();
+    }
+    if run.route.is_empty() && run.goal.is_some() {
+        return "goal".to_owned();
     }
     run.first_trail().map_or_else(|| "inline".to_owned(), ToString::to_string)
 }
@@ -473,9 +476,10 @@ fn standing(r: &TrailRun, navigation: Option<&NavigationWait>, now: DateTime<Utc
 /// The run's header, limits, route, child runs, pending and queued calls and journal.
 pub(super) fn render(detail: &Detail, now: DateTime<Utc>) -> String {
     let Detail { run: r, pending, queued, journal, children: kids, ratings, spend, navigation } = detail;
-    let mut out = match r.first_trail() {
-        Some(trail) => format!("run {} of trail {trail}\n", r.run),
-        None => format!("run {} of an inline script\n", r.run),
+    let mut out = match (&r.goal, r.first_trail()) {
+        (Some(goal), _) => format!("run {} for the goal {goal:?}\n", r.run),
+        (None, Some(trail)) => format!("run {} of trail {trail}\n", r.run),
+        (None, None) => format!("run {} of an inline script\n", r.run),
     };
     let owner = r.owner.as_ref().map_or_else(|| "no owner".to_owned(), |o| format!("owner {o}"));
     let channel = r.origin.channel.as_ref().map_or_default(|c| format!(" in #{c}"));

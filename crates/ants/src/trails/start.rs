@@ -1,4 +1,5 @@
-//! `ants trail run`: what a run of a trail may spend, shown and confirmed, then the run asked of its conductor.
+//! `ants trail run`: what a run of a trail, or for a goal, may spend, shown and confirmed, then the run asked of its
+//! conductor.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -107,6 +108,18 @@ impl Start {
     }
 }
 
+/// The plan of a run for `goal`, checked here: its navigator chooses its first place.
+fn goal_plan(goal: &str) -> Result<Plan> {
+    let goal = ants_proto::check_goal(goal).map_err(|e| anyhow::anyhow!("--goal: {e}"))?;
+    Ok(Plan {
+        name: String::new(),
+        from: "its first place chosen by its navigator, as the trail map ranks places for it".to_owned(),
+        description: goal.clone(),
+        phases: Vec::new(),
+        source: TrailSource::Goal(goal),
+    })
+}
+
 /// The plan of the script of the file `path`, checked here and sent inline.
 fn file_plan(path: &Path) -> Result<Plan> {
     let script = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -139,21 +152,35 @@ fn found_plan(found: saved::Found, now: chrono::DateTime<Utc>) -> Plan {
     Plan { name: name.to_string(), from, description, phases, source }
 }
 
-/// The limits in a line.
+/// The limits in a line, the explore budget and autopilot only when not their defaults.
 pub(crate) fn limits_line(limits: &TrailLimits) -> String {
-    format!(
+    let mut line = format!(
         "{} steps, {} at once, {} turns, {} of wall time",
         limits.steps,
         limits.concurrency,
         limits.turns,
-        ants_proto::duration::format(limits.wall_time())
-    )
+        ants_proto::duration::format(limits.wall_time()),
+    );
+    if limits.explore != TrailLimits::DEFAULT.explore {
+        let _ = write!(line, ", {} explorations", limits.explore);
+    }
+    if !limits.autopilot {
+        line.push_str(", autopilot off");
+    }
+    line
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
 }
 
 /// What `ants trail run` shows before the run starts: the trail, its conductor and thread, and what the run may spend.
 pub(crate) fn summary(plan: &Plan, conductor: &UserId, thread: Option<&ThreadId>, limits: &TrailLimits) -> String {
-    let mut out = format!("trail {}, {}\n", plan.name, plan.from);
-    if !plan.description.is_empty() {
+    let mut out = match &plan.source {
+        TrailSource::Goal(goal) => format!("goal: {}\n  {}\n", one_line(goal, usize::MAX), plan.from),
+        _ => format!("trail {}, {}\n", plan.name, plan.from),
+    };
+    if !plan.description.is_empty() && !matches!(plan.source, TrailSource::Goal(_)) {
         let _ = writeln!(out, "  {}", one_line(&plan.description, usize::MAX));
     }
     if !plan.phases.is_empty() {
@@ -170,12 +197,16 @@ pub(crate) fn summary(plan: &Plan, conductor: &UserId, thread: Option<&ThreadId>
          at once:    {} steps\n  \
          turns:      {}\n  \
          wall time:  {}, stopped time included\n  \
-         compute:    {} per resume of the script\n",
+         compute:    {} per resume of the script\n  \
+         explore:    {} moves of its navigator to places no credited edge of the trail map leads to\n  \
+         autopilot:  {}, strong edges of the trail map taken at forks without a navigator's turn\n",
         limits.steps,
         limits.concurrency,
         limits.turns,
         ants_proto::duration::format(limits.wall_time()),
         ants_proto::duration::format(limits.compute()),
+        limits.explore,
+        on_off(limits.autopilot),
     );
     out
 }
@@ -186,13 +217,15 @@ pub(crate) async fn run(
     args: RunArgs,
     confirm: impl FnOnce(&str) -> Result<Option<bool>>,
 ) -> Result<()> {
-    let RunArgs { trail, args, ant, thread, limits, yes, follow, json } = args;
+    let RunArgs { trail, goal, args, ant, thread, limits, yes, follow, json } = args;
     nats.me.must_be_human("starting a run")?;
     let limits = limits.over(TrailLimits::DEFAULT)?;
     let args = sized(args, "--args")?;
-    let plan = match trail {
-        Trail::File(path) => Ok(file_plan(&path)?),
-        Trail::Saved(name) => Err(name),
+    let plan = match (trail, goal) {
+        (Some(Trail::File(path)), _) => Ok(file_plan(&path)?),
+        (Some(Trail::Saved(name)), _) => Err(name),
+        (None, Some(goal)) => Ok(goal_plan(&goal)?),
+        (None, None) => bail!("name a trail to run, or --goal"),
     };
     let (client, js) = nats.connect("ants-cli").await?;
     let plan = match plan {

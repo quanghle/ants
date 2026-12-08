@@ -26,7 +26,12 @@ impl Trails {
         let run = header.run.clone();
         let mut stored = store.session(&run).await?.context("the run has no stored session")?;
         let mut session: Session = serde_json::from_str(&stored.session).context("parsing the run's session")?;
-        if header.leg().is_none_or(|leg| leg.first_call != session.first_call()) {
+        // A run for a goal holds a run of no script of its legs until its first place ([`super::goals`]).
+        let moved = match header.leg() {
+            Some(leg) => leg.first_call != session.first_call() || super::goals::waits(&session),
+            None => !super::goals::waits(&session),
+        };
+        if moved {
             return self.load_moved(header, stored);
         }
         if resumed {

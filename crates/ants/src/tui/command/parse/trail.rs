@@ -373,8 +373,13 @@ mod tests {
             Ok(Command::Slash(Slash::Trail(Trail::Job(Job::Resume { run, limits })))) => (run.to_string(), limits),
             other => panic!("{text}: {other:?}"),
         };
-        let limits =
-            LimitArgs { steps: Some(100), at_once: Some(2), turns: Some(400), wall: Some(Duration::from_hours(48)) };
+        let limits = LimitArgs {
+            steps: Some(100),
+            at_once: Some(2),
+            turns: Some(400),
+            wall: Some(Duration::from_hours(48)),
+            ..LimitArgs::default()
+        };
         assert_eq!(
             resume("/trail resume 0190AB --turns 400 --wall=2d --steps 100 --at-once 2"),
             ("0190ab".into(), limits)

@@ -22,7 +22,9 @@ expression: value
       "turns": 500,
       "wall_secs": 86400,
       "compute_ms": 10000,
-      "session_bytes": 786432
+      "session_bytes": 786432,
+      "explore": 2,
+      "autopilot": true
     }
   },
   {
@@ -42,7 +44,33 @@ expression: value
       "turns": 500,
       "wall_secs": 86400,
       "compute_ms": 10000,
-      "session_bytes": 786432
+      "session_bytes": 786432,
+      "explore": 2,
+      "autopilot": true
+    }
+  },
+  {
+    "id": "019a7d2e-0000-7000-8000-000000000001",
+    "ant": "planner",
+    "by": "alice",
+    "sent_at": "2025-01-01T12:00:00Z",
+    "action": "start",
+    "trail": {
+      "goal": "triage the issues opened today"
+    },
+    "args": {
+      "repo": "app"
+    },
+    "thread": "019a7d2c-0000-7000-8000-000000000001",
+    "limits": {
+      "steps": 50,
+      "concurrency": 4,
+      "turns": 500,
+      "wall_secs": 86400,
+      "compute_ms": 10000,
+      "session_bytes": 786432,
+      "explore": 0,
+      "autopilot": false
     }
   },
   {
@@ -66,7 +94,9 @@ expression: value
       "turns": 500,
       "wall_secs": 86400,
       "compute_ms": 10000,
-      "session_bytes": 786432
+      "session_bytes": 786432,
+      "explore": 2,
+      "autopilot": true
     }
   }
 ]

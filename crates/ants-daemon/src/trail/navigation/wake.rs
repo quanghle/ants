@@ -1,14 +1,18 @@
 //! What waking a run's navigator says: the run's compact journey summary ([`journey`]), at most
 //! [`MAX_JOURNEY_SUMMARY`] bytes however long its route, which any ant can take the journey over from; the place the
-//! run waits at, its description and outcomes, and for a freehand place its instructions ([`place_text`]); where runs
-//! and how to answer with `navigate` ([`how_to_answer`]). Where runs went from there and the tips left at that fork are
+//! run waits at, its description and outcomes, and for a freehand place its instructions ([`place_text`]); whether to
+//! explore and what is left of the run's explore budget ([`explore_text`]); and how to answer with `navigate`
+//! ([`how_to_answer`]). Where runs went from there and the tips left at that fork are
 //! what `find_trails` tells ([`crate::mcp::map_edges`]).
 
 use std::fmt::Write as _;
 use std::time::Duration;
 
+#[cfg(doc)]
+use ants_proto::EdgeSummary;
 use ants_proto::{
-    HeldChange, MAX_JOURNEY_SUMMARY, Navigation, NavigationKind, Place, PlaceSpec, RunDetour, TrailRun, one_line,
+    HeldChange, MAX_JOURNEY_SUMMARY, Navigation, NavigationKind, PROVEN_RUNS, Place, PlaceSpec, RankedEdge, RunDetour,
+    TrailLimits, TrailRun, one_line,
 };
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -32,13 +36,21 @@ const DETOUR_CHARS: usize = 160;
 /// cut, and the whole is cut last.
 pub(super) fn journey(header: &TrailRun, state: Option<&Value>, now: DateTime<Utc>) -> String {
     let mut out = String::from("Journey so far:");
-    let trail = header.first_trail().map_or_else(|| "an inline script".to_owned(), |trail| format!("trail {trail}"));
+    let started = match (&header.goal, header.first_trail()) {
+        (Some(goal), _) => format!("for the goal {:?}", one_line(goal, INPUT_CHARS)),
+        (None, Some(trail)) => format!("on trail {trail}"),
+        (None, None) => "on an inline script".to_owned(),
+    };
     let owner = header.owner.as_ref().map_or_else(|| "no one".to_owned(), ToString::to_string);
-    let _ = write!(out, "\n- Started on {trail} {}, for {owner}.", ago(header.started_at, now));
+    let _ = write!(out, "\n- Started {started} {}, for {owner}.", ago(header.started_at, now));
     if let Some(first) = header.route.first().filter(|leg| !leg.args.is_null()) {
         let _ = write!(out, " Input: {}", quote(&first.args, INPUT_CHARS));
     }
-    let _ = write!(out, "\n- Route ({} legs): {}", header.route.len(), route(header, ROUTE_BYTES));
+    if header.route.is_empty() {
+        out.push_str("\n- Route: no place yet.");
+    } else {
+        let _ = write!(out, "\n- Route ({} legs): {}", header.route.len(), route(header, ROUTE_BYTES));
+    }
     let detours: Vec<&RunDetour> = header.detours.iter().rev().take(DETOURS).collect();
     if !detours.is_empty() {
         out.push_str("\n- Latest detours:");
@@ -63,12 +75,14 @@ pub(super) fn journey(header: &TrailRun, state: Option<&Value>, now: DateTime<Ut
         .unwrap_or_default();
     let _ = write!(
         out,
-        "\n- Left: {} of {} steps, {} of {} turns, {} of wall time.",
+        "\n- Left: {} of {} steps, {} of {} turns, {} of wall time, {} of {} explorations.",
         limits.steps.saturating_sub(header.steps),
         limits.steps,
         limits.turns.saturating_sub(header.turns),
         limits.turns,
-        ants_proto::duration::format(Duration::from_secs(wall.as_secs()))
+        ants_proto::duration::format(Duration::from_secs(wall.as_secs())),
+        limits.explore.saturating_sub(header.explored),
+        limits.explore,
     );
     cut(&out, MAX_JOURNEY_SUMMARY)
 }
@@ -146,9 +160,37 @@ pub(super) fn place_text(
                 );
             }
         }
-        NavigationKind::Request => {}
+        NavigationKind::Request | NavigationKind::Start => {}
     }
     out
+}
+
+/// What waking the navigator says of exploring, `edges` those it may take from where the run is (unknown when the map
+/// could not be read), the run under `limits` having explored `explored` times: where no edge has a good record
+/// ([`EdgeSummary::proven`]), to explore; and what is left of its explore budget.
+pub(super) fn explore_text(edges: Option<&[RankedEdge]>, limits: &TrailLimits, explored: u32) -> String {
+    let left = limits.explore.saturating_sub(explored);
+    let budget = if left == 0 {
+        format!(
+            "The run spent its explore budget of {} moves to places no credited edge of the map leads to from \
+             where it is: such a move is refused, so go where a credited edge leads, or finish.",
+            limits.explore
+        )
+    } else {
+        format!(
+            "Explore budget: {left} of {} moves left to places no credited edge of the map leads to from where the \
+             run is; a move past it is refused.",
+            limits.explore
+        )
+    };
+    if edges.is_some_and(|edges| edges.iter().any(|edge| edge.summary.proven())) {
+        return budget;
+    }
+    format!(
+        "No edge from here has a good record ({PROVEN_RUNS} credited runs, more than half worked): explore. \
+         find_trails(query: …) finds saved trails and places that may serve what the run needs, and save_trail writes \
+         a place none has, to go there next. {budget}"
+    )
 }
 
 /// How the navigator answers a run waiting on it for `kind`: with navigate, its reason required; `request` names the
@@ -178,6 +220,12 @@ pub(super) fn how_to_answer(kind: NavigationKind, request: Option<&HeldChange>, 
                  `reason`, which the run's route shows."
             )
         }
+        NavigationKind::Start => format!(
+            "Answer with navigate, giving a `reason`, which the run's route and the map show: action \"go\" enters \
+             the run's first place, saved trail `trail` at waypoint `at` (its start without `at`), with `state` as its \
+             input, by default the run's input; \"finish\" ends the run with `state` as its result, when no place \
+             serves the goal. find_trails finds saved trails for the goal, and save_trail saves a place none has.{tips}"
+        ),
         NavigationKind::Fork | NavigationKind::Freehand => {
             let freehand = if kind == NavigationKind::Freehand {
                 "Work the place first, then answer naming the `outcome` it ended with, one it declares. "

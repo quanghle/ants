@@ -1,5 +1,5 @@
-//! A run's navigation: the turn a run waits on its navigator for ([`Navigation`]), at a fork, at a freehand place or
-//! for a route change under `ask`; the message waking the navigator, which names the run ([`NavigatorWake`]); and the
+//! A run's navigation: the turn a run waits on its navigator for ([`Navigation`]), at a fork, at a freehand place, for
+//! a route change under `ask` or for the first place of a run started for a goal; the message waking the navigator, which names the run ([`NavigatorWake`]); and the
 //! navigator's answer with the `navigate` tool ([`Navigate`]), carried to the run's conductor in a notice when the
 //! navigator is another ant ([`crate::NoticeKind::Navigate`]).
 
@@ -28,6 +28,9 @@ pub enum NavigationKind {
     /// An ant answering a step asked a route change, which the trail's meta puts to the navigator
     /// (`route_changes` ask): the navigator takes or refuses it.
     Request,
+    /// The run was started for a goal ([`crate::TrailRun::goal`]) and has no place yet: the navigator chooses its
+    /// first, the move entering it a start by the navigator.
+    Start,
 }
 
 impl NavigationKind {
@@ -37,6 +40,7 @@ impl NavigationKind {
             Self::Fork => "fork",
             Self::Freehand => "freehand",
             Self::Request => "request",
+            Self::Start => "start",
         }
     }
 }
@@ -49,7 +53,7 @@ pub struct Navigation {
     pub kind: NavigationKind,
     /// The ant choosing: the run's conductor, or the colony's navigator when its settings name one.
     pub navigator: UserId,
-    /// The leg of the route the run waits at, counted from 0.
+    /// The leg of the route the run waits at, counted from 0; 0 for a start, the run on no leg yet.
     pub leg: u32,
     /// The fork() call the leg ended with, or the call of the step whose route change waits.
     #[serde(default, skip_serializing_if = "Option::is_none")]

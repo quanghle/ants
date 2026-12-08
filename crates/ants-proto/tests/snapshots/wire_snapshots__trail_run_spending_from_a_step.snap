@@ -66,6 +66,8 @@ expression: value
     "woken": true,
     "detour": "019a7d2e-0000-7000-8000-000000000007"
   },
+  "goal": "ship the release",
+  "explored": 1,
   "owner": "alice",
   "thread": "019a7d2c-0000-7000-8000-000000000001",
   "spends_from": {
@@ -111,7 +113,9 @@ expression: value
     "turns": 500,
     "wall_secs": 86400,
     "compute_ms": 10000,
-    "session_bytes": 786432
+    "session_bytes": 786432,
+    "explore": 2,
+    "autopilot": true
   },
   "state": "done",
   "result": {

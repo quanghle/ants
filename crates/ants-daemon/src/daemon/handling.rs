@@ -531,15 +531,14 @@ impl Inbox<'_> {
         };
         let error = match started {
             Ok(run) => {
-                tracing::info!(%thread, %run, trail = %start.trail, "trail run started by a schedule");
+                tracing::info!(%thread, %run, start = start.what(), "trail run started by a schedule");
                 return Ok(());
             }
             Err(error) => error,
         };
-        tracing::warn!(%thread, trail = %start.trail, %error, "starting a scheduled trail run");
+        tracing::warn!(%thread, start = start.what(), %error, "starting a scheduled trail run");
         let ant = self.ant;
-        let text =
-            format!("[ants] {ant} could not start a run of trail {} for {}: {error}", start.trail, envelope.from);
+        let text = format!("[ants] {ant} could not start a run of {} for {}: {error}", start.what(), envelope.from);
         let mut told = envelope.follow_up(ant.clone(), self.humans.owner_of(envelope), text);
         told.in_reply_to = Some(envelope.id);
         bus::store(self.js, told.subject(), &told, &reply_id(ant, envelope)).await?;

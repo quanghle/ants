@@ -28,8 +28,9 @@ to work it in its own turns and leave it with navigate, naming one of its outcom
   `"route_changes"` is `"off"` (or `"ask"`, put to the run's navigator); `"auto"` by default.
 - `await fork(outcome, state=None)`: ends this leg at a fork, with an `outcome` its place declares, for the run's
   navigator to choose where to go next with `state`; an outcome the place does not declare raises RuntimeError naming
-  those it does. A fork taken records the outcome on the leg and wakes the run's navigator (its conductor, or the
-  colony's), which answers with navigate: go to a place, take a detour first, or finish the run, with a reason.
+  those it does. A fork taken records the outcome on the leg and, unless autopilot takes a pinned or well-credited
+  edge of the map, wakes the run's navigator (its conductor, or the colony's), which answers with navigate: go to a
+  place, take a detour first, or finish the run, with a reason. run_trail(goal=…) starts a run its navigator places.
   find_trails(from="trail@waypoint", outcome=…) ranks where runs went next from a place.
 - `phase(title)`, `log(text)`, `print()`: notes on the run's thread; they never wait. `args`: the leg's JSON input.
 - A watcher's trail (sense_remind's `watch` trigger) prompts no ant and writes no note: it reads with
@@ -42,7 +43,8 @@ to work it in its own turns and leave it with navigate, naming one of its outcom
 - No files, environment, network or sleep; the clock and random are fixed per leg; no type checking.
 - Limits: 50 steps (500 at most, child runs included; the call past it raises), 4 at once (16; the rest wait),
   500 turns (2000), 24 h of wall time (7 d), 10 s of compute per resume and a 768 KiB stored session; past one the run
-  fails, naming it. A run's start sets the first four (run_trail's `limits`: `steps`, `at_once`, `turns`, `wall`).
+  fails, naming it. A run's start sets the first four (run_trail's `limits`: `steps`, `at_once`, `turns`, `wall`), with
+  `explore` (2 navigator moves to places no credited edge leads to) and `autopilot` (on).
   Per resume, 64 KiB of print(), log() and phase() text and 1 MiB of call arguments (past either the call raises
   RuntimeError); notes over 4000 bytes are cut; a result over 768 KiB fails the run.
 Patterns: pipeline by default, parallel only when a stage needs every result; verify each finding with a skeptic step

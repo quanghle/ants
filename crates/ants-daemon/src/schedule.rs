@@ -1,5 +1,5 @@
 //! Schedules of the daemon config file: prompts sent on a timetable, each as a new thread to an ant or a channel, or
-//! saved trails an ant starts on one.
+//! runs an ant starts on one, of a saved trail or for a goal.
 //!
 //! ```toml
 //! [[schedule]]
@@ -25,7 +25,14 @@
 //! ant = "lead"                      # the conductor of the runs
 //! trail = "review-open-prs"         # instead of text: start this saved trail ([crate::trail])
 //! args = { repo = "acme/app" }      # optional: the run's JSON input
-//! limits = { steps = 100, wall = "2d" }  # optional: what each run may spend (steps, at_once, turns, wall)
+//! limits = { steps = 100, wall = "2d" }  # optional: what each run may spend (steps, at_once, turns, wall,
+//!                                   # explore, autopilot)
+//!
+//! [[schedule]]
+//! name = "triage"
+//! every = "1h"
+//! ant = "lead"
+//! goal = "Triage the issues opened since the last run"  # instead of trail: its navigator chooses the first place
 //! ```
 //!
 //! A firing time depends only on the schedule and the clock, never on when a daemon started, so every daemon serving
@@ -72,6 +79,7 @@ pub struct Entry {
     owner: Option<UserId>,
     text: Option<String>,
     trail: Option<TrailName>,
+    goal: Option<String>,
     args: Option<serde_json::Map<String, Value>>,
     limits: Option<crate::trail::AskedLimits>,
     #[serde(default)]
@@ -105,8 +113,8 @@ pub struct Schedule {
     pub owner: Option<UserId>,
     /// The prompt; for a trail schedule, the line its message shows.
     pub text: String,
-    /// The saved trail a firing starts, with the ant as its conductor and under the limits the entry gives, rather
-    /// than prompting the ant.
+    /// The saved trail a firing starts, or the goal it starts a run for, with the ant as its conductor and under the
+    /// limits the entry gives, rather than prompting the ant.
     pub trail: Option<TrailStart>,
     /// Send the latest firing missed while no daemon could, late, rather than skip it.
     pub catch_up: bool,
@@ -151,23 +159,32 @@ impl Schedule {
             (Some(mentions), false) => Mentions::Listed(mentions),
             (None, true) => Mentions::Members,
         };
-        let (text, trail) = match (entry.text, entry.trail) {
-            (Some(text), None) if entry.args.is_some() => bail!("args go with trail only, not text: {text:?}"),
-            (Some(text), None) if entry.limits.is_some() => bail!("limits go with trail only, not text: {text:?}"),
-            (Some(text), None) if text.trim().is_empty() => bail!("empty text"),
-            (Some(text), None) => (text, None),
-            (None, Some(_)) if !matches!(destination, Destination::Ant(_)) => {
+        let (text, start) = match (entry.text, entry.trail, entry.goal) {
+            (Some(text), None, None) if entry.args.is_some() => {
+                bail!("args go with trail or goal only, not text: {text:?}")
+            }
+            (Some(text), None, None) if entry.limits.is_some() => {
+                bail!("limits go with trail or goal only, not text: {text:?}")
+            }
+            (Some(text), None, None) if text.trim().is_empty() => bail!("empty text"),
+            (Some(text), None, None) => (text, None),
+            (None, Some(_), None) | (None, None, Some(_)) if !matches!(destination, Destination::Ant(_)) => {
                 bail!("a trail schedule names the ant conducting its runs, not a channel")
             }
-            (None, Some(_)) if entry.allow.is_some() => {
+            (None, Some(_), None) | (None, None, Some(_)) if entry.allow.is_some() => {
                 bail!("allow goes with text only: a trail's steps are narrowed as a webhook's threads are")
             }
-            (None, Some(trail)) => {
+            (None, trail @ Some(_), goal @ None) | (None, trail @ None, goal @ Some(_)) => {
                 let args = entry.args.map_or(Value::Null, Value::Object);
                 let limits = entry.limits.unwrap_or_default().limits().map_err(|e| anyhow::anyhow!("limits: {e}"))?;
-                (format!("Scheduled run of trail {trail}."), Some(TrailStart { trail, args, limits }))
+                let goal = match goal {
+                    Some(goal) => Some(ants_proto::check_goal(&goal).map_err(|e| anyhow::anyhow!("goal: {e}"))?),
+                    None => None,
+                };
+                let start = TrailStart { trail, goal, args, limits };
+                (format!("Scheduled run of {}.", start.what()), Some(start))
             }
-            _ => bail!("give exactly one of text and trail"),
+            _ => bail!("give exactly one of text, trail and goal"),
         };
         if let Some(url) = &entry.nats {
             crate::bus::check_url(url)?;
@@ -185,7 +202,7 @@ impl Schedule {
             mentions,
             owner: entry.owner,
             text,
-            trail,
+            trail: start,
             catch_up: entry.catch_up,
             allow: entry.allow,
         })
@@ -199,7 +216,8 @@ impl Schedule {
             name: self.name.clone(),
             when: self.when.to_string(),
             to: self.destination.clone(),
-            trail: self.trail.as_ref().map(|start| start.trail.to_string()),
+            trail: self.trail.as_ref().and_then(|start| start.trail.as_ref()).map(ToString::to_string),
+            goal: self.trail.as_ref().and_then(|start| start.goal.clone()),
             catch_up: self.catch_up,
             next: self.when.next_after(now),
             last_due: self.when.last_in(since, now),
@@ -609,7 +627,7 @@ mod tests {
         let base = "name = \"weekly\"\ncron = \"@weekly\"\nant = \"dev-a\"\n";
         let s = entry(&format!("{base}trail = \"review\"\nargs = {{ repo = \"app\", depth = 2 }}\n")).unwrap();
         let trail = s.trail.unwrap();
-        assert_eq!(trail.trail.as_str(), "review");
+        assert_eq!(trail.trail.as_ref().map(TrailName::as_str), Some("review"));
         assert_eq!(trail.args, serde_json::json!({"repo": "app", "depth": 2}));
         assert!(s.text.contains("review"), "{}", s.text);
         assert_eq!(trail.limits, ants_proto::TrailLimits::DEFAULT, "no limits: the defaults");
@@ -625,12 +643,15 @@ mod tests {
         assert_eq!(s.unwrap().trail.unwrap().limits, asked, "the limits given, the others their defaults");
 
         for (extra, why) in [
-            ("", "exactly one of text and trail"),
-            ("text = \"t\"\ntrail = \"review\"", "exactly one of text and trail"),
-            ("text = \"t\"\nargs = { a = 1 }", "args go with trail only"),
+            ("", "exactly one of text, trail and goal"),
+            ("text = \"t\"\ntrail = \"review\"", "exactly one of text, trail and goal"),
+            ("trail = \"review\"\ngoal = \"g\"", "exactly one of text, trail and goal"),
+            ("text = \"t\"\nargs = { a = 1 }", "args go with trail or goal only"),
             ("trail = \"Review!\"", "trail"),
             ("trail = \"review\"\nallow = [\"read\"]", "allow"),
-            ("text = \"t\"\nlimits = { steps = 9 }", "limits go with trail only"),
+            ("text = \"t\"\nlimits = { steps = 9 }", "limits go with trail or goal only"),
+            ("goal = \" \"", "goal: the goal is empty"),
+            ("trail = \"review\"\nlimits = { explore = 11 }", "limits: explore is over the most a run may take, 10"),
             ("trail = \"review\"\nlimits = { steps = 501 }", "limits: steps is over the most a run may take, 500"),
             ("trail = \"review\"\nlimits = { wall = \"8d\" }", "limits: wall is over the most a run may take, 7d"),
             ("trail = \"review\"\nlimits = { at_once = 0 }", "limits: at_once must be more than 0"),
@@ -640,6 +661,21 @@ mod tests {
             assert!(e.contains(why), "{extra}: {e}");
         }
         let e = entry("name = \"w\"\ncron = \"@weekly\"\nchannel = \"ops\"\ntrail = \"review\"\n").unwrap_err();
+        assert!(format!("{e:#}").contains("not a channel"), "{e:#}");
+    }
+
+    #[test]
+    fn an_entry_starts_a_run_for_a_goal_its_navigator_chooses_the_first_place_of() {
+        let base = "name = \"hourly\"\nevery = \"1h\"\nant = \"lead\"\n";
+        let goal = "goal = \"Triage the new issues\"\nlimits = { explore = 0, autopilot = false }\n";
+        let s = entry(&format!("{base}{goal}")).unwrap();
+        let start = s.trail.clone().unwrap();
+        assert_eq!((start.trail, start.goal.as_deref()), (None, Some("Triage the new issues")));
+        assert_eq!((start.limits.explore, start.limits.autopilot), (0, false));
+        assert_eq!(s.text, "Scheduled run of the goal \"Triage the new issues\".");
+        let listed = s.listed(Utc::now());
+        assert_eq!((listed.trail, listed.goal.as_deref()), (None, Some("Triage the new issues")));
+        let e = entry("name = \"w\"\ncron = \"@weekly\"\nchannel = \"ops\"\ngoal = \"g\"\n").unwrap_err();
         assert!(format!("{e:#}").contains("not a channel"), "{e:#}");
     }
 }

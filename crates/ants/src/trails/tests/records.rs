@@ -164,6 +164,18 @@ fn a_run_shows_the_legs_of_its_route_the_moves_that_led_there_and_the_gotos_it_m
     };
     let text = runs::render(&detail, now);
     assert!(text.starts_with(&format!("run {} of trail triage\n", run.run)), "the trail it started: {text}");
+    let goal = runs::Detail {
+        run: TrailRun { goal: Some("triage today's bugs".to_owned()), ..run.clone() },
+        pending: Vec::new(),
+        queued: Vec::new(),
+        journal: Vec::new(),
+        children: Vec::new(),
+        ratings: Vec::new(),
+        spend: None,
+        navigation: None,
+    };
+    let named = format!("run {} for the goal \"triage today's bugs\"\n", run.run);
+    assert!(runs::render(&goal, now).starts_with(&named), "a goal start is named by its goal");
     let arrow = format!(" -[bug: switch by dev-b: flaky test, bisect first{}…]-> ", "!".repeat(76));
     let line = format!("\nroute: triage{arrow}release@review (detour lint by dev-b: style first)\n");
     let (_, route) = text.split_once(&line).unwrap_or_else(|| panic!("{text}"));

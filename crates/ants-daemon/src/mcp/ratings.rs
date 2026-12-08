@@ -178,6 +178,24 @@ async fn starts(
     Ok((starts, places))
 }
 
+/// What waking the navigator of a run for `goal` tells of where it may start, ranked for a search on `thread`, at most
+/// `limit`: the places whose descriptions match the goal, as `find_trails` lists them, and those places' start edges.
+pub(crate) async fn goal_starts(
+    trails: &Trails,
+    goal: &str,
+    thread: &ThreadId,
+    limit: usize,
+) -> Result<(String, Vec<RankedEdge>), String> {
+    let (starts, places) = starts(trails, goal, thread, limit).await?;
+    let text = map::starts_text(goal, &starts, &places, Utc::now());
+    if text.is_empty() {
+        let text = "No place of the colony's saved trails matches the goal by its description: find_trails(query: …) \
+                    searches with other words, and save_trail saves a place for it.";
+        return Ok((text.to_owned(), starts));
+    }
+    Ok((text.trim_start().to_owned(), starts))
+}
+
 /// What `find_trails(from)` tells: the edges of the map leaving `from`, the start for none, after `outcome`, any
 /// without, ranked for a search on `thread`, at most `limit`, with the tips left at the fork; also what waking a run's
 /// navigator at `from` tells ([`crate::trail`]).

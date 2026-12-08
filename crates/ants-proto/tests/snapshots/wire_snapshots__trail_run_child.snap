@@ -40,7 +40,9 @@ expression: value
     "turns": 500,
     "wall_secs": 86400,
     "compute_ms": 10000,
-    "session_bytes": 786432
+    "session_bytes": 786432,
+    "explore": 2,
+    "autopilot": true
   },
   "state": "running",
   "steps": 1,

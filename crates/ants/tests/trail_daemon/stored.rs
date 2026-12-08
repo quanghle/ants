@@ -49,7 +49,7 @@ async fn a_step_stored_unsent_goes_out_after_a_restart_under_its_message_id() {
     let Some(server) = NatsServer::start() else { return };
     init(&server).await;
     let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
-    let (run, b) = second_step_stored(&mut lead, TWO_STEPS).await;
+    let (run, b) = Box::pin(second_step_stored(&mut lead, TWO_STEPS)).await;
     // As a daemon stopped between storing the step and marking it sent, which may have sent it or not.
     let runs = DirectKv::new(&lead.js, None, TRAIL_RUNS_BUCKET).await.unwrap();
     let mut stored = lead.session(&run).await.0;
