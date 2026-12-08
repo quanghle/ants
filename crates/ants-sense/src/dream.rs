@@ -9,27 +9,28 @@
 //! own. The packet's findings a sage's answer leaves unshown are held for the next dream ([`Dream::held`]).
 //!
 //! sense runs no model: it only gathers what a review judges and records what the ant decides. Each dream is an item of
-//! kind [`DREAM`], numbered, the last one named by a record of kind `DREAMS`, so a daemon taking over dreams no
-//! sooner. Its findings, each with an id the ant answers by (`<dream>.<n>`), are the sage's when it answered with some,
-//! with those carried from earlier dreams, and otherwise the packet's own: contradicting votes, memories needing
-//! review, near duplicates, episodes to distill and pending persona and skill proposals made
-//! `proposal::CONFIRM_AFTER_HOURS` or more before (`gather::proposals`, `crate::proposal`), then what
-//! the ant's identity lacks for the work it did, from sense data alone (`identity_findings`), then, for a sage, how
-//! the findings it gave other ants fared, from the records of its reviews alone (`practice_findings`), then the vital
-//! signs of the work turned sharply for the worse (`vitals`). The ant answers each with `sense_dream` (`dream`) as
-//! applied (naming the items it wrote), rejected or deferred, with a reason, applied confirming a proposal and rejected
-//! discarding it; the deferred and unanswered come again in the next dream while they still hold. A rejected finding
-//! rests ([`Rested`]), as does an applied one on a sage's practice, which no write of the sage changes: no dream
-//! gathers it again until what it is about changed since the verdict or [`REST_DAYS`] of the ant's active time passed.
-//! A ripe proposal no dream offered makes a dream due ([`proposal_due`]). Writes on the dream thread through the tools
-//! that change memories or records count toward [`MAX_DREAM_WRITES`], and are untrusted while a finding resting on
-//! untrusted text is open (`counted`, [`Dream::untrusted_open`]); persona and skill proposals, and trails saved, are
-//! refused on untrusted ground (`ground()`). A sage's `TRAIL` finding is applied by saving the trail it suggests,
-//! which the daemon records on the dream thread (`count::trail_saved`), counted as a write, and naming
-//! it in the verdict's trails; it holds while the trail stands in the colony's saved trails the daemon reads
-//! ([`ColonyTrails`]), which a sage's packet lists. Finishing a dream, or beginning the next one, writes its diary: an
-//! episode memory summarizing its verdicts. Each dream keeps the vital signs of the work it reviews, measured by the
-//! daemon as it begins ([`Signs`]).
+//! kind [`DREAM`], numbered, the last one named by a record of kind `DREAMS`, so a daemon taking over dreams no sooner.
+//! Its findings, each with an id the ant answers by (`<dream>.<n>`), are the sage's when it answered with some, with
+//! those carried from earlier dreams, and otherwise the packet's own: contradicting votes, memories needing review,
+//! near duplicates, episodes to distill and pending persona and skill proposals made `proposal::CONFIRM_AFTER_HOURS` or
+//! more before (`gather::proposals`, `crate::proposal`), then what the ant's identity lacks for the work it did, from
+//! sense data alone (`identity_findings`), then, for a sage, how the findings it gave other ants fared, from the
+//! records of its reviews alone (`practice_findings`), then the vital signs of the work turned sharply for the worse
+//! (`vitals`), then paving and pruning the trail map ([`ColonyMap`], `map_findings`): freehand places and routes runs
+//! take often with good outcomes to script, places alike to merge, places no run enters and edges fading out of the
+//! map, each applied by saving a trail. The ant answers each with `sense_dream` (`dream`) as applied (naming the items
+//! it wrote), rejected or deferred, with a reason, applied confirming a proposal and rejected discarding it; the
+//! deferred and unanswered come again in the next dream while they still hold. A rejected finding rests ([`Rested`]),
+//! as does an applied one on a sage's practice or the trail map, which no write changes: no dream gathers it again
+//! until what it is about changed since the verdict or [`REST_DAYS`] of the ant's active time passed. A ripe proposal
+//! no dream offered makes a dream due ([`proposal_due`]). Writes on the dream thread through the tools that change
+//! memories or records count toward [`MAX_DREAM_WRITES`], and are untrusted while a finding resting on untrusted text
+//! is open (`counted`, [`Dream::untrusted_open`]); persona and skill proposals, and trails saved, are refused on
+//! untrusted ground (`ground()`). A sage's `TRAIL` finding is applied by saving the trail it suggests, which the daemon
+//! records on the dream thread (`count::trail_saved`), counted as a write, and naming it in the verdict's trails; it
+//! holds while the trail stands in the colony's saved trails the daemon reads ([`ColonyTrails`]), which a sage's packet
+//! lists. Finishing a dream, or beginning the next one, writes its diary: an episode memory summarizing its verdicts.
+//! Each dream keeps the vital signs of the work it reviews, measured by the daemon as it begins ([`Signs`]).
 //!
 //! A sage's own dream covers the reviews it was asked as threads too ([`Covered::review`]), but its packet lists them
 //! by their records (`packet::reviewing()`), leaving out their text, the packets of other ants' work: so
@@ -57,6 +58,7 @@ mod finding;
 mod gather;
 mod ground;
 mod identity_findings;
+mod map_findings;
 mod packet;
 mod practice_findings;
 mod review;
@@ -74,6 +76,10 @@ pub use ground::Refused;
 pub(crate) use ground::{Making, ground};
 pub(crate) use identity_findings::{
     OWN_AFTER_THREADS, PERSONA_AFTER_THREADS, RELATIONSHIP_AFTER_THREADS, SELF_MODEL_AFTER_THREADS, STALE_ACTIVE_DAYS,
+};
+pub use map_findings::{
+    ColonyMap, FADING_DAYS, MAX_MAP_FINDINGS, MERGE_DESCRIPTIONS, MERGE_OUTCOMES, PAVE_CREDITED, PAVE_WORKED,
+    UNUSED_DAYS,
 };
 pub(crate) use packet::finding_line;
 pub use packet::{Action, ColonyTrail, ColonyTrails, PACKET_BUDGET, Reader, Thread, packet};
@@ -354,14 +360,14 @@ impl Dream {
         self.held.iter().chain(self.open())
     }
 
-    /// The findings with a key to rest: those the ant rejected, and those on a sage's practice it applied, whose ground
-    /// no write of the ant changes.
+    /// The findings with a key to rest: those the ant rejected, and those on a sage's practice or the trail map it
+    /// applied, whose ground no write of the ant changes.
     fn resting(&self) -> impl Iterator<Item = Rested> {
         self.verdicts.iter().filter_map(|verdict| {
             let finding = self.findings.iter().find(|finding| finding.id == verdict.finding)?;
             let rests = match verdict.verdict {
                 Judgement::Rejected => true,
-                Judgement::Applied => finding.kind.practice(),
+                Judgement::Applied => finding.kind.practice() || finding.kind.map(),
                 Judgement::Deferred => false,
             };
             rests.then_some(())?;

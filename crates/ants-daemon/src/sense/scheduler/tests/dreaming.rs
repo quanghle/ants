@@ -4,7 +4,9 @@
 use ants_proto::{
     ColonyEntry, Envelope, FindingOutcome, FindingVerdict, NoticeKind, ReviewCommit, ReviewOutcomes, ThreadId,
 };
-use ants_sense::dream::{self, ColonyTrail, ColonyTrails, Commit, Dream, REVIEW_BEGIN, Review, Signs, Tally, Thread};
+use ants_sense::dream::{
+    self, ColonyMap, ColonyTrail, ColonyTrails, Commit, Dream, REVIEW_BEGIN, Review, Signs, Tally, Thread,
+};
 use ants_sense::testing::proposal;
 use chrono::DateTime;
 
@@ -25,6 +27,8 @@ struct Fake {
     unsent: std::sync::atomic::AtomicBool,
     /// The colony's saved trails; none when they cannot be read.
     trails: Mutex<Option<Vec<ColonyTrail>>>,
+    /// The trail map and the colony's saved trails; none when they cannot be read.
+    map: Mutex<Option<ColonyMap>>,
 }
 
 impl Dreaming for Fake {
@@ -55,6 +59,11 @@ impl Dreaming for Fake {
     fn trails(&self) -> BoxFuture<'_, ColonyTrails> {
         let trails = self.trails.locked().clone().map_or(ColonyTrails::UNREAD, ColonyTrails::read);
         Box::pin(async move { trails })
+    }
+
+    fn map(&self) -> BoxFuture<'_, ColonyMap> {
+        let map = self.map.locked().clone().unwrap_or(ColonyMap::UNREAD);
+        Box::pin(async move { map })
     }
 
     fn review<'a>(&'a self, sage: &'a UserId, dream: &'a Dream, text: String) -> BoxFuture<'a, Result<()>> {
@@ -618,4 +627,34 @@ async fn a_review_names_the_git_directory_its_commits_are_in() {
     assert_eq!(named.iter().map(|c| c.local.as_deref()).collect::<Vec<_>>(), [Some(&*local), Some(&*local)]);
     assert_eq!(named[1].thread, Some("t1".parse().unwrap()));
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_dream_gathers_its_findings_on_the_trail_map_the_daemon_read_and_goes_on_without_it_unread() {
+    let now = Utc::now();
+    let unused = ants_proto::SavedTrail {
+        name: "old-notes".parse().unwrap(),
+        description: "Draft notes the old way".into(),
+        phases: Vec::new(),
+        places: Vec::new(),
+        script: String::new(),
+        saved_by: ants_proto::Saver::Ant { user: ant() },
+        saved_from: None,
+        saved_at: now - chrono::Duration::days(dream::UNUSED_DAYS + 1),
+    };
+    for read in [true, false] {
+        let items = open(SharedLog::default(), SenseId::new()).await;
+        let fake = Arc::new(Fake::default());
+        if read {
+            *fake.map.locked() = Some(ColonyMap::read(&ants_proto::TrailMap::new(now), vec![unused.clone()]));
+        }
+        fake.set(Some(now - chrono::Duration::hours(1)), &[("worked-thread", false)]);
+        let host = Wakes::default();
+        cycle(&Sense::new(), &*items, &host, &dreaming(&fake), now).await.unwrap();
+        let begun = last(&*items).await.unwrap();
+        let on_map: Vec<_> = begun.findings.iter().filter(|finding| finding.about() == Some("old-notes")).collect();
+        assert_eq!(on_map.len(), usize::from(read), "{:?}", begun.findings);
+        let text = &host.requests.locked()[0].text;
+        assert_eq!(text.contains("Trail old-notes, saved by the ant"), read, "{text}");
+    }
 }

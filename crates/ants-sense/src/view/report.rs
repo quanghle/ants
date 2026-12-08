@@ -654,6 +654,7 @@ mod tests {
             writer,
             vitals: vec![],
             trails: &ColonyTrails::UNREAD,
+            map: &dream::ColonyMap::UNREAD,
         };
         let prompts = Ends { replied: 2, ..Ends::default() };
         let vitals = vec![(on(1).thread, Signs { threads: 1, prompts, sense_calls: 5, ..Signs::default() })];

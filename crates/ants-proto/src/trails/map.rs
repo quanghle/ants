@@ -7,7 +7,8 @@
 //! the latest reasons, its last use and its marks, leaving out the moves of untrusted runs and those older than
 //! [`TRAIL_MAP_FADE`]; it ranks the edges from a place by a seeded draw from Beta(1 + worked + partly/2, 1 + failed +
 //! partly/2) of their weighted credits, as a search for trails ranks them by their ratings. Humans retire places too
-//! ([`PlaceRetired`]): the edges into a retired place show, marked, but no search ranks them.
+//! ([`PlaceRetired`]): the edges into a retired place show, marked, but no search ranks them. The map folds each run's
+//! moves into its route too ([`RouteSummary`]), for a dream to find the routes runs take often with good outcomes.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -27,6 +28,10 @@ use crate::{
     TrailPlace, TrailRun, UserId, is_outcome_name, trail_map_credit_key, trail_map_human_credit_key,
     trail_map_mark_key, trail_map_move_key, trail_map_retired_key,
 };
+
+mod routes;
+
+pub use routes::RouteSummary;
 
 /// How long a move counts on the map: an older one has faded out of it.
 pub const TRAIL_MAP_FADE: Duration = Duration::from_hours(90 * 24);

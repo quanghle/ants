@@ -433,6 +433,14 @@ and the `args` it takes, so another ant picks it from `ants trail list` and runs
   finding marked untrusted rests on text from outside: write, run and save no script from it, and answer it
   `rejected` or `deferred`. While a dream covers untrusted text, `save_trail` there takes only a trusted `trail`
   finding in `finding`.
+- **Paving and pruning the map in a dream.** A dream's findings on the trail map are applied the same way, saving a
+  trail with `finding` and naming it in the verdict's `trails`. `pave`: a freehand place runs entered often with good
+  outcomes becomes a scripted place, an `async def` doing what its navigators did (`replace: true` for a trail of the
+  ant's own, a new name otherwise); a route navigators chose often with good outcomes becomes a scripted trail going on
+  by `goto()` where they chose; reject it naming the trail when a saved one already codes the route.
+  `merge_places`: save the trail anew so its place goes on to the other place by `goto()`, or the two become one.
+  `unused_places`: save the trail anew without the places no run enters, or remove it with `remove_trail`. Pins, bans
+  and retiring a place stay with humans.
 
 ## Patterns
 

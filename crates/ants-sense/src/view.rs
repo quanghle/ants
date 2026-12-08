@@ -329,6 +329,7 @@ mod tests {
             writer: &writer,
             vitals,
             trails: &ColonyTrails::UNREAD,
+            map: &crate::dream::ColonyMap::UNREAD,
         };
         dream::begin(&*items, start).await.unwrap().unwrap();
         let remember =
@@ -421,6 +422,7 @@ mod tests {
             writer: &writer,
             vitals,
             trails: &ColonyTrails::UNREAD,
+            map: &crate::dream::ColonyMap::UNREAD,
         };
         let yesterday = Utc::now() - chrono::Duration::hours(25);
         dream::begin(&*items, start(yesterday, replied(1))).await.unwrap().unwrap();

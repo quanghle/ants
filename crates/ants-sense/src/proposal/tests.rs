@@ -45,6 +45,7 @@ pub(crate) async fn dream_on(items: &dyn Items, at: DateTime<Utc>, thread: u8, t
         writer: &writer,
         vitals: Vec::new(),
         trails,
+        map: &crate::dream::ColonyMap::UNREAD,
     };
     let begun = dream::begin(items, start).await.unwrap().unwrap();
     dream::woken(items, begun.number, &on(thread, at).thread).await.unwrap()

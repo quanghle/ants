@@ -183,12 +183,13 @@ async fn verdicts(items: &dyn Items, dream: &Dream, given: Vec<GivenVerdict>) ->
         }
         let trails = saved(dream, finding, verdict, given.trails.unwrap_or_default())?;
         let mut written: Vec<_> = named.iter().map(|item| item.id.clone()).collect();
-        let trail = known.advice.as_ref().is_some_and(|advice| advice.kind == TRAIL);
         if known.kind == FindingKind::Proposal {
             written.clone_from(&known.items);
-        } else if verdict == Judgement::Applied && trail && trails.is_empty() {
+        } else if verdict == Judgement::Applied && known.saves_trail() && trails.is_empty() {
+            let kind = if known.suggests_trail() { TRAIL.to_owned() } else { known.kind.to_string() };
             return Err(Answer::invalid(format!(
-                "Finding {finding} (trail): a trail finding applied names the trail saved for it in trails."
+                "Finding {finding} ({kind}): a finding applied by saving a trail names the trail saved for it in \
+                 trails."
             )));
         } else if verdict == Judgement::Applied && written.is_empty() && trails.is_empty() {
             return Err(Answer::invalid(format!(
@@ -299,7 +300,10 @@ fn asked(finding: &Finding) -> Option<Asked> {
         | FindingKind::Distill
         | FindingKind::Proposal
         | FindingKind::Sage
-        | FindingKind::Vitals => return None,
+        | FindingKind::Vitals
+        | FindingKind::Pave
+        | FindingKind::MergePlaces
+        | FindingKind::UnusedPlaces => return None,
     };
     Some(Asked { records, targets, lessons, text })
 }

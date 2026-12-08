@@ -48,7 +48,16 @@ async fn the_view_lists_open_findings_commitments_reminders_and_tasks_writing_no
     let now = writer.at;
     let sage = Recipient::Sage("lead".parse().unwrap());
     let (threads, commits, vitals, trails) = (vec![], vec![], vec![], &ColonyTrails::UNREAD);
-    let start = Start { at: now, recipient: sage, threads, commits, writer: &writer, vitals, trails };
+    let start = Start {
+        at: now,
+        recipient: sage,
+        threads,
+        commits,
+        writer: &writer,
+        vitals,
+        trails,
+        map: &crate::dream::ColonyMap::UNREAD,
+    };
     let begun = dream::begin(&*items, start).await.unwrap().unwrap();
     let mut answered = begun.clone();
     answered.state = State::Fallback;

@@ -381,3 +381,41 @@ fn starts_for_a_goal_are_the_places_described_so_ranked_by_their_start_edges() {
     let fix = ranked.iter().find(|e| e.summary.edge.to == place("fix")).unwrap();
     assert_eq!((fix.summary.runs, fix.summary.credited, fix.summary.edge.from.as_ref()), (6, 6, None));
 }
+
+#[test]
+fn routes_fold_each_runs_moves_in_leg_order_with_their_credits_steering_and_ants() {
+    let now = day(100);
+    let start = edge(None, None, "triage@classify");
+    let fork = edge(Some("triage@classify"), Some("bug"), "fix");
+    let mut map = TrailMap::new(now);
+    let mut run_of = |conductor: &str, steered_by: Option<&str>, outcome: Option<RatingOutcome>, at: i64| {
+        let first = MapMove { leg: 0, kind: MoveKind::Start, ..took(conductor, &start, day(at)) };
+        let by = steered_by.map_or(Mover::Script, |ant| Mover::Ant { ant: p(ant) });
+        let second =
+            MapMove { run: first.run.clone(), leg: 1, kind: MoveKind::Fork, by, ..took(conductor, &fork, day(at)) };
+        if let Some(outcome) = outcome {
+            map.add(MapRecord::Credit(credit(&first, outcome, CreditSource::Task, day(at))));
+        }
+        // Read out of order: the legs order the route.
+        map.add(MapRecord::Move(second));
+        map.add(MapRecord::Move(first));
+    };
+    run_of("dev-a", Some("navigator"), Some(RatingOutcome::Worked), 50);
+    run_of("dev-b", Some("dev-b"), Some(RatingOutcome::Worked), 60);
+    run_of("dev-a", None, Some(RatingOutcome::Failed), 70);
+    run_of("dev-a", None, None, 80);
+    map.add(MapRecord::Move(took("dev-c", &edge(None, None, "fix"), day(90))));
+
+    let routes = map.routes();
+    assert_eq!(routes.len(), 2, "{routes:?}");
+    let route = &routes[0];
+    assert_eq!(route.edges, [start.clone(), fork.clone()]);
+    assert_eq!(route.to_string(), "start -> triage@classify -[bug]-> fix");
+    assert_eq!((route.runs, route.credited, route.steered), (4, 3, 2));
+    assert_eq!(route.credits, Credits { worked: 4.0, partly: 0.0, failed: 2.0 });
+    let ants: Vec<&str> = route.ants.iter().map(UserId::as_str).collect();
+    assert_eq!(ants, ["dev-a", "dev-b", "navigator"]);
+    assert_eq!(route.last_used, day(80));
+    assert!(route.enters(&place("fix")) && !route.enters(&place("triage@report")));
+    assert_eq!((routes[1].runs, routes[1].steered, routes[1].to_string().as_str()), (1, 0, "start -> fix"));
+}

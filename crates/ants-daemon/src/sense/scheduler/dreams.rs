@@ -8,8 +8,10 @@
 //! the sage leaves the review unanswered or answers with nothing readable, it wakes the ant on a new thread with the
 //! packet alone. For a sage it reads the colony's saved trails with their ratings ([`crate::trail::colony_rated`]),
 //! which the packet lists and judges the sage's applied findings naming trails by; unread, the dream goes on without
-//! them. A packet sent again, after a failure, checks the colony again: no further packet goes out if the ant
-//! became a sage or its sage is no longer served, and the ant is woken with the packet alone.
+//! them. For every dream it reads the trail map and the colony's saved trails ([`crate::trail::colony_saved`]), which
+//! the dream's findings on paving and pruning the map are gathered from; unread, the dream goes on without them. A
+//! packet sent again, after a failure, checks the colony again: no further packet goes out if the ant became a sage or
+//! its sage is no longer served, and the ant is woken with the packet alone.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -18,8 +20,8 @@ use std::time::SystemTime;
 use ants_proto::provider::{BoxFuture, CallContext, Host, Origin, Starter, WakeRequest};
 use ants_proto::{ColonyEntry, Envelope, JsDomain, NoticeKind, REVIEW_ALLOW, ReviewCommit, ThreadId, UserId};
 use ants_sense::dream::{
-    self, ColonyTrail, ColonyTrails, Commit, Covered, Dream, IDLE_MINUTES, PACKET_BUDGET, Reader, ReviewSpend,
-    Reviewed, SAGE_TIMEOUT_HOURS, Start, Thread,
+    self, ColonyMap, ColonyTrail, ColonyTrails, Commit, Covered, Dream, IDLE_MINUTES, PACKET_BUDGET, Reader,
+    ReviewSpend, Reviewed, SAGE_TIMEOUT_HOURS, Start, Thread,
 };
 use ants_sense::store::Items;
 use anyhow::Result;
@@ -57,6 +59,8 @@ pub(crate) trait Dreaming: Send + Sync {
     fn colony(&self) -> BoxFuture<'_, Result<Vec<ColonyEntry>>>;
     /// The colony's saved trails with their ratings, or, logged, that they could not be read.
     fn trails(&self) -> BoxFuture<'_, ColonyTrails>;
+    /// The trail map and the colony's saved trails, or, logged, that they could not be read.
+    fn map(&self) -> BoxFuture<'_, ColonyMap>;
     /// Send the review packet `text` of `dream` to `sage` as its review's message on its thread, naming the dream's
     /// commits for the sage's daemon to check out and telling what is new in the verdicts and outcomes of the sage's
     /// earlier findings ([`Dream::review_outcomes`]).
@@ -139,10 +143,19 @@ pub(super) async fn step(
         _ => None,
     };
     let trails = if sage.is_some() { dreams.daemon.trails().await } else { ColonyTrails::UNREAD };
+    let map = dreams.daemon.map().await;
     let recipient = dream::recipient(sage);
     let vitals = threads.iter().map(|thread| (thread.id.clone(), thread.signs.clone())).collect();
-    let start =
-        Start { at: now, recipient, threads: covered.collect(), commits, writer: &writer, vitals, trails: &trails };
+    let start = Start {
+        at: now,
+        recipient,
+        threads: covered.collect(),
+        commits,
+        writer: &writer,
+        vitals,
+        trails: &trails,
+        map: &map,
+    };
     let Some(begun) = dream::begin(items, start).await? else {
         // Another daemon began one meanwhile.
         return Ok(now);
@@ -419,6 +432,22 @@ impl Dreaming for Daemon {
                     ColonyTrails::UNREAD
                 }
             }
+        })
+    }
+
+    fn map(&self) -> BoxFuture<'_, ColonyMap> {
+        Box::pin(async move {
+            let read = async {
+                let map = crate::trail::Map::new(&self.js, self.js_domain.as_ref(), self.ant.clone()).await?;
+                let map = map.read(Utc::now()).await?;
+                let saved = crate::trail::colony_saved(&self.js, self.js_domain.as_ref()).await?;
+                anyhow::Ok(ColonyMap::read(&map, saved))
+            };
+            read.await.unwrap_or_else(|e| {
+                let error = format!("{e:#}");
+                tracing::warn!(ant = %self.ant, error, "the dream gathers no findings on the trail map");
+                ColonyMap::UNREAD
+            })
         })
     }
 

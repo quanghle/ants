@@ -48,6 +48,12 @@ pub enum FindingKind {
     NoReviewedRelationship,
     /// An ant whose reviews by a sage cost much, with none of their findings applied.
     CostlyReviews,
+    /// A freehand place or a route of the trail map taken often with good outcomes, to script (`map_findings`).
+    Pave,
+    /// A place of a trail the ant saved and another place alike, to merge.
+    MergePlaces,
+    /// A trail the ant saved with places no run enters or edges fading out of the map.
+    UnusedPlaces,
 }
 
 impl FindingKind {
@@ -70,6 +76,11 @@ impl FindingKind {
                 | Self::NoReviewedRelationship
                 | Self::CostlyReviews
         )
+    }
+
+    /// Whether it is about the trail map, gathered by [`map_findings`](super::map_findings): applied by saving a trail.
+    pub(super) fn map(self) -> bool {
+        matches!(self, Self::Pave | Self::MergePlaces | Self::UnusedPlaces)
     }
 }
 
@@ -94,6 +105,9 @@ impl fmt::Display for FindingKind {
             Self::UnansweredReviews => "unanswered_reviews",
             Self::NoReviewedRelationship => "no_reviewed_relationship",
             Self::CostlyReviews => "costly_reviews",
+            Self::Pave => "pave",
+            Self::MergePlaces => "merge_places",
+            Self::UnusedPlaces => "unused_places",
         })
     }
 }
@@ -145,6 +159,11 @@ impl Finding {
     /// Whether it is a sage's [`TRAIL`] finding, suggesting a saved trail.
     pub(crate) fn suggests_trail(&self) -> bool {
         self.advice.as_ref().is_some_and(|advice| advice.kind == TRAIL)
+    }
+
+    /// Whether it is applied by saving a trail: a sage's [`TRAIL`] finding, or one on the trail map.
+    pub(crate) fn saves_trail(&self) -> bool {
+        self.suggests_trail() || self.kind.map()
     }
 }
 

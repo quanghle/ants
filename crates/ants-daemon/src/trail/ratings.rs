@@ -1,7 +1,8 @@
 //! The ratings conductors give their runs' saved trails, in [`TRAIL_RATINGS_BUCKET`]: each ant puts only its own, under
 //! keys naming it, and reads every trail's by direct gets naming no subject; and the searches ranking the saved trails
 //! by them ([`Trails::find`]). Nothing is cached: each search reads the bucket anew and folds it as it comes, as does
-//! the reading of the colony's saved trails with their ratings counted for a sage's review packet ([`colony_rated`]).
+//! the reading of the colony's saved trails with their ratings counted for a sage's review packet ([`colony_rated`]),
+//! and without their scripts for a dream's findings on the trail map ([`colony_saved`]).
 
 use std::collections::BTreeMap;
 
@@ -67,17 +68,11 @@ impl Ratings {
 /// outcome, those of trails no longer saved and those dated ahead ([`TrailRating::dated`]) left out. Fails when either
 /// bucket cannot be read.
 pub async fn colony_rated(js: &jetstream::Context, js_domain: Option<&JsDomain>) -> Result<Vec<(SavedTrail, Counts)>> {
-    let mut trails = BTreeMap::new();
-    DirectKv::whole(js, js_domain, TRAILS_BUCKET)
+    let mut trails: BTreeMap<_, _> = colony_saved(js, js_domain)
         .await?
-        .scan(">", |key, value| match serde_json::from_slice::<SavedTrail>(value) {
-            Ok(trail) if trail.check_key(key).is_ok() => {
-                trails.insert(trail.name.clone(), (trail, Counts::default()));
-            }
-            _ => tracing::debug!(key, "skipping a saved trail that does not read"),
-        })
-        .await
-        .context("reading the saved trails of the colony")?;
+        .into_iter()
+        .map(|trail| (trail.name.clone(), (trail, Counts::default())))
+        .collect();
     let now = Utc::now();
     DirectKv::whole(js, js_domain, TRAIL_RATINGS_BUCKET)
         .await?
@@ -92,6 +87,21 @@ pub async fn colony_rated(js: &jetstream::Context, js_domain: Option<&JsDomain>)
         .await
         .context("reading the trail ratings")?;
     Ok(trails.into_values().collect())
+}
+
+/// The colony's saved trails in [`TRAILS_BUCKET`], not this machine's local ones, their scripts left out: what a dream
+/// reads of them. A trail that does not read is left out; fails when the bucket cannot be read.
+pub async fn colony_saved(js: &jetstream::Context, js_domain: Option<&JsDomain>) -> Result<Vec<SavedTrail>> {
+    let mut trails = Vec::new();
+    DirectKv::whole(js, js_domain, TRAILS_BUCKET)
+        .await?
+        .scan(">", |key, value| match serde_json::from_slice::<SavedTrail>(value) {
+            Ok(trail) if trail.check_key(key).is_ok() => trails.push(SavedTrail { script: String::new(), ..trail }),
+            _ => tracing::debug!(key, "skipping a saved trail that does not read"),
+        })
+        .await
+        .context("reading the saved trails of the colony")?;
+    Ok(trails)
 }
 
 /// What rating a run did.

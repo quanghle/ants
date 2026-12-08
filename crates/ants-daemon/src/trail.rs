@@ -61,7 +61,7 @@ pub use invite::{EndWait, rating_hint};
 pub use limits::AskedLimits;
 pub use map::Map;
 pub use nested::{refused_on_route, within};
-pub use ratings::{Rated, RatedTrail, Ratings, colony_rated};
+pub use ratings::{Rated, RatedTrail, Ratings, colony_rated, colony_saved};
 pub(crate) use report::clip;
 pub use saved::{PreparedSave, SaveFrom, SaveOutcome, SaveTrail, SavedEntry, SavedScript};
 pub(crate) use saved::{age, from_run};

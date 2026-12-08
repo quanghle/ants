@@ -787,8 +787,9 @@ most 64 KiB, holds:
   `<sage-review>` and `</sage-review>` of their own, then the findings of the last dream that still hold, offered
   again: those its sage's answer held unshown first, then those deferred or unanswered, then what the ant's identity lacks for its work (below), memories with both `helpful` and `stale`
   votes since the last dream (`contradiction`), memories needing review (`needs_review`), the near duplicates the last
-  maintenance found (`duplicates`), episodes to distill (`distill`), pending persona and skill proposals (`proposal`)
-  and a vital sign turned sharply for the worse (`vitals`, below);
+  maintenance found (`duplicates`), episodes to distill (`distill`), pending persona and skill proposals (`proposal`),
+  a vital sign turned sharply for the worse (`vitals`, below) and paving and pruning the trail map (`pave`,
+  `merge_places`, `unused_places`, below);
 - the vital signs of the period (below) beside those of up to 5 dreams before, with a column of each sign's change
   against their mean there (in percent, in points for the failed share, empty when the mean is 0; no column without
   a dream before), the tool calls by kind, and a line for each thread;
@@ -927,6 +928,30 @@ dreams before among the last 5 that made calls and at least 10%, so a failure or
 finding. These come last among the findings; rejected, one rests 14 days of the ant's active time. The thresholds are
 first guesses, to tune on the signs of real ants.
 
+**Findings on the trail map:** as a dream begins, the daemon reads the [trail map](trails.md#the-map) and the places
+of the colony's saved trails, their scripts left out, and hands them to sense with the dream's start; unread, the dream
+goes on without them, and its open findings on the map hold as they were. Sense gathers from them alone, never thread
+text, so none is untrusted, at most 5 a dream, after `vitals`:
+
+- `pave`: a freehand place that runs entered with at least 5 runs credited of which a weighted 80% or more worked, or a
+  route (the places a run entered, in order, with the outcomes between them) taken by such runs, a navigator or human
+  choosing a move between its places in half of them or more, no edge of it banned and no place of it retired; offered
+  to the conductors of its runs and the ants that navigated them: to script the place with an `async def`, or to code
+  the route as a scripted trail going on by `goto()`;
+- `merge_places`: a place of a trail the ant saved and another place alike, their descriptions sharing 60% of their
+  words or more and their declared outcomes half of their names or more (two declaring none alike), each shown with its
+  description, outcomes, the runs that entered it and who saved it: to save the ant's trail anew so its place goes on to
+  the other or the two become one;
+- `unused_places`: a trail the ant saved 30 days ago or more with places no run entered since (within the 90 days the
+  map counts), or with edges at its places, not pinned, last taken 60 days ago or more, which fade out of the map at 90
+  days: to save it anew without them, or remove it with `remove_trail`, which takes the finding with it.
+
+Each is applied by saving a trail with `save_trail`, naming the finding in `finding`, and naming the trail in the
+verdict's `trails`. None changes the map: pinning, banning and retiring stay with humans (`ants trail map pin|ban`,
+`ants trail place retire`), whose commands the findings name. A `pave` finding rests on its credited runs, rounded down
+to 5 doubled any number of times, an `unused_places` finding on its places and edges told, rounded down to a power of
+2; one applied rests as one rejected does, as the runs it rests on stay on the map for 90 days.
+
 **The sage's review:** the packet asks for a review that reads only, with read-only tools, reading code only in the
 checkouts made for it, never the ant's workdir or worktrees, and messaging no one, answered by one reply holding a
 fenced JSON block `{"findings": [{"kind", "finding", "evidence": {"threads", "messages", "memories", "files"},
@@ -1019,7 +1044,8 @@ records ([Identity](#identity)). A clone inherits no review record.
 trails?}`, `verdict` being `applied` (naming in `items` the memories or records written or voted on, or the proposal
 made, none for a `proposal` finding, which it confirms; and in `trails` the trails saved on the dream thread for the
 finding, below), `rejected` or `deferred`, the reason at most 500 characters; a later verdict on a finding replaces the
-earlier one. A `trail` finding applied names its trail in `trails`, else the verdict is refused (`invalid_arguments`),
+earlier one. A `trail` finding or one on the trail map applied names its trail in `trails`, else the verdict is
+refused (`invalid_arguments`),
 as are `trails` on a verdict other than `applied`; a trail not saved on the dream thread naming that finding or none is
 `not_found`. A finding on the identity or a sage's practice applied names, among its
 items, one of the kind it asks for, else the verdict is refused (`invalid_arguments`): a persona proposal (or the
@@ -1027,7 +1053,8 @@ persona) for `no_persona`; the self-model for `no_self_model` and `stale_self_mo
 human or ant named for `no_relationship` and `no_reviewed_relationship`; for `inherited`, the self-model or a proposal
 of the persona or skill it is about; a memory, the self-model or a skill proposal for `rejected_kind`,
 `undone_findings` and `unlinked_follow_ups`, and those or the relationship record of the ant named for
-`unanswered_reviews` and `costly_reviews`. A rejected finding rests, as does an applied one on a sage's practice:
+`unanswered_reviews` and `costly_reviews`. A rejected finding rests, as does an applied one on a sage's practice or
+the trail map:
 no dream offers it again until what it is about
 changed since the verdict (one of its items written other than by a read, or the count it rests on) or 14 days of the
 ant's active time passed, its dormancies not counted; deferred and

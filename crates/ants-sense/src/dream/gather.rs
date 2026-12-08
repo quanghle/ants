@@ -16,6 +16,8 @@ pub struct Start<'a> {
     /// The colony's saved trails, by which the review a sage is asked tells it whether its applied findings naming
     /// trails hold.
     pub trails: &'a ColonyTrails,
+    /// The trail map and the places of the colony's saved trails, which the findings on the map are gathered from.
+    pub map: &'a ColonyMap,
 }
 
 /// Begin the next dream as `start` says, unless one began within [`DREAM_EVERY_HOURS`]: its findings gathered, the
@@ -176,11 +178,12 @@ impl Gathered {
 /// cover yet, those on the identity of the ant first ([`identity_findings`]), which stay whatever a sage answers as the
 /// open ones do ([`review::answered`]), then those on memories and proposals, then those on its practice as a sage from
 /// the records of the `reviews` it made ([`practice_findings`]), then those on the vital signs of the work
-/// ([`vitals`]), up to [`MAX_FINDINGS`]. An ant both worked with and reviewed has one finding on its relationship
-/// record, the identity's, telling of both. An open finding on the identity, the practice or the vital signs holds
-/// while its ground does, taking the text, count and trust gathered now. One of the `rested` stays out while what it is
-/// about is unchanged and the ant was active less than [`REST_DAYS`] since the verdict, as `ages` counts; `rested`
-/// keeps those resting on.
+/// ([`vitals`]), then those on the trail map ([`map_findings`]), up to [`MAX_FINDINGS`]. An ant both worked with and
+/// reviewed has one finding on its relationship record, the identity's, telling of both. An open finding on the
+/// identity, the practice, the vital signs or the map holds while its ground does, taking the text, count and trust
+/// gathered now; one on the trail map holds as it was when the map was not read. One of the `rested` stays out while
+/// what it is about is unchanged and the ant was active less than [`REST_DAYS`] since the verdict, as `ages` counts;
+/// `rested` keeps those resting on.
 async fn findings(
     items: &dyn Items,
     previous: Option<&Dream>,
@@ -203,6 +206,7 @@ async fn findings(
     };
     practice.retain(|reviewed| !folded(reviewed));
     let vital = vitals::gather(&start.vitals, &vitals::trend(items, number).await?);
+    let mapped = map_findings::gather(start.map, &start.writer.ant, start.at);
     let late = previous.and_then(|previous| previous.review.as_ref()).map(|review| review.late.iter());
     let mut found: Vec<Finding> = late.into_iter().flatten().cloned().collect();
     for open in previous.into_iter().flat_map(Dream::again) {
@@ -213,8 +217,9 @@ async fn findings(
             FindingKind::NeedsReview => {
                 open.items.iter().all(|id| live(id).is_some_and(|f| f.memory.status == Status::NeedsReview))
             }
-            kind if kind.identity() || kind.practice() || kind == FindingKind::Vitals => {
-                let mut regathered = identity_found.iter().chain(&practice).chain(&vital);
+            kind if kind.map() && !start.map.is_read() => true,
+            kind if kind.identity() || kind.practice() || kind.map() || kind == FindingKind::Vitals => {
+                let mut regathered = identity_found.iter().chain(&practice).chain(&vital).chain(&mapped);
                 let now = regathered.find(|gathered| open.key.as_ref() == Some(&gathered.key()));
                 if let Some(now) = now {
                     (open.text, open.items, open.count) = (now.text.clone(), now.items.clone(), now.count);
@@ -233,6 +238,7 @@ async fn findings(
     fresh.extend(gather(items, &memories, since(previous, start.at), diary, proposals).await?);
     fresh.extend(practice);
     fresh.extend(vital);
+    fresh.extend(mapped);
     let covered: BTreeSet<_> = found.iter().filter_map(|finding| finding.key.clone()).collect();
     let resting = |at| ages.since(at) < Duration::days(REST_DAYS);
     let mut n = 0;

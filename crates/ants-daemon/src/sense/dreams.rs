@@ -106,6 +106,7 @@ impl super::Sense {
             writer: &writer,
             vitals: Vec::new(),
             trails: &ants_sense::dream::ColonyTrails::read(Vec::new()),
+            map: &ants_sense::dream::ColonyMap::UNREAD,
         };
         let begun = dream::begin(&*items, start).await.unwrap().expect("dream 1 begins");
         let review = begun.review.expect("its review is asked").thread;

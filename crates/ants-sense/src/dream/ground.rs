@@ -45,7 +45,7 @@ pub async fn untrusted(
         if untrusted {
             return Ok(Some(format!("finding {id} rests on untrusted text")));
         }
-        let answers = held.is_some_and(|held| making == Making::Proposal || held.suggests_trail());
+        let answers = held.is_some_and(|held| making == Making::Proposal || held.saves_trail());
         if answers || dream.is_none() {
             return Ok(None);
         }

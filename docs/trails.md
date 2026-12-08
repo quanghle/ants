@@ -182,7 +182,9 @@ the ant's own and that the run it is saved from is a finished run of that script
 an ant saved it from; a human saving under a taken name replaces the trail, an ant's included, and
 becomes its saver.
 
-Trails also come from dreams ([sense.md](sense.md#dreams)): a sage's finding of kind `trail` tells of a multi-step
+Trails also come from dreams ([sense.md](sense.md#dreams)): from findings on the trail map, paving a freehand place or a
+route runs take often with good outcomes, merging places alike or pruning places no run enters
+([Paving and pruning](#the-map)), and from a sage's findings. A sage's finding of kind `trail` tells of a multi-step
 approach the ant took again and again across its threads, cites those threads, and outlines a saved trail taking its
 specifics as args (name, description, args with an example each, phases), without a script. The ant applies it on the
 dream thread by writing the script, trying it with `run_trail` where a run is safe, saving it with `save_trail` naming
@@ -915,6 +917,23 @@ chat` shows the same, and `/trail credit` credits a run as `ants trail credit` d
 **Trust.** The moves of an untrusted run ([Trust](#trust)) are recorded, marked so, and count for nothing: only
 trusted runs teach the map. Each ant writes only the moves and credits of its own runs; every ant and human reads the
 whole map ([auth.md](auth.md#wire-acls-and-verification-invariants)).
+
+**Paving and pruning.** An ant's daily dream reads the map and the places of the colony's saved trails and offers
+findings on them ([sense.md](sense.md#dreams)), at most 5 a dream:
+
+- `pave`, to the conductors and navigators of the runs: a freehand place entered by runs with at least 5 credited, a
+  weighted 80% of them or more worked, to script with an `async def`; or a route, the places a run entered in order
+  with the outcomes between them, taken by such runs with a navigator choosing a move between its places in half of
+  them or more, no edge banned and no place retired, to code as a scripted trail going on by `goto()`;
+- `merge_places`, to the saver of a trail: one of its places and another place alike by their descriptions and
+  declared outcomes, to save the trail anew so its place goes on to the other or the two become one;
+- `unused_places`, to the saver of a trail saved 30 days ago or more: its places no run entered since, and the edges at
+  its places last taken 60 days ago or more, fading out of the map at 90 days, to save it anew without them or remove
+  it.
+
+The ant applies one by saving a trail with `save_trail` naming the finding in `finding` ([Saved trails](#saved-trails)),
+and names the trail in its verdict. Dreams change nothing of the map: pins, bans and retired places stay a human's,
+with the commands above.
 
 ## Storage
 

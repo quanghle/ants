@@ -34,6 +34,7 @@ fn start(at: DateTime<Utc>, writer: &CallContext) -> Start<'_> {
         writer,
         vitals: Vec::new(),
         trails,
+        map: &ColonyMap::UNREAD,
     }
 }
 
@@ -581,6 +582,7 @@ async fn untrusted_on(items: &dyn Items, thread: &ThreadId) -> Result<Vec<String
 mod colony_trails;
 mod identity_findings;
 mod identity_section;
+mod map_findings;
 mod review;
 mod reviews;
 mod sage_dream;
