@@ -461,6 +461,7 @@ impl Pool {
             return Err(crate::tasks::gate::UnsupportedGate {
                 task: gate.task.clone(),
                 harness: launch.harness_name().to_owned(),
+                fix: launch.gate_fix(),
             }
             .into());
         }

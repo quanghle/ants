@@ -37,6 +37,7 @@ use serde_json::Value;
 
 use crate::secrets::redact::Redactor;
 use crate::sync::MutexExt as _;
+use crate::tasks::gate::AttemptGate;
 
 /// Longest raw tool input shown to the human.
 const MAX_INPUT: usize = 2000;
@@ -122,32 +123,44 @@ impl Rule {
 
 /// The tool an MCP tool call runs, from Claude Code's title `mcp__<server>__<tool>`, Codex's call or Copilot's.
 fn mcp_tool(fields: &ToolCallUpdateFields) -> Option<&str> {
-    let title = fields.title.as_deref()?;
-    if let Some((server, tool)) = mcp_title(title) {
-        return (!server.is_empty() && !tool.is_empty()).then_some(tool);
-    }
-    codex_mcp_tool(fields).or_else(|| copilot_mcp_tool(fields))
+    mcp_call(fields).map(|(_, tool)| tool)
 }
 
-/// The tool of a Copilot CLI MCP permission request: titled `<server>/<tool>`, with the server and tool as
+/// The server and the tool of an MCP tool call, as Claude Code, codex or Copilot CLI titles it.
+fn mcp_call(fields: &ToolCallUpdateFields) -> Option<(&str, &str)> {
+    let title = fields.title.as_deref()?;
+    if let Some((server, tool)) = mcp_title(title) {
+        return (!server.is_empty() && !tool.is_empty()).then_some((server, tool));
+    }
+    codex_mcp_call(fields).or_else(|| copilot_mcp_call(fields))
+}
+
+/// The server and tool of a Copilot CLI MCP permission request: titled `<server>/<tool>`, with the server and tool as
 /// `serverName` and `toolName` in its raw input.
-fn copilot_mcp_tool(fields: &ToolCallUpdateFields) -> Option<&str> {
+fn copilot_mcp_call(fields: &ToolCallUpdateFields) -> Option<(&str, &str)> {
     let input = fields.raw_input.as_ref()?;
     let (server, tool) = (input.get("serverName")?.as_str()?, input.get("toolName")?.as_str()?);
     let title = fields.title.as_deref()?.strip_prefix(server)?.strip_prefix('/')?;
-    (!server.is_empty() && !tool.is_empty() && title == tool).then_some(tool)
+    (!server.is_empty() && !tool.is_empty() && title == tool).then_some((server, tool))
 }
 
 /// The tool of a Codex MCP tool call: titled `mcp.<server>.<tool>`, with the server and tool, but no command, in its
 /// raw input.
-fn codex_mcp_tool(fields: &ToolCallUpdateFields) -> Option<&str> {
+fn codex_mcp_call(fields: &ToolCallUpdateFields) -> Option<(&str, &str)> {
     let input = fields.raw_input.as_ref()?;
     if input.get("command").is_some() {
         return None;
     }
     let (server, tool) = (input.get("server")?.as_str()?, input.get("tool")?.as_str()?);
     let title = fields.title.as_deref()?.strip_prefix("mcp.")?.strip_prefix(server)?.strip_prefix('.')?;
-    (!server.is_empty() && !tool.is_empty() && title == tool).then_some(tool)
+    (!server.is_empty() && !tool.is_empty() && title == tool).then_some((server, tool))
+}
+
+/// Whether a tool call may run before a task attempt's trail ([`crate::tasks::gate`]): one that reads, searches or
+/// thinks, or a tool of ants' own MCP server, which checks its calls itself.
+fn before_trail(tool: &Tool<'_>) -> bool {
+    matches!(tool.kind.as_str(), tool_kind::READ | tool_kind::SEARCH | tool_kind::THINK)
+        || mcp_call(tool.fields).is_some_and(|(server, _)| server == crate::mcp::SERVER_NAME)
 }
 
 /// Tool requests an ant may run without asking; see the [module docs](self) for the rules.
@@ -263,6 +276,8 @@ pub struct PermissionPolicy {
     redactor: Arc<Redactor>,
     /// A review's rules ([`PermissionPolicy::for_review`]): a request they do not allow is rejected, asking no one.
     review: Option<Allowlist>,
+    /// The trail gate of the task attempt the sessions serve ([`PermissionPolicy::for_gate`]).
+    gate: Option<Arc<AttemptGate>>,
 }
 
 /// Keeps a thread's tool rules narrowed while held ([`PermissionPolicy::narrow`]).
@@ -287,7 +302,7 @@ impl Drop for Narrowing {
 
 impl PermissionPolicy {
     pub fn new(allow: Allowlist, approver: Option<Arc<dyn Approver>>) -> Self {
-        Self { allow, approver, narrowed: Narrowed::default(), redactor: Arc::default(), review: None }
+        Self { allow, approver, narrowed: Narrowed::default(), redactor: Arc::default(), review: None, gate: None }
     }
 
     /// The same policy, for the sessions of a review ([`ants_proto::REVIEW_ALLOW`]): a request outside the review's
@@ -297,6 +312,21 @@ impl PermissionPolicy {
         let review = Allowlist::parse(&ants_proto::REVIEW_ALLOW).unwrap_or_default();
         let allow = if unasked { Allowlist::all() } else { self.allow.clone() };
         Self { allow, review: Some(review), ..self.clone() }
+    }
+
+    /// Whether it answers the sessions of a review ([`Self::for_review`]).
+    pub(crate) fn is_review(&self) -> bool {
+        self.review.is_some()
+    }
+
+    /// The same policy, for the sessions of a task attempt that needs a trail before development, run on a harness
+    /// variant asking about each tool call that edits or runs ([`crate::harness::Harness::gating`]): until the
+    /// attempt has its trail run or reason, a request that does not read, search or think, nor call ants' own tools,
+    /// is rejected asking no one; the others are decided as before, where the allowlist allows everything when
+    /// `unasked`, as the harness's own sessions run every tool unasked.
+    pub(crate) fn for_gate(&self, gate: Arc<AttemptGate>, unasked: bool) -> Self {
+        let allow = if unasked { Allowlist::all() } else { self.allow.clone() };
+        Self { allow, gate: Some(gate), ..self.clone() }
     }
 
     /// Narrow the tool rules on `thread` to `rules`, if any, while the returned guard is held: a request is then
@@ -391,6 +421,12 @@ impl PermissionPolicy {
             tracing::info!(kind = %tool.kind, title = ?fields.title, "tool outside a review's rules rejected");
             return Verdict::Reject;
         }
+        if let Some(gate) = self.gate.as_ref().filter(|_| !before_trail(&tool))
+            && let Some(why) = gate.refusal(true).await
+        {
+            tracing::info!(kind = %tool.kind, title = ?fields.title, why, "tool refused by the trail gate");
+            return Verdict::Reject;
+        }
         let allowed = self.allow.allows(&tool, workdir);
         match self.narrowed_out(&tool, thread, workdir) {
             None if allowed => {
@@ -438,7 +474,7 @@ struct Tool<'a> {
 }
 
 fn kind_name(fields: &ToolCallUpdateFields) -> String {
-    if codex_mcp_tool(fields).is_some() {
+    if codex_mcp_call(fields).is_some() {
         return tool_kind::OTHER.to_owned();
     }
     fields

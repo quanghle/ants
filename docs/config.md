@@ -273,9 +273,8 @@ A daemon starts the tasks of each ant it serves by itself, with no message from 
 - `dispatch = false` starts none of the ant's tasks: the ant works on tasks only as messages ask, and the pools it could pull from stay to the other ants. An `[[ant_template]]` sets it for every ant added from it (default `true`), and an added ant's own `dispatch` in its `[[ant]]` table wins over the template's.
 - `trails = "optional"` exempts the ant's task attempts from the trail rule, as the [colony's setting](cli.md#colony-settings) (`ants colony set --trails optional`) does for every ant; with `"required"`, the default, an attempt needs a trail unless the colony's setting or the task says optional. Each attempt takes the rule as it stands at its start, so a change applies from the next attempt. An `[[ant_template]]` sets it for every ant added from it, and an added ant's own `trails` wins over the template's; an admin's `set` order changes it in the machine's `config.toml` ([auth.md](auth.md#admin-orders)).
 
-For trail-required attempts, configure a primary and any fallback harnesses with `protocol = "copilot-sdk"`.
-A required attempt stalls rather than running on a selected harness that cannot enforce the
-[trail gate](tasks.md#where-it-shows).
+A required attempt stalls rather than running on a selected harness, primary or fallback, that cannot enforce the
+[trail gate](tasks.md#where-it-shows): see [Trail-gated attempts](#trail-gated-attempts) for the harnesses that can.
 
 Nothing starts on a [paused board](cli.md#commands) either (`ants board pause`): the keeper refuses each new attempt on it from the first asked after the pause, the queue offers none of its ready tasks within a minute, and a daemon refused once skips that board's new starts, reading the board again every minute; attempts under way, waits and fired waits go on. A task whose attempts ended lost or stalled three times stalls, and starts again only once its board's lead or a human reopens or assigns it. A task of untrusted origin waits in its board lead's triage, due to no one, until the lead or a human accepts or assigns it.
 
@@ -528,6 +527,27 @@ Even gated, Claude Code runs its built-in read-only tools (`Read`, `Grep`, `ls`,
 
 **Reviews run gated.** A sage's review ([The sage](#the-sage)) runs in a session of its own started with the harness's `review` table in place of its `args` and `mode`: `copilot` drops `--allow-all` (`review = { args = ["--acp"] }`), `claude` takes mode `default` and `codex` mode `read-only`. The daemon rejects each tool request of that session outside the review's read-only rules, asking no one. `antigravity` sets no `review`, as it applies edits unasked even gated, so a sage on it declines reviews and the ant reviews the packet alone. A harness that asks before running tools reviews on its own `args` and `mode`; one running its tools unasked (`bypass_permissions`, or a native protocol) needs a `review` naming the arguments or mode that keep its tools read only or make it ask, else its sage declines reviews and `ants doctor` warns (`ant NAME reviews`). A redefinition of a built-in sets its own `review`; for a native protocol, `review` takes the CLI's own read-only setting, and a definition setting none takes its [protocol's](#harness-protocols) (Claude Code's `plan`, codex's `read-only`; `copilot-sdk` and `antigravity` have none). A redefinition replaces the built-in's quota and context-overflow phrases, `window` and `context` table too: copy those from `harnesses.toml` to keep them (it keeps `memory_files` and `reports`).
 
+### Trail-gated attempts
+
+A session serving a task attempt that needs a trail before development ([tasks.md](tasks.md#where-it-shows)) runs so
+that each tool call that edits or runs is checked against the attempt's gate, even where the harness approves its tools
+itself. Until a run from the attempt's thread is linked to it, or it records a `no_trail` reason, such a call is refused
+with the gate's reason; reads, searches and ants' own tools (which check their calls themselves) run.
+
+| Harness | How the gate holds its tools |
+|---|---|
+| protocol `copilot-sdk` | the SDK's pre-tool hook, on every native and MCP tool, and its permission requests |
+| protocol `claude` | a `PreToolUse` hook registered on Claude Code's control channel, called back before every tool call whatever the permission mode (`Read`, `Glob`, `Grep`, `ToolSearch` and `TodoWrite` run) |
+| protocol `acp` with `gate` | the session starts with the `args` and/or `mode` of `gate` instead of its own, which ask ants before every tool call that edits or runs; the daemon rejects each one the gate refuses, and decides the others as the ant's `tools` says: approved when its harness runs its tools unasked, else by its `allow` rules and approvers |
+| built-in `claude` | `gate = { mode = "default" }`: Claude Code's default mode asks before edits and commands; the ones its own rules deem read-only, such as `git status`, run unasked |
+| built-in `copilot`, `codex` and `antigravity`; protocols `codex` and `antigravity` | none: a required attempt on them stalls |
+
+Built-in `copilot` sets no `gate`: Copilot CLI's ACP adapter names an MCP tool in its permission request by the tool
+alone, so ants' own tools cannot be told from others, and it ends the turn on a rejection; use protocol `copilot-sdk`
+instead. A `gate` on a harness of a native protocol fails loading, as each checks its calls itself. A review's session
+keeps its `review` variant, held to read-only tools already. `ants doctor` warns `ant NAME trail gate` for each primary
+or fallback harness of a trail-required ant that cannot hold its tools, naming what to change.
+
 ### Custom harnesses
 
 Define other ACP harnesses under `[harnesses.NAME]` in `config.toml` or `harnesses.d/*.toml`:
@@ -544,6 +564,7 @@ bypass_permissions = false                     # default; true when args or mode
 tools = "auto-approve"                         # default; "ask" sends its tool requests to ants (see Asking ants about tools)
 ask = { mode = "default" }                     # args and/or mode of a session under tools = "ask"
 review = { mode = "read-only" }                # args and/or mode of a sage's review session; see Reviews run gated
+gate = { mode = "default" }                    # args and/or mode of a trail-gated attempt's session; see Trail-gated attempts
 context_overflow = ["context too long"]        # extra context-overflow error substrings
 rate_limited = ["slow down"]                   # extra rate-limit error substrings
 quota_exhausted = ["monthly cap reached"]      # extra quota-exhausted error substrings
@@ -643,6 +664,11 @@ version.
   protocol passes itself (`--input-format`, `--output-format`, `--session-id`, `--resume`, `--continue`,
   `--fork-session`, `--no-session-persistence`, `--permission-mode`, `--permission-prompt-tool`,
   `--permission-prompts`): loading the file fails, naming it.
+- **Trail gate:** a session serving a task attempt that needs a trail registers a `PreToolUse` hook in its
+  `initialize` request; Claude Code calls it back (`hook_callback`) before each tool call, and the translator denies
+  every call but `Read`, `Glob`, `Grep`, `ToolSearch`, `TodoWrite` and the ants tools (`mcp__ants__*`) with the gate's
+  reason until the attempt has its trail, under any `mode` ([Trail-gated attempts](#trail-gated-attempts)). Other
+  sessions register no hook.
 - **MCP:** the ants MCP server is given over streamable HTTP on stdin (Claude Code's `mcp_set_servers`), never on the
   command line. `--strict-mcp-config` keeps other MCP servers out: those of `~/.claude.json`, the project's `.mcp.json`,
   plugins and claude.ai connectors. Add servers with `--mcp-config` in `args`, and allow their tools there
@@ -702,6 +728,8 @@ env = { CODEX_HOME = "/srv/ants/codex" }        # optional: config, credentials 
     | `full-access` | `never` | `danger-full-access`: no sandbox |
 
   Both are sent on every thread start, resume and fork, so `approval_policy` and `sandbox_mode` from `config.toml` or `args` do not apply; `sandbox_workspace_write.*` settings do. What codex still asks (a command or file change approval, more permissions, an MCP elicitation, user input) is declined at once, logged. Under `tools = "ask"`, the approval policy is `on-request` with the mode's sandbox, and a command or file change approval goes to ants as an `execute` or `edit` tool request; the rest is still declined.
+- **Trail gate:** none yet: a task attempt that needs a trail stalls on a codex harness
+  ([Trail-gated attempts](#trail-gated-attempts)).
 - **Model and effort:** the ant's `model` and `reasoning_effort` (as `model_reasoning_effort`) go with each thread start, resume and fork.
 - **MCP:** the ants MCP server goes in the thread's own configuration (`mcp_servers.ants`: command, arguments, its token in `env`, `default_tools_approval_mode = "approve"` so its tools run unasked in the sandbox), sent in the request on stdin and again on resume and fork, as codex keeps none of it with a thread.
 - **Sessions:** the thread id is the session id (a fork's with its parent's cost appended, where codex estimates one: `<id>~<base>`); resuming and cloning use `thread/resume` and `thread/fork`. Codex keeps a thread only once a turn has started in it, so resuming or forking one never prompted fails and the thread starts over from its history.

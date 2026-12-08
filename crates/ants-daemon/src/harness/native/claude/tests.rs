@@ -22,6 +22,8 @@ use crate::limits::breaker::StartFailed;
 use crate::limits::ratelimit::Limited;
 use crate::permission::{Allowlist, PermissionPolicy};
 
+mod gate;
+
 const VERSION: &str = "2.1.325 (Claude Code)";
 
 /// The success response to control request `n` of a session.

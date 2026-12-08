@@ -49,6 +49,10 @@ pub struct Harness {
     /// How a session starts when its ant asks ants about its tools (`tools = "ask"`): in a mode of the harness's own
     /// that decides what is safe and asks about the rest. Unset, a harness that runs its tools unasked cannot ask.
     pub(crate) ask: Option<Variant>,
+    /// For protocol acp, how a session serving a task attempt that needs a trail before development starts
+    /// ([`Self::gating`]): in a mode of the harness's own that asks ants before every tool call that edits or runs, so
+    /// the attempt's trail gate can refuse it. Unset, an ACP harness cannot serve such an attempt.
+    pub(crate) gate: Option<Variant>,
     /// The values an ant's `context` may take, and what each selects. Empty: the harness takes no `context`.
     #[serde(default)]
     pub(crate) context: BTreeMap<String, ContextValue>,
@@ -119,7 +123,8 @@ pub struct ContextValue {
 }
 
 /// The arguments and mode a session starts with in place of the harness's, each when set: a review session
-/// ([`Harness::review`]) or one asking ants about its tools ([`Harness::ask`]).
+/// ([`Harness::review`]), one asking ants about its tools ([`Harness::ask`]) or one serving a task attempt that needs a
+/// trail first ([`Harness::gate`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Variant {
@@ -190,9 +195,46 @@ impl Harness {
         self.protocol
     }
 
-    /// Whether this protocol has a pre-execution tool hook even for auto-approved tools.
+    /// Whether it can serve a task attempt that needs a trail before development ([`Self::gating`]).
     pub fn enforces_trail_gate(&self) -> bool {
-        self.protocol == Protocol::CopilotSdk
+        self.gating().is_some()
+    }
+
+    /// The harness a session serving a task attempt that needs a trail before development runs, so that each tool
+    /// call that edits or runs is checked against the attempt's gate even where the harness approves its tools
+    /// itself: for copilot-sdk and claude, itself, as their translators check each such call in a pre-tool hook; for
+    /// acp, its `gate` variant, which asks ants before each such call. None for a harness that cannot hold the
+    /// attempt's tools: codex, antigravity, or acp without `gate`.
+    pub fn gating(&self) -> Option<Self> {
+        match self.protocol {
+            Protocol::CopilotSdk | Protocol::Claude => Some(self.clone()),
+            Protocol::Acp => {
+                let gate = self.gate.as_ref()?;
+                Some(Self {
+                    args: gate.args.clone().unwrap_or_else(|| self.args.clone()),
+                    mode: gate.mode.clone().or_else(|| self.mode.clone()),
+                    bypass_permissions: false,
+                    ..self.clone()
+                })
+            }
+            Protocol::Codex | Protocol::Antigravity => None,
+            #[cfg(test)]
+            Protocol::Stub => None,
+        }
+    }
+
+    /// What to change for the harness to serve task attempts that need a trail before development.
+    pub fn gate_fix(&self) -> String {
+        match self.protocol {
+            Protocol::Acp => format!(
+                "set gate in [harnesses.{}] to the args or mode that make it ask before every tool call that edits or \
+                 runs (docs/config.md#harnesses), or use a harness of protocol copilot-sdk or claude",
+                self.name
+            ),
+            _ => "use a harness of protocol copilot-sdk or claude, or one of protocol acp that sets gate \
+                  (docs/config.md#harnesses)"
+                .to_owned(),
+        }
     }
 
     /// Whether it runs its own tools without asking ants (`Self::bypass_permissions`), as a harness of a native
@@ -460,6 +502,12 @@ impl Harness {
         if self.window == Some(0) {
             bail!("harness {name}: window must be above 0; omit it when unknown");
         }
+        self.validate_variants()
+    }
+
+    /// Check its `review`, `ask` and `gate` variants, and the harness each makes.
+    fn validate_variants(&self) -> Result<()> {
+        let name = &self.name;
         if let Some(review) = &self.review {
             if review.args.is_none() && review.mode.is_none() {
                 bail!("harness {name}: review must set args or mode");
@@ -478,6 +526,19 @@ impl Harness {
             self.asking()?.validate().with_context(|| format!("harness {name}: ask"))?;
         } else if self.tools == Tools::Ask {
             self.asking()?;
+        }
+        if let Some(gate) = &self.gate {
+            if self.protocol != Protocol::Acp {
+                bail!(
+                    "harness {name}: gate applies only to protocol acp; protocol {} checks each tool call itself",
+                    self.protocol
+                );
+            }
+            if gate.args.is_none() && gate.mode.is_none() {
+                bail!("harness {name}: gate must set args or mode");
+            }
+            let gating = Self { gate: None, ..self.gating().expect("an acp harness with gate") };
+            gating.validate().with_context(|| format!("harness {name}: gate"))?;
         }
         Ok(())
     }

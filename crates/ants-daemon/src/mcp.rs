@@ -116,7 +116,7 @@ use serve::{serve_http, serve_socket};
 /// Environment variable carrying the session's token to `ants mcp`.
 pub const TOKEN_ENV: &str = "ANTS_MCP_TOKEN";
 /// Name the harness shows the tools under.
-const SERVER_NAME: &str = "ants";
+pub(crate) const SERVER_NAME: &str = "ants";
 
 /// The MCP revision used by the tools server and by MCP providers.
 pub const MCP_VERSION: rmcp::model::ProtocolVersion = rmcp::model::ProtocolVersion::V_2026_07_28;

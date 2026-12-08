@@ -139,9 +139,11 @@ A fired wait's wake repeats the rule only while the gate is blocked. Inspection,
 and creation, and task-control calls remain available while blocked. Attachments that need to be written to disk must
 wait; inline attachment reads remain available.
 
-Required attempts need a harness that enforces the gate even for auto-approved tools (`copilot-sdk`). If the
-selected harness or fallback cannot enforce it, the daemon marks the attempt stalled with the reason rather than
-prompting it. Use a supported harness or reassign the task, then take up the stalled task again.
+Required attempts need a harness that enforces the gate even for auto-approved tools: protocol `copilot-sdk` or
+`claude`, or an ACP harness with a `gate` variant such as the built-in `claude`
+([config.md](config.md#trail-gated-attempts)). If the selected harness or fallback cannot enforce it, the daemon marks
+the attempt stalled with the reason and what to change rather than prompting it. Use a supported harness or reassign
+the task, then take up the stalled task again.
 
 ### A board's channel
 

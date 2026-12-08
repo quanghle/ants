@@ -25,6 +25,29 @@ const DENIED: &str = "Denied: this harness runs only the tools its permission se
 /// What a tool request ants were asked about and did not allow is answered with.
 const REJECTED: &str = "Rejected: the ant's allow rules and approvers did not allow this tool call.";
 
+/// The id of the `PreToolUse` hook holding a task attempt's tools until its trail ([`trail_gate_hooks`]).
+const TRAIL_GATE_HOOK: &str = "ants_trail_gate";
+
+/// Claude Code's tools that may run before a task attempt's trail: those reading or searching, the one loading the
+/// schemas of deferred tools (ants' own among them) and the to-do list.
+pub(super) const BEFORE_TRAIL: &[&str] = &["Read", "Glob", "Grep", "ToolSearch", "TodoWrite"];
+
+/// The hooks `initialize` registers for a session serving a task attempt that needs a trail before development: one
+/// `PreToolUse` hook on every tool, called back as [`TRAIL_GATE_HOOK`].
+pub(super) fn trail_gate_hooks() -> Value {
+    json!({ "PreToolUse": [{ "matcher": null, "hookCallbackIds": [TRAIL_GATE_HOOK] }] })
+}
+
+/// Whether Claude Code's tool `tool` may run before a task attempt's trail: one of [`BEFORE_TRAIL`], or a tool of
+/// ants' own MCP server (`mcp__ants__<tool>`), which checks its calls itself.
+fn before_trail(tool: &str) -> bool {
+    BEFORE_TRAIL.contains(&tool)
+        || tool
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split_once("__"))
+            .is_some_and(|(server, _)| server == crate::mcp::SERVER_NAME)
+}
+
 /// What a session's process and its reader share.
 pub(super) struct Shared {
     pub(super) cli: Cli,
@@ -163,10 +186,34 @@ impl Shared {
         }
     }
 
-    /// Answer a control request of the CLI: a tool request as ants decide ([`approve`]), refusing anything else.
+    /// The answer of the trail gate's hook ([`TRAIL_GATE_HOOK`]) on the tool call of `input`: a denial with the gate's
+    /// reason while the attempt lacks its trail, unless the call may run before it ([`before_trail`]); else nothing
+    /// to say, the call going on as Claude Code's permissions decide.
+    pub(super) async fn trail_gate(&self, input: &Value) -> Value {
+        let tool = input["tool_name"].as_str().unwrap_or_default();
+        let Some(gate) = self.cli.trail_gate().filter(|_| !before_trail(tool)) else { return json!({}) };
+        match gate.refusal(true).await {
+            Some(why) => {
+                tracing::info!(harness = self.cli.name(), tool, "tool refused by the trail gate");
+                json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": why,
+                    }
+                })
+            }
+            None => json!({}),
+        }
+    }
+
+    /// Answer a control request of the CLI: a tool request as ants decide ([`approve`]), the trail gate's hook
+    /// ([`Self::trail_gate`]), refusing anything else.
     pub(super) async fn answer(&self, message: &Value) {
         let (id, request) = (&message["request_id"], &message["request"]);
-        let response = if request["subtype"] == "can_use_tool" {
+        let response = if request["subtype"] == "hook_callback" && request["callback_id"] == TRAIL_GATE_HOOK {
+            json!({ "subtype": "success", "request_id": id, "response": self.trail_gate(&request["input"]).await })
+        } else if request["subtype"] == "can_use_tool" {
             let tool = request["tool_name"].as_str().unwrap_or("a tool");
             let input = &request["input"];
             let (kind, title) = describe(tool, input, &self.cwd);

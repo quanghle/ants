@@ -547,7 +547,7 @@ fn caps_a_harness_or_fallback_cannot_count_are_warned_of() {
 }
 
 #[test]
-fn trail_gate_warnings_name_unsupported_primary_and_fallback_harnesses_of_required_ants() {
+fn trail_gate_warnings_name_unsupported_primary_and_fallback_harnesses_of_required_ants_and_their_fix() {
     let dir = ants_test_support::scratch_dir("doctor-trail-gate");
     let config = dir.join("ants.toml");
     std::fs::write(
@@ -555,15 +555,19 @@ fn trail_gate_warnings_name_unsupported_primary_and_fallback_harnesses_of_requir
         "messenger = false\nsage = \"none\"\nharness = \"sdk\"\n\
          [harnesses.sdk]\ncommand = \"copilot\"\nprotocol = \"copilot-sdk\"\n\
          [[ant]]\nname = \"dev-a\"\nworkdir = \".\"\nfallback = [\"codex\"]\n\
-         [[ant]]\nname = \"dev-b\"\nworkdir = \".\"\nharness = \"claude\"\nfallback = [\"sdk\"]\n\
-         [[ant]]\nname = \"dev-c\"\nworkdir = \".\"\nharness = \"claude\"\ntrails = \"optional\"\n",
+         [[ant]]\nname = \"dev-b\"\nworkdir = \".\"\nharness = \"copilot\"\nfallback = [\"sdk\"]\n\
+         [[ant]]\nname = \"dev-c\"\nworkdir = \".\"\nharness = \"copilot\"\ntrails = \"optional\"\n\
+         [[ant]]\nname = \"dev-d\"\nworkdir = \".\"\nharness = \"claude\"\nfallback = [\"sdk\"]\n",
     )
     .unwrap();
     let checks = check_trail_gates(&config::load(&config).unwrap());
     let warned: Vec<_> = checks.iter().map(|c| (c.check.as_str(), c.status)).collect();
     assert_eq!(warned, [("ant dev-a trail gate", Status::Warn), ("ant dev-b trail gate", Status::Warn)]);
     assert!(checks[0].detail.contains("harness codex"), "{}", checks[0]);
-    assert!(checks[1].detail.contains("harness claude"), "{}", checks[1]);
+    assert!(checks[1].detail.contains("harness copilot"), "{}", checks[1]);
+    assert!(checks[0].fix[0].starts_with("set gate in [harnesses.codex]"), "{}", checks[0]);
+    assert!(checks[0].fix[0].ends_with("or assign trail-required tasks to an ant on such a harness"), "{}", checks[0]);
+    assert!(checks[1].fix[0].starts_with("set gate in [harnesses.copilot]"), "{}", checks[1]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

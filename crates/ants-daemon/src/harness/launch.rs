@@ -128,11 +128,27 @@ impl Launch {
         self.harness.enforces_trail_gate()
     }
 
+    /// What to change for its harness to serve task attempts that need a trail before development.
+    pub(crate) fn gate_fix(&self) -> String {
+        self.harness.gate_fix()
+    }
+
+    /// The same launch, for the sessions of a task attempt that needs a trail before development: on the harness's
+    /// gating variant ([`Harness::gating`]), whose translator, for a native protocol, checks each tool call against
+    /// `trail_gate`; for protocol acp, its sessions ask about each tool call that edits or runs, answered through the
+    /// gate ([`PermissionPolicy::for_gate`]). A review's sessions, held to read-only tools already, keep their harness
+    /// and rules.
     pub(crate) fn with_trail_gate(self, trail_gate: Option<Arc<AttemptGate>>) -> Self {
-        if trail_gate.is_none() {
-            return self;
+        let Some(gate) = trail_gate else { return self };
+        let mut launch = Self { trail_gate: Some(gate.clone()), ..self };
+        if launch.harness.protocol() == super::native::Protocol::Acp
+            && !launch.policy.is_review()
+            && let Some(gating) = launch.harness.gating()
+        {
+            launch.policy = launch.policy.for_gate(gate, launch.harness.bypasses_permissions());
+            launch.harness = Arc::new(gating);
         }
-        Self { trail_gate, ..self }.reporting()
+        launch.reporting()
     }
 
     /// The same launch, for sessions reviewing for a sage: on the harness's review variant ([`Harness::reviewing`]),
@@ -268,6 +284,7 @@ impl Launch {
             review: None,
             tools: Default::default(),
             ask: None,
+            gate: None,
             context: BTreeMap::new(),
             sign_in: None,
             entra_client_id: None,

@@ -124,15 +124,17 @@ pub(crate) fn before_trail(name: &str, action: Option<&str>) -> bool {
 pub(crate) struct UnsupportedGate {
     pub(crate) harness: String,
     pub(crate) task: TaskId,
+    /// What to change for the harness to serve the attempt ([`crate::harness::Harness::gate_fix`]).
+    pub(crate) fix: String,
 }
 
 impl fmt::Display for UnsupportedGate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Harness {} cannot enforce the trail gate for task {}. Use a harness with protocol copilot-sdk \
-             or reassign the task to an ant with one.",
-            self.harness, self.task
+            "Harness {} cannot enforce the trail gate for task {}: {}, or reassign the task to an ant on such a \
+             harness.",
+            self.harness, self.task, self.fix
         )
     }
 }

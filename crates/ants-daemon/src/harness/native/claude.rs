@@ -10,7 +10,10 @@
 //! definition's `mode` as `--permission-mode`, and `--permission-prompts none`, so whatever Claude Code would ask a
 //! human about is denied rather than waited on; when the ant asks ants about its tools, `--permission-prompts host
 //! --permission-prompt-tool stdio` instead, so it comes as a `can_use_tool` control request, sent to ants
-//! ([`super::approve`]). Cancel is Claude Code's `interrupt`, dropping the steers queued behind the turn where Claude
+//! ([`super::approve`]). A session serving a task attempt that needs a trail before development registers a
+//! `PreToolUse` hook as it initializes, which Claude Code calls back (`hook_callback`) before every tool call whatever
+//! its permission mode: a call that does not read, search or call ants' own tools is denied, with the gate's reason,
+//! until the attempt has its trail ([`control::BEFORE_TRAIL`]). Cancel is Claude Code's `interrupt`, dropping the steers queued behind the turn where Claude
 //! Code can ([`CANCEL_QUEUED`]); the process is killed when the turn does not end within [`INTERRUPT_GRACE`]. Another
 //! model is selected with `set_model` and another reasoning effort with `apply_flag_settings` (`effortLevel`).
 //!
@@ -312,7 +315,8 @@ impl Claude {
             cancel_queued: self.cancel_queued.clone(),
             stash: Mutex::default(),
         };
-        let hello = session.shared.control(json!({ "subtype": "initialize", "hooks": null })).await?;
+        let hooks = self.cli.trail_gate().map(|_| control::trail_gate_hooks());
+        let hello = session.shared.control(json!({ "subtype": "initialize", "hooks": hooks })).await?;
         if no_credentials(&hello["account"]) {
             return Err(signed_out(
                 "Claude Code has neither a login nor an API key (Not logged in · Please run /login)",

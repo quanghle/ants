@@ -32,6 +32,11 @@
 # `review` sets the `args` or `mode` a session reviewing for a sage starts with instead, so that it asks ants before
 # running a tool, which the daemon allows only within the review's read-only rules. A harness running its tools unasked
 # without `review` declines reviews; a [harnesses.<name>] table replacing a built-in sets its own.
+#
+# `gate` sets the `args` or `mode` a session serving a task attempt that needs a trail before development starts with
+# instead, so that it asks ants before every tool call that edits or runs, which the daemon refuses until the attempt
+# has its trail. Without it, such an attempt stalls on an ACP harness. Copilot CLI's ACP adapter sets none: it names an
+# MCP tool in a permission request without its server and ends the turn on a rejection (protocol copilot-sdk gates).
 
 # GitHub Copilot CLI. A failed prompt ends as a reply, `Error: Failed to get response from the AI model; retried 5
 # times (...) Last error: 429 ...`. Its weekly rate limit lasts days, so it counts as a quota.
@@ -80,6 +85,7 @@ mode = "bypassPermissions"
 bypass_permissions = true
 ask = { mode = "auto" }
 review = { mode = "default" }
+gate = { mode = "default" }
 sign_in = "claude login"
 quota_exhausted = [
     "hit your",

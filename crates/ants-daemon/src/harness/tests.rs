@@ -32,6 +32,7 @@ mod permissions;
 mod replies;
 mod settings;
 mod sign_in;
+mod trail_gate;
 
 /// How a fake ACP agent answers `session/new`.
 type Opened = Result<NewSessionResponse, agent_client_protocol::Error>;

@@ -594,10 +594,7 @@ pub(super) fn check_trail_gates(loaded: &config::Loaded) -> Vec<Check> {
             checks.push(Check::warn(
                 format!("ant {} trail gate", ant.name),
                 format!("harness {} cannot enforce the trail gate; required attempts stall on it", harness.name()),
-                vec![
-                    "use a harness with protocol copilot-sdk or assign trail-required tasks to an ant with one"
-                        .to_owned(),
-                ],
+                vec![format!("{}, or assign trail-required tasks to an ant on such a harness", harness.gate_fix())],
             ));
         }
     }
