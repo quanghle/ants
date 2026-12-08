@@ -182,14 +182,16 @@ pub const COMMANDS: &[Row] = &[
     row(
         "trail",
         "list | show NAME|RUN | tips NAME [--key KEY] [--all] | tips NAME --retire ID [--writer ANT] | runs | run \
-         NAME [@ANT] [--steps N] [--at-once N] [--turns N] [--wall DUR] [--thread THREAD] [ARGS] | stop RUN | resume \
-         RUN [--steps N] [--at-once N] [--turns N] [--wall DUR] | credit RUN worked|partly|failed [--why REASON] | map \
+         NAME [@ANT] [--steps N] [--at-once N] [--turns N] [--wall DUR] [--explore N] [--autopilot on|off] [--thread \
+         THREAD] [ARGS] | run --goal GOAL [@ANT] [--steps N] [--at-once N] [--turns N] [--wall DUR] [--explore N] \
+         [--autopilot on|off] [--thread THREAD] [ARGS] | stop RUN | resume RUN [--steps N] [--at-once N] [--turns N] \
+         [--wall DUR] [--explore N] [--autopilot on|off] | credit RUN worked|partly|failed [--why REASON] | map \
          [PLACE] [--outcome OUTCOME] | map pin|ban EDGE [--why REASON] | map pin|ban FROM TO [--outcome OUTCOME] \
          [--why REASON] | map unpin EDGE | map unpin FROM TO [--outcome OUTCOME] | place retire PLACE [--why REASON] \
          | place restore PLACE",
-        "list or show saved trails and runs, list or retire a trail's tips, start a run of a saved trail once y \
-         confirms it, stop, resume or credit a run, list the trail map, pin, ban or unpin its edges, retire or restore \
-         its places",
+        "list or show saved trails and runs, list or retire a trail's tips, start a run of a saved trail or for a goal \
+         once y confirms it, stop, resume or credit a run, list the trail map, pin, ban or unpin its edges, retire or \
+         restore its places",
         Needs::Nothing,
     ),
     row("quit", "", "leave ants chat", Needs::Nothing),
@@ -798,6 +800,7 @@ pub(super) mod tests {
             "KEY" => "build",
             "SEQ" => "12",
             "TEXT" | "NOTE" | "QUERY" => "ship it",
+            "GOAL" => "'triage the new issues'",
             "N" => "2",
             "PICK..." => "2 'after lunch'",
             "DURATION" | "DUR" => "2h",
@@ -850,6 +853,19 @@ pub(super) mod tests {
         args
     }
 
+    /// The choices of an argument split at `|`, a choice of fewer words than the first taking the first's leading
+    /// words: `--autopilot on|off` is `--autopilot on` or `--autopilot off`.
+    fn choices(arg: &str) -> Vec<String> {
+        let mut choices = arg.split('|');
+        let first: Vec<&str> = choices.next().unwrap_or_default().split_whitespace().collect();
+        let rest = choices.map(|choice| {
+            let words: Vec<&str> = choice.split_whitespace().collect();
+            let lead = &first[..first.len().saturating_sub(words.len())];
+            lead.iter().chain(&words).copied().collect::<Vec<_>>().join(" ")
+        });
+        std::iter::once(first.join(" ")).chain(rest).collect()
+    }
+
     /// The command `name` typed in its `form` with a sample of each argument it requires and no other.
     pub(in crate::tui::command) fn bare(name: &str, form: &str) -> String {
         let required = arguments(form).into_iter().filter(|arg| !arg.starts_with('['));
@@ -869,8 +885,8 @@ pub(super) mod tests {
                     Some(arg) => (arg, true),
                     None => (arg.as_str(), false),
                 };
-                let samples: Vec<String> = alternatives
-                    .split('|')
+                let samples: Vec<String> = choices(alternatives)
+                    .iter()
                     .map(|words| words.split_whitespace().map(sample).collect::<Vec<_>>().join(" "))
                     .collect();
                 lines = lines

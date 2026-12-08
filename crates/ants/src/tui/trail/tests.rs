@@ -49,8 +49,10 @@ fn run(m: &mut Model, text: &str) -> Option<Action> {
 #[test]
 fn trail_run_shows_what_the_run_may_spend_until_y_starts_it_and_another_key_leaves_it() {
     let mut m = model();
-    let Some(Action::Run(exec::Job::Trail(Job::Plan { trail, conductor, args, limits, thread }), _)) =
-        run(&mut m, r#"/trail run review @lead {"files": ["a.rs"]}"#)
+    let Some(Action::Run(
+        exec::Job::Trail(Job::Plan { source: Source::Saved(trail), conductor, args, limits, thread }),
+        _,
+    )) = run(&mut m, r#"/trail run review @lead {"files": ["a.rs"]}"#)
     else {
         panic!("no plan")
     };
@@ -172,6 +174,61 @@ fn the_box_of_a_run_to_start_cuts_a_long_description_and_keeps_the_conductor_thr
 }
 
 #[test]
+fn trail_run_with_a_goal_shows_the_goal_whole_and_the_explore_budget_and_autopilot_chosen() {
+    let mut m = model();
+    let text = r#"/trail run --goal "triage the new issues" @lead --explore 3 --autopilot off"#;
+    let Some(Action::Run(exec::Job::Trail(Job::Plan { source, conductor, args, limits, thread }), _)) =
+        run(&mut m, text)
+    else {
+        panic!("no plan")
+    };
+    assert_eq!(
+        (&source, conductor, args, thread),
+        (&Source::Goal("triage the new issues".to_owned()), Some(user("lead")), None, None)
+    );
+    assert_eq!(limits, TrailLimits { explore: 3, autopilot: false, ..TrailLimits::DEFAULT });
+
+    let goal: Vec<String> = (1..=30).map(|n| format!("goal{n:02}")).collect();
+    let goal = goal.join(" ");
+    let plan = start::goal_plan(&goal).unwrap();
+    let start = start::Start {
+        source: plan.source.clone(),
+        args: json!(null),
+        conductor: user("lead"),
+        thread: ThreadId::generate(),
+        limits,
+    };
+    let planned = Planned { summary: start::summary(&plan, &user("lead"), None, &limits), start };
+    let shown = crate::test_support::render::rendered(100, 30, |f| planned.draw(f));
+    for line in [
+        "Start a run for a goal?",
+        "goal: goal01",
+        "goal30",
+        "its first place chosen by its navigator",
+        "conductor lead, reporting on a new thread",
+        "explore:    3 moves",
+        "autopilot:  off,",
+        "y starts it",
+    ] {
+        assert!(shown.contains(line), "{line}: {shown}");
+    }
+    let rows = shown.lines().filter(|row| row.contains("goal")).count();
+    assert!(rows >= 3, "a goal wider than the box wraps: {shown}");
+    m.outcome(done(Done { line: "goal".to_owned(), planned: Some(Box::new(planned)), ..Done::default() }));
+    let screen = screen(&m, 110, 30, at(2));
+    assert!(screen.contains("Start a run for a goal?") && screen.contains(" start the run? y start"), "{screen}");
+    let shown = crate::test_support::render::rendered(100, 17, |f| {
+        if let Some(crate::tui::model::Prompt::Start(planned)) = &m.prompt {
+            planned.draw(f);
+        }
+    });
+    assert!(
+        shown.contains("goal: goal01") && shown.contains("autopilot:") && !shown.contains("goal30"),
+        "the goal is cut before the limits: {shown}"
+    );
+}
+
+#[test]
 fn trail_run_reports_on_a_thread_read_the_latest_or_the_one_open() {
     let (older, newer) = ("0190aaaa-0000-7000-8000-000000000001", "0190bbbb-0000-7000-8000-000000000002");
     let (older, newer): (ThreadId, ThreadId) = (older.parse().unwrap(), newer.parse().unwrap());
@@ -196,14 +253,19 @@ fn trail_run_reports_on_a_thread_read_the_latest_or_the_one_open() {
 }
 
 /// Answer each request on `ant`'s control subject as its daemon does: a run started, stopped with a step left
-/// waiting, or resumed.
-async fn conductor(server: &crate::test_support::Server, ant: &UserId) {
+/// waiting, or resumed; each request's action is told on the channel returned before its answer goes.
+async fn conductor(
+    server: &crate::test_support::Server,
+    ant: &UserId,
+) -> tokio::sync::mpsc::UnboundedReceiver<TrailAction> {
     let (client, js) = server.connect(ant).await;
     let mut requests = client.subscribe(subject::trail(ant)).await.unwrap();
     js.query_account().await.unwrap();
+    let (told, actions) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(message) = requests.next().await {
             let request: TrailRequest = serde_json::from_slice(&message.payload).unwrap();
+            let _ = told.send(request.action.clone());
             let outcome = match &request.action {
                 TrailAction::Start { .. } => TrailOutcome::Started { run: RunId::generate() },
                 TrailAction::Stop { run } => {
@@ -216,6 +278,7 @@ async fn conductor(server: &crate::test_support::Server, ant: &UserId) {
             client.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap();
         }
     });
+    actions
 }
 
 /// The jobs' context, as `me`, a human.
@@ -321,19 +384,20 @@ async fn the_trail_jobs_list_plan_start_stop_and_resume_runs_as_ants_trail_does(
     let alice = user("alice");
     let ctx = human(&server, &alice).await;
     let lead = user("lead");
-    conductor(&server, &lead).await;
+    let mut actions = conductor(&server, &lead).await;
 
     assert_eq!(listed(&ctx).await.unwrap().line, "no runs of trails");
     // A name no machine's ~/.ants/trails holds, as this one's are looked in too.
     let name: TrailName = "chat-test-review".parse().unwrap();
-    let error = planned(&ctx, &name, None, None, TrailLimits::DEFAULT, None).await.unwrap_err().to_string();
+    let review = Source::Saved(name.clone());
+    let error = planned(&ctx, &review, None, None, TrailLimits::DEFAULT, None).await.unwrap_err().to_string();
     assert!(error.starts_with("no trail chat-test-review"), "{error}");
     let saved = save(&ctx, &name).await;
     let big = Some(json!("x".repeat(ants_proto::MAX_TRAIL_ARGS)));
-    let error = planned(&ctx, &saved.name, None, big, TrailLimits::DEFAULT, None).await.unwrap_err().to_string();
+    let error = planned(&ctx, &review, None, big, TrailLimits::DEFAULT, None).await.unwrap_err().to_string();
     assert!(error.starts_with("ARGS has 65538 bytes of JSON"), "{error}");
     let plan =
-        planned(&ctx, &saved.name, None, Some(json!({"files": ["a.rs"]})), TrailLimits::DEFAULT, None).await.unwrap();
+        planned(&ctx, &review, None, Some(json!({"files": ["a.rs"]})), TrailLimits::DEFAULT, None).await.unwrap();
     let Planned { summary, start } = *plan.planned.unwrap();
     let messenger = UserId::messenger();
     assert_eq!(
@@ -346,7 +410,7 @@ async fn the_trail_jobs_list_plan_start_stop_and_resume_runs_as_ants_trail_does(
 
     let limits = TrailLimits { steps: 10, wall_secs: 7200, ..TrailLimits::DEFAULT };
     let thread = ThreadId::generate();
-    let plan = planned(&ctx, &saved.name, Some(lead.clone()), None, limits, Some(thread.clone())).await.unwrap();
+    let plan = planned(&ctx, &review, Some(lead.clone()), None, limits, Some(thread.clone())).await.unwrap();
     assert_eq!(
         plan.line,
         format!(
@@ -388,8 +452,60 @@ async fn the_trail_jobs_list_plan_start_stop_and_resume_runs_as_ants_trail_does(
         resumed(&ctx, &pick, raised).await.unwrap().line,
         format!("resumed run {} on lead under 50 steps, 4 at once, 400 turns, 2d of wall time", record.run)
     );
+    let explored = LimitArgs { explore: Some(5), autopilot: Some(false), ..own };
+    assert_eq!(
+        resumed(&ctx, &pick, explored).await.unwrap().line,
+        format!(
+            "resumed run {} on lead under 50 steps, 4 at once, 500 turns, 1d of wall time, 5 explorations, autopilot \
+             off",
+            record.run
+        )
+    );
+    let mut asked = Vec::new();
+    while let Ok(action) = actions.try_recv() {
+        asked.push(action);
+    }
+    let resumes: Vec<Option<TrailLimits>> = asked
+        .into_iter()
+        .filter_map(|action| match action {
+            TrailAction::Resume { limits, .. } => Some(limits),
+            _ => None,
+        })
+        .collect();
+    let explored = TrailLimits { explore: 5, autopilot: false, ..TrailLimits::DEFAULT };
+    assert_eq!(resumes.last(), Some(&Some(explored)), "the limits the conductor is asked to resume under");
     let error = stopped(&ctx, &"0190c".parse().unwrap()).await.unwrap_err().to_string();
     assert!(error.starts_with("no run's id starts with 0190c"), "{error}");
+}
+
+#[tokio::test]
+async fn the_trail_jobs_plan_and_start_a_run_for_a_goal_as_ants_trail_run_goal_does() {
+    let Some(server) = crate::test_support::Server::start() else { return };
+    let ctx = human(&server, &user("alice")).await;
+    let lead = user("lead");
+    let mut actions = conductor(&server, &lead).await;
+    let goal = Source::Goal("triage the new issues".to_owned());
+    let limits = TrailLimits { explore: 0, autopilot: false, ..TrailLimits::DEFAULT };
+    let plan = planned(&ctx, &goal, Some(lead.clone()), None, limits, None).await.unwrap();
+    assert_eq!(
+        plan.line,
+        "a run for the goal \"triage the new issues\" on lead, at most 50 steps, 4 at once, 500 turns, 1d of wall \
+         time, 0 explorations, autopilot off: y starts it"
+    );
+    let Planned { summary, start } = *plan.planned.unwrap();
+    assert!(summary.starts_with("goal: triage the new issues\n  its first place chosen by its navigator"), "{summary}");
+    assert!(summary.contains("explore:    0 moves") && summary.contains("autopilot:  off,"), "{summary}");
+    assert_eq!((&start.source, start.limits), (&TrailSource::Goal("triage the new issues".to_owned()), limits));
+    let started = started(&ctx, &start).await.unwrap();
+    assert!(started.line.starts_with("started run ") && started.open == Some(start.thread.clone()), "{started:?}");
+    let Some(TrailAction::Start { trail, limits: asked, thread, .. }) = actions.recv().await else {
+        panic!("no start asked")
+    };
+    assert_eq!((trail, asked, thread), (TrailSource::Goal("triage the new issues".to_owned()), limits, start.thread));
+
+    let long = Source::Goal("g".repeat(ants_proto::MAX_MAP_GOAL + 1));
+    let error = planned(&ctx, &long, None, None, TrailLimits::DEFAULT, None).await.unwrap_err().to_string();
+    assert!(error.starts_with("--goal: the goal has 301 characters"), "{error}");
 }
 
 /// Put the tip `id` of `writer` on `trail`, left on [`SCRIPT`] or another, as its daemon does.

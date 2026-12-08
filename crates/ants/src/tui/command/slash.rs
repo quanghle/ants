@@ -124,9 +124,9 @@ impl Model {
             Slash::Board(command) => run(Job::Board(command)),
             Slash::Colony(command) => run(Job::Colony(command)),
             Slash::Dead(dead) => self.dead(dead, now),
-            Slash::Trail(Trail::Run { trail, conductor, args, limits, thread }) => {
+            Slash::Trail(Trail::Run { source, conductor, args, limits, thread }) => {
                 let thread = thread.map(|on| self.on_thread(on, now)).transpose()?;
-                run(Job::Trail(trail::Job::Plan { trail, conductor, args, limits, thread }))
+                run(Job::Trail(trail::Job::Plan { source, conductor, args, limits, thread }))
             }
             Slash::Trail(Trail::Job(job)) => run(Job::Trail(job)),
             Slash::Attach(_) | Slash::Detach => Ok(None),

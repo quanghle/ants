@@ -64,7 +64,10 @@ const CLI: &[(&str, Chat)] = &[
     ("ant stop-trail", Shown("/trail stop RUN, by request while the conductor's daemon is up rather than by order")),
     (
         "ant resume-trail",
-        Shown("/trail resume RUN, by request while the conductor's daemon is up rather than by order"),
+        Shown(
+            "/trail resume RUN with the same limit options, by request while the conductor's daemon is up rather than \
+             by order",
+        ),
     ),
     ("ant export", Exempt(MOVING)),
     ("ant import", Exempt(MOVING)),

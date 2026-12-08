@@ -109,7 +109,7 @@ impl Start {
 }
 
 /// The plan of a run for `goal`, checked here: its navigator chooses its first place.
-fn goal_plan(goal: &str) -> Result<Plan> {
+pub(crate) fn goal_plan(goal: &str) -> Result<Plan> {
     let goal = ants_proto::check_goal(goal).map_err(|e| anyhow::anyhow!("--goal: {e}"))?;
     Ok(Plan {
         name: String::new(),

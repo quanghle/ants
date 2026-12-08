@@ -2,14 +2,14 @@
 //! resumes them, with the CLI's own code. `/trail list`, `/trail show`, `/trail tips` and `/trail runs` show what `ants
 //! trail list`, `ants trail show`, `ants trail tips` and `ants trail runs` print in the pager, the runs followed by the
 //! top tips of their trails; `/trail tips --retire` retires a tip as `ants trail tips --retire` does; `/trail run`
-//! shows what `ants trail run` prints of the run before it starts, the trail and what the run may spend, over the view,
-//! until `y` starts it, on a new thread then shown, or another key leaves it unstarted; `/trail stop` and `/trail
-//! resume` ask the run's conductor as `ants trail stop` and `ants trail resume` do. `/trail map` shows what `ants trail
-//! map` prints in the pager, and `/trail map pin|ban|unpin`, `/trail place retire|restore` and `/trail credit` mark the
-//! map's edges, retire its places and credit a run as `ants trail map pin|ban|unpin`, `ants trail place` and `ants trail
-//! credit` do.
+//! shows what `ants trail run` prints of the run before it starts, the trail, or the goal with `--goal`, and what the
+//! run may spend, over the view, until `y` starts it, on a new thread then shown, or another key leaves it unstarted;
+//! `/trail stop` and `/trail resume` ask the run's conductor as `ants trail stop` and `ants trail resume` do. `/trail
+//! map` shows what `ants trail map` prints in the pager, and `/trail map pin|ban|unpin`, `/trail place retire|restore`
+//! and `/trail credit` mark the map's edges, retire its places and credit a run as `ants trail map pin|ban|unpin`, `ants
+//! trail place` and `ants trail credit` do.
 
-use ants_proto::{EdgeMark, RatingOutcome, ThreadId, TipBoard, TrailLimits, TrailName, UserId};
+use ants_proto::{EdgeMark, RatingOutcome, ThreadId, TipBoard, TrailLimits, TrailName, TrailSource, UserId};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
@@ -42,7 +42,19 @@ const TOP_TIPS: usize = 3;
 /// How many characters of a tip's text `/trail runs` shows.
 const TIP_EXCERPT: usize = 80;
 
-/// A run of a saved trail `/trail run` planned, waiting for `y` to start: what `ants trail run` shows of it first.
+/// How many characters of a run's goal the status line shows.
+const GOAL_EXCERPT: usize = 60;
+
+/// What a run `/trail run` plans starts: a saved trail, or a goal, for which its navigator chooses its first place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    Saved(TrailName),
+    /// A goal, checked ([`ants_proto::check_goal`]).
+    Goal(String),
+}
+
+/// A run of a saved trail, or for a goal, `/trail run` planned, waiting for `y` to start: what `ants trail run` shows
+/// of it first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Planned {
     pub summary: String,
@@ -57,15 +69,22 @@ impl Planned {
         Line::styled(format!(" start the run? {}", keys.join(" · ")), Style::new().fg(Color::Yellow))
     }
 
-    /// Draw the summary over the screen between the header and the footer.
+    /// Draw the summary over the screen between the header and the footer, a goal wrapped to the box's width.
     pub fn draw(&self, frame: &mut Frame) {
         let screen = frame.area();
         let between = Rect { y: screen.y + 1, height: screen.height.saturating_sub(2), ..screen };
         let room = usize::from(between.height.saturating_sub(3));
-        let rows: Vec<Line> = fit(&self.summary, room).into_iter().map(|line| Line::raw(format!(" {line}"))).collect();
+        let (summary, title) = match &self.start.source {
+            TrailSource::Goal(_) => {
+                let wide = usize::from(WIDTH.min(between.width).saturating_sub(3));
+                (wrapped_head(&self.summary, wide), " Start a run for a goal? ")
+            }
+            _ => (self.summary.clone(), " Start a run of a trail? "),
+        };
+        let rows: Vec<Line> = fit(&summary, room).into_iter().map(|line| Line::raw(format!(" {line}"))).collect();
         let tall = u16::try_from(rows.len()).unwrap_or(u16::MAX).saturating_add(3);
         let area = centered(between, WIDTH.min(between.width), tall);
-        let outer = block(" Start a run of a trail? ".to_owned(), true);
+        let outer = block(title.to_owned(), true);
         let [body, keys] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(outer.inner(area));
         frame.render_widget(Clear, area);
         frame.render_widget(outer, area);
@@ -73,6 +92,21 @@ impl Planned {
         let line = " y starts it · another key leaves it unstarted";
         frame.render_widget(Paragraph::new(Line::styled(line, dim())), keys);
     }
+}
+
+/// `summary` with its first row wrapped at words to rows at most `wide` columns wide, those after the first indented
+/// as the description is, so that [`fit`] cuts them first.
+fn wrapped_head(summary: &str, wide: usize) -> String {
+    let (head, rest) = summary.split_once('\n').unwrap_or((summary, ""));
+    let mut rows = super::style::rows(head, wide.saturating_sub(2)).into_iter();
+    let mut out = rows.next().unwrap_or_default();
+    for row in rows {
+        out.push_str("\n  ");
+        out.push_str(&row);
+    }
+    out.push('\n');
+    out.push_str(rest);
+    out
 }
 
 /// The rows of `summary` that fit in `room`: its first row, its description, its phases, then the conductor, the
@@ -127,11 +161,11 @@ pub enum Job {
     /// List a trail's tips, or retire one.
     Tips(TipsArgs),
     Runs,
-    /// Plan a run of the saved trail `trail` with `args`, a JSON value, on `conductor`, else whom a message naming no
-    /// one goes to, under `limits`, reporting on `thread`, else a new one, as `ants trail run` sums it up before
-    /// asking to start it ([`Done::planned`]).
+    /// Plan a run of the saved trail, or for the goal, `source` names with `args`, a JSON value, on `conductor`, else
+    /// whom a message naming no one goes to, under `limits`, reporting on `thread`, else a new one, as `ants trail run`
+    /// sums it up before asking to start it ([`Done::planned`]).
     Plan {
-        trail: TrailName,
+        source: Source,
         conductor: Option<UserId>,
         args: Option<Value>,
         limits: TrailLimits,
@@ -166,8 +200,8 @@ impl Job {
             Self::Show(what) => shown(ctx, what).await,
             Self::Tips(args) => tips(ctx, &args).await,
             Self::Runs => listed(ctx).await,
-            Self::Plan { trail, conductor, args, limits, thread } => {
-                planned(ctx, &trail, conductor, args, limits, thread).await
+            Self::Plan { source, conductor, args, limits, thread } => {
+                planned(ctx, &source, conductor, args, limits, thread).await
             }
             Self::Start(start) => started(ctx, &start).await,
             Self::Stop(run) => stopped(ctx, &run).await,
@@ -279,25 +313,33 @@ fn top_tips(board: &TipBoard, script: Option<&str>, now: DateTime<Utc>) -> Strin
     out
 }
 
-/// Plan a run of the saved trail `name` with `args` on `conductor`, else whom a message naming no one goes to, under
-/// `limits`, reporting on `thread`, else a new one: summed up as `ants trail run` sums it up, for `y` to start.
+/// Plan a run of the saved trail, or for the goal, `source` names with `args` on `conductor`, else whom a message
+/// naming no one goes to, under `limits`, reporting on `thread`, else a new one: summed up as `ants trail run` sums it
+/// up, for `y` to start.
 async fn planned(
     ctx: &Ctx,
-    name: &TrailName,
+    source: &Source,
     conductor: Option<UserId>,
     args: Option<Value>,
     limits: TrailLimits,
     thread: Option<ThreadId>,
 ) -> Result<Done> {
     let args = start::sized(args, "ARGS")?;
-    let plan = start::saved_plan(&ctx.js, name).await?;
+    let plan = match source {
+        Source::Saved(name) => start::saved_plan(&ctx.js, name).await?,
+        Source::Goal(goal) => start::goal_plan(goal)?,
+    };
     let conductor = match conductor {
         Some(conductor) => conductor,
         None => send::unaddressed(&ctx.js, &ctx.me, ctx.account.as_deref()).await.to,
     };
     let summary = start::summary(&plan, &conductor, thread.as_ref(), &limits);
     let on = thread.as_ref().map_or_default(|thread| format!(", reporting on thread {thread}"));
-    let line = format!("trail {} on {conductor}{on}, at most {}: y starts it", plan.name, start::limits_line(&limits));
+    let what = match &plan.source {
+        TrailSource::Goal(goal) => format!("a run for the goal \"{}\"", crate::text::one_line(goal, GOAL_EXCERPT)),
+        _ => format!("trail {}", plan.name),
+    };
+    let line = format!("{what} on {conductor}{on}, at most {}: y starts it", start::limits_line(&limits));
     let thread = thread.unwrap_or_else(ThreadId::generate);
     let start = start::Start { source: plan.source, args, conductor, thread, limits };
     Ok(Done { line, planned: Some(Box::new(Planned { summary, start })), ..Done::default() })
