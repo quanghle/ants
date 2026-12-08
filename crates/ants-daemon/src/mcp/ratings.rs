@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use ants_proto::{
     FIND_TRAILS_LIMIT, Found, LATEST_RATINGS, MAX_FIND_TRAILS, MAX_RATING_TASK, MAX_RATING_WHY, Place, Query,
-    RankedEdge, RatingOutcome, RunState, ThreadId, TrailName, TrailRun, fork_tip_key, is_outcome_name,
+    RankedEdge, RatingOutcome, RunState, ThreadId, TrailMap, TrailName, TrailRun, fork_tip_key, is_outcome_name,
 };
 use chrono::{DateTime, Utc};
 use rmcp::handler::server::wrapper::Parameters;
@@ -162,6 +162,14 @@ impl Hub {
     }
 }
 
+/// The trail map as the bucket holds it now, told the colony's trails among `saved` ([`TrailMap::saved`]), as
+/// [`Trails::read_map`] reads it.
+async fn read_map(trails: &Trails, saved: &[SavedEntry]) -> Result<TrailMap, String> {
+    let mut read = trails.map().read(Utc::now()).await.map_err(|e| format!("{e:#}"))?;
+    read.saved(saved.iter().filter(|entry| !entry.local).map(|entry| entry.name.clone()));
+    Ok(read)
+}
+
 /// The places to start a run for `query` at, ranked for a search on `thread`, at most `limit`, with the places of the
 /// colony's saved trails described.
 async fn starts(
@@ -170,8 +178,9 @@ async fn starts(
     thread: &ThreadId,
     limit: usize,
 ) -> Result<(Vec<RankedEdge>, Vec<(Place, String)>), String> {
-    let places = map::places(&trails.saved_trails().await?);
-    let read = trails.map().read(Utc::now()).await.map_err(|e| format!("{e:#}"))?;
+    let saved = trails.saved_trails().await?;
+    let places = map::places(&saved);
+    let read = read_map(trails, &saved).await?;
     let given = places.iter().map(|(place, description)| (place, description.as_str()));
     let mut starts = read.starts(given, &Query::new(query), thread);
     starts.truncate(limit);
@@ -211,7 +220,7 @@ pub(crate) async fn edges(
         map::checked(from, outcome, &saved)?;
     }
     let places = map::places(&saved);
-    let mut ranked = trails.edges_from(from, outcome, thread).await?;
+    let mut ranked = read_map(trails, &saved).await?.ranked(from, outcome, thread);
     ranked.truncate(limit);
     let now = Utc::now();
     let tip_key = from.map_or_default(fork_tip_key);

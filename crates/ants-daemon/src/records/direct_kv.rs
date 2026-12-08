@@ -349,7 +349,23 @@ impl DirectKv {
     /// [`DirectKv::lookup_last`] found it. Whether it stored the value: false when the key changed meanwhile.
     pub async fn update(&self, key: impl AsRef<str>, value: impl Into<Vec<u8>>, last: u64) -> Result<bool> {
         let key = key.as_ref();
-        match self.put_expecting(key, value.into(), last).await {
+        match self.put_expecting(key, value.into(), last, None).await {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == PublishErrorKind::WrongLastSequence => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("storing {key}")),
+        }
+    }
+
+    /// [`DirectKv::update`] for `ttl` (at least a second), as [`DirectKv::put_for`] puts: whether it stored the value.
+    pub async fn update_for(
+        &self,
+        key: impl AsRef<str>,
+        value: impl Into<Vec<u8>>,
+        last: u64,
+        ttl: Duration,
+    ) -> Result<bool> {
+        let key = key.as_ref();
+        match self.put_expecting(key, value.into(), last, Some(ttl)).await {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == PublishErrorKind::WrongLastSequence => Ok(false),
             Err(e) => Err(e).with_context(|| format!("storing {key}")),
@@ -431,7 +447,7 @@ impl DirectKv {
     pub async fn create(&self, key: impl AsRef<str>, value: impl Into<Vec<u8>>) -> Result<bool> {
         let key = key.as_ref();
         let value = value.into();
-        match self.put_expecting(key, value.clone(), 0).await {
+        match self.put_expecting(key, value.clone(), 0, None).await {
             Err(e) if e.kind() == PublishErrorKind::WrongLastSequence => {}
             stored => return stored.map(|()| true).with_context(|| format!("storing {key}")),
         }
@@ -449,16 +465,25 @@ impl DirectKv {
             Ok(_) => return Ok(false),
             Err(e) => return Err(e).with_context(|| format!("reading {key}")),
         };
-        match self.put_expecting(key, value, deleted).await {
+        match self.put_expecting(key, value, deleted, None).await {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == PublishErrorKind::WrongLastSequence => Ok(false),
             Err(e) => Err(e).with_context(|| format!("storing {key}")),
         }
     }
 
-    async fn put_expecting(&self, key: &str, value: Vec<u8>, last: u64) -> Result<(), PublishError> {
+    async fn put_expecting(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        last: u64,
+        ttl: Option<Duration>,
+    ) -> Result<(), PublishError> {
         let mut headers = HeaderMap::new();
         headers.insert(EXPECTED_LAST_SUBJECT_SEQUENCE, last.to_string().as_str());
+        if let Some(ttl) = ttl {
+            headers.insert(TTL, ttl.as_secs().max(1).to_string().as_str());
+        }
         self.js.publish_with_headers(self.put_subject(key), headers, value.into()).await?.await?;
         Ok(())
     }

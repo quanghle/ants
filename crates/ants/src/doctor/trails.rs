@@ -79,8 +79,9 @@ pub(super) async fn check_map(connected: Option<&Connected>, now: DateTime<Utc>)
         return vec![Check::skip(MAP, "the credentials do not read the trail map")];
     }
     let read = async {
-        let map = crate::trails::map::read(&connected.js, now).await?;
+        let mut map = crate::trails::map::read(&connected.js, now).await?;
         let colony = crate::trails::saved::colony(&connected.js).await?;
+        map.saved(colony.iter().map(|trail| trail.name.clone()));
         let places: Vec<Place> = colony
             .iter()
             .flat_map(|trail| trail_places(&trail.name, &trail.description, &trail.places))
@@ -98,9 +99,10 @@ pub(super) async fn check_map(connected: Option<&Connected>, now: DateTime<Utc>)
 /// The name of the check of the trail map.
 const MAP: &str = "trail map";
 
-/// What `map` holds, given `places`, the places of the colony's saved trails: how many edges, pinned, banned and
-/// places retired, and the proposals of the ants' dreams; a warning for each pin or ban of an edge whose places no saved trail has, and each place retired
-/// that no saved trail has, with the command lifting it.
+/// What `map` holds, given `places`, the places of the colony's saved trails: how many edges, pinned, banned, of
+/// trails removed ([`ants_proto::TrailMap::saved`]: no search offers them, and they fade) and places retired, and the
+/// proposals of the ants' dreams; a warning for each pin or ban of an edge whose places no saved trail has, and each
+/// place retired that no saved trail has, with the command lifting it.
 pub(super) fn marks(map: &TrailMap, places: &[Place]) -> Vec<Check> {
     let edges = map.edges();
     let known = |place: &Place| places.contains(place);
@@ -132,7 +134,8 @@ pub(super) fn marks(map: &TrailMap, places: &[Place]) -> Vec<Check> {
     let mut detail = format!("reads: {}", count(edges.len(), "edge", "edges"));
     let pinned = edges.iter().filter(|summary| summary.pinned).count();
     let banned = edges.iter().filter(|summary| summary.banned).count();
-    for (n, what) in [(pinned, "pinned"), (banned, "banned")] {
+    let removed = edges.iter().filter(|summary| summary.removed).count();
+    for (n, what) in [(pinned, "pinned"), (banned, "banned"), (removed, "of removed trails, fading")] {
         if n > 0 {
             let _ = write!(detail, ", {n} {what}");
         }

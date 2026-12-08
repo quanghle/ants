@@ -1,8 +1,9 @@
 //! The trail map for humans: `ants trail credit` credits a run of the colony's saved trails, crediting it again
-//! replacing the credit, and a run that took none is refused; `ants trail map` lists the edges, leaving a place or
-//! anywhere, with their records, reasons, the places entered and the tips left at the fork; `ants trail map
-//! pin|ban|unpin` marks an edge named by id or by its places, and `ants trail place retire|restore` takes a place off
-//! the map's searches and puts it back; the proposals of the ants' dreams show beside the edges.
+//! replacing the credit, two at once each telling the credit replaced, and a run that took none is refused; `ants trail
+//! map` lists the edges, leaving a place or anywhere, with their records, reasons, the places entered and the tips left
+//! at the fork, those of a removed trail marked; `ants trail map pin|ban|unpin` marks an edge named by id or by its
+//! places, and `ants trail place retire|restore` takes a place off the map's searches and puts it back; the proposals
+//! of the ants' dreams show beside the edges, naming the places of removed trails they touch.
 
 use ants_client::trails::map::Leaving;
 use ants_proto::{
@@ -319,7 +320,8 @@ async fn a_human_credits_a_run_on_the_map_and_crediting_it_again_replaces_the_cr
     let now = Utc::now();
     let run = record(&p("dev-a"), Some("deploy"), RunState::Done { result: serde_json::json!(1) }, now);
 
-    let first = map::credit(&js, &run, RatingOutcome::Partly, Some("  slow\nbut shipped "), &alice, now).await.unwrap();
+    let first =
+        map::credit(&js, None, &run, RatingOutcome::Partly, Some("  slow\nbut shipped "), &alice, now).await.unwrap();
     let expected = MapCredit {
         conductor: p("dev-a"),
         run: run.run.clone(),
@@ -335,7 +337,7 @@ async fn a_human_credits_a_run_on_the_map_and_crediting_it_again_replaces_the_cr
     assert!(line.starts_with(&format!("credited run {} of dev-a partly on the trail map: a human's credit", run.run)));
 
     let later = now + TimeDelta::minutes(5);
-    let again = map::credit(&js, &run, RatingOutcome::Worked, None, &p("bob"), later).await.unwrap();
+    let again = map::credit(&js, None, &run, RatingOutcome::Worked, None, &p("bob"), later).await.unwrap();
     assert_eq!(again.replaced.as_ref(), Some(&expected));
     assert!(
         map::credited(&again, later).ends_with(", replacing partly by alice 5m ago"),
@@ -348,9 +350,82 @@ async fn a_human_credits_a_run_on_the_map_and_crediting_it_again_replaces_the_cr
     assert_eq!(MapRecord::read(&key, &stored[0].1), Some(MapRecord::Credit(again.credit)));
 
     let inline = record(&p("dev-a"), None, RunState::Done { result: serde_json::json!(1) }, now);
-    let refused = map::credit(&js, &inline, RatingOutcome::Worked, None, &alice, now).await.unwrap_err();
+    let refused = map::credit(&js, None, &inline, RatingOutcome::Worked, None, &alice, now).await.unwrap_err();
     assert!(refused.to_string().contains("took no trail the colony saved"), "{refused}");
     let long = "x".repeat(501);
-    let refused = map::credit(&js, &run, RatingOutcome::Worked, Some(&long), &alice, now).await.unwrap_err();
+    let refused = map::credit(&js, None, &run, RatingOutcome::Worked, Some(&long), &alice, now).await.unwrap_err();
     assert!(refused.to_string().contains("--why has 501 characters"), "{refused}");
+}
+
+#[tokio::test]
+async fn two_humans_crediting_a_run_at_once_each_tell_the_credit_their_own_replaced() {
+    let Some(server) = Server::start() else { return };
+    let (alice, bob) = (p("alice"), p("bob"));
+    let js = human(&server, &alice).await;
+    let now = Utc::now();
+    for round in 0..5 {
+        let run = record(&p("dev-a"), Some("deploy"), RunState::Done { result: serde_json::json!(1) }, now);
+        let (a, b) = tokio::join!(
+            map::credit(&js, None, &run, RatingOutcome::Worked, None, &alice, now),
+            map::credit(&js, None, &run, RatingOutcome::Failed, None, &bob, now),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let key = trail_map_human_credit_key(&p("dev-a"), &run.run);
+        let found = latest_in(&js, TRAIL_MAP_BUCKET, &format!("$KV.{TRAIL_MAP_BUCKET}.{key}")).await.unwrap();
+        let Some(MapRecord::Credit(stored)) = MapRecord::read(&key, &found[0].1) else { panic!("no credit") };
+        let (first, last) = if stored == a.credit { (b, a) } else { (a, b) };
+        assert_eq!(last.credit, stored, "round {round}");
+        assert_eq!(last.replaced, Some(first.credit), "round {round}: the credit stored last replaced the other");
+        assert_eq!(first.replaced, None, "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn the_edges_of_a_removed_trail_list_marked_and_its_removal_tells_them() {
+    let Some(server) = Server::start() else { return };
+    let js = human(&server, &p("alice")).await;
+    save(&js, "triage", Vec::new()).await;
+    save(&js, "fix", Vec::new()).await;
+    let creds = server.creds_as(&p("dev-a"), Role::Ant);
+    let dev_a = Nats::new(&server.url, Some(&creds), None, None).unwrap().connect("test").await.unwrap().1;
+    let now = Utc::now();
+    for (leg, taken) in [edge(None, None, "triage"), edge(Some("triage"), None, "fix")].into_iter().enumerate() {
+        let taken = MapMove {
+            conductor: p("dev-a"),
+            run: RunId::generate(),
+            leg: u32::try_from(leg).unwrap(),
+            edge: taken,
+            kind: MoveKind::Goto,
+            by: Mover::Script,
+            reason: None,
+            at: now - TimeDelta::hours(1),
+            untrusted: false,
+            goal: None,
+        };
+        put(&dev_a, &taken.key(), &taken).await;
+    }
+    assert_eq!(map::show(&js, &MapArgs::default(), now).await.unwrap().summary(), "2 edges");
+
+    let dir = ants_test_support::scratch_dir("trail-map-removed");
+    saved::remove(&js, &dir, &"fix".parse().unwrap()).await.unwrap();
+    let edges = map::trail_edges(&js, &"fix".parse().unwrap(), now).await;
+    assert_eq!(edges, 1);
+    assert_eq!(
+        map::removed_edges(edges),
+        "; searches and navigators no longer offer its 1 edge on the trail map, which fade within 90 days and count \
+         again once a trail of that name is saved"
+    );
+    assert_eq!(map::removed_edges(0), "", "nothing told of a trail without edges");
+    let shown = map::show(&js, &MapArgs::default(), now).await.unwrap();
+    assert_eq!(shown.summary(), "2 edges, 1 of removed trails");
+    let text = map::render(&shown, now);
+    let row = text.lines().find(|row| row.starts_with("triage -> fix")).unwrap();
+    assert!(row.ends_with("removed trail"), "{text}");
+    let at_triage = MapArgs { place: Some(Leaving::Place(place("triage"))), outcome: None };
+    let text = map::render(&map::show(&js, &at_triage, now).await.unwrap(), now);
+    assert!(text.contains("\nplaces entered:\n  fix: no longer saved"), "{text}");
+
+    save(&js, "fix", Vec::new()).await;
+    assert_eq!(map::show(&js, &MapArgs::default(), now).await.unwrap().summary(), "2 edges", "saved again");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

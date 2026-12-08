@@ -275,6 +275,8 @@ impl Trails {
         if matches!(header.state, RunState::Stopped { .. }) {
             self.tell_spent_stopped(header.clone());
         }
+        // Stopped between storing the header with a new leg and that leg's move.
+        self.restore_moves(&header).await;
         let slot = self.load(header, false).await?;
         store.list(run, true).await?;
         let inserted = {

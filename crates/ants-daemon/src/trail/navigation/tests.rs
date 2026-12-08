@@ -166,6 +166,7 @@ fn the_wake_asks_to_explore_where_no_edge_has_a_good_record_and_tells_the_budget
         pinned: false,
         banned: false,
         retired: false,
+        removed: false,
     };
     let ranked = |credited, worked| vec![RankedEdge { summary: summary(credited, worked), draw: 0.5 }];
     let limits = TrailLimits::DEFAULT;

@@ -9,7 +9,6 @@ use ants_proto::EdgeSummary;
 use ants_proto::{ForkArgs, LegVia, MoveKind, Mover, TrailLeg, TrailRun, leg_place};
 use ants_trail::{Call, Run};
 use anyhow::Result;
-use chrono::Utc;
 use serde_json::Value;
 
 use super::super::route::To;
@@ -73,15 +72,18 @@ impl Trails {
     }
 
     /// Whether the run of `header` going on to `leg` explores: no credited edge of the map leads there from where the
-    /// run is (its start, for a run on no leg or at no place of the map), or `leg` is at no place of the map. A map that
-    /// cannot be read explores nothing.
+    /// run is (its start, for a run on no leg or at no place of the map), the edges of removed trails not counting, or
+    /// `leg` is at no place of the map. A map that cannot be read explores nothing.
     pub(super) async fn explores(&self, header: &TrailRun, leg: &TrailLeg) -> bool {
         let Some(to) = leg_place(leg) else { return true };
         let from = header.leg().and_then(leg_place);
-        match self.map().read(Utc::now()).await {
-            Ok(map) => !map.edges_from(from.as_ref(), None).iter().any(|edge| edge.edge.to == to && edge.credited > 0),
+        match self.read_map().await {
+            Ok(map) => !map
+                .edges_from(from.as_ref(), None)
+                .iter()
+                .any(|edge| edge.edge.to == to && edge.credited > 0 && !edge.removed),
             Err(e) => {
-                tracing::warn!(run = %header.run, error = format!("{e:#}"), "reading the map for exploring");
+                tracing::warn!(run = %header.run, error = e, "reading the map for exploring");
                 false
             }
         }

@@ -6,6 +6,7 @@
 //! its own ([`Trails::remove_saved`]). Each write expects the entry it checked, so a trail another saved meanwhile is
 //! never replaced nor removed; the daemon asks `ants signer` to make it ([`keeper`]), which checks the same again.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -235,6 +236,20 @@ impl Saved {
             SaveTrailOutcome::Changed => Ok(false),
             SaveTrailOutcome::Refused { why } => Err(why),
         }
+    }
+
+    /// The names of the colony's saved trails, by which the trail map tells the edges of a removed trail
+    /// ([`ants_proto::TrailMap::saved`]): none when the colony's trails are out of reach. Fails when they are unread.
+    pub(super) async fn colony_names(&self) -> Result<Option<BTreeSet<TrailName>>, String> {
+        let Some(kv) = &self.kv else { return Ok(None) };
+        let mut names = BTreeSet::new();
+        kv.scan(">", |key, value| match serde_json::from_slice::<SavedTrail>(value) {
+            Ok(trail) if trail.check_key(key).is_ok() => _ = names.insert(trail.name),
+            _ => tracing::debug!(key, "skipping a saved trail that does not read"),
+        })
+        .await
+        .map_err(|e| format!("the saved trails of the colony are unread: {e:#}"))?;
+        Ok(Some(names))
     }
 
     /// Every saved trail, the colony's then this machine's whose names the colony has not, each by name. Fails when the

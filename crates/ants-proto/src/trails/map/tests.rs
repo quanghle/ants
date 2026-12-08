@@ -1,5 +1,6 @@
 //! Tests of the trail map: the moves of a run's route, the keys and wire form of its records, how they are read back,
-//! how the map folds them (fading, trust, credit weights, pins and bans) and how it ranks the edges from a place.
+//! how the map folds them (fading, trust, credit weights, pins and bans) and how it ranks the edges from a place,
+//! leaving out those into retired places and those of removed trails.
 
 use chrono::TimeDelta;
 use serde_json::json;
@@ -383,6 +384,60 @@ fn a_retired_place_shows_marked_but_no_search_ranks_the_edges_into_it_and_a_late
     let ranked = map.ranked(Some(&place("triage")), None, &ThreadId::generate());
     assert_eq!(ranked.iter().map(|e| e.summary.edge.to.to_string()).collect::<Vec<_>>(), ["patch"]);
     assert_eq!(map.retired().count(), 1);
+}
+
+#[test]
+fn the_edges_of_a_removed_trail_show_marked_but_no_search_offers_them_until_it_is_saved_again() {
+    let mut map = TrailMap::new(day(10));
+    let strong = |map: &mut TrailMap, edge: &MapEdge| {
+        for _ in 0..5 {
+            let taken = took("dev-a", edge, day(1));
+            map.add(MapRecord::Credit(credit(&taken, RatingOutcome::Worked, CreditSource::Task, day(2))));
+            map.add(MapRecord::Move(taken));
+        }
+    };
+    for to in ["fix", "bisect"] {
+        strong(&mut map, &edge(Some("triage@classify"), Some("bug"), to));
+        strong(&mut map, &edge(None, None, to));
+    }
+    strong(&mut map, &edge(Some("bisect"), None, "fix"));
+    let thread = ThreadId::generate();
+    let ranked = |map: &TrailMap, from: Option<&str>| -> Vec<String> {
+        let from = from.map(place);
+        map.ranked(from.as_ref(), None, &thread).iter().map(|e| e.summary.edge.to_string()).collect()
+    };
+    assert_eq!(ranked(&map, Some("triage@classify")).len(), 2, "untold, every trail counts as saved");
+    assert!(map.is_saved(&place("bisect")));
+
+    let mut told = map.clone();
+    told.saved(["triage", "fix"].map(|name| name.parse().unwrap()));
+    assert!(!told.is_saved(&place("bisect")) && told.is_saved(&place("triage@classify")));
+    let removed: Vec<(String, bool)> = told.edges().iter().map(|e| (e.edge.to_string(), e.removed)).collect();
+    assert_eq!(
+        removed,
+        [
+            ("start -> bisect".to_owned(), true),
+            ("start -> fix".to_owned(), false),
+            ("bisect -> fix".to_owned(), true),
+            ("triage@classify -[bug]-> bisect".to_owned(), true),
+            ("triage@classify -[bug]-> fix".to_owned(), false),
+        ],
+        "an edge leaving or entering a place of the removed trail"
+    );
+    assert_eq!(ranked(&told, Some("triage@classify")), ["triage@classify -[bug]-> fix"]);
+    assert_eq!(ranked(&told, None), ["start -> fix"]);
+    assert_eq!(ranked(&told, Some("bisect")), Vec::<String>::new(), "nor the edges leaving it");
+    let edges = told.edges();
+    let bisect = edges.iter().find(|e| e.edge.to == place("bisect") && e.edge.from.is_some()).unwrap();
+    assert!(!bisect.offered() && bisect.autopilot().is_none() && !bisect.proven(), "{bisect:?}");
+    let places = [(place("fix"), "Fix a bug"), (place("bisect"), "Find the commit a bug came with")];
+    let given = || places.iter().map(|(place, description)| (place, *description));
+    let starts = told.starts(given(), &Query::new("a bug"), &thread);
+    assert_eq!(starts.iter().map(|e| e.summary.edge.to.to_string()).collect::<Vec<_>>(), ["fix"]);
+
+    told.saved(["triage", "fix", "bisect"].map(|name| name.parse().unwrap()));
+    assert_eq!(ranked(&told, Some("triage@classify")).len(), 2, "saved again, its edges count again");
+    assert_eq!(told.starts(given(), &Query::new("a bug"), &thread).len(), 2);
 }
 
 #[test]

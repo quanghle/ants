@@ -424,7 +424,7 @@ async fn credited(ctx: &Ctx, pick: &Pick, outcome: RatingOutcome, why: Option<&s
     ctx.me.must_be_human("crediting a run")?;
     let run = runs::pick(&ctx.js, pick).await?;
     let now = Utc::now();
-    let credited = cli_map::credit(&ctx.js, &run, outcome, why, &ctx.me.id, now).await?;
+    let credited = cli_map::credit(&ctx.js, ctx.domain.as_ref(), &run, outcome, why, &ctx.me.id, now).await?;
     Ok(Done { line: cli_map::credited(&credited, now), ..Done::default() })
 }
 

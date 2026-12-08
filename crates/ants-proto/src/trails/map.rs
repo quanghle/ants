@@ -7,11 +7,12 @@
 //! the latest reasons, its last use and its marks, leaving out the moves of untrusted runs and those older than
 //! [`TRAIL_MAP_FADE`]; it ranks the edges from a place by a seeded draw from Beta(1 + worked + partly/2, 1 + failed +
 //! partly/2) of their weighted credits, as a search for trails ranks them by their ratings. Humans retire places too
-//! ([`PlaceRetired`]): the edges into a retired place show, marked, but no search ranks them. The map folds each run's
+//! ([`PlaceRetired`]): the edges into a retired place show, marked, but no search ranks them; nor the edges of a trail
+//! the colony removed, once the map is told the trails it has saved ([`TrailMap::saved`]). The map folds each run's
 //! moves into its route too ([`RouteSummary`]), for a dream to find the routes runs take often with good outcomes. Each
 //! ant's daemon puts the proposals of its dreams on the map beside its moves ([`MapProposals`]), for humans to see.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
@@ -532,6 +533,10 @@ pub struct EdgeSummary {
     /// Whether a human retired the place it enters ([`PlaceRetired`]): no search ranks it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retired: bool,
+    /// Whether the place it leaves or enters is of a trail the colony no longer has saved ([`TrailMap::saved`]): no
+    /// search ranks it until a trail of that name is saved again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 impl EdgeSummary {
@@ -546,15 +551,21 @@ impl EdgeSummary {
             pinned: false,
             banned: false,
             retired: false,
+            removed: false,
         }
+    }
+
+    /// Whether searches and navigators offer it: neither into a retired place nor of a removed trail.
+    pub fn offered(&self) -> bool {
+        !self.retired && !self.removed
     }
 
     /// Why autopilot takes the edge without a navigator's turn, as the move's reason: `pinned` for one a human pinned,
     /// or its record, `7 credited runs, 86% worked`, for one with at least [`AUTOPILOT_RUNS`] credited runs of which
     /// at least [`AUTOPILOT_WORKED`] worked by weight ([`Credits::rate`], a partly counting half). None for any other,
-    /// and for one banned or into a retired place.
+    /// and for one banned or not offered ([`EdgeSummary::offered`]).
     pub fn autopilot(&self) -> Option<String> {
-        if self.banned || self.retired {
+        if self.banned || !self.offered() {
             return None;
         }
         if self.pinned {
@@ -566,10 +577,10 @@ impl EdgeSummary {
     }
 
     /// Whether the edge has a good record: at least [`PROVEN_RUNS`] credited runs, of which more than half worked by
-    /// weight, neither banned nor into a retired place.
+    /// weight, neither banned nor left unoffered ([`EdgeSummary::offered`]).
     pub fn proven(&self) -> bool {
         !self.banned
-            && !self.retired
+            && self.offered()
             && self.credited >= PROVEN_RUNS
             && self.credits.rate().is_some_and(|rate| rate > 0.5)
     }
@@ -617,6 +628,8 @@ pub struct TrailMap {
     retired: BTreeMap<Place, PlaceRetired>,
     /// The latest proposals of each ant's dreams.
     proposals: BTreeMap<UserId, MapProposals>,
+    /// The trails the colony has saved, when told ([`TrailMap::saved`]).
+    saved: Option<BTreeSet<TrailName>>,
 }
 
 impl TrailMap {
@@ -628,7 +641,20 @@ impl TrailMap {
             marks: BTreeMap::new(),
             retired: BTreeMap::new(),
             proposals: BTreeMap::new(),
+            saved: None,
         }
+    }
+
+    /// Tell the map `trails`, the names of the trails the colony has saved: an edge leaving or entering a place of
+    /// another trail is of a removed trail ([`EdgeSummary::removed`]), listed but offered by no search, as the records
+    /// of other ants' runs stay until they fade. Until told, every trail counts as saved.
+    pub fn saved(&mut self, trails: impl IntoIterator<Item = TrailName>) {
+        self.saved = Some(trails.into_iter().collect());
+    }
+
+    /// Whether `place` is of a trail the colony has saved, as far as the map was told ([`TrailMap::saved`]).
+    pub fn is_saved(&self, place: &Place) -> bool {
+        self.saved.as_ref().is_none_or(|saved| saved.contains(&place.trail))
     }
 
     /// Fold in the record `value` under `key` of the bucket, unless it does not read ([`MapRecord::read`]).
@@ -714,7 +740,8 @@ impl TrailMap {
         })
     }
 
-    /// [`TrailMap::edges_from`], ranked for a search on `thread`, the edges into a retired place left out: the
+    /// [`TrailMap::edges_from`], ranked for a search on `thread`, the edges not offered left out
+    /// ([`EdgeSummary::offered`]: into a retired place, or of a removed trail): the
     /// pinned edges first, then the others neither pinned nor banned by a draw from Beta([`Credits::alpha`],
     /// [`Credits::beta`]) seeded by the thread, the place and the outcome, highest first, then the banned ones; ties by
     /// edge.
@@ -728,11 +755,11 @@ impl TrailMap {
             .chain_update(outcome.unwrap_or("*"))
             .finalize()
             .into();
-        rank(&seed, self.edges_from(from, outcome).into_iter().filter(|summary| !summary.retired))
+        rank(&seed, self.edges_from(from, outcome).into_iter().filter(EdgeSummary::offered))
     }
 
     /// The places a run for the goal `query` may start at, ranked for a search on `thread`: of `places`, each given
-    /// with its description, those that no human retired and whose trail's name, waypoint and description match the
+    /// with its description, those of saved trails ([`TrailMap::is_saved`]) that no human retired and whose trail's name, waypoint and description match the
     /// goal ([`Query::matches_trail`]), each as the start edge into it, one no run took yet when none did, ranked as
     /// [`TrailMap::ranked`] ranks edges, by a draw seeded by the thread and the goal's words.
     pub fn starts<'a>(
@@ -746,7 +773,10 @@ impl TrailMap {
         let mut matching = BTreeMap::new();
         for (place, description) in places {
             let described = format!("{} {description}", place.at.as_deref().unwrap_or_default());
-            if self.retired.contains_key(place) || !query.matches_trail(&place.trail, &described) {
+            if self.retired.contains_key(place)
+                || !self.is_saved(place)
+                || !query.matches_trail(&place.trail, &described)
+            {
                 continue;
             }
             let start = MapEdge { from: None, outcome: None, to: place.clone() };
@@ -770,7 +800,9 @@ impl TrailMap {
         }
         let mut edges: Vec<EdgeSummary> = edges.into_values().collect();
         for summary in &mut edges {
-            summary.retired = self.retired.contains_key(&summary.edge.to);
+            let edge = &summary.edge;
+            summary.retired = self.retired.contains_key(&edge.to);
+            summary.removed = !edge.from.iter().chain([&edge.to]).all(|place| self.is_saved(place));
         }
         edges
     }

@@ -360,7 +360,9 @@ async fn the_worker_check_starts_the_worker_as_a_daemon_does() {
 
 #[test]
 fn the_map_reads_with_its_marks_and_warns_of_marks_left_on_places_no_saved_trail_has() {
-    use ants_proto::{EdgeMark, MapEdge, MapMark, MapRecord, Place, PlaceRetired, TrailMap};
+    use ants_proto::{
+        EdgeMark, MapEdge, MapMark, MapMove, MapRecord, MoveKind, Mover, Place, PlaceRetired, RunId, TrailMap,
+    };
     let now = Utc::now();
     let place = |text: &str| text.parse::<Place>().unwrap();
     let edge = |from: &str, to: &str| MapEdge { from: Some(place(from)), outcome: None, to: place(to) };
@@ -373,6 +375,25 @@ fn the_map_reads_with_its_marks_and_warns_of_marks_left_on_places_no_saved_trail
     assert_eq!(
         shown(&marks(&map, &places)),
         [(Status::Ok, "reads: 1 edge, 1 pinned, 1 place retired".to_owned(), vec![])]
+    );
+    let mut told = map.clone();
+    told.saved(["triage", "fix"].map(|name| name.parse().unwrap()));
+    told.add(MapRecord::Move(MapMove {
+        conductor: p("dev-a"),
+        run: RunId::generate(),
+        leg: 1,
+        edge: edge("old", "fix"),
+        kind: MoveKind::Goto,
+        by: Mover::Script,
+        reason: None,
+        at: now,
+        untrusted: false,
+        goal: None,
+    }));
+    assert_eq!(
+        shown(&marks(&told, &places)),
+        [(Status::Ok, "reads: 2 edges, 1 pinned, 1 of removed trails, fading, 1 place retired".to_owned(), vec![])],
+        "an edge of a removed trail, unmarked, has nothing to lift"
     );
     let proposal = ants_proto::MapProposal {
         finding: "2.1".to_owned(),

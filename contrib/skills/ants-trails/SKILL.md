@@ -376,8 +376,8 @@ works becomes the record the next navigator follows.
 
 **Autopilot.** At a fork, the conductor takes a pinned edge, or one with at least 5 credited runs and 80% worked,
 without waking the navigator, while the run's `autopilot` limit is on (the default); the route shows the move as by
-autopilot, with why. Banned edges and retired places are never taken. Freehand places, goal starts and route changes
-always wake the navigator.
+autopilot, with why. Banned edges, retired places and the edges of removed trails are never taken. Freehand places,
+goal starts and route changes always wake the navigator.
 
 ## Tips
 
@@ -433,7 +433,7 @@ draw on those ratings.
   runs took leaving that place after that outcome (`from: "start"` for where runs start), ranked by a draw from their
   credits, pinned edges first and banned ones last, each with the place it enters, its runs, credits and latest
   reasons; then the tips left at that fork, under the tip key `fork:triage@classify` of the place's trail, as hints to
-  verify. Places a human retired are left out.
+  verify. Places a human retired, and the places of trails the colony removed, are left out.
 - **Rate every run conducted.** When a run ends done or failed, the conductor gets a message on the run's thread (or,
   having waited on it with `run_trail`, the answer) with the `rate_trail` line: call `rate_trail(run, outcome, task,
   why)` with `worked`, `partly` or `failed`, the task the run served in a line as a later search would name it, and a

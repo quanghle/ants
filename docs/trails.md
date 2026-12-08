@@ -610,7 +610,9 @@ leg: a start edge), the outcome it ended with, the place entered, the move's kin
 untrusted, and the run's goal when it was started for one. Only legs at a place count: a leg of an inline script, or of
 a trail only the conductor's machine has (`~/.ants/trails`), is recorded as none, and the leg after it enters the map
 as a start does. A record that cannot be written is logged and the run goes on; the record holds nothing but the run's
-own route, so writing it again changes nothing.
+own route, so writing it again changes nothing. A daemon restoring a run after a restart writes the moves of its legs
+the map lacks, reading only that run's records, so a move is not lost to a stop between storing the run's record with
+a new leg and that leg's move; a move faded out of the map already is left out.
 
 The moves of an untrusted run ([Trust](#trust)) are recorded, marked so, and count for nothing: only trusted runs
 teach the map. Each ant writes only the moves and credits of its own runs; every ant and human reads the whole map
@@ -628,8 +630,11 @@ three sources, the strongest given counting:
 | The conductor | 1 | The conductor's own `rate_trail` of the run ([Rating and finding trails](#rating-and-finding-trails)) |
 
 The conductor keeps one credit per run beside its moves, the task's standing over its own rating whenever either
-comes, and a rating again replacing the rating; a human's credit is kept apart, under a key only humans write. The
-credit carries what the run was for: the rating's task, or the task's title.
+comes, and a rating again replacing the rating; a human's credit is kept apart, under a key only humans write. Each
+credit is put by compare-and-set on its key: when another credit of the run is stored meanwhile, it is read and weighed
+again, so the strongest stands whatever the order of credits given at once, and `ants trail credit` names the credit
+it replaced even when another human credits the run at the same time. The credit carries what the run was for: the
+rating's task, or the task's title.
 
 ### Ranking
 
@@ -655,6 +660,13 @@ below still shows those edges, marked `retired place`. Runs whose scripts go the
 PLACE` lifts the retirement. A retired place stays retired after its trail is removed or saved again; `ants doctor`
 warns of a retirement, pin or ban left on a place no saved trail has, naming the command lifting it.
 
+`ants trail rm` leaves the map's records of a removed trail, the moves and credits of other ants' runs, to fade within
+90 days. Until then searches and navigators no longer offer an edge leaving or entering a place of a trail the colony
+no longer has saved: `find_trails`, the navigator's wake, autopilot, the count of credited edges that tells an
+exploration, and the places to start a goal at leave it out, while `ants trail map` lists it marked `removed trail`.
+`ants trail rm` says how many such edges the map holds, and `ants doctor` counts them. Saving a trail of that name
+again makes its edges count again.
+
 ### Searching and listing
 
 `find_trails` with `from`, a place (`trail@waypoint` or `trail`) or `start`, and optionally
@@ -662,7 +674,8 @@ warns of a retirement, pin or ban left on a place no saved trail has, naming the
 thread, the place and the outcome (`limit` of them, 5 by default): each with its marks, the description of the place
 it enters (or that the place is no longer saved), its runs, its weighted credits and the share that worked, or `worth
 exploring` without any credit, its last use and its 3 latest reasons, each with the move's kind and who made it.
-Edges into retired places are left out. A place no saved trail of the colony has, or an outcome the place does not
+Edges into retired places, and those leaving or entering a place of a removed trail, are left out. A place no saved
+trail of the colony has, or an outcome the place does not
 declare, is refused, naming those it has; `outcome` without `from` is refused. After the edges come the live tips
 left at that fork: tips of the place's trail under the tip key `fork:PLACE` (`fork:triage@classify`), the 3 best, as
 hints to verify. Without `from`, after the trails it ranks the places to start the task at: the places of the
@@ -672,9 +685,11 @@ of the start edge into each, pinned first, banned last, retired places left out.
 `ants trail map [PLACE] [--outcome OUTCOME] [--json]` lists the edges with their runs, credits, last
 use and marks, grouped by the place they leave and the outcome, pinned first, banned last, the rest by the mean of
 their credits' Beta, so a listing does not change between reads; with `PLACE`, only the edges leaving it, with their
-latest reasons, the places they enter and the tips left at that fork. Then the retired places, and the proposals of
-the ants' dreams touching the places shown ([Paving and pruning](#paving-and-pruning)). `/trail map` in `ants chat`
-shows the same, and `/trail credit` credits a run as `ants trail credit` does.
+latest reasons, the places they enter and the tips left at that fork. An edge into a retired place is marked `retired
+place`, and one leaving or entering a place of a removed trail `removed trail`. Then the retired places, and the
+proposals of the ants' dreams touching the places shown ([Paving and pruning](#paving-and-pruning)), each naming the
+places it touches of removed trails. `/trail map` in `ants chat` shows the same, and `/trail credit` credits a run as
+`ants trail credit` does.
 
 ### Paving and pruning
 

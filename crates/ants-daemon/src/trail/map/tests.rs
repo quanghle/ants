@@ -1,6 +1,6 @@
 //! The conductor's side of the trail map: how a task attempt's end credits its runs, and the moves and credits it puts
-//! on a throwaway bus, a stronger credit standing over a weaker one whenever either comes and only its own written,
-//! as are the proposals of its dreams.
+//! on a throwaway bus, a stronger credit standing over a weaker one whenever either comes, at once too, and only its own
+//! written, as are the proposals of its dreams; and a restore putting the moves of a run's legs the map lacks.
 
 use ants_proto::{
     EdgeMark, MapEdge, MapMark, MoveKind, Mover, RunId, TaskId, WaitOutcome, WaitSpec, trail_map_human_credit_key,
@@ -150,4 +150,71 @@ async fn a_conductor_puts_its_own_moves_and_credits_the_stronger_standing() {
     assert_eq!(edges[0].credits.failed, 3.0, "the human's credit, weighing 3");
     let shown: Vec<_> = read.proposals().flat_map(|held| held.proposals.iter().map(|p| p.finding.as_str())).collect();
     assert_eq!(shown, ["2.2"]);
+}
+
+#[tokio::test]
+async fn credits_put_at_once_leave_the_strongest_standing_whatever_the_order() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_, js) = bus::connect(&server.url, None, None, &user("dev-a"), "test").await.unwrap();
+    js.create_stream(crate::hub::trail_map_config()).await.unwrap();
+    let map = Map::new(&js, None, user("dev-a")).await.unwrap();
+    let credit = |run: &RunId, outcome, source| MapCredit {
+        conductor: user("dev-a"),
+        run: run.clone(),
+        outcome,
+        source,
+        by: user("dev-a"),
+        task: None,
+        why: None,
+        at: Utc::now(),
+    };
+    for round in 0..10 {
+        let run = RunId::generate();
+        let task = credit(&run, RatingOutcome::Worked, CreditSource::Task);
+        let own = credit(&run, RatingOutcome::Failed, CreditSource::Own);
+        let (task_stored, own_stored) = if round % 2 == 0 {
+            tokio::join!(map.put_credit(&task), map.put_credit(&own))
+        } else {
+            let (own_stored, task_stored) = tokio::join!(map.put_credit(&own), map.put_credit(&task));
+            (task_stored, own_stored)
+        };
+        assert!(task_stored.unwrap(), "round {round}: the task's credit is stored");
+        own_stored.unwrap();
+        let stood = map.own_credit(&run).await.unwrap().map(|c| (c.outcome, c.source));
+        assert_eq!(stood, Some((RatingOutcome::Worked, CreditSource::Task)), "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn a_restore_puts_the_moves_of_a_run_s_legs_the_map_lacks_and_no_other() {
+    use ants_proto::RunState::Running;
+    use ants_test_support::{trail_leg, trail_run};
+    let Some(server) = NatsServer::start() else { return };
+    let (_, js) = bus::connect(&server.url, None, None, &user("dev-a"), "test").await.unwrap();
+    js.create_stream(crate::hub::trail_map_config()).await.unwrap();
+    let map = Map::new(&js, None, user("dev-a")).await.unwrap();
+    let now = Utc::now();
+    let started = now - TimeDelta::minutes(5);
+    let mut run = trail_run(&user("dev-a"), Some("triage"), Running, started);
+    run.route.push(trail_leg(None, started));
+    run.route.push(trail_leg(Some("fix"), started));
+    let other = trail_run(&user("dev-a"), Some("fix"), Running, started);
+    map.put_move(&MapMove::of(&other, 0).unwrap()).await.unwrap();
+    map.put_move(&MapMove::of(&run, 0).unwrap()).await.unwrap();
+
+    assert_eq!(map.restore_moves(&run, now).await.unwrap(), 1, "leg 2's move; leg 1 is at no place");
+    assert_eq!(map.restore_moves(&run, now).await.unwrap(), 0, "nothing again");
+    let read = map.read(now).await.unwrap();
+    let edges: Vec<(String, u32)> = read.edges().iter().map(|s| (s.edge.to_string(), s.runs)).collect();
+    assert_eq!(
+        edges,
+        [("start -> fix".to_owned(), 2), ("start -> triage".to_owned(), 1)],
+        "leg 2 enters the map as a start does, after an inline leg; the other run's move stays its own"
+    );
+
+    let mut faded = trail_run(&user("dev-a"), Some("fix"), Running, started);
+    faded.route[0].started_at = now - TimeDelta::days(91);
+    assert_eq!(map.restore_moves(&faded, now).await.unwrap(), 0, "a move faded out of the map already");
+    let others = trail_run(&user("dev-b"), Some("fix"), Running, started);
+    assert!(map.restore_moves(&others, now).await.is_err(), "another's run");
 }

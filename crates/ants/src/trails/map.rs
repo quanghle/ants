@@ -10,10 +10,11 @@ use std::fmt::Write as _;
 
 use ants_client::trails::map::proposals::{self, Proposed};
 use ants_client::trails::map::{self as listing, Leaving, Listed};
+use ants_daemon::records::direct_kv::{DirectKv, Lookup};
 use ants_proto::{
-    CreditSource, EdgeMark, MAX_CREDIT_WHY, MapCredit, MapEdge, MapMark, MapRecord, Place, PlaceRetired, RatingOutcome,
-    SavedTrail, TRAIL_MAP_BUCKET, TrailMap, TrailRun, UserId, fork_tip_key, is_outcome_name, leg_place, subject,
-    trail_map_mark_key, trail_map_retired_key, trail_places,
+    CreditSource, EdgeMark, JsDomain, MAX_CREDIT_WHY, MapCredit, MapEdge, MapMark, MapRecord, Place, PlaceRetired,
+    RatingOutcome, SavedTrail, TRAIL_MAP_BUCKET, TrailMap, TrailName, TrailRun, UserId, fork_tip_key, is_outcome_name,
+    leg_place, subject, trail_map_mark_key, trail_map_retired_key, trail_places,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_nats::jetstream;
@@ -28,6 +29,8 @@ const FORK_TIPS: usize = 5;
 const EXCERPT: usize = 100;
 /// Most characters of a proposal's summary or reason `ants trail map` shows.
 const PROPOSAL_EXCERPT: usize = 300;
+/// How often `ants trail credit` reads the human's credit of a run again while other credits of it are stored.
+const CREDIT_TRIES: usize = 8;
 
 /// `ants trail map`: which edges it lists.
 #[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
@@ -123,6 +126,36 @@ pub(crate) async fn read(js: &jetstream::Context, now: DateTime<Utc>) -> Result<
     Ok(listing::read(now, entries))
 }
 
+/// How many edges of the map at `now` leave or enter a place of the trail `trail`, as `ants trail rm` tells of a trail
+/// removed: none when the map cannot be read.
+pub(crate) async fn trail_edges(js: &jetstream::Context, trail: &TrailName, now: DateTime<Utc>) -> usize {
+    match read(js, now).await {
+        Ok(map) => map
+            .edges()
+            .iter()
+            .filter(|summary| summary.edge.from.iter().chain([&summary.edge.to]).any(|place| place.trail == *trail))
+            .count(),
+        Err(e) => {
+            tracing::debug!("not counting the edges of trail {trail} on the trail map: {e:#}");
+            0
+        }
+    }
+}
+
+/// What `ants trail rm` tells of the `edges` the trail map holds of the trail removed, which the conductors' records
+/// keep until they fade: nothing for none.
+pub(crate) fn removed_edges(edges: usize) -> String {
+    let edges = match edges {
+        0 => return String::new(),
+        1 => "its 1 edge".to_owned(),
+        n => format!("its {n} edges"),
+    };
+    format!(
+        "; searches and navigators no longer offer {edges} on the trail map, which fade within 90 days and count again \
+         once a trail of that name is saved"
+    )
+}
+
 /// The places of the colony's saved trails `colony`, each described.
 fn places(colony: &[SavedTrail]) -> Vec<(Place, String)> {
     colony.iter().flat_map(|trail| trail_places(&trail.name, &trail.description, &trail.places)).collect()
@@ -160,7 +193,8 @@ pub(crate) async fn show(js: &jetstream::Context, args: &MapArgs, now: DateTime<
     if let Some(Leaving::Place(place)) = &args.place {
         check(place, args.outcome.as_deref(), &colony, false)?;
     }
-    let map = read(js, now).await?;
+    let mut map = read(js, now).await?;
+    map.saved(colony.iter().map(|trail| trail.name.clone()));
     let edges = listing::listed(&map, args.place.as_ref(), args.outcome.as_deref());
     let mut tips = Vec::new();
     if let Some(Leaving::Place(place)) = &args.place
@@ -199,8 +233,8 @@ impl Shown {
         scope
     }
 
-    /// The line `/trail map` tells it in: how many edges, marked or into retired places, and the proposals of the ants'
-    /// dreams.
+    /// The line `/trail map` tells it in: how many edges, marked or of removed trails, how many places retired, and the
+    /// proposals of the ants' dreams.
     pub(crate) fn summary(&self) -> String {
         let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
         let proposed = if self.proposals.is_empty() {
@@ -214,7 +248,8 @@ impl Shown {
         let mut line = format!("{}{}", count(self.edges.len(), "edge", "edges"), self.scope());
         let pinned = self.edges.iter().filter(|e| e.summary.pinned).count();
         let banned = self.edges.iter().filter(|e| e.summary.banned).count();
-        for (n, what) in [(pinned, "pinned"), (banned, "banned")] {
+        let removed = self.edges.iter().filter(|e| e.summary.removed).count();
+        for (n, what) in [(pinned, "pinned"), (banned, "banned"), (removed, "of removed trails")] {
             if n > 0 {
                 let _ = write!(line, ", {n} {what}");
             }
@@ -300,6 +335,12 @@ pub(crate) fn render(shown: &Shown, now: DateTime<Utc>) -> String {
             let why = proposal.reason.as_deref().map_or_default(|why| format!(": {}", one_line(why, PROPOSAL_EXCERPT)));
             let (standing, since) = (proposals::standing(proposed), ago(proposal.since, now));
             let _ = write!(out, "\n    {standing} {since}, finding {}{why}", proposal.finding);
+            let saved = |place: &Place| shown.places.iter().any(|(known, _)| known.trail == place.trail);
+            let removed: Vec<String> =
+                proposal.places.iter().filter(|place| !saved(place)).map(ToString::to_string).collect();
+            if !removed.is_empty() {
+                let _ = write!(out, "\n    of removed trails: {}", removed.join(", "));
+            }
         }
         out.push_str(
             "\nonly the ant answers its finding (sense_dream); a human carries out a proposal with `ants trail save \
@@ -479,9 +520,12 @@ pub(crate) struct Credited {
 }
 
 /// Credit `run` as `outcome` for the human `by` at `now`, because of `why`: refused for a run that took no trail the
-/// colony saved, whose moves the map has none of.
+/// colony saved, whose moves the map has none of. A compare-and-set on the human's credit of the run: when another
+/// human's credit is stored meanwhile, it is read again, so the credit replaced is the one told. `js_domain` is the
+/// domain `js` was made for.
 pub(crate) async fn credit(
     js: &jetstream::Context,
+    js_domain: Option<&JsDomain>,
     run: &TrailRun,
     outcome: RatingOutcome,
     why: Option<&str>,
@@ -507,14 +551,24 @@ pub(crate) async fn credit(
         why: why.map(|why| one_line(why, MAX_CREDIT_WHY)),
         at: now,
     };
-    let kv = js.get_key_value(TRAIL_MAP_BUCKET).await.context("opening ants_trail_map (`ants init` creates it)")?;
+    let kv = DirectKv::whole(js, js_domain, TRAIL_MAP_BUCKET).await?.past_relays();
     let key = credit.key();
-    let replaced = match stored(js, &key).await? {
-        Some(MapRecord::Credit(earlier)) => Some(earlier),
-        _ => None,
-    };
-    kv.put(&key, serde_json::to_vec(&credit)?.into()).await.with_context(|| format!("crediting run {}", run.run))?;
-    Ok(Credited { credit, replaced })
+    let value = serde_json::to_vec(&credit)?;
+    for _ in 0..CREDIT_TRIES {
+        let (found, last) = kv.lookup_last(&key).await?;
+        let replaced = match found {
+            Lookup::Value(stored) => match MapRecord::read(&key, &stored) {
+                Some(MapRecord::Credit(earlier)) => Some(earlier),
+                _ => None,
+            },
+            Lookup::NoValue => None,
+            Lookup::NoBucket => bail!("no {TRAIL_MAP_BUCKET} bucket: `ants init` creates it"),
+        };
+        if kv.update(&key, value.clone(), last).await.with_context(|| format!("crediting run {}", run.run))? {
+            return Ok(Credited { credit, replaced });
+        }
+    }
+    bail!("crediting run {}: other credits of the run kept coming; try again", run.run)
 }
 
 /// What `ants trail credit` prints of `credited` at `now`.

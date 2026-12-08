@@ -1,7 +1,8 @@
 //! The trail map as the conductor keeps it: a move per leg of a run of the colony's saved trails, recorded as the leg
 //! starts, and the conductor's `rate_trail` crediting the run's moves; and `find_trails` over MCP given `from`, a place
 //! or the start, and `outcome`, ranking the edges leaving it with their records and reasons, refusing an outcome the
-//! place does not declare, a place its trail lacks and an outcome without a place.
+//! place does not declare, a place its trail lacks and an outcome without a place, the edges of a removed trail left out
+//! until it is saved again; and a restored run putting the move a stop lost between storing its header and its move.
 
 use ants_proto::{CreditSource, MapRecord, MoveKind, Place, RatingOutcome, TRAIL_MAP_BUCKET, trail_map_move_key};
 
@@ -68,7 +69,42 @@ async fn each_leg_of_a_run_is_a_move_on_the_map_and_rating_the_run_credits_them(
     let from_triage = lead.trails.edges_from(Some(&place("triage")), None, &thread).await.unwrap();
     let summary = &from_triage[0].summary;
     assert_eq!((summary.credited, summary.credits.partly, summary.last_used), (1, 1.0, Some(moves[1].at)));
+
+    // Once the colony removes fix, searches and navigators no longer offer the edges into it, kept on the map.
+    let saved = DirectKv::new(&lead.js, None, ants_proto::TRAILS_BUCKET).await.unwrap();
+    saved.delete("fix").await.unwrap();
+    assert!(lead.trails.edges_from(Some(&place("triage")), None, &thread).await.unwrap().is_empty());
+    let read = lead.trails.read_map().await.unwrap();
+    assert!(read.edges().iter().any(|summary| summary.edge.to == place("fix") && summary.removed));
+    let (ok, text) = call(&client, "find_trails", json!({"from": "triage"})).await;
+    assert!(ok && text.starts_with("No edge of the trail map leaves triage"), "{text}");
+    save_for_colony(&server, "fix", &trail("fix", "await agent(f\"fix {args['bug']}\", ant=\"dev\")\n")).await;
+    assert_eq!(lead.trails.edges_from(Some(&place("triage")), None, &thread).await.unwrap().len(), 1, "saved again");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_restored_run_puts_the_move_a_stop_lost_after_its_header() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    save_for_colony(&server, "fix", &trail("fix", "await agent(\"fix it\", ant=\"dev\")\n")).await;
+    let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
+    let run = lead.start_saved("fix", human_origin(), TrailLimits::default(), ThreadId::generate()).await;
+    let step = lead.step().await;
+    let map = DirectKv::whole(&lead.js, None, TRAIL_MAP_BUCKET).await.unwrap();
+    let key = trail_map_move_key(&ant("lead"), &run, 0);
+    assert!(map.get(&key).await.unwrap().is_some(), "the move recorded as the leg started");
+    // As if the daemon stopped after storing the run's header, before its move.
+    map.delete(&key).await.unwrap();
+    drop(lead);
+
+    let again = conductor(&server, &ants_binary(), Vec::new()).await;
+    eventually("the restore puts the move again", async || map.get(&key).await.unwrap().is_some()).await;
+    let value = map.get(&key).await.unwrap().unwrap();
+    let Some(MapRecord::Move(taken)) = MapRecord::read(&key, &value) else { panic!("no move under {key}") };
+    assert_eq!((taken.edge.to_string(), taken.kind), ("start -> fix".to_owned(), MoveKind::Start));
+    assert!(again.reply(&step, "fixed").await);
+    assert_eq!(again.result(&run).await, json!("fixed"));
 }
 
 const TRIAGE: &str = r#"meta = {

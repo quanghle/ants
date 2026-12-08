@@ -168,7 +168,7 @@ pub fn record(summary: &EdgeSummary) -> String {
     }
 }
 
-/// The marks on an edge, as words: `pinned`, `banned`, `retired place`.
+/// The marks on an edge, as words: `pinned`, `banned`, `retired place`, `removed trail`.
 pub fn marks(summary: &EdgeSummary) -> Vec<&'static str> {
     let mut marks = Vec::new();
     if summary.pinned {
@@ -179,6 +179,9 @@ pub fn marks(summary: &EdgeSummary) -> Vec<&'static str> {
     }
     if summary.retired {
         marks.push("retired place");
+    }
+    if summary.removed {
+        marks.push("removed trail");
     }
     marks
 }

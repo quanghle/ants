@@ -60,7 +60,7 @@ pub(super) fn edges_text(
         format!(
             "Edges of the trail map leaving {left}{after}, ranked: pinned by a human first, then by a draw from each \
              one's credits (worked, partly, failed; a human's weighing 3, a task's 2, a rating 1), banned last; edges \
-             into retired places are left out:"
+             into retired places and those of removed trails are left out:"
         )
     };
     for (n, edge) in ranked.iter().enumerate() {

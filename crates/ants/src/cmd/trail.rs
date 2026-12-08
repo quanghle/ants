@@ -208,7 +208,8 @@ pub(crate) async fn run(nats: &Nats<'_>, command: TrailCommand) -> Result<()> {
             let purged = saved::remove(&js, &saved::local_dir()?, &name).await?;
             let rated = ratings::purged(purged.ratings, purged.tips > 0);
             let removed = if purged.trail { "removed trail" } else { "removed what was left of trail" };
-            println!("{removed} {name}{rated}{}", tips::purged(purged.tips));
+            let edges = map::removed_edges(map::trail_edges(&js, &name, Utc::now()).await);
+            println!("{removed} {name}{rated}{}{edges}", tips::purged(purged.tips));
         }
         TrailCommand::Runs { ant, json } => {
             nats.me.must_be_human("reading the runs of trails")?;
@@ -238,7 +239,7 @@ async fn credit_run(nats: &Nats<'_>, run: &runs::Pick, outcome: RatingOutcome, w
     let (_, js) = nats.connect("ants-cli").await?;
     let header = runs::pick(&js, run).await?;
     let now = Utc::now();
-    let credited = map::credit(&js, &header, outcome, why, &nats.me.id, now).await?;
+    let credited = map::credit(&js, nats.domain, &header, outcome, why, &nats.me.id, now).await?;
     println!("{}", map::credited(&credited, now));
     Ok(())
 }
