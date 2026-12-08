@@ -150,6 +150,9 @@ impl Trails {
             if self.take_gotos(slot, &mut engine).await? {
                 continue;
             }
+            if self.take_forks(slot, &mut engine).await? {
+                continue;
+            }
             let issued = self.issue(slot, &engine).await?;
             if !issued.answers.is_empty() {
                 broke = issued.broke;

@@ -48,7 +48,7 @@ Args:
 ```
 
 The script runs top to bottom with `await` allowed at the top level; the value of its last expression, which must be
-JSON, is the run's result (a trail with [waypoints](#waypoints) returns it from one). It reaches the host only through
+JSON, is the run's result (a trail with [waypoints](#places) returns it from one). It reaches the host only through
 these names:
 
 | Name | What it does |
@@ -57,6 +57,7 @@ these names:
 | `await human(questions)` | One step: asks the run's owner, else the default human, 1 to 4 questions as `ask_human` does, its assistant first ([Trust](#trust)); returns the answer's text. |
 | `await trail(name, args=None)` | One step, answered by a child run of the saved trail `name` with `args` as its input; returns its result ([Child runs](#child-runs-trail)). |
 | `await goto(trail=None, at=None, state=None)` | Ends the leg where called and goes on in `trail` (this one without it) at waypoint `at` (its start without it) with `state` as `args`; returns only by raising ([Routes](#routes-goto)). |
+| `await fork(outcome, state=None)` | Ends the leg where called at a fork, with `outcome`, one its place declares, for the run's navigator to choose the next place, `state` its `args`; returns only by raising ([Forks](#forks-fork)). |
 | `phase(title)`, `log(text)`, `print()` | Notes on the run's thread; never wait. The calls made after `phase(title)` are in that phase, until the next one; `phase("")` ends it. The record keeps a phase's first 1000 characters, a step's phase its first 200. |
 | `args` | The leg's JSON input (`None` without): the run's input on its first leg, the goto's `state` on later ones. |
 | `await parallel(*coroutines)` | All results in argument order once every coroutine has finished (`asyncio.gather`). |
@@ -92,21 +93,58 @@ tests (`crates/ants/tests/trail_guide.rs`); the `run_trail` tool's description c
 
 A saved trail can also be a watcher's check ([sense.md](sense.md#watchers)): the ant's daemon runs it on an interval in
 a one-shot worker, outside any run, for at most the watcher's `limit_seconds`. Such a script makes no step and writes
-no note: `agent()`, `human()`, `trail()`, `goto()`, `phase()` and `log()` raise `RuntimeError`. It reads instead
+no note: `agent()`, `human()`, `trail()`, `goto()`, `fork()`, `phase()` and `log()` raise `RuntimeError`. It reads instead
 through `command(cmd)`, `read_file(path)`, `bd(*args)` and `thread(id=None)`, which raise in any other run, and returns
 `{"output": str, "done": bool}`.
 
-## Waypoints
+## Places
 
-A trail's meta may list up to 32 `waypoints`, the places a run enters it: each names a top-level
-`async def <name>(args)` of the script, which takes the leg's input and returns the leg's result. A run of the trail
-starts at its first waypoint, a [`goto()`](#routes-goto) enters it at any. The top level of such a trail holds only its
-meta, imports, definitions and constants, its steps in its waypoints: a top-level `await`, `if`, loop or expression
-fails the check, as does an `await` in a def's decorators, defaults or annotations or in a class's decorators, bases,
-keywords or body, all computed at the top level.
+A trail is made of places, where a run can be: the trail entered at one of its waypoints, or a trail without waypoints
+at its start. A place is described for the ant choosing where a run goes next, which reads its description, what it
+takes and its outcomes, not its script. A trail's meta may declare up to 32 `waypoints`, a dict literal of places by
+name, in order, the first the trail's start. Each place is a dict literal of:
+
+| Key | What it holds |
+|---|---|
+| `description` | Required: what the place is for, one line of 1–1000 characters. |
+| `takes` | What the state entering the place holds, one line of at most 1000 characters. |
+| `outcomes` | How the place may end: at most 16 outcomes by name (1–40 of letters, digits, `-` and `_`), each with what it means in one line of at most 1000 characters. [`fork()`](#forks-fork) ends a leg only at one of them. |
+| `freehand` | For a freehand place: instructions of 1–4000 characters, lines and tabs allowed. |
+
+A scripted place names a top-level `async def <name>(state)` of the script, which takes the leg's input and returns
+the leg's result. A freehand place names no def: the run's navigator, an ant, is to work it in its own turns,
+following its instructions. No navigator takes one yet, so a run or a goto entering a freehand place fails:
+
+```text
+triage@answer is a freehand place, which no script runs: its navigator works it in its own turns, and no navigator takes a freehand place yet (ants-f2aqy.5)
+```
+
+A run of a trail with waypoints starts at its first, a [`goto()`](#routes-goto) enters it at any. The top level of
+such a trail holds only its meta, imports, definitions and constants, its steps in its waypoints: a top-level `await`,
+`if`, loop or expression fails the check, as does an `await` in a def's decorators, defaults or annotations or in a
+class's decorators, bases, keywords or body, all computed at the top level.
+
+A trail without waypoints is one place, its start, described by the meta's `description`; its meta may declare that
+place's `"outcomes"` beside it, a dict as a waypoint's. A trail with waypoints declares outcomes on each, none in its
+meta's own. The checks of `ants trail save`, `save_trail` and every run's start name what fails them, as
+`meta's waypoint "report" lacks a description saying what the place is for` or
+`meta's waypoint "report" is a freehand place, which names no def`; everything in a meta is a literal, and a place
+takes no other key.
 
 ```python
-meta = {"name": "triage", "description": "Triages an issue", "phases": [], "waypoints": ["classify", "report"]}
+meta = {
+    "name": "triage",
+    "description": "Triages an issue",
+    "phases": [],
+    "waypoints": {
+        "classify": {
+            "description": "Tells a bug from a question",
+            "takes": "issue, its number",
+            "outcomes": {"bug": "the code misbehaves: fix takes it", "question": "answered, then reported"},
+        },
+        "report": {"description": "Comments on the issue with the outcome", "takes": "issue, outcome"},
+    },
+}
 
 async def classify(args):
     kind = await agent(f"Is issue {args['issue']} a bug or a question? Answer bug or question.")
@@ -130,7 +168,8 @@ Args:
 meta's `name` or `--name`: 1–64 of `a-z`, `0-9` and `-`, not starting with `-`, not a UUID (meta's own `name` may
 also hold capitals and `_`, needing `--name` then). A saved trail's script holds at most 256 KiB, its description one
 line of at most 1000 characters, at most 32 phases of one line of 1–120 characters each (no control characters or characters
-reordering text in a description or phase), and at most 32 waypoints. Every ant and human reads the saved trails.
+reordering text in a description or phase), and at most 32 places, each within the bounds of [Places](#places).
+Every ant and human reads the saved trails.
 
 `ants trail` prints the text scripts, ants and savers wrote (descriptions, phases, labels, prompts, answers, results
 and errors) on one line each, a result or error of several lines indented under its own, with control characters and
@@ -306,6 +345,25 @@ takes ends the leg; those refused before it raise.
 
 The route shows on the run thread as `triage@classify -> fix@reproduce -> fix@patch -> triage@report`: each leg's trail
 (`inline` for an inline script), with `@<waypoint>` when entered at a waypoint ([The run thread](#the-run-thread)).
+
+## Forks: fork()
+
+A place ends its leg in one of three ways: it returns, ending the run with its result; it takes a scripted edge with
+`goto()`; or it forks. `await fork(outcome, state=None)` ends the leg where it is called at a fork, with `outcome`, one
+its place declares ([Places](#places)), leaving the choice of the next place to the run's navigator, with `state`
+(JSON, at most 64 KiB) as its `args`. A fork is no step: it sends no message and spends nothing.
+
+The conductor refuses a fork whose outcome its place does not declare: `fork()` raises `RuntimeError` where it is
+awaited, naming the outcomes the place declares, and the script may catch it and take another exit:
+
+```text
+RuntimeError: fork() takes an outcome its place declares: place triage@classify declares no outcome "chore"; its outcomes are bug, question
+```
+
+The leg records the outcome of a fork taken (`outcome` in the run record's leg, [Storage](#storage)). No navigator
+takes a fork yet: a fork taken fails the run, saying where it forked,
+`the run forked at triage@classify with outcome bug, and no navigator takes a fork yet (ants-f2aqy.5)`. Of several
+forks waiting at once, the first called that the conductor takes ends the leg; gotos waiting beside them go first.
 
 ## Child runs: trail()
 
@@ -686,8 +744,8 @@ trail ([auth.md](auth.md#wire-acls-and-verification-invariants)).
 
 | Store | Kept | Holds |
 |---|---|---|
-| KV `ants_trails` | never expires | Saved trails, keyed by name: name, description, phases, waypoints, script, who saved it (a human or an ant) and when, and the run an ant saved it from. |
-| KV `ants_trail_runs` | 37 days after the last write | Each conductor's runs, keyed under the conductor: `<ant>.<run>` the run's header (its route: each leg's trail or inline script, waypoint, args, first call id, start and steps; owner, origin, limits, state (a failed one's broken `limit`), spending, the grants its steps hold or whose runs told spending, thread, parent run, the step it spends from and its grant, times), `<ant>.<run>.session` the current leg's dumped session with the calls waiting and queued, `<ant>.<run>.call.<n>` one journal entry per answered call (`{call, function, args, answer}`, call ids numbered on across legs), `<ant>.runs` the conductor's unfinished runs, `<ant>.steps.<thread>` a marker per step's thread (`{run, call, to, run_thread, label?}`), and `<ant>.on.<thread>.<step thread>` the same marker under the thread of the step's run, put with it before the step goes out; a `trail()` step, whose thread is its child run's, keeps the latter alone. An ant answering a step keeps `<ant>.answering.<thread>`, the runs it started answering the step on that thread. |
+| KV `ants_trails` | never expires | Saved trails, keyed by name: name, description, phases, places (each waypoint's description, what it takes, its outcomes and a freehand place's instructions, or the outcomes of a trail without waypoints), script, who saved it (a human or an ant) and when, and the run an ant saved it from. |
+| KV `ants_trail_runs` | 37 days after the last write | Each conductor's runs, keyed under the conductor: `<ant>.<run>` the run's header (its route: each leg's trail or inline script, waypoint, the outcome its place ended with, args, first call id, start and steps; owner, origin, limits, state (a failed one's broken `limit`), spending, the grants its steps hold or whose runs told spending, thread, parent run, the step it spends from and its grant, times), `<ant>.<run>.session` the current leg's dumped session with the calls waiting and queued, `<ant>.<run>.call.<n>` one journal entry per answered call (`{call, function, args, answer}`, call ids numbered on across legs), `<ant>.runs` the conductor's unfinished runs, `<ant>.steps.<thread>` a marker per step's thread (`{run, call, to, run_thread, label?}`), and `<ant>.on.<thread>.<step thread>` the same marker under the thread of the step's run, put with it before the step goes out; a `trail()` step, whose thread is its child run's, keeps the latter alone. An ant answering a step keeps `<ant>.answering.<thread>`, the runs it started answering the step on that thread. |
 | KV `ants_trail_tips` | never expires | The [tips](#tips) left on saved trails and their votes, each under the trail and the ant that wrote it: `<trail>.<writer>.<id>` a tip (trail, id, writer, text, tip key, run, script's SHA-256, time written), `<trail>.<voter>.<writer>.<id>` a vote on it (voter, verdict, reason, the SHA-256 of the tip's text it judged, the SHA-256 of the script voted on, time), `<trail>._retired.<writer>.<id>` a human's retirement of it (the human, time), a key no ant writes. |
 | KV `ants_trail_ratings` | never expires | The [ratings](#rating-and-finding-trails) conductors gave saved trails, `<trail>.<conductor>.<run>` one per run and trail: trail, conductor, run, outcome, task, reason, the SHA-256 of the script rated, time. |
 

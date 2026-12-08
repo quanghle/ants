@@ -30,8 +30,8 @@ mod tips;
 pub use calls::{AgentArgs, ForkArgs, GotoArgs, TrailArgs};
 pub use control::{TrailAction, TrailOutcome, TrailReply, TrailRequest, TrailSource, TrailStart, WaitingStep};
 pub use moves::{
-    LegVia, MAX_MOVE_REASON, MAX_OUTCOME_NAME, MAX_PLACE_OUTCOMES, MoveKind, Mover, Place, PlaceSpec, RouteChanges,
-    is_outcome_name,
+    LegVia, MAX_FREEHAND, MAX_MOVE_REASON, MAX_OUTCOME_NAME, MAX_PLACE_OUTCOMES, MoveKind, Mover, Place, PlaceSpec,
+    RouteChanges, TrailPlace, is_outcome_name,
 };
 pub use ratings::{
     Counts, FIND_TRAILS_LIMIT, Finder, Found, LATEST_RATINGS, MAX_FIND_TRAILS, MAX_RATING_TASK, MAX_RATING_WHY, Query,

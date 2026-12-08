@@ -41,10 +41,10 @@ its attempts.
 ## The file
 
 A trail is a `.py` file whose first statement is a literal `meta`: a `name` of letters, digits, `-` and `_`, a
-`description`, the `phases` the script announces, and optional `waypoints` (up to 32 top-level `async def` entry points
-taking one state argument, the first entered at start, with the top level then holding only `meta`, imports,
-definitions and constants). The meta is read without running the script; a file without it
-is refused. A trail is saved under a name of 1-64 lowercase letters, digits and `-`, not a run's id: its meta's `name`
+`description`, the `phases` the script announces, and optional `waypoints`, its [places](#places) (up to 32, in
+order, the first entered at start, each described, most naming a top-level `async def` taking one state argument),
+or, for a trail without waypoints, optional `outcomes` of its start. The meta is read without running the script; a
+file without it is refused. A trail is saved under a name of 1-64 lowercase letters, digits and `-`, not a run's id: its meta's `name`
 when it is one, else the name `ants trail save --name` or `save_trail`'s `name` gives. The script runs top to bottom with `await` allowed at the top level, and
 the value of its last expression, which must be JSON (None, bools, numbers, strings, lists, dicts with string keys),
 is the run's result.
@@ -70,19 +70,45 @@ Args:
 {"repo": "/src/ants", "path": "crates/ants-trail/src/run.rs"}
 ```
 
-A meta may also list `waypoints`, at most 32: the places a run enters the trail ([Routes](#routes)). Each names a
-top-level `async def <name>(args)`, which takes the leg's input and returns the leg's result. A run starts such a
-trail at its first waypoint, and a `goto()` enters it at any. Its top level then holds only the meta, imports,
+### Places
+
+A trail is made of places, where a run can be: an ant choosing where a run goes next reads their descriptions and
+outcomes, so write them for a reader who never saw the script. A meta's `waypoints` is a dict literal of at most 32
+places by name, in the order a reader should take them, the first the trail's start ([Routes](#routes)):
+
+- `description` (required): what the place is for, one line of at most 1000 characters.
+- `takes`: what the state entering it holds, one line.
+- `outcomes`: how it may end, a dict of at most 16 outcomes by name (1-40 letters, digits, `-` and `_`), each with
+  what it means in one line. Declare one per way the place hands on: [`fork()`](#the-api) ends a leg only at one of
+  them.
+- `freehand`: instructions for a place no script runs, 1-4000 characters, lines allowed.
+
+A scripted place names a top-level `async def <name>(state)`, which takes the leg's input and returns the leg's
+result. A freehand place names no def: the run's navigator, an ant, works it in its own turns, following its
+instructions. No navigator takes one yet, so a run or goto entering a freehand place fails, naming it. A run starts a
+trail with waypoints at its first, and a `goto()` enters it at any. Its top level then holds only the meta, imports,
 definitions and constants, its steps in its waypoints: a top-level `await`, `if`, loop or expression is refused, as
 is an `await` in a def's decorators, defaults or annotations or in a class's decorators, bases, keywords or body. A
 waypoint is a function too, which another waypoint may await without leaving its leg.
+
+A trail without waypoints is one place, its start, described by the meta's `description`: it may declare its
+`outcomes` beside it, as `verify` and `license-review` below do. Everything in a meta is literal, and a place takes
+no other key: a check names what is wrong, as `meta's waypoint "patch" lacks a description saying what the place is
+for`.
 
 ```python
 meta = {
     "name": "greet",
     "description": "Greets a new contributor, or welcomes one back",
     "phases": [],
-    "waypoints": ["start", "welcome"],
+    "waypoints": {
+        "start": {
+            "description": "Greets a new contributor, or hands a returning one on to welcome",
+            "takes": "repo, who, and returning when the contributor is known",
+            "outcomes": {"new": "a first contribution, greeted here", "returning": "a known contributor, welcomed back"},
+        },
+        "welcome": {"description": "Welcomes a returning contributor back", "takes": "repo, who"},
+    },
 }
 
 
@@ -132,6 +158,11 @@ Nothing else of the host is reachable: these names are defined before the script
   leg's own script without it), at its waypoint `at` (its start, its first waypoint, without it), with `state` as
   `args`. It never returns: a goto taken ends the leg, and one refused raises `RuntimeError` naming why
   ([Routes](#routes)).
+- `await fork(outcome, state=None)`: ends the run's leg here at a fork, with `outcome`, one its place declares, for
+  the run's navigator to choose the place the run goes on at, with `state` as its `args`. Where the script knows the
+  next place, `goto()` it instead. It never returns: a fork naming an outcome its place does not declare raises
+  `RuntimeError` naming those it declares, and the leg records the outcome of a fork taken. No navigator takes a fork
+  yet: a fork taken fails the run, naming its place and outcome.
 - `phase(title)`: starts a phase, named as in meta's `phases`, shown as a note on the run's thread; the run's record
   keeps it as one line, control characters left out.
 - `log(text)`: a note on the run's thread; `print()` writes notes too. Neither waits.
@@ -143,7 +174,7 @@ Nothing else of the host is reachable: these names are defined before the script
   moving on to its next stage as soon as its own step is answered, with no barrier between stages; returns the last
   stage's results in item order.
 
-Only `agent()`, `human()`, `trail()` and `goto()` suspend a run, and a watcher's reads below. They are coroutine
+Only `agent()`, `human()`, `trail()`, `goto()` and `fork()` suspend a run, and a watcher's reads below. They are coroutine
 functions: await them, or hand their coroutines to `parallel`. Their arguments must be JSON: anything else raises
 TypeError.
 
@@ -229,7 +260,9 @@ replies) count against the session limit at every suspension.
 ## Routes
 
 A run's legs are its route: the first enters the trail the run was started with, each `goto()` the next, and the leg
-whose script ends gives the run's result. On a goto, the leg's suspended state is dropped with every step it still
+whose script ends gives the run's result. A place ends its leg in one of three ways: it returns, ending the run with
+its result; it takes a scripted edge with `goto()`; or it forks with `fork(outcome)`, leaving the choice of the next
+place to the run's navigator. On a goto, the leg's suspended state is dropped with every step it still
 waits on (a goto's `parallel()` siblings too), and its child runs stop: the next leg knows only its `state`, at most
 64 KiB of JSON. The run keeps its id, thread, owner, limits and spending. A goto is no step: it sends no message.
 
@@ -240,6 +273,18 @@ take another exit, such as asking a human:
 
 ```text
 RuntimeError: the run entered trail hotfix at waypoint patch before; a run enters a trail at each waypoint only once
+```
+
+A fork is refused the same way, raising where it is awaited, when its outcome is not one its place declares:
+
+```text
+RuntimeError: fork() takes an outcome its place declares: place triage@classify declares no outcome "chore"; its outcomes are bug, question
+```
+
+```python
+async def classify(args):
+    kind = await agent(f"Is issue {args['issue']} a bug or a question? Answer bug or question.")
+    await fork(kind.strip(), state=args)
 ```
 
 A goto without `trail` goes on in the leg's own script as it was when the leg started; a trail a goto names is read as
@@ -356,8 +401,11 @@ and the `args` it takes, so another ant picks it from `ants trail list` and runs
 - **Handle a step's error.** Wrap a step in `try`/`except RuntimeError` when the run can go on without it; let it
   raise when nothing after it makes sense.
 - **Hand on, or take a detour.** `goto()` hands the run on for good, to another trail or to a later waypoint of its
-  own; `trail()` takes a detour that comes back with a result. Keep a shared verifier or approval in a small trail of
+  own; `fork()` hands it on to wherever its navigator chooses, at a declared outcome; `trail()` takes a detour that
+  comes back with a result. Keep a shared verifier or approval in a small trail of
   its own, for any trail to call.
+- **Describe places for strangers.** A place's description, what it takes and its outcomes are what an ant choosing
+  the next place reads: say what the place does and what each outcome means, not how the code does it.
 - **Loops inside one waypoint.** A run enters a waypoint once: a fix-and-review loop is a `for` loop in one waypoint,
   under a round cap, not gotos back and forth.
 - **Carry the state.** A goto's `state` is all the next leg knows: pass on the repository, the item and the earlier
@@ -673,7 +721,17 @@ meta = {
     "name": "triage",
     "description": "Classifies an issue, routes a bug to the fix trail, answers a question, and reports on the issue",
     "phases": ["classify", "report"],
-    "waypoints": ["classify", "report"],
+    "waypoints": {
+        "classify": {
+            "description": "Classifies an issue as a bug or a question, and answers a question",
+            "takes": "repo, issue",
+            "outcomes": {"bug": "the code misbehaves: fix takes it", "question": "answered here, then reported"},
+        },
+        "report": {
+            "description": "Comments on the issue with the outcome, closing it when the outcome settles it",
+            "takes": "repo, issue, summary, outcome",
+        },
+    },
 }
 
 ISSUE = {
@@ -722,7 +780,18 @@ meta = {
     "name": "fix",
     "description": "Reproduces a bug, patches it under review, and reports back to the triage trail",
     "phases": ["reproduce", "patch"],
-    "waypoints": ["reproduce", "patch"],
+    "waypoints": {
+        "reproduce": {
+            "description": "Writes a failing test that reproduces a bug",
+            "takes": "repo, issue, summary",
+            "outcomes": {"reproduced": "a failing test shows the bug", "unreproduced": "no test shows it yet"},
+        },
+        "patch": {
+            "description": "Patches the bug under review, at most three rounds",
+            "takes": "repo, issue, summary, test",
+            "outcomes": {"fixed": "a reviewer approved the patch", "unfixed": "no approval after three rounds"},
+        },
+    },
 }
 
 REPRODUCED = {
@@ -797,7 +866,17 @@ meta = {
     "name": "review",
     "description": "Reviews a pull request, detouring through a security audit when a finding bears on security",
     "phases": ["findings", "verdict"],
-    "waypoints": ["findings", "verdict"],
+    "waypoints": {
+        "findings": {
+            "description": "Lists the defects of a pull request, each marked when it bears on security",
+            "takes": "repo, pr",
+            "outcomes": {"security": "a finding bears on security: an audit follows", "plain": "none does"},
+        },
+        "verdict": {
+            "description": "Posts the review, requesting changes while a finding or a confirmed threat stands",
+            "takes": "repo, pr, findings, threats",
+        },
+    },
 }
 
 FINDINGS = {
@@ -855,7 +934,13 @@ meta = {
     "name": "security-audit",
     "description": "Models the threats of a review's findings, verifies each, and returns to the review's verdict",
     "phases": ["threat model", "confirm"],
-    "waypoints": ["model", "confirm"],
+    "waypoints": {
+        "model": {"description": "Models the threats a review's findings point to", "takes": "repo, pr, findings"},
+        "confirm": {
+            "description": "Has each threat verified, and returns the confirmed ones to the review's verdict",
+            "takes": "repo, pr, findings, threats",
+        },
+    },
 }
 
 THREATS = {
@@ -910,6 +995,7 @@ meta = {
     "name": "verify",
     "description": "Has a skeptic try to refute one claim about a repository, and says whether it holds",
     "phases": [],
+    "outcomes": {"real": "the claim holds", "refuted": "the skeptic refuted the claim"},
 }
 
 VERDICT = {
@@ -945,7 +1031,26 @@ meta = {
     "name": "upgrade",
     "description": "Upgrades a dependency: bumps it, migrates the code when the bump breaks the build, then tests",
     "phases": ["bump", "migrate", "test"],
-    "waypoints": ["bump", "migrate", "test"],
+    "waypoints": {
+        "bump": {
+            "description": "Bumps the dependency on a new branch and builds it",
+            "takes": "repo, crate, version, license, dev",
+            "outcomes": {
+                "builds": "the bump builds: the tests come next",
+                "breaks": "the build fails: a migration comes first",
+                "refused": "the run's owner refused the new license",
+            },
+        },
+        "migrate": {
+            "description": "Migrates the code until the bumped dependency builds",
+            "takes": "bump's args, and the build's errors",
+        },
+        "test": {
+            "description": "Runs the tests on the upgrade branch",
+            "takes": "bump's args",
+            "outcomes": {"passed": "the upgrade is done", "failed": "tests fail on the upgrade branch"},
+        },
+    },
 }
 
 BUMP = {
@@ -1014,6 +1119,7 @@ meta = {
     "name": "license-review",
     "description": "Asks the run's owner whether a dependency's new license is acceptable",
     "phases": [],
+    "outcomes": {"accept": "the upgrade goes on", "reject": "the upgrade stops"},
 }
 
 answer = await human([
@@ -1047,7 +1153,21 @@ meta = {
     "name": "incident",
     "description": "Diagnoses an incident, rolls back a bad deploy or reverts a bad config, then writes the postmortem",
     "phases": ["diagnose", "postmortem"],
-    "waypoints": ["diagnose", "postmortem"],
+    "waypoints": {
+        "diagnose": {
+            "description": "Finds what caused an incident, reverting a bad config change itself",
+            "takes": "service, alert",
+            "outcomes": {
+                "deploy": "the last deploy caused it: a rollback follows",
+                "config": "a config change caused it, reverted here",
+                "unknown": "no cause found",
+            },
+        },
+        "postmortem": {
+            "description": "Writes the incident's postmortem",
+            "takes": "service, alert, cause, detail, action",
+        },
+    },
 }
 
 CAUSE = {
@@ -1152,7 +1272,17 @@ meta = {
     "name": "hotfix",
     "description": "Patches a production bug and has the patch checked, asking a human when the check rejects it",
     "phases": ["patch", "check"],
-    "waypoints": ["patch", "check"],
+    "waypoints": {
+        "patch": {
+            "description": "Patches a production bug on a new branch off the release",
+            "takes": "repo, release, bug, dev, reviewer, and the comments of a rejected check",
+        },
+        "check": {
+            "description": "Has the patch checked, asking a human when the check rejects it",
+            "takes": "patch's args, and the patch's branch",
+            "outcomes": {"approved": "safe to ship today", "rejected": "a human decides what follows"},
+        },
+    },
 }
 
 CHECK = {

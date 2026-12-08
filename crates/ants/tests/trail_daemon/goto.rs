@@ -5,9 +5,12 @@ use ants_proto::{MessageMark, TrailLeg, message_mark_key};
 use super::children::human_origin;
 use super::*;
 
-/// Save `script` as the trail `name` with `waypoints` in `dir`, the conductor's saved trails.
+/// Save `script` as the trail `name` with `waypoints`, places in this order, in `dir`, the conductor's saved trails.
 fn save(dir: &Path, name: &str, waypoints: &[&str], script: &str) {
-    let meta = json!({"name": name, "description": "a test", "phases": [], "waypoints": waypoints});
+    let places: Vec<String> =
+        waypoints.iter().map(|at| format!("{at:?}: {{\"description\": \"the place {at}\"}}")).collect();
+    let places = if places.is_empty() { String::new() } else { format!(", \"waypoints\": {{{}}}", places.join(", ")) };
+    let meta = format!("{{\"name\": {name:?}, \"description\": \"a test\", \"phases\": []{places}}}");
     std::fs::write(dir.join(format!("{name}.py")), format!("meta = {meta}\n{script}")).unwrap();
 }
 
@@ -78,7 +81,7 @@ async fn a_run_goes_from_trail_to_trail_and_back_to_a_later_waypoint_of_the_firs
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-const LOOP: &str = r#"meta = {"name": "loop", "description": "a test", "phases": [], "waypoints": ["first", "second"]}
+const LOOP: &str = r#"meta = {"name": "loop", "description": "a test", "phases": [], "waypoints": {"first": {"description": "Tries gotos"}, "second": {"description": "Returns what was refused"}}}
 
 async def tried(trail=None, at=None):
     try:
@@ -247,6 +250,7 @@ async fn left_by_a_goto(server: &NatsServer, dir: &str) -> (PathBuf, RunId, Thre
         started_at,
         steps: 0,
         via: Default::default(),
+        outcome: None,
     });
     let runs = DirectKv::new(&lead.js, None, TRAIL_RUNS_BUCKET).await.unwrap();
     runs.put(trail_run_key(&ant("lead"), &run), serde_json::to_vec(&header).unwrap()).await.unwrap();

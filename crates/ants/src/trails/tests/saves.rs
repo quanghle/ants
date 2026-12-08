@@ -111,9 +111,22 @@ fn local_trails_are_named_by_their_files_skipping_bad_ones_and_the_colonys_shado
 }
 
 #[test]
-fn a_trails_waypoints_are_saved_listed_and_shown() {
+fn a_trails_places_are_saved_listed_and_shown() {
     let dir = ants_test_support::scratch_dir("trail-waypoints");
-    let text = r#"meta = {"name": "fix", "description": "Fix it", "phases": [], "waypoints": ["triage", "patch"]}
+    let text = r#"meta = {
+    "name": "fix",
+    "description": "Fix it",
+    "phases": [],
+    "waypoints": {
+        "triage": {
+            "description": "Sorts the issue",
+            "takes": "the issue's id",
+            "outcomes": {"bug": "a bug to fix", "question": "a question to answer"},
+        },
+        "patch": {"description": "Patches the bug"},
+        "answer": {"description": "Answers the question", "freehand": "Read the issue.\n\tAnswer it on its thread."},
+    },
+}
 async def triage(state):
     return await agent("triage")
 async def patch(state):
@@ -121,20 +134,48 @@ async def patch(state):
 "#;
     let now = Utc::now();
     let trail = saved::read(&write(&dir, "fix.py", text), None, &p("alice"), now).unwrap();
-    assert_eq!(trail.waypoints, ["triage", "patch"]);
+    let waypoints: Vec<_> = trail.places.iter().map(|place| place.at.as_deref().unwrap()).collect();
+    assert_eq!(waypoints, ["triage", "patch", "answer"]);
     let listed = saved::listing(vec![trail], Vec::new());
     let table = saved::table(&listed, now);
     let lines: Vec<&str> = table.lines().collect();
     assert!(lines[0].contains("PHASES") && lines[0].contains("WAYPOINTS"), "{table}");
-    assert!(lines[1].contains("triage, patch"), "{table}");
+    assert!(lines[1].contains("triage, patch, answer"), "{table}");
+    let json = serde_json::to_value(&listed[0]).unwrap();
+    assert_eq!(json["places"][0]["outcomes"]["bug"], "a bug to fix", "{json}");
     let found = saved::Found { trail: listed[0].trail.clone(), shadows: None, ratings: None };
-    let text = saved::render(&found, now);
-    assert!(text.contains("description: Fix it\nwaypoints: triage, patch\n"), "{text}");
+    let shown = saved::render(&found, now);
+    let places = "description: Fix it
+places:
+  triage (start): Sorts the issue
+    takes: the issue's id
+    outcomes:
+      bug: a bug to fix
+      question: a question to answer
+  patch: Patches the bug
+  answer (freehand): Answers the question
+    instructions:
+      Read the issue.
+      \tAnswer it on its thread.
+";
+    assert!(shown.contains(places), "{shown}");
 
-    let stepping = format!("{}await triage(args)\n", found.trail.script);
+    let stepping = format!("{text}await triage(args)\n");
     let error = saved::read(&write(&dir, "stepping.py", &stepping), None, &p("alice"), now).unwrap_err();
     let error = format!("{error:#}");
-    assert!(error.contains("stepping.py: line 6: a trail with waypoints holds only"), "{error}");
+    assert!(error.contains("stepping.py: line 19: a trail with waypoints holds only"), "{error}");
+    let undescribed = text.replacen(r#""description": "Patches the bug""#, r#""takes": "the bug""#, 1);
+    let error = saved::read(&write(&dir, "undescribed.py", &undescribed), None, &p("alice"), now).unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("undescribed.py: meta's waypoint \"patch\" lacks a description"), "{error}");
+
+    let plain = r#"meta = {"name": "vote", "description": "Votes", "phases": [], "outcomes": {"yes": "carried", "no": "lost"}}
+await agent("vote")
+"#;
+    let trail = saved::read(&write(&dir, "vote.py", plain), None, &p("alice"), now).unwrap();
+    let found = saved::Found { trail: trail.into(), shadows: None, ratings: None };
+    let shown = saved::render(&found, now);
+    assert!(shown.contains("description: Votes\noutcomes:\n  no: lost\n  yes: carried\n\n"), "{shown}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -146,7 +187,7 @@ fn a_trail_an_ant_saved_shows_the_ant_and_its_run() {
         name: name.parse().unwrap(),
         description: format!("Ship {name}"),
         phases: Vec::new(),
-        waypoints: Vec::new(),
+        places: Vec::new(),
         script: script(name),
         saved_by,
         saved_from,

@@ -464,7 +464,7 @@ async fn humans_save_the_trails_and_each_ant_keeps_only_the_runs_it_conducts() {
         name: "deploy".parse().unwrap(),
         description: "Ship it".to_owned(),
         phases: vec!["build".to_owned()],
-        waypoints: Vec::new(),
+        places: Vec::new(),
         script: "agent('build')".to_owned(),
         saved_by: Saver::Human { user: human.clone() },
         saved_from: None,

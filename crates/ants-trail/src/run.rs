@@ -33,7 +33,7 @@ pub enum Status {
 /// What one start or resume brought.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Progress {
-    /// Calls for the host to perform now, steps and gotos, then answer with [`Run::answer`].
+    /// Calls for the host to perform now, steps, gotos and forks, then answer with [`Run::answer`].
     pub calls: Vec<Call>,
     /// Steps handed out before that the script no longer waits on, as the gather siblings of a step that raised, or
     /// all of them once the run ended: the host may abandon them; [`Run::answer`] refuses their answers.
@@ -51,6 +51,9 @@ pub enum RunError {
     /// The run enters its trail at no waypoint the trail has.
     #[error("{0}")]
     Entry(String),
+    /// The run enters its trail at this waypoint, a freehand place, which no script runs.
+    #[error("{0}")]
+    Freehand(String),
     /// The run's args are nested deeper than [`crate::MAX_DEPTH`].
     #[error("the arguments are refused: {0}")]
     Args(String),
@@ -191,7 +194,7 @@ impl Run {
     }
 
     /// A run of `script` as [`Run::new`] makes one, whose clock reads `clock` (Unix seconds) and whose `random` is
-    /// seeded with `seed`. Refused when the script's meta lists no waypoint `entry`.
+    /// seeded with `seed`. Refused when the script's meta lists no waypoint `entry`, or when it is a freehand place.
     pub fn with_clock(
         script: &str,
         entry: Option<&str>,
@@ -204,6 +207,9 @@ impl Run {
         check_depth(&args).map_err(RunError::Args)?;
         let meta = trail::check(script)?;
         let entry = meta.entry(entry).map_err(RunError::Entry)?.map(str::to_owned);
+        if let Some(at) = entry.as_deref().filter(|&at| meta.place(Some(at)).is_some_and(|p| p.freehand.is_some())) {
+            return Err(RunError::Freehand(trail::freehand(&meta.name, at)));
+        }
         let state = Session {
             script: script.to_owned(),
             entry,
@@ -537,7 +543,7 @@ impl Run {
         Ok(progress)
     }
 
-    /// Hands out queued steps while concurrency slots are free, and gotos at once.
+    /// Hands out queued steps while concurrency slots are free, and gotos and forks at once.
     fn dispatch(&mut self, progress: &mut Progress) {
         let state = &mut self.state;
         let busy = state.outstanding.iter().filter(|call| call.function.is_step()).count();

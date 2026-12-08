@@ -124,7 +124,7 @@ mod tests {
             name: "deploy".parse().unwrap(),
             description: String::new(),
             phases: Vec::new(),
-            waypoints: Vec::new(),
+            places: Vec::new(),
             script: "1".to_owned(),
             saved_by: Saver::Ant { user: p("dev-a") },
             saved_from: None,

@@ -295,7 +295,7 @@ impl Trails {
             name,
             description: String::new(),
             phases: Vec::new(),
-            waypoints: Vec::new(),
+            places: Vec::new(),
             script,
             saved_by: mine.clone(),
             saved_from,
@@ -307,7 +307,7 @@ impl Trails {
             ants_trail::TrailError::Syntax(traceback) => format!("the script does not compile:\n{traceback}"),
             ants_trail::TrailError::Meta(why) => why,
         })?;
-        (trail.description, trail.phases, trail.waypoints) = (meta.description, meta.phases, meta.waypoints);
+        (trail.description, trail.phases, trail.places) = (meta.description, meta.phases, meta.places);
         trail.check().map_err(|e| e.to_string())?;
         let name = &trail.name;
         if let Some(path) = saved.local(name).await {
@@ -467,7 +467,7 @@ mod tests {
             name: name.clone(),
             description: String::new(),
             phases: Vec::new(),
-            waypoints: Vec::new(),
+            places: Vec::new(),
             script: "agent('build')".to_owned(),
             saved_by: Saver::Ant { user: dev_a },
             saved_from: None,

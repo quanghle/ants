@@ -324,6 +324,31 @@ fn a_goto_is_a_call_past_the_step_limit_and_its_state_is_bounded() {
 }
 
 #[test]
+fn a_fork_suspends_the_script_with_its_outcome_and_state_and_raises_when_refused() {
+    let script = "a = await agent('a')\ntry:\n    await fork('bug', state={'seen': a})\nexcept RuntimeError as e:\n    log(str(e))\nawait fork('question')\n";
+    let limits = Limits { steps: 1, ..Limits::default() };
+    let started = start(script, limits);
+    let call = calls(&started)[0].call;
+    let forked = resume_with(&started, &[(call, CallAnswer::Ok(json!("A")))], limits, 1);
+    let fork = calls(&forked);
+    assert_eq!(fork.len(), 1, "the script waits on its fork alone");
+    let args = json!({"outcome": "bug", "state": {"seen": "A"}});
+    assert_eq!((fork[0].function, &fork[0].args), (TrailFunction::Fork, &args), "a fork is no step");
+    let refused = "place t declares no outcome \"bug\"";
+    let again = resume_with(&forked, &[(fork[0].call, CallAnswer::Error(refused.to_owned()))], limits, 1);
+    let last = calls(&again);
+    assert_eq!((last[0].function, &last[0].args), (TrailFunction::Fork, &json!({"outcome": "question"})));
+
+    let script = "try:\n    await fork('big', state='x' * 70000)\nexcept RuntimeError as e:\n    r = str(e)\nr\n";
+    let oversized = "fork()'s state has 70002 bytes of JSON; a leg takes at most 65536";
+    assert_eq!(result(start(script, Limits::default())), json!(oversized));
+    let Response::Failed { error, .. } = start_as("await fork('done')\n", Limits::default(), true) else {
+        panic!("a watcher forked")
+    };
+    assert!(error.contains("fork() would prompt an ant or start a run, which a watcher may not"), "{error}");
+}
+
+#[test]
 fn a_step_argument_json_cannot_hold_raises_type_error() {
     let error = error(start("await agent({1, 2})\n", Limits::default()));
     assert!(error.ends_with("TypeError: agent() takes JSON values: a set is not a JSON value"), "{error}");
@@ -392,7 +417,7 @@ fn bad_requests_are_refused_and_foreign_snapshots_unrestorable() {
     }
 }
 
-const WAYPOINTS: &str = r#"meta = {"name": "fix", "description": "", "phases": [], "waypoints": ["triage", "patch"]}
+const WAYPOINTS: &str = r#"meta = {"name": "fix", "description": "", "phases": [], "waypoints": {"triage": {"description": "Sorts the bug"}, "patch": {"description": "Patches it"}, "report": {"description": "Reports", "freehand": "Say what was done."}}}
 PREFIX = "patch"
 
 async def triage(state):
@@ -418,7 +443,7 @@ fn a_start_at_a_waypoint_runs_its_top_level_then_awaits_only_it_with_the_state()
 }
 
 #[test]
-fn an_entry_the_meta_does_not_list_is_refused() {
+fn an_entry_the_meta_does_not_list_or_a_freehand_place_is_refused() {
     let plain = format!("{META}await agent('x')\n");
     for (script, entry) in [(WAYPOINTS, "review"), (plain.as_str(), "x")] {
         let response = enter(script, entry, json!(null));
@@ -427,6 +452,9 @@ fn an_entry_the_meta_does_not_list_is_refused() {
             "{response:?}"
         );
     }
+    let response = enter(WAYPOINTS, "report", json!(null));
+    let freehand = "fix@report is a freehand place, which no script runs";
+    assert!(matches!(&response, Response::Refused { error } if error.contains(freehand)), "{response:?}");
 }
 
 #[test]

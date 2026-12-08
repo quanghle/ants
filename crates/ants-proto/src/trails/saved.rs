@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::{MAX_TRAIL_DESCRIPTION, MAX_TRAIL_PHASES, MAX_TRAIL_SCRIPT, MAX_TRAIL_WAYPOINTS};
 use crate::questions::breaks_line;
-use crate::{Error, MAX_TITLE, RunId, TrailName, UserId};
+use crate::{Error, MAX_TITLE, RunId, TrailName, TrailPlace, UserId};
 #[cfg(doc)]
 use crate::{SaveTrailRequest, TRAIL_RUNS_BUCKET, TRAILS_BUCKET};
 
@@ -46,10 +46,10 @@ pub struct SavedTrail {
     /// The phases the script reports, in order, for showing a run's progress.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phases: Vec<String>,
-    /// The top-level async defs a run enters the trail at, the first its start; none for a trail entered only at its
-    /// start.
+    /// The places its meta declares, in order, the first its start: its waypoints, or the start alone of a trail
+    /// without waypoints.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub waypoints: Vec<String>,
+    pub places: Vec<TrailPlace>,
     /// The script's source text.
     pub script: String,
     /// The human or ant who saved it.
@@ -78,7 +78,8 @@ impl SavedTrail {
     /// Check the trail's bounds: a name not reading as a run's id, a script of 1 to [`MAX_TRAIL_SCRIPT`] bytes, a
     /// description of one line of at most [`MAX_TRAIL_DESCRIPTION`] characters, at most [`MAX_TRAIL_PHASES`] phases,
     /// each one line of 1 to [`MAX_TITLE`] characters (no control characters in either), and at most
-    /// [`MAX_TRAIL_WAYPOINTS`] waypoints, each a name of 1 to [`MAX_TITLE`] letters, digits and `_`.
+    /// [`MAX_TRAIL_WAYPOINTS`] places, each a waypoint named by 1 to [`MAX_TITLE`] letters, digits and `_` within the
+    /// bounds of [`crate::PlaceSpec::check`], or the start alone of a trail without waypoints.
     pub fn check(&self) -> Result<(), Error> {
         let invalid = |why: String| Err(Error::InvalidTrail { name: self.name.clone(), why });
         if Uuid::try_parse(self.name.as_str()).is_ok() {
@@ -97,13 +98,22 @@ impl SavedTrail {
         if self.phases.iter().any(|p| bad_phase(p)) {
             return invalid(format!("a phase is one line of 1-{MAX_TITLE} characters"));
         }
-        if self.waypoints.len() > MAX_TRAIL_WAYPOINTS {
+        if self.places.len() > MAX_TRAIL_WAYPOINTS {
             return invalid(format!("a trail has at most {MAX_TRAIL_WAYPOINTS} waypoints"));
+        }
+        if self.places.len() > 1 && self.places.iter().any(|place| place.at.is_none()) {
+            return invalid("a trail's places are its waypoints, or its start alone".to_owned());
         }
         let bad_waypoint =
             |w: &str| w.is_empty() || w.len() > MAX_TITLE || !w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if self.waypoints.iter().any(|w| bad_waypoint(w)) {
-            return invalid(format!("a waypoint is a name of 1-{MAX_TITLE} letters, digits and '_'"));
+        for place in &self.places {
+            if place.at.as_deref().is_some_and(bad_waypoint) {
+                return invalid(format!("a waypoint is a name of 1-{MAX_TITLE} letters, digits and '_'"));
+            }
+            if let Err(why) = place.spec.check() {
+                let at = place.at.as_deref().map_or_else(|| "its start".to_owned(), |at| format!("waypoint {at}"));
+                return invalid(format!("{at}: {why}"));
+            }
         }
         Ok(())
     }
@@ -120,7 +130,7 @@ mod tests {
             name: "release".parse().unwrap(),
             description: String::new(),
             phases: vec!["build".to_owned()],
-            waypoints: Vec::new(),
+            places: Vec::new(),
             script: "agent('dev-a', 'build')".to_owned(),
             saved_by: Saver::Human { user: p("alice") },
             saved_from: None,
@@ -128,10 +138,32 @@ mod tests {
         }
     }
 
+    fn waypoint(at: &str) -> TrailPlace {
+        let spec = crate::PlaceSpec { description: "a place".to_owned(), ..Default::default() };
+        TrailPlace { at: Some(at.to_owned()), spec }
+    }
+
+    fn outcome(name: &str) -> TrailPlace {
+        let mut place = waypoint("w");
+        place.spec.outcomes.insert(name.to_owned(), "what it means".to_owned());
+        place
+    }
+
+    fn freehand(instructions: &str) -> TrailPlace {
+        let mut place = waypoint("w");
+        place.spec.freehand = Some(instructions.to_owned());
+        place
+    }
+
     #[test]
     fn a_saved_trail_is_checked_against_its_key_and_bounds() {
         let trail = saved();
         assert_eq!(trail.check_key("release"), Ok(()));
+        let good =
+            SavedTrail { places: vec![outcome("cannot_reproduce"), freehand("Read it.\n\tThen say.")], ..saved() };
+        assert_eq!(good.check(), Ok(()));
+        let start = TrailPlace { at: None, spec: outcome("ok").spec };
+        assert_eq!(SavedTrail { places: vec![start], ..saved() }.check(), Ok(()));
         assert!(matches!(trail.check_key("other"), Err(Error::ForeignTrail { .. })));
         let bad = [
             SavedTrail { script: " ".to_owned(), ..saved() },
@@ -142,8 +174,14 @@ mod tests {
             SavedTrail { phases: vec!["a\nb".to_owned()], ..saved() },
             SavedTrail { phases: vec!["a\u{1b}]0;title\u{7}".to_owned()], ..saved() },
             SavedTrail { phases: vec!["p".to_owned(); MAX_TRAIL_PHASES + 1], ..saved() },
-            SavedTrail { waypoints: vec!["a b".to_owned()], ..saved() },
-            SavedTrail { waypoints: vec!["w".to_owned(); MAX_TRAIL_WAYPOINTS + 1], ..saved() },
+            SavedTrail { places: vec![waypoint("a b")], ..saved() },
+            SavedTrail { places: vec![waypoint("w"); MAX_TRAIL_WAYPOINTS + 1], ..saved() },
+            SavedTrail { places: vec![waypoint("w"), TrailPlace::default()], ..saved() },
+            SavedTrail { places: vec![outcome("two words")], ..saved() },
+            SavedTrail { places: vec![outcome(&"o".repeat(crate::MAX_OUTCOME_NAME + 1))], ..saved() },
+            SavedTrail { places: vec![freehand(" ")], ..saved() },
+            SavedTrail { places: vec![freehand("a\u{1b}[8m")], ..saved() },
+            SavedTrail { places: vec![freehand(&"x".repeat(crate::MAX_FREEHAND + 1))], ..saved() },
         ];
         for trail in bad {
             assert!(matches!(trail.check(), Err(Error::InvalidTrail { .. })), "{trail:?}");

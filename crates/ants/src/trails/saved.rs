@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use ants_proto::{RatingSummary, RunId, SavedTrail, Saver, TRAILS_BUCKET, TrailName, UserId, Uuid, subject};
+use ants_proto::{
+    RatingSummary, RunId, SavedTrail, Saver, TRAILS_BUCKET, TrailName, TrailPlace, UserId, Uuid, subject,
+};
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
@@ -25,8 +27,9 @@ pub(crate) struct Trail {
     pub(crate) name: TrailName,
     pub(super) description: String,
     pub(super) phases: Vec<String>,
+    /// The places its meta declares, in order, the first its start.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) waypoints: Vec<String>,
+    pub(super) places: Vec<TrailPlace>,
     #[serde(flatten)]
     pub(super) source: Source,
     #[serde(skip)]
@@ -54,7 +57,7 @@ impl From<SavedTrail> for Trail {
             name: saved.name,
             description: saved.description,
             phases: saved.phases,
-            waypoints: saved.waypoints,
+            places: saved.places,
             source: Source::Colony { saved_by: saved.saved_by, saved_from: saved.saved_from, saved_at: saved.saved_at },
             script: saved.script,
         }
@@ -81,7 +84,7 @@ pub(crate) fn read(path: &Path, name: Option<TrailName>, by: &UserId, now: DateT
         name,
         description: meta.description,
         phases: meta.phases,
-        waypoints: meta.waypoints,
+        places: meta.places,
         script,
         saved_by: Saver::Human { user: by.clone() },
         saved_from: None,
@@ -230,7 +233,7 @@ fn read_local(path: &Path) -> Result<Trail> {
         name,
         description: meta.description,
         phases: meta.phases,
-        waypoints: meta.waypoints,
+        places: meta.places,
         source: Source::Local { path: path.to_owned() },
         script,
     })
@@ -290,7 +293,8 @@ pub(crate) fn table(listed: &[Listed], now: DateTime<Utc>) -> String {
             let description =
                 if trail.description.is_empty() { "-".to_owned() } else { one_line(&trail.description, 60) };
             let [counts, latest] = super::ratings::cells(ratings.as_ref());
-            let (phases, waypoints) = (list(&trail.phases), list(&trail.waypoints));
+            let waypoints: Vec<String> = trail.places.iter().filter_map(|place| place.at.clone()).collect();
+            let (phases, waypoints) = (list(&trail.phases), list(&waypoints));
             vec![trail.name.to_string(), source, by, at, from, phases, waypoints, description, counts, latest]
         })
         .collect();
@@ -356,6 +360,48 @@ impl<'a> From<&'a Found> for Shown<'a> {
     }
 }
 
+/// The places of a trail to `out`, as `ants trail show` lists them: each waypoint in order, the first marked as the
+/// start and a freehand one as such, with its description, what it takes, its outcomes and its instructions; of a
+/// trail without waypoints, the outcomes of its start.
+fn places(out: &mut String, places: &[TrailPlace]) {
+    let line = |text: &str| one_line(text, usize::MAX);
+    let outcomes = |out: &mut String, place: &TrailPlace, indent: &str| {
+        if place.spec.outcomes.is_empty() {
+            return;
+        }
+        let _ = writeln!(out, "{indent}outcomes:");
+        for (outcome, meaning) in &place.spec.outcomes {
+            let _ = writeln!(out, "{indent}  {outcome}: {}", line(meaning));
+        }
+    };
+    let Some(first) = places.first() else { return };
+    if first.at.is_none() {
+        outcomes(out, first, "");
+        return;
+    }
+    let _ = writeln!(out, "places:");
+    for (i, place) in places.iter().enumerate() {
+        let at = place.at.as_deref().unwrap_or_default();
+        let marks: Vec<&str> = [(i == 0, "start"), (place.freehand(), "freehand")]
+            .into_iter()
+            .filter_map(|(marked, mark)| marked.then_some(mark))
+            .collect();
+        let marks = if marks.is_empty() { String::new() } else { format!(" ({})", marks.join(", ")) };
+        let _ = writeln!(out, "  {at}{marks}: {}", line(&place.spec.description));
+        if let Some(takes) = &place.spec.takes {
+            let _ = writeln!(out, "    takes: {}", line(takes));
+        }
+        outcomes(out, place, "    ");
+        if let Some(freehand) = &place.spec.freehand {
+            let _ = writeln!(out, "    instructions:");
+            for text in freehand.lines() {
+                let text: String = text.chars().filter(|&c| c == '\t' || !c.is_control()).collect();
+                let _ = writeln!(out, "      {text}");
+            }
+        }
+    }
+}
+
 /// The trail's meta and where it is, its ratings, then its script.
 pub(crate) fn render(found: &Found, now: DateTime<Utc>) -> String {
     let Found { trail, shadows, ratings } = found;
@@ -382,9 +428,7 @@ pub(crate) fn render(found: &Found, now: DateTime<Utc>) -> String {
     if !trail.phases.is_empty() {
         let _ = writeln!(out, "phases: {}", one_line(&trail.phases.join(", "), usize::MAX));
     }
-    if !trail.waypoints.is_empty() {
-        let _ = writeln!(out, "waypoints: {}", trail.waypoints.join(", "));
-    }
+    places(&mut out, &trail.places);
     if let Some(ratings) = ratings.as_ref().filter(|ratings| ratings.counts.total() > 0) {
         out.push_str(&super::ratings::section(ratings, now));
     }

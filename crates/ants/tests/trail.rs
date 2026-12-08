@@ -501,7 +501,16 @@ async fn a_replay_names_the_call_that_diverges_from_the_journal() {
     assert_eq!(error, "the script no longer makes call 99 human({})");
 }
 
-const WAYPOINTS: &str = r#"meta = {"name": "fix", "description": "", "phases": [], "waypoints": ["triage", "patch"]}
+const WAYPOINTS: &str = r#"meta = {
+    "name": "fix",
+    "description": "",
+    "phases": [],
+    "waypoints": {
+        "triage": {"description": "Tells what broke", "outcomes": {"bug": "a bug to patch"}},
+        "patch": {"description": "Plans then patches the bug", "takes": "the bug, as {'bug': ...}"},
+        "report": {"description": "Reports the patch", "freehand": "Tell the issue's thread what was patched."},
+    },
+}
 
 async def triage(state):
     return await agent(f"triage {state}")
@@ -569,11 +578,14 @@ async fn a_goto_takes_no_concurrency_slot_and_the_next_leg_numbers_its_calls_pas
 }
 
 #[test]
-fn a_run_entering_its_trail_at_no_waypoint_of_it_is_refused() {
+fn a_run_entering_its_trail_at_no_waypoint_of_it_or_at_a_freehand_place_is_refused() {
     let refused = Run::new(WAYPOINTS, Some("review"), json!(null), Limits::default());
     assert!(matches!(&refused, Err(RunError::Entry(why)) if why.contains("no waypoint \"review\"")), "{refused:?}");
     let refused = Run::new(&format!("{META}x = 1\n"), Some("x"), json!(null), Limits::default());
     assert!(matches!(&refused, Err(RunError::Entry(why)) if why.contains("no waypoints")), "{refused:?}");
+    let refused = Run::new(WAYPOINTS, Some("report"), json!(null), Limits::default());
+    let freehand = "fix@report is a freehand place, which no script runs";
+    assert!(matches!(&refused, Err(RunError::Freehand(why)) if why.starts_with(freehand)), "{refused:?}");
 }
 
 /// `1` inside `depth` lists.

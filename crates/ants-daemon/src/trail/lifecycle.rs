@@ -7,7 +7,7 @@ use ants_proto::{
     ThreadId, TrailFunction, TrailLeg, TrailLimits, TrailName, TrailRun, TrailSource, TrailStart, Unresumable, UserId,
     WaitingStep, step_phase,
 };
-use ants_trail::Run;
+use ants_trail::{Run, RunError};
 use anyhow::Result;
 use chrono::Utc;
 use serde_json::Value;
@@ -365,7 +365,10 @@ impl Leg {
             return Err(format!("the arguments have {size} bytes of JSON; a run takes at most {MAX_TRAIL_ARGS}"));
         }
         let engine = Run::new(&script, at.as_deref(), args.clone(), engine_limits(limits))
-            .map_err(|e| e.to_string())?
+            .map_err(|e| match e {
+                RunError::Freehand(why) => format!("{why}, and no navigator takes a freehand place yet (ants-f2aqy.5)"),
+                e => e.to_string(),
+            })?
             .numbered_from(first_call);
         let session = serde_json::to_string(engine.state()).map_err(|e| e.to_string())?;
         let at = engine.state().entry().map(str::to_owned);
@@ -382,6 +385,7 @@ impl Leg {
             started_at: Utc::now(),
             steps: 0,
             via: Default::default(),
+            outcome: None,
         };
         Ok((leg, engine, session))
     }

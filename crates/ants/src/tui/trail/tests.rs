@@ -34,6 +34,7 @@ fn first_leg(trail: &TrailName, script: &str) -> TrailLeg {
         started_at: Utc::now(),
         steps: 0,
         via: Default::default(),
+        outcome: None,
     }
 }
 
@@ -245,7 +246,7 @@ async fn save(ctx: &Ctx, name: &TrailName) -> SavedTrail {
         name: name.clone(),
         description: "Reviews".to_owned(),
         phases: Vec::new(),
-        waypoints: Vec::new(),
+        places: Vec::new(),
         script: SCRIPT.to_owned(),
         saved_by: Saver::Human { user: ctx.me.id.clone() },
         saved_from: None,

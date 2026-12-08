@@ -15,7 +15,7 @@ fn trail(name: &str, by: &str) -> SavedTrail {
         name: name.parse().unwrap(),
         description: String::new(),
         phases: Vec::new(),
-        waypoints: Vec::new(),
+        places: Vec::new(),
         script: "agent('build')".to_owned(),
         saved_by: Saver::Ant { user: p(by) },
         saved_from: None,

@@ -216,8 +216,8 @@ pub use trails::{
     tip_words,
 };
 pub use trails::{
-    LegVia, MAX_MOVE_REASON, MAX_OUTCOME_NAME, MAX_PLACE_OUTCOMES, MoveKind, Mover, Place, PlaceSpec, RouteChanges,
-    is_outcome_name,
+    LegVia, MAX_FREEHAND, MAX_MOVE_REASON, MAX_OUTCOME_NAME, MAX_PLACE_OUTCOMES, MoveKind, Mover, Place, PlaceSpec,
+    RouteChanges, TrailPlace, is_outcome_name,
 };
 pub use trails::{SAVE_TRAIL_REPEAT, SAVE_TRAIL_WAIT, SaveTrailOutcome, SaveTrailReply, SaveTrailRequest, TrailChange};
 

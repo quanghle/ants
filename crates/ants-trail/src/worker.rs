@@ -37,7 +37,7 @@ const CALL_COST: usize = 64;
 pub(crate) const MAX_RESULT: usize = Limits::MAX_DUMP_BYTES;
 /// Bytes of a failed script's error; a longer one is cut, ending with `…`.
 pub(crate) const MAX_ERROR: usize = 16 * 1024;
-/// Bytes of JSON a goto's state, the next leg's input, may have.
+/// Bytes of JSON the state of a goto or a fork, the next leg's input, may have.
 const MAX_STATE: usize = 64 * 1024;
 /// The exit status of a worker that could not read its request or write its response, or whose thread panicked.
 const FAILED: i32 = 70;
@@ -175,6 +175,7 @@ fn start(script: &str, args: &serde_json::Value, limits: Limits, fixed: (i64, u6
         MontyObject::function("__ants_human", None),
         MontyObject::function("__ants_trail", None),
         MontyObject::function("__ants_goto", None),
+        MontyObject::function("__ants_fork", None),
         MontyObject::function("__ants_phase", None),
         MontyObject::function("__ants_log", None),
         MontyObject::function("__ants_command", None),
@@ -414,6 +415,7 @@ impl Session {
             "__ants_human" => Some(TrailFunction::Human),
             "__ants_trail" => Some(TrailFunction::Trail),
             "__ants_goto" => Some(TrailFunction::Goto),
+            "__ants_fork" => Some(TrailFunction::Fork),
             "__ants_command" => Some(TrailFunction::Command),
             "__ants_read_file" => Some(TrailFunction::ReadFile),
             "__ants_bd" => Some(TrailFunction::Bd),
@@ -539,11 +541,13 @@ fn labelled(function: TrailFunction, mut args: serde_json::Value) -> serde_json:
     args
 }
 
-/// Why a goto's arguments are refused: a state of more than [`MAX_STATE`] bytes of JSON.
+/// Why the arguments of a goto or a fork are refused: a state of more than [`MAX_STATE`] bytes of JSON.
 fn oversized(function: TrailFunction, args: &serde_json::Value) -> Option<String> {
-    let state = args.get("state").filter(|_| function == TrailFunction::Goto)?;
+    let moves = matches!(function, TrailFunction::Goto | TrailFunction::Fork);
+    let state = args.get("state").filter(|_| moves)?;
     let size = serde_json::to_vec(state).map_or(usize::MAX, |state| state.len());
-    (size > MAX_STATE).then(|| format!("goto()'s state has {size} bytes of JSON; a leg takes at most {MAX_STATE}"))
+    let name = function.name();
+    (size > MAX_STATE).then(|| format!("{name}()'s state has {size} bytes of JSON; a leg takes at most {MAX_STATE}"))
 }
 
 /// Bytes from the run's seed and the call's id (splitmix64): the same call of the same run reads the same bytes.

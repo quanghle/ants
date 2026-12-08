@@ -9,9 +9,21 @@ expression: value
     "build",
     "review"
   ],
-  "waypoints": [
-    "build",
-    "review"
+  "places": [
+    {
+      "at": "build",
+      "description": "Builds the release",
+      "takes": "the version",
+      "outcomes": {
+        "broken": "the build failed",
+        "built": "the artifacts are up"
+      }
+    },
+    {
+      "at": "review",
+      "description": "Reviews the release notes",
+      "freehand": "Read the notes and fix what reads badly."
+    }
   ],
   "script": "agent('dev-a', 'build it')",
   "saved_by": {

@@ -78,7 +78,7 @@ impl Default for Limits {
     }
 }
 
-/// A call the script made that the host performs: a step, or a goto.
+/// A call the script made that the host performs: a step, a goto or a fork.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Call {
     /// The call's id, unique within the run: Monty's, past the ids of the run's earlier legs.

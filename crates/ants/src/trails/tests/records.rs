@@ -125,6 +125,7 @@ fn a_run_shows_the_legs_of_its_route_and_the_gotos_it_made() {
         started_at: now,
         steps: 1,
         via: Default::default(),
+        outcome: None,
     };
     run.route.push(next);
     let goto = |args, answer| JournalEntry { call: 1, function: TrailFunction::Goto, args, answer };

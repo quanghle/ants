@@ -105,7 +105,7 @@ fn listing_and_showing_a_trail_keep_its_phases_on_one_line() {
         name: "deploy".parse().unwrap(),
         description: FORGED.to_owned(),
         phases: vec!["build\nsaved for the colony by alice".to_owned(), "\u{1b}]0;owned\u{7}test".to_owned()],
-        waypoints: Vec::new(),
+        places: Vec::new(),
         script: script("deploy"),
         saved_by: Saver::Human { user: p("alice") },
         saved_from: None,

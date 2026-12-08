@@ -1,9 +1,13 @@
 A trail is a Python script (Monty's subset) that orchestrates ants: its code decides which ant takes each step, how
 many run at once and how results merge. Its first statement is a literal
 `meta = {"name": "...", "description": "...", "phases": ["..."]}`; `await` works at the top level, and the value of
-the last expression (JSON) is the run's result. With `"waypoints": ["a", "b"]` in meta (at most 32), each naming a
-top-level `async def a(args)`, a run enters at a waypoint (the first unless a goto names one), whose return value is
-the result; the top level then holds only meta, imports, definitions and constants.
+the last expression (JSON) is the run's result. A trail's places: meta's `"waypoints"`, a dict literal of at most 32
+places in order, `{"a": {"description": "what it is for", "takes": "its state", "outcomes": {"done": "what it
+means"}}, ...}`, each naming a top-level `async def a(state)`; a run enters at a waypoint (the first unless a goto
+names one), whose return value is the result, and the top level then holds only meta, imports, definitions and
+constants. A place giving `"freehand": "instructions"` names no def: the run's navigator works it in its own turns
+(none takes one yet: entering it fails). A trail without waypoints is one place, its start: its meta may declare
+`"outcomes"` beside its description.
 - `await agent(prompt, ant=None, capability=None, team=None, schema=None, label=None, tips=None)`: one step, a
   message on a fresh thread with no context, to the ant named, to an ant with the capability, to the lead of the team
   named (at most one of ant=, capability= and team=), or else to the conductor itself.
@@ -19,6 +23,9 @@ the result; the top level then holds only meta, imports, definitions and constan
   in saved trail `trail` (this one without it) at waypoint `at` (its start without it), `state` (JSON) its `args`. A
   run enters each (trail, waypoint) once: a goto to one entered before, or to one missing, raises RuntimeError, to
   catch and take another exit. Loops belong inside one waypoint.
+- `await fork(outcome, state=None)`: ends this leg at a fork, with an `outcome` its place declares, for the run's
+  navigator to choose where to go next with `state`; an outcome the place does not declare raises RuntimeError naming
+  those it does. No navigator takes a fork yet: a fork taken fails the run, its leg recording the outcome.
 - `phase(title)`, `log(text)`, `print()`: notes on the run's thread; they never wait. `args`: the leg's JSON input.
 - A watcher's trail (sense_remind's `watch` trigger) prompts no ant and writes no note: it reads with
   `await command(cmd)` (`{"status", "stdout"}`, under the ant's allow rules), `await read_file(path)` (workdir text or

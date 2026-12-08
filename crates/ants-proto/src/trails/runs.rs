@@ -233,6 +233,10 @@ pub struct TrailLeg {
     /// The move that entered the leg.
     #[serde(default)]
     pub via: LegVia,
+    /// The outcome the leg's place ended with, one it declares: a fork()'s; none while the leg goes on, and for one
+    /// that ended otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
 }
 
 impl TrailLeg {

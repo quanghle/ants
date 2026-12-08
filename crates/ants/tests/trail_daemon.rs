@@ -44,6 +44,8 @@ mod asked_first;
 mod children;
 #[path = "trail_daemon/ends.rs"]
 mod ends;
+#[path = "trail_daemon/forks.rs"]
+mod forks;
 #[path = "trail_daemon/goto.rs"]
 mod goto;
 #[path = "trail_daemon/guide.rs"]
@@ -149,7 +151,7 @@ async fn save_for_colony(server: &NatsServer, name: &str, script: &str) {
         name: name.parse().unwrap(),
         description: "a test".to_owned(),
         phases: Vec::new(),
-        waypoints: Vec::new(),
+        places: Vec::new(),
         script: script.to_owned(),
         saved_by: ants_proto::Saver::Human { user: ants_test_support::human() },
         saved_from: None,

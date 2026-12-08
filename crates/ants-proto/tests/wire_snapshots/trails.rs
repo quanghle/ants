@@ -25,6 +25,7 @@ fn trail_child_runs() {
             started_at: at(4),
             steps: 1,
             via: LegVia::default(),
+            outcome: None,
         }],
         owner: Some(user("alice")),
         thread: other_thread(),
@@ -78,6 +79,7 @@ fn routed_run() -> TrailRun {
                 started_at: at(0),
                 steps: 2,
                 via: LegVia::default(),
+                outcome: Some("fixed".to_owned()),
             },
             TrailLeg {
                 phases: Vec::new(),
@@ -95,6 +97,7 @@ fn routed_run() -> TrailRun {
                     reason: Some("the bug is fixed".to_owned()),
                     outcome: Some("fixed".to_owned()),
                 },
+                outcome: None,
             },
         ],
         owner: Some(user("alice")),
@@ -125,7 +128,27 @@ fn trails() {
         name: "release".parse().unwrap(),
         description: "Cut a release".to_owned(),
         phases: vec!["build".to_owned(), "review".to_owned()],
-        waypoints: vec!["build".to_owned(), "review".to_owned()],
+        places: vec![
+            TrailPlace {
+                at: Some("build".to_owned()),
+                spec: PlaceSpec {
+                    description: "Builds the release".to_owned(),
+                    takes: Some("the version".to_owned()),
+                    outcomes: [("built", "the artifacts are up"), ("broken", "the build failed")]
+                        .map(|(name, meaning)| (name.to_owned(), meaning.to_owned()))
+                        .into(),
+                    freehand: None,
+                },
+            },
+            TrailPlace {
+                at: Some("review".to_owned()),
+                spec: PlaceSpec {
+                    description: "Reviews the release notes".to_owned(),
+                    freehand: Some("Read the notes and fix what reads badly.".to_owned()),
+                    ..PlaceSpec::default()
+                },
+            },
+        ],
         script: "agent('dev-a', 'build it')".to_owned(),
         saved_by: Saver::Human { user: user("alice") },
         saved_from: None,

@@ -1,6 +1,6 @@
 //! A trail's script: its literal meta, read without running it, and the prelude every script runs after.
 
-use ants_proto::RouteChanges;
+use ants_proto::{PlaceSpec, RouteChanges, TrailPlace};
 use monty::MontyRun;
 use monty_types::{CompileOptions, MontyException, StackFrame};
 use ruff_python_ast::visitor::{Visitor, walk_comprehension, walk_expr, walk_stmt};
@@ -15,7 +15,7 @@ const MAX_WAYPOINTS: usize = 32;
 const PRELUDE_NAME: &str = "<prelude>";
 
 /// The trail API, defined before the script runs. The `__ants_*` externals are answered by the worker: agent, human,
-/// trail and goto suspend the run on a future, phase and log return at once; a watcher's command, read_file, bd and
+/// trail, goto and fork suspend the run on a future, phase and log return at once; a watcher's command, read_file, bd and
 /// thread suspend it too, and only a watcher's script may call them ([`ants_proto::TrailFunction::watches`]).
 const PRELUDE: &str = r#"import asyncio
 
@@ -33,6 +33,10 @@ async def trail(name, args=None):
 async def goto(trail=None, at=None, state=None):
     request = {"trail": trail, "at": at, "state": state}
     return await __ants_goto({k: v for k, v in request.items() if v is not None})
+
+async def fork(outcome, state=None):
+    request = {"outcome": outcome, "state": state}
+    return await __ants_fork({k: v for k, v in request.items() if v is not None})
 
 async def command(command):
     return await __ants_command({"command": command})
@@ -67,12 +71,13 @@ def pipeline(items, *stages):
 "#;
 
 /// The script's inputs, in this order.
-pub(crate) const INPUTS: [&str; 11] = [
+pub(crate) const INPUTS: [&str; 12] = [
     "args",
     "__ants_agent",
     "__ants_human",
     "__ants_trail",
     "__ants_goto",
+    "__ants_fork",
     "__ants_phase",
     "__ants_log",
     "__ants_command",
@@ -81,7 +86,7 @@ pub(crate) const INPUTS: [&str; 11] = [
     "__ants_thread",
 ];
 
-/// A trail's description, the literal `meta = {"name": …, "description": …, "phases": […], "waypoints": […]}` it
+/// A trail's description, the literal `meta = {"name": …, "description": …, "phases": […], "waypoints": {…}}` it
 /// starts with, `"waypoints"` optional.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Meta {
@@ -89,10 +94,11 @@ pub struct Meta {
     pub name: String,
     pub description: String,
     pub phases: Vec<String>,
-    /// The top-level async defs a run enters the trail at, each awaited with the leg's input, the first its start.
-    /// None for a trail entered only at its start, the script's top level.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub waypoints: Vec<String>,
+    /// The places a run enters the trail at, in the order meta declares them, the first its start: its waypoints,
+    /// each a top-level async def awaited with the leg's input or a freehand place; for a trail without waypoints,
+    /// entered only at its start, the script's top level, its start alone, described by the meta's description with
+    /// the outcomes of meta's `"outcomes"`.
+    pub places: Vec<TrailPlace>,
     /// How the trail takes route changes the ants answering its steps ask for: meta's `"route_changes"`, `"auto"`
     /// when not given.
     #[serde(default)]
@@ -100,20 +106,52 @@ pub struct Meta {
 }
 
 impl Meta {
+    /// The trail's waypoints, in order; none for a trail entered only at its start.
+    pub fn waypoints(&self) -> impl Iterator<Item = &str> {
+        self.places.iter().filter_map(|place| place.at.as_deref())
+    }
+
     /// The waypoint a run entering the trail at `at` enters: `at`, one of its waypoints, else its start, its first
     /// waypoint. None for a trail without waypoints, entered at its start.
     pub fn entry<'a>(&'a self, at: Option<&'a str>) -> Result<Option<&'a str>, String> {
         let name = &self.name;
         match at {
-            None => Ok(self.waypoints.first().map(String::as_str)),
-            Some(at) if self.waypoints.iter().any(|w| w == at) => Ok(Some(at)),
-            Some(at) if self.waypoints.is_empty() => {
+            None => Ok(self.waypoints().next()),
+            Some(at) if self.waypoints().any(|w| w == at) => Ok(Some(at)),
+            Some(at) if self.waypoints().next().is_none() => {
                 Err(format!("trail {name} has no waypoints, so no waypoint {at:?}: it is entered only at its start"))
             }
-            Some(at) => {
-                Err(format!("trail {name} has no waypoint {at:?}; its waypoints are {}", self.waypoints.join(", ")))
-            }
+            Some(at) => Err(format!(
+                "trail {name} has no waypoint {at:?}; its waypoints are {}",
+                self.waypoints().collect::<Vec<_>>().join(", ")
+            )),
         }
+    }
+
+    /// The place a run entering the trail at `at` is at: the waypoint `at`, else the trail's start. None for a
+    /// waypoint the trail lacks.
+    pub fn place(&self, at: Option<&str>) -> Option<&PlaceSpec> {
+        let place = match at {
+            None => self.places.first(),
+            Some(at) => self.places.iter().find(|place| place.at.as_deref() == Some(at)),
+        };
+        place.map(|place| &place.spec)
+    }
+
+    /// Whether the place a run entered at `at` ([`Meta::place`]) declares `outcome`; why not, said of the place for the
+    /// caller to name it (`place fix@triage {why}`), with the outcomes it declares: `declares no outcome "chore"; its
+    /// outcomes are bug, question`.
+    pub fn check_outcome(&self, at: Option<&str>, outcome: &str) -> Result<(), String> {
+        let Some(place) = self.place(at) else {
+            return Err(format!("is no place of trail {}", self.name));
+        };
+        if place.outcomes.contains_key(outcome) {
+            return Ok(());
+        }
+        if place.outcomes.is_empty() {
+            return Err(format!("declares no outcomes, so none named {outcome:?}"));
+        }
+        Err(format!("declares no outcome {outcome:?}; its outcomes are {}", place.outcome_names()))
     }
 }
 
@@ -134,9 +172,13 @@ pub fn check(script: &str) -> Result<Meta, TrailError> {
 }
 
 /// The program entering `script` at `waypoint`: its top level, then the waypoint awaited with `args`, whose result
-/// is the program's. Refused unless the script's meta lists `waypoint`.
+/// is the program's. Refused unless the script's meta lists `waypoint`, a place no freehand one.
 pub(crate) fn enter(script: &str, waypoint: &str) -> Result<String, String> {
-    meta(script)?.entry(Some(waypoint))?;
+    let meta = meta(script)?;
+    meta.entry(Some(waypoint))?;
+    if meta.place(Some(waypoint)).is_some_and(|place| place.freehand.is_some()) {
+        return Err(freehand(&meta.name, waypoint));
+    }
     // On a line past the script's, so its lines keep their numbers in tracebacks.
     Ok(format!("{script}\nawait {waypoint}(args)\n"))
 }
@@ -170,6 +212,11 @@ pub(crate) fn render(exception: MontyException) -> String {
     MontyException::with_traceback(kind, message, frames).to_string().trim_end().to_owned()
 }
 
+/// Why a run cannot enter `trail` at `waypoint`, a freehand place.
+pub(crate) fn freehand(trail: &str, waypoint: &str) -> String {
+    format!("{trail}@{waypoint} is a freehand place, which no script runs: its navigator works it in its own turns")
+}
+
 fn meta(script: &str) -> Result<Meta, String> {
     const SHAPE: &str = r#"a trail starts with `meta = {"name": "...", "description": "...", "phases": ["..."]}`"#;
     let parsed = ruff_python_parser::parse_module(script).map_err(|e| e.to_string())?;
@@ -187,7 +234,7 @@ fn meta(script: &str) -> Result<Meta, String> {
         return Err(SHAPE.to_owned());
     }
     let (mut name, mut description, mut phases, mut waypoints) = (None, None, None, Vec::new());
-    let mut route_changes = RouteChanges::default();
+    let (mut outcomes, mut route_changes) = (None, RouteChanges::default());
     for item in &dict.items {
         let Some(Expr::StringLiteral(key)) = &item.key else {
             return Err(format!("{SHAPE}: its keys are literal strings"));
@@ -196,7 +243,8 @@ fn meta(script: &str) -> Result<Meta, String> {
             "name" => name = Some(string(&item.value, "name")?),
             "description" => description = Some(string(&item.value, "description")?),
             "phases" => phases = Some(strings(&item.value, "phases")?),
-            "waypoints" => waypoints = strings(&item.value, "waypoints")?,
+            "waypoints" => waypoints = places::waypoints(&item.value)?,
+            "outcomes" => outcomes = Some(places::outcomes(&item.value, "meta's outcomes")?),
             "route_changes" => {
                 let given = string(&item.value, "route_changes")?;
                 route_changes = RouteChanges::parse(&given).ok_or_else(|| {
@@ -212,38 +260,45 @@ fn meta(script: &str) -> Result<Meta, String> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err(format!("meta's name {name:?} is not made of letters, digits, '-' and '_'"));
     }
-    if !waypoints.is_empty() {
+    let places = if waypoints.is_empty() {
+        let start = PlaceSpec { outcomes: outcomes.unwrap_or_default(), ..PlaceSpec::default() };
+        start.check().map_err(|why| format!("meta's outcomes: {why}"))?;
+        vec![TrailPlace { at: None, spec: PlaceSpec { description: description.clone(), ..start } }]
+    } else {
+        if outcomes.is_some() {
+            return Err("a trail with waypoints declares the outcomes of each in its own \"outcomes\", none in meta's"
+                .to_owned());
+        }
         self::waypoints(script, body, &waypoints)?;
-    }
-    Ok(Meta { name, description, phases, waypoints, route_changes })
+        waypoints
+    };
+    Ok(Meta { name, description, phases, places, route_changes })
 }
 
-/// Checks a trail's waypoints: each the name of a top-level `async def` taking one argument, the state, at the top
-/// level of a script holding nothing a run entering it at a waypoint should not run again: its meta, imports,
-/// definitions and constants.
-fn waypoints(script: &str, body: &[Stmt], waypoints: &[String]) -> Result<(), String> {
-    if waypoints.len() > MAX_WAYPOINTS {
-        return Err(format!("meta lists {} waypoints; a trail has at most {MAX_WAYPOINTS}", waypoints.len()));
-    }
-    for (at, waypoint) in waypoints.iter().enumerate() {
-        let mut chars = waypoint.chars();
-        let named = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && !waypoint.starts_with("__");
-        if !named {
-            return Err(format!(
-                "meta's waypoint {waypoint:?} is no Python name of letters, digits and '_' not starting with a digit or \"__\""
-            ));
-        }
-        if waypoints[..at].contains(waypoint) {
-            return Err(format!("meta lists waypoint {waypoint:?} twice"));
-        }
+/// Checks a trail's waypoints against its script: each scripted place the name of a top-level `async def` taking one
+/// argument, the state, each freehand place the name of no top-level def, at the top level of a script holding nothing
+/// a run entering it at a waypoint should not run again: its meta, imports, definitions and constants.
+fn waypoints(script: &str, body: &[Stmt], waypoints: &[TrailPlace]) -> Result<(), String> {
+    for place in waypoints {
+        let waypoint = place.at.as_deref().unwrap_or_default();
         let defined = body.iter().rev().find_map(|stmt| match stmt {
             Stmt::FunctionDef(def) if def.name.as_str() == waypoint => Some(def),
             _ => None,
         });
         match defined {
-            None => return Err(format!("meta's waypoint {waypoint:?} names no top-level async def")),
+            None if place.freehand() => {}
+            Some(_) if place.freehand() => {
+                return Err(format!(
+                    "meta's waypoint {waypoint:?} is a freehand place, which names no def: its navigator works it in \
+                     its own turns; drop def {waypoint}() or the place's \"freehand\""
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "meta's waypoint {waypoint:?} names no top-level async def; a place no script runs gives \
+                     \"freehand\" instructions instead"
+                ));
+            }
             Some(def) if !def.is_async => {
                 return Err(format!("meta's waypoint {waypoint:?} names a def, not an async def"));
             }
@@ -346,164 +401,7 @@ fn strings(expr: &Expr, key: &str) -> Result<Vec<String>, String> {
     elts.iter().map(|e| string(e, key)).collect()
 }
 
+mod places;
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const META: &str = r#"meta = {"name": "review", "description": "Reviews files", "phases": ["scan", "check"]}
-"#;
-
-    #[test]
-    fn the_literal_meta_is_read_without_running_the_script() {
-        let script = format!("{META}raise ValueError('never run')\n");
-        let meta = check(&script).unwrap();
-        assert_eq!(meta.name, "review");
-        assert_eq!(meta.description, "Reviews files");
-        assert_eq!(meta.phases, ["scan", "check"]);
-    }
-
-    #[test]
-    fn route_changes_default_to_auto_and_take_only_auto_ask_or_off() {
-        let meta = |extra: &str| {
-            check(&format!("meta = {{\"name\": \"a\", \"description\": \"b\", \"phases\": []{extra}}}\n"))
-        };
-        assert_eq!(meta("").unwrap().route_changes, RouteChanges::Auto);
-        assert_eq!(meta(", \"route_changes\": \"ask\"").unwrap().route_changes, RouteChanges::Ask);
-        let e = meta(", \"route_changes\": \"often\"").unwrap_err().to_string();
-        assert!(e.contains("route_changes \"often\""), "{e}");
-    }
-
-    #[test]
-    fn a_script_without_a_literal_meta_first_is_refused() {
-        for script in [
-            "x = 1\n",
-            "import asyncio\nmeta = {\"name\": \"a\", \"description\": \"b\", \"phases\": []}\n",
-            "meta = dict(name=\"a\", description=\"b\", phases=[])\n",
-            "meta = {\"name\": NAME, \"description\": \"b\", \"phases\": []}\n",
-            "meta = {\"name\": \"a\", \"description\": \"b\"}\n",
-            "meta = {\"name\": \"a\", \"description\": \"b\", \"phases\": [1]}\n",
-            "meta = {\"name\": \"a b\", \"description\": \"b\", \"phases\": []}\n",
-            "meta = {\"name\": \"a\", \"description\": \"b\", \"phases\": [], \"extra\": 1}\n",
-            "",
-        ] {
-            assert!(matches!(check(script), Err(TrailError::Meta(_))), "{script:?}: {:?}", check(script));
-        }
-    }
-
-    #[test]
-    fn a_syntax_error_names_the_script_line() {
-        let script = format!("{META}\nx = (\n");
-        let Err(TrailError::Syntax(error)) = check(&script) else { panic!("{:?}", check(&script)) };
-        assert!(error.contains(r#"File "trail.py", line 4"#), "{error}");
-        assert!(error.ends_with("SyntaxError: unexpected EOF while parsing"), "{error}");
-    }
-
-    const WAYPOINTS: &str = r#"meta = {"name": "fix", "description": "Fixes", "phases": [], "waypoints": ["triage", "patch"]}
-"""Triage, then patch."""
-import json
-from asyncio import gather
-LABELS = ["bug", "chore"]
-LIMIT: int = 3
-class Plan:
-    steps = [1, 2]
-def label(text):
-    return text
-async def triage(state):
-    return await agent("triage")
-async def patch(state, retries=1, *, draft=False):
-    pass
-pass
-"#;
-
-    fn refused(script: &str) -> String {
-        match check(script) {
-            Err(TrailError::Meta(why)) => why,
-            other => panic!("{script}: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn waypoints_are_read_with_the_meta_and_the_first_is_the_start() {
-        let meta = check(WAYPOINTS).unwrap();
-        assert_eq!(meta.waypoints, ["triage", "patch"]);
-        assert_eq!(meta.entry(None), Ok(Some("triage")));
-        assert_eq!(meta.entry(Some("patch")), Ok(Some("patch")));
-        assert_eq!(
-            meta.entry(Some("review")),
-            Err("trail fix has no waypoint \"review\"; its waypoints are triage, patch".to_owned())
-        );
-        let plain = check(&format!("{META}x = 1\n")).unwrap();
-        assert!(plain.waypoints.is_empty());
-        assert_eq!(plain.entry(None), Ok(None));
-        assert!(plain.entry(Some("x")).unwrap_err().contains("is entered only at its start"));
-    }
-
-    #[test]
-    fn a_waypoint_without_its_async_def_or_listed_twice_or_misnamed_is_refused() {
-        let with = |waypoints: &str, defs: &str| {
-            format!(
-                "meta = {{\"name\": \"a\", \"description\": \"\", \"phases\": [], \"waypoints\": {waypoints}}}\n{defs}"
-            )
-        };
-        let cases = [
-            (with(r#"["go"]"#, "async def other(state):\n    pass\n"), "names no top-level async def"),
-            (with(r#"["go"]"#, "def go(state):\n    pass\n"), "names a def, not an async def"),
-            (with(r#"["go"]"#, "class C:\n    async def go(state):\n        pass\n"), "names no top-level async def"),
-            (with(r#"["go"]"#, "async def go():\n    pass\n"), "takes one argument"),
-            (with(r#"["go"]"#, "async def go(a, b):\n    pass\n"), "takes one argument"),
-            (with(r#"["go"]"#, "async def go(state, *, how):\n    pass\n"), "takes one argument"),
-            (with(r#"["go", "go"]"#, "async def go(state):\n    pass\n"), "lists waypoint \"go\" twice"),
-            (with(r#""go""#, "async def go(state):\n    pass\n"), "waypoints is a literal list of strings"),
-            (with(&format!("{:?}", vec!["w"; MAX_WAYPOINTS + 1]), ""), "a trail has at most 32"),
-        ];
-        for (script, why) in cases {
-            let error = refused(&script);
-            assert!(error.contains(why), "{script}: {error}");
-        }
-        for name in ["", "a b", "1go", "__go", "go-on", "café"] {
-            let error = refused(&with(&format!("[{name:?}]"), ""));
-            assert!(error.contains("is no Python name"), "{name:?}: {error}");
-        }
-    }
-
-    #[test]
-    fn a_trail_with_waypoints_holds_no_steps_at_its_top_level() {
-        for (statement, line) in [
-            ("await agent('a')", 4),
-            ("x = await agent('a')", 4),
-            ("if args:\n    LIMIT = 1", 4),
-            ("for i in range(2):\n    pass", 4),
-            ("log('hi')", 4),
-            ("async def go(state, x=await agent('a')):\n    pass", 4),
-            ("async def go(state, *, x=await agent('a')):\n    pass", 4),
-            ("@deco(await agent('a'))\nasync def go(state):\n    pass", 4),
-            ("@deco(await agent('a'))\nclass C:\n    pass", 4),
-        ] {
-            let script = WAYPOINTS.replacen("import json\n", &format!("import json\n{statement}\n"), 1);
-            let error = refused(&script);
-            assert!(
-                error.starts_with(&format!("line {line}: a trail with waypoints holds only")),
-                "{statement}: {error}"
-            );
-        }
-        for statement in [
-            "def go(x: await agent('a')):\n    pass",
-            "def go(x) -> await agent('a'):\n    pass",
-            "class C(await agent('a')):\n    pass",
-            "class C(metaclass=await agent('a')):\n    pass",
-            "class C:\n    x = await agent('a')",
-            "class C:\n    def go(self, x=await agent('a')):\n        pass",
-            "class C:\n    if True:\n        def go(self, x=await agent('a')):\n            pass",
-        ] {
-            let script = WAYPOINTS.replacen("import json\n", &format!("import json\n{statement}\n"), 1);
-            assert!(check(&script).is_err(), "{statement}");
-        }
-        for statement in [
-            "@deco(LIMIT)\nasync def helper(state, x=LIMIT, *, y: int = 2) -> dict:\n    return await agent('a')",
-            "@deco\nclass C:\n    async def go(self, x=[1]):\n        await agent('a')",
-        ] {
-            let script = WAYPOINTS.replacen("import json\n", &format!("import json\n{statement}\n"), 1);
-            assert!(check(&script).is_ok(), "{statement}: {:?}", check(&script));
-        }
-    }
-}
+mod tests;

@@ -63,7 +63,7 @@ fn trail(script: &str, saved_by: Saver) -> SavedTrail {
         name: "deploy".parse().unwrap(),
         description: String::new(),
         phases: Vec::new(),
-        waypoints: Vec::new(),
+        places: Vec::new(),
         script: script.to_owned(),
         saved_by,
         saved_from: None,

@@ -265,7 +265,7 @@ mod tests {
             name: name.parse().unwrap(),
             description: description.to_owned(),
             phases: Vec::new(),
-            waypoints: Vec::new(),
+            places: Vec::new(),
             script: "agent('build')".to_owned(),
             saved_by: Saver::Human { user: ants_test_support::human() },
             saved_from: None,
