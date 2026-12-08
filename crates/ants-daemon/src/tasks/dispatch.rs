@@ -165,7 +165,7 @@ pub fn pulls(capabilities: &[String], due: &TaskDue) -> bool {
     capabilities.iter().any(|c| c.trim().eq_ignore_ascii_case(area))
 }
 
-/// Whether an attempt the ant starts on `task` uses a trail before `task_done` done, carried by its start
+/// Whether an attempt the ant starts on `task` needs a trail before development, carried by its start
 /// (`attempt_started`) and kept on the attempt: a task of kind task, bug, epic or review does, unless its `no_trail`
 /// flag, then the colony's setting `colony`, then the ant's own `trails` key `ant` exempts it
 /// ([`crate::colony::settings::exemption`]); a decision, a ruling, never does.

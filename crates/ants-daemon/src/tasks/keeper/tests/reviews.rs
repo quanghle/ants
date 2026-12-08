@@ -63,17 +63,11 @@ async fn a_task_waiting_on_review_gets_the_reviews_its_board_names() {
     assert_eq!(due_of(&stores, "dev-b", &task).await, Some(DueReason::Parked));
 
     // dev-a asks for changes; dev-b, woken, waits again on a new head: the review opens again, none is added.
-    let no_verdict = TaskChange::Closed {
-        resolution: Resolution::Done,
-        reason: "rename it".to_owned(),
-        verdict: None,
-        no_trail: None,
-    };
+    let no_verdict = TaskChange::Closed { resolution: Resolution::Done, reason: "rename it".to_owned(), verdict: None };
     let refused = asker.ask(&change(&ant("dev-a"), &reviews[1].id, no_verdict)).await.unwrap();
     assert!(matches!(refused, Some(TaskOutcome::Refused { refusal: TaskRefusal::Invalid { .. } })), "{refused:?}");
     let verdict = Some(ants_proto::ReviewVerdict::Changes);
-    let close =
-        TaskChange::Closed { resolution: Resolution::Done, reason: "rename it".to_owned(), verdict, no_trail: None };
+    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "rename it".to_owned(), verdict };
     applied(asker.ask(&change(&ant("dev-a"), &reviews[1].id, close)).await.unwrap());
     let mut fired =
         change(&ant("dev-b"), &task, TaskChange::WaitFired { outcome: ants_proto::WaitOutcome::Fired, output: None });

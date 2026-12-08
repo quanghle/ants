@@ -20,7 +20,7 @@ use serde::Serialize;
 use self::ants::{
     check_ants, check_bypassed, check_caps, check_conditions_and_watchers, check_host, check_machine_name,
     check_mcp_sockets, check_open_files, check_reactions, check_sense_kept, check_sense_logs, check_shared_workdirs,
-    check_trail_saves, check_turn_budgets,
+    check_trail_gates, check_trail_saves, check_turn_budgets,
 };
 use self::channels::check_channels;
 use self::credentials::{check_backup, check_cli_creds};
@@ -245,6 +245,7 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
     if let Some(loaded) = &loaded {
         checks.extend(check_bypassed(loaded, webhooks));
         checks.extend(check_caps(loaded));
+        checks.extend(check_trail_gates(loaded));
         let summaries = config::CliDefaults::load(&setup.config).map_or_default(|cli| cli.summaries);
         checks.extend(check_summary_tokens(loaded, &summaries));
         checks.extend(check_schedules(&loaded.schedules, read_colony, chrono::Utc::now()));

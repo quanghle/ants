@@ -45,6 +45,7 @@ use crate::harness::mcp_sign_in::Report;
 use crate::sync::MutexExt as _;
 
 mod args;
+mod gate;
 mod mcp_sign_in;
 mod permissions;
 mod turn;
@@ -172,6 +173,10 @@ macro_rules! settings {
             });
         if let Some(model) = model {
             config = config.with_model(model);
+        }
+        if let Some(attempt) = shared.cli.trail_gate() {
+            let gate = gate::Gate::new(attempt.clone(), ants.keys().cloned().collect());
+            config = config.with_hooks(|hooks| hooks.with_enable_repository_hooks(false).with_handlers(Arc::new(gate)));
         }
         if let Some(skills) = open.skills {
             config = config.with_skills(|own| own.with_directories([skills.dir]));

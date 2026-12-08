@@ -325,7 +325,7 @@ impl Colony {
             let _ = write!(
                 config,
                 "\n[[ant]]\nname = \"{ant}\"\nworkdir = {workdir:?}\nhome = {home:?}\ncreds = {:?}\n\
-                 capabilities = [\"work\"]\nworktrees = false\nmax_harnesses = 4\n",
+                 capabilities = [\"work\"]\ntrails = \"optional\"\nworktrees = false\nmax_harnesses = 4\n",
                 self.creds(ant)
             );
         }
@@ -474,7 +474,7 @@ impl Human {
                 }
                 let reason = "closed by a human".to_owned();
                 let verdict = (task.kind == ants_proto::TaskKind::Review).then_some(ants_proto::ReviewVerdict::Approve);
-                (TaskChange::Closed { resolution: Resolution::Done, reason, verdict, no_trail: None }, "close")
+                (TaskChange::Closed { resolution: Resolution::Done, reason, verdict }, "close")
             }
             TaskState::Done | TaskState::Failed if roll < 30 => {
                 if churn.locked().reopens.get(id).copied().unwrap_or(0) >= 1 {

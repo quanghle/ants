@@ -84,8 +84,8 @@ fn description() -> String {
          find_trails finds the saved trails for the task; once a run ends, rate_trail rates it, as its end invites. \
          Once an inline script works and its steps will recur, save_trail saves it for every ant to run by name. Write \
          a trail for work \
-         whose steps are known in code: fan-outs, pipelines, verification rounds, routes through saved trails. During \
-         a task attempt, a run started from its thread is what lets task_done done through.\n\n{}",
+         whose steps are known in code: fan-outs, pipelines, verification rounds, routes through saved trails. On \
+         a trail-required task attempt, a run started and linked from its thread opens the development gate.\n\n{}",
         crate::trail::GUIDE
     )
 }
@@ -108,24 +108,16 @@ impl Hub {
         };
         let wait = if args.wait { Some(ask_wait(args.timeout.as_deref())?) } else { None };
         let limits = args.limits.unwrap_or_default().limits().map_err(|e| format!("limits: {e}"))?;
-        let current = self.sessions.locked().current(thread).cloned();
-        let current = current.ok_or("no message is being handled on this thread; runs start only while one is")?;
-        let spends_from = spending(&current, &trail)?;
-        let (origin, attempt) = self.run_origin(thread, &current).await?;
-        if let (TrailSource::Script(_), Some(attempt)) = (&trail, &attempt) {
-            return Err(format!(
-                "{}: a run started from this thread runs only saved trails, as one from a webhook's thread does. \
-                 find_trails finds the saved trails for the task and run_trail(name: …) runs one; when none serves, \
-                 task_done gives no_trail with the reason",
-                attempt.why
-            ));
-        }
-        let untrusted = match &attempt {
-            Some(attempt) => {
-                format!(" It runs untrusted, its steps narrowed as a webhook's thread is: {}.", attempt.why)
-            }
-            None => String::new(),
+        let (current, task_attempt) = {
+            let sessions = self.sessions.locked();
+            let turn = sessions
+                .turns
+                .get(thread)
+                .ok_or("no message is being handled on this thread; runs start only while one is")?;
+            (turn.current.clone(), turn.attempt.clone())
         };
+        let spends_from = spending(&current, &trail)?;
+        let (origin, untrusted) = self.checked_run_origin(thread, &current, &trail).await?;
         let described = match &trail {
             TrailSource::Script(script) => crate::trail::script_description(script),
             TrailSource::Saved(_) => None,
@@ -159,7 +151,7 @@ impl Hub {
         let Some(wait) = wait else {
             let run = trails.start(start).await?;
             tracing::info!(%thread, %run, "trail run started from a tool call");
-            let linked = self.link_trail_run(thread, &run).await;
+            let linked = self.link_trail_run(thread, task_attempt.as_deref(), &run).await;
             let spends = spends(&run).await;
             let started = format!(
                 "Started run {run} on thread {thread}; its end goes to the thread's owner there, and invites this \
@@ -170,7 +162,7 @@ impl Hub {
         let mut waiting = trails.start_waited(start).await?;
         let run = waiting.run().clone();
         tracing::info!(%thread, %run, "trail run started from a tool call");
-        let linked = self.link_trail_run(thread, &run).await;
+        let linked = self.link_trail_run(thread, task_attempt.as_deref(), &run).await;
         let spends = spends(&run).await;
         let started = format!(
             "Started run {run} on thread {thread}; its end goes to the thread's owner there.{untrusted}{linked}{spends}"
@@ -188,12 +180,33 @@ impl Hub {
         let Some(header) = ended else { return Ok(unended("Its end cannot be waited on.".to_owned())) };
         Ok(match &header.state {
             RunState::Done { result } => {
-                format!("Run {run} is done. Result:\n{result}\n{}{suggested}", rating_hint(&header))
+                format!("Run {run} is done.{linked} Result:\n{result}\n{}{suggested}", rating_hint(&header))
             }
-            RunState::Failed { error, .. } => format!("Run {run} failed: {error}\n{}{suggested}", rating_hint(&header)),
-            RunState::Stopped { by } => format!("Run {run} was stopped by {by}.{suggested}"),
+            RunState::Failed { error, .. } => {
+                format!("Run {run} failed.{linked} Error: {error}\n{}{suggested}", rating_hint(&header))
+            }
+            RunState::Stopped { by } => format!("Run {run} was stopped by {by}.{linked}{suggested}"),
             RunState::Running | RunState::Waiting => unended("It is still running.".to_owned()),
         })
+    }
+
+    async fn checked_run_origin(
+        &self,
+        thread: &ThreadId,
+        current: &Envelope,
+        trail: &TrailSource,
+    ) -> Result<(Origin, String), String> {
+        let (origin, attempt) = self.run_origin(thread, current).await?;
+        let Some(attempt) = attempt else { return Ok((origin, String::new())) };
+        if matches!(trail, TrailSource::Script(_)) {
+            return Err(format!(
+                "{}: a run started from this thread runs only saved trails, as one from a webhook's thread does. \
+                 find_trails finds the saved trails for the task and run_trail(name: …) runs one; when none serves, \
+                 task(action: \"no_trail\", reason: …) records the reason before work",
+                attempt.why
+            ));
+        }
+        Ok((origin, format!(" It runs untrusted, its steps narrowed as a webhook's thread is: {}.", attempt.why)))
     }
 
     /// The origin of a run started from `thread`, handling `current`: the thread's ([`Hub::thread_origin`]), unless

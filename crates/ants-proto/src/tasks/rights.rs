@@ -138,6 +138,7 @@ impl Rights<'_> {
             }
             TaskChange::AttemptBranch { .. }
             | TaskChange::AttemptTrailRun { .. }
+            | TaskChange::AttemptNoTrail { .. }
             | TaskChange::WaitSet { .. }
             | TaskChange::WaitFired { .. } => {
                 let Some(live) = live_ant else { return Err(TaskRefusal::NoLiveAttempt { task: task.id.clone() }) };

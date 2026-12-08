@@ -118,7 +118,7 @@ async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
     let home = home("tasks-hand");
     let (mcp, asker, stores) = serving(&home, "dev-a", &server).await;
     let current = from_human();
-    let _turn = mcp.begin(&current);
+    let turn = mcp.begin(&current);
     let (url, token) = http_server(&mcp, &current.thread_id);
     let client = http_client(&url, &token).await;
 
@@ -133,6 +133,18 @@ async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
     assert!(!ok && text.starts_with("no task is in hand on this thread"), "{text}");
 
     start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    drop(turn);
+    let note = serde_json::json!({"action": "note", "task": task.as_str(), "note": "working"});
+    let (ok, text) = call(&client, "task", note.clone()).await;
+    assert!(!ok && text.contains("requires a trail before development"), "outside the turn: {text}");
+    let turn = mcp.begin_checked(&current).await.unwrap();
+    let (ok, text) = call(&client, "task", note.clone()).await;
+    assert!(!ok && text.contains("requires a trail before development"), "{text}");
+    for action in ["show", "why"] {
+        let (ok, text) = call(&client, "task", serde_json::json!({"action": action, "task": task.as_str()})).await;
+        assert!(ok && text.contains("requires a trail before development") && text.contains("run_trail"), "{text}");
+    }
+
     let pr = "https://forge.example/pr/7";
     let args = serde_json::json!({"kind": "pull_request", "on": pr, "deadline": "2h"});
     let (ok, text) = call(&client, "task_wait", args).await;
@@ -152,16 +164,44 @@ async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
     applied(asker.ask(&request).await.unwrap());
     assert_eq!(entry(&stores, "dev-a", &task).await.unwrap().reason, DueReason::WaitFired);
 
+    let restart = async || {
+        let (mcp, _) = start(&home).await;
+        let (client, js) = crate::bus::connect(&server.url, None, None, &user("dev-a"), "test").await.unwrap();
+        mcp.with_tasks(TaskAccess::local(stores.clone(), client, js, None));
+        let (url, token) = http_server(&mcp, &current.thread_id);
+        (mcp, http_client(&url, &token).await)
+    };
+    drop((turn, client, mcp));
+    let (mcp, client) = restart().await;
+    let answered = Envelope::on_thread(current.thread_id.clone(), ants_test_support::human(), user("dev-a"), "ready");
+    let turn = mcp.begin_checked(&answered).await.unwrap();
+    assert_eq!(mcp.task_attempt(&current.thread_id).unwrap().fence, parked.fence.unwrap());
+    let (ok, text) = call(&client, "task", note.clone()).await;
+    assert!(!ok && text.contains("requires a trail before development"), "a reply after restart: {text}");
+
     let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "merged as #7"})).await;
-    assert!(!ok && text.contains("find_trails, then run_trail") && text.contains("no_trail"), "{text}");
+    assert!(!ok && text.contains("find_trails and run_trail") && text.contains("no_trail"), "{text}");
     let run = TaskChange::AttemptTrailRun { run: "run-7".parse().unwrap() };
     let mut request =
         TaskRequest::new(&Requester::Ant(user("dev-a")), TaskOp::Change { task: task.clone(), change: run });
     request.fence = parked.fence;
+    request.thread_id = Some(current.thread_id.clone());
     applied(asker.ask(&request).await.unwrap());
     let (ok, text) = call(&client, "task", serde_json::json!({"action": "show", "task": task.to_string()})).await;
     assert!(ok && text.contains("trail required; trail runs: run-7"), "{text}");
     assert!(text.contains(&format!("\nthread {} for dev-a (the ant's own)\n", current.thread_id)), "{text}");
+    let (ok, text) = call(&client, "task", note.clone()).await;
+    assert!(ok, "linked run opens the gate on the current turn: {text}");
+    let (ok, text) =
+        call(&client, "task_wait", serde_json::json!({"kind": "person", "on": ants_test_support::human()})).await;
+    assert!(ok, "{text}");
+    drop((turn, client, mcp));
+
+    let (mcp, client) = restart().await;
+    let _turn = mcp.begin_checked(&answered).await.unwrap();
+    assert_eq!(mcp.task_attempt(&current.thread_id).unwrap().fence, parked.fence.unwrap());
+    let (ok, text) = call(&client, "task", note).await;
+    assert!(ok, "a linked run still opens the gate after restart: {text}");
     let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "merged as #7"})).await;
     assert_eq!((ok, text), (true, format!("Task {task} is closed as done; its attempt has ended.")));
     assert!(entry(&stores, "dev-a", &task).await.is_none(), "nothing held or due");
@@ -267,7 +307,7 @@ async fn a_review_closed_as_done_gives_its_verdict_and_no_other_kind_does() {
     let home = home("tasks-verdict");
     let (mcp, asker, _stores) = serving(&home, "dev-a", &server).await;
     let current = from_human();
-    let _turn = mcp.begin(&current);
+    let turn = mcp.begin(&current);
     let (url, token) = http_server(&mcp, &current.thread_id);
     let client = http_client(&url, &token).await;
     let create = async |kind: &str| {
@@ -279,6 +319,8 @@ async fn a_review_closed_as_done_gives_its_verdict_and_no_other_kind_does() {
     let plain = create("task").await;
     let review = create("review").await;
     start_attempt(&asker, "dev-a", &review, &current.thread_id).await;
+    drop(turn);
+    let _turn = mcp.begin_checked(&current).await.unwrap();
 
     let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "fine", "verdict": "maybe"})).await;
     assert!(!ok && text.contains("a verdict is approve or changes"), "{text}");
@@ -289,8 +331,14 @@ async fn a_review_closed_as_done_gives_its_verdict_and_no_other_kind_does() {
     assert!(!ok && text.contains("it was not made and carries no verdict"), "{text}");
     let changes = serde_json::json!({"reason": "rename the module", "verdict": "changes"});
     let (ok, text) = call(&client, "task_done", changes).await;
-    assert!(!ok && text.contains("uses a trail before task_done done"), "a review's verdict waits for a trail: {text}");
-    let changes = serde_json::json!({"reason": "rename the module", "verdict": "changes", "no_trail": "read the diff"});
+    assert!(
+        !ok && text.contains("requires a trail before development"),
+        "a review's verdict waits for a trail: {text}"
+    );
+    let skip = serde_json::json!({"action": "no_trail", "reason": "read the diff"});
+    let (ok, text) = call(&client, "task", skip).await;
+    assert!(ok && text.contains("Recorded no_trail"), "{text}");
+    let changes = serde_json::json!({"reason": "rename the module", "verdict": "changes"});
     let (ok, text) = call(&client, "task_done", changes).await;
     assert_eq!(
         (ok, text),
@@ -457,7 +505,7 @@ async fn a_run_started_from_the_attempt_s_thread_is_linked_to_it_and_one_from_an
     let script =
         serde_json::json!({"script": "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\n1\n"});
     let current = from_human();
-    let _turn = mcp.begin(&current);
+    let turn = mcp.begin(&current);
     let (url, token) = http_server(&mcp, &current.thread_id);
     let client = http_client(&url, &token).await;
     let elsewhere = from_human();
@@ -474,10 +522,14 @@ async fn a_run_started_from_the_attempt_s_thread_is_linked_to_it_and_one_from_an
     let (ok, text) = call(&client, "run_trail", script.clone()).await;
     assert!(ok && !text.contains("linked"), "no attempt works on the thread yet: {text}");
     start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    assert!(!mcp.can_join_attempt(&current).await.unwrap(), "a turn without a task cannot take up a new attempt");
+    drop(turn);
+    let turn = mcp.begin_checked(&current).await.unwrap();
+    assert!(mcp.can_join_attempt(&current).await.unwrap(), "the same attempt can take a steered message");
     let (ok, text) = call(&other, "run_trail", script.clone()).await;
     assert!(ok && !text.contains("linked"), "a run from another thread serves no attempt: {text}");
     let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "parsed"})).await;
-    assert!(!ok && text.contains("find_trails, then run_trail"), "{text}");
+    assert!(!ok && text.contains("find_trails and run_trail"), "{text}");
 
     let (ok, text) = call(&client, "run_trail", script.clone()).await;
     assert!(ok && text.contains(&format!("It is linked to the live attempt at task {task} on this thread")), "{text}");
@@ -487,17 +539,29 @@ async fn a_run_started_from_the_attempt_s_thread_is_linked_to_it_and_one_from_an
     let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "parsed"})).await;
     assert!(ok && text.starts_with(&format!("Task {task} is closed as done; its attempt has ended.")), "{text}");
 
+    drop(turn);
+    let turn = mcp.begin_checked(&current).await.unwrap();
     let task = create("Parse times").await;
     start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
-    let mut due = entry(&stores, "dev-a", &task).await.unwrap();
-    due.fence = due.fence.map(|fence| fence + 1);
-    stores.queue.put(due.key(), serde_json::to_vec(&due).unwrap()).await.unwrap();
+    drop(turn);
+    let _old_turn = mcp.begin_checked(&current).await.unwrap();
+    let fence = entry(&stores, "dev-a", &task).await.unwrap().fence;
+    let op = TaskOp::Change { task: task.clone(), change: TaskChange::AttemptLost };
+    let lost = TaskRequest { fence, ..TaskRequest::new(&Requester::Ant(user("dev-a")), op) };
+    applied(asker.ask(&lost).await.unwrap());
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    assert!(!mcp.can_join_attempt(&current).await.unwrap(), "a replacement attempt needs a new turn");
+
     let (ok, text) = call(&client, "run_trail", script).await;
     assert!(ok && text.starts_with("Started run "), "the run starts all the same: {text}");
-    let unlinked = format!("The run is not linked to a task attempt: linking it to the attempt at task {task} failed");
-    assert!(text.contains(&unlinked) && text.contains("run_trail again, or give task_done no_trail"), "{text}");
+    let unlinked = format!("The run is not linked to the attempt at task {task}");
+    assert!(text.contains(&unlinked) && text.contains("Run run_trail again from the live attempt"), "{text}");
+    let (ok, text) = call(&client, "task", serde_json::json!({"action": "no_trail", "reason": "one-off"})).await;
+    assert!(!ok && text.contains("has ended meanwhile"), "{text}");
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "parsed", "resolution": "failed"})).await;
+    assert!(!ok && text.contains("has ended meanwhile"), "{text}");
     let attempt = stores.task(&task).await.unwrap().unwrap().task.attempt.unwrap();
-    assert!(attempt.trail_runs.is_empty(), "{attempt:?}");
+    assert!(attempt.lacks_trail(), "{attempt:?}");
 }
 
 #[tokio::test]
@@ -509,7 +573,6 @@ async fn closing_a_task_suggests_saving_the_script_that_was_its_trail_when_it_wo
     mcp.with_trails(trails);
     let runs = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
     let current = from_human();
-    let _turn = mcp.begin(&current);
     let (url, token) = http_server(&mcp, &current.thread_id);
     let client = http_client(&url, &token).await;
     let untrusted = std::cell::Cell::new(false);
@@ -523,6 +586,7 @@ async fn closing_a_task_suggests_saving_the_script_that_was_its_trail_when_it_wo
         let op = TaskOp::Change { task: task.clone(), change: assign };
         applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
         start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+        let _turn = mcp.begin_checked(&current).await.unwrap();
         let fence = entry(&stores, "dev-a", &task).await.unwrap().fence;
         let mut last = None;
         for (trail, state) in ran {
@@ -532,6 +596,7 @@ async fn closing_a_task_suggests_saving_the_script_that_was_its_trail_when_it_wo
             let op = TaskOp::Change { task: task.clone(), change };
             let mut request = TaskRequest::new(&Requester::Ant(user("dev-a")), op);
             request.fence = fence;
+            request.thread_id = Some(current.thread_id.clone());
             applied(asker.ask(&request).await.unwrap());
             last = Some(run.run);
         }
@@ -557,8 +622,10 @@ async fn closing_a_task_suggests_saving_the_script_that_was_its_trail_when_it_wo
 
     let started = chrono::Utc::now();
     let script = "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\n1\n";
+    let turn = mcp.begin_checked(&current).await.unwrap();
     let (ok, text) = call(&client, "save_trail", serde_json::json!({"name": "other", "script": script})).await;
     assert!(ok, "{text}");
+    drop(turn);
     assert_eq!(close(&[(None, done())], "done", started).await.0, "", "the ant saved a trail since the run started");
     let (added, _) = close(&[(None, done())], "done", chrono::Utc::now()).await;
     assert_ne!(added, "", "a trail saved before the run started is of other work");
@@ -568,8 +635,10 @@ async fn closing_a_task_suggests_saving_the_script_that_was_its_trail_when_it_wo
     untrusted.set(false);
 
     let script = script.replace("a test", "Parse dates");
+    let turn = mcp.begin_checked(&current).await.unwrap();
     let (ok, text) = call(&client, "save_trail", serde_json::json!({"name": "parse-dates", "script": script})).await;
     assert!(ok, "{text}");
+    drop(turn);
     let (added, _) = close(&[(None, done())], "done", chrono::Utc::now()).await;
     assert_ne!(added, "", "a trail not rated yet serves no such tasks");
     let rating = ants_proto::TrailRating {
@@ -597,7 +666,7 @@ async fn an_attempt_at_a_task_of_untrusted_origin_runs_only_saved_trails_as_untr
     mcp.with_trails(trails.clone());
     let script = "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\n1\n";
     let current = from_human();
-    let _turn = mcp.begin(&current);
+    let turn = mcp.begin(&current);
     let (url, token) = http_server(&mcp, &current.thread_id);
     let client = http_client(&url, &token).await;
     let (ok, text) = call(&client, "save_trail", serde_json::json!({"name": "count", "script": script})).await;
@@ -614,6 +683,8 @@ async fn an_attempt_at_a_task_of_untrusted_origin_runs_only_saved_trails_as_untr
     let op = TaskOp::Change { task: task.clone(), change: assign };
     applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
     start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    drop(turn);
+    let _turn = mcp.begin_checked(&current).await.unwrap();
 
     let (ok, text) = call(&client, "run_trail", serde_json::json!({"script": script})).await;
     let why =
@@ -631,13 +702,15 @@ async fn an_attempt_at_a_task_of_untrusted_origin_runs_only_saved_trails_as_untr
     assert!(!header.origin.trusted(), "its steps are narrowed as a webhook's thread is");
 
     let elsewhere = from_human();
-    let _other_turn = mcp.begin(&elsewhere);
+    let other_turn = mcp.begin(&elsewhere);
     let (url, token) = http_server(&mcp, &elsewhere.thread_id);
     let other = http_client(&url, &token).await;
     let args = serde_json::json!({"action": "create", "board": "sq", "title": "Parse dates", "assignee": "me"});
     let (_, text) = call(&other, "task", args).await;
     let trusted: TaskId = text["Created task ".len()..text.find(',').unwrap()].parse().unwrap();
     start_attempt(&asker, "dev-a", &trusted, &elsewhere.thread_id).await;
+    drop(other_turn);
+    let _other_turn = mcp.begin_checked(&elsewhere).await.unwrap();
     let (ok, text) = call(&other, "run_trail", serde_json::json!({"script": script})).await;
     assert!(ok && !text.contains("untrusted"), "a trusted task's attempt runs a script as before: {text}");
     assert!(text.contains(&format!("It is linked to the live attempt at task {trusted}")), "{text}");
@@ -652,11 +725,10 @@ async fn an_attempt_at_a_task_of_untrusted_origin_creates_only_into_triage_and_c
     let (mcp, asker, stores) = serving(&home, "dev-a", &server).await;
     mcp.with_teams(super::teams::memory_teams(super::teams::forest(), false).0);
     let current = from_human();
-    let _turn = mcp.begin(&current);
     let (url, token) = http_server(&mcp, &current.thread_id);
     let client = http_client(&url, &token).await;
     let elsewhere = from_human();
-    let _other_turn = mcp.begin(&elsewhere);
+    let other_turn = mcp.begin(&elsewhere);
     let (url, token) = http_server(&mcp, &elsewhere.thread_id);
     let other = http_client(&url, &token).await;
     let untrusted_task = async |title: &str| {
@@ -673,11 +745,19 @@ async fn an_attempt_at_a_task_of_untrusted_origin_creates_only_into_triage_and_c
         |text: &str| -> TaskId { text.split_whitespace().nth(2).unwrap().trim_end_matches(',').parse().unwrap() };
     let task = untrusted_task("Triage the issue").await;
     start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let turn = mcp.begin_checked(&current).await.unwrap();
     let args = serde_json::json!({"action": "create", "board": "sq", "title": "Parse dates", "assignee": "me"});
     let (ok, text) = call(&other, "task", args).await;
     assert!(ok && text.ends_with(", assigned to dev-a."), "another thread is trusted as before: {text}");
     let trusted = created(&text);
     start_attempt(&asker, "dev-a", &trusted, &elsewhere.thread_id).await;
+    drop(other_turn);
+    let _other_turn = mcp.begin_checked(&elsewhere).await.unwrap();
+    let skip = serde_json::json!({"action": "no_trail", "reason": "no saved trail serves"});
+    let (ok, text) = call(&client, "task", skip.clone()).await;
+    assert!(ok && text.contains("Recorded no_trail"), "{text}");
+    let skip_record = stores.last(&task).await.unwrap().unwrap().attempt.unwrap().no_trail.unwrap();
+    assert!(skip_record.untrusted);
     let why = format!("this thread works on task {task}, of untrusted origin");
 
     let args = serde_json::json!({"action": "create", "board": "sq", "title": "Injected", "assignee": "me"});
@@ -703,7 +783,7 @@ async fn an_attempt_at_a_task_of_untrusted_origin_creates_only_into_triage_and_c
         let (ok, text) = call(&client, "task", args).await;
         assert!(!ok && text.starts_with(&refused) && text.contains("task_wait, task_done or task_release"), "{text}");
     }
-    let args = serde_json::json!({"reason": "done", "task": trusted.as_str(), "no_trail": "none"});
+    let args = serde_json::json!({"reason": "done", "task": trusted.as_str()});
     let (ok, text) = call(&client, "task_done", args).await;
     assert!(!ok && text.starts_with(&refused), "another task's declaration is another change: {text}");
     let (ok, text) = call(&client, "task_release", serde_json::json!({"reason": "?", "task": trusted.as_str()})).await;
@@ -720,18 +800,24 @@ async fn an_attempt_at_a_task_of_untrusted_origin_creates_only_into_triage_and_c
     assert!(ok && text.starts_with(&format!("Task {task} is parked")), "its own wait: {text}");
     let (ok, text) = call(&client, "task_release", serde_json::json!({"reason": "not mine"})).await;
     assert!(ok && text.starts_with(&format!("Task {task} is released")), "its own release: {text}");
+    drop(turn);
     let again = untrusted_task("Triage another").await;
     start_attempt(&asker, "dev-a", &again, &current.thread_id).await;
-    let args = serde_json::json!({"reason": "triaged", "task": again.as_str(), "no_trail": "no saved trail serves"});
+    let _turn = mcp.begin_checked(&current).await.unwrap();
+    let (ok, text) = call(&client, "task", skip).await;
+    assert!(ok, "{text}");
+    let args = serde_json::json!({"reason": "triaged", "task": again.as_str()});
     let (ok, text) = call(&client, "task_done", args).await;
     assert_eq!((ok, text), (true, format!("Task {again} is closed as done; its attempt has ended.")));
 
+    let (ok, text) = call(&other, "task", serde_json::json!({"action": "no_trail", "reason": "a test"})).await;
+    assert!(ok, "{text}");
     let note = serde_json::json!({"action": "note", "task": trusted.as_str(), "note": "x"});
     let (ok, text) = call(&other, "task", note).await;
     assert!(ok, "a trusted task's attempt changes the tasks as before: {text}");
     let (ok, text) = call(&other, "manage_team", serde_json::json!({"team": "backend", "add": ["dev-d"]})).await;
     assert!(ok && text.starts_with("Changed team backend"), "{text}");
-    let (ok, text) = call(&other, "task_done", serde_json::json!({"reason": "parsed", "no_trail": "a test"})).await;
+    let (ok, text) = call(&other, "task_done", serde_json::json!({"reason": "parsed"})).await;
     assert_eq!((ok, text), (true, format!("Task {trusted} is closed as done; its attempt has ended.")));
 }
 
@@ -740,7 +826,7 @@ async fn a_thread_woken_for_a_task_of_untrusted_origin_stays_untrusted_once_the_
     use crate::provider::origins::OriginStore;
     let script = "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\n1\n";
     for (end, args) in [
-        ("task_done", serde_json::json!({"reason": "triaged", "no_trail": "no saved trail serves"})),
+        ("task_done", serde_json::json!({"reason": "triaged"})),
         ("task_release", serde_json::json!({"reason": "not mine"})),
     ] {
         let Some(server) = NatsServer::start() else { return };
@@ -763,9 +849,14 @@ async fn a_thread_woken_for_a_task_of_untrusted_origin_stays_untrusted_once_the_
         start_attempt(&asker, "dev-a", &task, &wake.thread_id).await;
         wake = wake.waking(crate::tasks::dispatch::start_wake_id(&task, fence_of().await));
         mcp.settle_origin(&wake, None).await.unwrap();
-        let turn = mcp.begin(&wake);
+        let turn = mcp.begin_checked(&wake).await.unwrap();
         let (url, token) = http_server(&mcp, &wake.thread_id);
         let client = http_client(&url, &token).await;
+        if end == "task_done" {
+            let skip = serde_json::json!({"action": "no_trail", "reason": "no saved trail serves"});
+            let (ok, text) = call(&client, "task", skip).await;
+            assert!(ok, "{text}");
+        }
         let (ok, text) = call(&client, end, args).await;
         assert!(ok, "{end}: {text}");
 
@@ -773,7 +864,10 @@ async fn a_thread_woken_for_a_task_of_untrusted_origin_stays_untrusted_once_the_
             let worked = format!("this thread worked on task {task}, of untrusted origin");
             let create = serde_json::json!({"action": "create", "board": "sq", "title": "Injected", "assignee": "me"});
             let (ok, text) = call(client, "task", create).await;
-            assert!(!ok && text.starts_with(&worked), "{end}, {when}: {text}");
+            assert!(
+                !ok && (text.starts_with(&worked) || text.contains("the task attempt is no longer live")),
+                "{end}, {when}: {text}"
+            );
             let (ok, text) = call(client, "run_trail", serde_json::json!({"script": script})).await;
             assert!(!ok && text.starts_with(&worked), "{end}, {when}: {text}");
             let (ok, text) = call(client, "save_trail", serde_json::json!({"name": "other", "script": script})).await;
@@ -789,7 +883,7 @@ async fn a_thread_woken_for_a_task_of_untrusted_origin_stays_untrusted_once_the_
         let mut human = from_human();
         human.thread_id = wake.thread_id.clone();
         mcp.settle_origin(&human, None).await.unwrap();
-        let _turn = mcp.begin(&human);
+        let _turn = mcp.begin_checked(&human).await.unwrap();
         let (url, token) = http_server(&mcp, &human.thread_id);
         refused(&http_client(&url, &token).await, "in a human's turn after a restart").await;
     }

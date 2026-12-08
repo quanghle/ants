@@ -18,6 +18,7 @@ use serde::Deserialize;
 use super::tools::{Tools, text};
 use super::{Hub, Mcp, TurnState, attach};
 use crate::sync::MutexExt as _;
+use crate::tasks::gate::AttemptGate;
 
 /// Most characters the reason given to `complete` has.
 const MAX_REASON: usize = 500;
@@ -78,15 +79,37 @@ impl Mcp {
     /// Mark `envelope` as the message its thread is handling until the guard drops. Messages the thread's session
     /// sends meanwhile follow on from it, and spend its turn budget.
     pub fn begin(&self, envelope: &Envelope) -> Turn {
+        self.begin_with(envelope, None)
+    }
+
+    /// Begin a daemon turn only once its task attempt (or the absence of one) is known.
+    pub(crate) async fn begin_checked(&self, envelope: &Envelope) -> anyhow::Result<Turn> {
+        Ok(self.begin_with(envelope, self.resolve_attempt(envelope).await?))
+    }
+
+    async fn resolve_attempt(&self, envelope: &Envelope) -> anyhow::Result<Option<Arc<AttemptGate>>> {
+        AttemptGate::of(self.hub.tasks.get().map(super::TaskAccess::stores), &self.hub.ant, envelope).await
+    }
+
+    /// A steered message cannot take up a different attempt (or the first one) in a turn already running.
+    pub(crate) async fn can_join_attempt(&self, envelope: &Envelope) -> anyhow::Result<bool> {
+        let joining = self.resolve_attempt(envelope).await?;
+        let running = self.task_attempt(&envelope.thread_id);
+        Ok(joining.as_ref().map(|a| a.fence) == running.as_ref().map(|a| a.fence))
+    }
+
+    fn begin_with(&self, envelope: &Envelope, attempt: Option<Arc<AttemptGate>>) -> Turn {
         let mut sessions = self.hub.sessions.locked();
-        let turn = sessions.turns.entry(envelope.thread_id.clone());
-        turn.and_modify(|turn| {
-            turn.current = envelope.clone();
-            turn.post = None;
-        })
-        .or_insert_with(|| TurnState::of(envelope.clone()));
+        let turn = sessions.turns.entry(envelope.thread_id.clone()).or_insert_with(|| TurnState::of(envelope.clone()));
+        turn.current = envelope.clone();
+        turn.post = None;
+        turn.attempt = attempt;
         drop(sessions);
         Turn { hub: self.hub.clone(), thread: envelope.thread_id.clone() }
+    }
+
+    pub(crate) fn task_attempt(&self, thread: &ThreadId) -> Option<Arc<AttemptGate>> {
+        self.hub.task_attempt(thread)
     }
 
     /// Make `envelope`, a message that joined the prompt running on its thread, the message the thread handles, as
@@ -201,6 +224,28 @@ fn always_answered(hub: &Hub, current: &Envelope) -> Option<&'static str> {
 }
 
 impl Hub {
+    pub(super) fn task_attempt(&self, thread: &ThreadId) -> Option<Arc<AttemptGate>> {
+        self.sessions.locked().turns.get(thread)?.attempt.clone()
+    }
+
+    pub(super) async fn development_refusal(&self, thread: &ThreadId) -> Option<String> {
+        let turn = self.sessions.locked().turns.get(thread).map(|turn| turn.attempt.clone());
+        match turn {
+            Some(Some(attempt)) => attempt.refusal(true).await,
+            Some(None) => None,
+            None => {
+                let access = self.tasks.get()?;
+                match AttemptGate::on_thread(access.stores(), &self.ant, thread).await {
+                    Ok(Some(attempt)) if attempt.required => attempt.refusal(true).await.or_else(|| {
+                        Some(format!("Development on task {} needs a turn under its live attempt.", attempt.task))
+                    }),
+                    Ok(_) => None,
+                    Err(e) => Some(format!("Development is blocked: the live task attempt cannot be read ({e:#}).")),
+                }
+            }
+        }
+    }
+
     /// End the turn on `thread` with no reply to the message it handles, for `reason`, which replaces any given earlier
     /// in the turn, then react `check` to that message. Refused, nothing recorded, for a message always answered.
     async fn complete(&self, thread: &ThreadId, reason: Option<&str>) -> Result<String, String> {

@@ -583,6 +583,27 @@ pub(super) fn check_caps(loaded: &config::Loaded) -> Vec<Check> {
     checks
 }
 
+/// A warning for each effective harness that would stall a trail-required attempt.
+pub(super) fn check_trail_gates(loaded: &config::Loaded) -> Vec<Check> {
+    let mut checks = Vec::new();
+    for ant in &loaded.ants {
+        if ant.trails != ants_proto::TrailRule::Required {
+            continue;
+        }
+        for harness in ant.without_trail_gate(&loaded.harnesses) {
+            checks.push(Check::warn(
+                format!("ant {} trail gate", ant.name),
+                format!("harness {} cannot enforce the trail gate; required attempts stall on it", harness.name()),
+                vec![
+                    "use a harness with protocol copilot-sdk or assign trail-required tasks to an ant with one"
+                        .to_owned(),
+                ],
+            ));
+        }
+    }
+    checks
+}
+
 /// A warning for each ant whose harness, with the ant's `tools`, runs its tools unasked while the ant gates them: with allow rules or tool
 /// approvals by its `escalate_to` ants, or as the destination of schedules or webhooks narrowing the threads they
 /// start; and, for a sage, for each harness that declines its reviews, running its tools unasked with no review set.

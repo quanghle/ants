@@ -239,6 +239,10 @@ pub enum TaskChange {
     AttemptTrailRun {
         run: RunId,
     },
+    /// The live attempt gives a reason to do its work without a trail, before development starts.
+    AttemptNoTrail {
+        reason: String,
+    },
     /// The live attempt parks on a wait: the task is waiting, the attempt staying live. A wait still armed is replaced,
     /// firing no more.
     WaitSet {
@@ -270,15 +274,12 @@ pub enum TaskChange {
     /// its verdict, the reason saying what to change for [`ReviewVerdict::Changes`]; one closed as failed was not made,
     /// and carries none. No other kind carries a verdict.
     ///
-    /// Closed as done under a live attempt that uses a trail ([`Attempt::lacks_trail`]), it is refused
-    /// ([`TaskRefusal::TrailNeeded`]) unless `no_trail` gives the reason no trail served, kept on the attempt.
+    /// A close as done under a live attempt must have met its trail rule ([`Attempt::lacks_trail`]).
     Closed {
         resolution: Resolution,
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verdict: Option<ReviewVerdict>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        no_trail: Option<String>,
     },
     /// A closed or stalled task is open again; its misses start over.
     Reopened {
@@ -323,6 +324,7 @@ impl TaskChange {
             Self::AttemptLost
                 | Self::AttemptBranch { .. }
                 | Self::AttemptTrailRun { .. }
+                | Self::AttemptNoTrail { .. }
                 | Self::WaitSet { .. }
                 | Self::WaitFired { .. }
                 | Self::InputSupplied { .. }
@@ -345,6 +347,7 @@ impl TaskChange {
             Self::AttemptLost => "attempt_lost",
             Self::AttemptBranch { .. } => "attempt_branch",
             Self::AttemptTrailRun { .. } => "attempt_trail_run",
+            Self::AttemptNoTrail { .. } => "attempt_no_trail",
             Self::WaitSet { .. } => "wait_set",
             Self::WaitFired { .. } => "wait_fired",
             Self::InputSupplied { .. } => "input_supplied",
@@ -629,6 +632,7 @@ impl Task {
             | TaskChange::AttemptLost
             | TaskChange::AttemptBranch { .. }
             | TaskChange::AttemptTrailRun { .. }
+            | TaskChange::AttemptNoTrail { .. }
             | TaskChange::WaitSet { .. }
             | TaskChange::WaitFired { .. }
             | TaskChange::InputSupplied { .. }
@@ -754,6 +758,14 @@ impl Task {
                 attempt.branch = Some(branch.clone());
             }
             TaskChange::AttemptTrailRun { run } => self.link_run(run)?,
+            TaskChange::AttemptNoTrail { reason } => {
+                check_no_trail(reason).map_err(invalid)?;
+                let attempt = self.attempt.as_mut().expect("a live attempt: its fence was checked");
+                if !attempt.lacks_trail() {
+                    return Err(invalid("the live attempt is already exempt or has met its trail rule".to_owned()));
+                }
+                attempt.no_trail = Some(NoTrail { reason: reason.clone(), untrusted: self.untrusted });
+            }
             TaskChange::WaitSet { wait } => {
                 if !matches!(self.state, TaskState::Active | TaskState::Waiting) {
                     return Err(self.wrong_state("only an active or waiting task parks on a wait"));
@@ -797,11 +809,11 @@ impl Task {
                 self.defer_until = None;
                 self.reason = Some(reason.clone());
             }
-            TaskChange::Closed { resolution, reason, verdict, no_trail } => {
+            TaskChange::Closed { resolution, reason, verdict } => {
                 self.check_open("closed")?;
                 check_reason(reason).map_err(invalid)?;
                 self.check_verdict(*resolution, *verdict).map_err(invalid)?;
-                self.skip_trail(event.fence, *resolution, no_trail.as_ref())?;
+                self.check_trail(event.fence, *resolution)?;
                 self.end_attempt(resolution.end(), at);
                 self.state = resolution.state();
                 self.defer_until = None;
@@ -837,33 +849,12 @@ impl Task {
         Ok(())
     }
 
-    /// Keep `no_trail` on the live attempt a close as `resolution` is made under, at `fence` if any: refused when no
-    /// attempt gives it, or when the close, done under an attempt that uses a trail, has neither a trail run linked nor
-    /// a reason for none. A close made under no attempt, a human's, is never refused for want of a trail.
-    fn skip_trail(
-        &mut self,
-        fence: Option<u64>,
-        resolution: Resolution,
-        no_trail: Option<&String>,
-    ) -> Result<(), TaskRefusal> {
-        let invalid = |why: String| TaskRefusal::Invalid { why };
-        let untrusted = self.untrusted;
-        let attempt = fence.and(self.attempt.as_mut().filter(|a| a.is_live()));
-        let Some(attempt) = attempt else {
-            if no_trail.is_some() {
-                return Err(invalid("no_trail is the reason a live attempt gives, closing under its fence".to_owned()));
-            }
-            return Ok(());
-        };
-        match no_trail {
-            Some(reason) => {
-                check_no_trail(reason).map_err(invalid)?;
-                attempt.no_trail = Some(NoTrail { reason: reason.clone(), untrusted });
-            }
-            None if resolution == Resolution::Done && attempt.lacks_trail() => {
-                return Err(TaskRefusal::TrailNeeded { task: self.id.clone() });
-            }
-            None => {}
+    /// Refuse a close as done made under the live attempt at `fence` that has not met its trail rule. A close made
+    /// under no attempt, a human's, is never refused for want of a trail.
+    fn check_trail(&self, fence: Option<u64>, resolution: Resolution) -> Result<(), TaskRefusal> {
+        let attempt = fence.and(self.attempt.as_ref().filter(|a| a.is_live()));
+        if resolution == Resolution::Done && attempt.is_some_and(Attempt::lacks_trail) {
+            return Err(TaskRefusal::TrailNeeded { task: self.id.clone() });
         }
         Ok(())
     }

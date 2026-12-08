@@ -46,8 +46,8 @@ pub(crate) enum TaskCommand {
         /// The task: `sq-1rm`, `sq-1rm.2`.
         id: TaskId,
         /// One JSON object: the task (its `no_trail` flag, and its attempt's `trails` rule, `trail_runs` and
-        /// `no_trail` reason among its fields), the stream sequence of its last record as `last`, and why it is not
-        /// ready as `why`.
+        /// `no_trail` reason among its fields), the stream sequence of its last record as `last`, why it is not
+        /// ready as `why`, and `trail_gate` (the reason development is blocked, or null).
         #[arg(long)]
         json: bool,
     },
@@ -78,7 +78,8 @@ pub(crate) enum TaskCommand {
     Why {
         /// The task.
         id: TaskId,
-        /// One JSON object: the task's `id`, whether it is `ready`, and the `reasons` it is not.
+        /// One JSON object: the task's `id`, whether it is `ready`, the `reasons` it is not, and `trail_gate`
+        /// (the reason development is blocked, or null).
         #[arg(long)]
         json: bool,
     },
@@ -326,7 +327,8 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
             let task = known(&stores, &read, &id).await?;
             if json {
                 let reasons = read.set.why(&task, now);
-                let why = serde_json::json!({ "id": id, "ready": reasons.is_empty(), "reasons": reasons });
+                let trail_gate = ants_client::tasks::trail_gate(&task);
+                let why = serde_json::json!({ "id": id, "ready": reasons.is_empty(), "reasons": reasons, "trail_gate": trail_gate });
                 return Ok(vec![why.to_string()]);
             }
             return Ok(tasks::why_lines(&read.set, &task, now));
@@ -355,7 +357,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
         TaskCommand::Undefer { id } => TaskOp::Change { task: id, change: TaskChange::Undeferred },
         TaskCommand::Close { id, reason, failed, verdict } => {
             let resolution = if failed { Resolution::Failed } else { Resolution::Done };
-            TaskOp::Change { task: id, change: TaskChange::Closed { resolution, reason, verdict, no_trail: None } }
+            TaskOp::Change { task: id, change: TaskChange::Closed { resolution, reason, verdict } }
         }
         TaskCommand::Reopen { id, reason } => TaskOp::Change { task: id, change: TaskChange::Reopened { reason } },
         TaskCommand::Accept { id } => TaskOp::Change { task: id, change: TaskChange::Accepted },
@@ -413,7 +415,9 @@ async fn show(stores: &Stores, id: &TaskId, json: bool, now: DateTime<Utc>) -> R
     };
     if json {
         let why = read.set.why(&history.task, now);
-        let shown = serde_json::json!({ "task": history.task, "last": history.last, "why": why });
+        let trail_gate = ants_client::tasks::trail_gate(&history.task);
+        let shown =
+            serde_json::json!({ "task": history.task, "last": history.last, "why": why, "trail_gate": trail_gate });
         return Ok(vec![shown.to_string()]);
     }
     Ok(tasks::show_lines(&read.set, &history.task, history.last, now))

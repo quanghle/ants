@@ -93,6 +93,10 @@ expression: value
     "run": "019a7d2f-0000-7000-8000-000000000001"
   },
   {
+    "op": "attempt_no_trail",
+    "reason": "read the diff"
+  },
+  {
     "op": "attempt_lost"
   },
   {
@@ -146,12 +150,6 @@ expression: value
     "resolution": "done",
     "reason": "rename the module",
     "verdict": "changes"
-  },
-  {
-    "op": "closed",
-    "resolution": "done",
-    "reason": "built by hand",
-    "no_trail": "no saved trail builds a tab bar"
   },
   {
     "op": "reopened",

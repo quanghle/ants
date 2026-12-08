@@ -302,7 +302,7 @@ fn told(task: &Task, trails: AttemptTrails) -> String {
 fn a_start_wake_says_to_find_or_write_a_trail_when_the_attempt_needs_one() {
     let text = told(&task("a1"), AttemptTrails::Required);
     assert!(text.starts_with("Trail rule: find_trails first for a saved trail that serves the task"), "{text}");
-    for part in ["run_trail", "task_done done is refused until a run started from this thread", "no_trail"] {
+    for part in ["run_trail", "Development and task_done done are blocked until a run from this thread", "no_trail"] {
         assert!(text.contains(part), "{part}: {text}");
     }
     assert!(text.contains("too small or one-off for steps to help"), "when a skip is fair: {text}");
@@ -310,7 +310,7 @@ fn a_start_wake_says_to_find_or_write_a_trail_when_the_attempt_needs_one() {
     let review = told(&Task { kind: TaskKind::Review, ..task("a1") }, AttemptTrails::Required);
     assert!(review.starts_with("It is a review: "), "{review}");
     assert!(
-        review.contains("\nTrail rule: ") && review.contains("task_done done, either verdict, is refused"),
+        review.contains("\nTrail rule: ") && review.contains("task_done done, either verdict, are blocked"),
         "{review}"
     );
 }
@@ -336,7 +336,7 @@ fn an_untrusted_task_s_wake_allows_only_saved_trails_and_no_trail_marked_untrust
     let text = told(&untrusted, AttemptTrails::Required);
     assert!(text.starts_with(UNTRUSTED_TEXT), "{text}");
     assert!(text.contains("may run only saved trails: find_trails") && !text.contains("script"), "{text}");
-    assert!(text.contains("when none serves, no_trail gives the reason, which the attempt marks untrusted"), "{text}");
+    assert!(text.contains("records the reason, marked untrusted"), "{text}");
     let exempt = told(&untrusted, AttemptTrails::Exempt { by: TrailExemption::Colony });
     assert_eq!(exempt, format!("{UNTRUSTED_TEXT}\nTrail rule: none, the colony's settings exempting this attempt."));
 }

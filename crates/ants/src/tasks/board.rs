@@ -61,7 +61,7 @@ pub struct InHand {
     pub wait: Option<WaitView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<Branch>,
-    /// Its `no_trail` flag, or its attempt exempt from the trail rule by the colony or its ant ([`trail_mark`]).
+    /// Its live trail gate, skip or exemption ([`trail_mark`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trail: Option<TrailMark>,
 }
@@ -245,6 +245,12 @@ impl BoardView {
                 lines.push((Some(hand.task.clone()), format!("  {name}: {what}{ready}")));
             }
         }
+        if self.members.iter().flat_map(|m| &m.in_hand).any(|h| h.trail == Some(TrailMark::Blocked)) {
+            lines.push((
+                None,
+                "  [trail gate]: development waits for a linked trail run or a recorded skip reason.".to_owned(),
+            ));
+        }
         let rows = |lines: &mut Vec<(Option<TaskId>, String)>, ids: Vec<&TaskId>, rows: Vec<Vec<String>>| {
             let text = columns(&rows);
             lines.extend(ids.into_iter().zip(text.lines()).map(|(id, l)| (Some(id.clone()), format!("  {l}"))));
@@ -310,7 +316,7 @@ fn in_hand(task: &Task) -> InHand {
 }
 
 /// A task in hand: `sq-1rm active for 12m: title`, `sq-1rm waiting for 1h on pull_request URL (deadline in 3h): title`,
-/// marked `[no trail]` or `[trail optional]` before the title as [`trail_mark`] says.
+/// marked before the title as [`trail_mark`] says.
 fn in_hand_text(hand: &InHand, now: DateTime<Utc>) -> String {
     let long = short(since(hand.since, now));
     let wait = hand.wait.as_ref().map_or_default(|w| {

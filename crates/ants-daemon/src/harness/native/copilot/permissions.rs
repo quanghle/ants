@@ -44,7 +44,15 @@ impl sdk::handler::PermissionHandler for Permissions {
                 deny_approval(&self.cli, &described);
                 return PermissionResult::reject(None);
             }
-            if !self.cli.asks() || self.ants_tool(&data) {
+            let ants_tool = self.ants_tool(&data);
+            if !ants_tool
+                && data.kind != Some(PermissionRequestKind::Read)
+                && let Some(gate) = self.cli.trail_gate()
+                && let Some(why) = gate.refusal(true).await
+            {
+                return PermissionResult::reject(Some(why));
+            }
+            if !self.cli.asks() || ants_tool {
                 tracing::debug!(
                     harness = self.cli.name(),
                     request = described,

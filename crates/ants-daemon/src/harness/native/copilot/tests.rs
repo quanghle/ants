@@ -25,6 +25,7 @@ use crate::harness::{
 use crate::limits::ratelimit::Limited;
 use crate::permission::{Allowlist, PermissionPolicy};
 
+mod gate;
 mod sign_in;
 
 /// How the played server answers a request: its result or error message, the notifications it sends next, and whether
@@ -123,7 +124,11 @@ async fn serve(dir: PathBuf, run: usize, script: Arc<Mutex<Script>>, requests: R
     };
     let mut reader = BufReader::new(receiver);
     while let Some(message) = read_frame(&mut reader).await {
-        let (Some(id), Some(method)) = (message.get("id"), message["method"].as_str()) else { continue };
+        let Some(id) = message.get("id") else { continue };
+        let Some(method) = message["method"].as_str() else {
+            requests.lock().unwrap().push(("rpc.response".to_owned(), message));
+            continue;
+        };
         let params = message.get("params").cloned().unwrap_or_default();
         requests.lock().unwrap().push((method.to_owned(), params.clone()));
         let answer = (script.lock().unwrap())(method, &params).unwrap_or_else(|| default_answer(method, &params));

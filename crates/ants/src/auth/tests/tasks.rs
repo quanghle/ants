@@ -137,13 +137,15 @@ async fn the_signer_keeps_the_task_log_ants_and_humans_ask_it_to_change() {
 
     // dev-a starts an attempt, parks it on a pull request, the wait fires and it closes the task.
     let by_ant = Requester::Ant(dev_a.clone());
+    let thread = ants_proto::ThreadId::generate();
     let change = |change: TaskChange, fence: Option<u64>| TaskRequest {
         fence,
+        thread_id: Some(thread.clone()),
         ..TaskRequest::new(&by_ant, TaskOp::Change { task: task.clone(), change })
     };
     let start = TaskChange::AttemptStarted {
         ant: dev_a.clone(),
-        thread: ants_proto::ThreadId::generate(),
+        thread: thread.clone(),
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
         channel: None,
@@ -162,8 +164,7 @@ async fn the_signer_keeps_the_task_log_ants_and_humans_ask_it_to_change() {
     assert_eq!(reason(&h_stores, &dev_a, &task).await, Some(DueReason::WaitFired));
     let run = TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() };
     applied(&a_client, &change(run, Some(fence))).await;
-    let close =
-        TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None, no_trail: None };
+    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
     applied(&a_client, &change(close, Some(fence))).await;
     assert_eq!(reason(&a_stores, &dev_a, &task).await, None, "a closed task is under none");
     for stores in [&a_stores, &h_stores] {
@@ -262,19 +263,18 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
         woken_on_attempt(&stores, &dev_a, &task, &wake).await;
 
         // dev-a closes it; a pool task of its team, of an area among its capabilities, is pulled the same way.
-        let close = async |task: TaskId| {
+        let close = async |task: TaskId, thread: ants_proto::ThreadId| {
             let fence = stores.due(&dev_a).await.unwrap().into_iter().find(|d| d.task == task).unwrap().fence;
-            let close = TaskChange::Closed {
-                resolution: Resolution::Done,
-                reason: "merged".to_owned(),
-                verdict: None,
-                no_trail: Some("a typo".to_owned()),
-            };
+            let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
             let by_ant = Requester::Ant(dev_a.clone());
+            let skip = TaskChange::AttemptNoTrail { reason: "a typo".to_owned() };
+            let skip = TaskOp::Change { task: task.clone(), change: skip };
+            let skip = TaskRequest { fence, thread_id: Some(thread), ..TaskRequest::new(&by_ant, skip) };
+            applied(&a_client, &skip).await;
             let closing = TaskRequest { fence, ..TaskRequest::new(&by_ant, TaskOp::Change { task, change: close }) };
             applied(&a_client, &closing).await;
         };
-        close(task).await;
+        close(task, wake.thread_id.clone()).await;
         let (pooled, _) = applied(&h_client, &create("Pool work", &|d| d.area = Some("rust".to_owned()))).await;
         let wake = next_in_inbox(&mut inbox).await;
         woken_on_attempt(&stores, &dev_a, &pooled, &wake).await;
@@ -282,7 +282,7 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
 
         // The human names #ops on the board: dev-a's next task starts its thread there, dev-a's top-level post stored
         // before the wake, once the channel manager added dev-a.
-        close(pooled).await;
+        close(pooled, wake.thread_id.clone()).await;
         let mut board = h_stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
         board.channel = Some(ops.clone());
         let boards = DirectKv::whole(&h_js, None, BOARDS_BUCKET).await.unwrap().past_relays();
@@ -605,8 +605,7 @@ async fn waits_fire(
     park(&using, fence, WaitSpec { kind: WaitKind::Task, on: Some(schema.to_string()), deadline }).await;
     until_task(stores, &using, "parked", |t| t.state == TaskState::Waiting).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let closed =
-        TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None, no_trail: None };
+    let closed = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
     applied(h_client, &TaskRequest::new(&by_human, TaskOp::Change { task: schema.clone(), change: closed })).await;
     until_task(stores, &using, "fired", |t| fired(t).is_some()).await;
     assert_eq!(fired(&stores.task(&using).await.unwrap().unwrap().task), Some(WaitOutcome::Fired));

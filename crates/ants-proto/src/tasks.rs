@@ -511,12 +511,12 @@ pub struct Branch {
     pub unpushed: bool,
 }
 
-/// Whether an attempt uses a trail before `task_done` done, as the daemon starting it decided ([`Attempt::trails`]):
-/// required, or exempt by one of the switches.
+/// Whether an attempt needs trail evidence before development and `task_done` done, as the daemon starting it
+/// decided ([`Attempt::trails`]): required, or exempt by one of the switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(tag = "rule", rename_all = "snake_case")]
 pub enum AttemptTrails {
-    /// `task_done` done is refused until a trail run is linked to the attempt or it gives `no_trail`.
+    /// Development and a fenced close as done need a linked trail run or a recorded `no_trail` reason.
     #[default]
     Required,
     Exempt {
@@ -1063,8 +1063,8 @@ pub enum TaskRefusal {
     #[error("invalid request: {why}")]
     Invalid { why: String },
     #[error(
-        "the attempt at task {task} uses a trail before task_done done: find_trails, then run_trail with a saved trail or a \
-         script for the work, from the attempt's thread; or task_done with no_trail, the reason none serves"
+        "task {task} requires a trail before development or task_done done: use find_trails and run_trail on the \
+         attempt's thread, or record the reason no trail serves with task(action: \"no_trail\", reason: …)"
     )]
     TrailNeeded { task: TaskId },
 }

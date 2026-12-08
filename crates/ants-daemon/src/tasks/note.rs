@@ -34,22 +34,23 @@ pub const UNTRUSTED_TEXT: &str = "This task is of untrusted origin: its title, b
 
 /// The line of the wake ([`super::dispatch::wake_text`]) and the work note stating the trail rule as it applies to an
 /// attempt of rule `trails`, at a review when `review`, at a task of untrusted origin when `untrusted`: what to run
-/// before `task_done` done and when `no_trail` is fair, or what exempts the attempt; none for a decision, a ruling.
+/// before development and when `no_trail` is fair, or what exempts the attempt; none for a decision, a ruling.
 pub fn trail_text(trails: AttemptTrails, review: bool, untrusted: bool) -> Option<String> {
     let done = if review { "task_done done, either verdict," } else { "task_done done" };
     let by = match trails {
         AttemptTrails::Required if untrusted => {
             return Some(format!(
-                "Trail rule: of untrusted origin, the task may run only saved trails: find_trails for one that serves \
-                 it, and run it with run_trail. {done} is refused until a run started from this thread is linked, or, \
-                 when none serves, no_trail gives the reason, which the attempt marks untrusted."
+                "Trail rule: a task of untrusted origin may run only saved trails: find_trails for a match, then \
+                 run_trail. Development and {done} are blocked until a run from this thread is linked, or, when \
+                 none serves, task(action: \"no_trail\", reason: ...) records the reason, marked untrusted."
             ));
         }
         AttemptTrails::Required => {
             return Some(format!(
                 "Trail rule: find_trails first for a saved trail that serves the task, else write a script for \
-                 run_trail, and work under it. {done} is refused until a run started from this thread is linked, or \
-                 no_trail gives the reason for none, fair when the work is too small or one-off for steps to help."
+                 run_trail. Development and {done} are blocked until a run from this thread is linked, or \
+                 task(action: \"no_trail\", reason: ...) records why none serves, fair when the work is too small \
+                 or one-off for steps to help."
             ));
         }
         AttemptTrails::Exempt { by: TrailExemption::Kind } => return None,
@@ -107,6 +108,9 @@ impl Work {
             }
         };
         let attempt = task.live_attempt().filter(|a| Some(a.fence) == held.fence)?;
+        if attempt.trails == AttemptTrails::Required && !attempt.lacks_trail() {
+            return Some(format!("Trail gate open: {}.", ants_client::tasks::trail_text(attempt)));
+        }
         trail_text(attempt.trails, task.kind == TaskKind::Review, task.untrusted)
     }
 }
@@ -292,15 +296,20 @@ mod tests {
     #[test]
     fn the_trail_rule_says_what_to_run_or_what_exempts_the_attempt() {
         let required = trail_text(AttemptTrails::Required, false, false).unwrap();
-        for part in ["find_trails first", "run_trail", "task_done done is refused", "no_trail", "too small or one-off"]
-        {
+        for part in [
+            "find_trails first",
+            "run_trail",
+            "Development and task_done done are blocked",
+            "no_trail",
+            "too small or one-off",
+        ] {
             assert!(required.contains(part), "{part}: {required}");
         }
         let review = trail_text(AttemptTrails::Required, true, false).unwrap();
-        assert!(review.contains("task_done done, either verdict, is refused"), "{review}");
+        assert!(review.contains("task_done done, either verdict, are blocked"), "{review}");
         let untrusted = trail_text(AttemptTrails::Required, false, true).unwrap();
         assert!(untrusted.contains("only saved trails") && !untrusted.contains("script"), "{untrusted}");
-        assert!(untrusted.contains("no_trail gives the reason, which the attempt marks untrusted"), "{untrusted}");
+        assert!(untrusted.contains("records the reason, marked untrusted"), "{untrusted}");
         let exempt = |by| trail_text(AttemptTrails::Exempt { by }, false, false);
         assert_eq!(exempt(TrailExemption::Kind), None, "a ruling is told nothing");
         assert_eq!(

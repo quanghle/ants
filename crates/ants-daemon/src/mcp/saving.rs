@@ -60,6 +60,11 @@ impl Hub {
             .handling(thread)
             .ok_or("no message is being handled on this thread; trails are saved only while one is")?;
         self.refuse_saving(thread, &current).await?;
+        if (args.replace || args.finding.is_some())
+            && let Some(why) = self.development_refusal(thread).await
+        {
+            return Err(why);
+        }
         let name = trail_name(&args.name)?;
         let finding = args.finding.as_deref().map(str::trim).filter(|finding| !finding.is_empty());
         let from = match (args.script, args.run) {

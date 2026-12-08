@@ -316,7 +316,7 @@ fn lacks_trail(task: &Task) -> bool {
 
 /// The close of a task whose pull request merged, as the ant under its attempt's fence.
 pub(super) fn closed(reason: String) -> TaskChange {
-    TaskChange::Closed { resolution: Resolution::Done, reason, verdict: None, no_trail: None }
+    TaskChange::Closed { resolution: Resolution::Done, reason, verdict: None }
 }
 
 #[cfg(test)]

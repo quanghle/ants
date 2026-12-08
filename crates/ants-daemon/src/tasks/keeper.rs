@@ -381,6 +381,14 @@ fn decide(view: &View, context: &Context, request: &TaskRequest, now: DateTime<U
                 return Err(TaskOutcome::Changed { task: id.clone() });
             }
             rights.may_change(&by, task, change).map_err(refused)?;
+            if matches!(change, TaskChange::AttemptNoTrail { .. } | TaskChange::AttemptTrailRun { .. })
+                && let Some(attempt) = task.live_attempt().filter(|a| Some(a.fence) == request.fence)
+                && request.thread_id.as_ref() != Some(&attempt.thread)
+            {
+                return Err(refused(TaskRefusal::Invalid {
+                    why: format!("the trail rule of task {id} is met only from its attempt's thread"),
+                }));
+            }
             if let TaskChange::WaitSet { wait } = change
                 && wait.kind == ants_proto::WaitKind::Review
             {

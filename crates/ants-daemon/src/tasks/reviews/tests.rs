@@ -103,7 +103,7 @@ fn a_wait_on_review_gets_a_review_per_rule_assigned_by_the_policy() {
     let open: Vec<Task> = set.tasks().filter(|t| t.id.is_under(&a) && t.id != a).cloned().collect();
     assert_eq!(verdict(&a, &open, at(2)), None, "both open");
     let close = |task: &Task, by: &str, minute, resolution, reason: &str, verdict| {
-        let change = TaskChange::Closed { resolution, reason: reason.to_owned(), verdict, no_trail: None };
+        let change = TaskChange::Closed { resolution, reason: reason.to_owned(), verdict };
         apply(Some(task), task.id.as_str(), by, minute, None, change)
     };
     let approved = close(&open[0], "dev-a", 40, Resolution::Done, "fine", Some(ReviewVerdict::Approve));
@@ -138,7 +138,6 @@ fn a_new_head_asks_each_review_again_and_reopens_those_closed() {
         resolution: Resolution::Done,
         reason: "rename".to_owned(),
         verdict: Some(ReviewVerdict::Changes),
-        no_trail: None,
     };
     set.insert(apply(set.get(&id), "sq-a.1", "dev-a", 40, None, changes));
 
@@ -189,7 +188,6 @@ fn a_pull_request_linked_after_the_wait_reaches_the_open_reviews_in_their_round(
         resolution: Resolution::Done,
         reason: "fine".to_owned(),
         verdict: Some(ReviewVerdict::Approve),
-        no_trail: None,
     };
     set.insert(apply(set.get(&arch), "sq-a.1", "dev-a", 20, None, approve));
 
@@ -228,10 +226,10 @@ fn a_closed_task_closes_its_open_reviews_and_the_author_reviews_nothing() {
     let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
     assert_eq!(review.assignee, None, "named, the author goes to the board's pool");
 
-    let reason = "merged".to_owned();
-    let close =
-        TaskChange::Closed { resolution: Resolution::Done, reason, verdict: None, no_trail: Some("a typo".into()) };
-    set.insert(apply(set.get(&a), "sq-a", "dev-b", 60, Some(5), close));
+    let skip = TaskChange::AttemptNoTrail { reason: "a typo".to_owned() };
+    let skipped = apply(set.get(&a), "sq-a", "dev-b", 59, Some(5), skip);
+    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
+    set.insert(apply(Some(&skipped), "sq-a", "dev-b", 60, Some(5), close));
     let made = settle(&mut set, &board, &a);
     assert_eq!(made.len(), 1);
     let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();

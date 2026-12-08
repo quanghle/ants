@@ -32,6 +32,7 @@ use serde::Deserialize;
 use super::Hub;
 use super::tools::{Tools, text};
 use crate::tasks::Stores;
+use crate::tasks::gate::AttemptGate;
 use crate::tasks::keeper::Keeping;
 use crate::tasks::note::UNTRUSTED_TEXT;
 use crate::tasks::waits::Deadlines;
@@ -121,11 +122,22 @@ impl TaskAccess {
     }
 }
 
+impl super::Mcp {
+    /// Leave the refusal in the task log before the daemon settles the wake.
+    pub(crate) async fn stall_unsupported(&self, thread: &ThreadId, reason: &str) -> Result<(), String> {
+        let attempt = self.task_attempt(thread).ok_or("no task attempt was taken up by this turn")?;
+        let change = TaskChange::Stalled { reason: reason.to_owned() };
+        let op = TaskOp::Change { task: attempt.task.clone(), change };
+        self.hub.ask_task(thread, op, Some(attempt.fence)).await.map(drop)
+    }
+}
+
 #[derive(Deserialize, schemars::JsonSchema)]
 struct TaskArgs {
     /// `list` (without `board`, what this ant holds and what is due to it, and the boards; with `board`, its tasks),
     /// `show` a task with its latest events, `create` one, `assign` one, `note` on one, `add_reference` or
-    /// `remove_reference` on one, `supply_input` to a parked attempt, or `why` one is not ready.
+    /// `remove_reference` on one, `supply_input` to a parked attempt, `why` one is not ready, or `no_trail` to record
+    /// why no trail serves the live attempt on this thread, before development.
     action: String,
     /// The task, such as `sq-1rm.2`: for every action other than list and create.
     #[serde(default)]
@@ -167,7 +179,7 @@ struct TaskArgs {
     /// create: the task whose work turned the new one up.
     #[serde(default)]
     discovered_from: Option<String>,
-    /// create: exempt its attempts from using a trail before `task_done` done.
+    /// create: exempt its attempts from the trail rule.
     #[serde(default)]
     no_trail: bool,
     /// note: the note, kept in the task's log.
@@ -185,6 +197,10 @@ struct TaskArgs {
     /// supply_input: the wait revision shown by `task show` or in its notice; if omitted, read the current wait.
     #[serde(default)]
     wait_revision: Option<u64>,
+    /// no_trail: why no trail serves this attempt, up to 500 characters. Fair for small or one-off work whose steps
+    /// would not benefit from a trail, or when no saved trail serves a task of untrusted origin.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -232,10 +248,6 @@ struct TaskDone {
     /// review closed as done, refused on any other kind.
     #[serde(default)]
     verdict: Option<String>,
-    /// Why no trail served the work, up to 500 characters, kept on the attempt: `done` is refused on an attempt that
-    /// uses a trail until a run started with `run_trail` from its thread is linked to it, or this is given.
-    #[serde(default)]
-    no_trail: Option<String>,
     /// The task, when not the one this thread holds: one this ant holds on another thread.
     #[serde(default)]
     task: Option<String>,
@@ -426,21 +438,31 @@ impl Hub {
     /// The entry of the task the ant holds that a declaration acts on: `task` when named, else the one whose live
     /// attempt works on `thread`.
     async fn in_hand(&self, thread: &ThreadId, task: Option<&str>) -> Result<TaskDue, String> {
-        let Some(id) = task else {
-            return self.held_on(thread).await?.ok_or_else(|| {
+        let attempt = self.task_attempt(thread);
+        let held = match task {
+            None => self.held_on(thread).await?.ok_or_else(|| {
                 "no task is in hand on this thread: no live attempt of this ant works here, so there is nothing to \
                  declare; `task` names one this ant holds on another thread (`task list` lists them)"
                     .to_owned()
-            });
+            })?,
+            Some(id) => {
+                let id = task_id(id)?;
+                self.held(|d| d.task == id).await?.ok_or_else(|| {
+                    format!(
+                        "{} holds no live attempt at task {id}, so there is nothing to declare for it: `task list` lists \
+                         what this ant holds",
+                        self.ant
+                    )
+                })?
+            }
         };
-        let id = task_id(id)?;
-        self.held(|d| d.task == id).await?.ok_or_else(|| {
-            format!(
-                "{} holds no live attempt at task {id}, so there is nothing to declare for it: `task list` lists \
-                 what this ant holds",
-                self.ant
-            )
-        })
+        if let Some(attempt) = attempt
+            && (held.thread.as_ref() == Some(thread) || held.task == attempt.task)
+            && (held.task != attempt.task || held.fence != Some(attempt.fence))
+        {
+            return Err(format!("the attempt at task {} has ended meanwhile; nothing to retry", attempt.task));
+        }
+        Ok(held)
     }
 
     /// The entry of the task whose live attempt works on `thread`, if this ant holds one.
@@ -455,35 +477,20 @@ impl Hub {
         Ok(due.into_iter().find(|d| d.fence.is_some() && wanted(d)))
     }
 
-    /// Link run `run`, just started with `run_trail` from `thread`, to the live attempt working there as the trail it
-    /// uses, under the attempt's fence (decision ants-ck040, C6). What `run_trail`'s answer adds: nothing when the
-    /// daemon serves no board or no attempt of this ant works on the thread, else that the run is linked, or why not
-    /// and what to do then; the run goes on either way.
-    pub(super) async fn link_trail_run(&self, thread: &ThreadId, run: &RunId) -> String {
-        if self.tasks.get().is_none() {
-            return String::new();
-        }
-        let unlinked = |why: &str| {
-            format!(
-                " The run is not linked to a task attempt: {why}. Unlinked, it does not count as the trail of an \
-                 attempt on this thread: while one lives here, run_trail again, or give task_done no_trail with a \
-                 reason."
-            )
-        };
-        let held = match self.held_on(thread).await {
-            Ok(Some(held)) => held,
-            Ok(None) => return String::new(),
-            Err(e) => {
-                tracing::warn!(%thread, %run, error = e, "finding the attempt a trail run serves");
-                return unlinked(&e);
-            }
-        };
+    /// Link to the attempt the turn started under, not an attempt that took over the thread while the run started.
+    pub(super) async fn link_trail_run(&self, thread: &ThreadId, attempt: Option<&AttemptGate>, run: &RunId) -> String {
+        let Some(attempt) = attempt else { return String::new() };
         let change = TaskChange::AttemptTrailRun { run: run.clone() };
-        match self.ask_task_as(thread, TaskOp::Change { task: held.task.clone(), change }, held.fence, false).await {
+        let op = TaskOp::Change { task: attempt.task.clone(), change };
+        match self.ask_task_as(thread, op, Some(attempt.fence), false).await {
             Ok((task, _)) => format!(" It is linked to the live attempt at task {task} on this thread, as its trail."),
             Err(e) => {
-                tracing::warn!(task = %held.task, %thread, %run, error = e, "linking a trail run to its attempt");
-                unlinked(&format!("linking it to the attempt at task {} failed: {e}", held.task))
+                tracing::warn!(task = %attempt.task, %thread, %run, error = e, "linking a trail run to its attempt");
+                format!(
+                    " The run is not linked to the attempt at task {}: {e}. Run run_trail again from the live \
+                     attempt, or record the reason with task(action: \"no_trail\", reason: …).",
+                    attempt.task
+                )
             }
         }
     }
@@ -524,13 +531,21 @@ impl Hub {
                 }
             }
         }
-        match self.settled_of(thread).await {
-            Ok(settled) => settled?.untrusted_task.map(|worked| UntrustedAttempt {
-                why: format!("this thread worked on task {}, of untrusted origin", worked.task),
-                origin: webhook(worked.created_by),
-            }),
-            Err(e) => unread(format!("{e:#}")),
-        }
+        let earlier = match self.settled_of(thread).await {
+            Ok(settled) => settled.and_then(|s| s.untrusted_task),
+            Err(e) => return unread(format!("{e:#}")),
+        };
+        let (task, by) = match earlier {
+            Some(worked) => (worked.task, worked.created_by),
+            None => {
+                let attempt = self.task_attempt(thread)?;
+                (attempt.task.clone(), attempt.untrusted_by.clone()?)
+            }
+        };
+        Some(UntrustedAttempt {
+            why: format!("this thread worked on task {task}, of untrusted origin"),
+            origin: webhook(by),
+        })
     }
 
     /// What `task` does: `action` read or changed.
@@ -610,10 +625,27 @@ impl Hub {
                 let (task, _) = self.ask_task_request(&request, false).await?;
                 Ok(format!("Input supplied to task {task}. Its attempt resumes on the task thread."))
             }
+            "no_trail" => self.task_no_trail(thread, args).await,
             other => Err(format!(
-                "{other}: the action is list, show, create, assign, note, add_reference, remove_reference, supply_input or why"
+                "{other}: the action is list, show, create, assign, note, add_reference, remove_reference, supply_input, \
+                 why or no_trail"
             )),
         }
+    }
+
+    async fn task_no_trail(&self, thread: &ThreadId, args: TaskArgs) -> Result<String, String> {
+        if args.task.is_some() {
+            return Err("no_trail applies only to the attempt on this thread; leave out `task`".to_owned());
+        }
+        let reason = args.reason.ok_or("no_trail takes the reason no trail serves (`reason`)")?;
+        self.may_write_thread(thread).await?;
+        let attempt = self.task_attempt(thread).ok_or("no live task attempt was taken up by this turn")?;
+        let op = TaskOp::Change {
+            task: attempt.task.clone(),
+            change: TaskChange::AttemptNoTrail { reason: reason.trim().to_owned() },
+        };
+        let task = self.ask_task(thread, op, Some(attempt.fence)).await?;
+        Ok(format!("Recorded no_trail for the live attempt at task {task}. Development tools are now eligible."))
     }
 
     /// `task create`, of untrusted origin when `untrusted` says why: it then names no assignee and no parent, and goes
@@ -826,8 +858,7 @@ impl Hub {
         let held = self.in_hand(thread, args.task.as_deref()).await?;
         self.may_declare(thread, &held).await?;
         self.record_branch(&held).await;
-        let no_trail = args.no_trail.filter(|why| !why.trim().is_empty());
-        let change = TaskChange::Closed { resolution, reason: args.reason, verdict, no_trail };
+        let change = TaskChange::Closed { resolution, reason: args.reason, verdict };
         let task = self.ask_task(thread, TaskOp::Change { task: held.task, change }, held.fence).await?;
         let verdict = match verdict {
             Some(ReviewVerdict::Approve) => ", approving the work",
@@ -941,7 +972,8 @@ async fn why(access: &TaskAccess, id: &TaskId) -> Result<String, String> {
     if reasons.is_empty() {
         return Ok(format!("Task {id} is ready."));
     }
-    let lines: Vec<String> = reasons.iter().map(|r| format!("- {r}")).collect();
+    let mut lines: Vec<String> = reasons.iter().map(|r| format!("- {r}")).collect();
+    lines.extend(ants_client::tasks::trail_gate(&history.task).map(|why| format!("- {why}")));
     Ok(format!("Task {id} is not ready:\n{}", lines.join("\n")))
 }
 
@@ -966,7 +998,7 @@ fn show(history: &TaskHistory) -> String {
         let _ = writeln!(text, "area: {area}");
     }
     if task.no_trail {
-        let _ = writeln!(text, "no_trail: its attempts are exempt from using a trail");
+        let _ = writeln!(text, "no_trail: new attempts are exempt from using a trail");
     }
     if let Some(review) = &task.review {
         let head = review.head.as_deref().map_or_else(String::new, |h| format!(" at the head {h}"));
@@ -1011,6 +1043,9 @@ fn show(history: &TaskHistory) -> String {
         }
         let _ = writeln!(text, "{}", ants_client::tasks::trail_text(attempt));
     }
+    if let Some(why) = ants_client::tasks::trail_gate(task) {
+        let _ = writeln!(text, "{why}");
+    }
     for thread in &task.threads {
         let place =
             thread.channel.as_ref().map_or_else(|| " (the ant's own)".to_owned(), |c| format!(" in channel {c}"));
@@ -1054,12 +1089,12 @@ fn event_line(event: &TaskEvent) -> String {
         TaskChange::Linked { link: Link::Reference { label, url } } => format!(" reference: {label}: {url}"),
         TaskChange::ReferenceRemoved { url } => format!(": {url}"),
         TaskChange::Noted { note } => format!(": {note}"),
-        TaskChange::Closed { resolution, reason, verdict, no_trail } => {
-            let no_trail = no_trail.as_deref().map_or_default(|why| format!(" (no trail: {why})"));
+        TaskChange::Closed { resolution, reason, verdict } => {
             let verdict = verdict.map_or_default(|v| format!(" ({})", v.as_str()));
-            format!(" {}{verdict}: {reason}{no_trail}", resolution.as_str())
+            format!(" {}{verdict}: {reason}", resolution.as_str())
         }
         TaskChange::AttemptTrailRun { run } => format!(" {run}"),
+        TaskChange::AttemptNoTrail { reason } => format!(": {reason}"),
         TaskChange::Released { reason, to: Some(to) } => format!(" to {to}: {reason}"),
         TaskChange::Stalled { reason } => format!(": {reason}"),
         _ => String::new(),
@@ -1190,10 +1225,8 @@ impl Tools {
 
     #[tool(description = "Close the task in hand on this thread as done, or as failed, with the reason: what was \
         done and where. A review closed as done gives its `verdict`, `approve` or `changes` (the reason saying what to \
-        change); failed says the review could not be made. Done is refused on an attempt that uses a trail, as its \
-        wake says, until a run started with run_trail from this thread is linked to it (find_trails finds a saved \
-        one), or `no_trail` gives the reason none served, at most 500 characters: fair when the work is too small or \
-        one-off for steps to help, or no saved trail serves a task of untrusted origin. One of the three ways a turn \
+        change); failed says the review could not be made. Done requires a linked run or a reason already recorded \
+        with task(action: \"no_trail\", reason: …) on a trail-required attempt. Failed needs neither. One of the three ways a turn \
         holding a task ends. `task` names another task this ant holds instead.")]
     async fn task_done(
         &self,

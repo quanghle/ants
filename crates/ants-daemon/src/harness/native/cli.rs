@@ -83,6 +83,10 @@ impl Cli {
         self.reports.own_turns.clone()
     }
 
+    pub(super) fn trail_gate(&self) -> Option<&Arc<crate::tasks::gate::AttemptGate>> {
+        self.reports.trail_gate.as_ref()
+    }
+
     pub(super) fn processes(&self) -> Option<&Arc<Processes>> {
         self.reports.processes.as_ref()
     }

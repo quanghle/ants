@@ -39,8 +39,7 @@ async fn made(fx: &Fixture, title: &str, assignee: Assignee, parent: Option<&Tas
 
 /// Close `task` done, as the human.
 async fn close(fx: &Fixture, task: &TaskId) {
-    let change =
-        TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None, no_trail: None };
+    let change = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
     let request = TaskRequest::new(&human(), TaskOp::Change { task: task.clone(), change });
     applied(fx.lead.ask(&request).await.unwrap());
 }

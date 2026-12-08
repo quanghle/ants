@@ -150,6 +150,12 @@ impl ServerHandler for Tools {
         if let Some(refused) = self.refused_in_review(&request.name, &context) {
             return Ok(refused.into());
         }
+        let action = request.arguments.as_ref().and_then(|args| args.get("action")).and_then(serde_json::Value::as_str);
+        if !crate::tasks::gate::before_trail(&request.name, action)
+            && let Some(why) = self.hub.development_refusal(&self.thread(&context)?).await
+        {
+            return Ok(text(Err(why)).into());
+        }
         if let Some((provider, tool)) = self.provider_of(&request.name) {
             let thread = self.thread(&context)?;
             let arguments = request.arguments.unwrap_or_default();
@@ -244,9 +250,10 @@ fn instructions(ant: &UserId, hub: &Hub, assisting: Option<&UserId>, provider: O
     if hub.tasks.get().is_some() {
         text.push_str(
             " task reads and changes the task board, the tasks assigned to ants, teams and humans that the daemons \
-             start: list, show, create, assign, note, and why one is not ready. A turn on a thread holding a task \
-             ends by declaring where it stands: task_done, task_wait on something named until a deadline, or \
-             task_release with the reason.",
+             start: list, show, create, assign, note, and why one is not ready. On a trail-required attempt, \
+             development starts only after run_trail links a run to it or task(action: \"no_trail\", reason: …) \
+             records why no trail serves. A turn on a thread holding a task ends by declaring where it stands: \
+             task_done, task_wait on something named until a deadline, or task_release with the reason.",
         );
     }
     if hub.requester.get().is_some() {

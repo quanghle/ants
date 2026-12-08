@@ -135,6 +135,16 @@ impl Inbox<'_> {
         text: String,
     ) -> Option<Joined> {
         let envelope = &incoming.envelope;
+        if let Some(mcp) = self.mcp {
+            match mcp.can_join_attempt(envelope).await {
+                Ok(true) => {}
+                Ok(false) => return Some(Joined::Refused),
+                Err(e) => {
+                    tracing::warn!(thread = %envelope.thread_id, error = format!("{e:#}"), "checking the attempt of a message joining a turn");
+                    return Some(Joined::Refused);
+                }
+            }
+        }
         let stored = crate::files::stored(msg);
         let text = match Attached::new(self.js.clone(), incoming.attached(), stored) {
             Some(attached) => format!("{text}\n\n{}", attached.show(false).await.lines),

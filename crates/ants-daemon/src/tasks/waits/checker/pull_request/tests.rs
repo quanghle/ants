@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use ants_proto::{Link, TaskDraft, TaskEvent, TaskId, TaskOp, TaskRequest, TaskState, TrailFunction};
+use ants_proto::{Link, Requester, TaskDraft, TaskEvent, TaskId, TaskOp, TaskRequest, TaskState, TrailFunction};
 use ants_test_support::user as p;
 use chrono::TimeDelta;
 use futures::future::BoxFuture;
@@ -93,7 +93,10 @@ async fn the_merge_of_the_task_s_own_pull_request_closes_it_done_with_the_commit
     let none = BTreeMap::new();
     let (task, fence, thread) = fx.started("Ship it", "m1").await;
     let run = TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() };
-    applied(fx.ask(&task, fence, run).await);
+    let mut link = TaskRequest::new(&Requester::Ant(p("dev-b")), TaskOp::Change { task: task.clone(), change: run });
+    link.thread_id = Some(thread.clone());
+    link.fence = Some(fence);
+    applied(fx.keeping.ask(&link).await.unwrap());
     park(&fx, &task, fence, wait(WaitKind::PullRequest, None, TimeDelta::days(3))).await;
 
     let linking = async {

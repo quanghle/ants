@@ -161,6 +161,8 @@ struct Live {
     fallback: Option<usize>,
     /// Whether it runs a review's prompts ([`Launch::for_review`]).
     review: bool,
+    /// The required task attempt whose gate the harness was opened with, if any.
+    trail_fence: Option<u64>,
     last_used: Instant,
     /// Prompts in flight. A busy harness is never stopped.
     busy: usize,
@@ -436,14 +438,35 @@ impl Pool {
     }
 
     /// [`Pool::run`] on `fallback`, `None` for the ant's own harness. An error on a fallback carries `OnFallback`.
-    pub async fn run_on(&self, thread: &ThreadId, mut prompt: Prompt, fallback: Option<usize>) -> Result<Reply> {
+    pub async fn run_on(&self, thread: &ThreadId, prompt: Prompt, fallback: Option<usize>) -> Result<Reply> {
+        self.run_for(thread, prompt, fallback, None).await
+    }
+
+    pub(crate) async fn run_for(
+        &self,
+        thread: &ThreadId,
+        mut prompt: Prompt,
+        fallback: Option<usize>,
+        attempt: Option<Arc<crate::tasks::gate::AttemptGate>>,
+    ) -> Result<Reply> {
         let on = |e: anyhow::Error| match fallback.and_then(|i| Some((i, self.fallbacks.get(i)?))) {
             Some((index, (name, _))) => e.context(OnFallback { index, name: name.clone() }),
             None => e,
         };
+        let gate = attempt.filter(|attempt| attempt.required);
+        let launch = self.launch_on(fallback)?;
+        if let Some(gate) = &gate
+            && !launch.enforces_trail_gate()
+        {
+            return Err(crate::tasks::gate::UnsupportedGate {
+                task: gate.task.clone(),
+                harness: launch.harness_name().to_owned(),
+            }
+            .into());
+        }
         let review = self.launch.policy().reviewing(thread);
         let (began, human) = (prompt.began.take(), prompt.from_human);
-        let lease = self.checkout(thread, fallback, (review, human), began).await.map_err(on)?;
+        let lease = self.checkout(thread, fallback, (review, human), began, gate).await.map_err(on)?;
         let before = lease.session.id();
         let mut reply = lease.session.run(prompt).await.map_err(on);
         let after = lease.session.id();
@@ -656,6 +679,7 @@ impl Pool {
         fallback: Option<usize>,
         (review, human): (bool, bool),
         began: Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>,
+        gate: Option<Arc<crate::tasks::gate::AttemptGate>>,
     ) -> Result<Lease<'_>> {
         let tell = |began: Option<tokio::sync::oneshot::Sender<_>>| {
             if let Some(began) = began {
@@ -665,14 +689,14 @@ impl Pool {
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
-            match self.claim(thread, fallback, review, human) {
+            match self.claim(thread, fallback, review, human, gate.as_ref().map(|gate| gate.fence)) {
                 Claim::Live(session, cwd, harness) => {
                     tell(began);
                     return Ok(Lease { pool: self, thread: thread.clone(), session, cwd, rebuilt: false, harness });
                 }
                 Claim::Start => {
                     tell(began);
-                    return self.start(thread, fallback, review).await;
+                    return self.start(thread, fallback, review, gate).await;
                 }
                 Claim::Reread(work) => {
                     for work in work {
@@ -688,7 +712,14 @@ impl Pool {
         }
     }
 
-    fn claim(&self, thread: &ThreadId, fallback: Option<usize>, review: bool, human: bool) -> Claim {
+    fn claim(
+        &self,
+        thread: &ThreadId,
+        fallback: Option<usize>,
+        review: bool,
+        human: bool,
+        trail_fence: Option<u64>,
+    ) -> Claim {
         let mut slots = self.slots();
         let restarts = self.restarts.load(Ordering::Relaxed);
         match slots.get_mut(thread) {
@@ -696,6 +727,7 @@ impl Pool {
                 if live.session.is_alive()
                     && live.fallback == fallback
                     && live.review == review
+                    && live.trail_fence == trail_fence
                     && live.restarts == restarts =>
             {
                 live.busy += 1;
@@ -848,7 +880,13 @@ impl Pool {
     /// Start the harness of a thread claimed as [`Slot::Starting`] on `fallback`, for a review if `review`, resuming
     /// its stored session unless that last ran in another harness or in a directory the thread no longer works in
     /// ([`Pool::directory`]).
-    async fn start(&self, thread: &ThreadId, fallback: Option<usize>, review: bool) -> Result<Lease<'_>> {
+    async fn start(
+        &self,
+        thread: &ThreadId,
+        fallback: Option<usize>,
+        review: bool,
+        gate: Option<Arc<crate::tasks::gate::AttemptGate>>,
+    ) -> Result<Lease<'_>> {
         let mut starting = Starting { pool: self, thread, done: false };
         let restarts = self.restarts.load(Ordering::Relaxed);
         let launch = self.launch_on(fallback)?;
@@ -873,7 +911,8 @@ impl Pool {
             .as_ref()
             .filter(|_| !moved && !cloned && !arrived && left.is_none())
             .map(|stored| stored.session.clone());
-        let launch = launch.for_thread(thread).in_dir(cwd.clone());
+        let trail_fence = gate.as_ref().map(|gate| gate.fence);
+        let launch = launch.for_thread(thread).in_dir(cwd.clone()).with_trail_gate(gate);
         let session = if arrived {
             Session::start_over(&launch, Rebuild::Arrived).await?
         } else if moved {
@@ -922,6 +961,7 @@ impl Pool {
             cwd: cwd.clone(),
             fallback,
             review,
+            trail_fence,
             last_used,
             busy: 1,
             restarts,

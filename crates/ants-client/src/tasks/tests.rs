@@ -54,12 +54,7 @@ fn a_board_s_tasks_are_the_last_records_of_its_keys_by_id() {
         Some(&a.task),
         "sq-a",
         4,
-        TaskChange::Closed {
-            resolution: ants_proto::Resolution::Done,
-            reason: "done".to_owned(),
-            verdict: None,
-            no_trail: None,
-        },
+        TaskChange::Closed { resolution: ants_proto::Resolution::Done, reason: "done".to_owned(), verdict: None },
     );
     let messages =
         vec![stored(1, &a), stored(2, &child), stored(3, &second), stored(4, &done), message(5, "sq.z", None)];
@@ -134,7 +129,7 @@ fn attempted(trails: AttemptTrails, live: bool) -> ants_proto::Task {
 fn an_attempt_s_trail_rule_names_its_runs_or_the_reason_it_used_none_marked_untrusted() {
     let mut task = attempted(AttemptTrails::Required, true);
     let attempt = task.attempt.as_mut().unwrap();
-    assert_eq!(trail_text(attempt), "trail required; no trail run yet");
+    assert_eq!(trail_text(attempt), "trail required; trail gate blocked");
     attempt.no_trail = Some(ants_proto::NoTrail { reason: "a typo".to_owned(), untrusted: true });
     assert_eq!(trail_text(attempt), "trail required; no trail (untrusted task): a typo");
     attempt.no_trail.as_mut().unwrap().untrusted = false;
@@ -146,7 +141,7 @@ fn an_attempt_s_trail_rule_names_its_runs_or_the_reason_it_used_none_marked_untr
 }
 
 #[test]
-fn a_board_marks_a_task_s_no_trail_flag_a_skipped_trail_and_a_live_attempt_exempt_by_colony_or_ant() {
+fn a_board_marks_a_blocked_gate_a_skip_and_a_trail_exemption() {
     let mut flagged = attempted(AttemptTrails::Exempt { by: TrailExemption::Task }, true);
     flagged.no_trail = true;
     assert_eq!(trail_mark(&flagged), Some(TrailMark::NoTrail));
@@ -158,7 +153,14 @@ fn a_board_marks_a_task_s_no_trail_flag_a_skipped_trail_and_a_live_attempt_exemp
         assert_eq!(trail_mark(&attempted(AttemptTrails::Exempt { by }, false)), None, "an ended attempt: {by:?}");
     }
     assert_eq!(trail_mark(&attempted(AttemptTrails::Exempt { by: TrailExemption::Kind }, true)), None, "a decision");
-    assert_eq!(trail_mark(&attempted(AttemptTrails::Required, true)), None);
+    let mut blocked = attempted(AttemptTrails::Required, true);
+    blocked.no_trail = true;
+    assert_eq!(trail_mark(&blocked), Some(TrailMark::Blocked), "the task flag only exempts new attempts");
+    let why = trail_gate(&blocked).unwrap();
+    assert!(why.contains("run_trail on the attempt's thread") && why.contains("task(action: \"no_trail\""), "{why}");
+    blocked.no_trail = false;
+    blocked.attempt.as_mut().unwrap().trail_runs.push("run-7".parse().unwrap());
+    assert_eq!((trail_mark(&blocked), trail_gate(&blocked)), (None, None));
     let none = TaskDraft::new("A", 2).task(tid("sq-b"), &p("alice"), at(1)).unwrap();
     assert_eq!((trail_mark(&none), TrailMark::Skipped.as_str()), (None, "[trail skipped]"));
 }

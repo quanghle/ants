@@ -139,11 +139,12 @@ fn a_board_shows_each_member_on_what_then_the_unheld_ready_the_stalled_and_the_i
         "  team squid (lead zelda); owner alice",
         "members:",
         "  zelda ★ lead: sq-b waiting for 1h on pull_request https://forge/pr/7 (deadline in 3h00m) [fields/port not \
-         pushed]: Port the field",
-        "  dev-a: sq-a active for 12m: Port the button",
+         pushed] [trail gate]: Port the field",
+        "  dev-a: sq-a active for 12m [trail gate]: Port the button",
         "  dev-b: idle; 1 ready assigned: sq-d",
         "  dev-c: idle",
-        "  ext (not on team squid): sq-h active for 5m: Help out",
+        "  ext (not on team squid): sq-h active for 5m [trail gate]: Help out",
+        "  [trail gate]: development waits for a linked trail run or a recorded skip reason.",
         "triage (of untrusted origin: the lead accepts or assigns each):",
         "  sq-j  P2  by ci 40m ago  Red CI on main",
         "unassigned ready:",
@@ -295,7 +296,7 @@ fn a_task_shows_its_no_trail_flag_and_its_attempt_s_trail_rule_and_the_board_mar
     let set = TaskSet::new([flagged.clone(), optional.clone(), skipped.clone()]);
 
     let shown = show_lines(&set, &flagged, 4, now());
-    assert!(shown.contains(&"  no_trail: its attempts are exempt from using a trail".to_owned()), "{shown:?}");
+    assert!(shown.contains(&"  no_trail: new attempts are exempt from using a trail".to_owned()), "{shown:?}");
     assert!(shown.contains(&"  trail: trail optional (exempt by the task); no trail run yet".to_owned()), "{shown:?}");
     let shown = show_lines(&set, &skipped, 4, now());
     assert!(
@@ -312,6 +313,19 @@ fn a_task_shows_its_no_trail_flag_and_its_attempt_s_trail_rule_and_the_board_mar
     let marks: Vec<_> = view.members.iter().flat_map(|m| &m.in_hand).map(|h| (h.task.as_str(), h.trail)).collect();
     assert!(marks.contains(&("sq-a", Some(TrailMark::NoTrail))), "{marks:?}: {json}");
     assert!(marks.contains(&("sq-b", Some(TrailMark::Optional))), "{marks:?}");
+
+    let mut blocked = started(task("d", "Read the fixture", 2, 30), "dev-a", 5);
+    blocked.no_trail = true;
+    let set = TaskSet::new([blocked.clone()]);
+    let text = BoardView::of(&board(), &set, &directory(), now()).text(now());
+    assert!(text.contains("sq-d active for 5m [trail gate]"), "{text}");
+    assert!(
+        text.contains("[trail gate]: development waits for a linked trail run or a recorded skip reason"),
+        "{text}"
+    );
+    for lines in [show_lines(&set, &blocked, 7, now()), why_lines(&set, &blocked, now())] {
+        assert!(lines.iter().any(|line| line.contains("requires a trail before development")), "{lines:?}");
+    }
 
     // A task whose last attempt skipped the trail, open again and unheld, is marked in the ready rows.
     skipped.state = TaskState::Open;

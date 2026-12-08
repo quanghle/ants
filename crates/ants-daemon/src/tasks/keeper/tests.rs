@@ -255,8 +255,7 @@ async fn the_queue_holds_what_is_due_to_whom_and_what_each_ant_holds_as_the_log_
     assert_eq!(due_of(&stores, "backend", &pooled).await, None, "blocked");
 
     // The blocker closing makes the blocked task due; the blocker no longer is.
-    let close =
-        TaskChange::Closed { resolution: Resolution::Done, reason: "done".to_owned(), verdict: None, no_trail: None };
+    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "done".to_owned(), verdict: None };
     ask(change(&ant("dev-a"), &blocker, close)).await;
     assert_eq!(due_of(&stores, "dev-a", &blocker).await, None);
     assert_eq!(due_of(&stores, "backend", &pooled).await, Some(DueReason::Pool));
@@ -386,10 +385,12 @@ async fn an_attempt_ended_leaves_the_task_to_whom_it_is_due_or_to_none() {
 
     // Closed: due to none.
     let (closed, fence) = started_on(&asker, &stores, "Closed").await;
-    let no_trail = Some("a typo".to_owned());
+    let mut skip = under(&closed, TaskChange::AttemptNoTrail { reason: "a typo".to_owned() }, fence);
+    skip.thread_id = Some(thread());
+    ask(skip).await;
     ask(under(
         &closed,
-        TaskChange::Closed { resolution: Resolution::Done, reason: "done".to_owned(), verdict: None, no_trail },
+        TaskChange::Closed { resolution: Resolution::Done, reason: "done".to_owned(), verdict: None },
         fence,
     ))
     .await;

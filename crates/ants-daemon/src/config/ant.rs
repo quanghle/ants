@@ -457,6 +457,15 @@ impl Ant {
             .collect()
     }
 
+    /// The ant's primary and fallback harnesses on which a trail-required attempt would stall.
+    pub fn without_trail_gate(&self, harnesses: &Harnesses) -> Vec<Arc<Harness>> {
+        let Some(ran) = self.ran(harnesses) else { return Vec::new() };
+        let mut seen = BTreeSet::new();
+        ran.into_iter()
+            .filter(|harness| !harness.enforces_trail_gate() && seen.insert(harness.name().to_owned()))
+            .collect()
+    }
+
     /// Its harness and then its fallbacks' as they resolve in `harnesses`; None where its own does not.
     fn ran(&self, harnesses: &Harnesses) -> Option<Vec<Arc<Harness>>> {
         let own = harnesses.named(self.harness.as_deref()).ok()?;

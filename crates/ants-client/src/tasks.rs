@@ -2,7 +2,7 @@
 //! its key in [`TASKS_BUCKET`] ([`history_of`]), a board's tasks from the last message of each key
 //! ([`board_tasks_of`]), the boards of [`BOARDS_BUCKET`] ([`boards_of`]) and what is due to a holder in
 //! [`TASK_QUEUE_BUCKET`], with what each ant holds ([`due_of`]); and how a task stands with the trail rule, as every
-//! client says it ([`trail_text`], [`trail_mark`]). The reads themselves are [`crate::client::Client`]'s for a human, and the
+//! client says it ([`trail_text`], [`trail_mark`], [`trail_gate`]). The reads themselves are [`crate::client::Client`]'s for a human, and the
 //! daemon's (`ants_daemon::tasks`) for an ant, the CLI and `ants signer`, both by batched direct gets naming no
 //! subject, skipping the messages a stream relayed.
 
@@ -140,26 +140,40 @@ pub fn trail_text(attempt: &Attempt) -> String {
         (_, false) => format!("{rule}; trail runs: {runs}"),
         (Some(skip), true) if skip.untrusted => format!("{rule}; no trail (untrusted task): {}", skip.reason),
         (Some(skip), true) => format!("{rule}; no trail: {}", skip.reason),
+        (None, true) if attempt.is_live() && attempt.lacks_trail() => format!("{rule}; trail gate blocked"),
         (None, true) => format!("{rule}; no trail run yet"),
     }
+}
+
+/// Why development on a live attempt is blocked, and what opens the gate.
+pub fn trail_gate(task: &Task) -> Option<String> {
+    task.live_attempt().filter(|attempt| attempt.lacks_trail())?;
+    let mut why = TaskRefusal::TrailNeeded { task: task.id.clone() }.to_string();
+    if task.untrusted {
+        why.push_str("; only saved trails can run from a task of untrusted origin");
+    }
+    Some(why)
 }
 
 /// What a board's line marks of a task and the trail rule ([`trail_mark`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrailMark {
+    /// The live attempt needs a linked run or a recorded reason before development.
+    Blocked,
     /// The task's `no_trail` flag exempts its attempts.
     NoTrail,
-    /// Its latest attempt ended giving `no_trail`, the reason it used none.
+    /// The latest attempt recorded why it used no trail.
     Skipped,
     /// Its live attempt is exempt by the colony's settings or its ant's config.
     Optional,
 }
 
 impl TrailMark {
-    /// The marker a line shows: `[no trail]`, `[trail skipped]`, `[trail optional]`.
+    /// The marker a line shows.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Blocked => "[trail gate]",
             Self::NoTrail => "[no trail]",
             Self::Skipped => "[trail skipped]",
             Self::Optional => "[trail optional]",
@@ -167,10 +181,12 @@ impl TrailMark {
     }
 }
 
-/// What a board's line marks of `task` and the trail rule, if anything: its `no_trail` flag, else its latest attempt
-/// having given a reason for no trail, else its live attempt exempt by the colony or its ant. An attempt exempt by its
-/// task's kind (a decision) or using a trail is not marked.
+/// A blocked trail gate takes precedence over the task's `no_trail` flag, then a recorded skip or a live exemption by
+/// the colony or its ant. A decision or an attempt using a trail needs no marker.
 pub fn trail_mark(task: &Task) -> Option<TrailMark> {
+    if task.live_attempt().is_some_and(Attempt::lacks_trail) {
+        return Some(TrailMark::Blocked);
+    }
     if task.no_trail {
         return Some(TrailMark::NoTrail);
     }

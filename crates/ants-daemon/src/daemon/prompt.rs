@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use agent_client_protocol::v1::schema::StopReason;
 use ants_proto::{
     Envelope, Error as ProtoError, EscalationReason, Hold, Humans, NoReplyWhy, NoticeKind, PromptEnd, Stage, State,
-    StatusUpdate, SummaryRequest, UserId,
+    StatusUpdate, SummaryRequest, ThreadId, UserId,
 };
 use anyhow::Result;
 use async_nats::jetstream;
@@ -28,6 +28,7 @@ use crate::monitoring::metrics::PromptOutcome;
 use crate::monitoring::status::{self, Status};
 use crate::sync::MutexExt as _;
 use crate::tasks::attempts::Event;
+use crate::tasks::gate::UnsupportedGate;
 use crate::worktrees::{Branch, WorktreeFailed};
 
 use super::control::{Cancel, Why};
@@ -121,10 +122,15 @@ impl Unnarrowed {
 }
 
 /// The turn of `incoming`, the message its thread handles now, on the ant's MCP server ([`crate::mcp::Mcp::begin`]).
-fn begin_turn(mcp: &crate::mcp::Mcp, incoming: &Incoming, msg: &jetstream::Message, seq: u64) -> crate::mcp::Turn {
+async fn begin_turn(
+    mcp: &crate::mcp::Mcp,
+    incoming: &Incoming,
+    msg: &jetstream::Message,
+    seq: u64,
+) -> Result<crate::mcp::Turn> {
     let carried = incoming.attached().into_iter().map(|(handle, _)| handle).collect();
     let post = incoming.post.as_ref().map(|posted| (posted.post.clone(), seq));
-    mcp.begin(&incoming.envelope).carrying(carried, crate::files::stored(msg)).answering(post)
+    Ok(mcp.begin_checked(&incoming.envelope).await?.carrying(carried, crate::files::stored(msg)).answering(post))
 }
 
 impl Inbox<'_> {
@@ -145,7 +151,13 @@ impl Inbox<'_> {
         cancelled: bool,
     ) -> [Option<String>; 2] {
         let thread = &envelope.thread_id;
-        let publishing = self.publisher.zip(self.pool.worktrees());
+        let mut publishing = self.publisher.zip(self.pool.worktrees());
+        if publishing.is_some()
+            && let Some(attempt) = self.mcp.and_then(|mcp| mcp.task_attempt(thread))
+            && attempt.refusal(false).await.is_some()
+        {
+            publishing = None;
+        }
         if let Some((publisher, worktrees)) = publishing {
             publisher.note_opening(worktrees, thread, &envelope.text).await;
         }
@@ -225,6 +237,11 @@ impl Inbox<'_> {
             return Ok(());
         }
         self.settle_origin(incoming).await?;
+        let joining = incoming.steered == Steered::Joining;
+        let _turn = match self.mcp.filter(|_| !joining) {
+            Some(mcp) => Some(begin_turn(mcp, incoming, msg, seq).await?),
+            None => None,
+        };
         if !cut_off {
             // Durable before the harness can run anything.
             self.marks.attempts.start(seq, envelope).await?;
@@ -238,10 +255,9 @@ impl Inbox<'_> {
         status::state(self.client, self.ant, thread, State::Working);
 
         // A message joining a running prompt takes over the turn of the message it started with.
-        let (joining, started) = (incoming.steered == Steered::Joining, std::time::SystemTime::now());
+        let started = std::time::SystemTime::now();
         self.warn_unnarrowed(incoming);
         let _narrowed = self.narrow_turn(envelope, joining);
-        let _turn = self.mcp.filter(|_| !joining).map(|mcp| begin_turn(mcp, incoming, msg, seq));
         let _asking = self.approvals.filter(|_| !joining).map(|approvals| approvals.begin(envelope));
         let text =
             crate::sync::boxed(|| self.prompt_for(incoming, read.as_ref(), &humans, cut_off, own.then_some(spent)))
@@ -275,10 +291,7 @@ impl Inbox<'_> {
                 tracing::warn!(%thread, error = format!("{e:#}"), "cancelled prompt failed");
                 crate::harness::Reply::default()
             }
-            Err(e) => {
-                self.note_failed(thread, &measured, &e, worked).await;
-                return self.prompt_failed(h, e, cut_off, worked).await;
-            }
+            Err(e) => return crate::sync::boxed(|| self.failed_answer(h, read, e, cut_off, worked, &measured)).await,
             Ok(reply) => reply,
         };
         self.count_prompt().await;
@@ -301,13 +314,52 @@ impl Inbox<'_> {
         let notice = [fallback_notice, limit_notice, cancel_notice, branch_notice, publish_notice, mentions_notice];
         let notice = notice.into_iter().flatten().collect::<Vec<_>>().join("\n");
         let text = [reply.text, notice].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
-        let text = fit_to(self.redactor.redact(&text).into_owned(), reply_room(self.client));
+        let given = self.given(thread, &text, limit, unanswered, measured.tokens);
+        crate::sync::boxed(|| self.send_given(h, read, given, false)).await
+    }
+
+    fn given(
+        &self,
+        thread: &ThreadId,
+        text: &str,
+        limit: Option<Limit>,
+        unanswered: Option<(NoReplyWhy, Option<String>)>,
+        tokens: u64,
+    ) -> Given {
+        let text = fit_to(self.redactor.redact(text).into_owned(), reply_room(self.client));
         // Taken while the turn lasts, and kept with the answer, so a retry's reply carries them too.
         let title = self.mcp.and_then(|mcp| mcp.take_title(thread)).map(|t| self.redactor.redact(&t).into_owned());
         let files = self.mcp.and_then(|mcp| mcp.take_reply_files(thread));
         let files = files.map(|(dir, paths)| GivenFiles { dir, paths, stored: None });
-        let given = Given { text, limit, unanswered, tokens: measured.tokens, title, files };
-        crate::sync::boxed(|| self.send_given(h, read, given, false)).await
+        Given { text, limit, unanswered, tokens, title, files }
+    }
+
+    async fn failed_answer(
+        &self,
+        h @ Handling { incoming, .. }: Handling<'_>,
+        read: Option<Context>,
+        error: anyhow::Error,
+        cut_off: bool,
+        worked: bool,
+        measured: &Measured,
+    ) -> Result<()> {
+        let thread = &incoming.envelope.thread_id;
+        if let (Some(unsupported), Some(mcp)) = (error.downcast_ref::<UnsupportedGate>(), self.mcp) {
+            let reason = unsupported.to_string();
+            mcp.stall_unsupported(thread, &reason).await.map_err(anyhow::Error::msg)?;
+            self.note_failed(thread, measured, &error, false).await;
+            let given = Given {
+                text: format!("[ants] {reason}"),
+                limit: None,
+                unanswered: unanswered(None, None, false, self.unowned_wake(incoming)),
+                tokens: 0,
+                title: None,
+                files: None,
+            };
+            return crate::sync::boxed(|| self.send_given(h, read, given, false)).await;
+        }
+        self.note_failed(thread, measured, &error, worked).await;
+        self.prompt_failed(h, error, cut_off, worked).await
     }
 
     /// Answer `incoming` with `given`, the answer its harness gave, `kept` on the machine by an earlier attempt or not:
@@ -689,7 +741,8 @@ impl Inbox<'_> {
         if let Some(i) = fallback {
             tracing::info!(%thread, fallback = self.pool.fallbacks().get(i).map(String::as_str), "prompting a fallback");
         }
-        let prompt = self.telling_mcp_sign_ins(incoming, self.pool.run_on(thread, prompt, fallback));
+        let attempt = self.mcp.and_then(|mcp| mcp.task_attempt(thread));
+        let prompt = self.telling_mcp_sign_ins(incoming, self.pool.run_for(thread, prompt, fallback, attempt));
         tokio::pin!(prompt);
         let mut progress = self.progress();
         let reply = loop {

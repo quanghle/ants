@@ -304,6 +304,9 @@ impl Hub {
         {
             return Ok(vec![ContentBlock::text(format!("Attachment {handle}: {about}\n{text}"))]);
         }
+        if let Some(why) = self.development_refusal(thread).await {
+            return Err(format!("This attachment needs to be saved to a file. {why}"));
+        }
         let path = save(&dir, &attachment, &bytes).await?;
         Ok(vec![ContentBlock::text(format!("Attachment {handle}: {about}, saved as {}", path.display()))])
     }

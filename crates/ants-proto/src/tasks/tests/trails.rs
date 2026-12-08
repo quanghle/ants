@@ -1,6 +1,6 @@
 //! The trail rule of an attempt: set at its start, `task_done` done under it refused until a trail run is linked or
-//! `no_trail` gives a reason (kept on the attempt, marked untrusted for a task of untrusted origin), failed and a
-//! human's close never refused, the runs linked under the live attempt's fence by its ant alone, once each and at
+//! the attempt records a `no_trail` reason (kept on the attempt, marked untrusted for a task of untrusted origin, and
+//! only while the rule is unmet), failed and a human's close never refused, the runs linked under the live attempt's fence by its ant alone, once each and at
 //! most [`MAX_TRAIL_RUNS`], and a task's `no_trail` flag set at its creation or by an edit.
 
 use super::*;
@@ -22,8 +22,12 @@ fn under(change: TaskChange, fence: Option<u64>) -> TaskEvent {
     TaskEvent { fence, ..event("sq-a", "dev-b", 5, change) }
 }
 
-fn close(resolution: Resolution, no_trail: Option<&str>) -> TaskChange {
-    TaskChange::Closed { resolution, reason: "ported".to_owned(), verdict: None, no_trail: no_trail.map(str::to_owned) }
+fn close(resolution: Resolution) -> TaskChange {
+    TaskChange::Closed { resolution, reason: "ported".to_owned(), verdict: None }
+}
+
+fn skip(reason: &str) -> TaskChange {
+    TaskChange::AttemptNoTrail { reason: reason.to_owned() }
 }
 
 fn linked(task: &Task, n: u8) -> Result<Task, TaskRefusal> {
@@ -31,51 +35,56 @@ fn linked(task: &Task, n: u8) -> Result<Task, TaskRefusal> {
 }
 
 #[test]
-fn done_under_an_attempt_needing_a_trail_is_refused_until_a_run_is_linked_or_a_reason_given() {
+fn done_under_an_attempt_needing_a_trail_is_refused_until_a_run_is_linked_or_a_reason_recorded() {
     let task = attempted(AttemptTrails::Required, false);
     assert_eq!(task.attempt.as_ref().unwrap().trails, AttemptTrails::Required, "the rule is kept from the start");
-    let refused = Task::apply(Some(&task), &under(close(Resolution::Done, None), Some(12)));
+    let refused = Task::apply(Some(&task), &under(close(Resolution::Done), Some(12)));
     assert_eq!(refused, Err(TaskRefusal::TrailNeeded { task: tid("sq-a") }));
     let said = refused.unwrap_err().to_string();
     assert!(said.contains("find_trails") && said.contains("run_trail") && said.contains("no_trail"), "{said}");
 
     let ran = linked(&task, 1).unwrap();
-    let done = Task::apply(Some(&ran), &under(close(Resolution::Done, None), Some(12))).unwrap();
+    let done = Task::apply(Some(&ran), &under(close(Resolution::Done), Some(12))).unwrap();
     assert_eq!(done.state, TaskState::Done);
     assert_eq!(done.attempt.as_ref().unwrap().trail_runs, vec![run(1)], "the ended attempt keeps its runs");
 
-    let skipped = Task::apply(Some(&task), &under(close(Resolution::Done, Some("a one-line typo")), Some(12))).unwrap();
+    let skipped = Task::apply(Some(&task), &under(skip("a one-line typo"), Some(12))).unwrap();
     let kept = skipped.attempt.as_ref().unwrap().no_trail.clone().unwrap();
     assert_eq!((kept.reason.as_str(), kept.untrusted), ("a one-line typo", false));
+    let done = Task::apply(Some(&skipped), &under(close(Resolution::Done), Some(12))).unwrap();
+    assert_eq!(done.state, TaskState::Done);
 }
 
 #[test]
 fn failed_a_human_s_close_and_an_exempt_attempt_are_never_refused_for_want_of_a_trail() {
     let task = attempted(AttemptTrails::Required, false);
-    let failed = Task::apply(Some(&task), &under(close(Resolution::Failed, None), Some(12))).unwrap();
+    let failed = Task::apply(Some(&task), &under(close(Resolution::Failed), Some(12))).unwrap();
     assert_eq!(failed.state, TaskState::Failed);
-    let by_human = TaskEvent { by: p("alice"), ..under(close(Resolution::Done, None), None) };
+    let by_human = TaskEvent { by: p("alice"), ..under(close(Resolution::Done), None) };
     assert_eq!(Task::apply(Some(&task), &by_human).unwrap().state, TaskState::Done, "a close under no attempt");
     for by in [TrailExemption::Kind, TrailExemption::Task, TrailExemption::Ant, TrailExemption::Colony] {
         let exempt = attempted(AttemptTrails::Exempt { by }, false);
-        let done = Task::apply(Some(&exempt), &under(close(Resolution::Done, None), Some(12))).unwrap();
+        let done = Task::apply(Some(&exempt), &under(close(Resolution::Done), Some(12))).unwrap();
         assert_eq!(done.state, TaskState::Done, "{by:?}");
     }
 }
 
 #[test]
-fn a_reason_for_no_trail_is_one_a_live_attempt_gives_within_bounds_marked_untrusted_on_an_untrusted_task() {
+fn a_reason_for_no_trail_is_one_an_unmet_live_attempt_gives_within_bounds_marked_untrusted_on_an_untrusted_task() {
     let task = attempted(AttemptTrails::Required, true);
-    let skipped = Task::apply(Some(&task), &under(close(Resolution::Done, Some("no saved trail serves")), Some(12)));
-    assert!(skipped.unwrap().attempt.unwrap().no_trail.unwrap().untrusted, "the skip is marked untrusted");
+    let skipped = Task::apply(Some(&task), &under(skip("no saved trail serves"), Some(12))).unwrap();
+    assert!(skipped.attempt.as_ref().unwrap().no_trail.as_ref().unwrap().untrusted, "the skip is marked untrusted");
 
-    let invalid =
-        |change, fence| matches!(Task::apply(Some(&task), &under(change, fence)), Err(TaskRefusal::Invalid { .. }));
-    assert!(invalid(close(Resolution::Done, Some("  ")), Some(12)), "a reason is needed");
+    let invalid = |task: &Task, change, fence| {
+        matches!(Task::apply(Some(task), &under(change, fence)), Err(TaskRefusal::Invalid { .. }))
+    };
+    assert!(invalid(&task, skip("  "), Some(12)), "a reason is needed");
     let long = "x".repeat(MAX_NO_TRAIL + 1);
-    assert!(invalid(close(Resolution::Done, Some(&long)), Some(12)), "at most {MAX_NO_TRAIL} characters");
-    assert!(!invalid(close(Resolution::Done, Some(&long[1..])), Some(12)));
-    assert!(invalid(close(Resolution::Done, Some("why")), None), "no attempt gives it");
+    assert!(invalid(&task, skip(&long), Some(12)), "at most {MAX_NO_TRAIL} characters");
+    assert!(!invalid(&task, skip(&long[1..]), Some(12)));
+    assert!(invalid(&task, skip("why"), None), "no attempt gives it");
+    assert!(invalid(&skipped, skip("again"), Some(12)), "the rule is met already");
+    assert!(invalid(&linked(&task, 1).unwrap(), skip("why"), Some(12)), "a run is linked already");
 }
 
 #[test]

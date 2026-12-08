@@ -423,6 +423,8 @@ struct Opened {
 struct TurnState {
     /// The message the thread is handling.
     current: Envelope,
+    /// The task attempt this turn started under, unchanged when another message joins.
+    attempt: Option<Arc<crate::tasks::gate::AttemptGate>>,
     /// The title the session suggested, until a message on the thread carries it.
     title: Option<String>,
     /// Whether the session called `complete`, and why.
@@ -440,7 +442,16 @@ struct TurnState {
 impl TurnState {
     /// The turn that handles `current`.
     fn of(current: Envelope) -> Self {
-        Self { current, title: None, completed: None, reply_files: None, carried: None, post: None, asked: None }
+        Self {
+            current,
+            attempt: None,
+            title: None,
+            completed: None,
+            reply_files: None,
+            carried: None,
+            post: None,
+            asked: None,
+        }
     }
 }
 

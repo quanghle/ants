@@ -227,6 +227,60 @@ async fn read_attachment_waits_for_the_message_being_handled_as_its_stored_time_
 }
 
 #[tokio::test]
+async fn a_closed_trail_gate_allows_inline_attachments_but_not_saving_them() {
+    use ants_proto::{Assignee, Requester, TaskChange, TaskOp, TaskRequest};
+
+    use crate::tasks::keeper::Keeping;
+    use crate::tasks::keeper::tests::{applied, bus_with_board, create, human};
+
+    let Some(server) = ants_test_support::NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let stores = crate::tasks::Stores::open(&js, None).await.unwrap();
+    let keeping = Keeping::local(client, js, None);
+    let home = home("gate-attachments");
+    let (mcp, _sent) = start(&home).await;
+    mcp.with_tasks(TaskAccess::new(stores, keeping.clone()));
+    let new = create(&human(), "Read the input", |d| d.assignee = Some(Assignee::Ant { ant: user("dev-a") }));
+    let (task, _) = applied(keeping.ask(&new).await.unwrap());
+    let current = from_human();
+    let ant = user("dev-a");
+    let thread = current.thread_id.clone();
+    let change = TaskChange::AttemptStarted {
+        ant: ant.clone(),
+        thread: thread.clone(),
+        machine: "m1".parse().unwrap(),
+        trails: Default::default(),
+        channel: None,
+    };
+    let start = TaskRequest::new(&Requester::Ant(ant), TaskOp::Change { task, change });
+    applied(keeping.ask(&start).await.unwrap());
+    let _turn = mcp.begin_checked(&current).await.unwrap();
+
+    let stored = MemoryFiles::default();
+    mcp.with_files(memory_files(stored.clone()), home.to_path_buf());
+    let args = |name, mime: &str, bytes: &[u8]| {
+        let attachment = crate::files::reference(name, mime, bytes).unwrap();
+        let handle = current.attachment_handle(attachment.id);
+        stored.locked().insert(handle.clone(), (attachment, bytes.to_vec()));
+        serde_json::json!({"handle": handle.to_string()})
+    };
+    let client = client_in(&mcp, &thread, &home).await;
+    let (ok, text) = call(&client, "read_attachment", args("note.txt", "text/plain", b"fixture")).await;
+    assert!(ok && text.ends_with("\nfixture"), "{text}");
+
+    let binary = args("data.bin", "application/octet-stream", &[0, 1, 2]);
+    let (ok, text) = call(&client, "read_attachment", binary.clone()).await;
+    assert!(!ok && text.contains("requires a trail before development"), "{text}");
+    assert!(!home.join("data.bin").exists());
+    let skip = serde_json::json!({"action": "no_trail", "reason": "one-off fixture"});
+    let (ok, text) = call(&client, "task", skip).await;
+    assert!(ok, "{text}");
+    let (ok, text) = call(&client, "read_attachment", binary).await;
+    assert!(ok && text.contains("saved as"), "{text}");
+    assert_eq!(std::fs::read(home.join("data.bin")).unwrap(), [0, 1, 2]);
+}
+
+#[tokio::test]
 async fn read_attachment_returns_images_and_text_and_saves_other_files() {
     let home = home("read-attachment");
     let (mcp, _sent) = start(&home).await;

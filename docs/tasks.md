@@ -126,16 +126,22 @@ on the thread with its attempt's trail rule, up to 8 more of what the ant holds 
 
 The trail rule ([Attempts](#attempts)), as it applies to the attempt:
 
-- **Required:** `find_trails` first for a saved trail that serves the task, else a script of the ant's own with
-  `run_trail`, then the work under it; `task_done` done (for a review, either verdict) is refused until a run started
-  from the thread is linked, or `no_trail` gives the reason, fair when the work is too small or one-off for steps to
-  help.
-- **Required, of untrusted origin:** only saved trails may run, as untrusted runs; when none serves, `no_trail` gives
-  the reason, which the attempt marks untrusted.
+- **Required:** inspect the task and look for a saved trail with `find_trails`. Start a match or an inline script with
+  `run_trail` before development. File edits, shell commands and other development tools stay blocked until a run from
+  the attempt's thread is linked or `task(action: "no_trail", reason: "...")` records why none serves. A skip is fair
+  when the work is too small or one-off for steps to help.
+- **Required, of untrusted origin:** only saved trails may run, as untrusted runs. When none serves, record the
+  reason with the same `task` action. The attempt marks the skip untrusted.
 - **Exempt:** one line naming what exempts it: the task's `no_trail` flag, the colony's settings or the ant's config.
   A decision's wake says nothing of trails.
 
-A fired wait's wake repeats the rule only while the attempt needs a trail and has neither a run linked nor a reason.
+A fired wait's wake repeats the rule only while the gate is blocked. Inspection, read-only discovery, trail lookup
+and creation, and task-control calls remain available while blocked. Attachments that need to be written to disk must
+wait; inline attachment reads remain available.
+
+Required attempts need a harness that enforces the gate even for auto-approved tools (`copilot-sdk`). If the
+selected harness or fallback cannot enforce it, the daemon marks the attempt stalled with the reason rather than
+prompting it. Use a supported harness or reassign the task, then take up the stalled task again.
 
 ### A board's channel
 
@@ -168,7 +174,7 @@ PREFIX names: …`). `ants doctor` warns of a board naming a channel that does n
 A turn on a thread holding a live attempt ends by declaring where the task stands, with one of three tools:
 
 - **`task_done`**: done, or failed (`resolution: failed`), with the reason: what was done and where. Done is refused
-  on an attempt that uses a trail and has neither run one nor given `no_trail` ([Attempts](#attempts)). When the
+  on a required attempt without a linked run or a previously recorded skip ([Attempts](#attempts)). When the
   attempt's trail was a script of the ant's own that worked and is not saved, the answer suggests saving it with
   `save_trail` ([trails.md](trails.md#starting-a-run)).
 - **`task_wait`**: parked on something named, until a deadline ([Waits](#waits)). The slot is free meanwhile.
@@ -219,18 +225,16 @@ meanwhile; nothing to retry").
   optional`, for every ant), then the ant's own `trails = "optional"` ([config.md](config.md#starting-tasks)); the
   first saying optional is named as the exemption. A decision never does. The rule is set as the attempt starts, the
   daemon reading the colony's setting then, and kept on it, so a switch changed meanwhile applies from the next
-  attempt. `task_done` done (for a
-  review, either verdict) is refused, naming `find_trails` and `run_trail`, until a run started with `run_trail` from
-  the attempt's thread during the attempt is linked to it, or `task_done` gives `no_trail` with the reason no trail
-  served, at most 500 characters, kept on the attempt. The ant's daemon links each such run, a saved trail or a script
-  of the ant's own, whatever its end, as `run_trail` starts it and before answering, which says so; its child runs
-  count through it, and a run started from another thread counts for no attempt. A link that fails leaves the run
-  going, unlinked, `run_trail`'s answer saying why ([trails.md](trails.md#starting-a-run)). `failed`, `task_wait` and `task_release` are never refused for
-  want of a trail, nor is a human's close. An attempt at a task of untrusted origin, which may run only saved trails,
-  may close with `no_trail` when none serves, the skip marked untrusted so a human can save a trail for that kind of
-  work. A merge of the task's result closes it by itself only once the attempt has a trail run or a reason; else the
-  merge wakes the ant, which closes it. `task show` names the rule, the runs linked or the reason
-  ([Where it shows](#where-it-shows)).
+  attempt. The daemon checks the live attempt's fence before allowing development. A `run_trail` call from the
+  attempt's thread links the started run (saved or inline, whatever the run's end) under that fence before answering.
+  Child runs count through the root; runs from another thread or an expired attempt do not open the gate. A failed
+  link leaves the run going unlinked and the answer explains why ([trails.md](trails.md#starting-a-run)).
+  Alternatively, `task(action: "no_trail", reason: "...")` records a 1–500 character reason before development,
+  on the live attempt's thread. A wait, a human's reply and a daemon restart keep the same gate state while the
+  attempt stays live. A new attempt starts with no evidence, even on the same thread.
+  `task_done` done (either verdict on a review) checks the stored evidence again. `failed`, `task_wait`,
+  `task_release` and a human's close do not require a trail. A merge of the task's result closes the task only once
+  the attempt has a run or a skip; otherwise the merge wakes the ant to finish the task.
 - **Branches:** with worktrees on, before each end the daemon makes and before each declaration, the attempt records
   its branch and whether it holds commits on no ref of the default remote. `ants task show` shows it, `ants board show`
   marks a branch not pushed, and the next attempt's wake names it.
@@ -417,17 +421,21 @@ one running.
 - **The trail rule:** `ants task create --no-trail` sets a task's flag and `ants task update ID --no-trail` or
   `--trail` sets or clears it; `ants task show` prints `no_trail: …` for a task with the flag and, under its attempt,
   `trail: …`: the rule (`trail required`, or `trail optional (exempt by the kind|task|colony|ant)`), then the runs
-  linked, `no trail run yet`, or the reason given for none (`no trail (untrusted task): …` for a task of untrusted
+  linked, `trail gate blocked` for a live required attempt missing evidence, `no trail run yet` for an ended or
+  exempt one without a run,
+  or the reason given for none (`no trail (untrusted task): …` for a task of untrusted
   origin), as MCP `task show` says it; `ants task show --json` carries the same as the task's `no_trail` and its
   attempt's `trails`, `trail_runs` and `no_trail` (`{reason, untrusted}`), a field left out being false or none, and
-  `ants task history` names each attempt's rule and each change of the flag. `ants board show` and the board's view in
-  `ants chat` mark a task `[no trail]` for its flag, `[trail skipped]` when its latest attempt gave a reason for none,
-  and `[trail optional]` when its live attempt is exempt by the colony or its ant (`--json`: `trail`: `no_trail`,
-  `skipped` or `optional`); `ants task list` marks nothing, its columns kept. `ants colony` shows the colony's
+  `ants task history` names each attempt's rule, recorded skip and each change of the flag. CLI and MCP `task show`
+  and `task why` explain how to open a blocked gate (CLI JSON: `trail_gate`, null otherwise).
+  `ants board show` and the board in `ants chat` explain `[trail gate]` on a blocked attempt, and mark `[no trail]`
+  for the task flag, `[trail skipped]` for a recorded skip, or `[trail optional]` for a live exemption by the
+  colony or the ant (`--json`: `trail` is `blocked`, `no_trail`, `skipped` or `optional`).
+  `ants task list` marks nothing, its columns kept. `ants colony` shows the colony's
   setting and `ants colony set --trails` changes it, as `/colony` does in `ants chat`.
 - **MCP tools** of an ant: `task` (`list`, `show`, `why`, `create`, `assign`, `note`, `add_reference`,
-  `remove_reference`, `supply_input`; `create` takes `no_trail`),
-  `task_wait`, `task_done` (a review's `verdict`, the attempt's `no_trail`) and `task_release` (allowlist rule
+  `remove_reference`, `supply_input`, `no_trail`; `create` takes a separate `no_trail` flag),
+  `task_wait`, `task_done` (a review's `verdict`) and `task_release` (allowlist rule
   `other:task*`). A daemon on a bus without the task queue serves none of them and adds
   no work note.
 - **`ants chat`:** each board under Work, with its open, paused, stalled and triage counts, its view with keys to show,
@@ -439,7 +447,8 @@ one running.
 - **`ants doctor`:** whether the keeper answers ants' and the human's task changes, credentials lacking the board's rights
   (to renew), boards whose team has no lead, boards naming a channel that does not exist, tasks assigned to ants no
   daemon serves, and stalled and
-  overdue tasks; and, as warnings, the trail rule switched off: `trail rule` when the colony's settings say trails
+  overdue tasks; `ant NAME trail gate` for a primary or fallback harness unable to enforce required attempts;
+  and, as warnings, the trail rule switched off: `trail rule` when the colony's settings say trails
   optional (who set them, fix `ants colony set --trails required`), `ant NAME trails` for each ant of the config file
   whose `trails = "optional"` (fix `ants ant set NAME trails=required`), and `ant NAME trail skips` for an ant that gave
   `no_trail` in more than half of its latest 20 attempts closed done under the rule (at least 4 of them), as the boards'

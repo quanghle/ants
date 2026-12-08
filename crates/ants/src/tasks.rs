@@ -274,6 +274,7 @@ pub fn why_lines(set: &TaskSet, task: &Task, now: DateTime<Utc>) -> Vec<String> 
     }
     let mut lines = vec![format!("{} is not ready:", task.id)];
     lines.extend(reasons.iter().map(|r| format!("  {r}")));
+    lines.extend(ants_client::tasks::trail_gate(task).map(|why| format!("  {why}")));
     lines
 }
 
@@ -288,7 +289,7 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> 
         field("area", area.clone());
     }
     if task.no_trail {
-        field("no_trail", "its attempts are exempt from using a trail".to_owned());
+        field("no_trail", "new attempts are exempt from using a trail".to_owned());
     }
     if let Some(review) = &task.review {
         let head = review.head.as_deref().map_or_else(String::new, |h| format!(" at {h}"));
@@ -333,6 +334,9 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> 
             ),
         );
         field("trail", crate::text::one_line(&ants_client::tasks::trail_text(attempt), TRAIL_WIDTH));
+    }
+    if let Some(why) = ants_client::tasks::trail_gate(task) {
+        field("trail gate", why);
     }
     if let Some(wait) = &task.wait {
         field("wait", wait_text(wait, now));
@@ -439,16 +443,16 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         TaskChange::WaitFired { outcome, .. } => format!("wait fired ({outcome:?})"),
         TaskChange::InputSupplied { input, .. } => format!("input supplied: {input:?}"),
         TaskChange::Stalled { reason } => format!("stalled: {}", crate::text::one_line(reason, REASON_WIDTH)),
-        TaskChange::Closed { resolution, reason, verdict, no_trail } => format!(
-            "closed {}{}: {}{}",
+        TaskChange::Closed { resolution, reason, verdict } => format!(
+            "closed {}{}: {}",
             resolution.as_str(),
             verdict.map_or_default(|v| format!(" ({})", v.as_str())),
             crate::text::one_line(reason, REASON_WIDTH),
-            no_trail
-                .as_deref()
-                .map_or_default(|why| format!(" (no trail: {})", crate::text::one_line(why, REASON_WIDTH)))
         ),
         TaskChange::AttemptTrailRun { run } => format!("attempt ran trail run {run}"),
+        TaskChange::AttemptNoTrail { reason } => {
+            format!("attempt skipped the trail: {}", crate::text::one_line(reason, REASON_WIDTH))
+        }
         TaskChange::Reopened { reason } => match reason {
             Some(reason) => format!("reopened: {}", crate::text::one_line(reason, REASON_WIDTH)),
             None => "reopened".to_owned(),

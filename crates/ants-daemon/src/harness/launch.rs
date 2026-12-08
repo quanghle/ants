@@ -18,6 +18,7 @@ use super::own_turn::OwnTurnReport;
 use super::{Harness, McpSignIns, ModelSettings, OwnTurns, Skills, skills};
 use crate::monitoring::metrics::Processes;
 use crate::permission::PermissionPolicy;
+use crate::tasks::gate::AttemptGate;
 
 /// Makes the transport to a fresh harness: a process, or an in-process agent in tests.
 pub(crate) type Connector = Arc<dyn Fn() -> DynConnectTo<Client> + Send + Sync>;
@@ -72,6 +73,7 @@ pub struct Launch {
     pub(super) process_env: Option<Vec<(String, String)>>,
     /// The ant's confirmed sense skills, offered to the harness once their directory holds one ([`skills`]).
     pub(super) skills: Option<Skills>,
+    trail_gate: Option<Arc<AttemptGate>>,
 }
 
 impl Launch {
@@ -100,6 +102,7 @@ impl Launch {
             instructions: String::new(),
             process_env,
             skills: None,
+            trail_gate: None,
         }
     }
 
@@ -119,6 +122,17 @@ impl Launch {
     /// Whether the harness it starts runs its tools without asking ([`Harness::bypasses_permissions`]).
     pub fn bypasses_permissions(&self) -> bool {
         self.harness.bypasses_permissions()
+    }
+
+    pub(crate) fn enforces_trail_gate(&self) -> bool {
+        self.harness.enforces_trail_gate()
+    }
+
+    pub(crate) fn with_trail_gate(self, trail_gate: Option<Arc<AttemptGate>>) -> Self {
+        if trail_gate.is_none() {
+            return self;
+        }
+        Self { trail_gate, ..self }.reporting()
     }
 
     /// The same launch, for sessions reviewing for a sage: on the harness's review variant ([`Harness::reviewing`]),
@@ -188,6 +202,7 @@ impl Launch {
                 .map(|(thread, sink)| OwnTurnReport::new(thread.clone(), sink)),
             processes: self.processes.clone(),
             runs: self.runs.clone(),
+            trail_gate: self.trail_gate.clone(),
         }
     }
 
@@ -280,6 +295,7 @@ impl Launch {
             instructions: String::new(),
             process_env: None,
             skills: None,
+            trail_gate: None,
         }
     }
 
@@ -360,6 +376,7 @@ pub(crate) struct Reports {
     pub(crate) processes: Option<Arc<Processes>>,
     /// The runs of their processes.
     pub(crate) runs: Option<Runs>,
+    pub(crate) trail_gate: Option<Arc<AttemptGate>>,
 }
 
 /// A connector starting `harness` with the ant's `env` and `settings`, its sessions reporting to `reports`, and

@@ -54,15 +54,18 @@ default):
 1. `find_trails` with the task in a few words; run a saved trail that serves it with `run_trail` `{"name": …}`.
 2. Else write a script and run it with `run_trail` `{"script": …}` ([ants-trails](../ants-trails/SKILL.md)), then work
    under it.
-3. `task_done` done (a review's either verdict) is refused until a run started from this thread is linked to the
-   attempt, whatever its end. A run started from another thread does not count.
+3. Before editing or running development commands, confirm that `run_trail` linked the run to the live attempt.
+   The gate also checks completion (either verdict for a review). Another thread's run does not count.
 4. A script is not saved by itself: when it worked and such tasks will recur, save it with `save_trail`
    ([Saving](../ants-trails/SKILL.md#saving)). `task_done`'s answer suggests it, naming the run.
 
 A skip is fair when the work is too small or one-off for steps to help (a typo, a one-line config change, a question
-answered by reading): `task_done` with `"no_trail": "why no trail served"`, at most 500 characters, kept on the
-attempt. A task of untrusted origin may run only saved trails: when none serves, `no_trail` says so, and the attempt
-marks the skip untrusted for a human to save a trail for that kind of work.
+answered by reading). Before development, call `task` with `{"action": "no_trail", "reason": "why no trail serves"}`
+on the attempt's thread. The reason is at most 500 characters. A task of untrusted origin may run only saved trails.
+When none serves, record the same pre-work skip; the attempt marks the reason untrusted.
+
+While blocked, inspect, find or create a trail, ask for missing input, park, report failure or release the task.
+A wait or a restart retains the same gate state on the live attempt.
 
 Exempt, the wake says by what: a decision (no trail line at all), a task created with `no_trail`, a colony whose
 settings say `trails` optional (`ants colony set --trails optional`), or an ant whose config says
@@ -72,7 +75,7 @@ settings say `trails` optional (`ants colony set --trails optional`), or an ant 
 
 | Where the task stands | Call |
 |---|---|
-| Done, the acceptance met | `task_done` `{"reason": "what was done, and where: branch, pull request, commit"}`, after a trail run from this thread or with `no_trail` ([above](#find-or-write-a-trail-first)) |
+| Done, the acceptance met | `task_done` `{"reason": "what was done, and where: branch, pull request, commit"}`, with the gate already open ([above](#find-or-write-a-trail-first)) |
 | Cannot be done | `task_done` `{"resolution": "failed", "reason": "why, and what was tried"}` |
 | Waiting on something named | `task_wait` `{"kind": …, "on": …}` (below) |
 | Not this ant's to finish | `task_release` `{"reason": "what stands in the way, and what was done so far"}` |

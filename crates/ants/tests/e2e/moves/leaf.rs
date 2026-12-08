@@ -91,7 +91,8 @@ pub fn an_ant_moves_between_leaf_machines_and_back() {
     team.ok(&["ask", "@dev-b", "tok-busy"]);
     busy.reached(&team);
     team.ok(&["board", "create", "doc", "--title", "Docs", "--team", "docs"]);
-    let created = team.ok(&["task", "create", "park: wait-time 1200", "--board", "doc", "--assign", "ant:dev-w"]);
+    let created =
+        team.ok(&["task", "create", "park: wait-time 1200", "--board", "doc", "--assign", "ant:dev-w", "--no-trail"]);
     let task = created.split_whitespace().nth(1).expect(&created).to_owned();
     let parked = || -> Value { serde_json::from_str(&team.ok(&["task", "show", &task, "--json"])).unwrap() };
     let attempt = wait_until(LONG, LOOK, || {

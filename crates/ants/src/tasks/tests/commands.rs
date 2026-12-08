@@ -413,7 +413,7 @@ async fn a_task_s_no_trail_flag_is_set_at_its_creation_changed_by_update_and_sho
     let shown = json(run_task(&nats, &format!("show {id} --json")).await.unwrap());
     assert_eq!(shown["task"]["no_trail"], true, "{shown}");
     let text = run_task(&nats, &format!("show {id}")).await.unwrap();
-    assert!(text.contains("  no_trail: its attempts are exempt from using a trail"), "{text}");
+    assert!(text.contains("  no_trail: new attempts are exempt from using a trail"), "{text}");
 
     run_task(&nats, &format!("update {id} --trail")).await.unwrap();
     let shown = json(run_task(&nats, &format!("show {id} --json")).await.unwrap());

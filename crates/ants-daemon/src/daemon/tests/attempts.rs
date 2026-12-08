@@ -133,6 +133,44 @@ impl Attempted {
 }
 
 #[tokio::test]
+async fn an_unsupported_harness_stalls_a_required_attempt_and_acks_its_wake_without_running() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let (attempted, _events) = Attempted::on(&mut bus).await;
+    attempted.start(&bus.dev).await;
+    let fence = attempted.task().await.live_attempt().unwrap().fence;
+    let home = bus._server.dir().join("trail-gate");
+    std::fs::create_dir_all(&home).unwrap();
+    let outbox = crate::mcp::jetstream_outbox(bus.js.clone());
+    let colony = crate::mcp::jetstream_colony(bus.js.clone());
+    let notes = Arc::new(crate::stream::notes::JetStreamNotes::new(bus.js.clone(), bus.dev.clone()));
+    let mcp = Mcp::start(bus.dev.clone(), &home, outbox, colony, notes, bus.humans.clone(), None).await.unwrap();
+    mcp.with_tasks(crate::mcp::TaskAccess::new(attempted.stores.clone(), attempted.keeping.clone()));
+    bus.mcp = Some(mcp);
+    let wake = Envelope::on_thread(attempted.thread.clone(), bus.dev.clone(), bus.dev.clone(), "Start the task.")
+        .woken_by(crate::provider::ANTS)
+        .waking(crate::tasks::dispatch::start_wake_id(&attempted.task, fence));
+    let seq = bus::publish_json(&bus.js, wake.subject(), &wake, None).await.unwrap();
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        bus.until_acked(seq).await;
+        let history = attempted.stores.task(&attempted.task).await.unwrap().unwrap();
+        assert_eq!(history.task.state, TaskState::Stalled);
+        assert!(history.task.live_attempt().is_none());
+        let (_, event) = history.events.last().unwrap();
+        assert_eq!(event.fence, Some(fence));
+        assert!(
+            matches!(&event.change, TaskChange::Stalled { reason } if reason.contains("cannot enforce the trail gate") && reason.contains("copilot-sdk")),
+            "{event:?}"
+        );
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(log.locked().starts, 0);
+}
+
+#[tokio::test]
 async fn a_turn_ending_on_a_running_check_parks_the_task_and_the_check_s_end_wakes_the_ant_with_its_exit_status() {
     let Some((mut bus, mut replies)) = Bus::start().await else { return };
     let (attempted, events) = Attempted::on(&mut bus).await;

@@ -190,6 +190,11 @@ impl Harness {
         self.protocol
     }
 
+    /// Whether this protocol has a pre-execution tool hook even for auto-approved tools.
+    pub fn enforces_trail_gate(&self) -> bool {
+        self.protocol == Protocol::CopilotSdk
+    }
+
     /// Whether it runs its own tools without asking ants (`Self::bypass_permissions`), as a harness of a native
     /// protocol does unless it asks ants ([`Tools::Ask`]): the CLI's own permission settings decide.
     pub fn bypasses_permissions(&self) -> bool {
