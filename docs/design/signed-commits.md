@@ -81,10 +81,16 @@ through a temporary file renamed over it, as git may be reading it meanwhile.
 `repos` gains `signed BIGINT NOT NULL DEFAULT 0`; set with `anthub repo create R --signed` or
 `anthub repo edit R --signed/--no-signed` (humans only, as `repo create`).
 
-With it on, every commit in `base..head` must be `verified`. Any registered member's key counts, the author's or not:
-an ant may sign a commit a human wrote. Otherwise `pr show` ends with
+With it on, every commit in `base..head` must be `verified` by a registered member. The signer need not be the author:
+an ant may sign a commit a human wrote. A signature by the server's key identifies a server-generated commit but
+does not satisfy the member-signature rule. Otherwise `pr show` ends with
 `cannot merge: commit 1a2b3c4 is unsigned` among the other blockers, and `merge` refuses, through the same `view`
 blockers the approvals use.
+
+The queue checks the full pinned range of every pull in a passing prefix again before journaling and promoting it,
+under the same lock as trust updates. A confirmed noncompliant commit removes and disarms the affected
+pull; a verification error prevents landing without changing its armed state. Verification runs outside database
+transactions; the display limit does not truncate the policy check.
 
 Merging is blocked; pushing is not. A push is where work in progress goes, `main` takes no pushes already, and a
 refusal in receive-pack would mean a pre-receive hook calling back into the server. The rule guards what reaches the

@@ -1,8 +1,9 @@
 //! The speculative merge train. Git holds the landed tip; the database journals the batch before moving it.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 use ants_proto::UserId;
+use anyhow::Context;
 use axum::{
     Json,
     extract::{Path, State},
@@ -10,7 +11,10 @@ use axum::{
 };
 use globset::{GlobBuilder, GlobMatcher};
 use sqlx::{AnyConnection, FromRow};
-use tokio::sync::MutexGuard;
+use tokio::{
+    sync::MutexGuard,
+    time::{Instant, timeout_at},
+};
 
 use crate::{
     api::{CheckStatus, Pull, QueueEntry, Repo, now_ms},
@@ -19,6 +23,7 @@ use crate::{
     git::Merged,
     jobs, notify, pulls,
     server::{App, Reply, new_id, refuse},
+    signing,
 };
 
 #[derive(FromRow)]
@@ -228,6 +233,7 @@ pub async fn advance_locked(app: &App, repo: &Repo, by: &str) -> Reply<()> {
     for pull in armed {
         pulls::refresh_branch(app, repo, pull, None).await?;
     }
+    let mut signature_deadline = None;
     loop {
         let mut db = app.db.begin().await?;
         jobs::lock_repo(&mut db, repo).await?;
@@ -258,6 +264,29 @@ pub async fn advance_locked(app: &App, repo: &Repo, by: &str) -> Reply<()> {
         }
 
         if let Some(last) = window.iter().rposition(|entry| matches!(state(entry), "success" | "")) {
+            if current.signed != 0 {
+                // The merge lock pins refs, rules, check results and trust through the eventual ref move.
+                db.commit().await?;
+                let deadline = *signature_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(30));
+                let blocked = timeout_at(deadline, signature_blocker(app, repo, &main, &window[..=last], &open))
+                    .await
+                    .context("timed out verifying the merge queue prefix")??;
+                db = app.db.begin().await?;
+                jobs::lock_repo(&mut db, repo).await?;
+                if let Some((pull, reason)) = blocked {
+                    leave(app, &mut db, repo, pull, by, &reason).await?;
+                    sqlx::query(
+                        "UPDATE pulls SET armed = '', armed_by = '', gate_conflict = '', gate_ready = 0 WHERE id = $1",
+                    )
+                    .bind(&pull.id)
+                    .execute(&mut *db)
+                    .await?;
+                    jobs::cancel(app, &mut db, repo, "").await?;
+                    db.commit().await?;
+                    app.queued.notify_one();
+                    continue;
+                }
+            }
             let target = &window[last].0.sha;
             for (entry, _) in &window[..=last] {
                 let journal =
@@ -312,6 +341,23 @@ pub async fn advance_locked(app: &App, repo: &Repo, by: &str) -> Reply<()> {
         app.queued.notify_one();
         return Ok(());
     }
+}
+
+async fn signature_blocker<'a>(
+    app: &App,
+    repo: &Repo,
+    base: &str,
+    prefix: &[Candidate],
+    open: &'a [Pull],
+) -> anyhow::Result<Option<(&'a Pull, String)>> {
+    for (entry, _) in prefix {
+        let pull =
+            open.iter().find(|pull| pull.id == entry.pull_id).context("queue entry without an open pull request")?;
+        if let Some(reason) = signing::blocker(app, &repo.name, base, &pull.head_sha).await? {
+            return Ok(Some((pull, reason)));
+        }
+    }
+    Ok(None)
 }
 
 async fn admit(app: &App, db: &mut AnyConnection, repo: &Repo, main: &str, by: &str) -> Reply<Vec<Pull>> {
@@ -370,7 +416,12 @@ async fn admit(app: &App, db: &mut AnyConnection, repo: &Repo, main: &str, by: &
                 .execute(&mut *db)
                 .await?;
             if ready && pull.armed.is_empty() {
-                let text = format!("{} is ready to merge; not armed.", pulls::link(app, repo, pull));
+                let link = pulls::link(app, repo, pull);
+                let text = if repo.signed != 0 {
+                    format!("{link} is ready for a merge attempt; signatures still need checking.")
+                } else {
+                    format!("{link} is ready to merge; not armed.")
+                };
                 notify::queue(app, db, &[pull.author.clone()].into(), "", "ready", &text).await?;
             }
         }

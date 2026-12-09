@@ -162,10 +162,16 @@ enum RepoCmd {
         /// Approvals a pull request needs
         #[arg(long, default_value_t = 1)]
         approvals: i64,
+        /// Require verified SSH signatures on pull commits
+        #[arg(long)]
+        signed: bool,
     },
     List,
     /// Change the repository's merge rules
-    Set {
+    #[command(visible_alias = "set")]
+    Edit {
+        /// Repository name; unset, use -R or the clone's origin
+        name: Option<String>,
         #[arg(long)]
         approvals: Option<i64>,
         /// One required group, such as 'team-*|owner'; may be repeated
@@ -182,6 +188,12 @@ enum RepoCmd {
         require_all: bool,
         #[arg(long)]
         queue_depth: Option<i64>,
+        /// Require verified SSH signatures on pull commits
+        #[arg(long, conflicts_with = "no_signed")]
+        signed: bool,
+        /// Do not require verified signatures
+        #[arg(long)]
+        no_signed: bool,
     },
 }
 
@@ -374,31 +386,52 @@ fn key(connect: &Connect, json: bool, command: KeyCmd) -> Result<()> {
 
 fn repo(connect: &Connect, json: bool, command: RepoCmd) -> Result<()> {
     let client = connect.client()?;
-    let line = |r: &Repo| println!("{}/{}.git  owner {}, {} approvals", client.url, r.name, r.owner, r.approvals);
+    let line = |r: &Repo| {
+        let signed = if r.signed != 0 { ", signed commits required" } else { "" };
+        println!("{}/{}.git  owner {}, {} approvals{signed}", client.url, r.name, r.owner, r.approvals);
+    };
     match command {
         RepoCmd::List => {
             let repos: Vec<Repo> = client.get("/api/repos")?;
             print(json, &repos, || repos.iter().for_each(line))
         }
-        RepoCmd::Create { name, approvals } => {
-            let repo: Repo = client.post("/api/repos", &NewRepo { name, approvals })?;
+        RepoCmd::Create { name, approvals, signed } => {
+            let repo: Repo = client.post("/api/repos", &NewRepo { name, approvals, signed })?;
             print(json, &repo, || line(&repo))
         }
-        RepoCmd::Set { approvals, approvers, clear_approvers, require, require_all, queue_depth } => {
+        RepoCmd::Edit {
+            name,
+            approvals,
+            approvers,
+            clear_approvers,
+            require,
+            require_all,
+            queue_depth,
+            signed,
+            no_signed,
+        } => {
             let change = RepoChange {
                 approvals,
                 approvers: (clear_approvers || !approvers.is_empty()).then_some(approvers),
                 require: (require_all || !require.is_empty()).then_some(require),
                 queue_depth,
+                signed: (signed || no_signed).then_some(signed),
             };
             ensure!(
                 change.approvals.is_some()
                     || change.approvers.is_some()
                     || change.require.is_some()
-                    || change.queue_depth.is_some(),
+                    || change.queue_depth.is_some()
+                    || change.signed.is_some(),
                 "no merge rules specified"
             );
-            let path = format!("/api/repos/{}", connect.repo()?);
+            let name = name.map_or_else(|| connect.repo(), Ok)?;
+            ensure!(
+                name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
+                    && !name.is_empty(),
+                "not a repository name"
+            );
+            let path = format!("/api/repos/{name}");
             let repo: Repo = serde_json::from_str(&client.text("PATCH", &path, Some(&change))?)?;
             print(json, &repo, || {
                 line(&repo);

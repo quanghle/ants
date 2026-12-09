@@ -45,6 +45,8 @@ pub struct Repo {
     #[serde(with = "lines")]
     pub require: String,
     pub queue_depth: i64,
+    #[serde(default)]
+    pub signed: i64,
 }
 
 impl Repo {
@@ -165,6 +167,8 @@ pub enum SignatureState {
 pub struct NewRepo {
     pub name: String,
     pub approvals: i64,
+    #[serde(default)]
+    pub signed: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -173,6 +177,7 @@ pub struct RepoChange {
     pub approvers: Option<Vec<String>>,
     pub require: Option<Vec<String>>,
     pub queue_depth: Option<i64>,
+    pub signed: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

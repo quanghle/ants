@@ -1,6 +1,7 @@
 //! The server's SSH signing key, the member key registry and OpenSSH trust files.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fs,
     io::{ErrorKind, Write},
@@ -37,6 +38,7 @@ pub const MAX_KEY_BYTES: usize = 16 * 1024;
 const ALLOWED: &str = "allowed_signers";
 const REVOKED: &str = "revoked_signers";
 const MAX_VIEW_COMMITS: usize = 10_000;
+const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct ServerKey {
     pub path: PathBuf,
@@ -204,7 +206,60 @@ pub async fn commits(app: &App, repo: &str, range: &str) -> Result<Vec<PullCommi
         .context("timed out reading pull commit signatures")?
 }
 
+pub async fn blocker(app: &App, repo: &str, base: &str, head: &str) -> Result<Option<String>> {
+    timeout(Duration::from_secs(15), async {
+        let range = format!("{base}..{head}");
+        let mut ids = app.git.at(repo, &log_args("--format=%H", &range));
+        ids.arg("--");
+        let (ids, verified) = tokio::try_join!(read_log(&mut ids), verification_log(app, repo, &range, None))?;
+        // The policy has no display count limit. An output or time limit is an error, not a partial success.
+        let cap = MAX_LOG_BYTES / 41; // A full SHA and its NUL take at least 41 bytes.
+        let ids = log_fields::<1>(&ids, cap)?;
+        let verified = log_fields::<4>(&verified, cap)?;
+        let signatures = signatures(ids.into_iter().map(|[sha]| sha), verified)?;
+        Ok(first_blocker(signatures.iter().map(|(sha, sig)| (*sha, sig))))
+    })
+    .await
+    .context("timed out verifying pull commit signatures")?
+}
+
+pub fn first_blocker<'a>(mut signatures: impl Iterator<Item = (&'a str, &'a Signature)>) -> Option<String> {
+    signatures.find_map(|(sha, signature)| {
+        let reason = match signature.state {
+            SignatureState::Verified if signature.signer.as_deref() == Some(SERVER_PRINCIPAL) => {
+                "not signed by a registered member"
+            }
+            SignatureState::Verified => return None,
+            SignatureState::Unsigned => "unsigned",
+            SignatureState::Unverified => "unverified",
+        };
+        Some(format!("commit {} is {reason}", &sha[..7]))
+    })
+}
+
 async fn read_commits(app: &App, repo: &str, range: &str) -> Result<Vec<PullCommit>> {
+    let limit = format!("--max-count={}", MAX_VIEW_COMMITS + 1);
+    // Keep commit-controlled text out of the stream used to determine signature state.
+    let mut metadata = app.git.at(repo, &log_args("--format=%H%x00%an%x00%s", range));
+    metadata.args([limit.as_str(), "--"]);
+    let (metadata, verified) =
+        tokio::try_join!(read_log(&mut metadata), verification_log(app, repo, range, Some(&limit)))?;
+    let metadata = log_fields::<3>(&metadata, MAX_VIEW_COMMITS)?;
+    let verified = log_fields::<4>(&verified, MAX_VIEW_COMMITS)?;
+    let verified = signatures(metadata.iter().map(|[sha, _, _]| *sha), verified)?;
+    Ok(metadata
+        .into_iter()
+        .zip(verified)
+        .map(|([_, author, subject], (sha, signature))| PullCommit {
+            sha: sha.to_owned(),
+            subject: String::from_utf8_lossy(subject).into_owned(),
+            author: String::from_utf8_lossy(author).into_owned(),
+            signature,
+        })
+        .collect())
+}
+
+async fn verification_log(app: &App, repo: &str, range: &str, limit: Option<&str>) -> Result<Vec<u8>> {
     let data = std::path::absolute(&app.config.data)?;
     let mut trust_options = Vec::new();
     for (option, name) in [("gpg.ssh.allowedSignersFile=", ALLOWED), ("gpg.ssh.revocationFile=", REVOKED)] {
@@ -221,24 +276,27 @@ async fn read_commits(app: &App, repo: &str, range: &str) -> Result<Vec<PullComm
         &["-c", "gpg.ssh.program=ssh-keygen", "-c", "gpg.openpgp.program=false", "-c", "gpg.x509.program=false"],
     );
     // Git passes the commit time to ssh-keygen as local wall time without a zone.
-    let limit = format!("--max-count={}", MAX_VIEW_COMMITS + 1);
-    verified.env("TZ", "UTC").args(trust_options).args(log_args("--format=%H%x00%G?%x00%GS%x00%GF", range, &limit));
-    // Keep commit-controlled text out of the stream used to determine signature state.
-    let mut metadata = app.git.at(repo, &log_args("--format=%H%x00%an%x00%s", range, &limit));
-    let (metadata, verified) = tokio::try_join!(read_log(&mut metadata), read_log(&mut verified))?;
-    let metadata = log_fields::<3>(&metadata)?;
-    let verified = log_fields::<4>(&verified)?;
-    ensure!(metadata.len() == verified.len(), "git log returned different numbers of commit records");
-    metadata
-        .into_iter()
+    verified.env("TZ", "UTC").args(trust_options).args(log_args("--format=%H%x00%G?%x00%GS%x00%GF", range));
+    verified.args(limit).arg("--");
+    read_log(&mut verified).await
+}
+
+fn signatures<'a>(
+    expected: impl ExactSizeIterator<Item = &'a [u8]>,
+    verified: Vec<[&'a [u8]; 4]>,
+) -> Result<Vec<(&'a str, Signature)>> {
+    ensure!(expected.len() == verified.len(), "git log returned different numbers of commit records");
+    let mut seen = BTreeSet::new();
+    expected
         .zip(verified)
-        .map(|([sha, author, subject], [checked, status, signer, fingerprint])| {
+        .map(|(sha, [checked, status, signer, fingerprint])| {
             ensure!(sha == checked, "git log returned mismatched commit IDs");
             let sha = std::str::from_utf8(sha)?;
             ensure!(
                 matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
                 "invalid git commit ID"
             );
+            ensure!(seen.insert(sha), "git log returned duplicate commit ID {sha}");
             let fingerprint = std::str::from_utf8(fingerprint)?;
             let fingerprint = fingerprint.starts_with("SHA256:").then(|| fingerprint.to_owned());
             let state = match status {
@@ -254,18 +312,13 @@ async fn read_commits(app: &App, repo: &str, range: &str) -> Result<Vec<PullComm
             } else {
                 None
             };
-            Ok(PullCommit {
-                sha: sha.to_owned(),
-                subject: String::from_utf8_lossy(subject).into_owned(),
-                author: String::from_utf8_lossy(author).into_owned(),
-                signature: Signature { state, signer, fingerprint },
-            })
+            Ok((sha, Signature { state, signer, fingerprint }))
         })
         .collect()
 }
 
-fn log_args<'a>(format: &'a str, range: &'a str, limit: &'a str) -> [&'a str; 10] {
-    ["log", "--no-show-signature", "--no-decorate", "--no-notes", "--topo-order", "-z", limit, format, range, "--"]
+fn log_args<'a>(format: &'a str, range: &'a str) -> [&'a str; 8] {
+    ["log", "--no-show-signature", "--no-decorate", "--no-notes", "--topo-order", "-z", format, range]
 }
 
 async fn read_log(git: &mut Command) -> Result<Vec<u8>> {
@@ -273,7 +326,7 @@ async fn read_log(git: &mut Command) -> Result<Vec<u8>> {
     let stdout = child.stdout.take().context("git log has no stdout")?;
     let stderr = child.stderr.take().context("git log has no stderr")?;
     let (stdout, stderr, status) =
-        tokio::try_join!(read_bounded(stdout, 8 * 1024 * 1024), read_bounded(stderr, 64 * 1024), async {
+        tokio::try_join!(read_bounded(stdout, MAX_LOG_BYTES as u64), read_bounded(stderr, 64 * 1024), async {
             child.wait().await.context("waiting for git log")
         },)?;
     ensure!(status.success() && stderr.is_empty(), "git log ({status}): {}", String::from_utf8_lossy(&stderr).trim());
@@ -287,13 +340,13 @@ async fn read_bounded(input: impl AsyncRead + Unpin, limit: u64) -> Result<Vec<u
     Ok(bytes)
 }
 
-fn log_fields<const N: usize>(log: &[u8]) -> Result<Vec<[&[u8]; N]>> {
+fn log_fields<const N: usize>(log: &[u8], cap: usize) -> Result<Vec<[&[u8]; N]>> {
     if log.is_empty() {
         return Ok(Vec::new());
     }
     let log = log.strip_suffix(b"\0").context("unterminated git log record")?;
-    let fields: Vec<_> = log.splitn(MAX_VIEW_COMMITS * N + 1, |&b| b == 0).collect();
-    ensure!(fields.len() <= MAX_VIEW_COMMITS * N, "pull has more than {MAX_VIEW_COMMITS} commit records");
+    let fields: Vec<_> = log.splitn(cap * N + 1, |&b| b == 0).collect();
+    ensure!(fields.len() <= cap * N, "pull has more than {cap} commit records");
     let (records, rest) = fields.as_chunks::<N>();
     ensure!(rest.is_empty(), "incomplete git log record");
     Ok(records.to_vec())
@@ -414,6 +467,21 @@ async fn retire(app: &App, by: Member, fingerprint: &str, revoke: bool) -> Reply
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_server_signature_does_not_satisfy_member_signature_policy() {
+        let sha = "1234567890123456789012345678901234567890";
+        let signature = |signer: &str| Signature {
+            state: SignatureState::Verified,
+            signer: Some(signer.to_owned()),
+            fingerprint: Some("SHA256:abc".into()),
+        };
+        assert_eq!(first_blocker([(sha, &signature("dev-a"))].into_iter()), None);
+        assert_eq!(
+            first_blocker([(sha, &signature(SERVER_PRINCIPAL))].into_iter()).as_deref(),
+            Some("commit 1234567 is not signed by a registered member")
+        );
+    }
 
     #[test]
     fn retirement_in_the_registration_second_does_not_widen_trust() {

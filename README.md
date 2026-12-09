@@ -86,7 +86,7 @@ For an existing database from `c2cb765` with migrations `0001`–`0004` applied,
 
 ```sh
 export ANTHUB_URL=https://hub.example ANTHUB_CREDS=~/.config/ants/auth/alice.creds   # ANTS_CREDS serves too
-anthub repo create app                # humans only; --approvals N
+anthub repo create app                # humans only; --approvals N, --signed
 anthub clone app && cd app            # git signs in by itself from here on
 git push -u origin fix
 anthub pr create -t "Fix it" -r dev-b
@@ -117,8 +117,7 @@ The server rebuilds `DATA/allowed_signers` and `DATA/revoked_signers` at startup
 Trust for member keys uses the commit's committer time, at second precision. A key removed in its registration second
 has no trusted window. `anthub pr show N` reports each pull commit as `verified by MEMBER`, `unverified`, or
 `unsigned`. Only trusted SSH signatures can verify. `GET /api/repos/R/pulls/N` includes the same states in its
-`commits` array. The list reflects current trust, including revocations made after the push. Signature status is
-informational; see the [signed-commits design](docs/design/signed-commits.md) for the planned merge rule.
+`commits` array. The list reflects current trust, including revocations made after the push.
 
 The public key for `anthub` is at `GET /api/signing-key` (plain OpenSSH text, no sign-in required). Obtain it from a
 trusted server URL and add it to a local Git allowed-signers file to verify merge commits:
@@ -144,7 +143,8 @@ changes, it does not conflict with `main`, and no required trial check has faile
 with the queue. Approvals from the author or last pusher do not count.
 
 ```sh
-anthub repo set --approvals 2 --approvers dev-b --approvers 'team-*|owner' --require test --queue-depth 3
+anthub repo edit app --approvals 2 --approvers dev-b --approvers 'team-*|owner' --require test --queue-depth 3
+anthub repo edit app --signed          # --no-signed turns the rule off
 anthub queue
 ```
 
@@ -154,10 +154,17 @@ checks block landing. Repeat either option to replace its list; `--clear-approve
 `--require-all` restores the default of requiring all pull checks. Unspecified rules stay unchanged. The queue depth
 is 1 by default (range 1–64).
 
+`repo create --signed` and `repo edit --signed` require a verified SSH signature from any registered member on
+every commit the pull adds to `main`. The rule defaults to off and only a human repo owner or human admin can change
+it. Pushes are unaffected. `pr show` reports the first offending commit alongside review and CI blockers.
+The server's own key signs merge commits but does not count as a member signature on a pull. `pr merge` refuses
+to arm a pull that does not meet the rule. The queue checks again before landing and disarms a pull with a
+noncompliant commit; after fixing the signatures, review the new head and arm the pull again.
+
 The queue builds each candidate on top of the entries ahead of it, runs the required checks, and gives the deepest
 candidate first claim on runners. A passing candidate lands the entire prefix through that entry. A failure is
-blamed only once the preceding candidate passes or is already `main`. A pull request removed from the queue stays
-armed; after a CI failure, push a fix or use `anthub ci rerun N` to retry. The queue rebuilds entries affected by
+blamed only once the preceding candidate passes or is already `main`. After a CI failure, the pull stays
+armed; push a fix or use `anthub ci rerun N` to retry. The queue rebuilds entries affected by
 removals. At depth 1, each entry lands on its own.
 
 ## CI

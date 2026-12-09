@@ -400,7 +400,7 @@ pub async fn comment(app: &App, repo: &Repo, number: i64, by: &Member, new: NewC
 }
 
 pub async fn view(app: &App, repo: &Repo, number: i64) -> Reply<PullView> {
-    view_with_base(app, repo, number).await.map(|(view, _)| view)
+    pull_view(app, repo, number, false).await.map(|details| details.view)
 }
 
 pub async fn details(app: &App, repo: &Repo, number: i64) -> Reply<PullDetails> {
@@ -408,20 +408,11 @@ pub async fn details(app: &App, repo: &Repo, number: i64) -> Reply<PullDetails> 
         .signature_views
         .try_acquire()
         .map_err(|_| Fail(StatusCode::SERVICE_UNAVAILABLE, "too many signature checks; retry later".into()))?;
-    let (view, base) = view_with_base(app, repo, number).await?;
-    let pull = &view.pull;
-    let range = if pull.state == "merged" {
-        format!("{}^1..{}", pull.merge_sha, pull.head_sha)
-    } else {
-        let base = base.with_context(|| format!("missing base branch {}", pull.base))?;
-        format!("{base}..{}", pull.head_sha)
-    };
-    let commits = signing::commits(app, &repo.name, &range).await?;
-    Ok(PullDetails { view, commits })
+    pull_view(app, repo, number, true).await
 }
 
-async fn view_with_base(app: &App, repo: &Repo, number: i64) -> Reply<(PullView, Option<String>)> {
-    let _merging = queue::lock(app, repo).await?;
+async fn pull_view(app: &App, repo: &Repo, number: i64, details: bool) -> Reply<PullDetails> {
+    let merging = queue::lock(app, repo).await?;
     let repo = &app.repo(&repo.name).await?;
     let pull = get_locked(app, repo, number).await?;
     let comments = comments(app, &pull).await?;
@@ -429,6 +420,8 @@ async fn view_with_base(app: &App, repo: &Repo, number: i64) -> Reply<(PullView,
     let ci = jobs::state(checks.iter().map(|c| c.state.as_str())).to_owned();
     let mut blockers = Vec::new();
     let base = app.git.branch(&repo.name, &pull.base).await?;
+    let mut commits = Vec::new();
+    let signed_open = repo.signed != 0 && pull.state == "open";
     let trial_behind = match base.as_deref() {
         Some(base) if !pull.trial_base.is_empty() && pull.trial_base != base => {
             app.git.behind(&repo.name, &pull.trial_base, base).await?
@@ -437,6 +430,16 @@ async fn view_with_base(app: &App, repo: &Repo, number: i64) -> Reply<(PullView,
     };
     if pull.state == "open" {
         blockers = reviews(repo, &pull, &comments)?;
+        if signed_open {
+            let base = base.as_deref().with_context(|| format!("missing base branch {}", pull.base))?;
+            let blocker = if details {
+                commits = signing::commits(app, &repo.name, &format!("{base}..{}", pull.head_sha)).await?;
+                signing::first_blocker(commits.iter().map(|commit| (commit.sha.as_str(), &commit.signature)))
+            } else {
+                signing::blocker(app, &repo.name, base, &pull.head_sha).await?
+            };
+            blockers.extend(blocker);
+        }
         let states = checks.iter().map(|c| (c.name.as_str(), c.state.as_str()));
         blockers.extend(trial_blockers(repo, &pull, states, base.as_deref().unwrap_or_default()));
         if let Some(base) = base.as_deref() {
@@ -455,7 +458,17 @@ async fn view_with_base(app: &App, repo: &Repo, number: i64) -> Reply<(PullView,
         }
     }
     let queue = queue::position(app, repo, pull.number).await?;
-    Ok((PullView { pull, comments, ci, checks, blockers, trial_behind, queue }, base))
+    drop(merging);
+    if details && !signed_open {
+        let range = if pull.state == "merged" {
+            format!("{}^1..{}", pull.merge_sha, pull.head_sha)
+        } else {
+            let base = base.with_context(|| format!("missing base branch {}", pull.base))?;
+            format!("{base}..{}", pull.head_sha)
+        };
+        commits = signing::commits(app, &repo.name, &range).await?;
+    }
+    Ok(PullDetails { view: PullView { pull, comments, ci, checks, blockers, trial_behind, queue }, commits })
 }
 
 pub fn trial_blockers<'a>(
@@ -509,6 +522,7 @@ pub async fn merge(app: &App, repo: &Repo, number: i64, by: &Member, how: Merge)
         return refuse(StatusCode::BAD_REQUEST, "choose squash or cancel, not both");
     }
     let _merging = queue::lock(app, repo).await?;
+    let repo = &app.repo(&repo.name).await?;
     refresh_branch(app, repo, stored(app, repo, number).await?, None).await?;
     let pull = stored(app, repo, number).await?;
     if pull.state != "open" {
@@ -516,6 +530,16 @@ pub async fn merge(app: &App, repo: &Repo, number: i64, by: &Member, how: Merge)
     }
     if !how.cancel && app.git.contains(&repo.name, &pull.base, &pull.head_sha).await? {
         return refuse(StatusCode::CONFLICT, format!("{} holds all of it already", pull.base));
+    }
+    if !how.cancel && repo.signed != 0 {
+        let base = app
+            .git
+            .branch(&repo.name, &pull.base)
+            .await?
+            .with_context(|| format!("missing base branch {}", pull.base))?;
+        if let Some(blocker) = signing::blocker(app, &repo.name, &base, &pull.head_sha).await? {
+            return refuse(StatusCode::CONFLICT, blocker);
+        }
     }
     let mut tx = app.db.begin().await?;
     let mode = if how.cancel {

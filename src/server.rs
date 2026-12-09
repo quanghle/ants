@@ -172,14 +172,15 @@ async fn create_repo(State(app): State<App>, by: Member, Json(new): Json<NewRepo
     }
     check_approvals(new.approvals)?;
     let added = sqlx::query(
-        "INSERT INTO repos (id, name, owner, default_branch, approvals, last_pull, created_at) \
-         VALUES ($1, $2, $3, 'main', $4, 0, $5) ON CONFLICT DO NOTHING",
+        "INSERT INTO repos (id, name, owner, default_branch, approvals, last_pull, created_at, signed) \
+         VALUES ($1, $2, $3, 'main', $4, 0, $5, $6) ON CONFLICT DO NOTHING",
     )
     .bind(new_id())
     .bind(&new.name)
     .bind(&by.name)
     .bind(new.approvals)
     .bind(now_ms())
+    .bind(i64::from(new.signed))
     .execute(&app.db)
     .await?;
     if added.rows_affected() == 0 {
@@ -202,6 +203,9 @@ async fn change_repo(
     if !by.admin && !(by.human && by.name == repo.owner) {
         return refuse(StatusCode::FORBIDDEN, format!("only {} and admins change {name}", repo.owner));
     }
+    if change.signed.is_some() && !by.human {
+        return refuse(StatusCode::FORBIDDEN, "only humans change the signed-commit rule");
+    }
     if let Some(approvals) = change.approvals {
         check_approvals(approvals)?;
     }
@@ -223,14 +227,17 @@ async fn change_repo(
     if require != repo.require {
         queue::reset_rules(&mut tx, &repo).await?;
     }
-    sqlx::query("UPDATE repos SET approvals = $1, approvers = $2, require = $3, queue_depth = $4 WHERE id = $5")
-        .bind(change.approvals.unwrap_or(repo.approvals))
-        .bind(change.approvers.map_or_else(|| repo.approvers.clone(), |groups| groups.join("\n")))
-        .bind(require)
-        .bind(change.queue_depth.unwrap_or(repo.queue_depth))
-        .bind(&repo.id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE repos SET approvals = $1, approvers = $2, require = $3, queue_depth = $4, signed = $5 WHERE id = $6",
+    )
+    .bind(change.approvals.unwrap_or(repo.approvals))
+    .bind(change.approvers.map_or_else(|| repo.approvers.clone(), |groups| groups.join("\n")))
+    .bind(require)
+    .bind(change.queue_depth.unwrap_or(repo.queue_depth))
+    .bind(change.signed.map_or(repo.signed, i64::from))
+    .bind(&repo.id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     queue::advance_locked(&app, &repo, &by.name).await?;
     app.repo(&name).await.map(Json)

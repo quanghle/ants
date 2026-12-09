@@ -158,6 +158,16 @@ impl Hub {
         format!("{name}.pub")
     }
 
+    fn sign_head(&self, who: &str, key: &str) -> String {
+        let second = UNIX_EPOCH.elapsed().unwrap().as_secs();
+        ok(self
+            .git(who, &["-c", "gpg.format=ssh", "-c"])
+            .arg(format!("user.signingkey={}", self.show(key)))
+            .args(["commit", "-qS", "--amend", "--no-edit"])
+            .env("GIT_COMMITTER_DATE", format!("@{second} +0000")));
+        ok(&mut self.git(who, &["rev-parse", "HEAD"])).trim().to_owned()
+    }
+
     fn server_key(&self) -> String {
         ureq::get(format!("{}/api/signing-key", self.url)).call().unwrap().body_mut().read_to_string().unwrap()
     }
@@ -550,6 +560,92 @@ fn pull_details_show_current_signature_trust() {
         assert_eq!(hub.pr("dev-b", &["merge", "1"])["state"], "merged");
         std::fs::write(revoked_file, saved).unwrap();
         assert_eq!(hub.pr("dev-b", &["show", "1"])["commits"], revoked["commits"]);
+    });
+}
+
+#[test]
+fn a_signed_repo_checks_every_pull_commit_before_arming() {
+    on_each_database(|database| {
+        let hub = Hub::with_repo(database);
+        let created: Value =
+            serde_json::from_str(&ok(&mut hub.anthub("alice", &["--json", "repo", "create", "strict", "--signed"])))
+                .unwrap();
+        assert_eq!(created["signed"], 1);
+        refused(&mut hub.anthub("dev-b", &["repo", "edit", "app", "--signed"]), "only alice and admins");
+        ok(&mut hub.anthub("alice", &["repo", "edit", "app", "--signed"]));
+        let main = hub.bare(&["rev-parse", "main"]);
+        let public = hub.make_signing_key("signing");
+        hub.key("dev-b", &["add", &public]);
+        ok(&mut hub.git("dev-a", &["switch", "-qc", "topic"]));
+        let unsigned = hub.commit("dev-a", "topic", "unsigned parent");
+        hub.commit("dev-a", "tip", "signed tip");
+        let signed = hub.sign_head("dev-a", "signing");
+        ok(&mut hub.git("dev-a", &["push", "-q", "origin", "topic"]));
+
+        let reason = format!("commit {} is unsigned", &unsigned[..7]);
+        let opened = hub.pr("dev-a", &["create", "--title", "topic"]);
+        assert_eq!(opened["blockers"], json!(["0 of 1 approvals", reason]));
+        hub.pr("dev-b", &["approve", "1", "--commit", &signed]);
+        let view = hub.pr("dev-b", &["show", "1"]);
+        assert_eq!(view["commits"][0]["signature"]["state"], "verified");
+        assert_eq!(view["blockers"], json!([reason]));
+        refused(&mut hub.anthub("dev-b", &["-R", "app", "pr", "merge", "1", "--squash"]), &reason);
+        assert_eq!(hub.pr("dev-b", &["show", "1"])["armed"], "");
+        assert_eq!(hub.bare(&["rev-parse", "main"]), main);
+
+        ok(&mut hub.anthub("alice", &["repo", "edit", "app", "--no-signed"]));
+        assert_eq!(hub.pr("dev-b", &["merge", "1", "--squash"])["state"], "merged");
+    });
+}
+
+#[test]
+fn the_queue_rechecks_signature_trust_before_landing() {
+    on_each_database(|database| {
+        let hub = Hub::with_repo(database);
+        hub.rules(&["--signed", "--queue-depth", "2"]);
+        let main = hub.bare(&["rev-parse", "main"]);
+        let public = hub.make_signing_key("signing");
+        let key = hub.key("dev-b", &["add", &public]);
+        ok(&mut hub.git("dev-a", &["switch", "-qc", "topic"]));
+        hub.commit("dev-a", ".anthub/ci.toml", "[check.test]\nrun = 'true'\n");
+        let signed = hub.sign_head("dev-a", "signing");
+        ok(&mut hub.git("dev-a", &["push", "-q", "origin", "topic"]));
+        hub.pr("dev-a", &["create", "--title", "topic"]);
+        hub.pr("dev-b", &["approve", "1", "--commit", &signed]);
+
+        let revoked_file = hub.path("data/revoked_signers");
+        std::fs::remove_file(&revoked_file).unwrap();
+        refused(&mut hub.anthub("dev-b", &["-R", "app", "pr", "merge", "1"]), "the server failed");
+        std::fs::write(revoked_file, "").unwrap();
+        let armed = hub.pr("dev-b", &["merge", "1"]);
+        assert_eq!(armed["armed"], "merge");
+        assert_eq!(armed["queue"]["number"], 1);
+
+        let fresh = hub.make_signing_key("fresh");
+        hub.key("dev-b", &["add", &fresh]);
+        ok(&mut hub.git("dev-a", &["switch", "-qc", "other", "origin/main"]));
+        hub.commit("dev-a", "other", "other");
+        let other = hub.sign_head("dev-a", "fresh");
+        ok(&mut hub.git("dev-a", &["push", "-q", "origin", "other"]));
+        hub.pr("dev-a", &["create", "--title", "other"]);
+        hub.pr("dev-b", &["approve", "2", "--commit", &other]);
+        let tail = hub.pr("dev-b", &["merge", "2"]);
+        assert_eq!(tail["queue"]["position"], 2);
+        let runner = hub.token("ci");
+        let job = hub.claim(&runner);
+        assert_eq!(job["check"], "test");
+        assert_eq!(job["sha"], tail["queue"]["sha"], "the passing check is for the speculative tail");
+
+        hub.key("dev-b", &["revoke", key["fingerprint"].as_str().unwrap()]);
+        hub.finish(&runner, &job, true);
+        let blocked = hub.pr("dev-b", &["show", "1"]);
+        assert_eq!(blocked["blockers"], json!([format!("commit {} is unverified", &signed[..7])]));
+        assert_eq!(blocked["state"], "open");
+        assert_eq!(blocked["armed"], "");
+        assert_eq!(hub.pr("dev-b", &["show", "2"])["state"], "merged");
+        assert_eq!(hub.queue(), json!([]));
+        assert_eq!(hub.bare(&["rev-parse", "main^1"]), main, "the revoked entry did not land");
+        assert_eq!(hub.bare(&["rev-parse", "main^2"]), other);
     });
 }
 
