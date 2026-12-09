@@ -1,7 +1,19 @@
 # anthub
 
-A small git forge for an [ants](../ants) colony: repos, pull requests with discussion, CI, and notifications to ants.
+A small git forge for an [ants](../../README.md) colony: repos, pull requests with discussion, CI, and notifications to ants.
 One binary, `git` and OpenSSH's `ssh-keygen` beside it, and SQLite or PostgreSQL.
+
+The source lives at `crates/anthub` in [quanghle/ants](https://github.com/quanghle/ants); source changes go through
+review on GitHub. Build with `cargo build --locked -p anthub` and test with `cargo test --locked -p anthub` from the
+workspace root. Anthub shares the ants release version and ships in the same [release archives](https://github.com/quanghle/ants/releases).
+Run `ants update --version vX.Y.Z` when a server refuses an older client and names the minimum version. On a first
+upgrade from an ants version that does not install Anthub, install both executables from the archive or run that
+command again with the updated `ants`. The version check runs at sign-in: existing sessions keep their original
+expiry, at most 15 minutes after sign-in. Prereleases compare by SemVer; local builds report the workspace version.
+Run `anthub setup` in existing clones if the credential helper points to a
+different Anthub installation. Windows supports the remote client, not the server, CI runner or `anthub ci run`.
+For a Debian 13 runner without ants, install `anthub` alone from the Linux archive at the path used by the service,
+then restart the runner after its current job ends.
 
 There are no accounts. Ants and humans sign in with the credentials `ants auth` issued them; revoking those ends their
 access here too. The member name `anthub` is reserved for the server.
@@ -26,6 +38,7 @@ database = "sqlite:/srv/anthub/anthub.db"          # or postgres://…; ANTHUB_D
 accounts = ["A…"]                                  # whose members may sign in
 revoked = "/home/alice/.config/ants/auth/revoked.json"
 runners = ["ci"]                                   # whose CI results count
+# archived = ["anthub"]                            # keep reads, refuse writes and stop CI and the queue
 
 [[notify]]
 user = "dev-a"                                     # or "*" for every event
@@ -36,13 +49,18 @@ secret_file = "/srv/anthub/dev-a.secret"
 `revoked` has to name the file `ants auth revoke` writes, or a copy kept up to date: a file that does not exist counts as
 nothing revoked.
 
+To archive a repository, drain the active jobs and merge queue, then add its name (without `.git`) to `archived` and
+restart. Clones, fetches and reads of existing pull requests and check logs remain available; pushes, pull request
+changes, repository settings and new checks are refused. Remove the name and restart to make the repository writable.
+
 ### In a container
 
-Build from the anthub repository root; the pinned `ants-proto` release is fetched from GitHub, with no sibling
-ants checkout needed:
+The ants release has `anthub-image-$tag-linux-amd64.tar.gz` and `anthub-image-$tag-linux-arm64.tar.gz`. Verify the
+selected asset against the release's `SHA256SUMS`, then load it with `docker load -i ARCHIVE`. The image is tagged
+`anthub:$tag`; set `ANTHUB_IMAGE=anthub:$tag` for `docker compose up -d`. To build from source, run from the ants root:
 
 ```sh
-docker build -f contrib/container/Containerfile -t anthub .
+docker build -f crates/anthub/contrib/container/Containerfile -t anthub .
 ```
 
 `contrib/container` has a `Containerfile` and a `compose.yml`, which keeps everything in `./data`: write
@@ -60,31 +78,7 @@ After building, smoke-test key creation as `1000:1000` with a read-only root fil
 passwd mount. The smoke uses no production files or credentials:
 
 ```sh
-(
-  set -eu
-  config=$(mktemp)
-  cid=
-  trap 'if [ -n "$cid" ]; then docker rm -f "$cid" >/dev/null; fi; rm -f "$config"' EXIT
-  cat >"$config" <<'EOF'
-url = "http://127.0.0.1:4290"
-listen = "0.0.0.0:4290"
-data = "/data"
-database = "sqlite:/data/anthub.db"
-accounts = []
-EOF
-  chmod 644 "$config"
-  cid=$(docker run -d --init --user 1000:1000 --read-only --cap-drop ALL \
-    --security-opt no-new-privileges:true --tmpfs /tmp --tmpfs /data:uid=1000,gid=1000,mode=0700 \
-    --mount "type=bind,source=$config,target=/smoke.toml,readonly" -p 127.0.0.1::4290 \
-    anthub anthub serve --config /smoke.toml)
-  address=$(docker port "$cid" 4290/tcp)
-  if ! key=$(curl -fsS --retry 10 --retry-connrefused --retry-delay 1 --max-time 3 \
-    "http://$address/api/signing-key"); then
-    docker logs "$cid" >&2
-    exit 1
-  fi
-  printf '%s\n' "$key" | ssh-keygen -lf - | grep ' (ED25519)$'
-)
+sh crates/anthub/contrib/container/smoke.sh anthub
 ```
 
 `anthub repo create` uses Git's `files` ref backend so hiding internal refs does not suppress branch advertisements

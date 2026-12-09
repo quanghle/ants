@@ -1,5 +1,5 @@
-//! `ants update`: replace the running ants executable with a release published on GitHub, the archive for this
-//! target checked against the release's `SHA256SUMS`, then renamed over the executable at once. The services running
+//! `ants update`: replace ants and its companion anthub from a GitHub release after checking the archive against
+//! the release's `SHA256SUMS`. The services running ants
 //! it move onto the new one through their upgrade check ([`crate::release::upgrade`]).
 
 use std::cmp::Ordering;
@@ -221,7 +221,7 @@ fn refusal(exe: &Path, cargo_bin: Option<&Path>) -> Option<String> {
     exe.parent().is_some_and(|dir| dir == cargo_bin).then(|| {
         format!(
             "{} was installed by cargo install; update it the same way: cargo install --locked --git \
-             https://github.com/{REPO} ants",
+             https://github.com/{REPO} ants anthub",
             exe.display()
         )
     })
@@ -321,8 +321,8 @@ impl Drop for Scratch {
 }
 
 /// Install `release` in place of `exe`: download its archive for this target, check it against `SHA256SUMS`, unpack
-/// it, run the binary with `--version`, then rename it over `exe`. Leaves `exe` as it was on any failure. The
-/// nats-server the archive holds goes beside `exe` first, unless one as new is there: returned when it went.
+/// it, check the binaries with `--version`, then replace `exe` and the companion anthub. Old releases without
+/// anthub leave any installed copy alone. The bundled nats-server goes beside `exe` first unless one as new is there.
 pub(crate) async fn install(release: &Release, exe: &Path) -> Result<Option<NatsServer>> {
     let target = target().context("no release is built for this platform")?;
     let (archive, sums) = assets(release, target)?;
@@ -343,13 +343,57 @@ pub(crate) async fn install(release: &Release, exe: &Path) -> Result<Option<Nats
     let staged = scratch.0.join(exe_name());
     std::fs::rename(&binary, &staged).with_context(|| format!("{} holds no {}", archive.name, exe_name()))?;
     prepare(&staged, exe)?;
-    smoke_test(&staged, release).await?;
+    smoke_test(&staged, "ants", release).await?;
+    let anthub = stage_anthub(&unpacked, &scratch.0, exe, release).await?;
     let nats_server = stage_nats_server(&unpacked, &scratch.0, exe).await?;
     if let Some(nats_server) = &nats_server {
         replace(&nats_server.staged, &nats_server.path)?;
     }
-    replace(&staged, exe)?;
+    replace_binaries(&staged, exe, anthub.as_deref())?;
     Ok(nats_server)
+}
+
+const ANTHUB_EXE: &str = if cfg!(windows) { "anthub.exe" } else { "anthub" };
+
+async fn stage_anthub(unpacked: &Path, scratch: &Path, exe: &Path, release: &Release) -> Result<Option<PathBuf>> {
+    let binary = unpacked.join(ANTHUB_EXE);
+    let staged = scratch.join(ANTHUB_EXE);
+    match std::fs::rename(&binary, &staged) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("staging anthub"),
+    }
+    prepare(&staged, &exe.with_file_name(ANTHUB_EXE))?;
+    smoke_test(&staged, "anthub", release).await?;
+    Ok(Some(staged))
+}
+
+fn replace_binaries(staged: &Path, exe: &Path, anthub: Option<&Path>) -> Result<()> {
+    let Some(anthub) = anthub else { return replace(staged, exe) };
+    let path = exe.with_file_name(ANTHUB_EXE);
+    let backup = if cfg!(windows) { old_path(&path) } else { anthub.with_file_name("anthub-previous") };
+    let had_anthub = if cfg!(windows) {
+        path.try_exists().context("checking for an installed anthub")?
+    } else {
+        match std::fs::hard_link(&path, &backup) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e).context("saving the installed anthub before replacing it"),
+        }
+    };
+    replace(anthub, &path)?;
+    if let Err(error) = replace(staged, exe) {
+        let restore = if had_anthub && !cfg!(windows) {
+            std::fs::rename(&backup, &path)
+        } else {
+            std::fs::remove_file(&path).and_then(|()| if had_anthub { std::fs::rename(&backup, &path) } else { Ok(()) })
+        };
+        if let Err(restore) = restore {
+            return Err(error).context(format!("restoring the previous anthub also failed: {restore}"));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// The nats-server of a release, put beside the ants executable.
@@ -444,18 +488,21 @@ pub(crate) fn prepare(staged: &Path, exe: &Path) -> Result<()> {
 }
 
 /// Run `staged --version`, which must name the version of `release`.
-async fn smoke_test(staged: &Path, release: &Release) -> Result<()> {
+async fn smoke_test(staged: &Path, name: &str, release: &Release) -> Result<()> {
     let run = tokio::process::Command::new(staged).arg("--version").kill_on_drop(true).output();
     let output = tokio::time::timeout(SMOKE_TIMEOUT, run)
         .await
-        .context("the new binary did not answer --version in time")?
-        .context("running the new binary")?;
+        .with_context(|| format!("the new {name} did not answer --version in time"))?
+        .with_context(|| format!("running the new {name}"))?;
     let printed = String::from_utf8_lossy(&output.stdout);
-    let version = printed.trim().strip_prefix("ants ").unwrap_or_default();
-    let tag = release.tag_name.trim_start_matches('v');
-    if !output.status.success() || version.is_empty() || !tag.starts_with(version) {
+    let version = printed.trim().strip_prefix(name).and_then(|rest| rest.strip_prefix(' '));
+    let tag = release.tag_name.strip_prefix('v').unwrap_or(&release.tag_name);
+    let matches = version.is_some_and(|version| {
+        version == tag || (name == "ants" && tag.strip_prefix(version).is_some_and(|rest| rest.starts_with('-')))
+    });
+    if !output.status.success() || !matches {
         bail!(
-            "the new binary failed its check: `ants --version` gave {:?} ({}), not {}",
+            "the new binary failed its check: `{name} --version` gave {:?} ({}), not {}",
             printed.trim(),
             output.status,
             release.tag_name
@@ -492,12 +539,13 @@ fn old_path(exe: &Path) -> PathBuf {
     PathBuf::from(old)
 }
 
-/// Delete the executables an earlier update renamed aside, ants and nats-server, once nothing runs them.
+/// Delete the executables an earlier update renamed aside once nothing runs them.
 #[cfg(windows)]
 pub(crate) fn remove_old() {
     if let Ok(exe) = std::env::current_exe() {
         // Each fails while it still runs, or when none is left; the next start tries again.
         let _ = std::fs::remove_file(old_path(&exe));
+        let _ = std::fs::remove_file(old_path(&exe.with_file_name(ANTHUB_EXE)));
         let _ = std::fs::remove_file(old_path(&exe.with_file_name(bundled::EXE)));
     }
 }
@@ -852,6 +900,40 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn anthub_is_checked_and_replaced_with_ants() {
+        let dir = ants_test_support::scratch_dir("update-anthub");
+        let (unpacked, scratch) = (dir.join("unpacked"), dir.join("scratch"));
+        for dir in [&unpacked, &scratch] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let exe = dir.join(exe_name());
+        let installed = dir.join(ANTHUB_EXE);
+        let bundled = unpacked.join(ANTHUB_EXE);
+        let next = release("v0.11.0-rc.2", true, &[]);
+        std::fs::write(&exe, "running ants").unwrap();
+        std::fs::write(&installed, "installed anthub").unwrap();
+        assert!(stage_anthub(&unpacked, &scratch, &exe, &next).await.unwrap().is_none());
+        ants_test_support::executable(&bundled, "#!/bin/sh\necho 'anthub 0.11.0-rc.1'\n");
+        assert!(stage_anthub(&unpacked, &scratch, &exe, &next).await.unwrap_err().to_string().contains("rc.1"));
+        assert_eq!(std::fs::read_to_string(&installed).unwrap(), "installed anthub");
+
+        ants_test_support::executable(&bundled, "#!/bin/sh\necho 'anthub 0.11.0-rc.2'\n");
+        let staged = stage_anthub(&unpacked, &scratch, &exe, &next).await.unwrap().unwrap();
+        let ants = scratch.join(exe_name());
+        assert!(replace_binaries(&ants, &exe, Some(&staged)).is_err());
+        assert_eq!(std::fs::read_to_string(&installed).unwrap(), "installed anthub");
+
+        ants_test_support::executable(&bundled, "#!/bin/sh\necho 'anthub 0.11.0-rc.2'\n");
+        let staged = stage_anthub(&unpacked, &scratch, &exe, &next).await.unwrap().unwrap();
+        std::fs::write(&ants, "new ants").unwrap();
+        replace_binaries(&ants, &exe, Some(&staged)).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new ants");
+        smoke_test(&installed, "anthub", &next).await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]

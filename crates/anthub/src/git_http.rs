@@ -69,7 +69,10 @@ pub async fn refs(
     let repo = repo(&app, &path).await?;
     let service = match asked.service.as_str() {
         "git-upload-pack" => "upload-pack",
-        "git-receive-pack" => "receive-pack",
+        "git-receive-pack" => {
+            app.writable(&repo.name)?;
+            "receive-pack"
+        }
         _ => return refuse(StatusCode::FORBIDDEN, "no such service"),
     };
     let refs = git(&app, &repo, service, &headers, true).output().await?;
@@ -115,6 +118,7 @@ pub async fn push(
     body: Body,
 ) -> Reply<Response> {
     let repo = repo(&app, &path).await?;
+    app.writable(&repo.name)?;
     let body = PushBody::new(body, MAX_PUSH, PUSH_IDLE)?;
     // Keep the slot through cleanup, even if the connection drops during a pending file write.
     tokio::spawn(async move {

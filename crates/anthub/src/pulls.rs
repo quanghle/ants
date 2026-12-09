@@ -1,6 +1,6 @@
 //! Pull requests: opened, reviewed, kept in step with their branches, merged.
 //!
-//! The branch is the truth about what a pull request holds. [`refresh`] brings the database in step with it, after each
+//! The branch is the truth about what a pull request holds. [`refresh_branch`] brings the database in step after each
 //! push and whenever the pull request is read, so a push whose handling was cut short is caught up.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -184,7 +184,7 @@ async fn ci_notice(app: &App, repo: &Repo, base: &str, head: &str) -> Reply<&'st
 
 /// Bring `pull` in step with its branch, which `pusher` pushed to, if known.
 pub async fn refresh_branch(app: &App, repo: &Repo, pull: Pull, pusher: Option<&str>) -> Reply<()> {
-    if pull.state != "open" {
+    if pull.state != "open" || app.config.archived.contains(&repo.name) {
         return Ok(());
     }
     // A merge cut short between moving the base and saying so.
@@ -421,14 +421,17 @@ async fn pull_view(app: &App, repo: &Repo, number: i64, details: bool) -> Reply<
     let mut blockers = Vec::new();
     let base = app.git.branch(&repo.name, &pull.base).await?;
     let mut commits = Vec::new();
-    let signed_open = repo.signed != 0 && pull.state == "open";
+    let archived = app.config.archived.contains(&repo.name);
+    let signed_open = !archived && repo.signed != 0 && pull.state == "open";
     let trial_behind = match base.as_deref() {
         Some(base) if !pull.trial_base.is_empty() && pull.trial_base != base => {
             app.git.behind(&repo.name, &pull.trial_base, base).await?
         }
         _ => 0,
     };
-    if pull.state == "open" {
+    if pull.state == "open" && archived {
+        blockers.push(format!("{} is archived read-only", repo.name));
+    } else if pull.state == "open" {
         blockers = reviews(repo, &pull, &comments)?;
         if signed_open {
             let base = base.as_deref().with_context(|| format!("missing base branch {}", pull.base))?;

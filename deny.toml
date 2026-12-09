@@ -34,7 +34,10 @@ allow = [
 ]
 confidence-threshold = 0.9
 # Monty includes Python-derived code under the permissive Python License 2.0.1.
-exceptions = [{ crate = "monty", allow = ["Python-2.0.1"] }]
+exceptions = [
+    { crate = "monty", allow = ["Python-2.0.1"] },
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
 
 [licenses.private]
 # The workspace crates are not published.

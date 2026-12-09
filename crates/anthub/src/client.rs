@@ -30,6 +30,7 @@ pub struct Client {
 
 impl Connect {
     /// The URL and credentials file given, for `anthub init`.
+    #[cfg(unix)]
     pub fn server(&self) -> Result<(String, PathBuf)> {
         let url = self.url.as_deref().context("name the URL clients will use with --url")?;
         let creds = self.creds.clone().context("name a human's credentials file with --creds")?;
@@ -88,6 +89,7 @@ impl Client {
             .method(method)
             .uri(format!("{}{path}", self.url))
             .header("authorization", format!("Bearer {}", self.session.token))
+            .header(crate::VERSION_HEADER, crate::VERSION)
             .header("content-type", "application/json");
         let answer = match body {
             Some(body) => self.agent.run(request.body(serde_json::to_string(body)?)?),
@@ -114,11 +116,18 @@ impl Client {
 /// `git`, signing in to the server at `url` through `anthub credential` alone: not through the user's other helpers,
 /// which would store the short-lived token.
 pub fn git_for(url: &str) -> Result<Command> {
-    let helper = std::env::current_exe()?.to_string_lossy().replace('\'', r"'\''");
     let mut git = Command::new("git");
     git.arg("-c").arg(format!("credential.{url}.helper="));
-    git.arg("-c").arg(format!("credential.{url}.helper=!'{helper}' credential"));
+    git.arg("-c").arg(format!("credential.{url}.helper={}", credential_helper()?));
     Ok(git)
+}
+
+fn credential_helper() -> Result<String> {
+    let path = std::env::current_exe()?;
+    let path = path.to_string_lossy();
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    Ok(format!("!'{}' credential", path.replace('\'', r"'\''")))
 }
 
 pub fn clone(connect: &Connect, repo: &str, dir: Option<PathBuf>) -> Result<()> {
@@ -131,9 +140,9 @@ pub fn clone(connect: &Connect, repo: &str, dir: Option<PathBuf>) -> Result<()> 
 
 /// Have git sign in by itself in the clone `dir`.
 pub fn set_up(url: &str, dir: &std::path::Path) -> Result<()> {
-    let helper = std::env::current_exe()?.to_string_lossy().replace('\'', r"'\''");
+    let helper = credential_helper()?;
     let key = format!("credential.{url}.helper");
-    for args in [["--replace-all", &key, ""], ["--add", &key, &format!("!'{helper}' credential")]] {
+    for args in [["--replace-all", &key, ""], ["--add", &key, &helper]] {
         let set = Command::new("git").arg("-C").arg(dir).arg("config").args(args).status()?;
         ensure!(set.success(), "git config failed");
     }

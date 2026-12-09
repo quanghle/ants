@@ -3,25 +3,35 @@
 //! A client signs a short statement with its NKey and sends it once with its user JWT, too long for every request
 //! (about 20 KB); the answer is a session token, checked without a lookup.
 
-use std::path::Path;
-
+#[cfg(unix)]
 use ants_proto::{DeviceId, VerifiedUser, is_web, verified_jwt, verify_user_jwt};
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow};
 use data_encoding::BASE64URL_NOPAD;
 use nkeys::KeyPair;
-use ring::hmac;
 use serde::{Deserialize, Serialize};
 
-use crate::{api::now_ms, config::Config};
+use crate::api::now_ms;
 
+#[cfg(unix)]
+use {
+    crate::config::Config,
+    anyhow::{bail, ensure},
+    ring::hmac,
+    std::path::Path,
+};
+
+#[cfg(unix)]
 pub const SERVER_PRINCIPAL: &str = "anthub";
 
 /// How long a session token lasts, in seconds.
+#[cfg(unix)]
 const SESSION: u64 = 15 * 60;
 /// How far a sign-in's time may be from the server's, in seconds.
+#[cfg(unix)]
 const SKEW: u64 = 60;
 
 /// A member of the colony.
+#[cfg(unix)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Member {
     pub name: String,
@@ -71,10 +81,12 @@ impl SignIn {
         Ok(Self { jwt: jwt.to_owned(), at, signature: BASE64URL_NOPAD.encode(&signature) })
     }
 
+    #[cfg(unix)]
     pub fn account(&self) -> Result<String> {
         Ok(verified_jwt(&self.jwt)?.0.iss)
     }
 
+    #[cfg(unix)]
     fn verify(&self, config: &Config) -> Result<Member> {
         ensure!(self.at.abs_diff(now()) <= SKEW, "signed in too long ago, or a clock is wrong");
         let user = verify_user_jwt(&self.jwt, config.accounts.iter().map(String::as_str), now())?;
@@ -87,6 +99,7 @@ impl SignIn {
 
 /// The ant or human `user` is. No tag of a user JWT says what it was issued to, but only an ant and a human may write
 /// notes as themselves: webhooks, hosts, leaf nodes and observers may not.
+#[cfg(unix)]
 fn member(user: &VerifiedUser, claims: &serde_json::Value) -> Result<Member> {
     let name = user.id.to_string();
     ensure!(name != SERVER_PRINCIPAL, "{SERVER_PRINCIPAL} is reserved for the server");
@@ -107,8 +120,10 @@ fn member(user: &VerifiedUser, claims: &serde_json::Value) -> Result<Member> {
 }
 
 /// Issues and checks session tokens.
+#[cfg(unix)]
 pub struct Sessions(hmac::Key);
 
+#[cfg(unix)]
 impl Sessions {
     /// With the key kept in `file`, made on first use.
     pub fn open(file: &Path) -> Result<Self> {
@@ -144,6 +159,7 @@ impl Sessions {
 }
 
 /// Refuse a member whose credentials `ants auth revoke` revoked. An unreadable list refuses everyone.
+#[cfg(unix)]
 fn check_revoked(member: &Member, config: &Config) -> Result<()> {
     #[derive(Deserialize)]
     struct Revoked {
@@ -164,6 +180,7 @@ fn check_revoked(member: &Member, config: &Config) -> Result<()> {
 }
 
 /// Write a new file only its owner reads.
+#[cfg(unix)]
 pub fn write_private(file: &Path, bytes: &[u8]) -> Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(file)?;

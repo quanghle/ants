@@ -1,43 +1,43 @@
 [package]
 name = "anthub"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-rust-version = "1.100"
-publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 description = "A small git forge for an ants colony"
 
 [dependencies]
-aho-corasick = "1"
-anyhow = "1.0.104"
-ants-proto = { git = "https://github.com/quanghle/ants", tag = "v0.10.0" }
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
-chrono = { version = "0.4.45", default-features = false }
+anyhow.workspace = true
 clap = { version = "4.6", features = ["derive", "env"] }
-data-encoding = "2.11.1"
+data-encoding.workspace = true
+nkeys.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq = { version = "~3.5.2", default-features = false, features = ["json", "rustls"] }
+
+[target.'cfg(unix)'.dependencies]
+aho-corasick = "1"
+ants-proto.workspace = true
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+chrono.workspace = true
 flate2 = "1.1"
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
 globset = "0.4"
-nkeys = "0.6.0"
-ring = "0.17.14"
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+ring.workspace = true
+semver = "1.0"
 sqlx = { version = "0.9.1", default-features = false, features = ["any", "derive", "macros", "migrate", "postgres", "runtime-tokio", "sqlite-bundled", "tls-rustls-ring-webpki"] }
 tempfile = "3"
-tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
-toml = "1.2.1"
-tracing = "0.1.44"
+toml = { workspace = true, features = ["display"] }
+tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
-ureq = { version = "3.5", default-features = false, features = ["json", "rustls"] }
-uuid = { version = "1.29.2", features = ["v7"] }
+uuid = { workspace = true, features = ["v7"] }
 
 [lints.rust]
 unsafe_code = "forbid"
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }
-
-[profile.release]
-codegen-units = 1
-strip = true

@@ -2,6 +2,8 @@
 //! is told, and moving to another database. Each runs on SQLite, and on PostgreSQL when ANTHUB_TEST_POSTGRES names a
 //! server (`postgres://USER:PASSWORD@HOST`).
 
+#![cfg(unix)]
+
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -347,6 +349,25 @@ fn on_each_database(test: fn(Option<String>)) {
 }
 
 #[test]
+fn old_clients_are_told_which_version_to_install() {
+    let hub = Hub::start(None);
+    let version = ok(Command::new(BIN).arg("--version"));
+    let version = version.trim().strip_prefix("anthub ").unwrap();
+    let agent = ureq::Agent::config_builder().http_status_as_error(false).build().new_agent();
+    for older in [None, Some("0.0.0"), Some("not-a-version")] {
+        let mut sign_in = agent.post(format!("{}/api/session", hub.url));
+        if let Some(older) = older {
+            sign_in = sign_in.header("anthub-version", older);
+        }
+        let mut response = sign_in.send_json(json!({})).unwrap();
+        assert_eq!(response.status(), 426);
+        let answer: Value = response.body_mut().read_json().unwrap();
+        assert!(answer["error"].as_str().unwrap().contains(&format!("ants update --version v{version}")));
+    }
+    ok(&mut hub.anthub("alice", &["repo", "list"]));
+}
+
+#[test]
 fn only_members_of_the_colony_sign_in() {
     let hub = Hub::start(None);
     let list = ["repo", "list"];
@@ -667,6 +688,45 @@ fn git_http_advertises_all_branches_alongside_internal_refs() {
     assert_eq!(ok(&mut hub.git("dev-b", &["rev-parse", "origin/topic"])).trim(), topic);
 
     assert_eq!(hub.bare(&["rev-parse", "--show-ref-format"]), "files");
+}
+
+#[test]
+fn an_archived_repository_remains_readable_without_advancing_pulls_or_checks() {
+    on_each_database(|database| {
+        let mut hub = Hub::with_repo(database);
+        let pull = hub.branch("dev-a", "topic", ".anthub/ci.toml", "[check.verify]\nshards = 2\nrun = 'true'\n");
+        assert_eq!(pull["ci"], "queued");
+        let job = hub.claim(&hub.token("ci"));
+        assert_eq!(job["repo"], "app");
+        let main = hub.bare(&["rev-parse", "main"]);
+        hub.stop();
+        let config = hub.path("hub.toml");
+        let text =
+            std::fs::read_to_string(&config).unwrap().replace("[[notify]]", "archived = [\"app\"]\n\n[[notify]]");
+        std::fs::write(config, text).unwrap();
+        hub.serve();
+
+        ok(&mut hub.git("dev-b", &["fetch", "origin"]));
+        let frozen = hub.pr("dev-a", &["show", "1"]);
+        assert_eq!(frozen["head_sha"], pull["head_sha"]);
+        assert_eq!(frozen["blockers"], json!(["app is archived read-only"]));
+        let mut write = hub.anthub("dev-a", &["-R", "app", "pr", "comment", "1", "a comment"]);
+        refused(&mut write, "app is archived read-only");
+        refused(&mut hub.ci(&["rerun", "1"]), "app is archived read-only");
+        refused(&mut hub.git("dev-a", &["push", "origin", "HEAD:other"]), "403");
+
+        let token = hub.token("ci");
+        assert!(hub.claim(&token).is_null(), "the second, queued job stays unclaimed");
+        let finish = hub.report(
+            &token,
+            job["id"].as_str().unwrap(),
+            json!({"claim": job["claim"], "success": true, "log": "", "summary": ""}),
+        );
+        assert_eq!(finish, json!({"cancel": true}));
+        assert_eq!(hub.pr("dev-a", &["show", "1"])["ci"], "running", "the recorded state stays frozen");
+        assert_eq!(hub.bare(&["rev-parse", "main"]), main);
+        ok(&mut hub.anthub("alice", &["repo", "create", "live"]));
+    });
 }
 
 #[test]

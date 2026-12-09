@@ -1,6 +1,7 @@
 //! The server's config file.
 
 use std::{
+    collections::BTreeSet,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -26,6 +27,9 @@ pub struct Config {
     /// The members whose CI results count.
     #[serde(default)]
     pub runners: Vec<String>,
+    /// Repositories frozen read-only at server startup.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub archived: BTreeSet<String>,
     #[serde(default)]
     pub notify: Vec<Notify>,
 }

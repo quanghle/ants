@@ -8,7 +8,7 @@
 
 ### Updating from a release
 
-`ants update` replaces the running `ants` executable with a [GitHub release](https://github.com/quanghle/ants/releases):
+`ants update` installs the `ants` executable and its companions from a [GitHub release](https://github.com/quanghle/ants/releases):
 
 ```sh
 ants update --check            # exit 0: up to date; exit 10: a newer release is out
@@ -24,9 +24,10 @@ Recover pending sense writes before replacing a cache. An incompatible trail sna
 manually migrate the run's records or start a new run. Do not remove a whole store to repair one record.
 
 - **What it does:** resolves the release through the GitHub API, downloads the archive for the compiled target (`x86_64`/`aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`; other targets are refused) and the release's `SHA256SUMS`, checks the archive's SHA-256 digest, unpacks it with the system `tar` (Windows 10+ ships one that reads zip), runs the new binary with `--version`, then renames it over the real path of the executable in one step. A failed download, a missing asset, a digest mismatch or a failed `--version` leaves the executable untouched. On Windows the running `ants.exe` is first renamed aside to `ants.exe.old`, deleted by a later run of `ants`.
-- **nats-server:** the [nats-server of the archive](#bundled-nats-server), once its `--version` answers, goes beside the executable first, when none is there or the one there reports an older version; a newer one, or one not telling its version, stays. On Windows a running `nats-server.exe` is renamed aside to `nats-server.exe.old` the same way.
+- **Anthub:** the release's `anthub` replaces the copy beside the ants executable, after both binaries pass their version checks. An older archive with no Anthub leaves the existing copy alone. For the first upgrade from an updater that did not install Anthub, install both from the archive or repeat `ants update --version TAG` with the new updater. Install the Anthub server image and restart CI runners separately; `ants update` changes only local executables.
+- **nats-server:** the [nats-server of the archive](#bundled-nats-server), once its `--version` answers, goes beside the executable first, when none is there or the one there reports an older version; a newer one, or one not telling its version, stays. On Windows a running `nats-server.exe` or `anthub.exe` can be renamed aside to a `.old` file.
 - **Network:** the requests go through the HTTP CONNECT proxy `HTTPS_PROXY` names (`http://[user:password@]host:port`), except to hosts `NO_PROXY` lists.
-- **Refusals:** an executable under `$CARGO_HOME/bin` (`~/.cargo/bin`) is left to `cargo install --locked --git https://github.com/quanghle/ants ants`; a directory not writable makes it print the command to rerun with `sudo` (an administrator's prompt on Windows).
+- **Refusals:** an executable under `$CARGO_HOME/bin` (`~/.cargo/bin`) is left to `cargo install --locked --git https://github.com/quanghle/ants ants anthub`; a directory not writable makes it print the command to rerun with `sudo` (an administrator's prompt on Windows).
 - **Services:** running services pick the new executable up through their upgrade check (above); `ants update` prints the restart command of an installed unit whose check is off, and of the `ants.nats` / `ants-nats` unit running a nats-server it replaced. A [managed nats-server](#managed-nats-server) restarts on the new one with its daemon.
 
 ### Bundled nats-server

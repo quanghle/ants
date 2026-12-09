@@ -1,4 +1,0 @@
-[check.check]
-runner = "anthub-linux-amd64"
-timeout = "30m"
-run = "scripts/check.sh"

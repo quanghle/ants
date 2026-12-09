@@ -4,11 +4,10 @@
 
 | Label | Placement | Guest user | Work |
 | --- | --- | --- | --- |
-| `anthub-linux-amd64` | Dedicated Debian 13 amd64 Incus VM | `anthub-ci` | anthub pull checks; no secrets |
-| `anthub-linux-amd64` | Dedicated Debian 13 amd64 Incus VM | `anthub-ci` | anthub pull checks; no secrets |
+| `anthub-linux-amd64` | Dedicated Debian 13 amd64 Incus VMs | `anthub-ci` | anthub pull checks; no secrets |
 | `anthub-main-amd64` | Separate VM, only if anthub adds a secret-bearing `main` check | `anthub-main` | Trusted `main` checks; never server deployment |
-| `project-ci-arm64` | Two dedicated Linux/arm64 guests with the Playwright image for project repo | `project-ci` | One browser shard per guest; no secrets |
-| `project-deploy-arm64` | Separate Linux/arm64 guest for project repo deploys | `project-deploy` | Trusted `main` deploys; no browser jobs |
+| `project-ci-arm64` | Two dedicated Linux/arm64 guests with the project's Playwright image | `project-ci` | One browser shard per guest; no secrets |
+| `project-deploy-arm64` | Separate Linux/arm64 guest for project deployments | `project-deploy` | Trusted `main` deploys; no browser jobs |
 
 The project example rows are capacity plans, not registrations. Run pull jobs in dedicated VMs, not on the server
 host itself, in its server container, or directly on a shared ant host. Keep guest homes, temp directories,
@@ -27,10 +26,10 @@ Keep the host inventory, network rules, and deployed build details in the privat
 ### Project example cutover plan
 
 - Run one `project-ci-arm64` shard at a time on each of two separate physical hosts with spare CPU, not
-  alongside interactive browser checks. Match the project's Node and Playwright pins at cutover. Bake browsers and libraries into each guest image and
-  rebuild both when Playwright changes; fail on a mismatch rather than installing system packages from a pull
-  job. Set `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright` in the check command or its wrapper: the runner does not
-  inherit arbitrary service environment variables into jobs.
+  alongside interactive browser checks. Match the project's Node and Playwright pins at cutover. Bake browsers
+  and libraries into each guest image and rebuild both when Playwright changes; fail on a mismatch rather than
+  installing system packages from a pull job. Set `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright` in the check command
+  or its wrapper: the runner does not inherit arbitrary service environment variables into jobs.
 - Keep `project-deploy-arm64` on a separate main-only guest with the same Node pin, Git, and HTTPS access to the
   package registries and Cloudflare. No browsers or pull jobs. Check npm access to npmjs and the project repo
   package registry from both runner types before cutover. Any private registry access needs a separate
@@ -38,23 +37,22 @@ Keep the host inventory, network rules, and deployed build details in the privat
 
 ## Add an anthub pull runner
 
-1. Ask Quang to provision a fresh Debian 13 amd64 Incus VM on an approved host with the `anthub-ci` profile and
+1. Ask the host operator to provision a fresh Debian 13 amd64 Incus VM on an approved host with the `anthub-ci` profile and
    `anthub-ci` network ACL. The ACL permits DNS on `the guest bridge`, HTTPS to the forge proxy, and public internet
    access; it rejects other traffic to the LAN, host and other guests. Verify both allowed and denied paths
-   from the guest before running checks. Public egress is needed for the Rust toolchain, crate sources, the
-   pinned `ants-proto` Git dependency, and the
+   from the guest before running checks. Public egress is needed for the Rust toolchain, crate sources, and the
    [RustSec advisory database](https://github.com/RustSec/advisory-db).
 2. Create the non-login user and group `anthub-ci` with a private home at `/var/lib/anthub-ci`. Install
    `sh`, Git, OpenSSH client (`ssh-keygen`), CA certificates and `build-essential` in the guest. Install Rustup,
    `cargo-deny`, and the
-   toolchain and components from [`rust-toolchain.toml`](../../rust-toolchain.toml) under that home or from a
-   system tool directory on the service's `PATH`. No sibling `ants` checkout is needed for the repo check.
-   Install the Linux/amd64 binary from the exact deployed server image at `/usr/local/bin/anthub`, owned by
-   root. Record the image commit and binary SHA-256; the package version alone does not identify the protocol.
+   toolchain and components from the workspace [`rust-toolchain.toml`](../../../../rust-toolchain.toml)
+   under that home or from a system tool directory on the service's `PATH`.
+   Install the Linux/amd64 `anthub` binary from the server's ants release at `/usr/local/bin/anthub`, owned by
+   root. Record the release tag and verified archive checksum.
 3. Ask the colony signer for a dedicated non-human identity (`ants auth user RUNNER`, without
    `--store-key`). Stage the credential on the guest as `/etc/anthub-runner/runner.creds`, owned by
    `root:anthub-ci` with mode `0440`, in a directory owned by `root:anthub-ci` with mode `0750`. Never use
-   an ant's existing credentials. Ask Quang to add the new identity to the server's `runners` list and apply
+   an ant's existing credentials. Ask the forge operator to add the new identity to the server's `runners` list and apply
    the server configuration.
 4. On a systemd guest, install `/etc/systemd/system/anthub-runner.service`:
 
@@ -90,16 +88,16 @@ Keep the host inventory, network rules, and deployed build details in the privat
 
    Before starting, create the private directory with
    `sudo install -d -m 0700 -o anthub-ci -g anthub-ci /var/lib/anthub-ci/tmp`. `TMPDIR` puts runner
-   checkouts and their build output on the guest disk. On the 4 GiB Debian 13 guests, `/tmp` is a
-   roughly 1.9 GiB tmpfs; a debug test link filled it after the resize even though small smoke jobs passed.
+   checkouts and their build output on the guest disk. A debug link can fill a tmpfs `/tmp` even when small
+   smoke jobs pass.
    Start with `sudo systemctl daemon-reload` and `sudo systemctl enable --now anthub-runner`. Restart
    `anthub-runner` after changing the unit on an existing guest. Use `sudo journalctl -u anthub-runner -f`
    for runner errors.
-5. Use a reviewed pull request on `anthub` with the repo's `.anthub/ci.toml`. Confirm `check` progresses
-   from queued to running to success in `anthub -R anthub pr show N`, and
-   `anthub -R anthub ci log N --check check` shows the check output. With a new tree or an explicit
-   `anthub -R anthub ci rerun N --check check`, match the repo, check, and trial merge commit in the guest
-   journal and `anthub --json -R anthub pr show N`. The pull head itself is not what the runner checks out.
+5. Use a reviewed pull request in a scratch repo with a `.anthub/ci.toml` check using the runner's label.
+   Confirm `check` progresses from queued to running to success in `anthub -R scratch pr show N`, and
+   `anthub -R scratch ci log N --check check` shows the check output. With a new tree or an explicit
+   `anthub -R scratch ci rerun N --check check`, match the repo, check, and trial merge commit in the guest
+   journal and `anthub --json -R scratch pr show N`. The pull head itself is not what the runner checks out.
    A successful `runner --once` with no job only proves the poll returned; it does not verify checkout or
    job execution.
 
@@ -130,19 +128,17 @@ permission to print secrets. Remove the canary after verification.
 
 ## Upgrade, stop, or replace a runner
 
-- **Upgrade:** Replace the binary in both `runner-a` and `runner-b` with the build from the exact
-  target server image. Coordinate the server and guest rollout with Quang, including the
-  [one-time schema upgrade](schema-baseline.md) when moving from `c2cb765`.
-  Prefer an idle window with an empty queue. Stop the service, replace the binary with the verified
-  root-owned build, and start it after the matching server is running. For a previously checked tree,
+- **Upgrade:** Coordinate the server and guest rollout with the forge operator, including the
+  [one-time schema upgrade](schema-baseline.md) when moving from a legacy schema.
+  Prefer an idle window with an empty queue. Stop the runner service, replace the binary with the verified
+  build from the target ants release, and start the updated runner before upgrading the server. For a previously checked tree,
   run `anthub ci rerun N --check check` before the pull smoke check so a cached result does not mask a
-  broken runner. Verify a job on each guest. Coordinate rollback with Quang so the server and both runner
-  binaries stay matched.
+  broken runner. Verify a job on each guest. Keep the server and runner binaries compatible on rollback.
 - **Stop:** Run `sudo systemctl stop anthub-runner`, or `sudo systemctl disable --now anthub-runner` to
   keep it stopped after reboot. A stop is not a drain: systemd stops the whole service cgroup, and the
   server requeues a lost claim after about two minutes, while retries remain. Check the pull status and
   companion runner before leaving jobs queued without a worker.
-- **Retire or respond to compromise:** Stop or isolate the guest. Ask Quang to remove its identity from
+- **Retire or respond to compromise:** Stop or isolate the guest. Ask the forge operator to remove its identity from
   `runners` and the signer to revoke its credentials; confirm anthub's revocation file is up to date.
   Rotate any downstream secret accessible to the guest and investigate untrusted results before relying
   on them. Remove credentials and secrets from retired guest storage according to the secret store policy,
@@ -155,7 +151,7 @@ job log; missing Rust components, dependency egress, or `cargo-deny` are guest s
 If a link fails with `No space left on device`, check the service's `TMPDIR` and use
 `df -h /tmp /var/lib/anthub-ci/tmp` to verify that the checkout uses the disk and has room.
 
-On either 4 GiB guest without swap, 8 parallel `rustc` jobs may exhaust memory. If the CI log shows a
+On a memory-constrained guest without swap, parallel `rustc` jobs may exhaust memory. If the CI log shows a
 compiler or linker killed by `SIGKILL` (for example, `ld terminated with signal 9`), check the guest
 kernel journal (`sudo journalctl -k`) for an OOM kill. Report confirmed OOM failures with the pull
 number, check and runner name.

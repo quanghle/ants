@@ -1,14 +1,14 @@
 //! What the server and its clients say to each other.
 
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 
 pub fn now_ms() -> i64 {
     let since = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
     i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
 }
 
-#[derive(Debug, Serialize, Deserialize, FromRow)]
+#[cfg_attr(unix, derive(sqlx::FromRow))]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SigningKey {
     #[serde(skip)]
     pub id: String,
@@ -31,7 +31,8 @@ pub struct KeyChange {
     pub fingerprint: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[cfg_attr(unix, derive(sqlx::FromRow))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Repo {
     #[serde(skip)]
     pub id: String,
@@ -67,7 +68,8 @@ mod lines {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[cfg_attr(unix, derive(sqlx::FromRow))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pull {
     #[serde(skip)]
     pub id: String,
@@ -102,7 +104,8 @@ pub struct Pull {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[cfg_attr(unix, derive(sqlx::FromRow))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Comment {
     pub author: String,
     pub body: String,
@@ -218,7 +221,8 @@ pub struct QueueEntry {
 }
 
 /// A CI job, as a runner claims it.
-#[derive(Debug, Serialize, Deserialize, FromRow)]
+#[cfg_attr(unix, derive(sqlx::FromRow))]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
     pub repo: String,
@@ -231,21 +235,23 @@ pub struct Job {
     pub shard: i64,
     pub shards: i64,
     pub timeout_ms: i64,
-    #[sqlx(skip)]
+    #[cfg_attr(unix, sqlx(skip))]
     pub secrets: Vec<String>,
     pub claim: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, FromRow)]
+#[cfg_attr(unix, derive(sqlx::FromRow))]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct CheckStatus {
     pub name: String,
     pub state: String,
     pub summary: String,
-    #[sqlx(skip)]
+    #[cfg_attr(unix, sqlx(skip))]
     pub jobs: Vec<JobStatus>,
 }
 
-#[derive(Debug, Serialize, Deserialize, FromRow)]
+#[cfg_attr(unix, derive(sqlx::FromRow))]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct JobStatus {
     pub id: String,
     pub shard: i64,

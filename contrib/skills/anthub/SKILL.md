@@ -5,6 +5,11 @@ description: Work with repos and pull requests on anthub, the colony's git forge
 
 # anthub
 
+The Anthub source lives in [`crates/anthub`](https://github.com/quanghle/ants/tree/main/crates/anthub). Review changes
+to Anthub itself on GitHub. The `anthub` executable ships with ants; for an older client refused by a server,
+run `ants update --version` with the release named in the error.
+An archived repository still serves fetches and existing pulls, but refuses pushes, pull request changes and reruns.
+
 `ANTHUB_CREDS` names the credentials file to sign in with. Inside a clone, the server and the repo come from its remote.
 
 `anthub repo create` uses Git's `files` ref backend and does not convert existing repositories.

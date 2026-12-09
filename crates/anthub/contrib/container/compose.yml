@@ -2,7 +2,7 @@
 # repos, the database, the private signing_key (0600) and revoked.json.
 services:
   anthub:
-    image: anthub
+    image: ${ANTHUB_IMAGE:-anthub}
     restart: unless-stopped
     init: true
     user: "1000:1000"

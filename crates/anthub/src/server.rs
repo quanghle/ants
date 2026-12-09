@@ -5,12 +5,14 @@ use std::{collections::BTreeSet, sync::Arc};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
-    extract::{FromRequestParts, Path, State},
+    extract::{FromRequestParts, Path, Request, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
 use data_encoding::BASE64;
+use semver::Version;
 use serde_json::json;
 use sqlx::AnyPool;
 use tokio::sync::{Mutex, Notify, Semaphore};
@@ -107,9 +109,13 @@ pub async fn serve(config: Config) -> Result<()> {
         queued: Notify::new(),
         config,
     });
+    for name in &app.config.archived {
+        app.repo(name).await.map_err(|e| anyhow::anyhow!("archived repository {name}: {}", e.1))?;
+    }
     signing::write_files(&app).await.context("writing SSH trust files")?;
     let routes = Router::new()
         .route("/api/session", post(sign_in))
+        .route_layer(middleware::from_fn(check_client_version))
         .route("/api/signing-key", get(signing::server_key))
         .route("/api/keys", get(signing::list).post(signing::add))
         .route("/api/keys/remove", post(signing::remove))
@@ -151,10 +157,38 @@ async fn sign_in(State(app): State<App>, Json(sign_in): Json<SignIn>) -> Reply<J
     app.sessions.start(&sign_in, &app.config).map(Json).or_else(|e| refuse(StatusCode::UNAUTHORIZED, format!("{e:#}")))
 }
 
+async fn check_client_version(request: Request, next: Next) -> Reply<Response> {
+    let server = Version::parse(crate::VERSION).context("parsing the server version")?;
+    let client = request
+        .headers()
+        .get(crate::VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Version::parse(value).ok());
+    if client.is_none_or(|version| version.cmp_precedence(&server).is_lt()) {
+        return refuse(
+            StatusCode::UPGRADE_REQUIRED,
+            format!("anthub client version v{server} or newer required; run `ants update --version v{server}`"),
+        );
+    }
+    Ok(next.run(request).await)
+}
+
 impl Server {
     pub async fn repo(&self, name: &str) -> Reply<Repo> {
         let repo = sqlx::query_as("SELECT * FROM repos WHERE name = $1").bind(name).fetch_optional(&self.db).await?;
         repo.map_or_else(|| refuse(StatusCode::NOT_FOUND, format!("no repo {name}")), Ok)
+    }
+
+    pub fn writable(&self, name: &str) -> Reply<()> {
+        if self.config.archived.contains(name) {
+            return refuse(StatusCode::FORBIDDEN, format!("{name} is archived read-only"));
+        }
+        Ok(())
+    }
+
+    pub async fn writable_repo(&self, name: &str) -> Reply<Repo> {
+        self.writable(name)?;
+        self.repo(name).await
     }
 }
 
@@ -199,7 +233,7 @@ async fn change_repo(
     Path(name): Path<String>,
     Json(change): Json<RepoChange>,
 ) -> Reply<Json<Repo>> {
-    let repo = app.repo(&name).await?;
+    let repo = app.writable_repo(&name).await?;
     if !by.admin && !(by.human && by.name == repo.owner) {
         return refuse(StatusCode::FORBIDDEN, format!("only {} and admins change {name}", repo.owner));
     }
@@ -259,7 +293,7 @@ async fn open_pull(
     Path(repo): Path<String>,
     Json(new): Json<NewPull>,
 ) -> Reply<Json<PullView>> {
-    let repo = app.repo(&repo).await?;
+    let repo = app.writable_repo(&repo).await?;
     let number = pulls::open(&app, &repo, &by, new).await?;
     show(&app, &repo, number).await
 }
@@ -288,7 +322,7 @@ async fn comment(
     Path((repo, number)): Path<(String, i64)>,
     Json(new): Json<NewComment>,
 ) -> Reply<Json<PullView>> {
-    let repo = app.repo(&repo).await?;
+    let repo = app.writable_repo(&repo).await?;
     pulls::comment(&app, &repo, number, &by, new).await?;
     show(&app, &repo, number).await
 }
@@ -299,13 +333,13 @@ async fn merge(
     Path((repo, number)): Path<(String, i64)>,
     Json(how): Json<Merge>,
 ) -> Reply<Json<PullView>> {
-    let repo = app.repo(&repo).await?;
+    let repo = app.writable_repo(&repo).await?;
     pulls::merge(&app, &repo, number, &by, how).await?;
     show(&app, &repo, number).await
 }
 
 async fn close(State(app): State<App>, by: Member, Path((repo, number)): Path<(String, i64)>) -> Reply<Json<PullView>> {
-    let repo = app.repo(&repo).await?;
+    let repo = app.writable_repo(&repo).await?;
     pulls::close(&app, &repo, number, &by).await?;
     show(&app, &repo, number).await
 }

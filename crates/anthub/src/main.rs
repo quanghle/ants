@@ -1,19 +1,32 @@
 //! A small git forge for an ants colony.
 
+#[cfg_attr(not(unix), expect(dead_code, reason = "the API types are shared with the Unix-only server and runner"))]
 mod api;
 mod auth;
+#[cfg(unix)]
 mod ci_config;
 mod client;
+#[cfg(unix)]
 mod config;
+#[cfg(unix)]
 mod db;
+#[cfg(unix)]
 mod git;
+#[cfg(unix)]
 mod git_http;
+#[cfg(unix)]
 mod jobs;
+#[cfg(unix)]
 mod notify;
+#[cfg(unix)]
 mod pulls;
+#[cfg(unix)]
 mod queue;
+#[cfg(unix)]
 mod runner;
+#[cfg(unix)]
 mod server;
+#[cfg(unix)]
 mod signing;
 
 use std::{
@@ -30,10 +43,17 @@ use api::{
     PullDetails, PullView, QueueEntry, Repo, RepoChange, Rerun, SignatureState, SigningKey, now_ms,
 };
 use client::Connect;
+#[cfg(unix)]
 use config::Config;
 
+const VERSION: &str = match option_env!("ANTHUB_RELEASE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+const VERSION_HEADER: &str = "anthub-version";
+
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version = VERSION, about)]
 struct Cli {
     #[command(flatten)]
     connect: Connect,
@@ -47,6 +67,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Write a server's config file, trusting the colony of the credentials given with --creds
+    #[cfg(unix)]
     Init {
         #[arg(long, default_value = "anthub.toml")]
         config: PathBuf,
@@ -58,11 +79,13 @@ enum Cmd {
         database: Option<String>,
     },
     /// Run the server
+    #[cfg(unix)]
     Serve {
         #[arg(long, default_value = "anthub.toml")]
         config: PathBuf,
     },
     /// Move to another database: copy everything from the config file's into an empty one, with the server stopped
+    #[cfg(unix)]
     MoveDatabase {
         #[arg(long, default_value = "anthub.toml")]
         config: PathBuf,
@@ -70,6 +93,7 @@ enum Cmd {
         to: String,
     },
     /// Take CI jobs matching this runner's labels
+    #[cfg(unix)]
     Runner {
         /// Label of jobs to take; may be repeated (default: default)
         #[arg(long)]
@@ -119,6 +143,7 @@ enum KeyCmd {
 #[derive(Subcommand)]
 enum CiCmd {
     /// Run checks from the working tree without credentials or secrets
+    #[cfg(unix)]
     Run {
         name: Option<String>,
         /// Run only shard I/N
@@ -260,12 +285,18 @@ enum PrCmd {
 }
 
 fn main() -> Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into());
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    #[cfg(unix)]
+    {
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into());
+        tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    }
     let Cli { connect, json, command } = Cli::parse();
     match command {
+        #[cfg(unix)]
         Cmd::Init { config, data, database } => init(&connect, &config, &data, database),
+        #[cfg(unix)]
         Cmd::Serve { config } => runtime()?.block_on(server::serve(Config::load(&config)?)),
+        #[cfg(unix)]
         Cmd::MoveDatabase { config, to } => {
             let from = Config::load(&config)?.database;
             ensure!(from != to, "{to} is the database in use");
@@ -274,6 +305,7 @@ fn main() -> Result<()> {
             println!("copied {copied} rows: now set database in {} and start the server", config.display());
             Ok(())
         }
+        #[cfg(unix)]
         Cmd::Runner { label, once, secrets } => runner::run(&connect, label, once, secrets.as_deref()),
         Cmd::Clone { name, dir } => client::clone(&connect, &name, dir),
         Cmd::Setup => client::set_up(&connect.client()?.url, Path::new(".")),
@@ -300,10 +332,12 @@ fn main() -> Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread().enable_all().build()?)
 }
 
+#[cfg(unix)]
 fn init(connect: &Connect, file: &Path, data: &Path, database: Option<String>) -> Result<()> {
     ensure!(!file.exists(), "{} exists", file.display());
     let (url, creds) = connect.server()?;
@@ -319,6 +353,7 @@ fn init(connect: &Connect, file: &Path, data: &Path, database: Option<String>) -
         accounts: vec![account],
         revoked: Some(revoked),
         runners: Vec::new(),
+        archived: Default::default(),
         notify: Vec::new(),
     };
     // Its database URL may hold a password.
@@ -492,12 +527,14 @@ fn pr(connect: &Connect, json: bool, command: PrCmd) -> Result<()> {
 }
 
 fn ci(connect: &Connect, json: bool, command: CiCmd) -> Result<()> {
+    #[cfg(unix)]
     if let CiCmd::Run { name, shard, list } = &command {
         return runner::local(connect, name.as_deref(), shard.as_deref(), *list);
     }
     let mut client = connect.client()?;
     let repo = format!("/api/repos/{}", connect.repo()?);
     match command {
+        #[cfg(unix)]
         CiCmd::Run { .. } => unreachable!(),
         CiCmd::Rerun { number, main, check } => {
             client.text("POST", &format!("{repo}/rerun"), Some(&Rerun { pull: number, main, check }))?;

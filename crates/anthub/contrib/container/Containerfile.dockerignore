@@ -1,0 +1,10 @@
+*
+!Cargo.lock
+!Cargo.toml
+!rust-toolchain.toml
+!crates/
+crates/**
+!crates/**/Cargo.toml
+!crates/**/*.rs
+!crates/anthub/migrations/*.sql
+crates/**/target/

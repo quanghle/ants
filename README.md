@@ -54,17 +54,17 @@ See [docs/architecture.md](docs/architecture.md) for the store/subject model, de
 
 ## Install a release
 
-Each `v*` tag publishes [release](https://github.com/quanghle/ants/releases) archives of the `ants` binary for Linux x86_64 and arm64 (glibc 2.43+), macOS arm64 and Windows x86_64, with `SHA256SUMS` and build provenance attestations. Each archive also holds the [nats-server](https://github.com/nats-io/nats-server) release ants is tested with (pinned in [`crates/ants/nats-server.sha256`](crates/ants/nats-server.sha256)) and its license, `LICENSE-nats-server`. Until the repo ants-web publishes releases, release binaries are built without the page of the web client that `ants web` serves (see below to build one with it):
+Each `v*` tag publishes [release](https://github.com/quanghle/ants/releases) archives of `ants` and [`anthub`](crates/anthub) for Linux x86_64 and arm64, macOS arm64 and Windows x86_64, with `SHA256SUMS` and build provenance attestations. On Linux, ants needs glibc 2.43+; Anthub is built on Debian 13 and is also available in versioned server images for amd64 and arm64. Windows carries the Anthub client only. Each binary archive also holds the [nats-server](https://github.com/nats-io/nats-server) release ants is tested with (pinned in [`crates/ants/nats-server.sha256`](crates/ants/nats-server.sha256)) and its license, `LICENSE-nats-server`. Until the repo ants-web publishes releases, release binaries are built without the page of the web client that `ants web` serves (see below to build one with it):
 
 ```sh
 tag=v0.3.0 target=aarch64-apple-darwin   # or x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
 curl -fLO "https://github.com/quanghle/ants/releases/download/$tag/ants-$tag-$target.tar.gz"
 gh attestation verify "ants-$tag-$target.tar.gz" --repo quanghle/ants   # optional
 tar -xzf "ants-$tag-$target.tar.gz"
-install "ants-$tag-$target/ants" "ants-$tag-$target/nats-server" ~/.local/bin/
+install "ants-$tag-$target/ants" "ants-$tag-$target/anthub" "ants-$tag-$target/nats-server" ~/.local/bin/
 ```
 
-Windows takes `ants-$tag-x86_64-pc-windows-msvc.zip`. Once installed, `ants update` replaces the binary, and the nats-server beside it, with the latest release (`ants update --check` only tells whether one is out; see [docs/operations.md](docs/operations.md#updating-from-a-release)). A release needs the same harness CLIs as a build from source (below). To cut a release, set `version` in `Cargo.toml`, pin the page built for it (`scripts/web.sh --pin`, [docs/operations.md](docs/operations.md#the-web-clients-page)), merge, then push the tag `v<version>` (a suffix such as `-rc.1` makes a pre-release). The Release workflow reruns CI's checks unless CI already passed on that commit pushed to main; running it by hand only checks and builds. Release notes list the bd work closed and the requirements added since the previous release, from the committed `.bd/issues.jsonl`; `scripts/release-notes.sh v<version>` previews them. Notes over GitHub's 125000-character limit only count the requirements and attach the full notes as `release-notes.md`.
+Windows takes `ants-$tag-x86_64-pc-windows-msvc.zip`. Once installed, `ants update` replaces ants and the Anthub binary beside it, and updates the bundled nats-server (`ants update --check` only tells whether one is out; see [docs/operations.md](docs/operations.md#updating-from-a-release)). A release needs the same harness CLIs as a build from source (below). To cut a release, set `version` in `Cargo.toml`, pin the page built for it (`scripts/web.sh --pin`, [docs/operations.md](docs/operations.md#the-web-clients-page)), merge, then push the tag `v<version>` (a suffix such as `-rc.1` makes a pre-release). The Release workflow reruns CI's checks unless CI already passed on that commit pushed to main; running it by hand only checks and builds. Release notes list the bd work closed and the requirements added since the previous release, from the committed `.bd/issues.jsonl`; `scripts/release-notes.sh v<version>` previews them. Notes over GitHub's 125000-character limit only count the requirements and attach the full notes as `release-notes.md`.
 
 ## Install from source
 
@@ -148,6 +148,7 @@ ants ask --wait @dev-b "run the test suite"
 | [docs/operations.md](docs/operations.md) | Platform specifics, upgrades, service units, managed `nats-server`, Prometheus monitoring for ants and services, daemon footprint |
 | [docs/container-demo.md](docs/container-demo.md) | Isolated three-node local demo in Apple container, Docker, Podman or wslc |
 | [contrib/skills/ants/SKILL.md](contrib/skills/ants/SKILL.md) | Agent skill teaching external coding agents to use the `ants` CLI |
+| [contrib/skills/anthub/SKILL.md](contrib/skills/anthub/SKILL.md) | Agent skill for repos and pull requests served by Anthub |
 | [contrib/skills/ants-trails/SKILL.md](contrib/skills/ants-trails/SKILL.md) | Trail authoring guide for ants and humans: the API, places and outcomes, routes, navigating a run at a fork or a freehand place, the sandbox, limits, patterns and complete example trails |
 | [contrib/skills/ants-tasks/SKILL.md](contrib/skills/ants-tasks/SKILL.md) | Agent skill teaching an ant to work board tasks (`task_done`, `task_wait`, `task_release`, reviews, rulings) and a lead to triage, in place of tracker claim, heartbeat and pull request watching rules |
 | [contrib/skills/ants-pr-watch/SKILL.md](contrib/skills/ants-pr-watch/SKILL.md) | Agent skill teaching an ant to follow a pull request to its merge with a `pr-blocked` trail watcher (gh or Forgejo) |

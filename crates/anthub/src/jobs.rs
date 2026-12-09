@@ -333,9 +333,16 @@ pub async fn claim(State(app): State<App>, by: Member, Json(mut request): Json<J
     }
     let _merging = app.merging.lock().await;
     let slots: Vec<_> = (3..3 + request.labels.len()).map(|n| format!("${n}")).collect();
+    let first = 3 + request.labels.len();
+    let archived_slots: Vec<_> = (first..first + app.config.archived.len()).map(|n| format!("${n}")).collect();
+    let archived = if archived_slots.is_empty() {
+        String::new()
+    } else {
+        format!("AND r.name NOT IN ({})", archived_slots.join(", "))
+    };
     let sql = format!(
-        "SELECT j.id, j.check_id FROM jobs j JOIN checks c ON j.check_id = c.id \
-         WHERE j.state = 'queued' AND j.label IN ({}) \
+        "SELECT j.id, j.check_id FROM jobs j JOIN checks c ON j.check_id = c.id JOIN repos r ON c.repo_id = r.id \
+         WHERE j.state = 'queued' AND j.label IN ({}) {archived} \
          AND (($2 = 1 AND c.scope = 'main') OR ($2 = 0 AND c.secrets = '')) \
          AND (c.scope <> 'main' OR NOT EXISTS (SELECT 1 FROM jobs old JOIN checks prior ON old.check_id = prior.id \
               WHERE prior.repo_id = c.repo_id AND prior.scope = 'main' AND old.state = 'cancelled' \
@@ -348,8 +355,8 @@ pub async fn claim(State(app): State<App>, by: Member, Json(mut request): Json<J
     loop {
         let mut query =
             sqlx::query_as(AssertSqlSafe(sql.as_str())).bind(now_ms() - LOST_MS).bind(i64::from(request.main_only));
-        for label in &request.labels {
-            query = query.bind(label);
+        for value in request.labels.iter().chain(&app.config.archived) {
+            query = query.bind(value);
         }
         let Some((id, check)): Option<(String, String)> = query.fetch_optional(&app.db).await? else {
             return Ok(Json(None));
@@ -404,6 +411,20 @@ fn check_report(app: &App, by: &Member, claim: &str, log: &str) -> Reply<()> {
     Ok(())
 }
 
+async fn archived_job(app: &App, db: &mut AnyConnection, id: &str) -> Reply<bool> {
+    if app.config.archived.is_empty() {
+        return Ok(false);
+    }
+    let name: Option<String> = sqlx::query_scalar(
+        "SELECT repos.name FROM jobs JOIN checks ON check_id = checks.id JOIN repos ON repo_id = repos.id \
+         WHERE jobs.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(name.is_some_and(|name| app.config.archived.contains(&name)))
+}
+
 pub async fn beat(
     State(app): State<App>,
     by: Member,
@@ -412,6 +433,9 @@ pub async fn beat(
 ) -> Reply<Json<JobControl>> {
     check_report(&app, &by, &report.claim, &report.log)?;
     let mut tx = app.db.begin().await?;
+    if archived_job(&app, &mut tx, &id).await? {
+        return Ok(Json(JobControl { cancel: true }));
+    }
     let now = now_ms();
     let accepted =
         sqlx::query("UPDATE jobs SET beat_at = $1 WHERE id = $2 AND claim = $3 AND state = 'running' AND beat_at > $4")
@@ -441,6 +465,9 @@ pub async fn finish(
     }
     let _merging = app.merging.lock().await;
     let mut tx = app.db.begin().await?;
+    if archived_job(&app, &mut tx, &id).await? {
+        return Ok(Json(JobControl { cancel: true }));
+    }
     let check: Option<String> =
         sqlx::query_scalar("SELECT check_id FROM jobs WHERE id = $1").bind(&id).fetch_optional(&mut *tx).await?;
     let Some(check) = check else { return Ok(Json(JobControl { cancel: true })) };
@@ -606,9 +633,12 @@ pub async fn reap(app: App) {
         if let Err(e) = expire(&app).await {
             tracing::error!("reaping CI jobs: {e:?}");
         }
-        match sqlx::query_as("SELECT * FROM repos").fetch_all(&app.db).await {
+        match sqlx::query_as::<_, Repo>("SELECT * FROM repos").fetch_all(&app.db).await {
             Ok(repos) => {
                 for repo in repos {
+                    if app.config.archived.contains(&repo.name) {
+                        continue;
+                    }
                     if let Err(e) = gate::advance_locked(&app, &repo, "").await {
                         tracing::error!("refreshing CI for {}: {e:?}", repo.name);
                     }
@@ -650,12 +680,17 @@ async fn prune_pins(app: &App, repo: &Repo) -> Reply<()> {
 
 async fn expire(app: &App) -> Reply<()> {
     let before = now_ms() - LOST_MS;
-    let lost: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, check_id FROM jobs WHERE state = 'running' AND beat_at <= $1")
-            .bind(before)
-            .fetch_all(&app.db)
-            .await?;
-    for (id, check) in lost {
+    let lost: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT jobs.id, check_id, repos.name FROM jobs JOIN checks ON check_id = checks.id \
+         JOIN repos ON repo_id = repos.id WHERE jobs.state = 'running' AND beat_at <= $1",
+    )
+    .bind(before)
+    .fetch_all(&app.db)
+    .await?;
+    for (id, check, repo) in lost {
+        if app.config.archived.contains(&repo) {
+            continue;
+        }
         let mut tx = app.db.begin().await?;
         lock_check(&mut tx, &check).await?;
         let attempts: Option<i64> = sqlx::query_scalar(
@@ -801,6 +836,9 @@ pub async fn lock_repo(db: &mut AnyConnection, repo: &Repo) -> Reply<String> {
 }
 
 pub async fn refresh_main(app: &App, repo: &Repo, rerun: Option<Option<&str>>) -> Reply<String> {
+    if app.config.archived.contains(&repo.name) {
+        return Ok(app.git.branch(&repo.name, &repo.default_branch).await?.unwrap_or_default());
+    }
     loop {
         let old: String =
             sqlx::query_scalar("SELECT ci_head FROM repos WHERE id = $1").bind(&repo.id).fetch_one(&app.db).await?;
@@ -861,7 +899,7 @@ pub async fn main_checks(State(app): State<App>, _: Member, Path(repo): Path<Str
 }
 
 pub async fn rerun(State(app): State<App>, _: Member, Path(repo): Path<String>, Json(req): Json<Rerun>) -> Reply<()> {
-    let repo = app.repo(&repo).await?;
+    let repo = app.writable_repo(&repo).await?;
     match (req.pull, req.main) {
         (Some(number), false) => pulls::rerun(&app, &repo, number, req.check.as_deref()).await?,
         (None, true) => {

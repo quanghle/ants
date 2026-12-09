@@ -165,7 +165,9 @@ pub fn unmatched_groups(groups: &str, approved: &[&str]) -> Reply<Vec<String>> {
 
 pub async fn lock<'a>(app: &'a App, repo: &Repo) -> Reply<MutexGuard<'a, ()>> {
     let guard = app.merging.lock().await;
-    recover(app, repo).await?;
+    if !app.config.archived.contains(&repo.name) {
+        recover(app, repo).await?;
+    }
     Ok(guard)
 }
 
@@ -221,6 +223,9 @@ pub async fn speculative_blocker(app: &App, pull: &Pull) -> Reply<Option<String>
 }
 
 pub async fn advance_locked(app: &App, repo: &Repo, by: &str) -> Reply<()> {
+    if app.config.archived.contains(&repo.name) {
+        return Ok(());
+    }
     recover(app, repo).await?;
     jobs::refresh_main(app, repo, None).await?;
     let Some(main) = app.git.branch(&repo.name, &repo.default_branch).await? else { return Ok(()) };

@@ -1,9 +1,12 @@
-# The server and git: docker build -f contrib/container/Containerfile -t anthub .
+# From the workspace root: docker build -f crates/anthub/contrib/container/Containerfile -t anthub .
 FROM rust:1.100-slim-trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY . .
-RUN cargo build --release --locked
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates/ crates/
+ARG ANTHUB_RELEASE_VERSION
+RUN if [ -z "$ANTHUB_RELEASE_VERSION" ]; then unset ANTHUB_RELEASE_VERSION; fi && \
+    cargo build --release --locked -p anthub
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git openssh-client && rm -rf /var/lib/apt/lists/*
