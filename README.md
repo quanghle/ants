@@ -1,10 +1,10 @@
 # anthub
 
 A small git forge for an [ants](../ants) colony: repos, pull requests with discussion, CI, and notifications to ants.
-One binary, `git` beside it, and SQLite or PostgreSQL.
+One binary, `git` and OpenSSH's `ssh-keygen` beside it, and SQLite or PostgreSQL.
 
 There are no accounts. Ants and humans sign in with the credentials `ants auth` issued them; revoking those ends their
-access here too.
+access here too. The member name `anthub` is reserved for the server.
 
 ## Server
 
@@ -94,6 +94,25 @@ anthub pr merge 1 --squash
 `--json` prints any answer as JSON. Credentials whose key is in the OS credential store are not read yet:
 `ants keys unstore FILE` writes it back.
 
+### SSH signing keys
+
+```sh
+anthub key add ~/.ssh/id_ed25519.pub
+anthub key list [MEMBER]                # omit MEMBER to list all registered keys
+anthub key remove FINGERPRINT
+anthub key revoke FINGERPRINT
+```
+
+Registration accepts one OpenSSH public key, not a private key or certificate. A fingerprint is tied to its registering
+member permanently. Only that member or an admin can remove or revoke it. Removal retires the key without invalidating
+signatures from its time in use; revocation also invalidates earlier signatures. Use a fresh key after either action.
+Revoking sign-in credentials does not revoke registered signing keys.
+
+The server rebuilds `DATA/allowed_signers` and `DATA/revoked_signers` from the database at startup and updates them as
+keys change. Trust uses the commit's committer time, at second precision. A key removed in its registration second
+has no trusted window. Pull request verification and merge rules are not enabled yet; see the
+[signed-commits design](docs/design/signed-commits.md).
+
 ## Merging
 
 The repo owner's first push makes `main`; only the merge queue moves it afterward. `anthub pr merge N [--squash]`
@@ -121,8 +140,6 @@ candidate first claim on runners. A passing candidate lands the entire prefix th
 blamed only once the preceding candidate passes or is already `main`. A pull request removed from the queue stays
 armed; after a CI failure, push a fix or use `anthub ci rerun N` to retry. The queue rebuilds entries affected by
 removals. At depth 1, each entry lands on its own.
-
-Signed commits are designed, not built yet: see `docs/design/signed-commits.md`.
 
 ## CI
 

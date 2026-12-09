@@ -7,8 +7,18 @@ use sqlx::{
 };
 
 /// Every table, referenced ones first.
-const TABLES: [&str; 9] =
-    ["repos", "pulls", "comments", "checks", "jobs", "trial_checks", "queue", "gate_checks", "deliveries"];
+const TABLES: [&str; 10] = [
+    "repos",
+    "pulls",
+    "comments",
+    "checks",
+    "jobs",
+    "trial_checks",
+    "queue",
+    "gate_checks",
+    "deliveries",
+    "signing_keys",
+];
 
 /// Open the database at `url` and bring its schema up to date.
 pub async fn open(url: &str) -> Result<AnyPool> {

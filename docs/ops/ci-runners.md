@@ -42,7 +42,8 @@ does not provide that scoping.
    pinned `ants-proto` Git dependency, and the
    [RustSec advisory database](https://github.com/RustSec/advisory-db).
 2. Create the non-login user and group `anthub-ci` with a private home at `/var/lib/anthub-ci`. Install
-   `sh`, Git, CA certificates and `build-essential` in the guest. Install Rustup, `cargo-deny`, and the
+   `sh`, Git, OpenSSH client (`ssh-keygen`), CA certificates and `build-essential` in the guest. Install Rustup,
+   `cargo-deny`, and the
    toolchain and components from [`rust-toolchain.toml`](../../rust-toolchain.toml) under that home or from a
    system tool directory on the service's `PATH`. No sibling `ants` checkout is needed for the repo check.
    Install the Linux/amd64 binary from the exact deployed server image at `/usr/local/bin/anthub`, owned by

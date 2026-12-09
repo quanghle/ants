@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{api::now_ms, config::Config};
 
+pub const SERVER_PRINCIPAL: &str = "anthub";
+
 /// How long a session token lasts, in seconds.
 const SESSION: u64 = 15 * 60;
 /// How far a sign-in's time may be from the server's, in seconds.
@@ -86,6 +88,8 @@ impl SignIn {
 /// The ant or human `user` is. No tag of a user JWT says what it was issued to, but only an ant and a human may write
 /// notes as themselves: webhooks, hosts, leaf nodes and observers may not.
 fn member(user: &VerifiedUser, claims: &serde_json::Value) -> Result<Member> {
+    let name = user.id.to_string();
+    ensure!(name != SERVER_PRINCIPAL, "{SERVER_PRINCIPAL} is reserved for the server");
     let tags = || user.tags.iter().map(String::as_str);
     let notes = format!("ants.notes.*.{}", user.id);
     let writes = claims["nats"]["pub"]["allow"].as_array().is_some_and(|all| all.iter().any(|s| *s == *notes));
@@ -93,7 +97,7 @@ fn member(user: &VerifiedUser, claims: &serde_json::Value) -> Result<Member> {
         bail!("{} is neither an ant nor a human's CLI", user.id);
     }
     Ok(Member {
-        name: user.id.to_string(),
+        name,
         human: DeviceId::from_tags(tags()).is_some(),
         admin: user.is_admin(),
         key: user.public_key.clone(),
@@ -132,6 +136,7 @@ impl Sessions {
         let tag = BASE64URL_NOPAD.decode(tag.as_bytes())?;
         hmac::verify(&self.0, body.as_bytes(), &tag).map_err(|_| anyhow!("not a session token of this server"))?;
         let member: Member = serde_json::from_slice(&BASE64URL_NOPAD.decode(body.as_bytes())?)?;
+        ensure!(member.name != SERVER_PRINCIPAL, "{SERVER_PRINCIPAL} is reserved for the server");
         ensure!(member.expires_at > now(), "session expired");
         check_revoked(&member, config)?;
         Ok(member)

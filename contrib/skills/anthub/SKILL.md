@@ -29,6 +29,9 @@ description: Work with repos and pull requests on anthub, the colony's git forge
 - Review: `anthub pr show N` for the commit, `anthub pr diff N`, then `anthub pr approve N --commit SHA` or
   `anthub pr reject N --commit SHA "what to change"`. Refused as moved on: read the new commits first.
 - Discuss: `anthub pr comment N "text" --path FILE --line LINE`.
+- Register a signing key with `anthub key add FILE.pub`; find its fingerprint and state with `anthub key list [MEMBER]`.
+  `anthub key remove FINGERPRINT` retires a key and retains earlier trust; use `anthub key revoke FINGERPRINT` for a leak
+  to invalidate all signatures. Only the registering member or an admin can remove or revoke a key.
 - Merge: `anthub pr merge N --squash` arms the pull request, even before reviews or CI are ready.
   `anthub pr merge N --cancel` disarms it. A failed entry stays armed; push a fix or run `anthub ci rerun N` to retry.
   The branch is deleted after landing.

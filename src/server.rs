@@ -22,7 +22,7 @@ use crate::{
     config::Config,
     db,
     git::Git,
-    git_http, jobs, notify, pulls, queue,
+    git_http, jobs, notify, pulls, queue, signing,
 };
 
 pub struct Server {
@@ -30,9 +30,10 @@ pub struct Server {
     pub db: AnyPool,
     pub git: Git,
     pub sessions: Sessions,
-    /// Serializes the merge queue with pushes and changes to its inputs.
+    /// Serializes the merge queue with pushes and changes to its inputs, including signing trust.
     pub merging: Mutex<()>,
     pub push_uploads: Semaphore,
+    pub key_checks: Semaphore,
     /// Told of each delivery queued.
     pub queued: Notify,
 }
@@ -98,11 +99,16 @@ pub async fn serve(config: Config) -> Result<()> {
         sessions: Sessions::open(&config.data.join("session.key"))?,
         merging: Mutex::new(()),
         push_uploads: Semaphore::new(git_http::PUSH_SLOTS),
+        key_checks: Semaphore::new(4),
         queued: Notify::new(),
         config,
     });
+    signing::write_files(&app).await.context("writing SSH trust files")?;
     let routes = Router::new()
         .route("/api/session", post(sign_in))
+        .route("/api/keys", get(signing::list).post(signing::add))
+        .route("/api/keys/remove", post(signing::remove))
+        .route("/api/keys/revoke", post(signing::revoke))
         .route("/api/repos", get(list_repos).post(create_repo))
         .route("/api/repos/{repo}", patch(change_repo))
         .route("/api/repos/{repo}/pulls", get(list_pulls).post(open_pull))

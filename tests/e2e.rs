@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::mpsc::{Receiver, channel},
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use data_encoding::{BASE64, BASE64URL_NOPAD};
@@ -147,6 +147,15 @@ impl Hub {
     fn pr(&self, who: &str, args: &[&str]) -> Value {
         let out = ok(self.command(BIN, who, &self.path(who), &["--json", "pr"]).args(args));
         serde_json::from_str(&out).unwrap()
+    }
+
+    fn key(&self, who: &str, args: &[&str]) -> Value {
+        serde_json::from_str(&ok(self.anthub(who, &["--json", "key"]).args(args))).unwrap()
+    }
+
+    fn make_signing_key(&self, name: &str) -> String {
+        ok(Command::new("ssh-keygen").args(["-qt", "ed25519", "-N", "", "-C", name, "-f"]).arg(self.path(name)));
+        format!("{name}.pub")
     }
 
     fn ci(&self, args: &[&str]) -> Command {
@@ -313,6 +322,8 @@ fn only_members_of_the_colony_sign_in() {
     let list = ["repo", "list"];
     ok(&mut hub.anthub("dev-a", &list));
     refused(&mut hub.anthub("dev-a", &["repo", "create", "x"]), "only humans create repos");
+    hub.issue("anthub", &["ants.notes.*.anthub"], &[]);
+    refused(&mut hub.anthub("anthub", &list), "reserved for the server");
 
     hub.issue("hook", &["ants.inbox.dev-a.hook.webhook"], &[]);
     refused(&mut hub.anthub("hook", &list), "neither an ant nor a human");
@@ -334,6 +345,116 @@ fn only_members_of_the_colony_sign_in() {
     ok(&mut hub.anthub("dev-a", &list));
     std::fs::write(hub.path("revoked.json"), "{").unwrap();
     refused(&mut hub.anthub("dev-a", &list), "revoked credentials");
+}
+
+#[test]
+fn signing_keys_are_owned_retired_and_revoked() {
+    on_each_database(|database| {
+        let mut hub = Hub::start(database);
+        let allowed = hub.show("data/allowed_signers");
+        let revoked = hub.show("data/revoked_signers");
+        assert_eq!(std::fs::read(&allowed).unwrap(), b"");
+        assert_eq!(std::fs::read(&revoked).unwrap(), b"");
+
+        let public = hub.make_signing_key("signing");
+        refused(&mut hub.anthub("dev-a", &["key", "add", "signing"]), "expected one OpenSSH public key");
+        let token = hub.token("dev-a");
+        let bad_key = ureq::post(format!("{}/api/keys", hub.url))
+            .header("authorization", format!("Bearer {token}"))
+            .send_json(json!({"key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5"}));
+        assert!(matches!(bad_key, Err(ureq::Error::StatusCode(400))));
+        let key = hub.key("dev-a", &["add", &public]);
+        let fingerprint = key["fingerprint"].as_str().unwrap();
+        let printed = ok(Command::new("ssh-keygen").args(["-lf", &hub.show(&public)]));
+        assert_eq!(fingerprint, printed.split_ascii_whitespace().nth(1).unwrap());
+        assert_eq!(key["format"], "ssh");
+        assert!(!key["key"].as_str().unwrap().ends_with(" signing"));
+        assert_eq!(hub.key("dev-a", &["add", &public]), key);
+        assert_eq!(hub.key("dev-b", &["list", "dev-a"]), json!([key]));
+        assert_eq!(hub.key("dev-b", &["list", "dev-b"]), json!([]));
+        refused(&mut hub.anthub("dev-b", &["key", "add", &public]), "registered to dev-a");
+        refused(&mut hub.anthub("dev-b", &["key", "remove", fingerprint]), "only dev-a and admins");
+        refused(&mut hub.anthub("dev-b", &["key", "revoke", fingerprint]), "only dev-a and admins");
+
+        ok(&mut hub.command("git", "dev-a", hub.dir.path(), &["init", "-q", "--initial-branch", "main", "dev-a"]));
+        let commit = |hub: &Hub, second: i64| {
+            ok(hub
+                .git("dev-a", &["-c", "gpg.format=ssh", "-c"])
+                .arg(format!("user.signingkey={}", hub.show("signing")))
+                .args(["commit", "-qS", "--allow-empty", "-m", "signed"])
+                .env("GIT_COMMITTER_DATE", format!("@{second} +0000")));
+            ok(&mut hub.git("dev-a", &["rev-parse", "HEAD"])).trim().to_owned()
+        };
+        let verify = |hub: &Hub, sha: &str| {
+            let mut git = hub.git("dev-a", &["-c", &format!("gpg.ssh.allowedSignersFile={allowed}"), "-c"]);
+            git.args([&format!("gpg.ssh.revocationFile={revoked}"), "verify-commit", sha]);
+            git.env("TZ", "Pacific/Honolulu");
+            git
+        };
+        let added = key["added_at"].as_i64().unwrap() / 1000;
+        let too_early = commit(&hub, added - 1);
+        let valid = commit(&hub, added);
+        assert!(!run(&mut verify(&hub, &too_early)).status.success());
+        ok(&mut verify(&hub, &valid));
+
+        let credential = std::fs::read_to_string(hub.path("dev-a.key")).unwrap();
+        let blocked = json!([{ "key": credential, "revoked_at": 1_800_000_000 }]);
+        std::fs::write(hub.path("revoked.json"), blocked.to_string()).unwrap();
+        let denied = ureq::post(format!("{}/api/keys/remove", hub.url))
+            .header("authorization", format!("Bearer {token}"))
+            .send_json(json!({"fingerprint": fingerprint}));
+        assert!(matches!(denied, Err(ureq::Error::StatusCode(401))));
+        ok(&mut verify(&hub, &valid));
+        hub.issue(
+            "admin",
+            &["ants.notes.*.admin"],
+            &["ants-admin", "ants-device:01a2418d-0da0-7363-b054-76274acb2741"],
+        );
+        let next_second = Duration::from_secs(u64::try_from(added + 1).unwrap());
+        std::thread::sleep(next_second.saturating_sub(UNIX_EPOCH.elapsed().unwrap()));
+        let retired = hub.key("admin", &["remove", fingerprint]);
+        assert_eq!(hub.key("admin", &["remove", fingerprint]), retired);
+        assert_eq!(retired["revoked"], 0);
+        let too_late = commit(&hub, retired["removed_at"].as_i64().unwrap() / 1000 + 1);
+        ok(&mut verify(&hub, &valid));
+        assert!(!run(&mut verify(&hub, &too_late)).status.success());
+        refused(&mut hub.anthub("dev-b", &["key", "add", &public]), "registered to dev-a");
+
+        let stale = std::fs::read(&allowed).unwrap();
+        let leaked = hub.key("admin", &["revoke", fingerprint]);
+        assert_eq!(leaked["removed_at"], retired["removed_at"]);
+        assert_eq!(leaked["revoked"], 1);
+        assert_eq!(hub.key("admin", &["revoke", fingerprint]), leaked);
+        assert_eq!(std::fs::read(&allowed).unwrap(), b"");
+        std::fs::write(&allowed, stale).unwrap();
+        assert!(!run(&mut verify(&hub, &valid)).status.success());
+        assert_eq!(std::fs::read_to_string(&revoked).unwrap(), format!("{}\n", key["key"].as_str().unwrap()));
+        hub.stop();
+        std::fs::write(&allowed, "stale").unwrap();
+        std::fs::remove_file(&revoked).unwrap();
+        hub.serve();
+        assert_eq!(std::fs::read(&allowed).unwrap(), b"");
+        assert_eq!(std::fs::read_to_string(&revoked).unwrap(), format!("{}\n", key["key"].as_str().unwrap()));
+        assert_eq!(hub.key("dev-b", &["list"]), json!([leaked]));
+    });
+}
+
+#[test]
+fn a_partial_trust_file_update_keeps_revocation_effective_and_can_be_retried() {
+    let hub = Hub::start(None);
+    let public = hub.make_signing_key("signing");
+    let key = hub.key("dev-a", &["add", &public]);
+    let fingerprint = key["fingerprint"].as_str().unwrap();
+    let allowed = hub.path("data/allowed_signers");
+    std::fs::remove_file(&allowed).unwrap();
+    std::fs::create_dir(&allowed).unwrap();
+    refused(&mut hub.anthub("dev-a", &["key", "revoke", fingerprint]), "the server failed");
+    assert_eq!(hub.key("dev-b", &["list"])[0]["revoked"], 1);
+    let revoked = hub.path("data/revoked_signers");
+    assert_eq!(std::fs::read_to_string(&revoked).unwrap(), format!("{}\n", key["key"].as_str().unwrap()));
+    std::fs::remove_dir(&allowed).unwrap();
+    assert_eq!(hub.key("dev-a", &["revoke", fingerprint])["revoked"], 1);
+    assert_eq!(std::fs::read(&allowed).unwrap(), b"");
 }
 
 #[test]
@@ -1333,6 +1454,8 @@ fn a_database_moves_with_everything_in_it() {
         assert_eq!(next["number"], 2);
         hub.pr("dev-b", &["merge", "2"]);
         let queue = hub.queue();
+        let public = hub.make_signing_key("signing");
+        let key = hub.key("dev-a", &["add", &public]);
         hub.stop();
         let to = target.unwrap_or_else(|| format!("sqlite:{}", hub.show("other.db")));
         let moving = ["move-database", "--config", "hub.toml", &to];
@@ -1345,6 +1468,7 @@ fn a_database_moves_with_everything_in_it() {
         hub.serve();
         assert_eq!(hub.pr("dev-b", &["show", "1"]), before);
         assert_eq!(hub.queue(), queue);
+        assert_eq!(hub.key("dev-a", &["list"]), json!([key]));
         assert_eq!(ok(&mut hub.anthub("dev-b", &["-R", "app", "ci", "log", "1"])), "kept\n");
         ok(&mut hub.anthub("ci", &["runner", "--once"]));
         assert_eq!(hub.bare(&["rev-parse", "main"]), queue[0]["sha"]);

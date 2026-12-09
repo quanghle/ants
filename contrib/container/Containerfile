@@ -6,6 +6,6 @@ COPY . .
 RUN cargo build --release --locked
 
 FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git openssh-client && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/anthub /usr/local/bin/anthub
 CMD ["anthub", "serve", "--config", "/data/anthub.toml"]

@@ -14,9 +14,10 @@ mod pulls;
 mod queue;
 mod runner;
 mod server;
+mod signing;
 
 use std::{
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -25,8 +26,8 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 
 use api::{
-    CheckStatus, JobLog, MainChecks, Merge, NewComment, NewPull, NewRepo, Pull, PullView, QueueEntry, Repo, RepoChange,
-    Rerun, now_ms,
+    CheckStatus, JobLog, KeyChange, MainChecks, Merge, NewComment, NewKey, NewPull, NewRepo, Pull, PullView,
+    QueueEntry, Repo, RepoChange, Rerun, SigningKey, now_ms,
 };
 use client::Connect;
 use config::Config;
@@ -87,6 +88,9 @@ enum Cmd {
     /// git's credential helper
     #[command(hide = true)]
     Credential { action: String },
+    /// SSH commit signing keys
+    #[command(subcommand)]
+    Key(KeyCmd),
     /// Repos
     #[command(subcommand)]
     Repo(RepoCmd),
@@ -98,6 +102,18 @@ enum Cmd {
     Ci(CiCmd),
     /// Show the merge queue and its checks
     Queue,
+}
+
+#[derive(Subcommand)]
+enum KeyCmd {
+    /// Register an OpenSSH public key
+    Add { file: PathBuf },
+    /// List registered keys, including retired and revoked keys
+    List { member: Option<String> },
+    /// Retire a signing key without invalidating earlier signatures
+    Remove { fingerprint: String },
+    /// Distrust a leaked signing key, including earlier signatures
+    Revoke { fingerprint: String },
 }
 
 #[derive(Subcommand)]
@@ -250,6 +266,7 @@ fn main() -> Result<()> {
         Cmd::Clone { name, dir } => client::clone(&connect, &name, dir),
         Cmd::Setup => client::set_up(&connect.client()?.url, Path::new(".")),
         Cmd::Credential { action } => client::credential(&connect, &action),
+        Cmd::Key(command) => key(&connect, json, command),
         Cmd::Repo(command) => repo(&connect, json, command),
         Cmd::Pr(command) => pr(&connect, json, command),
         Cmd::Ci(command) => ci(&connect, json, command),
@@ -305,6 +322,54 @@ fn print(json: bool, answer: &impl serde::Serialize, text: impl FnOnce()) -> Res
         text();
     }
     Ok(())
+}
+
+fn key(connect: &Connect, json: bool, command: KeyCmd) -> Result<()> {
+    let client = connect.client()?;
+    let line = |key: &SigningKey| {
+        let state = if key.revoked != 0 {
+            "revoked"
+        } else if key.removed_at != 0 {
+            "removed"
+        } else {
+            "active"
+        };
+        println!("{}  {}  {state}  {}", key.member, key.fingerprint, key.key);
+    };
+    match command {
+        KeyCmd::Add { file } => {
+            let mut text = String::new();
+            std::fs::File::open(&file)
+                .and_then(|file| file.take(signing::MAX_KEY_BYTES as u64 + 1).read_to_string(&mut text))
+                .with_context(|| format!("reading public key {}", file.display()))?;
+            let key: SigningKey = client.post("/api/keys", &NewKey { key: signing::public_key(&text)? })?;
+            print(json, &key, || line(&key))
+        }
+        KeyCmd::List { member } => {
+            let path = match member {
+                Some(member) => {
+                    ensure!(signing::plain_principal(&member), "not a valid member name");
+                    format!("/api/keys?member={member}")
+                }
+                None => "/api/keys".into(),
+            };
+            let keys: Vec<SigningKey> = client.get(&path)?;
+            print(json, &keys, || {
+                if keys.is_empty() {
+                    println!("no signing keys");
+                }
+                keys.iter().for_each(line);
+            })
+        }
+        KeyCmd::Remove { fingerprint } => {
+            let key: SigningKey = client.post("/api/keys/remove", &KeyChange { fingerprint })?;
+            print(json, &key, || line(&key))
+        }
+        KeyCmd::Revoke { fingerprint } => {
+            let key: SigningKey = client.post("/api/keys/revoke", &KeyChange { fingerprint })?;
+            print(json, &key, || line(&key))
+        }
+    }
 }
 
 fn repo(connect: &Connect, json: bool, command: RepoCmd) -> Result<()> {

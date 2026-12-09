@@ -8,6 +8,29 @@ pub fn now_ms() -> i64 {
     i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
 }
 
+#[derive(Debug, Serialize, Deserialize, FromRow)]
+pub struct SigningKey {
+    #[serde(skip)]
+    pub id: String,
+    pub member: String,
+    pub format: String,
+    pub key: String,
+    pub fingerprint: String,
+    pub added_at: i64,
+    pub removed_at: i64,
+    pub revoked: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NewKey {
+    pub key: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KeyChange {
+    pub fingerprint: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Repo {
     #[serde(skip)]
