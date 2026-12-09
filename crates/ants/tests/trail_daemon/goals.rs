@@ -129,11 +129,16 @@ async fn run_trail_starts_a_run_for_a_goal_whose_navigator_chooses_its_first_pla
     assert!(text.contains("triage@classify") && text.contains("worth exploring: no run took it yet"), "{text}");
     assert!(text.contains("No edge from here has a good record") && text.contains("Explore budget: 2 of 2"), "{text}");
     assert!(text.contains("\"go\" enters the run's first place"), "{text}");
+    // The navigator is woken before the header records it so.
+    eventually("the header records the navigator woken", async || {
+        lead.header(&run).await.navigation.is_some_and(|navigation| navigation.woken)
+    })
+    .await;
     let header = lead.header(&run).await;
     assert!(header.route.is_empty(), "no place yet");
     assert_eq!((header.goal.as_deref(), header.explored), (Some(GOAL), 0));
     let navigation = header.navigation.unwrap();
-    assert_eq!((navigation.kind, &navigation.navigator, navigation.woken), (NavigationKind::Start, &ant("lead"), true));
+    assert_eq!((navigation.kind, &navigation.navigator), (NavigationKind::Start, &ant("lead")));
     let notes = lead.notes(&asked.thread_id, 1).await;
     assert!(notes[0].contains(&format!("for the goal \"{GOAL}\" started, at no place yet: lead chooses")), "{notes:?}");
 
