@@ -122,6 +122,8 @@ blamed only once the preceding candidate passes or is already `main`. A pull req
 armed; after a CI failure, push a fix or use `anthub ci rerun N` to retry. The queue rebuilds entries affected by
 removals. At depth 1, each entry lands on its own.
 
+Signed commits are designed, not built yet: see `docs/design/signed-commits.md`.
+
 ## CI
 
 Put checks in `.anthub/ci.toml`:
