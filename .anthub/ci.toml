@@ -13,13 +13,16 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --document-p
 
 [check.test]
 runner = "anthub-linux-amd64"
+timeout = "45m"
 run = '''
 set -eu
+date -u '+Linux test check started at %Y-%m-%dT%H:%M:%SZ'
 scripts/nats-server.sh linux-amd64 "$PWD/target/ci-bin"
 export PATH="$PWD/target/ci-bin:$PATH"
 export ANTS_REQUIRE_TOOLS=1 CARGO_BUILD_JOBS=2 CARGO_BUILD_WARNINGS=deny
 export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=2
 cargo test --locked
+date -u '+Linux test check finished at %Y-%m-%dT%H:%M:%SZ'
 '''
 
 [check.deny]

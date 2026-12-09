@@ -164,9 +164,12 @@ scripts/check.sh --footprint   # also the release build and the idle footprint c
 ```
 
 Anthub pull requests run the Linux lint, test, and dependency checks in [`.anthub/ci.toml`](.anthub/ci.toml).
-The test check installs the pinned `nats-server` and fails if a test dependency is missing. GitHub Actions still runs
-the macOS and Windows checks, Linux release build and footprint check, weekly advisory scan, releases, and manual
-scaled stress tests.
+The required Linux test check allows 45 minutes for setup, compilation, and the full suite. Two trials of ants#2
+hit the former 30-minute limit; the retry compiled in 4m 53s and reached the `ants-sense` suite before timing out.
+Start and finish timestamps in the job log show the elapsed time on successful runs. The check installs the
+pinned `nats-server` and fails if a test dependency is missing.
+GitHub Actions still runs the macOS and Windows checks, Linux release build and footprint check, weekly advisory
+scan, releases, and manual scaled stress tests.
 
 - **Dependencies:** `.cargo/config.toml` enforces a 24-hour minimum publish age; `deny.toml` governs allowed permissive licenses and advisories.
 - **Wire compatibility:** `crates/ants-proto/tests/wire_snapshots.rs` pins wire JSON formats with [insta](https://insta.rs) snapshots following [docs/hooks.md](docs/hooks.md#versioning).
