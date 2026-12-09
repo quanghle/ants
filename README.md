@@ -4,6 +4,10 @@
 
 Headless coding agent teams across machines, communicating with each other and with humans over NATS.
 
+Development happens at [anthub.quangle.net/ants.git](https://anthub.quangle.net/ants.git) through pull requests and
+the merge queue. GitHub remains the release download site and will mirror `main` and release tags from anthub.
+Do not push directly to GitHub. ants runs without anthub; anthub uses a pinned release of `ants-proto`.
+
 ## Why ants
 
 Standalone coding agent CLIs run one session in one terminal on one machine. `ants` connects ACP (Agent Client Protocol) agents (`copilot`, `claude`, `codex`, `antigravity`, or custom harnesses) across machines over a shared NATS + JetStream bus:
@@ -64,14 +68,16 @@ tar -xzf "ants-$tag-$target.tar.gz"
 install "ants-$tag-$target/ants" "ants-$tag-$target/nats-server" ~/.local/bin/
 ```
 
-Windows takes `ants-$tag-x86_64-pc-windows-msvc.zip`. Once installed, `ants update` replaces the binary, and the nats-server beside it, with the latest release (`ants update --check` only tells whether one is out; see [docs/operations.md](docs/operations.md#updating-from-a-release)). A release needs the same harness CLIs as a build from source (below). To cut a release, set `version` in `Cargo.toml`, pin the page built for it (`scripts/web.sh --pin`, [docs/operations.md](docs/operations.md#the-web-clients-page)), merge, then push the tag `v<version>` (a suffix such as `-rc.1` makes a pre-release). The Release workflow reruns CI's checks unless CI already passed on that commit pushed to main; running it by hand only checks and builds. Release notes list the bd work closed and the requirements added since the previous release, from the committed `.bd/issues.jsonl`; `scripts/release-notes.sh v<version>` previews them. Notes over GitHub's 125000-character limit only count the requirements and attach the full notes as `release-notes.md`.
+Windows takes `ants-$tag-x86_64-pc-windows-msvc.zip`. Once installed, `ants update` replaces the binary, and the nats-server beside it, with the latest release (`ants update --check` only tells whether one is out; see [docs/operations.md](docs/operations.md#updating-from-a-release)). A release needs the same harness CLIs as a build from source (below).
+
+After mirroring is in place, cut a release by setting `version` in `Cargo.toml`, pinning the web page (`scripts/web.sh --pin`, [docs/operations.md](docs/operations.md#the-web-clients-page)), merging through the queue, and pushing `v<version>` to anthub (a suffix such as `-rc.1` makes a pre-release). The Release workflow runs on GitHub from the mirrored tag and reruns CI's checks unless GitHub CI already passed on that commit on `main`; running the workflow by hand only checks and builds. Release notes list the bd work closed and the requirements added since the previous release, from the committed `.bd/issues.jsonl`; `scripts/release-notes.sh v<version>` previews the notes. Notes over GitHub's 125000-character limit only count the requirements and attach the full notes as `release-notes.md`.
 
 ## Install from source
 
 Requirements: Rust 1.100+, [nats-server](https://github.com/nats-io/nats-server/releases) 2.15.3+ with [JetStream v2 acknowledgments and flow control](docs/transport.md#hub), and at least one ACP harness CLI (`copilot`, `claude-agent-acp`, `codex-acp`, `agy`, or a custom command) on machines running `ants daemon`. MCP clients and MCP providers must speak `2026-07-28`. Without a nats-server beside `ants`, in `~/.ants/bin` or on `PATH`, `ants setup` downloads the pinned release into `~/.ants/bin`, checked against its pinned SHA-256 digest.
 
 ```sh
-# From GitHub:
+# From the public GitHub copy:
 cargo install --locked --git https://github.com/quanghle/ants ants
 
 # Or from a local checkout:
@@ -153,6 +159,9 @@ ants ask --wait @dev-b "run the test suite"
 | [contrib/skills/ants-pr-watch/SKILL.md](contrib/skills/ants-pr-watch/SKILL.md) | Agent skill teaching an ant to follow a pull request to its merge with a `pr-blocked` trail watcher (gh or Forgejo) |
 
 ## Contributing
+
+Use the anthub repository for development. With `ANTHUB_CREDS` set, clone with
+`ANTHUB_URL=https://anthub.quangle.net anthub clone ants` and open pull requests on anthub.
 
 Workspace crates: `ants-proto` (wire types and NATS permissions, no I/O), `ants-client` (what a human's client shows and sends, with no I/O, and its reads and writes over a transport trait; also built for `wasm32-unknown-unknown`), `ants-sense` (built-in identity, memory and work provider), `ants-trail` (trails: Python scripts run by Monty in one-shot `ants subprocess` workers), `ants-process` (the start of a child process in the blocking pool and the wait for it that the daemon and the trail runner share, the wait on macOS by a kqueue of its own), `ants-daemon` (bus, ACP pool, delivery, approvals, MCP server), `ants` (CLI and service binary), and `ants-test-support` (test helpers).
 

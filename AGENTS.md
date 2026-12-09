@@ -1,5 +1,9 @@
 # Agent guide
 
+The ants repository is https://anthub.quangle.net/ants.git. Open pull requests there and land changes through the
+merge queue. GitHub will mirror `main` and release tags from anthub and continues to publish releases from tags.
+Do not push directly to GitHub. ants does not depend on anthub; anthub uses a pinned release of `ants-proto`.
+
 ## Work tracking: bd
 
 All work and specs live in bd, in the workspace `ants` of the bd server at `https://bd.quangle.net/w/ants`. Do not
