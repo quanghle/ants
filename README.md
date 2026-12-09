@@ -85,7 +85,7 @@ anthub repo create app                # humans only; --approvals N
 anthub clone app && cd app            # git signs in by itself from here on
 git push -u origin fix
 anthub pr create -t "Fix it" -r dev-b
-anthub pr show 1                      # discussion, CI, and what keeps it from merging
+anthub pr show 1                      # commits and signatures, discussion, CI, and blockers
 anthub pr diff 1
 anthub pr approve 1 --commit 1a2b3c4
 anthub pr merge 1 --squash
@@ -110,8 +110,10 @@ Revoking sign-in credentials does not revoke registered signing keys.
 
 The server rebuilds `DATA/allowed_signers` and `DATA/revoked_signers` from the database at startup and updates them as
 keys change. Trust uses the commit's committer time, at second precision. A key removed in its registration second
-has no trusted window. Pull request verification and merge rules are not enabled yet; see the
-[signed-commits design](docs/design/signed-commits.md).
+has no trusted window. `anthub pr show N` reports each pull commit as `verified by MEMBER`, `unverified`, or
+`unsigned`. Only registered SSH signatures can verify. `GET /api/repos/R/pulls/N` includes the same states in its
+`commits` array. The list reflects current trust, including revocations made after the push. Signature status is
+informational; see the [signed-commits design](docs/design/signed-commits.md) for the planned merge rule.
 
 ## Merging
 

@@ -6,11 +6,11 @@ member signs it with a key anthub ties to that member, and anthub shows and can 
 ## 1. Formats: SSH signatures only
 
 Git's SSH signatures (`gpg.format = ssh`) are checked by `ssh-keygen -Y verify` against an allowed-signers file: no
-keyring, no trust database, no key servers. anthub reads them through git itself
-(`git -c gpg.ssh.allowedSignersFile=FILE log --format='%H %G? %GK'`), so no crate is added.
+keyring, no trust database, no key servers. anthub reads them through `git log` with
+`gpg.ssh.allowedSignersFile` and `gpg.ssh.revocationFile`, so no crate is added.
 
 GPG is left out. Checking it needs a keyring per server, imports, expiry and subkeys, and nobody in the colony signs
-with it today. A commit signed with GPG or X.509 shows as `unknown`, which no rule accepts. It can come later in the
+with it today. A commit signed with GPG or X.509 shows as `unverified`, which no rule accepts. It can come later in the
 same table (`format` column below) if someone needs it.
 
 ## 2. Trusted keys: registered by a signed-in member
@@ -44,7 +44,7 @@ committer time against them. A fingerprint belongs to one member forever; adding
 member removes only its own keys; an admin removes anyone's.
 
 A leaked key needs more: its holder can backdate the committer time past `valid-before`. `anthub key revoke
-FINGERPRINT` (its member or an admin) sets `revoked`, and the key goes into the file under `@revoked`, so nothing it ever
+FINGERPRINT` (its member or an admin) sets `revoked`, and the key goes into the OpenSSH revocation file, so nothing it ever
 signed verifies; honest commits it signed must be signed again.
 
 The member name `anthub` is reserved for the server's own key (section 5): sign-in refuses credentials of that name.
@@ -64,11 +64,12 @@ A commit is one of:
 - `unverified`: signed, but by no registered key, or a removed one at that time, or a bad signature.
 - `unsigned`.
 
-Nothing is stored per commit: the state is computed from git and `signing_keys` when asked, so a key added later
-verifies commits already pushed, and `pulls::refresh` gains no new state to keep in step. One `git log` over
-`base..head` per view is cheap at our size.
+Nothing is stored per commit: Git reads the current trust files on demand, and `pulls::refresh` gains no new state to
+keep in step. The range is `base..head`; for a merged pull, the merge commit's first parent supplies the original
+base. The Git log for signature verification is separate from the log for commit-controlled display text.
 
-- API: `GET /api/repos/R/pulls/N` gains `commits: [{sha, subject, author, signature: {state, signer, fingerprint}}]`.
+- API: `GET /api/repos/R/pulls/N` includes `commits: [{sha, subject, author, signature: {state, signer, fingerprint}}]`.
+  `signer` is `null` unless verified; `fingerprint` is `null` when Git cannot identify an SSH key.
 - CLI: `anthub pr show N` lists the commits under its header, one line each, `verified by daruk`, `unverified`, or
   `unsigned`.
 

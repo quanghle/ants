@@ -458,6 +458,74 @@ fn a_partial_trust_file_update_keeps_revocation_effective_and_can_be_retried() {
 }
 
 #[test]
+fn pull_details_show_current_signature_trust() {
+    on_each_database(|database| {
+        let hub = Hub::with_repo(database);
+        let public = hub.make_signing_key("signing");
+        ok(&mut hub.git("dev-a", &["switch", "-qc", "topic"]));
+        let unsigned = hub.commit("dev-a", "topic", "unsigned change");
+        // Let the signature fall in the key's validity window even though registration happens after the push.
+        let second = UNIX_EPOCH.elapsed().unwrap().as_secs() + 3600;
+        ok(hub
+            .git("dev-a", &["-c", "gpg.format=ssh", "-c"])
+            .arg(format!("user.signingkey={}", hub.show("signing")))
+            .args(["commit", "-qS", "--allow-empty", "-m", "signed change"])
+            .env("GIT_COMMITTER_DATE", format!("@{second} +0000")));
+        let signed = ok(&mut hub.git("dev-a", &["rev-parse", "HEAD"])).trim().to_owned();
+        ok(&mut hub.git("dev-a", &["push", "-q", "origin", "topic"]));
+        hub.pr("dev-a", &["create", "--title", "topic"]);
+        let token = hub.token("dev-b");
+        let details = || {
+            ureq::get(format!("{}/api/repos/app/pulls/1", hub.url))
+                .header("authorization", format!("Bearer {token}"))
+                .call()
+        };
+        let first: Value = details().unwrap().body_mut().read_json().unwrap();
+        assert_eq!(first["head_sha"], signed);
+        assert_eq!(first["commits"].as_array().unwrap().len(), 2);
+        assert_eq!(first["commits"][0]["sha"], signed);
+        assert_eq!(first["commits"][0]["signature"]["state"], "unverified");
+        assert!(first["commits"][0]["signature"]["signer"].is_null());
+        assert_eq!(
+            first["commits"][1],
+            json!({"sha": unsigned, "subject": "unsigned change", "author": "dev-a",
+                   "signature": {"state": "unsigned", "signer": null, "fingerprint": null}})
+        );
+        let show = || ok(&mut hub.anthub("dev-b", &["-R", "app", "pr", "show", "1"]));
+        assert!(show().contains("signed change (unverified)"));
+
+        let key = hub.key("dev-b", &["add", &public]);
+        let fingerprint = key["fingerprint"].as_str().unwrap();
+        let verified = hub.pr("dev-b", &["show", "1"]);
+        assert_eq!(
+            verified["commits"][0],
+            json!({"sha": signed, "subject": "signed change", "author": "dev-a",
+                   "signature": {"state": "verified", "signer": "dev-b", "fingerprint": fingerprint}})
+        );
+        let text = show();
+        assert!(text.contains(&format!("{} signed change (verified by dev-b)", &signed[..7])));
+        assert!(text.contains(&format!("{} unsigned change (unsigned)", &unsigned[..7])));
+
+        let allowed = hub.path("data/allowed_signers");
+        let stale = std::fs::read(&allowed).unwrap();
+        hub.key("dev-b", &["revoke", fingerprint]);
+        std::fs::write(&allowed, stale).unwrap();
+        let revoked = hub.pr("dev-b", &["show", "1"]);
+        assert_eq!(revoked["commits"][0]["signature"]["state"], "unverified");
+        assert!(revoked["commits"][0]["signature"]["signer"].is_null());
+
+        let revoked_file = hub.path("data/revoked_signers");
+        let saved = std::fs::read(&revoked_file).unwrap();
+        std::fs::remove_file(&revoked_file).unwrap();
+        assert!(matches!(details(), Err(ureq::Error::StatusCode(500))));
+        hub.pr("dev-b", &["approve", "1", "--commit", &signed]);
+        assert_eq!(hub.pr("dev-b", &["merge", "1"])["state"], "merged");
+        std::fs::write(revoked_file, saved).unwrap();
+        assert_eq!(hub.pr("dev-b", &["show", "1"])["commits"], revoked["commits"]);
+    });
+}
+
+#[test]
 fn git_http_advertises_all_branches_alongside_internal_refs() {
     let hub = Hub::with_repo(None);
     let main = ok(&mut hub.git("dev-a", &["rev-parse", "HEAD"]));
@@ -1449,13 +1517,14 @@ fn a_database_moves_with_everything_in_it() {
         hub.pr("dev-a", &["create", "--title", "Fix"]);
         ok(&mut hub.anthub("ci", &["runner", "--once"]));
         hub.rules(&["--approvals", "0", "--require", "test"]);
-        let before = hub.pr("dev-b", &["comment", "1", "naïve 'quotes'", "--path", "lib", "--line", "7"]);
+        hub.pr("dev-b", &["comment", "1", "naïve 'quotes'", "--path", "lib", "--line", "7"]);
         let next = hub.branch("dev-b", "next", ".anthub/ci.toml", "[check.test]\nrun = 'echo next'\n");
         assert_eq!(next["number"], 2);
         hub.pr("dev-b", &["merge", "2"]);
         let queue = hub.queue();
         let public = hub.make_signing_key("signing");
         let key = hub.key("dev-a", &["add", &public]);
+        let before = hub.pr("dev-b", &["show", "1"]);
         hub.stop();
         let to = target.unwrap_or_else(|| format!("sqlite:{}", hub.show("other.db")));
         let moving = ["move-database", "--config", "hub.toml", &to];

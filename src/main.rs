@@ -26,8 +26,8 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 
 use api::{
-    CheckStatus, JobLog, KeyChange, MainChecks, Merge, NewComment, NewKey, NewPull, NewRepo, Pull, PullView,
-    QueueEntry, Repo, RepoChange, Rerun, SigningKey, now_ms,
+    CheckStatus, JobLog, KeyChange, MainChecks, Merge, NewComment, NewKey, NewPull, NewRepo, Pull, PullCommit,
+    PullDetails, PullView, QueueEntry, Repo, RepoChange, Rerun, SignatureState, SigningKey, now_ms,
 };
 use client::Connect;
 use config::Config;
@@ -440,7 +440,10 @@ fn pr(connect: &Connect, json: bool, command: PrCmd) -> Result<()> {
             let head = head.map_or_else(current_branch, Ok)?;
             client.post(&pulls, &NewPull { title, body, head, reviewers: reviewer })?
         }
-        PrCmd::Show { number } => client.get(&format!("{pulls}/{number}"))?,
+        PrCmd::Show { number } => {
+            let details: PullDetails = client.get(&format!("{pulls}/{number}"))?;
+            return print(json, &details, || show(&details.view, &details.commits));
+        }
         PrCmd::Comment { number, body, path, line } => {
             let new = NewComment { body, path, line, ..NewComment::default() };
             client.post(&format!("{pulls}/{number}/comments"), &new)?
@@ -452,7 +455,7 @@ fn pr(connect: &Connect, json: bool, command: PrCmd) -> Result<()> {
         }
         PrCmd::Close { number } => client.post(&format!("{pulls}/{number}/close"), &())?,
     };
-    print(json, &view, || show(&view))
+    print(json, &view, || show(&view, &[]))
 }
 
 fn ci(connect: &Connect, json: bool, command: CiCmd) -> Result<()> {
@@ -467,7 +470,7 @@ fn ci(connect: &Connect, json: bool, command: CiCmd) -> Result<()> {
             client.text("POST", &format!("{repo}/rerun"), Some(&Rerun { pull: number, main, check }))?;
             if let Some(number) = number {
                 let view: PullView = client.get(&format!("{repo}/pulls/{number}"))?;
-                print(json, &view, || show(&view))
+                print(json, &view, || show(&view, &[]))
             } else {
                 let main: MainChecks = client.get(&format!("{repo}/ci/main"))?;
                 print(json, &main, || {
@@ -524,12 +527,21 @@ fn current_branch() -> Result<String> {
     Ok(branch)
 }
 
-fn show(view: &PullView) {
+fn show(view: &PullView, commits: &[PullCommit]) {
     let p = &view.pull;
     println!(
         "#{} {}\n{} by {}, {} into {}, commit {}",
         p.number, p.title, p.state, p.author, p.head, p.base, p.head_sha
     );
+    for commit in commits {
+        let signature = match (&commit.signature.state, &commit.signature.signer) {
+            (SignatureState::Verified, Some(signer)) => format!("verified by {signer}"),
+            (SignatureState::Unsigned, _) => "unsigned".into(),
+            _ => "unverified".into(),
+        };
+        let subject = commit.subject.replace(char::is_control, " ");
+        println!("  {} {subject} ({signature})", commit.sha.get(..7).unwrap_or(&commit.sha));
+    }
     if !p.trial_sha.is_empty() {
         println!("trial {} against {} ({} commits behind)", p.trial_sha, p.trial_base, view.trial_behind);
     }

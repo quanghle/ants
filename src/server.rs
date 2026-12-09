@@ -16,7 +16,7 @@ use sqlx::AnyPool;
 use tokio::sync::{Mutex, Notify, Semaphore};
 
 use crate::{
-    api::{Merge, NewComment, NewPull, NewRepo, Pull, PullView, Repo, RepoChange, now_ms},
+    api::{Merge, NewComment, NewPull, NewRepo, Pull, PullDetails, PullView, Repo, RepoChange, now_ms},
     auth::{Member, Session, Sessions, SignIn},
     ci_config::check_name,
     config::Config,
@@ -34,6 +34,7 @@ pub struct Server {
     pub merging: Mutex<()>,
     pub push_uploads: Semaphore,
     pub key_checks: Semaphore,
+    pub signature_views: Semaphore,
     /// Told of each delivery queued.
     pub queued: Notify,
 }
@@ -100,6 +101,7 @@ pub async fn serve(config: Config) -> Result<()> {
         merging: Mutex::new(()),
         push_uploads: Semaphore::new(git_http::PUSH_SLOTS),
         key_checks: Semaphore::new(4),
+        signature_views: Semaphore::new(4),
         queued: Notify::new(),
         config,
     });
@@ -260,8 +262,8 @@ async fn show_pull(
     State(app): State<App>,
     _: Member,
     Path((repo, number)): Path<(String, i64)>,
-) -> Reply<Json<PullView>> {
-    show(&app, &app.repo(&repo).await?, number).await
+) -> Reply<Json<PullDetails>> {
+    pulls::details(&app, &app.repo(&repo).await?, number).await.map(Json)
 }
 
 async fn diff(State(app): State<App>, _: Member, Path((repo, number)): Path<(String, i64)>) -> Reply<String> {

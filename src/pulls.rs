@@ -6,15 +6,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ants_proto::UserId;
+use anyhow::Context;
 use axum::http::StatusCode;
 use sqlx::{Any, AnyConnection, Transaction};
 
 use crate::{
-    api::{Comment, Merge, NewComment, NewPull, Pull, PullView, Repo, now_ms},
+    api::{Comment, Merge, NewComment, NewPull, Pull, PullDetails, PullView, Repo, now_ms},
     auth::Member,
     git::Merged,
     jobs, notify, queue,
-    server::{App, Reply, new_id, refuse},
+    server::{App, Fail, Reply, new_id, refuse},
+    signing,
 };
 
 pub async fn get(app: &App, repo: &Repo, number: i64) -> Reply<Pull> {
@@ -398,6 +400,27 @@ pub async fn comment(app: &App, repo: &Repo, number: i64, by: &Member, new: NewC
 }
 
 pub async fn view(app: &App, repo: &Repo, number: i64) -> Reply<PullView> {
+    view_with_base(app, repo, number).await.map(|(view, _)| view)
+}
+
+pub async fn details(app: &App, repo: &Repo, number: i64) -> Reply<PullDetails> {
+    let _slot = app
+        .signature_views
+        .try_acquire()
+        .map_err(|_| Fail(StatusCode::SERVICE_UNAVAILABLE, "too many signature checks; retry later".into()))?;
+    let (view, base) = view_with_base(app, repo, number).await?;
+    let pull = &view.pull;
+    let range = if pull.state == "merged" {
+        format!("{}^1..{}", pull.merge_sha, pull.head_sha)
+    } else {
+        let base = base.with_context(|| format!("missing base branch {}", pull.base))?;
+        format!("{base}..{}", pull.head_sha)
+    };
+    let commits = signing::commits(app, &repo.name, &range).await?;
+    Ok(PullDetails { view, commits })
+}
+
+async fn view_with_base(app: &App, repo: &Repo, number: i64) -> Reply<(PullView, Option<String>)> {
     let _merging = queue::lock(app, repo).await?;
     let repo = &app.repo(&repo.name).await?;
     let pull = get_locked(app, repo, number).await?;
@@ -416,8 +439,8 @@ pub async fn view(app: &App, repo: &Repo, number: i64) -> Reply<PullView> {
         blockers = reviews(repo, &pull, &comments)?;
         let states = checks.iter().map(|c| (c.name.as_str(), c.state.as_str()));
         blockers.extend(trial_blockers(repo, &pull, states, base.as_deref().unwrap_or_default()));
-        if let Some(base) = base {
-            match app.git.merge_tree(&repo.name, &base, &pull.head_sha).await? {
+        if let Some(base) = base.as_deref() {
+            match app.git.merge_tree(&repo.name, base, &pull.head_sha).await? {
                 Merged::Conflicts(files) => {
                     blockers.push(format!("conflicts with {}: {}", pull.base, files.join(", ")))
                 }
@@ -432,7 +455,7 @@ pub async fn view(app: &App, repo: &Repo, number: i64) -> Reply<PullView> {
         }
     }
     let queue = queue::position(app, repo, pull.number).await?;
-    Ok(PullView { pull, comments, ci, checks, blockers, trial_behind, queue })
+    Ok((PullView { pull, comments, ci, checks, blockers, trial_behind, queue }, base))
 }
 
 pub fn trial_blockers<'a>(

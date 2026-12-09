@@ -129,6 +129,39 @@ pub struct PullView {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct PullDetails {
+    #[serde(flatten)]
+    pub view: PullView,
+    /// What the pull request adds to its base, newest first.
+    pub commits: Vec<PullCommit>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PullCommit {
+    pub sha: String,
+    pub subject: String,
+    pub author: String,
+    pub signature: Signature,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Signature {
+    pub state: SignatureState,
+    /// The registered principal, only when verified.
+    pub signer: Option<String>,
+    /// The SSH key fingerprint, if Git could determine it.
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureState {
+    Verified,
+    Unverified,
+    Unsigned,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct NewRepo {
     pub name: String,
     pub approvals: i64,

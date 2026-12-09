@@ -1,6 +1,6 @@
 //! The member SSH key registry and its OpenSSH trust files.
 
-use std::{io::Write, path::Path, process::Stdio};
+use std::{ffi::OsString, io::Write, path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -12,10 +12,15 @@ use chrono::DateTime;
 use data_encoding::BASE64;
 use serde::Deserialize;
 use tempfile::NamedTempFile;
-use tokio::process::Command;
+use tokio::{
+    fs::File,
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+    time::timeout,
+};
 
 use crate::{
-    api::{KeyChange, NewKey, SigningKey, now_ms},
+    api::{KeyChange, NewKey, PullCommit, Signature, SignatureState, SigningKey, now_ms},
     auth::{Member, SERVER_PRINCIPAL},
     server::{App, Fail, Reply, new_id, refuse},
 };
@@ -23,6 +28,7 @@ use crate::{
 pub const MAX_KEY_BYTES: usize = 16 * 1024;
 const ALLOWED: &str = "allowed_signers";
 const REVOKED: &str = "revoked_signers";
+const MAX_VIEW_COMMITS: usize = 10_000;
 
 pub fn plain_principal(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -128,6 +134,107 @@ fn publish(file: NamedTempFile, data: &Path, name: &str) -> Result<()> {
 pub async fn write_files(app: &App) -> Result<()> {
     let keys = all(app, "").await?;
     TrustFiles::prepare(&app.config.data, &keys)?.publish(&app.config.data)
+}
+
+pub async fn commits(app: &App, repo: &str, range: &str) -> Result<Vec<PullCommit>> {
+    timeout(Duration::from_secs(15), read_commits(app, repo, range))
+        .await
+        .context("timed out reading pull commit signatures")?
+}
+
+async fn read_commits(app: &App, repo: &str, range: &str) -> Result<Vec<PullCommit>> {
+    let data = std::path::absolute(&app.config.data)?;
+    let mut trust_options = Vec::new();
+    for (option, name) in [("gpg.ssh.allowedSignersFile=", ALLOWED), ("gpg.ssh.revocationFile=", REVOKED)] {
+        let path = data.join(name);
+        // Git can warn and still report a good signature when the revocation file is missing.
+        let file = File::open(&path).await.with_context(|| format!("opening {}", path.display()))?;
+        ensure!(file.metadata().await?.is_file(), "{} is not a regular file", path.display());
+        let mut option = OsString::from(option);
+        option.push(path);
+        trust_options.extend([OsString::from("-c"), option]);
+    }
+    let mut verified = app.git.at(
+        repo,
+        &["-c", "gpg.ssh.program=ssh-keygen", "-c", "gpg.openpgp.program=false", "-c", "gpg.x509.program=false"],
+    );
+    // Git passes the commit time to ssh-keygen as local wall time without a zone.
+    let limit = format!("--max-count={}", MAX_VIEW_COMMITS + 1);
+    verified.env("TZ", "UTC").args(trust_options).args(log_args("--format=%H%x00%G?%x00%GS%x00%GF", range, &limit));
+    // Keep commit-controlled text out of the stream used to determine signature state.
+    let mut metadata = app.git.at(repo, &log_args("--format=%H%x00%an%x00%s", range, &limit));
+    let (metadata, verified) = tokio::try_join!(read_log(&mut metadata), read_log(&mut verified))?;
+    let metadata = log_fields::<3>(&metadata)?;
+    let verified = log_fields::<4>(&verified)?;
+    ensure!(metadata.len() == verified.len(), "git log returned different numbers of commit records");
+    metadata
+        .into_iter()
+        .zip(verified)
+        .map(|([sha, author, subject], [checked, status, signer, fingerprint])| {
+            ensure!(sha == checked, "git log returned mismatched commit IDs");
+            let sha = std::str::from_utf8(sha)?;
+            ensure!(
+                matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid git commit ID"
+            );
+            let fingerprint = std::str::from_utf8(fingerprint)?;
+            let fingerprint = fingerprint.starts_with("SHA256:").then(|| fingerprint.to_owned());
+            let state = match status {
+                b"G" => SignatureState::Verified,
+                b"N" => SignatureState::Unsigned,
+                b"B" | b"U" | b"X" | b"Y" | b"R" | b"E" => SignatureState::Unverified,
+                _ => anyhow::bail!("git returned an unknown signature status for {sha}"),
+            };
+            let signer = if matches!(state, SignatureState::Verified) {
+                let signer = std::str::from_utf8(signer)?;
+                ensure!(plain_principal(signer) && fingerprint.is_some(), "missing SSH verification details for {sha}");
+                Some(signer.to_owned())
+            } else {
+                None
+            };
+            Ok(PullCommit {
+                sha: sha.to_owned(),
+                subject: String::from_utf8_lossy(subject).into_owned(),
+                author: String::from_utf8_lossy(author).into_owned(),
+                signature: Signature { state, signer, fingerprint },
+            })
+        })
+        .collect()
+}
+
+fn log_args<'a>(format: &'a str, range: &'a str, limit: &'a str) -> [&'a str; 10] {
+    ["log", "--no-show-signature", "--no-decorate", "--no-notes", "--topo-order", "-z", limit, format, range, "--"]
+}
+
+async fn read_log(git: &mut Command) -> Result<Vec<u8>> {
+    let mut child = git.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting git log")?;
+    let stdout = child.stdout.take().context("git log has no stdout")?;
+    let stderr = child.stderr.take().context("git log has no stderr")?;
+    let (stdout, stderr, status) =
+        tokio::try_join!(read_bounded(stdout, 8 * 1024 * 1024), read_bounded(stderr, 64 * 1024), async {
+            child.wait().await.context("waiting for git log")
+        },)?;
+    ensure!(status.success() && stderr.is_empty(), "git log ({status}): {}", String::from_utf8_lossy(&stderr).trim());
+    Ok(stdout)
+}
+
+async fn read_bounded(input: impl AsyncRead + Unpin, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let len = input.take(limit + 1).read_to_end(&mut bytes).await?;
+    ensure!(len as u64 <= limit, "git log exceeded its output limit");
+    Ok(bytes)
+}
+
+fn log_fields<const N: usize>(log: &[u8]) -> Result<Vec<[&[u8]; N]>> {
+    if log.is_empty() {
+        return Ok(Vec::new());
+    }
+    let log = log.strip_suffix(b"\0").context("unterminated git log record")?;
+    let fields: Vec<_> = log.splitn(MAX_VIEW_COMMITS * N + 1, |&b| b == 0).collect();
+    ensure!(fields.len() <= MAX_VIEW_COMMITS * N, "pull has more than {MAX_VIEW_COMMITS} commit records");
+    let (records, rest) = fields.as_chunks::<N>();
+    ensure!(rest.is_empty(), "incomplete git log record");
+    Ok(records.to_vec())
 }
 
 #[derive(Deserialize)]

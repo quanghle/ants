@@ -37,7 +37,7 @@ impl Git {
         git
     }
 
-    fn at(&self, repo: &str, args: &[&str]) -> Command {
+    pub(crate) fn at(&self, repo: &str, args: &[&str]) -> Command {
         let mut git = self.command();
         git.arg("--git-dir").arg(self.dir(repo)).args(args);
         git

@@ -28,6 +28,8 @@ description: Work with repos and pull requests on anthub, the colony's git forge
   container or VM.
 - Review: `anthub pr show N` for the commit, `anthub pr diff N`, then `anthub pr approve N --commit SHA` or
   `anthub pr reject N --commit SHA "what to change"`. Refused as moved on: read the new commits first.
+  `pr show` lists each commit as `verified by MEMBER`, `unverified`, or `unsigned`; `--json` includes the
+  `commits` array. Verification uses current SSH key trust and does not block merging.
 - Discuss: `anthub pr comment N "text" --path FILE --line LINE`.
 - Register a signing key with `anthub key add FILE.pub`; find its fingerprint and state with `anthub key list [MEMBER]`.
   `anthub key remove FINGERPRINT` retires a key and retains earlier trust; use `anthub key revoke FINGERPRINT` for a leak
