@@ -18,7 +18,6 @@ use axum::{
     http::StatusCode,
 };
 use chrono::DateTime;
-use data_encoding::BASE64;
 use serde::Deserialize;
 use tempfile::NamedTempFile;
 use tokio::{
@@ -31,10 +30,10 @@ use tokio::{
 use crate::{
     api::{KeyChange, NewKey, PullCommit, Signature, SignatureState, SigningKey, now_ms},
     auth::{Member, SERVER_PRINCIPAL},
+    public_key::{plain_principal, public_key},
     server::{App, Fail, Reply, new_id, refuse},
 };
 
-pub const MAX_KEY_BYTES: usize = 16 * 1024;
 const ALLOWED: &str = "allowed_signers";
 const REVOKED: &str = "revoked_signers";
 const MAX_VIEW_COMMITS: usize = 10_000;
@@ -90,33 +89,6 @@ async fn keygen(args: &[&str], path: &Path) -> Result<String> {
 
 pub async fn server_key(State(app): State<App>) -> String {
     format!("{}\n", app.signing_key.public)
-}
-
-pub fn plain_principal(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-}
-
-/// Strip the optional comment before sending or storing any part of the file.
-pub fn public_key(text: &str) -> Result<String> {
-    ensure!(text.len() <= MAX_KEY_BYTES, "public key exceeds 16 KiB");
-    let text = text.trim();
-    ensure!(!text.contains(['\r', '\n']), "expected one OpenSSH public key");
-    let mut words = text.split_ascii_whitespace();
-    let kind = words.next().context("expected an OpenSSH public key")?;
-    let blob = words.next().context("expected an OpenSSH public key")?;
-    ensure!(
-        (kind.starts_with("ssh-") || kind.starts_with("ecdsa-") || kind.starts_with("sk-"))
-            && !kind.contains("-cert-")
-            && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b".@_-".contains(&b)),
-        "expected an OpenSSH public key, not a certificate or private key"
-    );
-    let bytes = BASE64.decode(blob.as_bytes()).context("invalid public key encoding")?;
-    let len = bytes.get(..4).and_then(|n| n.try_into().ok()).map(u32::from_be_bytes);
-    ensure!(
-        len.is_some_and(|len| len as usize == kind.len()) && bytes[4..].starts_with(kind.as_bytes()),
-        "public key type does not match its encoding"
-    );
-    Ok(format!("{kind} {blob}"))
 }
 
 async fn fingerprint(key: &str) -> Reply<String> {

@@ -18,6 +18,7 @@ mod git_http;
 mod jobs;
 #[cfg(unix)]
 mod notify;
+mod public_key;
 #[cfg(unix)]
 mod pulls;
 #[cfg(unix)]
@@ -387,15 +388,15 @@ fn key(connect: &Connect, json: bool, command: KeyCmd) -> Result<()> {
         KeyCmd::Add { file } => {
             let mut text = String::new();
             std::fs::File::open(&file)
-                .and_then(|file| file.take(signing::MAX_KEY_BYTES as u64 + 1).read_to_string(&mut text))
+                .and_then(|file| file.take(public_key::MAX_KEY_BYTES as u64 + 1).read_to_string(&mut text))
                 .with_context(|| format!("reading public key {}", file.display()))?;
-            let key: SigningKey = client.post("/api/keys", &NewKey { key: signing::public_key(&text)? })?;
+            let key: SigningKey = client.post("/api/keys", &NewKey { key: public_key::public_key(&text)? })?;
             print(json, &key, || line(&key))
         }
         KeyCmd::List { member } => {
             let path = match member {
                 Some(member) => {
-                    ensure!(signing::plain_principal(&member), "not a valid member name");
+                    ensure!(public_key::plain_principal(&member), "not a valid member name");
                     format!("/api/keys?member={member}")
                 }
                 None => "/api/keys".into(),
