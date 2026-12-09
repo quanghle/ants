@@ -48,11 +48,44 @@ docker build -f contrib/container/Containerfile -t anthub .
 `contrib/container` has a `Containerfile` and a `compose.yml`, which keeps everything in `./data`: write
 `data/anthub.toml` with `listen = "0.0.0.0:4290"` and `data = "/data"`. Away from the machine of `ants auth`, copy its
 `revoked.json` to `data/` after each `ants auth revoke`: until then a revoked member still gets in.
+The image provides the `anthub` user and group for Compose's `1000:1000`. Make `./data` writable by that user;
+no host `/etc/passwd` mount is needed.
 
 `anthub serve` creates an Ed25519 SSH signing key at `DATA/signing_key` (mode `0600`). Back up that private key with
 the repositories and database, and keep it on the persistent data volume across upgrades and restores. A database
 copy does not copy the key. Restore a missing key before restarting an existing server. Keep it private: anyone with
 it can sign commits as `anthub`.
+
+After building, smoke-test key creation as `1000:1000` with a read-only root filesystem, fresh data, and no host
+passwd mount. The smoke uses no production files or credentials:
+
+```sh
+(
+  set -eu
+  config=$(mktemp)
+  cid=
+  trap 'if [ -n "$cid" ]; then docker rm -f "$cid" >/dev/null; fi; rm -f "$config"' EXIT
+  cat >"$config" <<'EOF'
+url = "http://127.0.0.1:4290"
+listen = "0.0.0.0:4290"
+data = "/data"
+database = "sqlite:/data/anthub.db"
+accounts = []
+EOF
+  chmod 644 "$config"
+  cid=$(docker run -d --init --user 1000:1000 --read-only --cap-drop ALL \
+    --security-opt no-new-privileges:true --tmpfs /tmp --tmpfs /data:uid=1000,gid=1000,mode=0700 \
+    --mount "type=bind,source=$config,target=/smoke.toml,readonly" -p 127.0.0.1::4290 \
+    anthub anthub serve --config /smoke.toml)
+  address=$(docker port "$cid" 4290/tcp)
+  if ! key=$(curl -fsS --retry 10 --retry-connrefused --retry-delay 1 --max-time 3 \
+    "http://$address/api/signing-key"); then
+    docker logs "$cid" >&2
+    exit 1
+  fi
+  printf '%s\n' "$key" | ssh-keygen -lf - | grep ' (ED25519)$'
+)
+```
 
 `anthub repo create` uses Git's `files` ref backend so hiding internal refs does not suppress branch advertisements
 on Git 2.47. Existing repositories are not converted.
