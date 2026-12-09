@@ -5,6 +5,7 @@
 | Label | Placement | Guest user | Work |
 | --- | --- | --- | --- |
 | `anthub-linux-amd64` | Dedicated Debian 13 amd64 Incus VM | `anthub-ci` | anthub pull checks; no secrets |
+| `anthub-linux-amd64` | Dedicated Debian 13 amd64 Incus VM | `anthub-ci` | anthub pull checks; no secrets |
 | `anthub-main-amd64` | Separate VM, only if anthub adds a secret-bearing `main` check | `anthub-main` | Trusted `main` checks; never server deployment |
 | `project-ci-arm64` | Two dedicated Linux/arm64 guests with the Playwright image for project repo | `project-ci` | One browser shard per guest; no secrets |
 | `project-deploy-arm64` | Separate Linux/arm64 guest for project repo deploys | `project-deploy` | Trusted `main` deploys; no browser jobs |
@@ -21,6 +22,8 @@ that can submit a `main` job on the server is in the same trust boundary as the 
 separate trust boundary or wait for server-enforced repo scoping. A dedicated guest or an obscure label alone
 does not provide that scoping.
 
+Keep the host inventory, network rules, and deployed build details in the private operations runbook.
+
 ### Project example cutover plan
 
 - Run one `project-ci-arm64` shard at a time on each of two separate physical hosts with spare CPU, not
@@ -35,7 +38,7 @@ does not provide that scoping.
 
 ## Add an anthub pull runner
 
-1. Ask Quang to provision a fresh Debian 13 amd64 Incus VM on `the server host` with the `anthub-ci` profile and
+1. Ask Quang to provision a fresh Debian 13 amd64 Incus VM on an approved host with the `anthub-ci` profile and
    `anthub-ci` network ACL. The ACL permits DNS on `the guest bridge`, HTTPS to the forge proxy, and public internet
    access; it rejects other traffic to the LAN, host and other guests. Verify both allowed and denied paths
    from the guest before running checks. Public egress is needed for the Rust toolchain, crate sources, the
@@ -48,10 +51,10 @@ does not provide that scoping.
    system tool directory on the service's `PATH`. No sibling `ants` checkout is needed for the repo check.
    Install the Linux/amd64 binary from the exact deployed server image at `/usr/local/bin/anthub`, owned by
    root. Record the image commit and binary SHA-256; the package version alone does not identify the protocol.
-3. Ask the colony signer for a dedicated non-human identity (`ants auth user runner-a`, without
+3. Ask the colony signer for a dedicated non-human identity (`ants auth user RUNNER`, without
    `--store-key`). Stage the credential on the guest as `/etc/anthub-runner/runner.creds`, owned by
    `root:anthub-ci` with mode `0440`, in a directory owned by `root:anthub-ci` with mode `0750`. Never use
-   an ant's existing credentials. Ask Quang to add `runner-a` to the server's `runners` list and apply
+   an ant's existing credentials. Ask Quang to add the new identity to the server's `runners` list and apply
    the server configuration.
 4. On a systemd guest, install `/etc/systemd/system/anthub-runner.service`:
 
@@ -68,6 +71,7 @@ does not provide that scoping.
    StateDirectoryMode=0700
    WorkingDirectory=/var/lib/anthub-ci
    Environment=HOME=/var/lib/anthub-ci
+   Environment=TMPDIR=/var/lib/anthub-ci/tmp
    Environment=PATH=/var/lib/anthub-ci/.cargo/bin:/usr/local/bin:/usr/bin:/bin
    Environment=RUST_LOG=info
    ExecStart=/usr/local/bin/anthub runner -R anthub --url https://anthub.example.net --creds /etc/anthub-runner/runner.creds --label anthub-linux-amd64
@@ -84,8 +88,13 @@ does not provide that scoping.
    WantedBy=multi-user.target
    ```
 
-   Start with `sudo systemctl daemon-reload` and `sudo systemctl enable --now anthub-runner`. Use
-   `sudo journalctl -u anthub-runner -f` for runner errors.
+   Before starting, create the private directory with
+   `sudo install -d -m 0700 -o anthub-ci -g anthub-ci /var/lib/anthub-ci/tmp`. `TMPDIR` puts runner
+   checkouts and their build output on the guest disk. On the 4 GiB Debian 13 guests, `/tmp` is a
+   roughly 1.9 GiB tmpfs; a debug test link filled it after the resize even though small smoke jobs passed.
+   Start with `sudo systemctl daemon-reload` and `sudo systemctl enable --now anthub-runner`. Restart
+   `anthub-runner` after changing the unit on an existing guest. Use `sudo journalctl -u anthub-runner -f`
+   for runner errors.
 5. Use a reviewed pull request on `anthub` with the repo's `.anthub/ci.toml`. Confirm `check` progresses
    from queued to running to success in `anthub -R anthub pr show N`, and
    `anthub -R anthub ci log N --check check` shows the check output. With a new tree or an explicit
@@ -121,12 +130,14 @@ permission to print secrets. Remove the canary after verification.
 
 ## Upgrade, stop, or replace a runner
 
-- **Upgrade:** Use the binary from the exact target server image. Coordinate the server and guest rollout
-  with Quang, including the [one-time schema upgrade](schema-baseline.md) when moving from `c2cb765`.
+- **Upgrade:** Replace the binary in both `runner-a` and `runner-b` with the build from the exact
+  target server image. Coordinate the server and guest rollout with Quang, including the
+  [one-time schema upgrade](schema-baseline.md) when moving from `c2cb765`.
   Prefer an idle window with an empty queue. Stop the service, replace the binary with the verified
   root-owned build, and start it after the matching server is running. For a previously checked tree,
   run `anthub ci rerun N --check check` before the pull smoke check so a cached result does not mask a
-  broken runner. Coordinate rollback with Quang so the two binaries stay matched.
+  broken runner. Verify a job on each guest. Coordinate rollback with Quang so the server and both runner
+  binaries stay matched.
 - **Stop:** Run `sudo systemctl stop anthub-runner`, or `sudo systemctl disable --now anthub-runner` to
   keep it stopped after reboot. A stop is not a drain: systemd stops the whole service cgroup, and the
   server requeues a lost claim after about two minutes, while retries remain. Check the pull status and
@@ -141,3 +152,10 @@ For checks stuck in `queued`, compare case-sensitive labels, confirm matching se
 and look for authorization (`runners`) or connection errors in the journal. For a failed checkout, check
 the guest's Git version, server reachability and credentials. For a check that starts but fails, use the
 job log; missing Rust components, dependency egress, or `cargo-deny` are guest setup failures.
+If a link fails with `No space left on device`, check the service's `TMPDIR` and use
+`df -h /tmp /var/lib/anthub-ci/tmp` to verify that the checkout uses the disk and has room.
+
+On either 4 GiB guest without swap, 8 parallel `rustc` jobs may exhaust memory. If the CI log shows a
+compiler or linker killed by `SIGKILL` (for example, `ld terminated with signal 9`), check the guest
+kernel journal (`sudo journalctl -k`) for an OOM kill. Report confirmed OOM failures with the pull
+number, check and runner name.
