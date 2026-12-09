@@ -262,7 +262,8 @@ impl Trails {
         .with_owner(header.owner.clone())
         .with_origin_thread(header.parent.as_ref().map(|parent| parent.origin_thread.clone()))
         .with_allow(allow);
-        let navigates = NavigatorWake { run: header.run.clone(), kind: navigation.kind, place };
+        let navigates =
+            NavigatorWake { run: header.run.clone(), kind: navigation.kind, place, since: navigation.since };
         Envelope {
             id: invite::end_id("trail-navigation", &header.run, navigation.since),
             navigates: Some(Box::new(navigates)),
@@ -278,17 +279,18 @@ impl Trails {
             if header.thread != *thread {
                 return None;
             }
-            if navigation.kind == NavigationKind::Start {
-                return Some(NavigatorWake { run: header.run.clone(), kind: navigation.kind, place: None });
-            }
-            let leg = usize::try_from(navigation.leg).ok().and_then(|leg| header.route.get(leg))?;
-            Some(NavigatorWake { run: header.run.clone(), kind: navigation.kind, place: leg_place(leg) })
+            let place = match navigation.kind {
+                NavigationKind::Start => None,
+                _ => leg_place(usize::try_from(navigation.leg).ok().and_then(|leg| header.route.get(leg))?),
+            };
+            Some(NavigatorWake { run: header.run.clone(), kind: navigation.kind, place, since: navigation.since })
         })
     }
 
     /// Take `answer`, `by`'s navigate for a run of this conductor's waiting on it: what came of it, stored when this
     /// returns; or why it is refused: from another than the run's navigator, for a run waiting on none, stopped, or
-    /// waiting on the navigator's own detour, an action the run does not wait on, or a move its route refuses.
+    /// waiting on the navigator's own detour, answering a navigation the run no longer waits on, an action the run
+    /// does not wait on, or a move its route refuses.
     pub async fn navigate(&self, by: &UserId, answer: Navigate) -> Result<String, String> {
         answer.check()?;
         let run = answer.run.clone();
@@ -312,6 +314,9 @@ impl Trails {
         }
         if let Some(detour) = &navigation.detour {
             return Err(format!("run {run} waits on its navigator's detour, run {detour}, to end first"));
+        }
+        if navigation.since != answer.since {
+            return Err(stale(&run, &navigation));
         }
         let stored = |e: anyhow::Error| format!("storing the run: {e:#}");
         let done = match (navigation.kind, answer.action) {
@@ -587,6 +592,12 @@ impl Trails {
             Ok(_) => return Ok(true),
             Err(e) => anyhow::bail!(e),
         };
+        if header.navigation.as_ref().is_none_or(|navigation| navigation.since != answer.since) {
+            // A late answer, to a navigation the run waits on no longer: the navigator was woken anew for the one it
+            // waits on, if any.
+            tracing::info!(run = %header.run, from = %message.from, "a late navigate dropped");
+            return Ok(true);
+        }
         let Err(why) = self.navigate(&message.from, answer.clone()).await else { return Ok(true) };
         tracing::info!(run = %header.run, from = %message.from, why, "a navigate refused");
         let text = format!(
@@ -600,6 +611,15 @@ impl Trails {
         (self.inner.outbox)(told).await.context("telling a navigator its navigate was refused")?;
         Ok(true)
     }
+}
+
+/// Why an answer to a navigation of `run` asked at another time than `navigation`, the one it waits on, is refused.
+fn stale(run: &ants_proto::RunId, navigation: &Navigation) -> String {
+    format!(
+        "run {run} no longer waits on the navigation answered: its navigator was asked anew at {}, and answers \
+         the message waking it then",
+        navigation.since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    )
 }
 
 /// The input the next place takes by default while the run waits at `leg` for `navigation` of its run `engine`: the

@@ -545,9 +545,11 @@ navigator answers with the MCP tool `navigate` on the run's thread, always givin
 Leaving a freehand place, `outcome` names the outcome it ended with, one it declares, required when it declares any;
 after a fork, `outcome` may only repeat the fork's. A move goes through a goto()'s checks. The conductor refuses a
 navigate from any ant but the run's navigator, for a run waiting on none, stopped, or waiting on the navigator's
-detour, and an action the run does not wait on, as `run RUN waits on lead as its navigator, not on dev-a`. A navigator
-other than the conductor sends its answer in a `navigate` notice on the run's thread (`navigate` in the envelope); a
-refusal comes back to it there, naming the run again. A stopped run waiting on its navigator wakes it anew once
+detour, and an action the run does not wait on, as `run RUN waits on lead as its navigator, not on dev-a`. Each answer
+names the navigation it answers by the time the navigator was asked, as the waking message gives it (`since`): an
+answer delivered late, after the run moved on or its navigator was asked anew, as after a detour, is refused. A
+navigator other than the conductor sends its answer in a `navigate` notice on the run's thread (`navigate` in the
+envelope); a refusal comes back to it there, naming the run again, while a late notice is dropped untold. A stopped run waiting on its navigator wakes it anew once
 resumed.
 
 ### Fork tips

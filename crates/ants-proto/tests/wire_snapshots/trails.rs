@@ -87,6 +87,7 @@ pub(super) fn navigator_wake() -> NavigatorWake {
         run: run(),
         kind: NavigationKind::Fork,
         place: Some(Place { trail: "triage".parse().unwrap(), at: Some("classify".to_owned()) }),
+        since: at(3),
     }
 }
 
@@ -94,6 +95,7 @@ pub(super) fn navigator_wake() -> NavigatorWake {
 pub(super) fn navigate() -> Navigate {
     Navigate {
         run: run(),
+        since: at(3),
         action: NavigateAction::Go,
         trail: Some("fix".parse().unwrap()),
         at: Some("patch".to_owned()),

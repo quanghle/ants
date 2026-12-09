@@ -212,10 +212,12 @@ expression: value
       "place": {
         "trail": "triage",
         "at": "classify"
-      }
+      },
+      "since": "2025-01-01T12:03:00Z"
     },
     "navigate": {
       "run": "019a7d2f-0000-7000-8000-000000000001",
+      "since": "2025-01-01T12:03:00Z",
       "action": "go",
       "trail": "fix",
       "at": "patch",

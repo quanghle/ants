@@ -3,12 +3,13 @@
 //! the detour ends; a restarted conductor takes the end of a detour that ran on across the restart, or that ended
 //! unanswered while it was down, and hands the step's answer on once; and the navigator's detour runs on across a
 //! restart, its end waking the navigator again once, also when the restart came between the writes of the session
-//! and the header that store the detour or its end.
+//! and the header that store the detour or its end. An answer to the navigation before the detour, delivered again
+//! once the navigator is asked anew, is refused, and a late notice carrying one is dropped.
 
-use ants_proto::{CallAnswer, ChangeKind, Navigate, NavigateAction, TrailFunction};
+use ants_proto::{CallAnswer, ChangeKind, Navigate, NavigateAction, NoticeKind, TrailFunction};
 
 use super::children::human_origin;
-use super::forks::{navigate, start_triage, write_triage};
+use super::forks::{answer_now, navigate, start_triage, write_triage};
 use super::moves::{asking, change, save};
 use super::*;
 
@@ -166,7 +167,7 @@ async fn navigator_detouring(server: &NatsServer, dir: &Path) -> (Conductor, Run
         state: Some(json!("logs")),
         ..navigate(&run, NavigateAction::Detour, "look first")
     };
-    let taken = lead.trails.navigate(&ant("lead"), detour).await.unwrap();
+    let taken = answer_now(&lead.trails, &ant("lead"), detour).await.unwrap();
     assert!(taken.contains("takes a detour to probe"), "{taken}");
     let probing = lead.step().await;
     assert_eq!((probing.text.as_str(), &probing.to), ("probe logs", &ant("ops")));
@@ -211,7 +212,7 @@ async fn a_run_stopped_while_its_navigator_s_detour_runs_resumes_it_after_a_rest
     assert!(lead.reply(&again, "a null pointer").await);
     woken_after_the_detour(&mut lead, &run, &thread).await;
     let go = Navigate { trail: Some("fix".parse().unwrap()), ..navigate(&run, NavigateAction::Go, "fix it") };
-    lead.trails.navigate(&ant("lead"), go).await.unwrap();
+    answer_now(&lead.trails, &ant("lead"), go).await.unwrap();
     let fixing = lead.step().await;
     assert!(fixing.text.starts_with("fix ants-1"), "{}", fixing.text);
     assert!(lead.reply(&fixing, "fixed").await);
@@ -234,7 +235,7 @@ async fn the_navigator_s_detour_runs_on_across_a_restart_and_its_end_wakes_the_n
     let navigation = lead.header(&run).await.navigation.expect("the run waits on its navigator");
     assert_eq!(navigation.detour.as_ref(), Some(&child));
     let go = Navigate { trail: Some("fix".parse().unwrap()), ..navigate(&run, NavigateAction::Go, "too soon") };
-    let refused = lead.trails.navigate(&ant("lead"), go.clone()).await.unwrap_err();
+    let refused = answer_now(&lead.trails, &ant("lead"), go.clone()).await.unwrap_err();
     assert!(refused.contains("to end first"), "{refused}");
     assert!(lead.reply(&probing, "a null pointer").await, "the restored detour takes the reply of its step");
     woken_after_the_detour(&mut lead, &run, &thread).await;
@@ -242,7 +243,7 @@ async fn the_navigator_s_detour_runs_on_across_a_restart_and_its_end_wakes_the_n
 
     let mut lead = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
     assert!(lead.wakes_no_one(Duration::from_millis(800)).await, "a navigator woken is not woken again");
-    lead.trails.navigate(&ant("lead"), go).await.unwrap();
+    answer_now(&lead.trails, &ant("lead"), go).await.unwrap();
     let fixing = lead.step().await;
     let carried = "fix ants-1\n\nDetours taken on this run, by the ants answering its steps:\n- trail probe by lead, \
                    answering step 3: look first. Result: done: a null pointer";
@@ -255,6 +256,46 @@ async fn the_navigator_s_detour_runs_on_across_a_restart_and_its_end_wakes_the_n
     assert_eq!(header.route.len(), 2);
     assert_eq!(lead.ended(&child).await, RunState::Done { result: json!("a null pointer") });
     assert!(lead.sends_no_step(Duration::from_millis(300)).await);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_answer_to_the_navigation_before_a_detour_is_refused_once_the_navigator_is_asked_anew() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let dir = scratch_dir("trail-detour-navigator-late");
+    write_triage(&dir);
+    save(&dir, "probe", &[], None, "await agent(f\"probe {args}\", ant=\"ops\")\n");
+    let mut lead = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
+    let (run, thread) = start_triage(&mut lead, "bug").await;
+    let first = lead.wake().await.navigates.unwrap().since;
+    let detour = Navigate {
+        since: first,
+        trail: Some("probe".parse().unwrap()),
+        state: Some(json!("logs")),
+        ..navigate(&run, NavigateAction::Detour, "look first")
+    };
+    lead.trails.navigate(&ant("lead"), detour.clone()).await.unwrap();
+    let probing = lead.step().await;
+    assert!(lead.reply(&probing, "a null pointer").await);
+    let again = lead.wake().await.navigates.unwrap().since;
+    assert!(again > first, "asked anew after the detour");
+
+    let late = lead.trails.navigate(&ant("lead"), detour.clone()).await.unwrap_err();
+    assert!(late.starts_with(&format!("run {run} no longer waits on the navigation answered")), "{late}");
+    let notice = Envelope::on_thread(thread.clone(), ant("lead"), ant("lead"), "[ants] lead navigates")
+        .as_notice(NoticeKind::Navigate);
+    let notice = Envelope { navigate: Some(Box::new(detour)), ..notice };
+    assert!(lead.trails.take(&notice).await.unwrap(), "a late notice is taken");
+    assert!(lead.wakes_no_one(Duration::from_millis(300)).await, "and told no refusal");
+    let header = lead.header(&run).await;
+    assert_eq!(header.detours.len(), 1, "no second detour");
+    assert_eq!(header.navigation.map(|navigation| navigation.since), Some(again));
+
+    let go =
+        Navigate { since: again, trail: Some("fix".parse().unwrap()), ..navigate(&run, NavigateAction::Go, "fix") };
+    lead.trails.navigate(&ant("lead"), go).await.unwrap();
+    assert!(lead.step().await.text.starts_with("fix ants-1"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -275,7 +316,7 @@ async fn a_navigator_s_detour_stored_in_the_session_alone_ends_waking_the_naviga
         state: Some(json!("logs")),
         ..navigate(&run, NavigateAction::Detour, "look first")
     };
-    lead.trails.navigate(&ant("lead"), detour).await.unwrap();
+    answer_now(&lead.trails, &ant("lead"), detour).await.unwrap();
     let probing = lead.step().await;
     let child = probing.trail_step.as_ref().unwrap().run.clone();
     lead.detour_stored(&run, &child, &probing).await;
@@ -288,7 +329,7 @@ async fn a_navigator_s_detour_stored_in_the_session_alone_ends_waking_the_naviga
     assert!(lead.reply(&probing, "a null pointer").await, "the restored detour takes the reply of its step");
     woken_after_the_detour(&mut lead, &run, &thread).await;
     let go = Navigate { trail: Some("fix".parse().unwrap()), ..navigate(&run, NavigateAction::Go, "fix it") };
-    lead.trails.navigate(&ant("lead"), go).await.unwrap();
+    answer_now(&lead.trails, &ant("lead"), go).await.unwrap();
     let fixing = lead.step().await;
     assert!(fixing.text.starts_with("fix ants-1"), "the fork's state goes on: {}", fixing.text);
     assert!(lead.reply(&fixing, "fixed").await);
@@ -316,7 +357,7 @@ async fn the_end_of_a_navigator_s_detour_stored_on_the_header_alone_wakes_the_na
     let mut lead = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
     woken_after_the_detour(&mut lead, &run, &thread).await;
     let go = Navigate { trail: Some("fix".parse().unwrap()), ..navigate(&run, NavigateAction::Go, "fix it") };
-    lead.trails.navigate(&ant("lead"), go).await.unwrap();
+    answer_now(&lead.trails, &ant("lead"), go).await.unwrap();
     let fixing = lead.step().await;
     assert!(fixing.text.starts_with("fix ants-1"), "{}", fixing.text);
     assert!(lead.reply(&fixing, "fixed").await);

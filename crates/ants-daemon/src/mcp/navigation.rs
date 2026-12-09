@@ -78,6 +78,7 @@ impl Hub {
         };
         let answer = Navigate {
             run: wake.run.clone(),
+            since: wake.since,
             action: args.action.into(),
             trail,
             at: args.at.map(|at| at.trim().to_owned()).filter(|at| !at.is_empty()),

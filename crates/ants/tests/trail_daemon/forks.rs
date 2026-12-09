@@ -96,9 +96,27 @@ impl Conductor {
     }
 }
 
-/// `by`'s navigate of `action` on `run`, for `reason`.
+/// A navigate of `action` on `run`, for `reason`, answering no navigation yet: [`answer_now`] names the one the run
+/// waits on.
 pub(super) fn navigate(run: &RunId, action: NavigateAction, reason: &str) -> Navigate {
-    Navigate { run: run.clone(), action, trail: None, at: None, state: None, outcome: None, reason: reason.to_owned() }
+    Navigate {
+        run: run.clone(),
+        since: chrono::DateTime::UNIX_EPOCH,
+        action,
+        trail: None,
+        at: None,
+        state: None,
+        outcome: None,
+        reason: reason.to_owned(),
+    }
+}
+
+/// `by`'s navigate `answer` taken by `trails`, answering the navigation its run waits on now, as a navigator answering
+/// the latest wake does.
+pub(super) async fn answer_now(trails: &Trails, by: &UserId, answer: Navigate) -> Result<String, String> {
+    let header = trails.run(&answer.run).await.unwrap().expect("the run's header");
+    let since = header.navigation.map_or(answer.since, |navigation| navigation.since);
+    trails.navigate(by, Navigate { since, ..answer }).await
 }
 
 /// The compact journey summary of the message waking a navigator, `text`.
@@ -140,16 +158,16 @@ async fn a_fork_at_an_undeclared_outcome_raises_and_one_at_a_declared_outcome_wa
     assert!(notes[2].contains("forked at triage@classify with outcome bug: lead chooses"), "{notes:?}");
 
     let go = Navigate { trail: Some("fix".parse().unwrap()), ..navigate(&run, NavigateAction::Go, "a crash to fix") };
-    let refused = lead.trails.navigate(&ant("dev"), go.clone()).await.unwrap_err();
+    let refused = answer_now(&lead.trails, &ant("dev"), go.clone()).await.unwrap_err();
     assert_eq!(refused, format!("run {run} waits on lead as its navigator, not on dev"));
     let take = navigate(&run, NavigateAction::Take, "why not");
-    let refused = lead.trails.navigate(&ant("lead"), take).await.unwrap_err();
+    let refused = answer_now(&lead.trails, &ant("lead"), take).await.unwrap_err();
     assert!(refused.contains("waits on no route change but at triage@classify"), "{refused}");
     let other = Navigate { outcome: Some("question".to_owned()), ..go.clone() };
-    let refused = lead.trails.navigate(&ant("lead"), other).await.unwrap_err();
+    let refused = answer_now(&lead.trails, &ant("lead"), other).await.unwrap_err();
     assert!(refused.contains("forked at triage@classify with outcome bug"), "{refused}");
     let unreasoned = Navigate { reason: " ".to_owned(), ..go.clone() };
-    assert!(lead.trails.navigate(&ant("lead"), unreasoned).await.unwrap_err().contains("reason"));
+    assert!(answer_now(&lead.trails, &ant("lead"), unreasoned).await.unwrap_err().contains("reason"));
 
     let dir = scratch_dir("trail-fork-tools");
     let mcp = lead_mcp(&dir, &lead.js, &lead.trails).await;
@@ -166,7 +184,7 @@ async fn a_fork_at_an_undeclared_outcome_raises_and_one_at_a_declared_outcome_wa
     drop(handling);
     let step = lead.step().await;
     assert_eq!(step.text, "fix ants-1", "the fork's state is the place's input");
-    let again = lead.trails.navigate(&ant("lead"), go).await.unwrap_err();
+    let again = answer_now(&lead.trails, &ant("lead"), go).await.unwrap_err();
     assert!(again.contains("waits on no navigator"), "{again}");
     assert!(lead.reply(&step, "patched").await);
     assert_eq!(lead.result(&run).await, json!("patched"));
@@ -212,14 +230,14 @@ async fn the_navigator_works_a_freehand_place_and_leaves_it_at_an_outcome_it_dec
     assert_eq!(header.navigation.as_ref().map(|navigation| navigation.kind), Some(NavigationKind::Freehand));
 
     let finish = Navigate { state: Some(json!("a feature")), ..navigate(&run, NavigateAction::Finish, "answered") };
-    let refused = lead.trails.navigate(&ant("lead"), finish.clone()).await.unwrap_err();
+    let refused = answer_now(&lead.trails, &ant("lead"), finish.clone()).await.unwrap_err();
     assert!(refused.contains("place triage@answer declares outcomes answered"), "{refused}");
     let wrong = Navigate { outcome: Some("bug".to_owned()), ..finish.clone() };
-    let refused = lead.trails.navigate(&ant("lead"), wrong).await.unwrap_err();
+    let refused = answer_now(&lead.trails, &ant("lead"), wrong).await.unwrap_err();
     assert!(refused.starts_with("navigate names an outcome its place declares: place triage@answer"), "{refused}");
     let finish = Navigate { outcome: Some("answered".to_owned()), ..finish };
     assert_eq!(
-        lead.trails.navigate(&ant("lead"), finish).await.unwrap(),
+        answer_now(&lead.trails, &ant("lead"), finish).await.unwrap(),
         format!("Run {run} is done with that result.")
     );
     assert_eq!(lead.result(&run).await, json!("a feature"));
@@ -237,7 +255,7 @@ async fn the_navigator_works_a_freehand_place_and_leaves_it_at_an_outcome_it_dec
         state: Some(json!({"issue": "ants-2"})),
         ..navigate(&started, NavigateAction::Go, "a bug after all")
     };
-    lead.trails.navigate(&ant("lead"), go).await.unwrap();
+    answer_now(&lead.trails, &ant("lead"), go).await.unwrap();
     let step = lead.step().await;
     assert_eq!(step.text, "fix ants-2");
     let header = lead.header(&started).await;
@@ -273,6 +291,6 @@ await fork("carried", state=refused)
     let header = lead.header(&run).await;
     assert_eq!((header.route[0].at.as_deref(), header.route[0].outcome.as_deref()), (None, Some("carried")));
     let finish = navigate(&run, NavigateAction::Finish, "the vote is over");
-    lead.trails.navigate(&ant("lead"), finish).await.unwrap();
+    answer_now(&lead.trails, &ant("lead"), finish).await.unwrap();
     assert_eq!(lead.result(&run).await, Value::Null);
 }

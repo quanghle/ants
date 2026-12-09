@@ -11,7 +11,7 @@ use ants_proto::{
 };
 
 use super::children::human_origin;
-use super::forks::{FIX, TRIAGE, navigate, start_triage};
+use super::forks::{FIX, TRIAGE, answer_now, navigate, start_triage};
 use super::*;
 
 const GOAL: &str = "triage and classify the bug ants-1";
@@ -140,11 +140,11 @@ async fn run_trail_starts_a_run_for_a_goal_whose_navigator_chooses_its_first_pla
     for action in [NavigateAction::Detour, NavigateAction::Take] {
         let asked = Navigate { trail: Some("fix".parse().unwrap()), ..navigate(&run, action, "fix first") };
         let asked = if action == NavigateAction::Take { navigate(&run, action, "why not") } else { asked };
-        let refused = lead.trails.navigate(&ant("lead"), asked).await.unwrap_err();
+        let refused = answer_now(&lead.trails, &ant("lead"), asked).await.unwrap_err();
         assert!(refused.contains("waits on its navigator for its first place: go there, or finish"), "{refused}");
     }
     let nowhere = Navigate { at: Some("classify".to_owned()), ..navigate(&run, NavigateAction::Go, "classify it") };
-    let refused = lead.trails.navigate(&ant("lead"), nowhere).await.unwrap_err();
+    let refused = answer_now(&lead.trails, &ant("lead"), nowhere).await.unwrap_err();
     assert!(refused.contains("a run's first place is a saved trail"), "{refused}");
 
     let handling = mcp.begin(&woken);
@@ -213,16 +213,16 @@ async fn a_human_s_request_starts_a_run_for_a_goal_that_waits_on_its_navigator_a
     let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
     assert!(lead.wakes_no_one(Duration::from_millis(500)).await, "a navigator woken is not woken again");
     let first = go(&run, "triage", Some("classify"), "triage sorts an issue first");
-    lead.trails.navigate(&ant("lead"), first).await.unwrap();
+    answer_now(&lead.trails, &ant("lead"), first).await.unwrap();
     let step = lead.step().await;
     assert_eq!(step.text, "what is ants-1?", "the restarted run held its input");
     assert!(lead.reply(&step, "bug").await);
     lead.wake().await;
-    let refused = lead.trails.navigate(&ant("lead"), go(&run, "fix", None, "a bug to fix")).await.unwrap_err();
+    let refused = answer_now(&lead.trails, &ant("lead"), go(&run, "fix", None, "a bug to fix")).await.unwrap_err();
     assert!(refused.contains("spent its explore budget, 1 moves to places no credited edge"), "{refused}");
     assert!(refused.contains("and fix is one: go where a credited edge leads"), "{refused}");
     let finish = navigate(&run, NavigateAction::Finish, "no budget left to explore");
-    lead.trails.navigate(&ant("lead"), finish).await.unwrap();
+    answer_now(&lead.trails, &ant("lead"), finish).await.unwrap();
     assert_eq!(lead.result(&run).await, Value::Null);
     assert_eq!(lead.header(&run).await.route_text(), "triage@classify");
 }
@@ -254,7 +254,7 @@ async fn a_schedule_s_firing_starts_a_run_for_its_goal_once() {
     assert!(!header.origin.trusted() && header.goal.as_deref() == Some(GOAL), "{header:?}");
     assert_eq!(lead.trails.start_fired(&firing, &start).await.unwrap(), run, "delivered again");
     assert_eq!(lead.header(&run).await.started_at, header.started_at, "no run starts again");
-    lead.trails.navigate(&ant("lead"), go(&run, "triage", Some("classify"), "triage first")).await.unwrap();
+    answer_now(&lead.trails, &ant("lead"), go(&run, "triage", Some("classify"), "triage first")).await.unwrap();
     assert_eq!(lead.step().await.text, "what is ants-1?");
 
     let both = TrailStart { trail: Some("triage".parse().unwrap()), ..start };
@@ -301,7 +301,7 @@ async fn autopilot_follows_a_pinned_or_strong_edge_and_leaves_a_weak_one_to_the_
     assert_eq!(woken.navigates.as_deref().unwrap().run, weak, "4 credited runs leave the fork to the navigator");
     assert!(woken.text.contains("Explore budget: 2 of 2"), "a good record asks no exploring: {}", woken.text);
     assert!(!woken.text.contains("No edge from here has a good record"), "{}", woken.text);
-    let followed = lead.trails.navigate(&ant("lead"), go(&weak, "fix", None, "fixes questions too")).await.unwrap();
+    let followed = answer_now(&lead.trails, &ant("lead"), go(&weak, "fix", None, "fixes questions too")).await.unwrap();
     assert_eq!(followed, format!("Run {weak} goes on to fix."), "a credited edge is no exploration");
     assert_eq!(lead.step().await.text, "fix ants-1");
     assert_eq!(lead.header(&weak).await.explored, 0);
@@ -316,7 +316,7 @@ async fn autopilot_follows_a_pinned_or_strong_edge_and_leaves_a_weak_one_to_the_
     let thread = ThreadId::generate();
     let run = lead.trails.start(StartRun { limits: off, ..goal_start(thread, off) }).await.unwrap();
     lead.wake().await;
-    lead.trails.navigate(&ant("lead"), go(&run, "triage", Some("classify"), "triage first")).await.unwrap();
+    answer_now(&lead.trails, &ant("lead"), go(&run, "triage", Some("classify"), "triage first")).await.unwrap();
     let step = lead.step().await;
     assert!(lead.reply(&step, "bug").await);
     let woken = lead.wake().await;

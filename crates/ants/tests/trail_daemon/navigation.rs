@@ -7,7 +7,7 @@ use ants_daemon::colony::settings;
 use ants_proto::{ChangeKind, MoveKind, Mover, Navigate, NavigateAction, NavigationKind, NavigationWait};
 
 use super::children::human_origin;
-use super::forks::{navigate, start_triage, write_triage};
+use super::forks::{answer_now, navigate, start_triage, write_triage};
 use super::moves::{ASKS, asking, change, save};
 use super::nested::{channel_outbox, serve};
 use super::tip_tools::ant_mcp_sending;
@@ -41,7 +41,7 @@ async fn a_fork_wakes_its_navigator_once_across_restarts() {
     let mut third = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
     assert!(third.wakes_no_one(Duration::from_millis(800)).await, "a navigator woken is not woken again");
     let finish = navigate(&run, NavigateAction::Finish, "nothing to fix after all");
-    third.trails.navigate(&ant("lead"), finish).await.unwrap();
+    answer_now(&third.trails, &ant("lead"), finish).await.unwrap();
     assert_eq!(third.result(&run).await, Value::Null);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -77,9 +77,9 @@ async fn a_route_change_under_ask_waits_for_its_navigator_to_take_or_refuse_it()
     let (ok, text) = call(&client, "trail_status", json!({})).await;
     assert!(ok && text.contains("; waits on its navigator lead (request)"), "{text}");
     let go = Navigate { trail: Some("lint".parse().unwrap()), ..navigate(&run, NavigateAction::Go, "lint") };
-    let refused = lead.trails.navigate(&ant("lead"), go).await.unwrap_err();
+    let refused = answer_now(&lead.trails, &ant("lead"), go).await.unwrap_err();
     assert!(refused.contains("take or refuse it"), "{refused}");
-    let done = lead.trails.navigate(&ant("lead"), navigate(&run, NavigateAction::Refuse, "not now")).await.unwrap();
+    let done = answer_now(&lead.trails, &ant("lead"), navigate(&run, NavigateAction::Refuse, "not now")).await.unwrap();
     assert_eq!(done, "Refused the detour to lint.");
     let mut told: Vec<Option<NavigationWait>> = Vec::new();
     while told.len() < 3 {
@@ -105,7 +105,7 @@ async fn a_route_change_under_ask_waits_for_its_navigator_to_take_or_refuse_it()
     assert!(lead.reply(&b, "B").await);
     let woken = lead.wake().await;
     assert!(woken.text.contains("dev asks a switch to lint once step 1 is answered"), "{}", woken.text);
-    let done = lead.trails.navigate(&ant("lead"), navigate(&run, NavigateAction::Take, "fine")).await.unwrap();
+    let done = answer_now(&lead.trails, &ant("lead"), navigate(&run, NavigateAction::Take, "fine")).await.unwrap();
     assert_eq!(done, "Took the switch to lint.");
     let lint = lead.step().await;
     assert_eq!((lint.text.as_str(), &lint.to), ("lint", &ant("ops")));
@@ -136,7 +136,7 @@ async fn the_colony_s_navigator_takes_over_and_answers_with_the_navigate_tool() 
     let woken = lead.wake().await;
     assert_eq!((&woken.from, &woken.to), (&ant("lead"), &ant("nav")), "the colony's navigator is woken");
     assert!(woken.text.contains("waits on its navigator, nav, at a fork"), "{}", woken.text);
-    let refused = lead.trails.navigate(&ant("lead"), navigate(&run, NavigateAction::Finish, "mine")).await;
+    let refused = answer_now(&lead.trails, &ant("lead"), navigate(&run, NavigateAction::Finish, "mine")).await;
     assert_eq!(refused.unwrap_err(), format!("run {run} waits on nav as its navigator, not on lead"));
 
     let (outbox, mut nav_sent) = channel_outbox();
@@ -155,6 +155,7 @@ async fn the_colony_s_navigator_takes_over_and_answers_with_the_navigate_tool() 
     assert!(lead.trails.take(&notice).await.unwrap());
     let told = lead.wake().await;
     assert_eq!(told.to, ant("nav"));
+    assert_eq!(told.navigates.unwrap().since, woken.navigates.as_deref().unwrap().since, "the same navigation");
     assert!(told.text.contains(&format!("Run {run} refused the navigate of nav: run {run} waits on no route change")));
 
     let (ok, text) =

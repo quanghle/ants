@@ -450,7 +450,7 @@ impl World {
     /// A navigator woken: answered once per id, by the conductor itself after a moment, or queued for the colony's.
     fn woken(self: &Arc<Self>, seat: usize, envelope: Envelope) {
         let wake = envelope.navigates.as_deref().unwrap();
-        let run = wake.run.clone();
+        let (run, since) = (wake.run.clone(), wake.since);
         let expected = match self.navigation {
             Navigation::Conductors => self.seats[seat].ant.clone(),
             Navigation::Colony => navigator(),
@@ -480,6 +480,7 @@ impl World {
         let answer = if plan.detour && earlier == 0 {
             Navigate {
                 run,
+                since,
                 action: NavigateAction::Detour,
                 trail: Some("probe".parse().unwrap()),
                 at: None,
@@ -490,6 +491,7 @@ impl World {
         } else {
             Navigate {
                 run,
+                since,
                 action: NavigateAction::Go,
                 trail: Some(plan.kind.target().parse().unwrap()),
                 at: None,

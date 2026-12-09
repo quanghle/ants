@@ -138,6 +138,9 @@ pub struct NavigatorWake {
     /// The place the run waits at; none for an inline script's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<Place>,
+    /// When the navigator was asked ([`Navigation::since`]): the navigation an answer to this wake names
+    /// ([`Navigate::since`]).
+    pub since: DateTime<Utc>,
 }
 
 /// What a navigator does with `navigate` ([`Navigate::action`]).
@@ -191,6 +194,9 @@ impl fmt::Display for NavigateAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Navigate {
     pub run: RunId,
+    /// When the navigator was asked, as the wake it answers says ([`NavigatorWake::since`]): an answer to a navigation
+    /// the run no longer waits on, delivered late, is refused.
+    pub since: DateTime<Utc>,
     pub action: NavigateAction,
     /// The saved trail to go to or take a detour on: the leg's own without one, for go.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -247,6 +253,7 @@ mod tests {
     fn go() -> Navigate {
         Navigate {
             run: RunId::generate(),
+            since: DateTime::UNIX_EPOCH,
             action: NavigateAction::Go,
             trail: Some("fix".parse().unwrap()),
             at: Some("patch".to_owned()),

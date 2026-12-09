@@ -76,6 +76,7 @@ impl Conductor {
         };
         let answer = |action, reason: &str| Navigate {
             run: run.clone(),
+            since: navigation.since,
             action,
             trail: None,
             at: None,

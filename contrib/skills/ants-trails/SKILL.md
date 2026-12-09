@@ -345,7 +345,8 @@ Answer with the `navigate` tool on that thread, always with a `reason` (at most 
 - `action: "take"` or `"refuse"`: decide a route change put to the navigator; refused, the script takes the step's
   answer and the asking ant is told why.
 
-A refused `navigate` says why; answer again.
+A refused `navigate` says why; answer again. One refused because the run no longer waits on the navigation answered
+answers an earlier wake: answer the latest message waking the navigator instead.
 
 **Choosing.** Read the place's outcomes and the state first: they say what the run came to. Then weigh the ranked
 edges: an edge whose credited runs mostly worked is the default choice, one marked `worth exploring` has no record yet,
