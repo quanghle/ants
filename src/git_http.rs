@@ -1,6 +1,6 @@
 //! git's smart HTTP protocol, served by `git upload-pack` and `git receive-pack`.
 
-use std::{io::Read, process::Stdio};
+use std::{fs::File, io::Read, process::Stdio};
 
 use axum::{
     body::{Body, Bytes},
@@ -11,7 +11,7 @@ use axum::{
 use futures::StreamExt;
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncSeekExt, AsyncWriteExt},
     process::Command,
 };
 use tokio_util::io::ReaderStream;
@@ -111,11 +111,6 @@ pub async fn push(
     body: Body,
 ) -> Reply<Response> {
     let repo = repo(&app, &path).await?;
-    // On its own task, so a push is finished even when its client stops listening.
-    tokio::spawn(receive(app, by, repo, headers, body)).await?
-}
-
-async fn receive(app: App, by: Member, repo: Repo, headers: HeaderMap, body: Body) -> Reply<Response> {
     let mut body = body.into_data_stream();
     let mut start = Vec::new();
     let commands = loop {
@@ -143,38 +138,52 @@ async fn receive(app: App, by: Member, repo: Repo, headers: HeaderMap, body: Bod
         while body.next().await.is_some() {}
         return Ok(answer("receive-pack", "result", commands.refusal(&why)));
     }
-    let _merging = queue::lock(&app, &repo).await?;
-    let mut child = git(&app, &repo, "receive-pack", &headers, false).spawn()?;
-    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, "git has no pipes");
-    };
-    let send = async {
-        stdin.write_all(&start).await?;
-        while let Some(chunk) = body.next().await {
-            stdin.write_all(&chunk.map_err(std::io::Error::other)?).await?;
-        }
-        drop(stdin);
-        std::io::Result::Ok(())
-    };
-    let mut result = Vec::new();
-    let (sent, read) = tokio::join!(send, stdout.read_to_end(&mut result));
-    read?;
-    child.wait().await?;
-    if let Err(e) = sent {
-        tracing::warn!("push of {} to {} cut short: {e}", by.name, repo.name);
+
+    // Stage on disk so the queue never waits for the network and a pack need not fit in memory.
+    let mut upload = tokio::fs::File::from_std(tempfile::tempfile_in(&app.config.data)?);
+    upload.write_all(&start).await?;
+    drop(start);
+    while let Some(chunk) = body.next().await {
+        upload.write_all(&chunk?).await?;
     }
+    upload.flush().await?;
+    upload.rewind().await?;
+    let upload = upload.into_std().await;
+    // Finish an uploaded push even if the client stops listening.
+    tokio::spawn(receive(app, by, repo, headers, commands, upload)).await?
+}
+
+async fn receive(
+    app: App,
+    by: Member,
+    repo: Repo,
+    headers: HeaderMap,
+    commands: Commands,
+    upload: File,
+) -> Reply<Response> {
+    let _merging = queue::lock(&app, &repo).await?;
+    let result = git(&app, &repo, "receive-pack", &headers, false).stdin(upload).spawn()?.wait_with_output().await?;
+    // Attribute all branches before advancing, which can refresh any armed pull request.
+    let mut has_branch = false;
     for command in &commands.list {
         if let Some(branch) = command.name.strip_prefix("refs/heads/") {
-            // The push stands whatever fails here: reading the pull request catches up.
+            has_branch = true;
             if let Err(e) = pulls::pushed(&app, &repo, branch, &by.name).await {
                 tracing::error!("refreshing {}/{branch} after push: {e:?}", repo.name);
             }
-            if let Err(e) = queue::advance_locked(&app, &repo, &by.name).await {
-                tracing::error!("advancing the queue of {} after push: {e:?}", repo.name);
-            }
         }
     }
-    Ok(answer("receive-pack", "result", Bytes::from(result)))
+    if has_branch && let Err(e) = queue::advance_locked(&app, &repo, &by.name).await {
+        tracing::error!("advancing the queue of {} after push: {e:?}", repo.name);
+    }
+    if !result.status.success() {
+        let why = format!("receive-pack for {} on {}: {}", by.name, repo.name, result.status);
+        if result.stdout.is_empty() {
+            return Err(anyhow::anyhow!("{why}").into());
+        }
+        tracing::warn!("{why}");
+    }
+    Ok(answer("receive-pack", "result", Bytes::from(result.stdout)))
 }
 
 struct RefChange {

@@ -42,6 +42,8 @@ nothing revoked.
 `data/anthub.toml` with `listen = "0.0.0.0:4290"` and `data = "/data"`. Away from the machine of `ants auth`, copy its
 `revoked.json` to `data/` after each `ants auth revoke`: until then a revoked member still gets in.
 
+Leave room in the data directory for temporary copies of push uploads in addition to Git's object storage.
+
 ### Changing the database
 
 ```sh

@@ -214,7 +214,9 @@ short and run twice:
 2. Landing records `merge_sha` and the state `landing` on entries 1 to k first, then moves `main` from `C0` to `Ck`, then
    marks them merged and deletes their branches. Finding entries `landing`, `advance` finishes the landing if `main`
    holds `Ck`, else puts them back in the queue.
-3. Merges are serialized by the lock merges hold today.
+3. A push is spooled to a temporary file in the data directory before taking the queue lock. The lock covers
+   `receive-pack` applying ref changes, refreshing their last pushers, and advancing the queue. Landing cannot see a
+   newly pushed head before its pusher is recorded, and an incomplete upload does not hold the lock.
 
 ## Runners
 

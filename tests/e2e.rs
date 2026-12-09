@@ -5,6 +5,7 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::mpsc::{Receiver, channel},
@@ -13,6 +14,7 @@ use std::{
 
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use nkeys::KeyPair;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_anthub");
@@ -742,6 +744,133 @@ fn groups_need_distinct_approvers_and_a_required_check_cannot_be_removed() {
         json!({"cancel": true})
     );
     assert_eq!(hub.pr("dev-a", &["merge", "1", "--cancel"])["armed"], "");
+}
+
+#[test]
+fn a_push_upload_does_not_hold_the_queue_but_ref_updates_do() {
+    on_each_database(|database| {
+        let hub = Hub::with_repo(database);
+        let main = hub.bare(&["rev-parse", "main"]);
+        let [fix, other] = ["fix", "other"].map(|branch| {
+            hub.branch("dev-a", branch, ".anthub/ci.toml", &format!("# {branch}\n[check.test]\nrun = 'true'\n"))
+        });
+        for pull in [&fix, &other] {
+            let number = pull["number"].to_string();
+            hub.pr("dev-b", &["approve", &number, "--commit", pull["head_sha"].as_str().unwrap()]);
+            hub.pr("dev-a", &["merge", &number, "--squash"]);
+        }
+        let stale_job = hub.queue()[0]["checks"][0]["jobs"][0]["id"].clone();
+        assert!(stale_job.is_string());
+        let old = fix["head_sha"].as_str().unwrap();
+        ok(&mut hub.git("dev-b", &["fetch", "-q", "origin", "fix"]));
+        ok(&mut hub.git("dev-b", &["switch", "-qc", "fix", "origin/fix"]));
+        // Send enough of a real pack to pass the socket buffers before leaving its last byte unsent.
+        let mut bytes = vec![0; 8 << 20];
+        SystemRandom::new().fill(&mut bytes).unwrap();
+        std::fs::write(hub.path("dev-b/payload.bin"), bytes).unwrap();
+        let new = hub.commit("dev-b", "extra", "new head");
+        let mut pack = hub.git("dev-b", &["pack-objects", "--stdout", "--revs"]);
+        let mut pack = pack.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        writeln!(pack.stdin.take().unwrap(), "{new}\n^{old}").unwrap();
+        let pack = pack.wait_with_output().unwrap();
+        assert!(pack.status.success());
+
+        let timeout = Duration::from_secs(10);
+        let host = hub.url.trim_start_matches("http://");
+        let pusher = hub.token("dev-b");
+        let runner = hub.token("ci");
+        let mut push = TcpStream::connect(host).unwrap();
+        push.set_write_timeout(Some(timeout)).unwrap();
+        push.set_read_timeout(Some(timeout)).unwrap();
+        let first = format!("{old} {new} refs/heads/fix\0 report-status\n");
+        let second = format!("{} {new} refs/heads/other\n", other["head_sha"].as_str().unwrap());
+        let commands = format!("{:04x}{first}{:04x}{second}0000", first.len() + 4, second.len() + 4);
+        let size = commands.len() + pack.stdout.len();
+        write!(
+            push,
+            "POST /app.git/git-receive-pack HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {pusher}\r\n\
+             Content-Type: application/x-git-receive-pack-request\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n\
+             {commands}",
+        )
+        .unwrap();
+        let (last, partial) = pack.stdout.split_last().unwrap();
+        push.write_all(partial).unwrap();
+
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).build().into();
+        let show = |number: &str| -> Value {
+            agent
+                .get(format!("{}/api/repos/app/pulls/{number}", hub.url))
+                .header("authorization", format!("Bearer {pusher}"))
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
+        };
+        let report = |path: &str, body: Value| -> Value {
+            agent
+                .post(format!("{}/api/jobs/{path}", hub.url))
+                .header("authorization", format!("Bearer {runner}"))
+                .send_json(body)
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
+        };
+        let job = report("claim", json!({"labels": []}));
+        assert_eq!(job["id"], stale_job);
+        assert_eq!(show("1")["head_sha"], old);
+
+        // Pause Git after the ref changes but before anthub can record who pushed them.
+        let hook = hub.path("data/repos/app.git/hooks/post-receive");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\ntouch test-received\ni=0\nwhile test \"$i\" -lt 200; do\n\
+             test ! -f test-release || exit 0\nsleep 0.05\ni=$((i + 1))\ndone\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        push.write_all(&[*last]).unwrap();
+        let until = Instant::now() + timeout;
+        while !hub.path("data/repos/app.git/test-received").exists() {
+            assert!(Instant::now() < until, "Git did not update the refs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(hub.bare(&["rev-parse", "fix"]), new);
+        std::thread::scope(|scope| {
+            let (send, got) = channel();
+            let (report, job) = (&report, &job);
+            scope.spawn(move || {
+                let result = report(
+                    job["id"].as_str().unwrap(),
+                    json!({"claim": job["claim"], "success": true, "log": "", "summary": ""}),
+                );
+                send.send(result).unwrap();
+            });
+            let early = got.recv_timeout(Duration::from_millis(500));
+            std::fs::write(hub.path("data/repos/app.git/test-release"), "").unwrap();
+            assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout), "landing ran before pusher attribution");
+            assert_eq!(got.recv_timeout(timeout).unwrap(), json!({"cancel": true}));
+        });
+        let mut result = String::new();
+        push.read_to_string(&mut result).unwrap();
+        assert!(result.contains("ok refs/heads/fix") && result.contains("ok refs/heads/other"), "{result}");
+        assert_eq!(hub.bare(&["rev-parse", "main"]), main);
+        for number in ["1", "2"] {
+            let pull = show(number);
+            assert_eq!(pull["head_sha"], new);
+            assert_eq!(pull["pusher"], "dev-b");
+            let excluded = hub.pr("dev-b", &["approve", number, "--commit", &new]);
+            assert_eq!(excluded["state"], "open");
+            assert_eq!(excluded["blockers"][0], "0 of 1 approvals");
+        }
+        let fresh = hub.claim(&runner);
+        assert_eq!(fresh["id"], show("1")["checks"][0]["jobs"][0]["id"]);
+        hub.finish(&runner, &fresh, true);
+        assert_eq!(hub.bare(&["rev-parse", "main"]), main, "green CI cannot land an unapproved head");
+        assert_eq!(hub.pr("alice", &["approve", "1", "--commit", &new])["state"], "merged");
+        assert_eq!(hub.bare(&["show", "main:extra"]), "new head");
+    });
 }
 
 #[test]
