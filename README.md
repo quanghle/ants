@@ -163,6 +163,11 @@ scripts/check.sh               # fmt, clippy, the wasm32 check of ants-client, t
 scripts/check.sh --footprint   # also the release build and the idle footprint check
 ```
 
+Anthub pull requests run the Linux lint, test, and dependency checks in [`.anthub/ci.toml`](.anthub/ci.toml).
+The test check installs the pinned `nats-server` and fails if a test dependency is missing. GitHub Actions still runs
+the macOS and Windows checks, Linux release build and footprint check, weekly advisory scan, releases, and manual
+scaled stress tests.
+
 - **Dependencies:** `.cargo/config.toml` enforces a 24-hour minimum publish age; `deny.toml` governs allowed permissive licenses and advisories.
 - **Wire compatibility:** `crates/ants-proto/tests/wire_snapshots.rs` pins wire JSON formats with [insta](https://insta.rs) snapshots following [docs/hooks.md](docs/hooks.md#versioning).
 - **Issue & spec tracking:** work items and feature specifications are tracked in `bd`, on the server at https://bd.quangle.net/w/ants; each release commits a snapshot in `.bd/issues.jsonl`.
