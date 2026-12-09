@@ -180,6 +180,8 @@ blank lines and `#` comment lines are ignored. Only names listed by the check ar
 job. Exact values are replaced with `***` in streamed logs and summaries. This does not hide transformed values or
 make untrusted code safe to run with secrets. Local runs never receive runner secrets.
 
+See the [runner runbook](docs/ops/ci-runners.md) for provisioning, smoke checks, and upgrades.
+
 ## Notifications
 
 A pull request's author, reviewers and commenters hear about reviews, comments, pushes and merges. The author also
