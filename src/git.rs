@@ -1,9 +1,9 @@
 //! The repositories on disk, worked on by the `git` binary without a worktree.
 
-use std::{path::PathBuf, process::Stdio};
+use std::{collections::BTreeSet, path::PathBuf, process::Stdio};
 
 use anyhow::{Context, Result, bail};
-use tokio::process::Command;
+use tokio::{io::AsyncWriteExt, process::Command};
 
 use crate::ci_config;
 
@@ -27,6 +27,7 @@ impl Git {
         let mut git = Command::new("git");
         git.env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
             .kill_on_drop(true);
@@ -74,6 +75,34 @@ impl Git {
         self.run(repo, &args).await.map(drop)
     }
 
+    pub async fn pin_check(&self, repo: &str, sha: &str) -> Result<()> {
+        self.move_ref(repo, &format!("refs/anthub/ci/{sha}"), None, Some(sha)).await
+    }
+
+    pub async fn check_pins(&self, repo: &str) -> Result<BTreeSet<String>> {
+        let refs = self.run(repo, &["for-each-ref", "--format=%(objectname)", "refs/anthub/ci/"]).await?;
+        Ok(refs.lines().map(str::to_owned).collect())
+    }
+
+    pub async fn unpin_checks(&self, repo: &str, shas: impl Iterator<Item = &String>) -> Result<()> {
+        let commands: String = shas.map(|sha| format!("delete refs/anthub/ci/{sha} {sha}\n")).collect();
+        if commands.is_empty() {
+            return Ok(());
+        }
+        let mut child = self
+            .at(repo, &["update-ref", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().context("git update-ref has no stdin")?;
+        let written = stdin.write_all(commands.as_bytes()).await;
+        drop(stdin);
+        let done = child.wait_with_output().await?;
+        anyhow::ensure!(done.status.success(), "git update-ref: {}", String::from_utf8_lossy(&done.stderr));
+        written.context("writing Git ref deletions")
+    }
+
     pub async fn contains(&self, repo: &str, branch: &str, sha: &str) -> Result<bool> {
         let branch = format!("refs/heads/{branch}");
         let found = self.at(repo, &["merge-base", "--is-ancestor", sha, &branch]).output().await?;
@@ -105,6 +134,47 @@ impl Git {
         self.run(repo, &["diff", "--no-ext-diff", "--no-textconv", &format!("refs/heads/{base}...{head}")]).await
     }
 
+    pub async fn changed_paths(&self, repo: &str, base: &str, head: &str) -> Result<Vec<Vec<u8>>> {
+        let out = self.at(repo, &["diff", "--name-only", "-z", "--no-renames", base, head, "--"]).output().await?;
+        paths(out)
+    }
+
+    pub async fn behind(&self, repo: &str, base: &str, head: &str) -> Result<i64> {
+        Ok(self.run(repo, &["rev-list", "--count", &format!("{base}..{head}")]).await?.parse()?)
+    }
+
+    pub async fn parent(&self, repo: &str, sha: &str) -> Result<String> {
+        let line = self.run(repo, &["rev-list", "--parents", "-n1", sha]).await?;
+        Ok(line.split_whitespace().nth(1).unwrap_or_default().to_owned())
+    }
+
+    pub async fn main_history(&self, repo: &str, sha: &str, since: Option<&str>) -> Result<String> {
+        let stop = since.map(|sha| format!("^{sha}"));
+        let mut args = vec!["rev-list", "--first-parent", sha];
+        args.extend(stop.as_deref());
+        self.run(repo, &args).await
+    }
+
+    pub async fn changed_ci(&self, repo: &str, base: &str, head: &str) -> Result<bool> {
+        let out =
+            self.at(repo, &["diff", "--name-only", &format!("{base}...{head}"), "--", ".anthub"]).output().await?;
+        // An unrelated branch has no merge base; its CI configuration cannot be reviewed as a trial.
+        match out.status.code() {
+            Some(0) => Ok(!out.stdout.is_empty()),
+            _ if !self.has_merge_base(repo, base, head).await? => Ok(false),
+            _ => bail!("git diff: {}", String::from_utf8_lossy(&out.stderr)),
+        }
+    }
+
+    async fn has_merge_base(&self, repo: &str, base: &str, head: &str) -> Result<bool> {
+        let out = self.at(repo, &["merge-base", base, head]).output().await?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("git merge-base: {}", String::from_utf8_lossy(&out.stderr)),
+        }
+    }
+
     pub async fn merge_tree(&self, repo: &str, base: &str, head: &str) -> Result<Merged> {
         let args = ["merge-tree", "--write-tree", "--name-only", "--no-messages", base, head];
         let merged = self.at(repo, &args).output().await?;
@@ -112,6 +182,9 @@ impl Git {
         match merged.status.code() {
             Some(0) => Ok(Merged::Tree(lines.next().context("merge-tree wrote no tree")?)),
             Some(1) => Ok(Merged::Conflicts(lines.skip(1).filter(|l| !l.is_empty()).collect())),
+            Some(128) if !self.has_merge_base(repo, base, head).await? => {
+                Ok(Merged::Conflicts(vec!["unrelated histories".into()]))
+            }
             _ => bail!("git merge-tree: {}", String::from_utf8_lossy(&merged.stderr).trim()),
         }
     }
@@ -135,6 +208,11 @@ impl Git {
             .env("GIT_COMMITTER_EMAIL", "anthub@anthub.invalid");
         finish(&mut git, "commit-tree").await
     }
+}
+
+pub fn paths(out: std::process::Output) -> Result<Vec<Vec<u8>>> {
+    anyhow::ensure!(out.status.success(), "git paths: {}", String::from_utf8_lossy(&out.stderr));
+    Ok(out.stdout.split(|b| *b == 0).filter(|part| !part.is_empty()).map(<[u8]>::to_vec).collect())
 }
 
 async fn finish(git: &mut Command, what: &str) -> Result<String> {

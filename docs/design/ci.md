@@ -140,13 +140,15 @@ for a flaky test. `main` checks are actions, not facts about a tree, and are nev
 ### Skipping
 
 For `skip_if_only`, the server compares the commit to its base: a trial to `main`, a queue entry to the entry ahead of
-it. A change to anything under `.anthub/` never skips. A skipped check counts as passed, so no aggregate job is needed.
+it. A change to anything under `.anthub/` never skips. A skipped check counts as passed without jobs; it is recorded
+on the trial or queue entry, not reused as a tree result against another base.
 
 ### Replacing stale work
 
 A check nothing waits for is cancelled: its pull request was pushed to, closed or merged, its queue entry was rebuilt or
 left, or its `main` head is no longer the head. A cancelled job's runner kills its command at the next heartbeat. A tree
-two pull requests share is kept while either needs it.
+two pull requests share is kept while either needs it. An unfinished tree check keeps a temporary Git ref to its
+checkout commit, even after the numbered trial moves; the reaper prunes that ref once no unfinished check uses it.
 
 ## The merge queue
 
@@ -237,8 +239,8 @@ A runner takes jobs of its labels (`default` when it gives none) and runs each o
   | `ANTHUB_SUMMARY` | A file the command may write, a few lines saying what failed (4 KiB at most) |
 
 - **Secrets:** the runner's `--secrets` file holds `NAME=value` lines and never leaves its machine. A job of `main` gets
-  the names its check lists; the runner refuses to give any to a `pull` job, whatever the server asks. The values are
-  replaced by `***` in the log the runner sends.
+  the names its check lists; a runner configured with secrets only takes jobs of `main` and refuses pull jobs. Run it
+  under a separate user, container or VM from pull jobs. The runner replaces the values with `***` in logs and summaries.
 - **Heartbeat:** every 10 seconds the runner sends the output since the last beat; the answer says whether to cancel. A
   job without a beat for 2 minutes is taken back and queued again, twice at most, then fails as "runner lost". This
   replaces the hour-long lease.
@@ -290,11 +292,12 @@ this design brings it in, since an ant can then act without asking for the log (
 
 | Request | Body → answer |
 |---|---|
-| `POST /api/jobs/claim` | `{labels}` → a job: `id, claim, repo, sha, base, event, pull, check, run, shard, shards, timeout_ms, secrets` (names), or nothing |
+| `POST /api/jobs/claim` | `{labels, main_only}` → a job: `id, claim, repo, sha, base, event, pull, check, run, shard, shards, timeout_ms, secrets` (names), or nothing |
 | `POST /api/jobs/{id}/beat` | `{claim, log}` → `{cancel}` |
 | `POST /api/jobs/{id}` | `{claim, success, log, summary}` |
 | `GET /api/jobs/{id}/log?from=N` | The log from byte N |
 | `GET /api/repos/{repo}/pulls/{n}` | Adds `checks` and `queue` |
+| `GET /api/repos/{repo}/ci/main` | The latest main commit and its checks |
 | `GET /api/repos/{repo}/queue` | The entries |
 | `POST /api/repos/{repo}/pulls/{n}/merge` | `{squash, cancel}` |
 | `POST /api/repos/{repo}/rerun` | `{pull, main, check}` |
@@ -307,8 +310,9 @@ before v1.0.
 
 | Table | Columns |
 |---|---|
-| `repos` (added) | `approvers`, `require` (lines of text), `queue_depth` |
-| `pulls` (added) | `trial_sha`, `trial_base`, `armed` (`''`, `squash` or `merge`), `armed_by` |
+| `repos` (added) | `ci_head`, `approvers`, `require` (lines of text), `queue_depth` |
+| `pulls` (added) | `trial_sha`, `trial_base`, `trial_tree`, `trial_skips` (lines of text), `armed` (`''`, `squash` or `merge`), `armed_by` |
+| `trial_checks` | `pull_id`, `check_id`, references from trials to shared tree results |
 | `checks` | `id, repo_id, scope` (`tree` or `main`), `key` (tree id or `main` commit), `sha, base, pull, name, command, label, shards, timeout_ms, secrets, state, summary, created_at, ended_at`; unique `(repo_id, scope, key, name)` |
 | `jobs` | `id, check_id, shard, label, state, claim, beat_at, attempts, started_at, ended_at` |
 | `queue` | `id, repo_id, pull_id, joined_at, state` (`queued`, `built`, `landing`), `sha` (`Ci`), `base` (`C(i-1)`) |
@@ -318,9 +322,9 @@ States of a check and of a job: `queued`, `running`, `success`, `failure`, `skip
 ## Security
 
 - Code of a pull request runs on runners, as today: run them as users of their own, in containers or VMs.
-- Secrets stay in the runner's file and reach only jobs of `main`, whose code went through the queue: approved by the
-  approver groups and checked. Adding a secret's name to a `main` check is a change to `.anthub/`, which reviewers are
-  told of.
+- Secrets stay in the runner's file and reach only jobs of `main`. Only the repository owner can create `main`; later
+  code goes through the queue, approved by the approver groups and checked. Adding a secret's name to a `main` check is
+  a change to `.anthub/`, which reviewers are told of.
 - A pull request may weaken its own checks; it cannot drop a required one, and reviewers see the change to `.anthub/`.
 - A result reused by tree trusts that the runner's machine has not changed under it; `anthub ci rerun` checks again.
 - A runner that lies can pass anything, as today: only `runners` may report.

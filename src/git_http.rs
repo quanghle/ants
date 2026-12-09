@@ -40,6 +40,11 @@ fn git(app: &App, repo: &Repo, service: &str, headers: &HeaderMap, advertise: bo
     if headers.get("git-protocol").is_some_and(|v| v == "version=2") {
         git.env("GIT_PROTOCOL", "version=2");
     }
+    if service == "upload-pack" {
+        git.args(["-c", "uploadpack.hideRefs=refs/anthub", "-c", "uploadpack.allowTipSHA1InWant=true"]);
+    } else if service == "receive-pack" {
+        git.args(["-c", "receive.hideRefs=refs/anthub"]);
+    }
     git.args([service, "--stateless-rpc"]).args(advertise.then_some("--http-backend-info-refs"));
     git.arg(app.git.dir(&repo.name)).stdin(Stdio::piped()).stdout(Stdio::piped());
     git
@@ -125,9 +130,17 @@ async fn receive(app: App, by: Member, repo: Repo, headers: HeaderMap, body: Bod
     // The first push makes the default branch; from then on it changes by merging. receive-pack itself checks that the
     // old commit a command names is where the branch is.
     let default = format!("refs/heads/{}", repo.default_branch);
-    if commands.list.iter().any(|c| c.name == default && !c.creates) {
+    let refusal = if commands.list.iter().any(|c| c.name == default && !c.creates) {
+        Some(format!("{} changes through pull requests", repo.default_branch))
+    } else if commands.list.iter().any(|c| c.name == default) && by.name != repo.owner {
+        Some(format!("only {} can create {}", repo.owner, repo.default_branch))
+    } else if commands.list.iter().any(|c| c.name == "refs/anthub" || c.name.starts_with("refs/anthub/")) {
+        Some("hidden ref".into())
+    } else {
+        None
+    };
+    if let Some(why) = refusal {
         while body.next().await.is_some() {}
-        let why = format!("{} changes through pull requests", repo.default_branch);
         return Ok(answer("receive-pack", "result", commands.refusal(&why)));
     }
     let mut child = git(&app, &repo, "receive-pack", &headers, false).spawn()?;
@@ -152,7 +165,9 @@ async fn receive(app: App, by: Member, repo: Repo, headers: HeaderMap, body: Bod
     for command in &commands.list {
         if let Some(branch) = command.name.strip_prefix("refs/heads/") {
             // The push stands whatever fails here: reading the pull request catches up.
-            let _ = pulls::pushed(&app, &repo, branch, &by.name).await;
+            if let Err(e) = pulls::pushed(&app, &repo, branch, &by.name).await {
+                tracing::error!("refreshing {}/{branch} after push: {e:?}", repo.name);
+            }
         }
     }
     Ok(answer("receive-pack", "result", Bytes::from(result)))

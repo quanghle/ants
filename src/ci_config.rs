@@ -1,6 +1,7 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, os::unix::ffi::OsStrExt, path::Path, time::Duration};
 
 use anyhow::{Context, Result, anyhow, ensure};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 
 pub const PATH: &str = ".anthub/ci.toml";
@@ -28,6 +29,33 @@ pub struct Check {
     pub secrets: Option<Vec<String>>,
 }
 
+impl Check {
+    pub fn skip_globs(&self) -> Result<GlobSet> {
+        let mut builder = GlobSetBuilder::new();
+        for pattern in self.skip_if_only.iter().flatten() {
+            builder.add(GlobBuilder::new(pattern).literal_separator(true).build()?);
+        }
+        Ok(builder.build()?)
+    }
+}
+
+pub fn skips(globs: &GlobSet, paths: &[Vec<u8>]) -> bool {
+    !globs.is_empty()
+        && paths.iter().all(|path| {
+            path != b".anthub"
+                && !path.starts_with(b".anthub/")
+                && globs.is_match(Path::new(std::ffi::OsStr::from_bytes(path)))
+        })
+}
+
+pub fn secret_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.starts_with("ANTHUB_")
+        && !matches!(name, "CI" | "PATH" | "HOME" | "LANG" | "TMPDIR" | "DOCKER_HOST" | "XDG_RUNTIME_DIR")
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Event {
@@ -53,6 +81,8 @@ impl CiConfig {
                 "{name}: skip_if_only needs when = \"pull\""
             );
             ensure!(check.when == Event::Main || check.secrets.is_none(), "{name}: secrets needs when = \"main\"");
+            check.skip_globs().with_context(|| format!("{name}: invalid skip_if_only"))?;
+            ensure!(check.secrets.iter().flatten().all(|name| secret_name(name)), "{name}: invalid secret name");
         }
         Ok(config)
     }

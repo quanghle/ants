@@ -1,6 +1,7 @@
 //! Execute checks locally or as an authenticated runner.
 
 use std::{
+    collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{ErrorKind, Read, Seek, SeekFrom},
     os::unix::process::CommandExt,
@@ -9,12 +10,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     api::{Job, JobBeat, JobClaim, JobControl, JobResult, now_ms},
-    ci_config::{self, CiConfig, Event, valid_label},
+    ci_config::{self, CiConfig, Event, secret_name, skips, valid_label},
     client::{Client, Connect, git_for},
+    git,
     jobs::{BEAT, CHUNK, SUMMARY, drop_partial_utf8},
 };
 
@@ -22,14 +25,17 @@ const ENV: [&str; 6] = ["PATH", "HOME", "LANG", "TMPDIR", "DOCKER_HOST", "XDG_RU
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CHECKOUT_TIMEOUT: Duration = Duration::from_mins(5);
 
-pub fn run(connect: &Connect, labels: Vec<String>, once: bool) -> Result<()> {
+const MAX_SECRETS_FILE: u64 = 64 << 10;
+
+pub fn run(connect: &Connect, labels: Vec<String>, once: bool, file: Option<&Path>) -> Result<()> {
     ensure!(
         labels.len() <= 64 && labels.iter().all(|label| valid_label(label)),
         "expected at most 64 valid runner labels"
     );
-    let request = JobClaim { labels };
+    let secrets = file.map(read_secrets).transpose()?;
+    let request = JobClaim { labels, main_only: secrets.is_some() };
     loop {
-        match next(connect, &request) {
+        match next(connect, &request, secrets.as_ref()) {
             Ok(_) if once => return Ok(()),
             Err(e) if once => return Err(e),
             Ok(true) => {}
@@ -42,21 +48,69 @@ pub fn run(connect: &Connect, labels: Vec<String>, once: bool) -> Result<()> {
     }
 }
 
-fn next(connect: &Connect, request: &JobClaim) -> Result<bool> {
+fn read_secrets(path: &Path) -> Result<BTreeMap<String, String>> {
+    let mut text = String::new();
+    File::open(path)
+        .with_context(|| format!("opening secrets file {}", path.display()))?
+        .take(MAX_SECRETS_FILE + 1)
+        .read_to_string(&mut text)
+        .context("reading runner secrets")?;
+    ensure!(text.len() as u64 <= MAX_SECRETS_FILE, "runner secrets file is too large");
+    let mut secrets = BTreeMap::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let valid = line.split_once('=').filter(|(name, value)| secret_name(name) && !value.contains('\0'));
+        let (name, value) = valid.with_context(|| format!("invalid runner secret on line {}", i + 1))?;
+        ensure!(secrets.insert(name.into(), value.into()).is_none(), "duplicate runner secret on line {}", i + 1);
+    }
+    Ok(secrets)
+}
+
+fn job_secrets<'a>(job: &Job, secrets: Option<&'a BTreeMap<String, String>>) -> Result<Vec<(&'a str, &'a str)>> {
+    if job.event != "main" {
+        ensure!(
+            job.event == "pull" && secrets.is_none() && job.secrets.is_empty(),
+            "refused secrets for a non-main job"
+        );
+        return Ok(Vec::new());
+    }
+    job.secrets
+        .iter()
+        .map(|name| {
+            secrets
+                .and_then(|all| all.get_key_value(name))
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .with_context(|| format!("runner has no secret named {name:?}"))
+        })
+        .collect()
+}
+
+fn next(connect: &Connect, request: &JobClaim, secrets: Option<&BTreeMap<String, String>>) -> Result<bool> {
     let mut client = connect.client_with_timeout(REQUEST_TIMEOUT)?;
     let Some(job) = client.post::<Option<Job>>("/api/jobs/claim", request)? else { return Ok(false) };
     let description = format!("{}/{} {}/{} at {}", job.repo, job.check, job.shard, job.shards, job.sha);
     tracing::info!("running {description}");
+    let path = format!("/api/jobs/{}", job.id);
+    let secrets = match job_secrets(&job, secrets) {
+        Ok(secrets) => secrets,
+        Err(e) => {
+            let summary = format!("{e:#}");
+            report(connect, &mut client, &path, job.claim, false, format!("{summary}\n"), summary)?;
+            return Ok(true);
+        }
+    };
+    let redactor = Redactor::new(secrets.iter().map(|(_, val)| *val))?;
     let dir = tempfile::tempdir()?;
     let tree = dir.path().join("checkout");
     let summary_path = dir.path().join("summary");
-    let mut output = Output { file: tempfile::NamedTempFile::new_in(dir.path())?, offset: 0 };
+    let mut output = Output { file: tempfile::NamedTempFile::new_in(dir.path())?, offset: 0, redactor: &redactor };
     let writer = OpenOptions::new().append(true).open(output.file.path())?;
     let url = client.url.clone();
     let clock = Instant::now();
     let timeout = Duration::from_millis(u64::try_from(job.timeout_ms)?);
-    let mut next_beat = clock + BEAT;
-    let path = format!("/api/jobs/{}", job.id);
+    let mut next_beat = clock;
     let mut tick = || {
         if Instant::now() < next_beat {
             return Ok(false);
@@ -67,7 +121,6 @@ fn next(connect: &Connect, request: &JobClaim) -> Result<bool> {
     let result = checkout(connect, &url, &job, &tree, clock + CHECKOUT_TIMEOUT, &mut tick)?;
     let (success, diagnostic) = match result {
         Outcome::Exited(s) if s.success() => {
-            ensure!(job.secrets.is_empty(), "this runner does not support jobs with secrets");
             let mut shell = shell(
                 &tree,
                 &job.run,
@@ -81,12 +134,13 @@ fn next(connect: &Connect, request: &JobClaim) -> Result<bool> {
                 job.shards,
                 &summary_path,
             );
-            shell.stdout(writer.try_clone()?).stderr(writer);
+            shell.envs(secrets).stdout(writer.try_clone()?).stderr(writer);
             match supervise(&mut shell, Instant::now() + timeout, &mut tick)? {
                 Outcome::Exited(s) => (s.success(), ""),
                 Outcome::Timeout => (false, "stopped: check timed out"),
                 Outcome::Cancelled => {
                     tracing::info!("cancelled {description}");
+                    report(connect, &mut client, &path, job.claim, false, String::new(), String::new())?;
                     return Ok(true);
                 }
             }
@@ -95,11 +149,12 @@ fn next(connect: &Connect, request: &JobClaim) -> Result<bool> {
         Outcome::Timeout => (false, "stopped: checkout timed out"),
         Outcome::Cancelled => {
             tracing::info!("cancelled {description}");
+            report(connect, &mut client, &path, job.claim, false, String::new(), String::new())?;
             return Ok(true);
         }
     };
     let (success, summary, diagnostic) = if diagnostic.is_empty() {
-        match read_summary(&summary_path) {
+        match read_summary(&summary_path, &redactor) {
             Ok(summary) => (success, summary, String::new()),
             Err(e) => {
                 let error = format!("reading CI summary: {e:#}");
@@ -114,15 +169,14 @@ fn next(connect: &Connect, request: &JobClaim) -> Result<bool> {
         if more {
             if heartbeat(connect, &mut client, &path, &job.claim, log)? {
                 tracing::info!("cancelled {description}");
+                report(connect, &mut client, &path, job.claim, false, String::new(), String::new())?;
                 break;
             }
         } else {
             if !diagnostic.is_empty() {
                 log.push_str(&format!("\n{diagnostic}\n"));
             }
-            renew(connect, &mut client)?;
-            let report = JobResult { claim: job.claim, success, log, summary };
-            let control: JobControl = client.post(&path, &report)?;
+            let control = report(connect, &mut client, &path, job.claim, success, log, summary)?;
             let state = if control.cancel {
                 "cancelled"
             } else if success {
@@ -135,6 +189,19 @@ fn next(connect: &Connect, request: &JobClaim) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+fn report(
+    connect: &Connect,
+    client: &mut Client,
+    path: &str,
+    claim: String,
+    success: bool,
+    log: String,
+    summary: String,
+) -> Result<JobControl> {
+    renew(connect, client)?;
+    client.post(path, &JobResult { claim, success, log, summary })
 }
 
 fn renew(connect: &Connect, client: &mut Client) -> Result<()> {
@@ -150,28 +217,65 @@ fn heartbeat(connect: &Connect, client: &mut Client, path: &str, claim: &str, lo
     Ok(control.cancel)
 }
 
-struct Output {
-    file: tempfile::NamedTempFile,
-    offset: u64,
+struct Redactor {
+    matcher: Option<AhoCorasick>,
+    overlap: usize,
 }
 
-impl Output {
+impl Redactor {
+    fn new<'a>(values: impl Iterator<Item = &'a str>) -> Result<Self> {
+        let values: Vec<_> = values.filter(|value| !value.is_empty()).collect();
+        let matcher = (!values.is_empty())
+            .then(|| AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(&values))
+            .transpose()?;
+        let overlap = matcher.as_ref().map_or(0, |matcher| matcher.max_pattern_len() - 1);
+        Ok(Self { matcher, overlap })
+    }
+
+    fn prefix(&self, raw: &[u8], limit: usize) -> (String, usize) {
+        let mut from = 0;
+        let mut redacted = Vec::new();
+        if let Some(matcher) = &self.matcher {
+            for hit in matcher.find_iter(raw).take_while(|hit| hit.start() < limit) {
+                redacted.extend_from_slice(&raw[from..hit.start()]);
+                redacted.extend_from_slice(b"***");
+                from = hit.end();
+            }
+        }
+        let consumed = from.max(limit);
+        redacted.extend_from_slice(&raw[from..consumed]);
+        (String::from_utf8_lossy(&redacted).into_owned(), consumed)
+    }
+}
+
+struct Output<'a> {
+    file: tempfile::NamedTempFile,
+    offset: u64,
+    redactor: &'a Redactor,
+}
+
+impl Output<'_> {
     fn take(&mut self, ended: bool) -> Result<(String, bool)> {
         let file = self.file.as_file_mut();
         file.seek(SeekFrom::Start(self.offset))?;
         let mut bytes = Vec::new();
-        file.take(CHUNK as u64 + 1).read_to_end(&mut bytes)?;
-        let more = bytes.len() > CHUNK;
-        bytes.truncate(CHUNK);
-        if more || !ended {
-            drop_partial_utf8(&mut bytes);
+        let max = CHUNK + self.redactor.overlap + 1;
+        file.take(max as u64).read_to_end(&mut bytes)?;
+        // Leave enough raw lookahead to recognize a secret split across reads or heartbeats.
+        let at_eof = ended && bytes.len() < max;
+        let mut limit = if at_eof { bytes.len() } else { bytes.len().saturating_sub(self.redactor.overlap) }.min(CHUNK);
+        if limit < bytes.len() || !at_eof {
+            let mut prefix = bytes[..limit].to_vec();
+            drop_partial_utf8(&mut prefix);
+            limit = prefix.len();
         }
-        self.offset += u64::try_from(bytes.len())?;
-        Ok((String::from_utf8_lossy(&bytes).into_owned(), more))
+        let (log, consumed) = self.redactor.prefix(&bytes, limit);
+        self.offset += u64::try_from(consumed)?;
+        Ok((log, consumed < bytes.len()))
     }
 }
 
-fn read_summary(path: &Path) -> Result<String> {
+fn read_summary(path: &Path, redactor: &Redactor) -> Result<String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => bail!("ANTHUB_SUMMARY is not a regular file"),
@@ -179,8 +283,8 @@ fn read_summary(path: &Path) -> Result<String> {
         Err(e) => return Err(e.into()),
     }
     let mut bytes = Vec::new();
-    File::open(path)?.take(SUMMARY as u64).read_to_end(&mut bytes)?;
-    let mut summary = String::from_utf8_lossy(&bytes).into_owned();
+    File::open(path)?.take((SUMMARY + redactor.overlap) as u64).read_to_end(&mut bytes)?;
+    let (mut summary, _) = redactor.prefix(&bytes, bytes.len().min(SUMMARY));
     summary.truncate(summary.floor_char_boundary(SUMMARY));
     Ok(summary)
 }
@@ -310,12 +414,29 @@ pub fn local(connect: &Connect, name: Option<&str>, shard: Option<&str>, list: b
     let repo = connect.repo().unwrap_or_else(|_| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
     let sha = revision(&root, "HEAD")?;
     let base = revision(&root, "refs/remotes/origin/main")?;
+    let paths = if list && !base.is_empty() {
+        let changes = Command::new("git")
+            .current_dir(&root)
+            .args(["diff", "--name-only", "-z", "--no-renames", &base, "--"])
+            .output()?;
+        let untracked = Command::new("git")
+            .current_dir(&root)
+            .args(["ls-files", "--others", "--exclude-standard", "-z"])
+            .output()?;
+        let mut paths = git::paths(changes)?;
+        paths.extend(git::paths(untracked)?);
+        Some(paths)
+    } else {
+        None
+    };
     let dir = tempfile::tempdir()?;
     let mut failed = Vec::new();
     for (check, spec) in config.check.iter().filter(|(check, _)| name.is_none_or(|name| *check == name)) {
         let shards = i64::from(spec.shards);
         if list {
-            println!("{check}: {} ({shards} shard{})", spec.runner, if shards == 1 { "" } else { "s" });
+            let skip = if let Some(paths) = &paths { skips(&spec.skip_globs()?, paths) } else { false };
+            let suffix = if skip { " [skipped]" } else { "" };
+            println!("{check}: {} ({shards} shard{}){suffix}", spec.runner, if shards == 1 { "" } else { "s" });
             continue;
         }
         let range = if let Some((i, n)) = selection {
@@ -361,5 +482,25 @@ fn revision(root: &Path, revision: &str) -> Result<String> {
         Some(0) => Ok(String::from_utf8(out.stdout)?.trim_end().into()),
         Some(1) => Ok(String::new()),
         _ => bail!("git rev-parse: {}", String::from_utf8_lossy(&out.stderr)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn log_heartbeats_do_not_emit_a_split_secret() {
+        let redactor = Redactor::new(["test-secret"].into_iter()).unwrap();
+        let mut output = Output { file: tempfile::NamedTempFile::new().unwrap(), offset: 0, redactor: &redactor };
+        output.file.write_all(b"ready....................test-").unwrap();
+        let before = output.take(false).unwrap().0;
+        assert!(before.starts_with("ready"));
+        output.file.as_file_mut().seek(SeekFrom::End(0)).unwrap();
+        output.file.write_all(b"secret\n").unwrap();
+        let (after, more) = output.take(true).unwrap();
+        assert!(!more);
+        assert_eq!(before + &after, "ready....................***\n");
     }
 }

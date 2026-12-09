@@ -37,6 +37,12 @@ pub struct Pull {
     /// `open`, `merged` or `closed`.
     pub state: String,
     pub merge_sha: String,
+    pub trial_sha: String,
+    pub trial_base: String,
+    #[serde(skip)]
+    pub trial_tree: String,
+    #[serde(skip)]
+    pub trial_skips: String,
     pub created_at: i64,
 }
 
@@ -62,6 +68,7 @@ pub struct PullView {
     /// `queued`, `running`, `success`, `failure`, or none when nothing runs.
     pub ci: String,
     pub checks: Vec<CheckStatus>,
+    pub trial_behind: i64,
     /// Why it cannot be merged yet.
     pub blockers: Vec<String>,
 }
@@ -142,6 +149,22 @@ pub struct JobStatus {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct JobClaim {
     pub labels: Vec<String>,
+    #[serde(default)]
+    pub main_only: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MainChecks {
+    pub sha: String,
+    pub checks: Vec<CheckStatus>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Rerun {
+    pub pull: Option<i64>,
+    #[serde(default)]
+    pub main: bool,
+    pub check: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

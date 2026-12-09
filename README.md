@@ -70,12 +70,12 @@ anthub pr merge 1 --squash
 
 ## Merging
 
-The first push makes `main`; from then on it changes only by merging. A pull request merges when
+The repo owner's first push makes `main`; from then on it changes only by merging. A pull request merges when
 
 - it has the repo's number of approvals (default 1), each of the commit it is at, from neither its author nor whoever
   last pushed to it;
 - no reviewer's last verdict asks for changes;
-- its CI run, if it has one, succeeded;
+- the tree being merged has passed its trial checks;
 - it does not conflict with `main`.
 
 ## CI
@@ -88,32 +88,58 @@ run = "scripts/check.sh"
 runner = "linux-arm64"
 shards = 2
 timeout = "30m"
+skip_if_only = ["docs/**", "README.md"]
+
+[check.deploy]
+run = "scripts/deploy.sh"
+runner = "deploy"
+when = "main"
+secrets = ["DEPLOY_TOKEN"]
 ```
 
-Each pull-request head uses the file at that commit. A missing file means no checks; an invalid file fails the
-`ci.toml` check and blocks merging. Check names use lowercase ASCII letters, digits and `-`. The runner label defaults
-to `default`; `shards` defaults to 1 and accepts 1–16 jobs. The timeout is per job, defaults to `30m`, and accepts a
-positive value with `ms`, `s`, `m` or `h` up to `6h`. Every shard must pass. `.github/workflows` and `act` no longer
-run; upgrading discards the old workflow jobs and their database logs.
+On opening, pushing to, or rerunning a pull request, anthub builds a trial by merging its head onto current `main`.
+Checks default to `when = "pull"` and use `.anthub/ci.toml` from the trial. Results are shared by identical Git trees,
+even across pull requests. A new `main` head does not rebuild trials; `pr show` reports the trial base and how far
+behind it is. If the tree to merge differs from the trial, rerun CI before merging. A conflicting head has no trial.
+
+A pull check can skip when every changed path matches `skip_if_only` (`*` within a segment, `**` across segments).
+Changes under `.anthub/` never skip. A skip passes without creating jobs and is not reused against a different base.
+A missing config file means no checks; an invalid file fails the `ci.toml` check and blocks merging. Check names
+use lowercase ASCII letters, digits and `-`. The runner label defaults to `default`; `shards` defaults to 1 and
+accepts 1–16 jobs. The timeout defaults to `30m` per job and accepts `ms`, `s`, `m` or `h` up to `6h`.
+Every shard must pass. `.github/workflows` and `act` no longer run.
+
+Checks with `when = "main"` run at each new `main` commit, including the repository owner's initial push. A deploy's
+result is never reused. Older unfinished `main` jobs are cancelled; a newer `main` job waits for old runners to stop
+or lose their claims.
 
 ```sh
 ANTHUB_CREDS=ci.creds anthub runner --label linux-arm64  # repeat --label for more; --once takes at most one job
-anthub ci run --list                                   # checks of the local working tree
+ANTHUB_CREDS=deploy.creds anthub runner --label deploy --secrets ~/.config/anthub/runner.env
+anthub ci run --list                                   # checks and skips against origin/main
 anthub ci run test --shard 2/2                          # reproduce a shard locally
 anthub ci log 1 --check test --shard 2 -f               # follow one job; selectors are optional when unambiguous
-anthub ci rerun 1                                       # rerun finished checks of the current pull head
+anthub ci log --main --check deploy
+anthub ci rerun 1 --check test                         # rebuild the trial and rerun the selected result
+anthub ci rerun --main --check deploy                   # rerun at current main
 ```
 
 The command runs by `sh` at the root of a detached checkout. The environment is cleared except for `PATH`, `HOME`,
 `LANG`, `TMPDIR`, `DOCKER_HOST` and `XDG_RUNTIME_DIR`. CI provides `CI=true` and `ANTHUB_` variables for `REPO`,
 `CHECK`, `SHA`, `BASE`, `EVENT`, `PULL`, `SHARD` (`i/n`) and `SUMMARY` (a writable file for up to 4 KiB of text).
-Logs are streamed at heartbeats and kept to the last MiB per finished job. A push to a new head or a closed pull
-request cancels unfinished checks. A runner that stops heartbeating for two minutes gives up the job; two retries
-are allowed before the job fails.
+Logs are streamed at heartbeats and kept to the last MiB per finished job. Unfinished work is cancelled when no open
+pull request needs its tree check. A runner that stops heartbeating for two minutes gives up the job; two retries are
+allowed before the job fails.
 
-Only members named in the server's `runners` can report results. Code that reads runner credentials can report its own
-success: run runners as dedicated users, in containers or in VMs. Local runs use the working tree with no injected
-secrets. Server runs of `when = "main"`, secrets, and `skip_if_only` filtering are not active yet.
+Only members named in the server's `runners` can report results. A runner with `--secrets` takes only `main` jobs.
+Keep the `NAME=value` file on the runner, under a separate user, container or VM from pull runners. Values are literal;
+blank lines and `#` comment lines are ignored. Only names listed by the check are injected; a missing name fails the
+job. Exact values are replaced with `***` in streamed logs and summaries. This does not hide transformed values or
+make untrusted code safe to run with secrets. Local runs never receive runner secrets.
+
+Upgrading from head-based checks cancels unfinished legacy jobs and builds trials for existing open pull requests
+when read or pushed to. Completed legacy logs remain on disk. The first reconciliation schedules `main` checks
+at the existing `main` head, if configured.
 
 ## Notifications
 

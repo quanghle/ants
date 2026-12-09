@@ -23,7 +23,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 
-use api::{JobLog, Merge, NewComment, NewPull, NewRepo, Pull, PullView, Repo, RepoChange, now_ms};
+use api::{
+    CheckStatus, JobLog, MainChecks, Merge, NewComment, NewPull, NewRepo, Pull, PullView, Repo, RepoChange, Rerun,
+    now_ms,
+};
 use client::Connect;
 use config::Config;
 
@@ -72,6 +75,9 @@ enum Cmd {
         /// Take at most one job, then exit
         #[arg(long)]
         once: bool,
+        /// Local NAME=value file; this runner takes only main jobs
+        #[arg(long)]
+        secrets: Option<PathBuf>,
     },
     /// Clone a repo, with git signing in by itself from then on
     Clone { name: String, dir: Option<PathBuf> },
@@ -103,9 +109,12 @@ enum CiCmd {
         #[arg(long)]
         list: bool,
     },
-    /// Print the log of a pull request's check and shard
+    /// Print the log of a pull request or main check
     Log {
-        number: i64,
+        #[arg(required_unless_present = "main")]
+        number: Option<i64>,
+        #[arg(long, conflicts_with = "number")]
+        main: bool,
         #[arg(long)]
         check: Option<String>,
         /// Shard number (starting at one)
@@ -115,8 +124,15 @@ enum CiCmd {
         #[arg(long, short)]
         follow: bool,
     },
-    /// Run the finished checks of a pull request again
-    Rerun { number: i64 },
+    /// Build a fresh trial or rerun checks at the current main commit
+    Rerun {
+        #[arg(required_unless_present = "main")]
+        number: Option<i64>,
+        #[arg(long, conflicts_with = "number")]
+        main: bool,
+        #[arg(long)]
+        check: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -210,7 +226,7 @@ fn main() -> Result<()> {
             println!("copied {copied} rows: now set database in {} and start the server", config.display());
             Ok(())
         }
-        Cmd::Runner { label, once } => runner::run(&connect, label, once),
+        Cmd::Runner { label, once, secrets } => runner::run(&connect, label, once, secrets.as_deref()),
         Cmd::Clone { name, dir } => client::clone(&connect, &name, dir),
         Cmd::Setup => client::set_up(&connect.client()?.url, Path::new(".")),
         Cmd::Credential { action } => client::credential(&connect, &action),
@@ -318,17 +334,29 @@ fn ci(connect: &Connect, json: bool, command: CiCmd) -> Result<()> {
         return runner::local(connect, name.as_deref(), shard.as_deref(), *list);
     }
     let mut client = connect.client()?;
-    let pulls = format!("/api/repos/{}/pulls", connect.repo()?);
+    let repo = format!("/api/repos/{}", connect.repo()?);
     match command {
         CiCmd::Run { .. } => unreachable!(),
-        CiCmd::Rerun { number } => {
-            client.text("POST", &format!("{pulls}/{number}/rerun"), Some(&()))?;
-            let view: PullView = client.get(&format!("{pulls}/{number}"))?;
-            print(json, &view, || show(&view))
+        CiCmd::Rerun { number, main, check } => {
+            client.text("POST", &format!("{repo}/rerun"), Some(&Rerun { pull: number, main, check }))?;
+            if let Some(number) = number {
+                let view: PullView = client.get(&format!("{repo}/pulls/{number}"))?;
+                print(json, &view, || show(&view))
+            } else {
+                let main: MainChecks = client.get(&format!("{repo}/ci/main"))?;
+                print(json, &main, || {
+                    println!("main at {}", main.sha);
+                    show_checks(&main.checks);
+                })
+            }
         }
-        CiCmd::Log { number, check, shard, follow } => {
-            let view: PullView = client.get(&format!("{pulls}/{number}"))?;
-            let mut checks = view.checks.iter().filter(|c| check.as_ref().is_none_or(|name| name == &c.name));
+        CiCmd::Log { number, main: _, check, shard, follow } => {
+            let statuses = if let Some(number) = number {
+                client.get::<PullView>(&format!("{repo}/pulls/{number}"))?.checks
+            } else {
+                client.get::<MainChecks>(&format!("{repo}/ci/main"))?.checks
+            };
+            let mut checks = statuses.iter().filter(|c| check.as_ref().is_none_or(|name| name == &c.name));
             let check = checks.next().context("no matching CI check at this commit")?;
             ensure!(checks.next().is_none(), "more than one CI check: select one with --check");
             if check.jobs.is_empty() && shard.is_none() {
@@ -371,21 +399,14 @@ fn show(view: &PullView) {
         "#{} {}\n{} by {}, {} into {}, commit {}",
         p.number, p.title, p.state, p.author, p.head, p.base, p.head_sha
     );
+    if !p.trial_sha.is_empty() {
+        println!("trial {} against {} ({} commits behind)", p.trial_sha, p.trial_base, view.trial_behind);
+    }
     if !view.ci.is_empty() {
         println!("CI: {}", view.ci);
-        for check in &view.checks {
-            let status = if check.jobs.len() > 1 {
-                let shards: Vec<_> = check.jobs.iter().map(|job| format!("{} {}", job.shard, job.state)).collect();
-                format!(" ({})", shards.join(", "))
-            } else {
-                String::new()
-            };
-            println!("  {}: {}{status}", check.name, check.state);
-            if !check.summary.is_empty() {
-                println!("    {}", check.summary);
-            }
-        }
+        show_checks(&view.checks);
     }
+
     if !view.blockers.is_empty() {
         println!("cannot merge: {}", view.blockers.join("; "));
     }
@@ -400,5 +421,20 @@ fn show(view: &PullView) {
         };
         let at = if c.path.is_empty() { String::new() } else { format!(" on {}:{}", c.path, c.line) };
         println!("\n{}{did}{at}:\n{}", c.author, c.body);
+    }
+}
+
+fn show_checks(checks: &[CheckStatus]) {
+    for check in checks {
+        let status = if check.jobs.len() > 1 {
+            let shards: Vec<_> = check.jobs.iter().map(|job| format!("{} {}", job.shard, job.state)).collect();
+            format!(" ({})", shards.join(", "))
+        } else {
+            String::new()
+        };
+        println!("  {}: {}{status}", check.name, check.state);
+        if !check.summary.is_empty() {
+            println!("    {}", check.summary);
+        }
     }
 }
