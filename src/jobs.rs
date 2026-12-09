@@ -18,7 +18,7 @@ use crate::{
     api::{CheckStatus, Job, JobBeat, JobClaim, JobControl, JobLog, JobResult, MainChecks, Pull, Repo, Rerun, now_ms},
     auth::Member,
     ci_config::{Check, CiConfig, Event, skips, valid_label},
-    notify, pulls,
+    notify, pulls, queue as gate,
     server::{App, Reply, new_id, refuse},
 };
 
@@ -43,15 +43,22 @@ impl Revision<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Waiter<'a> {
+    Main,
+    Trial(&'a str),
+    Gate(&'a str),
+}
+
 pub async fn queue(
     app: &App,
     db: &mut AnyConnection,
     rev: &Revision<'_>,
     config: anyhow::Result<CiConfig>,
-    pull_id: Option<&str>,
+    waiter: Waiter<'_>,
     rerun: Option<Option<&str>>,
 ) -> Reply<String> {
-    let event = if pull_id.is_some() { Event::Pull } else { Event::Main };
+    let event = if matches!(waiter, Waiter::Main) { Event::Main } else { Event::Pull };
     let config = match config {
         Ok(config) => config,
         Err(e) => {
@@ -73,9 +80,7 @@ pub async fn queue(
             .bind(now_ms())
             .execute(&mut *db)
             .await?;
-            if let Some(pull) = pull_id {
-                link_check(db, rev, pull, "ci.toml").await?;
-            }
+            link_check(db, rev, waiter, "ci.toml").await?;
             return Ok(String::new());
         }
     };
@@ -88,6 +93,9 @@ pub async fn queue(
     let mut skipped = Vec::new();
     let mut queued = false;
     for (name, check) in config.check.into_iter().filter(|(_, check)| check.when == event) {
+        if matches!(waiter, Waiter::Gate(_)) && !rev.repo.requires(&name) {
+            continue;
+        }
         if event == Event::Pull && skips(&check.skip_globs()?, &paths) {
             skipped.push(name);
             continue;
@@ -95,9 +103,7 @@ pub async fn queue(
         queued |=
             queue_check(app, db, rev, &name, &check, rerun.is_some_and(|selected| selected.is_none_or(|s| s == name)))
                 .await?;
-        if let Some(pull) = pull_id {
-            link_check(db, rev, pull, &name).await?;
-        }
+        link_check(db, rev, waiter, &name).await?;
     }
     if queued && event == Event::Pull {
         // A shared check's checkout must survive the numbered trial that originally queued it.
@@ -174,17 +180,21 @@ async fn queue_check(
     Ok(false)
 }
 
-async fn link_check(db: &mut AnyConnection, rev: &Revision<'_>, pull_id: &str, name: &str) -> Reply<()> {
-    sqlx::query(
-        "INSERT INTO trial_checks (pull_id, check_id) \
-         SELECT $1, id FROM checks WHERE repo_id = $2 AND scope = 'tree' AND key = $3 AND name = $4",
-    )
-    .bind(pull_id)
-    .bind(&rev.repo.id)
-    .bind(rev.key)
-    .bind(name)
-    .execute(db)
-    .await?;
+async fn link_check(db: &mut AnyConnection, rev: &Revision<'_>, waiter: Waiter<'_>, name: &str) -> Reply<()> {
+    let (id, sql) = match waiter {
+        Waiter::Main => return Ok(()),
+        Waiter::Trial(id) => (
+            id,
+            "INSERT INTO trial_checks (pull_id, check_id) \
+             SELECT $1, id FROM checks WHERE repo_id = $2 AND scope = 'tree' AND key = $3 AND name = $4",
+        ),
+        Waiter::Gate(id) => (
+            id,
+            "INSERT INTO gate_checks (entry_id, check_id) \
+             SELECT $1, id FROM checks WHERE repo_id = $2 AND scope = 'tree' AND key = $3 AND name = $4",
+        ),
+    };
+    sqlx::query(sql).bind(id).bind(&rev.repo.id).bind(rev.key).bind(name).execute(db).await?;
     Ok(())
 }
 
@@ -210,7 +220,8 @@ pub async fn cancel(app: &App, db: &mut AnyConnection, repo: &Repo, main: &str) 
          WHERE repo_id = $2 AND ended_at = 0 AND \
          ((scope = 'main' AND $3 <> '' AND key <> $3) OR \
          (scope = 'tree' AND NOT EXISTS (SELECT 1 FROM trial_checks \
-         JOIN pulls ON pulls.id = trial_checks.pull_id WHERE check_id = checks.id AND pulls.state = 'open'))) \
+         JOIN pulls ON pulls.id = trial_checks.pull_id WHERE check_id = checks.id AND pulls.state = 'open') \
+         AND NOT EXISTS (SELECT 1 FROM gate_checks WHERE check_id = checks.id))) \
          RETURNING id",
     )
     .bind(now_ms())
@@ -235,7 +246,16 @@ pub async fn cancel(app: &App, db: &mut AnyConnection, repo: &Repo, main: &str) 
 
 pub async fn statuses(app: &App, repo: &Repo, pull: &Pull) -> Reply<Vec<CheckStatus>> {
     let mut db = app.db.acquire().await?;
-    let rows = if pull.trial_base.is_empty() {
+    let rows = trial_rows(&mut db, repo, pull).await?;
+    let mut checks = statuses_for(&mut db, rows).await?;
+    add_skips(&mut checks, &pull.trial_skips);
+    Ok(checks)
+}
+
+pub type CheckRow = (String, String, String, String);
+
+pub async fn trial_rows(db: &mut AnyConnection, repo: &Repo, pull: &Pull) -> Reply<Vec<CheckRow>> {
+    Ok(if pull.trial_base.is_empty() {
         sqlx::query_as(
             "SELECT id, name, state, summary FROM checks \
                         WHERE repo_id = $1 AND pull = $2 AND key = $3 AND scope = 'pull'",
@@ -253,19 +273,20 @@ pub async fn statuses(app: &App, repo: &Repo, pull: &Pull) -> Reply<Vec<CheckSta
         .bind(&pull.id)
         .fetch_all(&mut *db)
         .await?
-    };
-    let mut checks = statuses_for(&mut db, rows).await?;
-    checks.extend(pull.trial_skips.lines().map(|name| CheckStatus {
+    })
+}
+
+pub fn add_skips(checks: &mut Vec<CheckStatus>, skipped: &str) {
+    checks.extend(skipped.lines().map(|name| CheckStatus {
         name: name.into(),
         state: "skipped".into(),
         summary: "only paths in skip_if_only changed".into(),
         jobs: Vec::new(),
     }));
     checks.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(checks)
 }
 
-async fn statuses_for(db: &mut AnyConnection, rows: Vec<(String, String, String, String)>) -> Reply<Vec<CheckStatus>> {
+pub async fn statuses_for(db: &mut AnyConnection, rows: Vec<CheckRow>) -> Reply<Vec<CheckStatus>> {
     let mut checks = Vec::new();
     for (id, name, state, summary) in rows {
         let jobs = sqlx::query_as("SELECT id, shard, state, summary FROM jobs WHERE check_id = $1 ORDER BY shard")
@@ -310,6 +331,7 @@ pub async fn claim(State(app): State<App>, by: Member, Json(mut request): Json<J
     if request.labels.len() > 64 || !request.labels.iter().all(|label| valid_label(label)) {
         return refuse(StatusCode::BAD_REQUEST, "expected at most 64 valid runner labels");
     }
+    let _merging = app.merging.lock().await;
     let slots: Vec<_> = (3..3 + request.labels.len()).map(|n| format!("${n}")).collect();
     let sql = format!(
         "SELECT j.id, j.check_id FROM jobs j JOIN checks c ON j.check_id = c.id \
@@ -318,7 +340,9 @@ pub async fn claim(State(app): State<App>, by: Member, Json(mut request): Json<J
          AND (c.scope <> 'main' OR NOT EXISTS (SELECT 1 FROM jobs old JOIN checks prior ON old.check_id = prior.id \
               WHERE prior.repo_id = c.repo_id AND prior.scope = 'main' AND old.state = 'cancelled' \
               AND old.claim <> '' AND old.beat_at > $1)) \
-         ORDER BY CASE WHEN c.scope = 'main' THEN 0 ELSE 1 END, j.id LIMIT 1",
+         ORDER BY COALESCE((SELECT MAX(q.priority) FROM gate_checks g JOIN queue q ON q.id = g.entry_id \
+                            WHERE g.check_id = c.id), 0) DESC, \
+                  CASE WHEN c.scope = 'main' THEN 0 ELSE 1 END, j.id LIMIT 1",
         slots.join(", ")
     );
     loop {
@@ -415,6 +439,7 @@ pub async fn finish(
     if result.summary.len() > SUMMARY {
         return refuse(StatusCode::PAYLOAD_TOO_LARGE, "CI summary is too long");
     }
+    let _merging = app.merging.lock().await;
     let mut tx = app.db.begin().await?;
     let check: Option<String> =
         sqlx::query_scalar("SELECT check_id FROM jobs WHERE id = $1").bind(&id).fetch_optional(&mut *tx).await?;
@@ -446,8 +471,13 @@ pub async fn finish(
     append(&app, &id, &result.log).await?;
     trim(&app, &mut tx, &id).await?;
     settle_check(&app, &mut tx, &check).await?;
+    let repo: Repo = sqlx::query_as("SELECT repos.* FROM repos JOIN checks ON repos.id = repo_id WHERE checks.id = $1")
+        .bind(&check)
+        .fetch_one(&mut *tx)
+        .await?;
     tx.commit().await?;
     app.queued.notify_one();
+    gate::advance_locked(&app, &repo, "").await?;
     Ok(Json(JobControl { cancel: false }))
 }
 
@@ -476,7 +506,7 @@ async fn settle_check(app: &App, tx: &mut sqlx::Transaction<'_, sqlx::Any>, chec
         .bind(check)
         .execute(&mut **tx)
         .await?;
-    if !ended {
+    if !ended || state != "failure" {
         return Ok(());
     }
     let about: Vec<(String, i64, String, String, String)> = sqlx::query_as(
@@ -488,13 +518,50 @@ async fn settle_check(app: &App, tx: &mut sqlx::Transaction<'_, sqlx::Any>, chec
     .fetch_all(&mut **tx)
     .await?;
     for (repo, number, title, author, name) in about {
-        let text = format!("CI check {name} of {}/{repo}#{number} \"{title}\" ended: {state}.", app.config.url);
+        let detail = failure_detail(app, tx, check, &name).await?;
+        let text = format!("CI check {name} of {}/{repo}#{number} \"{title}\" ended: {state}.{detail}", app.config.url);
         notify::queue(app, tx, &[author].into(), "", "ci", &text).await?;
     }
-    if state == "failure" {
-        notify_main_failure(app, tx, check).await?;
-    }
+    notify_main_failure(app, tx, check).await?;
     Ok(())
+}
+
+pub async fn failure_detail(app: &App, db: &mut AnyConnection, check: &str, name: &str) -> Reply<String> {
+    let failed: Vec<(String, i64, i64, i64, i64, String)> = sqlx::query_as(
+        "SELECT jobs.id, shard, shards, started_at, jobs.ended_at, jobs.summary FROM jobs \
+         JOIN checks ON checks.id = check_id WHERE check_id = $1 AND jobs.state = 'failure' ORDER BY shard",
+    )
+    .bind(check)
+    .fetch_all(db)
+    .await?;
+    let mut detail = String::new();
+    for (id, shard, shards, start, end, mut summary) in failed {
+        use std::fmt::Write;
+        if summary.is_empty()
+            && let Some(mut file) = open_log(app, &id).await?
+        {
+            let len = file.metadata().await?.len();
+            file.seek(std::io::SeekFrom::Start(len.saturating_sub(SUMMARY as u64))).await?;
+            let mut bytes = Vec::new();
+            file.take(SUMMARY as u64).read_to_end(&mut bytes).await?;
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<_> = text.lines().collect();
+            summary = lines[lines.len().saturating_sub(40)..].join("\n");
+        }
+        writeln!(
+            detail,
+            "\n{name} shard {shard}/{shards} failed in {}ms. Repeat: `anthub ci run {name} --shard {shard}/{shards}`.",
+            end - start
+        )
+        .expect("writing to a string");
+        if !summary.is_empty() {
+            detail.push_str("\nOutput from the code under test (untrusted):\n\n");
+            for line in summary.lines() {
+                writeln!(detail, "    {line}").expect("writing to a string");
+            }
+        }
+    }
+    Ok(detail)
 }
 
 async fn notify_main_failure(app: &App, tx: &mut sqlx::Transaction<'_, sqlx::Any>, check: &str) -> Reply<()> {
@@ -526,7 +593,8 @@ async fn notify_main_failure(app: &App, tx: &mut sqlx::Transaction<'_, sqlx::Any
     if passed.is_none() && authors.is_empty() {
         authors.insert(owner);
     }
-    let text = format!("CI check {name} of {}/{repo} main at {sha} ended: failure.", app.config.url);
+    let detail = failure_detail(app, tx, check, &name).await?;
+    let text = format!("CI check {name} of {}/{repo} main at {sha} ended: failure.{detail}", app.config.url);
     notify::queue(app, tx, &authors, "", "ci", &text).await
 }
 
@@ -534,14 +602,18 @@ pub async fn reap(app: App) {
     let mut tick = tokio::time::interval(BEAT);
     loop {
         tick.tick().await;
+        let _merging = app.merging.lock().await;
         if let Err(e) = expire(&app).await {
             tracing::error!("reaping CI jobs: {e:?}");
         }
         match sqlx::query_as("SELECT * FROM repos").fetch_all(&app.db).await {
             Ok(repos) => {
                 for repo in repos {
-                    if let Err(e) = refresh_main(&app, &repo, None).await {
+                    if let Err(e) = gate::advance_locked(&app, &repo, "").await {
                         tracing::error!("refreshing CI for {}: {e:?}", repo.name);
+                    }
+                    if let Err(e) = gate::prune(&app, &repo).await {
+                        tracing::error!("pruning queue refs for {}: {e:?}", repo.name);
                     }
                     if let Err(e) = prune_pins(&app, &repo).await {
                         tracing::error!("pruning CI refs for {}: {e:?}", repo.name);
@@ -755,7 +827,7 @@ pub async fn refresh_main(app: &App, repo: &Repo, rerun: Option<Option<&str>>) -
         }
         cancel(app, &mut tx, repo, &sha).await?;
         let rev = Revision { repo, pull: 0, sha: &sha, base: &base, key: &sha };
-        queue(app, &mut tx, &rev, config, None, rerun).await?;
+        queue(app, &mut tx, &rev, config, Waiter::Main, rerun).await?;
         if old != sha {
             sqlx::query("UPDATE repos SET ci_head = $1 WHERE id = $2")
                 .bind(&sha)
@@ -774,6 +846,7 @@ pub async fn refresh_main(app: &App, repo: &Repo, rerun: Option<Option<&str>>) -
 
 pub async fn main_checks(State(app): State<App>, _: Member, Path(repo): Path<String>) -> Reply<Json<MainChecks>> {
     let repo = app.repo(&repo).await?;
+    let _merging = gate::lock(&app, &repo).await?;
     let sha = refresh_main(&app, &repo, None).await?;
     let mut db = app.db.acquire().await?;
     let rows = sqlx::query_as(
@@ -792,6 +865,7 @@ pub async fn rerun(State(app): State<App>, _: Member, Path(repo): Path<String>, 
     match (req.pull, req.main) {
         (Some(number), false) => pulls::rerun(&app, &repo, number, req.check.as_deref()).await?,
         (None, true) => {
+            let _merging = gate::lock(&app, &repo).await?;
             refresh_main(&app, &repo, Some(req.check.as_deref())).await?;
         }
         _ => return refuse(StatusCode::BAD_REQUEST, "select a pull request or main"),

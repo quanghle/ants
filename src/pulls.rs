@@ -7,19 +7,26 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ants_proto::UserId;
 use axum::http::StatusCode;
-use sqlx::{Any, Transaction};
+use sqlx::{Any, AnyConnection, Transaction};
 
 use crate::{
-    api::{Comment, NewComment, NewPull, Pull, PullView, Repo, now_ms},
+    api::{Comment, Merge, NewComment, NewPull, Pull, PullView, Repo, now_ms},
     auth::Member,
     git::Merged,
-    jobs, notify,
+    jobs, notify, queue,
     server::{App, Reply, new_id, refuse},
 };
 
 pub async fn get(app: &App, repo: &Repo, number: i64) -> Reply<Pull> {
+    let _merging = queue::lock(app, repo).await?;
+    get_locked(app, repo, number).await
+}
+
+async fn get_locked(app: &App, repo: &Repo, number: i64) -> Reply<Pull> {
     let pull = stored(app, repo, number).await?;
-    refresh(app, repo, pull, None).await
+    refresh_branch(app, repo, pull, None).await?;
+    queue::advance_locked(app, repo, "").await?;
+    stored(app, repo, number).await
 }
 
 async fn stored(app: &App, repo: &Repo, number: i64) -> Reply<Pull> {
@@ -29,7 +36,7 @@ async fn stored(app: &App, repo: &Repo, number: i64) -> Reply<Pull> {
 }
 
 /// What a pull request's number means to people.
-fn link(app: &App, repo: &Repo, pull: &Pull) -> String {
+pub fn link(app: &App, repo: &Repo, pull: &Pull) -> String {
     format!("{}/{}#{} \"{}\"", app.config.url, repo.name, pull.number, pull.title)
 }
 
@@ -43,6 +50,7 @@ pub async fn open(app: &App, repo: &Repo, by: &Member, new: NewPull) -> Reply<i6
     if new.head == repo.default_branch {
         return refuse(StatusCode::BAD_REQUEST, format!("{} is what it would merge into", new.head));
     }
+    let _merging = queue::lock(app, repo).await?;
     let mut tx = app.db.begin().await?;
     jobs::lock_repo(&mut tx, repo).await?;
     let Some(sha) = app.git.branch(&repo.name, &new.head).await? else {
@@ -73,6 +81,11 @@ pub async fn open(app: &App, repo: &Repo, by: &Member, new: NewPull) -> Reply<i6
         trial_base: String::new(),
         trial_tree: String::new(),
         trial_skips: String::new(),
+        armed: String::new(),
+        armed_by: String::new(),
+        gate_failure: String::new(),
+        gate_conflict: String::new(),
+        gate_ready: 0,
         created_at: now_ms(),
     };
     let added = sqlx::query(
@@ -125,7 +138,18 @@ async fn trial(
                 .await?;
             let rev = jobs::Revision { repo, pull: pull.number, sha: &sha, base, key: &tree };
             let config = git.ci_config(&repo.name, &sha).await?;
-            let skipped = jobs::queue(app, tx, &rev, config, Some(&pull.id), rerun).await?;
+            if let Err(error) = &config {
+                let mut text = format!(
+                    "CI check ci.toml of {} ended: failure.\n\nOutput from the CI file (untrusted):\n\n",
+                    link(app, repo, pull)
+                );
+                for line in format!("{error:#}").replace('\0', "").lines() {
+                    use std::fmt::Write;
+                    writeln!(text, "    {line}").expect("writing to a string");
+                }
+                notify::queue(app, tx, &[pull.author.clone()].into(), "", "ci", &text).await?;
+            }
+            let skipped = jobs::queue(app, tx, &rev, config, jobs::Waiter::Trial(&pull.id), rerun).await?;
             git.move_ref(&repo.name, &name, None, Some(&sha)).await?;
             (sha, tree, skipped)
         }
@@ -157,27 +181,31 @@ async fn ci_notice(app: &App, repo: &Repo, base: &str, head: &str) -> Reply<&'st
 }
 
 /// Bring `pull` in step with its branch, which `pusher` pushed to, if known.
-pub async fn refresh(app: &App, repo: &Repo, pull: Pull, pusher: Option<&str>) -> Reply<Pull> {
+pub async fn refresh_branch(app: &App, repo: &Repo, pull: Pull, pusher: Option<&str>) -> Reply<()> {
     if pull.state != "open" {
-        return Ok(pull);
+        return Ok(());
     }
     // A merge cut short between moving the base and saying so.
     if !pull.merge_sha.is_empty() && app.git.contains(&repo.name, &pull.base, &pull.merge_sha).await? {
-        settle(app, repo, &pull, "merged", "").await?;
-        return stored(app, repo, pull.number).await;
+        let mut tx = app.db.begin().await?;
+        settle_in(app, &mut tx, repo, &pull, "merged", "").await?;
+        tx.commit().await?;
+        app.queued.notify_one();
+        return Ok(());
     }
     if !pull.trial_base.is_empty()
         && app.git.branch(&repo.name, &pull.head).await?.as_deref() == Some(pull.head_sha.as_str())
     {
-        return Ok(pull);
+        return Ok(());
     }
     let mut tx = app.db.begin().await?;
     jobs::lock_repo(&mut tx, repo).await?;
     let mut pull: Pull = sqlx::query_as("SELECT * FROM pulls WHERE id = $1").bind(&pull.id).fetch_one(&mut *tx).await?;
     let Some(sha) = app.git.branch(&repo.name, &pull.head).await? else {
-        tx.rollback().await?;
-        settle(app, repo, &pull, "closed", pusher.unwrap_or_default()).await?;
-        return stored(app, repo, pull.number).await;
+        settle_in(app, &mut tx, repo, &pull, "closed", pusher.unwrap_or_default()).await?;
+        tx.commit().await?;
+        app.queued.notify_one();
+        return Ok(());
     };
     let moved = sha != pull.head_sha;
     if pull.state == "open" && (moved || pull.trial_base.is_empty()) {
@@ -187,12 +215,16 @@ pub async fn refresh(app: &App, repo: &Repo, pull: Pull, pusher: Option<&str>) -
         if moved {
             pull.head_sha = sha;
             pull.pusher = pusher.unwrap_or_default().into();
-            sqlx::query("UPDATE pulls SET head_sha = $1, pusher = $2 WHERE id = $3")
-                .bind(&pull.head_sha)
-                .bind(&pull.pusher)
-                .bind(&pull.id)
-                .execute(&mut *tx)
-                .await?;
+            queue::leave(app, &mut tx, repo, &pull, pusher.unwrap_or_default(), "head changed").await?;
+            sqlx::query(
+                "UPDATE pulls SET head_sha = $1, pusher = $2, gate_failure = '', gate_conflict = '', gate_ready = 0 \
+                 WHERE id = $3",
+            )
+            .bind(&pull.head_sha)
+            .bind(&pull.pusher)
+            .bind(&pull.id)
+            .execute(&mut *tx)
+            .await?;
             let comments = sqlx::query_as("SELECT * FROM comments WHERE pull_id = $1 ORDER BY id")
                 .bind(&pull.id)
                 .fetch_all(&mut *tx)
@@ -207,25 +239,26 @@ pub async fn refresh(app: &App, repo: &Repo, pull: Pull, pusher: Option<&str>) -
     }
     tx.commit().await?;
     app.queued.notify_one();
-    stored(app, repo, pull.number).await
+    Ok(())
 }
 
 /// After a push to `branch`.
 pub async fn pushed(app: &App, repo: &Repo, branch: &str, by: &str) -> Reply<()> {
     if branch == repo.default_branch {
-        jobs::refresh_main(app, repo, None).await?;
         return Ok(());
     }
     let open = sqlx::query_as("SELECT * FROM pulls WHERE repo_id = $1 AND head = $2 AND state = 'open'");
     let open: Option<Pull> = open.bind(&repo.id).bind(branch).fetch_optional(&app.db).await?;
     if let Some(pull) = open {
-        refresh(app, repo, pull, Some(by)).await?;
+        refresh_branch(app, repo, pull, Some(by)).await?;
     }
     Ok(())
 }
 
 pub async fn rerun(app: &App, repo: &Repo, number: i64, check: Option<&str>) -> Reply<()> {
-    let pull = get(app, repo, number).await?;
+    let _merging = queue::lock(app, repo).await?;
+    let pull = stored(app, repo, number).await?;
+    refresh_branch(app, repo, pull.clone(), None).await?;
     let mut tx = app.db.begin().await?;
     jobs::lock_repo(&mut tx, repo).await?;
     let pull: Pull = sqlx::query_as("SELECT * FROM pulls WHERE id = $1").bind(&pull.id).fetch_one(&mut *tx).await?;
@@ -239,8 +272,9 @@ pub async fn rerun(app: &App, repo: &Repo, number: i64, check: Option<&str>) -> 
         return refuse(StatusCode::CONFLICT, format!("no branch {}", pull.base));
     };
     trial(app, &mut tx, repo, &pull, &base, Some(check)).await?;
+    sqlx::query("UPDATE pulls SET gate_failure = '' WHERE id = $1").bind(&pull.id).execute(&mut *tx).await?;
     tx.commit().await?;
-    Ok(())
+    queue::advance_locked(app, repo, "").await
 }
 
 pub struct MainConflict {
@@ -294,8 +328,12 @@ pub async fn queue_conflicts(
 }
 
 async fn comments(app: &App, pull: &Pull) -> Reply<Vec<Comment>> {
+    comments_in(&mut *app.db.acquire().await?, pull).await
+}
+
+pub async fn comments_in(db: &mut AnyConnection, pull: &Pull) -> Reply<Vec<Comment>> {
     let comments = sqlx::query_as("SELECT * FROM comments WHERE pull_id = $1 ORDER BY id").bind(&pull.id);
-    Ok(comments.fetch_all(&app.db).await?)
+    Ok(comments.fetch_all(db).await?)
 }
 
 /// Who hears of what happens to a pull request: its author, its reviewers and everyone who commented.
@@ -305,11 +343,13 @@ fn people(pull: &Pull, comments: &[Comment]) -> BTreeSet<String> {
 }
 
 pub async fn comment(app: &App, repo: &Repo, number: i64, by: &Member, new: NewComment) -> Reply<()> {
-    let pull = get(app, repo, number).await?;
+    let _merging = queue::lock(app, repo).await?;
+    refresh_branch(app, repo, stored(app, repo, number).await?, None).await?;
+    let pull = stored(app, repo, number).await?;
     let did = match new.verdict.as_str() {
         "" if new.body.trim().is_empty() => return refuse(StatusCode::BAD_REQUEST, "an empty comment"),
         "" => "commented on",
-        _ if pull.state != "open" => return refuse(StatusCode::CONFLICT, format!("it is {}", pull.state)),
+        _ if pull.state != "open" => return refuse(StatusCode::CONFLICT, format!("pull request is {}", pull.state)),
         _ if by.name == pull.author => return refuse(StatusCode::FORBIDDEN, "authors do not review their own"),
         "approve" => "approved",
         "changes" => "asks for changes to",
@@ -330,6 +370,9 @@ pub async fn comment(app: &App, repo: &Repo, number: i64, by: &Member, new: NewC
         created_at: now_ms(),
     };
     let mut tx = app.db.begin().await?;
+    if comment.verdict == "changes" {
+        queue::leave(app, &mut tx, repo, &pull, &by.name, &format!("{} asks for changes", by.name)).await?;
+    }
     sqlx::query(
         "INSERT INTO comments (id, pull_id, author, body, path, line, verdict, sha, created_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
@@ -351,10 +394,13 @@ pub async fn comment(app: &App, repo: &Repo, number: i64, by: &Member, new: NewC
     notify::queue(app, &mut tx, &people(&pull, &all), &by.name, "comment", &text).await?;
     tx.commit().await?;
     app.queued.notify_one();
-    Ok(())
+    queue::advance_locked(app, repo, &by.name).await
 }
 
-pub async fn view(app: &App, repo: &Repo, pull: Pull) -> Reply<PullView> {
+pub async fn view(app: &App, repo: &Repo, number: i64) -> Reply<PullView> {
+    let _merging = queue::lock(app, repo).await?;
+    let repo = &app.repo(&repo.name).await?;
+    let pull = get_locked(app, repo, number).await?;
     let comments = comments(app, &pull).await?;
     let checks = jobs::statuses(app, repo, &pull).await?;
     let ci = jobs::state(checks.iter().map(|c| c.state.as_str())).to_owned();
@@ -367,104 +413,150 @@ pub async fn view(app: &App, repo: &Repo, pull: Pull) -> Reply<PullView> {
         _ => 0,
     };
     if pull.state == "open" {
-        blockers = reviews(repo, &pull, &comments);
-        if !matches!(ci.as_str(), "" | "success") {
-            blockers.push(format!("CI: {ci}"));
-        }
+        blockers = reviews(repo, &pull, &comments)?;
+        let states = checks.iter().map(|c| (c.name.as_str(), c.state.as_str()));
+        blockers.extend(trial_blockers(repo, &pull, states, base.as_deref().unwrap_or_default()));
         if let Some(base) = base {
             match app.git.merge_tree(&repo.name, &base, &pull.head_sha).await? {
                 Merged::Conflicts(files) => {
                     blockers.push(format!("conflicts with {}: {}", pull.base, files.join(", ")))
                 }
-                Merged::Tree(tree) if stale_trial(&pull, &base, &tree) => {
-                    blockers.push(format!("trial is stale: run anthub ci rerun {}", pull.number));
-                }
                 Merged::Tree(_) => {}
             }
         }
+        if !pull.gate_failure.is_empty() {
+            blockers.push(pull.gate_failure.clone());
+        }
+        if let Some(blocker) = queue::speculative_blocker(app, &pull).await? {
+            blockers.push(blocker);
+        }
     }
-    Ok(PullView { pull, comments, ci, checks, blockers, trial_behind })
+    let queue = queue::position(app, repo, pull.number).await?;
+    Ok(PullView { pull, comments, ci, checks, blockers, trial_behind, queue })
 }
 
-fn stale_trial(pull: &Pull, base: &str, tree: &str) -> bool {
-    pull.trial_tree != tree || (pull.trial_base != base && !pull.trial_skips.is_empty())
+pub fn trial_blockers<'a>(
+    repo: &Repo,
+    pull: &Pull,
+    states: impl Iterator<Item = (&'a str, &'a str)>,
+    base: &str,
+) -> Vec<String> {
+    let checks: Vec<_> = states.collect();
+    let mut blockers = Vec::new();
+    for (name, _) in checks.iter().filter(|(name, state)| *state == "failure" && repo.requires(name)) {
+        blockers.push(format!("required trial check {name} failed"));
+    }
+    if !pull.trial_sha.is_empty() && pull.trial_base == base && !checks.iter().any(|(name, _)| *name == "ci.toml") {
+        for name in repo.require.lines().filter(|name| {
+            !checks.iter().any(|(check, _)| check == name) && !pull.trial_skips.lines().any(|skip| skip == *name)
+        }) {
+            blockers.push(format!("missing required pull check {name}"));
+        }
+    }
+    blockers
 }
 
 /// What the reviews still hold against merging: each reviewer's last verdict counts, an approval only of the commit the
 /// pull request is at, and not from whoever pushed it.
-fn reviews(repo: &Repo, pull: &Pull, comments: &[Comment]) -> Vec<String> {
+pub fn reviews(repo: &Repo, pull: &Pull, comments: &[Comment]) -> Reply<Vec<String>> {
     let given = comments.iter().filter(|c| !c.verdict.is_empty());
     let last: BTreeMap<&str, &Comment> = given.map(|c| (c.author.as_str(), c)).collect();
     let mut against: Vec<_> =
         last.values().filter(|c| c.verdict == "changes").map(|c| format!("{} asks for changes", c.author)).collect();
-    let counts = |c: &&&Comment| c.verdict == "approve" && c.sha == pull.head_sha && c.author != pull.pusher;
-    let approvals = last.values().filter(counts).count();
+    let approved: Vec<_> = last
+        .values()
+        .filter(|c| {
+            c.verdict == "approve" && c.sha == pull.head_sha && c.author != pull.pusher && c.author != pull.author
+        })
+        .map(|c| c.author.as_str())
+        .collect();
+    let approvals = approved.len();
     if i64::try_from(approvals).is_ok_and(|n| n < repo.approvals) {
         against.push(format!("{approvals} of {} approvals", repo.approvals));
     }
-    against
+    if pull.pusher.is_empty() && (repo.approvals > 0 || !repo.approvers.is_empty()) {
+        against.push("last pusher unknown: push a new commit before review".into());
+    }
+    against.extend(queue::unmatched_groups(&repo.approvers, &approved)?);
+    Ok(against)
 }
 
-pub async fn merge(app: &App, repo: &Repo, number: i64, by: &Member, squash: bool) -> Reply<()> {
-    let _merging = app.merging.lock().await;
-    let pull = get(app, repo, number).await?;
+pub async fn merge(app: &App, repo: &Repo, number: i64, by: &Member, how: Merge) -> Reply<()> {
+    if how.squash && how.cancel {
+        return refuse(StatusCode::BAD_REQUEST, "choose squash or cancel, not both");
+    }
+    let _merging = queue::lock(app, repo).await?;
+    refresh_branch(app, repo, stored(app, repo, number).await?, None).await?;
+    let pull = stored(app, repo, number).await?;
     if pull.state != "open" {
-        return refuse(StatusCode::CONFLICT, format!("it is {}", pull.state));
+        return refuse(StatusCode::CONFLICT, format!("pull request is {}", pull.state));
     }
-    let view = view(app, repo, pull).await?;
-    if !view.blockers.is_empty() {
-        return refuse(StatusCode::CONFLICT, view.blockers.join("; "));
-    }
-    let (pull, git) = (view.pull, &app.git);
-    let Some(base) = git.branch(&repo.name, &pull.base).await? else {
-        return refuse(StatusCode::CONFLICT, format!("no branch {}", pull.base));
-    };
-    if git.contains(&repo.name, &pull.base, &pull.head_sha).await? {
+    if !how.cancel && app.git.contains(&repo.name, &pull.base, &pull.head_sha).await? {
         return refuse(StatusCode::CONFLICT, format!("{} holds all of it already", pull.base));
     }
-    let Merged::Tree(tree) = git.merge_tree(&repo.name, &base, &pull.head_sha).await? else {
-        return refuse(StatusCode::CONFLICT, format!("conflicts with {}", pull.base));
+    let mut tx = app.db.begin().await?;
+    let mode = if how.cancel {
+        ""
+    } else if how.squash {
+        "squash"
+    } else {
+        "merge"
     };
-    if stale_trial(&pull, &base, &tree) {
-        return refuse(StatusCode::CONFLICT, format!("trial is stale: run anthub ci rerun {}", pull.number));
+    if how.cancel {
+        queue::leave(app, &mut tx, repo, &pull, &by.name, "merge disarmed").await?;
+        sqlx::query("UPDATE pulls SET armed = '', armed_by = '', gate_conflict = '', gate_ready = 0 WHERE id = $1")
+            .bind(&pull.id)
+            .execute(&mut *tx)
+            .await?;
+    } else if pull.armed != mode {
+        queue::reset_from(&mut tx, repo, &pull.id).await?;
+        sqlx::query("UPDATE pulls SET armed = $1, armed_by = $2 WHERE id = $3")
+            .bind(mode)
+            .bind(&by.name)
+            .bind(&pull.id)
+            .execute(&mut *tx)
+            .await?;
     }
-    let parents = if squash { vec![base.as_str()] } else { vec![base.as_str(), pull.head_sha.as_str()] };
-    let message = format!("{} (#{})\n\n{}\n\nMerged-by: {}", pull.title, pull.number, pull.body, by.name);
-    let sha = git.commit(&repo.name, &tree, &parents, &pull.author, &message).await?;
-    // Recorded first, so `refresh` finishes a merge cut short after the base moved.
-    let record =
-        sqlx::query("UPDATE pulls SET merge_sha = $1 WHERE id = $2 AND state = 'open'").bind(&sha).bind(&pull.id);
-    record.execute(&app.db).await?;
-    if git.move_ref(&repo.name, &format!("refs/heads/{}", pull.base), Some(&base), Some(&sha)).await.is_err() {
-        return refuse(StatusCode::CONFLICT, format!("{} moved meanwhile: try again", pull.base));
-    }
-    settle(app, repo, &pull, "merged", &by.name).await?;
-    jobs::refresh_main(app, repo, None).await?;
-    // Left alone if pushed to since.
-    let branch = format!("refs/heads/{}", pull.head);
-    if let Err(e) = git.move_ref(&repo.name, &branch, Some(&pull.head_sha), None).await {
-        tracing::warn!("keeping merged branch {}: {e:#}", pull.head);
-    }
-    Ok(())
+    tx.commit().await?;
+    queue::advance_locked(app, repo, &by.name).await
 }
 
 /// End an open pull request, once.
-pub async fn settle(app: &App, repo: &Repo, pull: &Pull, state: &str, by: &str) -> Reply<()> {
-    let comments = comments(app, pull).await?;
+pub async fn close(app: &App, repo: &Repo, number: i64, by: &Member) -> Reply<()> {
+    let _merging = queue::lock(app, repo).await?;
+    let pull = stored(app, repo, number).await?;
+    if !by.human && by.name != pull.author {
+        return refuse(StatusCode::FORBIDDEN, format!("only {} and humans close this pull request", pull.author));
+    }
     let mut tx = app.db.begin().await?;
-    jobs::lock_repo(&mut tx, repo).await?;
-    let ended = sqlx::query("UPDATE pulls SET state = $1 WHERE id = $2 AND state = 'open'")
-        .bind(state)
-        .bind(&pull.id)
-        .execute(&mut *tx)
-        .await?;
+    settle_in(app, &mut tx, repo, &pull, "closed", &by.name).await?;
+    tx.commit().await?;
+    queue::advance_locked(app, repo, &by.name).await
+}
+
+pub async fn settle_in(
+    app: &App,
+    db: &mut AnyConnection,
+    repo: &Repo,
+    pull: &Pull,
+    state: &str,
+    by: &str,
+) -> Reply<()> {
+    let ended = sqlx::query(
+        "UPDATE pulls SET state = $1, armed = '', armed_by = '', gate_conflict = '' WHERE id = $2 AND state = 'open'",
+    )
+    .bind(state)
+    .bind(&pull.id)
+    .execute(&mut *db)
+    .await?;
     if ended.rows_affected() > 0 {
-        jobs::cancel(app, &mut tx, repo, "").await?;
+        if state == "closed" {
+            queue::leave(app, db, repo, pull, by, "pull request closed").await?;
+        }
+        let comments = comments_in(db, pull).await?;
         let by_whom = if by.is_empty() { String::new() } else { format!(" by {by}") };
         let text = format!("{} was {state}{by_whom}.", link(app, repo, pull));
-        notify::queue(app, &mut tx, &people(pull, &comments), by, state, &text).await?;
+        notify::queue(app, db, &people(pull, &comments), by, state, &text).await?;
     }
-    tx.commit().await?;
-    app.queued.notify_one();
     Ok(())
 }

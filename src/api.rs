@@ -17,6 +17,29 @@ pub struct Repo {
     pub default_branch: String,
     /// How many approvals a pull request needs.
     pub approvals: i64,
+    #[serde(with = "lines")]
+    pub approvers: String,
+    #[serde(with = "lines")]
+    pub require: String,
+    pub queue_depth: i64,
+}
+
+impl Repo {
+    pub fn requires(&self, name: &str) -> bool {
+        name == "ci.toml" || self.require.is_empty() || self.require.lines().any(|required| required == name)
+    }
+}
+
+mod lines {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(text.lines())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+        Ok(Vec::<String>::deserialize(deserializer)?.join("\n"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -43,6 +66,14 @@ pub struct Pull {
     pub trial_tree: String,
     #[serde(skip)]
     pub trial_skips: String,
+    pub armed: String,
+    pub armed_by: String,
+    #[serde(skip)]
+    pub gate_failure: String,
+    #[serde(skip)]
+    pub gate_conflict: String,
+    #[serde(skip)]
+    pub gate_ready: i64,
     pub created_at: i64,
 }
 
@@ -69,6 +100,7 @@ pub struct PullView {
     pub ci: String,
     pub checks: Vec<CheckStatus>,
     pub trial_behind: i64,
+    pub queue: Option<QueueEntry>,
     /// Why it cannot be merged yet.
     pub blockers: Vec<String>,
 }
@@ -81,7 +113,10 @@ pub struct NewRepo {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RepoChange {
-    pub approvals: i64,
+    pub approvals: Option<i64>,
+    pub approvers: Option<Vec<String>>,
+    pub require: Option<Vec<String>>,
+    pub queue_depth: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -105,9 +140,20 @@ pub struct NewComment {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Merge {
-    #[serde(default)]
     pub squash: bool,
+    pub cancel: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct QueueEntry {
+    pub position: usize,
+    pub number: i64,
+    pub state: String,
+    pub sha: String,
+    pub base: String,
+    pub checks: Vec<CheckStatus>,
 }
 
 /// A CI job, as a runner claims it.

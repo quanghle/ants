@@ -84,6 +84,11 @@ impl Git {
         Ok(refs.lines().map(str::to_owned).collect())
     }
 
+    pub async fn gate_refs(&self, repo: &str) -> Result<BTreeSet<String>> {
+        let refs = self.run(repo, &["for-each-ref", "--format=%(refname:lstrip=3)", "refs/anthub/gate/"]).await?;
+        Ok(refs.lines().map(str::to_owned).collect())
+    }
+
     pub async fn unpin_checks(&self, repo: &str, shas: impl Iterator<Item = &String>) -> Result<()> {
         let commands: String = shas.map(|sha| format!("delete refs/anthub/ci/{sha} {sha}\n")).collect();
         if commands.is_empty() {

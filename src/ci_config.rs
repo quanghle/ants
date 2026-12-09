@@ -69,10 +69,7 @@ impl CiConfig {
         ensure!(text.len() <= MAX_SIZE, "{PATH} exceeds {MAX_SIZE} bytes");
         let config: Self = toml::from_str(std::str::from_utf8(text)?)?;
         for (name, check) in &config.check {
-            ensure!(
-                !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-                "invalid check name {name:?}"
-            );
+            ensure!(check_name(name), "invalid check name {name:?}");
             ensure!(!check.run.trim().is_empty() && !check.run.contains('\0'), "{name}: run must be a shell command");
             ensure!(valid_label(&check.runner), "{name}: invalid runner label");
             ensure!((1..=16).contains(&check.shards), "{name}: shards must be 1 to 16");
@@ -86,6 +83,10 @@ impl CiConfig {
         }
         Ok(config)
     }
+}
+
+pub fn check_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 pub fn valid_label(label: &str) -> bool {

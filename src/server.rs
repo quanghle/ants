@@ -1,6 +1,6 @@
 //! The HTTP server: its state, sign-in and routes.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -18,10 +18,11 @@ use tokio::sync::{Mutex, Notify};
 use crate::{
     api::{Merge, NewComment, NewPull, NewRepo, Pull, PullView, Repo, RepoChange, now_ms},
     auth::{Member, Session, Sessions, SignIn},
+    ci_config::check_name,
     config::Config,
     db,
     git::Git,
-    git_http, jobs, notify, pulls,
+    git_http, jobs, notify, pulls, queue,
 };
 
 pub struct Server {
@@ -29,7 +30,7 @@ pub struct Server {
     pub db: AnyPool,
     pub git: Git,
     pub sessions: Sessions,
-    /// Held while a pull request is merged.
+    /// Serializes the merge queue with pushes and changes to its inputs.
     pub merging: Mutex<()>,
     /// Told of each delivery queued.
     pub queued: Notify,
@@ -110,6 +111,7 @@ pub async fn serve(config: Config) -> Result<()> {
         .route("/api/repos/{repo}/pulls/{number}/close", post(close))
         .route("/api/repos/{repo}/rerun", post(jobs::rerun))
         .route("/api/repos/{repo}/ci/main", get(jobs::main_checks))
+        .route("/api/repos/{repo}/queue", get(queue::list))
         .route("/api/jobs/claim", post(jobs::claim))
         .route("/api/jobs/{id}", post(jobs::finish))
         .route("/api/jobs/{id}/beat", post(jobs::beat))
@@ -187,9 +189,37 @@ async fn change_repo(
     if !by.admin && !(by.human && by.name == repo.owner) {
         return refuse(StatusCode::FORBIDDEN, format!("only {} and admins change {name}", repo.owner));
     }
-    check_approvals(change.approvals)?;
-    let set = sqlx::query("UPDATE repos SET approvals = $1 WHERE id = $2").bind(change.approvals).bind(&repo.id);
-    set.execute(&app.db).await?;
+    if let Some(approvals) = change.approvals {
+        check_approvals(approvals)?;
+    }
+    if let Some(groups) = &change.approvers {
+        queue::validate_groups(groups)?;
+    }
+    if let Some(names) = &change.require
+        && (names.iter().any(|name| !check_name(name)) || names.iter().collect::<BTreeSet<_>>().len() != names.len())
+    {
+        return refuse(StatusCode::BAD_REQUEST, "required checks need distinct, valid check names");
+    }
+    if change.queue_depth.is_some_and(|depth| !(1..=64).contains(&depth)) {
+        return refuse(StatusCode::BAD_REQUEST, "queue depth must be 1 to 64");
+    }
+    let _merging = queue::lock(&app, &repo).await?;
+    let repo = app.repo(&name).await?;
+    let mut tx = app.db.begin().await?;
+    let require = change.require.map_or_else(|| repo.require.clone(), |names| names.join("\n"));
+    if require != repo.require {
+        queue::reset_rules(&mut tx, &repo).await?;
+    }
+    sqlx::query("UPDATE repos SET approvals = $1, approvers = $2, require = $3, queue_depth = $4 WHERE id = $5")
+        .bind(change.approvals.unwrap_or(repo.approvals))
+        .bind(change.approvers.map_or_else(|| repo.approvers.clone(), |groups| groups.join("\n")))
+        .bind(require)
+        .bind(change.queue_depth.unwrap_or(repo.queue_depth))
+        .bind(&repo.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    queue::advance_locked(&app, &repo, &by.name).await?;
     app.repo(&name).await.map(Json)
 }
 
@@ -215,8 +245,7 @@ async fn open_pull(
 }
 
 async fn show(app: &App, repo: &Repo, number: i64) -> Reply<Json<PullView>> {
-    let pull = pulls::get(app, repo, number).await?;
-    pulls::view(app, repo, pull).await.map(Json)
+    pulls::view(app, repo, number).await.map(Json)
 }
 
 async fn show_pull(
@@ -251,17 +280,13 @@ async fn merge(
     Json(how): Json<Merge>,
 ) -> Reply<Json<PullView>> {
     let repo = app.repo(&repo).await?;
-    pulls::merge(&app, &repo, number, &by, how.squash).await?;
+    pulls::merge(&app, &repo, number, &by, how).await?;
     show(&app, &repo, number).await
 }
 
 async fn close(State(app): State<App>, by: Member, Path((repo, number)): Path<(String, i64)>) -> Reply<Json<PullView>> {
     let repo = app.repo(&repo).await?;
-    let pull = pulls::get(&app, &repo, number).await?;
-    if !by.human && by.name != pull.author {
-        return refuse(StatusCode::FORBIDDEN, format!("only {} and humans close it", pull.author));
-    }
-    pulls::settle(&app, &repo, &pull, "closed", &by.name).await?;
+    pulls::close(&app, &repo, number, &by).await?;
     show(&app, &repo, number).await
 }
 

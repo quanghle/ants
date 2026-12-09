@@ -70,13 +70,31 @@ anthub pr merge 1 --squash
 
 ## Merging
 
-The repo owner's first push makes `main`; from then on it changes only by merging. A pull request merges when
+The repo owner's first push makes `main`; only the merge queue moves it afterward. `anthub pr merge N [--squash]`
+arms a pull request, even before it is ready. `anthub pr show N` reports blockers or the queue position.
+`anthub pr merge N --cancel` disarms it. Once a pull request lands, its branch is deleted if it still points to the
+merged head.
 
-- it has the repo's number of approvals (default 1), each of the commit it is at, from neither its author nor whoever
-  last pushed to it;
-- no reviewer's last verdict asks for changes;
-- the tree being merged has passed its trial checks;
-- it does not conflict with `main`.
+A pull request enters the queue when it has enough approvals of its current head, nobody's latest verdict asks for
+changes, it does not conflict with `main`, and no required trial check has failed. Pending trial checks can be shared
+with the queue. Approvals from the author or last pusher do not count.
+
+```sh
+anthub repo set --approvals 2 --approvers dev-b --approvers 'team-*|owner' --require test --queue-depth 3
+anthub queue
+```
+
+Each approver group needs a distinct matching reviewer; `|` lists alternatives and `*` matches any part of a name.
+`--approvals` is the total minimum (default 1). Each `--require` names a required `pull` check. Missing required
+checks block landing. Repeat either option to replace its list; `--clear-approvers` removes the groups and
+`--require-all` restores the default of requiring all pull checks. Unspecified rules stay unchanged. The queue depth
+is 1 by default (range 1–64).
+
+The queue builds each candidate on top of the entries ahead of it, runs the required checks, and gives the deepest
+candidate first claim on runners. A passing candidate lands the entire prefix through that entry. A failure is
+blamed only once the preceding candidate passes or is already `main`. A pull request removed from the queue stays
+armed; after a CI failure, push a fix or use `anthub ci rerun N` to retry. The queue rebuilds entries affected by
+removals. At depth 1, each entry lands on its own.
 
 ## CI
 
@@ -100,7 +118,7 @@ secrets = ["DEPLOY_TOKEN"]
 On opening, pushing to, or rerunning a pull request, anthub builds a trial by merging its head onto current `main`.
 Checks default to `when = "pull"` and use `.anthub/ci.toml` from the trial. Results are shared by identical Git trees,
 even across pull requests. A new `main` head does not rebuild trials; `pr show` reports the trial base and how far
-behind it is. If the tree to merge differs from the trial, rerun CI before merging. A conflicting head has no trial.
+behind it is. The queue tests the current candidate without rebuilding a stale trial. A conflicting head has no trial.
 
 A pull check can skip when every changed path matches `skip_if_only` (`*` within a segment, `**` across segments).
 Changes under `.anthub/` never skip. A skip passes without creating jobs and is not reused against a different base.
@@ -124,11 +142,13 @@ anthub ci rerun 1 --check test                         # rebuild the trial and r
 anthub ci rerun --main --check deploy                   # rerun at current main
 ```
 
+For a queued pull request, `ci log` prefers the candidate's check over the trial's check of the same name.
+
 The command runs by `sh` at the root of a detached checkout. The environment is cleared except for `PATH`, `HOME`,
 `LANG`, `TMPDIR`, `DOCKER_HOST` and `XDG_RUNTIME_DIR`. CI provides `CI=true` and `ANTHUB_` variables for `REPO`,
 `CHECK`, `SHA`, `BASE`, `EVENT`, `PULL`, `SHARD` (`i/n`) and `SUMMARY` (a writable file for up to 4 KiB of text).
 Logs are streamed at heartbeats and kept to the last MiB per finished job. Unfinished work is cancelled when no open
-pull request needs its tree check. A runner that stops heartbeating for two minutes gives up the job; two retries are
+pull request or queue entry needs its tree check. A runner that stops heartbeating for two minutes gives up the job; two retries are
 allowed before the job fails.
 
 Only members named in the server's `runners` can report results. A runner with `--secrets` takes only `main` jobs.
@@ -143,9 +163,10 @@ at the existing `main` head, if configured.
 
 ## Notifications
 
-A pull request's author, reviewers and commenters hear of reviews, comments, pushes, CI results and its end, each through
-their `[[notify]]` webhook ([Standard Webhooks](https://www.standardwebhooks.com)), tried again for about two days. For
-an ant, add to the `webhooks.toml` of `ants webhook serve`:
+A pull request's author, reviewers and commenters hear about reviews, comments, pushes and merges. The author also
+hears about CI failures, readiness when not armed, new conflicts with `main`, and why an entry left the queue (unless
+the author caused it). Webhook deliveries use [Standard Webhooks](https://www.standardwebhooks.com) and retry for
+about two days. For an ant, add to the `webhooks.toml` of `ants webhook serve`:
 
 ```toml
 [[webhook]]
@@ -162,4 +183,4 @@ ants takes these as outside events: each starts a thread of its own, with read-o
 
 ## Not there
 
-A web page, issues, forks, SSH, git LFS, mirrors and a merge queue.
+A web page, issues, forks, SSH, git LFS and mirrors.

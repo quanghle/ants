@@ -153,6 +153,41 @@ impl Hub {
         command
     }
 
+    fn rules(&self, args: &[&str]) {
+        ok(self.anthub("alice", &["-R", "app", "repo", "set"]).args(args));
+    }
+
+    fn queue(&self) -> Value {
+        serde_json::from_str(&ok(&mut self.anthub("dev-a", &["--json", "-R", "app", "queue"]))).unwrap()
+    }
+
+    fn bare(&self, args: &[&str]) -> String {
+        ok(Command::new("git").arg("--git-dir").arg(self.path("data/repos/app.git")).args(args)).trim().to_owned()
+    }
+
+    fn branch(&self, who: &str, branch: &str, file: &str, text: &str) -> Value {
+        ok(&mut self.git(who, &["switch", "-qc", branch, "origin/main"]));
+        self.commit(who, file, text);
+        ok(&mut self.git(who, &["push", "-q", "origin", branch]));
+        self.pr(who, &["create", "--title", branch])
+    }
+
+    fn claim(&self, token: &str) -> Value {
+        self.report(token, "claim", json!({"labels": []}))
+    }
+
+    fn finish(&self, token: &str, job: &Value, pass: bool) {
+        assert_eq!(
+            self.report(
+                token,
+                job["id"].as_str().unwrap(),
+                json!({"claim": job["claim"], "success": pass, "log": if pass { "" } else { "check failed\n" },
+                       "summary": if pass { "" } else { "candidate broken" }}),
+            ),
+            json!({"cancel": false})
+        );
+    }
+
     fn report(&self, token: &str, path: &str, body: Value) -> Value {
         ureq::post(format!("{}/api/jobs/{path}", self.url))
             .header("authorization", format!("Bearer {token}"))
@@ -188,6 +223,15 @@ impl Hub {
     /// The next notification of dev-a.
     fn next_heard(&self) -> Value {
         self.heard.recv_timeout(Duration::from_secs(10)).expect("a notification").1
+    }
+
+    fn heard_kind(&self, kind: &str) -> Value {
+        loop {
+            let event = self.next_heard();
+            if event["kind"] == kind {
+                return event;
+            }
+        }
     }
 
     fn token(&self, who: &str) -> String {
@@ -342,7 +386,7 @@ secrets = ["DEPLOY"]
         let create = ["create", "--title", "Fix it", "--head", "fix", "-r", "dev-b"];
         let pull = hub.pr("dev-a", &create);
         assert_eq!((&pull["number"], &pull["ci"]), (&json!(1), &json!("queued")));
-        assert_eq!(pull["blockers"], json!(["0 of 1 approvals", "CI: queued"]));
+        assert_eq!(pull["blockers"], json!(["0 of 1 approvals"]));
         let app = |who: &str, args: &[&str]| {
             let mut command = hub.anthub(who, &["-R", "app", "pr"]);
             command.args(args);
@@ -358,11 +402,10 @@ secrets = ["DEPLOY"]
         ok(&mut hub.git("dev-a", &["push", "-q", "origin", "fix"]));
         refused(&mut app("dev-b", &["approve", "1", "--commit", &first]), &format!("it is at {second}"));
         let blocked = hub.pr("dev-b", &["reject", "1", "--commit", &second, "name it better"]);
-        assert_eq!(blocked["blockers"], json!(["dev-b asks for changes", "0 of 1 approvals", "CI: queued"]));
+        assert_eq!(blocked["blockers"], json!(["dev-b asks for changes", "0 of 1 approvals"]));
         assert!(hub.next_heard()["text"].as_str().unwrap().contains("name it better"));
         hub.pr("dev-b", &["approve", "1", "--commit", &second]);
         hub.next_heard();
-        refused(&mut app("dev-b", &["merge", "1"]), "CI: queued");
 
         let runner = |who: &str| hub.anthub(who, &["runner", "--once", "--label", "light", "--label", "arm"]);
         refused(&mut runner("dev-a"), "not among the server's runners");
@@ -373,9 +416,8 @@ secrets = ["DEPLOY"]
         assert_eq!(showing["ci"], "running");
         assert_eq!(showing["checks"][0]["jobs"][0]["state"], "success");
         assert_eq!(showing["checks"][0]["jobs"][1]["state"], "queued");
-        refused(&mut app("dev-b", &["merge", "1"]), "CI: running");
         ok(&mut runner("ci"));
-        assert!(hub.next_heard()["text"].as_str().unwrap().ends_with("ended: success."));
+        assert_eq!(hub.next_heard()["kind"], "ready");
         let log =
             |shard: &str| hub.anthub("dev-a", &["-R", "app", "ci", "log", "1", "--check", "verify", "--shard", shard]);
         assert_eq!(ok(&mut log("1")), "1/2: two\n");
@@ -410,7 +452,10 @@ fn invalid_ci_fails_closed_and_no_config_means_no_checks() {
     assert_eq!(pull["checks"][0]["name"], "ci.toml");
     assert_eq!(pull["checks"][0]["jobs"], json!([]));
     assert!(ok(&mut hub.anthub("dev-a", &["-R", "app", "ci", "log", "1"])).contains("shards must be 1 to 16"));
-    refused(&mut hub.anthub("dev-b", &["-R", "app", "pr", "merge", "1"]), "CI: failure");
+    let armed = hub.pr("dev-b", &["merge", "1"]);
+    assert_eq!(armed["blockers"], json!(["required trial check ci.toml failed"]));
+    assert_eq!(armed["armed"], "merge");
+    assert_eq!(armed["queue"], Value::Null);
     refused(&mut hub.command(BIN, "dev-a", &hub.path("dev-a"), &["ci", "run", "valid"]), "shards must be 1 to 16");
 }
 
@@ -493,7 +538,8 @@ fn trials_follow_pushes_not_main_and_share_work_by_tree() {
         assert_eq!(stale["trial_sha"], ready["trial_sha"]);
         assert_eq!(stale["checks"], ready["checks"]);
         assert_eq!(stale["trial_behind"], 2);
-        refused(&mut hub.anthub("dev-a", &["-R", "app", "pr", "merge", "3"]), "trial is stale");
+        let armed = hub.pr("dev-a", &["merge", "3"]);
+        assert_eq!(armed["queue"]["base"], moved, "the queue tests current main without rerunning the trial");
         let fresh: Value = serde_json::from_str(&ok(hub.ci(&["rerun", "3", "--check", "test"]).arg("--json"))).unwrap();
         assert_eq!(fresh["trial_base"], moved);
         assert_eq!(fresh["ci"], "queued");
@@ -548,6 +594,269 @@ fn only_matching_paths_skip_and_a_skip_does_not_cache_a_tree_result() {
     ok(&mut hub.anthub("ci", &["runner", "--once"]));
     assert_eq!(hub.pr("dev-a", &["show", "4"])["ci"], "failure");
     assert_eq!(hub.pr("dev-a", &["show", "2"])["checks"][0]["state"], "skipped");
+}
+
+const TRAIN_CI: &str = "[check.test]\nrun = 'true'\n[check.optional]\nrunner = 'other'\nrun = 'true'\n";
+
+fn train(hub: &Hub, count: usize) -> Value {
+    hub.rules(&["--approvals", "0", "--require", "test", "--queue-depth", &count.to_string()]);
+    for (i, name) in ["a", "b", "c"].into_iter().take(count).enumerate() {
+        let branch = format!("train-{name}");
+        ok(&mut hub.git("dev-a", &["switch", "-qc", &branch, "origin/main"]));
+        hub.commit("dev-a", ".anthub/ci.toml", TRAIN_CI);
+        hub.commit("dev-a", name, name);
+        ok(&mut hub.git("dev-a", &["push", "-q", "origin", &branch]));
+        hub.pr("dev-a", &["create", "--title", &branch]);
+        hub.pr("dev-a", &["merge", &(i + 1).to_string(), "--squash"]);
+    }
+    hub.queue()
+}
+
+#[test]
+fn the_deepest_pass_lands_the_whole_tested_train() {
+    on_each_database(|database| {
+        let hub = Hub::with_repo(database);
+        let main = hub.bare(&["rev-parse", "main"]);
+        let entries = train(&hub, 3);
+        assert_eq!(entries[0]["base"], main);
+        assert_eq!(entries[1]["base"], entries[0]["sha"]);
+        assert_eq!(entries[2]["base"], entries[1]["sha"]);
+        assert_eq!(entries[2]["checks"].as_array().unwrap().len(), 1);
+        assert_eq!(entries[2]["checks"][0]["name"], "test");
+        assert_eq!(hub.pr("dev-a", &["show", "3"])["checks"].as_array().unwrap().len(), 2);
+        let token = hub.token("ci");
+        let optional = hub.report(&token, "claim", json!({"labels": ["other"]}));
+        assert_eq!(optional["check"], "optional");
+        hub.finish(&token, &optional, false);
+        let deepest = hub.claim(&token);
+        assert_eq!(deepest["sha"], entries[2]["sha"]);
+        assert_eq!(hub.bare(&["rev-parse", "main"]), main);
+        hub.finish(&token, &deepest, true);
+        assert_eq!(hub.bare(&["rev-parse", "main"]), entries[2]["sha"]);
+        for (i, entry) in entries.as_array().unwrap().iter().enumerate() {
+            let pull = hub.pr("dev-a", &["show", &(i + 1).to_string()]);
+            assert_eq!(pull["state"], "merged");
+            assert_eq!(pull["merge_sha"], entry["sha"]);
+            assert!(hub.bare(&["show-ref", "--heads"]).lines().all(|line| line.ends_with("refs/heads/main")));
+        }
+        assert_eq!(hub.queue(), json!([]));
+        assert_eq!(hub.claim(&token), Value::Null, "shallower jobs are no longer wanted");
+    });
+}
+
+#[test]
+fn a_failed_train_bisects_until_the_predecessor_passes() {
+    for b_passes in [true, false] {
+        let hub = Hub::with_repo(None);
+        let main = hub.bare(&["rev-parse", "main"]);
+        let entries = train(&hub, 3);
+        let token = hub.token("ci");
+        let c = hub.claim(&token);
+        assert_eq!(c["sha"], entries[2]["sha"]);
+        hub.finish(&token, &c, false);
+        assert_eq!(hub.queue()[2]["checks"][0]["state"], "failure", "C cannot yet be blamed");
+        assert_eq!(ok(&mut hub.ci(&["log", "3", "--check", "test"])), "check failed\n");
+        let b = hub.claim(&token);
+        assert_eq!(b["sha"], entries[1]["sha"], "B is the first probe");
+        assert_eq!(hub.bare(&["rev-parse", "main"]), main);
+        hub.finish(&token, &b, b_passes);
+        let blamed = if b_passes {
+            assert_eq!(hub.bare(&["rev-parse", "main"]), entries[1]["sha"]);
+            assert_eq!(hub.pr("dev-a", &["show", "2"])["state"], "merged");
+            assert_eq!(hub.queue(), json!([]));
+            "3"
+        } else {
+            assert_eq!(hub.bare(&["rev-parse", "main"]), main);
+            let a = hub.claim(&token);
+            assert_eq!(a["pull"], 1, "A is the second probe");
+            let tree = |sha: &Value| hub.bare(&["rev-parse", &format!("{}^{{tree}}", sha.as_str().unwrap())]);
+            assert_eq!(tree(&a["sha"]), tree(&entries[0]["sha"]), "A reuses the equivalent trial");
+            hub.finish(&token, &a, true);
+            assert_eq!(hub.bare(&["rev-parse", "main"]), entries[0]["sha"]);
+            let rebuilt = hub.queue();
+            assert_eq!(rebuilt.as_array().unwrap().len(), 1);
+            assert_eq!(rebuilt[0]["number"], 3);
+            assert_eq!(rebuilt[0]["base"], entries[0]["sha"]);
+            assert_ne!(rebuilt[0]["sha"], entries[2]["sha"]);
+            let new_c = hub.claim(&token);
+            assert_eq!(new_c["sha"], rebuilt[0]["sha"]);
+            hub.finish(&token, &new_c, true);
+            assert_eq!(hub.bare(&["rev-parse", "main"]), rebuilt[0]["sha"]);
+            "2"
+        };
+        let pull = hub.pr("dev-a", &["show", blamed]);
+        assert_eq!(pull["state"], "open");
+        assert_eq!(pull["armed"], "squash");
+        assert_eq!(pull["blockers"], json!(["required queue check test failed"]));
+        let failed = hub.heard_kind("queue-left");
+        let text = failed["text"].as_str().unwrap();
+        assert!(text.contains(&format!("app#{blamed} ")));
+        assert!(text.contains("anthub ci run test --shard 1/1") && text.contains("candidate broken"));
+        if b_passes {
+            ok(&mut hub.ci(&["rerun", blamed, "--check", "test"]));
+            assert_eq!(hub.queue()[0]["number"], 3);
+            let retry = hub.claim(&token);
+            assert_eq!(retry["id"], c["id"], "rerun forgets the failed result of the same tree");
+            hub.finish(&token, &retry, true);
+            assert_eq!(hub.pr("dev-a", &["show", blamed])["state"], "merged");
+        }
+    }
+}
+
+#[test]
+fn groups_need_distinct_approvers_and_a_required_check_cannot_be_removed() {
+    let hub = Hub::with_repo(None);
+    hub.rules(&["--approvals", "2", "--approvers", "dev-*", "--approvers", "dev-b|ci", "--require", "test"]);
+    let pull = hub.branch("dev-a", "fix", ".anthub/ci.toml", TRAIN_CI);
+    let head = pull["head_sha"].as_str().unwrap();
+    hub.pr("dev-a", &["merge", "1"]);
+    let one = hub.pr("dev-b", &["approve", "1", "--commit", head]);
+    assert_eq!(one["blockers"], json!(["1 of 2 approvals", "needs approval from dev-b|ci"]));
+    // The actual last pusher does not count, even when a group matches.
+    ok(&mut hub.git("dev-b", &["fetch", "-q", "origin", "fix"]));
+    ok(&mut hub.git("dev-b", &["switch", "-qc", "fix", "origin/fix"]));
+    let head = hub.commit("dev-b", "extra", "extra");
+    ok(&mut hub.git("dev-b", &["push", "-q", "origin", "fix"]));
+    let excluded = hub.pr("dev-b", &["approve", "1", "--commit", &head]);
+    assert_eq!(excluded["blockers"][0], "0 of 2 approvals");
+    hub.rules(&["--approvers", "*", "--approvers", "alice"]);
+    ok(&mut hub.anthub("ci", &["clone", "app", "ci"]));
+    hub.pr("alice", &["approve", "1", "--commit", &head]);
+    let matched = hub.pr("ci", &["approve", "1", "--commit", &head]);
+    assert_eq!(matched["blockers"], json!([]), "alice must be reassigned from * to alice");
+    assert_eq!(matched["queue"]["position"], 1);
+
+    let main = hub.bare(&["rev-parse", "main"]);
+    let token = hub.token("ci");
+    let job = hub.claim(&token);
+    hub.commit("dev-b", ".anthub/ci.toml", "[check.test]\nwhen = 'main'\nrun = 'true'\n");
+    ok(&mut hub.git("dev-b", &["push", "-q", "origin", "fix"]));
+    let changed = hub.pr("dev-a", &["show", "1"]);
+    assert_eq!(changed["armed"], "merge");
+    assert_eq!(changed["queue"], Value::Null);
+    assert!(changed["blockers"].as_array().unwrap().contains(&json!("missing required pull check test")));
+    assert_eq!(hub.bare(&["rev-parse", "main"]), main);
+    let id = job["id"].as_str().unwrap();
+    assert_eq!(
+        hub.report(&token, &format!("{id}/beat"), json!({"claim": job["claim"], "log": ""})),
+        json!({"cancel": true})
+    );
+    assert_eq!(hub.pr("dev-a", &["merge", "1", "--cancel"])["armed"], "");
+}
+
+#[test]
+fn a_speculative_conflict_leaves_and_rejoins_when_its_predecessor_is_removed() {
+    let hub = Hub::with_repo(None);
+    hub.rules(&["--approvals", "0", "--queue-depth", "2"]);
+    for (i, branch) in ["front", "back"].into_iter().enumerate() {
+        ok(&mut hub.git("dev-a", &["switch", "-qc", branch, "origin/main"]));
+        hub.commit("dev-a", ".anthub/ci.toml", "[check.test]\nrun = 'true'\n");
+        hub.commit("dev-a", "README", branch);
+        ok(&mut hub.git("dev-a", &["push", "-q", "origin", branch]));
+        hub.pr("dev-a", &["create", "--title", branch]);
+        hub.pr("dev-a", &["merge", &(i + 1).to_string()]);
+    }
+    let blocked = hub.pr("dev-a", &["show", "2"]);
+    assert_eq!(blocked["armed"], "merge");
+    assert_eq!(blocked["blockers"], json!(["conflicts with queue through #1"]));
+    let left = hub.next_heard();
+    assert_eq!(left["kind"], "queue-left");
+    assert!(left["text"].as_str().unwrap().contains("conflicts with queue through #1: README"));
+    hub.pr("dev-a", &["merge", "1", "--cancel"]);
+    assert_eq!(hub.queue()[0]["number"], 2);
+    assert_eq!(hub.queue()[0]["base"], hub.bare(&["rev-parse", "main"]));
+}
+
+#[test]
+fn a_landing_recovers_on_both_sides_of_the_ref_move() {
+    on_each_database(|database| {
+        let mut hub = Hub::with_repo(database.clone());
+        let main = hub.bare(&["rev-parse", "main"]);
+        let entries = train(&hub, 2);
+        let target = entries[1]["sha"].as_str().unwrap();
+        let job = entries[1]["checks"][0]["jobs"][0]["id"].as_str().unwrap();
+        let database = database.unwrap_or_else(|| format!("sqlite:{}", hub.show("data/anthub.db")));
+        sqlx::any::install_default_drivers();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let journal = |after_move: bool| {
+            runtime.block_on(async {
+                let connection = sqlx::AnyPool::connect(&database).await.unwrap();
+                let mut tx = connection.begin().await.unwrap();
+                sqlx::query("UPDATE pulls SET merge_sha = (SELECT sha FROM queue WHERE pull_id = pulls.id)")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE queue SET state = 'landing'").execute(&mut *tx).await.unwrap();
+                let check: String = sqlx::query_scalar("SELECT check_id FROM jobs WHERE id = $1")
+                    .bind(job)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE jobs SET state = 'success', ended_at = 1 WHERE id = $1")
+                    .bind(job)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE checks SET state = 'success', ended_at = 1 WHERE id = $1")
+                    .bind(check)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                if !after_move {
+                    // A verdict already in the store must be rechecked if the ref did not move.
+                    sqlx::query(
+                        "INSERT INTO comments (id, pull_id, author, body, path, line, verdict, sha, created_at) \
+                         SELECT 'interrupted', id, 'dev-b', 'hold', '', 0, 'changes', head_sha, 0 FROM pulls WHERE number = 2",
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                }
+                tx.commit().await.unwrap();
+                connection.close().await;
+            });
+        };
+
+        hub.stop();
+        journal(false);
+        hub.serve();
+        assert_eq!(hub.pr("dev-a", &["show", "2"])["merge_sha"], "");
+        assert_eq!(hub.bare(&["rev-parse", "main"]), main);
+        assert_eq!(hub.queue().as_array().unwrap().len(), 1);
+
+        // Restore the same journal and move the ref, then stop before any branch cleanup or finalization.
+        hub.stop();
+        runtime.block_on(async {
+            let db = sqlx::AnyPool::connect(&database).await.unwrap();
+            sqlx::query("DELETE FROM comments").execute(&db).await.unwrap();
+            sqlx::query(
+                "INSERT INTO queue (id, repo_id, pull_id, joined_at, state, sha, base) \
+                 SELECT 'interrupted', repo_id, id, 9223372036854775807, 'landing', $1, $2 FROM pulls WHERE number = 2",
+            )
+            .bind(target)
+            .bind(entries[1]["base"].as_str().unwrap())
+            .execute(&db)
+            .await
+            .unwrap();
+            db.close().await;
+        });
+        journal(true);
+        hub.bare(&["update-ref", "refs/heads/main", target, &main]);
+        hub.bare(&["update-ref", "-d", "refs/heads/train-a"]);
+        hub.serve();
+        for (i, entry) in entries.as_array().unwrap().iter().enumerate() {
+            let number = (i + 1).to_string();
+            let pull = hub.pr("dev-a", &["show", &number]);
+            assert_eq!(pull["state"], "merged");
+            assert_eq!(pull["merge_sha"], entry["sha"]);
+        }
+        assert_eq!(hub.queue(), json!([]));
+        assert_eq!(hub.bare(&["show-ref", "--heads"]), format!("{target} refs/heads/main"));
+        hub.stop();
+        hub.serve();
+        assert_eq!(hub.pr("dev-a", &["show", "1"])["state"], "merged");
+        assert_eq!(hub.bare(&["rev-parse", "main"]), target);
+    });
 }
 
 #[test]
@@ -803,7 +1112,7 @@ fn a_conflict_or_a_deleted_branch_keeps_it_from_merging() {
     }
     hub.pr("dev-b", &["merge", "2"]);
     assert_eq!(hub.pr("dev-a", &["show", "1"])["blockers"], json!(["conflicts with main: lib"]));
-    assert!(hub.next_heard()["text"].as_str().unwrap().contains("now conflicts with main: lib"));
+    assert!(hub.heard_kind("conflict")["text"].as_str().unwrap().contains("now conflicts with main: lib"));
     ok(&mut hub.git("dev-a", &["push", "-q", "origin", ":dev-a"]));
     assert_eq!(hub.pr("dev-a", &["show", "1"])["state"], "closed");
 }
@@ -818,7 +1127,12 @@ fn a_database_moves_with_everything_in_it() {
         ok(&mut hub.git("dev-a", &["push", "-q", "origin", "fix"]));
         hub.pr("dev-a", &["create", "--title", "Fix"]);
         ok(&mut hub.anthub("ci", &["runner", "--once"]));
+        hub.rules(&["--approvals", "0", "--require", "test"]);
         let before = hub.pr("dev-b", &["comment", "1", "naïve 'quotes'", "--path", "lib", "--line", "7"]);
+        let next = hub.branch("dev-b", "next", ".anthub/ci.toml", "[check.test]\nrun = 'echo next'\n");
+        assert_eq!(next["number"], 2);
+        hub.pr("dev-b", &["merge", "2"]);
+        let queue = hub.queue();
         hub.stop();
         let to = target.unwrap_or_else(|| format!("sqlite:{}", hub.show("other.db")));
         let moving = ["move-database", "--config", "hub.toml", &to];
@@ -830,10 +1144,10 @@ fn a_database_moves_with_everything_in_it() {
         std::fs::write(hub.path("hub.toml"), config.lines().map(line).collect::<String>()).unwrap();
         hub.serve();
         assert_eq!(hub.pr("dev-b", &["show", "1"]), before);
+        assert_eq!(hub.queue(), queue);
         assert_eq!(ok(&mut hub.anthub("dev-b", &["-R", "app", "ci", "log", "1"])), "kept\n");
-        ok(&mut hub.git("dev-b", &["switch", "-qc", "next"]));
-        hub.commit("dev-b", "other", "two");
-        ok(&mut hub.git("dev-b", &["push", "-q", "origin", "next"]));
-        assert_eq!(hub.pr("dev-b", &["create", "--title", "Next"])["number"], 2);
+        ok(&mut hub.anthub("ci", &["runner", "--once"]));
+        assert_eq!(hub.bare(&["rev-parse", "main"]), queue[0]["sha"]);
+        assert_eq!(hub.branch("dev-b", "later", "other", "later")["number"], 3);
     });
 }

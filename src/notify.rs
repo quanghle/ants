@@ -19,6 +19,7 @@ use crate::{
 const ATTEMPTS: i64 = 60;
 
 /// Queue what happened for each of `people` the config has a webhook for, except `by`, who did it.
+/// A queue merge also goes to the person who armed it.
 pub async fn queue(
     app: &App,
     db: &mut AnyConnection,
@@ -28,7 +29,7 @@ pub async fn queue(
     text: &str,
 ) -> Reply<()> {
     for target in &app.config.notify {
-        if target.user != "*" && (target.user == by || !people.contains(&target.user)) {
+        if target.user != "*" && ((target.user == by && kind != "merged") || !people.contains(&target.user)) {
             continue;
         }
         let payload = json!({ "kind": kind, "by": by, "text": text }).to_string();

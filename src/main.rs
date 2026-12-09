@@ -11,6 +11,7 @@ mod git_http;
 mod jobs;
 mod notify;
 mod pulls;
+mod queue;
 mod runner;
 mod server;
 
@@ -24,8 +25,8 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 
 use api::{
-    CheckStatus, JobLog, MainChecks, Merge, NewComment, NewPull, NewRepo, Pull, PullView, Repo, RepoChange, Rerun,
-    now_ms,
+    CheckStatus, JobLog, MainChecks, Merge, NewComment, NewPull, NewRepo, Pull, PullView, QueueEntry, Repo, RepoChange,
+    Rerun, now_ms,
 };
 use client::Connect;
 use config::Config;
@@ -95,6 +96,8 @@ enum Cmd {
     /// CI checks
     #[command(subcommand)]
     Ci(CiCmd),
+    /// Show the merge queue and its checks
+    Queue,
 }
 
 #[derive(Subcommand)]
@@ -145,10 +148,24 @@ enum RepoCmd {
         approvals: i64,
     },
     List,
-    /// Change how many approvals a pull request needs
+    /// Change the repository's merge rules
     Set {
         #[arg(long)]
-        approvals: i64,
+        approvals: Option<i64>,
+        /// One required group, such as 'team-*|owner'; may be repeated
+        #[arg(long, conflicts_with = "clear_approvers")]
+        approvers: Vec<String>,
+        /// Remove all approver groups
+        #[arg(long)]
+        clear_approvers: bool,
+        /// One required pull check; may be repeated
+        #[arg(long, conflicts_with = "require_all")]
+        require: Vec<String>,
+        /// Require all pull checks in the candidate's CI file (the default)
+        #[arg(long)]
+        require_all: bool,
+        #[arg(long)]
+        queue_depth: Option<i64>,
     },
 }
 
@@ -200,11 +217,14 @@ enum PrCmd {
         commit: String,
         body: String,
     },
+    /// Arm a pull request for the merge queue, or disarm it
     Merge {
         number: i64,
         /// As one commit
-        #[arg(long)]
+        #[arg(long, conflicts_with = "cancel")]
         squash: bool,
+        #[arg(long)]
+        cancel: bool,
     },
     Close {
         number: i64,
@@ -233,6 +253,21 @@ fn main() -> Result<()> {
         Cmd::Repo(command) => repo(&connect, json, command),
         Cmd::Pr(command) => pr(&connect, json, command),
         Cmd::Ci(command) => ci(&connect, json, command),
+        Cmd::Queue => {
+            let entries: Vec<QueueEntry> = connect.client()?.get(&format!("/api/repos/{}/queue", connect.repo()?))?;
+            print(json, &entries, || {
+                if entries.is_empty() {
+                    println!("merge queue is empty");
+                }
+                for entry in &entries {
+                    println!("{}: #{} {}", entry.position, entry.number, entry.state);
+                    if !entry.sha.is_empty() {
+                        println!("  {} on {}", entry.sha, entry.base);
+                    }
+                    show_checks(&entry.checks);
+                }
+            })
+        }
     }
 }
 
@@ -284,10 +319,34 @@ fn repo(connect: &Connect, json: bool, command: RepoCmd) -> Result<()> {
             let repo: Repo = client.post("/api/repos", &NewRepo { name, approvals })?;
             print(json, &repo, || line(&repo))
         }
-        RepoCmd::Set { approvals } => {
+        RepoCmd::Set { approvals, approvers, clear_approvers, require, require_all, queue_depth } => {
+            let change = RepoChange {
+                approvals,
+                approvers: (clear_approvers || !approvers.is_empty()).then_some(approvers),
+                require: (require_all || !require.is_empty()).then_some(require),
+                queue_depth,
+            };
+            ensure!(
+                change.approvals.is_some()
+                    || change.approvers.is_some()
+                    || change.require.is_some()
+                    || change.queue_depth.is_some(),
+                "no merge rules specified"
+            );
             let path = format!("/api/repos/{}", connect.repo()?);
-            let repo: Repo = serde_json::from_str(&client.text("PATCH", &path, Some(&RepoChange { approvals }))?)?;
-            print(json, &repo, || line(&repo))
+            let repo: Repo = serde_json::from_str(&client.text("PATCH", &path, Some(&change))?)?;
+            print(json, &repo, || {
+                line(&repo);
+                println!("queue depth: {}", repo.queue_depth);
+                println!(
+                    "approver groups: {}",
+                    if repo.approvers.is_empty() { "none".into() } else { repo.approvers.replace('\n', ", ") }
+                );
+                println!(
+                    "required checks: {}",
+                    if repo.require.is_empty() { "all pull checks".into() } else { repo.require.replace('\n', ", ") }
+                );
+            })
         }
     }
 }
@@ -323,7 +382,9 @@ fn pr(connect: &Connect, json: bool, command: PrCmd) -> Result<()> {
         }
         PrCmd::Approve { number, commit, body } => verdict(number, "approve", commit, body)?,
         PrCmd::Reject { number, commit, body } => verdict(number, "changes", commit, body)?,
-        PrCmd::Merge { number, squash } => client.post(&format!("{pulls}/{number}/merge"), &Merge { squash })?,
+        PrCmd::Merge { number, squash, cancel } => {
+            client.post(&format!("{pulls}/{number}/merge"), &Merge { squash, cancel })?
+        }
         PrCmd::Close { number } => client.post(&format!("{pulls}/{number}/close"), &())?,
     };
     print(json, &view, || show(&view))
@@ -352,7 +413,12 @@ fn ci(connect: &Connect, json: bool, command: CiCmd) -> Result<()> {
         }
         CiCmd::Log { number, main: _, check, shard, follow } => {
             let statuses = if let Some(number) = number {
-                client.get::<PullView>(&format!("{repo}/pulls/{number}"))?.checks
+                let mut view = client.get::<PullView>(&format!("{repo}/pulls/{number}"))?;
+                if let Some(entry) = view.queue {
+                    view.checks.retain(|check| !entry.checks.iter().any(|gate| gate.name == check.name));
+                    view.checks.extend(entry.checks);
+                }
+                view.checks
             } else {
                 client.get::<MainChecks>(&format!("{repo}/ci/main"))?.checks
             };
@@ -405,6 +471,12 @@ fn show(view: &PullView) {
     if !view.ci.is_empty() {
         println!("CI: {}", view.ci);
         show_checks(&view.checks);
+    }
+    if let Some(entry) = &view.queue {
+        println!("merge queue: position {}, {}", entry.position, entry.state);
+        show_checks(&entry.checks);
+    } else if !p.armed.is_empty() {
+        println!("merge armed ({})", p.armed);
     }
 
     if !view.blockers.is_empty() {

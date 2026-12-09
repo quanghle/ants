@@ -19,7 +19,7 @@ use tokio_util::io::ReaderStream;
 use crate::{
     api::Repo,
     auth::Member,
-    pulls,
+    pulls, queue,
     server::{App, Reply, refuse},
 };
 
@@ -143,6 +143,7 @@ async fn receive(app: App, by: Member, repo: Repo, headers: HeaderMap, body: Bod
         while body.next().await.is_some() {}
         return Ok(answer("receive-pack", "result", commands.refusal(&why)));
     }
+    let _merging = queue::lock(&app, &repo).await?;
     let mut child = git(&app, &repo, "receive-pack", &headers, false).spawn()?;
     let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return refuse(StatusCode::INTERNAL_SERVER_ERROR, "git has no pipes");
@@ -167,6 +168,9 @@ async fn receive(app: App, by: Member, repo: Repo, headers: HeaderMap, body: Bod
             // The push stands whatever fails here: reading the pull request catches up.
             if let Err(e) = pulls::pushed(&app, &repo, branch, &by.name).await {
                 tracing::error!("refreshing {}/{branch} after push: {e:?}", repo.name);
+            }
+            if let Err(e) = queue::advance_locked(&app, &repo, &by.name).await {
+                tracing::error!("advancing the queue of {} after push: {e:?}", repo.name);
             }
         }
     }

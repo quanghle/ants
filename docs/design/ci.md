@@ -103,7 +103,7 @@ Held by the server, set by `anthub repo set`:
 | `approvals` | 1 | Approvals of the current head, from neither the author nor whoever last pushed. As today. |
 | `approvers` | none | Groups such as `impa` and `project-ci-*\|zelda`: each needs one approval of the current head from someone it matches. One approval counts for one group; `approvals` is the total. |
 | `require` | every `pull` check | Names of the checks a merge needs. Once set, a check it names that is missing from the commit's `ci.toml` blocks the merge, so a pull request cannot delete its way past it. |
-| `queue_depth` | 1 | How many queued pull requests are tested at once, each on top of those ahead of it. At 1, every commit of `main` is tested by itself. |
+| `queue_depth` | 1 | How many queued pull requests are tested at once (1 to 64), each on top of those ahead of it. At 1, every commit of `main` is tested by itself. |
 
 A reviewer's last verdict asking for changes still blocks, as do conflicts with `main`.
 
@@ -157,6 +157,9 @@ still waits for. An armed pull request joins the queue the moment nothing blocks
 conflicts with `main`, its trial's required checks having failed). It stays armed until it lands, is closed, or is
 disarmed with `anthub pr merge N --cancel`; if it leaves the queue it joins again once ready. Calling `pr merge` on a
 ready pull request joins the queue at once. `main` changes in no other way.
+
+A failed entry needs a push or `anthub ci rerun N` before retrying. Pending trial checks can be reused in the queue
+when the candidate has the same tree. A check skipped for a trial must still be evaluated against the candidate's base.
 
 ### Building
 
@@ -279,7 +282,7 @@ this design brings it in, since an ant can then act without asking for the log (
 
 | Command | Does |
 |---|---|
-| `anthub repo set --approvals 2 --approvers impa --approvers 'project-ci-*\|zelda' --require test --queue-depth 3` | Sets the rules |
+| `anthub repo set --approvals 2 --approvers impa --approvers 'project-ci-*\|zelda' --require test --queue-depth 3` | Sets the rules; `--clear-approvers` removes the groups and `--require-all` requires all pull checks again |
 | `anthub pr merge N [--squash] [--cancel]` | Arms or disarms; says what it waits for or where it is in the queue |
 | `anthub pr show N` | Adds each check's state and shards, the `main` its results are against, and its place in the queue |
 | `anthub queue` | The queue: entries, their built commits, their checks |
@@ -311,11 +314,12 @@ before v1.0.
 | Table | Columns |
 |---|---|
 | `repos` (added) | `ci_head`, `approvers`, `require` (lines of text), `queue_depth` |
-| `pulls` (added) | `trial_sha`, `trial_base`, `trial_tree`, `trial_skips` (lines of text), `armed` (`''`, `squash` or `merge`), `armed_by` |
+| `pulls` (added) | `trial_sha`, `trial_base`, `trial_tree`, `trial_skips` (lines of text), `armed` (`''`, `squash` or `merge`), `armed_by`, `gate_failure`, `gate_conflict`, `gate_ready` |
 | `trial_checks` | `pull_id`, `check_id`, references from trials to shared tree results |
 | `checks` | `id, repo_id, scope` (`tree` or `main`), `key` (tree id or `main` commit), `sha, base, pull, name, command, label, shards, timeout_ms, secrets, state, summary, created_at, ended_at`; unique `(repo_id, scope, key, name)` |
 | `jobs` | `id, check_id, shard, label, state, claim, beat_at, attempts, started_at, ended_at` |
-| `queue` | `id, repo_id, pull_id, joined_at, state` (`queued`, `built`, `landing`), `sha` (`Ci`), `base` (`C(i-1)`) |
+| `queue` | `id, repo_id, pull_id, joined_at, state` (`queued`, `built`, `landing`), `sha` (`Ci`), `base` (`C(i-1)`), `skipped`, `missing`, `priority` |
+| `gate_checks` | `entry_id`, `check_id`, references from queue entries to shared tree results |
 
 States of a check and of a job: `queued`, `running`, `success`, `failure`, `skipped`, `cancelled`.
 
