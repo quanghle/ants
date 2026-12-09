@@ -82,8 +82,10 @@ skipped checks.
 - Tests needing `nats-server` skip when it is not on PATH; `ANTS_REQUIRE_TOOLS=1` makes them fail instead. The script
   sets it when `nats-server` is on PATH.
 - Test servers use JetStream v2 ack and flow-control subjects (`js_ack_fc_v2: true`).
-- `ANTS_STRESS=N cargo test -p ants --test e2e -- flood reloads_under flapping storm many_ants task_board` runs the
-  stress tests at N times their size (minutes, not run by CI or the script).
+- `bash scripts/stress.sh` runs all nine scalable E2E cases at `ANTS_STRESS=2` by default (minutes, requires
+  `nats-server`), continuing after a case fails but failing the run. The Stress workflow runs by hand, not on pull
+  requests. Avoid other Cargo invocations in the same target directory during a run: a replaced executable can
+  make the test daemons and signers exit.
 - On a quiet Linux or macOS machine, `ANTS_REQUIRE_TOOLS=1 cargo test --locked --release -p ants --test e2e --
   lifecycle_burst` reports provider delivery latency for 1,000 new worktree sessions on 200 ants; compare p99 with
   the two-second target in `ants-gelpo`. The timing is not a test assertion.
