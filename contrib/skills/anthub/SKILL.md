@@ -9,6 +9,8 @@ description: Work with repos and pull requests on anthub, the colony's git forge
 
 - Change something: branch, commit, `git push -u origin BRANCH`, then `anthub pr create -t TITLE -b WHY -r REVIEWER`.
   Only the repo owner can push the initial `main`; subsequent changes go through the merge queue.
+  Pushes are limited to 256 MiB per request and 30 seconds without body data; split a push rejected with HTTP `413`,
+  retry HTTP `408` on a stable connection, and retry HTTP `503` later when a push slot has freed up.
 - See what is missing: `anthub pr show N` lists the trial's base, CI checks, shard states, blockers and queue position.
   `anthub queue` lists the entries, candidate commits and required checks. The queue tests current `main` plus earlier
   entries, even when the trial is stale.

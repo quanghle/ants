@@ -42,7 +42,18 @@ nothing revoked.
 `data/anthub.toml` with `listen = "0.0.0.0:4290"` and `data = "/data"`. Away from the machine of `ants auth`, copy its
 `revoked.json` to `data/` after each `ants auth revoke`: until then a revoked member still gets in.
 
-Leave room in the data directory for temporary copies of push uploads in addition to Git's object storage.
+### Push upload limits
+
+Smart HTTP pushes may send up to 256 MiB per request, including the ref commands and the pack, with at most 30 seconds
+between reads of body data. This applies to both fixed-length and chunked requests. A server process accepts four
+pushes at a time across all repositories, including uploads waiting for Git to process them. Leave at least 1 GiB
+per server process for temporary push data on the data volume, in addition to Git's object storage and filesystem
+overhead. Incomplete uploads and uploads rejected by these limits do not reach Git or leave spool files behind.
+
+HTTP `413` means the push is too large (the ref command list also has a 16 MiB limit); push smaller batches
+of commits. HTTP `408` means the upload stopped making progress; retry on a stable connection. HTTP `503`
+means all push slots are occupied; retry later. An interrupted body, if a response is still possible, gets HTTP
+`400`. A spool I/O failure gets HTTP `500`; check the server log and the data volume's free space and permissions.
 
 ### Changing the database
 

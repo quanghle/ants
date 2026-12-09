@@ -747,6 +747,57 @@ fn groups_need_distinct_approvers_and_a_required_check_cannot_be_removed() {
 }
 
 #[test]
+fn push_slots_reject_excess_uploads_and_recover_after_disconnect() {
+    let hub = Hub::with_repo(None);
+    let pull = hub.branch("dev-a", "fix", "fix.txt", "keep this branch");
+    let head = pull["head_sha"].as_str().unwrap();
+    let token = hub.token("dev-b");
+    let host = hub.url.trim_start_matches("http://");
+    let deletion = format!("{head} {} refs/heads/fix\0 report-status\n", "0".repeat(40));
+    let commands = format!("{:04x}{deletion}0000", deletion.len() + 4);
+    let length = commands.len() + 1;
+    let timeout = Duration::from_secs(10);
+    let start = |length| {
+        let mut socket = TcpStream::connect(host).unwrap();
+        socket.set_read_timeout(Some(timeout)).unwrap();
+        socket.set_write_timeout(Some(timeout)).unwrap();
+        write!(
+            socket,
+            "POST /app.git/git-receive-pack HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/x-git-receive-pack-request\r\nContent-Length: {length}\r\n\
+             Expect: 100-continue\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut status = String::new();
+        BufReader::new(&socket).read_line(&mut status).unwrap();
+        (socket, status)
+    };
+    let (_, status) = start((256 << 20) + 1);
+    assert!(status.starts_with("HTTP/1.1 413 "), "{status}");
+    let mut uploads: Vec<_> = (0..4)
+        .map(|_| {
+            let (mut socket, status) = start(length);
+            assert!(status.starts_with("HTTP/1.1 100 "), "{status}");
+            socket.write_all(commands.as_bytes()).unwrap();
+            socket
+        })
+        .collect();
+    let (_, status) = start(length);
+    assert!(status.starts_with("HTTP/1.1 503 "), "{status}");
+    drop(uploads.pop());
+    let until = Instant::now() + timeout;
+    loop {
+        let (_, status) = start(length);
+        if status.starts_with("HTTP/1.1 100 ") {
+            break;
+        }
+        assert!(status.starts_with("HTTP/1.1 503 ") && Instant::now() < until, "{status}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(hub.bare(&["rev-parse", "refs/heads/fix"]), head);
+}
+
+#[test]
 fn a_push_upload_does_not_hold_the_queue_but_ref_updates_do() {
     on_each_database(|database| {
         let hub = Hub::with_repo(database);

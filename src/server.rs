@@ -13,7 +13,7 @@ use axum::{
 use data_encoding::BASE64;
 use serde_json::json;
 use sqlx::AnyPool;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, Semaphore};
 
 use crate::{
     api::{Merge, NewComment, NewPull, NewRepo, Pull, PullView, Repo, RepoChange, now_ms},
@@ -32,6 +32,7 @@ pub struct Server {
     pub sessions: Sessions,
     /// Serializes the merge queue with pushes and changes to its inputs.
     pub merging: Mutex<()>,
+    pub push_uploads: Semaphore,
     /// Told of each delivery queued.
     pub queued: Notify,
 }
@@ -96,6 +97,7 @@ pub async fn serve(config: Config) -> Result<()> {
         git: Git { root: config.data.join("repos") },
         sessions: Sessions::open(&config.data.join("session.key"))?,
         merging: Mutex::new(()),
+        push_uploads: Semaphore::new(git_http::PUSH_SLOTS),
         queued: Notify::new(),
         config,
     });

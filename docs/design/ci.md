@@ -217,6 +217,7 @@ short and run twice:
 3. A push is spooled to a temporary file in the data directory before taking the queue lock. The lock covers
    `receive-pack` applying ref changes, refreshing their last pushers, and advancing the queue. Landing cannot see a
    newly pushed head before its pusher is recorded, and an incomplete upload does not hold the lock.
+   The [push upload limits](../../README.md#push-upload-limits) bound that spool independently of the queue.
 
 ## Runners
 
