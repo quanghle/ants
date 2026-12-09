@@ -158,6 +158,26 @@ impl Hub {
         format!("{name}.pub")
     }
 
+    fn server_key(&self) -> String {
+        ureq::get(format!("{}/api/signing-key", self.url)).call().unwrap().body_mut().read_to_string().unwrap()
+    }
+
+    fn assert_server_signed(&self, sha: &str) {
+        assert_eq!(
+            self.bare(&[
+                "-c",
+                &format!("gpg.ssh.allowedSignersFile={}", self.show("data/allowed_signers")),
+                "-c",
+                &format!("gpg.ssh.revocationFile={}", self.show("data/revoked_signers")),
+                "log",
+                "-1",
+                "--format=%G? %GS",
+                sha,
+            ]),
+            "G anthub"
+        );
+    }
+
     fn ci(&self, args: &[&str]) -> Command {
         let mut command = self.anthub("dev-a", &["-R", "app", "ci"]);
         command.args(args);
@@ -353,9 +373,16 @@ fn signing_keys_are_owned_retired_and_revoked() {
         let mut hub = Hub::start(database);
         let allowed = hub.show("data/allowed_signers");
         let revoked = hub.show("data/revoked_signers");
-        assert_eq!(std::fs::read(&allowed).unwrap(), b"");
+        let server_key = hub.server_key();
+        assert!(server_key.starts_with("ssh-ed25519 ") && server_key.split_whitespace().count() == 2);
+        let mode = std::fs::metadata(hub.path("data/signing_key")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let server_signer = format!("anthub namespaces=\"git\" {server_key}");
+        assert_eq!(std::fs::read_to_string(&allowed).unwrap(), server_signer);
         assert_eq!(std::fs::read(&revoked).unwrap(), b"");
 
+        std::fs::write(hub.path("server.pub"), &server_key).unwrap();
+        refused(&mut hub.anthub("dev-a", &["key", "add", "server.pub"]), "the server signing key cannot be registered");
         let public = hub.make_signing_key("signing");
         refused(&mut hub.anthub("dev-a", &["key", "add", "signing"]), "expected one OpenSSH public key");
         let token = hub.token("dev-a");
@@ -425,7 +452,7 @@ fn signing_keys_are_owned_retired_and_revoked() {
         assert_eq!(leaked["removed_at"], retired["removed_at"]);
         assert_eq!(leaked["revoked"], 1);
         assert_eq!(hub.key("admin", &["revoke", fingerprint]), leaked);
-        assert_eq!(std::fs::read(&allowed).unwrap(), b"");
+        assert_eq!(std::fs::read_to_string(&allowed).unwrap(), server_signer);
         std::fs::write(&allowed, stale).unwrap();
         assert!(!run(&mut verify(&hub, &valid)).status.success());
         assert_eq!(std::fs::read_to_string(&revoked).unwrap(), format!("{}\n", key["key"].as_str().unwrap()));
@@ -433,7 +460,8 @@ fn signing_keys_are_owned_retired_and_revoked() {
         std::fs::write(&allowed, "stale").unwrap();
         std::fs::remove_file(&revoked).unwrap();
         hub.serve();
-        assert_eq!(std::fs::read(&allowed).unwrap(), b"");
+        assert_eq!(hub.server_key(), server_key);
+        assert_eq!(std::fs::read_to_string(&allowed).unwrap(), server_signer);
         assert_eq!(std::fs::read_to_string(&revoked).unwrap(), format!("{}\n", key["key"].as_str().unwrap()));
         assert_eq!(hub.key("dev-b", &["list"]), json!([leaked]));
     });
@@ -454,7 +482,7 @@ fn a_partial_trust_file_update_keeps_revocation_effective_and_can_be_retried() {
     assert_eq!(std::fs::read_to_string(&revoked).unwrap(), format!("{}\n", key["key"].as_str().unwrap()));
     std::fs::remove_dir(&allowed).unwrap();
     assert_eq!(hub.key("dev-a", &["revoke", fingerprint])["revoked"], 1);
-    assert_eq!(std::fs::read(&allowed).unwrap(), b"");
+    assert_eq!(std::fs::read_to_string(&allowed).unwrap(), format!("anthub namespaces=\"git\" {}", hub.server_key()));
 }
 
 #[test]
@@ -638,6 +666,7 @@ secrets = ["DEPLOY"]
 
         let merged = hub.pr("dev-b", &["merge", "1", "--squash"]);
         assert_eq!((&merged["state"], &merged["blockers"]), (&json!("merged"), &json!([])));
+        hub.assert_server_signed(merged["merge_sha"].as_str().unwrap());
         assert!(hub.next_heard()["text"].as_str().unwrap().ends_with("was merged by dev-b."));
         ok(&mut hub.git("alice", &["pull", "-q", "origin", "main"]));
         assert_eq!(ok(&mut hub.git("alice", &["log", "--format=%an %s"])), "dev-a Fix it (#1)\nalice first\n");
@@ -824,6 +853,27 @@ fn train(hub: &Hub, count: usize) -> Value {
 }
 
 #[test]
+fn a_plain_merge_signs_the_merge_commit_not_the_trial() {
+    let hub = Hub::with_repo(None);
+    hub.rules(&["--approvals", "0"]);
+    let main = hub.bare(&["rev-parse", "main"]);
+    let pull = hub.branch("dev-a", "topic", "topic", "topic");
+    let head = pull["head_sha"].as_str().unwrap();
+    let trial = pull["trial_sha"].as_str().unwrap();
+    assert_eq!(hub.bare(&["log", "-1", "--format=%G?", trial]), "N");
+    let key = hub.path("data/signing_key");
+    let offline = hub.path("data/signing_key.offline");
+    std::fs::rename(&key, &offline).unwrap();
+    refused(&mut hub.anthub("dev-a", &["-R", "app", "pr", "merge", "1"]), "the server failed");
+    assert_eq!(hub.bare(&["rev-parse", "main"]), main);
+    std::fs::rename(offline, key).unwrap();
+    let merged = hub.pr("dev-a", &["merge", "1"]);
+    let sha = merged["merge_sha"].as_str().unwrap();
+    assert_eq!(hub.bare(&["show", "-s", "--format=%P", sha]), format!("{main} {head}"));
+    hub.assert_server_signed(sha);
+}
+
+#[test]
 fn the_deepest_pass_lands_the_whole_tested_train() {
     on_each_database(|database| {
         let hub = Hub::with_repo(database);
@@ -848,10 +898,89 @@ fn the_deepest_pass_lands_the_whole_tested_train() {
             let pull = hub.pr("dev-a", &["show", &(i + 1).to_string()]);
             assert_eq!(pull["state"], "merged");
             assert_eq!(pull["merge_sha"], entry["sha"]);
+            hub.assert_server_signed(entry["sha"].as_str().unwrap());
             assert!(hub.bare(&["show-ref", "--heads"]).lines().all(|line| line.ends_with("refs/heads/main")));
         }
         assert_eq!(hub.queue(), json!([]));
         assert_eq!(hub.claim(&token), Value::Null, "shallower jobs are no longer wanted");
+    });
+}
+
+#[test]
+fn upgrade_rebuilds_unsigned_candidates_before_landing() {
+    on_each_database(|database| {
+        let mut hub = Hub::with_repo(database.clone());
+        let entries = train(&hub, 2);
+        let main = hub.bare(&["rev-parse", "main"]);
+        hub.stop();
+        let mut base = main.clone();
+        let legacy: Vec<_> = entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                let tree = hub.bare(&["show", "-s", "--format=%T", entry["sha"].as_str().unwrap()]);
+                let sha = hub.bare(&[
+                    "-c",
+                    "user.name=anthub",
+                    "-c",
+                    "user.email=anthub@anthub.invalid",
+                    "commit-tree",
+                    "--no-gpg-sign",
+                    &tree,
+                    "-p",
+                    &base,
+                    "-m",
+                    "old unsigned candidate",
+                ]);
+                (std::mem::replace(&mut base, sha.clone()), sha)
+            })
+            .collect();
+        let database = database.unwrap_or_else(|| format!("sqlite:{}", hub.show("data/anthub.db")));
+        sqlx::any::install_default_drivers();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let db = sqlx::AnyPool::connect(&database).await.unwrap();
+            let mut tx = db.begin().await.unwrap();
+            for (i, ((base, sha), entry)) in legacy.iter().zip(entries.as_array().unwrap()).enumerate() {
+                let id: String = sqlx::query_scalar("SELECT id FROM queue WHERE sha = $1")
+                    .bind(entry["sha"].as_str().unwrap())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+                let state = if i == 0 { "landing" } else { "built" };
+                sqlx::query("UPDATE queue SET base = $1, sha = $2, state = $3 WHERE id = $4")
+                    .bind(base)
+                    .bind(sha)
+                    .bind(state)
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                hub.bare(&["update-ref", &format!("refs/anthub/gate/{id}"), sha]);
+            }
+            sqlx::query("UPDATE pulls SET merge_sha = $1 WHERE number = 1")
+                .bind(&legacy[0].1)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 3").execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+            db.close().await;
+        });
+
+        hub.serve();
+        let rebuilt = hub.queue();
+        assert_eq!(hub.bare(&["rev-parse", "main"]), main);
+        assert_eq!(rebuilt[1]["base"], rebuilt[0]["sha"]);
+        for (entry, (_, old)) in rebuilt.as_array().unwrap().iter().zip(&legacy) {
+            let sha = entry["sha"].as_str().unwrap();
+            assert_ne!(sha, old);
+            hub.assert_server_signed(sha);
+        }
+        let token = hub.token("ci");
+        hub.finish(&token, &hub.claim(&token), true);
+        assert_eq!(hub.bare(&["rev-parse", "main"]), rebuilt[1]["sha"]);
+        assert_eq!(hub.pr("dev-a", &["show", "1"])["merge_sha"], rebuilt[0]["sha"]);
     });
 }
 

@@ -405,7 +405,7 @@ async fn build(
     };
     let parents = if pull.armed == "squash" { vec![base] } else { vec![base, &pull.head_sha] };
     let message = format!("{} (#{})\n\n{}\n\nMerged-by: {}", pull.title, pull.number, pull.body, pull.armed_by);
-    let sha = git.commit(&repo.name, &tree, &parents, &pull.author, &message).await?;
+    let sha = git.merge_commit(&repo.name, &tree, &parents, &pull.author, &message, &app.signing_key.path).await?;
     let config = git.ci_config(&repo.name, &sha).await?;
     let missing = config.as_ref().map_or_else(
         |_| String::new(),

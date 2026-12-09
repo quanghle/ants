@@ -1,6 +1,10 @@
 //! The repositories on disk, worked on by the `git` binary without a worktree.
 
-use std::{collections::BTreeSet, path::PathBuf, process::Stdio};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 
 use anyhow::{Context, Result, bail};
 use tokio::{io::AsyncWriteExt, process::Command};
@@ -203,16 +207,44 @@ impl Git {
         author: &str,
         message: &str,
     ) -> Result<String> {
-        let mut args = vec!["commit-tree", tree, "-m", message];
+        let mut git = Self::commit_tree(self.at(repo, &[]), tree, parents, author, message);
+        finish(&mut git, "commit-tree").await
+    }
+
+    pub async fn merge_commit(
+        &self,
+        repo: &str,
+        tree: &str,
+        parents: &[&str],
+        author: &str,
+        message: &str,
+        key: &Path,
+    ) -> Result<String> {
+        let mut git = self.at(
+            repo,
+            &[
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                "gpg.ssh.program=ssh-keygen",
+                "--config-env=user.signingkey=ANTHUB_SIGNING_KEY",
+            ],
+        );
+        git.env("ANTHUB_SIGNING_KEY", key).env_remove("SSH_AUTH_SOCK");
+        let mut git = Self::commit_tree(git, tree, parents, author, message);
+        finish(git.arg("-S"), "commit-tree").await
+    }
+
+    fn commit_tree(mut git: Command, tree: &str, parents: &[&str], author: &str, message: &str) -> Command {
+        git.args(["commit-tree", tree, "-m", message]);
         for parent in parents {
-            args.extend(["-p", parent]);
+            git.args(["-p", parent]);
         }
-        let mut git = self.at(repo, &args);
         git.env("GIT_AUTHOR_NAME", author)
             .env("GIT_AUTHOR_EMAIL", format!("{author}@anthub.invalid"))
             .env("GIT_COMMITTER_NAME", "anthub")
             .env("GIT_COMMITTER_EMAIL", "anthub@anthub.invalid");
-        finish(&mut git, "commit-tree").await
+        git
     }
 }
 

@@ -30,6 +30,7 @@ pub struct Server {
     pub db: AnyPool,
     pub git: Git,
     pub sessions: Sessions,
+    pub signing_key: signing::ServerKey,
     /// Serializes the merge queue with pushes and changes to its inputs, including signing trust.
     pub merging: Mutex<()>,
     pub push_uploads: Semaphore,
@@ -95,6 +96,7 @@ pub async fn serve(config: Config) -> Result<()> {
         std::fs::create_dir_all(config.data.join(dir))?;
     }
     let app = Arc::new(Server {
+        signing_key: signing::ServerKey::open(&config.data).await.context("opening the server signing key")?,
         db: db::open(&config.database).await.context("opening the database")?,
         git: Git { root: config.data.join("repos") },
         sessions: Sessions::open(&config.data.join("session.key"))?,
@@ -108,6 +110,7 @@ pub async fn serve(config: Config) -> Result<()> {
     signing::write_files(&app).await.context("writing SSH trust files")?;
     let routes = Router::new()
         .route("/api/session", post(sign_in))
+        .route("/api/signing-key", get(signing::server_key))
         .route("/api/keys", get(signing::list).post(signing::add))
         .route("/api/keys/remove", post(signing::remove))
         .route("/api/keys/revoke", post(signing::revoke))

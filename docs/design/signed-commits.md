@@ -96,15 +96,17 @@ A merge (squash or not) is a commit anthub creates, so the server signs it with 
 
 - `anthub serve` makes `DATA/signing_key` (ed25519, OpenSSH format, mode 0600) on first start, as it does the
   session key, and `git commit-tree -S` signs with it (`gpg.format=ssh`, `user.signingkey`).
-- Its public key is in `GET /api/signing-key` and in the allowed-signers file under the principal `anthub`, so its
-  merges show `verified by anthub`.
+- Its public key is in `GET /api/signing-key` (plain OpenSSH text) and in the allowed-signers file under the
+  principal `anthub`, so its merges show `verified by anthub`. The member registry cannot claim this key.
 - The merge message already names `Merged-by:`; the signature makes that line trustworthy.
 
-A server-signed squash vouches that anthub merged approved, verified commits, but it drops the authors' own signatures
-from `main`: the squashed commits are not on it. For repos that want the authors' signatures on the base itself, the plain merge (no `--squash`)
-keeps them: its second parent is the signed head. No new merge mode is needed.
+A server-signed squash vouches that anthub merged the pull request under the repo's rules. It drops the authors'
+signatures from `main`: the squashed commits are not on it. For repos that want the authors' signatures on the base
+itself, the plain merge (no `--squash`) keeps them: its second parent is the head. No new merge mode is needed.
 
-`refresh` is untouched: finishing a merge cut short reuses the recorded `merge_sha`, already signed.
+`refresh` is untouched: finishing a merge cut short reuses the recorded `merge_sha`. On upgrade, candidates built by
+the prior server are rebuilt before promotion, including interrupted landings that never moved the base ref.
+Recovery still settles an already-moved ref using the recorded SHA, without rewriting history.
 
 ## Work, in order
 

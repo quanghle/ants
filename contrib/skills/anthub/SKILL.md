@@ -36,7 +36,9 @@ description: Work with repos and pull requests on anthub, the colony's git forge
   to invalidate all signatures. Only the registering member or an admin can remove or revoke a key.
 - Merge: `anthub pr merge N --squash` arms the pull request, even before reviews or CI are ready.
   `anthub pr merge N --cancel` disarms it. A failed entry stays armed; push a fix or run `anthub ci rerun N` to retry.
-  The branch is deleted after landing.
+  The branch is deleted after landing. Both merge modes are signed as `anthub`; only a plain merge retains the
+  original commits on the base. `GET /api/signing-key` returns the OpenSSH public key without signing in.
+  Back up `DATA/signing_key` with the data volume; database moves alone do not copy the server's private key.
 - Set merge rules as the repo owner or an admin: `anthub repo set --approvals 2 --approvers dev-b --approvers
   'team-*|owner' --require test --queue-depth 3`. Each group needs a distinct approval. Repeat `--approvers` or
   `--require` to replace that list; `--clear-approvers` removes all groups and `--require-all` restores the default.

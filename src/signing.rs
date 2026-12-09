@@ -1,6 +1,14 @@
-//! The member SSH key registry and its OpenSSH trust files.
+//! The server's SSH signing key, the member key registry and OpenSSH trust files.
 
-use std::{ffi::OsString, io::Write, path::Path, process::Stdio, time::Duration};
+use std::{
+    ffi::OsString,
+    fs,
+    io::{ErrorKind, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -29,6 +37,58 @@ pub const MAX_KEY_BYTES: usize = 16 * 1024;
 const ALLOWED: &str = "allowed_signers";
 const REVOKED: &str = "revoked_signers";
 const MAX_VIEW_COMMITS: usize = 10_000;
+
+pub struct ServerKey {
+    pub path: PathBuf,
+    public: String,
+}
+
+impl ServerKey {
+    pub async fn open(data: &Path) -> Result<Self> {
+        let path = std::path::absolute(data.join("signing_key"))?;
+        if let Err(error) = fs::symlink_metadata(&path) {
+            if error.kind() != ErrorKind::NotFound {
+                return Err(error).context("checking the server signing key");
+            }
+            // Publish the complete private key without replacing a key created by another start.
+            let temp = tempfile::tempdir_in(data).context("preparing the server signing key")?;
+            let key = temp.path().join("key");
+            keygen(&["-q", "-t", "ed25519", "-N", "", "-C", SERVER_PRINCIPAL, "-f"], &key).await?;
+            fs::File::open(&key).and_then(|file| file.sync_all()).context("syncing the server signing key")?;
+            match fs::hard_link(&key, &path) {
+                Ok(()) => fs::File::open(data).and_then(|dir| dir.sync_all()).context("syncing the data directory")?,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error).context("publishing the server signing key"),
+            }
+        }
+        let meta = fs::symlink_metadata(&path).context("checking the server signing key")?;
+        ensure!(
+            meta.is_file() && meta.permissions().mode() & 0o7777 == 0o600,
+            "{} must be a regular file with mode 0600",
+            path.display()
+        );
+        let public = public_key(&keygen(&["-y", "-P", "", "-f"], &path).await?)?;
+        ensure!(public.starts_with("ssh-ed25519 "), "{} must be an Ed25519 private key", path.display());
+        Ok(Self { path, public })
+    }
+}
+
+async fn keygen(args: &[&str], path: &Path) -> Result<String> {
+    let output = Command::new("ssh-keygen")
+        .args(args)
+        .arg(path)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("running ssh-keygen for the server signing key")?;
+    ensure!(output.status.success(), "ssh-keygen: {}", String::from_utf8_lossy(&output.stderr).trim());
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+pub async fn server_key(State(app): State<App>) -> String {
+    format!("{}\n", app.signing_key.public)
+}
 
 pub fn plain_principal(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -98,10 +158,12 @@ struct TrustFiles {
 }
 
 impl TrustFiles {
-    fn prepare<'a>(data: &Path, keys: impl IntoIterator<Item = &'a SigningKey>) -> Result<Self> {
+    fn prepare<'a>(data: &Path, server_key: &str, keys: impl IntoIterator<Item = &'a SigningKey>) -> Result<Self> {
         let mut allowed = NamedTempFile::new_in(data).context("preparing allowed signers")?;
         let mut revoked = NamedTempFile::new_in(data).context("preparing revoked signers")?;
+        writeln!(allowed, "{SERVER_PRINCIPAL} namespaces=\"git\" {server_key}").context("writing server signer")?;
         for key in keys {
+            ensure!(key.key != server_key, "the server signing key is in the member key registry");
             if key.revoked != 0 {
                 writeln!(revoked, "{}", key.key).context("writing revoked signers")?;
                 continue;
@@ -133,7 +195,7 @@ fn publish(file: NamedTempFile, data: &Path, name: &str) -> Result<()> {
 
 pub async fn write_files(app: &App) -> Result<()> {
     let keys = all(app, "").await?;
-    TrustFiles::prepare(&app.config.data, &keys)?.publish(&app.config.data)
+    TrustFiles::prepare(&app.config.data, &app.signing_key.public, &keys)?.publish(&app.config.data)
 }
 
 pub async fn commits(app: &App, repo: &str, range: &str) -> Result<Vec<PullCommit>> {
@@ -251,6 +313,10 @@ pub async fn add(State(app): State<App>, by: Member, Json(new): Json<NewKey>) ->
         return refuse(StatusCode::FORBIDDEN, "member name is not an SSH principal");
     }
     let key = public_key(&new.key).map_err(|e| Fail(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let server_key = &app.signing_key.public;
+    if &key == server_key {
+        return refuse(StatusCode::CONFLICT, "the server signing key cannot be registered");
+    }
     let fingerprint = {
         let _slot = app
             .key_checks
@@ -269,7 +335,7 @@ pub async fn add(State(app): State<App>, by: Member, Json(new): Json<NewKey>) ->
         if known.removed_at != 0 {
             return refuse(StatusCode::CONFLICT, format!("{fingerprint} is retired; use a new key"));
         }
-        TrustFiles::prepare(data, &keys)?.publish(data)?;
+        TrustFiles::prepare(data, server_key, &keys)?.publish(data)?;
         return Ok(Json(keys.swap_remove(index)));
     }
 
@@ -283,7 +349,7 @@ pub async fn add(State(app): State<App>, by: Member, Json(new): Json<NewKey>) ->
         removed_at: 0,
         revoked: 0,
     };
-    let files = TrustFiles::prepare(data, keys.iter().chain(std::iter::once(&key)))?;
+    let files = TrustFiles::prepare(data, server_key, keys.iter().chain(std::iter::once(&key)))?;
     // Publish additions only after they are committed; a failed publish can be retried with the same key.
     sqlx::query(
         "INSERT INTO signing_keys (id, member, format, key, fingerprint, added_at, removed_at, revoked) \
@@ -327,7 +393,7 @@ async fn retire(app: &App, by: Member, fingerprint: &str, revoke: bool) -> Reply
     if revoke {
         key.revoked = 1;
     }
-    let TrustFiles { allowed, revoked } = TrustFiles::prepare(data, &keys)?;
+    let TrustFiles { allowed, revoked } = TrustFiles::prepare(data, &app.signing_key.public, &keys)?;
     let (first, second) =
         if revoke { ((revoked, REVOKED), (allowed, ALLOWED)) } else { ((allowed, ALLOWED), (revoked, REVOKED)) };
     // Narrow trust before committing. On revocation, the deny list takes effect even if the allow list stays stale.
@@ -362,8 +428,8 @@ mod tests {
             removed_at: 1_796_785_376_900,
             revoked: 0,
         };
-        TrustFiles::prepare(data.path(), [&key]).unwrap().publish(data.path()).unwrap();
-        assert_eq!(std::fs::read(data.path().join(ALLOWED)).unwrap(), b"");
+        TrustFiles::prepare(data.path(), "server key", [&key]).unwrap().publish(data.path()).unwrap();
+        assert_eq!(std::fs::read(data.path().join(ALLOWED)).unwrap(), b"anthub namespaces=\"git\" server key\n");
         assert_eq!(std::fs::read(data.path().join(REVOKED)).unwrap(), b"");
     }
 }

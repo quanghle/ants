@@ -49,6 +49,11 @@ docker build -f contrib/container/Containerfile -t anthub .
 `data/anthub.toml` with `listen = "0.0.0.0:4290"` and `data = "/data"`. Away from the machine of `ants auth`, copy its
 `revoked.json` to `data/` after each `ants auth revoke`: until then a revoked member still gets in.
 
+`anthub serve` creates an Ed25519 SSH signing key at `DATA/signing_key` (mode `0600`). Back up that private key with
+the repositories and database, and keep it on the persistent data volume across upgrades and restores. A database
+copy does not copy the key. Restore a missing key before restarting an existing server. Keep it private: anyone with
+it can sign commits as `anthub`.
+
 `anthub repo create` uses Git's `files` ref backend so hiding internal refs does not suppress branch advertisements
 on Git 2.47. Existing repositories are not converted.
 
@@ -108,12 +113,20 @@ member permanently. Only that member or an admin can remove or revoke it. Remova
 signatures from its time in use; revocation also invalidates earlier signatures. Use a fresh key after either action.
 Revoking sign-in credentials does not revoke registered signing keys.
 
-The server rebuilds `DATA/allowed_signers` and `DATA/revoked_signers` from the database at startup and updates them as
-keys change. Trust uses the commit's committer time, at second precision. A key removed in its registration second
+The server rebuilds `DATA/allowed_signers` and `DATA/revoked_signers` at startup and updates them as keys change.
+Trust for member keys uses the commit's committer time, at second precision. A key removed in its registration second
 has no trusted window. `anthub pr show N` reports each pull commit as `verified by MEMBER`, `unverified`, or
-`unsigned`. Only registered SSH signatures can verify. `GET /api/repos/R/pulls/N` includes the same states in its
+`unsigned`. Only trusted SSH signatures can verify. `GET /api/repos/R/pulls/N` includes the same states in its
 `commits` array. The list reflects current trust, including revocations made after the push. Signature status is
 informational; see the [signed-commits design](docs/design/signed-commits.md) for the planned merge rule.
+
+The public key for `anthub` is at `GET /api/signing-key` (plain OpenSSH text, no sign-in required). Obtain it from a
+trusted server URL and add it to a local Git allowed-signers file to verify merge commits:
+
+```sh
+curl -fsS https://hub.example/api/signing-key | sed 's/^/anthub namespaces="git" /' > anthub.allowed-signers
+git -c gpg.ssh.allowedSignersFile="$PWD/anthub.allowed-signers" verify-commit SHA
+```
 
 ## Merging
 
@@ -121,6 +134,10 @@ The repo owner's first push makes `main`; only the merge queue moves it afterwar
 arms a pull request, even before it is ready. `anthub pr show N` reports blockers or the queue position.
 `anthub pr merge N --cancel` disarms it. Once a pull request lands, its branch is deleted if it still points to the
 merged head.
+
+The server signs both plain and squash merge commits as `anthub`. This signature attests to the merge, not to the
+authors of the pull's commits. A squash drops the original commits from the base history; a plain merge retains them.
+On upgrade, unlanded unsigned candidates are rebuilt as signed commits. Already-landed commits are not rewritten.
 
 A pull request enters the queue when it has enough approvals of its current head, nobody's latest verdict asks for
 changes, it does not conflict with `main`, and no required trial check has failed. Pending trial checks can be shared
