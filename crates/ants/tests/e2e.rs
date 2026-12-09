@@ -41,6 +41,8 @@ mod full;
 mod junk;
 #[path = "e2e/leaf.rs"]
 mod leaf;
+#[path = "e2e/lifecycle_burst.rs"]
+mod lifecycle_burst;
 #[path = "e2e/many.rs"]
 mod many;
 #[path = "e2e/moves.rs"]
@@ -62,6 +64,11 @@ fn main() {
     let filters: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     if filters == ["soak"] {
         return soak::run_probe();
+    }
+    match filters.as_slice() {
+        [probe] if probe == "lifecycle_burst" => return lifecycle_burst::measure(),
+        [mode, log] if mode == "lifecycle-probe-provider" => return lifecycle_burst::provider(Path::new(log)),
+        _ => {}
     }
     let tests: [(&str, fn()); 23] = [
         ("ask_gets_the_reply_of_a_daemon_harness", ask_gets_the_reply_of_a_daemon_harness),

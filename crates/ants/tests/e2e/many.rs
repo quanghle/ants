@@ -147,7 +147,7 @@ pub fn many_ants_in_worktrees_answer_once_and_clean_up() {
 }
 
 /// A git repository at `path` with one commit of a few files.
-fn make_repo(path: &Path) {
+pub(super) fn make_repo(path: &Path) {
     std::fs::create_dir_all(path.join("src")).unwrap();
     for i in 0..5 {
         std::fs::write(path.join("src").join(format!("f{i}.txt")), format!("file {i}\n")).unwrap();
@@ -173,7 +173,7 @@ fn branches(repo: &Path) -> Vec<String> {
 }
 
 /// How many of the ants named `m-…` are in the colony.
-fn served(ants: &impl Fn(&[&str]) -> Command) -> usize {
+pub(super) fn served(ants: &impl Fn(&[&str]) -> Command) -> usize {
     let colony = ants(&["colony", "--json"]).output().unwrap();
     String::from_utf8_lossy(&colony.stdout)
         .lines()
