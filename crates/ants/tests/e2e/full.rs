@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use ants_daemon::monitoring::storage::CHECK_EVERY;
 use ants_test_support::{NatsServer, wait_until};
 use async_nats::jetstream;
 
@@ -97,7 +98,9 @@ pub fn a_full_hub_answers_once_space_returns() {
         stalled.then_some(()).ok_or_else(|| format!("replies not refused\n{}", logs()))
     });
     let stress: u64 = std::env::var("ANTS_STRESS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
-    std::thread::sleep(Duration::from_secs(if stress == 0 { 3 } else { stress * 5 * 30 + 30 }));
+    let hold = Duration::from_secs(if stress == 0 { 3 } else { stress * 5 * 30 + 30 });
+    // Keep the control client responding to NATS pings through the prolonged outage.
+    runtime.block_on(async { tokio::time::sleep(hold).await });
     if let (Some(before), Some(after)) = (cpu, cpu_seconds(daemon.pid())) {
         let busy = after - before;
         assert!(busy < full.elapsed().as_secs_f64() / 2.0, "the daemon spun {busy:.1} s on a full store\n{}", logs());
@@ -105,8 +108,8 @@ pub fn a_full_hub_answers_once_space_returns() {
     let early = answers(&replies(&ants));
     assert!(tokens.iter().all(|token| !early.contains_key(token)), "answered on a full store: {early:?}");
 
-    // Room again, though past the warning share: the daemon's first reading of the usage, 30 s after it started,
-    // warns the human, and every accepted message is answered once, on its retry.
+    // Room again, though past the warning share: every accepted message answers on retry. The next storage check
+    // warns the human, even if an earlier check could not store its warning while full.
     runtime.block_on(async { js.delete_stream(FILLER).await.unwrap() });
     filler();
     let filled = runtime.block_on(fill(&js, 100_000, STORE * 7 / 10 / 100_000));
@@ -125,12 +128,16 @@ pub fn a_full_hub_answers_once_space_returns() {
             }
         }
         assert!(
-            freed.elapsed() < Duration::from_secs(90),
-            "unanswered once freed: {missing:?}, warned: {}\n{}",
-            warned.is_some(),
+            missing.is_empty() || freed.elapsed() < Duration::from_secs(90),
+            "unanswered once freed: {missing:?}\n{}",
             logs()
         );
-        std::thread::sleep(Duration::from_secs(1));
+        assert!(
+            warned.is_some() || freed.elapsed() < CHECK_EVERY + Duration::from_secs(30),
+            "no storage warning once freed\n{}",
+            logs(),
+        );
+        std::thread::sleep(Duration::from_secs(if missing.is_empty() { 5 } else { 1 }));
     }
     std::thread::sleep(Duration::from_secs(2));
     let answered = answers(&replies(&ants));
