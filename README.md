@@ -38,6 +38,13 @@ nothing revoked.
 
 ### In a container
 
+Build from the anthub repository root; the pinned `ants-proto` release is fetched from GitHub, with no sibling
+ants checkout needed:
+
+```sh
+docker build -f contrib/container/Containerfile -t anthub .
+```
+
 `contrib/container` has a `Containerfile` and a `compose.yml`, which keeps everything in `./data`: write
 `data/anthub.toml` with `listen = "0.0.0.0:4290"` and `data = "/data"`. Away from the machine of `ants auth`, copy its
 `revoked.json` to `data/` after each `ants auth revoke`: until then a revoked member still gets in.
