@@ -337,6 +337,26 @@ fn only_members_of_the_colony_sign_in() {
 }
 
 #[test]
+fn git_http_advertises_all_branches_alongside_internal_refs() {
+    let hub = Hub::with_repo(None);
+    let main = ok(&mut hub.git("dev-a", &["rev-parse", "HEAD"]));
+    let main = main.trim();
+    ok(&mut hub.git("dev-a", &["switch", "-qc", "topic"]));
+    hub.commit("dev-a", "topic", "first topic commit");
+    ok(&mut hub.git("dev-a", &["push", "-q", "origin", "topic"]));
+    hub.bare(&["update-ref", "refs/anthub/trial/1", main]);
+
+    let topic = hub.commit("dev-a", "topic", "second topic commit");
+    ok(&mut hub.git("dev-a", &["push", "-q", "origin", "topic"]));
+    let advertised = ok(&mut hub.git("dev-b", &["ls-remote", "--refs", "--sort=refname", "origin"]));
+    assert_eq!(advertised, format!("{main}\trefs/heads/main\n{topic}\trefs/heads/topic\n"));
+    ok(&mut hub.git("dev-b", &["fetch", "-q", "origin"]));
+    assert_eq!(ok(&mut hub.git("dev-b", &["rev-parse", "origin/topic"])).trim(), topic);
+
+    assert_eq!(hub.bare(&["rev-parse", "--show-ref-format"]), "files");
+}
+
+#[test]
 fn the_default_branch_changes_only_by_merging() {
     let hub = Hub::with_repo(None);
     let old = ok(&mut hub.git("dev-a", &["rev-parse", "HEAD"])).trim().to_owned();

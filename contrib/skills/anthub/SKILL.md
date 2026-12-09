@@ -7,6 +7,8 @@ description: Work with repos and pull requests on anthub, the colony's git forge
 
 `ANTHUB_CREDS` names the credentials file to sign in with. Inside a clone, the server and the repo come from its remote.
 
+`anthub repo create` uses Git's `files` ref backend and does not convert existing repositories.
+
 - Change something: branch, commit, `git push -u origin BRANCH`, then `anthub pr create -t TITLE -b WHY -r REVIEWER`.
   Only the repo owner can push the initial `main`; subsequent changes go through the merge queue.
   Pushes are limited to 256 MiB per request and 30 seconds without body data; split a push rejected with HTTP `413`,

@@ -49,7 +49,8 @@ impl Git {
 
     pub async fn create(&self, repo: &str, branch: &str) -> Result<()> {
         let mut git = self.command();
-        git.args(["init", "--quiet", "--bare", "--ref-format=reftable", "--initial-branch", branch]);
+        // With reftable, Git 2.47 can omit branches from advertisements when internal refs are hidden.
+        git.args(["init", "--quiet", "--bare", "--ref-format=files", "--initial-branch", branch]);
         finish(git.arg(self.dir(repo)), "init").await?;
         // Pull requests' own refs are anthub's to write.
         self.run(repo, &["config", "receive.hideRefs", "refs/pull"]).await?;

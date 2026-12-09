@@ -49,6 +49,9 @@ docker build -f contrib/container/Containerfile -t anthub .
 `data/anthub.toml` with `listen = "0.0.0.0:4290"` and `data = "/data"`. Away from the machine of `ants auth`, copy its
 `revoked.json` to `data/` after each `ants auth revoke`: until then a revoked member still gets in.
 
+`anthub repo create` uses Git's `files` ref backend so hiding internal refs does not suppress branch advertisements
+on Git 2.47. Existing repositories are not converted.
+
 ### Push upload limits
 
 Smart HTTP pushes may send up to 256 MiB per request, including the ref commands and the pack, with at most 30 seconds
