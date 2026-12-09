@@ -1,0 +1,7 @@
+*
+!.cargo/config.toml
+!Cargo.lock
+!Cargo.toml
+!rust-toolchain.toml
+!migrations/*.sql
+!src/**

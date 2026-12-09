@@ -1,0 +1,16 @@
+# The server with everything it keeps in ./data: anthub.toml (url, listen = "0.0.0.0:4290", data = "/data", …), the
+# repos, the database, the private signing_key (0600) and revoked.json.
+services:
+  anthub:
+    image: anthub
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["./data:/data"]
+    ports: ["3340:4290"]
+    logging:
+      options: { max-size: 10m, max-file: "3" }

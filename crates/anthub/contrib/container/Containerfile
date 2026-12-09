@@ -1,0 +1,13 @@
+# The server and git: docker build -f contrib/container/Containerfile -t anthub .
+FROM rust:1.100-slim-trixie AS build
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git openssh-client && rm -rf /var/lib/apt/lists/*
+RUN groupadd --gid 1000 anthub && \
+    useradd --uid 1000 --gid anthub --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin anthub
+COPY --from=build /src/target/release/anthub /usr/local/bin/anthub
+CMD ["anthub", "serve", "--config", "/data/anthub.toml"]
