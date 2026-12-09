@@ -47,6 +47,8 @@ mod many;
 mod moves;
 #[path = "e2e/restart.rs"]
 mod restart;
+#[path = "e2e/soak.rs"]
+mod soak;
 #[path = "e2e/storm.rs"]
 mod storm;
 #[path = "e2e/tasks.rs"]
@@ -56,6 +58,10 @@ fn main() {
     let me = std::env::args().next().unwrap_or_default();
     if Path::new(&me).file_stem().is_some_and(|name| name == "copilot" || name == "stub-adapter") {
         return stub_harness();
+    }
+    let filters: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
+    if filters == ["soak"] {
+        return soak::run_probe();
     }
     let tests: [(&str, fn()); 23] = [
         ("ask_gets_the_reply_of_a_daemon_harness", ask_gets_the_reply_of_a_daemon_harness),
@@ -103,7 +109,6 @@ fn main() {
         ("an_ant_moves_between_leaf_machines_and_back", moves::leaf::an_ant_moves_between_leaf_machines_and_back),
         ("a_loaded_task_board_closes_each_task_once", tasks::a_loaded_task_board_closes_each_task_once),
     ];
-    let filters: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     for (name, test) in tests {
         if filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())) {
             test();

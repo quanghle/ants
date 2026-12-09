@@ -84,6 +84,9 @@ skipped checks.
 - Test servers use JetStream v2 ack and flow-control subjects (`js_ack_fc_v2: true`).
 - `ANTS_STRESS=N cargo test -p ants --test e2e -- flood reloads_under flapping storm many_ants task_board` runs the
   stress tests at N times their size (minutes, not run by CI or the script).
+- `ANTS_REQUIRE_TOOLS=1 cargo test --locked --release -p ants --test e2e -- soak` runs one hour on an isolated NATS
+  server. Set `ANTS_SOAK_SECONDS=90000` to continue for 24 hours after the one-hour audit passes. The probe checks
+  for lost or duplicate replies and samples private memory, descriptors, daemon children and JetStream bytes.
 - `cargo deny --locked check` (skipped without cargo-deny). A new license goes into `deny.toml`'s allow-list only if
   permissive.
 - Dependency cooldown: `cargo update` and `cargo add` take only versions published at least 24 hours ago, and a

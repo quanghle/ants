@@ -995,7 +995,7 @@ impl Footprint {
 }
 
 /// The private memory of process `pid` in KB: RssAnon on Linux, the physical footprint `top` shows on macOS.
-fn private_kb(pid: u32) -> Option<u64> {
+pub(super) fn private_kb(pid: u32) -> Option<u64> {
     if cfg!(target_os = "linux") {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
         let line = status.lines().find(|l| l.starts_with("RssAnon:"))?;
