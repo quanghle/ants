@@ -64,6 +64,9 @@ anthub move-database postgres://anthub:PASSWORD@db/anthub     # with the server 
 It copies the database into the empty database, all or nothing. Then set `database` to it and start the server. CI logs
 are files under `data/logs/`; keep that directory with the data when moving the server.
 
+For an existing database from `c2cb765` with migrations `0001`–`0004` applied, follow the
+[one-time schema upgrade](docs/ops/schema-baseline.md) before starting the new server.
+
 ## Client
 
 ```sh
@@ -169,10 +172,6 @@ Keep the `NAME=value` file on the runner, under a separate user, container or VM
 blank lines and `#` comment lines are ignored. Only names listed by the check are injected; a missing name fails the
 job. Exact values are replaced with `***` in streamed logs and summaries. This does not hide transformed values or
 make untrusted code safe to run with secrets. Local runs never receive runner secrets.
-
-Upgrading from head-based checks cancels unfinished legacy jobs and builds trials for existing open pull requests
-when read or pushed to. Completed legacy logs remain on disk. The first reconciliation schedules `main` checks
-at the existing `main` head, if configured.
 
 ## Notifications
 
