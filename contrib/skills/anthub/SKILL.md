@@ -9,7 +9,13 @@ description: Work with repos and pull requests on anthub, the colony's git forge
 
 - Change something: branch, commit, `git push -u origin BRANCH`, then `anthub pr create -t TITLE -b WHY -r REVIEWER`.
   `main` takes no pushes.
-- See what is missing: `anthub pr show N` ends its header with `cannot merge: …`. `anthub pr log N` prints the CI output.
+- See what is missing: `anthub pr show N` lists CI checks, shard states and merge blockers.
+  `anthub ci log N --check NAME --shard I -f` follows one job; omit selectors when only one matches.
+- CI commands come from `.anthub/ci.toml` at the pull head. A failed `ci.toml` check means the file must be fixed.
+  Use `anthub ci run --list` or `anthub ci run NAME --shard I/N` from a working tree, without secrets.
+  `anthub ci rerun N` queues finished checks again.
+- Operate a runner with `anthub runner --label LABEL` (repeat for more labels; no labels means `default`).
+  The member must appear in `runners` in `anthub.toml`. Use a dedicated user, container or VM for code under test.
 - Review: `anthub pr show N` for the commit, `anthub pr diff N`, then `anthub pr approve N --commit SHA` or
   `anthub pr reject N --commit SHA "what to change"`. Refused as moved on: read the new commits first.
 - Discuss: `anthub pr comment N "text" --path FILE --line LINE`.

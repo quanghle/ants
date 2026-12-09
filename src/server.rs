@@ -87,7 +87,9 @@ fn token(headers: &HeaderMap) -> Option<String> {
 }
 
 pub async fn serve(config: Config) -> Result<()> {
-    std::fs::create_dir_all(config.data.join("repos"))?;
+    for dir in ["repos", "logs"] {
+        std::fs::create_dir_all(config.data.join(dir))?;
+    }
     let app = Arc::new(Server {
         db: db::open(&config.database).await.context("opening the database")?,
         git: Git { root: config.data.join("repos") },
@@ -103,19 +105,21 @@ pub async fn serve(config: Config) -> Result<()> {
         .route("/api/repos/{repo}/pulls", get(list_pulls).post(open_pull))
         .route("/api/repos/{repo}/pulls/{number}", get(show_pull))
         .route("/api/repos/{repo}/pulls/{number}/diff", get(diff))
-        .route("/api/repos/{repo}/pulls/{number}/log", get(jobs::log))
         .route("/api/repos/{repo}/pulls/{number}/comments", post(comment))
         .route("/api/repos/{repo}/pulls/{number}/merge", post(merge))
         .route("/api/repos/{repo}/pulls/{number}/close", post(close))
         .route("/api/repos/{repo}/pulls/{number}/rerun", post(jobs::rerun))
         .route("/api/jobs/claim", post(jobs::claim))
         .route("/api/jobs/{id}", post(jobs::finish))
+        .route("/api/jobs/{id}/beat", post(jobs::beat))
+        .route("/api/jobs/{id}/log", get(jobs::log))
         .route("/{repo}/info/refs", get(git_http::refs))
         .route("/{repo}/git-upload-pack", post(git_http::fetch))
         .route("/{repo}/git-receive-pack", post(git_http::push))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(app.config.listen).await?;
     tracing::info!("serving {} on {}", app.config.url, listener.local_addr()?);
+    tokio::spawn(jobs::reap(app.clone()));
     tokio::spawn(notify::deliver(app));
     let stop = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();

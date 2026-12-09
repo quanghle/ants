@@ -1,91 +1,365 @@
-//! `anthub runner`: takes CI jobs and runs a command, such as `act push`, at each job's commit.
+//! Execute checks locally or as an authenticated runner.
 
 use std::{
-    io::{Read, Seek, SeekFrom},
+    fs::{File, OpenOptions},
+    io::{ErrorKind, Read, Seek, SeekFrom},
     os::unix::process::CommandExt,
-    process::{Command, Stdio},
+    path::Path,
+    process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
-    api::{Job, JobResult},
-    client::{Connect, git_for},
-    jobs::LEASE_MS,
+    api::{Job, JobBeat, JobClaim, JobControl, JobResult, now_ms},
+    ci_config::{self, CiConfig, Event, valid_label},
+    client::{Client, Connect, git_for},
+    jobs::{BEAT, CHUNK, SUMMARY, drop_partial_utf8},
 };
 
-/// The end of a job's output that is kept.
-const LOG: u64 = 256 << 10;
-/// What a job's command keeps of the runner's environment: none of its credentials.
 const ENV: [&str; 6] = ["PATH", "HOME", "LANG", "TMPDIR", "DOCKER_HOST", "XDG_RUNTIME_DIR"];
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const CHECKOUT_TIMEOUT: Duration = Duration::from_mins(5);
 
-pub fn run(connect: &Connect, command: &str, once: bool) -> Result<()> {
+pub fn run(connect: &Connect, labels: Vec<String>, once: bool) -> Result<()> {
+    ensure!(
+        labels.len() <= 64 && labels.iter().all(|label| valid_label(label)),
+        "expected at most 64 valid runner labels"
+    );
+    let request = JobClaim { labels };
     loop {
-        match next(connect, command) {
+        match next(connect, &request) {
             Ok(_) if once => return Ok(()),
             Err(e) if once => return Err(e),
             Ok(true) => {}
             Ok(false) => std::thread::sleep(Duration::from_secs(3)),
             Err(e) => {
                 tracing::error!("{e:#}");
-                std::thread::sleep(Duration::from_secs(10));
+                std::thread::sleep(BEAT);
             }
         }
     }
 }
 
-fn next(connect: &Connect, command: &str) -> Result<bool> {
-    let client = connect.client()?;
-    let Some(job) = client.post::<Option<Job>>("/api/jobs/claim", &())? else { return Ok(false) };
-    tracing::info!("{} {} at {}", job.repo, job.branch, job.sha);
-    let (success, log) = work(&client.url, &job, command).unwrap_or_else(|e| (false, format!("{e:#}")));
-    tracing::info!("{} {}: {}", job.repo, job.branch, if success { "success" } else { "failure" });
-    // The session may have ended during the job.
-    let result = JobResult { claim: job.claim, success, log };
-    connect.client()?.text("POST", &format!("/api/jobs/{}", job.id), Some(&result))?;
+fn next(connect: &Connect, request: &JobClaim) -> Result<bool> {
+    let mut client = connect.client_with_timeout(REQUEST_TIMEOUT)?;
+    let Some(job) = client.post::<Option<Job>>("/api/jobs/claim", request)? else { return Ok(false) };
+    let description = format!("{}/{} {}/{} at {}", job.repo, job.check, job.shard, job.shards, job.sha);
+    tracing::info!("running {description}");
+    let dir = tempfile::tempdir()?;
+    let tree = dir.path().join("checkout");
+    let summary_path = dir.path().join("summary");
+    let mut output = Output { file: tempfile::NamedTempFile::new_in(dir.path())?, offset: 0 };
+    let writer = OpenOptions::new().append(true).open(output.file.path())?;
+    let url = client.url.clone();
+    let clock = Instant::now();
+    let timeout = Duration::from_millis(u64::try_from(job.timeout_ms)?);
+    let mut next_beat = clock + BEAT;
+    let path = format!("/api/jobs/{}", job.id);
+    let mut tick = || {
+        if Instant::now() < next_beat {
+            return Ok(false);
+        }
+        next_beat = Instant::now() + BEAT;
+        heartbeat(connect, &mut client, &path, &job.claim, output.take(false)?.0)
+    };
+    let result = checkout(connect, &url, &job, &tree, clock + CHECKOUT_TIMEOUT, &mut tick)?;
+    let (success, diagnostic) = match result {
+        Outcome::Exited(s) if s.success() => {
+            ensure!(job.secrets.is_empty(), "this runner does not support jobs with secrets");
+            let mut shell = shell(
+                &tree,
+                &job.run,
+                &job.repo,
+                &job.sha,
+                &job.base,
+                &job.event,
+                job.pull,
+                &job.check,
+                job.shard,
+                job.shards,
+                &summary_path,
+            );
+            shell.stdout(writer.try_clone()?).stderr(writer);
+            match supervise(&mut shell, Instant::now() + timeout, &mut tick)? {
+                Outcome::Exited(s) => (s.success(), ""),
+                Outcome::Timeout => (false, "stopped: check timed out"),
+                Outcome::Cancelled => {
+                    tracing::info!("cancelled {description}");
+                    return Ok(true);
+                }
+            }
+        }
+        Outcome::Exited(_) => (false, "git checkout failed"),
+        Outcome::Timeout => (false, "stopped: checkout timed out"),
+        Outcome::Cancelled => {
+            tracing::info!("cancelled {description}");
+            return Ok(true);
+        }
+    };
+    let (success, summary, diagnostic) = if diagnostic.is_empty() {
+        match read_summary(&summary_path) {
+            Ok(summary) => (success, summary, String::new()),
+            Err(e) => {
+                let error = format!("reading CI summary: {e:#}");
+                (false, error.clone(), error)
+            }
+        }
+    } else {
+        (false, diagnostic.into(), diagnostic.into())
+    };
+    loop {
+        let (mut log, more) = output.take(true)?;
+        if more {
+            if heartbeat(connect, &mut client, &path, &job.claim, log)? {
+                tracing::info!("cancelled {description}");
+                break;
+            }
+        } else {
+            if !diagnostic.is_empty() {
+                log.push_str(&format!("\n{diagnostic}\n"));
+            }
+            renew(connect, &mut client)?;
+            let report = JobResult { claim: job.claim, success, log, summary };
+            let control: JobControl = client.post(&path, &report)?;
+            let state = if control.cancel {
+                "cancelled"
+            } else if success {
+                "success"
+            } else {
+                "failure"
+            };
+            tracing::info!("{description}: {state}");
+            break;
+        }
+    }
     Ok(true)
 }
 
-fn work(url: &str, job: &Job, command: &str) -> Result<(bool, String)> {
-    let dir = tempfile::tempdir()?;
-    let tree = dir.path().join(&job.repo);
-    let from = format!("{url}/{}.git", job.repo);
-    let cloned = git_for(url)?.args(["clone", "--quiet", "--no-checkout"]).arg(&from).arg(&tree).status()?;
-    ensure!(cloned.success(), "git clone failed");
-    let mut fetch = git_for(url)?;
-    let fetched = fetch.arg("-C").arg(&tree).args(["fetch", "--quiet", "origin", &job.sha]).status()?;
-    ensure!(fetched.success(), "fetching {} failed", job.sha);
-    let mut checkout = Command::new("git");
-    let checkout = checkout.arg("-C").arg(&tree).args(["checkout", "--quiet", "-B", &job.branch, &job.sha]).status()?;
-    ensure!(checkout.success(), "checking {} out failed", job.sha);
-
-    let mut output = tempfile::tempfile()?;
-    let mut shell = Command::new("sh");
-    shell.arg("-c").arg(command).current_dir(&tree).env_clear().env("CI", "true").process_group(0);
-    shell.envs(ENV.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
-    shell.env("ANTHUB_SHA", &job.sha).env("ANTHUB_BRANCH", &job.branch);
-    let mut child = shell.stdin(Stdio::null()).stdout(output.try_clone()?).stderr(output.try_clone()?).spawn()?;
-    let until = Instant::now() + Duration::from_millis(LEASE_MS.unsigned_abs()) - Duration::from_mins(5);
-    let status = loop {
-        match child.try_wait()? {
-            Some(status) => break Some(status),
-            None if Instant::now() > until => break None,
-            None => std::thread::sleep(Duration::from_millis(200)),
-        }
-    };
-    // What it left running ends with it.
-    let group = format!("-{}", child.id());
-    Command::new("kill").args(["-KILL", "--", &group]).stderr(Stdio::null()).status()?;
-    child.wait()?;
-
-    let length = output.seek(SeekFrom::End(0))?;
-    output.seek(SeekFrom::Start(length.saturating_sub(LOG)))?;
-    let mut log = Vec::new();
-    output.read_to_end(&mut log)?;
-    let mut log = String::from_utf8_lossy(&log).into_owned();
-    if status.is_none() {
-        log.push_str("\nstopped: it ran too long\n");
+fn renew(connect: &Connect, client: &mut Client) -> Result<()> {
+    if client.session.expires_at <= now_ms().unsigned_abs() / 1000 + 30 {
+        *client = connect.client_with_timeout(REQUEST_TIMEOUT)?;
     }
-    Ok((status.is_some_and(|s| s.success()), log))
+    Ok(())
+}
+
+fn heartbeat(connect: &Connect, client: &mut Client, path: &str, claim: &str, log: String) -> Result<bool> {
+    renew(connect, client)?;
+    let control: JobControl = client.post(&format!("{path}/beat"), &JobBeat { claim: claim.into(), log })?;
+    Ok(control.cancel)
+}
+
+struct Output {
+    file: tempfile::NamedTempFile,
+    offset: u64,
+}
+
+impl Output {
+    fn take(&mut self, ended: bool) -> Result<(String, bool)> {
+        let file = self.file.as_file_mut();
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut bytes = Vec::new();
+        file.take(CHUNK as u64 + 1).read_to_end(&mut bytes)?;
+        let more = bytes.len() > CHUNK;
+        bytes.truncate(CHUNK);
+        if more || !ended {
+            drop_partial_utf8(&mut bytes);
+        }
+        self.offset += u64::try_from(bytes.len())?;
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), more))
+    }
+}
+
+fn read_summary(path: &Path) -> Result<String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => bail!("ANTHUB_SUMMARY is not a regular file"),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e.into()),
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(SUMMARY as u64).read_to_end(&mut bytes)?;
+    let mut summary = String::from_utf8_lossy(&bytes).into_owned();
+    summary.truncate(summary.floor_char_boundary(SUMMARY));
+    Ok(summary)
+}
+
+fn checkout(
+    connect: &Connect,
+    url: &str,
+    job: &Job,
+    tree: &Path,
+    until: Instant,
+    tick: &mut impl FnMut() -> Result<bool>,
+) -> Result<Outcome> {
+    let mut init = Command::new("git");
+    let outcome = supervise(init.args(["init", "--quiet"]).arg(tree), until, tick)?;
+    if !matches!(outcome, Outcome::Exited(status) if status.success()) {
+        return Ok(outcome);
+    }
+    let from = format!("{url}/{}.git", job.repo);
+    let mut fetch = git_for(url)?;
+    fetch
+        .arg("-C")
+        .arg(tree)
+        .args(["fetch", "--quiet", "--no-tags", &from, &job.sha])
+        .env("ANTHUB_CREDS", connect.credentials()?.canonicalize()?)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if !job.base.is_empty() && job.base != job.sha {
+        fetch.arg(&job.base);
+    }
+    let outcome = supervise(&mut fetch, until, tick)?;
+    if !matches!(outcome, Outcome::Exited(status) if status.success()) {
+        return Ok(outcome);
+    }
+    supervise(Command::new("git").arg("-C").arg(tree).args(["checkout", "--quiet", "--detach", &job.sha]), until, tick)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shell(
+    tree: &Path,
+    command: &str,
+    repo: &str,
+    sha: &str,
+    base: &str,
+    event: &str,
+    pull: i64,
+    check: &str,
+    shard: i64,
+    shards: i64,
+    summary: &Path,
+) -> Command {
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg(command).current_dir(tree).env_clear();
+    shell.envs(ENV.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
+    shell
+        .env("CI", "true")
+        .env("ANTHUB_REPO", repo)
+        .env("ANTHUB_SHA", sha)
+        .env("ANTHUB_BASE", base)
+        .env("ANTHUB_EVENT", event)
+        .env("ANTHUB_PULL", if pull == 0 { String::new() } else { pull.to_string() })
+        .env("ANTHUB_CHECK", check)
+        .env("ANTHUB_SHARD", format!("{shard}/{shards}"))
+        .env("ANTHUB_SUMMARY", summary);
+    shell
+}
+
+enum Outcome {
+    Exited(ExitStatus),
+    Timeout,
+    Cancelled,
+}
+
+fn supervise(command: &mut Command, until: Instant, tick: &mut impl FnMut() -> Result<bool>) -> Result<Outcome> {
+    let mut child = ProcessGroup(command.stdin(Stdio::null()).process_group(0).spawn()?);
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            return Ok(Outcome::Exited(status));
+        }
+        if Instant::now() >= until {
+            return Ok(Outcome::Timeout);
+        }
+        if tick()? {
+            return Ok(Outcome::Cancelled);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+struct ProcessGroup(Child);
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        let group = format!("-{}", self.0.id());
+        let killed = Command::new("/bin/kill").args(["-KILL", "--", &group]).stderr(Stdio::null()).status();
+        if !killed.is_ok_and(|status| status.success()) {
+            // A group whose processes already exited is not an error.
+            if matches!(self.0.try_wait(), Ok(None))
+                && let Err(e) = self.0.kill()
+            {
+                tracing::error!("killing CI process: {e}");
+            }
+        }
+        if let Err(e) = self.0.wait() {
+            tracing::error!("waiting for CI process: {e}");
+        }
+    }
+}
+
+pub fn local(connect: &Connect, name: Option<&str>, shard: Option<&str>, list: bool) -> Result<()> {
+    let root = Command::new("git").args(["rev-parse", "--show-toplevel"]).output()?;
+    ensure!(root.status.success(), "ci run needs a Git working tree");
+    let root = std::path::PathBuf::from(String::from_utf8(root.stdout)?.trim_end_matches('\n'));
+    let path = root.join(ci_config::PATH);
+    let config = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "{} must be a regular file", path.display());
+            let mut bytes = Vec::new();
+            File::open(&path)?.take(ci_config::MAX_SIZE as u64 + 1).read_to_end(&mut bytes)?;
+            CiConfig::parse(&bytes).with_context(|| format!("reading {}", path.display()))?
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => CiConfig::default(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    if let Some(name) = name {
+        ensure!(config.check.contains_key(name), "no check {name:?} in {}", ci_config::PATH);
+    }
+    let selection = shard.map(parse_shard).transpose()?;
+    let repo = connect.repo().unwrap_or_else(|_| root.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    let sha = revision(&root, "HEAD")?;
+    let base = revision(&root, "refs/remotes/origin/main")?;
+    let dir = tempfile::tempdir()?;
+    let mut failed = Vec::new();
+    for (check, spec) in config.check.iter().filter(|(check, _)| name.is_none_or(|name| *check == name)) {
+        let shards = i64::from(spec.shards);
+        if list {
+            println!("{check}: {} ({shards} shard{})", spec.runner, if shards == 1 { "" } else { "s" });
+            continue;
+        }
+        let range = if let Some((i, n)) = selection {
+            ensure!(n == shards, "{check} has {shards} shards, not {n}");
+            i..=i
+        } else {
+            1..=shards
+        };
+        for i in range {
+            let summary = dir.path().join("summary");
+            let event = if spec.when == Event::Pull { "pull" } else { "main" };
+            let mut shell = shell(&root, &spec.run, &repo, &sha, &base, event, 0, check, i, shards, &summary);
+            let label = format!("{check} {i}/{shards}");
+            eprintln!("running {label}");
+            let result = supervise(&mut shell, Instant::now() + spec.timeout, &mut || Ok(false))?;
+            match result {
+                Outcome::Exited(status) if status.success() => {}
+                Outcome::Exited(status) => failed.push(format!("{label}: {status}")),
+                Outcome::Timeout => failed.push(format!("{label}: timed out")),
+                Outcome::Cancelled => unreachable!(),
+            }
+            match std::fs::remove_file(&summary) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    ensure!(failed.is_empty(), "{}", failed.join("; "));
+    Ok(())
+}
+
+fn parse_shard(text: &str) -> Result<(i64, i64)> {
+    let (shard, count) = text.split_once('/').context("a shard is I/N")?;
+    let (shard, count) = (shard.parse()?, count.parse()?);
+    ensure!((1..=16).contains(&count) && (1..=count).contains(&shard), "a shard is I/N with 1 <= I <= N <= 16");
+    Ok((shard, count))
+}
+
+fn revision(root: &Path, revision: &str) -> Result<String> {
+    let out = Command::new("git").current_dir(root).args(["rev-parse", "--verify", "--quiet", revision]).output()?;
+    match out.status.code() {
+        Some(0) => Ok(String::from_utf8(out.stdout)?.trim_end().into()),
+        Some(1) => Ok(String::new()),
+        _ => bail!("git rev-parse: {}", String::from_utf8_lossy(&out.stderr)),
+    }
 }

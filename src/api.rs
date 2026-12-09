@@ -61,6 +61,7 @@ pub struct PullView {
     pub comments: Vec<Comment>,
     /// `queued`, `running`, `success`, `failure`, or none when nothing runs.
     pub ci: String,
+    pub checks: Vec<CheckStatus>,
     /// Why it cannot be merged yet.
     pub blockers: Vec<String>,
 }
@@ -108,8 +109,50 @@ pub struct Job {
     pub id: String,
     pub repo: String,
     pub sha: String,
-    pub branch: String,
+    pub base: String,
+    pub event: String,
+    pub pull: i64,
+    pub check: String,
+    pub run: String,
+    pub shard: i64,
+    pub shards: i64,
+    pub timeout_ms: i64,
+    #[sqlx(skip)]
+    pub secrets: Vec<String>,
     pub claim: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, FromRow)]
+pub struct CheckStatus {
+    pub name: String,
+    pub state: String,
+    pub summary: String,
+    #[sqlx(skip)]
+    pub jobs: Vec<JobStatus>,
+}
+
+#[derive(Debug, Serialize, Deserialize, FromRow)]
+pub struct JobStatus {
+    pub id: String,
+    pub shard: i64,
+    pub state: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JobClaim {
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JobBeat {
+    pub claim: String,
+    pub log: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JobControl {
+    pub cancel: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -117,4 +160,13 @@ pub struct JobResult {
     pub claim: String,
     pub success: bool,
     pub log: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JobLog {
+    pub log: String,
+    pub next: i64,
+    pub more: bool,
+    pub state: String,
 }

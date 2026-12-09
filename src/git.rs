@@ -5,6 +5,8 @@ use std::{path::PathBuf, process::Stdio};
 use anyhow::{Context, Result, bail};
 use tokio::process::Command;
 
+use crate::ci_config;
+
 pub struct Git {
     pub root: PathBuf,
 }
@@ -78,8 +80,24 @@ impl Git {
         Ok(found.status.success())
     }
 
-    pub async fn has_workflows(&self, repo: &str, sha: &str) -> Result<bool> {
-        Ok(!self.run(repo, &["ls-tree", "--name-only", sha, ".github/workflows"]).await?.is_empty())
+    pub async fn ci_config(&self, repo: &str, sha: &str) -> Result<Result<ci_config::CiConfig>> {
+        let entry = self.run(repo, &["ls-tree", sha, "--", ci_config::PATH]).await?;
+        if entry.is_empty() {
+            return Ok(Ok(ci_config::CiConfig::default()));
+        }
+        let Some((mode, object)) = entry.split_once('\t').and_then(|(info, _)| info.split_once(" blob ")) else {
+            return Ok(Err(anyhow::anyhow!("{} must be a regular file", ci_config::PATH)));
+        };
+        if !matches!(mode, "100644" | "100755") {
+            return Ok(Err(anyhow::anyhow!("{} must be a regular file", ci_config::PATH)));
+        }
+        let size: usize = self.run(repo, &["cat-file", "-s", object]).await?.parse()?;
+        if size > ci_config::MAX_SIZE {
+            return Ok(Err(anyhow::anyhow!("{} exceeds {} bytes", ci_config::PATH, ci_config::MAX_SIZE)));
+        }
+        let read = self.at(repo, &["cat-file", "blob", object]).output().await?;
+        anyhow::ensure!(read.status.success(), "git cat-file: {}", String::from_utf8_lossy(&read.stderr));
+        Ok(ci_config::CiConfig::parse(&read.stdout))
     }
 
     /// The changes `head` made since it left `base`.

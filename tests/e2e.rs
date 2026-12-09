@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::mpsc::{Receiver, channel},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use data_encoding::{BASE64, BASE64URL_NOPAD};
@@ -173,6 +173,15 @@ impl Hub {
     fn next_heard(&self) -> Value {
         self.heard.recv_timeout(Duration::from_secs(10)).expect("a notification").1
     }
+
+    fn token(&self, who: &str) -> String {
+        let mut helper = self.anthub(who, &["credential", "get"]);
+        let mut helper = helper.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let host = self.url.trim_start_matches("http://");
+        write!(helper.stdin.take().unwrap(), "protocol=http\nhost={host}\n").unwrap();
+        let said = String::from_utf8(helper.wait_with_output().unwrap().stdout).unwrap();
+        said.lines().find_map(|line| line.strip_prefix("password=")).unwrap().to_owned()
+    }
 }
 
 fn run(command: &mut Command) -> Output {
@@ -276,12 +285,7 @@ fn the_default_branch_changes_only_by_merging() {
     refused(&mut hub.git("dev-a", &["push", "origin", "HEAD:refs/pull/1/head"]), "hidden ref");
 
     // A deletion naming no old commit, which git's own push never sends.
-    let mut helper = hub.anthub("dev-a", &["credential", "get"]);
-    let mut helper = helper.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let host = hub.url.trim_start_matches("http://");
-    write!(helper.stdin.take().unwrap(), "protocol=http\nhost={host}\n").unwrap();
-    let said = String::from_utf8(helper.wait_with_output().unwrap().stdout).unwrap();
-    let token = said.lines().find_map(|l| l.strip_prefix("password=")).unwrap();
+    let token = hub.token("dev-a");
     let none = "0".repeat(40);
     let line = format!("{none} {none} refs/heads/main\0 report-status");
     let push = format!("{:04x}{line}0000", line.len() + 4);
@@ -300,7 +304,23 @@ fn a_pull_request_merges_once_reviewed_and_green() {
     on_each_database(|database| {
         let hub = Hub::with_repo(database);
         ok(&mut hub.git("dev-a", &["switch", "-qc", "fix"]));
-        hub.commit("dev-a", ".github/workflows/ci.yml", "on: push");
+        hub.commit(
+            "dev-a",
+            ".anthub/ci.toml",
+            r#"[check.verify]
+runner = "arm"
+shards = 2
+run = '''printf '%s: %s\n' "$ANTHUB_SHARD" "$(cat lib)"
+test -z "${ANTHUB_CREDS:-}" && test -n "$ANTHUB_BASE" && test "$ANTHUB_CHECK" = verify &&
+test "$(git rev-parse HEAD)" = "$ANTHUB_SHA"
+'''
+
+[check.deploy]
+when = "main"
+run = "exit 99"
+secrets = ["DEPLOY"]
+"#,
+        );
         let first = hub.commit("dev-a", "lib", "one");
         ok(&mut hub.git("dev-a", &["push", "-q", "origin", "fix"]));
         let create = ["create", "--title", "Fix it", "--head", "fix", "-r", "dev-b"];
@@ -328,17 +348,24 @@ fn a_pull_request_merges_once_reviewed_and_green() {
         hub.next_heard();
         refused(&mut app("dev-b", &["merge", "1"]), "CI: queued");
 
-        // One job for each commit; only a runner of the config reports.
-        let runner = |who: &str, test: &str| hub.anthub(who, &["runner", "--once", "--command", test]);
-        refused(&mut runner("dev-a", "true"), "not among the server's runners");
-        ok(&mut runner("ci", "true"));
-        ok(&mut runner("ci", "echo \"creds: $ANTHUB_CREDS\"; cat lib; exit 3"));
-        assert_eq!(ok(&mut app("dev-a", &["log", "1"])), "creds: \ntwo");
-        assert!(hub.next_heard()["text"].as_str().unwrap().ends_with("ended: failure."));
-        refused(&mut app("dev-b", &["merge", "1"]), "CI: failure");
-        hub.pr("dev-a", &["rerun", "1"]);
-        ok(&mut runner("ci", "grep two lib"));
-        hub.next_heard();
+        let runner = |who: &str| hub.anthub(who, &["runner", "--once", "--label", "light", "--label", "arm"]);
+        refused(&mut runner("dev-a"), "not among the server's runners");
+        ok(&mut hub.anthub("ci", &["runner", "--once"]));
+        assert_eq!(hub.pr("dev-a", &["show", "1"])["ci"], "queued");
+        ok(&mut runner("ci"));
+        let showing = hub.pr("dev-a", &["show", "1"]);
+        assert_eq!(showing["ci"], "running");
+        assert_eq!(showing["checks"][0]["jobs"][0]["state"], "success");
+        assert_eq!(showing["checks"][0]["jobs"][1]["state"], "queued");
+        refused(&mut app("dev-b", &["merge", "1"]), "CI: running");
+        ok(&mut runner("ci"));
+        assert!(hub.next_heard()["text"].as_str().unwrap().ends_with("ended: success."));
+        let log =
+            |shard: &str| hub.anthub("dev-a", &["-R", "app", "ci", "log", "1", "--check", "verify", "--shard", shard]);
+        assert_eq!(ok(&mut log("1")), "1/2: two\n");
+        assert_eq!(ok(&mut log("2")), "2/2: two\n");
+        let local = &["ci", "run", "verify", "--shard", "2/2"];
+        assert_eq!(ok(&mut hub.command(BIN, "dev-a", &hub.path("dev-a"), local)), "2/2: two\n");
 
         let merged = hub.pr("dev-b", &["merge", "1", "--squash"]);
         assert_eq!((&merged["state"], &merged["blockers"]), (&json!("merged"), &json!([])));
@@ -349,6 +376,186 @@ fn a_pull_request_merges_once_reviewed_and_green() {
         let refs = ok(&mut hub.git("alice", &["ls-remote", "origin", "refs/heads/fix", "refs/pull/1/head"]));
         assert_eq!(refs.trim(), format!("{second}\trefs/pull/1/head"), "the branch goes, its commits stay");
     });
+}
+
+#[test]
+fn invalid_ci_fails_closed_and_no_config_means_no_checks() {
+    let hub = Hub::with_repo(None);
+    ok(&mut hub.anthub("alice", &["-R", "app", "repo", "set", "--approvals", "0"]));
+    ok(&mut hub.git("dev-a", &["switch", "-qc", "fix"]));
+    hub.commit("dev-a", ".github/workflows/ci.yml", "on: push");
+    ok(&mut hub.git("dev-a", &["push", "-q", "origin", "fix"]));
+    assert_eq!(hub.pr("dev-a", &["create", "--title", "Fix"])["checks"], json!([]));
+    hub.commit("dev-a", ".anthub/ci.toml", "[check.valid]\nrun = 'true'\n[check.broken]\nrun = 'true'\nshards = 17\n");
+    ok(&mut hub.git("dev-a", &["push", "-q", "origin", "fix"]));
+    let pull = hub.pr("dev-b", &["show", "1"]);
+    assert_eq!(pull["ci"], "failure");
+    assert_eq!(pull["checks"].as_array().unwrap().len(), 1);
+    assert_eq!(pull["checks"][0]["name"], "ci.toml");
+    assert_eq!(pull["checks"][0]["jobs"], json!([]));
+    assert!(ok(&mut hub.anthub("dev-a", &["-R", "app", "ci", "log", "1"])).contains("shards must be 1 to 16"));
+    refused(&mut hub.anthub("dev-b", &["-R", "app", "pr", "merge", "1"]), "CI: failure");
+    refused(&mut hub.command(BIN, "dev-a", &hub.path("dev-a"), &["ci", "run", "valid"]), "shards must be 1 to 16");
+}
+
+#[test]
+fn finished_logs_keep_only_the_last_mib_and_failures_keep_the_summary() {
+    let hub = Hub::with_repo(None);
+    ok(&mut hub.git("dev-a", &["switch", "-qc", "fix"]));
+    hub.commit(
+        "dev-a",
+        ".anthub/ci.toml",
+        r#"[check.test]
+run = '''printf 'discard me\n'
+head -c 1100000 /dev/zero | tr '\000' x
+printf 'kept\n'
+printf 'reason\n' > "$ANTHUB_SUMMARY"
+exit 1
+'''
+
+[check.timeout]
+runner = "slow"
+timeout = "250ms"
+run = "echo started; sleep 30; echo too-late"
+"#,
+    );
+    ok(&mut hub.git("dev-a", &["push", "-q", "origin", "fix"]));
+    hub.pr("dev-a", &["create", "--title", "Fix"]);
+    ok(&mut hub.anthub("ci", &["runner", "--once"]));
+    ok(&mut hub.anthub("ci", &["runner", "--once", "--label", "slow"]));
+    let pull = hub.pr("dev-b", &["show", "1"]);
+    let job = &pull["checks"][0]["jobs"][0];
+    assert_eq!(job["state"], "failure");
+    assert_eq!(job["summary"], "reason\n");
+    assert_eq!(pull["checks"][1]["summary"], "stopped: check timed out");
+    let read = |check: &str| hub.anthub("dev-a", &["-R", "app", "ci", "log", "1", "--check", check]);
+    assert_eq!(ok(&mut read("timeout")), "started\n\nstopped: check timed out\n");
+    let log = ok(&mut read("test"));
+    assert_eq!(log.len(), 1 << 20);
+    assert!(log.starts_with('x') && log.ends_with("kept\n"));
+    let id = job["id"].as_str().unwrap();
+    assert_eq!(std::fs::read_to_string(hub.path(&format!("data/logs/{id}.log"))).unwrap(), log);
+    ok(&mut hub.anthub("dev-a", &["-R", "app", "ci", "rerun", "1"]));
+    assert_eq!(hub.pr("dev-b", &["show", "1"])["ci"], "queued");
+    assert_eq!(ok(&mut read("test")), "");
+}
+
+#[test]
+fn a_running_job_streams_its_log_and_cancels_its_process_group() {
+    let hub = Hub::with_repo(None);
+    ok(&mut hub.git("dev-a", &["switch", "-qc", "fix"]));
+    hub.commit(
+        "dev-a",
+        ".anthub/ci.toml",
+        r#"[check.test]
+run = '''sleep 60 &
+printf '%s\n' "$!"
+wait
+'''
+"#,
+    );
+    ok(&mut hub.git("dev-a", &["push", "-q", "origin", "fix"]));
+    let pull = hub.pr("dev-a", &["create", "--title", "Fix"]);
+    let id = pull["checks"][0]["jobs"][0]["id"].as_str().unwrap();
+    let token = hub.token("dev-b");
+    let job_log = || -> Value {
+        ureq::get(format!("{}/api/jobs/{id}/log", hub.url))
+            .header("authorization", format!("Bearer {token}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    };
+    let mut runner = hub.anthub("ci", &["runner", "--once"]).spawn().unwrap();
+    let follow = hub.anthub("dev-b", &["-R", "app", "ci", "log", "1", "-f"]).stdout(Stdio::piped()).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(16);
+    let first = loop {
+        let log = job_log();
+        let text = log["log"].as_str().unwrap();
+        if !text.is_empty() {
+            assert_eq!(log["state"], "running");
+            break text.to_owned();
+        }
+        assert!(Instant::now() < until, "no live log from the runner");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    hub.pr("dev-a", &["close", "1"]);
+    let until = Instant::now() + Duration::from_secs(14);
+    loop {
+        if let Some(status) = runner.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(Instant::now() < until, "the runner kept working after cancellation");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let result = follow.wait_with_output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, first.as_bytes());
+    assert_eq!(job_log()["state"], "cancelled");
+    let child: u32 = first.trim().parse().unwrap();
+    let process = Command::new("ps").args(["-o", "stat=", "-p", &child.to_string()]).output().unwrap();
+    assert!(!process.status.success() || String::from_utf8_lossy(&process.stdout).trim_start().starts_with('Z'));
+}
+
+#[test]
+fn expired_claims_retry_twice_and_cannot_report_after_expiry() {
+    let mut hub = Hub::with_repo(None);
+    ok(&mut hub.git("dev-a", &["switch", "-qc", "fix"]));
+    hub.commit("dev-a", ".anthub/ci.toml", "[check.test]\nrun = 'true'\n");
+    ok(&mut hub.git("dev-a", &["push", "-q", "origin", "fix"]));
+    let pull = hub.pr("dev-a", &["create", "--title", "Fix"]);
+    let id = pull["checks"][0]["jobs"][0]["id"].as_str().unwrap();
+    let database = format!("sqlite:{}", hub.show("data/anthub.db"));
+    sqlx::any::install_default_drivers();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    for attempt in 1..=3 {
+        let token = hub.token("ci");
+        let post = |path: &str, body: Value| -> Value {
+            ureq::post(format!("{}/api/jobs/{path}", hub.url))
+                .header("authorization", format!("Bearer {token}"))
+                .send_json(body)
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
+        };
+        let job = post("claim", json!({"labels": []}));
+        assert_eq!(job["id"], id);
+        let claim = job["claim"].as_str().unwrap().to_owned();
+        hub.stop();
+        runtime.block_on(async {
+            let db = sqlx::AnyPool::connect(&database).await.unwrap();
+            sqlx::query("UPDATE jobs SET beat_at = 1 WHERE id = $1").bind(id).execute(&db).await.unwrap();
+            db.close().await;
+        });
+        hub.serve();
+        let want = if attempt == 3 { "failure" } else { "queued" };
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pull = hub.pr("dev-a", &["show", "1"]);
+            if pull["ci"] == want {
+                if attempt == 3 {
+                    assert_eq!(pull["checks"][0]["summary"], "runner lost");
+                }
+                break;
+            }
+            assert!(Instant::now() < until, "runner loss did not become {want}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let token = hub.token("ci");
+        let result: Value = ureq::post(format!("{}/api/jobs/{id}/beat", hub.url))
+            .header("authorization", format!("Bearer {token}"))
+            .send_json(json!({"claim": claim, "log": "stale log"}))
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        assert_eq!(result, json!({"cancel": true}));
+    }
+    let log = ok(&mut hub.anthub("dev-a", &["-R", "app", "ci", "log", "1"]));
+    assert_eq!(log, "\nrunner lost\n".repeat(3));
 }
 
 #[test]
@@ -373,8 +580,10 @@ fn a_database_moves_with_everything_in_it() {
         let mut hub = Hub::with_repo(None);
         ok(&mut hub.git("dev-a", &["switch", "-qc", "fix"]));
         hub.commit("dev-a", "lib", "one");
+        hub.commit("dev-a", ".anthub/ci.toml", "[check.test]\nrun = 'echo kept'\n");
         ok(&mut hub.git("dev-a", &["push", "-q", "origin", "fix"]));
         hub.pr("dev-a", &["create", "--title", "Fix"]);
+        ok(&mut hub.anthub("ci", &["runner", "--once"]));
         let before = hub.pr("dev-b", &["comment", "1", "naïve 'quotes'", "--path", "lib", "--line", "7"]);
         hub.stop();
         let to = target.unwrap_or_else(|| format!("sqlite:{}", hub.show("other.db")));
@@ -387,6 +596,7 @@ fn a_database_moves_with_everything_in_it() {
         std::fs::write(hub.path("hub.toml"), config.lines().map(line).collect::<String>()).unwrap();
         hub.serve();
         assert_eq!(hub.pr("dev-b", &["show", "1"]), before);
+        assert_eq!(ok(&mut hub.anthub("dev-b", &["-R", "app", "ci", "log", "1"])), "kept\n");
         ok(&mut hub.git("dev-b", &["switch", "-qc", "next"]));
         hub.commit("dev-b", "other", "two");
         ok(&mut hub.git("dev-b", &["push", "-q", "origin", "next"]));

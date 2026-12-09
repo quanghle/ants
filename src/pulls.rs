@@ -11,6 +11,7 @@ use axum::http::StatusCode;
 use crate::{
     api::{Comment, NewComment, NewPull, Pull, PullView, Repo, now_ms},
     auth::Member,
+    ci_config::Event,
     git::Merged,
     jobs, notify,
     server::{App, Reply, new_id, refuse},
@@ -48,7 +49,7 @@ pub async fn open(app: &App, repo: &Repo, by: &Member, new: NewPull) -> Reply<i6
     let Some(base) = app.git.branch(&repo.name, &repo.default_branch).await? else {
         return refuse(StatusCode::BAD_REQUEST, format!("{} has no {} yet", repo.name, repo.default_branch));
     };
-    let ci = app.git.has_workflows(&repo.name, &sha).await? || app.git.has_workflows(&repo.name, &base).await?;
+    let ci = app.git.ci_config(&repo.name, &sha).await?;
     let mut tx = app.db.begin().await?;
     let number: i64 =
         sqlx::query_scalar("UPDATE repos SET last_pull = last_pull + 1 WHERE id = $1 RETURNING last_pull")
@@ -92,9 +93,7 @@ pub async fn open(app: &App, repo: &Repo, by: &Member, new: NewPull) -> Reply<i6
     if added.rows_affected() == 0 {
         return refuse(StatusCode::CONFLICT, format!("{} has an open pull request already", pull.head));
     }
-    if ci {
-        jobs::queue(&mut tx, repo, &pull.head_sha, &pull.head).await?;
-    }
+    jobs::queue(app, &mut tx, &jobs::Revision { repo, pull: number, sha: &pull.head_sha, base: &base }, ci).await?;
     let text = format!("{} opened {} and asks for a review.\n\n{}", by.name, link(app, repo, &pull), pull.body);
     notify::queue(app, &mut tx, &people(&pull, &[]), &by.name, "opened", &text).await?;
     tx.commit().await?;
@@ -123,28 +122,35 @@ pub async fn refresh(app: &App, repo: &Repo, pull: Pull, pusher: Option<&str>) -
         settle(app, repo, &pull, "closed", pusher.unwrap_or_default()).await?;
         return stored(app, repo, pull.number).await;
     };
-    if sha == pull.head_sha {
+    let moved = sha != pull.head_sha;
+    if !moved && jobs::has_checks(app, repo, pull.number, &sha).await? {
         return Ok(pull);
     }
-    let ci = app.git.has_workflows(&repo.name, &sha).await?
-        || app.git.has_workflows(&repo.name, &format!("refs/heads/{}", pull.base)).await?;
-    let comments = comments(app, &pull).await?;
+    let ci = app.git.ci_config(&repo.name, &sha).await?;
+    if !moved && ci.as_ref().is_ok_and(|c| !c.check.values().any(|check| check.when == Event::Pull)) {
+        return Ok(pull);
+    }
+    let Some(base) = app.git.branch(&repo.name, &pull.base).await? else {
+        return refuse(StatusCode::CONFLICT, format!("no branch {}", pull.base));
+    };
+    let comments = if moved { comments(app, &pull).await? } else { Vec::new() };
     let mut tx = app.db.begin().await?;
-    let moved =
+    let updated =
         sqlx::query("UPDATE pulls SET head_sha = $1, pusher = $2 WHERE id = $3 AND head_sha = $4 AND state = 'open'")
             .bind(&sha)
-            .bind(pusher.unwrap_or_default())
+            .bind(if moved { pusher.unwrap_or_default() } else { &pull.pusher })
             .bind(&pull.id)
             .bind(&pull.head_sha)
             .execute(&mut *tx)
             .await?;
-    if moved.rows_affected() == 1 {
-        if ci {
-            jobs::queue(&mut tx, repo, &sha, &pull.head).await?;
+    if updated.rows_affected() == 1 {
+        if moved {
+            jobs::cancel(app, &mut tx, repo, pull.number, &pull.head_sha).await?;
+            let who = pusher.unwrap_or("someone");
+            let text = format!("{who} pushed to {}: now at {sha}.", link(app, repo, &pull));
+            notify::queue(app, &mut tx, &people(&pull, &comments), who, "pushed", &text).await?;
         }
-        let who = pusher.unwrap_or("someone");
-        let text = format!("{who} pushed to {}: now at {sha}.", link(app, repo, &pull));
-        notify::queue(app, &mut tx, &people(&pull, &comments), who, "pushed", &text).await?;
+        jobs::queue(app, &mut tx, &jobs::Revision { repo, pull: pull.number, sha: &sha, base: &base }, ci).await?;
     }
     tx.commit().await?;
     app.queued.notify_one();
@@ -156,7 +162,7 @@ pub async fn refresh(app: &App, repo: &Repo, pull: Pull, pusher: Option<&str>) -
 /// After a push to `branch`.
 pub async fn pushed(app: &App, repo: &Repo, branch: &str, by: &str) -> Reply<()> {
     if branch == repo.default_branch {
-        return jobs::queue_branch(app, repo, branch).await;
+        return Ok(());
     }
     let open = sqlx::query_as("SELECT * FROM pulls WHERE repo_id = $1 AND head = $2 AND state = 'open'");
     let open: Option<Pull> = open.bind(&repo.id).bind(branch).fetch_optional(&app.db).await?;
@@ -229,7 +235,8 @@ pub async fn comment(app: &App, repo: &Repo, number: i64, by: &Member, new: NewC
 
 pub async fn view(app: &App, repo: &Repo, pull: Pull) -> Reply<PullView> {
     let comments = comments(app, &pull).await?;
-    let ci = jobs::state(app, repo, &pull.head_sha).await?;
+    let checks = jobs::statuses(app, repo, pull.number, &pull.head_sha).await?;
+    let ci = jobs::state(checks.iter().map(|c| c.state.as_str())).to_owned();
     let mut blockers = Vec::new();
     if pull.state == "open" {
         blockers = reviews(repo, &pull, &comments);
@@ -241,7 +248,7 @@ pub async fn view(app: &App, repo: &Repo, pull: Pull) -> Reply<PullView> {
             blockers.push(format!("conflicts with {}: {}", pull.base, files.join(", ")));
         }
     }
-    Ok(PullView { pull, comments, ci, blockers })
+    Ok(PullView { pull, comments, ci, checks, blockers })
 }
 
 /// What the reviews still hold against merging: each reviewer's last verdict counts, an approval only of the commit the
@@ -295,15 +302,21 @@ pub async fn merge(app: &App, repo: &Repo, number: i64, by: &Member, squash: boo
     if let Err(e) = git.move_ref(&repo.name, &branch, Some(&pull.head_sha), None).await {
         tracing::warn!("keeping merged branch {}: {e:#}", pull.head);
     }
-    jobs::queue_branch(app, repo, &pull.base).await
+    Ok(())
 }
 
 /// End an open pull request, once.
 pub async fn settle(app: &App, repo: &Repo, pull: &Pull, state: &str, by: &str) -> Reply<()> {
     let comments = comments(app, pull).await?;
     let mut tx = app.db.begin().await?;
-    let ended = sqlx::query("UPDATE pulls SET state = $1 WHERE id = $2 AND state = 'open'").bind(state).bind(&pull.id);
-    if ended.execute(&mut *tx).await?.rows_affected() == 1 {
+    let ended: Option<String> =
+        sqlx::query_scalar("UPDATE pulls SET state = $1 WHERE id = $2 AND state = 'open' RETURNING head_sha")
+            .bind(state)
+            .bind(&pull.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(sha) = ended {
+        jobs::cancel(app, &mut tx, repo, pull.number, &sha).await?;
         let by_whom = if by.is_empty() { String::new() } else { format!(" by {by}") };
         let text = format!("{} was {state}{by_whom}.", link(app, repo, pull));
         notify::queue(app, &mut tx, &people(pull, &comments), by, state, &text).await?;

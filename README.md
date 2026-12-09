@@ -48,7 +48,8 @@ nothing revoked.
 anthub move-database postgres://anthub:PASSWORD@db/anthub     # with the server stopped
 ```
 
-It copies everything into the empty database, all or nothing. Then set `database` to it and start the server.
+It copies the database into the empty database, all or nothing. Then set `database` to it and start the server. CI logs
+are files under `data/logs/`; keep that directory with the data when moving the server.
 
 ## Client
 
@@ -79,15 +80,40 @@ The first push makes `main`; from then on it changes only by merging. A pull req
 
 ## CI
 
-A commit of a pull request or of `main` gets a job when it, or `main`, has `.github/workflows`. A runner takes the jobs:
+Put checks in `.anthub/ci.toml`:
 
-```sh
-ANTHUB_CREDS=ci.creds anthub runner --command "act push"     # https://github.com/nektos/act
+```toml
+[check.test]
+run = "scripts/check.sh"
+runner = "linux-arm64"
+shards = 2
+timeout = "30m"
 ```
 
-The command runs by `sh` in a checkout of the commit, without the runner's credentials in its environment; its exit
-status is the result. It is code of whoever pushed: run the runner as a user of its own, in a container or VM. Code that
-reads the runner's credentials file can report its own success.
+Each pull-request head uses the file at that commit. A missing file means no checks; an invalid file fails the
+`ci.toml` check and blocks merging. Check names use lowercase ASCII letters, digits and `-`. The runner label defaults
+to `default`; `shards` defaults to 1 and accepts 1–16 jobs. The timeout is per job, defaults to `30m`, and accepts a
+positive value with `ms`, `s`, `m` or `h` up to `6h`. Every shard must pass. `.github/workflows` and `act` no longer
+run; upgrading discards the old workflow jobs and their database logs.
+
+```sh
+ANTHUB_CREDS=ci.creds anthub runner --label linux-arm64  # repeat --label for more; --once takes at most one job
+anthub ci run --list                                   # checks of the local working tree
+anthub ci run test --shard 2/2                          # reproduce a shard locally
+anthub ci log 1 --check test --shard 2 -f               # follow one job; selectors are optional when unambiguous
+anthub ci rerun 1                                       # rerun finished checks of the current pull head
+```
+
+The command runs by `sh` at the root of a detached checkout. The environment is cleared except for `PATH`, `HOME`,
+`LANG`, `TMPDIR`, `DOCKER_HOST` and `XDG_RUNTIME_DIR`. CI provides `CI=true` and `ANTHUB_` variables for `REPO`,
+`CHECK`, `SHA`, `BASE`, `EVENT`, `PULL`, `SHARD` (`i/n`) and `SUMMARY` (a writable file for up to 4 KiB of text).
+Logs are streamed at heartbeats and kept to the last MiB per finished job. A push to a new head or a closed pull
+request cancels unfinished checks. A runner that stops heartbeating for two minutes gives up the job; two retries
+are allowed before the job fails.
+
+Only members named in the server's `runners` can report results. Code that reads runner credentials can report its own
+success: run runners as dedicated users, in containers or in VMs. Local runs use the working tree with no injected
+secrets. Server runs of `when = "main"`, secrets, and `skip_if_only` filtering are not active yet.
 
 ## Notifications
 

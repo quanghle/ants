@@ -49,20 +49,29 @@ impl Connect {
     }
 
     pub fn client(&self) -> Result<Client> {
-        let url = self.url.clone().or_else(|| Some(Self::origin()?.0));
-        self.client_of(&url.context("not in a clone: name the server with --url or ANTHUB_URL")?)
+        self.client_with_timeout(Duration::from_mins(2))
     }
 
-    fn client_of(&self, url: &str) -> Result<Client> {
+    pub fn client_with_timeout(&self, timeout: Duration) -> Result<Client> {
+        let url = self.url.clone().or_else(|| Some(Self::origin()?.0));
+        self.client_of(&url.context("not in a clone: name the server with --url or ANTHUB_URL")?, timeout)
+    }
+
+    pub fn credentials(&self) -> Result<PathBuf> {
+        self.creds
+            .clone()
+            .or_else(|| std::env::var_os("ANTS_CREDS").map(PathBuf::from))
+            .context("name the credentials file with --creds, ANTHUB_CREDS or ANTS_CREDS")
+    }
+
+    fn client_of(&self, url: &str, timeout: Duration) -> Result<Client> {
         let url = url.trim_end_matches('/');
         let uri: http::Uri = url.parse().with_context(|| format!("{url} is no URL"))?;
         let local = matches!(uri.host(), Some("127.0.0.1" | "localhost" | "[::1]"));
         ensure!(uri.scheme_str() == Some("https") || local, "{url} is not https, which the session needs");
-        let file = self.creds.clone().or_else(|| std::env::var_os("ANTS_CREDS").map(PathBuf::from));
-        let file = file.context("name the credentials file with --creds, ANTHUB_CREDS or ANTS_CREDS")?;
+        let file = self.credentials()?;
         let creds = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-        let agent =
-            ureq::Agent::config_builder().timeout_global(Some(Duration::from_mins(2))).http_status_as_error(false);
+        let agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false);
         let mut client = Client {
             url: url.to_owned(),
             session: Session { name: String::new(), token: String::new(), expires_at: 0 },
@@ -140,7 +149,7 @@ pub fn credential(connect: &Connect, action: &str) -> Result<()> {
     let field =
         |name: &str| lines.iter().find_map(|l| l.strip_prefix(name)).with_context(|| format!("git sent no {name}"));
     let url = format!("{}://{}", field("protocol=")?, field("host=")?);
-    let session = connect.client_of(&url)?.session;
+    let session = connect.client_of(&url, Duration::from_mins(2))?.session;
     println!("username={}\npassword={}\npassword_expiry_utc={}", session.name, session.token, session.expires_at);
     Ok(())
 }

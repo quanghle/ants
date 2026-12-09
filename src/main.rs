@@ -2,6 +2,7 @@
 
 mod api;
 mod auth;
+mod ci_config;
 mod client;
 mod config;
 mod db;
@@ -13,12 +14,16 @@ mod pulls;
 mod runner;
 mod server;
 
-use std::path::{Path, PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 
-use api::{Merge, NewComment, NewPull, NewRepo, Pull, PullView, Repo, RepoChange};
+use api::{JobLog, Merge, NewComment, NewPull, NewRepo, Pull, PullView, Repo, RepoChange, now_ms};
 use client::Connect;
 use config::Config;
 
@@ -59,11 +64,11 @@ enum Cmd {
         /// sqlite:PATH or postgres://USER:PASSWORD@HOST/DATABASE
         to: String,
     },
-    /// Take CI jobs and run a command at each one's commit
+    /// Take CI jobs matching this runner's labels
     Runner {
-        /// Run by sh, in a checkout of the commit
-        #[arg(long, default_value = "act push")]
-        command: String,
+        /// Label of jobs to take; may be repeated (default: default)
+        #[arg(long)]
+        label: Vec<String>,
         /// Take at most one job, then exit
         #[arg(long)]
         once: bool,
@@ -81,6 +86,37 @@ enum Cmd {
     /// Pull requests
     #[command(subcommand)]
     Pr(PrCmd),
+    /// CI checks
+    #[command(subcommand)]
+    Ci(CiCmd),
+}
+
+#[derive(Subcommand)]
+enum CiCmd {
+    /// Run checks from the working tree without credentials or secrets
+    Run {
+        name: Option<String>,
+        /// Run only shard I/N
+        #[arg(long, requires = "name", conflicts_with = "list")]
+        shard: Option<String>,
+        /// List checks, runner labels and shard counts
+        #[arg(long)]
+        list: bool,
+    },
+    /// Print the log of a pull request's check and shard
+    Log {
+        number: i64,
+        #[arg(long)]
+        check: Option<String>,
+        /// Shard number (starting at one)
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..=16))]
+        shard: Option<i64>,
+        /// Follow the job until it ends
+        #[arg(long, short)]
+        follow: bool,
+    },
+    /// Run the finished checks of a pull request again
+    Rerun { number: i64 },
 }
 
 #[derive(Subcommand)]
@@ -121,14 +157,6 @@ enum PrCmd {
         number: i64,
     },
     Diff {
-        number: i64,
-    },
-    /// Print the output of its CI run
-    Log {
-        number: i64,
-    },
-    /// Run its CI again
-    Rerun {
         number: i64,
     },
     Comment {
@@ -182,12 +210,13 @@ fn main() -> Result<()> {
             println!("copied {copied} rows: now set database in {} and start the server", config.display());
             Ok(())
         }
-        Cmd::Runner { command, once } => runner::run(&connect, &command, once),
+        Cmd::Runner { label, once } => runner::run(&connect, label, once),
         Cmd::Clone { name, dir } => client::clone(&connect, &name, dir),
         Cmd::Setup => client::set_up(&connect.client()?.url, Path::new(".")),
         Cmd::Credential { action } => client::credential(&connect, &action),
         Cmd::Repo(command) => repo(&connect, json, command),
         Cmd::Pr(command) => pr(&connect, json, command),
+        Cmd::Ci(command) => ci(&connect, json, command),
     }
 }
 
@@ -267,14 +296,6 @@ fn pr(connect: &Connect, json: bool, command: PrCmd) -> Result<()> {
             print!("{}", client.text("GET", &format!("{pulls}/{number}/diff"), None::<&()>)?);
             return Ok(());
         }
-        PrCmd::Log { number } => {
-            print!("{}", client.text("GET", &format!("{pulls}/{number}/log"), None::<&()>)?);
-            return Ok(());
-        }
-        PrCmd::Rerun { number } => {
-            client.text("POST", &format!("{pulls}/{number}/rerun"), Some(&()))?;
-            client.get(&format!("{pulls}/{number}"))?
-        }
         PrCmd::Create { title, body, head, reviewer } => {
             let head = head.map_or_else(current_branch, Ok)?;
             client.post(&pulls, &NewPull { title, body, head, reviewers: reviewer })?
@@ -292,6 +313,51 @@ fn pr(connect: &Connect, json: bool, command: PrCmd) -> Result<()> {
     print(json, &view, || show(&view))
 }
 
+fn ci(connect: &Connect, json: bool, command: CiCmd) -> Result<()> {
+    if let CiCmd::Run { name, shard, list } = &command {
+        return runner::local(connect, name.as_deref(), shard.as_deref(), *list);
+    }
+    let mut client = connect.client()?;
+    let pulls = format!("/api/repos/{}/pulls", connect.repo()?);
+    match command {
+        CiCmd::Run { .. } => unreachable!(),
+        CiCmd::Rerun { number } => {
+            client.text("POST", &format!("{pulls}/{number}/rerun"), Some(&()))?;
+            let view: PullView = client.get(&format!("{pulls}/{number}"))?;
+            print(json, &view, || show(&view))
+        }
+        CiCmd::Log { number, check, shard, follow } => {
+            let view: PullView = client.get(&format!("{pulls}/{number}"))?;
+            let mut checks = view.checks.iter().filter(|c| check.as_ref().is_none_or(|name| name == &c.name));
+            let check = checks.next().context("no matching CI check at this commit")?;
+            ensure!(checks.next().is_none(), "more than one CI check: select one with --check");
+            if check.jobs.is_empty() && shard.is_none() {
+                println!("{}", check.summary);
+                return Ok(());
+            }
+            let mut jobs = check.jobs.iter().filter(|job| shard.is_none_or(|i| job.shard == i));
+            let job = jobs.next().context("no matching CI shard")?;
+            ensure!(jobs.next().is_none(), "more than one shard: select one with --shard");
+            let mut from = 0;
+            loop {
+                if client.session.expires_at <= now_ms().unsigned_abs() / 1000 + 30 {
+                    client = connect.client()?;
+                }
+                let chunk: JobLog = client.get(&format!("/api/jobs/{}/log?from={from}", job.id))?;
+                print!("{}", chunk.log);
+                std::io::stdout().flush()?;
+                from = chunk.next;
+                if !chunk.more {
+                    if !follow || !matches!(chunk.state.as_str(), "queued" | "running") {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+    }
+}
+
 fn current_branch() -> Result<String> {
     let branch = std::process::Command::new("git").args(["branch", "--show-current"]).output()?;
     let branch = String::from_utf8(branch.stdout)?.trim().to_owned();
@@ -307,6 +373,18 @@ fn show(view: &PullView) {
     );
     if !view.ci.is_empty() {
         println!("CI: {}", view.ci);
+        for check in &view.checks {
+            let status = if check.jobs.len() > 1 {
+                let shards: Vec<_> = check.jobs.iter().map(|job| format!("{} {}", job.shard, job.state)).collect();
+                format!(" ({})", shards.join(", "))
+            } else {
+                String::new()
+            };
+            println!("  {}: {}{status}", check.name, check.state);
+            if !check.summary.is_empty() {
+                println!("    {}", check.summary);
+            }
+        }
     }
     if !view.blockers.is_empty() {
         println!("cannot merge: {}", view.blockers.join("; "));
