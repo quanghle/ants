@@ -602,24 +602,29 @@ impl DirectKv {
 
     /// [`DirectKv::entries_after`] from `at` on: from a sequence, or from the first message stored at a time or later.
     pub async fn entries_from(&self, filter: &str, at: Position) -> Result<Vec<Entry>> {
-        let prefix = self.subject("");
         let mut entries = Vec::new();
+        self.each_from(filter, at, |entry| entries.push(entry)).await?;
+        Ok(entries)
+    }
+
+    /// Hand `each` the entries [`DirectKv::entries_from`] lists, one by one as they are read, keeping none.
+    pub async fn each_from(&self, filter: &str, at: Position, mut each: impl FnMut(Entry)) -> Result<()> {
+        let prefix = self.subject("");
         self.each_stored_from(filter, at, |got| match got {
             Got::Stored(stored) => {
                 let Some(key) = stored.subject.strip_prefix(prefix.as_str()) else { return };
                 let operation = stored.headers.iter().find(|(name, _)| name == KV_OPERATION);
                 let deleted = operation.is_some_and(|(_, op)| DELETED.contains(&op.as_str()));
                 let value = (!deleted).then_some(stored.payload);
-                entries.push(Entry::Put { seq: stored.seq, key: key.to_owned(), value });
+                each(Entry::Put { seq: stored.seq, key: key.to_owned(), value });
             }
             Got::Relayed { seq, subject } => {
                 tracing::warn!(%subject, "skipping an entry a stream relayed");
-                entries.push(Entry::Relayed { seq });
+                each(Entry::Relayed { seq });
             }
             Got::More | Got::End => {}
         })
-        .await?;
-        Ok(entries)
+        .await
     }
 
     /// The last message its writer put under each key matching `filter`, every one as of one stream sequence: batched

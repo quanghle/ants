@@ -2,7 +2,8 @@
 //! with its run, the step's answer held in the run's session, and resumes with it, handing the script that answer once
 //! the detour ends; a restarted conductor takes the end of a detour that ran on across the restart, or that ended
 //! unanswered while it was down, and hands the step's answer on once; and the navigator's detour runs on across a
-//! restart, its end waking the navigator again once.
+//! restart, its end waking the navigator again once, also when the restart came between the writes of the session
+//! and the header that store the detour or its end.
 
 use ants_proto::{CallAnswer, ChangeKind, Navigate, NavigateAction, TrailFunction};
 
@@ -254,5 +255,74 @@ async fn the_navigator_s_detour_runs_on_across_a_restart_and_its_end_wakes_the_n
     assert_eq!(header.route.len(), 2);
     assert_eq!(lead.ended(&child).await, RunState::Done { result: json!("a null pointer") });
     assert!(lead.sends_no_step(Duration::from_millis(300)).await);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_navigator_s_detour_stored_in_the_session_alone_ends_waking_the_navigator_and_keeps_the_fork_s_state() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let dir = scratch_dir("trail-detour-navigator-unmarked");
+    write_triage(&dir);
+    save(&dir, "probe", &[], None, "await agent(f\"probe {args}\", ant=\"ops\")\n");
+    let mut lead = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
+    let (run, thread) = start_triage(&mut lead, "bug").await;
+    lead.wake().await;
+    eventually("the wake is stored sent", async || lead.header(&run).await.navigation.is_some_and(|n| n.woken)).await;
+    let before = lead.header(&run).await;
+    let detour = Navigate {
+        trail: Some("probe".parse().unwrap()),
+        state: Some(json!("logs")),
+        ..navigate(&run, NavigateAction::Detour, "look first")
+    };
+    lead.trails.navigate(&ant("lead"), detour).await.unwrap();
+    let probing = lead.step().await;
+    let child = probing.trail_step.as_ref().unwrap().run.clone();
+    lead.detour_stored(&run, &child, &probing).await;
+    drop(lead);
+    // As if the daemon stopped after storing the session holding the detour, before the header naming it.
+    let runs = DirectKv::new(&server_js(&server).await, None, TRAIL_RUNS_BUCKET).await.unwrap();
+    runs.put(trail_run_key(&ant("lead"), &run), serde_json::to_vec(&before).unwrap()).await.unwrap();
+
+    let mut lead = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
+    assert!(lead.reply(&probing, "a null pointer").await, "the restored detour takes the reply of its step");
+    woken_after_the_detour(&mut lead, &run, &thread).await;
+    let go = Navigate { trail: Some("fix".parse().unwrap()), ..navigate(&run, NavigateAction::Go, "fix it") };
+    lead.trails.navigate(&ant("lead"), go).await.unwrap();
+    let fixing = lead.step().await;
+    assert!(fixing.text.starts_with("fix ants-1"), "the fork's state goes on: {}", fixing.text);
+    assert!(lead.reply(&fixing, "fixed").await);
+    assert_eq!(lead.result(&run).await, json!("fixed"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn the_end_of_a_navigator_s_detour_stored_on_the_header_alone_wakes_the_navigator_once_after_a_restart() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let dir = scratch_dir("trail-detour-navigator-end-unstored");
+    let (mut lead, run, thread, probing) = Box::pin(navigator_detouring(&server, &dir)).await;
+    let (session, state) = lead.session(&run).await;
+    assert!(lead.reply(&probing, "a null pointer").await);
+    woken_after_the_detour(&mut lead, &run, &thread).await;
+    let mut header = lead.header(&run).await;
+    // As if the daemon stopped after storing the header the detour's end left, before the session and the wake.
+    header.navigation.as_mut().unwrap().woken = false;
+    let runs = DirectKv::new(&server_js(&server).await, None, TRAIL_RUNS_BUCKET).await.unwrap();
+    runs.put(trail_run_key(&ant("lead"), &run), serde_json::to_vec(&header).unwrap()).await.unwrap();
+    lead.put_session(&run, session, &state).await;
+    drop(lead);
+
+    let mut lead = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
+    woken_after_the_detour(&mut lead, &run, &thread).await;
+    let go = Navigate { trail: Some("fix".parse().unwrap()), ..navigate(&run, NavigateAction::Go, "fix it") };
+    lead.trails.navigate(&ant("lead"), go).await.unwrap();
+    let fixing = lead.step().await;
+    assert!(fixing.text.starts_with("fix ants-1"), "{}", fixing.text);
+    assert!(lead.reply(&fixing, "fixed").await);
+    assert_eq!(lead.result(&run).await, json!("fixed"));
+    let header = lead.header(&run).await;
+    let [taken] = &header.detours[..] else { panic!("{:?}", header.detours) };
+    assert_eq!(taken.result.as_deref(), Some("done: a null pointer"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

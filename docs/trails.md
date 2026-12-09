@@ -638,7 +638,10 @@ rating's task, or the task's title.
 
 ### Ranking
 
-The map is folded from the bucket on each read, nothing cached. Per edge it counts the runs that took
+The map is folded from the bucket's records as their writers last put them. A daemon reading it keeps those records
+between reads, so a read takes only what was stored since the last: a fork, its navigator's wake and `find_trails` do
+not each read the whole bucket. A daemon reads the whole bucket again on its first read, after 5 min, and after 1 min
+without a read, when it lets the records go: an idle daemon keeps none. Per edge it counts the runs that took
 it, their weighted credits (a `worked` credit of a task adds 2 to worked, a `partly` one splits its weight between
 worked and failed), its 3 latest reasons and its last use. A move older than 90 days has faded out and counts for
 nothing; the conductor's records expire a day later. The edges from a place, or from the start, of one outcome or any,
@@ -720,6 +723,30 @@ humans first, then the open, then the deferred, each with its kind and summary, 
 and its reason (`proposed to humans by the navigator nav 2h ago, finding 3.1: …`). Only that ant answers its finding;
 a human carries a proposal out with `ants trail save FILE`, `ants trail rm NAME`, `ants trail place retire PLACE` or
 `ants trail map pin EDGE`. The summary line counts them, and `ants doctor`'s `trail map` check too.
+
+### The map under load
+
+The test binary `trail_stress` (`crates/ants/tests/trail_stress.rs`) runs the map under load against a throwaway
+nats-server: conductors, each on a current-thread runtime of its own as a daemon is, run many runs of saved trails at
+once over a map seeded with the moves and credits of many other conductors' runs, while the test kills and restarts
+them at random moments. The ants answering steps and the navigators are played by the test, which delivers each message
+again until a conductor takes it, as a stream redelivers what a daemon did not ack. Autopilot takes the forks after a
+pinned or a proven edge; the navigator chooses the others, some by a detour first; each run's credits race from two
+connections as it ends. The audit then holds that each fork woke its navigator exactly once or was taken by autopilot,
+each run ended exactly once, each leg at a place has exactly one move on the map, the strongest credit stands, and no
+step's reply was lost or taken twice. The case prints the latency of a navigator's wake and of `find_trails` from a
+place, a reader's whole and later reads of the map, the colony navigator's queue, and the peak private memory of the
+test process, and holds them to budgets that grow with the map. Its two tests, `conductors_navigating_their_runs` and
+`a_colony_navigator` (every run navigated by `ColonySettings.navigator`, one wake at a time), each run in a process of
+their own:
+
+```sh
+cargo test -p ants --test trail_stress -- --nocapture                  # 1,000 records, 20 runs on 3 conductors
+ANTS_STRESS=2 cargo test -p ants --test trail_stress -- --nocapture    # 20,000 records, 40 runs on 4 conductors
+```
+
+`ANTS_STRESS=N` seeds 10,000×N records and runs 20×N runs on 2+N conductors; `ANTS_STRESS_SEED` replays the
+randomness of a run, whose seed the case prints.
 
 ## The run thread
 
@@ -1118,7 +1145,10 @@ the longest wall time, so a finished run stays at least 30 days. The full layout
   (the bucket out of reach, as on a leaf node whose uplink is not up yet, or a record that does not parse) is tried
   again while the daemon lives, after 2 s and up to 5 min apart, and at once on a reply to one of its steps or a stop
   of it; until then such a reply is not acked: it is delivered again, as a message whose handling failed is. An ended
-  run whose end the daemon could not tell is tried again the same way.
+  run whose end the daemon could not tell is tried again the same way. A navigator's detour is stored in the session
+  first, as the call it waits on, and then on the header; its end on the header first, then in the session: a daemon
+  restarted between the two finds the detour by its call, marks it on the header and waits on it, or, the detour ended,
+  wakes the navigator again once, the fork's state kept.
 - **Replay:** an absent snapshot is rebuilt from the current leg's pinned script, input, clock, seed and journal.
   The run fails on the first step that differs from the journal. A snapshot is Monty's versioned CBOR dump
   encoded as a base64 string in the JSON session record; the size cap applies to that JSON string.

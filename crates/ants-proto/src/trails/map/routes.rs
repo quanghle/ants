@@ -64,7 +64,7 @@ impl TrailMap {
     pub fn routes(&self) -> Vec<RouteSummary> {
         let mut runs: BTreeMap<(&UserId, &RunId), Vec<&MapMove>> = BTreeMap::new();
         for taken in &self.moves {
-            runs.entry((&taken.conductor, &taken.run)).or_default().push(taken);
+            runs.entry((&taken.conductor, &taken.run)).or_default().push(&**taken);
         }
         let mut routes: BTreeMap<Vec<MapEdge>, RouteSummary> = BTreeMap::new();
         for ((conductor, run), mut moves) in runs {

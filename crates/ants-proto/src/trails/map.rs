@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -621,7 +622,8 @@ pub struct RankedEdge {
 #[derive(Debug, Clone)]
 pub struct TrailMap {
     now: DateTime<Utc>,
-    moves: Vec<MapMove>,
+    /// The moves that count, shared with the records a reader keeps between reads ([`TrailMap::add_move`]).
+    moves: Vec<Arc<MapMove>>,
     /// The strongest credit of each run, by conductor and run.
     credits: HashMap<(UserId, RunId), MapCredit>,
     marks: BTreeMap<MapEdge, MapMark>,
@@ -669,8 +671,7 @@ impl TrailMap {
     /// mark and a place's latest retirement.
     pub fn add(&mut self, record: MapRecord) {
         match record {
-            MapRecord::Move(taken) if taken.counts(self.now) => self.moves.push(taken),
-            MapRecord::Move(_) => {}
+            MapRecord::Move(taken) => self.add_move(Arc::new(taken)),
             MapRecord::Credit(credit) if credit.at <= self.now + TRAIL_CLOCK_SKEW => {
                 let run = (credit.conductor.clone(), credit.run.clone());
                 match self.credits.get(&run) {
@@ -699,6 +700,14 @@ impl TrailMap {
                     self.proposals.insert(proposals.ant.clone(), proposals);
                 }
             },
+        }
+    }
+
+    /// Fold in `taken`, a move a reader keeps between reads, sharing it: left out when it does not count
+    /// ([`MapMove::counts`]), as [`TrailMap::add`] leaves it.
+    pub fn add_move(&mut self, taken: Arc<MapMove>) {
+        if taken.counts(self.now) {
+            self.moves.push(taken);
         }
     }
 

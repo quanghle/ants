@@ -200,7 +200,8 @@ The `[ant-flags...]` of `ants daemon` and `ants add`, and the settings of `ants 
 | `ANTS_LOG` | All commands | `tracing` stderr filter, default `info,rmcp=warn` |
 | `SSL_CERT_FILE` | TLS / `ants bridge connect` | PEM CA bundle trusted by `rustls` |
 | `ANTS_REQUIRE_TOOLS` | `cargo test` | When `1`, fail instead of skipping when `nats-server` is missing |
-| `ANTS_STRESS` | `cargo test -p ants --test e2e` | Positive integer `N` increases the load or outage duration in the flood, reload, leaf flap, full store, channel storm, many-ants, task-board and two migration scenarios. Unset keeps the default loads. |
+| `ANTS_STRESS` | `cargo test -p ants --test e2e`, `cargo test -p ants --test trail_stress` | Positive integer `N` increases the load or outage duration in the flood, reload, leaf flap, full store, channel storm, many-ants, task-board and two migration scenarios, and the trail map's records, runs and conductors in the trail map's load case ([trails.md](trails.md#the-map-under-load)). Unset keeps the default loads. |
+| `ANTS_STRESS_SEED` | `cargo test -p ants --test trail_stress` | Replays the randomness of the trail map's load case, from the seed it prints |
 
 [`contrib/skills/ants/SKILL.md`](../contrib/skills/ants/SKILL.md) teaches external coding agents to use the `ants` CLI (`copilot skill add contrib/skills/ants/SKILL.md`).
 

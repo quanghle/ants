@@ -1,6 +1,7 @@
 //! The conductor's side of the trail map: how a task attempt's end credits its runs, and the moves and credits it puts
 //! on a throwaway bus, a stronger credit standing over a weaker one whenever either comes, at once too, and only its own
-//! written, as are the proposals of its dreams; and a restore putting the moves of a run's legs the map lacks.
+//! written, as are the proposals of its dreams; a read taking what was stored since the last, folding as a read of the
+//! whole bucket; and a restore putting the moves of a run's legs the map lacks.
 
 use ants_proto::{
     EdgeMark, MapEdge, MapMark, MoveKind, Mover, RunId, TaskId, WaitOutcome, WaitSpec, trail_map_human_credit_key,
@@ -217,4 +218,48 @@ async fn a_restore_puts_the_moves_of_a_run_s_legs_the_map_lacks_and_no_other() {
     assert_eq!(map.restore_moves(&faded, now).await.unwrap(), 0, "a move faded out of the map already");
     let others = trail_run(&user("dev-b"), Some("fix"), Running, started);
     assert!(map.restore_moves(&others, now).await.is_err(), "another's run");
+}
+
+#[tokio::test]
+async fn a_read_takes_what_was_stored_since_the_last_and_folds_as_a_read_of_the_whole_bucket() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_, js) = bus::connect(&server.url, None, None, &user("dev-a"), "test").await.unwrap();
+    js.create_stream(crate::hub::trail_map_config()).await.unwrap();
+    let map = Map::new(&js, None, user("dev-a")).await.unwrap();
+    let kv = js.get_key_value(TRAIL_MAP_BUCKET).await.unwrap();
+    let taken = |run: &RunId, to: &str| MapMove {
+        conductor: user("dev-a"),
+        run: run.clone(),
+        leg: 0,
+        edge: MapEdge { from: None, outcome: None, to: Place { trail: to.parse().unwrap(), at: None } },
+        kind: MoveKind::Start,
+        by: Mover::Script,
+        reason: Some(format!("start at {to}")),
+        at: Utc::now(),
+        untrusted: false,
+        goal: None,
+    };
+    let summaries = |read: &TrailMap| {
+        read.edges().into_iter().map(|e| (e.edge.to.to_string(), e.runs, e.pinned)).collect::<Vec<_>>()
+    };
+    let (first, second) = (RunId::generate(), RunId::generate());
+    map.put_move(&taken(&first, "deploy")).await.unwrap();
+    let edge = taken(&first, "lint").edge;
+    let pin = MapMark { edge, mark: EdgeMark::Pinned, by: user("alice"), why: None, at: Utc::now() };
+    kv.put(pin.key(), serde_json::to_vec(&pin).unwrap().into()).await.unwrap();
+    let read = map.read(Utc::now()).await.unwrap();
+    assert_eq!(summaries(&read), [("deploy".to_owned(), 1, false), ("lint".to_owned(), 0, true)]);
+
+    // A move put again, a move of another run, a record no longer reading over a move, and a pin lifted.
+    map.put_move(&taken(&second, "deploy")).await.unwrap();
+    map.put_move(&taken(&second, "deploy")).await.unwrap();
+    kv.put(format!("dev-a.{first}.0"), b"not a move".to_vec().into()).await.unwrap();
+    kv.delete(pin.key()).await.unwrap();
+    let kept = map.read(Utc::now()).await.unwrap();
+    let whole = Map::new(&js, None, user("dev-a")).await.unwrap().read(Utc::now()).await.unwrap();
+    assert_eq!(summaries(&kept), [("deploy".to_owned(), 1, false)]);
+    assert_eq!(summaries(&kept), summaries(&whole), "as a read of the whole bucket folds it");
+    map.put_move(&taken(&first, "lint")).await.unwrap();
+    let again = map.read(Utc::now()).await.unwrap();
+    assert_eq!(summaries(&again), [("deploy".to_owned(), 1, false), ("lint".to_owned(), 1, false)]);
 }

@@ -5,11 +5,38 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ants_proto::{PendingCall, QueuedCall, RunId, RunState, TrailFunction, TrailLeg, TrailRun, TrailSession};
+use ants_proto::{
+    NavigationKind, PendingCall, QueuedCall, RunDetour, RunId, RunState, TrailArgs, TrailFunction, TrailLeg, TrailRun,
+    TrailSession,
+};
 use ants_trail::{Run, Session};
 use anyhow::{Context as _, Result, anyhow, bail};
 
 use super::{Book, HOLDING, Leg, Slot, Step, Trails, engine_limits, locked};
+
+/// Name on `header` its navigator's detour `pending`, which its session holds: the run waits on the detour, which
+/// counts as a step, as the navigator's detour left it before a stop kept the header from being stored.
+fn mark_navigator_detour(header: &mut TrailRun, pending: &PendingCall) {
+    let (Some(navigation), Some(child)) = (header.navigation.as_mut(), pending.child()) else { return };
+    navigation.detour = Some(child.clone());
+    let (leg, by) = (navigation.leg, navigation.navigator.clone());
+    if header.detours.iter().any(|detour| detour.run == child) {
+        return;
+    }
+    let trail = TrailArgs::of(&pending.args).ok().and_then(|args| args.name.parse().ok());
+    let reason = pending.args.get("reason").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+    header.detours.push(RunDetour {
+        leg,
+        call: pending.call,
+        trail,
+        by,
+        reason,
+        run: child,
+        nested: false,
+        result: None,
+    });
+    super::driver::count_steps(header, 1);
+}
 
 /// How long the daemon waits before trying the runs left unrestored again, at first and at most.
 const RESTORE_FIRST: Duration = Duration::from_secs(2);
@@ -21,7 +48,7 @@ impl Trails {
     /// child runs, which resume with it, those failed on a limit too, or start anew when they left no record; else
     /// waiting on those steps again. The steps that go out anew counted once already: listed as such
     /// ([`super::Book::anew`]), they count no step again, however often a resume is tried.
-    pub(super) async fn load(&self, header: TrailRun, resumed: bool) -> Result<Arc<Slot>> {
+    pub(super) async fn load(&self, mut header: TrailRun, resumed: bool) -> Result<Arc<Slot>> {
         let store = &self.inner.store;
         let run = header.run.clone();
         let mut stored = store.session(&run).await?.context("the run has no stored session")?;
@@ -51,12 +78,24 @@ impl Trails {
         let engine = Run::restore(session, journal);
         // The detour its navigator took answers no call of the script's.
         let navigator_detour = header.navigation.as_ref().and_then(|navigation| navigation.detour.clone());
+        // One its header does not name, as a stop between storing the session holding it and the header leaves it,
+        // answers the call the navigation waits on, or the script's next call when it waits on none.
+        let unmarked = header
+            .navigation
+            .as_ref()
+            .filter(|navigation| navigation.detour.is_none() && navigation.kind != NavigationKind::Request)
+            .map(|navigation| navigation.call.unwrap_or_else(|| engine.state().next_call()));
+        let unmarked =
+            |pending: &PendingCall| pending.function == TrailFunction::Trail && unmarked == Some(pending.call);
         let outstanding = |pending: &PendingCall| {
             let detour = navigator_detour.is_some() && pending.child() == navigator_detour;
             (!resumed || pending.function == TrailFunction::Trail)
-                && (detour || engine.outstanding().iter().any(|c| c.call == pending.call))
+                && (detour || unmarked(pending) || engine.outstanding().iter().any(|c| c.call == pending.call))
         };
         let (pending, dropped): (Vec<_>, Vec<_>) = stored.pending.into_iter().partition(outstanding);
+        if let Some(detour) = pending.iter().find(|pending| unmarked(pending)) {
+            mark_navigator_detour(&mut header, detour);
+        }
         let mut anew = stored.anew;
         if resumed {
             // Those never sent were given back as the run stopped or ended.

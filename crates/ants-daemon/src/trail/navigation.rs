@@ -416,7 +416,14 @@ impl Trails {
             return Err(format!("the run reached its limit of {} steps", budget.limits.steps));
         }
         let id = navigation.call.unwrap_or_else(|| engine.state().next_call());
-        let mut args = serde_json::json!({"name": trail.as_str(), "args": answer.state.clone().unwrap_or(Value::Null)});
+        let reason = answer.reason.trim().to_owned();
+        // The reason rides in the call's arguments too, for a restore to name the detour on the header should a stop
+        // keep the header from being stored.
+        let mut args = serde_json::json!({
+            "name": trail.as_str(),
+            "args": answer.state.clone().unwrap_or(Value::Null),
+            "reason": reason,
+        });
         if let Some(at) = &answer.at {
             args["at"] = Value::String(at.clone());
         }
@@ -426,7 +433,6 @@ impl Trails {
         }
         let pending = driver::pending_for(&call, self.inner.ant.clone(), 0);
         let child = pending.child().ok_or("the detour names no child run")?;
-        let reason = answer.reason.trim().to_owned();
         {
             let mut book = slot.book();
             book.header.detours.push(RunDetour {
@@ -557,8 +563,11 @@ impl Trails {
             }
             book.header.clone()
         };
-        self.save_session(slot).await?;
+        // The header first: a stop before the session follows leaves the detour pending there, which a restore names
+        // on the header again and takes the end of anew; the other way round, the run would wait on a detour no
+        // longer pending.
         self.save_header(slot).await?;
+        self.save_session(slot).await?;
         let text =
             format!("The detour {navigator} took ended, and it is asked again: {}", clip(&result, MAX_RESULT_NOTE));
         self.note(&header, &text, None).await;
