@@ -106,9 +106,9 @@ two meet (quang, 2026-12-09, hub-p95; anthub's `docs/design/ants.md`):
   that signed it, keeps its own record of that key and the colony's readable name, and publishes each colony's events
   into that colony only (quang, 2026-12-10, hub-wqk; [colony.md](colony.md#a-colony-on-a-hub)).
 - **Where ants lives.** The ants repository is on anthub; GitHub keeps a mirror of its default branch and tags and
-  builds releases from those tags (quang, 2026-12-09, anthub's `docs/design/ants.md`, settled question 1). Installs
-  come from the GitHub mirror. ants-web's repository is on anthub too, and its GitHub copy is no longer pushed (quang,
-  2026-12-10, web-cc9).
+  builds releases from those tags (quang, 2026-12-09, anthub's `docs/design/ants.md`, settled question 1). Installs come
+  from the GitHub mirror. ants-web's repository is on anthub too (quang, 2026-12-10, web-cc9), with no GitHub mirror:
+  ants-web is released and hosted on its own (quang, 2026-12-10, ants-vxe).
 
 The `forge` role is built (hub-p95.3); what else ants gains for these, the events' stream, the native waits and the
 code views, is planned in anthub's tasks hub-p95.4 to hub-p95.7.
@@ -116,18 +116,18 @@ code views, is planned in anthub's tasks hub-p95.4 to hub-p95.7.
 ## What is planned
 
 Work quang has decided and the team has not finished, each area marking its part as planned with the task that carries
-it: the web client's first version and its way to parity with `ants chat` (ants-8u0, ants-rix); release builds that
-embed the web client's page (ants-vxe); the board's pilot and the questions asked again after it (ants-w76); the trail
-map's refinements (ants-npk); sense's depth (ants-bim); the stores' account of their own (ants-t49); a keeper, without
-the account key, taking tasks, teams, trails and reactions from `ants signer` (ants-qg9.9); the trail rule on Codex
-harnesses (ants-d76); a bound on the trail buckets' history (ants-htr); what ants gains for anthub (hub-p95.4 to
-hub-p95.7); many colonies on one hub, with an install holding credentials for several, a daemon per colony and a host's
-optional way to take a colony's revocations (ants-y8j), and after it, tools in ants for the host of a shared hub
-(ants-wju); and, decided on 2026-12-10 (quang, 2026-12-10, ants-lxj),
-removing `ants dash` (ants-oki), `sense_task` (ants-qyj) and an ant's own skip of the trail rule (ants-v7k), compacting
-an ant's sense data on an operator's request (ants-ija), delivering an ant's answer to another ant's reply (ants-8sq),
-and a task's dependencies changed after its creation and seen across boards (ants-0tb). Their order is quang's to set,
-and the ants board lead turns them into tasks on board ants.
+it: the web client's first version and its way to parity with `ants chat` (ants-8u0, ants-rix); the web client released
+and hosted by ants-web on its own (web-c8k's follow-ups); the board's pilot and the questions asked again after it
+(ants-w76); the trail map's refinements (ants-npk); sense's depth (ants-bim); the stores' account of their own
+(ants-t49); a keeper, without the account key, taking tasks, teams, trails and reactions from `ants signer`
+(ants-qg9.9); the trail rule on Codex harnesses (ants-d76); a bound on the trail buckets' history (ants-htr); what ants
+gains for anthub (hub-p95.4 to hub-p95.7); many colonies on one hub, with an install holding credentials for several, a
+daemon per colony and a host's optional way to take a colony's revocations (ants-y8j), and after it, tools in ants for
+the host of a shared hub (ants-wju); and, decided on 2026-12-10 (quang, 2026-12-10, ants-lxj), removing `ants dash`
+(ants-oki), `sense_task` (ants-qyj) and an ant's own skip of the trail rule (ants-v7k), compacting an ant's sense data
+on an operator's request (ants-ija), delivering an ant's answer to another ant's reply (ants-8sq), and a task's
+dependencies changed after its creation and seen across boards (ants-0tb). Their order is quang's to set, and the ants
+board lead turns them into tasks on board ants.
 
 ## Limits today
 

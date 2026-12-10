@@ -26,6 +26,9 @@ are [tasks.md](tasks.md).
   link is down, their messages waiting locally until it returns (docs/transport.md, Store and forward). On a shared
   cluster a leaf node works only where the host allows leaf connections, and never joins the cluster's system
   account; a machine without one connects to the hub directly, with no local store (ants-y8j).
+- **Hosted pages.** A hub that colonies' hosted pages reach names each page's origin in its WebSocket listener's
+  `allowed_origins`, and caps connections and payloads there; the page is served by ants-web's deployment, never by
+  ants (quang, 2026-12-10, web-c8k; quang, 2026-12-10, ants-vxe; [clients.md](clients.md#the-web-client)).
 - **Reaching the hub.** Machines reach the hub over secure WebSockets, TLS, a private Dev Tunnel or an HTTPS fallback
   bridge for networks that block WebSockets, with no SSH and no inbound public port on the machines (quang, 2026-11-13,
   ants-bdh; docs/transport.md).
@@ -55,7 +58,7 @@ are [tasks.md](tasks.md).
 
 - **One machine.** `ants setup` brings up a local NATS server, the config file with its first ant, background services,
   shell completions and a health check, and picks the installed harness (docs/cli.md, Identity, setup, completions and
-  doctor). `ants setup --web` adds what the web client's page needs (docs/operations.md, WebSocket listeners for pages).
+  doctor).
 - **Many machines.** The operator issues a leaf node's credentials and an enrollment where the account key is,
   configures the leaf on the worker, adds the ant there and approves it (docs/transport.md, Leaf nodes; README.md, Quick
   start). Adding, moving and retiring ants afterwards is [colony.md](colony.md#the-life-of-an-ant).
@@ -83,7 +86,8 @@ are [tasks.md](tasks.md).
 
 - **`ants doctor`** is a read-only, end-to-end check of a machine and its bus, from config and credentials to the hub's
   storage, versions across the colony, harnesses, leaf nodes, services, schedules, teams, boards, trail runs, moves and
-  the web page. Each problem names the command that fixes it (docs/cli.md, Identity, setup, completions and doctor).
+  the WebSocket listeners. Each problem names the command that fixes it (docs/cli.md, Identity, setup, completions and
+  doctor).
 - **Logs say what to do.** When a NATS server or the hub's storage has been out of reach for a minute, the daemon logs
   one error naming the command to start or restart it, and logs again when it answers (docs/operations.md, Services).
 - **Metrics.** The daemon and the services serve health and Prometheus metrics on request, off by default
@@ -134,9 +138,8 @@ are [tasks.md](tasks.md).
   ants-lxj). Each release publishes archives for every supported platform with
   digests and build provenance, the NATS server inside, and release notes listing the commits landed since the
   previous release, those that changed this spec under a heading of their own, as requirements live only in
-  `docs/spec` (quang, 2026-12-10, ants-lxj; ants-cfn). Release binaries leave out the web client's page
-  until the web client publishes releases and release builds take it from there (quang, 2026-12-10, ants-lxj; planned,
-  ants-vxe).
+  `docs/spec` (quang, 2026-12-10, ants-lxj; ants-cfn). Release binaries carry no page of the web client: ants-web
+  releases and hosts it on its own (quang, 2026-12-10, web-c8k; quang, 2026-12-10, ants-vxe).
 
 ## Webhooks and notifications
 

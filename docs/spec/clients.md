@@ -94,18 +94,36 @@ ants-e6n5e).
 
 - **The browser is a device of its human.** It reaches the bus itself with web credentials of its own, which an admin
   grants; no server holds a human's credentials for it (quang, 2026-11-23, ants-e6n5e, C1 a, C4 b; quang, 2026-11-23,
-  ants-9tty7.22).
+  ants-9tty7.22). The browser talks to the hub's WebSocket and to anthub's API directly, with nothing between them,
+  and the CDN that serves the page is one more server that holds no credentials and keeps no session (quang,
+  2026-12-10, web-c8k; ants-9tty7.1, .22).
 - **Its key stays in the browser.** The browser's key cannot be copied out of it, and a browser that cannot keep one so
   is refused (quang, 2026-11-23, ants-e6n5e, C5 b).
 - **Same logic.** The page runs the client logic the CLI and `ants chat` share (quang, 2026-11-23, ants-e6n5e, C2 b).
-- **Served by ants, for one version.** `ants web` serves the page and `ants web export` writes it out for any static
-  host; a page works only with the ants version it was built for (quang, 2026-11-23, ants-e6n5e, C7 a;
-  docs/operations.md#the-web-clients-page). Release binaries ship without the page until ants-web publishes releases and
-  release builds take it from there (quang, 2026-12-10, ants-lxj; planned, ants-vxe)
-  ([operations.md](operations.md#upgrades-and-releases)).
-- **Its own repo.** The page is built in the repo ants-web, and ants pins the page it serves (quang, 2026-11-23,
-  ants-a7pr0: "we should separate web app into another repo"). ants-web is the web client of the colony and of anthub,
-  and its repo lives on anthub (ants-web.git); the GitHub copy is no longer pushed (quang, 2026-12-10, web-cc9).
+- **Released and hosted apart from ants.** ants-web releases on its own and its page is hosted on its own, as a
+  Cloudflare Worker, scaling apart from ants (quang, 2026-12-10, web-c8k; quang, 2026-12-10, ants-vxe). Each colony
+  has an origin of its own; a hosted page learns its hub, its anthub when the colony runs one, and the bootstrap
+  credentials it registers its device with from its host's entry in the deployment's directory, not from anything ants
+  generates (quang, 2026-12-10, web-c8k; ants-9tty7.12). Its content security policy allows its own origin, its
+  colony's hub and, when configured, its anthub only, set per host from that directory (ants-9tty7.38; web-c8k).
+- **ants serves no page.** ants never fetches, pins, embeds or serves the web client's page, on a hub or on a single
+  machine: ants has no `ants web` or `ants web export`, no build feature for the page and no pinned digest of it
+  (quang, 2026-12-10, ants-vxe; ants-9tty7.21, .29) ([operations.md](operations.md#upgrades-and-releases)).
+- **The latest page, versions informational.** Before 1.0 the hubs and the latest page are upgraded together, and an
+  older hub is told to run `ants update` (quang, 2026-12-10, web-c8k, settled question 3; ants-9tty7.28). The page
+  shows the ants release it is built against and the hub's ants version where the hub states one, refuses nothing on
+  them, and offers a reload when a newer page is deployed (quang, 2026-12-10, web-c8k; ants-9tty7.25; planned,
+  ants-vb5).
+- **Rights from its credentials.** Web credentials carry a device id, and the page's views follow the rights their
+  allow lists grant; neither web nor bootstrap credentials are refused for another permissions version (ants-9tty7.34;
+  web-c8k; planned, ants-bwb). A view its credentials lack a right for is hidden, with an offer to renew them. Besides
+  messages, a web device reads tasks, trail runs and anthub's events on the bus, read-only (web-c8k; planned,
+  ants-iun).
+- **Its own repo.** The page is built in the repo ants-web (quang, 2026-11-23, ants-a7pr0: "we should separate web app
+  into another repo"), against ants-client at an ants release tag, never a checkout of ants beside it; its checks run
+  the page against the downloaded, verified ants release of that tag (ants-9tty7.27, .29; web-c8k). ants-web is the web
+  client of the colony and of anthub, and its repo lives on anthub (ants-web.git) (quang, 2026-12-10, web-cc9), with
+  no GitHub mirror (quang, 2026-12-10, ants-vxe).
 - **Messages first, then parity.** The first version reads and sends messages on threads, light and dark, phone first;
   then the page grows to the rest of `ants chat` (quang, 2026-11-23, ants-e6n5e, C3 c). The first version is messages
   only, Home left out; after it come tool requests and questions first, then the rest of parity (quang, 2026-12-10,
@@ -138,8 +156,9 @@ instruction (docs/architecture.md#mcp-tools).
 
 `ants doctor` audits a machine without changing it: each check reports ok, warn, fail or skip, with the fix for anything
 not ok. It covers config and credentials, the bus and the colony, ants and sense, trails, schedules, teams, channels,
-tasks, the services and the web listeners, including a listener's allowed origins and an exported page's version
-(docs/cli.md#identity-setup-completions-and-doctor; quang, 2026-11-23, ants-9tty7.21).
+tasks, the services and the WebSocket listeners, each of which must set a non-empty `allowed_origins`, as the hosted
+page reaches the hub's WebSocket; it checks no page (docs/cli.md#identity-setup-completions-and-doctor; quang,
+2026-11-23, ants-9tty7.21; quang, 2026-12-10, ants-vxe).
 
 ## Admin orders
 
@@ -162,13 +181,17 @@ running trails, working the task board, and watching a pull request with a trail
 
 ## Out of scope, and why
 
-- **A hosted service holding humans' credentials.** The web page is a device of its human, and no server signs in for
-  anyone (quang, 2026-11-23, ants-9tty7.22).
+- **A hosted service holding humans' credentials.** The web page is a device of its human, and no server, the CDN
+  serving the page included, signs in for anyone or keeps a session (quang, 2026-11-23, ants-9tty7.22; quang,
+  2026-12-10, web-c8k).
+- **A page served by ants.** ants serves no page of the web client, not even on a single machine; ants-web's own
+  hosting serves it (quang, 2026-12-10, ants-vxe).
 - **Everything in the web client's first version.** It leaves out tool requests, questions, home, channels, reactions,
   attachments and human direct messages, which come with parity later (quang, 2026-11-23, ants-9tty7.23; quang,
   2026-12-10, ants-lxj).
-- **A web page across versions.** No backward compatibility (quang, 2026-12-10, ants-lxj): a page talks only to the
-  ants version it was built for (quang, 2026-11-23, ants-a7pr0).
+- **Compatibility between the page, ants and anthub before 1.0.** No backward compatibility (quang, 2026-12-10,
+  ants-lxj): any change may break between them and none bumps a version; the hubs and the latest page are upgraded
+  together, and the versions the page shows are informational (quang, 2026-12-10, web-c8k; ants-9tty7.28).
 - **`ants dash`.** It is to be removed; the terminal's client is `ants chat` (quang, 2026-11-18, ants-yyiru; quang,
   2026-12-10, ants-lxj).
 - **Home order steering ants.** Marking a thread done, snoozing it or reordering home changes what the human sees, never

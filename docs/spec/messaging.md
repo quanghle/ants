@@ -219,5 +219,6 @@ What reaches a human's attention is kept to what needs the human (quang, 2026-11
   2026-11-15, ants-dnd.95), for now, to revisit with per-device key rotation (quang, 2026-12-10, ants-lxj).
 - **Resuming what a steer cut off.** Tool calls a steer interrupts are cancelled, not resumed (quang, 2026-11-17,
   ants-0mi.157).
-- **Compatibility across versions.** No backward compatibility (quang, 2026-12-10, ants-lxj): every process on a bus, a
-  web page included, runs one ants version (quang, 2026-11-23, ants-dnd.200).
+- **Compatibility across versions.** No backward compatibility (quang, 2026-12-10, ants-lxj): every process on a bus
+  runs one ants version (quang, 2026-11-23, ants-dnd.200), and the web page is built against the ants release the hubs
+  run, its versions informational before 1.0 (quang, 2026-12-10, web-c8k; [clients.md](clients.md#the-web-client)).
