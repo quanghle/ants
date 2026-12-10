@@ -150,6 +150,13 @@ impl Hub {
                 "{to} is this ant; message another one, or call handoff to start work on another thread"
             ));
         }
+        if to == UserId::signer() {
+            return Err(format!(
+                "{to} is the signer, no ant: nothing reads its inbox. A notice from it, such as a forge notice, is \
+                 answered by the turn's final answer, which goes to the thread's owner, or stays on the thread when \
+                 it has none"
+            ));
+        }
         self.follow_on(thread, to, text, on)
     }
 

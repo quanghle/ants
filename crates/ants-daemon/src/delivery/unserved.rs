@@ -383,7 +383,8 @@ impl Watch {
 }
 
 /// What to keep track of of the message `sender`, in `role`, stored on `subject` as `payload`: a genuine message, to an
-/// ant other than the sender, that is no decision on a tool request.
+/// ant other than the sender (no human, nor the signer, whose inbox no daemon serves), that is no
+/// decision on a tool request.
 fn sent(
     sender: &UserId,
     role: Role,
@@ -395,6 +396,7 @@ fn sent(
     if envelope.check_subject(subject).is_err()
         || envelope.approval.is_some()
         || &envelope.to == sender
+        || envelope.to == UserId::signer()
         || is_human(&envelope.to)
     {
         return None;
@@ -472,6 +474,8 @@ mod tests {
         assert_eq!(take(&to_human, &to_human.subject(), Role::Ant), None);
         let to_itself = Envelope::new(dev_a.clone(), dev_a.clone(), "note");
         assert_eq!(take(&to_itself, &to_itself.subject(), Role::Ant), None);
+        let to_signer = Envelope::new(dev_a.clone(), UserId::signer(), "done");
+        assert_eq!(take(&to_signer, &to_signer.subject(), Role::Ant), None, "no daemon serves the signer");
     }
 
     #[test]

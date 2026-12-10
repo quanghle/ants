@@ -28,6 +28,10 @@ async fn send_message_follows_on_from_the_current_message() {
 
     let (ok, text) = call(&client, "send_message", serde_json::json!({"to": "dev-a", "text": "me"})).await;
     assert!(!ok && text.contains("this ant"), "{text}");
+
+    let (ok, text) = call(&client, "send_message", serde_json::json!({"to": "signer", "text": "ack"})).await;
+    assert!(!ok && text.contains("the signer, no ant"), "{text}");
+    assert!(sent.try_recv().is_err(), "nothing goes to the signer");
     drop(turn);
     let (ok, _) = call(&client, "send_message", serde_json::json!({"to": "dev-b", "text": "late"})).await;
     assert!(!ok, "nothing goes out once the message is handled");

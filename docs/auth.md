@@ -34,7 +34,10 @@ account claims, then run `ants init` with current human credentials and start th
 creates `ANTS_FORGE` (file storage, seven days) and the `ants_forge_cursors` and `ants_forge_state` buckets. Reissue the forge user and any
 `--forge` leaf uplink before starting the new forge; the additional task-queue rights allow branch-to-task resolution.
 The signer delivers notices without changing the linked task thread's tool permissions. Quoted forge content is
-untrusted data.
+untrusted data. A notice takes no reply: the ant's answer to it goes to the thread's owner, or stays on the thread (a
+`no_reply` timeline entry, `unowned`) when no human owns it, and never to the signer, whose inbox no daemon serves.
+`send_message` and `ask_ant` refuse `signer` as a recipient, a prompt a later message steered gets no notice to
+the signer, and messages already addressed to it raise no unserved-ant notice.
 Renew or reissue other credentials before updating their clients to permissions version 3, as described under
 [Credentials across upgrades](#credentials-across-upgrades).
 

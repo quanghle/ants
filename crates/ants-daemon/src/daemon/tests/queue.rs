@@ -517,6 +517,41 @@ async fn an_ants_new_message_steers_a_running_prompt_as_a_humans_does() {
 }
 
 #[tokio::test]
+async fn a_forge_notice_a_joining_message_took_the_answer_from_gets_no_notice_to_the_signer() {
+    use ants_proto::{NoReplyWhy, TimelineEntry};
+
+    let Some((bus, _)) = Bus::start().await else { return };
+    let mut replies = bus.replies().await;
+    let (launch, log, gate) = fake::launch();
+    log.locked().knobs.steers = true;
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let signer = UserId::signer();
+    let mut to_signer = bus.client.subscribe(subject::inbox_of(&signer)).await.unwrap();
+    bus.client.flush().await.unwrap();
+    let t1 = ThreadId::generate();
+    bus::ensure_owners(&bus.js).await.unwrap();
+    crate::records::owners::record(&bus.js, None, &t1, &bus.dev, &ants_test_support::human()).await.unwrap();
+    let (notice, _) = bus.send_from(signer.clone(), &t1, "hold a").await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the prompt to run", || log.locked().prompted == 1).await;
+        let (b, _) = bus.send(&t1, "b").await;
+        until("b to join", || log.locked().steered.len() == 1).await;
+        gate.add_permits(1);
+        let answer = next_envelope(&mut replies).await;
+        assert_eq!(answer.in_reply_to, Some(b.id), "the joining message gets the answer");
+        let (message, entry) = no_reply_on(&bus, &t1).await;
+        assert_eq!(message, notice.id);
+        assert!(matches!(entry, TimelineEntry::NoReply { why: NoReplyWhy::Steered, .. }), "{entry:?}");
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert!(timeout(Duration::from_millis(200), to_signer.next()).await.is_err(), "nothing goes to the signer");
+    assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
 async fn a_human_reply_marked_queue_waits_behind_the_running_prompt() {
     let Some((bus, _)) = Bus::start().await else { return };
     let mut replies = bus.replies().await;
