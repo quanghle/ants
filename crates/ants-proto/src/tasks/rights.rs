@@ -99,6 +99,9 @@ impl Rights<'_> {
         if draft.review.is_some() {
             return Err(not_allowed(by.id(), REVIEWS_KEPT));
         }
+        if draft.no_trail && !by.is_human() {
+            return Err(not_allowed(by.id(), NO_TRAIL_HUMANS));
+        }
         if self.manages(by) {
             return Ok(());
         }
@@ -161,6 +164,9 @@ impl Rights<'_> {
                 ));
             }
             TaskChange::ReviewAsked { .. } => return Err(not_allowed(id, REVIEWS_KEPT)),
+            TaskChange::Edited { no_trail: Some(_), .. } if !by.is_human() => {
+                return Err(not_allowed(id, NO_TRAIL_HUMANS));
+            }
             TaskChange::Closed { .. } if task.kind == TaskKind::Decision => {
                 let ruler = match &task.assignee {
                     Some(Assignee::Ant { ant }) => Some(ant),
@@ -216,6 +222,9 @@ impl Rights<'_> {
         }
     }
 }
+
+/// Why no ant or webhook exempts a task from the trail rule: only a human does.
+const NO_TRAIL_HUMANS: &str = "exempt a task from the trail rule (`no_trail`): only a human does";
 
 /// Why no requester creates a review task of a board's policy, or asks one again.
 const REVIEWS_KEPT: &str = "create or ask again a review of the board's review policy: the keeper does, as the \

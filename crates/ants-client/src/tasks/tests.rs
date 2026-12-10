@@ -157,7 +157,7 @@ fn a_board_marks_a_blocked_gate_a_skip_and_a_trail_exemption() {
     blocked.no_trail = true;
     assert_eq!(trail_mark(&blocked), Some(TrailMark::Blocked), "the task flag only exempts new attempts");
     let why = trail_gate(&blocked).unwrap();
-    assert!(why.contains("run_trail on the attempt's thread") && why.contains("task(action: \"no_trail\""), "{why}");
+    assert!(why.contains("link a run from the attempt's thread") && why.contains("run_trail(goal"), "{why}");
     blocked.no_trail = false;
     blocked.attempt.as_mut().unwrap().trail_runs.push("run-7".parse().unwrap());
     assert_eq!((trail_mark(&blocked), trail_gate(&blocked)), (None, None));

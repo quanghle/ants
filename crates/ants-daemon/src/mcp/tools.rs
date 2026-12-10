@@ -253,9 +253,11 @@ fn instructions(ant: &UserId, hub: &Hub, assisting: Option<&UserId>, provider: O
         text.push_str(
             " task reads and changes the task board, the tasks assigned to ants, teams and humans that the daemons \
              start: list, show, create, assign, note, and why one is not ready. On a trail-required attempt, \
-             development starts only after run_trail links a run to it or task(action: \"no_trail\", reason: …) \
-             records why no trail serves. A turn on a thread holding a task ends by declaring where it stands: \
-             task_done, task_wait on something named until a deadline, or task_release with the reason.",
+             development starts only after run_trail links a run to it: a saved trail, a script written for the work \
+             or a goal; only an attempt at a task of untrusted origin may instead record with task(action: \
+             \"no_trail\", reason: …) why no saved trail serves. A turn on a thread holding a task ends by \
+             declaring where it stands: task_done, task_wait on something named until a deadline, or task_release \
+             with the reason.",
         );
     }
     if hub.requester.get().is_some() {

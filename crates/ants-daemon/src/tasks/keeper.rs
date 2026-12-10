@@ -439,6 +439,9 @@ fn decide(view: &View, context: &Context, request: &TaskRequest, now: DateTime<U
                     why: format!("the trail rule of task {id} is met only from its attempt's thread"),
                 }));
             }
+            if matches!(change, TaskChange::AttemptNoTrail { .. }) && !task.untrusted {
+                return Err(refused(TaskRefusal::Invalid { why: super::note::no_trail_refused(id) }));
+            }
             if let TaskChange::WaitSet { wait } = change
                 && wait.kind == ants_proto::WaitKind::Review
             {

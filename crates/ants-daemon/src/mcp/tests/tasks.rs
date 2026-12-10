@@ -73,6 +73,19 @@ async fn start_attempt(asker: &Asker, ant: &str, task: &TaskId, thread: &ThreadI
     applied(asker.ask(&request).await.unwrap());
 }
 
+/// Links a trail run to the live attempt of dev-a at `task`, as `run_trail` does from the attempt's `thread`.
+async fn link_run(asker: &Asker, stores: &Stores, task: &TaskId, thread: &ThreadId) {
+    let fence = entry(stores, "dev-a", task).await.unwrap().fence;
+    let link = TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() };
+    let link = TaskOp::Change { task: task.clone(), change: link };
+    let request = TaskRequest {
+        fence,
+        thread_id: Some(thread.clone()),
+        ..TaskRequest::new(&Requester::Ant(user("dev-a")), link)
+    };
+    applied(asker.ask(&request).await.unwrap());
+}
+
 async fn entry(stores: &Stores, holder: &str, task: &TaskId) -> Option<TaskDue> {
     stores.due(&user(holder)).await.unwrap().into_iter().find(|d| d.task == *task)
 }
@@ -305,7 +318,7 @@ async fn wait_notices_open_the_task_thread_and_a_lead_can_supply_input_from_anot
 async fn a_review_closed_as_done_gives_its_verdict_and_no_other_kind_does() {
     let Some(server) = NatsServer::start() else { return };
     let home = home("tasks-verdict");
-    let (mcp, asker, _stores) = serving(&home, "dev-a", &server).await;
+    let (mcp, asker, stores) = serving(&home, "dev-a", &server).await;
     let current = from_human();
     let turn = mcp.begin(&current);
     let (url, token) = http_server(&mcp, &current.thread_id);
@@ -337,7 +350,8 @@ async fn a_review_closed_as_done_gives_its_verdict_and_no_other_kind_does() {
     );
     let skip = serde_json::json!({"action": "no_trail", "reason": "read the diff"});
     let (ok, text) = call(&client, "task", skip).await;
-    assert!(ok && text.contains("Recorded no_trail"), "{text}");
+    assert!(!ok && text.contains("run_trail(goal"), "a trusted review has no skip: {text}");
+    link_run(&asker, &stores, &review, &current.thread_id).await;
     let changes = serde_json::json!({"reason": "rename the module", "verdict": "changes"});
     let (ok, text) = call(&client, "task_done", changes).await;
     assert_eq!(
@@ -346,7 +360,7 @@ async fn a_review_closed_as_done_gives_its_verdict_and_no_other_kind_does() {
     );
     let (ok, text) = call(&client, "task", serde_json::json!({"action": "show", "task": review.to_string()})).await;
     assert!(ok && text.contains("verdict: changes") && text.contains("closed done (changes): rename"), "{text}");
-    assert!(text.contains("trail required; no trail: read the diff"), "{text}");
+    assert!(text.contains("trail required; trail runs: run-1"), "{text}");
 
     let other = ThreadId::generate();
     start_attempt(&asker, "dev-a", &plain, &other).await;
@@ -559,7 +573,9 @@ async fn a_run_started_from_the_attempt_s_thread_is_linked_to_it_and_one_from_an
     let unlinked = format!("The run is not linked to the attempt at task {task}");
     assert!(text.contains(&unlinked) && text.contains("Run run_trail again from the live attempt"), "{text}");
     let (ok, text) = call(&client, "task", serde_json::json!({"action": "no_trail", "reason": "one-off"})).await;
-    assert!(!ok && text.contains("has ended meanwhile"), "{text}");
+    assert!(!ok && text.contains("no_trail is not an option"), "{text}");
+    let (ok, text) = call(&client, "task", serde_json::json!({"action": "no_trail"})).await;
+    assert!(!ok && text.contains("no_trail is not an option"), "refused first, not for the missing reason: {text}");
     let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "parsed", "resolution": "failed"})).await;
     assert!(!ok && text.contains("has ended meanwhile"), "{text}");
     let attempt = stores.task(&task).await.unwrap().unwrap().task.attempt.unwrap();
@@ -872,7 +888,8 @@ async fn an_attempt_at_a_task_of_untrusted_origin_creates_only_into_triage_and_c
     assert_eq!((ok, text), (true, format!("Task {again} is closed as done; its attempt has ended.")));
 
     let (ok, text) = call(&other, "task", serde_json::json!({"action": "no_trail", "reason": "a test"})).await;
-    assert!(ok, "{text}");
+    assert!(!ok && text.contains("find_trails") && text.contains("run_trail with a script"), "{text}");
+    link_run(&asker, &stores, &trusted, &elsewhere.thread_id).await;
     let note = serde_json::json!({"action": "note", "task": trusted.as_str(), "note": "x"});
     let (ok, text) = call(&other, "task", note).await;
     assert!(ok, "a trusted task's attempt changes the tasks as before: {text}");

@@ -2,7 +2,8 @@
 //! bus keeps the task log it writes, credentials lacking the board's rights told apart and named for renewal, and what
 //! the boards hold that nothing moves: a team with no lead, a channel named that does not exist, tasks of ants no
 //! daemon serves, stalled and overdue tasks;
-//! and the trail rule switched off by the colony or an ant here, or skipped by an ant in most of its recent attempts.
+//! and the trail rule switched off by the colony or an ant here, or skipped by an ant in most of its recent attempts at
+//! tasks of untrusted origin.
 
 use ants_client::tasks::StoredTask;
 use ants_daemon::tasks::leads::Clocks;
@@ -204,9 +205,11 @@ async fn the_task_changes_check_tells_whether_the_keeper_answers() {
     signer.abort();
 }
 
-/// Task `id`, closed done by `ant`'s attempt `minutes` ago under `trails`, giving `skip` as its reason for no trail.
+/// Task `id` of untrusted origin, closed done by `ant`'s attempt `minutes` ago under `trails`, giving `skip` as its
+/// reason for no trail.
 fn closed(id: &str, ant: &str, minutes: i64, trails: AttemptTrails, skip: Option<&str>) -> StoredTask {
     let mut stored = task(id, ant, TaskState::Done);
+    stored.task.untrusted = true;
     stored.task.attempt = Some(Attempt {
         fence: 2,
         ant: p(ant),
@@ -217,7 +220,7 @@ fn closed(id: &str, ant: &str, minutes: i64, trails: AttemptTrails, skip: Option
         ended: Some(Ending { end: AttemptEnd::Done, at: now() - TimeDelta::minutes(minutes) }),
         trails,
         trail_runs: Vec::new(),
-        no_trail: skip.map(|reason| NoTrail { reason: reason.to_owned(), untrusted: reason.contains("hook") }),
+        no_trail: skip.map(|reason| NoTrail { reason: reason.to_owned(), untrusted: true }),
     });
     stored
 }
@@ -251,11 +254,11 @@ fn the_trail_rule_holds_unless_the_colony_or_an_ant_here_says_optional() {
 fn an_ant_skipping_the_trail_in_most_of_its_latest_attempts_closed_done_warns_with_three_reasons() {
     let req = AttemptTrails::Required;
     let mut tasks = vec![
-        closed("sq-a", "dev-a", 1, req, Some("a typo")),
-        closed("sq-b", "dev-a", 2, req, Some("a one-line config change")),
+        closed("sq-a", "dev-a", 1, req, Some("a hook's typo: none serves")),
+        closed("sq-b", "dev-a", 2, req, Some("a hook's config change: none serves")),
         closed("sq-c", "dev-a", 3, req, None),
         closed("sq-d", "dev-a", 4, req, Some("a hook's task: no saved trail serves")),
-        closed("sq-e", "dev-a", 5, req, Some("a rename")),
+        closed("sq-e", "dev-a", 5, req, Some("a hook's rename: none serves")),
         // Exempt attempts and attempts of others weigh nothing for dev-a.
         closed("sq-f", "dev-a", 6, AttemptTrails::Exempt { by: TrailExemption::Task }, None),
         closed("sq-g", "dev-b", 1, req, Some("small")),
@@ -270,10 +273,11 @@ fn an_ant_skipping_the_trail_in_most_of_its_latest_attempts_closed_done_warns_wi
     assert_eq!(skips.status, Status::Warn, "{skips}");
     assert_eq!(
         skips.detail,
-        "dev-a gave no_trail in 4 of its latest 5 attempts closed done under the trail rule, as: \"a typo\"; \"a \
-         one-line config change\"; \"a hook's task: no saved trail serves\" (untrusted task)"
+        "dev-a gave no_trail in 4 of its latest 5 attempts at tasks of untrusted origin closed done under the trail \
+         rule, as: \"a hook's typo: none serves\"; \"a hook's config change: none serves\"; \"a hook's task: no \
+         saved trail serves\""
     );
-    assert!(skips.fix[0].contains("ants task update ID --no-trail"), "{skips}");
+    assert!(skips.fix[0].contains("ants trail save"), "{skips}");
 
     // Only the latest attempts count: twenty older ones using a trail leave dev-a's skips at most half.
     tasks.truncate(5);
@@ -284,7 +288,23 @@ fn an_ant_skipping_the_trail_in_most_of_its_latest_attempts_closed_done_warns_wi
     let checks = trail_findings(Ok(ColonySettings::default()), &[], Some(&tasks));
     assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
 
+    // Skips of attempts at trusted tasks, which an earlier rule allowed, weigh nothing, nor do such attempts count
+    // against the untrusted skips: dev-a skipping every attempt at an untrusted task warns beside fifteen at trusted
+    // ones.
+    let trusted = |n: i64, skip| {
+        let mut stored = closed(&format!("tr-{n}"), "dev-a", n + 1, req, skip);
+        stored.task.untrusted = false;
+        stored
+    };
+    let old: Vec<_> = (0..5).map(|n| trusted(n, Some("a typo"))).collect();
+    assert_eq!(trail_findings(Ok(ColonySettings::default()), &[], Some(&old))[0].status, Status::Ok);
+    let mut mixed: Vec<_> = (0..15).map(|n| trusted(n, None)).collect();
+    mixed.extend((0..5).map(|n| closed(&format!("ut-{n}"), "dev-a", 20 + n, req, Some("a hook's typo"))));
+    let checks = trail_findings(Ok(ColonySettings::default()), &[], Some(&mixed));
+    assert_eq!(named(&checks, "ant dev-a trail skips")[0].status, Status::Warn, "{checks:?}");
+    assert!(named(&checks, "ant dev-a trail skips")[0].detail.contains("in 5 of its latest 5 attempts"), "{checks:?}");
+
     // Too few attempts tell nothing.
-    let few = [closed("sq-a", "dev-a", 1, req, Some("x")), closed("sq-b", "dev-a", 2, req, Some("y"))];
+    let few = [closed("sq-a", "dev-a", 1, req, Some("a hook: x")), closed("sq-b", "dev-a", 2, req, Some("a hook: y"))];
     assert_eq!(trail_findings(Ok(ColonySettings::default()), &[], Some(&few))[0].status, Status::Ok);
 }

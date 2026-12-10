@@ -167,11 +167,11 @@ async fn a_turn_that_declared_or_that_a_human_or_a_steering_message_cut_needs_no
     applied(fx.ask(&parked, fence, TaskChange::WaitSet { wait: person_wait() }).await);
     let (closed, fence, on_closed) = fx.started("Closed", "m1").await;
     let op =
-        TaskOp::Change { task: closed.clone(), change: TaskChange::AttemptNoTrail { reason: "a typo".to_owned() } };
-    let mut skip = TaskRequest::new(&Requester::Ant(p("dev-b")), op);
-    skip.thread_id = Some(on_closed.clone());
-    skip.fence = Some(fence);
-    applied(fx.keeping.ask(&skip).await.unwrap());
+        TaskOp::Change { task: closed.clone(), change: TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() } };
+    let mut link = TaskRequest::new(&Requester::Ant(p("dev-b")), op);
+    link.thread_id = Some(on_closed.clone());
+    link.fence = Some(fence);
+    applied(fx.keeping.ask(&link).await.unwrap());
     let done =
         TaskChange::Closed { resolution: ants_proto::Resolution::Done, reason: "merged".to_owned(), verdict: None };
     applied(fx.ask(&closed, fence, done).await);

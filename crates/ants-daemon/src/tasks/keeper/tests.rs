@@ -385,9 +385,9 @@ async fn an_attempt_ended_leaves_the_task_to_whom_it_is_due_or_to_none() {
 
     // Closed: due to none.
     let (closed, fence) = started_on(&asker, &stores, "Closed").await;
-    let mut skip = under(&closed, TaskChange::AttemptNoTrail { reason: "a typo".to_owned() }, fence);
-    skip.thread_id = Some(thread());
-    ask(skip).await;
+    let mut link = under(&closed, TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() }, fence);
+    link.thread_id = Some(thread());
+    ask(link).await;
     ask(under(
         &closed,
         TaskChange::Closed { resolution: Resolution::Done, reason: "done".to_owned(), verdict: None },

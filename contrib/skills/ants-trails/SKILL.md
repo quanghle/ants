@@ -30,16 +30,16 @@ message instead.
 ## Trails for board tasks
 
 An attempt at a task of the board ([ants-tasks](../ants-tasks/SKILL.md)) needs a trail unless exempt. Before
-development or `task_done` done, link a `run_trail` run from the live attempt's thread or record a pre-work skip.
+development or `task_done` done, link a `run_trail` run from the live attempt's thread: a saved trail, an inline script or a goal.
 At the start of such an attempt:
 
 - `find_trails` with the task in a few words, and run a saved trail that serves it by `name`.
 - None serves: write a script for the task's steps (build, verify, review rounds) and run it inline; save it once it
   worked and the steps will recur ([Saving](#saving)), as `task_done`'s answer suggests for one not saved.
-- Too small or one-off for steps to help: before development, record `task(action: "no_trail", reason: "...")`
-  with a reason of at most 500 characters on the live attempt.
+- Small work gets a short script: no skip exists for a trusted attempt, and `task(action: "no_trail")` is refused.
 - A task of untrusted origin runs only saved trails, as untrusted runs whose steps are narrowed as a webhook's are: a
-  script is refused from its attempt's thread. When none serves, the same skip action records the reason as untrusted.
+  script is refused from its attempt's thread. When none serves, `task(action: "no_trail", reason: "...")` records the
+  reason (at most 500 characters) as untrusted.
 
 Decisions never need one; a task's `no_trail` flag, the colony's settings and the ant's `trails = "optional"` exempt
 its attempts.

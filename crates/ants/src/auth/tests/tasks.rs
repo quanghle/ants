@@ -425,10 +425,10 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
             let fence = stores.due(&dev_a).await.unwrap().into_iter().find(|d| d.task == task).unwrap().fence;
             let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
             let by_ant = Requester::Ant(dev_a.clone());
-            let skip = TaskChange::AttemptNoTrail { reason: "a typo".to_owned() };
-            let skip = TaskOp::Change { task: task.clone(), change: skip };
-            let skip = TaskRequest { fence, thread_id: Some(thread), ..TaskRequest::new(&by_ant, skip) };
-            applied(&a_client, &skip).await;
+            let link = TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() };
+            let link = TaskOp::Change { task: task.clone(), change: link };
+            let link = TaskRequest { fence, thread_id: Some(thread), ..TaskRequest::new(&by_ant, link) };
+            applied(&a_client, &link).await;
             let closing = TaskRequest { fence, ..TaskRequest::new(&by_ant, TaskOp::Change { task, change: close }) };
             applied(&a_client, &closing).await;
         };

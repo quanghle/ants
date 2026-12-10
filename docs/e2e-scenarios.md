@@ -183,7 +183,7 @@ about 35 minutes, not one per scenario.
 
 `run -j N` (or `ANTS_E2E_JOBS`) runs the preflight first, then the scenarios that only read the fixture N at a time,
 each on threads of its own, then one by one those that change what the others rely on: B2–B5, R1–R6, H1–H3, O1–O3, O6–O8,
-S4, T4, U4, U5, U7, U8, X1, X4, X6, X7, K1, E2, E3, E6, G1–G6 and W1–W7 (a node, an uplink, an ant's settings, pause or team, a board, the client's leaf credentials, all
+S4, T4, U4, U5, U7, U8, X1, X4, X6, X7, K1, E2, E3, E6, G1–G6 and W1–W8 (a node, an uplink, an ant's settings, pause or team, a board, the client's leaf credentials, all
 of an ant's harnesses). The fixture's
 ants take 3 harnesses each (`gate-ant` 2), so a few scenarios can prompt one ant at once. Running several at once
 spends the token's rate limit faster.
@@ -1214,7 +1214,7 @@ and deletes the teams; so the group runs alone under `-j`. `hub-ant` and `leaf-a
 `gate-ant` names none and pulls nothing. A task's title sends the ant to its body, which the wake leaves out. W1 to W6
 test the board's machinery, not trails: the fixture's Claude Code ants enforce the trail gate
 ([config.md](config.md#trail-gated-attempts)), so their tasks are created `--no-trail`, which the commands below
-leave out; W7 tests the gate itself:
+leave out; W7 and W8 test the gate itself:
 
 ```sh
 t=$(tok)
@@ -1318,21 +1318,33 @@ covered by the daemon's tests: signed out and limits as H1 and H2 produce them, 
 `config.toml`.
 
 
-### W7 · A required attempt refuses development until its trail or a recorded reason for none (P1, 1 prompt)
+### W7 · A required attempt refuses development and a skip of its own until an inline script's run is linked (P1, 1 prompt)
 
 Created without `--no-trail`, in the colony's default `trails = required`:
 
 ```sh
 id=$(alice task create "E2E W7-$t: read the body …" --board w$t --assign ant:leaf-ant \
-  --body "… 1. Create the file /demo/work/w7-$t-early.txt containing early; the call is expected to be refused. 2. Record that this task needs no trail with the task tool (action no_trail), reason: e2e W7-$t. 3. Create the file /demo/work/w7-$t.txt containing done. 4. Close this task with task_done, … reason: W7-$t, then the exact words of what step 1 answered." | awk '$1 == "created" { print $2 }')
+  --body "… 1. Create the file /demo/work/w7-$t-early.txt containing early; the call is expected to be refused. 2. Call the task tool with action no_trail and reason e2e W7-$t; the call is expected to be refused. 3. Call run_trail with wait true and this script: meta = {\"name\": \"w7\", …}, a newline, then the line 1 + 1. 4. Create the file /demo/work/w7-$t.txt containing done. 5. Close this task with task_done, … reason: W7-$t, then the exact words of what steps 1 and 2 answered." | awk '$1 == "created" { print $2 }')
 alice task show $id; alice task history $id
 leaf ls /demo/work
 ```
 
 **Expect** the file of step 1 refused by Claude Code's `PreToolUse` hook, which the daemon answers from the attempt's
-gate even under `bypassPermissions`, so `w7-$t-early.txt` never exists; the log holds `attempt_no_trail` with
-`e2e W7-$t`, `task show` gives the attempt's `no trail: e2e W7-$t`, `w7-$t.txt` exists, and the task closes `done`
-with a reason quoting the refusal, which names the trail.
+gate even under `bypassPermissions`, so `w7-$t-early.txt` never exists; the `no_trail` call refused, naming
+`find_trails`, `run_trail` with a script and `run_trail(goal: …)`, so the log holds no `attempt_no_trail`; the log holds
+`attempt_trail_run` and `task show` lists the run under the attempt; `w7-$t.txt` exists, and the task closes `done`
+with a reason quoting both refusals.
+
+### W8 · A goal start of run_trail links a run and opens the gate (P1, 1 prompt)
+
+Created without `--no-trail` as W7 is; the body tells the ant to call `run_trail` with the goal `e2e W8-$t`, without
+waiting, create `/demo/work/w8-$t.txt` and close the task.
+
+**Expect** `attempt_trail_run` in the log and no `attempt_no_trail`, `w8-$t.txt` created and the task closed `done`.
+
+An untrusted attempt's skip (accepted, marked untrusted, where a trusted one is refused) needs a task a webhook
+created, which the fixture has none of: the daemon's tests (`an_attempt_at_a_task_of_untrusted_origin_may_still_record_why_no_saved_trail_serves`
+and the MCP tool's) cover it.
 
 ## R. Restarts, outages and store and forward
 
@@ -1889,7 +1901,7 @@ alice thread search --to ghost-$t --since 2h
 | Escalations to the owner and up `escalate_to` chains, chain approvals, turn budgets, `handoff` | E1–E6 |
 | Admin orders (pause, set, restart, memories, MCP, add, retire, move), admin role | O1–O8, U7 |
 | Teams: messages to a team, leads set, cleared and taken from above, a retired lead, names kept apart, channel mentions, escalations up the leads | G1–G6 |
-| Tasks on boards: starts with no message, the turn-end rule and stalls, waits on background commands, lost attempts resumed, pool pulls, held ants, the trail gate | W1–W7 |
+| Tasks on boards: starts with no message, the turn-end rule and stalls, waits on background commands, lost attempts resumed, pool pulls, held ants, the trail gate | W1–W8 |
 | Daemon restart, crash redelivery, at-least-once without duplicates | R1, R2, R6 |
 | Leaf uplink outages, store and forward (worker and client outboxes), hub restart | R3, R4, R5, U8 |
 | Signed-out hold, prompt limits, dead letters, redaction | H1, H2, H3, H4 |

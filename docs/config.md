@@ -539,7 +539,7 @@ Even gated, Claude Code runs its built-in read-only tools (`Read`, `Grep`, `ls`,
 
 A session serving a task attempt that needs a trail before development ([tasks.md](tasks.md#where-it-shows)) runs so
 that each tool call that edits or runs is checked against the attempt's gate, even where the harness approves its tools
-itself. Until a run from the attempt's thread is linked to it, or it records a `no_trail` reason, such a call is refused
+itself. Until a run from the attempt's thread is linked to it, or, at a task of untrusted origin, it records a `no_trail` reason, such a call is refused
 with the gate's reason; reads, searches and ants' own tools (which check their calls themselves) run.
 
 | Harness | How the gate holds its tools |

@@ -1063,8 +1063,10 @@ pub enum TaskRefusal {
     #[error("invalid request: {why}")]
     Invalid { why: String },
     #[error(
-        "task {task} requires a trail before development or task_done done: use find_trails and run_trail on the \
-         attempt's thread, or record the reason no trail serves with task(action: \"no_trail\", reason: …)"
+        "task {task} requires a trail before development or task_done done: link a run from the attempt's thread with \
+         find_trails and run_trail of a saved trail, run_trail with a script written for the work, or \
+         run_trail(goal: …); only a task of untrusted origin may instead record why no saved trail serves with \
+         task(action: \"no_trail\", reason: …)"
     )]
     TrailNeeded { task: TaskId },
 }

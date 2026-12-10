@@ -91,11 +91,11 @@ async fn pre_tool_use_gates_auto_approved_shell_and_writes_on_create_and_resume(
     check(names.len(), true).await;
     assert_eq!(played.requests("session.resume")[0]["hooks"]["hasHandlers"], true);
 
-    let op = TaskOp::Change { task, change: TaskChange::AttemptNoTrail { reason: "a one-line fixture".to_owned() } };
-    let mut skip = TaskRequest::new(&Requester::Ant(ant), op);
-    skip.thread_id = Some(thread);
-    skip.fence = Some(fence);
-    assert!(matches!(fixture.keeping.ask(&skip).await.unwrap(), Some(TaskOutcome::Applied { .. })));
+    let op = TaskOp::Change { task, change: TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() } };
+    let mut link = TaskRequest::new(&Requester::Ant(ant), op);
+    link.thread_id = Some(thread);
+    link.fence = Some(fence);
+    assert!(matches!(fixture.keeping.ask(&link).await.unwrap(), Some(TaskOutcome::Applied { .. })));
     prompt(&session, "after recording a skip").await;
     check(2 * names.len(), false).await;
     let decisions = played.requests("session.permissions.handlePendingPermissionRequest");

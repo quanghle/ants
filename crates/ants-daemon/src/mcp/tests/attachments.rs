@@ -252,8 +252,8 @@ async fn a_closed_trail_gate_allows_inline_attachments_but_not_saving_them() {
         trails: Default::default(),
         channel: None,
     };
-    let start = TaskRequest::new(&Requester::Ant(ant), TaskOp::Change { task, change });
-    applied(keeping.ask(&start).await.unwrap());
+    let start = TaskRequest::new(&Requester::Ant(ant), TaskOp::Change { task: task.clone(), change });
+    let (_, fence) = applied(keeping.ask(&start).await.unwrap());
     let _turn = mcp.begin_checked(&current).await.unwrap();
 
     let stored = MemoryFiles::default();
@@ -272,9 +272,14 @@ async fn a_closed_trail_gate_allows_inline_attachments_but_not_saving_them() {
     let (ok, text) = call(&client, "read_attachment", binary.clone()).await;
     assert!(!ok && text.contains("requires a trail before development"), "{text}");
     assert!(!home.join("data.bin").exists());
-    let skip = serde_json::json!({"action": "no_trail", "reason": "one-off fixture"});
-    let (ok, text) = call(&client, "task", skip).await;
-    assert!(ok, "{text}");
+    let link = TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() };
+    let link = TaskOp::Change { task: task.clone(), change: link };
+    let link = TaskRequest {
+        fence: Some(fence),
+        thread_id: Some(thread.clone()),
+        ..TaskRequest::new(&Requester::Ant(user("dev-a")), link)
+    };
+    applied(keeping.ask(&link).await.unwrap());
     let (ok, text) = call(&client, "read_attachment", binary).await;
     assert!(ok && text.contains("saved as"), "{text}");
     assert_eq!(std::fs::read(home.join("data.bin")).unwrap(), [0, 1, 2]);

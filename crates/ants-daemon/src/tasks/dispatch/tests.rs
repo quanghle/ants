@@ -302,10 +302,12 @@ fn told(task: &Task, trails: AttemptTrails) -> String {
 fn a_start_wake_says_to_find_or_write_a_trail_when_the_attempt_needs_one() {
     let text = told(&task("a1"), AttemptTrails::Required);
     assert!(text.starts_with("Trail rule: find_trails first for a saved trail that serves the task"), "{text}");
-    for part in ["run_trail", "Development and task_done done are blocked until a run from this thread", "no_trail"] {
+    for part in
+        ["run_trail", "Development and task_done done are blocked until a run from this thread", "however small"]
+    {
         assert!(text.contains(part), "{part}: {text}");
     }
-    assert!(text.contains("too small or one-off for steps to help"), "when a skip is fair: {text}");
+    assert!(!text.contains("no_trail"), "a trusted attempt has no skip to be told: {text}");
 
     let review = told(&Task { kind: TaskKind::Review, ..task("a1") }, AttemptTrails::Required);
     assert!(review.starts_with("It is a review: "), "{review}");

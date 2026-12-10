@@ -54,11 +54,11 @@ async fn pre_tool_use_callbacks_hold_tools_under_bypass_permissions_until_the_at
     let session = Session::start(&launch, None).await.unwrap();
     assert_eq!(session.prompt("inspect the fixture").await.unwrap(), "Done");
 
-    let op = TaskOp::Change { task, change: TaskChange::AttemptNoTrail { reason: "a one-line fixture".to_owned() } };
-    let mut skip = TaskRequest::new(&Requester::Ant(ant), op);
-    skip.thread_id = Some(thread);
-    skip.fence = Some(fence);
-    assert!(matches!(tasks.keeping.ask(&skip).await.unwrap(), Some(TaskOutcome::Applied { .. })));
+    let op = TaskOp::Change { task, change: TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() } };
+    let mut link = TaskRequest::new(&Requester::Ant(ant), op);
+    link.thread_id = Some(thread);
+    link.fence = Some(fence);
+    assert!(matches!(tasks.keeping.ask(&link).await.unwrap(), Some(TaskOutcome::Applied { .. })));
     assert_eq!(session.prompt("after recording a skip").await.unwrap(), "Done");
     session.close().await;
 

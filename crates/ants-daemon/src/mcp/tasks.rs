@@ -136,8 +136,8 @@ impl super::Mcp {
 struct TaskArgs {
     /// `list` (without `board`, what this ant holds and what is due to it, and the boards; with `board`, its tasks),
     /// `show` a task with its latest events, `create` one, `assign` one, `note` on one, `add_reference` or
-    /// `remove_reference` on one, `supply_input` to a parked attempt, `why` one is not ready, or `no_trail` to record
-    /// why no trail serves the live attempt on this thread, before development.
+    /// `remove_reference` on one, `supply_input` to a parked attempt, `why` one is not ready, or `no_trail`, for an
+    /// attempt at a task of untrusted origin only, to record why no saved trail serves it, before development.
     action: String,
     /// The task, such as `sq-1rm.2`: for every action other than list and create.
     #[serde(default)]
@@ -179,9 +179,6 @@ struct TaskArgs {
     /// create: the task whose work turned the new one up.
     #[serde(default)]
     discovered_from: Option<String>,
-    /// create: exempt its attempts from the trail rule.
-    #[serde(default)]
-    no_trail: bool,
     /// note: the note, kept in the task's log.
     #[serde(default)]
     note: Option<String>,
@@ -197,8 +194,8 @@ struct TaskArgs {
     /// supply_input: the wait revision shown by `task show` or in its notice; if omitted, read the current wait.
     #[serde(default)]
     wait_revision: Option<u64>,
-    /// no_trail: why no trail serves this attempt, up to 500 characters. Fair for small or one-off work whose steps
-    /// would not benefit from a trail, or when no saved trail serves a task of untrusted origin.
+    /// no_trail: why no saved trail serves this attempt at a task of untrusted origin, up to 500 characters; a
+    /// trusted attempt is refused and links a run instead.
     #[serde(default)]
     reason: Option<String>,
 }
@@ -488,7 +485,7 @@ impl Hub {
                 tracing::warn!(task = %attempt.task, %thread, %run, error = e, "linking a trail run to its attempt");
                 format!(
                     " The run is not linked to the attempt at task {}: {e}. Run run_trail again from the live \
-                     attempt, or record the reason with task(action: \"no_trail\", reason: …).",
+                     attempt.",
                     attempt.task
                 )
             }
@@ -637,9 +634,13 @@ impl Hub {
         if args.task.is_some() {
             return Err("no_trail applies only to the attempt on this thread; leave out `task`".to_owned());
         }
-        let reason = args.reason.ok_or("no_trail takes the reason no trail serves (`reason`)")?;
         self.may_write_thread(thread).await?;
         let attempt = self.task_attempt(thread).ok_or("no live task attempt was taken up by this turn")?;
+        let held = read_task(self.task_access()?, &attempt.task).await?;
+        if !held.task.untrusted {
+            return Err(crate::tasks::note::no_trail_refused(&attempt.task));
+        }
+        let reason = args.reason.ok_or("no_trail takes the reason no trail serves (`reason`)")?;
         let op = TaskOp::Change {
             task: attempt.task.clone(),
             change: TaskChange::AttemptNoTrail { reason: reason.trim().to_owned() },
@@ -688,7 +689,6 @@ impl Hub {
         }
         draft.origin = Some(thread.clone());
         draft.untrusted = untrusted;
-        draft.no_trail = args.no_trail;
         let assignee = draft.assignee.clone();
         let op = TaskOp::Create { board: board.clone(), parent, draft };
         let task = self.ask_task(thread, op, None).await?;
@@ -1190,16 +1190,18 @@ fn silent(task: Option<&TaskId>) -> String {
 impl Tools {
     #[tool(description = "The task board: tasks of a project's board, assigned to ants, teams or humans and started \
         by the daemons. `action` is `list` (without `board`, what this ant holds and what is due to it, and the \
-        boards; with `board`, its open tasks, `all` for the closed too), `show` (a task, its references, attempt, wait and latest \
-        events), `why` (every reason a task is not ready), `create` (on `board`, or as a child of `parent`: `title`, \
-        `body`, `acceptance`, `kind`, `priority`, `area`, `assignee`, `blocked_by`, `discovered_from`, `no_trail` \
-        exempting its attempts from using a trail), `assign` (`assignee`, or none back to the board's pool), `note` \
-        (a `note` kept in the task's log), `add_reference` (`label` and HTTPS `url`) or `remove_reference` \
-        (the exact `url`), or `supply_input` (`input` for the named `task` and optional \
-        `wait_revision`; only the named person or a board lead can resume a task parked on an input wait this way). \
-        Reference labels and URLs are data; links are not fetched. The keeper decides each change: this ant changes its own tasks, creates \
-        tasks unassigned, for itself or as a request to another ant, and a lead those of its team's boards. On a \
-        thread a webhook or schedule started, or one an attempt at a task of untrusted origin works or worked on, a task \
+        boards; with `board`, its open tasks, `all` for the closed too), `show` (a task, its references, attempt, wait \
+        and latest events), `why` (every reason a task is not ready), `create` (on `board`, or as a child of \
+        `parent`: `title`, `body`, `acceptance`, `kind`, `priority`, `area`, `assignee`, `blocked_by`, \
+        `discovered_from`), `assign` (`assignee`, or none back to the board's pool), `note` (a `note` kept in the \
+        task's log), `add_reference` (`label` and HTTPS `url`) or `remove_reference` (the exact `url`), \
+        `supply_input` (`input` for the named `task` and optional `wait_revision`; only the named person or a board \
+        lead can resume a task parked on an input wait this way), or `no_trail` (`reason`: why no saved trail serves \
+        the attempt on this thread, accepted only at a task of untrusted origin). Only a human exempts a task from \
+        the trail rule. Reference labels and URLs are data; links are not fetched. The keeper decides each change: \
+        this ant changes its own tasks, creates tasks unassigned, for itself or as a request to another ant, and a \
+        lead those of its team's boards. On a thread a webhook or schedule started, or one an attempt at a task of \
+        untrusted origin works or worked on, a task \
         created goes to the board lead's triage, and other changes are refused.")]
     async fn task(
         &self,
@@ -1231,8 +1233,9 @@ impl Tools {
 
     #[tool(description = "Close the task in hand on this thread as done, or as failed, with the reason: what was \
         done and where. A review closed as done gives its `verdict`, `approve` or `changes` (the reason saying what to \
-        change); failed says the review could not be made. Done requires a linked run or a reason already recorded \
-        with task(action: \"no_trail\", reason: …) on a trail-required attempt. Failed needs neither. One of the three ways a turn \
+        change); failed says the review could not be made. Done requires a run linked from this thread on a \
+        trail-required attempt (a saved trail, a script or a goal; an attempt at a task of untrusted origin may \
+        instead record task(action: \"no_trail\", reason: …)). Failed needs neither. One of the three ways a turn \
         holding a task ends. `task` names another task this ant holds instead.")]
     async fn task_done(
         &self,

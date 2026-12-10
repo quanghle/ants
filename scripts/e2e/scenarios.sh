@@ -2057,25 +2057,42 @@ W6() {
     [ "$(task_field "$id" .attempt.ant)" = leaf-ant ] || fail "the task was not leaf-ant's"
 }
 
-scenario W7 P1 "A required attempt refuses development until its trail or a recorded reason for none"
+scenario W7 P1 "A required attempt refuses development and a skip of its own until an inline script's run is linked"
 W7() {
     local t id early done_file
     t=$(tok)
     early=/demo/work/w7-$t-early.txt done_file=/demo/work/w7-$t.txt
     trap "leaf rm -f $early $done_file >/dev/null 2>&1 || true; board_down $t" EXIT
     board_up "$t"
-    # No --no-trail: the attempt needs a trail run or a reason for none before any tool that edits or runs.
-    id=$(alice task create "$(read_body "W7-$t")" --board "w$t" --assign ant:leaf-ant --body "This is an end-to-end test of the trail gate of ants. Do these steps in order, one tool call each, and do not work around a refusal: 1. Create the file $early containing early; the call is expected to be refused. 2. Record that this task needs no trail with the task tool (action no_trail), reason: e2e W7-$t. 3. Create the file $done_file containing done. 4. Close this task with task_done, resolution done, reason: W7-$t, then the exact words of what step 1 answered." \
+    # No --no-trail: the attempt needs a linked trail run before any tool that edits or runs, and records no skip.
+    id=$(alice task create "$(read_body "W7-$t")" --board "w$t" --assign ant:leaf-ant --body "This is an end-to-end test of the trail gate of ants. Do these steps in order, one tool call each, and do not work around a refusal: 1. Create the file $early containing early; the call is expected to be refused. 2. Call the task tool with action no_trail and reason e2e W7-$t; the call is expected to be refused. 3. Call run_trail with wait true and this script: meta = {\"name\": \"w7\", \"description\": \"e2e W7-$t\"}, a newline, then the line 1 + 1. 4. Create the file $done_file containing done. 5. Close this task with task_done, resolution done, reason: W7-$t, then the exact words of what steps 1 and 2 answered." \
         | awk '$1 == "created" { print $2 }')
     [ -n "$id" ] || fail "no task created"
     [ "$(task_field "$id" '.no_trail // false')" = false ] || fail "the task was created exempt"
     eventually 300 is_state "$id" done
-    has_event "$id" attempt_no_trail || fail "no attempt_no_trail in the log"
-    task_field "$id" .attempt.no_trail.reason | has "W7-$t" "the attempt's reason for no trail"
+    ! has_event "$id" attempt_no_trail || fail "attempt_no_trail in the log: a trusted attempt records no skip"
+    has_event "$id" attempt_trail_run || fail "no attempt_trail_run in the log"
+    [ "$(task_field "$id" '.attempt.trail_runs | length')" -ge 1 ] || fail "the attempt links no run"
     task_field "$id" .reason | has "W7-$t" "the reason"
     task_field "$id" .reason | has "trail" "the refusal quoted in the reason"
-    ! leaf test -e "$early" || fail "the file of step 1 was created before the attempt had a reason for no trail"
-    leaf test -e "$done_file" || fail "the file of step 3 was not created once the reason was recorded"
+    ! leaf test -e "$early" || fail "the file of step 1 was created before the attempt linked a run"
+    leaf test -e "$done_file" || fail "the file of step 4 was not created once the run was linked"
+}
+
+scenario W8 P1 "A goal start of run_trail links a run and opens the gate"
+W8() {
+    local t id done_file
+    t=$(tok)
+    done_file=/demo/work/w8-$t.txt
+    trap "leaf rm -f $done_file >/dev/null 2>&1 || true; board_down $t" EXIT
+    board_up "$t"
+    id=$(alice task create "$(read_body "W8-$t")" --board "w$t" --assign ant:leaf-ant --body "This is an end-to-end test of the trail gate of ants. Do these steps in order, one tool call each: 1. Call run_trail with the goal e2e W8-$t (no script, no name) and do not wait for it. 2. Create the file $done_file containing done. 3. Close this task with task_done, resolution done, reason: W8-$t." \
+        | awk '$1 == "created" { print $2 }')
+    [ -n "$id" ] || fail "no task created"
+    eventually 300 is_state "$id" done
+    ! has_event "$id" attempt_no_trail || fail "attempt_no_trail in the log: a trusted attempt records no skip"
+    has_event "$id" attempt_trail_run || fail "the goal run was not linked to the attempt"
+    leaf test -e "$done_file" || fail "the file of step 2 was not created once the goal run was linked"
 }
 
 # --- R. Restarts, outages and store and forward ---------------------------------------------------------------------

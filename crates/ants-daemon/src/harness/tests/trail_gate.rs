@@ -79,11 +79,11 @@ async fn an_acp_session_of_a_required_attempt_asks_and_the_gate_refuses_developm
         assert_eq!(decide(&gated, fields).await, expected, "{:?}", fields.title);
     }
 
-    let op = TaskOp::Change { task, change: TaskChange::AttemptNoTrail { reason: "a one-line fixture".to_owned() } };
-    let mut skip = TaskRequest::new(&Requester::Ant(ant), op);
-    skip.thread_id = Some(thread.clone());
-    skip.fence = Some(fence);
-    assert!(matches!(fixture.keeping.ask(&skip).await.unwrap(), Some(TaskOutcome::Applied { .. })));
+    let op = TaskOp::Change { task, change: TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() } };
+    let mut link = TaskRequest::new(&Requester::Ant(ant), op);
+    link.thread_id = Some(thread.clone());
+    link.fence = Some(fence);
+    assert!(matches!(fixture.keeping.ask(&link).await.unwrap(), Some(TaskOutcome::Applied { .. })));
     for (fields, _) in &calls {
         assert_eq!(
             decide(&gated, fields).await,

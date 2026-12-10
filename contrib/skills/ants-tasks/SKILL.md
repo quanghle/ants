@@ -59,15 +59,16 @@ default):
 4. A script is not saved by itself: when it worked and such tasks will recur, save it with `save_trail`
    ([Saving](../ants-trails/SKILL.md#saving)). `task_done`'s answer suggests it, naming the run.
 
-A skip is fair when the work is too small or one-off for steps to help (a typo, a one-line config change, a question
-answered by reading). Before development, call `task` with `{"action": "no_trail", "reason": "why no trail serves"}`
-on the attempt's thread. The reason is at most 500 characters. A task of untrusted origin may run only saved trails.
-When none serves, record the same pre-work skip; the attempt marks the reason untrusted.
+No skip exists for a trusted attempt, however small the work (a typo, a one-line config change): link a run, a
+saved trail, a short script written for the work, or `run_trail(goal: …)`. `task` action `no_trail` is refused on such an attempt.
+A task of untrusted origin may run only saved trails. When none serves, call `task` with
+`{"action": "no_trail", "reason": "why no saved trail serves"}` on the attempt's thread, before development; the
+reason is at most 500 characters, and the attempt marks it untrusted.
 
 While blocked, inspect, find or create a trail, ask for missing input, park, report failure or release the task.
 A wait or a restart retains the same gate state on the live attempt.
 
-Exempt, the wake says by what: a decision (no trail line at all), a task created with `no_trail`, a colony whose
+Exempt, the wake says by what: a decision (no trail line at all), a task a human created with `no_trail`, a colony whose
 settings say `trails` optional (`ants colony set --trails optional`), or an ant whose config says
 `trails = "optional"`. `failed`, `task_wait` and `task_release` never need a trail.
 

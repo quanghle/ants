@@ -118,3 +118,25 @@ fn attempts_are_their_ant_s_and_a_pool_task_is_pulled_by_an_ant_under_its_team()
     assert!(!allowed(rights.may_change(&by("dev-b"), &active, &TaskChange::AttemptLost)));
     assert_eq!(rights.may_change(&by("dev-c"), &mine, &branch), Err(TaskRefusal::NoLiveAttempt { task: tid("sq-m") }));
 }
+
+#[test]
+fn only_a_human_exempts_a_task_from_the_trail_rule() {
+    let (board, directory) = (board(), forest());
+    let rights = Rights { board: &board, directory: &directory };
+    let mine = task("sq-a", "dev-c", 1, 1, Some(ant("dev-c")));
+    let exempt = TaskDraft { no_trail: true, ..TaskDraft::new("Port", 2) };
+    let edit = |no_trail| TaskChange::Edited { title: None, body: None, acceptance: None, kind: None, no_trail };
+    // An ant that owns the task, the lead of the board's team and one above it are all refused.
+    for who in [by("dev-c"), by("dev-a"), by("boss")] {
+        assert!(!allowed(rights.may_create(&who, &exempt, None)), "{who:?} creates an exempt task");
+        assert!(!allowed(rights.may_change(&who, &mine, &edit(Some(true)))), "{who:?} exempts a task");
+        assert!(!allowed(rights.may_change(&who, &mine, &edit(Some(false)))), "{who:?} lifts an exemption");
+        assert!(allowed(rights.may_create(&who, &TaskDraft::new("Port", 2), None)), "{who:?} creates one");
+        assert!(allowed(rights.may_change(&who, &mine, &edit(None))), "{who:?} edits what else");
+    }
+    assert!(allowed(rights.may_create(&human(), &exempt, None)));
+    assert!(allowed(rights.may_change(&human(), &mine, &edit(Some(true)))));
+    let webhook = Requester::Webhook(p("hook"));
+    let untrusted = TaskDraft { untrusted: true, ..exempt };
+    assert!(!allowed(rights.may_create(&webhook, &untrusted, None)), "a webhook exempts no task");
+}

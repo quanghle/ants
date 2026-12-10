@@ -226,10 +226,10 @@ fn a_closed_task_closes_its_open_reviews_and_the_author_reviews_nothing() {
     let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
     assert_eq!(review.assignee, None, "named, the author goes to the board's pool");
 
-    let skip = TaskChange::AttemptNoTrail { reason: "a typo".to_owned() };
-    let skipped = apply(set.get(&a), "sq-a", "dev-b", 59, Some(5), skip);
+    let link = TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() };
+    let linked = apply(set.get(&a), "sq-a", "dev-b", 59, Some(5), link);
     let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
-    set.insert(apply(Some(&skipped), "sq-a", "dev-b", 60, Some(5), close));
+    set.insert(apply(Some(&linked), "sq-a", "dev-b", 60, Some(5), close));
     let made = settle(&mut set, &board, &a);
     assert_eq!(made.len(), 1);
     let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();

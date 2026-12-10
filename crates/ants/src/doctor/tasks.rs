@@ -3,7 +3,7 @@
 //! team has no lead (so no clocks) or that names a channel that does not exist, tasks assigned to ants no daemon
 //! serves, and the stalled and overdue tasks; and the
 //! trail rule switched off, by the colony's settings or an ant's config here, or skipped by an ant in most of its
-//! recent attempts ([`trail_findings`]).
+//! recent attempts at tasks of untrusted origin, the only ones that may skip it ([`trail_findings`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -211,9 +211,9 @@ async fn check_boards(
 /// The trail rule switched off or worked around, as warnings: the colony's `settings` saying trails optional; each
 /// ant of `switches` (an ant served here and its config's `trails` key) saying so; and, of `tasks` when read, each ant
 /// whose latest [`RECENT_ATTEMPTS`] attempts closed done under the rule (at least [`FEWEST_ATTEMPTS`]) gave
-/// `no_trail` more than half the time, quoting the first [`REASONS`] reasons. As a task's log keeps its latest
-/// attempt in its last record, the attempts weighed are those of the boards' tasks. Else one check saying the rule
-/// holds.
+/// `no_trail` (allowed only at a task of untrusted origin) more than half the time, quoting the first [`REASONS`]
+/// reasons. As a task's log keeps its latest attempt in its last record, the attempts weighed are those of the
+/// boards' tasks. Else one check saying the rule holds.
 pub(super) fn trail_findings(
     settings: Result<ColonySettings, String>,
     switches: &[(&UserId, TrailRule)],
@@ -242,7 +242,8 @@ pub(super) fn trail_findings(
         ));
     }
     let mut by_ant: BTreeMap<&UserId, Vec<&ants_proto::Attempt>> = BTreeMap::new();
-    for attempt in tasks.unwrap_or_default().iter().filter_map(|s| s.task.attempt.as_ref()) {
+    let untrusted = tasks.unwrap_or_default().iter().filter(|s| s.task.untrusted);
+    for attempt in untrusted.filter_map(|s| s.task.attempt.as_ref()) {
         let done = attempt.ended.as_ref().is_some_and(|e| e.end == AttemptEnd::Done);
         if done && attempt.trails.is_required() {
             by_ant.entry(&attempt.ant).or_default().push(attempt);
@@ -258,29 +259,26 @@ pub(super) fn trail_findings(
         let reasons: Vec<String> = skips
             .iter()
             .take(REASONS)
-            .map(|skip| {
-                let mark = if skip.untrusted { " (untrusted task)" } else { "" };
-                format!("\"{}\"{mark}", crate::text::one_line(&skip.reason, 120))
-            })
+            .map(|skip| format!("\"{}\"", crate::text::one_line(&skip.reason, 120)))
             .collect();
         checks.push(Check::warn(
             format!("ant {ant} trail skips"),
             format!(
-                "{ant} gave no_trail in {} of its latest {} attempts closed done under the trail rule, as: {}",
+                "{ant} gave no_trail in {} of its latest {} attempts at tasks of untrusted origin closed done under \
+                 the trail rule, as: {}",
                 skips.len(),
                 attempts.len(),
                 reasons.join("; ")
             ),
-            vec![
-                "save a trail for the work that recurs (ants trail save FILE), or exempt the tasks too small for one \
-                 (ants task update ID --no-trail)"
-                    .to_owned(),
-            ],
+            vec!["save a trail for the work that recurs (ants trail save FILE), so a saved trail serves it".to_owned()],
         ));
     }
     if checks.is_empty() {
-        let skips =
-            if tasks.is_some() { ", and no ant skipped it in most of its recent attempts on the boards" } else { "" };
+        let skips = if tasks.is_some() {
+            ", and no ant skipped it in most of its recent attempts at untrusted tasks on the boards"
+        } else {
+            ""
+        };
         checks.push(Check::ok(CHECK, format!("trails required by the colony and every ant served here{skips}")));
     }
     checks
