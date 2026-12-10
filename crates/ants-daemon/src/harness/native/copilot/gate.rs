@@ -7,6 +7,10 @@ use futures::future::BoxFuture;
 
 use crate::tasks::gate::AttemptGate;
 
+/// Copilot's native tools that may run before a task attempt's trail: they read, search files or find deferred tools,
+/// such as the ants MCP server's, which an ant needs to reach its trail at all.
+pub(super) const BEFORE_TRAIL: &[&str] = &["view", "glob", "grep", "tool_search_tool"];
+
 pub(super) struct Gate {
     attempt: Arc<AttemptGate>,
     ants: Vec<String>,
@@ -18,7 +22,7 @@ impl Gate {
     }
 
     fn inspect(&self, name: &str) -> bool {
-        matches!(name, "view" | "glob" | "grep")
+        BEFORE_TRAIL.contains(&name)
             || self.ants.iter().any(|server| {
                 // Copilot qualifies MCP tools as SERVER-TOOL. The ants server checks the action and its arguments.
                 name.strip_prefix(server)

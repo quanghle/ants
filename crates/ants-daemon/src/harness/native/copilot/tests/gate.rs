@@ -1,4 +1,4 @@
-//! The SDK's pre-tool requests gate native and MCP tools, independently of permission requests, on create and resume.
+//! The SDK's pre-tool requests gate native and MCP tools, letting reads and tool search through, independently of permission requests, on create and resume.
 
 use ants_proto::{Envelope, Requester, TaskChange, TaskOp, TaskOutcome, TaskRequest, UserId};
 
@@ -16,7 +16,7 @@ async fn pre_tool_use_gates_auto_approved_shell_and_writes_on_create_and_resume(
     let gate = AttemptGate::of(Some(&fixture.stores), &ant, &envelope).await.unwrap().unwrap();
 
     const HOOK_ID: usize = 100;
-    let names = ["view", "ants-task", "ants-run_trail", "bash", "create", "task", "elsewhere-task"];
+    let names = ["view", "tool_search_tool", "ants-task", "ants-run_trail", "bash", "create", "task", "elsewhere-task"];
     let played = Played::new("copilot-trail-gate", "", move |method, params| {
         let sid = &params["sessionId"];
         match method {
@@ -64,7 +64,7 @@ async fn pre_tool_use_gates_auto_approved_shell_and_writes_on_create_and_resume(
         for (i, name) in names.into_iter().enumerate() {
             let response = responses[offset..].iter().find(|r| r["id"] == HOOK_ID + i).unwrap();
             assert!(response.get("error").is_none(), "{response}");
-            let refused = blocked && !matches!(name, "view" | "ants-task" | "ants-run_trail");
+            let refused = blocked && !matches!(name, "view" | "tool_search_tool" | "ants-task" | "ants-run_trail");
             let output = &response["result"]["output"];
             if refused {
                 assert_eq!(output["permissionDecision"], "deny", "{response}");

@@ -544,7 +544,7 @@ with the gate's reason; reads, searches and ants' own tools (which check their c
 
 | Harness | How the gate holds its tools |
 |---|---|
-| protocol `copilot-sdk` | the SDK's pre-tool hook, on every native and MCP tool, and its permission requests |
+| protocol `copilot-sdk` | the SDK's pre-tool hook, on every native and MCP tool, and its permission requests (`view`, `glob`, `grep`, `tool_search_tool` and the ants tools run) |
 | protocol `claude` | a `PreToolUse` hook registered on Claude Code's control channel, called back before every tool call whatever the permission mode (`Read`, `Glob`, `Grep`, `ToolSearch` and `TodoWrite` run) |
 | protocol `acp` with `gate` | the session starts with the `args` and/or `mode` of `gate` instead of its own, which ask ants before every tool call that edits or runs; the daemon rejects each one the gate refuses, and decides the others as the ant's `tools` says: approved when its harness runs its tools unasked, else by its `allow` rules and approvers |
 | built-in `claude` | `gate = { mode = "default" }`: Claude Code's default mode asks before edits and commands; the ones its own rules deem read-only, such as `git status`, run unasked |
