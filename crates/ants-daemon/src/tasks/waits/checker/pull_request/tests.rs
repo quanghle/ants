@@ -4,7 +4,8 @@
 //! result of an attempt lacking its trail, the merge of a pull request not the task's result and a close without a
 //! merge fire the wait with what the check saw; so does a first check finding the pull request ready to merge, once, or
 //! blocked by something new to the ant, also after a restart; a URL of no
-//! forge, a daemon running no trails or a colony with no trail pr-blocked saved can never fire it, saying why. Then the parts: what each check decides (the first sets what
+//! forge, a daemon running no trails, a colony with no trail pr-blocked saved or a /pulls/N link to a host answering
+//! without the Forgejo API can never fire it, one not answering keeps it, saying why. Then the parts: what each check decides (the first sets what
 //! later ones are compared with, a change fires), what of a first check is news to the ant, the reading of a pull request's URL and the trail's args, of the
 //! trail's result, of an acceptance asking for work after the merge, and the output made fit for the log.
 
@@ -208,6 +209,74 @@ async fn a_url_of_no_forge_a_daemon_running_no_trails_or_no_trail_saved_can_neve
     let why = history.task.wait.as_ref().and_then(|w| w.fired.clone()).and_then(|f| f.output);
     assert_eq!(fired(&history), Some(WaitOutcome::CannotFire));
     assert!(why.as_deref().is_some_and(|why| why.starts_with("no trail pr-blocked is saved")), "{why:?}");
+}
+
+/// A host serving each request `status` with `body`, its origin `http://127.0.0.1:PORT`.
+async fn host(status: &'static str, body: &'static str) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).await;
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    origin
+}
+
+#[tokio::test]
+async fn a_pulls_link_to_a_host_without_the_forgejo_api_cannot_fire_at_its_first_failed_check() {
+    let Some(fx) = Fixture::start().await else { return };
+    let forge = Arc::new(Forge::default());
+    let none = BTreeMap::new();
+    let fired_now = |h: &TaskHistory| fired(h).is_some();
+    let why = |h: &TaskHistory| h.task.wait.as_ref().and_then(|w| w.fired.clone()).and_then(|f| f.output);
+
+    let anthub = host("404 Not Found", "").await;
+    let url = format!("{anthub}/quang/ants-web/pulls/10");
+    let (task, fence, _) = fx.started("Not a Forgejo", "m1").await;
+    park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(&url), TimeDelta::days(3))).await;
+    let history = checked_with(&fx, &task, &none, through(&forge), fired_now).await.expect("not at its deadline");
+    assert_eq!(fired(&history), Some(WaitOutcome::CannotFire));
+    let why = why(&history).unwrap_or_default();
+    assert!(why.contains("/api/v1/version answers HTTP 404, no Forgejo API"), "{why}");
+
+    // A Forgejo whose check fails keeps the wait, to its deadline.
+    let forgejo = host("200 OK", r#"{"version":"11.0.0"}"#).await;
+    let url = format!("{forgejo}/o/r/pulls/10");
+    let (task, fence, _) = fx.started("A Forgejo down a while", "m1").await;
+    park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(&url), TimeDelta::days(3))).await;
+    assert!(checked_with(&fx, &task, &none, through(&forge), fired_now).await.is_none(), "still waiting");
+
+    // So does a host that does not answer.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/o/r/pulls/10", listener.local_addr().unwrap());
+    drop(listener);
+    let (task, fence, _) = fx.started("A host not answering", "m1").await;
+    park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(&url), TimeDelta::days(3))).await;
+    assert!(checked_with(&fx, &task, &none, through(&forge), fired_now).await.is_none(), "still waiting");
+}
+
+#[test]
+fn only_a_definite_answer_of_no_forgejo_to_its_version_says_the_host_is_not_forgejo() {
+    let answer = |body: &str, code: &str| not_forgejo(&format!("{body}\n{code}"));
+    for code in ["404", "405", "410", "400"] {
+        assert_eq!(answer("", code), Some(format!("answers HTTP {code}, no Forgejo API")));
+    }
+    assert_eq!(answer("<html>", "200"), Some("answers HTTP 200 with no Forgejo version".to_owned()));
+    assert_eq!(answer(r#"{"version":""}"#, "200"), Some("answers HTTP 200 with no Forgejo version".to_owned()));
+    assert_eq!(answer(r#"{"version":11}"#, "204"), Some("answers HTTP 204 with no Forgejo version".to_owned()));
+    assert_eq!(answer(r#"{"version":"11.0.0"}"#, "200"), None);
+    for code in ["000", "", "x", "302", "401", "403", "408", "429", "500", "502", "503"] {
+        assert_eq!(answer("", code), None, "{code}");
+    }
+    assert_eq!(not_forgejo(""), None);
 }
 
 fn watched(task: &Task, on: Option<&str>) -> Watched {

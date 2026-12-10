@@ -287,8 +287,11 @@ the merge commit, with no turn, unless the acceptance asks for work after the me
 a turn's end is linked so, and a `pull_request` wait with no `on` waits on it.
 
 A daemon that runs no trails, or a colony with no trail `pr-blocked` saved, fails every `pull_request` wait at once
-(`cannot_fire`, saying why); a check failing otherwise (`gh` signed out, the forge out of reach) is tried again later,
-until the deadline.
+(`cannot_fire`, saying why). So does a `/pulls/N` link to a host that is not Forgejo: a check failing before one has
+succeeded asks the host's `/api/v1/version` with `curl`, and a definite answer of no Forgejo (a 4xx but 401, 403, 408
+and 429, or a 2xx without a version) ends the wait. A check failing otherwise (`gh` signed out, the forge out of
+reach, a sign-in refused, a rate limit, a server error) is logged as a warning and tried again later, until the
+deadline.
 
 ### Supplying missing input
 
