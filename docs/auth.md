@@ -191,6 +191,7 @@ ants auth user alice --human --web --public-key U... [--label "phone browser"] [
 | `$JS.API.DIRECT.GET.KV_ants_colony` | listing the colony, the last entry of each ant by batched direct gets, as no consumer lists it |
 | `$JS.API.DIRECT.GET.KV_ants_teams`, `$KV.ants_teams.directory` | reading the [team directory](#wire-acls-and-verification-invariants) by direct gets naming no subject, and writing it by compare-and-set, as `ants team` does |
 | `$JS.API.DIRECT.GET.KV_ants_identities` | checking that a team's new members and name are, or are not, ants of the bus, as `ants team` does |
+| `$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account` | reading the hub's ants version: the `version` of the `_account` record `ants signer` puts, by a direct get naming that one key, never the other records of `ants_machines` |
 | `ants.renew.<human>` | asking for the renewal of its own credentials |
 | `ants.memories.*` | reading an ant's core and provider memories ([a human's memories read](#a-humans-memories-read)) |
 
@@ -203,7 +204,7 @@ Everything else is refused, among it all else a human's credentials allow: strea
 - Credentials issued by `ants auth user --web` do not expire, as others it issues; those `ants signer` signs for a registration last the `web_ttl` of `[registration]` (see [Lifetime and renewal](#lifetime-and-renewal)).
 - Renewal (`ants renew`, `ants enroll renew`, the signer's) keeps the device, the tag, the rights of this ants version and the lifetime, and refuses an encryption key.
 - `ants auth devices` marks them `web` (`"web": true` with `--json`), `ants auth issued` shows the kind as `human (web)`, and `issued.jsonl` records `web`.
-- The page requires a device ID and the current permissions version. With those credentials, ants-client derives available views (`teams_read`, `teams_write`, `memories_read`) from the user JWT's actual rights. Credentials of another version must be renewed or reissued before connecting. On a server without authentication the page may do everything.
+- The page requires a device ID and the current permissions version. With those credentials, ants-client derives available views (`teams_read`, `teams_write`, `memories_read`, `hub_version_read`) from the user JWT's actual rights. Credentials of another version must be renewed or reissued before connecting. On a server without authentication the page may do everything.
 - A team change made on the page is written as `ants team` writes it, checked against the humans and ants it names, but is told to no observer on the human's status: web credentials publish no status.
 - They are the page's, not the CLI's: a command connecting with them (`--creds`, `ANTS_CREDS` or `[cli]` `creds`), whose stream infos, consumers and bucket bindings they do not allow, exits `1` naming them as web credentials and the human's credentials to give instead (`ants login --hub URL`, or `ants auth user NAME --human`). `ants doctor` and `ants renew` take them: `ants doctor` reports them as a web device's (`credentials`, `warn`) and skips the checks needing more. A web device a registration granted is renewed by its page while open, `ants signer` answering, and registered anew by signing in on the page once its credentials expired.
 

@@ -169,8 +169,14 @@ fn what_current_credentials_let_a_page_do_is_what_their_rights_allow() {
     let no_identities = read(tagged(rights(&without(&["KV_ants_identities"])), PERMISSIONS_VERSION));
     assert_eq!((no_identities.teams_read, no_identities.teams_write), (true, false));
 
+    let no_machines = read(tagged(rights(&without(&["KV_ants_machines"])), PERMISSIONS_VERSION));
+    assert_eq!((no_machines.hub_version_read, no_machines.teams_write), (false, true));
+    let human = Permissions::for_user(&p("alice"), ants_proto::Role::Human);
+    let batched = read(tagged(rights(&human), PERMISSIONS_VERSION));
+    assert!(!batched.hub_version_read, "a human's batched gets name no key");
+
     let listing_none = read(tagged(json!({}), PERMISSIONS_VERSION));
-    assert!(listing_none.teams_write && listing_none.memories_read, "a JWT listing no subjects allows them all");
+    assert!(listing_none.teams_write && listing_none.memories_read && listing_none.hub_version_read);
 }
 
 /// The session of web credentials of `device` for `key` with `rights`.

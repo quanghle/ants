@@ -10,7 +10,7 @@ pub mod registration;
 pub mod renewal;
 
 use ants_proto::{
-    DeviceId, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, JwtError, PERMISSIONS_VERSION, Permissions,
+    DeviceId, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, JwtError, MACHINES_BUCKET, PERMISSIONS_VERSION, Permissions,
     PermissionsVersion, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, UserId, is_web, js_domain_of, subject, verified_jwt,
     verify_user_jwt,
 };
@@ -89,6 +89,9 @@ pub struct Capabilities {
     pub teams_write: bool,
     /// Read an ant's memories: request them on `ants.memories.*` and hear the answers on `ants.memoried.*`.
     pub memories_read: bool,
+    /// Read the hub's ants version ([`crate::client::Client::hub_version`]): get the one record of the machine holding
+    /// the account key.
+    pub hub_version_read: bool,
     /// The permissions version the credentials carry, none on a server without authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions_version: Option<PermissionsVersion>,
@@ -97,7 +100,13 @@ pub struct Capabilities {
 impl Capabilities {
     /// Everything, as on a server without authentication.
     pub fn all() -> Self {
-        Self { teams_read: true, teams_write: true, memories_read: true, permissions_version: None }
+        Self {
+            teams_read: true,
+            teams_write: true,
+            memories_read: true,
+            hub_version_read: true,
+            permissions_version: None,
+        }
     }
 
     /// What `rights`, of credentials for the hub's JetStream domain `domain` carrying the permissions version
@@ -111,11 +120,13 @@ impl Capabilities {
         };
         let humans =
             format!("{api}DIRECT.GET.{}.{}", subject::kv_stream(HUMANS_BUCKET), subject::kv(HUMANS_BUCKET, "x"));
+        let holder = format!("{api}DIRECT.GET.{}.{}", subject::kv_stream(MACHINES_BUCKET), subject::account_holder());
         let teams_read = whole(TEAMS_BUCKET);
         Self {
             teams_read,
             teams_write: teams_read && rights.publishes(&put) && whole(IDENTITIES_BUCKET) && rights.publishes(&humans),
             memories_read: rights.publishes("ants.memories.x") && rights.hears("ants.memoried.x"),
+            hub_version_read: rights.publishes(&holder),
             permissions_version: version,
         }
     }

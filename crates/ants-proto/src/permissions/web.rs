@@ -2,12 +2,12 @@
 //! marked by the user JWT tag [`WEB_TAG`], with the rights the page's views use and no other of a human's.
 
 use super::{Permissions, kv_stream};
-use crate::{
-    COLONY_BUCKET, HUMANS_BUCKET, IDENTITIES_BUCKET, OWNERS_BUCKET, READ_BUCKET, Role, STREAM, TEAM_DIRECTORY_KEY,
-    TEAMS_BUCKET, UserId, inbox_prefix, subject,
-};
 #[cfg(doc)]
-use crate::{PRESENCE_BUCKET, ReadMarker};
+use crate::{ACCOUNT_HOLDER_KEY, PRESENCE_BUCKET, ReadMarker};
+use crate::{
+    COLONY_BUCKET, HUMANS_BUCKET, IDENTITIES_BUCKET, MACHINES_BUCKET, OWNERS_BUCKET, READ_BUCKET, Role, STREAM,
+    TEAM_DIRECTORY_KEY, TEAMS_BUCKET, UserId, inbox_prefix, subject,
+};
 
 /// The user JWT tag of web credentials: a human's device that is a page of the web client, with the rights of
 /// [`Permissions::for_web`] and never the admin role ([`crate::ADMIN_TAG`]).
@@ -34,7 +34,9 @@ impl Permissions {
     /// compare-and-set under its one key, [`TEAM_DIRECTORY_KEY`], reading the ants' identity records
     /// ([`IDENTITIES_BUCKET`]) by direct gets naming no subject to check a team's members and name; asks for its
     /// own renewal; and asks the daemon serving an ant for its core and provider memories ([`subject::memories`]), as
-    /// any human may, which is no admin order. It hears its reply inboxes, the messages to it and those sent under its
+    /// any human may, which is no admin order; and reads the hub's ants version, the one record
+    /// [`ACCOUNT_HOLDER_KEY`] of [`MACHINES_BUCKET`] by a direct get naming its subject, never the bucket's other
+    /// records. It hears its reply inboxes, the messages to it and those sent under its
     /// name, every ant's status, the answers to its renewal and those to memories requests ([`subject::memoried`]).
     ///
     /// It gets no stream info, creates, updates and purges no stream or bucket, deletes no message, creates no
@@ -58,6 +60,7 @@ impl Permissions {
             format!("$JS.API.DIRECT.GET.{}", kv_stream(TEAMS_BUCKET)),
             subject::kv(TEAMS_BUCKET, TEAM_DIRECTORY_KEY),
             format!("$JS.API.DIRECT.GET.{}", kv_stream(IDENTITIES_BUCKET)),
+            format!("$JS.API.DIRECT.GET.{}.{}", kv_stream(MACHINES_BUCKET), subject::account_holder()),
             subject::renew(human.as_str()),
             subject::ALL_MEMORIES_REQUESTS.to_owned(),
         ];
@@ -91,9 +94,12 @@ mod tests {
     fn web_credentials_hold_only_rights_of_a_human_s() {
         let alice = p("alice");
         let (web, human) = (Permissions::for_web(&alice), Permissions::for_user(&alice, Role::Human));
-        for right in &web.publish {
+        // The one exception: a human reads the machines by batched gets naming no subject, never one naming a key.
+        let hub_version = "$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account";
+        for right in web.publish.iter().filter(|right| *right != hub_version) {
             assert!(human.publish.iter().any(|have| covers(have, right)), "{right} is no right of a human's");
         }
+        assert!(web.publish.iter().any(|right| right == hub_version));
         for right in &web.subscribe {
             assert!(human.subscribe.iter().any(|have| covers(have, right)), "{right} is no right of a human's");
         }
@@ -119,6 +125,7 @@ mod tests {
                 "$JS.API.DIRECT.GET.KV_ants_teams",
                 "$KV.ants_teams.directory",
                 "$JS.API.DIRECT.GET.KV_ants_identities",
+                "$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account",
                 "ants.renew.alice",
                 "ants.memories.*",
             ]
@@ -159,6 +166,12 @@ mod tests {
             "$JS.API.STREAM.MSG.DELETE.KV_ants_teams".to_owned(),
             "$JS.API.CONSUMER.CREATE.KV_ants_teams".to_owned(),
             "$JS.API.STREAM.UPDATE.KV_ants_identities".to_owned(),
+            "$JS.API.DIRECT.GET.KV_ants_machines".to_owned(),
+            "$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines.m1".to_owned(),
+            "$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account.x".to_owned(),
+            "$JS.API.STREAM.INFO.KV_ants_machines".to_owned(),
+            "$JS.API.CONSUMER.CREATE.KV_ants_machines".to_owned(),
+            "$KV.ants_machines._account".to_owned(),
             "$JS.API.STREAM.DELETE.KV_ants_humans".to_owned(),
             "$KV.ants_teams.other".to_owned(),
             subject::kv(IDENTITIES_BUCKET, "dev-a"),
@@ -223,6 +236,7 @@ mod tests {
                 "$JS.hub.API.DIRECT.GET.KV_ants_teams",
                 "$JS.hub.API.$KV.ants_teams.directory",
                 "$JS.hub.API.DIRECT.GET.KV_ants_identities",
+                "$JS.hub.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account",
             ]
         );
     }

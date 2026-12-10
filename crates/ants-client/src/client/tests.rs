@@ -254,6 +254,40 @@ fn ask(text: &str) -> Send {
 }
 
 #[test]
+fn the_hub_s_version_is_the_account_holder_s_when_there_is_one_and_none_otherwise_without_failing() {
+    let (server, client) = alice();
+    assert_eq!(block_on(client.hub_version()), None, "no signer recorded a holder");
+    let holder = |version: &str| {
+        serde_json::json!({
+            "machine": "keybox", "hostname": "keybox.lan", "version": version, "updated_at": "2026-12-10T00:00:00Z",
+        })
+        .to_string()
+    };
+    server.put("$KV.ants_machines._account", holder("0.12.0"));
+    assert_eq!(block_on(client.hub_version()).as_deref(), Some("0.12.0"));
+    assert_eq!(
+        server.asked("DIRECT.GET.KV_ants_machines.$KV.ants_machines._account"),
+        2,
+        "by direct gets naming the one key, in the hub's domain"
+    );
+    server.put("$KV.ants_machines._account", holder(""));
+    assert_eq!(block_on(client.hub_version()), None, "a record naming no version");
+    server.put("$KV.ants_machines._account", "not json");
+    assert_eq!(block_on(client.hub_version()), None, "a record that is no holder's");
+}
+
+#[test]
+fn credentials_that_may_not_read_the_hub_s_version_ask_nothing() {
+    let server = Server::default();
+    server.put("$KV.ants_machines._account", "{}");
+    let capabilities = crate::device::Capabilities { hub_version_read: false, ..crate::device::Capabilities::all() };
+    let session = Session { human: p("alice"), domain: None, account: None, name: "ants-web".into(), capabilities };
+    let client = Client::new(Rc::new(server.clone()), session);
+    assert_eq!(block_on(client.hub_version()), None);
+    assert_eq!(server.asked("ants_machines"), 0);
+}
+
+#[test]
 fn a_client_connects_under_the_reply_subjects_of_its_human() {
     let (server, client) = alice();
     block_on(client.connect()).unwrap();

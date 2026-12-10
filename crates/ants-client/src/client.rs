@@ -15,8 +15,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use ants_proto::{
-    AssistantGrant, ColonyEntry, DeviceId, Envelope, Following, JsDomain, MemoriesOutcome, MemoriesRequest, Presence,
-    ReadMarker, StatusEvent, ThreadId, UserId, Uuid, subject,
+    ACCOUNT_HOLDER_KEY, AccountHolder, AssistantGrant, ColonyEntry, DeviceId, Envelope, Following, JsDomain,
+    MACHINES_BUCKET, MemoriesOutcome, MemoriesRequest, Presence, ReadMarker, StatusEvent, ThreadId, UserId, Uuid,
+    subject,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -330,6 +331,21 @@ impl Client {
         Ok(InboxFeed { messages })
     }
 
+    /// The version of ants the hub runs, as the signer holding the account key recorded it ([`AccountHolder`]): none
+    /// when the credentials may not read it ([`Capabilities::hub_version_read`]), when no record or no version is
+    /// there, as on a server without a signer, or when the read fails or takes over [`HUB_VERSION_WAIT`]. Informational:
+    /// it never fails and never waits long.
+    pub async fn hub_version(&self) -> Option<String> {
+        if !self.session.capabilities.hub_version_read {
+            return None;
+        }
+        let get = requests::kv_get(self.domain(), MACHINES_BUCKET, ACCOUNT_HOLDER_KEY);
+        let answer = self.transport.request(get, HUB_VERSION_WAIT).await.ok()?;
+        let value = requests::kv_entry("reading the hub's version", answer).ok()?.value?;
+        let holder: AccountHolder = serde_json::from_slice(&value).ok()?;
+        Some(holder.version).filter(|version| !version.is_empty())
+    }
+
     /// The memories of `ant` any human reads, asked of the daemon serving it ([`MemoriesRequest`]): its core
     /// memories and its provider's memories view, or why the daemon refused. Fails as timed out when no daemon answers
     /// within [`MEMORIES_WAIT`], as none serves the ant or none of its version takes the request.
@@ -348,6 +364,9 @@ impl Client {
         }
     }
 }
+
+/// How long [`Client::hub_version`] waits for the record.
+pub const HUB_VERSION_WAIT: Duration = Duration::from_secs(3);
 
 /// How long [`Client::memories`] waits for the daemon serving the ant, which gives its provider up to 10 s.
 pub const MEMORIES_WAIT: Duration = Duration::from_secs(15);
