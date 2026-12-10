@@ -28,5 +28,5 @@
    "source":"01a25db3-28bb-7399-9962-b857604e0461","sequence":112,
    "base_url":"https://anthub.quangle.net","repo":"ants","pull":12,"url":"https://anthub.quangle.net/ants#12",
    "task":"hub-p95.4","thread":"01a25db3-28bb-7399-9962-b857604e0460",
-   "merge_sha":"9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b"}
+   "head":"3f2c9a1e0b7d4c6a8e5f1b2d3c4a5e6f7a8b9c0d","merge_sha":"9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b"}
 ]
