@@ -1,4 +1,4 @@
-//! The antigravity translator against a stub of `agy`, its events as agy 1.5.16 prints them.
+//! The antigravity translator against a stub of `agy`, its events as agy 1.5.27 prints them.
 
 use std::assert_matches;
 use std::path::PathBuf;
@@ -20,6 +20,8 @@ use crate::harness::{
 use crate::limits::breaker::StartFailed;
 use crate::limits::overflow::ContextOverflow;
 use crate::limits::ratelimit::Limited;
+
+mod gate;
 
 const RATE_LIMITED: &str = "agent executor error: generating and executing: Error 429, Message: Resource has been \
                             exhausted (e.g. check quota)., Status: RESOURCE_EXHAUSTED, Details: []";
@@ -139,7 +141,7 @@ async fn an_agy_turn_streams_its_steps_and_runs_with_the_ant_settings() {
     let settings = r#"{"modelProvider":"gemini","permissions":{"allow":["command(git)"]}}"#;
     let table = format!("args = [\"--settings\", {settings:?}, \"--dangerously-skip-permissions\"]\nmode = \"strict\"");
     let agy = Agy::new("agy-turn", &table);
-    agy.version(1, "1.5.16");
+    agy.version(1, "1.5.27");
     let id = "c1";
     let command = json!({ "name": "run_command", "parameters": { "CommandLine": "touch x" } });
     let mut turn = vec![step(id, 0, "DONE", "user_input", json!({}))];
@@ -172,7 +174,7 @@ async fn an_agy_turn_streams_its_steps_and_runs_with_the_ant_settings() {
         .for_thread(&thread);
 
     let session = Session::start(&launch, None).await.unwrap();
-    let named = HarnessAgent { name: "agy".to_owned(), version: "1.5.16".to_owned() };
+    let named = HarnessAgent { name: "agy".to_owned(), version: "1.5.27".to_owned() };
     assert_eq!((session.agent(), session.id()), (Some(&named), SessionId::new(id)));
     let private = PathBuf::from(agy.arg(2, "--add-dir").expect("the session's directory added"));
     let written =
@@ -257,7 +259,7 @@ async fn an_agy_turn_streams_its_steps_and_runs_with_the_ant_settings() {
 async fn agy_resumes_its_conversations_and_a_cancel_interrupts_it() {
     let agy = Agy::new("agy-resume", "");
     let launch = agy.launch(ModelSettings::default());
-    agy.version(1, "1.5.16");
+    agy.version(1, "1.5.27");
     agy.session(2, &[vec![init("c1")]]);
     let resumed = Session::start(&launch, Some(SessionId::new("c1"))).await.unwrap();
     assert_eq!(resumed.id(), SessionId::new("c1"));
@@ -266,7 +268,7 @@ async fn agy_resumes_its_conversations_and_a_cancel_interrupts_it() {
     assert!(agy.arg(2, "--add-dir").is_some(), "no MCP servers, the directory added for its hook");
 
     // agy opens a new conversation for an id it does not know; the session opens on it.
-    agy.version(3, "1.5.16");
+    agy.version(3, "1.5.27");
     agy.session(
         4,
         &[vec![init("c2")], vec![step("c2", 0, "ACTIVE", "agent_response", json!({ "text_delta": "Working" }))]],
@@ -299,7 +301,7 @@ async fn agy_resumes_its_conversations_and_a_cancel_interrupts_it() {
 #[tokio::test]
 async fn steers_join_the_running_agy_turn_through_its_hook_or_run_after_it() {
     let agy = Agy::new("agy-steer", "");
-    agy.version(1, "1.5.16");
+    agy.version(1, "1.5.27");
     agy.session(2, &[vec![init("c1")]]);
     let session = Session::start(&agy.launch(ModelSettings::default()), None).await.unwrap();
     let private = agy.private(2);
@@ -359,7 +361,7 @@ async fn agy_sessions_get_copies_of_the_ants_skills_at_each_start() {
     std::fs::create_dir_all(skills.join("draft")).unwrap();
     let offered = Skills { dir: skills.clone(), plugin: agy.dir.join(".sense") };
     let launch = agy.launch(ModelSettings::default()).with_skills(offered);
-    agy.version(1, "1.5.16");
+    agy.version(1, "1.5.27");
     let working = step("c1", 0, "ACTIVE", "agent_response", json!({ "text_delta": "Working" }));
     agy.session(2, &[vec![init("c1")], vec![working]]);
     agy.session(
@@ -415,7 +417,7 @@ async fn a_signed_out_or_misconfigured_agy_fails_to_open_a_session() {
         "!exit 1".to_owned(),
     ];
     for run in [1, 3] {
-        agy.version(run, "1.5.16");
+        agy.version(run, "1.5.27");
         agy.session(run + 1, std::slice::from_ref(&signed_out));
     }
     let checked = handshake(&launch).await;
@@ -425,26 +427,26 @@ async fn a_signed_out_or_misconfigured_agy_fails_to_open_a_session() {
     let signed_out = err.downcast_ref::<SignedOut>().expect("a sign-in error");
     assert_eq!((signed_out.harness.as_str(), signed_out.sign_in.as_deref()), ("agy", Some("agy")));
 
-    agy.version(5, "1.5.16");
+    agy.version(5, "1.5.27");
     let unknown = r#"invalid model selection (--model "nope" --effort ""): model nope is not recognized"#;
     agy.session(6, &[vec![refused(unknown), "!exit 1".to_owned()]]);
     let err = Session::start(&launch, None).await.err().expect("an unknown model");
     let failed = err.downcast_ref::<StartFailed>().expect("a start failure");
     assert!(failed.detail.contains("model nope is not recognized"), "{failed:?}");
 
-    agy.version(7, "1.5.16");
+    agy.version(7, "1.5.27");
     agy.session(8, &[lines(&["!stderr Error: --settings: unknown setting \"bogus\"", "!exit 1"])]);
     let Readiness::Failed { detail } = handshake(&launch).await.readiness else { panic!("a failing agy") };
     assert!(detail.contains("exited with exit status: 1: Error: --settings: unknown setting"), "{detail}");
 
-    agy.version(9, "agy 1.5.14");
+    agy.version(9, "agy 1.5.26");
     let Readiness::Failed { detail } = handshake(&launch).await.readiness else { panic!("an old agy") };
-    assert!(detail.contains("agy 1.5.14 is older than 1.5.15"), "{detail}");
+    assert!(detail.contains("agy 1.5.26 is older than 1.5.27"), "{detail}");
     assert_eq!(agy.cli.runs(), 9, "no session of an old agy");
 
-    agy.version(10, "1.5.16");
+    agy.version(10, "1.5.27");
     agy.session(11, &[vec![init("c1")]]);
-    assert_eq!(handshake(&launch).await.readiness, Readiness::Ready { agent: "agy 1.5.16".to_owned() });
+    assert_eq!(handshake(&launch).await.readiness, Readiness::Ready { agent: "agy 1.5.27".to_owned() });
 }
 
 #[tokio::test]
@@ -462,9 +464,9 @@ async fn agy_turn_errors_are_classified() {
     let quota = "agent executor error: generating and executing: Error 429, Message: You exceeded your current \
                  quota, please check your plan and billing details.\nPlease retry in 7h3m2s., Status: RESOURCE_EXHAUSTED";
     let reported = json!({ "status": "RESOURCE_EXHAUSTED", "error_code": 429, "code_kind": "http", "retryable": true });
-    agy.version(1, "1.5.16");
+    agy.version(1, "1.5.27");
     agy.session(2, &[vec![init("c1")], fatal(RATE_LIMITED, reported.clone())]);
-    agy.version(3, "1.5.16");
+    agy.version(3, "1.5.27");
     agy.session(4, &[vec![init("c1")], fatal(quota, reported)]);
     for (kind, retry_after) in [(LimitKind::RateLimit, None), (LimitKind::Quota, Some(Duration::from_secs(25_382)))] {
         let session = Session::start(&launch, None).await.unwrap();
@@ -478,7 +480,7 @@ async fn agy_turn_errors_are_classified() {
     let overflow = "agent executor error: generating and executing: Error 400, Message: The input token count \
                     (1100000) exceeds the maximum number of tokens allowed (1048576)., Status: INVALID_ARGUMENT";
     let reported = json!({ "status": "INVALID_ARGUMENT", "error_code": 400 });
-    agy.version(5, "1.5.16");
+    agy.version(5, "1.5.27");
     agy.session(6, &[vec![init("c1")], fatal(overflow, reported.clone())]);
     agy.session(7, &[vec![init("c2")], fatal(overflow, reported)]);
     let session = Session::start(&launch, None).await.unwrap();
@@ -500,7 +502,7 @@ async fn an_api_key_refused_at_a_prompt_keeps_agy_signed_out_until_it_changes() 
         format!("!stderr AGY_ERROR: {reported}"),
         "!exit 3".to_owned(),
     ];
-    agy.version(1, "1.5.16");
+    agy.version(1, "1.5.27");
     agy.session(2, &[vec![init("c1")], refused]);
     let revoked = agy.launch_with_key("AIza-revoked", ModelSettings::default());
     let session = Session::start(&revoked, None).await.unwrap();
@@ -508,13 +510,13 @@ async fn an_api_key_refused_at_a_prompt_keeps_agy_signed_out_until_it_changes() 
     assert!(err.downcast_ref::<SignedOut>().is_some(), "{err:#}");
     session.close().await;
 
-    agy.version(3, "1.5.16");
+    agy.version(3, "1.5.27");
     let Readiness::SignedOut { detail } = handshake(&revoked).await.readiness else {
         panic!("signed out although agy opens a session with the refused key")
     };
     assert!(detail.contains("API key not valid") && detail.contains("GEMINI_API_KEY unchanged since"), "{detail}");
     assert_eq!(agy.cli.runs(), 3, "no agy started for a session");
-    agy.version(4, "1.5.16");
+    agy.version(4, "1.5.27");
     agy.session(5, &[vec![init("c2")]]);
     let replaced = agy.launch_with_key("AIza-replaced", ModelSettings::default());
     assert_matches!(handshake(&replaced).await.readiness, Readiness::Ready { .. });

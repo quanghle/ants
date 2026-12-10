@@ -202,12 +202,14 @@ impl Harness {
 
     /// The harness a session serving a task attempt that needs a trail before development runs, so that each tool
     /// call that edits or runs is checked against the attempt's gate even where the harness approves its tools
-    /// itself: for copilot-sdk and claude, itself, as their translators check each such call in a pre-tool hook; for
-    /// acp, its `gate` variant, which asks ants before each such call. None for a harness that cannot hold the
-    /// attempt's tools: codex, antigravity, or acp without `gate`.
+    /// itself: for copilot-sdk, claude and, where agy's hook runs a shell command (Unix), antigravity, itself, as their
+    /// translators check each such call in a pre-tool hook; for acp, its `gate` variant, which asks ants before each
+    /// such call. None for a harness that cannot hold the attempt's tools: codex, antigravity elsewhere, or acp without
+    /// `gate`.
     pub fn gating(&self) -> Option<Self> {
         match self.protocol {
             Protocol::CopilotSdk | Protocol::Claude => Some(self.clone()),
+            Protocol::Antigravity if cfg!(unix) => Some(self.clone()),
             Protocol::Acp => {
                 let gate = self.gate.as_ref()?;
                 Some(Self {
@@ -228,11 +230,11 @@ impl Harness {
         match self.protocol {
             Protocol::Acp => format!(
                 "set gate in [harnesses.{}] to the args or mode that make it ask before every tool call that edits or \
-                 runs (docs/config.md#harnesses), or use a harness of protocol copilot-sdk or claude",
+                 runs (docs/config.md#harnesses), or use a harness of protocol copilot-sdk, claude or antigravity",
                 self.name
             ),
-            _ => "use a harness of protocol copilot-sdk or claude, or one of protocol acp that sets gate \
-                  (docs/config.md#harnesses)"
+            _ => "use a harness of protocol copilot-sdk, claude or antigravity (on Unix), or one of protocol acp that \
+                  sets gate (docs/config.md#harnesses)"
                 .to_owned(),
         }
     }

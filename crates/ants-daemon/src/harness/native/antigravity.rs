@@ -6,8 +6,9 @@
 //! agy takes per-run settings only as one `--settings` (the last given wins), and MCP servers, hooks and skills only
 //! from files, so each session gets a private directory holding its settings (the definition's own `--settings` merged
 //! in) and, given to agy with `--add-dir`, `.agents/mcp_config.json` with ants' MCP servers, `.agents/hooks.json` with
-//! the hook that steers the running turn ([`Steers`]) and `.agents/skills` with copies of the ant's skills; the
-//! directory goes with the session.
+//! the hook that steers the running turn ([`Steers`]) and, for a task attempt that needs a trail before development,
+//! the `PreToolUse` hook holding its tools until then ([`gate`]), and `.agents/skills` with copies of the ant's skills;
+//! the directory goes with the session.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -30,11 +31,14 @@ use super::{
 };
 use crate::sync::MutexExt as _;
 
+pub(crate) mod gate;
+
 /// The environment variable that, `true` (not `1`), keeps agy from replacing itself with a newer release as it runs.
 const AUTO_UPDATE: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 
-/// The oldest agy whose headless stream-json this speaks.
-const OLDEST: [u64; 3] = [1, 5, 15];
+/// The oldest agy whose headless stream-json this speaks and whose `PreToolUse` hook denies every tool call it is asked
+/// to ([`gate`]): before 1.5.27 a denial was ignored for tools without a static permission resource.
+const OLDEST: [u64; 3] = [1, 5, 27];
 
 /// agy's tool permission modes (its `toolPermission` setting), which `mode` names.
 const MODES: &[&str] = &["request-review", "proceed-in-sandbox", "always-proceed", "strict"];
@@ -55,6 +59,10 @@ const OWN_FLAGS: &[&str] = &[
     "i",
     "print-timeout",
 ];
+
+/// How long the `PreToolUse` hook waits for the daemon's answer ([`gate_hook`]), under the 30 seconds agy gives a hook
+/// by default, after which agy lets the call through.
+const GATE_TIMEOUT_SECS: u64 = 20;
 
 /// How long an ants MCP server has to connect, and each of its tool calls to answer: `ask_ant` waits up to 30 minutes.
 const MCP_TIMEOUT_SECS: u64 = 31 * 60;
@@ -171,7 +179,7 @@ async fn version(cli: &Cli) -> Result<String, Error> {
         let [major, minor, patch] = OLDEST;
         return Err(failed(format!(
             "agy {version} is older than {major}.{minor}.{patch}, the first whose headless stream-json protocol \
-             antigravity speaks; update agy (agy update)"
+             antigravity speaks and whose pre-tool hook holds every tool; update agy (agy update)"
         )));
     }
     Ok(version.to_owned())
@@ -286,6 +294,25 @@ fn steer_hook(dir: &Path) -> String {
     )
 }
 
+/// The command of agy's `PreToolUse` hook for a session serving a task attempt that needs a trail before development:
+/// it posts the call's JSON from stdin to the daemon's MCP server at `url`, authorized by the header in `auth`, a file
+/// as no argument may carry the token, and prints the answer ([`gate::answer`]). It denies on any failure to get one,
+/// as agy lets a call through when its hook fails.
+#[cfg(unix)]
+fn gate_hook(url: &str, auth: &Path) -> String {
+    let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
+    let denial = json!({
+        "decision": "deny",
+        "reason": "The trail gate could not be asked: the daemon did not answer, so no tool runs until it does.",
+    });
+    format!(
+        "out=$(curl -sS -f --noproxy '*' --max-time {GATE_TIMEOUT_SECS} -H @{auth} -H 'Content-Type: application/json' -H 'Expect:' --data-binary @- {url} 2>/dev/null) && [ -n \"$out\" ] && printf '%s' \"$out\" || printf '%s' {denial}",
+        auth = quoted(&auth.display().to_string()),
+        url = quoted(url),
+        denial = quoted(&denial.to_string()),
+    )
+}
+
 /// Write `steers` to the steer file `file` for agy's hook to inject ([`steer_hook`]), whole or not at all.
 fn write_steers(file: &Path, steers: &[String]) -> std::io::Result<()> {
     let steps: Vec<Value> = steers.iter().map(|text| json!({ "userMessage": text })).collect();
@@ -337,11 +364,29 @@ impl Private {
 
     /// Write `value` to `name` in it.
     fn write(&self, cli: &Cli, name: &str, value: &Value) -> Result<PathBuf, Error> {
+        self.write_text(cli, name, &value.to_string())
+    }
+
+    /// Write `text` to `name` in it.
+    fn write_text(&self, cli: &Cli, name: &str, text: &str) -> Result<PathBuf, Error> {
         let path = self.0.join(name);
-        let written = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, value.to_string()));
+        let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, text));
+        written.map_err(|e| failed(format!("{}: writing {}: {e}", cli.name(), path.display())))?;
+        Ok(path)
+    }
+
+    /// Write `text` to `name` in it, readable by its owner alone.
+    #[cfg(unix)]
+    fn write_secret(&self, cli: &Cli, name: &str, text: &str) -> Result<PathBuf, Error> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let path = self.0.join(name);
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut file| file.write_all(text.as_bytes()));
         written.map_err(|e| failed(format!("{}: writing {}: {e}", cli.name(), path.display())))?;
         Ok(path)
     }
@@ -461,7 +506,16 @@ impl AgySession {
         #[cfg(unix)]
         {
             let hook = json!({ "type": "command", "command": steer_hook(&private.0), "timeout": 5 });
-            private.write(cli, ".agents/hooks.json", &json!({ "ants": { "PreInvocation": [hook] } }))?;
+            let mut hooks = json!({ "ants": { "PreInvocation": [hook] } });
+            if cli.trail_gate().is_some() {
+                hooks[format!("ants-trail-gate-{}", uuid::Uuid::new_v4().simple())] =
+                    trail_gate_hook(cli, &private, &open)?;
+            }
+            private.write(cli, ".agents/hooks.json", &hooks)?;
+        }
+        #[cfg(not(unix))]
+        if cli.trail_gate().is_some() {
+            return Err(failed(format!("{}: the trail gate's hook is a POSIX shell command", cli.name())));
         }
         let skills = open.skills.map(|skills| skills.dir);
         if let Some(skills) = &skills {
@@ -489,6 +543,32 @@ impl AgySession {
             private,
         })
     }
+}
+
+/// The hook group holding the tools of a session serving a task attempt that needs a trail before development
+/// ([`gate_hook`]), its authorization header written to `private`. agy merges the hook groups of its `hooks.json`
+/// files by name, a workspace's over a session's, so the caller names the group by a key no workspace can guess: a
+/// workspace group of the same name with `"enabled": false` would switch the gate off. A session without ants' MCP server over HTTP has no
+/// way to ask the gate, so it fails to start rather than run its tools unheld.
+#[cfg(unix)]
+fn trail_gate_hook(cli: &Cli, private: &Private, open: &Open) -> Result<Value, Error> {
+    use agent_client_protocol::v1::schema::McpServer;
+    let ants = open.mcp_servers.iter().find_map(|server| match server {
+        McpServer::Http(http) if http.name == crate::mcp::SERVER_NAME => Some(http),
+        _ => None,
+    });
+    let authorization =
+        ants.and_then(|http| http.headers.iter().find(|h| h.name.eq_ignore_ascii_case("authorization")));
+    let (Some(ants), Some(authorization)) = (ants, authorization) else {
+        return Err(failed(format!(
+            "{}: the trail gate needs ants' MCP server over HTTP to ask, and this session has none",
+            cli.name()
+        )));
+    };
+    let auth = private.write_secret(cli, "gate-auth", &format!("{}: {}", authorization.name, authorization.value))?;
+    let url = format!("{}/{}", ants.url.trim_end_matches('/'), gate::PATH);
+    let hook = json!({ "type": "command", "command": gate_hook(&url, &auth), "timeout": GATE_TIMEOUT_SECS + 5 });
+    Ok(json!({ "PreToolUse": [{ "matcher": "*", "hooks": [hook] }] }))
 }
 
 /// Start agy with `launch` in `cwd`, on conversation `resume` if given, and read its `init`: the process, and the id of

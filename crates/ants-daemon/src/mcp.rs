@@ -122,6 +122,9 @@ pub const TOKEN_ENV: &str = "ANTS_MCP_TOKEN";
 /// Name the harness shows the tools under.
 pub(crate) const SERVER_NAME: &str = "ants";
 
+/// The path of the HTTP MCP server's URL.
+const MCP_PATH: &str = "/mcp";
+
 /// The MCP revision used by the tools server and by MCP providers.
 pub const MCP_VERSION: rmcp::model::ProtocolVersion = rmcp::model::ProtocolVersion::V_2026_07_28;
 
@@ -209,7 +212,7 @@ impl Mcp {
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.context("binding the MCP port")?;
-        let url = format!("http://{}/mcp", listener.local_addr()?);
+        let url = format!("http://{}{MCP_PATH}", listener.local_addr()?);
         let mut tasks = vec![tokio::spawn(serve_http(listener, hub.clone()))];
 
         // The stdio fallback is optional: without the socket, harnesses lacking HTTP MCP just get no tools.

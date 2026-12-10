@@ -14,7 +14,8 @@
 //! only into the lead's triage, of untrusted origin, and is refused every other task and team change but the attempt's
 //! own `task_wait`, `task_done` and `task_release`, as is a thread whose attempt cannot be read, whose own declarations
 //! still reach the keeper. The thread stays untrusted so once the attempt ended, across a restart too. Closing a task as done suggests saving the script its attempt ran as its trail, when that
-//! worked and is not saved, and credits the runs linked to its attempt with its outcome on the trail map.
+//! worked and is not saved, and credits the runs linked to its attempt with its outcome on the trail map. The gate path
+//! answers agy's `PreToolUse` hook from the gate of the attempt on the thread its token names.
 
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
@@ -580,6 +581,70 @@ async fn a_run_started_from_the_attempt_s_thread_is_linked_to_it_and_one_from_an
     assert!(!ok && text.contains("has ended meanwhile"), "{text}");
     let attempt = stores.task(&task).await.unwrap().unwrap().task.attempt.unwrap();
     assert!(attempt.lacks_trail(), "{attempt:?}");
+}
+
+/// A POST of `body` to `{url}/gate`, the path answering agy's `PreToolUse` hook, with `auth` as its Authorization
+/// header: the status and the body of the answer.
+async fn gate_post(url: &str, auth: Option<&str>, body: &str) -> (u16, String) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (host, path) = url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+    let auth = auth.map_or_default(|token| format!("Authorization: Bearer {token}\r\n"));
+    let request = format!(
+        "POST /{path}/gate HTTP/1.1\r\nHost: {host}\r\n{auth}Content-Type: application/json\r\n\
+         Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    (head.split(' ').nth(1).unwrap().parse().unwrap(), body.to_owned())
+}
+
+#[tokio::test]
+async fn the_gate_path_answers_agy_s_hook_from_the_attempt_s_gate_of_the_thread_its_token_names() {
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, _stores) = serving(&home("tasks-agy-gate"), "dev-a", &server).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let mut draft = TaskDraft::new("Edit", 2);
+    draft.untrusted = true;
+    let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
+    let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
+    let assign = TaskChange::Assigned { to: Some(Assignee::Ant { ant: user("dev-a") }) };
+    let op = TaskOp::Change { task: task.clone(), change: assign };
+    applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
+    let hook = |tool: &str| {
+        serde_json::json!({"conversationId": "c", "rootConversationId": "c",
+            "toolCall": {"id": "1", "name": tool, "args": {}}})
+        .to_string()
+    };
+    let decision = async |tool: &str| {
+        let (status, body) = gate_post(&url, Some(&token), &hook(tool)).await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()
+    };
+
+    assert_eq!(decision("run_command").await["decision"], "allow", "no attempt, no gate");
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let _turn = mcp.begin_checked(&current).await.unwrap();
+    assert_eq!(decision("read_file").await["decision"], "allow");
+    let held = decision("run_command").await;
+    assert_eq!(held["decision"], "deny", "{held}");
+    assert!(held["reason"].as_str().unwrap().contains("requires a trail before development"), "{held}");
+    assert_eq!(decision("write_file").await["decision"], "deny");
+
+    let (status, _) = gate_post(&url, Some("not-the-token"), &hook("read_file")).await;
+    assert_eq!(status, 401, "a bad token is refused");
+    let (status, _) = gate_post(&url, None, &hook("read_file")).await;
+    assert_eq!(status, 401, "no token is refused");
+
+    let (ok, text) = call(&client, "task", serde_json::json!({"action": "no_trail", "reason": "one-off"})).await;
+    assert!(ok, "{text}");
+    assert_eq!(decision("run_command").await["decision"], "allow", "the gate is open once no_trail is recorded");
 }
 
 /// Closing a task credits the runs linked to its attempt on the trail map with its outcome, over the conductor's own

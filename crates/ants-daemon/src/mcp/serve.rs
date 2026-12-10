@@ -1,13 +1,16 @@
 //! The two ways into the MCP server of an ant: streamable HTTP on a loopback port, each request carrying the bearer
 //! token of its session, and a local socket whose connections start with the token, which `ants mcp` bridges stdio
-//! to ([`bridge_stdio`]).
+//! to ([`bridge_stdio`]); the HTTP one also answers the hook of an agy session holding its tools until its task
+//! attempt's trail ([`gate`]).
 
+use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ants_proto::ThreadId;
 use anyhow::{Context as _, Result};
+use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::http::{Request, Response, StatusCode, header};
@@ -19,8 +22,12 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::TcpListener;
 
 use super::tools::Tools;
-use super::{Hub, MCP_VERSION};
+use super::{Hub, MCP_PATH, MCP_VERSION};
+use crate::harness::native::antigravity::gate;
 use crate::ipc;
+
+/// The most of an agy hook's input the gate reads: a call writing a file carries the file.
+const GATE_INPUT_LIMIT: usize = 64 << 20;
 
 /// Bridge stdin and stdout to the MCP socket of a daemon, as `ants mcp` does for harnesses without HTTP MCP. Ends when
 /// the daemon closes the connection.
@@ -73,6 +80,7 @@ pub(super) async fn serve_http(listener: TcpListener, hub: Arc<Hub>) {
         tokio::spawn(async move {
             let handle = hyper::service::service_fn(move |mut request: Request<Incoming>| {
                 let mut service = service.clone();
+                let hub = hub.clone();
                 let caller = bearer(&request).and_then(|token| hub.caller(token));
                 async move {
                     let Some(thread) = caller else {
@@ -81,6 +89,11 @@ pub(super) async fn serve_http(listener: TcpListener, hub: Arc<Hub>) {
                         *response.status_mut() = StatusCode::UNAUTHORIZED;
                         return Ok(response);
                     };
+                    if request.method() == hyper::Method::POST
+                        && request.uri().path() == format!("{MCP_PATH}/{}", gate::PATH)
+                    {
+                        return Ok(answer_gate(&hub, &thread, request.into_body()).await);
+                    }
                     if request.headers().get("mcp-protocol-version").and_then(|v| v.to_str().ok())
                         != Some(MCP_VERSION.as_str())
                     {
@@ -101,6 +114,17 @@ pub(super) async fn serve_http(listener: TcpListener, hub: Arc<Hub>) {
             }
         });
     }
+}
+
+/// The answer to the hook of an agy session on `thread` ([`gate::answer`]), whose input is `body`: a denial when the
+/// attempt lacks its trail, and for an input too large or not read.
+async fn answer_gate(hub: &Hub, thread: &ThreadId, body: Incoming) -> Response<BoxBody<Bytes, Infallible>> {
+    let input = http_body_util::Limited::new(body, GATE_INPUT_LIMIT).collect().await;
+    let payload = input.map_or_default(http_body_util::Collected::to_bytes);
+    let answer = gate::answer(&payload, async || hub.development_refusal(thread).await).await;
+    let mut response = Response::new(Full::new(Bytes::from(answer.to_string())).boxed());
+    response.headers_mut().insert(header::CONTENT_TYPE, "application/json".parse().expect("a header value"));
+    response
 }
 
 fn bearer<B>(request: &Request<B>) -> Option<&str> {

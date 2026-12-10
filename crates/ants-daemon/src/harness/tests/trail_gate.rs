@@ -10,7 +10,7 @@ use crate::tasks::attempts::tests::Fixture;
 use crate::tasks::gate::AttemptGate;
 
 #[test]
-fn copilot_sdk_and_claude_gate_themselves_and_acp_runs_its_gate_variant() {
+fn copilot_sdk_claude_and_antigravity_gate_themselves_and_acp_runs_its_gate_variant() {
     let mode = |harness: &Harness| harness.gating().map(|h| (h.args.clone(), h.mode.clone(), h.bypasses_permissions()));
     assert_eq!(mode(&builtin("claude")), Some((Vec::new(), Some("default".to_owned()), false)));
     for name in ["copilot", "codex", "antigravity"] {
@@ -25,9 +25,12 @@ fn copilot_sdk_and_claude_gate_themselves_and_acp_runs_its_gate_variant() {
         let harness = native(protocol);
         assert_eq!(harness.gating().as_ref(), Some(&*harness), "{protocol} checks each call itself");
     }
+    let agy = native("antigravity");
+    assert_eq!(agy.gating().as_ref(), cfg!(unix).then_some(&*agy), "its pre-tool hook checks each call");
+    assert_eq!(native("codex").gating(), None);
     for protocol in ["codex", "antigravity"] {
-        assert_eq!(native(protocol).gating(), None, "{protocol}");
-        assert!(native(protocol).gate_fix().starts_with("use a harness of protocol copilot-sdk or claude"));
+        let fix = "use a harness of protocol copilot-sdk, claude or antigravity (on Unix)";
+        assert!(native(protocol).gate_fix().starts_with(fix));
     }
     let acp = custom("command = \"x\"\nargs = [\"--yolo\"]\nbypass_permissions = true\ngate = { args = [\"--ask\"] }");
     assert_eq!(mode(&acp), Some((vec!["--ask".to_owned()], None, false)));

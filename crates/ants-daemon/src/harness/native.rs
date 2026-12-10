@@ -16,7 +16,7 @@
 //! daemon's ACP client speaking to it without a translator.
 
 mod acp;
-mod antigravity;
+pub(crate) mod antigravity;
 mod claude;
 mod cli;
 mod codex;
