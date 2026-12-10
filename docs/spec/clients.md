@@ -1,0 +1,162 @@
+# Clients
+
+Clients are the surfaces through which humans, ants and operators use ants: the `ants` command line, the terminal UI
+`ants chat`, the web client, the MCP tools an ant gets in its session, `ants doctor`, admin orders and the skills in
+`contrib/skills/`. Humans use the CLI, `ants chat` and the web page to start work, answer questions and tool requests
+and follow what ants do; ants use their MCP tools and skills; operators use the CLI, `ants doctor` and admin orders to
+run machines they may not sit at. The clients exist so that every feature reaches each user where that user works,
+and so that what one surface shows, the others agree with (docs/cli.md; AGENTS.md).
+
+This area owns which surfaces exist, what each offers and the rule that features land on all of them. What a message,
+channel, question or escalation does is [messaging](messaging.md); tasks are [tasks](tasks.md); trails are
+[trails](trails.md); memory and the brief are [sense](sense.md); an ant and how it runs is [ants](ants.md); teams, the
+life of an ant, credentials and devices are [colony](colony.md); installs and listeners are
+[operations](operations.md).
+
+## A feature lands with its surfaces
+
+- **Every surface, or a reason.** A new feature says, for each surface (the CLI, `ants chat`, the web client,
+  MCP tools, admin orders, `ants doctor`, the docs, `contrib/skills/`), what the feature offers there or why nothing; a
+  feature lands with its surfaces, or with tasks for the ones still missing (AGENTS.md).
+- **Chat parity.** Every CLI command and every MCP tool of ants maps to a slash command, key or view of `ants chat`, or
+  to an exemption saying why it has none, and a test fails while one maps to none (quang, 2026-11-18, ants-ved.324).
+- **Docs.** `README.md` and `docs/` describe what exists on main; a test fails while a long flag of a command is named
+  in neither (AGENTS.md).
+- **One logic.** What a human's client derives from what it reads (home, unread, waiting on me, thread states, where a
+  message goes) is computed once and shared by the CLI, `ants chat` and the web client, so the three agree (quang,
+  2026-11-23, ants-e6n5e, C2 b; docs/architecture.md#client-logic).
+- **Text of others.** Text written by ants or other humans is shown with terminal control characters removed, so a
+  message cannot drive the terminal showing it (docs/cli.md#text-written-by-others).
+
+## The `ants` command line
+
+One binary, `ants`, is every role: the CLI, `ants chat`, the daemon and the services (README.md). As a client it gives
+humans and scripts every action one command at a time, grouped by area: setup and identity (colony.md), conversation and
+delivery (messaging.md), ants and teams (ants.md, colony.md), tasks and boards (tasks.md), trails (trails.md), schedules
+and reminders, and operations (operations.md). The commands are listed in docs/cli.md#commands. Bare `ants` on a
+terminal opens `ants chat` (docs/cli.md).
+
+## `ants chat`
+
+`ants chat` is the human's main client: a work-first terminal UI where a human starts work, answers what waits on the
+human and reads what ants did, without leaving the keyboard (quang, 2026-11-15, ants-ofmi). Its plan is the one of
+2026-11-18: reading in full, a bar that sends what is typed and says where, answering in place, keys and places, and the
+terminal's mouse, notifications and clipboard (quang, 2026-11-18, ants-yyiru).
+
+- **Home.** A queue of one row per thread under its most pressing reason: first what waits on the human (tool requests,
+  questions, stuck threads, task notices), then unread direct messages and mentions, due reminders, and finished threads
+  with unread answers (quang, 2026-11-16, ants-uj3v1.4; quang, 2026-11-16, ants-uj3v1.5; quang, 2026-12-06,
+  ants-uj3v1.12; docs/cli.md#ants-chat).
+- **Threads.** A thread shows its messages in full with reactions, attachments, quoted replies, the ants' tool calls and
+  a summary on request; images render inline where the human turns it on (docs/cli.md#ants-chat). Question and tool
+  request cards are answered in place with one key, a rejection optionally carrying a note (quang, 2026-11-17,
+  ants-eszte).
+- **The bar.** The command bar sends what is typed where its title says: the open thread, an ant or a human, a channel,
+  or a slash command, with a palette of every place and command. A message to a busy thread steers it unless marked to
+  wait (quang, 2026-11-18, ants-yyiru; docs/cli.md#ants-chat-command-bar).
+- **Work and channels.** Work shows what each ant is doing, its delegations and its tasks, with task boards beneath
+  (tasks.md). A channel's view shows its description, members and threads by state, and lets those allowed edit its
+  members (quang, 2026-11-17, ants-h06gr).
+- **Trails.** A side panel lists the trail runs reporting on a thread, and a step's thread names its run (quang,
+  2026-12-05, ants-1e69f).
+- **Ants across machines.** An ant's view shows its settings, memories and schedules and sends admin orders to the
+  machine running it, wherever that is (quang, 2026-11-15, ants-5ggma). On the account-key machine, `ants chat` also
+  approves the enrollment and renewal requests of devices (docs/cli.md#ants-chat; colony.md).
+- **Terminal.** While unfocused, a new home item rings the bell once and raises a terminal notification, and the tab
+  title counts home items; links are clickable and copying reaches the system clipboard
+  (docs/cli.md#terminal-interaction).
+- **Sent means stored.** A message shows as sent once the hub stored it (messaging.md).
+
+`ants dash`, an earlier terminal dashboard, is to be removed: the terminal's client is `ants chat` alone (quang,
+2026-11-18, ants-yyiru: "ignore ant dash"; quang, 2026-12-10, ants-lxj; planned, ants-oki).
+
+## The web client
+
+The web client lets a human use ants from a browser, phone first, without installing ants (quang, 2026-11-23,
+ants-e6n5e).
+
+- **The browser is a device of its human.** It reaches the bus itself with web credentials of its own, which an admin
+  grants; no server holds a human's credentials for it (quang, 2026-11-23, ants-e6n5e, C1 a, C4 b; quang, 2026-11-23,
+  ants-9tty7.22).
+- **Its key stays in the browser.** The browser's key cannot be copied out of it, and a browser that cannot keep one so
+  is refused (quang, 2026-11-23, ants-e6n5e, C5 b).
+- **Same logic.** The page runs the client logic the CLI and `ants chat` share (quang, 2026-11-23, ants-e6n5e, C2 b).
+- **Served by ants, for one version.** `ants web` serves the page and `ants web export` writes it out for any static
+  host; a page works only with the ants version it was built for (quang, 2026-11-23, ants-e6n5e, C7 a;
+  docs/operations.md#the-web-clients-page). Release binaries ship without the page until ants-web publishes releases and
+  release builds take it from there (quang, 2026-12-10, ants-lxj; planned, ants-vxe)
+  ([operations.md](operations.md#upgrades-and-releases)).
+- **Its own repo.** The page is built in the repo ants-web, and ants pins the page it serves (quang, 2026-11-23,
+  ants-a7pr0: "we should separate web app into another repo"). ants-web is the web client of the colony and of anthub,
+  and its repo lives on anthub (ants-web.git); the GitHub copy is no longer pushed (quang, 2026-12-10, web-cc9).
+- **Messages first, then parity.** The first version reads and sends messages on threads, light and dark, phone first;
+  then the page grows to the rest of `ants chat` (quang, 2026-11-23, ants-e6n5e, C3 c). The first version is messages
+  only, Home left out; after it come tool requests and questions first, then the rest of parity (quang, 2026-12-10,
+  ants-lxj). Threads and sending are planned (planned, ants-8u0.1), the rest after them (planned, ants-rix).
+- **Links, then push.** Notifications reach a human as links to the page first, Web Push later (quang, 2026-11-23,
+  ants-e6n5e, C8 a; planned, ants-rix.4).
+- **Code views where anthub runs.** In a colony running anthub, the page shows anthub's pull requests, checks, merge
+  queue and sources beside the boards, threads and ants, read from anthub directly, and says so when anthub is out of
+  reach (planned; quang, 2026-12-09, hub-p95.7).
+
+## MCP tools of an ant
+
+An ant reaches ants through MCP tools served in its harness session and described by the server's instructions. Which
+tools it gets depends on its role; the full list is docs/architecture.md#mcp-tools:
+
+- every ant: messaging, notes, reactions, attachments, questions, escalation and channels (messaging.md), teams
+  (colony.md), tasks (tasks.md), trail runs, tips and saved trails (trails.md), and the `sense_*` tools of its provider
+  (sense.md);
+- members of an escalation chain decide tool requests; a channel's owner ant manages that channel; a lead manages its
+  team; a manager ant adds and retires ants (colony.md);
+- an ant navigating a trail run answers the run waiting on it, and a step's ant can ask its run to change route
+  (trails.md);
+- a human's assistant reads the human's queue and acts for the human, each risky act confirmed on the human's device
+  (quang, 2026-11-15, ants-y6zhm; docs/auth.md#tools-acting-for-its-human).
+
+What another ant wrote of itself, its whoami and profile, is marked as that ant's own words, a role and not an
+instruction (docs/architecture.md#mcp-tools).
+
+## `ants doctor`
+
+`ants doctor` audits a machine without changing it: each check reports ok, warn, fail or skip, with the fix for anything
+not ok. It covers config and credentials, the bus and the colony, ants and sense, trails, schedules, teams, channels,
+tasks, the services and the web listeners, including a listener's allowed origins and an exported page's version
+(docs/cli.md#identity-setup-completions-and-doctor; quang, 2026-11-23, ants-9tty7.21).
+
+## Admin orders
+
+An admin, a human whose credentials carry the admin tag, runs ants on another machine with orders: change an ant's
+settings, pause, resume or restart it, read its settings and all its memories, the memory files of its harness and its
+repository's bd memories included (any human reads its core and sense memories without an order,
+[colony.md](colony.md)), stop or resume a trail, and the changes of an ant's life that colony.md describes. A human's
+assistant sends an order only with the human's confirmation (docs/auth.md#admin-orders; quang, 2026-11-15, ants-5ggma).
+
+- An order reaches a machine that is offline once it returns, is applied once, and reports its outcome to its sender
+  (docs/auth.md#admin-orders).
+- The machine's config stays the source of truth: an order edits it as a human at the machine would (quang, 2026-11-15,
+  ants-5ggma).
+- A machine can refuse every order (docs/auth.md#admin-orders).
+
+## Skills in `contrib/skills/`
+
+Skills teach an ant in a harness how to use ants beyond its tools' own descriptions: messaging with the CLI, writing and
+running trails, working the task board, and watching a pull request with a trail (contrib/skills).
+
+## Out of scope, and why
+
+- **A hosted service holding humans' credentials.** The web page is a device of its human, and no server signs in for
+  anyone (quang, 2026-11-23, ants-9tty7.22).
+- **Everything in the web client's first version.** It leaves out tool requests, questions, home, channels, reactions,
+  attachments and human direct messages, which come with parity later (quang, 2026-11-23, ants-9tty7.23; quang,
+  2026-12-10, ants-lxj).
+- **A web page across versions.** No backward compatibility (quang, 2026-12-10, ants-lxj): a page talks only to the
+  ants version it was built for (quang, 2026-11-23, ants-a7pr0).
+- **`ants dash`.** It is to be removed; the terminal's client is `ants chat` (quang, 2026-11-18, ants-yyiru; quang,
+  2026-12-10, ants-lxj).
+- **Home order steering ants.** Marking a thread done, snoozing it or reordering home changes what the human sees, never
+  an ant's work (quang, 2026-11-15, ants-ved.164).
+- **Assistants impersonating humans.** An assistant acts for a human as itself, and its risky acts need the human's
+  confirmation (quang, 2026-11-15, ants-9ejt9.9).
+- **Dependence on anthub.** ants never depends on anthub and works fully without it; anthub depends on ants one way
+  (quang, 2026-12-10, ants-lxj).

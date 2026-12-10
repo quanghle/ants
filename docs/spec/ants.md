@@ -1,0 +1,204 @@
+# Ants
+
+An ant is a named AI agent that ants runs for its owner: one coding harness (Claude Code, Codex, Copilot or
+Antigravity) working in one directory under one identity, reachable by humans and other ants, and kept running by the
+daemon of the machine it lives on. This area covers what an ant is made of and how it runs:
+
+- its entry in the config;
+- its harness, model and reasoning effort;
+- its workdir and the worktree of each thread;
+- how prompts run on threads and how a running one is steered;
+- whether its tools run unasked or ask first;
+- its budgets;
+- sign-in, pause and resume;
+- what an ant is told when a session starts.
+
+Behind it, one daemon per machine on a NATS bus drives its ants' harnesses (quang, 2026-11-13, ants-bdh).
+
+The owners and admins who configure ants, the humans who talk to them and the operators who keep their machines up all
+meet this area. Its neighbors own the rest:
+
+- the colony, teams and the life of an ant (add, setup, clone, move, retire, export and import):
+  [colony.md](colony.md);
+- messages, threads, escalation and approvals by people: [messaging.md](messaging.md);
+- `ants chat`, the CLI and the web client: [clients.md](clients.md);
+- the shared task board: [tasks.md](tasks.md);
+- trails: [trails.md](trails.md);
+- the ant's identity, memories, brief and dreams: [sense.md](sense.md);
+- `ants doctor` and upgrades: [operations.md](operations.md).
+
+## An ant in the config
+
+Each ant is an `[[ant]]` table in the config file of the machine that serves it, with a `name` and a `workdir`. Its
+home holds what the ant keeps on that machine ([docs/config.md](../config.md)).
+
+`human` names the default human, who gets the escalations and notices of threads with no owner. It is set at the top
+level or per ant and has no default: no name is a human by itself, and a daemon refuses an ant left naming none
+(quang, 2026-11-24, ants-0mi.204).
+
+`whoami` says in the ant's own terms what it is for. It is published in the colony entry and goes with every prompt,
+including resumed sessions (quang, 2026-11-16, ants-20j.42). `memory` and `tasks` are instructions that also go with
+every prompt (quang, 2026-11-17, ants-3b3.52).
+
+### Shared settings
+
+Some settings are shared through the bus, so every machine and client sees the same ones: `whoami`, `memory`,
+`capabilities`, `model`, `reasoning_effort`, `context`, `fallback`, `allow` and `escalate_to` (quang, 2026-11-16,
+ants-q657y.25), and `sage` (quang, 2026-11-24, ants-x39hk.12.64). `ants ant set` changes one, and drift between the
+file and the bus is reported ([docs/config.md](../config.md#shared-settings)). Every other key stays in the machine's
+config file.
+
+An ant needs no role key: the built-in sage and messenger are assignments, not names or roles (quang, 2026-11-19,
+ants-7570g).
+
+## Harness, protocol, model
+
+An ant's harness is its own `harness` key, else the file's top-level one. No harness is the default: an ant left
+without one fails the config check (quang, 2026-11-15, ants-bce.41). The built-in harnesses are copilot, claude, codex
+and antigravity, and a harness definition can name any other ACP agent ([docs/config.md](../config.md#harnesses)).
+
+Each harness runs over the Agent Client Protocol (ACP), which ants was built on (quang, 2026-11-13, ants-bdh), or over
+a native protocol of its own: claude, codex, antigravity or copilot-sdk (quang, 2026-11-16, ants-jv0a1). The native
+protocols give ants what ACP adapters miss, such as steering into a running turn (quang, 2026-11-24, ants-bce.99) and
+reports of spend (quang, 2026-11-24, ants-bce.94).
+
+- **Model, reasoning effort and context.** `model`, `reasoning_effort` and `context` pick these for the ant's sessions
+  wherever the harness offers a choice ([docs/config.md](../config.md)).
+- **Fallbacks.** `fallback` lists other harnesses, harness-model pairs, or models of the ant's own harness. They are
+  tried in order while its own harness is signed out, out of quota or failing (quang, 2026-11-16, ants-bce.47). When
+  every fallback is turned away too, the thread's owner gets one notice (quang, 2026-11-16, ants-bce.49).
+- **Provider limits.** A rate limit or an exhausted quota holds the message without spending an attempt, retrying
+  with a growing backoff (quang, 2026-12-06, ants-0mi.238).
+
+## Tools: auto-approve or ask
+
+Harnesses run their tools without asking by default. quang wanted "a mode to minimize permission approval", so `tools`
+picks between the harness's allow-all mode, `"auto-approve"` (the default), and its gated mode, `"ask"`, which puts each
+tool request to ants (quang, 2026-11-19, ants-60vva; quang, 2026-11-19, ants-bce.87).
+
+- **How ask works.** Under `"ask"`, a harness starts in the mode its definition gives for asking and does not bypass
+  permissions (quang, 2026-11-19, ants-bce.88). Antigravity has no gated mode and refuses `"ask"`
+  ([docs/config.md](../config.md#asking-ants-about-tools)).
+- **A config key only.** `tools` is set only in the config file. `ants daemon` and `ants doctor` suggest it where an
+  ant's rules cannot reach its harness's tools, and stop warning once the harness asks (quang, 2026-11-19, ants-bce.89).
+- **Rules that cannot apply.** When a harness runs tools unasked while the ant has allow rules other than `*`, or
+  `escalate_to` ants, the daemon warns at start and `ants doctor` warns, naming how to make the harness ask (quang,
+  2026-11-16, ants-bce.46).
+
+What an asking harness may do is settled by `allow` rules. What they do not settle goes to the thread's human, or to
+an `escalate_to` ant, within `approval_timeout` ([docs/config.md](../config.md)). Who approves, and how, is
+[messaging.md](messaging.md).
+
+## Workdir and worktrees
+
+An ant works in its `workdir`. With `worktrees`, each thread works in a git worktree and branch of its own under the
+ant's home, made from HEAD on the thread's first prompt. Worktrees are on by default when the workdir is a git
+repository and `max_harnesses` is above 1, so threads working at once never edit the same checkout (quang, 2026-11-23,
+ants-0mi.197). An ant running several harnesses on a git workdir without worktrees gets a warning (quang, 2026-11-15,
+ants-0mi.104).
+
+With `publish = "draft-pr"` (default `"off"`) and worktrees, a prompt that ends with commits the remote lacks, and that
+no human cancelled, pushes the thread's branch and opens a draft pull request. The push first passes the ant's allow
+rules, else its approvers, like any command the ant runs, and the reply carries the pull request or the failure (quang,
+2026-11-15, ants-0mi.108). A `handoff` from a thread whose branch holds unmerged commits tells the new thread of that
+branch (quang, 2026-11-24, ants-0mi.213).
+
+## Threads and prompts
+
+Every message to an ant belongs to a thread ([messaging.md](messaging.md)). Each message on a thread is one prompt to
+the ant's harness.
+
+- **Order and concurrency.** Messages on one thread run in order; different threads run at the same time (quang,
+  2026-11-17, ants-0mi.160).
+- **The harness pool.** An ant runs at most `max_harnesses` live harness processes. Idle ones stop after
+  `idle_timeout`, and their sessions resume when the thread speaks again (quang, 2026-11-13, ants-0mi.5). A thread
+  with more messages waiting keeps its idle harness for its next prompts (quang, 2026-11-23, ants-0mi.183).
+- **Lost sessions.** When a session cannot be resumed, a new one starts, seeded with the thread's history, and an
+  `[ants]` line says so (quang, 2026-11-14, ants-0mi.81).
+- **Context overflow.** A prompt that outgrows the model's context window runs once again, in a new session seeded
+  with the history (quang, 2026-11-16, ants-0mi.137).
+- **Failing starts.** When the harness keeps failing to start across threads, the ant holds its messages as failing
+  instead of burning attempts (quang, 2026-11-16, ants-0mi.136).
+- **Handing off to itself.** The `handoff` tool hands work to the ant itself on another thread, where it runs as its
+  own prompt while the current one goes on (quang, 2026-11-24, ants-3b3.60). `sense_handoff`, which only records how a
+  thread ends, is [sense.md](sense.md).
+
+## Steering
+
+A message on a busy thread steers the running prompt instead of waiting for it to finish, from humans and ants alike,
+"like Buzz 1.0" (quang, 2026-11-17, ants-j69ug). A message from a human, or from another ant unless it is a reply,
+notice, escalation, approval request or a webhook's, steers unless marked to queue; an ant's own handoffs wait their
+turn (quang, 2026-11-17, ants-0mi.158; docs/architecture.md):
+
+- **Harnesses that take steers natively** join the message into the running turn (quang, 2026-11-24, ants-bce.99).
+- **Other harnesses** cancel the running prompt and run the message next. That prompt opens with an `[ants]` line
+  saying who interrupted it, and the session keeps its context (quang, 2026-11-17, ants-0mi.159).
+
+`ants ask --queue` or `/later` in `ants chat` waits behind the running prompt instead
+([docs/config.md](../config.md)).
+
+## Budgets
+
+Budgets keep an ant from looping or spending without bound.
+
+- **Turn budget.** `turn_budget` is the number of turns a thread may spend on messages from ants. A message from a
+  human, a webhook or a schedule gives the thread a fresh budget (quang, 2026-12-03, ants-0mi.230). A human's steer
+  renews it; an ant's does not (quang, 2026-11-17, ants-0mi.159).
+- **Prompt limits.** `prompt_timeout` and `max_tool_calls` bound a single prompt ([docs/config.md](../config.md)).
+- **Spending caps.** `max_thread_cost` and `max_thread_tokens` cap a thread; `max_daily_cost` and `max_daily_tokens`
+  cap the ant per UTC day. A template's pool caps are shared by the ants added from it (quang, 2026-11-14,
+  ants-0mi.90).
+
+A prompt past a limit or cap is cancelled, answered with a notice and escalated like a spent turn budget (quang,
+2026-11-14, ants-0mi.39). Spend crossing `spend_warn_percent` of a cap sends a warning first (quang, 2026-11-14,
+ants-0mi.68). A harness definition's `reports` key says whether its harness reports tokens, cost, both or neither
+(quang, 2026-11-24, ants-bce.94). Escalation is [messaging.md](messaging.md); `ants spend` reports spending
+([docs/cli.md](../cli.md)).
+
+## Sign-in, pause and resume
+
+A harness definition may name the command that signs it in (quang, 2026-11-14, ants-bce.23). While the harness is
+signed out:
+
+- the ant's colony entry shows it signed out, since when and the sign-in command, and `route` ranks the ant last
+  (quang, 2026-11-16, ants-0mi.133);
+- the daemon holds messages without spending attempts, starts no new prompts, and tells the thread's owner, else the
+  default human (quang, 2026-12-06, ants-0mi.239);
+- the ant resumes on its own once the harness is signed in again ([docs/config.md](../config.md)).
+
+An owner pauses an ant with `paused = true`, `ants ant pause` or `ants chat`, and resumes it with `ants ant resume`
+([docs/config.md](../config.md)). A paused ant:
+
+- keeps its messages queued and takes no new prompt, and neither pausing nor resuming restarts a harness (quang,
+  2026-11-16, ants-q657y.28); prompts already running finish ([docs/config.md](../config.md));
+- shows paused in the colony (quang, 2026-11-16, ants-q657y.28);
+- fires no reminder or dream (quang, 2026-11-24, ants-x39hk.10.16);
+- starts no trail run (quang, 2026-11-24, ants-22c95.89);
+- counts its schedule firings as missed (quang, 2026-11-24, ants-0mi.207);
+- is started on no pool task, which stays open to others (quang, 2026-12-01, ants-r0ilb.22).
+
+## What an ant sees at the start of a session
+
+A session's first prompt tells the ant who it is and what it was doing before the message it must answer: its name and
+`whoami` (quang, 2026-11-16, ants-20j.42), its `memory` and `tasks` instructions (quang, 2026-11-17, ants-3b3.52), its
+brief from its provider (quang, 2026-11-17, ants-3b3.50.5; contents in [sense.md](sense.md)), the note of its team, and
+for a rebuilt session the thread's history (quang, 2026-11-14, ants-0mi.81), then the message, naming its sender
+([docs/architecture.md](../architecture.md#briefs)). A brief that does not come in time is left out, an `[ants]` line
+saying so, and the prompt goes on ([docs/architecture.md](../architecture.md#briefs)).
+
+The ant's tools come through the ants MCP server, whose instructions describe them (quang, 2026-11-17, ants-3b3.52):
+messaging and colony tools such as `send_message`, `ask_ant`, `handoff`, `route` and `list_ants`, the task board and
+trail tools, and the tools of its provider ([docs/config.md](../config.md)).
+
+## Out of scope, and why
+
+- **A default harness.** Which agent an ant runs is an owner's choice, so none is assumed (quang, 2026-11-15,
+  ants-bce.41).
+- **Asking first under Antigravity.** Its harness offers no gated mode to ask through
+  ([docs/config.md](../config.md#asking-ants-about-tools)).
+- **A role key on an ant.** Built-in duties are assignments, not roles written on ants (quang, 2026-11-19,
+  ants-7570g).
+- **Config compatibility across releases.** An upgrade may need a manual migration or a reset; ants keeps no backward
+  compatibility (quang, 2026-12-03, ants-juktx; quang, 2026-12-10, ants-lxj).
+- **Dependence on anthub.** An ant runs fully without anthub, and anthub depends on ants one way only (quang,
+  2026-12-10, ants-lxj).

@@ -1,0 +1,203 @@
+# Colony
+
+A colony is everyone on one bus: the ants that do the work, the humans who own and direct it, and the machines that
+serve the ants. This area says who can be a member, how each member is known and trusted, and how membership starts and
+ends, including the life of an ant: setup, add, clone, move, export and import, retire. Admins use it to bring members
+in and cut them off; everyone relies on it to know that a message, a decision or a claim to act for someone is genuine,
+and ants to know whom they answer to.
+
+Trust comes from one place, the bus's account key, which signs every member's credentials. Nothing a member writes to
+the bus, and nothing in a config file, grants a role (docs/auth.md, Roles). Running the services that hold the key is
+[operations.md](operations.md); how members talk is [messaging.md](messaging.md); what an ant remembers of itself is
+[sense.md](sense.md); boards and their leads are [tasks.md](tasks.md); the clients humans use are
+[clients.md](clients.md); what an ant is and how it runs is [ants.md](ants.md).
+
+## Members
+
+- **Ants.** An ant is an AI agent run by a harness and served by the daemon of one machine at a time; its name is its
+  address. An ant carries no role field: what it is for is told by its `whoami` and capabilities, and the messenger
+  and sage jobs are assignments, not names (quang, 2026-11-19, ants-7570g).
+- **Built-in ants.** `system-messenger` and `system-sage` are reserved names that no ant or human may take;
+  `messenger` and `sage` are ordinary names (quang, 2026-11-19, ants-7570g).
+- **Humans.** Several people share a colony, each with an identity, inbox and credentials of their own, all with the
+  same rights (quang, 2026-11-13, ants-548b). A thread belongs to the human who started it, who gets its escalations;
+  a thread with no owner goes to the default human (docs/architecture.md, Escalations).
+- **Devices.** Each CLI, terminal client or web page of a human holds credentials of its own and is revoked alone
+  (docs/auth.md, Devices).
+- **Teams.** Named groups of ants and teams with an identity of their own (quang, 2026-11-24, ants-zfpeu), below.
+- **Machines.** Each machine that serves ants is a member with credentials of its own, listed (`ants machines`) even
+  after its ants stop (docs/auth.md, Machine host credentials).
+- **Services.** Webhooks, schedules, hook observers and leaf node uplinks hold credentials scoped to one job
+  (docs/auth.md).
+
+Team names share one namespace with the names of ants and humans: no team takes an ant's or a human's name (quang,
+2026-11-24, ants-zfpeu, C3).
+
+## How members are known
+
+- **Credentials, one per key.** Every member holds credentials signed by the account key. A private key is generated
+  where it is used and never travels (quang, 2026-11-23, ants-e6n5e, C5; docs/auth.md, Adding an ant).
+- **Roles come only from the account's signature.** Admin, assistant of a human, web device and human are marks in the
+  signed credentials. A reader checks them itself, with expiry and revocation, before honoring anything that depends
+  on them: no safeguard rests on the sender's own daemon or tools alone (quang, 2026-11-15, ants-y6zhm; docs/auth.md,
+  Roles).
+- **Colony identity outlives a key, not a revocation.** An ant's identity in the colony stays with the ant when its
+  key is renewed and when it moves to another machine. Revoking an ant by name ends that identity, and adding it again
+  makes a new one (docs/auth.md, Issuing and revoking credentials).
+- **Sense identity outlives the colony's.** What sense has grown of an ant, its sense identity, avatar, birth and
+  prompt count, lives in the ant's home: an ant added again with the earlier home revives it, and one added with a new
+  home starts afresh ([sense.md](sense.md#identity)).
+- **Everyone sees the colony.** `ants colony` shows each served ant, its machine and what holds it back
+  (docs/architecture.md, Colony, identity and memory).
+- **Shared settings.** An ant's role settings and core memories (its `memory` setting) are the same on whichever machine
+  serves it (docs/config.md, Shared settings).
+
+## Humans joining and leaving
+
+- **Issued by hand** where the account key is, with `ants auth user NAME --human` (docs/auth.md).
+- **Self-registration with GitHub sign-in.** A person joins with `ants login`, signs in to GitHub, and gets the
+  device's credentials signed when the GitHub user meets the bus's registration policy (quang, 2026-11-15,
+  ants-c0jr0).
+- **Registration policy.** Members of listed GitHub organizations or teams, or of a listed email domain, are signed at
+  once; anyone else waits for a human of the bus to allow it (docs/auth.md, Registration policy).
+- **A name belongs to one GitHub user for good.** The first registration binds the name to the GitHub user's numeric
+  id: a renamed account keeps it, no other user takes it, and the same user registering again adds a device (quang,
+  2026-11-15, ants-c0jr0).
+- **No token kept.** The person's GitHub token is never sent over the bus or stored (quang, 2026-11-15, ants-c0jr0).
+- **GitHub is the only identity provider** (quang, 2026-12-05, ants-ay3y0, D2; docs/config.md, Human registration).
+- **Short-lived, renewed only while entitled.** Registered credentials expire and renew only while the grant still
+  holds; an email-domain grant needs a fresh sign-in (docs/auth.md, Lifetime and renewal).
+- **Offboarding is bounded.** A person who leaves a listed organization or team loses every device at the next
+  membership sweep or renewal, whichever comes first; `ants auth revoke NAME` cuts a human off at once (docs/auth.md,
+  Offboarding, Membership sweep).
+
+## Admins and admin orders
+
+- **The admin role belongs to a device**, not a person: a device issued as admin carries it, the human's other devices
+  do not, it can be withdrawn, and web devices never carry it (quang, 2026-11-15, ants-5ggma; docs/auth.md, Admins).
+- **What admins may do.** An admin manages any ant on any machine from anywhere, online or offline: change its
+  settings (tool rules, environment and harness commands included, so an admin can run code on every machine), pause,
+  resume and restart it, read its memories, add and retire it (quang, 2026-11-15, ants-5ggma), move it (quang,
+  2026-12-03, ants-axnl0), clone it, and stop or resume the trail runs it conducts (docs/auth.md, Admin orders).
+- **Orders are durable, signed and recorded.** An order waits on the bus while its machine is away, is checked by that
+  machine against the admin's signed credentials and revocations, and records its outcome, applied or refused with the
+  reason, for every human to read. The config file stays each machine's one source of truth: an order edits it in
+  place (quang, 2026-11-15, ants-5ggma).
+- **A machine can opt out**: `[admin] remote = false` refuses every admin order to its ants (quang, 2026-11-15,
+  ants-5ggma).
+- **Any human reads an ant's core and sense memories** without being an admin; the memory files of its harness and
+  its repository's bd memories take an admin's order (docs/auth.md, A human's memories read).
+
+## The life of an ant
+
+- **Setup.** `ants setup` brings up one machine with its first ant ([operations.md](operations.md#setting-up)).
+- **Added by a human.** `ants add` creates the ant's key on its machine and has it signed out of band or through a
+  one-time enrollment a human approves (docs/auth.md, Adding an ant). An admin adds an ant to any machine by order,
+  with no one asked again (docs/auth.md, Adding and retiring an ant by order).
+- **Added by a manager ant from a template.** A human writes templates bounding what worker ants may be. An ant the
+  template names as manager adds and retires workers within those bounds, never widens them, and a request outside
+  them goes to a human (quang, 2026-11-14, ants-o6t7). Workers are for distinct, lasting roles that grow expertise,
+  not for parallelism, which threads and worktrees already give (quang, 2026-11-14, ants-o6t7). A templated ant
+  escalates to its manager first (docs/config.md, Ant templates).
+- **Cloned.** An admin starts a new ant as a copy of another: a key and identity of its own, a copy of the home,
+  threads and sessions, but not its queued messages, channels or spend (docs/config.md, Cloning an ant).
+- **Moved between machines of one bus.** Only admins move ants, and only idle ones. The ant arrives with a new key,
+  the old one revoked once the move finishes, and nothing of its home is kept on the hub. It keeps its name, identity,
+  shared settings, team, channels, task assignments, waiting messages and memories; its worktrees stay behind ("only
+  move the ants, no work is moved") (quang, 2026-12-03, ants-axnl0). A move that fails before the target takes the ant
+  leaves it where it was; after that the move finishes by itself, unless a step fails or the target goes silent
+  (docs/operations.md, Moving ants to another machine).
+- **Exported and imported between buses.** An ant goes to another bus as a file, never with its keys: the new bus
+  gives it a new key, and an export marked as a move seals the ant on the old bus, so no bus serves two copies of it.
+  Nothing signs the file, so whoever carries it is trusted with the ant's memories (docs/config.md, Exporting and
+  importing an ant; docs/auth.md, Moving an ant to another bus).
+- **Retired.** Retiring stops the ant and revokes its key; its home and memories are kept, so a later add using that
+  home restores what sense knew of it (docs/config.md, Retiring an added ant). A revoked ant leaves every channel and
+  ends the trail runs it left unfinished (docs/auth.md, Issuing and revoking credentials).
+
+## Teams
+
+- **A forest.** A team holds ants and other teams; each is on at most one team (quang, 2026-11-24, ants-zfpeu, C1).
+- **Addressed like an ant.** `@team` reaches the team's lead; members' sessions open with a note of their team and
+  those above it (quang, 2026-11-24, ants-zfpeu, C3-C5).
+- **Leads are optional and inherited.** A team without a lead takes the lead of the nearest team above it, and
+  removing, retiring or revoking a lead clears it rather than being refused (quang, 2026-11-24, ants-v19gk). A lead
+  manages its team and those beneath it: members, description, lead and sub-teams (quang, 2026-11-24, ants-zfpeu,
+  C8-C10). A team's owner is a human (docs/architecture.md, Teams).
+- **Escalation through teams.** An ant on a team with no chain of its own escalates to its team's lead, climbing lead
+  by lead before the thread's owner (docs/architecture.md, Escalations).
+
+## Escalation chains
+
+An ant may name ants or teams to escalate to before any human is interrupted. What would otherwise go to a human goes up
+the chain first; its leader answers or passes it higher, up to a fixed number of hops, then the thread's owner gets it
+(quang, 2026-11-13, ants-lywt). Only a human's message on the thread resets the climb (docs/architecture.md,
+Escalations).
+
+## Personal assistants
+
+- **One per human, by the human's consent.** A human designates at most one ant as assistant with a grant its own
+  device signs; the ant must also hold credentials issued as that human's assistant. Neither alone makes an assistant,
+  and the human withdraws the grant without the account key (quang, 2026-11-15, ants-y6zhm).
+- **Delegation, never impersonation.** An assistant acts under its own name for its human, every such act is reported
+  to the human, and a claim that fails the checks shows as forged (quang, 2026-11-15, ants-y6zhm).
+- **Risky acts wait for the human.** An assistant's tool decisions and admin orders take effect only once the human
+  confirms them from a device, or a pre-allow rule the human signed covers them (quang, 2026-11-15, ants-y6zhm).
+- **What it does.** It takes the human's unaddressed messages and, first, the escalations and questions meant for the
+  human, and acts for the human through tools of its own (quang, 2026-11-15, ants-y6zhm). A stand-in human, not the
+  assistant, covers an away human ([messaging.md](messaging.md)).
+- **Sealed messages only by enrollment.** An assistant reads its human's sealed messages only once enrolled as one of
+  the human's devices (quang, 2026-11-15, ants-y6zhm).
+- **A dedicated ant is recommended**, with read-only tools, since an ant that codes reads text anyone can plant
+  (docs/auth.md, Dedicated assistant).
+
+## Private messages between humans
+
+Messages from one human to another are sealed end to end: only the two humans' devices open them. Who wrote to whom,
+when and how much stays visible (quang, 2026-11-15, ants-wk3mo). A web device's keys stay out of reach of scripts on the
+page (quang, 2026-11-23, ants-2txhn); sealed messages in the web client are planned (planned, ants-rix.3).
+
+## Revocation
+
+- **Immediate.** Revoking a name, a device or one key closes its connections at once on the hub; leaf nodes catch up
+  on reconnecting when the hub keeps the full revocation list, and otherwise by hand (docs/auth.md, Issuing and
+  revoking credentials).
+- **Readers check it.** Every reader of signed claims (grants, orders, device keys) checks the revocations itself
+  (docs/auth.md, Roles).
+- **Consequences follow.** A revoked human loses its assistant and pre-allow rules, and its threads fall to the
+  default human (docs/auth.md, Issuing and revoking credentials).
+- **Account keys are backed up** off the machine, and `ants doctor` warns of what is not (docs/auth.md, Backing up the
+  account keys).
+
+## Services that share the colony's identity
+
+anthub, the colony's small git forge, and later services use the colony's identity rather than accounts of their own.
+
+- **ants keeps the accounts.** There is no separate account service: ants issues credentials, and services check them
+  offline against the bus's account key (quang, 2026-12-05, ants-ay3y0, D1).
+- **One way only.** ants never depends on anthub and works fully without it; anthub depends on ants one way, through a
+  released ants-proto and the bus, for identity, revocation and events pushed instantly. Neither side keeps backward
+  compatibility with the other (quang, 2026-12-10, ants-lxj).
+- **A role of its own.** anthub joins the bus with credentials of a `forge` role that may only publish its events, read
+  revocations, and read the boards' tasks and the colony's identities; it refuses a revoked key at once and keeps the
+  last list it read while the bus is away (planned; quang, 2026-12-09, hub-p95.3). The rest of how ants and anthub
+  meet is in [ants and anthub](README.md#ants-and-anthub).
+
+## Out of scope, and why
+
+- **A role field on an ant.** Assignments are scoped (a channel's messenger, an ant's sage) and instructions come per
+  turn, so one ant does different jobs without carrying special instructions into ordinary work (quang, 2026-11-19,
+  ants-7570g).
+- **A separate account service, OpenID Connect, or identity providers other than GitHub.** The bus accepts only
+  credentials signed by the account key, so another service would have to hold it or ask ants; OpenID Connect returns
+  only when an app that cannot use ants' code needs colony sign-in (quang, 2026-12-05, ants-ay3y0, D1, D2).
+- **Team memory.** None in the first version of teams (quang, 2026-11-24, ants-zfpeu, C6).
+- **Moving work with an ant, or moving a busy ant.** Only idle ants move, and worktrees stay behind (quang,
+  2026-12-03, ants-axnl0, C4, C7).
+- **Moves by non-admins**, the ant's own lead or owner included (quang, 2026-12-03, ants-axnl0, C5).
+- **Sealed group conversations.** Sealing is one-to-one between humans; groups use channels, which ants must read
+  (quang, 2026-11-15, ants-wk3mo), for now, to revisit with per-device key rotation (quang, 2026-12-10,
+  ants-lxj).
+- **Keeping an ant's key from its own harness.** A harness can read its ant's credentials, so the colony's safeguards
+  hold against mistakes and injected instructions, not against code that hunts for the key; separating them by OS
+  user or container is deferred (quang, 2026-12-05, ants-ay3y0, C6).
