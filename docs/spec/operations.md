@@ -129,8 +129,9 @@ are [tasks.md](tasks.md).
 - **Where releases come from.** ants lives on anthub; GitHub quanghle/ants is a mirror pushed from anthub that builds
   releases from tags (quang, 2026-12-10, ants-lxj); installs come from the GitHub mirror (quang, 2026-12-10,
   ants-lxj). Each release publishes archives for every supported platform with
-  digests and build provenance, the NATS server inside, and release notes listing the work closed and requirements
-  added since the previous release (README.md, Install a release). Release binaries leave out the web client's page
+  digests and build provenance, the NATS server inside, and release notes listing the commits landed since the
+  previous release, those that changed this spec under a heading of their own, as requirements live only in
+  `docs/spec` (quang, 2026-12-10, ants-lxj; ants-cfn). Release binaries leave out the web client's page
   until the web client publishes releases and release builds take it from there (quang, 2026-12-10, ants-lxj; planned,
   ants-vxe).
 
