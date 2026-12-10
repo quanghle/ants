@@ -347,29 +347,36 @@ async fn host_calls_answered_at_once_do_not_restart_the_compute_limit() {
     }
 }
 
+/// Answers of one request in the test below.
+const ANSWERS: u32 = 16;
+
 #[tokio::test]
 async fn each_answer_of_one_request_computes_within_the_limit_on_its_own() {
     let worker = worker();
     let compute = std::time::Duration::from_millis(2000);
-    let limits = Limits { compute_ms: 2000, ..Limits::default() };
+    let limits = Limits { compute_ms: 2000, concurrency: ANSWERS, ..Limits::default() };
     warm(&worker).await;
 
-    // How long a stretch takes here, the worker's start left out, to give each answer three tenths of the limit.
-    let mut took = Vec::new();
-    for count in [100, 500] {
-        let mut run = run(&stretches(BETWEEN[2], Some(count), false), json!(null), Limits::default());
-        let started = std::time::Instant::now();
-        run.start(&worker).await.unwrap();
-        took.push(started.elapsed());
-        assert_eq!(done(&run), &json!("done"));
+    // How long a stretch takes here, the worker's start left out: the fastest of a few runs of each size, as load
+    // only slows a run down.
+    let mut fastest = [std::time::Duration::MAX; 2];
+    for _ in 0..3 {
+        for (fastest, count) in fastest.iter_mut().zip([50, 250]) {
+            let mut run = run(&stretches(BETWEEN[2], Some(count), false), json!(null), Limits::default());
+            let started = std::time::Instant::now();
+            run.start(&worker).await.unwrap();
+            *fastest = (*fastest).min(started.elapsed());
+            assert_eq!(done(&run), &json!("done"));
+        }
     }
-    let stretch = took[1].saturating_sub(took[0]) / 400;
-    let count = u32::try_from((compute * 3 / 10).as_micros() / stretch.as_micros().max(1)).unwrap().max(1);
+    let stretch = fastest[1].saturating_sub(fastest[0]) / 200;
+    // A twelfth of the limit for each answer: sixteen of them take more than the limit in all, while a slowdown of the
+    // machine by up to twelve times, from the load of the rest of the suite, still leaves each within it.
+    let count = u32::try_from((compute / 12).as_micros() / stretch.as_micros().max(1)).unwrap().max(1);
 
-    // Four answers each computing three tenths of the limit: more than the limit in all.
     let item = |count: Option<u32>| {
         let body = stretches(BETWEEN[2], count, true).replace('\n', "\n    ").replace("'done'", "return n");
-        format!("async def item(n):\n    {body}\nawait parallel(*[item(n) for n in range(4)])\n")
+        format!("async def item(n):\n    {body}\nawait parallel(*[item(n) for n in range({ANSWERS})])\n")
     };
     for (count, ends) in [(Some(count), true), (None, false)] {
         let mut run = run(&item(count), json!(null), limits);
@@ -381,9 +388,9 @@ async fn each_answer_of_one_request_computes_within_the_limit_on_its_own() {
         run.resume(&worker).await.unwrap();
         let took = started.elapsed();
         if ends {
-            assert_eq!(done(&run), &json!([0, 1, 2, 3]), "each answer has the limit to itself");
+            assert_eq!(done(&run), &json!((0..ANSWERS).collect::<Vec<_>>()), "each answer has the limit to itself");
         } else {
-            // The first answer computing forever fails the request on the limit, not on four of them.
+            // The first answer computing forever fails the request on the limit, not on all of them.
             assert_eq!(failed_on(&run).1, Some(RunLimit::Compute));
             assert!(took < compute + std::time::Duration::from_secs(3), "{took:?}");
         }
