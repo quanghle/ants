@@ -480,28 +480,25 @@ async fn within<T>(what: &str, waited: impl Future<Output = T>) -> T {
 #[cfg(unix)]
 struct FreeingFifos {
     fifos: Vec<std::path::PathBuf>,
-    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    done: Option<std::sync::mpsc::Sender<()>>,
     timer: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(unix)]
 impl FreeingFifos {
     fn new(fifos: Vec<std::path::PathBuf>) -> Self {
-        use std::sync::atomic::Ordering;
-        let done = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let (done, dropped) = std::sync::mpsc::channel::<()>();
         let timer = {
-            let (fifos, done) = (fifos.clone(), done.clone());
+            let fifos = fifos.clone();
             std::thread::spawn(move || {
-                let started = std::time::Instant::now();
-                while !done.load(Ordering::Relaxed) {
-                    if started.elapsed() > 2 * FIFO_BOUND {
-                        Self::free(&fifos);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                // Ends as the sender drops; past the bound it frees them once, then waits for the end.
+                if dropped.recv_timeout(2 * FIFO_BOUND) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    Self::free(&fifos);
+                    let _ = dropped.recv();
                 }
             })
         };
-        Self { fifos, done, timer: Some(timer) }
+        Self { fifos, done: Some(done), timer: Some(timer) }
     }
 
     fn free(fifos: &[std::path::PathBuf]) {
@@ -518,7 +515,7 @@ impl FreeingFifos {
 #[cfg(unix)]
 impl Drop for FreeingFifos {
     fn drop(&mut self) {
-        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.done.take();
         Self::free(&self.fifos);
         if let Some(timer) = self.timer.take() {
             let _ = timer.join();
@@ -548,9 +545,7 @@ async fn the_status_is_written_off_the_caller_s_thread_the_latest_only() {
     assert!(appending.elapsed() < FIFO_BOUND, "appended without waiting for the status to be written");
     // Taken, the first status is the one the writer blocks on: the next two are kept while it waits.
     within("the writer to take the first status", async {
-        while !super::status::taken(&home) {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        super::status::status_taken(&home).await;
     })
     .await;
     let appending = std::time::Instant::now();

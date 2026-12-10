@@ -2,7 +2,6 @@
 //! since, active-day windows, and shrinking over the budget.
 
 use std::collections::BTreeMap;
-use std::time::Duration as Pause;
 
 use ants_proto::{FindingOutcome, FindingVerdict};
 
@@ -78,9 +77,9 @@ async fn a_sage_reads_its_earlier_findings_with_their_verdicts_and_what_became_o
     let doubted = store(&kept, &lesson("Retry the flaky job")).await;
     let used = store(&kept, &lesson("Run the linter first")).await;
     let persona = proposed(&*items, proposal::Status::Confirmed).await;
-    std::thread::sleep(Pause::from_millis(5));
+    crate::testing::later();
     let judged = Utc::now();
-    std::thread::sleep(Pause::from_millis(5));
+    crate::testing::later();
     let voted = tool(&sense, memory::vote, json!({"id": doubted, "vote": "wrong"}), on(2)).await;
     assert!(!voted.is_error, "{voted:?}");
     let read = tool(&sense, memory::recall, json!({"id": used}), on(1)).await;
@@ -275,7 +274,7 @@ async fn the_outcomes_told_the_sage_reach_back_ninety_active_days_the_track_reco
     let followed = applied("2.1", &[&written], far);
     keep(&*items, &gone).await;
     keep(&*items, &reviewed(2, far, "sage", vec![advised("2.1", "lesson", "Sixty active days ago.")], followed)).await;
-    std::thread::sleep(Pause::from_millis(5));
+    crate::testing::later();
     let voted = tool(&sense, memory::vote, json!({"id": written, "vote": "wrong"}), on(2)).await;
     assert!(!voted.is_error, "{voted:?}");
 

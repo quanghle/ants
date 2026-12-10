@@ -124,14 +124,10 @@ impl Host for Wakes {
     }
 }
 
-/// Let the scheduler run until it waits again, the cache writes it awaits in the blocking pool included.
+/// Let the scheduler run until it waits again, the cache writes it awaits in the blocking pool included: on paused
+/// time the clock stands still while the blocking pool works, then moves on to this sleep once every task waits.
 async fn settle() {
-    for _ in 0..10 {
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    tokio::time::sleep(Duration::from_millis(1)).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -337,12 +333,7 @@ async fn maintenance_rechecks_citations_on_start_then_daily_without_trigger_poll
     stores.items.write(&[memory.create(first.clone())], "test").await.unwrap();
     let settings = || Settings { workdir: root.clone(), ..settings() };
     let scheduler = start(sense.clone(), Arc::new(Wakes::default()), settings());
-    for _ in 0..100 {
-        if status(&first).await == Status::NeedsReview {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    settle().await;
     assert_eq!(status(&first).await, Status::NeedsReview);
     let run = memory::last_maintenance(&*stores.items).await.unwrap().unwrap();
     assert_eq!((run.citations_checked, run.citations_marked), (1, 1));

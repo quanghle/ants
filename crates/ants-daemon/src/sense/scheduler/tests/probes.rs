@@ -102,15 +102,37 @@ fn script(root: &std::path::Path, name: &str, body: &str) {
     ants_test_support::executable(&path, &format!("#!/bin/sh\n{body}\n"));
 }
 
+/// How long a test waits on a probe before it fails, never for a probe that works.
 #[cfg(unix)]
-async fn wait_file(root: &std::path::Path, name: &str) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !root.join(name).exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+const PROBE_BOUND: Duration = Duration::from_secs(5);
+
+/// A FIFO named `name` in `root`, open for a probe script to signal through, whose writes never block and which never
+/// reads end: a probe opens it to write, `exec 3>name`, or writes to it, `echo > name`.
+#[cfg(unix)]
+fn fifo(root: &std::path::Path, name: &str) -> tokio::net::unix::pipe::Receiver {
+    let path = root.join(name);
+    assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+    // Opened to read and write, as the open of a FIFO to read waits for a writer.
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    tokio::net::unix::pipe::Receiver::from_file(file).unwrap()
+}
+
+/// Wait for a probe to write to `signals`.
+#[cfg(unix)]
+async fn heard(signals: &tokio::net::unix::pipe::Receiver, what: &str) {
+    tokio::time::timeout(PROBE_BOUND, async {
+        loop {
+            signals.readable().await.unwrap();
+            match signals.try_read(&mut [0; 16]) {
+                Ok(read) if read > 0 => return,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("{error}"),
+            }
         }
     })
     .await
-    .expect("probe started");
+    .unwrap_or_else(|_| panic!("waited for {what}"));
 }
 
 /// Probes of the same revision of a condition overlapping on a takeover fire it once: the first result applied wins,
@@ -119,7 +141,14 @@ async fn wait_file(root: &std::path::Path, name: &str) {
 #[tokio::test]
 async fn probes_overlapping_on_a_takeover_fire_the_condition_once() {
     let root = ants_test_support::scratch_dir("scheduler-probe-takeover");
-    script(&root, "probe", "printf x >> runs\nsleep 1\nexit 0");
+    // The first probe stays until released, the one of the takeover ends at once.
+    script(
+        &root,
+        "probe",
+        "if test -s runs; then printf x >> runs; exit 0; fi\nprintf x >> runs\necho > started\nread _ < release",
+    );
+    let started = fifo(&root, "started");
+    let _release = fifo(&root, "release");
     let log = SharedLog::default();
     let identity = SenseId::new();
     let items = open(log.clone(), identity.clone()).await;
@@ -131,11 +160,13 @@ async fn probes_overlapping_on_a_takeover_fire_the_condition_once() {
         let (sense, items, host, config) = (sense.clone(), items.clone(), host.clone(), config.clone());
         async move { cycle(&sense, &*items, &*host, &config, Utc::now()).await }
     });
-    wait_file(&root, "runs").await;
+    heard(&started, "the first probe to start").await;
     let takeover = open(log, identity).await;
     let standby = Sense::with_stores(Arc::new(One::new(takeover.clone())));
     cycle(&standby, &*takeover, &*host, &config, Utc::now()).await.unwrap();
     assert_eq!(std::fs::read_to_string(root.join("runs")).unwrap(), "xx", "checked at once on the takeover");
+    // Held open here, the FIFO keeps the line for the probe to read, and a write to it does not wait for a reader.
+    std::fs::write(root.join("release"), "\n").unwrap();
     first.await.unwrap().unwrap();
     assert_eq!(host.requests.locked().iter().map(|r| r.id.clone()).collect::<Vec<_>>(), [format!("{id}:1")]);
     std::fs::remove_dir_all(root).unwrap();
@@ -273,33 +304,32 @@ async fn stopping_or_dropping_the_scheduler_cancels_the_probe_and_its_child_proc
 #[cfg(unix)]
 async fn cancels_probe(explicit_stop: bool) {
     let root = ants_test_support::scratch_dir("scheduler-probe-stop");
-    script(&root, "probe", "printf '%s' \"$$\" > probe.pid\nsleep 300 &\nprintf '%s' \"$!\" > child.pid\nwait");
+    // The probe and its child hold the FIFO open to write: it ends once both are gone.
+    script(&root, "probe", "exec 3> alive\nsleep 300 &\necho started >&3\nwait");
+    let alive = fifo(&root, "alive");
     let (sense, stores) = setup().await;
     let id = create(&sense, json!({"kind":"condition","condition":{"kind":"command","command":"exec ./probe"}})).await;
     let host = Arc::new(Wakes::default());
     let scheduler =
         start(sense, host.clone(), Settings { workdir: root.clone(), allow: vec!["execute:*".into()], ..settings() });
-    wait_file(&root, "child.pid").await;
+    heard(&alive, "the probe to start").await;
+    // Read to its end by a thread of its own, as readiness does not tell a FIFO's end on every platform and a read
+    // blocking the runtime's pool would hold it up past a failure: it ends as the probe and its child are gone. Opened
+    // while the probe holds it to write, so that the open does not wait for a writer.
+    let mut ended = std::fs::File::open(root.join("alive")).unwrap();
+    let (gone, stopped) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        while ended.read(&mut [0; 16]).is_ok_and(|read| read > 0) {}
+        let _ = gone.send(());
+    });
+    drop(alive);
     if explicit_stop {
         scheduler.stop().await;
     } else {
         drop(scheduler);
     }
-    for name in ["probe.pid", "child.pid"] {
-        let pid = std::fs::read_to_string(root.join(name)).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let output = std::process::Command::new("ps").args(["-p", pid.trim(), "-o", "stat="]).output().unwrap();
-                let state = String::from_utf8_lossy(&output.stdout);
-                if !output.status.success() || state.trim().starts_with('Z') {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("probe process stopped");
-    }
+    tokio::time::timeout(PROBE_BOUND, stopped).await.expect("probe process stopped").unwrap();
     assert!(host.requests.locked().is_empty());
     assert!(remind::pending_work(&*stores.items).await.unwrap().is_empty());
     let reserved = checks(&*stores.items, &id).await;

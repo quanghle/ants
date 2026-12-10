@@ -1,8 +1,6 @@
 //! Tests of the sage's record of its reviews: tallies of what came of its findings, review batches and their overflow,
 //! eligible targets, and verdict reasons bounded and redacted.
 
-use std::time::Duration as Pause;
-
 use ants_proto::FindingVerdict::{Applied, Rejected};
 use ants_proto::provider::AntRef;
 use ants_proto::{FindingOutcome, FindingVerdict, MAX_OUTCOME_REASON, MAX_REVIEW_FINDINGS_BYTES};
@@ -145,7 +143,7 @@ async fn the_sage_keeps_a_record_of_each_review_and_tallies_what_came_of_its_fin
     assert_eq!(identity.json["reviews"]["findings"]["made"], 3);
     assert_eq!(identity.json["reviews"]["cost"]["spent"]["tokens"], 200_000);
 
-    std::thread::sleep(Pause::from_millis(5));
+    crate::testing::later();
     let voted = tool(&sense, memory::vote, json!({"id": linted, "vote": "wrong"}), on(2)).await;
     assert!(!voted.is_error, "{voted:?}");
     let third = begin(&*items, to_sage(now, &writer)).await.unwrap().unwrap();

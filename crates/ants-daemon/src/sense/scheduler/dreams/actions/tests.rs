@@ -174,7 +174,7 @@ async fn an_unreadable_entry_reopens_a_thread_only_with_matching_metadata() {
     let origins = OriginStore::kv(DirectKv::new(&js, None, SESSIONS_BUCKET).await.unwrap(), ant.clone());
     origins.put(&inbox.thread_id, &origin.into()).await.unwrap();
     let prior = put(inbox.subject(), serde_json::to_vec(&inbox).unwrap()).await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    ants_sense::testing::later();
     let since = Utc::now();
     for (thread, seq) in [
         (&note_thread.thread_id, put(note_thread.subject(), serde_json::to_vec(&note_thread).unwrap()).await),

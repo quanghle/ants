@@ -58,9 +58,6 @@ impl EventLog for Gated {
     }
 }
 
-/// Longer than a clock's step, so that what comes after it comes later.
-const TICK: std::time::Duration = std::time::Duration::from_millis(2);
-
 /// Ends after more turns of the runtime than a call served from the cache takes.
 async fn many_turns() {
     for _ in 0..1_000 {
@@ -74,7 +71,7 @@ async fn a_catch_up_is_shared_by_the_calls_that_came_before_it_started() {
     let mut store = open(&log, &sense, None).await;
     log.reads();
     let asked = Instant::now();
-    std::thread::sleep(TICK);
+    crate::testing::later_instant();
     store.sync().await.unwrap();
     let once = log.reads();
     assert!(once > 0);
@@ -100,7 +97,7 @@ async fn calls_waiting_for_a_catch_up_share_the_next_one() {
     let first = shared.sync_since(Instant::now());
     let mut first = std::pin::pin!(first);
     assert!(poll_once(&mut first).await.is_none(), "the first waits for the log");
-    std::thread::sleep(TICK);
+    crate::testing::later_instant();
     // These come while the first reads the log: one of them reads it again, for all of them.
     let rest = async {
         let asked = Instant::now();
@@ -113,7 +110,7 @@ async fn calls_waiting_for_a_catch_up_share_the_next_one() {
     };
     let mut rest = std::pin::pin!(rest);
     assert!(poll_once(&mut rest).await.is_none());
-    std::thread::sleep(TICK);
+    crate::testing::later_instant();
     log.reading.add_permits(Semaphore::MAX_PERMITS);
     first.await.unwrap();
     let (a, b, c, d) = rest.await;

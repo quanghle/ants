@@ -113,13 +113,12 @@ async fn each_change_takes_the_next_revision_and_an_expected_one_must_be_current
 async fn changes_keep_values_before_and_after_so_past_states_can_be_told() {
     let (log, sense) = (MemoryLog::default(), SenseId::new());
     let mut store = open(&log, &sense, None).await;
-    let pause = || std::thread::sleep(std::time::Duration::from_millis(2));
     let before = Utc::now();
-    pause();
+    crate::testing::later();
     let first = store.create("note", note("one"), "t").await.unwrap();
-    pause();
+    crate::testing::later();
     let between = Utc::now();
-    pause();
+    crate::testing::later();
     let second = store.change(&first.id, values(json!({ "body": "changed" })), Some(1), "u").await.unwrap();
 
     let history = store.history(&first.id).unwrap();

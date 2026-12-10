@@ -214,6 +214,8 @@ pub(super) fn keep_status(home: &Path, status: ChainStatus) {
                     return;
                 };
                 keeping.unwritten = false;
+                #[cfg(all(test, unix))]
+                WRITTEN.notify_waiters();
                 keeping.latest.clone()
             };
             // A home removed meanwhile, as with its ant, is not made again.
@@ -239,10 +241,18 @@ pub async fn status_written(home: &Path) {
     }
 }
 
-/// Whether the writer of the status in `home` has taken the latest kept there to write, none newer waiting.
+/// Wait for the writer of the status in `home` to take the latest kept there to write, none newer waiting.
 #[cfg(all(test, unix))]
-pub(super) fn taken(home: &Path) -> bool {
-    writes().get(&Home::new(home).status()).is_some_and(|keeping| !keeping.unwritten)
+pub(super) async fn status_taken(home: &Path) {
+    let file = Home::new(home).status();
+    loop {
+        let mut taken = std::pin::pin!(WRITTEN.notified());
+        taken.as_mut().enable();
+        if writes().get(&file).is_some_and(|keeping| !keeping.unwritten) {
+            return;
+        }
+        taken.await;
+    }
 }
 
 fn write(file: &Path, status: &ChainStatus) -> io::Result<()> {

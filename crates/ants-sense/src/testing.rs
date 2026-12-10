@@ -99,6 +99,31 @@ pub async fn sense() -> (Sense, Arc<Kept>) {
     fixture(MemoryLog::default()).await
 }
 
+/// The wall clock once it reads later than it did at the call: what a test marks a moment with, so that what happened
+/// before it is stamped earlier and what happens after it later, the clock's resolution being all it waits for.
+pub fn later() -> chrono::DateTime<chrono::Utc> {
+    let before = chrono::Utc::now();
+    loop {
+        let now = chrono::Utc::now();
+        if now > before {
+            return now;
+        }
+        std::hint::spin_loop();
+    }
+}
+
+/// The monotonic clock once it reads later than it did at the call, as [`later`] is for the wall clock.
+pub fn later_instant() -> std::time::Instant {
+    let before = std::time::Instant::now();
+    loop {
+        let now = std::time::Instant::now();
+        if now > before {
+            return now;
+        }
+        std::hint::spin_loop();
+    }
+}
+
 /// The events of the log of `store`.
 pub async fn events<L: EventLog>(store: &Kept<L>) -> Vec<Event> {
     let store = store.lock().await;

@@ -195,9 +195,9 @@ async fn a_verdict_naming_items_and_trails_holds_while_both_hold() {
     let items: Arc<dyn Items> = kept.clone();
     let doubted = store(&kept, &lesson("Retry the flaky job")).await;
     let used = store(&kept, &lesson("Run the linter first")).await;
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    crate::testing::later();
     let judged = Utc::now();
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    crate::testing::later();
     let voted = tool(&sense, memory::vote, json!({"id": doubted, "vote": "wrong"}), on(2)).await;
     assert!(!voted.is_error, "{voted:?}");
     let now = Utc::now();

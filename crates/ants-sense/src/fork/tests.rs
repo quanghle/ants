@@ -121,7 +121,7 @@ async fn the_clone_takes_the_source_as_it_was_when_cloned() {
     let before = id(&call(&sense, "remember", json!({"kind": "fact", "title": "Before", "body": "Kept."})).await);
     call(&sense, "identity", json!({"self_model": "Then.", "title": "Me"})).await;
     let at = Utc::now();
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    crate::testing::later();
     call(&sense, "remember", json!({"kind": "fact", "title": "After", "body": "Not kept."})).await;
     call(&sense, "identity", json!({"self_model": "Now.", "title": "Me", "revision": 1})).await;
 

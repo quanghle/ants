@@ -81,11 +81,11 @@ mod tests {
 
     #[test]
     fn a_new_id_is_a_ulid_that_parses_back_and_sorts_by_time() {
-        let first = SenseId::new();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        let second = SenseId::new();
+        // Ids of one process sort in the order they were made, even within a millisecond.
+        let ids: Vec<_> = (0..1_000).map(|_| SenseId::new()).collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "ids made in turn sort in turn");
+        let first = ids[0].clone();
         assert_eq!(first.as_str().parse::<SenseId>().unwrap(), first);
-        assert!(first < second, "{first} {second}");
         assert_eq!(subject::parse_sense(&subject::sense(&first)), Some(first));
     }
 

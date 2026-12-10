@@ -85,12 +85,15 @@ async fn messages_a_stream_relayed_onto_an_identity_are_skipped() {
     }
     client.publish_with_reply("relay.y", onto.clone(), "{}".into()).await.unwrap();
     client.flush().await.unwrap();
-    for _ in 0..100 {
-        if log.last_sequence(&a).await.unwrap() == 5 {
-            break;
+    // The server stores the relays on its own time and only a read tells so: each read is a round trip, the bound
+    // is for a failure.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while log.last_sequence(&a).await.unwrap() < 5 {
+            tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await
+    .ok();
     assert_eq!(log.last_sequence(&a).await.unwrap(), 5, "three relays and an ack stored after a1");
 
     let sequences = async |after, limit| -> Vec<u64> {
