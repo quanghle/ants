@@ -88,6 +88,7 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
     };
     match command {
         Command::Ask(args) => Box::pin(send::ask(&nats()?, args)).await,
+        Command::Reply(args) => Box::pin(send::reply(&nats()?, args)).await,
         Command::Inbox(args) => Box::pin(inbox::run(&nats()?, args)).await,
         Command::Colony { command, json, team } => colony::run(&nats()?, command, json, team).await,
         Command::Ant(command) => ant::run(&nats()?, command).await,

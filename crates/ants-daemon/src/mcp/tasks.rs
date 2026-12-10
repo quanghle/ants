@@ -203,10 +203,10 @@ struct TaskArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct TaskWait {
     /// What the task waits on: `task` (another task closing), `pull_request`, `ci_run`, `command` (a background
-    /// command of this session exiting), `person` (only the named person replying on the task thread), `input`
+    /// command of this session exiting), `person` (only the named person replying on the task thread, or answering its question there), `input`
     /// (missing input the named person or a board lead can explicitly supply), `time`, or `review` (the reviews the
     /// board's review policy names, which the keeper creates as children of the task and assigns). Use `person`
-    /// for personal decisions or approvals, not `input`.
+    /// for personal decisions, not `input`; an approval of a pull request is a `review` wait, never a `person` one.
     kind: String,
     /// What it waits on: a task's id, a pull request's URL (GitHub, Forgejo or the colony's forge, `https://HOST/ACCOUNT/REPO#N`), a CI run's
     /// URL (GitHub or Forgejo Actions, the colony's forge `https://HOST/ACCOUNT/REPO/runs/ID`, or what the colony's trail ci-run
@@ -805,7 +805,12 @@ impl Hub {
         let who = wait.on.as_deref().and_then(|on| on.parse::<UserId>().ok());
         let route = match (&wait.kind, who.as_ref()) {
             (WaitKind::Person, Some(who)) => {
-                format!("Reply on task: {who} must reply to {} on thread {thread}.", self.ant)
+                let reply = if self.humans.is_human(who) {
+                    format!(", or run `ants reply {} TEXT`", held.task)
+                } else {
+                    String::new()
+                };
+                format!("Reply on task: {who} must reply to {} on thread {thread}{reply}.", self.ant)
             }
             (WaitKind::Input, Some(who)) => format!(
                 "Reply on task: open thread {thread} for context. Supply input: {who} or a board lead can run \

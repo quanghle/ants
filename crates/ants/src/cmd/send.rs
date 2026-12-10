@@ -1,4 +1,4 @@
-//! `ants ask`, `ants post`, `ants notes`, `ants react` and `ants answer`: what the CLI's human sends.
+//! `ants ask`, `ants post`, `ants notes`, `ants react`, `ants answer` and `ants reply`: what the CLI's human sends.
 
 use ants_client::attachments::listed_on;
 use ants_client::inbox::ParseError;
@@ -70,6 +70,24 @@ pub(crate) struct AskArgs {
     pub(crate) attach: attachments::Attach,
     /// `@ant` (optional), then the message, unless --file or --edit gives it.
     #[arg(num_args = 1.., add = ArgValueCandidates::new(completions::mentions))]
+    pub(crate) words: Vec<String>,
+}
+
+/// `ants reply`.
+#[derive(clap::Args, Debug)]
+pub(crate) struct ReplyArgs {
+    /// The task whose attempt waits on the CLI's human.
+    pub(crate) task: ants_proto::TaskId,
+    #[command(flatten)]
+    pub(crate) sending: Sending,
+    #[command(flatten)]
+    pub(crate) replies: Replies,
+    #[command(flatten)]
+    pub(crate) input: compose::Input,
+    #[command(flatten)]
+    pub(crate) attach: attachments::Attach,
+    /// The reply, unless --file or --edit gives it.
+    #[arg(num_args = 1..)]
     pub(crate) words: Vec<String>,
 }
 
@@ -255,6 +273,48 @@ async fn message(
 struct Replied {
     quoted: Quoted,
     channel: Option<ChannelId>,
+}
+
+/// The ant and thread of the live attempt at `task`, if it waits on `human` as a person: where a reply to it goes.
+fn awaited_by(task: &ants_proto::Task, human: &UserId) -> Result<(UserId, ThreadId)> {
+    let id = &task.id;
+    let Some(attempt) = task.live_attempt() else { bail!("task {id} has no live attempt to reply to") };
+    let wait = task.wait.as_ref().filter(|w| w.is_armed() && w.fence == attempt.fence);
+    match wait {
+        Some(w) if w.kind == ants_proto::WaitKind::Person && w.on.as_deref() == Some(human.as_str()) => {
+            Ok((attempt.ant.clone(), attempt.thread.clone()))
+        }
+        Some(w) if w.kind == ants_proto::WaitKind::Person => {
+            let on = w.on.as_deref().unwrap_or("nobody");
+            bail!("task {id} waits on {on}, not on {human}")
+        }
+        Some(w) => bail!("task {id} waits on {:?}, not on a person: nothing to reply to", w.kind),
+        None => bail!("task {id} has no armed wait on {human}: nothing to reply to"),
+    }
+}
+
+/// `ants reply`: send the reply to the ant of the live attempt at the task, on the attempt's thread, as `ants ask
+/// --thread` does, once the attempt's wait is on the CLI's human; the message ends that wait as answered.
+pub(crate) async fn reply(nats: &Nats<'_>, args: ReplyArgs) -> Result<()> {
+    let ReplyArgs { task, sending, replies, input, attach, mut words } = args;
+    if !nats.me.role.is_human() {
+        bail!("the credentials of {} are an ant's: only a human's reply ends a wait on a person", nats.me.id);
+    }
+    let (_, js) = nats.connect("ants-cli").await?;
+    let stores = ants_daemon::tasks::Stores::open(&js, nats.domain).await?;
+    let history = stores.task(&task).await?.ok_or_else(|| anyhow!("no task {task}"))?;
+    let (ant, thread) = awaited_by(&history.task, &nats.me.id)?;
+    words.insert(0, format!("@{ant}"));
+    let ask_args = AskArgs {
+        thread: Some(thread::Pick::Id(thread)),
+        sending,
+        replies,
+        input,
+        attach,
+        words,
+        ..AskArgs::default()
+    };
+    Box::pin(ask(nats, ask_args)).await
 }
 
 pub(crate) async fn ask(nats: &Nats<'_>, args: AskArgs) -> Result<()> {
@@ -705,5 +765,55 @@ mod tests {
         assert!(recipient(words("@Bad.Name hi"), &input).is_err());
         let file = compose::Input { file: Some("-".into()), edit: false };
         assert!(recipient(words("@dev-b more"), &file).unwrap_err().to_string().contains("not both"));
+    }
+    fn waiting(kind: ants_proto::WaitKind, on: &str, fired: bool) -> ants_proto::Task {
+        use ants_proto::{Attempt, TaskDraft, TaskState, Wait, WaitFiring, WaitOutcome};
+        let now = chrono::Utc::now();
+        let mut task = TaskDraft::new("Ask", 2).task("sq-1".parse().unwrap(), &"alice".parse().unwrap(), now).unwrap();
+        task.state = TaskState::Waiting;
+        task.attempt = Some(Attempt {
+            fence: 7,
+            ant: "dev-a".parse().unwrap(),
+            thread: "t-1".parse().unwrap(),
+            machine: "mac".parse().unwrap(),
+            started_at: now,
+            branch: None,
+            ended: None,
+            trails: Default::default(),
+            trail_runs: Vec::new(),
+            no_trail: None,
+        });
+        task.wait = Some(Wait {
+            kind,
+            on: Some(on.to_owned()),
+            deadline: now + chrono::TimeDelta::hours(1),
+            fence: 7,
+            set_at: now,
+            revision: None,
+            fired: fired.then_some(WaitFiring {
+                outcome: WaitOutcome::Answered,
+                at: now,
+                supplier: None,
+                output: None,
+            }),
+        });
+        task
+    }
+
+    #[test]
+    fn a_reply_goes_to_the_ant_and_thread_of_the_attempt_waiting_on_the_human() {
+        use ants_proto::WaitKind::{Person, Time};
+        let alice: UserId = "alice".parse().unwrap();
+        let (ant, thread) = awaited_by(&waiting(Person, "alice", false), &alice).unwrap();
+        assert_eq!((ant.as_str(), thread.to_string()), ("dev-a", "t-1".to_owned()));
+        let other = awaited_by(&waiting(Person, "bob", false), &alice).unwrap_err().to_string();
+        assert_eq!(other, "task sq-1 waits on bob, not on alice");
+        let answered = awaited_by(&waiting(Person, "alice", true), &alice).unwrap_err().to_string();
+        assert!(answered.contains("no armed wait"), "{answered}");
+        let time = awaited_by(&waiting(Time, "alice", false), &alice).unwrap_err().to_string();
+        assert!(time.contains("not on a person"), "{time}");
+        let mut idle = waiting(Person, "alice", false);
+        idle.attempt = None;
+        assert!(awaited_by(&idle, &alice).unwrap_err().to_string().contains("no live attempt"));
     }
 }

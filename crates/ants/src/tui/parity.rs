@@ -44,6 +44,10 @@ const POST: &str = "the command bar: `#channel TEXT` posts to a channel";
 /// ants chat has it: a command takes the row of the most words it starts with.
 const CLI: &[(&str, Chat)] = &[
     ("ask", Shown("the command bar: `@user TEXT`, a text alone going to the assistant or the messenger; /forward")),
+    (
+        "reply",
+        Shown("Work: `r` on a task waiting on this human opens its attempt's thread, where a text alone replies"),
+    ),
     ("inbox", Shown("home: the replies not read yet, read once their thread shows; `u` marks them unread")),
     ("colony", Shown("the nav's ants with their states, and the ant view of each")),
     ("colony set", Slash("colony")),

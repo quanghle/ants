@@ -251,7 +251,9 @@ impl Inbox<'_> {
         }
 
         tracing::info!(%thread, from = %envelope.from, cut_off, own, "prompting");
-        self.attempts.send(Event::prompted(thread, &envelope.from));
+        // The person who wrote it: the human an honoured assistant sent it for (admission cleared a forged claim), else
+        // its sender.
+        self.attempts.send(Event::prompted(thread, envelope.on_behalf_of.as_ref().unwrap_or(&envelope.from)));
         status::state(self.client, self.ant, thread, State::Working);
 
         // A message joining a running prompt takes over the turn of the message it started with.

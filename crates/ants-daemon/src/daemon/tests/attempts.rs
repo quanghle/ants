@@ -98,9 +98,14 @@ impl Attempted {
 
     /// Declare, as the ant under the attempt's fence, a wait on the background command `on`, as `task_wait` does.
     async fn declare_command_wait(&self, ant: &UserId, on: &str) {
+        self.declare_wait(ant, WaitKind::Command, on).await;
+    }
+
+    /// Declare, as the ant under the attempt's fence, a wait of `kind` on `on`, as `task_wait` does.
+    async fn declare_wait(&self, ant: &UserId, kind: WaitKind, on: &str) {
         let fence = self.task().await.live_attempt().unwrap().fence;
         let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
-        let wait = WaitSpec { kind: WaitKind::Command, on: Some(on.to_owned()), deadline };
+        let wait = WaitSpec { kind, on: Some(on.to_owned()), deadline };
         let change = TaskOp::Change { task: self.task.clone(), change: TaskChange::WaitSet { wait } };
         let mut request = TaskRequest::new(&Requester::Ant(ant.clone()), change);
         request.fence = Some(fence);
@@ -607,4 +612,185 @@ async fn a_harness_stopped_and_another_started_on_the_thread_before_the_turn_s_e
         () = relaying => unreachable!("the relay runs until dropped"),
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// alice, a human `bus` knows, whose assistant `pa` her grant names, and `pb`, an ant it does not: both ants carry
+/// records of their assistant tokens for alice.
+async fn assisted(bus: &mut Bus) -> [UserId; 3] {
+    use ants_proto::AssistantRecord;
+    let [alice, pa, pb] = ants(["alice", "pa", "pb"]);
+    let device = crate::people::humans::TestDevice::default();
+    bus.humans = Registry::with(ants_test_support::human(), &["alice"]).verifying_grants(Some(device.account()));
+    bus.account = Some(device.account());
+    let mut grant =
+        ants_proto::AssistantGrant::new(alice.clone(), Some(pa.clone()), chrono::Utc::now(), device.jwt(&alice));
+    grant.signature = device.sign(&grant.signed());
+    bus.humans.put_record(&grant.key(), Some(&serde_json::to_vec(&grant).unwrap()));
+    let devices = jetstream::kv::Config { bucket: ants_proto::DEVICES_BUCKET.to_owned(), ..Default::default() };
+    let devices = bus.js.create_key_value(devices).await.unwrap();
+    for ant in [&pa, &pb] {
+        let record = AssistantRecord { jwt: device.assistant_jwt(ant, &alice) };
+        devices.put(ants_proto::assistant_record_key(ant), serde_json::to_vec(&record).unwrap().into()).await.unwrap();
+    }
+    [alice, pa, pb]
+}
+
+/// A person wait on a human is answered by the human's own message on the attempt's thread, and by one its assistant
+/// sends for the human while the grant stands, as a channel post or an answer to a question is when the human acts
+/// through an assistant; a claim to send for the human by an ant the grant does not name answers nothing.
+#[tokio::test]
+async fn a_person_wait_is_answered_by_an_assistant_s_message_for_the_human_not_by_a_forged_claim() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let (launch, _log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let [alice, pa, pb] = assisted(&mut bus).await;
+    let t1 = attempted.thread.clone();
+    let for_alice = |from: &UserId, text: &str| {
+        let mut envelope = Envelope::on_thread(t1.clone(), from.clone(), bus.dev.clone(), text);
+        envelope.on_behalf_of = Some(alice.clone());
+        envelope
+    };
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        attempted.start(&bus.dev).await;
+        attempted.declare_wait(&bus.dev, WaitKind::Person, alice.as_str()).await;
+        assert_eq!(attempted.task().await.state, TaskState::Waiting);
+        let forged = for_alice(&pb, "pb says so");
+        bus::publish_json(&bus.js, forged.subject(), &forged, None).await.unwrap();
+        ants_test_support::quiet_for(Duration::from_millis(500), "the forged claim, taken, would end the wait").await;
+        let task = attempted.task().await;
+        assert_eq!(task.state, TaskState::Waiting, "a claim by an ant the grant does not name answers nothing");
+        assert!(task.wait.is_some_and(|w| w.is_armed()));
+
+        let honoured = for_alice(&pa, "alice says so");
+        bus::publish_json(&bus.js, honoured.subject(), &honoured, None).await.unwrap();
+        let fired = attempted.until(TaskState::Active).await;
+        assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Answered);
+        ctrl_c.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
+}
+
+/// Who dev-a's attempt waits on in [`a_person_wait_ends_with_the_post`].
+#[derive(Clone, Copy, PartialEq)]
+enum Waited {
+    /// A human of the bus, posting itself.
+    Human,
+    /// A human whose assistant `pa` posts for it.
+    Assisted,
+    /// An ant, dev-b.
+    Ant,
+}
+
+/// dev-a's attempt waits on the person `waited`, a human of the bus or an ant; a post of `waited` on the attempt's channel
+/// thread, `key` (given the channel and the thread), ends the wait as answered once posts that are no key left it
+/// armed: a human's post on another thread, and an ant's on the attempt's thread, @mentioning dev-a.
+async fn a_person_wait_ends_with_the_post(who: Waited, text: &str) {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let (launch, _log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let (waited, key_from, forger) = match who {
+        Waited::Assisted => {
+            let [alice, pa, pb] = assisted(&mut bus).await;
+            (alice, pa, Some(pb))
+        }
+        Waited::Human => (ants_test_support::human(), ants_test_support::human(), None),
+        Waited::Ant => ("dev-b".parse().unwrap(), "dev-b".parse().unwrap(), None),
+    };
+    let (ops, _replies) = bus.channel("ops", &["dev-a", "dev-b", "pa", "pb"]).await;
+    let thread = attempted.thread.clone();
+    let behalf = (who == Waited::Assisted).then(|| waited.clone());
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        attempted.start(&bus.dev).await;
+        attempted.declare_wait(&bus.dev, WaitKind::Person, waited.as_str()).await;
+        let other_ant: UserId = if who == Waited::Ant { "pa" } else { "dev-b" }.parse().unwrap();
+        let elsewhere = ChannelPost::new(ops.clone(), waited.clone(), "another thread").on_behalf(behalf.clone());
+        bus.post(&elsewhere).await;
+        let by_an_ant = ChannelPost::on_thread(ops.clone(), thread.clone(), other_ant, "@dev-a not the person");
+        bus.post(&by_an_ant).await;
+        if let Some(pb) = &forger {
+            let forged =
+                ChannelPost::on_thread(ops.clone(), thread.clone(), pb.clone(), text).on_behalf(behalf.clone());
+            bus.post(&forged).await;
+        }
+        ants_test_support::quiet_for(Duration::from_millis(500), "what is no key, taken, would end the wait").await;
+        let task = attempted.task().await;
+        assert_eq!(task.state, TaskState::Waiting, "a post that is no key of the wait ends nothing");
+        assert!(task.wait.is_some_and(|w| w.is_armed()));
+
+        let key = ChannelPost::on_thread(ops.clone(), thread.clone(), key_from.clone(), text).on_behalf(behalf.clone());
+        bus.post(&key).await;
+        let fired = attempted.until(TaskState::Active).await;
+        assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Answered);
+        ctrl_c.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
+}
+
+/// Any post of the waited human on the attempt's thread is a key, however it is addressed: mentioning nobody on a
+/// thread the ant did not start (a thread of a task another ant, or none, started is not the ant's to triage), or
+/// mentioning another member.
+#[tokio::test]
+async fn a_human_s_channel_post_mentioning_nobody_on_the_attempt_s_thread_ends_a_person_wait() {
+    Box::pin(a_person_wait_ends_with_the_post(Waited::Human, "go ahead")).await;
+}
+
+#[tokio::test]
+async fn a_human_s_channel_post_mentioning_another_member_on_the_attempt_s_thread_ends_a_person_wait() {
+    Box::pin(a_person_wait_ends_with_the_post(Waited::Human, "@dev-b go ahead")).await;
+}
+
+/// A person wait names an ant too: its unmentioned post on the attempt's thread is a key.
+#[tokio::test]
+async fn a_waited_ant_s_channel_post_mentioning_nobody_on_the_attempt_s_thread_ends_a_person_wait() {
+    Box::pin(a_person_wait_ends_with_the_post(Waited::Ant, "done, go ahead")).await;
+}
+
+/// An assistant's post for the human, mentioning nobody, is a key while the grant stands; one of an ant the grant does
+/// not name, claiming the same, is not.
+#[tokio::test]
+async fn an_assistant_s_channel_post_for_the_human_on_the_attempt_s_thread_ends_a_person_wait() {
+    Box::pin(a_person_wait_ends_with_the_post(Waited::Assisted, "alice says go ahead")).await;
+}
+
+/// The human's answer to a question the ant asked on the attempt's thread is a key.
+#[tokio::test]
+async fn a_human_s_answer_to_a_question_on_the_attempt_s_thread_ends_a_person_wait() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let (launch, _log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let human = ants_test_support::human();
+    let ship = ants_proto::Question::new("Ship it?", &["yes".to_owned(), "not yet".to_owned()], false).unwrap();
+    let questions = ants_proto::Questions::new(vec![ship.headed("Ship")]).unwrap();
+    let asked = Envelope::asking(attempted.thread.clone(), bus.dev.clone(), human.clone(), questions);
+    let picked = Envelope::answering(&asked, human.clone(), vec![ants_proto::Pick::option(1)]).unwrap();
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        attempted.start(&bus.dev).await;
+        attempted.declare_wait(&bus.dev, WaitKind::Person, human.as_str()).await;
+        bus::publish_json(&bus.js, picked.subject(), &picked, None).await.unwrap();
+        let fired = attempted.until(TaskState::Active).await;
+        assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Answered);
+        ctrl_c.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
 }

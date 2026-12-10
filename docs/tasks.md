@@ -254,7 +254,8 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 - `fired`: what it waited on happened.
 - `deadline`: its deadline passed first.
 - `cannot_fire`: what it names can never happen. This wakes the ant at once.
-- `answered`: the person waited on wrote on the thread. That message is the ant's next prompt, with no wake.
+- `answered`: the person waited on wrote on the attempt's thread (see [what ends a person wait](#what-ends-a-person-wait)).
+  That message is the ant's next prompt, with no wake.
 - `supplied`: the named person or a board lead explicitly supplied the missing input. The wake names the supplier and
   carries the input as data.
 
@@ -264,7 +265,7 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 | `pull_request` | a GitHub (`…/pull/N`), Forgejo (`…/pulls/N`) or the colony forge's (`https://HOST/ACCOUNT/REPO#N`, [below](#waits-on-the-forges-own-pull-requests-and-runs)) URL; none for the task's own | 3 d | as what blocks it changes, and as it merges or closes; at its first check when the pull request is ready to merge or blocked by something the ant acts on that no wake of the attempt told yet; through the saved trail `pr-blocked` ([ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md)) every 5 min (30 min once unchanged ten times) |
 | `ci_run` | a CI run's URL: GitHub Actions (`https://github.com/OWNER/REPO/actions/runs/ID`) or Forgejo Actions (`https://HOST/OWNER/REPO/actions/runs/N`) with the shipped trail; the colony forge's (`https://HOST/ACCOUNT/REPO/runs/ID`, [below](#waits-on-the-forges-own-pull-requests-and-runs)) | 2 h | as the run ends, with its conclusion, through the saved trail `ci-run` ([below](#ci-runs-through-the-trail-ci-run)) every 5 min (30 min once found running ten times); `cannot_fire` for a reference the trail cannot read, or with no `ci-run` saved |
 | `command` | a command's name, part of its command line, to wait on those of the turn's background commands it names (all with no `on`, and on Windows, which tells no command lines, when none matches); set by the daemon at a turn's end, each command with its pid | `prompt_timeout`, else 24 h, at most a day | as the commands exit, with their exit status where the harness reports it (`claude`, `codex`); `cannot_fire` at once when none it names is seen running as the turn ends, the wake saying so rather than that they ended, and when their harness stops first |
-| `person` | an ant's or human's name | 1 d | `answered` only as that person replies on the attempt's thread; to wait for a child to close, use `task` instead |
+| `person` | an ant's or human's name | 1 d | `answered` only as that person replies by one of [its keys](#what-ends-a-person-wait); to wait for a child to close, use `task` instead; to wait for an approval of an anthub pull request, wait on its `review`, never on a person |
 | `input` | the person expected to provide a file path or other missing input | 1 d (`person`'s) | `supplied` by the named person or a lead of the board, through the keeper; ordinary messages and notes do not satisfy it |
 | `time` | none | needs one | at its deadline |
 | `review` | the head commit under review, optional; `pull_request` names the pull request under review, linked as the task's result | 3 d (`task`'s) | once every review of the round is closed, or one asks for changes or is closed failed ([Reviews](#reviews-and-rulings)) |
@@ -322,10 +323,28 @@ each append to the task log, at its start and every minute. The ant's own daemon
 
 The design, with the bucket's keys and its guarantees, is [design/forge-waits.md](design/forge-waits.md).
 
+### What ends a person wait
+
+A `person` wait ends only on a message carrying an exact key to it, never by reading what a message says. The message is
+the ant's next prompt. The keys:
+
+- **Any message by the person on the attempt's thread**, a channel post or a direct message, however addressed: the
+  thread names the attempt, which has one wait at most. A channel post of the person on that thread prompts the ant
+  even when it mentions nobody or another member, as long as the ant is a member of the channel. A human acting through an assistant counts as the human while
+  the human's grant names the assistant: a message the assistant sends with `on_behalf_of` the human is the human's.
+- **An answer to a question** the ant asked on the attempt's thread (`ask_human`), by the person waited on: the
+  question names its thread. A question the assistant passes on to the human is answered by the human's own answer.
+- **`ants reply TASK TEXT`**, by which the waited human replies on the thread of the task's live attempt to its ant;
+  it fails, sending nothing, when the task has no live attempt waiting on that human ([cli.md](cli.md)).
+
+A message with none of these keys, on a new thread, another thread, or a direct message naming no task, ends no wait:
+the ant gets it as any other message and may end its own wait. A message sent before the wait was set ends nothing.
+An approval of an anthub pull request is not a person's answer: an ant waiting on one waits on the review.
+
 ### Supplying missing input
 
 Use `task_wait` with `{"kind": "input", "on": "alice"}` for a path or other text that a lead may relay. Use `person`
-for a personal answer, decision or approval instead. When a wait names a human, the daemon posts a **Reply on task**
+for a personal answer or decision instead (an approval of an anthub pull request is a `review` wait). When a wait names a human, the daemon posts a **Reply on task**
 notice on the attempt's thread. Open it for context or, for a `person` wait, reply there as the named person.
 
 - **Named human:** `ants task supply-input sq-1rm 'assets/menu icon.svg'` or `/task supply-input` in chat. Under Work,
@@ -511,7 +530,7 @@ one running.
   when set: a wait on them given a later deadline fails (`cannot_fire`) once the harness stops then. Until then the
   messages of the ant's other threads wait for a free harness rather than stop it, a human's excepted, so as many such
   waits as `max_harnesses` hold up the ant's other work.
-- A person's answer is heard only as a message on the attempt's thread; whether the person waited on exists is not
+- A person's answer is heard only by the [keys](#what-ends-a-person-wait); whether the person waited on exists is not
   checked, so only the deadline ends a wait on a misspelt name.
 - What the daemon keeps of waits (baselines of pull requests, the next checks, the firings asked) and the lead's last
   digest are in memory: after a restart each wait is checked again at once, as for the first time, and the digest's

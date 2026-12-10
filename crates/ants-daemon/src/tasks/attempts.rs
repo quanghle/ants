@@ -72,7 +72,7 @@ pub enum Event {
     Gone { thread: ThreadId },
     /// The thread's harness started a turn of its own at `at`, as when a background command ended.
     OwnTurn { thread: ThreadId, at: SystemTime },
-    /// A message from `from` prompts the ant on the thread at `at`: a wait on that person set there before is answered.
+    /// A message by the person `from` prompts the ant on the thread at `at`: a wait on that person set there before is answered.
     Prompted { thread: ThreadId, from: UserId, at: SystemTime },
     /// The background work an attempt waits on, watched under `token` (the stream sequence of its wait's record),
     /// ended as `end` says.
@@ -88,7 +88,8 @@ impl Event {
         Self::OwnTurn { thread: thread.clone(), at: SystemTime::now() }
     }
 
-    /// A message from `from` prompts the ant on `thread` now.
+    /// A message by the person `from` prompts the ant on `thread` now: the human an honoured assistant sent it for, else
+    /// its sender.
     pub fn prompted(thread: &ThreadId, from: &UserId) -> Self {
         Self::Prompted { thread: thread.clone(), from: from.clone(), at: SystemTime::now() }
     }

@@ -77,6 +77,11 @@ pub(crate) enum Command {
     /// to the team's lead; otherwise the human's assistant gets it while its grant stands, else system-messenger. With --wait or --follow, print the
     /// replies to the CLI's human on the thread and mark them read.
     Ask(send::AskArgs),
+    /// Reply to the ant whose attempt at TASK waits on the CLI's human (`ants task show TASK` says what it waits on):
+    /// the message goes on the attempt's thread to its ant, as `ants ask --thread` sends it, and ends the wait as
+    /// answered. Fails, sending nothing, when TASK has no live attempt waiting on the CLI's human as a person. Needs
+    /// a human's credentials.
+    Reply(send::ReplyArgs),
     /// Print the replies to the CLI's human not read yet, including those that arrived while no CLI was running, and
     /// mark them read.
     Inbox(inbox::InboxArgs),
@@ -637,6 +642,14 @@ mod tests {
         let cli = Cli::try_parse_from(["ants", "answer", "019a-", "after", "lunch"]).unwrap();
         assert_matches!(cli.command.unwrap(), Command::Answer { answer, .. } if answer == ["after", "lunch"]);
         assert!(Cli::try_parse_from(["ants", "answer", &id.to_string()]).is_err(), "no answer");
+    }
+
+    #[test]
+    fn reply_takes_a_task_and_the_words() {
+        let cli = Cli::try_parse_from(["ants", "reply", "sq-1rm.2", "not", "before", "Friday"]).unwrap();
+        assert_matches!(cli.command.unwrap(), Command::Reply(send::ReplyArgs { task, words, .. })
+            if task.as_str() == "sq-1rm.2" && words == ["not", "before", "Friday"]);
+        assert!(Cli::try_parse_from(["ants", "reply"]).is_err(), "no task");
     }
 
     #[test]

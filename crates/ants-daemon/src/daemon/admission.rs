@@ -1,7 +1,9 @@
 //! Admitting what arrives: inbox messages and channel posts checked, and what they claim of their sender, owner and
 //! creator checked against stored state ([`Claims`]).
 
-use ants_proto::{Acting, ChannelEntry, ChannelPost, Envelope, Humans, TaskId, ThreadId, ThreadOrigin, UserId};
+use ants_proto::{
+    Acting, ChannelEntry, ChannelPost, DueReason, Envelope, Humans, TaskId, ThreadId, ThreadOrigin, UserId, WaitKind,
+};
 use anyhow::Result;
 use async_nats::jetstream;
 
@@ -194,7 +196,7 @@ impl Inbox<'_> {
         }
         envelope.owner = self.humans.human_owner(envelope.owner.as_ref());
         envelope.creator = self.humans.ant_creator(envelope.creator.as_ref());
-        if envelope.webhook || self.humans.is_human(&envelope.from) {
+        if envelope.webhook || envelope.on_behalf_of.is_some() || self.humans.is_human(&envelope.from) {
             envelope.turn_budget = self.escalator.turn_budget();
         }
         let late = match self.claim(&envelope, msg).await {
@@ -285,6 +287,17 @@ impl Inbox<'_> {
                 return None;
             }
         };
+        let (wake, task) = match self.person_wait(&post, channels.get(&post.channel), wake).await {
+            Ok(Some(waiting)) => (Wake::Task, Some(waiting)),
+            Ok(None) => (wake, task),
+            Err(e) => {
+                let thread = &post.thread_id;
+                let error = format!("{e:#}");
+                tracing::warn!(channel = %post.channel, %thread, error, "reading what the ant waits on");
+                bus::nak(msg, Some(self.pacing.retry_delay)).await;
+                return None;
+            }
+        };
         if wake == Wake::Skip {
             bus::ack(msg).await;
             return None;
@@ -294,7 +307,7 @@ impl Inbox<'_> {
         let description = channels.get(&post.channel).and_then(|e| e.description.clone());
         let origin = if post.starts_thread() { ThreadOrigin::of_root(&post, &humans) } else { ThreadOrigin::default() };
         origin.apply(&mut post);
-        if post.webhook || post.by_human(&humans) {
+        if post.webhook || post.on_behalf_of.is_some() || post.by_human(&humans) {
             post.turn_budget = self.escalator.turn_budget();
         }
         let envelope = channel::as_envelope(&post, self.ant);
@@ -323,6 +336,40 @@ impl Inbox<'_> {
         let origin = self.threads.origin(post, seq, humans).await?;
         let wake = channel::on_task_thread(self.ant, entry, &origin, woken);
         Ok((wake, origin.task.filter(|_| wake == Wake::Task)))
+    }
+
+    /// The task whose live attempt on the post's thread waits, armed, on the person `post` is by, when `woken` leaves
+    /// that post unanswered: any message by that person on the attempt's thread, however addressed, is a key to the
+    /// wait and prompts the ant. The person is the human an honoured assistant posted for, else the post's author.
+    /// Only a reply, not a root post, in a channel the ant is a member of reads the ant's queue; failing to read it
+    /// fails.
+    async fn person_wait(
+        &self,
+        post: &ChannelPost,
+        entry: Option<&ChannelEntry>,
+        woken: Wake,
+    ) -> Result<Option<TaskId>> {
+        let person = post.on_behalf_of.as_ref().unwrap_or(&post.from);
+        let Some(stores) = self.tasks.as_ref().filter(|_| {
+            matches!(woken, Wake::Skip | Wake::Triage)
+                && post.from != *self.ant
+                && !post.webhook
+                && !post.starts_thread()
+                && entry.is_some_and(|entry| entry.is_member(self.ant))
+        }) else {
+            return Ok(None);
+        };
+        let held = stores.due(self.ant).await?;
+        Ok(held
+            .into_iter()
+            .find(|held| {
+                held.reason == DueReason::Parked
+                    && held.thread.as_ref() == Some(&post.thread_id)
+                    && held.wait.as_ref().is_some_and(|wait| {
+                        wait.kind == WaitKind::Person && wait.on.as_deref() == Some(person.as_str())
+                    })
+            })
+            .map(|held| held.task))
     }
 
     /// Notify the human members `post`, in `msg`, @mentions ([`Threads::notify_mentioned`]) before the post is acked,
