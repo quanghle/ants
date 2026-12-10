@@ -122,8 +122,8 @@ Supporting enums and helpers exported by `ants_proto::forge`:
 - `ForgeReviewVerdict` (`Approve`, `Changes`, `#[serde(other)] Other`, `snake_case`; maps `Approve`/`Changes` to
   `ReviewVerdict`, ignoring unknown verdicts rather than failing deserialization of `ForgePull`)
 - `ForgeRunState` (`Queued`, `Running`, `Success`, `Failure`, `Cancelled`, `Skipped`, `snake_case`)
-- **Key constructors and parsers:** `forge_meta_key(source)`, `forge_clock_key(source)`, `forge_pull_key(repo, pull)`,
-  `forge_run_key(repo, run_id)` and their matching key parsers.
+- **Key constructors and parsers:** `ForgeKey::{meta, clock, pull, run}(…)`, `ForgeKey::parse` and `Display`;
+  `ForgeKey::read(bytes)` reads and checks a value under its key, `ForgeValue::check(&key)` checks one in hand.
 - **Bus-forge URL parsers and formatters:** `ForgePullUrl` (`https://HOST/ACCOUNT/REPO#N`) and `ForgeRunUrl`
   (`https://HOST/ACCOUNT/REPO/runs/ID`), shared by `ants-daemon` (`Checker` and `keeper/forge`) and bus forges
   (`anthub`).
@@ -142,6 +142,7 @@ are logged and ignored by the keeper, never crashing it):
   another account's pull request or check run finds nothing under the key.
 - `base_url` has `https://` or `http://` scheme, valid host (no `@`, `/`, `?`, `#`, `\`, control, or whitespace chars;
   `github.com` and `www.github.com` excluded as bus-forge hosts), and no trailing slash.
+- A key is canonical: `pull.<repo>.<n>` has no sign or leading zero in `n`, and a wait URL's number has none either.
 - All free-form text (`blockers[].text`, `reviews[].body`, `summary`, `log_tail`, `name`, `runner`) is treated as
   **untrusted data**, redacted via `Redactor`, control chars scrubbed, quoted when rendered, and bounded to
   `MAX_TASK_REASON`.
@@ -433,11 +434,10 @@ cache of the bucket and the server's clock, `waits.rs`: the judgments). Where it
   judgment wakes only for news the attempt was not told of, as the ant's own checker does.
 - **`deny_delete`:** `true`; a purge of one key by rollup marker works with it and without `$JS.API.STREAM.PURGE`
   (authenticated test in `crates/ants/src/auth/tests/forge_state.rs`).
-- **Wire contract migration (`ants-snm`, `ants-yfz`):** `#53` (`c05e83ca`) shipped before `ants-snm`, so
-  `keeper/forge/state.rs` still holds private deserialization structs (`MetaValue`, `Pull`, `Run`, etc.) and
-  `keeper/forge.rs` still holds private `ANTS_FORGE` event structs; `ants-snm` moves the `ants_forge_state` types, KV
-  keys, validation, and account-qualified bus-forge URL parsers into `ants_proto::forge`, and `ants-yfz` moves the
-  `ANTS_FORGE` event payloads there.
+- **Wire contract migration (`ants-snm`, `ants-yfz`):** `#53` (`c05e83ca`) shipped before `ants-snm`; `ants-snm.1` moved
+  the `ants_forge_state` types, KV keys, validation and account-qualified bus-forge URL parsers into
+  `ants_proto::forge` (`keeper/forge/state.rs` and `waits.rs` import them). `keeper/forge.rs` still holds private
+  `ANTS_FORGE` event structs, which `ants-yfz` moves there.
 - **Not part of `hub-p95.5.4`:** the ant daemon's `Checker` still treats a bus-forge URL as an unknown one (`hub-p95.5.5`
   moves it aside), and the `ants doctor` check for a stale `meta.<source>` while tasks are parked on bus-forge waits
   (`hub-ari`). The doctor's audit of the hub's stores covers the bucket's flags already.

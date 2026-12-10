@@ -17,6 +17,8 @@ use serde::de::DeserializeOwned;
 
 #[path = "wire_snapshots/enrollment.rs"]
 mod enrollment;
+#[path = "wire_snapshots/forge.rs"]
+mod forge;
 #[path = "wire_snapshots/messages.rs"]
 mod messages;
 #[path = "wire_snapshots/moves.rs"]

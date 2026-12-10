@@ -1,0 +1,8 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "base_url": "https://hub.example",
+  "covered": "2025-01-01T12:08:00Z"
+}

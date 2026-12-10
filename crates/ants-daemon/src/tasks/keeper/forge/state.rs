@@ -9,7 +9,8 @@
 
 use std::collections::BTreeMap;
 
-use ants_proto::{FORGE_STATE_BUCKET, UserId, subject};
+use ants_proto::forge::{ForgeKey, ForgePull, ForgeRun, ForgeValue};
+use ants_proto::{FORGE_STATE_BUCKET, subject};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -31,141 +32,13 @@ pub(super) struct Meta {
     pub put_at: DateTime<Utc>,
 }
 
-/// How a pull request stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum PullState {
-    Open,
-    Closed,
-    Landed,
-}
-
-impl PullState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Closed => "closed",
-            Self::Landed => "landed",
-        }
-    }
-}
-
-/// One thing that blocks a pull request.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(super) struct Blocker {
-    /// Whether the ant acts on it.
-    #[serde(default)]
-    pub act: bool,
-    pub text: String,
-}
-
-/// One review posted on a pull request.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(super) struct Review {
-    pub reviewer: UserId,
-    pub verdict: String,
-    pub sha: String,
-    #[serde(default)]
-    pub at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub body: Option<String>,
-}
-
-/// A pull request as the forge keeps it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(super) struct Pull {
-    pub source: String,
-    pub base_url: String,
-    pub repo: String,
-    pub pull: u64,
-    pub url: String,
-    pub state: PullState,
-    #[serde(default)]
-    pub merge_sha: Option<String>,
-    #[serde(default)]
-    pub blockers: Vec<Blocker>,
-    #[serde(default)]
-    pub reviews: Vec<Review>,
-}
-
-/// How a check run stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum RunState {
-    Queued,
-    Running,
-    Success,
-    Failure,
-    Cancelled,
-    Skipped,
-}
-
-impl RunState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Running => "running",
-            Self::Success => "success",
-            Self::Failure => "failure",
-            Self::Cancelled => "cancelled",
-            Self::Skipped => "skipped",
-        }
-    }
-
-    pub fn ended(self) -> bool {
-        !matches!(self, Self::Queued | Self::Running)
-    }
-}
-
-/// A check run as the forge keeps it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(super) struct Run {
-    pub source: String,
-    pub base_url: String,
-    pub repo: String,
-    pub run_id: String,
-    pub url: String,
-    pub name: String,
-    pub state: RunState,
-    #[serde(default)]
-    pub runner: Option<String>,
-    #[serde(default)]
-    pub summary: Option<String>,
-    #[serde(default)]
-    pub log_tail: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct MetaValue {
-    base_url: String,
-    covered: DateTime<Utc>,
-}
-
 /// What the keeper read of the bucket: each kind of key, as of the stream sequence [`State::upto`].
 #[derive(Debug, Default)]
 pub(super) struct State {
     upto: u64,
     metas: BTreeMap<String, Meta>,
-    pulls: BTreeMap<(String, u64), Pull>,
-    runs: BTreeMap<(String, String), Run>,
-}
-
-/// Whether `text` names a source, a repository or a run as the forge's keys do.
-pub(super) fn token(text: &str, upper: bool) -> bool {
-    !text.is_empty()
-        && text.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b) || (upper && b.is_ascii_uppercase())
-        })
-}
-
-/// Whether `origin` is the origin of a forge's URLs: a scheme and a host, no path, no trailing slash.
-pub(super) fn origin_ok(origin: &str) -> bool {
-    let host = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"));
-    host.is_some_and(|host| {
-        !host.is_empty()
-            && !host.contains(['@', '/', '?', '#', '\\'])
-            && !host.chars().any(|c| c.is_whitespace() || c.is_control())
-    })
+    pulls: BTreeMap<(String, u64), ForgePull>,
+    runs: BTreeMap<(String, String), ForgeRun>,
 }
 
 impl State {
@@ -185,25 +58,37 @@ impl State {
 
     /// Take the change of `key`; whether it changed what the state holds.
     fn take(&mut self, key: &str, value: Option<&[u8]>, at: DateTime<Utc>) -> bool {
-        let mut parts = key.splitn(3, '.');
-        let (Some(kind), Some(first)) = (parts.next(), parts.next()) else { return false };
-        let rest = parts.next();
-        match (kind, rest) {
-            ("meta", None) if token(first, true) => {
-                let meta = value.and_then(|v| read::<MetaValue>(key, v)).filter(|m| origin_ok(&m.base_url));
-                let meta = meta.map(|m| Meta { base_url: m.base_url, covered: m.covered, put_at: at });
-                replace(&mut self.metas, first.to_owned(), meta)
+        let Ok(parsed) = ForgeKey::parse(key) else { return false };
+        let value = value.and_then(|v| match parsed.read(v) {
+            Ok(value) => Some(value),
+            Err(e) => {
+                tracing::warn!(key, error = %e, "ignoring a forge state value that is unreadable or does not fit its key");
+                None
             }
-            ("pull", Some(number)) if token(first, false) => {
-                let Ok(number) = number.parse::<u64>() else { return false };
-                let pull = value.and_then(|v| read::<Pull>(key, v)).filter(|p| p.fits(first, number));
-                replace(&mut self.pulls, (first.to_owned(), number), pull)
+        });
+        match (parsed, value) {
+            (ForgeKey::Meta { source }, value) => {
+                let meta = match value {
+                    Some(ForgeValue::Meta(m)) => Some(Meta { base_url: m.base_url, covered: m.covered, put_at: at }),
+                    _ => None,
+                };
+                replace(&mut self.metas, source, meta)
             }
-            ("run", Some(run_id)) if token(first, false) && token(run_id, true) => {
-                let run = value.and_then(|v| read::<Run>(key, v)).filter(|r| r.fits(first, run_id));
-                replace(&mut self.runs, (first.to_owned(), run_id.to_owned()), run)
+            (ForgeKey::Pull { repo, number }, value) => {
+                let pull = match value {
+                    Some(ForgeValue::Pull(pull)) => Some(*pull),
+                    _ => None,
+                };
+                replace(&mut self.pulls, (repo, number), pull)
             }
-            _ => false,
+            (ForgeKey::Run { repo, run_id }, value) => {
+                let run = match value {
+                    Some(ForgeValue::Run(run)) => Some(*run),
+                    _ => None,
+                };
+                replace(&mut self.runs, (repo, run_id), run)
+            }
+            (ForgeKey::Clock { .. }, _) => false,
         }
     }
 
@@ -215,14 +100,14 @@ impl State {
 
     /// Pull request `number` of `ACCOUNT/REPO`, if the active source has it: the key names the repository alone, the
     /// bucket being the account's own, so a pull request of another account is none.
-    pub fn pull(&self, account: &str, repo: &str, number: u64) -> Option<&Pull> {
+    pub fn pull(&self, account: &str, repo: &str, number: u64) -> Option<&ForgePull> {
         let (source, _) = self.active()?;
         let pull = self.pulls.get(&(repo.to_owned(), number))?;
         (pull.source == source && pull.account() == account).then_some(pull)
     }
 
     /// Check run `run_id` of `ACCOUNT/REPO`, if the active source has it.
-    pub fn run(&self, account: &str, repo: &str, run_id: &str) -> Option<&Run> {
+    pub fn run(&self, account: &str, repo: &str, run_id: &str) -> Option<&ForgeRun> {
         let (source, _) = self.active()?;
         let run = self.runs.get(&(repo.to_owned(), run_id.to_owned()))?;
         (run.source == source && run.account() == account).then_some(run)
@@ -238,79 +123,6 @@ fn replace<K: Ord, V: PartialEq>(map: &mut BTreeMap<K, V>, key: K, value: Option
             true
         }
         None => map.remove(&key).is_some(),
-    }
-}
-
-fn read<T: for<'de> Deserialize<'de>>(key: &str, value: &[u8]) -> Option<T> {
-    match serde_json::from_slice(value) {
-        Ok(value) => Some(value),
-        Err(e) => {
-            tracing::warn!(key, error = %e, "ignoring an unreadable forge state value");
-            None
-        }
-    }
-}
-
-/// `ACCOUNT/REPO` as `url` names it after `base_url` and before `tail`, if the account and the repository are tokens
-/// and the repository is `repo`.
-fn named<'a>(url: &'a str, base_url: &str, tail: &str, repo: &str) -> Option<&'a str> {
-    let name = url.strip_prefix(base_url)?.strip_prefix('/')?.strip_suffix(tail)?;
-    let (account, last) = name.split_once('/')?;
-    (token(account, false) && last == repo).then_some(name)
-}
-
-impl Pull {
-    /// The pull request's `ACCOUNT/REPO`, as its URL gives it.
-    pub fn name(&self) -> &str {
-        let path = self.url.strip_prefix(&self.base_url).and_then(|path| path.strip_prefix('/')).unwrap_or_default();
-        path.rsplit_once('#').map_or(path, |(name, _)| name)
-    }
-
-    /// The account of the pull request's URL.
-    pub fn account(&self) -> &str {
-        self.name().split_once('/').map_or("", |(account, _)| account)
-    }
-
-    /// Whether the value of the key `pull.REPO.N` is of that pull request: its `repo` is the plain `REPO` or the full
-    /// `ACCOUNT/REPO` and its URL is `BASE/ACCOUNT/REPO#N`.
-    fn fits(&self, repo: &str, number: u64) -> bool {
-        let name = named(&self.url, &self.base_url, &format!("#{number}"), repo);
-        let ok = name.is_some_and(|name| self.repo == repo || self.repo == name)
-            && self.pull == number
-            && number > 0
-            && token(&self.source, true)
-            && origin_ok(&self.base_url);
-        if !ok {
-            tracing::warn!(repo, number, "ignoring a forge pull request whose value does not fit its key");
-        }
-        ok
-    }
-}
-
-impl Run {
-    /// The check run's `ACCOUNT/REPO`, as its URL gives it.
-    pub fn name(&self) -> &str {
-        let path = self.url.strip_prefix(&self.base_url).and_then(|path| path.strip_prefix('/')).unwrap_or_default();
-        path.rsplit_once("/runs/").map_or(path, |(name, _)| name)
-    }
-
-    /// The account of the check run's URL.
-    pub fn account(&self) -> &str {
-        self.name().split_once('/').map_or("", |(account, _)| account)
-    }
-
-    /// Whether the value of the key `run.REPO.ID` is of that check run: its `repo` is the plain `REPO` or the full
-    /// `ACCOUNT/REPO` and its URL is `BASE/ACCOUNT/REPO/runs/ID`.
-    fn fits(&self, repo: &str, run_id: &str) -> bool {
-        let name = named(&self.url, &self.base_url, &format!("/runs/{run_id}"), repo);
-        let ok = name.is_some_and(|name| self.repo == repo || self.repo == name)
-            && self.run_id == run_id
-            && token(&self.source, true)
-            && origin_ok(&self.base_url);
-        if !ok {
-            tracing::warn!(repo, run_id, "ignoring a forge check run whose value does not fit its key");
-        }
-        ok
     }
 }
 
@@ -347,15 +159,16 @@ mod tests {
 
     fn pull(repo: &str, url: &str) -> Vec<u8> {
         let value = serde_json::json!({
-            "source": "s1", "base_url": BASE, "repo": repo, "pull": 7, "url": url, "state": "open",
+            "source": "s1", "at": "2026-12-10T09:00:00Z", "base_url": BASE, "repo": repo, "pull": 7, "url": url,
+            "head": "abc1234", "state": "open", "blockers": [], "reviews": [],
         });
         serde_json::to_vec(&value).unwrap()
     }
 
     fn run(repo: &str, url: &str) -> Vec<u8> {
         let value = serde_json::json!({
-            "source": "s1", "base_url": BASE, "repo": repo, "run_id": "R-1", "url": url, "name": "test",
-            "state": "running",
+            "source": "s1", "at": "2026-12-10T09:00:00Z", "base_url": BASE, "repo": repo, "run_id": "R-1",
+            "url": url, "name": "test", "sha": "abc1234", "state": "running",
         });
         serde_json::to_vec(&value).unwrap()
     }

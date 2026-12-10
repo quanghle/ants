@@ -1,0 +1,6 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: line
+---
+https://hub.example/quang/ants#7
+https://hub.example/quang/ants/runs/R-1

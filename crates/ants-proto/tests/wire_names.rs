@@ -1,6 +1,7 @@
 //! The `as_str` of each wire enum is the name serde writes for the variant, for every variant: a hand-written table
 //! cannot drift from the wire.
 
+use ants_proto::forge::{ForgePullState, ForgeRunState};
 use ants_proto::{
     Activity, AttemptEnd, ChangeKind, ChannelNotify, DecidedBy, DepKind, DueReason, EscalationReason, Following,
     MoveKind, NavigateAction, NavigationKind, NoticeKind, OrderState, PromptEnd, RatingOutcome, State, StepStage,
@@ -32,6 +33,8 @@ fn every_wire_enum_s_as_str_is_the_name_serde_writes() {
         TurnBudget, Cap, Notes, DeadLetter, Approval, Asked, ContextWindow, Harness, Storage, Question, Unknown
     );
     named_as_on_the_wire!(Following: Inbox, Approvals);
+    named_as_on_the_wire!(ForgePullState: Open, Closed, Landed);
+    named_as_on_the_wire!(ForgeRunState: Queued, Running, Success, Failure, Cancelled, Skipped);
     named_as_on_the_wire!(NoticeKind:
         Spend, SignedOut, Quota, Failing, NoFallback, GaveUp, Withdrawn, Expired, Unserved, Assistant, InPlace,
         RequestExpired, RequestCancelled, Steered, McpSignIn, RunSpent, RouteChange, Navigate, Unanswered, Asked,

@@ -14,7 +14,7 @@
 //! - `{"unknown": true, "output": why}` for a reference that names no run the trail can read: the wait can never fire,
 //!   the reason going with it.
 //!
-//! A run of the colony's bus forge (anthub, `https://HOST/ACCOUNT/REPO/runs/ID`, see [`bus`]) is not checked here: the task
+//! A run of the colony's bus forge (anthub, `https://HOST/ACCOUNT/REPO/runs/ID`, see [`ForgeRunUrl`]) is not checked here: the task
 //! keeper judges its wait from the forge's state in the bus store, so the daemon's checker looks at its deadline alone,
 //! runs no trail and polls nothing.
 //!
@@ -23,6 +23,7 @@
 //! saved, can never fire it (nor can a blank reference, which the keeper refuses already).
 
 use ants_proto::WaitOutcome;
+use ants_proto::forge::ForgeRunUrl;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -33,39 +34,6 @@ use super::{Checker, Look, Memory, Pass, TOKEN_ENV, Watched, fit, next_check};
 pub const TRAIL: &str = "ci-run";
 /// The most characters of a run's conclusion.
 pub const MAX_CONCLUSION: usize = 64;
-
-/// A run of the colony's bus forge, as `https://HOST/ACCOUNT/REPO/runs/ID` names it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunRef {
-    /// `scheme://HOST`, the host lowercased.
-    pub origin: String,
-    pub account: String,
-    /// The plain `REPO`, which the state key `run.REPO.ID` names, the account's own bus holding no other account's.
-    pub repo: String,
-    pub run_id: String,
-}
-
-/// The bus forge's run that `on` names: `http` or `https`, a host other than GitHub's, then exactly `ACCOUNT/REPO/runs/ID`,
-/// `ACCOUNT` and `REPO` of lowercase letters, digits, `-` and `_`, `ID` of letters, digits,
-/// `-` and `_`. A GitHub or Forgejo Actions URL has `actions` between the repository and `runs`, so none of them is
-/// one.
-pub fn bus(on: &str) -> Option<RunRef> {
-    let (scheme, rest) = on.trim().split_once("://")?;
-    if !matches!(scheme, "https" | "http") {
-        return None;
-    }
-    let (host, path) = rest.split_once('/')?;
-    let host = super::pull_request::bus_host(host)?;
-    let (repo, run) = path.rsplit_once("/runs/")?;
-    let id_ok = !run.is_empty() && run.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
-    let (account, repo) = super::pull_request::bus_repo(repo)?;
-    id_ok.then(|| RunRef {
-        origin: format!("{scheme}://{host}"),
-        account: account.to_owned(),
-        repo: repo.to_owned(),
-        run_id: run.to_owned(),
-    })
-}
 
 /// One check's result, as the trail tells it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,7 +99,7 @@ impl Checker<'_> {
         if on.is_empty() {
             return Ok(Look::Tell(WaitOutcome::CannotFire, "the wait names no CI run".to_owned()));
         }
-        if bus(on).is_some() {
+        if ForgeRunUrl::parse(on).is_some() {
             // The bus forge's: the task keeper judges it from the bus store, so only the deadline is looked at here.
             return Ok(Look::Waits);
         }

@@ -24,6 +24,7 @@ mod enroll;
 mod envelope;
 mod error;
 mod escalation;
+pub mod forge;
 mod grant;
 mod humans;
 mod identity;

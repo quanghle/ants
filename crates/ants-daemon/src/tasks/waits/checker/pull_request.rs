@@ -34,6 +34,7 @@
 //! with no trail `pr-blocked` saved, can never fire a wait on a GitHub or Forgejo pull request.
 
 use ants_client::tasks::TaskHistory;
+use ants_proto::forge::ForgePullUrl;
 use ants_proto::{Link, MergedPull, Resolution, Task, TaskChange, WaitKind, WaitOutcome, is_commit_sha};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
@@ -78,8 +79,9 @@ impl PullRef {
         if !matches!(scheme, "https" | "http") {
             return None;
         }
-        if let Some(pull) = Self::parse_bus(scheme, rest) {
-            return Some(pull);
+        if let Some(pull) = ForgePullUrl::parse(url) {
+            let ForgePullUrl { origin, account, repo, number } = pull;
+            return Some(Self { forge: Forge::Bus, origin, account: Some(account), repo, number });
         }
         let path = rest.split(['?', '#']).next()?;
         let mut parts = path.split('/');
@@ -105,22 +107,6 @@ impl PullRef {
         })
     }
 
-    /// `rest` (what follows `scheme://`) as a bus forge's pull request: `HOST/ACCOUNT/REPO#N`, and nothing else.
-    fn parse_bus(scheme: &str, rest: &str) -> Option<Self> {
-        let (path, number) = rest.split_once('#')?;
-        let (host, repo) = path.split_once('/')?;
-        let host = bus_host(host)?;
-        let number = number.chars().all(|c| c.is_ascii_digit()).then(|| number.parse::<u64>().ok()).flatten()?;
-        let (account, repo) = bus_repo(repo)?;
-        (number > 0).then(|| Self {
-            forge: Forge::Bus,
-            origin: format!("{scheme}://{host}"),
-            account: Some(account.to_owned()),
-            repo: repo.to_owned(),
-            number,
-        })
-    }
-
     /// Where the bus forge holds it, as `(origin, repo, number)` with the plain `REPO` that its state key `pull.REPO.N`
     /// names, the account's own bus holding no other account's: none for a GitHub or Forgejo pull request.
     pub fn bus(&self) -> Option<(&str, &str, u64)> {
@@ -139,28 +125,6 @@ impl PullRef {
             Forge::Bus => return None,
         })
     }
-}
-
-/// Whether `part` names an account or repository of the bus forge: one or more of `a-z`, `0-9`, `-` and `_`.
-fn bus_name(part: &str) -> bool {
-    !part.is_empty() && part.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_".contains(c))
-}
-
-/// `(ACCOUNT, REPO)` if `path` is exactly `ACCOUNT/REPO` of the bus forge.
-pub(super) fn bus_repo(path: &str) -> Option<(&str, &str)> {
-    let (account, repo) = path.split_once('/')?;
-    (bus_name(account) && bus_name(repo)).then_some((account, repo))
-}
-
-/// `host` lowercased if the bus forge may be there: a host of any kind but GitHub's, whose `https://github.com/o/r#1`
-/// is a repository's anchor and no pull request.
-pub(super) fn bus_host(host: &str) -> Option<String> {
-    let host = host.to_ascii_lowercase();
-    let ok = !host.is_empty()
-        && !host.starts_with(['-', '.', ':'])
-        && host.chars().all(|c| c.is_ascii_alphanumeric() || "-.:".contains(c))
-        && !matches!(host.as_str(), "github.com" | "www.github.com");
-    ok.then_some(host)
 }
 
 /// Whether `part` names an owner or repository as a command may carry it: no shell, no option.

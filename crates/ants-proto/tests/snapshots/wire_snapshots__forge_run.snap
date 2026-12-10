@@ -1,0 +1,19 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "source": "S-01",
+  "at": "2025-01-01T12:09:00Z",
+  "base_url": "https://hub.example",
+  "repo": "quang/ants",
+  "run_id": "R-1",
+  "url": "https://hub.example/quang/ants/runs/R-1",
+  "pull": 7,
+  "name": "test",
+  "sha": "0123456789abcdef0123456789abcdef01234567",
+  "state": "failure",
+  "runner": "runner-1",
+  "summary": "2 tests failed",
+  "log_tail": "error: test failed"
+}

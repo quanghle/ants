@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use ants_proto::forge::{ForgePullUrl, ForgeRunUrl};
 use ants_proto::{
     Assignee, Envelope, FORGE_CONSUMER, FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_STREAM, JsDomain, Link, MergedPull,
     STREAM, Task, TaskId, ThreadId, UserId, Uuid, WaitKind, is_commit_sha,
@@ -250,14 +251,14 @@ impl Event {
             return quiet;
         }
         let ours =
-            |url: &str| waits::Target::pull(url).is_some_and(|pull| Some(pull) == waits::Target::pull(&self.url));
+            |url: &str| ForgePullUrl::parse(url).is_some_and(|pull| Some(pull) == ForgePullUrl::parse(&self.url));
         match wait.kind {
             WaitKind::PullRequest => {
                 quiet.pull = waited_on(task, wait.on.as_deref()).is_some_and(|url| ours(&url));
             }
             WaitKind::CiRun => {
-                if let Some(waits::Target::Run { origin, account, repo, run_id }) =
-                    wait.on.as_deref().and_then(waits::Target::run)
+                if let Some(ForgeRunUrl { origin, account, repo, run_id }) =
+                    wait.on.as_deref().and_then(ForgeRunUrl::parse)
                     && origin.eq_ignore_ascii_case(&self.base_url)
                     && self.repo == format!("{account}/{repo}")
                 {

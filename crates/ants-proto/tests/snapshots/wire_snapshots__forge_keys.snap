@@ -1,0 +1,8 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: line
+---
+meta.S-01
+clock.S-01
+pull.ants.7
+run.ants.R-1

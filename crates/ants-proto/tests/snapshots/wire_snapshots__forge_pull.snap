@@ -1,0 +1,44 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "source": "S-01",
+  "at": "2025-01-01T12:07:00Z",
+  "base_url": "https://hub.example",
+  "repo": "quang/ants",
+  "pull": 7,
+  "url": "https://hub.example/quang/ants#7",
+  "head": "0123456789abcdef0123456789abcdef01234567",
+  "task": "ants-snm.1",
+  "thread": "019a7d2c-0000-7000-8000-000000000001",
+  "state": "landed",
+  "merge_sha": "fedcba9876543210fedcba9876543210fedcba98",
+  "blockers": [
+    {
+      "kind": "review",
+      "act": false,
+      "text": "waiting for a review of rauru"
+    },
+    {
+      "kind": "checks",
+      "act": true,
+      "text": "run R-1 (test) failed"
+    }
+  ],
+  "reviews": [
+    {
+      "reviewer": "rauru",
+      "verdict": "changes",
+      "sha": "0123456789abcdef0123456789abcdef01234567",
+      "at": "2025-01-01T12:05:00Z",
+      "body": "The key names the account.",
+      "truncated": true
+    },
+    {
+      "reviewer": "riju",
+      "verdict": "approve",
+      "sha": "0123456789abcdef0123456789abcdef01234567"
+    }
+  ]
+}

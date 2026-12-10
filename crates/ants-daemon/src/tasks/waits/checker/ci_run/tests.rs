@@ -131,10 +131,10 @@ async fn a_wait_on_a_run_of_the_bus_forge_runs_no_trail_and_fires_at_its_deadlin
 
 #[test]
 fn a_run_of_the_bus_forge_is_told_from_the_actions_runs_of_github_and_forgejo() {
-    let run = bus(" https://Hub.Example.net/quang/ants/runs/01H-x_9 ").unwrap();
+    let run = ForgeRunUrl::parse(" https://Hub.Example.net/quang/ants/runs/01H-x_9 ").unwrap();
     assert_eq!(
         run,
-        RunRef {
+        ForgeRunUrl {
             origin: "https://hub.example.net".to_owned(),
             account: "quang".to_owned(),
             repo: "ants".to_owned(),
@@ -167,7 +167,7 @@ fn a_run_of_the_bus_forge_is_told_from_the_actions_runs_of_github_and_forgejo() 
         "ftp://hub.example.net/quang/ants/runs/7",
         "",
     ] {
-        assert_eq!(bus(other), None, "{other}");
+        assert_eq!(ForgeRunUrl::parse(other), None, "{other}");
     }
 }
 

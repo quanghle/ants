@@ -1,0 +1,16 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "source": "S-01",
+  "at": "2025-01-01T12:07:00Z",
+  "base_url": "https://hub.example",
+  "repo": "quang/ants",
+  "pull": 7,
+  "url": "https://hub.example/quang/ants#7",
+  "head": "0123456789abcdef0123456789abcdef01234567",
+  "state": "open",
+  "blockers": [],
+  "reviews": []
+}
