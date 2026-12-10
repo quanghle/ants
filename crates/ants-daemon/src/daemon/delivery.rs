@@ -20,8 +20,11 @@ use crate::stream::notes;
 use super::{Handling, Inbox, Incoming};
 
 /// Reads of a channel thread a reply spending a turn makes, each after another post reached the channel first, before
-/// it is stored with the turns last read.
-const SPEND_TRIES: usize = 16;
+/// it fails, to be tried again on the message's redelivery: never stored with turns another post spent already.
+const SPEND_TRIES: usize = 64;
+
+/// Reads made at once before a reply spending a turn waits a little between them, as the channel keeps changing.
+const SPEND_TRIES_AT_ONCE: usize = 8;
 
 impl Inbox<'_> {
     /// Whether `incoming` is another ant's reply to a message or post the ant sent, which is prompted but not answered
@@ -539,7 +542,8 @@ impl Spending<'_> {
     /// Store `post`, answering the channel post `answered` at stream sequence `seq`, as message `id`, spending one of
     /// the thread's turns: the thread is read again and the post stored with what is left only while no other post
     /// reached the channel since, else read again, so members answering at once each spend a turn of their own. One
-    /// stored already under its id is not stored again.
+    /// stored already under its id is not stored again. Fails, never spending a turn twice, when the thread cannot be
+    /// read again or the channel keeps changing past [`SPEND_TRIES`] reads.
     pub(super) async fn store(
         &self,
         answered: &ChannelPost,
@@ -549,17 +553,18 @@ impl Spending<'_> {
     ) -> Result<Spent> {
         let thread = &answered.thread_id;
         let filter = subject::chan_room(&answered.channel);
-        for _ in 0..SPEND_TRIES {
+        for tried in 0..SPEND_TRIES {
+            if tried >= SPEND_TRIES_AT_ONCE {
+                let jitter = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), tried) % 50;
+                tokio::time::sleep(std::time::Duration::from_millis(10 + jitter)).await;
+            }
             let humans = self.humans.humans();
             let read = match self.threads.context(answered, seq, Earlier::Omitted, &humans).await {
                 Ok(mut read) => {
                     super::admission::fresh_budgets(&mut read.later, &humans, self.turn_budget);
                     read
                 }
-                Err(e) => {
-                    tracing::warn!(%thread, error = format!("{e:#}"), "rereading the thread's turns; posting");
-                    break;
-                }
+                Err(e) => return Err(e.context(format!("rereading the turns of thread {thread}"))),
             };
             if read.later.iter().any(|later| later.id == post.id) {
                 return Ok(Spent::Stored(post));
@@ -574,9 +579,7 @@ impl Spending<'_> {
                 bus::Expected::Moved => {}
             }
         }
-        tracing::warn!(%thread, "the channel kept changing while posting; posting with the turns last read");
-        bus::store(self.js, post.subject(), &post, id).await?;
-        Ok(Spent::Stored(post))
+        anyhow::bail!("the channel of thread {thread} kept changing while posting")
     }
 }
 
