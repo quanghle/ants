@@ -2,8 +2,9 @@
 # Run shard I of N of the workspace's tests: `scripts/test-shard.sh I/N` (default $ANTHUB_SHARD, else 1/1).
 #
 # Every test lands in exactly one shard, by a hash of its test binary's target and its name, so a test or binary added
-# later is sharded with no list to update. A binary without libtest (`harness = false` in a Cargo.toml) cannot list
-# its tests and goes whole to the shard of its target's hash. Doc tests run in shard 1. With `--plan`, prints the
+# later is sharded with no list to update. Each binary must answer libtest's `--list --format terse` and `--exact`, a
+# `harness = false` one too (the e2e binary does), and list a test: one listing none fails every shard, as its tests
+# would run in none. Doc tests run in shard 1. With `--plan`, prints the
 # assignment of every test instead of running it. Arguments after `--` go to `cargo test` building them.
 set -eu
 
@@ -44,16 +45,6 @@ BEGIN {
     for (c = 32; c < 127; c++) chars = chars sprintf("%c", c)
 }'
 
-# Targets built without libtest, as package:name.
-for manifest in crates/*/Cargo.toml; do
-    pkg=$(sed -n 's/^name = "\(.*\)"$/\1/p' "$manifest" | head -n 1)
-    awk -v pkg="$pkg" '
-        /^\[/ { name = "" }
-        /^name *= *"/ { split($0, a, "\""); name = a[2] }
-        /^harness *= *false/ && name != "" { print pkg ":" name }
-    ' "$manifest"
-done >"$tmp/no-harness"
-
 cargo test --locked --no-run --message-format=json "$@" >"$tmp/build.json"
 
 # One line per test binary: package directory, target kind, target name, executable.
@@ -74,16 +65,12 @@ status=0
 while read -r dir kind name exe; do
     pkg=$(sed -n 's/^name = "\(.*\)"$/\1/p' "$dir/Cargo.toml" | head -n 1)
     target="$pkg:$kind:$name"
-    if grep -qx "$pkg:$name" "$tmp/no-harness"; then
-        mine=$(echo "$target" | awk -v n="$n" "$hash_awk"' { print h($0) % n + 1 }')
-        [ "$plan" = 1 ] && { echo "$mine $target (whole)"; continue; }
-        [ "$mine" = "$i" ] || continue
-        echo "test-shard $shard: $target (whole)"
-        run || status=1
-        continue
-    fi
     run --list --format terse >"$tmp/list" || {
         echo "test-shard: $target does not list its tests" >&2
+        exit 1
+    }
+    grep -q ': test$' "$tmp/list" || {
+        echo "test-shard: $target lists no tests, so no shard would run them" >&2
         exit 1
     }
     sed -n 's/: test$//p' "$tmp/list" |
