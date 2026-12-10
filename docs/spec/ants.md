@@ -103,6 +103,51 @@ rules, else its approvers, like any command the ant runs, and the reply carries 
 2026-11-15, ants-0mi.108). A `handoff` from a thread whose branch holds unmerged commits tells the new thread of that
 branch (quang, 2026-11-24, ants-0mi.213).
 
+### When a worktree goes
+
+A worktree stays while anything may still need it, and goes once nothing does and nothing in it would be lost. Left to
+the thread's session, which is kept for 30 days, the worktrees of ended attempts piled up: one machine held 264 of
+them, 255 GB with their build outputs, and its disk was 93% full (quang, 2026-12-10, ants-app).
+
+- **An ended attempt's worktree goes.** Once the attempt a thread holds has ended, its task done, closed, reassigned or
+  released, the daemon removes the thread's worktree at its next sweep, without waiting for the session to expire
+  (quang, 2026-12-10, ants-app). An attempt that ended lost or stalled, its task still the ant's, keeps its worktree
+  for the next attempt, which reuses it, until the task closes or leaves the ant (quang, 2026-12-10, ants-app).
+- **Only when nothing would be lost.** It goes only with no uncommitted changes and every commit in it on a remote:
+  pushed, or included in the task's merged pull request (quang, 2026-12-10, ants-app). Every commit counts, on the
+  thread's branch, on any other branch checked out in the worktree or on a detached `HEAD`, and a commit made after the
+  pull request merged is not in it. Where no forge tells what the pull request included, as with no forge at all,
+  only pushed commits count, and whatever cannot be told is kept and reported, never removed. Files git ignores, such
+  as `target/`, are build outputs and go with it; a file git neither tracks nor ignores is an uncommitted change.
+- **Unsaved work is kept and reported, never deleted.** An ended attempt's worktree holding uncommitted changes or
+  commits on no remote stays, and `ants doctor` reports it: the ant, the thread, the task, what would be lost and the
+  disk it takes (quang, 2026-12-10, ants-app).
+- **Live work is never touched.** The worktree stays of a live attempt, running or parked on a `task_wait`, of a
+  thread whose task another live wait still waits on, and of a thread with a prompt running, as a last reply after
+  `task_done` (quang, 2026-12-10, ants-app).
+- **A thread without a task** loses its worktree after 7 days idle, when nothing would be lost; its session is kept
+  (quang, 2026-12-10, ants-app).
+- **A cap on an ant's worktrees.** Past a size of disk set per ant, 100 GB unless set, the worktrees with nothing to
+  lose of the threads idle longest go first, before their 7 days pass or their sessions expire (quang, 2026-12-10,
+  ants-app).
+- **A floor for the machine.** With less than 15% of its disk free, the daemon removes worktrees with nothing to lose
+  across its ants, of the threads idle longest first, as many ants each under its cap can still fill a disk together
+  (quang, 2026-12-10, ants-app).
+- **Neither cap nor floor removes unsaved or live work**: when that alone passes them, the worktrees stay and
+  `ants doctor` warns.
+- **A message after the worktree went** gets the thread a new worktree on the branch the removed one was on, from the
+  remote while the remote has it, else from the ant's `worktree_base`, and an `[ants]` line says which (quang,
+  2026-12-10, ants-app).
+- **Retiring an ant** removes every worktree of its with nothing to lose, keeps the others and names them in the
+  retirement's outcome, an admin order's included; the rest of its home is kept for a later add (quang, 2026-12-10,
+  ants-app; [colony.md](colony.md#the-life-of-an-ant)).
+
+The rule offers, on each surface: in `ants doctor`, the kept worktrees above and each ant's disk use against its cap;
+in admin orders, the kept worktrees a retirement names; in the docs, `docs/config.md` saying when a worktree goes,
+when it is kept, the cap's setting and the floor (quang, 2026-12-10, ants-app). `ants chat`, the web client, the MCP
+tools and `contrib/skills/` offer nothing for it: removal needs no one's action, and the next attempt's wake already
+names a branch left unpushed ([tasks.md](tasks.md#attempts)).
+
 ## Threads and prompts
 
 Every message to an ant belongs to a thread ([messaging.md](messaging.md)). Each message on a thread is one prompt to

@@ -146,7 +146,9 @@ Team names share one namespace with the names of ants and humans: no team takes 
   Nothing signs the file, so whoever carries it is trusted with the ant's memories (docs/config.md, Exporting and
   importing an ant; docs/auth.md, Moving an ant to another bus).
 - **Retired.** Retiring stops the ant and revokes its key; its home and memories are kept, so a later add using that
-  home restores what sense knew of it (docs/config.md, Retiring an added ant). A revoked ant leaves every channel and
+  home restores what sense knew of it (docs/config.md, Retiring an added ant), but for its worktrees with nothing to
+  lose, which go, the others named in the retirement's outcome (quang, 2026-12-10, ants-app;
+  [ants.md](ants.md#when-a-worktree-goes)). A revoked ant leaves every channel and
   ends the trail runs it left unfinished (docs/auth.md, Issuing and revoking credentials).
 
 ## Teams

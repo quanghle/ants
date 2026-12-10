@@ -116,6 +116,8 @@ All attempts of one assignee at a task share one thread, session and worktree (d
 - **Misses.** Each attempt ending lost or stalled is a miss, and the third stalls the task until its lead or a human
   assigns or reopens it (ants-r0ilb.24).
 - **Branches.** The next attempt's wake names a branch left unpushed (ants-r0ilb.23).
+- **Worktrees.** An ended attempt's worktree is removed once nothing in it would be lost, and kept and reported
+  otherwise ([ants.md](ants.md#when-a-worktree-goes); quang, 2026-12-10, ants-app).
 
 ### A trail before work
 
