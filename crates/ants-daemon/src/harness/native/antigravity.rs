@@ -62,6 +62,7 @@ const OWN_FLAGS: &[&str] = &[
 
 /// How long the `PreToolUse` hook waits for the daemon's answer ([`gate_hook`]), under the 30 seconds agy gives a hook
 /// by default, after which agy lets the call through.
+#[cfg(unix)]
 const GATE_TIMEOUT_SECS: u64 = 20;
 
 /// How long an ants MCP server has to connect, and each of its tool calls to answer: `ask_ant` waits up to 30 minutes.
