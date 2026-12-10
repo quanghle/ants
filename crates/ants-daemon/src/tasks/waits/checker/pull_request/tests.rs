@@ -12,7 +12,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use ants_proto::{Link, Requester, TaskDraft, TaskEvent, TaskId, TaskOp, TaskRequest, TaskState, TrailFunction};
+use ants_proto::{
+    Link, MergedPull, Requester, TaskDraft, TaskEvent, TaskId, TaskOp, TaskRequest, TaskState, TrailFunction,
+};
 use ants_test_support::user as p;
 use chrono::TimeDelta;
 use futures::future::BoxFuture;
@@ -66,8 +68,11 @@ impl TrailChecks for Forge {
     }
 }
 
+/// The head commit the stand-in tells of a merged pull request.
+const HEAD: &str = "ba5eba11";
+
 fn merged(commit: &str) -> Value {
-    json!({"output": "o/r#7 is merged", "done": true, "state": "merged", "commit": commit})
+    json!({"output": "o/r#7 is merged", "done": true, "state": "merged", "commit": commit, "head": HEAD})
 }
 
 /// The waits on pull requests answered by `forge`, their reads running unasked.
@@ -110,7 +115,9 @@ async fn the_merge_of_the_task_s_own_pull_request_closes_it_done_with_the_commit
     let task = history.expect("closed by the merge").task;
     assert_eq!(task.state, TaskState::Done);
     assert_eq!(task.reason.as_deref(), Some("pull request https://github.com/o/r/pull/7 merged as commit f00dcafe"));
-    assert_eq!(task.links, vec![Link::PullRequest { url: "https://github.com/o/r/pull/7".into(), number: Some(7) }]);
+    let merged = Some(MergedPull { head: Some(HEAD.into()), merge: Some("f00dcafe".into()) });
+    let url = "https://github.com/o/r/pull/7".into();
+    assert_eq!(task.links, vec![Link::PullRequest { url, number: Some(7), merged }], "the merge is on the link");
     assert_eq!(forge.asked.locked().first(), Some(&json!({"pr": 7, "repo": "o/r"})));
     assert!(fx.sent().is_empty(), "no turn");
 }
@@ -292,7 +299,7 @@ fn task(acceptance: &str, links: &[&str]) -> Task {
 }
 
 fn open(output: &str) -> Seen {
-    Seen { output: output.to_owned(), state: State::Open, act: Vec::new(), commit: None }
+    Seen { output: output.to_owned(), state: State::Open, act: Vec::new(), commit: None, head: None }
 }
 
 #[test]
@@ -319,17 +326,32 @@ fn the_first_check_sets_what_later_ones_are_compared_with_and_a_change_fires() {
         state: State::Merged,
         act: Vec::new(),
         commit: commit.map(str::to_owned),
+        head: None,
     };
+    let recorded = |merged: MergedPull| Link::PullRequest { url: url.into(), number: Some(7), merged: Some(merged) };
     let closes = decide(&wait, &task, url, merged(Some("abc")), false, &mut last, &redactor);
-    assert_eq!(closes, Some(Look::Close(format!("pull request {url} merged as commit abc"))));
+    let close = Look::Close(format!("pull request {url} merged as commit abc"));
+    let abc = MergedPull { head: None, merge: Some("abc".into()) };
+    assert_eq!(closes, Some(Look::Recorded(Box::new(recorded(abc.clone())), Box::new(close))), "recorded, then closed");
     let fires = decide(&wait, &task, other, merged(None), false, &mut last, &redactor);
     assert_eq!(fires, Some(Look::Tell(WaitOutcome::Fired, "o/r#7 is merged".to_owned())), "not the task's result");
     let by_other_url =
-        decide(&wait, &task, "https://GitHub.com/o/r/pull/7/files", merged(None), false, &mut last, &redactor);
-    assert!(matches!(by_other_url, Some(Look::Close(_))), "the same pull request, whatever its URL's form");
+        decide(&wait, &task, "https://GitHub.com/o/r/pull/7/files", merged(Some("abc")), false, &mut last, &redactor);
+    let Some(Look::Recorded(link, look)) = by_other_url else { panic!("{by_other_url:?}") };
+    assert!(matches!(*look, Look::Close(_)), "the same pull request, whatever its URL's form");
+    assert_eq!(*link, recorded(abc.clone()), "recorded on the task's own link");
     let after = self::task("Release notes written after merging.", &[url]);
     let fires = decide(&wait, &after, url, merged(Some("abc")), false, &mut last, &redactor);
-    assert_eq!(fires, Some(Look::Tell(WaitOutcome::Fired, "o/r#7 is merged".to_owned())));
+    let tell = Look::Tell(WaitOutcome::Fired, "o/r#7 is merged".to_owned());
+    assert_eq!(fires, Some(Look::Recorded(Box::new(recorded(abc)), Box::new(tell))), "also recorded");
+
+    let known = Seen { head: Some("c0ffee".into()), ..merged(Some("abc")) };
+    let mut recorded_task = self::task("", &[url]);
+    recorded_task.links = vec![recorded(MergedPull { head: Some("c0ffee".into()), merge: Some("abc".into()) })];
+    let again = decide(&wait, &recorded_task, url, known, false, &mut last, &redactor);
+    assert!(matches!(again, Some(Look::Close(_))), "a merge recorded already is not recorded again: {again:?}");
+    let told_nothing = decide(&wait, &task, url, merged(None), false, &mut last, &redactor);
+    assert!(matches!(told_nothing, Some(Look::Close(_))), "no commit told, nothing to record");
 }
 
 #[test]
@@ -404,7 +426,13 @@ fn a_pull_request_is_read_from_its_github_or_forgejo_url_into_the_trail_s_args()
 #[test]
 fn the_trail_s_result_is_read_and_requires_state_and_output() {
     let seen = Seen::read(&merged("F00D")).unwrap();
-    assert_eq!((seen.state, seen.commit.as_deref()), (State::Merged, Some("F00D")));
+    assert_eq!((seen.state, seen.commit.as_deref(), seen.head.as_deref()), (State::Merged, Some("F00D"), Some(HEAD)));
+    let older = json!({"output": "x", "done": true, "state": "merged", "commit": "f00d"});
+    assert_eq!(Seen::read(&older).unwrap().head, None, "a trail saved before the head tells none");
+    for odd in [json!("; rm -rf"), json!(""), json!(["abc"]), json!("a".repeat(65))] {
+        let odd = json!({"output": "x", "done": true, "state": "merged", "head": odd});
+        assert_eq!(Seen::read(&odd).unwrap().head, None, "a head is hex of at most 64 digits");
+    }
     let open = Seen::read(&json!({"output": "o/r#7 is ready to merge\n", "done": false, "state": "open"})).unwrap();
     assert_eq!((open.output.as_str(), open.state), ("o/r#7 is ready to merge", State::Open));
     let closed = Seen::read(&json!({"output": "o/r#7 is closed", "done": true, "state": "closed"})).unwrap();

@@ -1,6 +1,6 @@
 //! The watcher trail of contrib/skills/ants-pr-watch/SKILL.md, run as a watcher's check with the real worker and a
 //! fake host answering its command() reads as gh and a Forgejo API would, for each state of a pull request: what it
-//! tells blocks the pull request, when it is done, the state and merge commit a task's wait reads, that every command it
+//! tells blocks the pull request, when it is done, the state, merge commit and head a task's wait reads, that every command it
 //! runs is one the skill's allow rules let run, and that the skill's watch trigger runs it.
 
 use std::sync::Mutex;
@@ -83,12 +83,12 @@ fn output(result: Result<Value, String>, done: bool) -> String {
     ended(result, done).0
 }
 
-/// The output, state and commit of a check that succeeded, after checking it is done exactly when `done`.
-fn ended(result: Result<Value, String>, done: bool) -> (String, String, Value) {
+/// The output, state, commit and head of a check that succeeded, after checking it is done exactly when `done`.
+fn ended(result: Result<Value, String>, done: bool) -> (String, String, Value, Value) {
     let result = result.unwrap();
     let mut keys: Vec<&String> = result.as_object().unwrap().keys().collect();
     keys.sort();
-    assert_eq!(keys, ["act", "commit", "done", "output", "state"], "{result}");
+    assert_eq!(keys, ["act", "commit", "done", "head", "output", "state"], "{result}");
     let output = result["output"].as_str().unwrap();
     let passing = ["a draft", "checks running", "waiting for a review", "mergeability not computed yet"];
     let blockers = output.lines().filter_map(|l| l.strip_prefix("- "));
@@ -98,7 +98,7 @@ fn ended(result: Result<Value, String>, done: bool) -> (String, String, Value) {
     assert_eq!(result["done"], done, "{result}");
     assert_eq!(result["state"] != "open", done, "{result}");
     let state = result["state"].as_str().unwrap().to_owned();
-    (output.to_owned(), state, result["commit"].clone())
+    (output.to_owned(), state, result["commit"].clone(), result["head"].clone())
 }
 
 fn gh(state: &str, merge: &str, decision: &str, checks: Value) -> Value {
@@ -153,11 +153,15 @@ async fn the_pr_watch_skill_s_trail_tells_what_blocks_a_github_pull_request() {
     let (result, _) = check(&script, &args, &allow, |_| (0, ready.clone())).await;
     assert_eq!(output(result, false), "acme/widgets#7 is ready to merge");
 
-    for (state, told, commit) in [("MERGED", "merged", json!("f00d")), ("CLOSED", "closed", Value::Null)] {
+    for (state, told, commit, head) in
+        [("MERGED", "merged", json!("f00d"), json!("abc123")), ("CLOSED", "closed", Value::Null, Value::Null)]
+    {
         let mut gone = gh(state, "UNKNOWN", "", json!([]));
         gone["mergeCommit"] = if commit.is_null() { Value::Null } else { json!({"oid": commit}) };
+        gone["headRefOid"] = json!("abc123");
         let (result, _) = check(&script, &args, &allow, |_| (0, gone.clone())).await;
-        assert_eq!(ended(result, true), (format!("acme/widgets#7 is {told}"), told.to_owned(), commit));
+        let told = (format!("acme/widgets#7 is {told}"), told.to_owned(), commit, head);
+        assert_eq!(ended(result, true), told, "the head of a merged pull request only");
     }
 
     let (failed, _) = check(&script, &args, &allow, |_| (1, json!("gh: not logged in"))).await;
@@ -212,12 +216,13 @@ async fn the_pr_watch_skill_s_trail_tells_what_blocks_a_forgejo_pull_request() {
         "acme/widgets#7 is blocked:\n- checks running\n- waiting for a review (0 reviews)"
     );
 
-    for (state, merged, told, commit) in
-        [("closed", true, "merged", json!("f00d")), ("closed", false, "closed", Value::Null)]
-    {
+    for (state, merged, told, commit, head) in [
+        ("closed", true, "merged", json!("f00d"), json!("abc123")),
+        ("closed", false, "closed", Value::Null, Value::Null),
+    ] {
         let reads = forge(pull(state, merged, false), passing.clone(), approved.clone());
         let (result, commands) = check(&script, &public, &allow, reads).await;
-        assert_eq!(ended(result, true), (format!("acme/widgets#7 is {told}"), told.to_owned(), commit));
+        assert_eq!(ended(result, true), (format!("acme/widgets#7 is {told}"), told.to_owned(), commit, head));
         assert_eq!(commands.len(), 1, "an ended pull request needs no other read");
     }
 }

@@ -155,7 +155,7 @@ fn a_new_head_asks_each_review_again_and_reopens_those_closed() {
 
 /// The link of the pull request `url` as the task's result.
 fn pull(url: &str) -> TaskChange {
-    TaskChange::Linked { link: Link::PullRequest { url: url.to_owned(), number: None } }
+    TaskChange::Linked { link: Link::PullRequest { url: url.to_owned(), number: None, merged: None } }
 }
 
 #[test]

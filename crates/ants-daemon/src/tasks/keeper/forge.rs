@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use ants_proto::{
-    Assignee, Envelope, FORGE_CONSUMER, FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_STREAM, JsDomain, Link, STREAM, Task,
-    TaskId, ThreadId, UserId, Uuid, WaitKind,
+    Assignee, Envelope, FORGE_CONSUMER, FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_STREAM, JsDomain, Link, MergedPull,
+    STREAM, Task, TaskId, ThreadId, UserId, Uuid, WaitKind, is_commit_sha,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use async_nats::header::NATS_MESSAGE_ID;
@@ -73,7 +73,10 @@ enum Change {
     LeftQueue {
         reason: String,
     },
-    Landed,
+    Landed {
+        head: Option<String>,
+        merge_sha: Option<String>,
+    },
     Conflict,
     Ready,
     #[serde(other)]
@@ -113,6 +116,14 @@ impl Event {
             | Change::Closed { branch, author } => Some((branch, author)),
             _ => None,
         }
+    }
+
+    /// The commits a `landed` event tells, as far as it tells a valid one.
+    fn merged(&self) -> Option<MergedPull> {
+        let Change::Landed { head, merge_sha } = &self.change else { return None };
+        let valid = |sha: &Option<String>| sha.clone().filter(|sha| is_commit_sha(sha));
+        let merged = MergedPull { head: valid(head), merge: valid(merge_sha) };
+        merged.is_known().then_some(merged)
     }
 
     fn read(msg: &jetstream::Message) -> Result<Self> {
@@ -173,7 +184,7 @@ impl Event {
     }
 
     fn notice(&self, ant: &UserId, quiet: &Quiet) -> Option<String> {
-        if self.actor.as_ref() == Some(ant) && !matches!(self.change, Change::Landed) {
+        if self.actor.as_ref() == Some(ant) && !matches!(self.change, Change::Landed { .. }) {
             return None;
         }
         if quiet.pull && !matches!(self.change, Change::Commented { .. }) {
@@ -193,7 +204,7 @@ impl Event {
             }
             Change::Commented { author, body } => format!("{author} commented.{}", quoted(body)),
             Change::LeftQueue { reason } => format!("The pull request left the merge queue.{}", quoted(reason)),
-            Change::Landed => "The pull request was merged.".into(),
+            Change::Landed { .. } => "The pull request was merged.".into(),
             Change::Conflict => "The pull request conflicts with its base.".into(),
             Change::Ready => "The pull request is ready to merge.".into(),
             Change::Checks { checks } => {
@@ -332,7 +343,7 @@ async fn handle(keeper: &Keeper, js: &jetstream::Context, cursors: &DirectKv, ev
             .link_forge(
                 id,
                 event.pull_author().map(|(_, author)| author),
-                Link::PullRequest { url: event.url.clone(), number: Some(number) },
+                Link::PullRequest { url: event.url.clone(), number: Some(number), merged: event.merged() },
             )
             .await?
         && !task.state.is_closed()

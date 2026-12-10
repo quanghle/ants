@@ -640,12 +640,7 @@ impl Task {
             | TaskChange::Stalled { .. }
             | TaskChange::Closed { .. }
             | TaskChange::Reopened { .. } => self.change_work(event)?,
-            TaskChange::Linked { link } => {
-                if self.links.contains(link) {
-                    return Err(invalid("the task has that link already".to_owned()));
-                }
-                self.links.push(link.clone());
-            }
+            TaskChange::Linked { link } => self.link(link)?,
             TaskChange::Unlinked { link } => {
                 let before = self.links.len();
                 self.links.retain(|l| l != link);
@@ -658,6 +653,24 @@ impl Task {
             TaskChange::ReviewAsked { head, pull_request, round } => {
                 self.ask_review(head.as_ref(), pull_request.as_ref(), *round)?;
             }
+        }
+        Ok(())
+    }
+
+    fn link(&mut self, link: &Link) -> Result<(), TaskRefusal> {
+        if self.links.iter().any(|linked| linked.covers(link)) {
+            return Err(TaskRefusal::Invalid { why: "the task has that link already".to_owned() });
+        }
+        // A pull request's merge is recorded on its link, not beside it.
+        let recorded = match link {
+            Link::PullRequest { url, number, merged: Some(_) } => self.links.iter_mut().find(
+                |linked| matches!(linked, Link::PullRequest { url: u, number: n, .. } if u == url && n == number),
+            ),
+            _ => None,
+        };
+        match recorded {
+            Some(linked) => *linked = link.clone(),
+            None => self.links.push(link.clone()),
         }
         Ok(())
     }

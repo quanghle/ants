@@ -31,7 +31,8 @@ check's, so `output` names only what an ant acts on: what blocks the merge, in a
 running checks or other text that changes on its own. `done` is true once the pull request is merged or closed, which
 wakes the ant a last time and retires the watcher. A task's wait on the pull request reads more
 ([architecture.md](../../../docs/architecture/tasks.md#waits)): its `state` (`open`, `merged` or `closed`), its merge `commit`
-once merged, and `act`, the parts of `output` the ant acts on rather than waits out, worded as in `output`: the wait's
+once merged, its `head` (the pull request's head commit when it merged, which the daemon records with the commit on the
+task's link), and `act`, the parts of `output` the ant acts on rather than waits out, worded as in `output`: the wait's
 first check wakes the ant for one it was not told of yet.
 
 This trail reads a GitHub pull request through `gh`, or a Forgejo one through its API with `curl` when its args name
@@ -46,7 +47,7 @@ meta = {
 
 import json
 
-GH_FIELDS = "state,isDraft,mergeStateStatus,reviewDecision,reviews,statusCheckRollup,mergeCommit"
+GH_FIELDS = "state,isDraft,mergeStateStatus,reviewDecision,reviews,statusCheckRollup,mergeCommit,headRefOid"
 FAILED = ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"]
 MERGE_STATES = {
     "BEHIND": "the base branch moved on: rebase onto it",
@@ -75,7 +76,7 @@ def checks_line(failing, running):
 async def github(pr, repo):
     view = await read(f"gh pr view {pr} --repo {repo} --json {GH_FIELDS}")
     if view["state"] != "OPEN":
-        return view["state"].lower(), [], (view.get("mergeCommit") or {}).get("oid")
+        return view["state"].lower(), [], (view.get("mergeCommit") or {}).get("oid"), view.get("headRefOid")
     failing, running = [], False
     for check in view["statusCheckRollup"] or []:
         name = check.get("name") or check.get("context")
@@ -94,7 +95,7 @@ async def github(pr, repo):
     elif view["reviewDecision"] == "REVIEW_REQUIRED":
         blockers.append(f"waiting for a review ({reviews} reviews)")
     blockers.append(MERGE_STATES.get(view["mergeStateStatus"]))
-    return "open", [b for b in blockers if b], None
+    return "open", [b for b in blockers if b], None, None
 
 
 async def forgejo(pr, repo, api, token_env):
@@ -102,9 +103,9 @@ async def forgejo(pr, repo, api, token_env):
     base = f"curl -sf {auth}{api}/repos/{repo}"
     pull = await read(f"{base}/pulls/{pr}")
     if pull["merged"]:
-        return "merged", [], pull.get("merge_commit_sha")
+        return "merged", [], pull.get("merge_commit_sha"), (pull.get("head") or {}).get("sha")
     if pull["state"] != "open":
-        return "closed", [], None
+        return "closed", [], None, None
     status = await read(f"{base}/commits/{pull['head']['sha']}/status")
     reviews = await read(f"{base}/pulls/{pr}/reviews")
     statuses = status["statuses"] or []
@@ -124,14 +125,14 @@ async def forgejo(pr, repo, api, token_env):
         blockers.append(f"waiting for a review ({len(reviews)} reviews)")
     if not pull["mergeable"]:
         blockers.append("conflicts with the base branch")
-    return "open", [b for b in blockers if b], None
+    return "open", [b for b in blockers if b], None, None
 
 
 pr, repo = args["pr"], args["repo"]
 if args.get("api"):
-    state, blockers, commit = await forgejo(pr, repo, args["api"], args.get("token_env"))
+    state, blockers, commit, head = await forgejo(pr, repo, args["api"], args.get("token_env"))
 else:
-    state, blockers, commit = await github(pr, repo)
+    state, blockers, commit, head = await github(pr, repo)
 act = [b for b in blockers if not any(b.startswith(p) for p in PASSING)]
 if state != "open":
     output = f"{repo}#{pr} is {state}"
@@ -140,7 +141,7 @@ elif blockers:
 else:
     output = f"{repo}#{pr} is ready to merge"
     act = ["ready to merge"]
-{"output": output, "done": state != "open", "state": state, "act": act, "commit": commit}
+{"output": output, "done": state != "open", "state": state, "act": act, "commit": commit, "head": head if state == "merged" else None}
 ```
 
 Args, for GitHub:

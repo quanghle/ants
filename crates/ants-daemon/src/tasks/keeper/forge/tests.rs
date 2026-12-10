@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use super::*;
 
 mod event_names;
+mod landing;
 
 const BASE: &str = "https://hub.example";
 

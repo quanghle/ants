@@ -30,7 +30,7 @@
 //! `pr-blocked` saved, can never fire it.
 
 use ants_client::tasks::TaskHistory;
-use ants_proto::{Link, Resolution, Task, TaskChange, WaitKind, WaitOutcome};
+use ants_proto::{Link, MergedPull, Resolution, Task, TaskChange, WaitKind, WaitOutcome, is_commit_sha};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -120,17 +120,19 @@ pub enum State {
 }
 
 /// One check's result as the wait reads it: the trail's `output`, its `state`, what of the output the ant acts on
-/// (`act`) and, merged, its `commit`.
+/// (`act`) and, merged, its `commit` and the pull request's `head` when it merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seen {
     pub output: String,
     pub state: State,
     pub act: Vec<String>,
     pub commit: Option<String>,
+    pub head: Option<String>,
 }
 
 impl Seen {
-    /// The trail's result `{"output": str, "done": bool, "state": str, "act": [str], "commit": str|null}`.
+    /// The trail's result `{"output": str, "done": bool, "state": str, "act": [str], "commit": str|null, "head":
+    /// str|null}`, `head` as `commit` optional: a trail saved before it tells none.
     pub fn read(result: &Value) -> Result<Self> {
         let Some(output) = result.get("output").and_then(Value::as_str) else {
             bail!("the trail returned no output");
@@ -144,10 +146,14 @@ impl Seen {
         };
         let act = result.get("act").and_then(Value::as_array).into_iter().flatten();
         let act = act.filter_map(Value::as_str).map(str::to_owned).collect();
-        let commit = result.get("commit").and_then(Value::as_str).filter(|c| !c.is_empty() && c.len() <= 64);
-        let commit = commit.filter(|c| c.chars().all(|c| c.is_ascii_hexdigit())).map(str::to_owned);
-        Ok(Self { output: output.trim_end().to_owned(), state, act, commit })
+        let (commit, head) = (commit_of(result, "commit"), commit_of(result, "head"));
+        Ok(Self { output: output.trim_end().to_owned(), state, act, commit, head })
     }
+}
+
+/// The commit the trail's `result` tells under `key`, if it tells a valid one ([`is_commit_sha`]).
+fn commit_of(result: &Value, key: &str) -> Option<String> {
+    result.get(key).and_then(Value::as_str).filter(|sha| is_commit_sha(sha)).map(str::to_owned)
 }
 
 /// Whether `acceptance` asks for work after the merge: it says "after the merge", "after merging", "after merge" or
@@ -207,7 +213,7 @@ fn is_news(seen: &Seen, told: Option<&str>, redactor: &Redactor) -> bool {
 /// The link naming the pull request at `url` as a task's result.
 pub fn link(url: &str) -> Link {
     let number = PullRef::parse(url).map(|pull| pull.number);
-    Link::PullRequest { url: url.trim().to_owned(), number }
+    Link::PullRequest { url: url.trim().to_owned(), number, merged: None }
 }
 
 impl Checker<'_> {
@@ -341,14 +347,22 @@ fn decide(
 ) -> Option<Look> {
     let output = fit(&seen.output, redactor);
     match seen.state {
-        State::Merged if is_result(task, url) && !after_merge(&task.acceptance) && !lacks_trail(task) => {
-            let reason = match &seen.commit {
-                Some(commit) => format!("pull request {url} merged as commit {commit}"),
-                None => format!("pull request {url} merged"),
+        State::Merged => {
+            let look = if is_result(task, url) && !after_merge(&task.acceptance) && !lacks_trail(task) {
+                let reason = match &seen.commit {
+                    Some(commit) => format!("pull request {url} merged as commit {commit}"),
+                    None => format!("pull request {url} merged"),
+                };
+                Look::Close(reason)
+            } else {
+                Look::Tell(WaitOutcome::Fired, output)
             };
-            Some(Look::Close(reason))
+            Some(match merge_link(task, url, &seen) {
+                Some(link) => Look::Recorded(Box::new(link), Box::new(look)),
+                None => look,
+            })
         }
-        State::Merged | State::Closed => Some(Look::Tell(WaitOutcome::Fired, output)),
+        State::Closed => Some(Look::Tell(WaitOutcome::Fired, output)),
         State::Open => match last.iter_mut().find(|(w, at, _)| w == wait && at == url) {
             Some((_, _, before)) if *before != output => Some(Look::Tell(WaitOutcome::Fired, output)),
             Some(_) => None,
@@ -359,6 +373,23 @@ fn decide(
             }
         },
     }
+}
+
+/// The link of `task` to the pull request at `url`, as `seen` tells it merged, unless it records that already, or the
+/// check told no commit, or the task links the pull request not at all.
+fn merge_link(task: &Task, url: &str, seen: &Seen) -> Option<Link> {
+    let merged = MergedPull { head: seen.head.clone(), merge: seen.commit.clone() };
+    if !merged.is_known() {
+        return None;
+    }
+    task.links.iter().find_map(|link| match link {
+        Link::PullRequest { url: linked, number, merged: before }
+            if same(linked, url) && *before != Some(merged.clone()) =>
+        {
+            Some(Link::PullRequest { url: linked.clone(), number: *number, merged: Some(merged.clone()) })
+        }
+        _ => None,
+    })
 }
 
 /// Whether the live attempt of `task` uses a trail it has not: a merge of its result then wakes the ant rather than

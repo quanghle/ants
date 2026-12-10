@@ -114,22 +114,27 @@ impl Keeper {
         for _ in 0..TRIES {
             self.catch_up(view).await?.map_err(anyhow::Error::from)?;
             let Some(task) = view.set.get(id) else { return Ok(None) };
-            if task.links.contains(&link) {
+            if task.links.iter().any(|linked| linked.covers(&link)) {
                 return Ok(Some(task.clone()));
             }
-            let Some(author) = author else { return Ok(None) };
-            let Some(board) = self.stores.board(&id.board()).await? else { return Ok(None) };
-            let directory = self.directory().await?;
-            let by = if self.stores.is_human(author).await? {
-                Requester::Human(author.clone())
-            } else {
-                Requester::Ant(author.clone())
-            };
-            let change = TaskChange::Linked { link: link.clone() };
-            if let Err(refusal) = (Rights { board: &board, directory: &directory }).may_change(&by, task, &change) {
-                tracing::warn!(task = %id, %author, %refusal, "refusing a forge task link");
-                return Ok(None);
+            // A landing names no author: it only records the merge on the link an author's event made.
+            let recording = author.is_none() && task.links.iter().any(|linked| linked.records(&link));
+            if !recording {
+                let Some(author) = author else { return Ok(None) };
+                let Some(board) = self.stores.board(&id.board()).await? else { return Ok(None) };
+                let directory = self.directory().await?;
+                let by = if self.stores.is_human(author).await? {
+                    Requester::Human(author.clone())
+                } else {
+                    Requester::Ant(author.clone())
+                };
+                let change = TaskChange::Linked { link: link.clone() };
+                if let Err(refusal) = (Rights { board: &board, directory: &directory }).may_change(&by, task, &change) {
+                    tracing::warn!(task = %id, %author, %refusal, "refusing a forge task link");
+                    return Ok(None);
+                }
             }
+            let change = TaskChange::Linked { link: link.clone() };
             let event = TaskEvent {
                 task: id.clone(),
                 by: UserId::signer(),

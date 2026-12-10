@@ -74,7 +74,11 @@ fn a_task_as_folded_from_its_log() {
         }],
         links: vec![
             Link::Branch { name: "nav/tab-bar".to_owned() },
-            Link::PullRequest { url: "https://dev.quangle.net/udp/solid-squid/pulls/7".to_owned(), number: Some(7) },
+            Link::PullRequest {
+                url: "https://dev.quangle.net/udp/solid-squid/pulls/7".to_owned(),
+                number: Some(7),
+                merged: None,
+            },
             Link::External { system: "bd".to_owned(), id: "solid-squid-zrno.93".to_owned(), url: None },
             Link::Reference { label: "Design draft".to_owned(), url: "https://example.com/design".to_owned() },
         ],

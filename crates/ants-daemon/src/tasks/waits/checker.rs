@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ants_proto::{
-    DueReason, MAX_TASK_REASON, TASKS_BUCKET, TaskChange, TaskDue, TaskId, WaitKind, WaitOutcome, WaitSpec,
+    DueReason, Link, MAX_TASK_REASON, TASKS_BUCKET, TaskChange, TaskDue, TaskId, WaitKind, WaitOutcome, WaitSpec,
 };
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::{self, kv};
@@ -135,6 +135,9 @@ enum Look {
     Tell(WaitOutcome, String),
     /// The task's pull request merged: the task closes as done, for this reason.
     Close(String),
+    /// The task's pull request merged as the link tells: the link is recorded on the task, then the wait goes as the
+    /// look says.
+    Recorded(Box<Link>, Box<Look>),
     /// It waits on.
     Waits,
 }
@@ -214,16 +217,21 @@ impl Checker<'_> {
                     Look::Waits
                 }
             };
+            let (record, look) = match look {
+                Look::Recorded(link, look) => (Some(*link), *look),
+                look => (None, look),
+            };
             let change = match look {
                 Look::Fire(outcome) => TaskChange::WaitFired { outcome, output: None },
                 Look::Tell(outcome, output) => TaskChange::WaitFired { outcome, output: Some(output) },
                 Look::Close(reason) => pull_request::closed(reason),
+                Look::Recorded(..) => unreachable!("a look records one merge"),
                 Look::Waits => {
                     pass.at(wait.wait.deadline);
                     continue;
                 }
             };
-            self.fire(wait, change).await;
+            self.fire(wait, record, change).await;
             let again = now + RETRY;
             memory.asked.push((wait.clone(), again));
             pass.at(again);
@@ -281,7 +289,7 @@ impl Checker<'_> {
 
     /// Ask `change` of the attempt of `wait`, its firing or the task's close, as the ant under its attempt's fence, if
     /// it is still the attempt's armed wait.
-    async fn fire(&self, wait: &Watched, change: TaskChange) {
+    async fn fire(&self, wait: &Watched, record: Option<Link>, change: TaskChange) {
         let attempts = self.attempts;
         let Some(due) =
             attempts.read_due().await.and_then(|due| due.into_iter().find(|d| Watched::of(d).as_ref() == Some(wait)))
@@ -301,6 +309,15 @@ impl Checker<'_> {
             super::command_deadline(attempts, &held).await;
             return;
         }
+        // Recorded before the firing or close, so a merge leaves its commits on the task; a record the keeper refuses
+        // does not hold the firing back.
+        let held = match record {
+            Some(link) if attempts.ask(&held, TaskChange::Linked { link: link.clone() }).await.is_some() => {
+                let Some(held) = attempts.held(held.due.clone()).await else { return };
+                held
+            }
+            _ => held,
+        };
         let name = change.name();
         if attempts.ask_of_wait(&held, change).await.is_some() {
             tracing::info!(task = %wait.task, kind = wait.wait.kind.as_str(), change = name, "a wait fired");

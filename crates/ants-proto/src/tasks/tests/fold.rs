@@ -34,7 +34,7 @@ fn named_references_are_unique_by_exact_url_and_removal_leaves_other_links() {
     let add = |label, url: &str| {
         event("sq-a", "dev-a", 2, TaskChange::Linked { link: Link::Reference { label, url: url.into() } })
     };
-    let pr = Link::PullRequest { url: url.into(), number: None };
+    let pr = Link::PullRequest { url: url.into(), number: None, merged: None };
     let open = Task::apply(None, &created("sq-a", "dev-a", None)).unwrap();
     let open = Task::apply(Some(&open), &event("sq-a", "dev-a", 2, TaskChange::Linked { link: pr.clone() })).unwrap();
     let linked = Task::apply(Some(&open), &add("Design draft".into(), url)).unwrap();
@@ -49,6 +49,62 @@ fn named_references_are_unique_by_exact_url_and_removal_leaves_other_links() {
     let removed = Task::apply(Some(&both), &remove).unwrap();
     assert_eq!(removed.links, [pr, Link::Reference { label: "Design draft".into(), url: another.into() }]);
     assert!(Task::apply(Some(&removed), &remove).is_err());
+}
+
+#[test]
+fn a_merge_is_recorded_on_the_pull_request_s_link_not_beside_it() {
+    let url = "https://dev.example/o/r/pulls/7";
+    let pull = |merged| Link::PullRequest { url: url.into(), number: Some(7), merged };
+    let merge = MergedPull { head: Some("ba5eba11".into()), merge: Some("f00dcafe".into()) };
+    let link = |link: Link| event("sq-a", "dev-a", 2, TaskChange::Linked { link });
+    let open = Task::apply(None, &created("sq-a", "dev-a", None)).unwrap();
+    let linked = Task::apply(Some(&open), &link(pull(None))).unwrap();
+    assert!(Task::apply(Some(&linked), &link(pull(None))).is_err(), "linked already");
+
+    let merged = Task::apply(Some(&linked), &link(pull(Some(merge.clone())))).unwrap();
+    assert_eq!(merged.links, [pull(Some(merge.clone()))], "recorded on the link");
+    assert!(Task::apply(Some(&merged), &link(pull(Some(merge.clone())))).is_err(), "recorded already");
+    assert!(Task::apply(Some(&merged), &link(pull(None))).is_err(), "the link, merged, covers the one without");
+    let later = MergedPull { head: None, merge: merge.merge.clone() };
+    let changed = Task::apply(Some(&merged), &link(pull(Some(later.clone())))).unwrap();
+    assert_eq!(changed.links, [pull(Some(later))], "a record told again replaces the last");
+
+    let bare = Task::apply(Some(&open), &link(pull(Some(merge.clone())))).unwrap();
+    assert_eq!(bare.links, [pull(Some(merge.clone()))], "linked merged at once");
+    let other = Link::PullRequest { url: url.into(), number: None, merged: Some(MergedPull::default()) };
+    assert!(other.covers(&other) && !pull(None).covers(&other) && !other.covers(&pull(None)));
+    assert!(pull(None).records(&pull(Some(merge))), "a merge records on the same pull request");
+    assert!(!pull(None).records(&pull(None)) && !pull(None).records(&other), "a merge, and of the same number");
+}
+
+#[test]
+fn a_merged_pull_request_names_its_commits_in_hex() {
+    let open = Task::apply(None, &created("sq-a", "dev-a", None)).unwrap();
+    let with = |head: Option<&str>, merge: Option<&str>| {
+        let merged = MergedPull { head: head.map(str::to_owned), merge: merge.map(str::to_owned) };
+        let link = Link::PullRequest { url: "https://x/o/r/pulls/7".into(), number: None, merged: Some(merged) };
+        Task::apply(Some(&open), &event("sq-a", "dev-a", 2, TaskChange::Linked { link }))
+    };
+    assert!(with(Some("ba5eba11"), None).is_ok() && with(None, Some("F00D")).is_ok() && with(None, None).is_ok());
+    assert!(with(Some(&"a".repeat(64)), None).is_ok());
+    for odd in ["", "xyz", "abc def", &"a".repeat(65)] {
+        assert!(matches!(with(Some(odd), None), Err(TaskRefusal::Invalid { .. })), "head {odd:?}");
+        assert!(matches!(with(None, Some(odd)), Err(TaskRefusal::Invalid { .. })), "merge {odd:?}");
+    }
+}
+
+#[test]
+fn a_pull_request_link_reads_with_and_without_its_merge() {
+    let plain = r#"{"kind":"pull_request","url":"https://x/o/r/pulls/7","number":7}"#;
+    let read: Link = serde_json::from_str(plain).unwrap();
+    let url = "https://x/o/r/pulls/7";
+    assert_eq!(read, Link::PullRequest { url: url.into(), number: Some(7), merged: None });
+    assert_eq!(serde_json::to_string(&read).unwrap(), plain, "none is not written");
+    let with = r#"{"kind":"pull_request","url":"https://x/o/r/pulls/7","merged":{"merge":"f00d"}}"#;
+    let merged = MergedPull { head: None, merge: Some("f00d".into()) };
+    let read: Link = serde_json::from_str(with).unwrap();
+    assert_eq!(read, Link::PullRequest { url: url.into(), number: None, merged: Some(merged) });
+    assert_eq!(serde_json::to_string(&read).unwrap(), with);
 }
 
 #[test]

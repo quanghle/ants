@@ -100,7 +100,7 @@ impl Colony {
     }
 
     async fn link(&self, task: &TaskId, fence: u64, url: &str) {
-        let link = Link::PullRequest { url: url.to_owned(), number: None };
+        let link = Link::PullRequest { url: url.to_owned(), number: None, merged: None };
         let mut ask = change(&ant("dev-b"), task, TaskChange::Linked { link });
         ask.fence = Some(fence);
         applied(Some(self.keeper.answer(&ask).await.unwrap()));

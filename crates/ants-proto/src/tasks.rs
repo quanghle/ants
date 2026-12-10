@@ -407,11 +407,13 @@ pub enum Link {
     Branch {
         name: String,
     },
-    /// A pull request named as the task's result.
+    /// A pull request named as the task's result, with the commits it merged as once known.
     PullRequest {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         number: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        merged: Option<MergedPull>,
     },
     /// A reference in another system, such as a bd issue or spec requirement: `{system: "bd", id: "ants-r0ilb.3"}`.
     External {
@@ -427,6 +429,41 @@ pub enum Link {
     },
 }
 
+/// The commits of a pull request the forge reported merged, as far as it told them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MergedPull {
+    /// The pull request's head commit when it merged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The commit the merge made on the target branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<String>,
+}
+
+impl MergedPull {
+    /// Whether the forge told a commit of the merge.
+    pub fn is_known(&self) -> bool {
+        self.head.is_some() || self.merge.is_some()
+    }
+
+    fn check(&self) -> Result<(), String> {
+        for (what, sha) in [("head", &self.head), ("merge", &self.merge)] {
+            if let Some(sha) = sha
+                && !is_commit_sha(sha)
+            {
+                return Err(format!("a merged pull request's {what} is a commit of 1-64 hex digits"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `sha` names a commit as a pull request's merge records it: 1 to 64 hex digits, a SHA-256 object name at
+/// most.
+pub fn is_commit_sha(sha: &str) -> bool {
+    !sha.is_empty() && sha.len() <= 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl Link {
     fn reference_url(&self) -> Option<&str> {
         match self {
@@ -435,10 +472,32 @@ impl Link {
         }
     }
 
+    /// Whether a task holding `self` needs no link `other`: the same, or the same pull request with its merge recorded
+    /// where `other` records none.
+    pub fn covers(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::PullRequest { url, number, merged }, Self::PullRequest { url: u, number: n, merged: m }) => {
+                url == u && number == n && (merged == m || (merged.is_some() && m.is_none()))
+            }
+            _ => self == other,
+        }
+    }
+
+    /// Whether `self`, a link of a task, is the pull request `other` records a merge on: the same URL and number.
+    pub fn records(&self, other: &Self) -> bool {
+        matches!((self, other), (
+            Self::PullRequest { url, number, .. },
+            Self::PullRequest { url: u, number: n, merged: Some(_) },
+        ) if url == u && number == n)
+    }
+
     fn check(&self) -> Result<(), String> {
         match self {
             Self::Branch { name } => check_field("branch name", name),
-            Self::PullRequest { url, .. } => check_field("pull request url", url),
+            Self::PullRequest { url, merged, .. } => {
+                check_field("pull request url", url)?;
+                merged.as_ref().map_or(Ok(()), MergedPull::check)
+            }
             Self::External { system, id, url } => {
                 check_field("external system", system)?;
                 check_field("external id", id)?;
