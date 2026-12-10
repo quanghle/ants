@@ -17,8 +17,10 @@ The required Linux test check runs as three shards of up to 30 minutes each, eve
 running its share: `scripts/test-shard.sh I/N` assigns each test to a shard by a hash of its binary and name, so a new
 test lands in one with no list to update (`--plan` prints the assignment; `anthub ci run test --shard 2/3` reproduces
 a shard). Every test binary answers libtest's `--list` and `--exact`, the e2e binary's own main too; one listing no
-tests fails the check. Start and finish timestamps in each job's log show its elapsed time. The check installs the
-pinned `nats-server` and fails if a test dependency is missing.
+tests, or a built test binary the script does not parse, fails the check. `I/N` takes exactly one slash (`2` or
+`1/2/3` exit 2), and `-- -p PKG` limits the doc tests, which run in shard 1, to that package. Start and finish
+timestamps in each job's log show its elapsed time. The check installs the pinned `nats-server` and fails if a test
+dependency is missing.
 GitHub Actions still runs the macOS and Windows checks, Linux release build and footprint check, weekly advisory
 scan, releases, and manual scaled stress tests.
 

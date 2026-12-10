@@ -4,8 +4,9 @@
 # Every test lands in exactly one shard, by a hash of its test binary's target and its name, so a test or binary added
 # later is sharded with no list to update. Each binary must answer libtest's `--list --format terse` and `--exact`, a
 # `harness = false` one too (the e2e binary does), and list a test: one listing none fails every shard, as its tests
-# would run in none. Doc tests run in shard 1. With `--plan`, prints the
-# assignment of every test instead of running it. Arguments after `--` go to `cargo test` building them.
+# would run in none; so does a built test binary whose cargo JSON line is not parsed. Doc tests run in shard 1, for the
+# workspace or, with `-p PKG` among the arguments, for those packages. A malformed shard exits 2. With `--plan`, prints
+# the assignment of every test instead of running it. Arguments after `--` go to `cargo test` building them.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -17,11 +18,15 @@ fi
 shard=${1:-${ANTHUB_SHARD:-1/1}}
 [ $# -gt 0 ] && shift
 [ "${1:-}" = -- ] && shift
+case $shard in
+[0-9]*/[0-9]*) ;;
+*) echo "test-shard: shard must be I/N, got $shard" >&2; exit 2 ;;
+esac
+case $shard in
+*[!0-9/]* | */*/*) echo "test-shard: shard must be I/N, got $shard" >&2; exit 2 ;;
+esac
 i=${shard%/*}
 n=${shard#*/}
-case "$i/$n" in
-*[!0-9/]* | /* | */) echo "test-shard: shard must be I/N, got $shard" >&2; exit 2 ;;
-esac
 if [ "$i" -lt 1 ] || [ "$i" -gt "$n" ]; then
     echo "test-shard: shard $shard out of range" >&2
     exit 2
@@ -47,11 +52,19 @@ BEGIN {
 
 cargo test --locked --no-run --message-format=json "$@" >"$tmp/build.json"
 
-# One line per test binary: package directory, target kind, target name, executable.
-sed -n '/"test":true},"features"/{
+# One line per test binary: package directory, target kind, target name, executable. A line of cargo's JSON the
+# pattern does not fit (a target with several kinds, reordered fields) is not dropped silently: the parsed lines are
+# counted against the test executables cargo reported.
+sed -n '/"profile":{[^}]*"test":true}/{
     /"executable":"/!d
     s/.*"manifest_path":"\([^"]*\)\/Cargo.toml".*"target":{"kind":\["\([a-z-]*\)"\][^}]*"name":"\([^"]*\)".*"executable":"\([^"]*\)".*/\1 \2 \3 \4/p
 }' "$tmp/build.json" >"$tmp/binaries"
+reported=$(grep '"executable":"' "$tmp/build.json" | grep -c '"profile":{[^}]*"test":true}' || true)
+parsed=$(wc -l <"$tmp/binaries" | tr -d ' ')
+if [ "$reported" -ne "$parsed" ]; then
+    echo "test-shard: cargo built $reported test binaries but $parsed were parsed, so some would run in no shard" >&2
+    exit 1
+fi
 [ "$plan" = 1 ] || date -u "+test-shard $shard: tests built at %Y-%m-%dT%H:%M:%SZ"
 [ -s "$tmp/binaries" ] || { echo "test-shard: cargo built no test binary" >&2; exit 1; }
 
@@ -88,8 +101,15 @@ while read -r dir kind name exe; do
     run --exact $(cat "$tmp/mine") || status=1
 done <"$tmp/binaries"
 
-if [ "$plan" = 0 ] && [ "$i" = 1 ]; then
+if [ "$plan" = 0 ] && [ "$i" -eq 1 ]; then
     echo "test-shard $shard: doc tests"
-    cargo test --locked --doc --workspace "$@" || status=1
+    # The whole workspace, unless the arguments select packages: --workspace would override their -p.
+    scope=--workspace
+    for arg in "$@"; do
+        case $arg in
+        -p | -p* | --package | --package=* | --workspace | --all) scope= ;;
+        esac
+    done
+    cargo test --locked --doc ${scope:+"$scope"} "$@" || status=1
 fi
 exit "$status"
