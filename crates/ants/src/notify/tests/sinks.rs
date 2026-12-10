@@ -285,6 +285,7 @@ async fn exec_and_http_sinks_take_the_notice_and_each_failure_is_reported() {
     ))
     .unwrap();
 
+    // A real timeout under test: the config takes whole seconds, 1s the least.
     let started = std::time::Instant::now();
     let results = test(&alice, "laptop").await;
     assert!(started.elapsed() < Duration::from_secs(5), "the sinks run at once, the hanging one for 1s");

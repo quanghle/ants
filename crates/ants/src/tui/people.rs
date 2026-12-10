@@ -198,6 +198,7 @@ mod tests {
         presence::ensure_bucket(&laptop).await.unwrap();
         let kv = DirectKv::new(&laptop, None, PRESENCE_BUCKET).await.unwrap();
         kv.put(key(&bob, device), "{}").await.unwrap();
+        let phone_client = phone.client();
         let mut io = Io::new(phone);
         told(&mut io, 5, &[&bob]).await;
         let log = server.restart_logging();
@@ -207,7 +208,9 @@ mod tests {
         // The bucket is gone, then bob is there again.
         let online = [&bob];
         let ((), ()) = tokio::join!(back, told(&mut io, 40, &online));
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // The server has taken all both clients sent once it answers a flush of each.
+        phone_client.flush().await.unwrap();
+        laptop.client().flush().await.unwrap();
         let log = std::fs::read_to_string(log).unwrap();
         assert!(log.contains("Server is ready") && !log.contains("Violation"), "{log}");
     }

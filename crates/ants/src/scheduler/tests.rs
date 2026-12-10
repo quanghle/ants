@@ -84,11 +84,12 @@ async fn a_missed_firing_is_caught_up_once_across_daemons() {
 
     let daemons = [tokio::spawn(run(schedule.clone())), tokio::spawn(run(schedule.clone()))];
     let inbox = subject::webhook_inbox(&p("dev-a"), &nightly);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while stored::<Envelope>(&js, &inbox).await.is_empty() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    ants_test_support::eventually_within(Duration::from_secs(10), "the missed firing sent", async || {
+        !stored::<Envelope>(&js, &inbox).await.is_empty()
+    })
+    .await;
+    // A real wait: nothing shows the other daemon tried too, whose duplicate would come as it connected.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     daemons.iter().for_each(tokio::task::JoinHandle::abort);
     let messages: Vec<Envelope> = stored(&js, &inbox).await;
     let [message] = &messages[..] else { panic!("one message: {messages:?}") };

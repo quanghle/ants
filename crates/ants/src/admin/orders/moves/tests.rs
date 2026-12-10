@@ -124,13 +124,14 @@ async fn a_move_is_one_order_to_two_machines_until_both_decided_it() {
 
     // Ended: the same command is another order, which m2 refuses.
     let refused = async {
-        let next = loop {
+        let mut next = None;
+        ants_test_support::eventually("the order sent anew", async || {
             let stored = orders::stored(&js, &dev_a).await.unwrap();
-            if let Some((_, next)) = stored.into_iter().find(|(machine, order)| *machine == m2 && order.id != half.id) {
-                break next;
-            }
-            tokio::time::sleep(POLL).await;
-        };
+            next = stored.into_iter().find(|(machine, order)| *machine == m2 && order.id != half.id).map(|(_, o)| o);
+            next.is_some()
+        })
+        .await;
+        let next = next.unwrap();
         record(&on_m2, &next, &m2, OrderState::Refused, json!("no harness codex")).await;
         record(&on_m1, &next, &m1, OrderState::Refused, json!("m2 ended the move: no harness codex")).await;
     };

@@ -505,6 +505,7 @@ mod tests {
             assert!(!phished.out.exists());
 
             let stopped = &refused;
+            // A real wait: the request is sent and repeated, and the stop must come while no answer does.
             let err = register(stopped, &store, tokio::time::sleep(REPEAT * 5)).await.unwrap_err().to_string();
             assert!(err.contains("stopped"), "{err}");
             assert!(!stopped.out.exists());

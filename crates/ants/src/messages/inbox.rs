@@ -742,9 +742,13 @@ mod tests {
         };
         assert!(b_js.create_consumer_on_stream(consumer, STREAM).await.is_err(), "bob reads alice's inbox");
         let mut announced = b_client.subscribe(subject::stored_inbox(&alice)).await.unwrap();
+        let mut own = b_client.subscribe(subject::stored_inbox(&bob)).await.unwrap();
         b_client.flush().await.unwrap();
         bus::publish(&ant_js, &asks[0].reply(dev_a.clone(), "five", Role::Human).unwrap()).await.unwrap();
-        assert!(timeout(Duration::from_millis(500), announced.next()).await.is_err(), "bob hears alice's replies");
+        // What the hub announced of alice's reply came before this announcement of bob's own.
+        bus::publish(&ant_js, &Envelope::new(dev_a.clone(), bob.clone(), "for bob again")).await.unwrap();
+        timeout(Duration::from_secs(10), own.next()).await.expect("bob hears what is his own").unwrap();
+        assert!(timeout(Duration::ZERO, announced.next()).await.is_err(), "bob hears alice's replies");
     }
 
     #[tokio::test]

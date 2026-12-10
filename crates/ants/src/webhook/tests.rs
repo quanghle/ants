@@ -9,6 +9,8 @@ use std::assert_matches;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use ants_daemon::records::direct_kv::DirectKv;
@@ -96,11 +98,32 @@ async fn start_with(
     timeout: Duration,
     stop: impl Future<Output = Ended> + Send + 'static,
 ) -> (JoinHandle<Result<Ended>>, SocketAddr) {
+    let (ingress, addr, _) = start_counting(path, nats, timeout, stop).await;
+    (ingress, addr)
+}
+
+/// [`start_with`], also counting the times the config was loaded again: a request made once the count rose is
+/// served with what that load gave, as the serve loop takes no connection before it applied the load.
+async fn start_counting(
+    path: &Path,
+    nats: &str,
+    timeout: Duration,
+    stop: impl Future<Output = Ended> + Send + 'static,
+) -> (JoinHandle<Result<Ended>>, SocketAddr, Arc<AtomicUsize>) {
     let config = Config::load(path).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (nats, path) = (nats.to_owned(), path.to_owned());
     let triggers = crate::reload::Triggers::new(path.clone(), None, Duration::from_millis(50)).unwrap();
-    let reload = Reload { triggers, load: move || Config::load(&path) };
-    (tokio::spawn(async move { serve_timing(config, &nats, None, listener, reload, stop, timeout).await }), addr)
+    let loads = Arc::new(AtomicUsize::new(0));
+    let counted = loads.clone();
+    let reload = Reload {
+        triggers,
+        load: move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Config::load(&path)
+        },
+    };
+    let ingress = tokio::spawn(async move { serve_timing(config, &nats, None, listener, reload, stop, timeout).await });
+    (ingress, addr, loads)
 }

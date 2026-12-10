@@ -422,7 +422,8 @@ mod tests {
             let me = Me { id: alice.clone(), role: Role::Human, assistant_of: None };
             async move { save_handle(&js, &me, None, &handle, Some(&out)).await }
         });
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // A real wait: nothing shows the read looked and found no chunks, and they must come after it did.
+        tokio::time::sleep(Duration::from_millis(200)).await;
         files::put(&js, &handle, &kept, b"kept").await.unwrap();
         let (saved, _, path) = getting.await.unwrap().unwrap();
         assert_eq!((saved, std::fs::read(path).unwrap()), (kept, b"kept".to_vec()));
@@ -467,7 +468,8 @@ mod tests {
                 let (js, me, handle, out) = (ant_js.clone(), me.clone(), handle.clone(), out.clone());
                 async move { save_handle(&js, &me, None, &handle, Some(&out)).await }
             });
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            // A real wait, as above.
+            tokio::time::sleep(Duration::from_millis(200)).await;
             files::put(&js, &handle, &attachment, b"kept").await.unwrap();
             let (saved, _, path) = getting.await.unwrap().unwrap();
             assert_eq!((saved, std::fs::read(path).unwrap()), (attachment, b"kept".to_vec()));

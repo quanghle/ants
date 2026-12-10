@@ -11,7 +11,7 @@ use ants_daemon::Harnesses;
 
 use crate::auth::{Issue, Registered, issue_host};
 use crate::credentials::issued::Kind;
-use crate::test_support::orders::{WAIT, host_of_m1};
+use crate::test_support::orders::{WAIT, await_outcome, host_of_m1};
 
 fn a(text: &str) -> Assignment {
     text.parse().unwrap()
@@ -183,15 +183,7 @@ async fn an_admin_reads_the_settings_and_changes_them_expecting_what_was_read() 
     assert_eq!(listed.iter().find(|o| o.id == pending.id).map(|o| o.state), Some(OrderState::Pending));
 
     let (ants, task) = host_of_m1(&server, &js, true, config()).await;
-    let decided = tokio::time::timeout(WAIT, async {
-        loop {
-            if let Some(outcome) = orders::outcome(&js, &pending).await.unwrap() {
-                return outcome;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    });
-    let decided = decided.await.expect("decided once back");
+    let decided = await_outcome(&js, &pending, WAIT).await;
     assert_eq!(decided.state, OrderState::Applied, "{:?}", decided.reason);
     let back = read(&admin, &js, &dev_a, WAIT).await.unwrap();
     assert_eq!(back.read.unwrap().settings.get(&["workdir".to_owned()]), Some(&json!(workdir)));
@@ -228,7 +220,8 @@ async fn sets_at_once_on_an_ant_never_read_wait_for_the_pending_read() {
     let model = set(&admin, &dev_a, &o3, WAIT);
     let log = set(&admin, &dev_a, &debug, WAIT);
     let host = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // A real wait: nothing shows the two sets waiting for the read, and the daemon must come after they began to.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         host_of_m1(&server, &js, true, config).await
     };
     let (model, log, (ants, task)) = tokio::join!(model, log, host);
@@ -273,13 +266,15 @@ async fn a_read_held_for_consent_is_waited_for_and_told_as_waiting() {
         machines.put(&key, serde_json::to_vec(&outcome).unwrap()).await.unwrap();
     };
     record(OrderState::Held).await;
-    let listed = decided(&js, &dev_a, order.id, Duration::from_millis(300)).await.unwrap();
+    // The wait runs out on purpose: a read held for consent is not decided, whatever the time.
+    let listed = decided(&js, &dev_a, order.id, Duration::from_millis(50)).await.unwrap();
     let held = listed.iter().find(|o| o.id == order.id);
     assert_eq!(held.map(|o| o.state), Some(OrderState::Held), "as it stands once the wait ran out");
     assert_eq!(waited(held, &m1).as_deref(), Some("the read waits for the consent of bob, held by the daemon of m1"));
 
     let applied = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Recorded while `decided` waits, not before it looks.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         record(OrderState::Applied).await;
     };
     let (listed, ()) = tokio::join!(decided(&js, &dev_a, order.id, WAIT), applied);
@@ -389,17 +384,11 @@ async fn the_shared_settings_are_created_once_changed_by_orders_and_served_on_ev
     std::fs::write(&path, edited.replace("\"o3\"", "\"o4\"")).unwrap();
     shared.listed(&ants_daemon::config::load(&path).unwrap().ants);
     ants.send_replace(vec![dev_a.clone()]);
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let records = crate::ants::machines::list(&js).await.unwrap();
-            if records.iter().any(|r| r.drift.get(&dev_a).is_some_and(|d| d == &["model"])) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    ants_test_support::eventually_within(WAIT, "the machine's record telling the drift", async || {
+        let records = crate::ants::machines::list(&js).await.unwrap();
+        records.iter().any(|r| r.drift.get(&dev_a).is_some_and(|d| d == &["model"]))
     })
-    .await
-    .expect("the machine's record tells the drift");
+    .await;
 
     // m2's host credentials may write dev-a's record, but not sign it as dev-a: m1 writes its config's over it.
     let forged =
@@ -410,15 +399,13 @@ async fn the_shared_settings_are_created_once_changed_by_orders_and_served_on_ev
     let applied = standby.record(&dev_a);
     assert!(applied.is_none_or(|r| r.fields.get("model") != Some(&json!("evil"))), "not applied");
     ants.send_replace(vec![dev_a.clone()]);
-    let mended = tokio::time::timeout(WAIT, async {
-        loop {
-            if let Some(record) = shared.record(&dev_a).filter(|r| r.fields.get("model") == Some(&json!("o4"))) {
-                return record;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    });
-    let mended = mended.await.expect("m1 writes its config's over the forged record");
+    let mut mended = None;
+    ants_test_support::eventually_within(WAIT, "m1 writing its config's over the forged record", async || {
+        mended = shared.record(&dev_a).filter(|r| r.fields.get("model") == Some(&json!("o4")));
+        mended.is_some()
+    })
+    .await;
+    let mended = mended.unwrap();
     assert_eq!(mended.machine.as_str(), "m1");
     assert_eq!(verified_of(&admin, &js, &dev_a).await, Some(mended.clone()));
 

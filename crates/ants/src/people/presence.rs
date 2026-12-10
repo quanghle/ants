@@ -283,13 +283,11 @@ mod tests {
         });
         let check = async {
             let mut found = HashSet::new();
-            for _ in 0..50 {
+            ants_test_support::eventually("the laptop following the inbox", async || {
                 found = present.following(&alice, devices, Following::Inbox).await;
-                if !found.is_empty() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+                !found.is_empty()
+            })
+            .await;
             assert_eq!(found, HashSet::from([laptop_id]), "the laptop follows the inbox");
             assert!(present.following(&alice, devices, Following::Approvals).await.is_empty());
             seen_tx.send(()).unwrap();
@@ -352,13 +350,11 @@ mod tests {
         let follow = while_following(&laptop, None, &alice, Some(laptop_id), Following::Inbox, seen_rx);
         let check = async {
             let mut found = HashSet::new();
-            for _ in 0..50 {
+            ants_test_support::eventually("the laptop following the inbox", async || {
                 found = present.following(&alice, [laptop_id], Following::Inbox).await;
-                if !found.is_empty() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+                !found.is_empty()
+            })
+            .await;
             assert_eq!(found, HashSet::from([laptop_id]), "the laptop follows the inbox");
             assert_eq!(online(&laptop).await.unwrap(), HashSet::from([alice.clone()]));
             seen_tx.send(()).unwrap();

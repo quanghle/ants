@@ -376,7 +376,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_settled_edit_triggers_a_reload() {
         let dir = ants_test_support::scratch_dir("reload-trigger");
         let path = dir.join("webhooks.toml");

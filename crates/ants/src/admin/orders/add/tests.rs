@@ -15,7 +15,7 @@ use crate::auth::{Issue, Registered};
 use crate::credentials::issued::{self, Kind};
 use crate::credentials::revoke;
 use crate::test_support::Server;
-use crate::test_support::orders::{SIGNED, WAIT, host_of_m1, p, with_signer, with_signer_at};
+use crate::test_support::orders::{SIGNED, WAIT, await_outcome, host_of_m1, p, with_signer, with_signer_at};
 
 /// The settings of `ants ant add` are those its flags give, as an `[[ant]]` table holds them, without the name and,
 /// unless given, the workdir.
@@ -183,16 +183,7 @@ async fn an_order_to_another_ant_is_decided_while_an_add_waits_for_the_signer() 
     assert_eq!(outcome(&js, &add).await.unwrap(), None, "the add waits for the signer");
     assert_eq!(outcome(&js, &behind).await.unwrap(), None, "the pause of dev-b waits behind its add");
 
-    let decided = async {
-        loop {
-            if let Some(decided) = outcome(&js, &behind).await.unwrap() {
-                return decided;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
-    let behind =
-        with_signer(&server, Box::pin(tokio::time::timeout(SIGNED, decided))).await.expect("decided after the add");
+    let behind = with_signer(&server, Box::pin(await_outcome(&js, &behind, SIGNED))).await;
     let added = outcome(&js, &add).await.unwrap().expect("the add is decided first");
     assert_eq!((added.state, added.reason.as_deref()), (OrderState::Applied, None), "{added:?}");
     assert_eq!((behind.state, behind.reason.as_deref()), (OrderState::Applied, None), "{behind:?}");
@@ -423,6 +414,7 @@ async fn add_orders_sent_at_once_leave_the_daemon_serving_every_ant() {
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             runtime.block_on(async move {
+                // The heartbeat is what the test measures: a real clock, as the daemon's own.
                 tokio::spawn(async move {
                     loop {
                         beats.fetch_add(1, Ordering::Relaxed);
@@ -473,12 +465,11 @@ async fn add_orders_sent_at_once_leave_the_daemon_serving_every_ant() {
     };
     let lookup = ants_daemon::mcp::jetstream_lookup(js.clone());
     let listed = async |name: &str| {
-        while lookup(p(name)).await.unwrap().is_none() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        ants_test_support::eventually("the ant listed", async || lookup(p(name)).await.unwrap().is_some()).await;
     };
     let alive = async || {
-        // The daemon's heartbeat, checked meanwhile: it stops when anything blocks the daemon's thread.
+        // The daemon's heartbeat, checked meanwhile: it stops when anything blocks the daemon's thread. A real wait:
+        // the blocked thread is what the check is for, and a pause this long tells it from a busy one.
         loop {
             let before = beats.load(Ordering::Relaxed);
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -523,8 +514,10 @@ async fn add_orders_sent_at_once_leave_the_daemon_serving_every_ant() {
         () = alive() => unreachable!(),
     }
     let before = beats.load(Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_ne!(beats.load(Ordering::Relaxed), before, "the daemon's thread is blocked");
+    ants_test_support::eventually_within(Duration::from_secs(5), "the daemon's thread unblocked", async || {
+        beats.load(Ordering::Relaxed) > before
+    })
+    .await;
     assert!(lookup(dev_a.clone()).await.unwrap().is_some(), "dev-a carries on");
     stop.send(()).unwrap();
     let ended = tokio::task::spawn_blocking(move || daemon.join()).await.unwrap();

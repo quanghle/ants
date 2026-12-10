@@ -204,13 +204,11 @@ async fn the_markers_of_cleared_and_pruned_titles_go_with_their_threads() {
     assert_eq!(meta.prune_titles(later, &gone).await.unwrap(), 2);
     assert_eq!(meta.adopt_title(&cleared, "Fix the build", &dev_a).await.unwrap(), None, "a marker for now");
     let left = [title_key(&alive)];
-    for _ in 0..100 {
-        if meta.kv.keys("title.*").await.unwrap() == left {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(meta.kv.keys("title.*").await.unwrap(), left, "the markers of threads gone expire");
+    // The server expires the markers on its own clock: a real wait, ended by their expiry.
+    ants_test_support::eventually("the markers of threads gone expiring", async || {
+        meta.kv.keys("title.*").await.unwrap() == left
+    })
+    .await;
     assert!(meta.adopt_title(&cleared, "Fix the build", &dev_a).await.unwrap().is_some());
     assert_eq!(meta.adopt_title(&alive, "Fix the build", &dev_a).await.unwrap(), None, "a live thread's clear wins");
 }

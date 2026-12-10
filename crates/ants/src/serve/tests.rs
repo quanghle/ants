@@ -497,7 +497,10 @@ async fn a_daemon_managing_the_nats_server_goes_on_with_no_ants() {
     };
     let serving = run(empty().unwrap(), empty, triggers(), std::future::pending(), shutdown, Idle::Wait);
     tokio::pin!(serving);
+    // On paused time the wait costs none: the clock moves on once `serving` has nothing left to do.
+    tokio::time::pause();
     assert!(tokio::time::timeout(Duration::from_millis(300), serving.as_mut()).await.is_err(), "goes on with no ants");
+    tokio::time::resume();
     stop.send(()).unwrap();
     assert_eq!(tokio::time::timeout(Duration::from_secs(5), serving).await.unwrap().unwrap(), Ended::Stopped);
     std::fs::remove_dir_all(dir).unwrap();

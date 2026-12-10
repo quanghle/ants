@@ -31,6 +31,24 @@ async fn next(posts: &mut mpsc::UnboundedReceiver<(String, Value)>) -> (String, 
     tokio::time::timeout(Duration::from_secs(10), posts.recv()).await.expect("a notification").unwrap()
 }
 
+/// Wait until the service has created `human`'s notify consumer, so what a test publishes next reaches it.
+async fn notify_consumer_exists(stream: &jetstream::stream::Stream, human: &ants_proto::UserId) {
+    let consumer = ants_proto::notify_consumer(human);
+    ants_test_support::eventually("the notify consumer", async || stream.consumer_info(&consumer).await.is_ok()).await;
+}
+
+/// Wait until `notify` holds back `total` notices under `key`, and return their counts by kind.
+async fn held_counts(notify: &jetstream::kv::Store, key: &str, total: u32) -> std::collections::BTreeMap<String, u32> {
+    let mut counts = std::collections::BTreeMap::new();
+    ants_test_support::eventually("the held notices", async || {
+        let Some(value) = notify.get(key).await.unwrap() else { return false };
+        counts = serde_json::from_slice::<ants_proto::HeldNotices>(&value).unwrap().counts;
+        counts.values().sum::<u32>() == total
+    })
+    .await;
+    counts
+}
+
 fn private(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
     #[cfg(unix)]
@@ -111,13 +129,7 @@ async fn a_human_is_notified_of_tool_requests_and_escalations_and_decides_on_a_l
     let (_ingress, addr) = start(&config, &server.url).await;
     let (_, own) = bus::connect(&server.url, Some(&creds), None, &alice, "test").await.unwrap();
     let stream = own.get_stream(STREAM).await.unwrap();
-    let consumer = ants_proto::notify_consumer(&alice);
-    for _ in 0..100 {
-        if stream.consumer_info(&consumer).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    notify_consumer_exists(&stream, &alice).await;
 
     let (_, ant) = server.connect(&dev_a).await;
     let tool = ants_proto::ToolCall {
@@ -266,12 +278,7 @@ async fn a_device_following_what_a_notice_is_about_gets_no_push_and_the_others_d
     .unwrap();
     let (_ingress, _) = start(&config, &server.url).await;
     let stream = laptop.get_stream(STREAM).await.unwrap();
-    for _ in 0..100 {
-        if stream.consumer_info(&ants_proto::notify_consumer(&alice)).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    notify_consumer_exists(&stream, &alice).await;
     let (_, ant) = server.connect(&dev_a).await;
     let escalate = async |text: &str| {
         let thread = ThreadId::generate();
@@ -300,12 +307,10 @@ async fn a_device_following_what_a_notice_is_about_gets_no_push_and_the_others_d
     });
     let check = async {
         let present = presence::Present::new(&laptop, None).await.unwrap();
-        for _ in 0..50 {
-            if !present.following(&alice, [laptop_id], Following::Inbox).await.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        ants_test_support::eventually("the laptop following the inbox", async || {
+            !present.following(&alice, [laptop_id], Following::Inbox).await.is_empty()
+        })
+        .await;
         escalate("which database?").await;
         assert_eq!(
             topics(&mut posts, 2).await,
@@ -349,12 +354,7 @@ async fn held_notices_are_dropped_unread_and_undecided_and_each_reply_is_notifie
     let (_two, _) = start(&config, &server.url).await;
     let (_, own) = bus::connect(&server.url, Some(&creds), None, &alice, "test").await.unwrap();
     let stream = own.get_stream(STREAM).await.unwrap();
-    for _ in 0..100 {
-        if stream.consumer_info(&ants_proto::notify_consumer(&alice)).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    notify_consumer_exists(&stream, &alice).await;
     let (_, ant) = server.connect(&dev_a).await;
     let send = async |envelope: &Envelope| {
         ant.publish(envelope.subject(), serde_json::to_vec(envelope).unwrap().into()).await.unwrap().await.unwrap();
@@ -413,10 +413,9 @@ async fn held_notices_are_dropped_unread_and_undecided_and_each_reply_is_notifie
     hold(&|prefs, now| prefs.snoozed_until = Some(now - chrono::TimeDelta::seconds(1))).await;
     send(&reply(&thread, "after the snooze")).await;
     assert_eq!(messages(&mut posts, 1).await, [replied("after the snooze")]);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), posts.recv()).await.is_err(),
-        "nothing sent twice, nothing held sent later"
-    );
+    // What came twice or later would come before the next reply.
+    send(&reply(&thread, "last")).await;
+    assert_eq!(messages(&mut posts, 1).await, [replied("last")], "nothing sent twice, nothing held sent later");
 
     assert!(stored::<ants_proto::ApprovalDecision>(&js, &asked.decision_subject()).await.is_empty(), "undecided");
     let seq = stream.get_last_raw_message_by_subject(&asked.subject()).await.unwrap().sequence;
@@ -445,12 +444,7 @@ async fn the_replies_on_a_thread_are_notified_once_it_is_quiet_folded_into_one()
     let (_service, _) = start(&config, &server.url).await;
     let (_, own) = bus::connect(&server.url, Some(&creds), None, &alice, "test").await.unwrap();
     let stream = own.get_stream(STREAM).await.unwrap();
-    for _ in 0..100 {
-        if stream.consumer_info(&ants_proto::notify_consumer(&alice)).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    notify_consumer_exists(&stream, &alice).await;
     let (_, ant) = server.connect(&dev_a).await;
     let (busy, other) = (ThreadId::generate(), ThreadId::generate());
     for (thread, text) in [(&busy, "starting"), (&other, "other"), (&busy, "done")] {
@@ -467,7 +461,12 @@ async fn the_replies_on_a_thread_are_notified_once_it_is_quiet_folded_into_one()
     got.sort();
     let pair = |title: &str, text: &str| (title.to_owned(), text.to_owned());
     assert_eq!(got, [pair("dev-a replied", "other"), pair("dev-a replied (2 replies on the thread)", "done")]);
-    assert!(tokio::time::timeout(Duration::from_millis(1500), posts.recv()).await.is_err(), "each thread once");
+    // A second push for a thread would come with or before the fold of a thread that starts after.
+    let asked = Envelope::on_thread(ThreadId::generate(), alice.clone(), dev_a.clone(), "go on");
+    let reply = asked.reply(dev_a.clone(), "last", ants_proto::Role::Human).unwrap();
+    ant.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap().await.unwrap();
+    let (_, body) = next(&mut posts).await;
+    assert_eq!(body["title"], "dev-a replied", "each thread once");
 }
 
 #[tokio::test]
@@ -489,12 +488,7 @@ async fn one_digest_of_what_a_snooze_held_back_follows_its_end_across_services()
     let (_two, _) = start(&config, &server.url).await;
     let (_, own) = bus::connect(&server.url, Some(&creds), None, &alice, "test").await.unwrap();
     let stream = own.get_stream(STREAM).await.unwrap();
-    for _ in 0..100 {
-        if stream.consumer_info(&ants_proto::notify_consumer(&alice)).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    notify_consumer_exists(&stream, &alice).await;
     let (_, ant) = server.connect(&dev_a).await;
     let hold = async |change: &(dyn Fn(&mut ants_proto::NotifyPrefs, chrono::DateTime<chrono::Utc>) + Sync)| {
         crate::people::quiet::update(&own, &alice, change).await.unwrap();
@@ -518,18 +512,9 @@ async fn one_digest_of_what_a_snooze_held_back_follows_its_end_across_services()
 
     let notify = own.get_key_value(ants_proto::NOTIFY_BUCKET).await.unwrap();
     let key = ants_proto::held_key(&alice);
-    let mut counts = std::collections::BTreeMap::new();
-    for _ in 0..100 {
-        if let Some(value) = notify.get(&key).await.unwrap() {
-            counts = serde_json::from_slice::<ants_proto::HeldNotices>(&value).unwrap().counts;
-            if counts.values().sum::<u32>() == 3 {
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let counts = held_counts(&notify, &key, 3).await;
     assert_eq!(counts, std::collections::BTreeMap::from([("approval".to_owned(), 1), ("completion".to_owned(), 2)]));
-    assert!(tokio::time::timeout(Duration::from_millis(500), posts.recv()).await.is_err(), "held back while snoozed");
+    assert!(posts.try_recv().is_err(), "held back while snoozed");
 
     hold(&|prefs, _| prefs.snoozed_until = None).await;
     let (_, digest) = next(&mut posts).await;
@@ -537,7 +522,12 @@ async fn one_digest_of_what_a_snooze_held_back_follows_its_end_across_services()
     let text = digest["message"].as_str().unwrap();
     assert!(text.starts_with("1 tool request, 2 replies held back by quiet hours or a snooze since "), "{text}");
     assert!(text.contains(&format!("1 tool request still pending:\n{} make", crate::tools::qualified(&asked))));
-    assert!(tokio::time::timeout(Duration::from_millis(1000), posts.recv()).await.is_err(), "one digest, sent once");
+    // A second digest would come with the first, before the next reply.
+    let question = Envelope::on_thread(thread.clone(), alice.clone(), dev_a.clone(), "go on");
+    let reply = question.reply(dev_a.clone(), "three", ants_proto::Role::Human).unwrap();
+    ant.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap().await.unwrap();
+    let (_, next_post) = next(&mut posts).await;
+    assert_eq!(next_post["title"], "dev-a replied", "one digest, sent once");
     assert!(notify.get(&key).await.unwrap().is_none(), "claimed");
     let seq = stream.get_last_raw_message_by_subject(&asked.subject()).await.unwrap().sequence;
     let state = crate::tools::state(&own, &stream, seq, &asked, chrono::Utc::now()).await.unwrap();
@@ -569,12 +559,7 @@ async fn messages_from_humans_mentions_and_run_ends_reach_the_sinks_held_like_th
     .unwrap();
     let (_service, _) = start(&config, &server.url).await;
     let stream = own.get_stream(STREAM).await.unwrap();
-    for _ in 0..100 {
-        if stream.consumer_info(&ants_proto::notify_consumer(&alice)).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    notify_consumer_exists(&stream, &alice).await;
     let (_, from_bob) = server.connect_as(&bob, ants_proto::Role::Human).await;
     let (_, from_dev_a) = server.connect(&dev_a).await;
     let (_, from_lead) = server.connect(&lead).await;
@@ -618,19 +603,10 @@ async fn messages_from_humans_mentions_and_run_ends_reach_the_sinks_held_like_th
     three(&thread).await;
     let notify = own.get_key_value(ants_proto::NOTIFY_BUCKET).await.unwrap();
     let key = ants_proto::held_key(&alice);
-    let mut counts = std::collections::BTreeMap::new();
-    for _ in 0..100 {
-        if let Some(value) = notify.get(&key).await.unwrap() {
-            counts = serde_json::from_slice::<ants_proto::HeldNotices>(&value).unwrap().counts;
-            if counts.values().sum::<u32>() == 3 {
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let counts = held_counts(&notify, &key, 3).await;
     let one = |kind: &str| (kind.to_owned(), 1);
     assert_eq!(counts, std::collections::BTreeMap::from([one("mention"), one("message"), one("run")]));
-    assert!(timeout(Duration::from_millis(500), posts.recv()).await.is_err(), "held back while snoozed");
+    assert!(posts.try_recv().is_err(), "held back while snoozed");
 
     let muted = ThreadId::generate();
     hold(&|prefs, now| {
@@ -644,5 +620,6 @@ async fn messages_from_humans_mentions_and_run_ends_reach_the_sinks_held_like_th
     three(&muted).await;
     send(&from_bob, &Envelope::on_thread(thread.clone(), bob.clone(), alice.clone(), "still on?")).await;
     assert_eq!(kinds(&mut posts, 1).await, [pair("message", "bob wrote")], "a mute holds back the others");
-    assert!(timeout(Duration::from_millis(500), posts.recv()).await.is_err(), "nothing held sent later");
+    send(&from_bob, &Envelope::on_thread(thread.clone(), bob.clone(), alice.clone(), "and again?")).await;
+    assert_eq!(kinds(&mut posts, 1).await, [pair("message", "bob wrote")], "nothing held sent later");
 }

@@ -375,9 +375,10 @@ mod tests {
         publish(&js, ask.subject(), json(&ask)).await;
         publish(&js, reply.subject(), json(&reply)).await;
         publish(&js_b, post.subject(), json(&post)).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Real waits: the hub stamps what it stores with its clock, and `mark` must fall strictly between the stamps.
+        tokio::time::sleep(Duration::from_millis(5)).await;
         let mark = Utc::now();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
         publish(&js_a, note.subject(), json(&note)).await;
         publish(&js, up.subject(), json(&up)).await;
         publish(&js_a, request.subject(), json(&request)).await;

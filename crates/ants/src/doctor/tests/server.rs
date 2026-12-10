@@ -154,15 +154,17 @@ async fn the_versions_check_waits_for_every_component_to_allow_renewal() {
     let _bus = crate::webhook::Bus::connect(&hook, Some(&creds), &server.url, None, "test").await.unwrap();
 
     let may = |s: &str| rights.may_publish(s);
-    for _ in 0..50 {
-        let running = versions::running(&js, may, chrono::Utc::now()).await.unwrap();
-        if running.components.iter().any(|c| c.what.starts_with("webhook github on")) {
-            assert_eq!(running.components.len(), 3, "{running:?}");
-            assert!(running.unseen.is_empty(), "{running:?}");
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let mut running = None;
+    ants_test_support::eventually("the webhook listed as running", async || {
+        let now = versions::running(&js, may, chrono::Utc::now()).await.unwrap();
+        let listed = now.components.iter().any(|c| c.what.starts_with("webhook github on"));
+        running = Some(now);
+        listed
+    })
+    .await;
+    let running = running.unwrap();
+    assert_eq!(running.components.len(), 3, "{running:?}");
+    assert!(running.unseen.is_empty(), "{running:?}");
     let check = versions().await;
     assert_eq!(check.status, Status::Warn, "{check}");
     let old = format!("the daemon of dev-a on m1 (ants 0.0.1, permissions {})", PERMISSIONS_VERSION.0 - 1);

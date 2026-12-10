@@ -31,7 +31,7 @@ use crate::text::ago;
 use crate::{ants::machines, auth};
 
 /// How often [`Admin::send`] looks for the outcome of the order it sent.
-pub(crate) const POLL: Duration = Duration::from_millis(250);
+pub(crate) const POLL: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_millis(250) };
 
 /// The credentials that sign an order: a human's device's, carrying the admin role.
 fn admin_creds<'a>(nats: &Nats<'a>) -> Result<&'a Path> {

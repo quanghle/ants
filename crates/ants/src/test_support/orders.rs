@@ -64,14 +64,26 @@ pub(crate) async fn host_of_m1_serving(
     };
     let (ants, watched) = tokio::sync::watch::channel(vec![p("dev-a")]);
     let task = tokio::spawn(host::run(host, watched));
-    tokio::time::timeout(WAIT, async {
-        while machines::machines_of(js, &p("dev-a")).await.unwrap_or_default().is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    ants_test_support::eventually_within(WAIT, "the host recording its ants", async || {
+        !machines::machines_of(js, &p("dev-a")).await.unwrap_or_default().is_empty()
     })
-    .await
-    .expect("the host records its ants");
+    .await;
     (ants, task)
+}
+
+/// The outcome the daemon recorded for `order`, once it did, within `within`.
+pub(crate) async fn await_outcome(
+    js: &jetstream::Context,
+    order: &ants_proto::AdminOrder,
+    within: Duration,
+) -> ants_proto::AdminOutcome {
+    let mut decided = None;
+    ants_test_support::eventually_within(within, "the order decided", async || {
+        decided = crate::admin::orders::outcome(js, order).await.unwrap();
+        decided.is_some()
+    })
+    .await;
+    decided.unwrap()
 }
 
 /// How long an order the signer answers may take: the daemon asks again every 5s.

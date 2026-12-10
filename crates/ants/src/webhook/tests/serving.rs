@@ -62,26 +62,36 @@ async fn stalled(addr: SocketAddr, metrics: SocketAddr, length: usize, sent: &[u
     );
     stream.write_all(head.as_bytes()).await.unwrap();
     stream.write_all(sent).await.unwrap();
-    for _ in 0..100 {
+    ants_test_support::eventually("the request getting under way", async || {
         let exposition = request(metrics, "GET", "/metrics", &[], b"").await.body;
-        if exposition.lines().any(|l| l == "ants_webhook_requests_in_flight 1") {
-            return stream;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("the request never got under way");
+        exposition.lines().any(|l| l == "ants_webhook_requests_in_flight 1")
+    })
+    .await;
+    stream
 }
 
 /// Send until the webhook is connected: 503 until then.
 async fn deliver(addr: SocketAddr, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Answer {
-    for _ in 0..100 {
+    answered_unless(addr, path, headers, body, &[503]).await
+}
+
+/// Send until the answer is none of `unready`.
+async fn answered_unless(
+    addr: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    unready: &[u16],
+) -> Answer {
+    let mut last = None;
+    ants_test_support::eventually(path, async || {
         let answer = request(addr, "POST", path, headers, body).await;
-        if answer.status != 503 {
-            return answer;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("{path} never connected");
+        let ready = !unready.contains(&answer.status);
+        last = Some(answer);
+        ready
+    })
+    .await;
+    last.unwrap()
 }
 
 #[tokio::test]
@@ -249,25 +259,19 @@ async fn an_edited_config_is_served_on_the_same_listener_and_a_bad_one_is_not() 
     };
     let path = server.dir().join("webhooks.toml");
     std::fs::write(&path, entry("github")).unwrap();
-    let (ingress, addr) = start(&path, &server.url).await;
+    let (ingress, addr, loads) = start_counting(&path, &server.url, REQUEST_TIMEOUT, std::future::pending()).await;
     let token = [("Authorization", "Bearer s3cret")];
     assert_eq!(deliver(addr, "/hooks/github", &token, b"one").await.status, 202);
     assert_eq!(request(addr, "POST", "/hooks/gitlab", &token, b"two").await.status, 404);
 
     std::fs::write(&path, entry("gitlab")).unwrap();
-    let mut answer = request(addr, "POST", "/hooks/gitlab", &token, b"two").await;
-    for _ in 0..100 {
-        if answer.status != 404 && answer.status != 503 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        answer = request(addr, "POST", "/hooks/gitlab", &token, b"two").await;
-    }
+    let answer = answered_unless(addr, "/hooks/gitlab", &token, b"two", &[404, 503]).await;
     assert_eq!(answer.status, 202, "{}", answer.body);
     assert_eq!(request(addr, "POST", "/hooks/github", &token, b"one").await.status, 404, "removed");
 
+    let loaded = loads.load(Ordering::SeqCst);
     std::fs::write(&path, "[[webhook]]\nname = \"broken\"\n").unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    ants_test_support::eventually("the broken config loaded", async || loads.load(Ordering::SeqCst) > loaded).await;
     assert_eq!(request(addr, "POST", "/hooks/gitlab", &token, b"three").await.status, 202, "still served");
     assert!(!ingress.is_finished());
 }
@@ -313,17 +317,8 @@ async fn a_stop_takes_no_more_requests_and_answers_those_under_way() {
     let mut under_way = stalled(addr, metrics, 2, b"x").await;
 
     stop.send(Ended::Replaced).unwrap();
-    let mut refused = false;
-    for _ in 0..100 {
-        if TcpStream::connect(addr).await.is_err() {
-            refused = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(refused, "still accepting connections");
+    ants_test_support::eventually("connections refused", async || TcpStream::connect(addr).await.is_err()).await;
     assert_eq!(answer_or_closed(idle).await, None, "an idle connection closes");
-    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!ingress.is_finished(), "waits for the request under way");
 
     under_way.write_all(b"y").await.unwrap();

@@ -11,7 +11,7 @@ use super::*;
 use crate::auth::{Issue, Registered, issue_host};
 use crate::credentials::issued::Kind;
 use crate::test_support::Server;
-use crate::test_support::orders::{WAIT, host_of_m1, host_of_m1_serving, p};
+use crate::test_support::orders::{WAIT, await_outcome, host_of_m1, host_of_m1_serving, p};
 
 /// Send `op` as [`Admin::send`] does, signed with the admin credentials of `nats`: the order, and its outcome as the
 /// daemon recorded it.
@@ -69,15 +69,7 @@ async fn a_machine_s_daemon_decides_each_order_to_its_ants_once_and_records_why(
     let (away, none) = away.unwrap();
     assert_eq!(none, None, "no daemon of m2 takes it");
 
-    let decided = tokio::time::timeout(WAIT, async {
-        loop {
-            if let Some(outcome) = outcome(&js, &forged).await.unwrap() {
-                return outcome;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    });
-    let decided = decided.await.expect("refused");
+    let decided = await_outcome(&js, &forged, WAIT).await;
     assert_eq!(decided.state, OrderState::Refused);
     assert!(decided.reason.as_deref().unwrap().contains("admin"), "{decided:?}");
     let listed = orders_of(&js, &dev_a).await.unwrap();
@@ -127,7 +119,6 @@ async fn a_machine_s_daemon_decides_each_order_to_its_ants_once_and_records_why(
 /// from m1 fails at once, saying the hub is out of reach, and nothing sends it later; one sent from the hub
 /// waits, pending, until the uplink is back.
 #[tokio::test]
-#[expect(clippy::too_many_lines, reason = "one scenario: orders through the uplink, then none while it is down")]
 async fn an_admin_behind_a_leaf_node_sends_orders_through_its_uplink_and_none_while_it_is_down() {
     use std::process::Command;
 
@@ -227,15 +218,7 @@ async fn an_admin_behind_a_leaf_node_sends_orders_through_its_uplink_and_none_wh
     assert_eq!(none, None, "m1's daemon is out of reach");
 
     reload(leaf_port);
-    let resumed = tokio::time::timeout(WAIT * 12, async {
-        loop {
-            if let Some(outcome) = outcome(&h_js, &waiting).await.unwrap() {
-                return outcome;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    });
-    let resumed = resumed.await.expect("m1's daemon decides it once the uplink is back");
+    let resumed = await_outcome(&h_js, &waiting, WAIT * 12).await;
     assert_eq!(resumed.state, OrderState::Refused);
     let stored = orders_of(&h_js, &dev_a).await.unwrap();
     assert_eq!(

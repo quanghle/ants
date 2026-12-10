@@ -71,6 +71,7 @@ async fn a_thread_shows_its_ants_tool_calls_once_each_as_last_stored() {
     ] {
         ant_js.publish(record.subject(), json(&record).into()).await.unwrap().await.unwrap();
     }
+    // A real wait: the hub stamps what it stores with its clock, and the reply must be stamped after the records.
     tokio::time::sleep(Duration::from_millis(5)).await;
     let reply = ask.reply(dev_a.clone(), "built", ants_proto::Role::Human).unwrap();
     js.publish(reply.subject(), json(&reply).into()).await.unwrap().await.unwrap();
@@ -280,6 +281,7 @@ async fn a_sealed_message_from_a_device_enrolled_mid_follow_opens_everywhere_it_
         tokio::time::sleep(Duration::from_secs(20)),
     );
     let asked = async {
+        // A real wait: nothing shows the follow subscribed and took its marker, and alice asks after it did.
         tokio::time::sleep(Duration::from_millis(200)).await;
         let laptop = enrolled("laptop");
         let alice_nats = crate::connection::Nats::new(&server.url, Some(&laptop), None, None).unwrap();

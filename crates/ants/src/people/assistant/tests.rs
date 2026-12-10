@@ -12,6 +12,12 @@ use super::*;
 use crate::connection::Nats;
 use crate::test_support::Server;
 
+/// Wait for `check` to hold, which the registries and checkers watching the hub in the background make so: the
+/// deadline only bounds a failure.
+async fn soon(what: &str, check: impl AsyncFnMut() -> bool) {
+    ants_test_support::eventually_every(Duration::from_millis(20), Duration::from_secs(10), what, check).await;
+}
+
 #[test]
 fn templated_ants_are_refused_and_wide_ones_warned_of() {
     let dir = ants_test_support::scratch_dir("assistant-check");
@@ -99,13 +105,7 @@ async fn a_human_grants_and_withdraws_its_assistant() {
     let _watching = reader.watch(js.clone(), ants_daemon::people::humans::RETRY);
     let honoured = async |assistant: Option<&str>| {
         let wanted = assistant.map(p);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while reader.assistant(&alice) != wanted {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the reader never saw {wanted:?}"));
+        soon(&format!("the reader seeing {wanted:?}"), async || reader.assistant(&alice) == wanted).await;
     };
 
     assert_eq!(put(&js, &creds, &alice, Some(p("pa")), Sealing::Keep).await.unwrap().0, None);
@@ -173,13 +173,7 @@ async fn an_enrolled_assistant_opens_and_seals_for_its_human_until_withdrawn() {
     let directory = Directory::open(&alice_js, &account).await.unwrap();
     let assistant = AssistantSealing::new(pa.clone(), xkey.clone(), registry, directory);
     let enrolled_now = async |wanted: Option<DeviceId>| {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while assistant.device_for(&alice) != wanted {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the assistant never saw {wanted:?}"));
+        soon(&format!("the assistant seeing {wanted:?}"), async || assistant.device_for(&alice) == wanted).await;
     };
     enrolled_now(Some(device)).await;
 
@@ -307,13 +301,8 @@ async fn a_following_checker_takes_withdrawals_and_revocations() {
     assert_eq!(checker.check(&pa, Some(&alice)).await, Acting::For(alice.clone()));
     let _following = checker.follow();
     let comes_to = async |expected: Acting| {
-        for _ in 0..100 {
-            if checker.acting(&pa, Some(&alice)) == expected {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("still {:?}, not {expected:?}", checker.acting(&pa, Some(&alice)));
+        let what = format!("{:?} coming to {expected:?}", checker.acting(&pa, Some(&alice)));
+        soon(&what, async || checker.acting(&pa, Some(&alice)) == expected).await;
     };
     // The watches start in the background: a change made before them is missed until the next refresh.
     checker.watching().await;
@@ -399,15 +388,10 @@ async fn an_assistant_s_marks_and_snoozes_count_for_its_human_while_granted() {
     assert!(meta.marks().await.unwrap().archived.is_empty());
 
     put(&js, &creds, &alice, None, Sealing::Keep).await.unwrap();
-    let withdrawn = async {
-        loop {
-            if meta.marks().await.unwrap().pinned.keys().collect::<Vec<_>>() == [&mine] {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), withdrawn).await.expect("withdrawn, pa's marks count no more");
+    soon("pa's marks withdrawn, counting no more", async || {
+        meta.marks().await.unwrap().pinned.keys().collect::<Vec<_>>() == [&mine]
+    })
+    .await;
     assert_eq!(meta.reminders().await.unwrap().snoozed.0.keys().collect::<Vec<_>>(), [&mine]);
     assert!(meta.change_thread_marks(&pinned, |m| m.pin(&pinned)).await.unwrap(), "alice's own pin");
     assert_eq!(meta.marks().await.unwrap().pinned.len(), 2);
@@ -636,13 +620,10 @@ async fn a_human_confirms_denies_or_pre_allows_its_assistant_s_decisions() {
     assert!(tools::held(&js, &stream, Utc::now()).await.unwrap().is_empty(), "nothing waits for alice");
 
     let act = |r: &ApprovalRequest| Act::Decision { ant: dev_a.clone(), request_id: r.id, verdict: Verdict::AllowOnce };
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while reader.answer(&alice, &pa, &act(&rm)).is_none() || reader.pre_allow(&alice, &pa).is_none() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    soon("the daemons' reader verifying alice's records", async || {
+        reader.answer(&alice, &pa, &act(&rm)).is_some() && reader.pre_allow(&alice, &pa).is_some()
     })
-    .await
-    .expect("the daemons' reader verifies alice's records");
+    .await;
     assert_eq!(reader.answer(&alice, &pa, &act(&push)), Some(ActAnswer::Confirm));
     assert_eq!(reader.answer(&alice, &pa, &act(&rm)), Some(ActAnswer::Deny));
     assert_eq!(reader.pre_allow(&alice, &pa).unwrap().rules, ["dev-a/execute:cargo test*"]);
@@ -697,16 +678,14 @@ async fn an_assistant_s_admin_orders_wait_for_its_human_to_consent() {
         store.send_order(order).await.unwrap()
     };
     let comes_to = async |order: &AdminOrder, state: OrderState| {
-        tokio::time::timeout(WAIT, async {
-            loop {
-                match crate::admin::orders::outcome(&js, order).await.unwrap() {
-                    Some(o) if o.state == state => return o,
-                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
-                }
-            }
+        let mut reached = None;
+        let what = format!("{} coming to {state:?}", order.op.describe());
+        ants_test_support::eventually_every(Duration::from_millis(20), WAIT, &what, async || {
+            reached = crate::admin::orders::outcome(&js, order).await.unwrap().filter(|o| o.state == state);
+            reached.is_some()
         })
-        .await
-        .unwrap_or_else(|_| panic!("{} comes to {state:?}", order.op.describe()))
+        .await;
+        reached.unwrap()
     };
     let nats = Nats::new(&server.url, Some(&creds), None, None).unwrap();
     let act = |o: &AdminOrder| format!("m1/dev-a/{}", o.id);
@@ -770,13 +749,7 @@ async fn revoking_a_human_whole_ends_its_assistant_s_grant_and_rules_and_takes_i
     let reader = Registry::new(human.clone()).verifying_grants(account);
     let _watching = reader.watch(bob_js, ants_daemon::people::humans::RETRY);
     let until = async |what: &str, done: &dyn Fn() -> bool| {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !done() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the reader never saw {what}"));
+        soon(&format!("the reader seeing {what}"), async || done()).await;
     };
     until("alice's grant and rules", &|| {
         reader.honours_assistant(&alice, &pa, Some(&alice)) && reader.pre_allow(&alice, &pa).is_some()
