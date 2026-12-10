@@ -62,7 +62,10 @@ are [tasks.md](tasks.md).
 - **On a shared cluster.** The owner sets up the colony with ants alone, its keys and signer included, and gives the
   host the public keys of its bus and store accounts, which ants shows; the host's operator signs the accounts, on a
   cluster running the NATS settings ants needs. ants needs nothing else of the host's, though a host may also take
-  the colony's revocations ([colony.md](colony.md#a-colony-on-a-hub)) (quang, 2026-12-10, ants-y8j).
+  the colony's revocations ([colony.md](colony.md#a-colony-on-a-hub)) (quang, 2026-12-10, ants-y8j). ants gives the
+  colony's side only: the host signs the accounts and takes revocations with NATS tools of its own, and tools in ants
+  for the host of a shared hub, adding colonies, upgrading every account at once and keeping the WebSocket origins of
+  the hosted pages, come later (quang, 2026-12-10, ants-wju).
 - **Several colonies on one machine.** One install holds credentials for each colony its user belongs to, and the
   machine runs a daemon for each colony it serves ants of (quang, 2026-12-10, ants-y8j).
 - **Platforms.** Release binaries cover Linux x86_64 and arm64, macOS arm64 and Windows x86_64 (README.md). Linux and

@@ -122,7 +122,8 @@ map's refinements (ants-npk); sense's depth (ants-bim); the stores' account of t
 the account key, taking tasks, teams, trails and reactions from `ants signer` (ants-qg9.9); the trail rule on Codex
 harnesses (ants-d76); a bound on the trail buckets' history (ants-htr); what ants gains for anthub (hub-p95.4 to
 hub-p95.7); many colonies on one hub, with an install holding credentials for several, a daemon per colony and a host's
-optional way to take a colony's revocations (ants-y8j); and, decided on 2026-12-10 (quang, 2026-12-10, ants-lxj),
+optional way to take a colony's revocations (ants-y8j), and after it, tools in ants for the host of a shared hub
+(ants-wju); and, decided on 2026-12-10 (quang, 2026-12-10, ants-lxj),
 removing `ants dash` (ants-oki), `sense_task` (ants-qyj) and an ant's own skip of the trail rule (ants-v7k), compacting
 an ant's sense data on an operator's request (ants-ija), delivering an ant's answer to another ant's reply (ants-8sq),
 and a task's dependencies changed after its creation and seen across boards (ants-0tb). Their order is quang's to set,
