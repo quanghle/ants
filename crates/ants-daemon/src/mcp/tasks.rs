@@ -208,8 +208,9 @@ struct TaskWait {
     /// board's review policy names, which the keeper creates as children of the task and assigns). Use `person`
     /// for personal decisions or approvals, not `input`.
     kind: String,
-    /// What it waits on: a task's id, a pull request's URL (GitHub or Forgejo), a CI run's URL (GitHub or Forgejo
-    /// Actions, or what the colony's trail ci-run reads), a background command's name or part of its command line (none: every command the turn leaves running), a
+    /// What it waits on: a task's id, a pull request's URL (GitHub, Forgejo or the colony's forge, `https://HOST/ACCOUNT/REPO#N`), a CI run's
+    /// URL (GitHub or Forgejo Actions, the colony's forge `https://HOST/ACCOUNT/REPO/runs/ID`, or what the colony's trail ci-run
+    /// reads), a background command's name or part of its command line (none: every command the turn leaves running), a
     /// person's name, the commit under review; none for a time, or for the task's own pull request:
     /// the latest linked as its result, as the daemon links the draft pull request it opens at the turn's end with
     /// `publish = "draft-pr"`. On review, a new commit asks the reviews closed again, the same commit keeps their
@@ -220,7 +221,7 @@ struct TaskWait {
     /// the task as done with no turn, unless its acceptance asks for work after the merge.
     #[serde(default)]
     result: bool,
-    /// On review: the URL of the pull request under review (GitHub or Forgejo), linked to the task as its result
+    /// On review: the URL of the pull request under review (GitHub, Forgejo or the colony's forge), linked to the task as its result
     /// first, so its reviews name it; by default the latest linked.
     #[serde(default)]
     pull_request: Option<String>,
@@ -832,8 +833,9 @@ impl Hub {
     async fn link_result(&self, thread: &ThreadId, held: &TaskDue, url: &str) -> Result<(), String> {
         if PullRef::parse(url).is_none() {
             return Err(format!(
-                "{url} is no pull request of GitHub (https://github.com/OWNER/REPO/pull/N) or Forgejo \
-                 (https://HOST/OWNER/REPO/pulls/N), so it cannot be the task's result"
+                "{url} is no pull request of GitHub (https://github.com/OWNER/REPO/pull/N), Forgejo \
+                 (https://HOST/OWNER/REPO/pulls/N) or the colony's forge (https://HOST/ACCOUNT/REPO#N), so it cannot be \
+                 the task's result"
             ));
         }
         let history = read_task(self.task_access()?, &held.task).await?;

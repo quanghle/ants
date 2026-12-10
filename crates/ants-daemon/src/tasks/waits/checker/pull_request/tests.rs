@@ -409,13 +409,14 @@ fn what_the_ant_was_told_of_a_pull_request_is_its_attempt_s_last_firing_on_it() 
 #[test]
 fn a_pull_request_is_read_from_its_github_or_forgejo_url_into_the_trail_s_args() {
     let gh = PullRef::parse("https://github.com/o/r/pull/7/files?w=1").unwrap();
-    assert_eq!(gh.args(true), json!({"pr": 7, "repo": "o/r"}));
+    assert_eq!(gh.args(true), Some(json!({"pr": 7, "repo": "o/r"})));
     let fj = PullRef::parse(" https://Dev.Example.net:3000/udp/solid-squid/pulls/42#issuecomment-1 ").unwrap();
     assert_eq!(
         fj.args(false),
-        json!({"pr": 42, "repo": "udp/solid-squid", "api": "https://dev.example.net:3000/api/v1"})
+        Some(json!({"pr": 42, "repo": "udp/solid-squid", "api": "https://dev.example.net:3000/api/v1"}))
     );
-    assert_eq!(fj.args(true)["token_env"], TOKEN_ENV);
+    assert_eq!(fj.args(true).unwrap()["token_env"], TOKEN_ENV);
+    assert_eq!((gh.bus(), fj.bus()), (None, None));
     for wrong in [
         "https://github.com/o/r/pulls/7",
         "https://dev.example.net/o/r/pull/7",
@@ -431,6 +432,72 @@ fn a_pull_request_is_read_from_its_github_or_forgejo_url_into_the_trail_s_args()
     ] {
         assert_eq!(PullRef::parse(wrong), None, "{wrong}");
     }
+}
+
+#[test]
+fn a_pull_request_of_the_bus_forge_is_read_from_its_host_account_repository_and_number_and_has_no_trail_args() {
+    let bus = PullRef::parse(" https://Hub.Example.net/quang/ants#42 ").unwrap();
+    assert_eq!(
+        bus.bus(),
+        Some(("https://hub.example.net", "ants", 42)),
+        "the state key pull.ants.42 drops the account"
+    );
+    assert_eq!(bus.args(true), None, "no trail checks it");
+    assert!(!same("https://hub.example.net/quang/ants#42", "https://hub.example.net/rauru/ants#42"), "accounts differ");
+    assert!(same("https://hub.example.net/quang/ants#42", "https://HUB.example.net/quang/ants#42"));
+    assert_eq!(
+        link("https://hub.example.net/quang/ants#42"),
+        Link::PullRequest { url: "https://hub.example.net/quang/ants#42".to_owned(), number: Some(42), merged: None }
+    );
+    assert!(
+        !same("https://hub.example.net/quang/ants#42", "http://hub.example.net/quang/ants#42"),
+        "the scheme counts"
+    );
+    assert!(!same("https://hub.example.net/quang/ants#42", "https://hub.example.net/quang/ants#43"));
+    // The forms of GitHub and Forgejo stay theirs, a fragment after the number included.
+    assert_eq!(PullRef::parse("https://github.com/o/r/pull/7#5").unwrap().bus(), None);
+    assert_eq!(PullRef::parse("https://dev.example.net/o/r/pulls/7#issuecomment-1").unwrap().bus(), None);
+    for wrong in [
+        "https://hub.example.net/ants#42",
+        "https://hub.example.net/quang/ants#0",
+        "https://hub.example.net/quang/ants#",
+        "https://hub.example.net/quang/ants#4x",
+        "https://hub.example.net/quang/ants#+4",
+        "https://hub.example.net/quang/Ants#4",
+        "https://hub.example.net/quang/an.ts#4",
+        "https://hub.example.net/a/b/ants#4",
+        "https://hub.example.net/Quang/ants#4",
+        "https://hub.example.net//ants#4",
+        "https://hub.example.net/quang//ants#4",
+        "https://hub.example.net/quang/#4",
+        "https://github.com/o/r#1",
+        "https://www.GitHub.com/o/r#1",
+        "https://github.com/r#1",
+        "https://hub.example.net/quang/ants/#4",
+        "https://hub.example.net/#4",
+        "https://hub.example.net#4",
+        "https://hub.example.net$(x)/quang/ants#4",
+        "ftp://hub.example.net/quang/ants#4",
+        "hub.example.net/quang/ants#4",
+    ] {
+        assert_eq!(PullRef::parse(wrong), None, "{wrong}");
+    }
+}
+
+#[tokio::test]
+async fn a_wait_on_a_pull_request_of_the_bus_forge_runs_no_trail_and_fires_at_its_deadline_alone() {
+    let Some(fx) = Fixture::start().await else { return };
+    let forge = Arc::new(Forge::default());
+    let none = BTreeMap::new();
+    let fired_now = |h: &TaskHistory| fired(h).is_some();
+    let url = "https://hub.example.net/quang/ants#7";
+    for (title, remote) in [("With trails", through(&forge)), ("No trails", Remote::default())] {
+        let (task, fence, _) = fx.started(title, "m1").await;
+        park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(url), TimeDelta::seconds(2))).await;
+        let history = checked_with(&fx, &task, &none, remote, fired_now).await.expect("the deadline fires it");
+        assert_eq!(fired(&history), Some(WaitOutcome::Deadline), "{title}");
+    }
+    assert!(forge.asked.locked().is_empty(), "no trail was run");
 }
 
 #[test]

@@ -77,7 +77,7 @@ fn firing(history: &TaskHistory) -> (Option<WaitOutcome>, Option<String>) {
 async fn a_run_ended_fires_the_wait_with_its_conclusion_and_one_running_waits_for_its_deadline() {
     let Some(fx) = Fixture::start().await else { return };
     let ci = Ci::new(true);
-    let run = "https://ci.example.net/o/r/runs/42";
+    let run = "https://ci.example.net/o/r/actions/runs/42";
     ci.answer(run, json!({"done": true, "conclusion": "failure", "output": "o/r run 42 (CI): failure"}));
     let env = BTreeMap::from([(TOKEN_ENV.to_owned(), "s3cret-token-value".to_owned())]);
     let fired_now = |h: &TaskHistory| fired(h).is_some();
@@ -89,7 +89,7 @@ async fn a_run_ended_fires_the_wait_with_its_conclusion_and_one_running_waits_fo
     assert_eq!(firing(&history), (Some(WaitOutcome::Fired), Some(told.to_owned())));
     assert_eq!(ci.asked.locked().first(), Some(&json!({"run": run, "token_env": TOKEN_ENV})));
 
-    let running = "https://ci.example.net/o/r/runs/43";
+    let running = "https://ci.example.net/o/r/actions/runs/43";
     ci.answer(running, json!({"done": false, "output": "o/r run 43 (CI): in_progress"}));
     let (task, fence, _) = fx.started("Wait for a slow run", "m1").await;
     park(&fx, &task, fence, wait(WaitKind::CiRun, Some(running), SOON)).await;
@@ -102,16 +102,73 @@ async fn a_run_ended_fires_the_wait_with_its_conclusion_and_one_running_waits_fo
 async fn a_failed_check_fires_nothing_and_the_deadline_still_does() {
     let Some(fx) = Fixture::start().await else { return };
     let ci = Ci::new(true);
-    let odd = "https://ci.example.net/o/r/runs/8";
+    let odd = "https://ci.example.net/o/r/actions/runs/8";
     ci.answer(odd, json!({"done": true, "output": "no conclusion"}));
     let fired_now = |h: &TaskHistory| fired(h).is_some();
-    for run in ["https://ci.example.net/o/r/runs/7", odd] {
+    for run in ["https://ci.example.net/o/r/actions/runs/7", odd] {
         let (task, fence, _) = fx.started("Wait on a failing check", "m1").await;
         park(&fx, &task, fence, wait(WaitKind::CiRun, Some(run), SOON)).await;
         let history = checked_with(&fx, &task, &BTreeMap::new(), through(&ci), fired_now).await.unwrap();
         assert_eq!(firing(&history), (Some(WaitOutcome::Deadline), None), "{run}");
     }
     assert_eq!(ci.asked.locked().len(), 2, "each checked once, the next check minutes later");
+}
+
+#[tokio::test]
+async fn a_wait_on_a_run_of_the_bus_forge_runs_no_trail_and_fires_at_its_deadline_alone() {
+    let Some(fx) = Fixture::start().await else { return };
+    let ci = Ci::new(true);
+    let run = "https://hub.example.net/quang/ants/runs/r-7";
+    let fired_now = |h: &TaskHistory| fired(h).is_some();
+    for (title, remote) in [("With trails", through(&ci)), ("No trails", Remote::default())] {
+        let (task, fence, _) = fx.started(title, "m1").await;
+        park(&fx, &task, fence, wait(WaitKind::CiRun, Some(run), TimeDelta::seconds(2))).await;
+        let history = checked_with(&fx, &task, &BTreeMap::new(), remote, fired_now).await.unwrap();
+        assert_eq!(firing(&history), (Some(WaitOutcome::Deadline), None), "{title}");
+    }
+    assert!(ci.asked.locked().is_empty(), "no trail was run");
+}
+
+#[test]
+fn a_run_of_the_bus_forge_is_told_from_the_actions_runs_of_github_and_forgejo() {
+    let run = bus(" https://Hub.Example.net/quang/ants/runs/01H-x_9 ").unwrap();
+    assert_eq!(
+        run,
+        RunRef {
+            origin: "https://hub.example.net".to_owned(),
+            account: "quang".to_owned(),
+            repo: "ants".to_owned(),
+            run_id: "01H-x_9".to_owned(),
+        },
+        "the state key run.ants.01H-x_9 drops the account"
+    );
+    for other in [
+        "https://hub.example.net/ants/runs/7",
+        "https://hub.example.net/ants/runs/r-7",
+        "https://hub.example.net/quang//runs/7",
+        "https://hub.example.net/quang/an.ts/runs/7",
+        "https://hub.example.net/quang/ants/runs/7/",
+        "https://hub.example.net/a/b/ants/runs/7",
+        "https://hub.example.net/Quang/ants/runs/7",
+        "https://hub.example.net//ants/runs/7",
+        "https://github.com/ants/runs/1",
+        "https://github.com/o/r/runs/1",
+        "https://www.github.com/o/r/runs/1",
+        "https://github.com/o/r/actions/runs/42",
+        "https://dev.example.net/o/r/actions/runs/42",
+        "https://hub.example.net/quang/Ants/runs/7",
+        "https://hub.example.net/quang/ants/runs/",
+        "https://hub.example.net/ants/runs/7/",
+        "https://hub.example.net/quang/ants/runs/7/jobs",
+        "https://hub.example.net/quang/ants/runs/7?x=1",
+        "https://hub.example.net/quang/ants/run/7",
+        "https://hub.example.net/runs/7",
+        "https://hub.example.net$(x)/quang/ants/runs/7",
+        "ftp://hub.example.net/quang/ants/runs/7",
+        "",
+    ] {
+        assert_eq!(bus(other), None, "{other}");
+    }
 }
 
 #[tokio::test]

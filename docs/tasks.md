@@ -286,7 +286,7 @@ the merge commit, with no turn, unless the acceptance asks for work after the me
 `after merging`, `after merge` or `post-merge`). With `publish = "draft-pr"`, the draft pull request the daemon opens at
 a turn's end is linked so, and a `pull_request` wait with no `on` waits on it.
 
-A daemon that runs no trails, or a colony with no trail `pr-blocked` saved, fails every `pull_request` wait at once
+A daemon that runs no trails, or a colony with no trail `pr-blocked` saved, fails every GitHub or Forgejo `pull_request` wait at once
 (`cannot_fire`, saying why). So does a `/pulls/N` link to a host that is not Forgejo: a check failing before one has
 succeeded asks the host's `/api/v1/version` with `curl`, and a definite answer of no Forgejo (a 4xx but 401, 403, 408
 and 429, or a 2xx without a version) ends the wait. A check failing otherwise (`gh` signed out, the forge out of
@@ -352,7 +352,7 @@ answers whether the run is done and its conclusion:
 | `{"unknown": true, "output": why}` | `cannot_fire` at once, the wake carrying why |
 | an error, or another shape | nothing; checked again later, until the deadline |
 
-A daemon that runs no trails, or a colony with no trail `ci-run` saved, fails every `ci_run` wait at once
+A daemon that runs no trails, or a colony with no trail `ci-run` saved, fails every `ci_run` wait on a GitHub or Forgejo run at once
 (`cannot_fire`, saying why). The skill [ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md#a-ci-run-the-trail-ci-run)
 ships one reading GitHub Actions through `gh` and Forgejo Actions through the Forgejo API; a human saves it once for
 the colony with `ants trail save ci-run.py` and adds the allow rules for its reads (`gh run view *`, `curl` on the
@@ -499,7 +499,8 @@ one running.
 ## Limits
 
 - A merge is seen only while the task waits on its pull request; one merged while the task is active closes nothing.
-  Only GitHub (github.com) and Forgejo pull requests are read, and only GitHub Actions runs.
+  Only GitHub (github.com), Forgejo and anthub pull requests are read, and only GitHub Actions and anthub runs by
+  default (the trail `ci-run` can read more).
 - A new head of a pull request asks reviews again only when the ant names it (`on`) in its wait on review; with no
   head, every closed review is asked again.
 - A background command's exit status is known only where the harness reports it (Claude Code, Codex); elsewhere the

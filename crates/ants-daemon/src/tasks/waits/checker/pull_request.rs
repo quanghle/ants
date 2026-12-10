@@ -23,11 +23,15 @@
 //!   wait.
 //! - **Closed** without a merge fires the wait.
 //!
+//! A pull request of the colony's bus forge (anthub, `https://HOST/ACCOUNT/REPO#N`) is not checked here: the task keeper judges
+//! its wait from the forge's state in the bus store, so the daemon's checker looks at its deadline alone, runs no trail
+//! and polls nothing.
+//!
 //! A check that fails (`gh` signed out, the server unreachable, a result of another shape) fires nothing, as a
 //! watcher's, and is logged as a warning; the deadline still does. But a first check of a Forgejo pull request that
 //! fails while its host answers `/api/v1/version` with no Forgejo version ends the wait as cannot fire, saying why; a
-//! host that does not answer, or a read the allow rules refuse, keeps it. A URL of neither forge, a daemon that runs no trails, or a colony with no trail
-//! `pr-blocked` saved, can never fire it.
+//! host that does not answer, or a read the allow rules refuse, keeps it. A URL of none of the three forges, a daemon that runs no trails, or a colony
+//! with no trail `pr-blocked` saved, can never fire a wait on a GitHub or Forgejo pull request.
 
 use ants_client::tasks::TaskHistory;
 use ants_proto::{Link, MergedPull, Resolution, Task, TaskChange, WaitKind, WaitOutcome, is_commit_sha};
@@ -48,15 +52,21 @@ enum Forge {
     GitHub,
     /// Any other host, its API under `/api/v1`, read with `curl`.
     Forgejo,
+    /// The colony's bus forge, `https://HOST/ACCOUNT/REPO#N`, judged by the task keeper from the bus.
+    Bus,
 }
 
 /// A pull request as a wait names it by its URL: `https://github.com/OWNER/REPO/pull/N` or
-/// `https://HOST/OWNER/REPO/pulls/N` (Forgejo), whatever follows the number.
+/// `https://HOST/OWNER/REPO/pulls/N` (Forgejo), whatever follows the number, or `https://HOST/ACCOUNT/REPO#N` (the
+/// bus forge, nothing after the number), each of `ACCOUNT` and `REPO` of lowercase letters, digits, `-` and `_`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRef {
     forge: Forge,
     /// `https://HOST`, lowercased.
     origin: String,
+    /// The bus forge's `ACCOUNT`; none for GitHub and Forgejo.
+    account: Option<String>,
+    /// `OWNER/REPO` for GitHub and Forgejo, the bus forge's plain `REPO`.
     repo: String,
     number: u64,
 }
@@ -67,6 +77,9 @@ impl PullRef {
         let (scheme, rest) = url.split_once("://")?;
         if !matches!(scheme, "https" | "http") {
             return None;
+        }
+        if let Some(pull) = Self::parse_bus(scheme, rest) {
+            return Some(pull);
         }
         let path = rest.split(['?', '#']).next()?;
         let mut parts = path.split('/');
@@ -88,20 +101,66 @@ impl PullRef {
         let number = number.parse::<u64>().ok().filter(|n| *n > 0)?;
         (host_ok && name(owner) && name(repo)).then(|| {
             let host = if forge == Forge::GitHub { "github.com".to_owned() } else { host };
-            Self { forge, origin: format!("{scheme}://{host}"), repo: format!("{owner}/{repo}"), number }
+            Self { forge, origin: format!("{scheme}://{host}"), account: None, repo: format!("{owner}/{repo}"), number }
         })
     }
 
-    /// The trail's args for it, naming [`TOKEN_ENV`] for a Forgejo one when `token`.
-    pub fn args(&self, token: bool) -> Value {
-        match self.forge {
+    /// `rest` (what follows `scheme://`) as a bus forge's pull request: `HOST/ACCOUNT/REPO#N`, and nothing else.
+    fn parse_bus(scheme: &str, rest: &str) -> Option<Self> {
+        let (path, number) = rest.split_once('#')?;
+        let (host, repo) = path.split_once('/')?;
+        let host = bus_host(host)?;
+        let number = number.chars().all(|c| c.is_ascii_digit()).then(|| number.parse::<u64>().ok()).flatten()?;
+        let (account, repo) = bus_repo(repo)?;
+        (number > 0).then(|| Self {
+            forge: Forge::Bus,
+            origin: format!("{scheme}://{host}"),
+            account: Some(account.to_owned()),
+            repo: repo.to_owned(),
+            number,
+        })
+    }
+
+    /// Where the bus forge holds it, as `(origin, repo, number)` with the plain `REPO` that its state key `pull.REPO.N`
+    /// names, the account's own bus holding no other account's: none for a GitHub or Forgejo pull request.
+    pub fn bus(&self) -> Option<(&str, &str, u64)> {
+        (self.forge == Forge::Bus).then_some((self.origin.as_str(), self.repo.as_str(), self.number))
+    }
+
+    /// The trail's args for it, naming [`TOKEN_ENV`] for a Forgejo one when `token`; none for a bus forge's, which no
+    /// trail checks.
+    pub fn args(&self, token: bool) -> Option<Value> {
+        Some(match self.forge {
             Forge::GitHub => json!({"pr": self.number, "repo": self.repo}),
             Forge::Forgejo if token => json!({
                 "pr": self.number, "repo": self.repo, "api": format!("{}/api/v1", self.origin), "token_env": TOKEN_ENV,
             }),
             Forge::Forgejo => json!({"pr": self.number, "repo": self.repo, "api": format!("{}/api/v1", self.origin)}),
-        }
+            Forge::Bus => return None,
+        })
     }
+}
+
+/// Whether `part` names an account or repository of the bus forge: one or more of `a-z`, `0-9`, `-` and `_`.
+fn bus_name(part: &str) -> bool {
+    !part.is_empty() && part.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_".contains(c))
+}
+
+/// `(ACCOUNT, REPO)` if `path` is exactly `ACCOUNT/REPO` of the bus forge.
+pub(super) fn bus_repo(path: &str) -> Option<(&str, &str)> {
+    let (account, repo) = path.split_once('/')?;
+    (bus_name(account) && bus_name(repo)).then_some((account, repo))
+}
+
+/// `host` lowercased if the bus forge may be there: a host of any kind but GitHub's, whose `https://github.com/o/r#1`
+/// is a repository's anchor and no pull request.
+pub(super) fn bus_host(host: &str) -> Option<String> {
+    let host = host.to_ascii_lowercase();
+    let ok = !host.is_empty()
+        && !host.starts_with(['-', '.', ':'])
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || "-.:".contains(c))
+        && !matches!(host.as_str(), "github.com" | "www.github.com");
+    ok.then_some(host)
 }
 
 /// Whether `part` names an owner or repository as a command may carry it: no shell, no option.
@@ -179,7 +238,7 @@ pub fn is_result(task: &Task, url: &str) -> bool {
 }
 
 /// Whether two URLs name one pull request, whatever their form.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.trim() == b.trim() || PullRef::parse(a).is_some_and(|pull| PullRef::parse(b) == Some(pull))
 }
 
@@ -232,8 +291,14 @@ impl Checker<'_> {
             return Ok(Look::Waits);
         };
         let Some(pull) = PullRef::parse(&url) else {
-            let why = format!("{url} is no pull request of GitHub (/pull/N) or Forgejo (/pulls/N)");
+            let why = format!(
+                "{url} is no pull request of GitHub (/pull/N), Forgejo (/pulls/N) or the colony's forge (HOST/ACCOUNT/REPO#N)"
+            );
             return Ok(Look::Tell(WaitOutcome::CannotFire, why));
+        };
+        let Some(args) = pull.args(self.token()) else {
+            // The bus forge's: the task keeper judges it from the bus store, so only the deadline is looked at here.
+            return Ok(Look::Waits);
         };
         let Some(trails) = self.remote.trails.as_deref() else {
             let why = "this daemon runs no trails, and a pull request is checked by the trail pr-blocked".to_owned();
@@ -244,7 +309,7 @@ impl Checker<'_> {
             pass.at(*next);
             return Ok(Look::Waits);
         }
-        let checked = match self.trail(trails, TRAIL, pull.args(self.token()), task.untrusted, now).await {
+        let checked = match self.trail(trails, TRAIL, args, task.untrusted, now).await {
             Ok(result) => Seen::read(&result),
             Err(e) => {
                 if trails.saved(TRAIL).await == Ok(false) {

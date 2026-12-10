@@ -5,6 +5,12 @@ description: See a pull request through to its merge with a watcher, a saved tra
 
 # Watching a pull request
 
+**Not for anthub.** A task waiting on a pull request or check run of anthub, the colony's bus forge
+(`https://HOST/ACCOUNT/REPO#N`, `https://HOST/ACCOUNT/REPO/runs/ID`), uses `task_wait` with that URL and needs neither trail below:
+the task keeper wakes it from the forge's state on the bus, with no polling and no trail saved
+([tasks.md](../../../docs/tasks.md#waits-on-the-forges-own-pull-requests-and-runs)). The trails `pr-blocked` and `ci-run` serve GitHub and Forgejo
+only, and a watcher on an anthub pull request has nothing to read.
+
 A watcher ([sense.md](../../../docs/sense.md#watchers)) checks something on an interval and wakes the ant only when
 the check's result changes. Watching a pull request with one takes three things, done once: the saved trail
 `pr-blocked`, which reads the pull request and tells what blocks it; allow rules letting the ant's daemon run its reads;
@@ -189,7 +195,8 @@ A task's wait on a CI run (`task_wait` with `{"kind": "ci_run", "on": RUN}`, [ta
 is checked by the saved trail `ci-run`, which the ant's daemon runs as a watcher runs `pr-blocked`, under the same
 allow rules, every 5 minutes, every 30 once ten checks found the run running. The daemon knows no CI host: it hands
 the trail the wait's `on` as it is, and the trail alone knows which hosts it reads, and how. A colony with no
-`ci-run` saved has every wait on a CI run fail at once (`cannot_fire`, saying so).
+`ci-run` saved has every wait on a CI run fail at once (`cannot_fire`, saying so), but for a wait on an anthub run
+(`https://HOST/ACCOUNT/REPO/runs/ID`), which no trail checks.
 
 What the trail takes and returns:
 
