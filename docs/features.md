@@ -22,7 +22,7 @@ flowchart LR
     end
 
     subgraph hub["Hub"]
-        hserver["nats-server<br/>JetStream domain: hub<br/>stream ANTS · 26 KV · ants_files"]
+        hserver["nats-server<br/>JetStream domain: hub<br/>stream ANTS · 29 KV · ants_files"]
         services["ants signer · channel serve<br/>webhook serve"]
         services <--> hserver
     end
@@ -37,7 +37,7 @@ flowchart LR
     cleaf <-->|"wss:// · tls:// · tunnel · bridge"| hserver
 ```
 
-- **Hub:** a `nats-server` with JetStream holding stream `ANTS` (inboxes, channels, notes, approvals, timelines, dead letters, admin orders), 26 KV buckets, attachment store `ants_files`, and stream `ANTS_SENSE` (each ant's signed, hash-chained sense event log, reachable by machine hosts only).
+- **Hub:** a `nats-server` with JetStream holding stream `ANTS` (inboxes, channels, notes, approvals, timelines, dead letters, admin orders), 29 KV buckets, attachment store `ants_files`, and stream `ANTS_SENSE` (each ant's signed, hash-chained sense event log, reachable by machine hosts only).
 - **Leaf:** optional local `nats-server` (`127.0.0.1:4222`) per node with a store-and-forward outbox (`ANTS_OUT`) that drains to the hub on reconnect. The forge connects with [forge credentials](auth.md#issuing-and-revoking-credentials) through an uplink issued with `--forge`.
 - **Daemon:** `ants daemon` runs per-ant ACP session pools, exposes collaboration tools to each session over MCP, and acks JetStream deliveries only after replies are stored. A harness definition's `protocol` key can run a CLI on its native protocol instead, behind an in-process ACP translator ([harness protocols](config/harnesses.md#harness-protocols)).
 - **Humans, assistants & ants:** humans own threads, decide tool approvals (a rejection can carry a note telling the ant what to do instead), and converse through the CLI or `ants chat`; optional personal assistant ants triage queues under device-signed grants; capability-tagged worker ants collaborate within shared turn budgets.
