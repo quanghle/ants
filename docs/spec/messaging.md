@@ -137,7 +137,9 @@ Both reach a human who answers in one step (quang, 2026-11-17, ants-eszte).
 
 - **Questions.** `ask_human` asks the thread's owner (else the default human) up to four questions with numbered
   options, several picks or a typed answer. The call returns at once and the answers arrive together in one later
-  message (quang, 2026-11-17, ants-3b3.55; quang, 2026-11-17, ants-0mi.162).
+  message (quang, 2026-11-17, ants-3b3.55; quang, 2026-11-17, ants-0mi.162). An answer to a question asked on a task
+  attempt's thread answers that attempt's wait on the person answering ([tasks](tasks.md#waits); quang, 2026-12-10,
+  ants-gt0).
 - **Tool requests.** A tool call the ant's rules do not allow goes to a human, or up the ant's chain: allow once, allow
   always (saying what always covers) or reject, a rejection optionally telling the ant what to do instead (quang,
   2026-11-17, ants-eszte.1; ants-eszte.4; ants-eszte.5). The first stored decision wins (quang, 2026-11-13, ants-548b).

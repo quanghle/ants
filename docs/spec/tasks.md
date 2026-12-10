@@ -171,6 +171,22 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
   hub-p95.5; see [ants and anthub](product.md#ants-and-anthub)).
 - **Supplied input.** An `input` wait is met only when the named person, or a lead of the board, explicitly supplies the
   input; an ordinary message does not meet it (ants-r0ilb.47).
+- **A key, never content, answers a person.** A `person` wait ends as answered only on a message carrying an exact key
+  to it; nothing reads a message's content to decide (quang, 2026-12-10, ants-gt0). Three keys answer it, and the
+  message is the ant's next prompt (quang, 2026-12-10, ants-gt0):
+  - any message by the waited person on the attempt's thread, a channel post or a direct message, however addressed:
+    the thread names the attempt, which has one wait at most;
+  - an `ants answer` to a question the ant asked on the attempt's thread, by the person waited on, as the question
+    names its thread;
+  - `ants reply TASK TEXT`, by which the waited human replies to the ant on the thread of the task's live attempt; it
+    fails, sending nothing, when no attempt at the task waits on that human (planned).
+
+  Today a channel post on the attempt's thread and an answer to a question asked there leave the wait armed, so only a
+  direct message on the thread ends it ([roadmap](roadmap.md#limits-today), ants-gt0). A message carrying none of
+  these keys, on a new thread, another thread, or a direct message naming no task, ends no wait: the ant gets it as any
+  other message and may end its own wait (quang, 2026-12-10, ants-gt0).
+- **Approvals are reviews, not persons.** An ant waiting on an approval of its anthub pull request waits on the review,
+  never on a person (quang, 2026-12-10, ants-gt0; hub-p95.5), and an ant's `whoami` and the task docs say so.
 
 ## Reviews and rulings
 
@@ -226,7 +242,8 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
 ## Surfaces
 
 - **CLI.** `ants task`, `ants board` and `ants colony set --trails`, with a human's credentials
-  (docs/tasks.md#where-it-shows).
+  (docs/tasks.md#where-it-shows); `ants reply TASK TEXT` answers a person wait on the CLI's human (planned; quang,
+  2026-12-10, ants-gt0).
 - **`ants chat`.** Boards under Work, `/task`, `/board`, `/colony`, and Home (docs/tasks.md#where-it-shows).
 - **Web client.** No board yet; a board view with the trail gate, references and supplied input comes with parity with
   `ants chat` (planned, ants-rix).

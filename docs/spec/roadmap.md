@@ -15,8 +15,9 @@ daemon per colony and a host's optional way to take a colony's revocations (ants
 the host of a shared hub (ants-wju); and, decided on 2026-12-10 (quang, 2026-12-10, ants-lxj), removing `ants dash`
 (ants-oki), `sense_task` (ants-qyj) and an ant's own skip of the trail rule (ants-v7k), compacting an ant's sense data
 on an operator's request (ants-ija), delivering an ant's answer to another ant's reply (ants-8sq), and a task's
-dependencies changed after its creation and seen across boards (ants-0tb). Their order is quang's to set, and the ants
-board lead turns them into tasks on board ants.
+dependencies changed after its creation and seen across boards (ants-0tb); and, decided the same day, the keys that
+answer a person wait, `ants reply TASK TEXT` among them (quang, 2026-12-10, ants-gt0). Their order is quang's to
+set, and the ants board lead turns them into tasks on board ants.
 
 ## Limits today
 
@@ -36,10 +37,15 @@ What the current build does not yet do, so no area promises it:
   key, also serves tasks, teams, trails and reactions.
 - **Growth.** Sense data is append-only and nothing compacts it yet (ants-x39hk.11.1), and the trail buckets keep every
   version of an entry (ants-htr).
+- **Answering a person wait.** Only a direct message by the person on the attempt's thread ends a `person` wait: a
+  channel post there and an answer to a question asked there leave it armed until its deadline (ants-gt0).
 - **Turn budgets under concurrent posts.** A channel thread's turn budget bounds a conversation, but concurrent posts
   can overspend it slightly (ants-wu8).
 
 ## Open questions for quang
 
-None now: quang answered every question this spec raised, the last on 2026-12-10 (ants-lxj, ants-y8j), and each
-answer is in its area. A rule nobody decided goes here, as a question with its options, until quang answers it.
+A rule nobody decided goes here, as a question with its options, until quang answers it.
+
+- **A question and its wait as one thing** ([tasks](tasks.md#waits), ants-gt0). Should `ask_human` with a task set
+  the attempt's `person` wait on the human asked, so asking and waiting are one call? Options: (a) yes, `ask_human`
+  takes the task and parks it on the answer; (b) no, the ant asks, then calls `task_wait`, as today.
