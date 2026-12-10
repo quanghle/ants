@@ -15,20 +15,11 @@ pub(crate) async fn set_paused(stores: &Stores, paused: bool) {
     stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
 }
 
-/// Wait up to 5 s for `holds` to hold.
-async fn until(what: &str, mut holds: impl AsyncFnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !holds().await {
-        assert!(tokio::time::Instant::now() < deadline, "{what} did not happen within 5 s");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
 #[tokio::test]
 async fn a_paused_board_starts_no_new_attempt_while_its_live_attempts_go_on() {
     let Some(server) = NatsServer::start() else { return };
     let (client, js) = bus_with_board(&server).await;
-    let asker = Asker::local_every(client, &js, None, Duration::from_millis(200)).await.unwrap();
+    let asker = Asker::local_every(client.clone(), &js, None, Duration::from_millis(50)).await.unwrap();
     let stores = Stores::open(&js, None).await.unwrap();
     let (running, _) = started_on(&asker, &stores, "Running").await;
     let (waiting, fence) = started_on(&asker, &stores, "Waiting").await;
@@ -52,7 +43,7 @@ async fn a_paused_board_starts_no_new_attempt_while_its_live_attempts_go_on() {
     assert_eq!((board.as_str(), by), ("sq", ants_test_support::human()));
 
     // Within one repair the due entries go; the running attempt stays, and its wait still fires.
-    until("the paused board's entries going", async || {
+    until_queued(&client, "the paused board's entries going", async || {
         due_of(&stores, "dev-b", &ready).await.is_none() && due_of(&stores, "backend", &pooled).await.is_none()
     })
     .await;
@@ -65,7 +56,7 @@ async fn a_paused_board_starts_no_new_attempt_while_its_live_attempts_go_on() {
 
     // Resumed, its tasks are due again within one repair, and start.
     set_paused(&stores, false).await;
-    until("the resumed board's entries coming back", async || {
+    until_queued(&client, "the resumed board's entries coming back", async || {
         due_of(&stores, "dev-b", &ready).await.is_some() && due_of(&stores, "backend", &pooled).await.is_some()
     })
     .await;

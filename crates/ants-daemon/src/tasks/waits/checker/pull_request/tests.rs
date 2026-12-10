@@ -19,12 +19,13 @@ use ants_test_support::user as p;
 use chrono::TimeDelta;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
-use super::super::tests::{checked_with, fired, park, wait};
+use super::super::tests::{checked_by, checked_with, fired, park, wait};
 use super::super::{MAX_TASK_REASON, Remote, TrailChecks};
 use super::*;
 use crate::sync::MutexExt as _;
-use crate::tasks::attempts::tests::Fixture;
+use crate::tasks::attempts::tests::{Fixture, quiet};
 use crate::tasks::keeper::tests::{applied, human};
 
 /// The trail's stand-in: answers each check with the result kept for its args' pull request, after a read of its own
@@ -34,6 +35,8 @@ use crate::tasks::keeper::tests::{applied, human};
 struct Forge {
     results: Mutex<BTreeMap<String, Value>>,
     asked: Mutex<Vec<Value>>,
+    /// How many checks it was asked for, told as each comes.
+    checks: watch::Sender<usize>,
     unsaved: bool,
 }
 
@@ -58,6 +61,7 @@ impl TrailChecks for Forge {
             let read = reads.read(TrailFunction::Command, json!({"command": "echo read"})).await;
             assert!(matches!(&read, ants_proto::CallAnswer::Ok(v) if v["status"] == 0), "{read:?}");
             self.asked.locked().push(args.clone());
+            self.checks.send_modify(|checks| *checks += 1);
             let key = format!("{}#{}", args["repo"].as_str().unwrap_or_default(), args["pr"]);
             self.results.locked().get(&key).cloned().ok_or_else(|| format!("no pull request {key}"))
         })
@@ -106,7 +110,7 @@ async fn the_merge_of_the_task_s_own_pull_request_closes_it_done_with_the_commit
     park(&fx, &task, fence, wait(WaitKind::PullRequest, None, TimeDelta::days(3))).await;
 
     let linking = async {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        quiet().await;
         assert_eq!(fx.task(&task).await.task.state, TaskState::Waiting, "no pull request linked yet");
         crate::tasks::waits::published(&fx.attempts(), &thread, "https://github.com/o/r/pull/7").await;
     };
@@ -180,8 +184,14 @@ async fn a_pull_request_ready_by_the_first_check_wakes_the_ant_once_and_a_failur
     // Waiting on, for another to merge it.
     park(&fx, &task, fence, waits()).await;
     let asked = forge.asked.locked().len();
-    assert!(checked_with(&fx, &task, &none, through(&forge), fired_now).await.is_none(), "told once");
-    assert_eq!(forge.asked.locked().len(), asked + 1, "checked, and found as told");
+    let told_once = async {
+        let mut checks = forge.checks.subscribe();
+        checks.wait_for(|checks| *checks > asked).await.unwrap();
+        quiet().await;
+        fired(&fx.task(&task).await)
+    };
+    assert_eq!(checked_by(&fx, &none, through(&forge), told_once).await, None, "checked, and found as told");
+    assert_eq!(forge.asked.locked().len(), asked + 1, "checked once, the next check minutes later");
 
     // A check failed while no checker ran: the next one's first check tells it.
     forge.answer("o/r#7", seen("o/r#7 is blocked:\n- checks failing: test", "checks failing: test"));

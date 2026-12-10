@@ -125,6 +125,8 @@ pub fn a_loaded_task_board_closes_each_task_once() {
             let human = runtime.block_on(Human::connect(&colony, &who));
             let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ ((n as u64 + 1) * 0x1234_5678));
             while !stop_chaos.load(Ordering::Relaxed) {
+                // The pace of the load itself: a human changing a task now and then, at random, not a wait for
+                // something to happen.
                 std::thread::sleep(Duration::from_millis(150 + rng.below(250)));
                 let id = &ids[usize::try_from(rng.below(ids.len() as u64)).unwrap()];
                 runtime.block_on(human.meddle(id, &teams, &mut rng, &counts, &asked));
@@ -139,6 +141,8 @@ pub fn a_loaded_task_board_closes_each_task_once() {
             let mut answered = BTreeSet::new();
             let mut rng = Rng(42);
             while !stop_all.load(Ordering::Relaxed) {
+                // Alice's reaction time to the waits on her and the stalls: she reads the board now and then as a
+                // person does, a pace of the scenario, over subprocess daemons telling her nothing.
                 std::thread::sleep(Duration::from_millis(300));
                 let Ok(tasks) = runtime.block_on(alice.all_tasks()) else { continue };
                 for task in tasks {
@@ -160,6 +164,8 @@ pub fn a_loaded_task_board_closes_each_task_once() {
             let mut signer_run = 1;
             for round in 0..2 {
                 for d in 0..daemon_count {
+                    // The schedule of the kills, which are to land mid-run: the load goes on for this long between
+                    // one and the next, so that each restarted daemon has served tasks before it is killed again.
                     std::thread::sleep(Duration::from_secs(5));
                     let mut held = daemons.locked();
                     let killed = stub::now_ms();
@@ -169,6 +175,7 @@ pub fn a_loaded_task_board_closes_each_task_once() {
                     held[d] = colony.daemon(d, daemon_count, &ants, runs[d]);
                     drop(held);
                     if d == daemon_count / 2 {
+                        // The same schedule: the signer goes down while the daemon restarted is still catching up.
                         std::thread::sleep(Duration::from_secs(3));
                         let killed = stub::now_ms();
                         signer.locked().kill();
@@ -187,11 +194,13 @@ pub fn a_loaded_task_board_closes_each_task_once() {
         std::thread::spawn(move || {
             while !stop_all.load(Ordering::Relaxed) {
                 footprint.sample("loaded");
+                // The interval of the samples.
                 std::thread::sleep(Duration::from_secs(3));
             }
         })
     };
     killer.join().unwrap();
+    // The load goes on this long after the last restart, which the daemons and the signer must take as they catch up.
     std::thread::sleep(Duration::from_secs(5));
     stop_chaos.store(true, Ordering::Relaxed);
     println!("load and kills over at {:.1?}", started.elapsed());
@@ -207,6 +216,8 @@ pub fn a_loaded_task_board_closes_each_task_once() {
         Err(format!("{} of {} tasks not closed:\n{}\n{}", open.len(), tasks.len(), describe(&open), logs()))
     });
     println!("drained at {:.1?}", started.elapsed());
+    // A quiet moment with the humans still at work: nothing closed is reopened, no ant is woken again; absence of
+    // an event can only be shown by waiting.
     std::thread::sleep(Duration::from_secs(3));
     stop_all.store(true, Ordering::Relaxed);
     for thread in threads {

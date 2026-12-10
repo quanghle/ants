@@ -112,6 +112,7 @@ async fn measure_a_board_of_3000_tasks_of_12_records() {
     for round in 0..4 {
         if round == 3 {
             eprintln!("waiting until no record is recent");
+            // A real wait, as the records are recent by the server's clock: this measurement is run by hand.
             tokio::time::sleep(std::time::Duration::from_secs(181)).await;
         }
         let before = received(&client);

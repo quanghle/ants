@@ -3,8 +3,6 @@
 //! past a message a stream relayed and a delete; it reads the records of the requests from when they were stored, not
 //! every record; and it catches up from the sequence it started at.
 
-use std::time::Duration;
-
 use ants_test_support::NatsServer;
 
 use super::*;
@@ -86,7 +84,7 @@ async fn the_view_reads_the_records_of_recent_requests_by_time_not_every_record(
     with_log(&js).await;
     let stores = Stores::open(&js, None).await.unwrap();
     let old = fill(&js, "sq", 20, 10, 100).await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // The records are acknowledged, so stored before now: those since now are the recent ones.
     let since = Utc::now();
     let recent = fill(&js, "new", 3, 1, 100).await;
 

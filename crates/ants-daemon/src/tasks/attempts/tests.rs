@@ -6,21 +6,73 @@
 //! naming the branch the lost attempt recorded; an attempt of another daemon still live is left to it; a message never
 //! answered ends the attempt on its thread lost.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use ants_proto::{AttemptEnd, Branch, COLONY_TTL, Envelope, TaskId, TaskState, WaitKind, WaitSpec};
+use ants_proto::{
+    AttemptEnd, Branch, COLONY_TTL, Envelope, TASK_QUEUE_BUCKET, TASKS_BUCKET, TaskId, TaskState, WaitKind, WaitSpec,
+    subject,
+};
 use ants_test_support::{NatsServer, user as p};
 use async_nats::jetstream;
+use futures::StreamExt as _;
+use tokio::sync::watch;
 
 use super::*;
-use crate::bus;
+use crate::bus::{self, relayed};
 use crate::pool::SessionStore;
-use crate::sync::MutexExt as _;
 use crate::tasks::keeper::Asker;
 use crate::tasks::keeper::tests::{applied, bus_with_board, create, human};
 
-/// What the wakes of dev-b sent.
-type Sent = Arc<Mutex<Vec<Envelope>>>;
+/// How long a test waits for what it expects to happen: a bound on failing, not a time to let anything happen.
+pub(crate) const BOUND: Duration = Duration::from_secs(10);
+
+/// How long a test leaves a loop alone to show that it does not act: an absence can only be shown by waiting, and the
+/// loops under test take their passes within milliseconds.
+pub(crate) async fn quiet() {
+    tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+/// What the wakes of one ant sent, its waiters told as each is sent.
+#[derive(Clone)]
+pub(crate) struct Sent(Arc<watch::Sender<Vec<Envelope>>>);
+
+impl Default for Sent {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(Vec::new())))
+    }
+}
+
+impl Sent {
+    /// The outbox of the wakes keeping what they send here.
+    pub(crate) fn outbox(&self) -> crate::mcp::Outbox {
+        let sent = self.clone();
+        Arc::new(move |envelope: Envelope| {
+            let sent = sent.clone();
+            Box::pin(async move {
+                sent.0.send_modify(|all| all.push(envelope));
+                Ok(())
+            })
+        })
+    }
+
+    pub(crate) fn all(&self) -> Vec<Envelope> {
+        self.0.borrow().clone()
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Vec<Envelope>> {
+        self.0.subscribe()
+    }
+
+    /// The envelopes once `n` were sent, failing after [`BOUND`].
+    pub(crate) async fn until(&self, n: usize) -> Vec<Envelope> {
+        let mut sent = self.subscribe();
+        let wait = sent.wait_for(|all| all.len() >= n);
+        match tokio::time::timeout(BOUND, wait).await {
+            Ok(Ok(all)) => all.clone(),
+            _ => panic!("{} wakes sent rather than {n}", self.all().len()),
+        }
+    }
+}
 
 /// A bus with the board, and dev-b's daemon on machine m1: its keeping, its wakes and what they sent, and a pool of
 /// fake harnesses.
@@ -45,16 +97,8 @@ impl Fixture {
         let lead = Asker::local(client, &js, None).await.unwrap();
         let (client, js) = bus::connect(&server.url, None, None, &p("dev-b"), "test").await.unwrap();
         let sent = Sent::default();
-        let kept = sent.clone();
-        let outbox: crate::mcp::Outbox = Arc::new(move |envelope: Envelope| {
-            let kept = kept.clone();
-            Box::pin(async move {
-                kept.locked().push(envelope);
-                Ok(())
-            })
-        });
         let marks = bus::ensure_attempts(&js, None, &p("dev-b")).await.unwrap();
-        let wakes = OwnWakes::of(&p("dev-b"), &js, outbox, SessionStore::memory(), marks);
+        let wakes = OwnWakes::of(&p("dev-b"), &js, sent.outbox(), SessionStore::memory(), marks);
         let stores = Stores::served(&js, None, &p("dev-b")).await.expect("a bus keeping the task queue");
         let keeping = Keeping::local(client.clone(), js.clone(), None);
         let (launch, _, _) = crate::pool::fake::launch();
@@ -108,7 +152,33 @@ impl Fixture {
     }
 
     pub(crate) fn sent(&self) -> Vec<Envelope> {
-        self.sent.locked().clone()
+        self.sent.all()
+    }
+
+    /// The first `Some` of `holds`, asked again as the log or the queue stores a record or a wake is sent, `None`
+    /// when `bound` passed first.
+    pub(crate) async fn until_within<T>(
+        &self,
+        bound: Duration,
+        mut holds: impl AsyncFnMut() -> Option<T>,
+    ) -> Option<T> {
+        let subjects = [subject::kv_all(TASKS_BUCKET), subject::kv_all(TASK_QUEUE_BUCKET)];
+        // Subscribed before the first look, so that no change after it goes unheard.
+        let mut stored = relayed::subscribe_all(&self.client, subjects).await.unwrap();
+        self.client.flush().await.unwrap();
+        let mut sent = self.sent.subscribe();
+        let looking = async {
+            loop {
+                if let Some(found) = holds().await {
+                    return found;
+                }
+                tokio::select! {
+                    _ = stored.next() => {}
+                    _ = sent.changed() => {}
+                }
+            }
+        };
+        tokio::time::timeout(bound, looking).await.ok()
     }
 }
 
@@ -215,8 +285,7 @@ async fn a_turn_prompted_before_the_live_attempt_started_was_of_the_attempt_befo
     let Some(fx) = Fixture::start().await else { return };
     // The turn's prompt, then, before its end is handled, an attempt that begins meanwhile (released and taken up again
     // by the same ant, on the same thread, as the dispatcher would).
-    let started = SystemTime::now();
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let started = SystemTime::now() - Duration::from_secs(1);
     let (task, _, thread) = fx.started("Taken up again", "m1").await;
 
     fx.attempts().turn_ended(&thread, started, TurnEnd::Ended, &[], 0).await;
@@ -277,18 +346,9 @@ async fn an_attempt_whose_daemon_is_gone_ends_lost_and_starts_again_on_its_threa
         entries: None,
         channels: crate::chanadm::nats_admin(fx.client.clone(), fx.js.clone()),
     };
-    let woken = async {
-        for _ in 0..200 {
-            if !fx.sent().is_empty() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("no wake");
-    };
     tokio::select! {
         () = dispatcher.run(|| None) => unreachable!(),
-        () = woken => {}
+        _ = fx.sent.until(1) => {}
     }
     let wake = &fx.sent()[0];
     assert_eq!(wake.thread_id, thread, "on the same thread");
@@ -308,15 +368,16 @@ async fn an_attempt_of_a_daemon_still_live_is_left_to_it_and_taken_once_it_is_go
     fx.before = lost::Before {
         colony: Some(colony.clone()),
         entry: Some(theirs.clone()),
-        window: Duration::from_millis(800),
+        window: Duration::from_millis(250),
         ..lost::Before::none("run-m1")
     };
 
-    // m2's daemon still beats.
+    // m2's daemon still beats: its heartbeat, simulated, goes on until the attempts are settled, the first beat
+    // that the watch sees being what settles them.
     let beating = async {
         loop {
             colony.put(theirs.key(), serde_json::to_vec(&theirs).unwrap().into()).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     };
     let attempts = fx.attempts();
@@ -327,7 +388,7 @@ async fn an_attempt_of_a_daemon_still_live_is_left_to_it_and_taken_once_it_is_go
     drop(attempts);
     assert!(fx.task(&task).await.task.live_attempt().is_some(), "left to the live daemon");
 
-    // It beats no more.
+    // It beats no more: the window passes, in real time, with no beat.
     fx.attempts().settle_held().await;
     assert_eq!(fx.task(&task).await.task.attempt.unwrap().ended.unwrap().end, AttemptEnd::Lost);
 }

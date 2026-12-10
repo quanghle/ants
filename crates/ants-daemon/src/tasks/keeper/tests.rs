@@ -13,7 +13,7 @@ use ants_proto::{
 use ants_test_support::{NatsServer, user as p};
 
 use super::*;
-use crate::bus;
+use crate::bus::{self, relayed};
 
 /// eng (lead `boss`) holding backend (lead `dev-a`, with dev-b).
 pub(crate) fn forest() -> TeamDirectory {
@@ -31,6 +31,21 @@ pub(crate) async fn bus_with_board(server: &NatsServer) -> (async_nats::Client, 
     let (client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
     with_board(&js).await;
     (client, js)
+}
+
+/// Wait up to 5 s for `holds` to hold, asked again as the task queue stores an entry or deletes one, as heard on `client`.
+pub(crate) async fn until_queued(client: &async_nats::Client, what: &str, mut holds: impl AsyncFnMut() -> bool) {
+    // Subscribed before the first look, so that no change after it goes unheard.
+    let mut queued =
+        relayed::subscribe(client, ants_proto::subject::kv_all(ants_proto::TASK_QUEUE_BUCKET)).await.unwrap();
+    client.flush().await.unwrap();
+    let looking = async {
+        while !holds().await {
+            queued.next().await;
+        }
+    };
+    let bound = Duration::from_secs(5);
+    assert!(tokio::time::timeout(bound, looking).await.is_ok(), "{what} did not happen within {bound:?}");
 }
 
 /// Make the stores and records of [`bus_with_board`] on `js`.
@@ -444,10 +459,10 @@ async fn a_daemon_without_credentials_keeps_the_log_with_the_same_checks() {
 async fn a_daemon_keeping_the_log_writes_the_queue_again_as_the_signer_does() {
     let Some(server) = NatsServer::start() else { return };
     let (client, js) = bus_with_board(&server).await;
-    let every = Duration::from_millis(200);
-    let asker = Asker::local_every(client, &js, None, every).await.unwrap();
+    let every = Duration::from_millis(50);
+    let asker = Asker::local_every(client.clone(), &js, None, every).await.unwrap();
     let stores = Stores::open(&js, None).await.unwrap();
-    let until = Utc::now() + chrono::TimeDelta::milliseconds(600);
+    let until = Utc::now() + chrono::TimeDelta::milliseconds(250);
     let deferred = create(&human(), "Later", |d| {
         d.assignee = Some(Assignee::Ant { ant: p("dev-a") });
         d.defer_until = Some(until);
@@ -459,11 +474,10 @@ async fn a_daemon_keeping_the_log_writes_the_queue_again_as_the_signer_does() {
     stores.queue.delete(pooled.key()).await.unwrap();
 
     // With no change asked for, the deferred task's time coming makes it due and the lost entry is written again.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while due_of(&stores, "dev-a", &later).await.is_none() || due_of(&stores, "backend", &now).await.is_none() {
-        assert!(tokio::time::Instant::now() < deadline, "the queue was not written again");
-        tokio::time::sleep(every / 4).await;
-    }
+    until_queued(&client, "the queue being written again", async || {
+        due_of(&stores, "dev-a", &later).await.is_some() && due_of(&stores, "backend", &now).await.is_some()
+    })
+    .await;
     assert_eq!(due_of(&stores, "dev-a", &later).await, Some(DueReason::Ready));
     assert_eq!(due_of(&stores, "backend", &now).await, Some(DueReason::Pool));
 }

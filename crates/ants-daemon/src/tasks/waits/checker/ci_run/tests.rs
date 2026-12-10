@@ -13,7 +13,7 @@ use ants_proto::{TrailFunction, WaitKind};
 use chrono::TimeDelta;
 use futures::future::BoxFuture;
 
-use super::super::tests::{checked_with, fired, park, wait};
+use super::super::tests::{SOON, checked_with, fired, park, wait};
 use super::super::{Remote, TrailChecks};
 use super::*;
 use crate::secrets::redact::Redactor;
@@ -92,7 +92,7 @@ async fn a_run_ended_fires_the_wait_with_its_conclusion_and_one_running_waits_fo
     let running = "https://ci.example.net/o/r/runs/43";
     ci.answer(running, json!({"done": false, "output": "o/r run 43 (CI): in_progress"}));
     let (task, fence, _) = fx.started("Wait for a slow run", "m1").await;
-    park(&fx, &task, fence, wait(WaitKind::CiRun, Some(running), TimeDelta::seconds(2))).await;
+    park(&fx, &task, fence, wait(WaitKind::CiRun, Some(running), SOON)).await;
     let history = checked_with(&fx, &task, &BTreeMap::new(), through(&ci), fired_now).await.unwrap();
     assert_eq!(firing(&history), (Some(WaitOutcome::Deadline), None));
     assert_eq!(ci.asked.locked().last(), Some(&json!({"run": running})), "no token named where none is set");
@@ -107,7 +107,7 @@ async fn a_failed_check_fires_nothing_and_the_deadline_still_does() {
     let fired_now = |h: &TaskHistory| fired(h).is_some();
     for run in ["https://ci.example.net/o/r/runs/7", odd] {
         let (task, fence, _) = fx.started("Wait on a failing check", "m1").await;
-        park(&fx, &task, fence, wait(WaitKind::CiRun, Some(run), TimeDelta::seconds(2))).await;
+        park(&fx, &task, fence, wait(WaitKind::CiRun, Some(run), SOON)).await;
         let history = checked_with(&fx, &task, &BTreeMap::new(), through(&ci), fired_now).await.unwrap();
         assert_eq!(firing(&history), (Some(WaitOutcome::Deadline), None), "{run}");
     }

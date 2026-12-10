@@ -226,8 +226,9 @@ pub(super) async fn publish_forge(js: &jetstream::Context, event: &serde_json::V
 
 async fn replay_forge(js: &jetstream::Context, event: &serde_json::Value) {
     timeout(Duration::from_secs(10), async {
+        // Real time: the server forgets the event's id only once its duplicate window has passed.
         while !store_forge(js, event).await {
-            tokio::time::sleep(FORGE_TEST_WINDOW).await;
+            tokio::time::sleep(FORGE_TEST_WINDOW / 10).await;
         }
     })
     .await
@@ -564,15 +565,53 @@ async fn a_board_of_more_tasks_than_one_get_may_is_read_by_its_last_records_unde
     assert!(messages <= 3 * tasks as u64 + 20, "{messages} messages read to start");
 }
 
-/// Until `check` holds of task `task` as `stores` read it, within 10 s.
-async fn until_task(stores: &Stores, task: &TaskId, what: &str, check: impl Fn(&ants_proto::Task) -> bool) {
-    for _ in 0..200 {
-        if check(&stores.task(task).await.unwrap().unwrap().task) {
-            return;
+/// Until the queue holds task `task` under `holder` for `expected` as `stores` read it, asked again as `js` hears an
+/// entry of the holder stored or deleted, within 10 s.
+async fn until_reason(
+    js: &jetstream::Context,
+    stores: &Stores,
+    holder: &UserId,
+    task: &TaskId,
+    expected: Option<DueReason>,
+) {
+    use futures::StreamExt as _;
+
+    let queue = js.get_key_value(ants_proto::TASK_QUEUE_BUCKET).await.unwrap();
+    // Watched before the first look, so that no entry after it goes unheard.
+    #[expect(clippy::disallowed_methods, reason = "a signal to read the queue again by direct gets, its values unread")]
+    let mut entries = queue.watch(&format!("{holder}.>")).await.unwrap();
+    let looking = async {
+        while reason(stores, holder, task).await != expected {
+            assert!(entries.next().await.is_some(), "the watch of the queue of {holder} ended");
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let last = timeout(Duration::from_secs(10), looking).await;
+    assert!(last.is_ok(), "{task} under {holder}: {:?} rather than {expected:?}", reason(stores, holder, task).await);
+}
+
+/// Until `check` holds of task `task` as `stores` read it, asked again as `js` hears a record of the task stored,
+/// within 10 s.
+async fn until_task(
+    js: &jetstream::Context,
+    stores: &Stores,
+    task: &TaskId,
+    what: &str,
+    check: impl Fn(&ants_proto::Task) -> bool,
+) {
+    use futures::StreamExt as _;
+
+    let log = js.get_key_value(ants_proto::TASKS_BUCKET).await.unwrap();
+    // Watched before the first look, so that no record after it goes unheard.
+    #[expect(clippy::disallowed_methods, reason = "a signal to read the task again by direct gets, its values unread")]
+    let mut records = log.watch(&task.key()).await.unwrap();
+    let looking = async {
+        while !check(&stores.task(task).await.unwrap().unwrap().task) {
+            assert!(records.next().await.is_some(), "task {task}: the watch of its records ended before: {what}");
+        }
+    };
+    if timeout(Duration::from_secs(10), looking).await.is_err() {
+        panic!("task {task}: {what}");
     }
-    panic!("task {task}: {what}");
 }
 
 #[tokio::test]
@@ -651,10 +690,11 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
 
     let steps = async {
         // The attempt of the daemon gone ends lost as the daemon starts (attempt_lost), the task open to dev-a again.
-        until_task(&stores, &lost, "lost", |t| t.attempt.as_ref().and_then(|a| a.ended.as_ref()).is_some()).await;
+        until_task(&a_js, &stores, &lost, "lost", |t| t.attempt.as_ref().and_then(|a| a.ended.as_ref()).is_some())
+            .await;
         let task = stores.task(&lost).await.unwrap().unwrap().task;
         assert_eq!(task.attempt.unwrap().ended.unwrap().end, AttemptEnd::Lost);
-        assert_eq!(reason(&stores, &dev_a, &lost).await, Some(DueReason::Ready));
+        until_reason(&a_js, &stores, &dev_a, &lost, Some(DueReason::Ready)).await;
 
         // A turn ends with nothing declared and nothing running: dev-a is prompted once more (noted), then stalled.
         let (stalled, _) = applied(&h_client, &assigned("Port the sliders")).await;
@@ -668,7 +708,7 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
         assert_eq!((&wake.thread_id, wake.wake_provider()), (&thread, Some("ants")));
         assert!(wake.text.contains("ended with nothing declared"), "{}", wake.text);
         events.send(ended(thread));
-        until_task(&stores, &stalled, "stalled", |t| t.state == TaskState::Stalled).await;
+        until_task(&a_js, &stores, &stalled, "stalled", |t| t.state == TaskState::Stalled).await;
 
         // A wait on background commands asked as the daemon asks it (wait_set), fired by the harness's own turn
         // (wait_fired).
@@ -679,11 +719,11 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
         let wait = WaitSpec { kind: WaitKind::Command, on: Some("scripts/check.sh (pid 7)".to_owned()), deadline };
         applied(&a_client, &change(&checked, TaskChange::WaitSet { wait }, Some(fence))).await;
         events.send(Event::own_turn(&thread));
-        until_task(&stores, &checked, "fired", |t| t.wait.as_ref().is_some_and(|w| w.fired.is_some())).await;
+        until_task(&a_js, &stores, &checked, "fired", |t| t.wait.as_ref().is_some_and(|w| w.fired.is_some())).await;
 
         // A message never answered on its thread: the attempt ends lost.
         events.send(Event::Gone { thread });
-        until_task(&stores, &checked, "lost", |t| t.live_attempt().is_none()).await;
+        until_task(&a_js, &stores, &checked, "lost", |t| t.live_attempt().is_none()).await;
 
         waits_fire(&h_client, &a_client, &stores, &events, &human, &dev_a).await;
     };
@@ -713,11 +753,17 @@ async fn checking<T>(
         env: &env,
         remote: Default::default(),
     };
+    use futures::StreamExt as _;
+
+    let queue = js.get_key_value(ants_proto::TASK_QUEUE_BUCKET).await.unwrap();
+    // Watched before the first read, so that no entry stored after it goes unheard.
+    #[expect(clippy::disallowed_methods, reason = "a signal to read the queue again by direct gets, its values unread")]
+    let mut queued = queue.watch(&format!("{}.>", kept.ant)).await.unwrap();
     let feed = async {
         loop {
             let due = stores.due(kept.ant).await.unwrap();
             entries.send_if_modified(|was| std::mem::replace(was, due.clone()) != due);
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            queued.next().await;
         }
     };
     tokio::select! {
@@ -738,6 +784,7 @@ async fn waits_fire(
     human: &UserId,
     dev_a: &UserId,
 ) {
+    let a_js = jetstream::new(a_client.clone());
     let by_human = Requester::Human(human.clone());
     let assigned = |title: &str| {
         let mut draft = TaskDraft::new(title, 2);
@@ -770,11 +817,14 @@ async fn waits_fire(
     let (using, _) = applied(h_client, &assigned("Use the schema")).await;
     let fence = started(&using, &ants_proto::ThreadId::generate()).await;
     park(&using, fence, WaitSpec { kind: WaitKind::Task, on: Some(schema.to_string()), deadline }).await;
-    until_task(stores, &using, "parked", |t| t.state == TaskState::Waiting).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until_task(&a_js, stores, &using, "parked", |t| t.state == TaskState::Waiting).await;
+    // The checker follows the log of the task waited on by now, so that its closing is heard from it: a closing it
+    // read in its first pass would fire the wait too, but not by the log, which this part is to test. Real time, as
+    // nothing tells of the consumer the checker opens.
+    tokio::time::sleep(Duration::from_millis(150)).await;
     let closed = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
     applied(h_client, &TaskRequest::new(&by_human, TaskOp::Change { task: schema.clone(), change: closed })).await;
-    until_task(stores, &using, "fired", |t| fired(t).is_some()).await;
+    until_task(&a_js, stores, &using, "fired", |t| fired(t).is_some()).await;
     assert_eq!(fired(&stores.task(&using).await.unwrap().unwrap().task), Some(WaitOutcome::Fired));
 
     let (asking, _) = applied(h_client, &assigned("Ask the human")).await;
@@ -782,5 +832,5 @@ async fn waits_fire(
     let fence = started(&asking, &thread).await;
     park(&asking, fence, WaitSpec { kind: WaitKind::Person, on: Some(human.to_string()), deadline }).await;
     events.send(ants_daemon::tasks::attempts::Event::prompted(&thread, human));
-    until_task(stores, &asking, "answered", |t| fired(t) == Some(WaitOutcome::Answered)).await;
+    until_task(&a_js, stores, &asking, "answered", |t| fired(t) == Some(WaitOutcome::Answered)).await;
 }

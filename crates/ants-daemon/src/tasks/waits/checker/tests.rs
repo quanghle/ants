@@ -11,14 +11,16 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use ants_proto::{
-    Assignee, Resolution, TaskChange, TaskDue, TaskId, TaskOp, TaskRequest, ThreadId, WaitKind, WaitOutcome, WaitSpec,
+    Assignee, Resolution, TASK_QUEUE_BUCKET, TaskChange, TaskDue, TaskId, TaskOp, TaskRequest, ThreadId, WaitKind,
+    WaitOutcome, WaitSpec, subject,
 };
 use ants_test_support::{human as person, user as p};
 use chrono::{TimeDelta, Utc};
 use tokio::sync::watch;
 
 use super::*;
-use crate::tasks::attempts::tests::Fixture;
+use crate::bus::relayed;
+use crate::tasks::attempts::tests::{BOUND, Fixture, quiet};
 use crate::tasks::keeper::tests::{applied, create, human};
 use crate::tasks::waits::{Deadlines, prompted, replaced_wake, wake_id};
 use ants_client::tasks::TaskHistory;
@@ -49,6 +51,10 @@ pub(super) fn fired(history: &TaskHistory) -> Option<WaitOutcome> {
     history.task.wait.as_ref().and_then(|w| w.fired.as_ref()).map(|f| f.outcome)
 }
 
+/// A deadline near enough to wait out: the checker takes deadlines from the wall clock, which no test can advance, so
+/// a firing at one is waited for in real time.
+pub(super) const SOON: TimeDelta = TimeDelta::milliseconds(300);
+
 /// Run dev-b's checker, fed what is due as the dispatcher reads it, until the wait of `task` fired or 10 seconds
 /// passed, with `env` for its programs.
 async fn checked(fx: &Fixture, task: &TaskId, env: &BTreeMap<String, String>) -> Option<WaitOutcome> {
@@ -64,10 +70,24 @@ pub(super) async fn checked_with(
     remote: Remote<'_>,
     done: impl Fn(&TaskHistory) -> bool,
 ) -> Option<TaskHistory> {
+    checked_by(fx, env, remote, fx.until_within(BOUND, async || Some(fx.task(task).await).filter(&done))).await
+}
+
+/// Run dev-b's checker, fed what is due as the dispatcher reads it, with `env` for its programs and its waits checked
+/// by a trail taking `remote`, while `body` runs.
+pub(super) async fn checked_by<T>(
+    fx: &Fixture,
+    env: &BTreeMap<String, String>,
+    remote: Remote<'_>,
+    body: impl Future<Output = T>,
+) -> T {
     let attempts = fx.attempts();
     let (entries, receiver) = watch::channel(Vec::<TaskDue>::new());
     let workdir = std::env::temp_dir();
     let checker = Checker { attempts: &attempts, js: &fx.js, entries: receiver, workdir: &workdir, env, remote };
+    // Subscribed before the first read, so that no change of the queue after it goes unheard.
+    let mut queued = relayed::subscribe(&fx.client, subject::kv_all(TASK_QUEUE_BUCKET)).await.unwrap();
+    fx.client.flush().await.unwrap();
     let feed = async {
         loop {
             let due = fx.stores.due(&p("dev-b")).await.unwrap();
@@ -76,24 +96,13 @@ pub(super) async fn checked_with(
                 *was = due;
                 changed
             });
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            queued.next().await;
         }
-    };
-    let outcome = async {
-        let until = tokio::time::Instant::now() + Duration::from_secs(10);
-        while tokio::time::Instant::now() < until {
-            let history = fx.task(task).await;
-            if done(&history) {
-                return Some(history);
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        None
     };
     tokio::select! {
         () = Box::pin(checker.run()) => unreachable!("the checker runs until dropped"),
         () = feed => unreachable!("fed until dropped"),
-        outcome = outcome => outcome,
+        out = body => out,
     }
 }
 
@@ -107,12 +116,12 @@ async fn a_wait_on_a_time_fires_at_its_deadline_and_one_on_an_open_task_fires_de
     let Some(fx) = Fixture::start().await else { return };
     let none = BTreeMap::new();
     let (timed, fence, _) = fx.started("Wait a second", "m1").await;
-    park(&fx, &timed, fence, wait(WaitKind::Time, None, TimeDelta::seconds(1))).await;
+    park(&fx, &timed, fence, wait(WaitKind::Time, None, SOON)).await;
     assert_eq!(checked(&fx, &timed, &none).await, Some(WaitOutcome::Fired));
 
     let open = made(&fx, "Never closed", Assignee::Human { human: person() }, None).await;
     let (waiting, fence, _) = fx.started("Wait on it", "m1").await;
-    park(&fx, &waiting, fence, wait(WaitKind::Task, Some(open.as_str()), TimeDelta::seconds(1))).await;
+    park(&fx, &waiting, fence, wait(WaitKind::Task, Some(open.as_str()), SOON)).await;
     assert_eq!(checked(&fx, &waiting, &none).await, Some(WaitOutcome::Deadline));
 }
 
@@ -120,7 +129,7 @@ async fn a_wait_on_a_time_fires_at_its_deadline_and_one_on_an_open_task_fires_de
 async fn an_unwatched_command_wait_wakes_the_attempt_once_at_its_deadline() {
     let Some(fx) = Fixture::start().await else { return };
     let (task, fence, thread) = fx.started("Run the checks", "m1").await;
-    let spec = wait(WaitKind::Command, Some("scripts/check.sh"), TimeDelta::seconds(1));
+    let spec = wait(WaitKind::Command, Some("scripts/check.sh"), SOON);
     let (_, token) = applied(fx.ask(&task, fence, TaskChange::WaitSet { wait: spec }).await);
 
     let history = checked_with(&fx, &task, &BTreeMap::new(), Remote::default(), |_| !fx.sent().is_empty())
@@ -145,7 +154,7 @@ async fn a_wait_on_a_task_fires_as_it_closes_and_one_on_no_such_task_cannot_fire
     park(&fx, &waiting, fence, wait(WaitKind::Task, Some(other.as_str()), TimeDelta::days(1))).await;
 
     let closing = async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        quiet().await;
         assert_eq!(fired(&fx.task(&waiting).await), None, "waits while the task is open");
         close(&fx, &other).await;
     };
@@ -186,7 +195,7 @@ async fn a_child_task_closing_does_not_replace_a_personal_reply() {
     let none = BTreeMap::new();
     let (task, fence, _) = fx.started("Needs a key", "m1").await;
     let child = made(&fx, "Make the key", Assignee::Human { human: person() }, Some(&task)).await;
-    park(&fx, &task, fence, wait(WaitKind::Person, Some(person().as_str()), TimeDelta::seconds(1))).await;
+    park(&fx, &task, fence, wait(WaitKind::Person, Some(person().as_str()), SOON)).await;
     close(&fx, &child).await;
     assert_eq!(checked(&fx, &task, &none).await, Some(WaitOutcome::Deadline));
 }
@@ -195,7 +204,7 @@ async fn a_child_task_closing_does_not_replace_a_personal_reply() {
 async fn even_the_named_person_s_ordinary_message_does_not_supply_input() {
     let Some(fx) = Fixture::start().await else { return };
     let (task, fence, thread) = fx.started("Needs an SVG", "m1").await;
-    park(&fx, &task, fence, wait(WaitKind::Input, Some(person().as_str()), TimeDelta::seconds(1))).await;
+    park(&fx, &task, fence, wait(WaitKind::Input, Some(person().as_str()), SOON)).await;
     prompted(&fx.attempts(), &thread, &person(), SystemTime::now() + Duration::from_millis(5)).await;
     assert_eq!(fired(&fx.task(&task).await), None);
     assert_eq!(checked(&fx, &task, &BTreeMap::new()).await, Some(WaitOutcome::Deadline));
@@ -224,11 +233,15 @@ async fn a_wait_replaced_while_armed_fires_no_more_and_the_new_one_does() {
     let none = BTreeMap::new();
     let (task, fence, _) = fx.started("Wait on the schema instead", "m1").await;
     let other = made(&fx, "The schema", Assignee::Human { human: person() }, None).await;
-    park(&fx, &task, fence, wait(WaitKind::Time, None, TimeDelta::seconds(3))).await;
+    let first = wait(WaitKind::Time, None, TimeDelta::milliseconds(600));
+    let past = first.deadline + TimeDelta::milliseconds(150);
+    park(&fx, &task, fence, first).await;
     let replacing = async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // The checker arms the first wait before it is replaced.
+        quiet().await;
         park(&fx, &task, fence, wait(WaitKind::Task, Some(other.as_str()), TimeDelta::days(1))).await;
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // Real time, as the deadline replaced is the checker's wall clock: let it pass to show that it fires nothing.
+        tokio::time::sleep((past - Utc::now()).to_std().unwrap_or_default()).await;
         assert_eq!(fired(&fx.task(&task).await), None, "the time waited on before is past");
         close(&fx, &other).await;
     };
