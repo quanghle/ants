@@ -91,7 +91,7 @@ pub fn listing(detected: &[Detected]) -> String {
     }
     text.push_str(
         "  another ACP agent: define [harnesses.NAME] in the config file or in harnesses.d \
-         (docs/config.md#harnesses), then pass --harness NAME",
+         (docs/config/harnesses.md#harnesses), then pass --harness NAME",
     );
     text
 }
@@ -200,7 +200,7 @@ mod tests {
                 "copilot      install: npm install -g @github/copilot; sign in: copilot login",
                 "codex        install: npm install -g @agentclientprotocol/codex-acp; sign in: codex-acp login",
                 "antigravity  install: curl -fsSL https://antigravity.google/cli/install.sh | bash; sign in: agy",
-                "docs/config.md#harnesses",
+                "docs/config/harnesses.md#harnesses",
             ] {
                 assert!(e.contains(line), "{line} in {e}");
             }

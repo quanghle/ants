@@ -45,7 +45,7 @@ every prompt (quang, 2026-11-17, ants-3b3.52).
 Some settings are shared through the bus, so every machine and client sees the same ones: `whoami`, `memory`,
 `capabilities`, `model`, `reasoning_effort`, `context`, `fallback`, `allow` and `escalate_to` (quang, 2026-11-16,
 ants-q657y.25), and `sage` (quang, 2026-11-24, ants-x39hk.12.64). `ants ant set` changes one, and drift between the
-file and the bus is reported ([docs/config.md](../config.md#shared-settings)). Every other key stays in the machine's
+file and the bus is reported ([docs/config.md](../config/shared-settings.md#shared-settings)). Every other key stays in the machine's
 config file.
 
 An ant needs no role key: the built-in sage and messenger are assignments, not names or roles (quang, 2026-11-19,
@@ -55,7 +55,7 @@ ants-7570g).
 
 An ant's harness is its own `harness` key, else the file's top-level one. No harness is the default: an ant left
 without one fails the config check (quang, 2026-11-15, ants-bce.41). The built-in harnesses are copilot, claude, codex
-and antigravity, and a harness definition can name any other ACP agent ([docs/config.md](../config.md#harnesses)).
+and antigravity, and a harness definition can name any other ACP agent ([docs/config.md](../config/harnesses.md#harnesses)).
 
 Each harness runs over the Agent Client Protocol (ACP), which ants was built on (quang, 2026-11-13, ants-bdh), or over
 a native protocol of its own: claude, codex, antigravity or copilot-sdk (quang, 2026-11-16, ants-jv0a1). The native
@@ -78,7 +78,7 @@ tool request to ants (quang, 2026-11-19, ants-60vva; quang, 2026-11-19, ants-bce
 
 - **How ask works.** Under `"ask"`, a harness starts in the mode its definition gives for asking and does not bypass
   permissions (quang, 2026-11-19, ants-bce.88). Antigravity has no gated mode and refuses `"ask"`
-  ([docs/config.md](../config.md#asking-ants-about-tools)).
+  ([docs/config.md](../config/harnesses.md#asking-ants-about-tools)).
 - **A config key only.** `tools` is set only in the config file. `ants daemon` and `ants doctor` suggest it where an
   ant's rules cannot reach its harness's tools, and stop warning once the harness asks (quang, 2026-11-19, ants-bce.89).
 - **Rules that cannot apply.** When a harness runs tools unasked while the ant has allow rules other than `*`, or
@@ -228,8 +228,8 @@ A session's first prompt tells the ant who it is and what it was doing before th
 `whoami` (quang, 2026-11-16, ants-20j.42), its `memory` and `tasks` instructions (quang, 2026-11-17, ants-3b3.52), its
 brief from its provider (quang, 2026-11-17, ants-3b3.50.5; contents in [sense.md](sense.md)), the note of its team, and
 for a rebuilt session the thread's history (quang, 2026-11-14, ants-0mi.81), then the message, naming its sender
-([docs/architecture.md](../architecture.md#briefs)). A brief that does not come in time is left out, an `[ants]` line
-saying so, and the prompt goes on ([docs/architecture.md](../architecture.md#briefs)).
+([docs/architecture.md](../architecture/providers.md#briefs)). A brief that does not come in time is left out, an `[ants]` line
+saying so, and the prompt goes on ([docs/architecture.md](../architecture/providers.md#briefs)).
 
 The ant's tools come through the ants MCP server, whose instructions describe them (quang, 2026-11-17, ants-3b3.52):
 messaging and colony tools such as `send_message`, `ask_ant`, `handoff`, `route` and `list_ants`, the task board and
@@ -240,7 +240,7 @@ trail tools, and the tools of its provider ([docs/config.md](../config.md)).
 - **A default harness.** Which agent an ant runs is an owner's choice, so none is assumed (quang, 2026-11-15,
   ants-bce.41).
 - **Asking first under Antigravity.** Its harness offers no gated mode to ask through
-  ([docs/config.md](../config.md#asking-ants-about-tools)).
+  ([docs/config.md](../config/harnesses.md#asking-ants-about-tools)).
 - **A role key on an ant.** Built-in duties are assignments, not roles written on ants (quang, 2026-11-19,
   ants-7570g).
 - **Config compatibility across releases.** An upgrade may need a manual migration or a reset; ants keeps no backward

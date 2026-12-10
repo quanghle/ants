@@ -1,0 +1,51 @@
+# Ant templates
+
+An `[[ant_template]]` bounds worker ants added by manager ants. A templated `[[ant]]` sets `template`, `added_by`, `name`, `creds`, optional `nats`/`js_domain`, and any allowed request overrides below; any other key or out-of-bounds value fails config load and reload. Escalations go to `added_by` first (`escalate_to = [manager]`). The template's `allow` and `fallback` and the escalations follow the template as each load finds it, never the ant's [shared settings](shared-settings.md#shared-settings) record. Templated ants cannot be managers (`managers` and `added_by` reject them).
+
+```toml
+[[ant_template]]
+name = "worker"                            # lowercase letters, digits, '-' and '_'
+managers = ["lead"]                        # exact ant names allowed to add workers; default []
+name_pattern = "<manager>-*"               # default; <manager> = manager name, * = any text
+max_ants = 3                               # required; max templated ants listed in config
+workdirs = ["~/src/repo-a", "~/src/repo-b"] # required; first is default
+harnesses = ["claude"]                     # first is default; default: top-level harness only (else required)
+models = { "claude-sonnet-4-5" = "high", "claude-haiku-4-5" = "max" } # model ID = max reasoning_effort
+contexts = ["1m"]                          # default: harness default only
+max_thread_cost = 2.0                      # ceilings + defaults: max_thread_tokens/cost, max_daily_tokens/cost
+max_daily_cost = 10.0
+max_harnesses = 2                          # ceiling + default (default 4)
+prompt_timeout = "20m"                     # ceiling + default (default "30m"; "0" = unlimited)
+max_tool_calls = 300                       # ceiling + default (default 300; 0 = unlimited)
+turn_budget = 20                           # the turn_budget of its ants (default: the top-level one)
+allow = ["read", "search"]                 # base tool rules for every ant from this template
+allow_sets = { build = ["execute:cargo build*", "execute:cargo test*"] } # named rule sets a request may add
+pool_daily_cost = 25.0                     # optional shared UTC daily cap across template ants; also pool_daily_tokens
+whoami = "Implement what the manager assigns." # overridable defaults: whoami, memory, tasks, capabilities
+capabilities = ["rust"]
+dispatch = true                            # default; false: its ants start no task by themselves, unless an [[ant]] says otherwise
+trails = "required"                        # default; "optional": its ants' task attempts need no trail, unless an [[ant]] says otherwise
+env = { CARGO_TARGET_DIR = "target" }      # fixed on template: env, worktrees (unset: the ant default),
+worktrees = true                           # worktree_base, publish, idle_timeout, approval_timeout,
+                                           # spend_warn_percent, fallback
+fallback = ["copilot", ":claude-haiku-4-5"] # fallbacks of every ant from this template, see below
+```
+
+Allowed per-ant overrides within template bounds:
+
+- `workdir` (in `workdirs`), `harness` (in `harnesses`), `context` (in `contexts`), `allow_sets` (keys of `allow_sets`, appended to `allow`).
+- `model` (required when `models` is non-empty, forbidden when empty) and `reasoning_effort` (`low` < `medium` < `high` < `xhigh` < `max`, at most the model's ceiling).
+- `whoami`, `memory`, `tasks`, `capabilities`, `paused`, `dispatch`, `trails` (set in the added ant's `[[ant]]` table, as `paused`; without them, `dispatch` and `trails` are the template's).
+- `max_thread_tokens`, `max_thread_cost`, `max_daily_tokens`, `max_daily_cost`, `max_harnesses`, `prompt_timeout`, `max_tool_calls` — each at most the template ceiling (unset caps have no ceiling; `0` for `prompt_timeout` or `max_tool_calls` is allowed only when the template's is `0`).
+
+A template's `fallback` list ([Fallbacks](harnesses.md#fallbacks)) is the fallback list of every ant added from it: a request cannot set or change it, and the template's `harnesses` and `models` bound what a manager picks, not the fallbacks. Its entries must name a known harness, name a model after a colon and appear once; anything else fails config loading. Each ant leaves out an entry naming the harness and model it runs (such as `":claude-haiku-4-5"` for an ant whose manager picked that model) or a fallback an earlier entry names for its harness, and keeps the rest in order.
+
+A template's `env` is fixed, but for two placeholders in its values: `<ant>` becomes the added ant's name and `<manager>` its manager's, so that each ant gets an identity or credentials of its own while a request still sets no `env`:
+
+```toml
+env = { GIT_CONFIG_COUNT = "2", GIT_CONFIG_KEY_0 = "user.name", GIT_CONFIG_VALUE_0 = "<ant>",
+        GIT_CONFIG_KEY_1 = "user.email", GIT_CONFIG_VALUE_1 = "<ant>@example.com",
+        FORGE_TOKEN_FILE = "/srv/tokens/<ant>.token" }
+```
+
+Removing a manager from `managers` blocks new additions while keeping existing workers.

@@ -110,4 +110,10 @@ skipped checks.
 
 - `README.md` and `docs/` document what exists on main: update them with any change to the CLI, config file, wire or
   services. A test of the `ants` crate fails while a long flag of a command is named in neither.
+- A change documents itself in the area doc it belongs to (`docs/architecture/<area>.md`, `docs/config/<topic>.md`,
+  `docs/tasks.md`, …), never in `README.md` or an index (`docs/architecture.md`, `docs/README.md`,
+  `docs/spec/README.md`): `README.md` stays what ants is, install, a quick start and links into `docs/`. A new area
+  gets a file of its own and a line in its index.
+- Links and anchors stay reachable: `crates/ants/tests/doc_links.rs` (run by `cargo test`) fails on a relative link
+  of any markdown file, or a `docs/….md#anchor` named in code, that reaches no file or heading.
 - User-facing text (docs, CLI messages) avoids pronouns: impersonal or imperative phrasing.

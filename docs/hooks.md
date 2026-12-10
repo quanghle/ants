@@ -109,7 +109,7 @@ claims it. Check: `subject == "ants.approvals." + ant + "." + request_id`.
 ### `DeadLetter` on `ants.dead.<ant>`
 
 A message an ant gave up on, stored by its daemon or by `ants dead watch` (see
-[Dead letters](architecture.md#dead-letters)), with `Nats-Msg-Id` `dead-<stream_seq>`. Replaying or dropping it deletes
+[Dead letters](architecture/storage.md#dead-letters)), with `Nats-Msg-Id` `dead-<stream_seq>`. Replaying or dropping it deletes
 it from the stream, which no feed tells.
 
 ```json
@@ -170,7 +170,7 @@ names the sending ant's stand-in on one sent to a human. Direct notices that emi
 notice of a harness failing to start (observed via `failing` in `ants_colony`), and the `storage` capacity warning.
 The task boards' notices to humans (`task_assigned`, `task_stalled`, `board_empty`) travel in the humans' inboxes
 and the leads' digests in the leads' own inboxes, neither in the feed; the stalls themselves are task events in
-`ants_tasks` ([architecture.md](architecture.md#leads-clocks)).
+`ants_tasks` ([architecture.md](architecture/tasks.md#leads-clocks)).
 
 #### Questions
 
@@ -269,7 +269,7 @@ left out past 200) and 1 to 50 `entries`, each named by `type`:
 |---|---|---|
 | `tool` | `id`, `title` (≤ 200 chars), `tool_kind`?, `status`?, `started`, `duration_ms`? (once ended), `paths`? (≤ 8) | A tool call as it stands |
 | `plan` | `steps`: `[{"content", "status"}]` (≤ 50) | The prompt's plan as last reported |
-| `no_reply` | `why` (`reply_to_own`, `completed`, `steered`, `asked`, `unowned`), `reason`?, `text`? | The prompt sent no reply: the message was another ant's reply to the ant's own, the ant called `complete` (with `reason`), a later message steering the prompt took its answer (`reason` names it), the ant asked a human with `ask_human` on a trail step, whose reply is its answer once the human answered (`reason` names whom), or the message was a provider's wake on a thread no human owns ([architecture.md](architecture.md#wake-requests)); `text` is the final text that went to nobody, redacted as replies are |
+| `no_reply` | `why` (`reply_to_own`, `completed`, `steered`, `asked`, `unowned`), `reason`?, `text`? | The prompt sent no reply: the message was another ant's reply to the ant's own, the ant called `complete` (with `reason`), a later message steering the prompt took its answer (`reason` names it), the ant asked a human with `ask_human` on a trail step, whose reply is its answer once the human answered (`reason` names whom), or the message was a provider's wake on a thread no human owns ([architecture.md](architecture/providers.md#wake-requests)); `text` is the final text that went to nobody, redacted as replies are |
 | `rejected` | `request`, `kind`?, `title` (≤ 200 chars), `by` (`human`, `chain`, `expiry`), `decider`?, `via`? | A tool request of the ant rejected: by a human (`decider`; for one an assistant decided and the human confirmed, the assistant in `via`), by an ant of its chain (`decider`), or as it expired unanswered |
 | `ended` | `how` (`replied`, `no_reply`, `cancelled`, `capped`, `failed`), `duration_ms`, `tokens`?, `cost`?, `asked`?, `rebuilt`?, `calls`? (`{"<tool_kind>": {"calls", "failed"?}}`), `sense_calls`? | How the prompt ended: its answer sent as a reply, none sent, cancelled by a human, cut by a prompt limit or spending cap, or failed after it began; how long it ran from when it got its thread's harness (a wait for a free one left out), the tokens and cost (US dollars) the harness reported, the tool requests it asked of humans or the chain, whether its session was rebuilt (lost, or out of room), and its tool calls: by kind (`other` for none) with those failed, those past 200 included, and how many called sense's own tools |
 

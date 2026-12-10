@@ -9,8 +9,8 @@ act next is told.
 
 This document says what a task is, where it stands, how it starts, what a turn on it must do, what it can wait on,
 how reviews, rulings and stalls reach someone, and the guards. The wire, the stores and the rights are in
-[architecture.md](architecture.md#tasks) and [auth.md](auth.md#wire-acls-and-verification-invariants), every command
-in [cli.md](cli.md#commands) (`ants task`, `ants board`), every setting in [config.md](config.md#starting-tasks). How
+[architecture.md](architecture/tasks.md#tasks) and [auth.md](auth.md#wire-acls-and-verification-invariants), every command
+in [cli.md](cli.md#commands) (`ants task`, `ants board`), every setting in [config.md](config/tasks.md#starting-tasks). How
 an ant works its tasks, and how a lead triages, is the skill
 [contrib/skills/ants-tasks/SKILL.md](../contrib/skills/ants-tasks/SKILL.md), which stands in a project's
 `AGENTS.md` for tracker, lease and pull request watching rules.
@@ -117,7 +117,7 @@ out a provider limit, failing to start its harness, or set `dispatch = false`, n
 stay open to the other ants, and what is due to it starts once the hold ends (the daemon looks again every minute
 while something waits on a hold).
 
-The start is a wake from `ants` ([wake requests](architecture.md#wake-requests)) on the task's thread for the ant, a
+The start is a wake from `ants` ([wake requests](architecture/providers.md#wake-requests)) on the task's thread for the ant, a
 new thread on its first attempt, with a fresh turn budget, counted in the ant's hourly wake cap. It says why the task
 is due, gives its id, priority and title, the branch an earlier attempt left and whether that branch holds commits its
 remote lacks, the attempt's trail rule and the turn-end rule. The `task` tool's `show` gives the body and acceptance.
@@ -142,7 +142,7 @@ wait; inline attachment reads remain available.
 
 Required attempts need a harness that enforces the gate even for auto-approved tools: protocol `copilot-sdk` or
 `claude`, or an ACP harness with a `gate` variant such as the built-in `claude`
-([config.md](config.md#trail-gated-attempts)). If the selected harness or fallback cannot enforce it, the daemon marks
+([config.md](config/harnesses.md#trail-gated-attempts)). If the selected harness or fallback cannot enforce it, the daemon marks
 the attempt stalled with the reason and what to change rather than prompting it. Use a supported harness or reassign
 the task, then take up the stalled task again.
 
@@ -225,7 +225,7 @@ meanwhile; nothing to retry").
   session and worktree.
 - **Trails:** an attempt at a task of kind `task`, `bug`, `epic` or `review` uses a trail, unless a switch says
   optional: the task's `no_trail` flag, then the [colony's setting](cli.md#colony-settings) (`ants colony set --trails
-  optional`, for every ant), then the ant's own `trails = "optional"` ([config.md](config.md#starting-tasks)); the
+  optional`, for every ant), then the ant's own `trails = "optional"` ([config.md](config/tasks.md#starting-tasks)); the
   first saying optional is named as the exemption. A decision never does. The rule is set as the attempt starts, the
   daemon reading the colony's setting then, and kept on it, so a switch changed meanwhile applies from the next
   attempt. The daemon checks the live attempt's fence before allowing development. A `run_trail` call from the
@@ -248,7 +248,7 @@ meanwhile; nothing to retry").
 ## Waits
 
 `task_wait` names a `kind`, what it waits `on` and a `deadline` (a duration from now or an RFC 3339 time, else the
-default of the `[waits]` table, [config.md](config.md#waits)). The ant's daemon watches every wait with its condition
+default of the `[waits]` table, [config.md](config/tasks.md#waits)). The ant's daemon watches every wait with its condition
 checker, the one sense's reminders use, in one loop per ant with no model. Each wait ends one way:
 
 - `fired`: what it waited on happened.
@@ -358,7 +358,7 @@ and waits on it with kind `task`; the lead may assign it to a human. A question 
 ## Clocks, stalls and the lead's digest
 
 The daemon of each ant that leads a board's team, or a team above it, looks at the board's clocks every minute
-([config.md](config.md#clocks)), measured from when the task came under its queue entry:
+([config.md](config/tasks.md#clocks)), measured from when the task came under its queue entry:
 
 | Entry | Clock (default) |
 |---|---|
@@ -395,7 +395,7 @@ one running.
 - **Misses:** three attempts ending lost or stalled stall the task; only the board's lead or a human assigns or reopens
   it, which counts again from none.
 - **Slots:** `max_building`, `max_parked_on_review` and `max_harnesses` per ant, and the hourly cap of wakes
-  ([config.md](config.md#starting-tasks)).
+  ([config.md](config/tasks.md#starting-tasks)).
 - **Pause:** `ants board pause PREFIX` stops new attempts on a board within a minute; attempts under way, their waits
   and fired waits go on. `ants board resume PREFIX` makes its ready tasks due again within a minute.
 - **`dispatch = false`** on an `[[ant]]` or `[[ant_template]]` keeps the ant to messages: it starts no task by itself,
