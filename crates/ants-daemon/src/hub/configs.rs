@@ -11,7 +11,7 @@ use ants_proto::{
     TEAMS_BUCKET, THREADS_BUCKET, TRAIL_MAP_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUN_RETENTION, TRAIL_RUNS_BUCKET,
     TRAIL_TIPS_BUCKET, TRAILS_BUCKET, TrailLimits, WEBHOOK_RETENTION, WEBHOOKS_BUCKET, subject,
 };
-use ants_proto::{FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_STREAM};
+use ants_proto::{FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_STATE_BUCKET, FORGE_STREAM};
 use async_nats::jetstream::{kv, stream};
 
 use crate::bus::{DUPLICATE_WINDOW, RETENTION};
@@ -45,6 +45,22 @@ pub(super) fn forge_stream_config() -> stream::Config {
 
 pub(super) fn forge_cursors_config() -> stream::Config {
     bucket_stream(&lasting_config(FORGE_CURSORS_BUCKET, "Last handled event from each forge database"))
+}
+
+/// The stream of the forge's state bucket ([`FORGE_STATE_BUCKET`]): a KV bucket of history 1 whose entries never expire
+/// but which takes per-message TTLs, for the keys of finished work, and serves direct gets. It allows rollups, the one
+/// bucket that does: the forge purges a key with a `KV-Operation: PURGE` message with `Nats-Rollup: sub` on the key's
+/// subject, for which it needs no right to purge the whole stream, and only it and `ants signer` reach the bucket
+/// ([`ants_proto::Permissions::for_forge`]). It denies deletes, which no KV operation needs.
+pub(super) fn forge_state_config() -> stream::Config {
+    stream::Config {
+        allow_rollup: true,
+        allow_message_ttl: true,
+        ..bucket_stream(&lasting_config(
+            FORGE_STATE_BUCKET,
+            "State of the forge, written by it alone, read by the signer",
+        ))
+    }
 }
 
 /// The consumers the `ANTS` stream takes. Each ant has two durable ones and up to about fifteen more while reading,

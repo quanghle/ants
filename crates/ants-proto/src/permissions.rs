@@ -24,7 +24,10 @@ pub use domain::js_domain_of;
 pub use hooks::Destination;
 pub use human::{CARD_KEYS, card_rights};
 pub use leaf::LeafRole;
-pub use services::{FORGE_CONSUMER, FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_INBOX, FORGE_REVOCATIONS, FORGE_STREAM};
+pub use services::{
+    FORGE_CONSUMER, FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_INBOX, FORGE_REVOCATIONS, FORGE_STATE_BUCKET,
+    FORGE_STREAM,
+};
 pub use web::{WEB_TAG, is_web};
 
 /// Whether the permission subject `pattern` allows publishing `subject`, a permission subject too: token by token, `*`
@@ -96,12 +99,13 @@ impl Permissions {
 /// [`Permissions::for_webhook`], [`Permissions::for_channel_manager`], [`Permissions::for_host`],
 /// [`Permissions::for_enrollment`],
 /// [`Permissions::for_enroll_approver`], [`Permissions::for_reactions_responder`], [`Permissions::for_trail_keeper`],
-/// [`Permissions::for_team_keeper`], [`Permissions::for_task_keeper`], [`Permissions::for_account_holder`],
+/// [`Permissions::for_team_keeper`], [`Permissions::for_task_keeper`], [`Permissions::for_forge`],
+/// [`Permissions::for_account_holder`],
 /// [`Permissions::for_device_revoker`]
 /// or [`Permissions::with_js_domain`], or
 /// the other claims `ants auth` puts in a
 /// user JWT.
-pub const PERMISSIONS_VERSION: PermissionsVersion = PermissionsVersion(2);
+pub const PERMISSIONS_VERSION: PermissionsVersion = PermissionsVersion(3);
 
 /// A version of the permissions `ants auth` gives ([`PERMISSIONS_VERSION`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

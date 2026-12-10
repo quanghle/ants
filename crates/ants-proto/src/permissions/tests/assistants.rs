@@ -79,6 +79,7 @@ fn only_an_assistant_acts_for_its_human_on_the_subjects_naming_it() {
         Permissions::for_reactions_responder(),
         Permissions::for_trail_keeper(),
         Permissions::for_task_keeper(),
+        Permissions::for_forge(),
         Permissions::for_device_revoker(),
         Permissions::for_bootstrap(),
         Permissions::for_account_holder(),

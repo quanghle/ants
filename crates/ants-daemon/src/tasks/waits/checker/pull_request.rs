@@ -179,7 +179,7 @@ fn same(a: &str, b: &str) -> bool {
 
 /// What the last firing of a wait on the pull request at `url` told the ant under the attempt of fence `fence`; none
 /// when none told it anything.
-fn told<'h>(history: &'h TaskHistory, fence: u64, url: &str) -> Option<&'h str> {
+pub(crate) fn told<'h>(history: &'h TaskHistory, fence: u64, url: &str) -> Option<&'h str> {
     let mut on_it = false;
     let mut told = None;
     for (_, event) in history.events.iter().filter(|(_, e)| e.fence == Some(fence)) {
@@ -363,7 +363,7 @@ fn decide(
 
 /// Whether the live attempt of `task` uses a trail it has not: a merge of its result then wakes the ant rather than
 /// close the task, `task_done` done asking for a trail run or a reason for none.
-fn lacks_trail(task: &Task) -> bool {
+pub(crate) fn lacks_trail(task: &Task) -> bool {
     task.live_attempt().is_some_and(ants_proto::Attempt::lacks_trail)
 }
 

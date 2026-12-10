@@ -142,7 +142,7 @@ async fn messages(kv: &DirectKv, filter: &str) -> Result<Vec<KeyMessage>> {
     Ok(entries
         .into_iter()
         .filter_map(|entry| match entry {
-            Entry::Put { seq, key, value } => Some(KeyMessage { seq, key, value }),
+            Entry::Put { seq, key, value, .. } => Some(KeyMessage { seq, key, value }),
             Entry::Relayed { .. } => None,
         })
         .collect())

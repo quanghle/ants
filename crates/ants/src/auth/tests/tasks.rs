@@ -26,7 +26,7 @@ use ants_proto::{
 use super::*;
 
 /// The outcome of `request` asked on `client`: the task and its last record, when applied.
-async fn applied(client: &Client, request: &TaskRequest) -> (TaskId, u64) {
+pub(super) async fn applied(client: &Client, request: &TaskRequest) -> (TaskId, u64) {
     match keeper::request(client, request).await.unwrap() {
         Some(TaskOutcome::Applied { task, last }) => (task, last),
         other => panic!("{other:?} rather than applied for {:?}", request.op),
@@ -40,7 +40,7 @@ async fn reason(stores: &Stores, holder: &UserId, task: &TaskId) -> Option<DueRe
 
 /// A bus as a human sets it up for tasks with the credentials each holds: the buckets, the human's own entry, a team
 /// `team`, and by compare-and-set the board `sq` of that team; `ant` writes its own identity record.
-async fn with_board(
+pub(super) async fn with_board(
     h_js: &jetstream::Context,
     human: &UserId,
     (a_js, ant): (&jetstream::Context, &UserId),
@@ -84,7 +84,7 @@ async fn with_board(
 }
 
 /// The keeper of `server`'s signer, with the signer's own credentials, serving until aborted.
-async fn signer_keeper(server: &Server) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+pub(super) async fn signer_keeper(server: &Server) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     let approver =
         crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
             .await
@@ -175,7 +175,7 @@ async fn the_signer_keeps_the_task_log_ants_and_humans_ask_it_to_change() {
 }
 
 /// The next message in `ant`'s inbox, read as its daemon reads it, within 10 s.
-async fn next_in_inbox(inbox: &mut bus::Pull) -> Envelope {
+pub(super) async fn next_in_inbox(inbox: &mut bus::Pull) -> Envelope {
     let msg = timeout(Duration::from_secs(10), inbox.next()).await.expect("a message in the inbox").unwrap().unwrap();
     msg.double_ack().await.unwrap();
     serde_json::from_slice(&msg.payload).unwrap()
@@ -183,7 +183,7 @@ async fn next_in_inbox(inbox: &mut bus::Pull) -> Envelope {
 
 const FORGE_TEST_WINDOW: Duration = Duration::from_millis(200);
 
-async fn forge_publisher(server: &Server, h_js: &jetstream::Context) -> jetstream::Context {
+pub(super) async fn forge_publisher(server: &Server, h_js: &jetstream::Context) -> jetstream::Context {
     use ants_daemon::hub::{Finding, Object, Problem, apply};
     use ants_proto::{FORGE_EVENTS, FORGE_INBOX, FORGE_STREAM};
 
@@ -220,7 +220,7 @@ async fn store_forge(js: &jetstream::Context, event: &serde_json::Value) -> bool
     !js.send_publish(subject, message).await.unwrap().await.unwrap().duplicate
 }
 
-async fn publish_forge(js: &jetstream::Context, event: &serde_json::Value) {
+pub(super) async fn publish_forge(js: &jetstream::Context, event: &serde_json::Value) {
     assert!(store_forge(js, event).await, "the signer must see new event {}", event["id"]);
 }
 

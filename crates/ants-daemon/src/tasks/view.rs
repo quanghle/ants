@@ -65,7 +65,7 @@ impl View {
         let entries = tasks.entries_after(">", self.upto).await?;
         for entry in entries {
             self.upto = self.upto.max(entry.seq());
-            if let Entry::Put { seq, key, value } = entry {
+            if let Entry::Put { seq, key, value, .. } = entry {
                 moved.extend(self.take(&KeyMessage { seq, key, value }));
             }
         }
@@ -95,7 +95,9 @@ impl View {
         let unreadable: Vec<String> = self.unreadable.keys().cloned().collect();
         for key in unreadable {
             let mut earlier = tasks.entries_after(&key, 0).await?.into_iter().filter_map(|entry| match entry {
-                Entry::Put { seq, key, value } if seq <= self.upto => read_record(&KeyMessage { seq, key, value }).ok(),
+                Entry::Put { seq, key, value, .. } if seq <= self.upto => {
+                    read_record(&KeyMessage { seq, key, value }).ok()
+                }
                 _ => None,
             });
             if let Some(record) = earlier.next_back() {
@@ -107,7 +109,7 @@ impl View {
             if entry.seq() > self.upto {
                 break;
             }
-            if let Entry::Put { seq, key, value } = entry
+            if let Entry::Put { seq, key, value, .. } = entry
                 && let Ok(record) = read_record(&KeyMessage { seq, key, value })
             {
                 self.remember(&record, seq);

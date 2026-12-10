@@ -1,5 +1,5 @@
 //! What each writer keeps for itself: attachments, escalation chains, the account key's place, a host's machine
-//! record, orders and admin payloads, and an ant's timeline.
+//! record, orders and admin payloads, an ant's timeline, and the forge's state.
 
 use super::*;
 
@@ -189,4 +189,57 @@ fn ants_store_and_read_back_only_their_own_timeline() {
     assert!(timeline(&human.publish).is_empty());
     assert!(human.subscribe.iter().any(|s| s == subject::ALL));
     assert!(human.publish.iter().any(|s| s == &format!("$JS.API.STREAM.MSG.GET.{STREAM}")));
+}
+
+/// The forge alone writes `ants_forge_state`, purging a key by a rollup of its subject without any right to purge the
+/// stream; `ants signer`'s task keeper reads and watches it; no ant, assistant or human writes or reads it.
+#[test]
+fn only_the_forge_writes_its_state_and_the_task_keeper_reads_it() {
+    let may = |rights: &Permissions, subject: &str| rights.publish.iter().any(|have| covers(have, subject));
+    let (forge, keeper) = (Permissions::for_forge(), Permissions::for_task_keeper());
+    let stream = "KV_ants_forge_state";
+    for allowed in [
+        "$KV.ants_forge_state.clock.hub",
+        "$KV.ants_forge_state.pull.1",
+        &format!("$JS.API.DIRECT.GET.{stream}.$KV.ants_forge_state.clock.hub"),
+        &format!("$JS.API.STREAM.INFO.{stream}"),
+        &format!("$JS.API.CONSUMER.CREATE.{stream}"),
+        &format!("$JS.API.CONSUMER.CREATE.{stream}.ordered1.$KV.ants_forge_state.>"),
+        &format!("$JS.API.CONSUMER.DELETE.{stream}.ordered1"),
+        &format!("$JS.FC.hub.x.{stream}.abc"),
+    ] {
+        assert!(may(&forge, allowed), "the forge may not publish {allowed}");
+        assert_eq!(may(&keeper, allowed), !allowed.starts_with("$KV."), "the task keeper and {allowed}");
+    }
+    assert!(may(&keeper, &format!("$JS.API.DIRECT.GET.{stream}")), "the task keeper batches its direct gets");
+    for denied in [
+        &format!("$JS.API.STREAM.PURGE.{stream}"),
+        &format!("$JS.API.STREAM.UPDATE.{stream}"),
+        &format!("$JS.API.STREAM.DELETE.{stream}"),
+        &format!("$JS.API.STREAM.MSG.DELETE.{stream}"),
+        "$KV.ants_forge_stat.x",
+    ] {
+        assert!(!may(&forge, denied) && !may(&keeper, denied), "{denied}");
+    }
+    let (human, ant, assistant) = (crate::human(), p("dev-a"), p("pa"));
+    let others = [
+        ("human", Permissions::for_user(&human, Role::Human)),
+        ("ant", Permissions::for_user(&ant, Role::Ant)),
+        ("assistant", Permissions::for_assistant(&assistant, &human)),
+        ("enroll approver", Permissions::for_enroll_approver()),
+        ("reactions responder", Permissions::for_reactions_responder()),
+        ("trail keeper", Permissions::for_trail_keeper()),
+        ("team keeper", Permissions::for_team_keeper()),
+        ("channel manager", Permissions::for_channel_manager()),
+    ];
+    for (kind, rights) in &others {
+        for s in ["$KV.ants_forge_state.pull.1", &format!("$JS.API.DIRECT.GET.{stream}.$KV.ants_forge_state.pull.1")] {
+            assert!(!may(rights, s), "{kind} publishes {s}");
+        }
+    }
+    let human = &others[0].1;
+    for set_up in ["CREATE", "INFO", "UPDATE"] {
+        assert!(may(human, &format!("$JS.API.STREAM.{set_up}.{stream}")), "a human sets it up: {set_up}");
+    }
+    assert!(!may(&others[1].1, &format!("$JS.API.STREAM.INFO.{stream}")));
 }

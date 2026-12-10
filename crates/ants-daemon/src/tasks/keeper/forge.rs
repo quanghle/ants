@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use ants_proto::{
     Assignee, Envelope, FORGE_CONSUMER, FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_STREAM, JsDomain, Link, STREAM, Task,
-    TaskId, ThreadId, UserId, Uuid,
+    TaskId, ThreadId, UserId, Uuid, WaitKind,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use async_nats::header::NATS_MESSAGE_ID;
@@ -18,6 +18,10 @@ use serde::Deserialize;
 use super::Keeper;
 use crate::bus::relayed;
 use crate::records::direct_kv::{DirectKv, Lookup};
+use crate::tasks::waits::checker::pull_request::waited_on;
+
+mod state;
+mod waits;
 
 const RETRY: Duration = Duration::from_secs(3);
 
@@ -83,6 +87,18 @@ struct Check {
     runner: Option<String>,
     summary: Option<String>,
     log_tail: Option<String>,
+    run_id: Option<String>,
+}
+
+/// What the armed wait of a task already delivers of an event, as the notice leaves out.
+#[derive(Default)]
+struct Quiet {
+    /// Every notice but a comment: a wait on the pull request wakes the ant, or closes the task.
+    pull: bool,
+    /// The check runs a wait on them tells the conclusion of.
+    runs: Vec<String>,
+    /// The reviewers whose review tasks a wait on reviews follows.
+    reviewers: Vec<UserId>,
 }
 
 fn quoted(text: &str) -> String {
@@ -156,8 +172,16 @@ impl Event {
         Ok(())
     }
 
-    fn notice(&self, ant: &UserId) -> Option<String> {
+    fn notice(&self, ant: &UserId, quiet: &Quiet) -> Option<String> {
         if self.actor.as_ref() == Some(ant) && !matches!(self.change, Change::Landed) {
+            return None;
+        }
+        if quiet.pull && !matches!(self.change, Change::Commented { .. }) {
+            return None;
+        }
+        if let Change::Reviewed { reviewer, .. } = &self.change
+            && quiet.reviewers.contains(reviewer)
+        {
             return None;
         }
         let text = match &self.change {
@@ -174,7 +198,8 @@ impl Event {
             Change::Ready => "The pull request is ready to merge.".into(),
             Change::Checks { checks } => {
                 let mut text = Vec::new();
-                for check in checks.iter().filter(|c| c.state == "failure") {
+                let awaited = |check: &Check| check.run_id.as_ref().is_some_and(|id| quiet.runs.contains(id));
+                for check in checks.iter().filter(|c| c.state == "failure" && !awaited(c)) {
                     let runner = check.runner.as_ref().map_or_else(String::new, |name| format!(" on {name}"));
                     let detail =
                         check.summary.iter().chain(&check.log_tail).map(|part| quoted(part)).collect::<String>();
@@ -205,6 +230,43 @@ impl Event {
         task.attempt.as_ref().map(|attempt| (attempt.ant.clone(), attempt.thread.clone()))
     }
 
+    /// What the waits of `task` on the thread `thread` deliver of this event already, so its notice does not wake the
+    /// ant a second time ([`Quiet`]).
+    fn quiet(&self, task: &Task, thread: &ThreadId, reviewing: &[UserId]) -> Quiet {
+        let mut quiet = Quiet::default();
+        let Some(wait) = task.wait.as_ref().filter(|w| w.is_armed()) else { return quiet };
+        if !task.live_attempt().is_some_and(|a| a.thread == *thread) {
+            return quiet;
+        }
+        let ours =
+            |url: &str| waits::Target::pull(url).is_some_and(|pull| Some(pull) == waits::Target::pull(&self.url));
+        match wait.kind {
+            WaitKind::PullRequest => {
+                quiet.pull = waited_on(task, wait.on.as_deref()).is_some_and(|url| ours(&url));
+            }
+            WaitKind::CiRun => {
+                if let Some(waits::Target::Run { origin, account, repo, run_id }) =
+                    wait.on.as_deref().and_then(waits::Target::run)
+                    && origin.eq_ignore_ascii_case(&self.base_url)
+                    && self.repo == format!("{account}/{repo}")
+                {
+                    quiet.runs.push(run_id);
+                }
+            }
+            WaitKind::Review => {
+                let on = task.links.iter().rev().find_map(|link| match link {
+                    Link::PullRequest { url, .. } => Some(url.as_str()),
+                    _ => None,
+                });
+                if on.is_some_and(ours) {
+                    quiet.reviewers = reviewing.to_vec();
+                }
+            }
+            _ => {}
+        }
+        quiet
+    }
+
     fn notice_id(&self) -> Uuid {
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
         digest.update(b"ants.forge.notice\0");
@@ -215,7 +277,13 @@ impl Event {
     }
 }
 
+/// Follow the forge for `keeper`, until it stops: the events of [`FORGE_STREAM`], which tell the threads of tasks of
+/// pull requests, and the state of [`ants_proto::FORGE_STATE_BUCKET`], from which waits are judged.
 pub(super) async fn serve(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDomain>) {
+    tokio::join!(notices(keeper, js, domain), waits::serve(keeper, js, domain));
+}
+
+async fn notices(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDomain>) {
     loop {
         if let Err(e) = follow(keeper, js, domain).await {
             tracing::debug!(error = format!("{e:#}"), "following forge events");
@@ -267,11 +335,18 @@ async fn handle(keeper: &Keeper, js: &jetstream::Context, cursors: &DirectKv, ev
                 Link::PullRequest { url: event.url.clone(), number: Some(number) },
             )
             .await?
+        && !task.state.is_closed()
         && let Some((ant, thread)) = event.thread(&task)
-        && let Some(text) = event.notice(&ant)
     {
-        let notice = Envelope { id: event.notice_id(), ..Envelope::on_thread(thread, UserId::signer(), ant, text) };
-        send_notice(js, &notice).await?;
+        let reviewing = match event.change {
+            Change::Reviewed { .. } => keeper.reviewers(&task.id).await,
+            _ => Vec::new(),
+        };
+        let quiet = event.quiet(&task, &thread, &reviewing);
+        if let Some(text) = event.notice(&ant, &quiet) {
+            let notice = Envelope { id: event.notice_id(), ..Envelope::on_thread(thread, UserId::signer(), ant, text) };
+            send_notice(js, &notice).await?;
+        }
     }
     ensure!(
         cursors.update(event.source, serde_json::to_vec(&event.sequence)?, revision).await?,
@@ -302,46 +377,4 @@ async fn send_notice(js: &jetstream::Context, notice: &Envelope) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    //! Forge events checked against their subject: the full `ACCOUNT/REPO` name and the plain `REPO` of before.
-    use super::*;
-
-    fn event(repo: &str, url: &str) -> Event {
-        serde_json::from_value(serde_json::json!({
-            "id": "01JF0000000000000000000001", "kind": "pushed", "source": "src", "sequence": 1,
-            "base_url": "https://anthub.quangle.net", "repo": repo, "pull": 12, "url": url,
-            "branch": "b", "author": "hudson",
-        }))
-        .unwrap()
-    }
-
-    const ID: Option<&str> = Some("01JF0000000000000000000001");
-
-    #[test]
-    fn full_name_is_read_with_the_plain_repo_in_the_subject() {
-        let e = event("quang/ants", "https://anthub.quangle.net/quang/ants#12");
-        e.check("ants.forge.ants.pull.12", ID).unwrap();
-        assert!(e.check("ants.forge.quang/ants.pull.12", ID).is_err());
-        assert!(e.check("ants.forge.other.pull.12", ID).is_err());
-    }
-
-    #[test]
-    fn plain_repo_is_still_read() {
-        event("ants", "https://anthub.quangle.net/ants#12").check("ants.forge.ants.pull.12", ID).unwrap();
-    }
-
-    #[test]
-    fn url_must_carry_the_name_the_event_gives() {
-        let e = event("quang/ants", "https://anthub.quangle.net/ants#12");
-        assert!(e.check("ants.forge.ants.pull.12", ID).is_err());
-    }
-
-    #[test]
-    fn invalid_names_are_refused() {
-        for repo in ["quang/", "/ants", "a/b/c", "Quang/ants", "quang/an ts", ""] {
-            let e = event(repo, &format!("https://anthub.quangle.net/{repo}#12"));
-            let last = repo.rsplit('/').next().unwrap();
-            assert!(e.check(&format!("ants.forge.{last}.pull.12"), ID).is_err(), "{repo:?}");
-        }
-    }
-}
+mod tests;

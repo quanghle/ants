@@ -58,7 +58,12 @@ pub(crate) async fn hub(nats: &Nats<'_>, identities_restored: bool) -> Result<Ve
         ants_proto::COLONY_SETTINGS_BUCKET,
         ants_proto::FILES_BUCKET
     ));
-    lines.push(format!("stream {} and bucket {} ready", ants_proto::FORGE_STREAM, ants_proto::FORGE_CURSORS_BUCKET));
+    lines.push(format!(
+        "stream {} and buckets {} and {} ready",
+        ants_proto::FORGE_STREAM,
+        ants_proto::FORGE_CURSORS_BUCKET,
+        ants_proto::FORGE_STATE_BUCKET
+    ));
     if identities_restored {
         hub::new_incarnation(&js, nats.domain).await?;
         lines.push(format!(

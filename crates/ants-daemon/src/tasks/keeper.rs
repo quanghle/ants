@@ -29,7 +29,7 @@ use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use super::view::{Moved, View};
 use super::waits::checker::pull_request::waited_on;
@@ -61,12 +61,24 @@ const SHORTEST_BASE: usize = 3;
 pub struct Keeper {
     stores: Stores,
     state: Mutex<State>,
+    /// Signalled as a change is stored, for the judgment of the waits on the forge to look at the log again.
+    forge_wake: Notify,
 }
 
 #[derive(Default)]
 struct State {
     view: View,
     answered: VecDeque<(Uuid, UserId, TaskOutcome)>,
+}
+
+/// How a change the keeper decides on its own met the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signed {
+    Stored,
+    /// Another change was stored first; the view caught up, and the keeper decides again.
+    Raced,
+    /// The task does not take it as it stands.
+    Refused,
 }
 
 /// What a change is checked against besides the log.
@@ -84,7 +96,7 @@ struct Write {
 
 impl Keeper {
     pub fn new(stores: Stores) -> Self {
-        Self { stores, state: Mutex::default() }
+        Self { stores, state: Mutex::default(), forge_wake: Notify::new() }
     }
 
     /// The keeper of the stores of `js` ([`Stores::open`]).
@@ -107,10 +119,7 @@ impl Keeper {
             }
             let Some(author) = author else { return Ok(None) };
             let Some(board) = self.stores.board(&id.board()).await? else { return Ok(None) };
-            let directory = match crate::teams::read(&self.stores.teams).await? {
-                Some(read) => read.directory.map_err(|refusal| anyhow::anyhow!("the team directory: {refusal}"))?,
-                None => TeamDirectory::default(),
-            };
+            let directory = self.directory().await?;
             let by = if self.stores.is_human(author).await? {
                 Requester::Human(author.clone())
             } else {
@@ -138,10 +147,80 @@ impl Keeper {
             };
             let payload = serde_json::to_vec(&TaskRecord { event, task: task.clone() })?;
             if self.stores.tasks.append(&id.key(), payload, view.upto, view.last(id)).await? {
+                self.forge_wake.notify_one();
                 return Ok(Some(task));
             }
         }
         bail!("task {id} moved repeatedly while linking the pull request")
+    }
+
+    /// The assignees of the review tasks of task `id`, as the view last read the log.
+    async fn reviewers(&self, id: &TaskId) -> Vec<UserId> {
+        let state = self.state.lock().await;
+        let reviews = state.view.set.tasks().filter(|t| t.kind == ants_proto::TaskKind::Review);
+        let of_id = reviews.filter(|t| t.id.parent().as_ref() == Some(id));
+        of_id
+            .filter_map(|t| match t.assignee.as_ref()? {
+                Assignee::Ant { ant } => Some(ant.clone()),
+                Assignee::Human { human } => Some(human.clone()),
+                Assignee::Team { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The team directory, empty when the bus keeps none.
+    async fn directory(&self) -> Result<TeamDirectory> {
+        match crate::teams::read(&self.stores.teams).await? {
+            Some(read) => read.directory.map_err(|refusal| anyhow::anyhow!("the team directory: {refusal}")),
+            None => Ok(TeamDirectory::default()),
+        }
+    }
+
+    /// Append `change` to task `id` as the signer, under the attempt of `fence` if any, as the view holds the log, then
+    /// write the queue and keep the reviews of what it changed: the keeper's own decisions, as a wait on the forge
+    /// fired or a review closed by what the forge records.
+    async fn sign(&self, view: &mut View, id: &TaskId, fence: Option<u64>, change: TaskChange) -> Result<Signed> {
+        let Some(task) = view.set.get(id) else { return Ok(Signed::Refused) };
+        let name = change.name();
+        let event = TaskEvent { task: id.clone(), by: UserId::signer(), at: Utc::now(), fence, request: None, change };
+        let changed = match Task::apply(Some(task), &event) {
+            Ok(changed) => changed,
+            Err(refusal) => {
+                tracing::info!(task = %id, %refusal, change = name, "a change the forge's state asks is refused");
+                return Ok(Signed::Refused);
+            }
+        };
+        let payload = serde_json::to_vec(&TaskRecord { event, task: changed })?;
+        if !self.stores.tasks.append(&id.key(), payload, view.upto, view.last(id)).await? {
+            self.catch_up(view).await?.map_err(anyhow::Error::from)?;
+            return Ok(Signed::Raced);
+        }
+        tracing::info!(task = %id, change = name, "changed a task as the forge's state asks");
+        if let Ok(moved) = self.catch_up(view).await? {
+            self.write_queue(view, moved).await;
+        }
+        if let Err(e) = self.review_boards(view, std::slice::from_ref(id)).await {
+            tracing::warn!(task = %id, error = format!("{e:#}"), "keeping the reviews of a task");
+        }
+        Ok(Signed::Stored)
+    }
+
+    /// [`Keeper::review`] of the tasks `ids`, with the boards that name a review policy.
+    async fn review_boards(&self, view: &mut View, ids: &[TaskId]) -> Result<()> {
+        let mut boards = BTreeMap::new();
+        for id in ids {
+            let prefix = id.board();
+            if !boards.contains_key(&prefix)
+                && let Some(board) = self.stores.board(&prefix).await?.filter(|b| !b.reviews.is_empty())
+            {
+                boards.insert(prefix, board);
+            }
+        }
+        if boards.is_empty() {
+            return Ok(());
+        }
+        let directory = self.directory().await?;
+        self.review(view, &boards, &directory, ids).await
     }
 
     /// Read what the log stored since and write the whole queue from it: how many entries were put or deleted.
@@ -206,6 +285,7 @@ impl Keeper {
             let upto = view.upto;
             let payload = serde_json::to_vec(&write.record)?;
             if self.stores.tasks.append(&write.key, payload, upto, write.key_last).await? {
+                self.forge_wake.notify_one();
                 if let Ok(moved) = self.catch_up(view).await? {
                     self.write_queue(view, moved).await;
                 }
@@ -307,10 +387,7 @@ impl Keeper {
         }
         let boards: BTreeMap<BoardPrefix, Board> =
             self.stores.boards().await?.into_iter().map(|b| (b.prefix.clone(), b)).collect();
-        let directory = match crate::teams::read(&self.stores.teams).await? {
-            Some(read) => read.directory.map_err(|refusal| anyhow::anyhow!("the team directory: {refusal}"))?,
-            None => TeamDirectory::default(),
-        };
+        let directory = self.directory().await?;
         let ids: Vec<TaskId> = ids.into_iter().collect();
         self.review(view, &boards, &directory, &ids).await
     }

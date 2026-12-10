@@ -2,11 +2,12 @@
 //! [`check`] finds those missing or allowing rollups and [`apply`] creates one with this version's configuration
 //! (`configs`), or denies its rollups; an object already there is otherwise left as it is.
 //!
-//! Every object denies rollups: a message with a `Nats-Rollup` header removes every other message of its subject or of
+//! Every object but the forge's state bucket ([`Object::needs_rollups`]) denies rollups: a message with a `Nats-Rollup` header removes every other message of its subject or of
 //! the whole stream, so a writer allowed one key of a bucket could otherwise remove the entries of every other writer.
 //! async-nats creates every KV bucket allowing them, so a bucket's stream is created with a configuration of its own
 //! that denies them; creating it again changes nothing and answers no error. The identities bucket alone is created
-//! allowing them and denies them by a stream update right after.
+//! allowing them and denies them by a stream update right after. The forge's state bucket allows them, for the forge to
+//! purge one key by a rollup of its subject without the right to purge the stream.
 //!
 //! An object whose stream info the credentials do not get, as the presence and identities buckets for every human's, cannot be checked:
 //! [`init`] creates it all the same, which changes nothing when it exists as this version makes it, and denies the
@@ -26,7 +27,7 @@ use ants_proto::{
     SESSIONS_BUCKET, STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_MAP_BUCKET,
     TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, WEBHOOKS_BUCKET, subject,
 };
-use ants_proto::{FORGE_CURSORS_BUCKET, FORGE_STREAM};
+use ants_proto::{FORGE_CURSORS_BUCKET, FORGE_STATE_BUCKET, FORGE_STREAM};
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::context::{
     CreateKeyValueError, CreateStreamError, CreateStreamErrorKind, GetStreamError, GetStreamErrorKind,
@@ -51,6 +52,8 @@ pub enum Object {
     Stream,
     ForgeStream,
     ForgeCursors,
+    /// The forge's state ([`FORGE_STATE_BUCKET`]), the one bucket allowing rollups.
+    ForgeState,
     Colony,
     Sessions,
     Attempts,
@@ -88,10 +91,11 @@ pub enum Object {
 
 impl Object {
     /// Every object, the stream first.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::Stream,
         Self::ForgeStream,
         Self::ForgeCursors,
+        Self::ForgeState,
         Self::Colony,
         Self::Sessions,
         Self::Attempts,
@@ -127,6 +131,7 @@ impl Object {
         Some(match self {
             Self::Stream | Self::ForgeStream | Self::Files => return None,
             Self::ForgeCursors => FORGE_CURSORS_BUCKET,
+            Self::ForgeState => FORGE_STATE_BUCKET,
             Self::Colony => COLONY_BUCKET,
             Self::Sessions => SESSIONS_BUCKET,
             Self::Attempts => ATTEMPTS_BUCKET,
@@ -177,6 +182,7 @@ impl Object {
             Self::Stream => Spec::Stream(Box::new(stream_config())),
             Self::ForgeStream => Spec::Stream(Box::new(configs::forge_stream_config())),
             Self::ForgeCursors => Spec::Stream(Box::new(configs::forge_cursors_config())),
+            Self::ForgeState => Spec::Stream(Box::new(configs::forge_state_config())),
             Self::Owners => Spec::Stream(Box::new(owners_config())),
             Self::Reactions => Spec::Stream(Box::new(reactions_config())),
             Self::Files => Spec::Stream(Box::new(files_config())),
@@ -216,9 +222,17 @@ impl Object {
         matches!(self, Self::Colony | Self::Channels | Self::Humans | Self::Threads | Self::TaskQueue)
     }
 
+    /// Whether the object must allow rollups: the forge's state, whose keys the forge purges one by one with a rollup
+    /// of the key's subject, never holding the right to purge the whole stream.
+    pub fn needs_rollups(self) -> bool {
+        self == Self::ForgeState
+    }
+
     async fn check(self, js: &jetstream::Context) -> Option<Problem> {
         match js.get_stream(self.stream_name()).await {
-            Ok(stream) if stream.cached_info().config.allow_rollup => Some(Problem::AllowsRollups),
+            Ok(stream) if stream.cached_info().config.allow_rollup && !self.needs_rollups() => {
+                Some(Problem::AllowsRollups)
+            }
             Ok(_) => None,
             Err(e) if not_found(&e) => Some(Problem::Missing),
             Err(e) => Some(Problem::Unchecked(e.to_string())),
@@ -599,19 +613,20 @@ mod tests {
         }
         for object in Object::ALL {
             let config = js.get_stream(object.stream_name()).await.unwrap().cached_info().config.clone();
-            assert!(!config.allow_rollup, "{object} denies rollups");
+            assert_eq!(config.allow_rollup, object.needs_rollups(), "{object} and rollups");
             assert_eq!(config.subject_delete_marker_ttl, None, "{object} places no expiry markers");
         }
         assert!(init(&js, |_| true).await.unwrap().is_empty());
     }
 
-    /// A rollup to one key of a bucket would remove every other key's entry: each bucket refuses it, the colony's too.
+    /// A rollup to one key of a bucket would remove every other key's entry: each bucket refuses it, the colony's too,
+    /// but the forge's state.
     #[tokio::test]
     async fn every_bucket_refuses_a_rollup_and_keeps_the_entries_of_others() {
         let Some(server) = NatsServer::start() else { return };
         let (_, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
         init(&js, |_| true).await.unwrap();
-        for object in Object::ALL.into_iter().filter(|o| o.bucket().is_some()) {
+        for object in Object::ALL.into_iter().filter(|o| o.bucket().is_some() && !o.needs_rollups()) {
             let prefix = format!("$KV.{}", object.bucket().unwrap());
             let before = js.get_stream(object.stream_name()).await.unwrap().cached_info().state.messages;
             for key in ["a.a.a", "b.b.b"] {
@@ -626,6 +641,30 @@ mod tests {
             let state = js.get_stream(object.stream_name()).await.unwrap().cached_info().state.clone();
             assert_eq!(state.messages, before + 2, "{object} keeps every entry");
         }
+    }
+
+    /// The forge's state bucket takes a rollup of one key's subject, which removes that key alone, and `init` leaves it
+    /// allowing them.
+    #[tokio::test]
+    async fn the_forge_state_bucket_allows_a_rollup_of_one_key_and_init_leaves_it_so() {
+        let Some(server) = NatsServer::start() else { return };
+        let (_, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+        init(&js, |_| true).await.unwrap();
+        assert!(check(&js, |_| true).await.is_empty(), "init leaves nothing to fix");
+        let prefix = format!("$KV.{FORGE_STATE_BUCKET}");
+        for key in ["pull.1", "pull.2"] {
+            js.publish(format!("{prefix}.{key}"), "{}".into()).await.unwrap().await.unwrap();
+        }
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("KV-Operation", "PURGE");
+        headers.insert("Nats-Rollup", "sub");
+        js.publish_with_headers(format!("{prefix}.pull.1"), headers, "".into()).await.unwrap().await.unwrap();
+        let kv = js.get_key_value(FORGE_STATE_BUCKET).await.unwrap();
+        assert_eq!(kv.entry("pull.2").await.unwrap().map(|e| e.value), Some("{}".into()), "the other key stays");
+        let config = js.get_stream(Object::ForgeState.stream_name()).await.unwrap().cached_info().config.clone();
+        assert!(config.allow_rollup && config.allow_direct && config.allow_message_ttl && !config.deny_purge);
+        assert_eq!(config.max_messages_per_subject, 1);
+        assert!(init(&js, |_| true).await.unwrap().is_empty(), "init again changes nothing");
     }
 
     /// Buckets created allowing rollups, as by `nats kv add`, are found and fixed by `ants init`,

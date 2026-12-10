@@ -367,7 +367,7 @@ fn next_check(now: DateTime<Utc>, unchanged: u32) -> DateTime<Utc> {
 
 /// `output` redacted and made fit for the task's log: control characters but line ends made spaces, cut to
 /// [`MAX_TASK_REASON`] characters.
-fn fit(output: &str, redactor: &Redactor) -> String {
+pub(crate) fn fit(output: &str, redactor: &Redactor) -> String {
     let shown: String =
         redactor.redact(output).chars().map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect();
     if shown.chars().count() <= MAX_TASK_REASON {

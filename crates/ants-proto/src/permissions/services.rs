@@ -18,13 +18,22 @@ use crate::{
 pub const FORGE_EVENTS: &str = "ants.forge.>";
 pub const FORGE_STREAM: &str = "ANTS_FORGE";
 pub const FORGE_CURSORS_BUCKET: &str = "ants_forge_cursors";
+/// KV bucket of the forge's state, which the forge alone writes ([`Permissions::for_forge`]): per-key puts, and per-key
+/// purges (`KV-Operation: PURGE` with `Nats-Rollup: sub` on the key's subject, so the stream allows rollups and no
+/// right to purge the whole stream is ever given), some with a per-message TTL. `ants signer` reads it, by direct gets
+/// and an ordered consumer, for the tasks it keeps ([`Permissions::for_task_keeper`]). Ants write and read none of it.
+pub const FORGE_STATE_BUCKET: &str = "ants_forge_state";
 pub const FORGE_CONSUMER: &str = "forge-task-notices";
 pub const FORGE_INBOX: &str = "_INBOX.forge.service";
 pub const FORGE_REVOCATIONS: &str = "anthub-revocations";
 
 impl Permissions {
     /// What `ants auth user --forge` allows: publish forge events, read boards, tasks and identities, and read and
-    /// watch device revocations without reading other records of the devices bucket.
+    /// watch device revocations without reading other records of the devices bucket; and, on [`FORGE_STATE_BUCKET`],
+    /// which only the forge writes: putting, deleting and purging any key (`$KV.ants_forge_state.>`, a purge being a
+    /// message with `KV-Operation: PURGE` and `Nats-Rollup: sub` on the key's subject, so no right to purge the whole
+    /// stream, `$JS.API.STREAM.PURGE`, is given), reading an entry by a direct get, looking the stream up, and listing
+    /// and watching keys through ordered consumers.
     pub fn for_forge() -> Self {
         let devices = kv_stream(DEVICES_BUCKET);
         let revoked = subject::revoked_devices();
@@ -44,6 +53,13 @@ impl Permissions {
                 format!("$JS.API.DIRECT.GET.{stream}.>"),
             ]);
         }
+        let state = kv_stream(FORGE_STATE_BUCKET);
+        publish.extend([
+            subject::kv_all(FORGE_STATE_BUCKET),
+            format!("$JS.API.DIRECT.GET.{state}.>"),
+            format!("$JS.API.STREAM.INFO.{state}"),
+        ]);
+        publish.extend(ordered_consumer_subjects(&state));
         Self { publish, subscribe: vec![format!("{FORGE_INBOX}.>")] }
     }
 
@@ -196,12 +212,14 @@ impl Permissions {
     /// stream info, which lists its keys, to start its view from the last record of each, and the humans' entries by
     /// direct gets naming their key, to check who may make a change and that an assignee is an ant, a team
     /// or a human; putting the records of the task log and the queue's entries, which only it does, once it checked
-    /// the change; and answering on the asker's own [`subject::taskadm_reply`]. The replies of its JetStream requests
+    /// the change; reading [`FORGE_STATE_BUCKET`] by direct gets (batched ones naming no subject too), looking its stream up and watching it through
+    /// ordered consumers, writing none of it; and answering on the asker's own [`subject::taskadm_reply`]. The replies of its JetStream requests
     /// come under [`ENROLL_INBOX`], as those of [`Permissions::for_enroll_approver`], with which it is issued.
     pub fn for_task_keeper() -> Self {
         let cursors = kv_stream(FORGE_CURSORS_BUCKET);
+        let state = kv_stream(FORGE_STATE_BUCKET);
         let notices = subject::inbox_from(&UserId::signer());
-        Self {
+        let mut permissions = Self {
             publish: vec![
                 format!("$JS.API.DIRECT.GET.{}", kv_stream(TASKS_BUCKET)),
                 format!("$JS.API.STREAM.INFO.{}", kv_stream(TASKS_BUCKET)),
@@ -221,6 +239,9 @@ impl Permissions {
                 subject::kv_all(FORGE_CURSORS_BUCKET),
                 format!("$JS.API.DIRECT.GET.{STREAM}.{notices}"),
                 notices,
+                format!("$JS.API.STREAM.INFO.{state}"),
+                format!("$JS.API.DIRECT.GET.{state}"),
+                format!("$JS.API.DIRECT.GET.{state}.>"),
             ],
             subscribe: vec![
                 subject::ALL_TASKADM_REQUESTS.to_owned(),
@@ -228,7 +249,9 @@ impl Permissions {
                 subject::ALL_WEBHOOK_TASKADM_REQUESTS.to_owned(),
                 format!("{ENROLL_INBOX}.>"),
             ],
-        }
+        };
+        permissions.publish.extend(ordered_consumer_subjects(&state));
+        permissions
     }
 
     /// What the short-lived credentials `ants auth revoke` and `ants auth push` issue themselves from the account key

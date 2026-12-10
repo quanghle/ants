@@ -500,6 +500,7 @@ async fn a_keeper_started_on_a_log_answers_repeats_from_it_and_decides_on_every_
     let Ok(TaskOutcome::Applied { .. }) = first.answer(&lower).await else { panic!() };
 }
 
+mod forge_waits;
 pub(crate) mod guards;
 mod reviews;
 mod trails;

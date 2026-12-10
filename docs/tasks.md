@@ -261,8 +261,8 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 | Kind | `on` | Default deadline | Fires |
 |---|---|---|---|
 | `task` | a task's id | 3 d | as the task closes, done or failed; `cannot_fire` for a task the log lacks or the waiting task itself |
-| `pull_request` | a GitHub (`…/pull/N`) or Forgejo (`…/pulls/N`) URL; none for the task's own | 3 d | as what blocks it changes, and as it merges or closes; at its first check when the pull request is ready to merge or blocked by something the ant acts on that no wake of the attempt told yet; through the saved trail `pr-blocked` ([ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md)) every 5 min (30 min once unchanged ten times) |
-| `ci_run` | a CI run's URL: GitHub Actions (`https://github.com/OWNER/REPO/actions/runs/ID`) or Forgejo Actions (`https://HOST/OWNER/REPO/actions/runs/N`) with the shipped trail | 2 h | as the run ends, with its conclusion, through the saved trail `ci-run` ([below](#ci-runs-through-the-trail-ci-run)) every 5 min (30 min once found running ten times); `cannot_fire` for a reference the trail cannot read, or with no `ci-run` saved |
+| `pull_request` | a GitHub (`…/pull/N`), Forgejo (`…/pulls/N`) or the colony forge's (`https://HOST/ACCOUNT/REPO#N`, [below](#waits-on-the-forges-own-pull-requests-and-runs)) URL; none for the task's own | 3 d | as what blocks it changes, and as it merges or closes; at its first check when the pull request is ready to merge or blocked by something the ant acts on that no wake of the attempt told yet; through the saved trail `pr-blocked` ([ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md)) every 5 min (30 min once unchanged ten times) |
+| `ci_run` | a CI run's URL: GitHub Actions (`https://github.com/OWNER/REPO/actions/runs/ID`) or Forgejo Actions (`https://HOST/OWNER/REPO/actions/runs/N`) with the shipped trail; the colony forge's (`https://HOST/ACCOUNT/REPO/runs/ID`, [below](#waits-on-the-forges-own-pull-requests-and-runs)) | 2 h | as the run ends, with its conclusion, through the saved trail `ci-run` ([below](#ci-runs-through-the-trail-ci-run)) every 5 min (30 min once found running ten times); `cannot_fire` for a reference the trail cannot read, or with no `ci-run` saved |
 | `command` | a command's name, part of its command line, to wait on those of the turn's background commands it names (all with no `on`, and on Windows, which tells no command lines, when none matches); set by the daemon at a turn's end, each command with its pid | `prompt_timeout`, else 24 h, at most a day | as the commands exit, with their exit status where the harness reports it (`claude`, `codex`); `cannot_fire` at once when none it names is seen running as the turn ends, the wake saying so rather than that they ended, and when their harness stops first |
 | `person` | an ant's or human's name | 1 d | `answered` only as that person replies on the attempt's thread; to wait for a child to close, use `task` instead |
 | `input` | the person expected to provide a file path or other missing input | 1 d (`person`'s) | `supplied` by the named person or a lead of the board, through the keeper; ordinary messages and notes do not satisfy it |
@@ -292,6 +292,35 @@ succeeded asks the host's `/api/v1/version` with `curl`, and a definite answer o
 and 429, or a 2xx without a version) ends the wait. A check failing otherwise (`gh` signed out, the forge out of
 reach, a sign-in refused, a rate limit, a server error) is logged as a warning and tried again later, until the
 deadline.
+
+### Waits on the forge's own pull requests and runs
+
+A pull request of the colony's own forge (`https://HOST/ACCOUNT/REPO#N`) and its check runs (`https://HOST/ACCOUNT/REPO/runs/ID`) need no
+trail and no polling: the forge puts what it holds into the bucket `ants_forge_state`, and the keeper (`ants signer`)
+judges every armed `pull_request` and `ci_run` wait on them from the latest value of its key, in a pass at each change, at
+each append to the task log, at its start and every minute. The ant's own daemon does not check such a wait.
+
+- **Pull request:** the wait fires as the blockers change (once per content: a state read again, or put again with the
+  same blockers, wakes nothing), at its first look when the pull request is ready to merge or blocked by something the ant
+  acts on that no wake of the attempt told yet, and as the pull request lands (`landed as commit SHA`) or closes. A
+  pull request linked as the task's result that lands closes the task `done` with the merge commit, with no turn, under
+  the rules of [a pull request as the task's result](#waits).
+- **Check run:** the wait fires as the run ends, the wake carrying its conclusion, and for a failure its summary and log
+  tail as quoted data from outside trust.
+- **Reviews:** a review task of a pull request whose reviewer the forge records as having reviewed its head commit closes by
+  the keeper as `done` with that verdict (`approve` or `changes`), so the author's wait on review fires with no one
+  posting on the board.
+- **A key that is missing** means the item is gone (`cannot_fire`) only when the forge's `meta.<source>` says it covers
+  the time the wait was set and was put less than 5 minutes ago, both by the clock of the NATS server; until then the wait
+  pends, so a forge not yet synced, down or restored from a backup moves no wait. A value put by a source other than the
+  newest announced counts as missing.
+- **Notices:** the forge's events on a task's thread ([auth.md](auth.md#issuing-and-revoking-credentials)) deliver no second
+  wake for what such a wait delivers: while a `pull_request` wait on the pull request is armed only `commented` notices
+  reach the thread, a failing `checks` event of a run an armed `ci_run` wait names and a `reviewed` event of a reviewer under
+  an armed `review` wait are left out, and a closed task is told nothing. Acks of events follow what they store.
+- **Colonies with no such forge** run none of it: without the bucket the keeper retries quietly every minute.
+
+The design, with the bucket's keys and its guarantees, is [design/forge-waits.md](design/forge-waits.md).
 
 ### Supplying missing input
 

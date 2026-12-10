@@ -78,7 +78,7 @@ impl Fold {
     /// read ([`MapRecord::read`]), as does a delete; a message a stream relayed leaves the key as its writer put it.
     fn take(&mut self, entry: Entry) {
         self.upto = self.upto.max(entry.seq());
-        let Entry::Put { seq, key, value } = entry else { return };
+        let Entry::Put { seq, key, value, .. } = entry else { return };
         if let Some(old) = self.seqs.remove(&key) {
             self.records.remove(&old);
         }

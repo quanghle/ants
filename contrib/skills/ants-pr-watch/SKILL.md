@@ -15,6 +15,13 @@ For a single event, such as a merge, a condition trigger needs no trail:
 `{"kind":"condition","condition":{"kind":"gh_pr","repo":"OWNER/REPO","number":7,"state":"merged"}}`. A watcher is for
 following a pull request through its reviews and checks.
 
+## The colony's own forge
+
+A pull request or check run of the colony's own forge (`https://HOST/REPO#N`, `https://HOST/REPO/runs/ID`) needs neither
+trail: a `task_wait` of kind `pull_request` or `ci_run` on its URL is judged by the keeper from the state the forge
+puts on the bus ([tasks.md](../../../docs/tasks.md#waits-on-the-forges-own-pull-requests-and-runs)), with no `pr-blocked`
+or `ci-run` saved and no allow rule. The trails below stay for GitHub and Forgejo.
+
 ## The trail
 
 A trail run as a watcher prompts no ant and starts no run: it reads through `await command(cmd)`, which runs `cmd` in

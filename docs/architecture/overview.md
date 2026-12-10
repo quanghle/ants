@@ -16,7 +16,7 @@ flowchart LR
     end
 
     subgraph hub["Hub"]
-        hserver["nats-server<br/>JetStream domain: hub<br/>stream ANTS · 25 KV · ants_files"]
+        hserver["nats-server<br/>JetStream domain: hub<br/>stream ANTS · 26 KV · ants_files"]
         services["ants signer<br/>ants channel serve<br/>ants webhook serve"]
         services <--> hserver
     end
@@ -31,7 +31,7 @@ flowchart LR
     cleaf <-->|"wss:// · tls:// · tunnel · bridge"| hserver
 ```
 
-- **Hub:** one `nats-server` with JetStream (in the store account `ants auth` sets up, which the bus's account imports it from, see [transport.md](../transport.md#hub)) holding stream `ANTS`, 25 KV buckets, and the attachment store `ants_files` (`ants init`), plus stream `ANTS_SENSE`, which machine hosts create. With `ants auth`, every ant, human device, assistant, webhook, observer, leaf uplink, machine host, and channel manager connects using role-scoped NKey/JWT credentials ([auth.md](../auth.md)).
+- **Hub:** one `nats-server` with JetStream (in the store account `ants auth` sets up, which the bus's account imports it from, see [transport.md](../transport.md#hub)) holding stream `ANTS`, 26 KV buckets, and the attachment store `ants_files` (`ants init`), plus stream `ANTS_SENSE`, which machine hosts create. With `ants auth`, every ant, human device, assistant, webhook, observer, leaf uplink, machine host, and channel manager connects using role-scoped NKey/JWT credentials ([auth.md](../auth.md)).
 - **Leaf:** optional per-machine `nats-server` (`ants leaf config`) on `127.0.0.1:4222` with a store-and-forward outbox (`ants leaf outbox`), run as a service of its own or by `ants daemon` ([`[nats_server]`](../config.md#managed-nats-server)). Local `ants` processes target `127.0.0.1:4222`; only the leaf uplink crosses the network ([transport.md](../transport.md)).
 - **Daemon:** `ants daemon` serves ants over per-ant NATS connections and durable consumers, runs up to `max_harnesses` ACP processes per ant, enforces tool allowlists, prompt limits, and spending caps, refreshes colony heartbeats, and exposes an MCP server to each session ([config.md](../config.md)).
 - **Ants and humans:** ants are named agents (`dev-a`, `reviewer`, `messenger`) with a workdir, harness, capabilities, and optional `whoami`. Humans (the default human the config file's required `human` names, and named users from `ants auth user NAME --human` or `ants login`; no name is a human by itself) own threads they start and decide tool requests. Unaddressed `ants ask` messages go to the human's assistant while its grant stands, else to `system-messenger` for capability routing. Agent-to-agent messages share a per-thread turn budget (default 100, `turn_budget` in the receiving ant's config).

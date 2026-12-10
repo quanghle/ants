@@ -148,8 +148,8 @@ pub use moves::{
 };
 pub use permissions::{
     CARD_KEYS, Destination, FORGE_CONSUMER, FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_INBOX, FORGE_REVOCATIONS,
-    FORGE_STREAM, LeafRole, PERMISSIONS_VERSION, Permissions, PermissionsVersion, WEB_TAG, card_rights, is_web,
-    js_domain_of,
+    FORGE_STATE_BUCKET, FORGE_STREAM, LeafRole, PERMISSIONS_VERSION, Permissions, PermissionsVersion, WEB_TAG,
+    card_rights, is_web, js_domain_of,
 };
 pub use presence::{
     DeviceId, DeviceKey, DeviceRevocation, Following, Presence, REVOKED_DEVICES, device_entry_key, device_entry_of,

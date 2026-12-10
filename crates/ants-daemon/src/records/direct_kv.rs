@@ -81,8 +81,8 @@ struct Put {
 /// A message of a bucket's stream, as [`DirectKv::entries_after`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
-    /// What a writer put under `key`, None for a delete.
-    Put { seq: u64, key: String, value: Option<Vec<u8>> },
+    /// What a writer put under `key`, None for a delete, stored at `at` by the server's clock.
+    Put { seq: u64, key: String, value: Option<Vec<u8>>, at: SystemTime },
     /// A message a stream relayed, which no reader takes.
     Relayed { seq: u64 },
 }
@@ -616,7 +616,7 @@ impl DirectKv {
                 let operation = stored.headers.iter().find(|(name, _)| name == KV_OPERATION);
                 let deleted = operation.is_some_and(|(_, op)| DELETED.contains(&op.as_str()));
                 let value = (!deleted).then_some(stored.payload);
-                each(Entry::Put { seq: stored.seq, key: key.to_owned(), value });
+                each(Entry::Put { seq: stored.seq, key: key.to_owned(), value, at: stored.stored_at.into() });
             }
             Got::Relayed { seq, subject } => {
                 tracing::warn!(%subject, "skipping an entry a stream relayed");
