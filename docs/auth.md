@@ -4,6 +4,9 @@
 
 ```sh
 ants auth init                                          # writes operator.nk, store.nk, account.nk, system.nk, server.conf
+ants auth init --shared                                 # a colony on a shared cluster: store.nk and account.nk only
+ants auth keys [--json]                                 # the public keys: bus (account.nk), store, and, when self-hosted, operator and system
+ants auth host-spec [--out FILE]                        # what a NATS host signs the colony's two accounts from (no seed in it)
 ants auth user dev-a --js-domain hub                    # dev-a.creds (ant role)
 ants auth user alice --human --js-domain hub            # alice.creds (human role, new device ID)
 ants auth user alice --human --admin --js-domain hub    # alice.creds (human role and admin role)
@@ -66,8 +69,10 @@ ants auth push --nats wss://hub.example/nats                # push account JWT t
 `revoked.json` and `server.conf` (revoking JWTs for those keys issued at or before the revocation timestamp while
 leaving newer keys valid; a leaf node's store account uplink in the store account's JWT, its system account uplink in
 the system account's, every other key in the bus's account's, and a key `issued.jsonl` does not know in all three), and
-pushes the updated store account, the bus's account and the system account, in that order, via `$SYS.REQ.ACCOUNT.<account>.CLAIMS.UPDATE` to
-close revoked connections immediately. Revoking `leaf-<machine>` thus revokes the leaf's store and system account
+pushes the updated bus account, the store account and the system account, in that order, via `$SYS.REQ.ACCOUNT.<account>.CLAIMS.UPDATE` to
+close revoked connections immediately. The bus account goes before the store account so that a server still holding the
+store account's earlier, public exports (see [Private store exports](#private-store-exports)) takes the bus account's activation JWTs
+before the store account turns private. Revoking `leaf-<machine>` thus revokes the leaf's store and system account
 uplinks with its uplink, closing the hub's sourcing of its outbox and the leaf's hearing of later pushes. Revoking an ant or assistant by name also deletes its identity record from
 `ants_identities` once the account is pushed (with `--no-push` the record stays; `--key` and `--device` revocations keep
 it). Adding the ant again under the name creates a new record with a new `id`. With the earlier home and built-in
@@ -116,7 +121,7 @@ A host may only put its own record (`$KV.ants_machines.<machine>`), never the `_
 
 ## Backing up the account keys
 
-Keep an off-machine backup of the auth directory (`operator.nk`, `account.nk`, `store.nk`, `system.nk`, `server.conf`, `issued.jsonl`, `revoked.json`; `.creds` files are omitted):
+Keep an off-machine backup of the auth directory (`.creds` files are omitted). It holds the two seeds every colony has, `account.nk` and `store.nk`, and, for a self-hosted colony, `operator.nk`, `system.nk` and `server.conf` too, which come all three or none: a directory holding only some is not backed up, and a backup holding only some is not restored. The state files come when present: `issued.jsonl`, `revoked.json`, `host.toml` and a leaf node's local trust (`leaf-operator.nk`, `leaf-system.nk`, `leaf-server.conf`). A colony on a [shared cluster](#shared-cluster) thus backs up two seeds:
 
 ```sh
 ants auth backup /media/usb/ants-auth.age               # prompts for passphrase twice
@@ -125,6 +130,31 @@ ants auth restore auth.age --dir ~/.config/ants/auth    # --force replaces exist
 ```
 
 Backups use ASCII-armored [age](https://age-encryption.org) passphrase encryption (scrypt work factor 18 + ChaCha20-Poly1305, mode `0600`), compatible with `age -d` and `age -p`. Account keys always stay on disk (never in the OS credential store). `backup.json` records the last backup's issued-key count and revocation digest so `ants doctor` warns when new keys or revocations are unbacked-up. Restoring an older backup loses revocations made since: re-revoke those keys and run `ants auth push`.
+
+## Private store exports
+
+The store account, the only account with JetStream, exports what the bus's account imports ([transport.md](transport.md#hub)): every export is private (`token_req`), so only an account holding an activation JWT that the store account's key signed for it imports one. The bus's account JWT carries one activation JWT per import (`type: activation`, issuer the store account, subject the bus account, no expiry), written by `ants auth init`, `ants auth push` and `ants auth revoke`. Another account on the same server, a second colony's among them, cannot import the colony's streams, KV buckets or republished subjects, even knowing the store account's public key, and neither with no activation JWT, nor with one its own store account signed, nor with the one made for the colony's bus account. The bus account's JWT is about 18 KB, far below the server's 1 MB `max_payload`; each revoked key adds about 95 bytes, so ten thousand revocations in one account approach the limit.
+
+An existing colony whose server holds the earlier, public exports upgrades in place: run `ants auth push --nats URL` (or copy `server.conf` and reload the server). The bus account goes first, taking the activation JWTs while the exports are still public, then the store account turns private. User credentials stay valid, as connections, streams, consumers and buckets do; nothing is issued again.
+
+## Shared cluster
+
+Several colonies may share one NATS cluster whose host holds the operator and the system account. `ants auth init --shared` creates only `store.nk` and `account.nk` and writes no `server.conf`: the host signs the colony's two account JWTs, and the seeds never leave the directory. The seeds present tell the modes apart (`operator.nk`, `system.nk` and `server.conf` beside them: self-hosted). Revoking, pushing and `ants auth leaf` need the operator and system account seeds, so they fail with a message naming that in a shared directory; the host does them.
+
+```sh
+ants auth keys                    # bus:   A...   (give to anthub, ants-web, and the NATS host)
+                                  # store: A...   (internal to ants; give to the NATS host only)
+ants auth keys --json             # {"mode":"shared","bus":"A...","store":"A..."}
+ants auth host-spec --out spec.json
+```
+
+`ants auth keys` prints the public keys (a self-hosted colony's also the operator and the system account); `--json` prints them as JSON with the `mode` (`self-hosted` or `shared`). `ants auth host-spec` prints, or with `--out` writes, the host spec as JSON, for a host to sign the two accounts from:
+
+- `ants_host_spec` (the format, 1), `ants_version`, `bus_account` and `store_account` (public keys);
+- `store_exports`, the exports of the store account's JWT (private), and `bus_imports`, those of the bus account's JWT, each with its activation JWT;
+- `required_server_settings` (`max_control_line`, JetStream on, the feature flags `js_ack_fc_v2` and `js_api_reply_v2`) and `recommended_limits` (the bus account without JetStream, the store account with it).
+
+The spec holds no seed. The host signs the store account's JWT with the exports and the bus account's with the imports as given, adding its limits, and loads both into its server.
 
 ## Devices
 

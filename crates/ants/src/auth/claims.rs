@@ -95,9 +95,33 @@ pub(super) fn user_jwt(
     jwt(account, user, name, nats, exp)
 }
 
-/// A NATS v2 JWT for `subject`, signed by `issuer`, expiring at `exp` if given.
+/// The activation JWT, signed by the store account `store`, that lets the account `bus` import the export `subject` of
+/// the kind `kind` (`service` or `stream`): an export with `token_req` admits only an importer holding one. It never
+/// expires, as the pairing lasts as long as the accounts do, and it has no issue time either: the same keys and
+/// subject always give the same token, so a host spec does not change from one call to the next.
+pub(super) fn activation_jwt(store: &KeyPair, bus: &str, subject: &str, kind: &str) -> Result<String> {
+    let nats = json!({ "subject": subject, "kind": kind, "type": "activation", "version": 2 });
+    signed(store, bus, subject, nats, None, None)
+}
+
+/// A NATS v2 JWT for `subject`, signed by `issuer`, issued now and expiring at `exp` if given.
 pub(super) fn jwt(issuer: &KeyPair, subject: &str, name: &str, nats: Value, exp: Option<u64>) -> Result<String> {
-    let mut claims = json!({ "iat": now()?, "iss": issuer.public_key(), "name": name, "sub": subject, "nats": nats });
+    signed(issuer, subject, name, nats, Some(now()?), exp)
+}
+
+/// A NATS v2 JWT for `subject`, signed by `issuer`, issued at `iat` and expiring at `exp` if given.
+fn signed(
+    issuer: &KeyPair,
+    subject: &str,
+    name: &str,
+    nats: Value,
+    iat: Option<u64>,
+    exp: Option<u64>,
+) -> Result<String> {
+    let mut claims = json!({ "iss": issuer.public_key(), "name": name, "sub": subject, "nats": nats });
+    if let Some(iat) = iat {
+        claims["iat"] = iat.into();
+    }
     if let Some(exp) = exp {
         claims["exp"] = exp.into();
     }

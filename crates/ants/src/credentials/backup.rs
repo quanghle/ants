@@ -1,10 +1,12 @@
 //! `ants auth backup` and `ants auth restore`: the account keys in one file encrypted with a passphrase ([`age`]), and
 //! the record of the last backup, which `ants doctor` compares the auth directory with ([`state`]).
 //!
-//! The account keys (the operator, account, store account and system account seeds) live in files of the auth
-//! directory, never in the OS credential store, which holds only user seeds ([`crate::credentials::keys`]): a backup
-//! takes them from there, with `server.conf`, `issued.jsonl` and `revoked.json`, and a restore writes them back there.
-//! Credentials files (`.creds`) stay out: `ants auth` issues them again.
+//! The account keys live in files of the auth directory, never in the OS credential store, which holds only user seeds
+//! ([`crate::credentials::keys`]): a backup takes them from there, with the files of the colony's state, and a restore
+//! writes them back there. A backup always holds the seeds of the bus account and the store account, all a colony on a
+//! shared cluster keeps; a self-hosted colony's adds the operator and system account seeds and `server.conf`, which
+//! come all three or none. `issued.jsonl`, `revoked.json`, `host.toml` and a leaf node's local trust (its two seeds
+//! and `leaf-server.conf`) come when there. Credentials files (`.creds`) stay out: `ants auth` issues them again.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -24,11 +26,32 @@ use crate::credentials::revoke::REVOKED;
 const RECORD: &str = "backup.json";
 /// The environment variable a passphrase may come from, for scripts.
 const PASSPHRASE_ENV: &str = "ANTS_BACKUP_PASSPHRASE";
-const FORMAT: u32 = 1;
-/// The seeds of the team, by file, with the first letter of their public keys.
-const SEEDS: [(&str, char); 4] = [(OPERATOR_SEED, 'O'), (ACCOUNT_SEED, 'A'), (STORE_SEED, 'A'), (SYSTEM_SEED, 'A')];
-/// The other files of the auth directory a backup holds; the last two only once there.
-const FILES: [&str; 3] = [SERVER_CONF, ISSUED, REVOKED];
+/// The format a backup is written in: 2 since a backup holds the colony of a shared cluster, which has no operator.
+const FORMAT: u32 = 2;
+/// The seeds of a colony every backup holds, by file, with the first letter of their public keys.
+const REQUIRED_SEEDS: [(&str, char); 2] = [(ACCOUNT_SEED, 'A'), (STORE_SEED, 'A')];
+/// The operator and system account seeds of a self-hosted colony, which a backup holds with [`SERVER_CONF`] or not at
+/// all.
+const OPERATOR_SEEDS: [(&str, char); 2] = [(OPERATOR_SEED, 'O'), (SYSTEM_SEED, 'A')];
+/// The seeds of a leaf node's local trust on a shared cluster, regenerated from the colony's by `ants auth leaf`.
+const LEAF_SEEDS: [(&str, char); 2] = [(LEAF_OPERATOR_SEED, 'O'), (LEAF_SYSTEM_SEED, 'A')];
+const LEAF_OPERATOR_SEED: &str = "leaf-operator.nk";
+const LEAF_SYSTEM_SEED: &str = "leaf-system.nk";
+const LEAF_SERVER_CONF: &str = "leaf-server.conf";
+/// The settings of a colony on a shared cluster for the host's revocation endpoint.
+const HOST_FILE: &str = "host.toml";
+/// The other files of the auth directory a backup holds, each only once there.
+const FILES: [&str; 5] = [SERVER_CONF, ISSUED, REVOKED, HOST_FILE, LEAF_SERVER_CONF];
+
+/// Every seed a backup may hold, by file, with the first letter of its public key.
+fn seeds() -> impl Iterator<Item = (&'static str, char)> {
+    REQUIRED_SEEDS.into_iter().chain(OPERATOR_SEEDS).chain(LEAF_SEEDS)
+}
+
+/// The name of every file a backup may hold.
+fn names() -> impl Iterator<Item = &'static str> {
+    seeds().map(|(name, _)| name).chain(FILES)
+}
 
 /// What a backup file holds, encrypted.
 #[derive(Serialize, Deserialize)]
@@ -76,7 +99,7 @@ pub enum State {
 
 /// `ants auth backup FILE`, with the passphrase from `passphrase_file`, [`PASSPHRASE_ENV`] or the terminal.
 pub fn run_backup(dir: &Path, file: &Path, passphrase_file: Option<&Path>) -> Result<()> {
-    if !auth::holds_team(dir) {
+    if !auth::holds_colony(dir) {
         bail!("no account keys in {}: back them up on the machine holding them, or give --dir", dir.display());
     }
     let passphrase = passphrase(passphrase_file, Confirm::Twice)?;
@@ -116,18 +139,18 @@ pub fn backup(dir: &Path, out: &Path, passphrase: &str, work_factor: u8) -> Resu
     check_passphrase(passphrase)?;
     let account = auth::account_key(dir)?;
     let mut files = BTreeMap::new();
-    for (i, name) in SEEDS.iter().map(|(name, _)| *name).chain(FILES).enumerate() {
+    for name in names() {
         let path = dir.join(name);
         match fs::read_to_string(&path) {
             Ok(text) => {
                 files.insert(name.to_owned(), text);
             }
-            // Only issued.jsonl and revoked.json may be missing: no keys issued or revoked yet.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && i > SEEDS.len() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
     let contents = Contents { ants_backup: FORMAT, created_at: auth::now()?, account, files };
+    check_contents(&contents).with_context(|| format!("the account keys in {} are not complete", dir.display()))?;
     let encrypted = age::encrypt(&serde_json::to_vec(&contents)?, passphrase.as_bytes(), work_factor)?;
     auth::replace_secret(out, &encrypted)?;
     let out = std::path::absolute(out).unwrap_or_else(|_| out.to_owned());
@@ -161,7 +184,7 @@ pub fn restore(dir: &Path, file: &Path, passphrase: &str, existing: Existing) ->
         refuse_overwrite(dir)?;
     }
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    for name in FILES.into_iter().chain(SEEDS.iter().map(|(name, _)| *name)) {
+    for name in names() {
         let path = dir.join(name);
         match contents.files.get(name) {
             Some(text) if name.ends_with(".nk") => auth::replace_secret(&path, text)?,
@@ -255,29 +278,41 @@ fn digest(text: Option<&str>) -> String {
     })
 }
 
-/// Fail unless `contents` holds the seeds of an operator, the account it names, a store account and a system account,
-/// and the server.conf, and only files of an auth directory.
+/// Fail unless `contents` holds the seeds of the account it names and of a store account, with those of an operator
+/// and a system account and the server.conf, all three or none of them, and only files of an auth directory.
 fn check_contents(contents: &Contents) -> Result<()> {
     for name in contents.files.keys() {
-        if !SEEDS.iter().any(|(seed, _)| seed == name) && !FILES.contains(&name.as_str()) {
+        if !names().any(|known| known == name) {
             bail!("an unknown file {name:?}");
         }
     }
-    for (name, prefix) in SEEDS {
-        let seed = contents.files.get(name).with_context(|| format!("no {name}"))?;
+    for (name, prefix) in seeds() {
+        let Some(seed) = contents.files.get(name) else {
+            if REQUIRED_SEEDS.iter().any(|(required, _)| *required == name) {
+                bail!("no {name}");
+            }
+            continue;
+        };
         let key = KeyPair::from_seed(seed.trim()).map_err(|e| anyhow!("{name}: {e}"))?.public_key();
         if !key.starts_with(prefix) || (name == ACCOUNT_SEED && key != contents.account) {
             bail!("{name} holds the key {key}, not that of the bus's {}", name.trim_end_matches(".nk"));
         }
     }
-    contents.files.get(SERVER_CONF).with_context(|| format!("no {SERVER_CONF}"))?;
+    let operator: Vec<&str> = OPERATOR_SEEDS.iter().map(|(name, _)| *name).chain([SERVER_CONF]).collect();
+    let (held, missing): (Vec<&str>, Vec<&str>) = operator.iter().partition(|name| contents.files.contains_key(**name));
+    if !held.is_empty() && !missing.is_empty() {
+        bail!(
+            "{} without {}: a self-hosted colony's backup holds all three or none",
+            held.join(", "),
+            missing.join(", ")
+        );
+    }
     Ok(())
 }
 
 /// Fail when `dir` holds any team file a restore would replace.
 fn refuse_overwrite(dir: &Path) -> Result<()> {
-    let there: Vec<&str> =
-        SEEDS.iter().map(|(name, _)| *name).chain(FILES).filter(|name| dir.join(name).exists()).collect();
+    let there: Vec<&str> = names().filter(|name| dir.join(name).exists()).collect();
     if !there.is_empty() {
         bail!(
             "{} already holds auth files ({}): restore over them with --force, after backing them up if they may be \
@@ -459,10 +494,116 @@ mod tests {
         auth::write_secret(&dir.join(STORE_SEED), &auth::seed(&KeyPair::new_account()).unwrap()).unwrap();
         assert_eq!(state(&dir).unwrap(), State::None, "another store account");
         auth::write_secret(&dir.join(STORE_SEED), &store).unwrap();
-        fs::remove_file(dir.join(ACCOUNT_SEED)).unwrap();
-        fs::remove_file(dir.join(SYSTEM_SEED)).unwrap();
+        for name in [ACCOUNT_SEED, STORE_SEED, OPERATOR_SEED, SYSTEM_SEED, SERVER_CONF] {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
         auth::init(&dir).unwrap();
         assert_eq!(state(&dir).unwrap(), State::None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// What `file` holds, decrypted.
+    fn held(file: &Path) -> BTreeMap<String, String> {
+        let plaintext = age::decrypt(&fs::read(file).unwrap(), PASS.as_bytes()).unwrap();
+        serde_json::from_slice::<Contents>(&plaintext).unwrap().files
+    }
+
+    /// The auth directory of a colony on a shared cluster: its two seeds, issued credentials and a leaf node's trust.
+    fn shared(root: &Path) -> PathBuf {
+        let dir = root.join("shared");
+        auth::init_shared(&dir).unwrap();
+        issued::record(&dir, &Issued::new(&KeyPair::new_user().public_key(), "dev-a", Kind::Ant, None).unwrap())
+            .unwrap();
+        fs::write(dir.join(HOST_FILE), "revocation_url = \"https://host.example/revoke\"\n").unwrap();
+        auth::write_secret(&dir.join(LEAF_OPERATOR_SEED), &auth::seed(&KeyPair::new_operator()).unwrap()).unwrap();
+        auth::write_secret(&dir.join(LEAF_SYSTEM_SEED), &auth::seed(&KeyPair::new_account()).unwrap()).unwrap();
+        fs::write(dir.join(LEAF_SERVER_CONF), "# leaf\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_backup_of_a_colony_on_a_shared_cluster_holds_its_two_seeds_and_restores_them() {
+        let root = ants_test_support::scratch_dir("backup-shared");
+        let dir = shared(&root);
+        let file = root.join("colony.age");
+        let record = backup(&dir, &file, PASS, FAST).unwrap();
+        assert_eq!(record.issued, 1);
+        let mut names: Vec<String> = held(&file).into_keys().collect();
+        names.sort();
+        let mut expected =
+            [ACCOUNT_SEED, STORE_SEED, ISSUED, HOST_FILE, LEAF_OPERATOR_SEED, LEAF_SYSTEM_SEED, LEAF_SERVER_CONF];
+        expected.sort();
+        assert_eq!(names, expected, "no operator, system account or server.conf: the host holds them");
+
+        let elsewhere = root.join("restored");
+        restore(&elsewhere, &file, PASS, Existing::Refuse).unwrap();
+        for name in expected {
+            assert_eq!(fs::read(elsewhere.join(name)).unwrap(), fs::read(dir.join(name)).unwrap(), "{name}");
+        }
+        for name in [OPERATOR_SEED, SYSTEM_SEED, SERVER_CONF] {
+            assert!(!elsewhere.join(name).exists(), "{name}");
+        }
+        assert_eq!(mode(&elsewhere.join(LEAF_OPERATOR_SEED)), 0o600);
+        assert!(matches!(state(&elsewhere).unwrap(), State::Current(_)));
+        assert!(auth::holds_colony(&elsewhere) && !auth::holds_operator(&elsewhere));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_self_hosted_colony_s_backup_holds_four_seeds_and_the_server_conf() {
+        let root = ants_test_support::scratch_dir("backup-hosted");
+        let dir = team(&root);
+        let file = root.join("team.age");
+        backup(&dir, &file, PASS, FAST).unwrap();
+        let mut names: Vec<String> = held(&file).into_keys().collect();
+        names.sort();
+        let mut expected = [OPERATOR_SEED, SYSTEM_SEED, STORE_SEED, ACCOUNT_SEED, SERVER_CONF, ISSUED];
+        expected.sort();
+        assert_eq!(names, expected);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restoring_a_shared_colony_s_backup_over_a_self_hosted_directory_removes_the_operator_files() {
+        let root = ants_test_support::scratch_dir("backup-replace");
+        let file = root.join("colony.age");
+        let colony = shared(&root);
+        backup(&colony, &file, PASS, FAST).unwrap();
+        let dir = team(&root);
+        restore(&dir, &file, PASS, Existing::Replace).unwrap();
+        assert!(!auth::holds_operator(&dir));
+        assert!(!dir.join(SERVER_CONF).exists() && !dir.join(OPERATOR_SEED).exists());
+        assert_eq!(auth::account_key(&dir).unwrap(), auth::account_key(&colony).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_backup_holding_a_part_of_the_operator_files_is_refused_both_ways() {
+        let root = ants_test_support::scratch_dir("backup-partial");
+        for gone in [OPERATOR_SEED, SYSTEM_SEED, SERVER_CONF] {
+            let dir = team(&root);
+            fs::remove_file(dir.join(gone)).unwrap();
+            let file = root.join("partial.age");
+            let e = backup(&dir, &file, PASS, FAST).unwrap_err();
+            assert!(format!("{e:#}").contains("all three or none"), "{gone}: {e:#}");
+            assert!(!file.exists());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        let full = team(&root);
+        let file = root.join("full.age");
+        backup(&full, &file, PASS, FAST).unwrap();
+        let mut files = held(&file);
+        files.remove(OPERATOR_SEED);
+        let account = auth::account_key(&full).unwrap();
+        let contents = Contents { ants_backup: FORMAT, created_at: 0, account, files };
+        let forged = root.join("forged.age");
+        let encrypted = age::encrypt(&serde_json::to_vec(&contents).unwrap(), PASS.as_bytes(), FAST).unwrap();
+        fs::write(&forged, encrypted).unwrap();
+        let elsewhere = root.join("restored");
+        let e = restore(&elsewhere, &forged, PASS, Existing::Refuse).unwrap_err();
+        assert!(format!("{e:#}").contains("all three or none"), "{e:#}");
+        assert!(!elsewhere.exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

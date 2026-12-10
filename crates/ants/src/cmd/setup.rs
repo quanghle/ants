@@ -311,7 +311,7 @@ impl Steps<'_> {
         let hostname = ants_daemon::colony::machine().await;
         let machine = summary.host.machine_or(&hostname);
         let dir = match auth::default_dir() {
-            Ok(dir) if auth::holds_team(&dir) => dir,
+            Ok(dir) if auth::holds_colony(&dir) => dir,
             _ => {
                 let hint = format!(
                     "run `ants auth host {machine}` on the machine holding the account keys and copy the file to \

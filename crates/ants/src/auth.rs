@@ -46,6 +46,7 @@ pub use self::short_lived::{approver_creds, issue_bootstrap, issue_enrollment, r
 pub(crate) use self::short_lived::{
     device_entry_remover_creds, human_offboarder_creds, retired_consumer_creds, team_keeper_creds,
 };
+pub use self::spec::{host_spec, public_keys};
 #[cfg(test)]
 pub use self::uplink::issue_leaf;
 pub use self::uplink::{
@@ -57,6 +58,7 @@ mod files;
 mod issuing;
 mod renewal;
 mod short_lived;
+mod spec;
 mod store;
 mod uplink;
 
@@ -109,11 +111,20 @@ impl Keys {
     }
 }
 
+/// Fail when `dir` holds any file of a colony's keys, which a new colony would overwrite or mix with its own: the
+/// mode of a directory is told by the files it holds ([`holds_colony`], [`holds_operator`]).
+fn refuse_keys_held(dir: &Path) -> Result<()> {
+    for name in [ACCOUNT_SEED, STORE_SEED, OPERATOR_SEED, SYSTEM_SEED, SERVER_CONF] {
+        if dir.join(name).exists() {
+            bail!("{} already holds account keys ({name})", dir.display());
+        }
+    }
+    Ok(())
+}
+
 /// Create the operator and accounts in `dir` and write the `server.conf` that trusts them.
 pub fn init(dir: &Path) -> Result<()> {
-    if dir.join(ACCOUNT_SEED).exists() {
-        bail!("{} already holds account keys", dir.display());
-    }
+    refuse_keys_held(dir)?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let keys = Keys {
         operator: KeyPair::new_operator(),
@@ -126,6 +137,17 @@ pub fn init(dir: &Path) -> Result<()> {
     write_secret(&dir.join(STORE_SEED), &seed(&keys.store)?)?;
     write_secret(&dir.join(ACCOUNT_SEED), &seed(&keys.account)?)?;
     fs::write(dir.join(SERVER_CONF), server_conf(&keys, None, &Revocations::default())?)?;
+    Ok(())
+}
+
+/// Create the seeds of the bus account and the store account of a colony on a shared cluster in `dir`, and nothing
+/// else: the host of the cluster, which holds the operator, signs the two accounts' JWTs from their public keys and
+/// the activation JWTs of [`host_spec`], and the seeds never leave `dir`.
+pub fn init_shared(dir: &Path) -> Result<()> {
+    refuse_keys_held(dir)?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    write_secret(&dir.join(STORE_SEED), &seed(&KeyPair::new_account())?)?;
+    write_secret(&dir.join(ACCOUNT_SEED), &seed(&KeyPair::new_account())?)?;
     Ok(())
 }
 
@@ -145,10 +167,12 @@ pub struct Revocations {
 }
 
 /// Write the `server.conf` of the bus in `dir` again, its accounts revoking the user keys of `revocations`. Returns
-/// the store account's public key and JWT, then the bus's account's, the order in which a server takes them: the
-/// bus's account imports from the store's; then the system account's, last, as revoking a leaf node's system account
-/// uplink stops the leaf hearing the pushes.
+/// the bus's account's public key and JWT, then the store account's, the order a server already holding the accounts
+/// takes them in: the bus's account's activation JWTs are good for the store account's earlier, public exports too,
+/// while the store account's private ones refuse an importer without them; then the system account's, last, as
+/// revoking a leaf node's system account uplink stops the leaf hearing the pushes.
 pub fn write_server_conf(dir: &Path, revocations: &Revocations) -> Result<[AccountJwt; 3]> {
+    require_operator(dir)?;
     let keys = Keys::load(dir)?;
     let path = dir.join(SERVER_CONF);
     // nats-server reloads no change of the trusted operator, so the operator JWT already there stays.
@@ -160,15 +184,35 @@ pub fn write_server_conf(dir: &Path, revocations: &Revocations) -> Result<[Accou
     fs::write(&path, server_conf(&keys, operator_jwt, revocations)?)
         .with_context(|| format!("writing {}", path.display()))?;
     Ok([
-        (keys.store.public_key(), store_jwt(&keys, &revocations.store)?),
         (keys.account.public_key(), account_jwt(&keys, &revocations.team)?),
+        (keys.store.public_key(), store_jwt(&keys, &revocations.store)?),
         (keys.system.public_key(), system_jwt(&keys, &revocations.system)?),
     ])
 }
 
-/// Whether `dir` holds the keys of a bus, those of its system account included.
-pub fn holds_team(dir: &Path) -> bool {
-    dir.join(SYSTEM_SEED).is_file()
+/// Whether `dir` holds the keys of a colony: the seeds of its bus account and of its store account, all a colony on a
+/// shared cluster keeps ([`init_shared`]).
+pub fn holds_colony(dir: &Path) -> bool {
+    dir.join(ACCOUNT_SEED).is_file() && dir.join(STORE_SEED).is_file()
+}
+
+/// Whether `dir` holds the keys of a colony and, besides, those of the operator and system account its NATS server
+/// trusts ([`init`]): the directory owns the server's accounts, not a host's. The seeds present tell the two apart.
+pub fn holds_operator(dir: &Path) -> bool {
+    holds_colony(dir) && dir.join(OPERATOR_SEED).is_file() && dir.join(SYSTEM_SEED).is_file()
+}
+
+/// Fail unless `dir` holds the operator and system account seeds ([`holds_operator`]): what signs an account JWT or
+/// a leaf node's system account uplink is the NATS host's, on a shared cluster.
+pub(crate) fn require_operator(dir: &Path) -> Result<()> {
+    if !holds_operator(dir) {
+        bail!(
+            "{} holds no operator and system account keys (a colony on a shared cluster): the NATS host signs the \
+             account JWTs and keeps their revocations",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 /// The public key of the store account in `dir`.
@@ -346,8 +390,8 @@ fn limits(jetstream: bool) -> serde_json::Value {
     })
 }
 
-/// The JWT of the store account: JetStream, exporting what the bus's account imports ([`store`]), and revoking the
-/// user keys of `revocations` issued at or before their time.
+/// The JWT of the store account: JetStream, exporting privately what the bus's account imports ([`store`]), and
+/// revoking the user keys of `revocations` issued at or before their time.
 fn store_jwt(keys: &Keys, revocations: &BTreeMap<String, u64>) -> Result<String> {
     let mut nats = json!({
         "limits": limits(true),
@@ -362,12 +406,12 @@ fn store_jwt(keys: &Keys, revocations: &BTreeMap<String, u64>) -> Result<String>
     jwt(&keys.operator, &keys.store.public_key(), STORE, nats, None)
 }
 
-/// The JWT of the bus's account, without JetStream of its own, importing the store account's, and revoking the user
-/// keys of `revocations` issued at or before their time.
+/// The JWT of the bus's account, without JetStream of its own, importing the store account's with the activation JWTs
+/// of the store account's key, and revoking the user keys of `revocations` issued at or before their time.
 fn account_jwt(keys: &Keys, revocations: &BTreeMap<String, u64>) -> Result<String> {
     let mut nats = json!({
         "limits": limits(false),
-        "imports": store::imports(&keys.store.public_key()),
+        "imports": store::imports(&keys.store, &keys.account.public_key())?,
         "default_permissions": { "pub": {}, "sub": {} },
         "type": "account",
         "version": 2,

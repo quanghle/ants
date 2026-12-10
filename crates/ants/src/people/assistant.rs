@@ -184,7 +184,7 @@ pub async fn set(nats: &Nats<'_>, ant: &UserId, say: &mut Say) -> Result<()> {
             Vec::new()
         }
     };
-    let team = auth::default_dir().ok().filter(|dir| auth::holds_team(dir));
+    let team = auth::default_dir().ok().filter(|dir| auth::holds_colony(dir));
     let local = Local::read(ant, &crate::defaults::path()?, team.as_deref());
     for warning in check(ant, &local, &colony)? {
         say.line(format!("warning: {warning}"));

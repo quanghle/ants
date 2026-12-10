@@ -36,11 +36,12 @@ pub struct Pushed {
     pub kept: Option<bool>,
 }
 
-/// Send the JWTs of the team's store account, account and system account, with their revocations, to the server at
+/// Send the JWTs of the team's bus account, store account and system account, with their revocations, to the server at
 /// `url`, as a user of the system account signed with its key in `dir`; the server, and every leaf node connected to
 /// it through a system account uplink, closes the connections of users revoked since. Fails unless the server applies
 /// all three.
 pub async fn push(url: &str, dir: &Path) -> Result<Pushed> {
+    auth::require_operator(dir)?;
     ants_daemon::bus::check_url(url)?;
     let accounts = apply(dir)?;
     let client = connect_system(url, dir).await?;

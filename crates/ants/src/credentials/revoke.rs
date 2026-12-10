@@ -60,6 +60,7 @@ fn write_revoked(dir: &Path, revoked: &[Revoked]) -> Result<()> {
 /// Revoke every key the registry of `dir` knows for `name`, and each of `keys`, then write `server.conf` again ([`apply`]). Returns the keys revoked, some perhaps already expired;
 /// fails without a change when `name` has no known key.
 pub fn revoke(dir: &Path, name: Option<&str>, keys: &[String]) -> Result<Vec<Revoked>> {
+    auth::require_operator(dir)?;
     let now = auth::now()?;
     let issued = issued(dir)?;
     let mut targets: Vec<Revoked> = Vec::new();
@@ -112,6 +113,7 @@ pub fn revoke(dir: &Path, name: Option<&str>, keys: &[String]) -> Result<Vec<Rev
 /// Revoke by name, as [`revoke`] does, every assistant of `human` ([`Issued::assistant_of`]) holding a live key: its
 /// dedicated assistant, which acts for no one once its human is revoked whole. Returns the keys revoked.
 pub fn revoke_assistants(dir: &Path, human: &str) -> Result<Vec<Revoked>> {
+    auth::require_operator(dir)?;
     let now = auth::now()?;
     let gone: Vec<String> = revoked(dir)?.into_iter().map(|r| r.key).collect();
     let mut names: Vec<String> = issued(dir)?
@@ -147,6 +149,7 @@ pub fn apply(dir: &Path) -> Result<[auth::AccountJwt; 3]> {
 
 /// [`apply`] at `now`, in seconds since the epoch.
 fn apply_at(dir: &Path, now: u64) -> Result<[auth::AccountJwt; 3]> {
+    auth::require_operator(dir)?;
     let mut all = revoked(dir)?;
     let before = all.len();
     all.retain(|r| !r.expired(now));

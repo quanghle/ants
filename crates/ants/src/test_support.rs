@@ -59,6 +59,17 @@ impl Server {
         NatsServer::spawn_with(|dir| team_conf(dir, jetstream, extra)).map(Self)
     }
 
+    /// A server trusting a fresh team and keeping the accounts pushed to it ([`NatsServer`] with a `full` resolver in
+    /// its `jwt` directory), as a host of colonies does.
+    pub(crate) fn start_full_resolver() -> Option<Self> {
+        NatsServer::spawn_with(|dir| {
+            let jwt = dir.join("jwt");
+            std::fs::create_dir_all(&jwt).unwrap();
+            team_conf(dir, "", &format!("resolver {{ type: full, dir: {jwt:?} }}\n"))
+        })
+        .map(Self)
+    }
+
     /// A server trusting a fresh team on a port of its own, which a client connected to it reconnects to after a
     /// [`NatsServer::stop`] and [`NatsServer::start_again`].
     pub(crate) fn start_restartable() -> Option<Self> {

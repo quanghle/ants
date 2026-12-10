@@ -56,6 +56,7 @@ pub fn issue_leaf_for(
     js_domain: Option<&JsDomain>,
     out: &Path,
 ) -> Result<()> {
+    super::require_operator(dir)?;
     let roles = members.roles();
     if roles.is_empty() && members.webhooks.is_empty() && !members.forge {
         bail!("a leaf node needs at least one ant, human, webhook or forge");

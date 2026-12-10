@@ -391,9 +391,10 @@ pub(super) async fn check_resolver(setup: &Setup, through_leaf: bool) -> Check {
 /// sign; else the `check` named `check` saying why there is none.
 async fn connect_hub_system(setup: &Setup, through_leaf: bool, check: &str) -> Result<async_nats::Client, Check> {
     let conf = setup.team.join(auth::SERVER_CONF);
-    if !auth::holds_team(&setup.team) {
+    if !auth::holds_operator(&setup.team) {
         let detail = format!(
-            "no account keys in {}: only the bus's system account can ask, so run `ants doctor` where `ants auth` runs",
+            "no operator and system account keys in {}: only the bus's system account can ask, so run `ants doctor` \
+             where `ants auth` runs",
             setup.team.display()
         );
         return Err(Check::skip(check, detail));

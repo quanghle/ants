@@ -22,8 +22,38 @@ use crate::{auth, channel};
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum AuthCommand {
-    /// Create the operator and accounts of the bus, and the server.conf that makes nats-server trust them.
+    /// Create the operator and accounts of the bus, and the server.conf that makes nats-server trust them. With
+    /// --shared, create only the bus account and the store account, for a colony on a NATS cluster whose host holds the
+    /// operator: the seeds stay in the auth directory, and the host signs the two accounts from `ants auth keys` and
+    /// `ants auth host-spec`.
     Init {
+        /// Create the seeds of the two accounts only: no operator, system account or server.conf.
+        #[arg(long)]
+        shared: bool,
+        /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
+        #[arg(long, env = "ANTS_AUTH_DIR")]
+        dir: Option<PathBuf>,
+    },
+    /// Print the public keys of the colony: the bus account, which is its identity (give it to anthub, ants-web and
+    /// the NATS host), the store account, internal to ants (give it to the NATS host only), and for a self-hosted
+    /// colony the operator and the system account. Never a seed.
+    Keys {
+        /// Print a JSON object: `mode` (`shared` or `self-hosted`), `bus`, `store`, and for a self-hosted colony
+        /// `operator` and `system`.
+        #[arg(long)]
+        json: bool,
+        /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
+        #[arg(long, env = "ANTS_AUTH_DIR")]
+        dir: Option<PathBuf>,
+    },
+    /// Print the host spec of the colony, a JSON document with no seed in it for the operator of a NATS cluster to sign
+    /// the colony's two account JWTs from: the account keys, what the store account exports, each private, what the bus
+    /// account imports with the activation JWTs the store account's key signs for it, and the server settings and
+    /// limits the accounts need. Run it again after upgrading ants: new exports bring new activation JWTs.
+    HostSpec {
+        /// Write the document to this file instead of printing it.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
         /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
         #[arg(long, env = "ANTS_AUTH_DIR")]
         dir: Option<PathBuf>,
@@ -209,8 +239,8 @@ pub(crate) enum AuthCommand {
         #[arg(long, env = "ANTS_AUTH_DIR")]
         dir: Option<PathBuf>,
     },
-    /// Back up the account keys (operator, account, store account and system account seeds), server.conf, issued.jsonl
-    /// and revoked.json into FILE, encrypted with a passphrase in the age format (`age -d` decrypts it too) and
+    /// Back up the account keys (account and store account seeds, with those of the operator and system account and
+    /// server.conf of a self-hosted colony), issued.jsonl, revoked.json and host.toml into FILE, encrypted with a passphrase in the age format (`age -d` decrypts it too) and
     /// readable by its owner only. Without them no credentials can be issued, renewed or revoked again. The passphrase comes
     /// from --passphrase-file, else ANTS_BACKUP_PASSPHRASE, else the terminal; `ants doctor` warns until a backup
     /// holds every key issued.
@@ -378,7 +408,9 @@ impl From<BuiltinService> for BuiltinAnt {
 pub(crate) async fn run(conn: &Connection<'_>, command: AuthCommand) -> Result<()> {
     let domain = conn.js_domain;
     match command {
-        AuthCommand::Init { dir } => init(dir),
+        AuthCommand::Init { shared, dir } => init(dir, shared),
+        AuthCommand::Keys { json, dir } => show_keys(dir, json),
+        AuthCommand::HostSpec { out, dir } => host_spec(dir, out),
         AuthCommand::User(args) => issue_user(args, conn).await,
         AuthCommand::Builtin { service, dir, out, public_key, store_key } => {
             builtin_creds(conn, service.into(), dir, out, public_key.as_deref(), store_key).await
@@ -583,9 +615,52 @@ async fn check_name_free(dir: &Path, user: &UserId, kind: issued::Kind, conn: &C
     }
 }
 
+/// `ants auth keys`.
+fn show_keys(dir: Option<PathBuf>, json: bool) -> Result<()> {
+    let keys = auth::public_keys(&team_dir(dir)?)?;
+    if json {
+        println!("{}", serde_json::to_string(&keys)?);
+        return Ok(());
+    }
+    println!("bus:      {}   (give to anthub, ants-web, and the NATS host)", keys.bus);
+    println!("store:    {}   (internal to ants; give to the NATS host only)", keys.store);
+    if let (Some(operator), Some(system)) = (keys.operator, keys.system) {
+        println!("operator: {operator}");
+        println!("system:   {system}");
+    }
+    Ok(())
+}
+
+/// `ants auth host-spec`.
+fn host_spec(dir: Option<PathBuf>, out: Option<PathBuf>) -> Result<()> {
+    let mut spec = serde_json::to_string_pretty(&auth::host_spec(&team_dir(dir)?)?)?;
+    spec.push('\n');
+    match out {
+        Some(out) => {
+            std::fs::write(&out, spec).with_context(|| format!("writing {}", out.display()))?;
+            println!("{}", out.display());
+        }
+        None => print!("{spec}"),
+    }
+    Ok(())
+}
+
 /// `ants auth init`.
-fn init(dir: Option<PathBuf>) -> Result<()> {
+fn init(dir: Option<PathBuf>, shared: bool) -> Result<()> {
     let dir = team_dir(dir)?;
+    if shared {
+        auth::init_shared(&dir)?;
+        let keys = auth::public_keys(&dir)?;
+        println!(
+            "account keys in {}: the bus account and the store account, the only keys a colony on a shared cluster \
+             keeps\nbus:   {}\nstore: {}\ngive both keys and the output of `ants auth host-spec` to the host of the \
+             cluster, which signs the two accounts' JWTs; give anthub and ants-web the bus key only",
+            dir.display(),
+            keys.bus,
+            keys.store
+        );
+        return Ok(());
+    }
     auth::init(&dir)?;
     println!(
         "account keys in {0}\ncopy {0}/{1} next to the hub's nats-server configuration and include \"{1}\" from it \
@@ -731,6 +806,7 @@ fn leaf_creds(
     domain: Option<&JsDomain>,
 ) -> Result<()> {
     let dir = team_dir(dir)?;
+    auth::require_operator(&dir)?;
     let out = out.unwrap_or_else(|| dir.join(format!("leaf-{machine}.creds")));
     let kept = members::issued(&dir, &machine)?;
     let mut change = members::Change::from(members);
@@ -762,6 +838,7 @@ pub(crate) async fn revoke_credentials(
 ) -> Result<()> {
     let (url, domain) = (conn.nats, conn.js_domain);
     let dir = team_dir(dir)?;
+    auth::require_operator(&dir)?;
     let now = auth::now()?;
     let mut name = name;
     if let (Some(human), false) = (&name, devices.is_empty()) {

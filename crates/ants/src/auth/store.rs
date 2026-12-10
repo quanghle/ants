@@ -8,9 +8,16 @@
 //!   account, never a stored one.
 //! - As streams: the reply inboxes push consumers deliver to and the ants stream republishes stored inbox messages
 //!   on, and the advisories dead letters come from.
+//!
+//! Every export is private (`token_req`): the bus account imports each with an activation JWT the store account's key
+//! signed for it, so no other account on the server, a second colony's for one, imports them.
 
 use ants_proto::{FORGE_EVENTS, OUTBOX_SUBJECTS, STREAM_SUBJECTS, subject};
+use anyhow::Result;
+use nkeys::KeyPair;
 use serde_json::{Value, json};
+
+use super::claims::activation_jwt;
 
 /// How long a JetStream API request may take its answers: above the longest wait of a pull request (async-nats waits
 /// 30 seconds by default), as a pull, like a batched direct get, gets many answers to one request.
@@ -39,28 +46,38 @@ fn services() -> Vec<(&'static str, bool)> {
 /// ([`subject::max_deliveries_advisories`]).
 const STREAMS: [&str; 3] = ["_INBOX.>", "_INBOX_HOST.>", "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>"];
 
-/// The `exports` of the store account's JWT.
-pub(super) fn exports() -> Value {
-    let threshold = u64::try_from(API_RESPONSE_THRESHOLD.as_nanos()).unwrap_or(u64::MAX);
-    let services = services().into_iter().map(|(subject, streamed)| {
-        let mut export = json!({ "name": subject, "subject": subject, "type": "service" });
-        if streamed {
-            export["response_type"] = "Stream".into();
-            export["response_threshold"] = threshold.into();
-        }
-        export
-    });
-    let streams = STREAMS.iter().map(|subject| json!({ "name": subject, "subject": subject, "type": "stream" }));
-    services.chain(streams).collect()
+/// What the store account exports, each with its subject and kind (`service` or `stream`) as NATS names them.
+fn all() -> impl Iterator<Item = (&'static str, &'static str, bool)> {
+    let services = services().into_iter().map(|(subject, streamed)| (subject, "service", streamed));
+    services.chain(STREAMS.iter().map(|subject| (*subject, "stream", false)))
 }
 
-/// The `imports` of the bus's account's JWT, from the store account `store`.
-pub(super) fn imports(store: &str) -> Value {
-    let services = services().into_iter().map(|(subject, _)| (subject, "service"));
-    let streams = STREAMS.iter().map(|subject| (*subject, "stream"));
-    services
-        .chain(streams)
-        .map(|(subject, kind)| json!({ "name": subject, "subject": subject, "account": store, "type": kind }))
+/// The `exports` of the store account's JWT, each private (`token_req`): only an account holding an activation JWT of
+/// the store account's key imports it ([`imports`]), so no other account on the same server reaches the streams, KV
+/// buckets and republished subjects of the colony, even knowing the store account's public key.
+pub(super) fn exports() -> Value {
+    let threshold = u64::try_from(API_RESPONSE_THRESHOLD.as_nanos()).unwrap_or(u64::MAX);
+    all()
+        .map(|(subject, kind, streamed)| {
+            let mut export = json!({ "name": subject, "subject": subject, "type": kind, "token_req": true });
+            if streamed {
+                export["response_type"] = "Stream".into();
+                export["response_threshold"] = threshold.into();
+            }
+            export
+        })
+        .collect()
+}
+
+/// The `imports` of the bus account `bus`'s JWT, from the store account `store`, each with the activation JWT `store`
+/// signs for `bus` ([`activation_jwt`]).
+pub(super) fn imports(store: &KeyPair, bus: &str) -> Result<Value> {
+    let account = store.public_key();
+    all()
+        .map(|(subject, kind, _)| {
+            let token = activation_jwt(store, bus, subject, kind)?;
+            Ok(json!({ "name": subject, "subject": subject, "account": account, "type": kind, "token": token }))
+        })
         .collect()
 }
 

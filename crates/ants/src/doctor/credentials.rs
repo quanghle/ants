@@ -165,7 +165,7 @@ fn unloaded(check: &str, e: &anyhow::Error, issue: Vec<String>) -> Check {
 /// Whether a backup of `ants auth backup` holds the account keys of `team` and every key issued and revoked since
 /// ([`backup::state`]); none without account keys.
 pub(super) fn check_backup(team: &Path) -> Option<Check> {
-    if !auth::holds_team(team) {
+    if !auth::holds_colony(team) {
         return None;
     }
     let check = "account keys backup";

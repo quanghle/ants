@@ -41,6 +41,7 @@ mod dead_letters;
 mod forge;
 mod forge_state;
 mod machines;
+mod private_exports;
 mod reading;
 mod records;
 mod relayed;
