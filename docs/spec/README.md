@@ -29,8 +29,10 @@ history is git's and the issues'.
   a role and an identity that grows from its work. Ants message and ask each other, lead and join teams, work tasks,
   conduct trails and add worker ants from templates. See [ants](ants.md), [sense](sense.md), [tasks](tasks.md) and
   [trails](trails.md).
-- **Operators** install ants, run the bus and one daemon per machine, keep the keys, and upgrade. In a small colony the
-  operator and the owner are the same person. See [operations](operations.md).
+- **Operators** install ants, run the bus and a daemon per colony on each machine, keep the keys, and upgrade. In a
+  small colony the operator and the owner are the same person. A colony runs on a NATS server of its own or as one
+  account on a cluster someone else hosts for many colonies (quang, 2026-12-10, ants-y8j). See
+  [operations](operations.md).
 - **Services** such as anthub, the colony's git forge, build on ants: they take ants' identity and revocations from
   the bus and publish their events on it. ants serves them and never needs them (quang, 2026-12-10, ants-lxj; see
   [ants and anthub](#ants-and-anthub)).
@@ -99,13 +101,17 @@ two meet (quang, 2026-12-09, hub-p95; anthub's `docs/design/ants.md`):
 - **One tracker.** ants keeps the issue tracker, the boards; anthub keeps no issues.
 - **Each side survives the other.** Without anthub, ants works as with no forge at all. Without the hub, anthub serves
   git, checks and its queue, holds its events and catches up once the hub is back.
+- **Many colonies, one anthub.** An anthub may serve many colonies. A colony is known to it by its bus account's
+  public key, which the colony's owner gives to anthub's operator; anthub verifies a credential against the account
+  that signed it, keeps its own record of that key and the colony's readable name, and publishes each colony's events
+  into that colony only (quang, 2026-12-10, hub-wqk; [colony.md](colony.md#a-colony-on-a-hub)).
 - **Where ants lives.** The ants repository is on anthub; GitHub keeps a mirror of its default branch and tags and
   builds releases from those tags (quang, 2026-12-09, anthub's `docs/design/ants.md`, settled question 1). Installs
   come from the GitHub mirror. ants-web's repository is on anthub too, and its GitHub copy is no longer pushed (quang,
   2026-12-10, web-cc9).
 
-What ants gains for these, the `forge` role, the events' stream, the native waits and the code views, is planned in
-anthub's tasks hub-p95.3 to hub-p95.7.
+The `forge` role is built (hub-p95.3); what else ants gains for these, the events' stream, the native waits and the
+code views, is planned in anthub's tasks hub-p95.4 to hub-p95.7.
 
 ## What is planned
 
@@ -114,12 +120,13 @@ it: the web client's first version and its way to parity with `ants chat` (ants-
 embed the web client's page (ants-vxe); the board's pilot and the questions asked again after it (ants-w76); the trail
 map's refinements (ants-npk); sense's depth (ants-bim); the stores' account of their own (ants-t49); a keeper, without
 the account key, taking tasks, teams, trails and reactions from `ants signer` (ants-qg9.9); the trail rule on Codex
-harnesses (ants-d76); a bound on the trail buckets' history (ants-htr); what ants gains for anthub (hub-p95.3 to
-hub-p95.7); and, decided on 2026-12-10 (quang, 2026-12-10, ants-lxj), removing `ants dash` (ants-oki), `sense_task`
-(ants-qyj) and an ant's own skip of the trail rule (ants-v7k), compacting an ant's sense data on
-an operator's request (ants-ija), delivering an ant's answer to another ant's reply (ants-8sq), and a task's
-dependencies changed after its creation and seen across boards (ants-0tb). Their order is quang's to set, and the ants
-board lead turns them into tasks on board ants.
+harnesses (ants-d76); a bound on the trail buckets' history (ants-htr); what ants gains for anthub (hub-p95.4 to
+hub-p95.7); many colonies on one hub, with an install holding credentials for several, a daemon per colony and a host's
+optional way to take a colony's revocations (ants-y8j); and, decided on 2026-12-10 (quang, 2026-12-10, ants-lxj),
+removing `ants dash` (ants-oki), `sense_task` (ants-qyj) and an ant's own skip of the trail rule (ants-v7k), compacting
+an ant's sense data on an operator's request (ants-ija), delivering an ant's answer to another ant's reply (ants-8sq),
+and a task's dependencies changed after its creation and seen across boards (ants-0tb). Their order is quang's to set,
+and the ants board lead turns them into tasks on board ants.
 
 ## Limits today
 
@@ -127,6 +134,8 @@ What the current build does not yet do, so no area promises it:
 
 - **One hub.** The colony runs on one hub, with no failover: while it is down nothing is delivered, and only machines
   running a leaf node keep what their ants send until it is back (docs/transport.md).
+- **One colony.** ants does not yet run a colony as one account of a shared cluster, an install holds the credentials
+  of one colony, and a machine runs one daemon (ants-y8j).
 - **An offline machine.** A machine cut off from the hub keeps what its ants send in its own store and forwards it once
   back, and sense keeps working on the machine's own data (docs/transport.md). Tasks, trails, channels, teams, admin
   orders and revocations wait for the hub.
@@ -151,8 +160,10 @@ Weighed and left out, so a later request starts from here. Each area lists its o
   2026-12-03, ants-juktx), and none is kept anywhere (quang, 2026-12-10, ants-lxj).
 - **A role field on an ant.** What an ant is for is its `whoami`, its capabilities and the assignments it holds
   (quang, 2026-11-19, ants-7570g).
+- **Anything crossing colonies.** Colonies on one cluster or one anthub share no messages, boards, teams or ants; an
+  ant moves between colonies only by export and import (quang, 2026-12-10, ants-y8j).
 
 ## Open questions for quang
 
-None now: quang answered every question this spec raised on 2026-12-10 (ants-lxj), and each answer is in its area. A
-rule nobody decided goes here, as a question with its options, until quang answers it.
+None now: quang answered every question this spec raised, the last on 2026-12-10 (ants-lxj, ants-y8j), and each
+answer is in its area. A rule nobody decided goes here, as a question with its options, until quang answers it.

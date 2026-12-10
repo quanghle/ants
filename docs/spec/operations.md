@@ -19,14 +19,20 @@ are [tasks.md](tasks.md).
   2026-11-13, ants-bdh; README.md, Architecture). No member can overwrite the stored data by choosing where a reply
   goes (quang, 2026-11-20, ants-h2x92). ants ships with the NATS server release it is tested with (docs/operations.md,
   Bundled nats-server).
+- **A hub of its own or a shared one.** The hub is either the colony's own NATS server or a cluster someone else runs
+  for many colonies, where the colony is one account, keeps its own keys and signer, and the host's operator only
+  signs the account ([colony.md](colony.md#a-colony-on-a-hub); quang, 2026-12-10, ants-y8j).
 - **Leaf nodes.** A machine may run a small NATS server of its own linked to the hub; its ants keep working while the
-  link is down, their messages waiting locally until it returns (docs/transport.md, Store and forward).
+  link is down, their messages waiting locally until it returns (docs/transport.md, Store and forward). On a shared
+  cluster a leaf node works only where the host allows leaf connections, and never joins the cluster's system
+  account; a machine without one connects to the hub directly, with no local store (ants-y8j).
 - **Reaching the hub.** Machines reach the hub over secure WebSockets, TLS, a private Dev Tunnel or an HTTPS fallback
   bridge for networks that block WebSockets, with no SSH and no inbound public port on the machines (quang, 2026-11-13,
   ants-bdh; docs/transport.md).
-- **One daemon per machine.** `ants daemon` serves every ant in the machine's config file and runs its schedules; each
-  ant is served by one daemon at a time, and a standby daemon takes over by itself once the serving daemon has been
-  silent for about 30 s (docs/config.md, Shared settings;
+- **One daemon per colony on a machine.** `ants daemon` serves every ant of one colony in the machine's config and
+  runs its schedules; a machine serving ants of several colonies runs one daemon for each, so colonies never share a
+  process (quang, 2026-12-10, ants-y8j). Each ant is served by one daemon at a time, and a standby daemon takes over
+  by itself once the serving daemon has been silent for about 30 s (docs/config.md, Shared settings;
   docs/architecture.md, Colony, identity and memory). On macOS and Linux the daemon can run the machine's NATS server
   itself (docs/operations.md, Managed nats-server).
 - **The signer.** `ants signer`, on the machine holding the account key, signs registrations, renewals, enrollments,
@@ -53,6 +59,12 @@ are [tasks.md](tasks.md).
 - **Many machines.** The operator issues a leaf node's credentials and an enrollment where the account key is,
   configures the leaf on the worker, adds the ant there and approves it (docs/transport.md, Leaf nodes; README.md, Quick
   start). Adding, moving and retiring ants afterwards is [colony.md](colony.md#the-life-of-an-ant).
+- **On a shared cluster.** The owner sets up the colony with ants alone, its keys and signer included, and gives the
+  host the public keys of its bus and store accounts, which ants shows; the host's operator signs the accounts, on a
+  cluster running the NATS settings ants needs. ants needs nothing else of the host's, though a host may also take
+  the colony's revocations ([colony.md](colony.md#a-colony-on-a-hub)) (quang, 2026-12-10, ants-y8j).
+- **Several colonies on one machine.** One install holds credentials for each colony its user belongs to, and the
+  machine runs a daemon for each colony it serves ants of (quang, 2026-12-10, ants-y8j).
 - **Platforms.** Release binaries cover Linux x86_64 and arm64, macOS arm64 and Windows x86_64 (README.md). Linux and
   macOS run every role, ants as user services; Windows is for the CLI and clients only (quang, 2026-12-10, ants-lxj;
   docs/operations.md, Platforms and upgrades).
@@ -77,6 +89,9 @@ are [tasks.md](tasks.md).
 - **Storage warnings.** Before the hub's storage fills, the default human is warned once, naming what takes the room; a
   full store holds messages without spending their attempts until room returns (docs/architecture.md, Dead letters,
   JetStream storage).
+- **A host's caps.** On a shared cluster, ants works within the limits the host sets for the colony's account, and
+  `ants doctor` warns as the colony nears its storage, stream and consumer caps; the cluster does not show a colony
+  its connection and subscription caps (quang, 2026-12-10, ants-y8j).
 
 ## Reliability
 

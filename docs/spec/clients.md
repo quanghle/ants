@@ -28,6 +28,23 @@ life of an ant, credentials and devices are [colony](colony.md); installs and li
 - **Text of others.** Text written by ants or other humans is shown with terminal control characters removed, so a
   message cannot drive the terminal showing it (docs/cli.md#text-written-by-others).
 
+## Several colonies
+
+A person may belong to several colonies, on hubs of their own or as accounts of one shared cluster
+([colony.md](colony.md#a-colony-on-a-hub)). One install holds credentials for each colony, and the CLI and `ants chat`
+switch between them (quang, 2026-12-10, ants-y8j). Since nothing crosses colonies, each surface acts in one colony at
+a time:
+
+- **The CLI and `ants chat`** act in one colony and switch to another (quang, 2026-12-10, ants-y8j).
+- **The web client** is a device of its human in one colony; how a page reaches the colonies of its human is ants-web's
+  (web-c8k).
+- **MCP tools** need nothing: an ant belongs to one colony, and its tools reach only that colony.
+- **Admin orders** reach only the machines and ants of the colony whose admin sends them.
+- **`ants doctor`** warns as a colony nears the storage, stream and consumer caps of a shared host (quang,
+  2026-12-10, ants-y8j).
+- **The docs** say how to set up a colony on a shared cluster and how to switch colonies; **`contrib/skills/`** need
+  nothing, as an ant works in one colony.
+
 ## The `ants` command line
 
 One binary, `ants`, is every role: the CLI, `ants chat`, the daemon and the services (README.md). As a client it gives

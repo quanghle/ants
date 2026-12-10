@@ -52,6 +52,40 @@ Team names share one namespace with the names of ants and humans: no team takes 
 - **Shared settings.** An ant's role settings and core memories (its `memory` setting) are the same on whichever machine
   serves it (docs/config.md, Shared settings).
 
+## A colony on a hub
+
+- **A colony is one account.** On NATS a colony is one account, known by the public key (`A…`) of its bus account,
+  where every member connects. The store account behind it is internal to ants: no service connects to it or trusts
+  it (quang, 2026-12-10, ants-y8j).
+- **Its own server or a shared one.** A colony runs either on a NATS server of its own or as one account on a shared
+  cluster that someone else runs, hosting many colonies; ants supports both (quang, 2026-12-10, ants-y8j).
+- **The colony keeps its keys.** On a shared cluster the colony keeps its account key and its own signer, and the
+  host's operator only signs the account: the host holds no key of the colony's, so trust stays with the colony. A
+  signer hosted for individuals may come later as an option (quang, 2026-12-10, ants-y8j).
+- **Joining a host with ants alone.** The owner sets up the colony with ants, which shows the owner the public keys
+  of its accounts, the bus account and the store account behind it, and gives them to the host; no private key leaves
+  the colony. ants depends on nothing hosted (quang, 2026-12-10, ants-y8j). A service such as anthub gets the bus
+  account's key only.
+- **Credentials name their colony by its key.** Every credential is signed by the colony's account, or by a signing key
+  of it, so a service tells which colony issued it by the account's public key. A credential carries no readable
+  colony name: a service that shows one keeps its own record of key and name, as anthub does (quang, 2026-12-10,
+  hub-wqk).
+- **Roles hold in one colony.** An admin, a human, an assistant or a web device is one in the colony that signed its
+  credentials, and in no other (quang, 2026-12-10, ants-y8j).
+- **Nothing crosses colonies.** No message, thread, channel, board, team, trail or ant reaches from one colony into
+  another, on one cluster or not; an ant goes to another colony only by export and import (quang, 2026-12-10,
+  ants-y8j).
+- **Revocation on a shared cluster.** A colony revokes its members' keys itself, and the revocation reaches the
+  colony's daemons and services, anthub included, at once. On a shared cluster only the host's operator can close a
+  revoked key's open connections to the cluster and refuse its new ones, so ants defines an optional way for a host
+  to take a revocation the colony signed and close the key's connections at once. On a host that does not run it,
+  what checks the colony's revocations refuses the key at once (anthub, admin orders, an assistant's grant and
+  orders, sealing, renewals), but what its credentials allow on the bus, such as reading and sending unsealed
+  messages, stays open until the host's operator acts or the credentials expire (quang, 2026-12-10, ants-y8j).
+- **Within the host's caps.** A colony on a shared cluster works within the limits its host sets, and `ants doctor`
+  warns as the colony nears its storage, stream and consumer caps, the ones the cluster shows the colony (quang,
+  2026-12-10, ants-y8j).
+
 ## Humans joining and leaving
 
 - **Issued by hand** where the account key is, with `ants auth user NAME --human` (docs/auth.md).
@@ -179,9 +213,14 @@ anthub, the colony's small git forge, and later services use the colony's identi
   released ants-proto and the bus, for identity, revocation and events pushed instantly. Neither side keeps backward
   compatibility with the other (quang, 2026-12-10, ants-lxj).
 - **A role of its own.** anthub joins the bus with credentials of a `forge` role that may only publish its events, read
-  revocations, and read the boards' tasks and the colony's identities; it refuses a revoked key at once and keeps the
-  last list it read while the bus is away (planned; quang, 2026-12-09, hub-p95.3). The rest of how ants and anthub
-  meet is in [ants and anthub](README.md#ants-and-anthub).
+  revocations, and read the boards' tasks and the colony's identities, issued with `ants auth user NAME --forge`; it
+  refuses a revoked key at once and keeps the last list it read while the bus is away (quang, 2026-12-09, hub-p95.3).
+- **One anthub, many colonies.** An anthub may serve many colonies. Each is known to it by its bus account's public
+  key, which the colony's owner gives to anthub's operator; anthub connects to each with forge credentials that colony
+  issued, reads that colony's revocations, and publishes its events into that colony only (quang, 2026-12-10,
+  hub-wqk).
+
+The rest of how ants and anthub meet is in [ants and anthub](README.md#ants-and-anthub).
 
 ## Out of scope, and why
 
@@ -198,6 +237,12 @@ anthub, the colony's small git forge, and later services use the colony's identi
 - **Sealed group conversations.** Sealing is one-to-one between humans; groups use channels, which ants must read
   (quang, 2026-11-15, ants-wk3mo), for now, to revisit with per-device key rotation (quang, 2026-12-10,
   ants-lxj).
+- **Moving a colony's stored state between hubs.** A colony moving to another hub takes its keys, its members'
+  credentials and its ants' homes; its threads, boards, teams, trails and attachments start empty on the new hub, or
+  its operator copies the store by hand with NATS's own backup while the colony is stopped (quang, 2026-12-10,
+  ants-y8j).
+- **Anything shared across colonies.** Colonies on one cluster share no messages, boards, teams or ants; an ant moves
+  between them only by export and import (quang, 2026-12-10, ants-y8j).
 - **Keeping an ant's key from its own harness.** A harness can read its ant's credentials, so the colony's safeguards
   hold against mistakes and injected instructions, not against code that hunts for the key; separating them by OS
   user or container is deferred (quang, 2026-12-05, ants-ay3y0, C6).
