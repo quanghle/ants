@@ -313,7 +313,9 @@ pub fn unanswered(e: &anyhow::Error) -> bool {
         AccountError, AccountErrorKind, ConsumerInfoError, CreateStreamError, CreateStreamErrorKind, PublishError,
         PublishErrorKind, RequestError, RequestErrorKind,
     };
-    use async_nats::jetstream::stream::{DirectGetError, DirectGetErrorKind};
+    use async_nats::jetstream::stream::{
+        ConsumerCreateStrictError, ConsumerCreateStrictErrorKind, DirectGetError, DirectGetErrorKind,
+    };
     e.chain().any(|e| {
         if let Some(e) = e.downcast_ref::<RequestError>() {
             matches!(e.kind(), RequestErrorKind::NoResponders | RequestErrorKind::TimedOut)
@@ -325,6 +327,9 @@ pub fn unanswered(e: &anyhow::Error) -> bool {
             matches!(e.kind(), CreateStreamErrorKind::JetStreamUnavailable | CreateStreamErrorKind::TimedOut)
         } else if let Some(e) = e.downcast_ref::<ConsumerInfoError>() {
             matches!(e.kind(), ConsumerInfoErrorKind::NoResponders | ConsumerInfoErrorKind::TimedOut)
+        } else if let Some(e) = e.downcast_ref::<ConsumerCreateStrictError>() {
+            // Its conversion from a ConsumerError drops the RequestError that said which, so either kind counts.
+            matches!(e.kind(), ConsumerCreateStrictErrorKind::Request | ConsumerCreateStrictErrorKind::TimedOut)
         } else if let Some(e) = e.downcast_ref::<PublishError>() {
             matches!(e.kind(), PublishErrorKind::StreamNotFound | PublishErrorKind::TimedOut)
         } else if let Some(e) = e.downcast_ref::<DirectGetError>() {
