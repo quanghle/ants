@@ -2,9 +2,8 @@ name: Release
 
 # A tag vX.Y.Z (X.Y.Z the workspace version in Cargo.toml) builds the `ants` binary for each target and publishes a
 # GitHub Release with the archives, SHA256SUMS and build provenance attestations, once the checks of ci.yml pass. Each
-# archive holds the nats-server pinned in crates/ants/nats-server.sha256 beside ants, with its license. Until the repo
-# ants-web publishes its releases (ants-g47k4), ants is built without the page of the web client (the `web` feature):
-# a runner has no ants-web checkout to build it from. The checks of ci.yml
+# archive holds the nats-server pinned in crates/ants/nats-server.sha256 beside ants, with its license. ants serves no
+# page of the web client. The checks of ci.yml
 # rerun here unless CI already passed on the same commit pushed to main. A tag with a pre-release suffix (v0.2.0-rc.1)
 # makes a pre-release. The notes come from scripts/release-notes.sh: the commits landed since the previous release, and
 # those that changed docs/spec. Run by hand (workflow_dispatch), it checks and builds only, keeping the archives and

@@ -63,7 +63,7 @@ Without `max_file_store` and `max_memory_store` in its `jetstream` block, the hu
 
 ### Pages on a single machine or a leaf node
 
-A single machine's `nats-server` (`ants setup`) and a leaf node's (`ants leaf config`) have no WebSocket listener. `--web` on either command adds one for the page `ants web` serves, on loopback and for that page's origin alone:
+A single machine's `nats-server` (`ants setup`) and a leaf node's (`ants leaf config`) have no WebSocket listener, and ants adds none. For local development of the web client, add one by hand, on loopback and for the origin of the development server alone, and restart the server, which reloads no change of that block:
 
 ```hcl
 websocket {
@@ -74,9 +74,7 @@ websocket {
 }
 ```
 
-- The listener takes port 4281 on the loopback host of the server's client port; `http://127.0.0.1:4280` is the origin `ants web` serves the page on by default. Origins are compared as written: `http://localhost:4280` is another origin, which the listener refuses.
-- `ants setup --web` appends the block to `~/.config/ants/nats.conf` and restarts the server running it, its service or the `ants daemon` managing it; a second run finds the listener and changes nothing. A `websocket` block already there is kept: one naming other origins fails the step, with the origin to add. On a machine whose server is a leaf node, the step points to `ants leaf config --web`.
-- `ants leaf config MACHINE --uplink URL --web` writes the block into `leaf.conf` and restarts the leaf node; a second run writes the same file, and a run without `--web` drops the listener.
+- Origins are compared as written: `http://localhost:4280` is another origin, which the listener refuses.
 - A single machine's server asks for no credentials, so the origin is all that keeps another site's page, open in the same browser, from connecting as the human: `ants doctor` fails (`web listener`) a `websocket` block naming no origin in the configuration of a server without authentication, and names the `allowed_origins` to add.
 
 ## Reverse proxy

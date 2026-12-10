@@ -46,13 +46,11 @@ impl Steps<'_> {
         }
     }
 
-    /// Report the machine's leaf node as its nats-server, none being set up beside it, and with --web whether it takes
-    /// the page of `ants web` ([`Steps::web_on_leaf`]).
+    /// Report the machine's leaf node as its nats-server, none being set up beside it.
     pub(super) fn leaf_node(&mut self) {
         let leaf_conf = &self.paths.leaf_conf;
         let how = format!("the leaf node of {} is the machine's nats-server", leaf_conf.display());
         self.report.step(Mark::Skip, "nats-server", how);
-        self.web_on_leaf();
     }
 
     /// Install and start the service running nats-server with the local configuration, unless a server listens on

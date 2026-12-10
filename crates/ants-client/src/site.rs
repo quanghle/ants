@@ -1,5 +1,5 @@
-//! Where a page connects, as whatever serves it says in [`FILE`] beside it: `ants web` on a single machine, the
-//! directory `ants web export` writes for a hub's reverse proxy.
+//! Where a page connects, as whatever serves it says in [`FILE`] beside it. ants writes none: the shape stays until
+//! ants-web has its own (web-ycm).
 
 use serde::{Deserialize, Serialize};
 

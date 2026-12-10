@@ -9,7 +9,7 @@ use clap::Subcommand;
 use crate::auth;
 use crate::auth::team_dir;
 use crate::connection::Connection;
-use crate::node::{leaf, members, natsd, outbox, web as node_web};
+use crate::node::{leaf, members, natsd, outbox};
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum LeafCommand {
@@ -71,18 +71,9 @@ pub(crate) struct ConfigArgs {
     /// Address for the machine's ants processes; loopback only.
     #[arg(long, default_value = leaf::DEFAULT_LISTEN)]
     pub(crate) listen: String,
-    /// Also listen for the page of `ants web`: a WebSocket listener on port 4281 of the --listen host, taking
-    /// pages of the origin `ants web` serves (http://127.0.0.1:4280) only. A run without it drops the listener.
-    #[arg(long)]
-    pub(crate) web: bool,
     /// Where to write the configuration (default: ~/.config/ants/leaf.conf).
     #[arg(long)]
     pub(crate) out: Option<PathBuf>,
-}
-
-/// The line saying where the page of `ants web` connects on a leaf node whose clients connect to `listen`.
-fn pages(listen: &str) -> Result<String> {
-    Ok(format!("the page of `ants web`: ws://{}, taken from {} only\n", node_web::listen(listen)?, node_web::origin()))
 }
 
 pub(crate) async fn run(conn: &Connection<'_>, command: LeafCommand) -> Result<()> {
@@ -96,7 +87,7 @@ pub(crate) async fn run(conn: &Connection<'_>, command: LeafCommand) -> Result<(
 
 /// `ants leaf config`, for the hub's JetStream `domain` if it has one.
 fn config(domain: Option<&JsDomain>, args: ConfigArgs) -> Result<()> {
-    let ConfigArgs { machine, uplinks, uplink_creds, system_creds, server_conf, dir, ca_file, proxy, listen, web, out } =
+    let ConfigArgs { machine, uplinks, uplink_creds, system_creds, server_conf, dir, ca_file, proxy, listen, out } =
         args;
     let dir = team_dir(dir)?;
     let creds = uplink_creds.unwrap_or_else(|| dir.join(format!("leaf-{machine}.creds")));
@@ -119,19 +110,17 @@ fn config(domain: Option<&JsDomain>, args: ConfigArgs) -> Result<()> {
         listen: &listen,
     };
     let old = std::fs::read_to_string(&out).ok();
-    let write = if web { leaf::write_with_web } else { leaf::write };
-    write(&config, &out)?;
+    leaf::write(&config, &out)?;
     ants_daemon::secrets::creds::warn(&creds);
     ants_daemon::secrets::creds::warn(&auth::leaf_store_creds(&creds));
     ants_daemon::secrets::creds::warn(&system_creds);
     let new = std::fs::read_to_string(&out).with_context(|| format!("reading {}", out.display()))?;
     let taken = leaf::take(&out, old.as_deref(), &new, |action| natsd::apply(&out, action));
-    let pages = if web { pages(&listen)? } else { String::new() };
     println!(
         "{}\n{taken}\n\
          switch the uplink: run this again\n\
          clients on this machine: nats://{listen} (the default) with the hub's --js-domain\n\
-         {pages}once the leaf is up: ants leaf outbox {machine}{1}",
+         once the leaf is up: ants leaf outbox {machine}{1}",
         out.display(),
         if default_out { String::new() } else { format!(" --leaf-config {}", out.display()) }
     );

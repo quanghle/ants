@@ -4,9 +4,6 @@
 //! harness check, the machine's host credentials, the daemon service, the shell completions, and last `ants doctor`.
 //! It never overwrites a file: one already there is reported and kept.
 //!
-//! With `--web` the local nats-server also takes the page of `ants web`: its configuration, the one file a re-run adds
-//! to, gets a loopback WebSocket listener for that page's origin alone ([`web`]).
-//!
 //! With `--managed-nats` the daemon is the nats-server's only owner: the new config file's `[nats_server]` names its
 //! configuration, no nats-server service is installed, and the hub's stream and buckets wait for the daemon service
 //! to start it.
@@ -14,7 +11,6 @@
 mod config;
 mod nats;
 mod pick;
-mod web;
 
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
@@ -60,11 +56,6 @@ pub struct SetupArgs {
     /// configuration, and no nats-server service is installed, the daemon service being its only owner.
     #[arg(long)]
     pub managed_nats: bool,
-    /// Also take the page of `ants web`: add a WebSocket listener on port 4281 of the local nats-server's loopback
-    /// host to its configuration, for pages of the origin `ants web` serves (http://127.0.0.1:4280) only, and
-    /// restart a server running it. On a leaf node, `ants leaf config --web` does.
-    #[arg(long)]
-    pub web: bool,
     /// Install and start no services; print how to start nats-server, or with --managed-nats the daemon, instead.
     #[arg(long)]
     pub no_services: bool,
@@ -188,7 +179,6 @@ pub async fn run(connection: &Connection<'_>, args: SetupArgs) -> Result<()> {
                 "nats-server",
                 format!("{} is not on this machine: no local nats-server set up", connection.nats),
             );
-            steps.web_elsewhere();
         }
         Some(listen) if args.managed_nats => {
             let conf = if paths.leaf_conf.exists() {
@@ -196,7 +186,6 @@ pub async fn run(connection: &Connection<'_>, args: SetupArgs) -> Result<()> {
                 &paths.leaf_conf
             } else {
                 steps.nats_config(listen);
-                steps.web(listen).await;
                 &paths.nats_conf
             };
             managed = steps.managed_nats(conf, listen).await?;
@@ -204,7 +193,6 @@ pub async fn run(connection: &Connection<'_>, args: SetupArgs) -> Result<()> {
         Some(_) if paths.leaf_conf.exists() => steps.leaf_node(),
         Some(listen) => {
             steps.nats_config(listen);
-            steps.web(listen).await;
             started = steps.nats_service(listen).await;
         }
     }
@@ -566,7 +554,6 @@ mod tests {
             human: None,
             nats_server: nats_server.map(PathBuf::from),
             managed_nats: true,
-            web: false,
             no_services: false,
             no_harness: true,
             no_completions: true,
