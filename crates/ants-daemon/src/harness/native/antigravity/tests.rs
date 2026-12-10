@@ -244,13 +244,13 @@ async fn an_agy_turn_streams_its_steps_and_runs_with_the_ant_settings() {
         spends.push(spend);
     }
     assert_eq!(spends, [Spend::Tokens(2 * 827)], "the turn's steps, not the conversation's total");
-    for _ in 0..50 {
-        if !private.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(!private.exists(), "the session's directory goes with it");
+    ants_test_support::eventually_every(
+        Duration::from_millis(20),
+        Duration::from_secs(5),
+        "the session's directory to go with it",
+        async || !private.exists(),
+    )
+    .await;
 }
 
 #[tokio::test]

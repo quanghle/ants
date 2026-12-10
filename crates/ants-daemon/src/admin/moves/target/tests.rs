@@ -114,9 +114,10 @@ impl Scene {
 
     /// The outcome of `order` on `m2`, once its move ended there.
     async fn outcome(&self, order: &AdminOrder) -> AdminOutcome {
-        while !self.record(order).await.step.ended() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        ants_test_support::eventually_every(Duration::from_millis(20), WAIT, "the move to end", async || {
+            self.record(order).await.step.ended()
+        })
+        .await;
         let key = ants_proto::admin_outcome_key(&self.target.machine, &order.ant, &order.id);
         let Lookup::Value(outcome) = self.machines.lookup(&key).await.unwrap() else { panic!("no outcome") };
         serde_json::from_slice(&outcome).unwrap()
@@ -358,17 +359,19 @@ async fn a_move_tells_that_it_waits_for_the_signer() {
     let (order, source) = (scene.order(json!({}), false), Source::default());
     scene.take(&order).await;
     let unsigned = async {
-        loop {
-            let record = scene.record(&order).await;
-            if let Some(error) = record.error {
-                assert_eq!(record.step, MoveStep::Adopting);
-                return assert!(error.contains("ants signer"), "{error}");
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let mut told = None;
+        ants_test_support::eventually_every(Duration::from_millis(20), WAIT, "the record to tell", async || {
+            told = Some(scene.record(&order).await).filter(|record| record.error.is_some());
+            told.is_some()
+        })
+        .await;
+        let record = told.unwrap();
+        assert_eq!(record.step, MoveStep::Adopting);
+        let error = record.error.unwrap();
+        assert!(error.contains("ants signer"), "{error}");
     };
     let moved = async {
-        tokio::time::timeout(WAIT, unsigned).await.expect("the record tells");
+        unsigned.await;
         tokio::select! {
             never = scene.sign(&source) => never,
             outcome = tokio::time::timeout(WAIT, scene.outcome(&order)) => outcome.expect("the move ends"),

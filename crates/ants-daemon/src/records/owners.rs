@@ -267,7 +267,8 @@ mod tests {
             let dev = dev.clone();
             async move { Owners::new(js).wait_for(&later, &dev, Duration::from_secs(5)).await.unwrap() }
         });
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // A real wait, for the reader to have found nothing once; it looks again after RECHECK.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         record(&js, None, &later, &dev, &bob).await.unwrap();
         assert_eq!(waited.await.unwrap(), Some(bob));
         let none = ThreadId::generate();

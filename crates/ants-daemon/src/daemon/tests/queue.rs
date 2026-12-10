@@ -83,7 +83,7 @@ async fn a_paused_ant_keeps_its_messages_queued_and_takes_no_prompt_until_resume
     let pause = || bus.pause.replace(&crate::pause::Pause::new(true));
     let check = async {
         until("the colony to show the pause", || bus.workload.paused().is_some()).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(QUIET).await;
         assert_eq!(log.locked().prompted, 0, "paused from the start");
         let name = ants_proto::inbox_consumer(&bus.dev);
         let consumer = bus.stream.get_consumer::<jetstream::consumer::pull::Config>(&name).await;
@@ -95,13 +95,10 @@ async fn a_paused_ant_keeps_its_messages_queued_and_takes_no_prompt_until_resume
         bus.send(&t1, "hold b").await;
         until("b to start", || log.locked().prompted == 2).await;
         bus.send_ant(&t1, "c").await;
-        timeout(WAIT, async {
-            while bus.consumer().await.num_ack_pending < 2 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        eventually_every(Duration::from_millis(20), WAIT, "c never came in hand", async || {
+            bus.consumer().await.num_ack_pending >= 2
         })
-        .await
-        .expect("c never came in hand");
+        .await;
         pause();
         until("the colony to show the pause", || bus.workload.paused().is_some()).await;
         gate.add_permits(1);
@@ -112,7 +109,7 @@ async fn a_paused_ant_keeps_its_messages_queued_and_takes_no_prompt_until_resume
         })
         .await;
         bus.send(&t2, "d").await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(QUIET).await;
         assert_eq!(log.locked().prompted, 2, "neither the message in hand nor a new one starts");
         let consumer = bus.consumer().await;
         assert_eq!((consumer.num_pending, consumer.num_ack_pending), (1, 1), "d queued, c in hand: {consumer:?}");
@@ -230,13 +227,11 @@ async fn progress_acks_keep_messages_in_hand_past_the_ack_wait() {
     let check = async {
         until("the prompt to start", || log.locked().starts == 1).await;
         assert_eq!(bus.consumer().await.config.ack_wait, ack_wait);
-        timeout(WAIT, async {
-            while bus.consumer().await.num_ack_pending < 2 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        eventually_every(Duration::from_millis(20), WAIT, "both messages in hand", async || {
+            bus.consumer().await.num_ack_pending >= 2
         })
-        .await
-        .expect("both messages in hand");
+        .await;
+        // The ack wait passing without a redelivery is what the test is about: the progress acks keep both in hand.
         tokio::time::sleep(ack_wait * 4).await;
         let consumer = bus.consumer().await;
         assert_eq!((consumer.num_redelivered, consumer.num_ack_pending), (0, 2), "neither message came back");
@@ -264,13 +259,10 @@ async fn a_redelivery_of_a_message_in_hand_is_not_prompted_again() {
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
         until("the prompt to start", || log.locked().starts == 1).await;
-        timeout(WAIT, async {
-            while bus.consumer().await.num_redelivered < 2 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+        eventually_every(Duration::from_millis(20), WAIT, "no redelivery", async || {
+            bus.consumer().await.num_redelivered >= 2
         })
-        .await
-        .expect("no redelivery");
+        .await;
         gate.add_permits(10);
         assert_eq!(next_reply(&mut replies).await, (t1.clone(), "hold a".to_owned()));
         assert_eq!(next_reply(&mut replies).await, (t1.clone(), "b".to_owned()));
@@ -337,13 +329,10 @@ async fn a_message_answered_before_interrupts_no_prompt_when_it_comes_again() {
         bus.marks.answered.add(&answered, &Reply::Message(Box::new(reply))).await.unwrap();
         let seq = bus::publish_json(&bus.js, answered.subject(), &answered, None).await.unwrap();
         // Behind the prompt, it is acked only after it.
-        timeout(WAIT, async {
-            while bus.consumer().await.num_ack_pending < 2 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        eventually_every(Duration::from_millis(20), WAIT, "the message never came in hand", async || {
+            bus.consumer().await.num_ack_pending >= 2
         })
-        .await
-        .expect("the message never came in hand");
+        .await;
         gate.add_permits(1);
         assert_eq!(next_reply(&mut replies).await, (t1.clone(), "hold b".to_owned()), "the prompt ran to its end");
         bus.until_acked(seq).await;
@@ -413,7 +402,8 @@ async fn a_steer_the_harness_refuses_waits_for_the_prompt_and_runs_next() {
     let check = async {
         until("the prompt to run", || log.locked().prompted == 1).await;
         let (b, _) = bus.send(&t1, "refused").await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        bus.until_in_hand(2).await;
+        tokio::time::sleep(QUIET).await;
         gate.add_permits(1);
         let first = next_envelope(&mut replies).await;
         assert_eq!((first.in_reply_to, first.text), (Some(a.id), "s1: hold a".to_owned()));
@@ -447,7 +437,8 @@ async fn a_narrowed_message_does_not_join_a_prompt_running_unnarrowed() {
         let narrowed = Envelope::on_thread(t1.clone(), "dev-b".parse().unwrap(), bus.dev.clone(), "ask send")
             .with_allow(Some(vec!["read:*".to_owned()]));
         bus::publish_json(&bus.js, narrowed.subject(), &narrowed, None).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        bus.until_in_hand(2).await;
+        tokio::time::sleep(QUIET).await;
         assert!(log.locked().steered.is_empty(), "it does not join");
         gate.add_permits(1);
         let first = next_envelope(&mut replies).await;
@@ -484,7 +475,8 @@ async fn a_message_with_no_prompt_running_or_an_ants_reply_waits_its_turn() {
             ..Envelope::on_thread(t1.clone(), dev_b.clone(), bus.dev.clone(), "an answer")
         };
         bus::publish_json(&bus.js, reply.subject(), &reply, None).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        bus.until_in_hand(2).await;
+        tokio::time::sleep(QUIET).await;
         assert_eq!(log.locked().cancelled, 0, "an ant's reply does not steer");
         assert!(cancel(&bus, &t1).await);
         let reply = next_envelope(&mut to_human).await;
@@ -614,17 +606,11 @@ async fn a_human_channel_reply_automatically_steers_but_replies_of_ants_do_not()
         let ignored =
             ChannelPost::on_thread(ops.clone(), root.thread_id.clone(), ants_test_support::human(), "not addressed");
         let seq = bus.post(&ignored).await;
-        timeout(WAIT, async {
-            loop {
-                let info = bus.stream.consumer_info(ants_proto::chan_consumer(&bus.dev)).await.unwrap();
-                if info.delivered.stream_sequence >= seq {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        eventually_every(Duration::from_millis(20), WAIT, "the other posts to arrive", async || {
+            let info = bus.stream.consumer_info(ants_proto::chan_consumer(&bus.dev)).await.unwrap();
+            info.delivered.stream_sequence >= seq
         })
-        .await
-        .expect("the other posts to arrive");
+        .await;
         assert_eq!(log.locked().cancelled, 0, "ant replies and unaddressed human posts do not interrupt");
 
         let sent = ChannelPost::on_thread(ops, root.thread_id.clone(), ants_test_support::human(), "@dev-a go left");

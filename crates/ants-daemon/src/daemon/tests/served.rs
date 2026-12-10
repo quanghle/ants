@@ -157,13 +157,10 @@ async fn a_harness_asking_an_ant_mid_prompt_gets_its_reply_through_the_daemon() 
     let stream = bus::open_stream(&js, &dev_a).await.unwrap();
     let talk = async {
         // Until the daemon reads its inbox.
-        while stream
-            .get_consumer::<jetstream::consumer::pull::Config>(&ants_proto::inbox_consumer(&dev_a))
-            .await
-            .is_err()
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        eventually_every(Duration::from_millis(5), WAIT, "the daemon to read its inbox", async || {
+            stream.get_consumer::<jetstream::consumer::pull::Config>(&ants_proto::inbox_consumer(&dev_a)).await.is_ok()
+        })
+        .await;
         let message = Envelope::new(ants_test_support::human(), dev_a.clone(), "ask dev-b 6*7?");
         bus::publish_json(&js, message.subject(), &message, None).await.unwrap();
         let ask = next_envelope(&mut asked).await;
@@ -174,18 +171,11 @@ async fn a_harness_asking_an_ant_mid_prompt_gets_its_reply_through_the_daemon() 
         assert_eq!(answer.thread_id, message.thread_id);
         assert!(answer.text.ends_with("42"), "{}", answer.text);
         // Acked once claimed: had it been prompted instead, the ack would follow a second prompt.
-        timeout(WAIT, async {
-            loop {
-                let mut consumer: PullConsumer =
-                    stream.get_consumer(&ants_proto::inbox_consumer(&dev_a)).await.unwrap();
-                if consumer.info().await.unwrap().ack_floor.stream_sequence >= seq {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        eventually_every(Duration::from_millis(5), WAIT, "the reply to be acked", async || {
+            let mut consumer: PullConsumer = stream.get_consumer(&ants_proto::inbox_consumer(&dev_a)).await.unwrap();
+            consumer.info().await.unwrap().ack_floor.stream_sequence >= seq
         })
-        .await
-        .expect("the reply is acked");
+        .await;
         assert_eq!(prompts.locked().len(), 1, "the reply is no prompt: {:?}", prompts.locked());
     };
     tokio::select! {
@@ -230,7 +220,11 @@ async fn an_ant_started_while_the_stream_is_full_is_served_once_consumers_are_fr
     let mut daemon = crate::sync::boxed(|| run_until(config, &stop, &restarts, &providers));
     let message = Envelope::new(ants_test_support::human(), dev_a.clone(), "hello");
     let talk = async {
-        tokio::time::sleep(RETRY_FIRST.saturating_mul(2)).await;
+        // Listed as unserved once a start has failed for want of room.
+        eventually_every(Duration::from_millis(5), WAIT, "the ant to be listed as unserved", async || {
+            colony_entry(&js, &dev_a).await.is_some_and(|e| e.unserved.is_some())
+        })
+        .await;
         let inbox = ants_proto::inbox_consumer(&dev_a);
         let consumer = stream.get_consumer::<jetstream::consumer::pull::Config>(&inbox).await;
         assert!(consumer.is_err(), "no inbox consumer while the stream is full");
@@ -272,17 +266,12 @@ async fn a_daemon_stopped_while_its_ant_waits_to_be_served_leaves_the_colony() {
         .unwrap_or_else(|_| panic!("one ant"));
     let (stop, restarts, providers) = (Stop::default(), Restarts::default(), crate::provider::Providers::default());
     let mut daemon = crate::sync::boxed(|| run_until(config, &stop, &restarts, &providers));
-    let listed = async {
-        loop {
-            if colony_entry(&js, &dev_a).await.is_some_and(|e| e.unserved.is_some()) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
+    let listed = eventually_every(Duration::from_millis(5), WAIT, "the ant to be listed as unserved", async || {
+        colony_entry(&js, &dev_a).await.is_some_and(|e| e.unserved.is_some())
+    });
     tokio::select! {
         served = &mut daemon => panic!("the daemon stopped: {served:?}"),
-        listed = timeout(WAIT, listed) => listed.expect("listed as unserved"),
+        () = listed => {},
     }
     stop.request();
     timeout(WAIT, daemon).await.expect("the daemon stops").unwrap();

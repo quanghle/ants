@@ -97,16 +97,16 @@ async fn a_moved_mark_drains_and_holds_the_ant_until_it_goes() {
     crate::hub::create_identities(&js).await.unwrap();
     assert_eq!(dev.read().await.unwrap(), None, "reading creates no record");
     let born = dev.ensure().await.unwrap().unwrap();
-    let every = Duration::from_millis(50);
+    let every = Duration::from_millis(10);
     let wait = Duration::from_secs(5);
     tokio::time::timeout(wait, dev.unsealed(every)).await.expect("an ant not moved is served at once");
+    // That nothing happens is what is tested: a few polls of the record find no mark.
     assert!(tokio::time::timeout(every * 4, dev.moved(every)).await.is_err(), "not moved");
 
     let kv = js.get_key_value(IDENTITIES_BUCKET).await.unwrap();
     let mark = ants_proto::MovedMark { at: Utc::now(), by: ants_test_support::human(), moving: None };
     let moved = AntIdentity { moved: Some(mark.clone()), ..born.clone() };
     let (watching, ()) = tokio::join!(tokio::time::timeout(wait, dev.moved(every)), async {
-        tokio::time::sleep(every * 2).await;
         kv.put("dev-a", serde_json::to_vec(&moved).unwrap().into()).await.unwrap();
     });
     watching.expect("the serving daemon sees the move");
@@ -114,7 +114,6 @@ async fn a_moved_mark_drains_and_holds_the_ant_until_it_goes() {
     assert_eq!(dev.count_prompt().await.unwrap().unwrap().moved, Some(mark), "counting keeps the mark");
 
     let (waiting, ()) = tokio::join!(tokio::time::timeout(wait, dev.unsealed(every)), async {
-        tokio::time::sleep(every * 2).await;
         let unsealed = AntIdentity { moved: None, ..dev.read().await.unwrap().unwrap() };
         kv.put("dev-a", serde_json::to_vec(&unsealed).unwrap().into()).await.unwrap();
     });

@@ -765,6 +765,8 @@ async fn a_mention_notice_that_failed_is_sent_on_the_post_s_redelivery_and_only_
             consumer.info().await.unwrap().delivered.stream_sequence >= seq
         })
         .await;
+        // A real wait: nothing marks the first attempt failing, and it must have failed (well before the 2 s retry)
+        // for the absence of the notice and of the ack to mean anything.
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(bus.stored(&subject::inbox(&alice, &bus.dev)).await, 0);
         assert!(consumer.info().await.unwrap().ack_floor.stream_sequence < seq, "not acked before the notice");

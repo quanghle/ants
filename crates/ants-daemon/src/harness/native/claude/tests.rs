@@ -22,6 +22,9 @@ use crate::limits::breaker::StartFailed;
 use crate::limits::ratelimit::Limited;
 use crate::permission::{Allowlist, PermissionPolicy};
 
+/// How long a test waits for what it expects to happen, a bound for a failure.
+const WAIT: Duration = Duration::from_secs(10);
+
 mod gate;
 
 const VERSION: &str = "2.1.325 (Claude Code)";
@@ -482,9 +485,10 @@ async fn a_cancel_drops_the_steers_queued_behind_the_turn_where_claude_code_can(
     let prompted = async |cx: ConnectionTo<Client>| {
         let updates = Updates::new(cx, SessionId::new("s"));
         let steered = async {
-            while !session.cancel_queued.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            ants_test_support::eventually_every(Duration::from_millis(10), WAIT, "the cancel queued", async || {
+                session.cancel_queued.load(Ordering::Relaxed)
+            })
+            .await;
             assert!(session.steer(said("and this")).await?, "the running turn takes the steer");
             assert_eq!(session.steers.locked().pending.len(), 1);
             session.cancel().await;
@@ -498,9 +502,10 @@ async fn a_cancel_drops_the_steers_queued_behind_the_turn_where_claude_code_can(
 
         let started = std::time::Instant::now();
         let early = async {
-            while !session.steers.locked().open {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            ants_test_support::eventually_every(Duration::from_millis(10), WAIT, "the steers open", async || {
+                session.steers.locked().open
+            })
+            .await;
             session.cancel().await;
         };
         let (done, ()) = tokio::join!(session.prompt(said("again"), updates), early);
@@ -630,11 +635,13 @@ async fn a_claude_prompt_outgrowing_the_context_runs_again_in_a_new_session() {
     let first = session.id();
     assert_eq!(session.prompt("go").await.unwrap(), "Fine");
     assert_ne!(session.id(), first);
-    let started = std::time::Instant::now();
-    while !native.cli.ended(2) {
-        assert!(started.elapsed() < Duration::from_secs(10), "the abandoned session's CLI still runs");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    ants_test_support::eventually_every(
+        Duration::from_millis(20),
+        WAIT,
+        "the abandoned session's CLI to end",
+        async || native.cli.ended(2),
+    )
+    .await;
     assert!(!native.cli.ended(3), "the new session's CLI runs on");
     session.close().await;
     assert_eq!(native.cli.runs(), 3, "a CLI for each session");
@@ -742,9 +749,10 @@ async fn a_prompt_dropped_mid_turn_leaves_no_turn_running() {
         let updates = Updates::new(cx, SessionId::new("s"));
         let mut prompt = Box::pin(session.prompt(said("hello"), updates));
         let turn_runs = async {
-            while !session.steers.locked().open {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            ants_test_support::eventually_every(Duration::from_millis(10), WAIT, "the turn to run", async || {
+                session.steers.locked().open
+            })
+            .await;
         };
         tokio::select! {
             done = &mut prompt => panic!("the turn has no result: {done:?}"),
@@ -845,7 +853,6 @@ async fn a_closed_claude_session_ends_what_it_ran_in_the_background() {
     let session = Session::start(&native.launch(ModelSettings::default()), None).await.unwrap();
     let child = Killed(written_pid(&native.dir, "child.pid").await);
     assert!(native.cli.env(2, crate::harness::native::leftovers::TAG).is_some(), "the CLI's run is tagged");
-    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(rustix::process::test_kill_process(child.0).is_ok(), "the loop runs while the session does");
     session.close().await;
     gone(child.0, "the loop run in the background").await;
@@ -875,7 +882,9 @@ async fn what_a_killed_claude_left_running_ends_once_its_session_is_released() {
     let cli = written_pid(&native.dir, "cli.pid").await;
     let child = Killed(written_pid(&native.dir, "child.pid").await);
     rustix::process::kill_process(cli, rustix::process::Signal::KILL).unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    gone(cli, "the killed CLI").await;
+    // Nothing positive to wait for: the session would have to end the loop on its own, which only a release does.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(rustix::process::test_kill_process(child.0).is_ok(), "the loop outlives the CLI, reparented");
     session.close().await;
     gone(child.0, "the loop left running").await;

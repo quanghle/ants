@@ -68,6 +68,7 @@ async fn escalations_go_to_the_owner_and_a_registered_human_renews_the_allowance
     let alice: UserId = "alice".parse().unwrap();
     // The registry looks for the bucket before it exists, then finds it.
     let _watching = bus.humans.watch(bus.js.clone(), Duration::from_millis(50));
+    // Nothing shows the registry's first lookup, which finds no bucket: the wait is as long as a few round trips.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let config = jetstream::kv::Config { bucket: ants_proto::HUMANS_BUCKET.to_owned(), ..Default::default() };
     let humans = bus.js.create_key_value(config).await.unwrap();
@@ -327,13 +328,10 @@ async fn only_the_leader_answers_the_stuck_ant_and_members_answer_in_the_thread_
         assert_eq!(up.escalation.as_deref().map(|e| (e.level, &e.stuck)), Some((2, &carol)));
         assert!(up.text.contains("Unposted answer from dev-a:"), "{}", up.text);
         assert_eq!(notice.thread_id, t3);
-        timeout(WAIT, async {
-            while read_notes(&bus, &t1).await.is_empty() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        eventually_every(Duration::from_millis(20), WAIT, "the member's answer in the thread notes", async || {
+            !read_notes(&bus, &t1).await.is_empty()
         })
-        .await
-        .expect("the member's answer in the thread notes");
+        .await;
         assert!(notice.text.starts_with("[ants] dev-a escalated thread"), "{}", notice.text);
         ctrl_c.add_permits(1);
     };
@@ -392,17 +390,14 @@ async fn a_member_sending_the_escalation_higher_moves_the_stuck_thread_up_with_i
         let again = next_envelope(&mut to_boss).await;
         assert_eq!(again.escalation.as_deref(), Some(&two));
         bus.send_spent(&boss, &t1, "from boss", Some(&two)).await;
-        let pending = timeout(WAIT, async {
-            loop {
-                let pending = bus.ledger.pending(&t1).await.unwrap().unwrap();
-                if pending.renewed_by.is_some() {
-                    break pending;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        let mut renewed = None;
+        eventually_every(Duration::from_millis(20), WAIT, "boss renews the thread", async || {
+            let pending = bus.ledger.pending(&t1).await.unwrap().unwrap();
+            renewed = pending.renewed_by.is_some().then_some(pending);
+            renewed.is_some()
         })
-        .await
-        .expect("boss renews the thread");
+        .await;
+        let pending = renewed.unwrap();
         assert_eq!(pending.escalation.level, 2);
         assert_eq!(one.level, 1);
         ctrl_c.add_permits(1);

@@ -144,7 +144,13 @@ mod tests {
             })
             .await
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        ants_test_support::eventually_every(
+            Duration::from_millis(1),
+            Duration::from_secs(10),
+            "the wait's first poll",
+            async || polls.load(Ordering::Relaxed) > 0,
+        )
+        .await;
         let dir = std::env::temp_dir();
         for _ in 0..20 {
             assert_eq!(exit_code("true", &dir, std::iter::empty::<&str>()).await, Some(0));

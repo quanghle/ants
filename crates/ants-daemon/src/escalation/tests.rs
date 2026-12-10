@@ -445,11 +445,10 @@ mod assistant_first {
     #[tokio::test]
     async fn one_the_assistant_does_not_answer_in_time_goes_on_to_its_human() {
         let (humans, _device) = humans();
-        let (escalator, sent) = escalator(&humans, vec![entry("pa")], Some(Duration::from_millis(1)));
+        let (escalator, sent) = escalator(&humans, vec![entry("pa")], Some(Duration::ZERO));
         escalator.escalate(stuck()).await.unwrap();
         assert!(escalator.ledger.pending(&t()).await.unwrap().unwrap().deadline.is_some());
         take(&sent);
-        tokio::time::sleep(Duration::from_millis(5)).await;
         escalator.overdue().await.unwrap();
         let [told] = take(&sent).try_into().unwrap();
         assert_eq!(told.to, p("alice"));
@@ -476,7 +475,7 @@ mod assistant_first {
     #[tokio::test]
     async fn a_question_goes_to_the_assistant_then_to_its_human_as_the_question() {
         let (humans, _device) = humans();
-        let (escalator, sent) = escalator(&humans, vec![entry("pa")], Some(Duration::from_millis(1)));
+        let (escalator, sent) = escalator(&humans, vec![entry("pa")], Some(Duration::ZERO));
         let mut notice = Envelope::on_thread(t(), p("dev-a"), p("alice"), "which one?");
         notice.question = Some(Question::new("which one?", &["a".to_owned(), "b".to_owned()], true).unwrap().into());
         assert_eq!(escalator.ask_first(&notice).await.unwrap(), Some(p("pa")));
@@ -485,7 +484,6 @@ mod assistant_first {
         let escalation = asked.escalation.as_deref().unwrap();
         assert_eq!((escalation.reason, &escalation.assistant_of), (EscalationReason::Question, &Some(p("alice"))));
 
-        tokio::time::sleep(Duration::from_millis(5)).await;
         escalator.overdue().await.unwrap();
         let [told] = take(&sent).try_into().unwrap();
         assert_eq!((&told.to, &told.question, &told.escalation), (&p("alice"), &notice.question, &None));
@@ -495,7 +493,7 @@ mod assistant_first {
     #[tokio::test]
     async fn an_ant_stuck_after_a_question_to_the_assistant_escalates_as_stuck() {
         let (humans, _device) = humans();
-        let (escalator, sent) = escalator(&humans, vec![entry("pa")], Some(Duration::from_millis(1)));
+        let (escalator, sent) = escalator(&humans, vec![entry("pa")], Some(Duration::ZERO));
         let mut notice = Envelope::on_thread(t(), p("dev-a"), p("alice"), "which one?");
         notice.question = Some(Question::new("which one?", &["a".to_owned(), "b".to_owned()], true).unwrap().into());
         escalator.ask_first(&notice).await.unwrap();
@@ -507,7 +505,6 @@ mod assistant_first {
         assert_eq!(asked.escalation.as_deref().unwrap().reason, EscalationReason::TurnBudget);
         assert!(asked.text.contains("dev-a is stuck (turn budget spent) and would reach alice"), "{}", asked.text);
 
-        tokio::time::sleep(Duration::from_millis(5)).await;
         escalator.overdue().await.unwrap();
         let [told] = take(&sent).try_into().unwrap();
         assert_eq!((&told.to, &told.question), (&p("alice"), &None));

@@ -85,19 +85,20 @@ fn outbox_to_none() -> Outbox {
     Outbox::with_retry(Arc::new(|_| Box::pin(std::future::ready(None))), Duration::from_millis(1), Duration::ZERO)
 }
 
+/// The bound of what a test waits for, for a failure.
+const WAIT: Duration = Duration::from_secs(10);
+
 fn t(name: &str) -> ThreadId {
     name.parse().unwrap()
 }
 
 /// Wait until `provider` took `n` events.
 pub(crate) async fn took(provider: &Recording, n: usize) {
-    for _ in 0..1_000 {
-        if provider.got.locked().len() >= n {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    panic!("the provider took {} events, not {n}", provider.got.locked().len());
+    let what = format!("the provider to take {n} events");
+    ants_test_support::eventually_every(Duration::from_millis(1), WAIT, &what, async || {
+        provider.got.locked().len() >= n
+    })
+    .await;
 }
 
 fn queued(home: &Path) -> Vec<Event> {
@@ -127,25 +128,21 @@ async fn each_ant_s_events_arrive_in_order_and_leave_the_queue_once_acked() {
     let of = |ant: &str| got.iter().filter(|e| e.ant == p(ant)).map(|e| e.thread.clone()).collect::<Vec<_>>();
     assert_eq!(of("dev-a"), [Some(t("t0")), Some(t("t1")), Some(t("t2"))]);
     assert_eq!(of("dev-b").len(), 3);
-    for _ in 0..100 {
-        if outbox.pending(&a).await.is_empty() && outbox.pending(&b).await.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    ants_test_support::eventually_every(Duration::from_millis(1), WAIT, "the queues to empty", async || {
+        outbox.pending(&a).await.is_empty() && outbox.pending(&b).await.is_empty()
+    })
+    .await;
     assert!(!queue_file(&a).exists() && !queue_file(&b).exists(), "no event left once acked");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Wait until the queue of `home` holds no event.
 async fn drained(outbox: &Outbox, home: &Path) {
-    for _ in 0..1_000 {
-        if outbox.pending(home).await.is_empty() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    panic!("events left in the queue of {}", home.display());
+    let what = format!("the queue of {} to empty", home.display());
+    ants_test_support::eventually_every(Duration::from_millis(1), WAIT, &what, async || {
+        outbox.pending(home).await.is_empty()
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -193,12 +190,10 @@ async fn a_call_in_flight_goes_on_while_its_queue_is_held() {
     let queue = outbox.queue(&dir);
     let held = queue.state.lock().await;
     gate.notify_one();
-    for _ in 0..1_000 {
-        if provider.answered.load(Ordering::Relaxed) > 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    ants_test_support::eventually_every(Duration::from_millis(1), WAIT, "the call to end", async || {
+        provider.answered.load(Ordering::Relaxed) > 0
+    })
+    .await;
     assert_eq!(provider.answered.load(Ordering::Relaxed), 1, "the call ended while the queue was held");
     drop(held);
     drained(&outbox, &dir).await;
@@ -361,8 +356,10 @@ async fn an_ant_that_arrived_is_told_of_how_not_as_added() {
     let outbox = outbox_to(provider.clone()).await;
     Lifecycle::open(&outbox, &p("dev-b"), "idb", &dir).await.unwrap();
     took(&provider, 1).await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(provider.kinds(), [cloned]);
+    // An event pushed after what opening queued comes after it: none is in between.
+    outbox.push(&dir, event(Uuid::new_v4(), &p("dev-b"), "idb", None, EventKind::ThreadExpired)).await;
+    took(&provider, 2).await;
+    assert_eq!(provider.kinds(), [cloned, EventKind::ThreadExpired]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

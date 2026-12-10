@@ -281,12 +281,12 @@ async fn a_provider_process_that_exits_is_started_again() {
     until(&supervised, |s| matches!(s, State::Up(_))).await;
     assert_eq!(stub.runs(), 2);
     supervised.stop();
-    for _ in 0..100 {
-        if stub.ended(2) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(stub.ended(2), "stopping closes the provider's input");
+    ants_test_support::eventually_every(
+        Duration::from_millis(10),
+        Duration::from_secs(5),
+        "the provider's input to close",
+        async || stub.ended(2),
+    )
+    .await;
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -161,8 +161,11 @@ async fn a_prompt_ending_with_a_plan_tells_the_plan_as_last_reported_and_one_wit
     };
     tokio::join!(bus.serve(&pool, &ctrl_c), check);
     tests::took(&provider, 3).await;
-    // Both prompts ended before the daemon stopped, their events queued: a fourth would be in flight by now.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Both prompts ended before the daemon stopped, their events queued: a fourth would be in the queue by now.
+    eventually_every(Duration::from_millis(1), WAIT, "the queued events to be taken", async || {
+        outbox.pending(&home).await.is_empty()
+    })
+    .await;
     let told: Vec<_> = provider.got.locked().iter().map(|event| event.kind.clone()).collect();
     let step = |content: &str, status: &str| PlanStep { content: content.into(), status: status.into() };
     let steps = vec![step("Read the code", "completed"), step("Write the fix", "in_progress")];
@@ -438,20 +441,11 @@ async fn a_message_held_for_a_provider_limit_after_its_tools_ran_can_be_withdraw
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
         // Each try runs a tool before meeting the limit again; held, a awaits the next one, withdrawable.
-        timeout(WAIT, async {
-            loop {
-                if matches!(
-                    mark_of(&bus, &a).await,
-                    Some(MessageMark::Retrying { held: Some(Hold::ProviderLimit), .. })
-                ) && withdraw(&bus, &a).await.is_none()
-                {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        eventually_every(Duration::from_millis(10), WAIT, "a withdrawn while held for the limit", async || {
+            matches!(mark_of(&bus, &a).await, Some(MessageMark::Retrying { held: Some(Hold::ProviderLimit), .. }))
+                && withdraw(&bus, &a).await.is_none()
         })
-        .await
-        .expect("a withdrawn while held for the limit");
+        .await;
         log.locked().knobs.limited = None;
         let notice = next_envelope(&mut replies).await;
         assert_eq!((notice.text.as_str(), notice.in_reply_to), (WITHDRAWN_LIMITED, Some(a.id)));
@@ -489,13 +483,10 @@ async fn a_message_cut_off_then_held_for_a_sign_in_can_be_withdrawn() {
     let check = async {
         let notice = next_envelope(&mut replies).await;
         assert!(notice.text.contains("is not signed in"), "{}", notice.text);
-        timeout(WAIT, async {
-            while !matches!(mark_of(&bus, &a).await, Some(MessageMark::Retrying { .. })) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        eventually_every(Duration::from_millis(10), WAIT, "a held, awaiting a retry", async || {
+            matches!(mark_of(&bus, &a).await, Some(MessageMark::Retrying { .. }))
         })
-        .await
-        .expect("a held, awaiting a retry");
+        .await;
         assert_eq!(withdraw(&bus, &a).await, None, "held for the sign-in, a is withdrawable");
         log.locked().knobs.signed_out = false;
         let notice = next_envelope(&mut replies).await;
@@ -522,13 +513,10 @@ async fn a_message_held_for_a_sign_in_after_its_tools_ran_can_be_withdrawn() {
         // The harness signs out once a's tool ran: held, a awaits the sign-in, withdrawable.
         let notice = next_envelope(&mut replies).await;
         assert!(notice.text.contains("is not signed in"), "{}", notice.text);
-        timeout(WAIT, async {
-            while !matches!(mark_of(&bus, &a).await, Some(MessageMark::Retrying { held: Some(Hold::SignIn), .. })) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        eventually_every(Duration::from_millis(10), WAIT, "a held for the sign-in", async || {
+            matches!(mark_of(&bus, &a).await, Some(MessageMark::Retrying { held: Some(Hold::SignIn), .. }))
         })
-        .await
-        .expect("a held for the sign-in");
+        .await;
         let listed = queue(&bus).await;
         assert!(listed.messages.iter().any(|m| m.id == a.id), "a is listed: {listed:?}");
         assert_eq!(withdraw(&bus, &a).await, None, "held for the sign-in, a is withdrawable");
@@ -941,7 +929,9 @@ async fn the_wake_of_an_attempt_the_takeover_ends_waits_for_it_and_is_acked_unpr
 
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        bus.until_in_hand(1).await;
+        // Nothing marks the daemon holding it back, so the settle is checked over the time it takes to ack a message.
+        tokio::time::sleep(QUIET).await;
         assert_eq!(bus.unacked().await, 1, "held back until the takeover settles");
         // The takeover ends the attempt the daemon before held, then tells the inbox.
         applied(keeping.ask(&as_dev(TaskChange::AttemptLost, Some(held))).await.unwrap());

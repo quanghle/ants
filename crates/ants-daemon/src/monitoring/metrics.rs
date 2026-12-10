@@ -796,13 +796,13 @@ mod tests {
         assert_eq!(Daemon::disconnected(&both()), Vec::<UserId>::new(), "the one starting is left out");
 
         server.stop();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while super::connected(&client) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the connection is lost");
+        ants_test_support::eventually_every(
+            Duration::from_millis(20),
+            Duration::from_secs(10),
+            "the connection to be lost",
+            async || !super::connected(&client),
+        )
+        .await;
         assert_eq!(Daemon::disconnected(&both()), std::slice::from_ref(&started));
         assert!(!Daemon.healthy());
         let body = route(&Method::GET, "/healthz", &Daemon);

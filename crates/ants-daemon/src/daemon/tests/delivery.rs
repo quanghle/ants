@@ -76,16 +76,13 @@ async fn the_reply_carries_the_title_suggested_during_its_turn() {
         until("the member to be prompted", || log.locked().prompted == 5).await;
         suggest(&member, "Unstick carol").await;
         gate.add_permits(1);
-        let posted = timeout(WAIT, async {
-            loop {
-                if let Some(post) = read_notes(&bus, &member).await.pop() {
-                    break post;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        let mut posted = None;
+        eventually_every(Duration::from_millis(5), WAIT, "the member's answer in the thread notes", async || {
+            posted = read_notes(&bus, &member).await.pop();
+            posted.is_some()
         })
-        .await
-        .expect("the member's answer in the thread notes");
+        .await;
+        let posted = posted.unwrap();
         assert_eq!((&posted.from, posted.title.as_deref()), (&bus.dev, Some("Unstick carol")));
         ctrl_c.add_permits(1);
     };

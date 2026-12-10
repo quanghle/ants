@@ -182,6 +182,8 @@ pub struct NatsApprover {
     answering: Answering,
     /// Finds the assistant of the human a request waits for, which gets the request too; none asks no assistant.
     assistants: Option<AssistantFirst>,
+    /// How often the stored decision is looked for once one is heard: [`RECHECK`] unless a test shortens it.
+    recheck: Duration,
 }
 
 /// Something heard while a request waits.
@@ -221,7 +223,19 @@ impl NatsApprover {
         humans: Registry,
     ) -> Self {
         let (chain, waiting, answering) = Default::default();
-        Self { client, js, ant, timeout, chain, teams: None, waiting, humans, answering, assistants: None }
+        Self {
+            client,
+            js,
+            ant,
+            timeout,
+            chain,
+            teams: None,
+            waiting,
+            humans,
+            answering,
+            assistants: None,
+            recheck: RECHECK,
+        }
     }
 
     /// The same, also sending each request to the assistant of the human it waits for, which `assistants` finds.
@@ -240,6 +254,13 @@ impl NatsApprover {
     #[must_use]
     pub fn with_teams(self, teams: Teams) -> Self {
         Self { teams: Some(teams), ..self }
+    }
+
+    /// The same, looking for the stored decision every `recheck` once one is heard.
+    #[cfg(test)]
+    #[must_use]
+    fn with_recheck(self, recheck: Duration) -> Self {
+        Self { recheck, ..self }
     }
 
     /// The ants of the chain a request goes to now, which may decide it: those escalate_to names, a team standing for
@@ -525,7 +546,7 @@ impl NatsApprover {
         // The decisions assistants made for their humans, the latest of each, waiting for the humans' consent.
         let mut held: Vec<Held> = Vec::new();
         loop {
-            // Until the stream holds a decision heard, it is asked again every RECHECK.
+            // Until the stream holds a decision heard, it is asked again every `recheck`.
             let recheck = heard;
             let holding = !held.is_empty();
             let next = tokio::select! {
@@ -540,7 +561,7 @@ impl NatsApprover {
                 Some(offered) = from_chain.recv() => offered.into(),
                 _ = consents.recv(), if holding => Heard::Consent,
                 withdrawn = withdrawals.recv(), if holding => Heard::Withdrawn(withdrawn.ok()),
-                () = tokio::time::sleep(RECHECK), if recheck => Heard::Nothing,
+                () = tokio::time::sleep(self.recheck), if recheck => Heard::Nothing,
             };
             match next {
                 Heard::Human(msg) => match decided(request, &msg.payload) {

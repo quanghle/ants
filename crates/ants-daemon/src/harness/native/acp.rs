@@ -348,7 +348,6 @@ mod tests {
         let (_channel, mut driver) = start("acp-leftovers", &script).await;
         let child = written_pid(&pid).await;
         assert!(!std::fs::read_to_string(&tag).unwrap().trim().is_empty(), "the harness's run is tagged");
-        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(test_kill_process(child.0).is_ok(), "the loop runs while the harness does");
         assert!(driver.request_finish());
         driver.await.expect("the harness exits once its stdin closes");

@@ -666,9 +666,7 @@ async fn a_late_reply_arriving_as_the_asking_turn_ends_is_prompted_after_it_to_p
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
         bus.send(&thread, "hold: what is 6*7?").await;
-        while log.locked().prompted == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        until("the prompt to start", || log.locked().prompted != 0).await;
         // The reply lands while the asking turn runs, after its last check_inbox.
         let reply = ask.reply(dev_b.clone(), "42", Role::Ant).unwrap();
         let seq = bus::publish_json(&bus.js, reply.subject(), &reply, None).await.unwrap();

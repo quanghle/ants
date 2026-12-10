@@ -413,11 +413,19 @@ async fn review_source(sessions: &DirectKv, ant: &UserId, post: &ChannelPost) ->
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
 
     use super::*;
     use crate::stream::history::DEFAULT_BUDGET;
     use crate::stream::history::tests::p;
+
+    /// When the stream stored the message `ack` tells of.
+    async fn stored_at(
+        js: &async_nats::jetstream::Context,
+        ack: &async_nats::jetstream::publish::PublishAck,
+    ) -> SystemTime {
+        let stream = js.get_stream(ack.stream.clone()).await.unwrap();
+        stream.get_raw_message(ack.sequence).await.unwrap().time.into()
+    }
 
     #[tokio::test]
     async fn the_threads_active_since_a_time_come_most_recent_first_with_their_notes_and_timeline() {
@@ -425,17 +433,15 @@ mod tests {
         let js = async_nats::jetstream::new(async_nats::connect(&server.url).await.unwrap());
         js.create_stream(crate::hub::stream_config()).await.unwrap();
         let (one, two): (ThreadId, ThreadId) = ("t1".parse().unwrap(), "t2".parse().unwrap());
-        let publish = async |subject: String, payload: Vec<u8>| {
-            js.publish(subject, payload.into()).await.unwrap().await.unwrap();
-        };
+        let publish =
+            async |subject: String, payload: Vec<u8>| js.publish(subject, payload.into()).await.unwrap().await.unwrap();
         let message = async |thread: &ThreadId, from: &str, to: &str, text: &str| {
             let envelope = Envelope::on_thread(thread.clone(), p(from), p(to), text);
-            publish(envelope.subject(), serde_json::to_vec(&envelope).unwrap()).await;
+            publish(envelope.subject(), serde_json::to_vec(&envelope).unwrap()).await
         };
         message(&one, "alice", "dev-a", "long ago").await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let since = SystemTime::now();
-        message(&one, "alice", "dev-a", "fix the build").await;
+        // The window's edges are the times the stream stored the messages at, as its clock is not the test's.
+        let since = stored_at(&js, &message(&one, "alice", "dev-a", "fix the build").await).await;
         let note = NotesPost::new(one.clone(), p("dev-a"), "the plan");
         publish(note.subject(), serde_json::to_vec(&note).unwrap()).await;
         message(&two, "dev-a", "bob", "a question").await;
@@ -443,7 +449,7 @@ mod tests {
             let escalation = ants_proto::Escalation::new(p(stuck), two.clone(), reason);
             let envelope =
                 Envelope::on_thread(two.clone(), p("dev-a"), p("bob"), text).with_escalation(Some(escalation));
-            publish(envelope.subject(), serde_json::to_vec(&envelope).unwrap()).await;
+            publish(envelope.subject(), serde_json::to_vec(&envelope).unwrap()).await
         };
         escalate("capped", EscalationReason::Cap, "dev-a").await;
         escalate("still capped", EscalationReason::Cap, "dev-a").await;
@@ -452,7 +458,7 @@ mod tests {
         message(&one, "alice", "bob", "not to dev-a").await;
         let record = async |thread: &ThreadId, ant: &str, entries: Vec<ants_proto::TimelineEntry>| {
             let record = ants_proto::Timeline::new(p(ant), thread.clone(), ants_proto::Uuid::nil(), entries, 0);
-            publish(record.subject(), serde_json::to_vec(&record).unwrap()).await;
+            publish(record.subject(), serde_json::to_vec(&record).unwrap()).await
         };
         record(&one, "dev-a", call("cargo build")).await;
         record(&one, "dev-a", ended(ants_proto::PromptEnd::Cancelled)).await;
@@ -468,9 +474,7 @@ mod tests {
         let alone = ants_proto::Timeline::new(p("dev-a"), one.clone(), ants_proto::Uuid::from_u128(8), rejected, 0);
         publish(alone.subject(), serde_json::to_vec(&alone).unwrap()).await;
         record(&one, "bob", call("not dev-a's")).await;
-        record(&"t3".parse().unwrap(), "dev-a", call("no thread active")).await;
-        let until = SystemTime::now();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let until = stored_at(&js, &record(&"t3".parse().unwrap(), "dev-a", call("no thread active")).await).await;
         message(&two, "bob", "dev-a", "too late").await;
         record(&two, "dev-a", call("cargo late")).await;
 
@@ -517,22 +521,19 @@ mod tests {
         let js = async_nats::jetstream::new(async_nats::connect(&server.url).await.unwrap());
         js.create_stream(crate::hub::stream_config()).await.unwrap();
         let post = async |post: &ChannelPost| {
-            js.publish(post.subject(), serde_json::to_vec(post).unwrap().into()).await.unwrap().await.unwrap();
+            js.publish(post.subject(), serde_json::to_vec(post).unwrap().into()).await.unwrap().await.unwrap()
         };
         let (ops, dev): (ChannelId, ChannelId) = ("ops".parse().unwrap(), "dev".parse().unwrap());
         let asked = ChannelPost::new(ops.clone(), p("bob"), "who broke the build?");
         let thread = asked.thread_id.clone();
         post(&ChannelPost::on_thread(ops.clone(), thread.clone(), p("bob"), "long ago")).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let since = SystemTime::now();
-        post(&asked).await;
+        let since = stored_at(&js, &post(&asked).await).await;
         let answer = ChannelPost::on_thread(ops.clone(), thread.clone(), p("dev-a"), "mine, fixing it");
         post(&answer).await;
         post(&ChannelPost::new(ops.clone(), p("carol"), "another thread")).await;
         post(&ChannelPost::on_thread(dev.clone(), thread.clone(), p("carol"), "a channel dev-a posted none in")).await;
-        post(&ChannelPost::on_thread(ops.clone(), thread.clone(), p("bob"), "thanks")).await;
-        let until = SystemTime::now();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let until =
+            stored_at(&js, &post(&ChannelPost::on_thread(ops.clone(), thread.clone(), p("bob"), "thanks")).await).await;
         post(&ChannelPost::on_thread(ops.clone(), thread.clone(), p("bob"), "too late")).await;
 
         let threads = active(&js, &p("dev-a"), Reading::Gets, ReviewRecords::default(), (since, until), DEFAULT_BUDGET)

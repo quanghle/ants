@@ -35,18 +35,19 @@ async fn read(kv: &kv::Store, ant: &str) -> Option<ColonyEntry> {
 async fn entries_refresh_leave_and_expire() {
     let Some(server) = Server::start() else { return };
     let (_client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
-    let ttl = Duration::from_secs(2);
+    let ttl = Duration::from_secs(1);
     let kv = bus::ensure_colony(&js, ttl).await.unwrap();
     let config = js.get_stream("KV_ants_colony").await.unwrap().cached_info().config.clone();
     assert!(!config.allow_rollup, "the colony is created denying rollups");
-    let beat = Duration::from_millis(300);
+    let beat = Duration::from_millis(150);
 
     // Heartbeats outlive the TTL, then a clean stop removes the entry at once.
     let a = Registration::start(kv.clone(), entry("dev-a"), beat).await.unwrap();
     let first = read(&kv, "dev-a").await.expect("dev-a registered");
     assert_eq!(first.capabilities, ["rust"]);
     assert_eq!(first.whoami.as_deref(), Some("Maintain the Rust backend."));
-    tokio::time::sleep(ttl + Duration::from_secs(1)).await;
+    // The TTL is what the test is about: a real wait past it.
+    tokio::time::sleep(ttl + Duration::from_millis(500)).await;
     let later = read(&kv, "dev-a").await.expect("heartbeats keep dev-a listed");
     assert!(later.heartbeat_at > first.heartbeat_at);
     assert_eq!(later.started_at, first.started_at);
@@ -187,7 +188,7 @@ async fn the_builtin_messenger_waits_for_another_daemons_messenger() {
     let Some(server) = Server::start() else { return };
     let (_client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
     let kv = bus::ensure_colony(&js, Duration::from_secs(30)).await.unwrap();
-    let every = Duration::from_millis(100);
+    let every = Duration::from_millis(20);
 
     let mut here = entry_on("messenger", "here");
     colony::wait_for_turn(&kv, &mut here, every).await.unwrap();
@@ -204,6 +205,7 @@ async fn the_builtin_messenger_waits_for_another_daemons_messenger() {
         let kv = kv.clone();
         async move { colony::wait_for_turn(&kv, &mut here, every).await }
     });
+    // Nothing tells that a daemon does not go ahead: a real wait over a few of its looks.
     tokio::time::sleep(every * 5).await;
     assert!(!waiting.is_finished(), "started while another machine serves the messenger");
     assert_eq!(read(&kv, "messenger").await.unwrap().machine, "there");
@@ -219,6 +221,7 @@ async fn the_builtin_messenger_waits_for_another_daemons_messenger() {
     let (a, b) = (racing("a"), racing("b"));
     let either = async || a.is_finished() || b.is_finished();
     eventually_within(Duration::from_secs(5), "one of two daemons starting at once going ahead", either).await;
+    // As above, a real wait over a few looks.
     tokio::time::sleep(every * 5).await;
     assert!(a.is_finished() != b.is_finished(), "exactly one of two daemons starting at once goes ahead");
     a.abort();
@@ -231,7 +234,7 @@ async fn the_builtin_messenger_waits_for_another_daemons_messenger() {
 async fn a_waiting_daemon_takes_over_as_soon_as_the_entry_expires() {
     let Some(server) = Server::start() else { return };
     let (_client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
-    let ttl = Duration::from_secs(2);
+    let ttl = Duration::from_secs(1);
     let kv = bus::ensure_colony(&js, ttl).await.unwrap();
 
     let there = Registration::start(kv.clone(), entry_on("messenger", "there"), Duration::from_secs(60)).await;
@@ -252,15 +255,16 @@ async fn a_waiting_daemon_takes_over_as_soon_as_the_entry_expires() {
 async fn a_waiting_daemon_takes_over_soon_after_the_last_heartbeat() {
     let Some(server) = Server::start() else { return };
     let (_client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
-    let ttl = Duration::from_secs(2);
+    let ttl = Duration::from_secs(1);
     let kv = bus::ensure_colony(&js, ttl).await.unwrap();
 
-    let there = Registration::start(kv.clone(), entry_on("messenger", "there"), Duration::from_millis(300)).await;
+    let there = Registration::start(kv.clone(), entry_on("messenger", "there"), Duration::from_millis(150)).await;
     let mut here = entry_on("messenger", "here");
     let waiting = tokio::spawn({
         let kv = kv.clone();
         async move { colony::wait_for_turn(&kv, &mut here, Duration::from_secs(60)).await.map(|_| here) }
     });
+    // The TTL is what the test is about: a real wait past it, the heartbeats coming.
     tokio::time::sleep(ttl * 2).await;
     assert!(!waiting.is_finished(), "waits while the heartbeats come");
     drop(there.unwrap());
@@ -286,7 +290,7 @@ async fn the_builtin_messenger_hands_over_to_a_messenger_started_later() {
     let Some(server) = Server::start() else { return };
     let (_client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
     let kv = bus::ensure_colony(&js, Duration::from_secs(30)).await.unwrap();
-    let every = Duration::from_millis(100);
+    let every = Duration::from_millis(20);
     // No heartbeat comes during the test: the watch of the entry does it all.
     let beat = Duration::from_secs(60);
 
@@ -313,6 +317,7 @@ async fn the_builtin_messenger_hands_over_to_a_messenger_started_later() {
         let kv = kv.clone();
         async move { colony::wait_for_turn(&kv, &mut again, every).await.map(|_| again) }
     });
+    // As above, a real wait over a few looks.
     tokio::time::sleep(every * 5).await;
     assert!(!waiting.is_finished(), "started while the listed messenger serves");
     explicit.deregister().await;

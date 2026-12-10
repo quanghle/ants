@@ -440,6 +440,7 @@ while read -r line; do
                 printf '%s\n' '{"jsonrpc":"2.0","id":"ask","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"c1"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}'
                 waiting ended
                 update '{"sessionUpdate":"usage_update","used":12,"size":100,"cost":{"amount":0.3,"currency":"USD"},"_meta":{"_claude/origin":{"kind":"task-notification","producer":"session-task"}}}'
+                : > "$d/emitted"
             ) &
         else
             chunk "Prompt$n"
@@ -492,7 +493,8 @@ done
         {
             let taking = run(&session, taking);
             tokio::pin!(taking);
-            let running = tokio::time::timeout(std::time::Duration::from_millis(300), &mut taking).await;
+            // A turn lasting until `ended` is written cannot end early but by a fault: a short window finds it.
+            let running = tokio::time::timeout(std::time::Duration::from_millis(50), &mut taking).await;
             assert!(running.is_err(), "the turn runs on");
             std::fs::write(dir.join("ended"), "").unwrap();
             let (reply, _, spends) = taking.await;
@@ -575,7 +577,13 @@ done
         std::fs::write(dir.join("done"), "").unwrap();
         reported(&mut own).await;
         // The end of the turn, after its answer, reaches the adapter's output before the next prompt.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        ants_test_support::eventually_every(
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(10),
+            "the end of the turn",
+            async || dir.join("emitted").exists(),
+        )
+        .await;
         let (reply, _, spends) = run(&session, Prompt::new("next")).await;
         assert_eq!(reply.unwrap(), "Prompt2", "nothing of the turn refused");
         assert!(spends.contains(&Spend::Cost { session: session.id(), total: 0.3 }), "its cost counts: {spends:?}");

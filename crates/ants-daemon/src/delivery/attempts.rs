@@ -587,14 +587,13 @@ mod tests {
         let (_, js) = crate::bus::connect(&server.url, None, None, &human, "test").await.unwrap();
         let attempts = Attempts::new(crate::bus::ensure_attempts(&js, None, &ant).await.unwrap(), ant.clone());
         let message = Envelope::new(human, ant, "once");
-        let stored = SystemTime::now();
-        let moment = Duration::from_millis(50);
-        tokio::time::sleep(moment).await;
+        // The finish mark is stored by the server now: a message stored well before it was finished since, one stored
+        // well after it, as a replay is.
+        let (stored, replayed) =
+            (SystemTime::now() - Duration::from_secs(60), SystemTime::now() + Duration::from_secs(60));
         assert_eq!(attempts.take_up(&message, stored).await.unwrap(), TakenUp::Started(None));
         attempts.finish(&message).await;
         assert_eq!(attempts.take_up(&message, stored).await.unwrap(), TakenUp::Finished);
-        tokio::time::sleep(moment).await;
-        let replayed = SystemTime::now();
         assert_eq!(attempts.take_up(&message, replayed).await.unwrap(), TakenUp::Started(None));
     }
 

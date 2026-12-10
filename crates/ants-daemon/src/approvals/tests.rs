@@ -12,6 +12,11 @@ use crate::bus;
 
 /// Long enough for a busy machine running the whole suite.
 const WAIT: Duration = Duration::from_secs(30);
+/// How often the approvers under test look for a stored decision once one is heard.
+const RECHECK_FAST: Duration = Duration::from_millis(10);
+/// How long a test lets a request go undecided to show that what it was offered decides nothing: a real wait, as the
+/// offers come over NATS or channels with no sign of having been taken in.
+const QUIET: Duration = Duration::from_millis(150);
 
 /// Returns once the server has registered the subscriptions of `js`'s client: async-nats' flush only writes them
 /// out, so another client's publish could otherwise get there first, and be missed.
@@ -256,7 +261,8 @@ async fn the_ant_acts_on_the_stored_decision_not_the_first_heard() {
     };
 
     let approver =
-        NatsApprover::new(client.clone(), js.clone(), ant.clone(), WAIT, Registry::new(ants_test_support::human()));
+        NatsApprover::new(client.clone(), js.clone(), ant.clone(), WAIT, Registry::new(ants_test_support::human()))
+            .with_recheck(RECHECK_FAST);
     let options = vec![Verdict::AllowOnce, Verdict::AllowAlways];
     let decided = tokio::spawn(approver.decide(thread.clone(), tool(), (options.clone(), BTreeMap::new())));
     let request = next_request().await;
@@ -264,7 +270,7 @@ async fn the_ant_acts_on_the_stored_decision_not_the_first_heard() {
     subscribed(&js).await;
     publish_refused(&human, &request.decide(Verdict::AllowOnce)).await;
     timeout(WAIT, heard.next()).await.unwrap().unwrap();
-    tokio::time::sleep(RECHECK * 2).await;
+    tokio::time::sleep(QUIET).await;
     assert!(!decided.is_finished(), "a decision heard but not stored decides nothing");
     let winner = request.decide(Verdict::AllowAlways);
     human_js.publish(winner.subject(), serde_json::to_vec(&winner).unwrap().into()).await.unwrap().await.unwrap();
@@ -272,14 +278,15 @@ async fn the_ant_acts_on_the_stored_decision_not_the_first_heard() {
     let stored = stream.direct_get_last_for_subject(winner.subject()).await.unwrap();
     assert_eq!(serde_json::from_slice::<ApprovalDecision>(&stored.payload).unwrap(), winner);
 
-    // A decision that is never stored leaves the request to expire.
+    // A decision that is never stored leaves the request to expire: the timeout waited out, a real wait.
     let impatient = NatsApprover::new(
         client.clone(),
         js.clone(),
         ant.clone(),
-        Duration::from_secs(1),
+        Duration::from_millis(300),
         Registry::new(ants_test_support::human()),
-    );
+    )
+    .with_recheck(RECHECK_FAST);
     let decided = tokio::spawn(impatient.decide(thread, tool(), (options, BTreeMap::new())));
     publish_refused(&human, &next_request().await.decide(Verdict::AllowOnce)).await;
     assert_eq!(timeout(WAIT, decided).await.unwrap().unwrap(), Verdict::Reject);
@@ -384,7 +391,7 @@ async fn the_chain_hears_the_request_and_only_its_decision_counts() {
     send(&human_js, foreign.subject(), &forged).await;
     let elsewhere = decide(&lead, ApprovalDecision::new(Uuid::new_v4(), ant.clone(), Verdict::AllowOnce));
     send(&human_js, elsewhere.subject(), &elsewhere).await;
-    tokio::time::sleep(RECHECK * 2).await;
+    tokio::time::sleep(QUIET).await;
     assert!(!decided.is_finished(), "no decision from the chain yet");
 
     let lead_says = decide(&lead, request.decide(Verdict::AllowOnce));
@@ -428,7 +435,7 @@ async fn a_team_in_the_chain_is_asked_through_its_lead_whose_decision_counts() {
     let decide = |from: &UserId| Envelope::decision(thread.clone(), from.clone(), request.decide(Verdict::AllowOnce));
     let team_says = decide(&backend);
     send(&human_js, team_says.subject(), &team_says).await;
-    tokio::time::sleep(RECHECK * 2).await;
+    tokio::time::sleep(QUIET).await;
     assert!(!decided.is_finished(), "the team's name decides nothing");
     let lead_says = decide(&lead);
     send(&human_js, lead_says.subject(), &lead_says).await;
@@ -573,15 +580,14 @@ async fn an_assistant_s_decision_takes_effect_only_with_its_human_s_consent() {
     let for_alice = |request: &ApprovalRequest, verdict| {
         Envelope::decision(thread.clone(), pa.clone(), request.decide(verdict)).on_behalf(Some(alice.clone()))
     };
-    let quiet = RECHECK * 2;
 
     // Held until the human confirms that very act: a confirmation of another verdict does not do.
     let (decided, request) = ask(&mut requests).await;
     approver.offer(&for_alice(&request, Verdict::AllowOnce));
-    tokio::time::sleep(quiet).await;
+    tokio::time::sleep(QUIET).await;
     assert!(!decided.is_finished(), "held");
     confirm(&request, Verdict::AllowAlways, ActAnswer::Confirm);
-    tokio::time::sleep(quiet).await;
+    tokio::time::sleep(QUIET).await;
     assert!(!decided.is_finished(), "another act confirmed");
     confirm(&request, Verdict::AllowOnce, ActAnswer::Confirm);
     assert_eq!(timeout(WAIT, decided).await.unwrap().unwrap(), Verdict::AllowOnce);
@@ -592,7 +598,7 @@ async fn an_assistant_s_decision_takes_effect_only_with_its_human_s_consent() {
     let (decided, request) = ask(&mut requests).await;
     approver.offer(&for_alice(&request, Verdict::AllowOnce));
     confirm(&request, Verdict::AllowOnce, ActAnswer::Deny);
-    tokio::time::sleep(quiet).await;
+    tokio::time::sleep(QUIET).await;
     assert!(!decided.is_finished(), "denied");
     let human_says = request.decide(Verdict::Reject).by(Some(alice.clone()));
     human_js.publish(human_says.subject(), serde_json::to_vec(&human_says).unwrap().into()).await.unwrap();
@@ -606,7 +612,7 @@ async fn an_assistant_s_decision_takes_effect_only_with_its_human_s_consent() {
     humans.put_record(&ants_proto::pre_allow_key(&alice), Some(&serde_json::to_vec(&pre_allow).unwrap()));
     let (decided, request) = ask(&mut requests).await;
     approver.offer(&for_alice(&request, Verdict::AllowAlways));
-    tokio::time::sleep(quiet).await;
+    tokio::time::sleep(QUIET).await;
     assert!(!decided.is_finished(), "allow_always needs a confirmation");
     approver.offer(&for_alice(&request, Verdict::AllowOnce));
     assert_eq!(timeout(WAIT, decided).await.unwrap().unwrap(), Verdict::AllowOnce);
@@ -616,13 +622,13 @@ async fn an_assistant_s_decision_takes_effect_only_with_its_human_s_consent() {
     humans.put_record(&ants_proto::pre_allow_key(&alice), None);
     let (decided, request) = ask(&mut requests).await;
     approver.offer(&for_alice(&request, Verdict::AllowOnce));
-    tokio::time::sleep(quiet).await;
+    tokio::time::sleep(QUIET).await;
     let mut withdrawal = ants_proto::AssistantGrant::new(alice.clone(), None, at(), device.jwt(&alice));
     withdrawal.signature = device.sign(&withdrawal.signed());
     humans.put_record(&withdrawal.key(), Some(&serde_json::to_vec(&withdrawal).unwrap()));
     humans.put_record(&grant.key(), Some(&serde_json::to_vec(&grant).unwrap()));
     confirm(&request, Verdict::AllowOnce, ActAnswer::Confirm);
-    tokio::time::sleep(quiet).await;
+    tokio::time::sleep(QUIET).await;
     assert!(!decided.is_finished(), "dropped on withdrawal");
     decided.abort();
 
@@ -711,6 +717,6 @@ async fn a_request_goes_to_the_human_s_assistant_too_while_it_can_act() {
     // A paused assistant is not asked.
     listed.lock().unwrap()[0].paused = Some(ants_proto::Paused { since: chrono::Utc::now(), by: None });
     let (decided, _) = ask(&mut requests).await;
-    assert!(timeout(RECHECK * 4, assistant.next()).await.is_err(), "the human alone");
+    assert!(timeout(QUIET, assistant.next()).await.is_err(), "the human alone");
     decided.abort();
 }

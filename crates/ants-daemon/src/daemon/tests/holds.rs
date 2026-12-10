@@ -207,16 +207,13 @@ async fn messages_wait_unspent_while_the_daemon_is_out_of_open_files() {
         // Far more failed starts than open the breaker or spend every attempt.
         until("starts tried again", || log.locked().starts >= MAX_DELIVER as usize * 2).await;
         // Each backoff clears the hold until the next start meets it again.
-        let shown = timeout(WAIT, async {
-            loop {
-                if let Some(shown) = bus.workload.limited() {
-                    break shown;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        let mut shown = None;
+        eventually_every(Duration::from_millis(10), WAIT, "the colony shows the hold", async || {
+            shown = bus.workload.limited();
+            shown.is_some()
         })
-        .await
-        .expect("the colony shows the hold");
+        .await;
+        let shown = shown.unwrap();
         assert_eq!(shown.kind, LimitKind::OpenFiles);
         assert_eq!(bus.workload.failing(), None, "no harness breaker opens");
         assert!(timeout(Duration::from_millis(100), replies.next()).await.is_err(), "the hold tells nobody");
@@ -250,16 +247,13 @@ async fn messages_wait_unspent_through_a_provider_rate_limit() {
     let check = async {
         until("prompts tried again", || log.locked().prompted >= 4).await;
         // Each backoff clears the limit until the next try meets it again.
-        let shown = timeout(WAIT, async {
-            loop {
-                if let Some(shown) = bus.workload.limited() {
-                    break shown;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        let mut shown = None;
+        eventually_every(Duration::from_millis(10), WAIT, "the colony shows the limit", async || {
+            shown = bus.workload.limited();
+            shown.is_some()
         })
-        .await
-        .expect("the colony shows the limit");
+        .await;
+        let shown = shown.unwrap();
         assert_eq!(shown.kind, LimitKind::RateLimit);
         assert!(shown.until > shown.since);
         assert!(timeout(Duration::from_millis(100), replies.next()).await.is_err(), "a rate limit tells nobody");

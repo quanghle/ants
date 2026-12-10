@@ -71,14 +71,14 @@ async fn a_clone_s_snapshot_waits_for_the_pause_and_the_prompt_running() {
 async fn restart(bus: &Bus, now: bool) -> Restarted {
     let (dev, alice) = (bus.dev.clone(), "alice".parse::<UserId>().unwrap());
     let _served = bus.restarts.serve(&dev);
-    timeout(WAIT, async {
-        while !bus.restarts.is_listening(&dev) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        bus.restarts.restart(&dev, alice, now).await.expect("dev-a is served")
+    eventually_every(Duration::from_millis(5), WAIT, "the daemon to listen for restarts", async || {
+        bus.restarts.is_listening(&dev)
     })
-    .await
-    .expect("the daemon heard no restart")
+    .await;
+    timeout(WAIT, bus.restarts.restart(&dev, alice, now))
+        .await
+        .expect("the daemon heard no restart")
+        .expect("dev-a is served")
 }
 
 #[tokio::test]

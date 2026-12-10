@@ -199,13 +199,10 @@ async fn dead_letter_kept_in_the_outbox(past_window: bool) {
         until("the last attempt", || log.locked().doomed == attempts).await;
         uplinked.switch(Link::Down).await;
         gate.add_permits(1);
-        timeout(WAIT, async {
-            while uplinked.kept().await == 0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        eventually_every(Duration::from_millis(5), WAIT, "the dead letter is kept in the outbox", async || {
+            uplinked.kept().await != 0
         })
-        .await
-        .expect("the dead letter is kept in the outbox");
+        .await;
         ctrl_c.add_permits(1);
     };
     tokio::join!(bus.serve_timed(&pool, &ctrl_c, progress_every, ack_wait), down);
@@ -220,6 +217,7 @@ async fn dead_letter_kept_in_the_outbox(past_window: bool) {
     if past_window {
         // As the hub's stream takes the outbox copy once the uplink is back.
         bus::publish_json(&uplinked.hub_js, kept.subject(), &kept, Some(&kept.msg_id())).await.unwrap();
+        // A real wait: the hub's own duplicate window, which nothing tells the end of.
         tokio::time::sleep(SHORT_WINDOW * 3).await;
     }
     let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
@@ -338,12 +336,9 @@ async fn dead_letter_kept_on_the_extra_delivery(back: UplinkBack) {
 
     let buried = &bus.marks.buried;
     let until_buried = |kept: bool| async move {
-        let done = timeout(WAIT, async {
-            while buried.undelivered().await.is_empty() == kept {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        });
-        done.await.unwrap_or_else(|_| panic!("{}", if kept { "not kept" } else { "not buried" }));
+        let what = if kept { "the dead letter to be kept" } else { "the dead letter to be buried" };
+        eventually_every(Duration::from_millis(5), WAIT, what, async || buried.undelivered().await.is_empty() != kept)
+            .await;
     };
     let pool = Pool::new(launch.clone(), SessionStore::memory(), 2, IDLE);
     let ctrl_c = Arc::new(Semaphore::new(0));
@@ -357,13 +352,10 @@ async fn dead_letter_kept_on_the_extra_delivery(back: UplinkBack) {
             uplinked.switch(Link::Up).await;
             until_buried(false).await;
             // Only the held message is left, whose ack failed while the uplink was down.
-            timeout(WAIT, async {
-                while bus.unacked().await != 1 {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
+            eventually_every(Duration::from_millis(5), WAIT, "the doomed message to be terminated", async || {
+                bus.unacked().await == 1
             })
-            .await
-            .expect("the doomed message is not terminated");
+            .await;
         }
         ctrl_c.add_permits(1);
         kept
@@ -412,6 +404,7 @@ async fn dead_letter_kept_on_the_extra_delivery(back: UplinkBack) {
         if past_window {
             // Only now: until here the window is what drops the second of the two copies, however slow the machine.
             uplinked.shorten_duplicate_window().await;
+            // A real wait: the hub's own duplicate window, which nothing tells the end of.
             tokio::time::sleep(SHORT_WINDOW * 3).await;
         }
 
@@ -462,22 +455,18 @@ async fn a_message_in_hand_waits_out_the_hub_out_of_reach_spending_no_attempt() 
         gate.add_permits(1);
         until("the answer", || log.locked().answered.len() == 1).await;
         // Noted right before its ack, which fails while the uplink is down, however long the note took to write.
-        eventually_every(Duration::from_millis(20), WAIT, "the reply is not noted as stored", async || {
+        eventually_every(Duration::from_millis(5), WAIT, "the reply to be noted as stored", async || {
             bus.marks.answered.has(&hold).await
         })
         .await;
-        // Longer than MAX_ATTEMPTS retries of the store, 300 ms apart in the tests.
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(STORE_RETRIES).await;
         assert_eq!(log.locked().prompted, 1, "the next message is not prompted while the hub is out of reach");
         uplinked.switch(Link::Up).await;
         until("the next answer", || log.locked().answered.len() == 2).await;
-        timeout(WAIT, async {
-            while bus.unacked().await != 1 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        eventually_every(Duration::from_millis(5), WAIT, "the next message to be acked", async || {
+            bus.unacked().await == 1
         })
-        .await
-        .expect("the next message is not acked");
+        .await;
         ctrl_c.add_permits(1);
     };
     tokio::join!(bus.serve_timed(&pool, &ctrl_c, progress_every, ack_wait), check);
@@ -578,6 +567,7 @@ async fn a_message_held_past_the_ack_wait_keeps_its_attempts() {
         uplinked.switch(Link::Down).await;
         gate.add_permits(1);
         until("the answer", || log.locked().answered.len() == 1).await;
+        // A real wait: the outage is what the test is about, longer than the ack wait.
         tokio::time::sleep(ack_wait + Duration::from_secs(2)).await;
         assert_eq!(log.locked().doomed, 0, "not prompted while the hub is out of reach");
         uplinked.switch(Link::Up).await;
@@ -585,6 +575,8 @@ async fn a_message_held_past_the_ack_wait_keeps_its_attempts() {
         bus::pull_anew();
         until("the first attempt", || log.locked().doomed == 1).await;
         // The delivery the daemon ignores comes before the copy in hand fails.
+        // A real wait: nothing marks that the hub's redelivery reached the daemon, which ignores it before the copy in
+        // hand fails.
         tokio::time::sleep(Duration::from_secs(1)).await;
         gate.add_permits(1);
         until("the first attempt to fail", || log.locked().doomed_failed == 1).await;
@@ -594,13 +586,10 @@ async fn a_message_held_past_the_ack_wait_keeps_its_attempts() {
         println!("retried {waited:?} after the nak of the copy in hand (ack wait {ack_wait:?})");
         assert!(waited < ack_wait / 2, "retried after the ack wait, not the retry delay: {waited:?}");
         gate.add_permits(MAX_ATTEMPTS as usize - 1);
-        timeout(WAIT * 2, async {
-            while dead::list(&stream).await.unwrap().is_empty() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+        eventually_every(Duration::from_millis(5), WAIT * 2, "a dead letter", async || {
+            !dead::list(&stream).await.unwrap().is_empty()
         })
-        .await
-        .expect("no dead letter");
+        .await;
         ctrl_c.add_permits(1);
     };
     tokio::join!(bus.serve_timed(&pool, &ctrl_c, progress_every, ack_wait), check);
@@ -632,30 +621,21 @@ async fn junk_whose_dead_letter_is_kept_in_the_outbox_is_terminated_once_the_upl
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
         let name = ants_proto::inbox_consumer(&bus.dev);
-        timeout(WAIT, async {
-            loop {
-                if let Ok(mut consumer) = stream.get_consumer::<jetstream::consumer::pull::Config>(&name).await
-                    && consumer.info().await.unwrap().delivered.stream_sequence >= seq
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+        eventually_every(Duration::from_millis(5), WAIT, "the junk to be delivered", async || {
+            match stream.get_consumer::<jetstream::consumer::pull::Config>(&name).await {
+                Ok(mut consumer) => consumer.info().await.unwrap().delivered.stream_sequence >= seq,
+                Err(_) => false,
             }
         })
-        .await
-        .expect("the junk delivered");
-        // The store refuses its dead letter at least once.
+        .await;
+        // A real wait: nothing tells the store refusing the dead letter, which it must have done at least once.
         tokio::time::sleep(Duration::from_millis(500)).await;
         uplinked.switch(Link::Down).await;
-        timeout(WAIT, async {
-            while uplinked.kept().await == 0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        eventually_every(Duration::from_millis(5), WAIT, "the dead letter to be kept in the outbox", async || {
+            uplinked.kept().await != 0
         })
-        .await
-        .expect("the dead letter is kept in the outbox");
-        // Several retries of the store, 300 ms apart in the tests, pass.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        .await;
+        tokio::time::sleep(STORE_RETRIES).await;
         assert_eq!(bus.metrics.dead_letters(), 1, "counted once while the hub is out of reach");
         assert_eq!(uplinked.kept().await, 1, "kept in the outbox once");
         store::free(&uplinked.hub_js).await;
@@ -706,10 +686,12 @@ async fn a_leaf_outage_past_the_ack_wait_has_the_hub_deliver_nothing() {
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
         until("the prompt to start", || log.locked().prompted == 1).await;
+        // A real wait: the server's own grace for the daemon's last pull request, which nothing tells the end of.
         tokio::time::sleep(PULL_GRACE + Duration::from_secs(1)).await;
         let (before, _) = delivered().await;
         assert_eq!(before, 2, "both messages delivered once");
         uplinked.switch(Link::Down).await;
+        // A real wait: the outage is what the test is about, past the ack wait.
         tokio::time::sleep(ack_wait * 2).await;
         let (after, waiting) = delivered().await;
         println!("the consumer's delivery sequence went from {before} to {after} over an outage of {:?}", ack_wait * 2);

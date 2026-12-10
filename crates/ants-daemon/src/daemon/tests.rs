@@ -55,6 +55,9 @@ mod store;
 /// How long a test waits for what it expects; generous, as the full suite loads the machine, and an expected arrival
 /// ends the wait.
 const WAIT: Duration = Duration::from_secs(20);
+/// How long a test lets pass to see that something does not happen: nothing marks a message the daemon looked at and
+/// left alone, so the wait is real, and a test shows first with what it can observe that the message reached the daemon.
+const QUIET: Duration = Duration::from_millis(100);
 const IDLE: Duration = Duration::from_secs(60);
 /// The window of each consumer the inbox serves ([`Window`]), before it widens.
 const IN_HAND: i64 = 4;
@@ -335,7 +338,7 @@ impl Bus {
                     quota: ratelimit::Backoff { first: Duration::from_millis(200), max: Duration::from_millis(400) },
                 },
                 fallback_retry: Duration::from_millis(300),
-                store_every: Duration::from_millis(300),
+                store_every: STORE_EVERY,
             },
             holds: super::holds::Holds { own_turns: self.own_turns.clone(), ..super::holds::Holds::default() },
             provider: Provider {
@@ -423,6 +426,19 @@ impl Bus {
         subjects.try_fold(0, |n, (_, count)| async move { Ok(n + count) }).await.unwrap()
     }
 
+    /// Until `n` messages are in the daemon's hand, delivered and not yet acked.
+    async fn until_in_hand(&self, n: usize) {
+        let name = ants_proto::inbox_consumer(&self.dev);
+        eventually_every(Duration::from_millis(20), WAIT, "the messages to come in hand", async || {
+            // The consumer may not be there yet.
+            match self.stream.get_consumer::<jetstream::consumer::pull::Config>(&name).await {
+                Ok(mut consumer) => consumer.info().await.unwrap().num_ack_pending >= n,
+                Err(_) => false,
+            }
+        })
+        .await;
+    }
+
     async fn consumer(&self) -> jetstream::consumer::Info {
         let mut consumer: PullConsumer =
             self.stream.get_consumer(&ants_proto::inbox_consumer(&self.dev)).await.unwrap();
@@ -452,6 +468,13 @@ async fn next_envelope(subscriber: &mut async_nats::Subscriber) -> Envelope {
     let msg = timeout(WAIT, subscriber.next()).await.expect("no message").unwrap();
     serde_json::from_slice(&msg.payload).unwrap()
 }
+
+/// How often the daemon tries again the messages the hub refused.
+const STORE_EVERY: Duration = Duration::from_millis(50);
+
+/// A real wait for a test of a message the hub keeps refusing: more retries of the store than [`MAX_ATTEMPTS`], which
+/// nothing marks but the end of the refusals, to see none of them spend an attempt or store anything.
+const STORE_RETRIES: Duration = STORE_EVERY.saturating_mul(MAX_ATTEMPTS as u32 + 5);
 
 async fn until(what: &str, done: impl Fn() -> bool) {
     eventually_every(Duration::from_millis(10), WAIT, &format!("waiting for {what}"), async || done()).await;

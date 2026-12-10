@@ -420,7 +420,8 @@ mod tests {
             let (js, handle, late) = (js.clone(), handle_of(&late), late.clone());
             async move { get(&js, &handle, Some(&late)).await }
         });
-        tokio::time::sleep(RETRY * 2).await;
+        // A real wait, for the reader to have found nothing once; it looks again after RETRY.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(put(&js, &handle_of(&late), &late, b"late").await.unwrap(), Stored::Hub);
         assert_eq!(reading.await.unwrap().unwrap().1, b"late");
         let old = uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1_700_000_000, 0));
@@ -434,7 +435,8 @@ mod tests {
             let (js, handle, kept) = (js.clone(), handle_of(&kept), kept.clone());
             async move { get_stored(&js, &handle, Some(&kept), Some(Utc::now())).await }
         });
-        tokio::time::sleep(RETRY * 2).await;
+        // A real wait, for the reader to have found nothing once; it looks again after RETRY.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         put(&js, &handle_of(&kept), &kept, b"kept").await.unwrap();
         assert_eq!(reading.await.unwrap().unwrap().1, b"kept");
     }

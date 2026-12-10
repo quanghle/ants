@@ -231,12 +231,18 @@ async fn an_escalation_reaching_the_human_is_pushed_and_reminded_after_a_restart
         assert!(reminded.text.starts_with(&start), "{}", reminded.text);
         assert!(reminded.text.contains(&format!("`ants ask --thread {thread} @dev-a TEXT`")), "{}", reminded.text);
         assert!(reminded.text.ends_with("\n\nTurn budget spent."), "{}", reminded.text);
-        let reminder = loop {
-            match escalator.ledger().reminder(&thread).await.unwrap() {
-                Some(reminder) if reminder.sent == 0 => tokio::time::sleep(Duration::from_millis(20)).await,
-                reminder => break reminder.expect("the next reminder"),
-            }
-        };
+        let mut reminder = None;
+        ants_test_support::eventually_every(
+            Duration::from_millis(20),
+            Duration::from_secs(30),
+            "the reminder sent",
+            async || {
+                reminder = escalator.ledger().reminder(&thread).await.unwrap();
+                !matches!(&reminder, Some(reminder) if reminder.sent == 0)
+            },
+        )
+        .await;
+        let reminder = reminder.expect("the next reminder");
         let tomorrow = chrono::Utc::now().timestamp_millis() + 23 * 3_600_000;
         assert!(reminder.sent == 1 && reminder.at > tomorrow, "daily after the first: {reminder:?}");
         assert_eq!(escalator.ledger().deadlines().await.unwrap().get(&thread), Some(&reminder.at));

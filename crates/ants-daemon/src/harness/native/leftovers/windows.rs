@@ -172,7 +172,7 @@ fn image(process: &OwnedHandle) -> String {
 #[cfg(test)]
 mod tests {
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::super::{Leftovers, Runs};
 
@@ -223,14 +223,17 @@ mod tests {
         leftovers.follow(&child);
         leftovers.watched_by(&runs);
         let cli = i32::try_from(child.id().unwrap()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let left = loop {
-            let left = runs.turn_ended().await;
-            if !left.is_empty() || Instant::now() > deadline {
-                break left;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
+        let mut left = Vec::new();
+        ants_test_support::eventually_every(
+            Duration::from_millis(50),
+            Duration::from_secs(30),
+            "the loop to be left running",
+            async || {
+                left = runs.turn_ended().await;
+                !left.is_empty()
+            },
+        )
+        .await;
         let [looping] = left.as_slice() else { panic!("the loop alone is left running: {left:?}") };
         assert_ne!(looping.pid, cli);
         assert!(looping.command.ends_with(".exe"), "{looping:?}");
@@ -240,11 +243,13 @@ mod tests {
         assert_eq!(runs.turn_ended().await, left, "what the turn before left running still counts");
 
         leftovers.release().await;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while looping.runs() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(!looping.runs(), "the job ends the loop as it is released");
+        ants_test_support::eventually_every(
+            Duration::from_millis(50),
+            Duration::from_secs(30),
+            "the job to end the loop as it is released",
+            async || !looping.runs(),
+        )
+        .await;
         drop(child);
     }
 }

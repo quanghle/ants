@@ -78,8 +78,7 @@ async fn a_reply_refused_by_a_full_store_is_sent_once_there_is_room_unprompted_a
             bus.marks.answered.unsent(&held).await.is_some()
         })
         .await;
-        // Several retries of the store pass.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(STORE_RETRIES).await;
         assert!(stored().await.is_empty(), "no reply stored while full");
         assert_eq!(log.locked().prompted, 1, "neither prompted again nor the next message");
         let marker = bus.marks.attempts.get(seq, &held).await.unwrap();
@@ -121,7 +120,7 @@ async fn a_dead_letter_refused_by_a_full_store_is_buried_once_there_is_room() {
         fill(&bus.js).await;
         gate.add_permits(1);
         until("the last attempt to fail", || log.locked().doomed_failed == attempts).await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(STORE_RETRIES).await;
         let kept = bus.marks.buried.get(&doomed).await.expect("the dead letter is kept on the machine");
         assert!(kept.dead.error.contains("doomed"), "{}", kept.dead.error);
         assert!(dead::list(&bus.stream).await.unwrap().is_empty(), "not stored while full");
@@ -159,19 +158,14 @@ async fn junk_met_while_the_store_is_full_is_a_dead_letter_once_there_is_room() 
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
         let name = ants_proto::inbox_consumer(&bus.dev);
-        let delivered = async {
-            loop {
-                if let Ok(mut consumer) = bus.stream.get_consumer::<jetstream::consumer::pull::Config>(&name).await
-                    && consumer.info().await.unwrap().delivered.stream_sequence >= seq
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+        eventually_every(Duration::from_millis(5), WAIT, "the junk to be delivered", async || {
+            match bus.stream.get_consumer::<jetstream::consumer::pull::Config>(&name).await {
+                Ok(mut consumer) => consumer.info().await.unwrap().delivered.stream_sequence >= seq,
+                Err(_) => false,
             }
-        };
-        timeout(WAIT, delivered).await.expect("the junk delivered");
-        // Several retries of the store pass.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        })
+        .await;
+        tokio::time::sleep(STORE_RETRIES).await;
         assert!(dead::list(&bus.stream).await.unwrap().is_empty(), "not stored while full");
         let consumer = bus.consumer().await;
         assert_eq!((consumer.num_redelivered, consumer.num_ack_pending), (0, 1), "in hand, not redelivered");
@@ -225,8 +219,7 @@ async fn an_answer_whose_escalation_a_full_store_refuses_is_sent_once_there_is_r
         fill(&bus.js).await;
         gate.add_permits(1);
         until("the prompt to be cancelled", || log.locked().cancelled == 1).await;
-        // Several retries of the store pass.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(STORE_RETRIES).await;
         assert!(stored_texts(&bus, &to_human).await.is_empty(), "no escalation stored while full");
         assert!(stored_texts(&bus, &to_dev_b).await.is_empty(), "no reply stored while full");
         let given = bus.marks.answered.given(&held).await.expect("the answer is kept on the machine");
@@ -290,8 +283,7 @@ async fn a_joined_prompt_a_full_store_refuses_the_outcome_of_is_settled_once_the
             },
         )
         .await;
-        // Several retries of the store pass.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(STORE_RETRIES).await;
         assert!(stored_on(&bus, &to_human).await.is_empty(), "no escalation stored while full");
         assert!(stored_on(&bus, &to_dev_b).await.is_empty(), "neither notice nor reply stored while full");
         assert_eq!(log.locked().prompted, 1, "neither message prompted again");
@@ -379,8 +371,7 @@ async fn reply_from_a_kept_answer_with_a_file(attached: Attached) -> Option<(Bus
             bus.marks.answered.given(&held).await.is_some()
         })
         .await;
-        // Several retries of the store pass.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(STORE_RETRIES).await;
         assert!(stored_on(&bus, &to_dev_b).await.is_empty(), "no reply stored while full");
         let given = bus.marks.answered.given(&held).await.expect("the answer is kept on the machine");
         let files = given.files.expect("kept with the file the turn attached");

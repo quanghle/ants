@@ -71,16 +71,11 @@ impl Running {
         })
     }
 
-    /// Whether it was ended within the grace period of an end and a second.
-    fn ended(&mut self) -> bool {
-        let deadline = std::time::Instant::now() + GRACE + Duration::from_secs(1);
-        while std::time::Instant::now() < deadline {
-            if self.0.try_wait().unwrap().is_some() {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        false
+    /// Wait for it to end within the grace period of an end and a second; panics naming `what` otherwise.
+    fn ended(&mut self, what: &str) {
+        ants_test_support::wait_until(GRACE + Duration::from_secs(1), Duration::from_millis(20), || {
+            self.0.try_wait().unwrap().map(drop).ok_or_else(|| format!("{what}: still running"))
+        });
     }
 
     fn runs(&mut self) -> bool {
@@ -114,15 +109,15 @@ fn what_is_tagged_with_a_run_gone_is_ended_and_what_runs_spared() {
     let mut untagged = Running::tagged(None);
 
     end("test", &[]);
-    assert!(gone.ended(), "a run released");
-    assert!(orphan.ended(), "a run of a daemon gone");
+    gone.ended("a run released");
+    orphan.ended("a run of a daemon gone");
     assert!(live.runs(), "a run live is spared");
     assert!(other.runs(), "a run of another daemon is spared");
     assert!(untagged.runs(), "what is untagged is spared");
 
     drop(run);
     end("test", &[]);
-    assert!(live.ended(), "the run released");
+    live.ended("the run released");
 }
 
 #[test]
@@ -138,7 +133,7 @@ fn the_descendants_walked_of_a_cli_are_ended_though_untagged() {
         if walked.iter().any(|process| process.pid == child) { Ok(walked) } else { Err(format!("{walked:?}")) }
     });
     end("test", &walked);
-    assert!(cli.ended(), "the loop ended, and with it the CLI's wait");
+    cli.ended("the loop ended, and with it the CLI's wait");
     assert!(os::process(child).is_none(), "the loop is gone");
 }
 
@@ -167,7 +162,8 @@ async fn what_a_turn_left_running_untagged_ends_at_the_release_though_the_cli_di
 
     assert_eq!(runs.turn_ended().await, Vec::new(), "the loop runs in the CLI's own process group");
     cli.kill().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The CLI is gone and reaped; nothing positive to wait for before the check that nothing ended the loop.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(os::process(child).is_some_and(|now| now.is(&listed)), "the loop outlives its CLI");
     leftovers.release().await;
     assert!(os::process(child).is_none_or(|now| !now.is(&listed)), "the loop is gone");
@@ -188,7 +184,7 @@ fn what_a_daemon_gone_recorded_is_ended_and_its_record_removed() {
     assert_eq!(records, [dir.join(format!("{}.1", i32::MAX))]);
     end("test", &ending);
     record::remove(&records);
-    assert!(recorded.ended(), "what the daemon gone recorded");
+    recorded.ended("what the daemon gone recorded");
     assert!(spared.runs(), "what a daemon running recorded is spared");
     assert!(!records[0].exists(), "the record is removed");
     record::write(&dir, *DAEMON, "").unwrap();

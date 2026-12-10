@@ -76,9 +76,14 @@ impl Attempted {
         }
     }
 
-    /// Start the attempt, as the dispatcher does, once the attempts' loop settled those held as it started.
+    /// [`Attempted::start`], once the attempts' loop settled those held as the daemon started.
+    async fn start_settled(&self, ant: &UserId) {
+        assert!(self.before.settled().wait(WAIT).await, "the attempts held as the daemon started are not settled");
+        self.start(ant).await;
+    }
+
+    /// Start the attempt, as the dispatcher does.
     async fn start(&self, ant: &UserId) {
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let machine = "test-machine".parse().unwrap();
         let start = TaskChange::AttemptStarted {
             ant: ant.clone(),
@@ -109,26 +114,30 @@ impl Attempted {
 
     /// Until the task is in `state`.
     async fn until(&self, state: TaskState) -> ants_proto::Task {
-        let mut task = self.task().await;
-        let deadline = tokio::time::Instant::now() + WAIT;
-        while task.state != state {
-            assert!(tokio::time::Instant::now() < deadline, "the task is {:?}, not {state:?}", task.state);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            task = self.task().await;
-        }
-        task
+        eventually_every(Duration::from_millis(20), WAIT, &format!("the task is not {state:?}"), async || {
+            self.task().await.state == state
+        })
+        .await;
+        self.task().await
     }
 
     async fn until_sent(&self, n: usize) -> Vec<Envelope> {
-        let deadline = tokio::time::Instant::now() + WAIT;
-        loop {
-            let sent = self.sent.locked().clone();
-            if sent.len() >= n {
-                return sent;
-            }
-            assert!(tokio::time::Instant::now() < deadline, "{} wakes sent, not {n}", sent.len());
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        eventually_every(Duration::from_millis(20), WAIT, &format!("fewer than {n} wakes sent"), async || {
+            self.sent.locked().len() >= n
+        })
+        .await;
+        self.sent.locked().clone()
+    }
+
+    /// Until the attempts' loop handled the turn end the daemon sent before: events are handled in turn, so a pull
+    /// request linked as the task's result, told by an event queued behind it, shows it done.
+    async fn until_handled(&self, bus: &Bus) {
+        let url = "https://anthub.example/ants/pulls/1";
+        bus.attempts.send(Event::Published { thread: self.thread.clone(), url: url.to_owned() });
+        eventually_every(Duration::from_millis(20), WAIT, "the attempts' loop is not through its events", async || {
+            crate::tasks::waits::checker::pull_request::is_result(&self.task().await, url)
+        })
+        .await;
     }
 }
 
@@ -184,7 +193,7 @@ async fn a_turn_ending_on_a_running_check_parks_the_task_and_the_check_s_end_wak
 
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
-        attempted.start(&bus.dev).await;
+        attempted.start_settled(&bus.dev).await;
         bus.send(&t1, "Run the checks in the background.").await;
         let started = next_envelope(&mut replies).await;
         assert_eq!(started.text, "Started the checks.");
@@ -227,7 +236,7 @@ async fn a_harness_stopped_while_the_check_runs_fails_the_wait_and_wakes_the_ant
 
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
-        attempted.start(&bus.dev).await;
+        attempted.start_settled(&bus.dev).await;
         bus.send(&t1, "Run the checks in the background.").await;
         assert_eq!(next_envelope(&mut replies).await.text, "Started the checks.");
         attempted.until(TaskState::Waiting).await;
@@ -253,16 +262,12 @@ async fn a_harness_stopped_while_the_check_runs_fails_the_wait_and_wakes_the_ant
 
 /// Until file `path` exists and holds something.
 async fn until_written(path: &std::path::Path) {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while std::fs::metadata(path).map_or(true, |m| m.len() == 0) {
-        assert!(tokio::time::Instant::now() < deadline, "{} was not written", path.display());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let what = format!("{} was not written", path.display());
+    eventually_every(Duration::from_millis(20), WAIT, &what, async || {
+        std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
+    })
+    .await;
 }
-
-/// Long enough for the attempts' loop to handle the end of the turn just answered, which it does with one read of the
-/// ant's tasks: the pool then watches what the turn left running.
-const HANDLED: Duration = Duration::from_millis(500);
 
 #[tokio::test]
 async fn a_wait_declared_on_a_running_check_fires_as_the_pool_sees_the_check_end_with_no_turn_of_the_cli_s_own() {
@@ -277,7 +282,7 @@ async fn a_wait_declared_on_a_running_check_fires_as_the_pool_sees_the_check_end
 
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
-        attempted.start(&bus.dev).await;
+        attempted.start_settled(&bus.dev).await;
         bus.send(&t1, "Run the checks in the background.").await;
         // During the turn, the check running: the ant declares the wait on it.
         until_written(&dir.join("check.pid")).await;
@@ -285,17 +290,16 @@ async fn a_wait_declared_on_a_running_check_fires_as_the_pool_sees_the_check_end
         std::fs::write(&gate, "").unwrap();
         assert_eq!(next_envelope(&mut replies).await.text, "Started the checks.");
         assert_eq!(attempted.task().await.state, TaskState::Waiting);
-        tokio::time::sleep(HANDLED).await;
+        attempted.until_handled(&bus).await;
 
         std::fs::write(dir.join("done"), "").unwrap();
         until_made(&dir.join("ended")).await;
-        let deadline = tokio::time::Instant::now() + WAIT;
-        while attempted.sent.locked().is_empty() {
-            assert!(tokio::time::Instant::now() < deadline, "no wake once the check ended");
+        eventually_every(Duration::from_millis(20), WAIT, "no wake once the check ended", async || {
             // The eviction tick, which tells the watches of work that ended; the harness is kept, not idle long.
             assert_eq!(pool.evict_idle(std::time::Instant::now()), 0);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+            !attempted.sent.locked().is_empty()
+        })
+        .await;
         let fired = attempted.until(TaskState::Active).await;
         assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Fired);
         let sent = attempted.until_sent(1).await;
@@ -326,13 +330,13 @@ async fn a_harness_stopped_while_a_declared_wait_s_check_runs_fails_the_wait_and
 
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
-        attempted.start(&bus.dev).await;
+        attempted.start_settled(&bus.dev).await;
         bus.send(&t1, "Run the checks in the background.").await;
         until_written(&dir.join("check.pid")).await;
         attempted.declare_command_wait(&bus.dev, "scripts/check.sh").await;
         std::fs::write(&gate, "").unwrap();
         assert_eq!(next_envelope(&mut replies).await.text, "Started the checks.");
-        tokio::time::sleep(HANDLED).await;
+        attempted.until_handled(&bus).await;
         let restarted = pool.restart();
         assert_eq!(restarted.stopped, 1, "the idle harness stopped, its check still running");
 
@@ -365,13 +369,18 @@ async fn a_wait_on_a_script_started_with_an_ampersand_fires_as_the_script_ends_n
         "echo $$ > '{at}/check.pid'\nwhile [ ! -f '{at}/done' ]; do sleep 0.05; done\n: > '{at}/ended'\nexit 3\n"
     );
     std::fs::write(dir.join("scripts/check.sh"), check).unwrap();
+    // The other command, which ends before the check does, once the test lets it.
+    let sibling = format!(
+        "echo $$ > '{at}/sibling.pid'\nwhile [ ! -f '{at}/sibling-done' ]; do sleep 0.05; done\n: > '{at}/sibling-ended'\n"
+    );
+    std::fs::write(dir.join("scripts/sibling.sh"), sibling).unwrap();
     let mut blocks = backgrounding_as(&dir, None, Some(&gate));
     let started = blocks[2].iter_mut().find(|line| line.starts_with("!bg ")).unwrap();
     // As an agent does it in a command of its own process group, whose shell exits at once, beside another command
-    // that soon ends.
+    // that ends first.
     *started = format!(
         "!sh cd '{at}' && perl -MPOSIX -e 'POSIX::setsid() or die; exec @ARGV' sh -c \"(sh scripts/check.sh > log 2>&1; \
-         echo exit \\$? >> log) > /dev/null 2>&1 & sleep 1 > /dev/null 2>&1 &\""
+         echo exit \\$? >> log) > /dev/null 2>&1 & sh scripts/sibling.sh > /dev/null 2>&1 &\""
     );
     cli.script(None, &blocks);
     let pool = pool(&bus, &cli, &dir);
@@ -379,29 +388,38 @@ async fn a_wait_on_a_script_started_with_an_ampersand_fires_as_the_script_ends_n
 
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
-        attempted.start(&bus.dev).await;
+        attempted.start_settled(&bus.dev).await;
         bus.send(&t1, "Run the checks in the background.").await;
         until_written(&dir.join("check.pid")).await;
+        until_written(&dir.join("sibling.pid")).await;
         attempted.declare_command_wait(&bus.dev, "scripts/check.sh").await;
         std::fs::write(&gate, "").unwrap();
         assert_eq!(next_envelope(&mut replies).await.text, "Started the checks.");
 
-        let later = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < later {
-            pool.evict_idle(std::time::Instant::now());
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        // Long past the idle time, with both commands still running.
+        attempted.until_handled(&bus).await;
+        assert_eq!(pool.evict_idle(std::time::Instant::now() + IDLE * 2), 0, "kept while the script runs");
         assert_eq!(attempted.task().await.state, TaskState::Waiting, "the script runs");
+        assert!(attempted.sent.locked().is_empty(), "{:?}", attempted.sent.locked());
+
+        // The other command ends first, which must not fire the wait on the script.
+        std::fs::write(dir.join("sibling-done"), "").unwrap();
+        until_made(&dir.join("sibling-ended")).await;
+        // A real wait: nothing marks the eviction tick having seen the other command gone, so it ticks over a while.
+        for _ in 0..3 {
+            pool.evict_idle(std::time::Instant::now());
+            tokio::time::sleep(QUIET).await;
+        }
+        assert_eq!(attempted.task().await.state, TaskState::Waiting, "the other command ended, not the script");
         assert!(attempted.sent.locked().is_empty(), "{:?}", attempted.sent.locked());
 
         std::fs::write(dir.join("done"), "").unwrap();
         until_made(&dir.join("ended")).await;
-        let deadline = tokio::time::Instant::now() + WAIT;
-        while attempted.sent.locked().is_empty() {
-            assert!(tokio::time::Instant::now() < deadline, "no wake once the script ended");
+        eventually_every(Duration::from_millis(20), WAIT, "no wake once the script ended", async || {
             pool.evict_idle(std::time::Instant::now());
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+            !attempted.sent.locked().is_empty()
+        })
+        .await;
         let fired = attempted.until(TaskState::Active).await;
         assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Fired);
         ctrl_c.add_permits(1);
@@ -427,7 +445,7 @@ async fn a_wait_naming_no_command_seen_running_says_so_and_watches_no_other() {
 
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
-        attempted.start(&bus.dev).await;
+        attempted.start_settled(&bus.dev).await;
         bus.send(&t1, "Run the checks in the background.").await;
         until_written(&dir.join("check.pid")).await;
         attempted.declare_command_wait(&bus.dev, "npm test").await;
@@ -451,11 +469,8 @@ async fn a_wait_naming_no_command_seen_running_says_so_and_watches_no_other() {
 
 /// Until file `path` exists.
 async fn until_made(path: &std::path::Path) {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while !path.exists() {
-        assert!(tokio::time::Instant::now() < deadline, "{} was not made", path.display());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let what = format!("{} was not made", path.display());
+    eventually_every(Duration::from_millis(20), WAIT, &what, async || path.exists()).await;
 }
 
 #[tokio::test]
@@ -482,7 +497,7 @@ async fn a_harness_stopped_before_the_turn_s_end_is_handled_wakes_the_ant_saying
     };
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
-        attempted.start(&bus.dev).await;
+        attempted.start_settled(&bus.dev).await;
         bus.send(&t1, "Run the checks in the background.").await;
         assert_eq!(next_envelope(&mut replies).await.text, "Started the checks.");
 
@@ -536,7 +551,7 @@ async fn a_harness_stopped_and_another_started_on_the_thread_before_the_turn_s_e
     };
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
-        attempted.start(&bus.dev).await;
+        attempted.start_settled(&bus.dev).await;
         bus.send(&t1, "Run the checks in the background.").await;
         assert_eq!(next_envelope(&mut replies).await.text, "Started the checks.");
 

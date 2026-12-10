@@ -16,7 +16,7 @@ use ants_proto::{
     AdminOutcome, Assignee, DueReason, EnrollReply, EnrollRequest, Envelope, MACHINES_BUCKET, OrderState, TaskDue,
     ThreadId, subject,
 };
-use ants_test_support::{NatsServer, human};
+use ants_test_support::{NatsServer, eventually_every, human};
 use futures::StreamExt as _;
 use serde_json::json;
 
@@ -179,12 +179,18 @@ impl Colony {
     async fn release(&self) -> MoveAnswer {
         let mut asking = self.asking().await;
         asking.ask(MoveAsk::Offer, WAIT).await.unwrap().expect("an answer");
-        loop {
+        let mut released = None;
+        eventually_every(Duration::from_millis(20), WAIT, "the ant to be released", async || {
             match asking.ask(MoveAsk::Release, WAIT).await.unwrap().expect("an answer").0 {
-                MoveAnswer::Releasing => sleep(Duration::from_millis(100)).await,
-                answer => return answer,
+                MoveAnswer::Releasing => false,
+                answer => {
+                    released = Some(answer);
+                    true
+                }
             }
-        }
+        })
+        .await;
+        released.unwrap()
     }
 
     /// Send dev-a a message, answered on the subscription returned.
@@ -206,12 +212,18 @@ impl Colony {
 
     /// Until m1's daemon tells what keeps dev-a busy, as `busy` says.
     async fn until_busy(&self, busy: bool) -> Option<String> {
-        loop {
+        let mut told = None;
+        eventually_every(Duration::from_millis(20), WAIT, "the daemon to tell what keeps the ant busy", async || {
             match self.source.restarts.busy(&self.order.ant, None).await {
-                Some(told) if told.is_some() == busy => return told,
-                _ => sleep(Duration::from_millis(50)).await,
+                Some(answer) if answer.is_some() == busy => {
+                    told = answer;
+                    true
+                }
+                _ => false,
             }
-        }
+        })
+        .await;
+        told
     }
 
     fn home(&self) -> PathBuf {
@@ -307,7 +319,8 @@ async fn an_idle_ant_is_packed_and_served_by_no_daemon_until_the_target_adopts_i
             assert!(!Marker::new(&home).exists(), "the source's marker stays there");
 
             colony.gate.add_permits(1);
-            sleep(Duration::from_secs(1)).await;
+            // Nothing tells that a daemon does not serve the ant again: a real wait, over a few of its looks.
+            sleep(colony.pace.check * 3).await;
             let entries = crate::bus::ensure_colony(&colony.js, ants_proto::COLONY_TTL).await.unwrap();
             assert_eq!(entries.get("dev-a").await.unwrap(), None, "not served");
             let identity = Identity::new(&colony.js, None, &colony.order.ant).await.unwrap();
@@ -315,7 +328,8 @@ async fn an_idle_ant_is_packed_and_served_by_no_daemon_until_the_target_adopts_i
         };
         let (carried, ()) = tokio::join!(colony.carry(), target);
         assert_eq!(carried, Ok(MoveStep::Finishing));
-        sleep(Duration::from_secs(2)).await;
+        // As above, a real wait over a few looks of the source's daemon.
+        sleep(colony.pace.check * 3).await;
         assert!(colony.source.restarts.at_rest(&colony.order.ant), "nor once the target adopted it");
         assert_eq!(colony.gate.available_permits(), 1, "the message waits for the target");
     };
@@ -369,9 +383,10 @@ async fn a_target_that_asks_only_after_the_move_failed_hears_why() {
     std::fs::write(config, listed.replace("\"dev-a\"", "\"dev-b\"")).unwrap();
     let asking = async {
         let moving = colony.moving();
-        while !moving.record().await.unwrap().unwrap().step.ended() {
-            sleep(Duration::from_millis(50)).await;
-        }
+        eventually_every(Duration::from_millis(20), WAIT, "the move to end", async || {
+            moving.record().await.unwrap().unwrap().step.ended()
+        })
+        .await;
         colony.asking().await.ask(MoveAsk::Offer, WAIT).await.unwrap().expect("an answer").0
     };
     let answer = tokio::select! {

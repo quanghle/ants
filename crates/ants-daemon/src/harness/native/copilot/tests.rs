@@ -116,6 +116,7 @@ async fn write_frame(writer: &mut pipe::Sender, message: &Value) {
 async fn serve(dir: PathBuf, run: usize, script: Arc<Mutex<Script>>, requests: Requests) {
     let receiver = pipe::OpenOptions::new().open_receiver(dir.join(format!("in.{run}"))).unwrap();
     // The relay reads its output once it opened its input: nothing it writes is lost.
+    // Opening a pipe for writing fails until the relay opens it for reading: a path, with no event to wait on.
     let mut sender = loop {
         match pipe::OpenOptions::new().open_sender(dir.join(format!("out.{run}"))) {
             Ok(sender) => break sender,
@@ -185,6 +186,8 @@ impl Played {
             let mut run = 0;
             loop {
                 run += 1;
+                // The relay makes the pipes of its next run as it starts, a path with no event to wait on; the test
+                // aborts the server.
                 while !served.join(format!("out.{run}")).exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }

@@ -407,11 +407,13 @@ mod tests {
         let old: consumer::PullConsumer = js.create_consumer_on_stream(config, STREAM).await.unwrap();
         let started = std::fs::read(&state).unwrap();
         assert_eq!(old.fetch().max_messages(3).messages().await.unwrap().count().await, 3);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while std::fs::read(&state).unwrap() == started {
-            assert!(tokio::time::Instant::now() < deadline, "the read state is flushed");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        ants_test_support::eventually_every(
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+            "the read state to be flushed",
+            async || std::fs::read(&state).unwrap() != started,
+        )
+        .await;
         let left: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|entry| {
@@ -490,16 +492,17 @@ mod tests {
         let mut sent = Vec::new();
         let mut moment = None;
         for i in 0..3000u32 {
-            if i == 1000 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                moment = Some(SystemTime::now());
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
             let (to, payload) = if i % 2 == 0 { (&to_human, format!("m{i}")) } else { (&notes, format!("n{i}")) };
             let mut headers = async_nats::HeaderMap::new();
             headers.insert(async_nats::header::NATS_MESSAGE_ID, format!("id-{i}").as_str());
             let ack = js.publish_with_headers(to.clone(), headers, payload.clone().into()).await.unwrap();
-            let seq = ack.await.unwrap().sequence;
+            let ack = ack.await.unwrap();
+            let seq = ack.sequence;
+            if i == 1000 {
+                // The stream's own time of the first message to read from, as its clock is not the test's.
+                let stream = js.get_stream(ack.stream).await.unwrap();
+                moment = Some(SystemTime::from(stream.get_raw_message(seq).await.unwrap().time));
+            }
             if to == &to_human {
                 sent.push((seq, payload));
             }
@@ -521,11 +524,14 @@ mod tests {
         let names: Vec<&str> = headers.iter().map(|(name, _)| name.as_ref()).collect();
         assert_eq!(names, ["Nats-Msg-Id"], "as published");
         let batches = sent.len().div_ceil(ants_client::requests::DIRECT_BATCH);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while requests() < batches {
-            assert!(tokio::time::Instant::now() < deadline, "{} of {batches} requests seen", requests());
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        ants_test_support::eventually_every(
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+            "the requests to be seen",
+            async || requests() >= batches,
+        )
+        .await;
+        // No sign of a request not made: a real wait for one more to show.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(requests(), batches, "one request per batch");
 
