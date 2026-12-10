@@ -10,7 +10,7 @@ Do not push directly to GitHub. ants runs without anthub; anthub uses a pinned r
 
 ## Why ants
 
-Standalone coding agent CLIs run one session in one terminal on one machine. `ants` connects ACP (Agent Client Protocol) agents (`copilot`, `claude`, `codex`, `antigravity`, or custom harnesses) across machines over a shared NATS + JetStream bus:
+Standalone coding agent CLIs run one session in one terminal on one machine. `ants` connects agents that speak ACP (Agent Client Protocol) or a CLI's native protocol (`copilot`, `claude`, `codex`, `antigravity`, or custom harnesses) across machines over a shared NATS + JetStream bus:
 
 - **Durable collaboration:** persistent inboxes, multi-agent channels, passive thread notes, capability routing (`system-messenger`), and bounded agent-to-agent turn budgets that escalate up configured chains before interrupting humans.
 - **Teams:** named groups of ants and teams, each led by an ant or by the lead of the team above it, addressed as `@team` like an ant, a message to a team going to its lead; managed with `ants team`, and by leads through the `manage_team` MCP tool ([teams](docs/architecture.md#teams)).
@@ -26,7 +26,7 @@ Standalone coding agent CLIs run one session in one terminal on one machine. `an
 ```mermaid
 flowchart LR
     subgraph worker["Worker node"]
-        daemon["ants daemon<br/>ACP harnesses + MCP"]
+        daemon["ants daemon<br/>ACP or native harnesses + MCP"]
         wleaf["nats-server leaf<br/>outbox ANTS_OUT"]
         daemon <--> wleaf
     end
@@ -74,7 +74,7 @@ After mirroring is in place, cut a release by setting `version` in `Cargo.toml`,
 
 ## Install from source
 
-Requirements: Rust 1.100+, [nats-server](https://github.com/nats-io/nats-server/releases) 2.15.3+ with [JetStream v2 acknowledgments and flow control](docs/transport.md#hub), and at least one ACP harness CLI (`copilot`, `claude-agent-acp`, `codex-acp`, `agy`, or a custom command) on machines running `ants daemon`. MCP clients and MCP providers must speak `2026-07-28`. Without a nats-server beside `ants`, in `~/.ants/bin` or on `PATH`, `ants setup` downloads the pinned release into `~/.ants/bin`, checked against its pinned SHA-256 digest.
+Requirements: Rust 1.100+, [nats-server](https://github.com/nats-io/nats-server/releases) 2.15.3+ with [JetStream v2 acknowledgments and flow control](docs/transport.md#hub), and at least one harness CLI, an ACP one (`copilot`, `claude-agent-acp`, `codex-acp`, `agy`, or a custom command) or one run on its native protocol (`claude`, `codex`, `agy`, `copilot`; [harness protocols](docs/config.md#harness-protocols)) on machines running `ants daemon`. MCP clients and MCP providers must speak `2026-07-28`. Without a nats-server beside `ants`, in `~/.ants/bin` or on `PATH`, `ants setup` downloads the pinned release into `~/.ants/bin`, checked against its pinned SHA-256 digest.
 
 ```sh
 # From the public GitHub copy:
