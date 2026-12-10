@@ -4,33 +4,42 @@ The ants repository is https://anthub.quangle.net/ants.git. Open pull requests t
 merge queue. GitHub will mirror `main` and release tags from anthub and continues to publish releases from tags.
 Do not push directly to GitHub. ants does not depend on anthub; anthub uses a pinned release of `ants-proto`.
 
-## Work tracking: bd
+## Work tracking: the board
 
-All work and specs live in bd, in the workspace `ants` of the bd server at `https://bd.quangle.net/w/ants`. Do not
-keep TODO lists in markdown.
+All work lives on the boards of ants, board `ants` for this repo: tasks, not markdown TODO lists. Requirements do not:
+they live in [docs/spec](docs/spec) ([Spec](#spec)). bd is retired: nothing is exported to `.bd/`.
 
-- Connect a checkout once with `bd remote set https://bd.quangle.net/w/ants` (`--force` over a local `.bd/bd.db` left
-  from before), then sign in with `bd remote login --provider github --human`. Ants take `BD_REMOTE` and `BD_TOKEN`
-  from their `env` instead. `bd remote show` checks the connection, the token and the actor.
-- `bd ready` lists unblocked work; `bd claim <id>` takes one under a lease.
-- `bd show <id>` shows details; `bd close <id> -r "<what was done>"` closes it.
-- Record discovered work with `bd create ... --dep discovered-from:<id>`.
-- Specs: `bd spec list`, `bd spec show <area>`. Areas: wire, transport, daemon, harness, memory, cli, efficiency,
-  messenger, channels, webhooks, admin, assistant, trails, sense (with sense/identity, sense/memory, sense/brief,
-  sense/work, sense/triggers, sense/store, sense/dreams), web.
-- Link every piece of work to the requirement it serves (`bd spec link <id> <requirement>`) or mark it
-  `bd spec none <id> -r "<why>"`. `bd spec drift` must report 0 problems.
-- A behaviour change that contradicts a requirement goes through `bd spec change`, not a silent edit.
-- A spec for a new feature says, for each surface (CLI, `ants chat`, the web client, MCP tools, admin orders,
-  `ants doctor`, docs, `contrib/skills/`), what the feature offers there or why nothing: a feature lands with its
-  surfaces, or with issues for the ones still missing.
-- The database is the server's: commits that change issues or specs need no export. Release notes
-  (`scripts/release-notes.sh`) are built from the snapshot `.bd/issues.jsonl`, so only the commit a release tag points
-  at refreshes it with `bd export -o .bd/issues.jsonl`.
+- An ant takes work with the `task` tool of ants (`list`, `show`, `create`, `note`, …) and ends a turn with `task_done`,
+  `task_wait` or `task_release`; a human uses `ants task` ([docs/cli.md](docs/cli.md)): `ants task ready --board ants`
+  lists unblocked work, `show ID` shows a task, `close ID --reason TEXT` closes it.
+- Record discovered work with `create --discovered-from ID`; a task blocked on another says so with `--blocked-by`.
+- A pull request is titled by what it does and the task it closes, `(ants-xyz)`: release notes
+  (`scripts/release-notes.sh`) list the squashed commits' titles, so the title of one breaking what hooks read
+  ([docs/hooks.md](docs/hooks.md#versioning)) says so.
+
+## Spec
+
+Requirements live in [docs/spec](docs/spec), owned by riju from quang's decisions: the board keeps none. Designs, how
+the requirements are built, are rauru's, in `docs/design` once it is written and until then in `docs/architecture.md`
+and `docs/transport.md`. Where the spec and a design, a doc or the code disagree, the spec governs until quang decides
+otherwise. The README of the spec says what counts as spec and how a rule cites its source.
+
+- A task and its pull request cite the section of `docs/spec` it serves (and of `docs/design` when it exists), as a
+  `Spec:` line (`Spec: docs/spec/tasks.md, Reviews`), or say why none applies (`Spec: none, <why>`). Read the area's
+  file before changing the behavior it describes.
+- A change that contradicts a rule of `docs/spec` needs a decision of quang and a spec update by riju, landed first or
+  reviewed by riju: a code pull request does not edit the spec on its own. With no decision to cite, the question goes
+  to quang.
+- No script checks the spec against the code: the reviewer checks that the pull request cites the spec and that the
+  code does what the cited rule says.
+- A feature lands with its surfaces (CLI, `ants chat`, the web client, MCP tools, admin orders, `ants doctor`, docs,
+  `contrib/skills/`), each offering what the spec says or nothing for a reason it gives, or with board tasks for the
+  ones still missing.
 
 ## Code
 
-- Before v1.0, backward compatibility is not required except for the documented [hooks contract](docs/hooks.md).
+- No backward compatibility before v1.0, the [hooks contract](docs/hooks.md) included: a release may change the wire,
+  stored state and what hooks read, an upgrade migrating or resetting by hand.
 - Rust 2024, one workspace: `ants-proto` (wire contract, no I/O), `ants-sense` (built-in identity, memory and work
   provider, no daemon dependency), `ants-trail` (trails: Monty runs, the one-shot `ants subprocess` worker and its
   runner, no NATS), `ants-process` (the start of a child process in the blocking pool and the wait for it that the
@@ -49,8 +58,7 @@ keep TODO lists in markdown.
 - `crates/ants/nats-server.sha256` pins the nats-server release bundled with ants: release archives, `ants setup`
   downloads and CI's tests all take it from there.
 - The web client's front end and its browser bindings (the crate `ants-web`) live in the repo `ants-web`, beside this
-  one and local for now; its work and specs are tracked in the bd workspace `antsw`
-  (`https://bd.quangle.net/w/antsw`), apart from the earlier ones (epic `ants-yoh65`, spec area web) kept here.
+  one and local for now; its work is tracked on the board `web`.
 - `crates/ants/web.sha256` pins the page of the web client, by its bundle's SHA-256, the ants-web commit built and the
   ants version it is built for. `scripts/web.sh` builds the pinned page from the ants-web checkout beside this one
   into `target/web`, which `cargo build --release --features web` embeds (`crates/ants/build.rs` checks the digest and

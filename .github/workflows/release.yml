@@ -6,11 +6,9 @@ name: Release
 # ants-web publishes its releases (ants-g47k4), ants is built without the page of the web client (the `web` feature):
 # a runner has no ants-web checkout to build it from. The checks of ci.yml
 # rerun here unless CI already passed on the same commit pushed to main. A tag with a pre-release suffix (v0.2.0-rc.1)
-# makes a pre-release. The notes come from bd (scripts/release-notes.sh): the
-# work closed and requirements added since the previous release, per the committed .bd/issues.jsonl; notes over
-# GitHub's 125000-character limit only count the requirements, the full notes attached as release-notes.md. Run by hand
-# (workflow_dispatch), it checks and builds only, keeping the archives and notes as workflow artifacts and showing the
-# notes in the run summary.
+# makes a pre-release. The notes come from scripts/release-notes.sh: the commits landed since the previous release, and
+# those that changed docs/spec. Run by hand (workflow_dispatch), it checks and builds only, keeping the archives and
+# notes as workflow artifacts and showing the notes in the run summary.
 on:
   push:
     tags: ["v*"]
@@ -34,7 +32,7 @@ jobs:
       name: ${{ steps.version.outputs.name }}
       ci-passed: ${{ steps.ci.outputs.passed }}
     steps:
-      # The whole history and its tags, for the previous release and its bd snapshot.
+      # The whole history and its tags, for the previous release and the commits since.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -75,14 +73,8 @@ jobs:
         env:
           REV: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
         run: |
-          scripts/release-notes.sh "$REV" > release-notes.md
           mkdir notes
-          if [ "$(wc -c < release-notes.md)" -le 125000 ]; then
-            cp release-notes.md notes/body.md
-          else
-            scripts/release-notes.sh --brief "$REV" > notes/body.md
-            cp release-notes.md notes/
-          fi
+          scripts/release-notes.sh "$REV" > notes/body.md
           cat notes/body.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -190,7 +182,5 @@ jobs:
         run: |
           prerelease=
           case "$TAG" in *-*) prerelease=--prerelease ;; esac
-          full=
-          [ ! -f notes/release-notes.md ] || full=notes/release-notes.md
-          gh release create "$TAG" dist/* $full --repo "$GITHUB_REPOSITORY" --verify-tag --title "ants $TAG" \
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "ants $TAG" \
             --notes-file notes/body.md $prerelease

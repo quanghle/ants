@@ -70,7 +70,7 @@ install "ants-$tag-$target/ants" "ants-$tag-$target/nats-server" ~/.local/bin/
 
 Windows takes `ants-$tag-x86_64-pc-windows-msvc.zip`. Once installed, `ants update` replaces the binary, and the nats-server beside it, with the latest release (`ants update --check` only tells whether one is out; see [docs/operations.md](docs/operations.md#updating-from-a-release)). A release needs the same harness CLIs as a build from source (below).
 
-After mirroring is in place, cut a release by setting `version` in `Cargo.toml`, pinning the web page (`scripts/web.sh --pin`, [docs/operations.md](docs/operations.md#the-web-clients-page)), merging through the queue, and pushing `v<version>` to anthub (a suffix such as `-rc.1` makes a pre-release). The Release workflow runs on GitHub from the mirrored tag and reruns CI's checks unless GitHub CI already passed on that commit on `main`; running the workflow by hand only checks and builds. Release notes list the bd work closed and the requirements added since the previous release, from the committed `.bd/issues.jsonl`; `scripts/release-notes.sh v<version>` previews the notes. Notes over GitHub's 125000-character limit only count the requirements and attach the full notes as `release-notes.md`.
+After mirroring is in place, cut a release by setting `version` in `Cargo.toml`, pinning the web page (`scripts/web.sh --pin`, [docs/operations.md](docs/operations.md#the-web-clients-page)), merging through the queue, and pushing `v<version>` to anthub (a suffix such as `-rc.1` makes a pre-release). The Release workflow runs on GitHub from the mirrored tag and reruns CI's checks unless GitHub CI already passed on that commit on `main`; running the workflow by hand only checks and builds. Release notes list the commits landed since the previous release, those that changed [docs/spec](docs/spec) apart; `scripts/release-notes.sh v<version>` previews the notes.
 
 ## Install from source
 
@@ -181,8 +181,8 @@ GitHub Actions still runs the macOS and Windows checks, Linux release build and 
 scan, releases, and manual scaled stress tests.
 
 - **Dependencies:** `.cargo/config.toml` enforces a 24-hour minimum publish age; `deny.toml` governs allowed permissive licenses and advisories.
-- **Wire compatibility:** `crates/ants-proto/tests/wire_snapshots.rs` pins wire JSON formats with [insta](https://insta.rs) snapshots following [docs/hooks.md](docs/hooks.md#versioning).
-- **Issue & spec tracking:** work items and feature specifications are tracked in `bd`, on the server at https://bd.quangle.net/w/ants; each release commits a snapshot in `.bd/issues.jsonl`.
+- **Wire changes:** `crates/ants-proto/tests/wire_snapshots.rs` pins wire JSON formats with [insta](https://insta.rs) snapshots, a changed snapshot being a wire change reviewed per [docs/hooks.md](docs/hooks.md#versioning).
+- **Work & spec tracking:** work is tracked on the boards of ants (`ants task`, [docs/cli.md](docs/cli.md)); requirements live in [docs/spec](docs/spec), not on the boards.
 - **Security:** report vulnerabilities privately per [SECURITY.md](SECURITY.md).
 
 ## License

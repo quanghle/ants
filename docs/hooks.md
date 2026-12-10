@@ -310,8 +310,9 @@ with the event's document and a newline on its stdin, until stopped. Its stdout 
 
 ## Versioning
 
-The subjects, consumer names and documents above describe this release. An upgrade can change the contract; migrate
-affected hooks and their credentials before restarting. Hooks ignore additive changes:
+The subjects, consumer names and documents above describe this release, with no compatibility promised: an upgrade can
+change the contract, and migrating affected hooks and their credentials by hand before restarting is the operator's.
+Hooks ignore additive changes:
 
 - new fields in any document, and new values in enumerations (`type` of a status update, `reason`, `state`, `by`,
   `activity`, `tool.kind`): ignore what is not known;
@@ -319,7 +320,7 @@ affected hooks and their credentials before restarting. Hooks ignore additive ch
 - fields documented as optional (marked `?`, or documented as absent in some cases) being absent.
 
 Removing or renaming a subject, a consumer name or a field, or changing what a field means, is a breaking change,
-called out in the release notes; one changing what observer credentials allow also comes with a new permissions
+announced in the release notes; one changing what observer credentials allow also comes with a new permissions
 version (see [Credentials across upgrades](auth.md#credentials-across-upgrades)).
 
 Snapshot tests (`crates/ants-proto/tests/wire_snapshots.rs`) pin the JSON form of these documents and of every other
