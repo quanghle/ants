@@ -1,8 +1,9 @@
 # Design: Task waits fired by bus-forge state
 
-Design for [docs/spec/tasks.md](../spec/tasks.md#waits) (`hub-p95.5`, design ruling `hub-p95.5.1`), companion to
-anthub's `docs/design/ants.md` ("Events", "State", "Waits"; settled in `anthub#48`, `anthub#49`, `anthub#56` at
-`8ac5a6a7`, and `anthub#57` at `6b95ffb`).
+Design for [docs/spec/tasks.md](../spec/tasks.md#waits) and [docs/spec/README.md](../spec/README.md#principles)
+(`hub-p95.5`, design ruling `hub-p95.5.1`, Principle 7 ruling `quang, 2026-12-10, ants-y7z`, merged in `#50`), with
+anthub's implementation side documented in anthub's `docs/design/ants.md` ("Events", "State", "Waits"; `anthub#48`,
+`anthub#49`, `anthub#56` at `8ac5a6a7`, `anthub#57` at `6b95ffb`, and `anthub#74`).
 
 ## Problem and invariants
 
@@ -12,7 +13,7 @@ on a pull request or check run, causing stuck waits and manual message handoffs,
 close the reviewer's review task.
 
 This design adds native, event-driven `pull_request`, `ci_run`, and `review` waits over the colony NATS bus, governed
-by six invariants:
+by seven invariants:
 
 1. **Zero HTTP or RPC calls from ants to any forge.** Ants never calls anthub's HTTP API, never sends NATS
    request-reply queries to anthub, carries no forge client/credentials/URL config, and has no SSRF surface. A worker
@@ -22,9 +23,9 @@ by six invariants:
    stay on the 7-day `ANTS_FORGE` stream (`anthub#48`/`#49`). One store cannot serve both: `max_age` drops quiet open
    pull requests, while `history: 1` drops bursts of comments and reviews.
 3. **Keeper-side wait engine in `ants signer` (B1).** Wait evaluation, result-PR auto-close, review-task auto-close,
-   and `ANTS_FORGE` thread notices all run in the task keeper (`crates/ants-daemon/src/tasks/keeper/forge.rs`). There
-   are no per-ant forge consumers, no per-ant forge ACLs in `Permissions::for_user()`, no retirement consumer cleanup,
-   and no race or double-wake between notices and waits.
+   and `ANTS_FORGE` thread notices all run in the task keeper (`crates/ants-daemon/src/tasks/keeper/forge.rs` and
+   `forge/`). There are no per-ant forge consumers, no per-ant forge ACLs in `Permissions::for_user()`, no retirement
+   consumer cleanup, and no race or double-wake between notices and waits.
 4. **NATS server clock only.** Absent-key ("gone/pruned") decisions compare `meta.<source>.covered` (stamped by NATS on
    `clock.<source>` *before* the outbox-empty check) against the `WaitSet` entry's NATS server timestamp in
    `TASKS_BUCKET` and `meta.<source>`'s NATS entry age (`< 5m`). Anthub's clock and daemon clocks never meet.
@@ -36,6 +37,12 @@ by six invariants:
 6. **One bus forge per colony bus (v0 limit).** Adding a second bus forge on the same colony bus is out of scope for
    v0 and would be a lockstep breaking change across ants and anthub. GitHub and Forgejo stay untouched on the ant
    daemon's `pr-blocked` and `ci-run` trails.
+7. **Ants owns the bus-forge wire contract (`ants-proto`).** Per [Principle 7](../spec/README.md#principles) (`quang,
+   2026-12-10, ants-y7z`, merged in `#50`), what a service puts on the bus for ants to read—both `ants_forge_state`
+   entries and `ANTS_FORGE` events—is ants' contract, defined in `ants-proto` and implemented by anthub (or any other
+   bus forge) at a pinned `ants-proto` release. Dependency stays strictly one-way (`anthub` depends on `ants-proto`;
+   ants never depends on anthub). The state on the bus is anthub's published copy of what its API holds, while anthub's
+   API stays the truth.
 
 ---
 
@@ -49,14 +56,15 @@ by six invariants:
   - `storage`: `StorageType::File`
   - `history`: `1` (one latest value per key)
   - `allow_direct`: `true` (O(1) point lookups)
-  - `allow_rollup`: `true` (required for per-key KV purge via `KV-Operation: PURGE` + `Nats-Rollup: sub`)
+  - `allow_rollup`: `true` (required for per-key KV purge via `KV-Operation: PURGE` + `Nats-Rollup: sub`; `deny_purge`
+    must remain `false` because `nats-server` refuses rollups when `deny_purge` is set)
   - `allow_message_ttl`: `true` (required for 30-day per-message `Nats-TTL` on terminal `pull.*` and `run.*` keys)
-  - `deny_delete`: `true` (verify in authenticated tests that key-level `kv.purge(key)` works via rollup markers
-    under `deny_delete: true` without granting `$JS.API.STREAM.PURGE`; if JetStream rejects KV purge markers under
-    `deny_delete: true` on the pinned `nats-server`, set `deny_delete: false` while still withholding
-    `$JS.API.STREAM.PURGE`).
+  - `deny_delete`: `true` (key-level `kv.purge(key)` works via rollup markers under `deny_delete: true` without
+    granting `$JS.API.STREAM.PURGE`; verified in authenticated tests)
   - `max_consumers`: `MAX_CONSUMERS` (consistent with other watched KV buckets).
-- `ANTS_FORGE` (`ants#6`): remains 7-day file stream on `ants.forge.>`. No schema changes to `ANTS_FORGE` events.
+- `ANTS_FORGE` (`ants#6`): remains a 7-day file stream on `ants.forge.>`. Its event payloads are likewise ants'
+  contract under Principle 7 (`ants-y7z`); moving them from private deserialization structs in `keeper/forge.rs` into
+  `ants_proto::forge` is tracked as follow-up task `ants-yfz` (see below).
 
 ### Permissions and leaf export
 
@@ -70,46 +78,82 @@ Because B1 evaluates waits in `ants signer`'s task keeper, ordinary ants need **
     purge stale keys of an older `source` on restore).
   - **No** `$JS.API.STREAM.PURGE`.
 - **`Permissions::for_task_keeper()`**:
-  - `$JS.API.STREAM.INFO.KV_ants_forge_state`, `$JS.API.DIRECT.GET.KV_ants_forge_state.>`, and
-    `ordered_consumer_subjects("KV_ants_forge_state")` (ordered watch + direct gets).
+  - `$JS.API.STREAM.INFO.KV_ants_forge_state`, `$JS.API.DIRECT.GET.KV_ants_forge_state` (batched direct get naming no
+    subject), `$JS.API.DIRECT.GET.KV_ants_forge_state.>`, and `ordered_consumer_subjects("KV_ants_forge_state")`
+    (ordered watch + direct gets).
 - **`human_store_rights`**:
   - `$JS.API.STREAM.CREATE.KV_ants_forge_state`, `$JS.API.STREAM.INFO.KV_ants_forge_state`,
     `$JS.API.STREAM.UPDATE.KV_ants_forge_state`, `$JS.API.DIRECT.GET.KV_ants_forge_state.>` (for `ants init` and
     `ants doctor`).
 - **`Permissions::for_user()` (ants)**: unchanged — **no** access to `ANTS_FORGE` or `KV_ants_forge_state`.
-- **Leaf store service export (`crates/ants/src/auth/store.rs`)**: export `$KV.ants_forge_state.>` (alongside
-  `$KV.>` / `$JS.API.*`) so a forge connected through a leaf node writes `ants_forge_state` transparently.
-- **`PERMISSIONS_VERSION`**: bump once when `ants-y7o` lands after `ants#6` (pre-1.0: old credentials rejected cleanly;
-  document rollout in `docs/auth.md`).
+- **Leaf store service export (`crates/ants/src/auth/store.rs`)**: the store account already exports `$KV.>`, so
+  `$KV.ants_forge_state.>` crosses a leaf node transparently (verified in authenticated leaf-uplink tests).
+- **`PERMISSIONS_VERSION`**: single cutover (`2 -> 3`) when `ants-y7o` lands (pre-1.0: old credentials rejected
+  cleanly; rollout documented in `docs/auth.md`).
 
 ---
 
-## Consumed wire contract (owned by anthub)
+## Bus-forge wire contract (owned by ants in `ants-proto`)
 
-Ants defines no `ants-proto` types for forge payloads; `crates/ants-daemon/src/tasks/keeper/forge.rs` deserializes
-plain JSON objects directly, ignoring unknown fields (`#[serde(default)]`, no `deny_unknown_fields`). Exact contract
-lives in anthub's `docs/design/ants.md` ("Events" & "State"):
+Per [Principle 7](../spec/README.md#principles) (`quang, 2026-12-10, ants-y7z`, merged in `#50`), `ants_forge_state` is
+**ants' contract** for any bus forge, defined in **`ants_proto::forge`** (re-exported from `ants-proto` beside
+`FORGE_STATE_BUCKET`, `FORGE_STREAM`, `FORGE_EVENTS`, `FORGE_CURSORS_BUCKET`, and `FORGE_CONSUMER`). Anthub (or any
+other bus forge) implements this contract by pinning a released version of `ants-proto` and serializing these types
+onto the colony bus; anthub's `docs/design/ants.md` describes how anthub maps its database onto ants' contract.
 
-| KV key in `ants_forge_state` | Fields read by ants |
-|---|---|
-| `meta.<source>` | `base_url` (no trailing slash), `covered` (RFC 3339 UTC, NATS-clock watermark from `clock.<source>`) |
-| `clock.<source>` | Written by anthub only to obtain a NATS server timestamp; ignored by ants wait evaluation |
-| `pull.<repo>.<n>` | `source`, `at`, `base_url`, `repo`, `pull`, `url`, `head`, `task?`, `thread?`, `state` (`open` \| `closed` \| `landed`), `merge_sha?`, `blockers` (`[{kind, act, text}]`), `reviews` (`[{reviewer, verdict, sha, at, body?, truncated?}]`) |
-| `run.<repo>.<run_id>` | `source`, `at`, `base_url`, `repo`, `run_id`, `url`, `pull?`, `name`, `sha`, `state` (`queued` \| `running` \| `success` \| `failure` \| `cancelled` \| `skipped`), `runner?`, `summary?`, `log_tail?` |
+### State types and KV keys (`ants_proto::forge`, tracked in `ants-snm`)
 
-Validation on read (malformed entries are logged and ignored, never crashing the keeper):
+All state types implement `Serialize` and `Deserialize` with JSON wire-snapshot tests in
+`crates/ants-proto/tests/wire_snapshots/`. Optional/defaultable fields carry `#[serde(default)]` without
+`deny_unknown_fields`; breaking changes follow [Principle 8](../spec/README.md#principles) by cutting a new
+`ants-proto` release that services pin explicitly.
 
-- `<repo>` in a key is the plain repository name: the bucket is on the account's own bus, so, like the subjects
-  `ants.forge.REPO.*`, a key never carries the account. Account and repository match `^[a-z0-9_-]+$`; `pull > 0`;
-  `source` matches `^[A-Za-z0-9_-]+$`; `run_id` matches `^[A-Za-z0-9_-]+$`.
+| KV key in `ants_forge_state` | `ants-proto` type | Fields |
+|---|---|---|
+| `meta.<source>` | `ForgeMeta` | `base_url: String` (no trailing slash), `covered: DateTime<Utc>` (RFC 3339 UTC, NATS-clock watermark from `clock.<source>`) |
+| `clock.<source>` | *(opaque marker)* | Written by the forge only to obtain a NATS server timestamp; ignored by ants wait evaluation |
+| `pull.<repo>.<n>` | `ForgePull` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String`, `pull: u64`, `url: String`, `head: String`, `task: Option<TaskId>`, `thread: Option<ThreadId>`, `state: ForgePullState` (`open` \| `closed` \| `landed`), `merge_sha: Option<String>`, `blockers: Vec<ForgeBlocker>` (`{kind, act, text}`), `reviews: Vec<ForgeReview>` (`{reviewer: UserId, verdict: ForgeReviewVerdict, sha, at?, body?, truncated?}`) |
+| `run.<repo>.<run_id>` | `ForgeRun` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String`, `run_id: String`, `url: String`, `pull: Option<u64>`, `name: String`, `sha: String`, `state: ForgeRunState` (`queued` \| `running` \| `success` \| `failure` \| `cancelled` \| `skipped`), `runner: Option<String>`, `summary: Option<String>`, `log_tail: Option<String>` |
+
+Supporting enums and helpers exported by `ants_proto::forge`:
+
+- `ForgePullState` (`Open`, `Closed`, `Landed`, `snake_case`)
+- `ForgeBlocker` (`kind: String`, `act: bool`, `text: String`)
+- `ForgeReviewVerdict` (`Approve`, `Changes`, `#[serde(other)] Other`, `snake_case`; maps `Approve`/`Changes` to
+  `ReviewVerdict`, ignoring unknown verdicts rather than failing deserialization of `ForgePull`)
+- `ForgeRunState` (`Queued`, `Running`, `Success`, `Failure`, `Cancelled`, `Skipped`, `snake_case`)
+- **Key constructors and parsers:** `forge_meta_key(source)`, `forge_clock_key(source)`, `forge_pull_key(repo, pull)`,
+  `forge_run_key(repo, run_id)` and their matching key parsers.
+- **Bus-forge URL parsers and formatters:** `ForgePullUrl` (`https://HOST/ACCOUNT/REPO#N`) and `ForgeRunUrl`
+  (`https://HOST/ACCOUNT/REPO/runs/ID`), shared by `ants-daemon` (`Checker` and `keeper/forge`) and bus forges
+  (`anthub`).
+
+### Validation rules (`ants_proto::forge`, enforced on read)
+
+`ForgeMeta::check`, `ForgePull::check`, and `ForgeRun::check` validate entries against their KV key (malformed entries
+are logged and ignored by the keeper, never crashing it):
+
+- `<repo>` in a key is the plain repository name: the bucket lives on the account's own colony bus, so, like the
+  subjects `ants.forge.<repo>.*`, a key never carries the account. `account` and `repo` each match `^[a-z0-9_-]+$`;
+  `pull > 0`; `source` matches `^[A-Za-z0-9_-]+$`; `run_id` matches `^[A-Za-z0-9_-]+$`.
 - Key matches payload: `pull.<repo>.<pull>` with `url == "{base_url}/{account}/{repo}#{pull}"`, and
-  `run.<repo>.<run_id>` with `url == "{base_url}/{account}/{repo}/runs/{run_id}"`; the value's `repo` is `{repo}` or
-  `{account}/{repo}`. The account is the one of the URL, so a wait on another account's pull request or run finds
-  nothing under the key.
-- `base_url` has `https://` or `http://` scheme, valid host, no trailing slash, no control/whitespace chars.
+  `run.<repo>.<run_id>` with `url == "{base_url}/{account}/{repo}/runs/{run_id}"`; payload `repo` is
+  `{account}/{repo}` (or plain `{repo}` matching the key's `<repo>`). The account comes from the URL, so a wait on
+  another account's pull request or check run finds nothing under the key.
+- `base_url` has `https://` or `http://` scheme, valid host (no `@`, `/`, `?`, `#`, `\`, control, or whitespace chars;
+  `github.com` and `www.github.com` excluded as bus-forge hosts), and no trailing slash.
 - All free-form text (`blockers[].text`, `reviews[].body`, `summary`, `log_tail`, `name`, `runner`) is treated as
   **untrusted data**, redacted via `Redactor`, control chars scrubbed, quoted when rendered, and bounded to
   `MAX_TASK_REASON`.
+
+### `ANTS_FORGE` event payloads (follow-up `ants-yfz`)
+
+The `ANTS_FORGE` edge event payloads from `ants#6` (`Event`, `Change`, `Check`, and `Event::check`) currently sit as
+private deserialization structs in `crates/ants-daemon/src/tasks/keeper/forge.rs`. Under Principle 7 (`ants-y7z`),
+they are likewise ants' contract. Moving them into `ants_proto::forge` (with `Serialize` + `Deserialize`, subject
+helpers, validation, and wire snapshot tests, switching `keeper/forge.rs` to import them) is tracked as follow-up
+task **`ants-yfz`**, with the companion `anthub` event-publisher migration noted for `hudson` at a pinned `ants-proto`
+release.
 
 ---
 
@@ -117,28 +161,28 @@ Validation on read (malformed entries are logged and ignored, never crashing the
 
 ### Disjoint URL syntax
 
-Ants distinguishes bus-forge URLs from GitHub and Forgejo syntactically, without hardcoding any hostname:
+Ants distinguishes bus-forge URLs from GitHub and Forgejo syntactically, without hardcoding any hostname (defined as
+part of ants' contract in `ants_proto::forge`, excluding `github.com` and `www.github.com`):
 
 | Surface | GitHub | Forgejo | Bus forge (anthub) |
 |---|---|---|---|
-| Pull request (`PullRef`) | `https://github.com/OWNER/REPO/pull/N` | `https://HOST/OWNER/REPO/pulls/N` | `https://HOST/ACCOUNT/REPO#N` (`http` or `https`; `ACCOUNT` and `REPO` each matching `[a-z0-9_-]+`, `N > 0`) |
-| Check run (`RunRef`) | `https://github.com/OWNER/REPO/actions/runs/ID` | `https://HOST/OWNER/REPO/actions/runs/N` | `https://HOST/ACCOUNT/REPO/runs/ID` (`http` or `https`; `ACCOUNT` and `REPO` each matching `[a-z0-9_-]+`, `ID` matching `[A-Za-z0-9_-]+`) |
+| Pull request (`PullRef`) | `https://github.com/OWNER/REPO/pull/N` | `https://HOST/OWNER/REPO/pulls/N` | `https://HOST/ACCOUNT/REPO#N` (`http` or `https`, host not `github.com`/`www.github.com`; `ACCOUNT` and `REPO` each matching `[a-z0-9_-]+`, `N > 0`) |
+| Check run (`RunRef`) | `https://github.com/OWNER/REPO/actions/runs/ID` | `https://HOST/OWNER/REPO/actions/runs/N` | `https://HOST/ACCOUNT/REPO/runs/ID` (`http` or `https`, host not `github.com`/`www.github.com`; `ACCOUNT` and `REPO` each matching `[a-z0-9_-]+`, `ID` matching `[A-Za-z0-9_-]+`) |
 
-The old single-segment forms `https://HOST/REPO#N` and `https://HOST/REPO/runs/ID` are not bus-forge URLs: no wait on
-one is judged from the state.
+The legacy single-segment forms `https://HOST/REPO#N` and `https://HOST/REPO/runs/ID` are refused (not bus-forge URLs;
+no wait on one is judged from `ants_forge_state`).
 
-The state keys are the plain repository's: `BASE/ACCOUNT/REPO#N` is `pull.REPO.N` and `BASE/ACCOUNT/REPO/runs/ID` is
-`run.REPO.ID`, the account dropped because the bucket is the account's own bus, as in the subjects `ants.forge.REPO.*`.
-A notice of the forge is of a wait's pull request when its `url` is that URL (`BASE/ACCOUNT/REPO#N`) and of a wait's
-check run when its `repo` is `ACCOUNT/REPO`.
+State keys drop the account because the bucket is on the account's own colony bus (matching `ants.forge.<repo>.*`):
+`BASE/ACCOUNT/REPO#N` maps to `pull.<repo>.<n>` and `BASE/ACCOUNT/REPO/runs/ID` maps to `run.<repo>.<run_id>`, with
+lookups matching the payload's account against the URL's `ACCOUNT`. A notice from `ANTS_FORGE` matches a pull-request
+wait when its `url` equals `BASE/ACCOUNT/REPO#N`, and a check-run wait when its `repo` equals `ACCOUNT/REPO`.
 
-Canonicalization: lowercase scheme and host, strip trailing slash from origin, preserve `ACCOUNT`, `REPO`, `N`, and `ID`
-verbatim.
-`PullRef::parse` and `same(a, b)` in `crates/ants-daemon/src/tasks/waits/checker/pull_request.rs` gain a
-`Forge::Bus` variant so:
+Canonicalization: lowercase scheme and host, strip trailing slash from origin, preserve `ACCOUNT`, `REPO`, `N`, and
+`ID` verbatim. `PullRef::parse` and `same(a, b)` in `crates/ants-daemon/src/tasks/waits/checker/pull_request.rs` gain
+a `Forge::Bus` variant so:
 
-- `mcp/tasks.rs` `link_result` accepts `https://HOST/ACCOUNT/REPO#N` for `task_wait(kind: "pull_request", result: true)` and
-  `task_wait(kind: "review", pull_request: URL)`, recording `Link::PullRequest { url, number: Some(n) }`.
+- `mcp/tasks.rs` `link_result` accepts `https://HOST/ACCOUNT/REPO#N` for `task_wait(kind: "pull_request", result: true)`
+  and `task_wait(kind: "review", pull_request: URL)`, recording `Link::PullRequest { url, number: Some(n) }`.
 - `is_result(task, url)` and `waited_on(task, on)` match bus-forge PR URLs seamlessly (including `on: None` resolving to
   the task's latest linked result PR).
 
@@ -146,9 +190,9 @@ verbatim.
 
 In `crates/ants-daemon/src/tasks/waits/checker.rs` (`pull_request.rs` and `ci_run.rs`):
 
-- **`WaitKind::PullRequest`:** once `waited_on(&task, wait.wait.on.as_deref())` resolves to `PullRef { forge: Forge::Bus, .. }`,
-  the daemon `Checker` returns `Look::Waits` (only its deadline check in `Checker::look` runs). It **never** calls
-  `pr-blocked`, never requires `pr-blocked` to be saved, and never polls.
+- **`WaitKind::PullRequest`:** once `waited_on(&task, wait.wait.on.as_deref())` resolves to
+  `PullRef { forge: Forge::Bus, .. }`, the daemon `Checker` returns `Look::Waits` (only its deadline check in
+  `Checker::look` runs). It **never** calls `pr-blocked`, never requires `pr-blocked` to be saved, and never polls.
   - When `on` is `None` and no pull request is linked yet, `Checker` keeps following `wait.task.key()` in `TASKS_BUCKET`
     as today until a link appears.
 - **`WaitKind::CiRun`:** when `RunRef::parse_bus(on)` matches `https://HOST/ACCOUNT/REPO/runs/ID`, `Checker` returns
@@ -161,8 +205,8 @@ In `crates/ants-daemon/src/tasks/waits/checker.rs` (`pull_request.rs` and `ci_ru
 
 ## Keeper wait engine (`hub-p95.5.4`)
 
-All bus-forge wait evaluation lives in `crates/ants-daemon/src/tasks/keeper/forge.rs` inside `ants signer`, alongside
-the existing `ANTS_FORGE` notice consumer (`forge-task-notices` from `ants#6`).
+All bus-forge wait evaluation lives in `crates/ants-daemon/src/tasks/keeper/forge.rs` (and submodules under `forge/`)
+inside `ants signer`, alongside the existing `ANTS_FORGE` notice consumer (`forge-task-notices` from `ants#6`).
 
 ### Inputs and event loop
 
@@ -183,8 +227,9 @@ reconciliation from three triggers:
 
 The keeper maintains an in-memory state cache populated from `KV_ants_forge_state`:
 
-- **`metas: HashMap<String, MetaEntry>`** keyed by `<source>`, storing `{ base_url, covered: DateTime<Utc>, put_at: DateTime<Utc> }`
-  where `put_at` is the JetStream KV entry's creation timestamp (`entry.created`, NATS server clock).
+- **`metas: HashMap<String, MetaEntry>`** keyed by `<source>`, storing
+  `{ base_url, covered: DateTime<Utc>, put_at: DateTime<Utc> }` where `put_at` is the JetStream KV entry's creation
+  timestamp (`entry.created`, NATS server clock).
 - **Active meta:** the entry in `metas` with the newest `put_at` (v0: one bus forge per colony bus).
 - **Stale-source filtering:** any `pull.*` or `run.*` entry whose `value.source != active_meta.source` is treated as
   **absent** (removed/ignored by evaluators), so orphan keys from a pre-restore database are invisible to waits even
@@ -196,10 +241,10 @@ The keeper maintains an in-memory state cache populated from `KV_ants_forge_stat
 - **Missing-key-means-gone rule (pruned or unknown PR/run):**
   - Let `wait_at` be the NATS server timestamp (`entry.created`) of the `WaitSet` record in `TASKS_BUCKET` (read from
     `TASKS_BUCKET` entry metadata when the keeper catches up, never from local wall clock).
-  - Let `nats_now` be the current NATS server time (read from JetStream server info `$JS.API.INFO` / latest server
-    entry timestamp when checking staleness).
-  - When `pull.<repo>.<n>` or `run.<repo>.<run_id>` is absent (or belongs to a non-active `source`), it fires
-    `WaitOutcome::CannotFire` **if and only if**:
+  - Let `nats_now` be the current NATS server time (read from JetStream server info `$JS.API.STREAM.INFO` / latest
+    server entry timestamp when checking staleness).
+  - When `pull.<repo>.<n>` or `run.<repo>.<run_id>` is absent (or belongs to a non-active `source` or another account),
+    it fires `WaitOutcome::CannotFire` **if and only if**:
     1. `active_meta` exists and `active_meta.base_url == wait_origin`,
     2. `active_meta.covered > wait_at` (every change committed before the wait had its keys written), AND
     3. `nats_now - active_meta.put_at < 5 minutes` (`meta.<source>` is fresh).
@@ -210,7 +255,7 @@ The keeper maintains an in-memory state cache populated from `KV_ants_forge_stat
 For every task in `view.set` with a live attempt (`attempt.fence`) and an armed `WaitKind::PullRequest` whose resolved
 URL (`waited_on(task, wait.on.as_deref())`) is a `PullRef::Bus` (`(origin, account, repo, number)`):
 
-1. Look up `pull.<repo>.<number>` in the KV cache (treating non-active `source`, and a value of another account than the
+1. Look up `pull.<repo>.<number>` in the KV cache (treating non-active `source`, or a value of another account than the
    URL's, as absent).
 2. **Absent:** apply the missing-key-means-gone rule above. If gone, append
    `TaskChange::WaitFired { outcome: WaitOutcome::CannotFire, output: Some("pull request {url} is no longer on the forge") }`.
@@ -222,8 +267,8 @@ URL (`waited_on(task, wait.on.as_deref())`) is a `PullRef::Bus` (`(origin, accou
    - Otherwise (not the task's result, acceptance asks for post-merge work, or attempt lacks a required trail):
      fire `WaitOutcome::Fired` with output `"{account}/{repo}#{number} is landed"` (plus merge SHA if present).
    - **Multi-PR safety:** result-PR auto-close runs **only** while the task holds an armed `WaitKind::PullRequest`
-     resolving to `url` (same rule as GitHub/Forgejo in `pull_request.rs:291`). Landing one PR of a multi-PR task
-     while the ant is building or waiting on another PR never closes the task prematurely.
+     resolving to `url` (same rule as GitHub/Forgejo in `pull_request.rs`). Landing one PR of a multi-PR task while the
+     ant is building or waiting on another PR never closes the task prematurely.
 4. **Present (`state == "closed"`):**
    - Fire `WaitOutcome::Fired` with output `"{account}/{repo}#{number} is closed"`.
 5. **Present (`state == "open"`):**
@@ -239,7 +284,7 @@ URL (`waited_on(task, wait.on.as_deref())`) is a `PullRef::Bus` (`(origin, accou
    - Compare against keeper's in-memory baseline `seen_hash` for `(task_id, attempt.fence, wait_set_seq)`:
      - **First evaluation for this wait (no `seen_hash` yet, e.g., wait just set or after keeper restart):**
        - Check `last_told = told(history, attempt.fence, url)` (the output of the last `PullRequest` wait firing on `url`
-         in this attempt, matching `pull_request.rs:180-203`).
+         in this attempt, matching `pull_request.rs`).
        - If `!actionable.is_empty()` and `rendered != last_told.unwrap_or_default()` and any item in `actionable` is
          not already contained in `last_told.unwrap_or_default()` (`ants-r0ilb.45` "news on first check"):
          fire `WaitOutcome::Fired` with `output: Some(rendered)`!
@@ -260,16 +305,16 @@ or deletes on close) and the ant's daemon dispatcher wakes the attempt on its th
 For every task with a live attempt and an armed `WaitKind::CiRun` whose `on` parses as `RunRef::Bus`
 (`(origin, account, repo, run_id)`):
 
-1. Look up `run.<repo>.<run_id>` in the KV cache (treating non-active `source`, and a value of another account than
-   the URL's, as absent).
+1. Look up `run.<repo>.<run_id>` in the KV cache (treating non-active `source`, or a value of another account than the
+   URL's, as absent).
 2. **Absent:** apply the missing-key-means-gone rule above. If gone, fire
    `WaitOutcome::CannotFire` with `output: Some("check run {url} is no longer on the forge (pruned or unknown)")`.
 3. **Present, non-terminal (`queued` or `running`):** stay parked.
 4. **Present, terminal (`success`, `failure`, `cancelled`, or `skipped`):**
    - Format output matching `ci_run::told(state, detail)`:
      - `conclusion: {state}`
-     - `{account}/{repo} run {run_id} ({name}): {state}` (plus runner, quoted summary, and quoted `log_tail` on `failure`, all
-       redacted and bounded to `MAX_TASK_REASON`, labeled as untrusted data).
+     - `{account}/{repo} run {run_id} ({name}): {state}` (plus runner, quoted summary, and quoted `log_tail` on
+       `failure`, all redacted and bounded to `MAX_TASK_REASON`, labeled as untrusted data).
    - Fire `WaitOutcome::Fired` with that output under `attempt.fence`.
 
 ### Auto-closing `review` tasks
@@ -278,8 +323,8 @@ Whenever `pull.<repo>.<n>` is written (or during startup reconciliation), inspec
 
 For each review entry `{ reviewer, verdict, sha, at, body?, truncated? }`:
 
-- Map `verdict`: `"approve"` → `ReviewVerdict::Approve`, `"changes"` → `ReviewVerdict::Changes` (ignore unknown
-  verdicts).
+- Map `verdict`: `ForgeReviewVerdict::Approve` → `ReviewVerdict::Approve`, `ForgeReviewVerdict::Changes` →
+  `ReviewVerdict::Changes` (ignore `ForgeReviewVerdict::Other`).
 - Find every open (`!task.state.is_closed()`) `TaskKind::Review` task in `view.set` where:
   1. `task.assignee` matches `reviewer` (`Assignee::Ant { ant }` or `Assignee::Human { human }` with `id == reviewer`),
   2. `task.review.pull_request` matches `pull.url` (canonicalized via `same`), and
@@ -304,8 +349,8 @@ Because `keeper/forge.rs` handles both `ANTS_FORGE` notices (`ants#6`) and `KV_a
      `landed`, `closed`, `checks`, `ready`, `conflict`, `left_queue`, `pushed`, and `reviewed` (the wait firing or
      result-PR auto-close delivers the wake!). Keep delivering `commented` notices so plain discussion comments still
      reach the thread.
-   - If the task has an armed `WaitKind::CiRun` whose `run_id` appears in a `checks` event: suppress that `checks`
-     notice (the `ci_run` wait firing delivers the conclusion and log tail).
+   - If the task has an armed `WaitKind::CiRun` whose `run_id` appears in a `checks` event for the same `ACCOUNT/REPO`:
+     suppress that `checks` notice (the `ci_run` wait firing delivers the conclusion and log tail).
    - If the task has an armed `WaitKind::Review` for `event.url`: suppress `reviewed` notices for reviewers whose
      review task is tracked under this wait (`WaitKind::Review` fires once the round's verdicts settle).
 3. **Not parked on a matching wait** (active task, or parked on something else such as a second PR): deliver
@@ -330,42 +375,54 @@ Because `keeper/forge.rs` handles both `ANTS_FORGE` notices (`ants#6`) and `KV_a
 
 | Surface | Behavior |
 |---|---|
-| **CLI (`ants init`, `ants task`, `ants board`, `ants auth`)** | `ants init` provisions `KV_ants_forge_state` alongside `ANTS_FORGE`. `ants task show` / `ants board show` render bus-forge PR (`BASE/ACCOUNT/REPO#N`) and run (`BASE/ACCOUNT/REPO/runs/ID`) links and waits unchanged. `ants auth` issues updated `PERMISSIONS_VERSION` credentials for `forge` and `signer` (keeper); no ant credential change required for waits themselves. |
+| **Wire contract (`ants-proto`)** | `ants_proto::forge` defines `FORGE_STATE_BUCKET`, `ForgeMeta`, `ForgePull`, `ForgePullState`, `ForgeBlocker`, `ForgeReview`, `ForgeReviewVerdict`, `ForgeRun`, `ForgeRunState`, KV key helpers, payload validation, and bus-forge URL parsers (`ants-snm`); `ANTS_FORGE` event types move alongside them in follow-up `ants-yfz`. Anthub pins a released `ants-proto` version. |
+| **CLI (`ants init`, `ants task`, `ants board`, `ants auth`)** | `ants init` provisions `KV_ants_forge_state` alongside `ANTS_FORGE`. `ants task show` / `ants board show` render bus-forge PR (`BASE/ACCOUNT/REPO#N`) and run (`BASE/ACCOUNT/REPO/runs/ID`) links and waits unchanged. `ants auth` issues updated `PERMISSIONS_VERSION` (`2 -> 3`) credentials for `forge` and `signer` (keeper); no ant credential change required for waits themselves. |
 | **`ants chat`** | Displays bus-forge PR/run links and wait status in board and task detail unchanged; no new slash commands. |
 | **Web client (`ants-web`)** | Unchanged for waits; displays bus-forge links/waits from existing `Task` wire records (forge code views remain `hub-p95.6`/`hub-p95.7`). |
 | **MCP (`task_wait`)** | Accepts `https://HOST/ACCOUNT/REPO#N` (`pull_request`, `result: true`, and `review.pull_request`) and `https://HOST/ACCOUNT/REPO/runs/ID` (`ci_run`). Update tool description in `crates/ants-daemon/src/mcp/tasks.rs`. |
 | **Admin orders** | None. `ants init` creates `KV_ants_forge_state` and the keeper owns all `TASKS_BUCKET` writes. |
-| **`ants doctor`** | When `ANTS_FORGE` exists, verify `KV_ants_forge_state` exists with expected stream flags (`allow_direct`, `allow_rollup`, `allow_message_ttl`). Warn if `meta.<source>` is present and stale (`> 5m`) while any task is parked on a bus-forge wait. Silent on colonies with no forge. |
-| **Docs** | Update `docs/tasks.md` (Waits table listing anthub PR and run URLs, KV-backed, no trail/polling), `docs/architecture.md` (keeper forge wait engine and `ants_forge_state`), and `docs/auth.md` (`PERMISSIONS_VERSION` bump and `ants_forge_state` ACLs). |
-| **`contrib/skills`** | Update `contrib/skills/ants-pr-watch/SKILL.md` to state that anthub pull requests and check runs use native `task_wait` over the bus with no `pr-blocked`/`ci-run` trail; keep both trails intact for GitHub and Forgejo. |
-| **Product spec (`docs/spec`)** | [docs/spec/tasks.md](../spec/tasks.md#waits) already specifies event-driven waits on anthub pull requests, check runs, and reviews without trails or polling; `riju` can tighten the line *"reads what it waits on from anthub on reconnecting"* to *"reads current state from the bus"* (`ants_forge_state`, zero reads from anthub). No `bd spec` change needed (requirements moved to `docs/spec/` under `ants-lxj`/`ants-cfn`). |
+| **`ants doctor`** | When `ANTS_FORGE` exists, verify `KV_ants_forge_state` exists with expected stream flags (`allow_direct`, `allow_rollup`, `allow_message_ttl`). Warn if `meta.<source>` is present and stale (`> 5m`) while any task is parked on a bus-forge wait (`hub-ari`). Silent on colonies with no forge. |
+| **Docs** | Update [docs/tasks.md](../tasks.md) (Waits table listing anthub PR and run URLs, KV-backed, no trail/polling), [docs/architecture/stores.md](../architecture/stores.md) and [docs/architecture/tasks.md](../architecture/tasks.md) (`ants_forge_state` and keeper forge wait engine), and [docs/auth.md](../auth.md) (`PERMISSIONS_VERSION` cutover and `ants_forge_state` ACLs). |
+| **`contrib/skills`** | Update `contrib/skills/ants-pr-watch/SKILL.md` and `contrib/skills/ants-tasks/SKILL.md` to state that anthub pull requests and check runs use native `task_wait` over the bus with account-qualified URLs and no `pr-blocked`/`ci-run` trail; keep both trails intact for GitHub and Forgejo. |
+| **Product spec (`docs/spec`)** | Covered by `ants-y7z` (merged in `#50`, `quang, 2026-12-10`): [docs/spec/README.md](../spec/README.md#principles) (Principle 7: bus-forge state and events are ants' contract in `ants-proto`, implemented at a pinned release), [docs/spec/tasks.md](../spec/tasks.md#waits) (waits read forge state from the bus, never from anthub), [docs/spec/colony.md](../spec/colony.md#services-that-share-the-colonys-identity) and [docs/spec/product.md](../spec/product.md#ants-and-anthub) (`forge` role keeps PR/run state on the bus as anthub's published copy of what its API holds), and [docs/spec/roadmap.md](../spec/roadmap.md#limits-today) (one bus forge per colony). No `bd spec` change needed (`ants-cfn`). |
 
 ---
 
 ## Build tasks (`hub-p95.5`)
 
-1. **`ants-y7o`** (P1, `ganondorf`, `area: wire`, blocked by `hub-p95.4`): provision `KV_ants_forge_state`, update
-   `for_forge()`, `for_task_keeper()`, `human_store_rights`, leaf store export, `PERMISSIONS_VERSION`, and authenticated
-   ACL tests (including `kv.entry("clock.<source>")`, `kv.keys()`, and `kv.purge(key)` without `$JS.API.STREAM.PURGE`).
-2. **`hub-p95.5.2`** (P1, `hudson`, `area: anthub`, blocked by `hub-p95.4`, gated on `ants-y7o`): anthub KV state
-   publisher (`pull.*`, `run.*`, `clock.<source>` → `meta.<source>.covered`), 30-day startup/restore re-sync,
-   orphan-source purge, and e2e tests.
-3. **`hub-p95.5.3`** (P3, `hudson`, `area: anthub`): move `git.main_history` out of `notify_main_failure`'s transaction
+1. **`ants-y7o`** (P1, `ganondorf`, `area: wire`, landed in `#53`): provision `KV_ants_forge_state`, update
+   `for_forge()`, `for_task_keeper()`, `human_store_rights`, `PERMISSIONS_VERSION` (`2 -> 3`), and authenticated ACL
+   and leaf-uplink tests (including `kv.entry("clock.<source>")`, `kv.keys()`, and `kv.purge(key)` without
+   `$JS.API.STREAM.PURGE`).
+2. **`ants-snm`** (P1, `ganondorf`, `area: wire`): define `ants_proto::forge` (`ForgeMeta`, `ForgePull`,
+   `ForgePullState`, `ForgeBlocker`, `ForgeReview`, `ForgeReviewVerdict`, `ForgeRun`, `ForgeRunState`, KV key helpers,
+   payload validation, and account-qualified bus-forge URL parsers) with wire snapshot tests, and switch `ants-daemon`
+   (`keeper/forge/state.rs` and `waits/checker/{pull_request,ci_run}.rs`) to import them.
+3. **`hub-p95.5.2`** (P1, `hudson`, `area: anthub`, blocked by `hub-p95.4`, gated on `ants-y7o` & `ants-snm`): anthub
+   KV state publisher (`pull.*`, `run.*`, `clock.<source>` → `meta.<source>.covered`) serializing `ants_proto::forge`
+   at a pinned `ants-proto` release, 30-day startup/restore re-sync, orphan-source purge, and e2e tests.
+4. **`hub-p95.5.3`** (P3, `hudson`, `area: anthub`): move `git.main_history` out of `notify_main_failure`'s transaction
    (non-blocking follow-up).
-4. **`hub-p95.5.4`** (P0, `ganondorf-tasks`, `area: tasks`, blocked by `hub-p95.5.1` & `hub-p95.4`, depends on
-   `ants-y7o`): keeper wait engine in `ants signer` (`pull_request`, `ci_run`, `review` auto-close, notice dedup,
-   NATS-clock freshness, content-hash dedup, restart/restore reconciliation, real-JetStream e2e tests).
-5. **`hub-p95.5.5`** (P1, `ganondorf-trails`, `area: trails`, blocked by `hub-p95.5.1` & `hub-p95.4`): bus-forge
-   `PullRef`/`RunRef` parsing, `mcp/tasks.rs` `link_result` & tool docs, `Checker` bypass of `pr-blocked`/`ci-run` for
-   bus-forge URLs (keeping GitHub/Forgejo trails intact), `ants doctor` check, `docs/tasks.md`, `docs/architecture.md`,
-   and `contrib/skills/ants-pr-watch/SKILL.md`.
+5. **`hub-p95.5.4`** (P0, `ganondorf-tasks`, `area: tasks`, landed in `#53`): keeper wait engine in `ants signer`
+   (`pull_request`, `ci_run`, `review` auto-close, notice dedup, NATS-clock freshness, content-hash dedup,
+   restart/restore reconciliation, real-JetStream e2e tests).
+6. **`hub-p95.5.5`** (P1, `ganondorf-trails`, `area: trails`, blocked by `hub-p95.5.1` & `hub-p95.4`): bus-forge
+   account-qualified `PullRef`/`RunRef` parsing, `mcp/tasks.rs` `link_result` & tool docs, `Checker` bypass of
+   `pr-blocked`/`ci-run` for bus-forge URLs (keeping GitHub/Forgejo trails intact), `docs/tasks.md`,
+   `docs/architecture/tasks.md`, and `contrib/skills`.
+7. **`hub-ari`** (P3, `ganondorf-trails`, `area: cli`): `ants doctor` check for `KV_ants_forge_state` flags and stale
+   `meta.<source>` while tasks are parked on bus-forge waits.
+8. **`ants-yfz`** (P2, `area: wire`, blocked by `ants-snm`, follow-up): move `ANTS_FORGE` event payloads (`Event`,
+   `Change`, `Check`, and subject/URL validation from `ants#6`) out of `keeper/forge.rs` into `ants_proto::forge` with
+   wire snapshot tests; companion `anthub` follow-up (`hudson`) to serialize `ants_proto::forge` event types at a
+   pinned `ants-proto` release.
 
 ---
 
 ## As built (`hub-p95.5.4`)
 
-The keeper's engine lives in `crates/ants-daemon/src/tasks/keeper/forge/` (`state.rs`: the cache of the bucket and the
-server's clock, `waits.rs`: the judgments). Where it differs from the sections above:
+The keeper's engine landed in `#53` (`c05e83ca`) under `crates/ants-daemon/src/tasks/keeper/forge/` (`state.rs`: the
+cache of the bucket and the server's clock, `waits.rs`: the judgments). Where it differs from the sections above:
 
 - **The wait's time:** the wait's own NATS timestamp is approximated by the stored time of the last record of the task's
   key. A later append to the task only delays a `cannot_fire`, never brings it forward.
@@ -376,6 +433,11 @@ server's clock, `waits.rs`: the judgments). Where it differs from the sections a
   judgment wakes only for news the attempt was not told of, as the ant's own checker does.
 - **`deny_delete`:** `true`; a purge of one key by rollup marker works with it and without `$JS.API.STREAM.PURGE`
   (authenticated test in `crates/ants/src/auth/tests/forge_state.rs`).
-- **Not part of this task:** the ant daemon's `Checker` still treats a bus-forge URL as an unknown one (`hub-p95.5.5`
-  moves it aside), and the `ants doctor` check for a stale `meta.<source>` while tasks are parked on bus-forge waits.
-  The doctor's audit of the hub's stores covers the bucket's flags already.
+- **Wire contract migration (`ants-snm`, `ants-yfz`):** `#53` (`c05e83ca`) shipped before `ants-snm`, so
+  `keeper/forge/state.rs` still holds private deserialization structs (`MetaValue`, `Pull`, `Run`, etc.) and
+  `keeper/forge.rs` still holds private `ANTS_FORGE` event structs; `ants-snm` moves the `ants_forge_state` types, KV
+  keys, validation, and account-qualified bus-forge URL parsers into `ants_proto::forge`, and `ants-yfz` moves the
+  `ANTS_FORGE` event payloads there.
+- **Not part of `hub-p95.5.4`:** the ant daemon's `Checker` still treats a bus-forge URL as an unknown one (`hub-p95.5.5`
+  moves it aside), and the `ants doctor` check for a stale `meta.<source>` while tasks are parked on bus-forge waits
+  (`hub-ari`). The doctor's audit of the hub's stores covers the bucket's flags already.
