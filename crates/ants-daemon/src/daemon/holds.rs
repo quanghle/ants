@@ -133,7 +133,15 @@ impl std::fmt::Display for Stalled {
 
 /// Whether messages wait in hand for the hub, and for what; and what of it the log told last.
 #[derive(Default)]
-pub(super) struct Stall(std::sync::Mutex<(Option<Stalled>, Option<Stalled>)>);
+pub(super) struct Stall(
+    std::sync::Mutex<(Option<Stalled>, Option<Stalled>)>,
+    /// When a handling last found the hub out of reach.
+    std::sync::Mutex<Option<tokio::time::Instant>>,
+);
+
+/// How long after a handling found the hub out of reach, besides the pause between tries, the leaf node's uplink may
+/// still be settling: JetStream answers a request while a publish to its stream finds no responders yet.
+const UPLINK_SETTLES: Duration = Duration::from_secs(5);
 
 impl Stall {
     pub(super) fn is_on(&self) -> bool {
@@ -151,6 +159,27 @@ impl Stall {
         self.0.locked().0 = None;
     }
 
+    /// What of the hub a message's handling failed for with `e`, if only for it ([`Inbox::stalled_by`]); `in_reach`
+    /// tells whether the hub's JetStream answers, `settles` how long after one that did not it may still be settling.
+    pub(super) async fn of(
+        &self,
+        e: &anyhow::Error,
+        settles: Duration,
+        in_reach: impl AsyncFnOnce() -> bool,
+    ) -> Option<Stalled> {
+        if bus::store_refused(e) {
+            return Some(Stalled::StoreFull);
+        }
+        if bus::hub_out_of_reach(e) || bus::unanswered(e) && !in_reach().await {
+            *self.1.locked() = Some(tokio::time::Instant::now());
+            return Some(Stalled::OutOfReach);
+        }
+        // A publish that finds no responders on the stream while JetStream answers: a stream missing, or the uplink,
+        // back since a handling found the hub out of reach, not yet carrying the publish.
+        let outage = *self.1.locked();
+        (bus::unrouted(e) && outage.is_some_and(|at| at.elapsed() <= settles)).then_some(Stalled::OutOfReach)
+    }
+
     /// Note how a message's handling ended: once one is done, the next stall is told again.
     pub(super) fn settled(&self, handled: &super::handling::Handled) {
         if matches!(handled, super::handling::Handled::Done) {
@@ -162,15 +191,11 @@ impl Stall {
 impl Inbox<'_> {
     /// What of the hub handling a message failed for with `e`, if only for it: JetStream refusing to store for want of
     /// room, or not answering, which a request every user's credentials allow confirms ([`bus::in_reach`]); a stream
-    /// missing though JetStream answers is an ordinary failure.
+    /// missing though JetStream answers is an ordinary failure, unless it follows within a moment a handling that found
+    /// the hub out of reach, as the first publish after a leaf node's uplink is back may ([`Stall::of`]).
     pub(super) async fn stalled_by(&self, e: &anyhow::Error) -> Option<Stalled> {
-        if bus::store_refused(e) {
-            Some(Stalled::StoreFull)
-        } else if bus::hub_out_of_reach(e) || bus::unanswered(e) && !bus::in_reach(self.js).await {
-            Some(Stalled::OutOfReach)
-        } else {
-            None
-        }
+        let settles = self.pacing.store_every + UPLINK_SETTLES;
+        self.holds.stall.of(e, settles, async || bus::in_reach(self.js).await).await
     }
 
     /// Hold the messages, `incoming` having failed only for `why`, with `e`: none is prompted until the hub is tried

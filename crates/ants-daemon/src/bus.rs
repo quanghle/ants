@@ -22,7 +22,8 @@ pub use buckets::{
 };
 pub use connect::{
     authenticate, authenticate_for_maintenance, check_server_version, check_url, connect, connect_retrying,
-    connect_retrying_with, connect_watched, connect_with, jetstream, reach_jetstream, unanswered, worth_retrying,
+    connect_retrying_with, connect_watched, connect_with, jetstream, reach_jetstream, unanswered, unrouted,
+    worth_retrying,
 };
 pub use live::{CATCH_UP, LiveInbox, caught_up_inbox, live_inbox};
 pub use place::Place;

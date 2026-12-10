@@ -305,6 +305,13 @@ pub(super) async fn reach_through(
     }
 }
 
+/// Whether `e` is a publish to the hub's stream that found no responders (`PublishErrorKind::StreamNotFound`): the
+/// stream is missing or not reached, whether JetStream answers or not.
+pub fn unrouted(e: &anyhow::Error) -> bool {
+    use async_nats::jetstream::context::{PublishError, PublishErrorKind};
+    e.chain().any(|e| e.downcast_ref::<PublishError>().is_some_and(|e| e.kind() == PublishErrorKind::StreamNotFound))
+}
+
 /// Whether `e` is JetStream not answering: no responders, as through a leaf node whose uplink is down, no answer in
 /// time, or the hub found [`OutOfReach`](super::OutOfReach). A request JetStream answered, if only that what it names
 /// is missing, is not.

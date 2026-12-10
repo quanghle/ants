@@ -312,3 +312,46 @@ async fn an_exhausted_quota_is_told_once_and_spends_no_attempt() {
     assert!(dead::list(&bus.stream).await.unwrap().is_empty());
     assert_eq!(bus.unacked().await, 0);
 }
+
+/// What of the hub a failed handling is held for: the error of a publish that found no responders on the stream.
+mod hub {
+    use async_nats::jetstream::context::{PublishError, PublishErrorKind};
+
+    use super::*;
+    use crate::daemon::holds::{Stall, Stalled};
+
+    const SETTLES: Duration = Duration::from_secs(5);
+
+    fn no_stream() -> anyhow::Error {
+        anyhow::Error::new(PublishError::new(PublishErrorKind::StreamNotFound)).context("marking the message")
+    }
+
+    /// A publish finding no stream while JetStream answers, with no outage before, is a failure like any other.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_missing_though_the_hub_answers_is_no_stall() {
+        let stall = Stall::default();
+        assert_eq!(stall.of(&no_stream(), SETTLES, async || true).await, None);
+    }
+
+    /// The same, soon after a handling found the hub out of reach, as when the leaf node's uplink is just back and
+    /// does not carry the publish yet: the hub is out of reach still. Past a moment it is a failure again.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_missing_soon_after_an_outage_is_the_hub_out_of_reach() {
+        let stall = Stall::default();
+        let down = no_stream();
+        assert_eq!(stall.of(&down, SETTLES, async || false).await, Some(Stalled::OutOfReach));
+        tokio::time::advance(SETTLES - Duration::from_millis(1)).await;
+        assert_eq!(stall.of(&no_stream(), SETTLES, async || true).await, Some(Stalled::OutOfReach));
+        // The stall held for it does not renew the moment: only an outage found does.
+        tokio::time::advance(Duration::from_millis(2)).await;
+        assert_eq!(stall.of(&no_stream(), SETTLES, async || true).await, None);
+    }
+
+    /// An error that is not a publish finding no responders is no stall of the hub after an outage either.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_publish_without_responders_follows_an_outage() {
+        let stall = Stall::default();
+        assert_eq!(stall.of(&no_stream(), SETTLES, async || false).await, Some(Stalled::OutOfReach));
+        assert_eq!(stall.of(&anyhow::anyhow!("a harness failed"), SETTLES, async || true).await, None);
+    }
+}
