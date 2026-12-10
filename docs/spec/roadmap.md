@@ -34,6 +34,9 @@ What the current build does not yet do, so no area promises it:
 - **Revocation across a partition.** A machine cut off from the hub hears of a revocation only once it reconnects
   (docs/transport.md#revocation), and a member's offboarding takes effect within the membership sweep and the renewal
   of credentials, not at once (docs/auth.md#offboarding).
+- **One forge on the bus.** A colony's waits read the state of one bus forge: a second anthub, or another forge
+  keeping state on the same colony's bus, is not supported. GitHub and Forgejo waits are unaffected, as they go through
+  trails (quang, 2026-12-10, ants-y7z).
 - **The account key's machine.** Until the keeper is split off (ants-qg9.9), `ants signer`, which holds the account
   key, also serves tasks, teams, trails and reactions.
 - **Growth.** Sense data is append-only and nothing compacts it yet (ants-x39hk.11.1), and the trail buckets keep every

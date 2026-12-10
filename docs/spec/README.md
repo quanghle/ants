@@ -24,7 +24,9 @@ the humans who own the work (quang, 2026-11-13, ants-bdh). This spec says what a
    (quang, 2026-11-13, ants-bdh; quang, 2026-11-16, ants-e1b.9).
 7. **ants stands alone.** ants works fully without anthub or any other service built on it, and never depends on one;
    such a service depends on ants one way, on a released version of its wire contract and on the bus for identity,
-   revocation and events (quang, 2026-12-10, ants-lxj; quang, 2026-12-09, hub-p95).
+   revocation and events (quang, 2026-12-10, ants-lxj; quang, 2026-12-09, hub-p95). What such a service puts on the
+   bus for ants to read, such as a forge's events and state, is ants' contract, defined in ants-proto and implemented
+   by the service at a pinned release (quang, 2026-12-10, ants-y7z).
 8. **No backward compatibility.** A release may change any behavior, the wire, stored state and the hooks contract
    included; an upgrade migrates or resets incompatible state by hand, with no compatibility layer (quang, 2026-12-03,
    ants-juktx; quang, 2026-12-10, ants-lxj). A breaking change to what hooks read is announced in the release notes

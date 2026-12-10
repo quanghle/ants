@@ -46,13 +46,15 @@ two meet (quang, 2026-12-09, hub-p95; anthub's `docs/design/ants.md`):
 
 - **Apart.** anthub stays its own repository, release and server on its own machine. It takes ants-proto at a released
   version; ants installs, updates and bundles nothing of anthub.
-- **On the bus.** anthub connects with credentials of a `forge` role, allowed only to publish its events, read
+- **On the bus.** anthub connects with credentials of a `forge` role, allowed only to publish its events, keep the
+  current state of its pull requests and check runs on the bus (planned; quang, 2026-12-10, ants-y7z), read
   revocations, and read the boards' tasks and the colony's identities. It refuses a revoked key as soon as it reads the
   revocation; while the hub is out of reach it goes on with the last list it read, and catches up once the hub is back.
 - **Events.** anthub publishes what happens to pull requests, checks and its merge queue as events on the bus, apart
   from the colony's messages. Events are facts, not commands, and anthub's API stays the truth. An ant's daemon wakes
   the ant on the thread linked to a pull request when the pull request changes.
-- **Waits.** A task waits on an anthub pull request, check run or review natively, fired by events with no polling. A
+- **Waits.** A task waits on an anthub pull request, check run or review natively, fired by events with no polling and
+  read from the state anthub keeps on the bus, so ants never calls anthub (planned; quang, 2026-12-10, ants-y7z). A
   review recorded on anthub closes the reviewer's review task with its verdict, and a pull request linked as a task's
   result closes the task when it lands.
 - **Views.** The web client gains anthub's code views (pull requests, checks, the queue, sources) beside the boards,

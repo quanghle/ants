@@ -166,9 +166,10 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
   ants-h38qy, C4).
 - **No forge in the board's waits.** Pull request and CI waits on GitHub and Forgejo are checked by the colony's saved
   trails `pr-blocked` and `ci-run`, so supporting another host means changing a trail, not ants (docs/tasks.md#waits).
-  Waits on anthub's pull requests, check runs and reviews fire on anthub's events instead, with no trail and no polling,
-  and a daemon that missed events reads what it waits on from anthub on reconnecting (planned; quang, 2026-12-09,
-  hub-p95.5; see [ants and anthub](product.md#ants-and-anthub)).
+  Waits on anthub's pull requests, check runs and reviews fire on anthub's events instead, with no trail and no polling
+  (planned; quang, 2026-12-09, hub-p95.5). What they wait on is read from the state the forge keeps on the bus, never
+  from anthub itself, so a keeper that missed events, or a forge down for a while, loses no wait (planned; quang,
+  2026-12-10, ants-y7z, hub-p95.5.1; see [ants and anthub](product.md#ants-and-anthub)).
 - **Supplied input.** An `input` wait is met only when the named person, or a lead of the board, explicitly supplies the
   input; an ordinary message does not meet it (ants-r0ilb.47).
 - **A key, never content, answers a person.** A `person` wait ends as answered only on a message carrying an exact key

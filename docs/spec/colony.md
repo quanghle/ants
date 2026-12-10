@@ -250,6 +250,8 @@ anthub, the colony's small git forge, and later services use the colony's identi
 - **A role of its own.** anthub joins the bus with credentials of a `forge` role that may only publish its events, read
   revocations, and read the boards' tasks and the colony's identities, issued with `ants auth user NAME --forge`; it
   refuses a revoked key at once and keeps the last list it read while the bus is away (quang, 2026-12-09, hub-p95.3).
+  The role also keeps the current state of the forge's pull requests and check runs on the bus, which the board's
+  waits read (planned; quang, 2026-12-10, ants-y7z, hub-p95.5.1).
 - **One anthub, many colonies.** An anthub may serve many colonies. Each is known to it by its bus account's public
   key, which the colony's owner gives to anthub's operator; anthub connects to each with forge credentials that colony
   issued, reads that colony's revocations, and publishes its events into that colony only (quang, 2026-12-10,
