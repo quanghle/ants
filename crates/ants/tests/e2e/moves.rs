@@ -55,21 +55,16 @@ pub fn ants_move_between_machines_and_back() {
     std::fs::write(worktree.join("draft.txt"), "draft").unwrap();
     std::fs::write(m1.home("dev-a").join("notes.txt"), "kept").unwrap();
 
-    // Files in its new home by the time it is restored there: the move fails, and m1 serves the ant on.
-    let moved = team.moving("dev-a", &mut m1, &mut m2, |machine, step| {
-        let fails = machine.name == "m2" && step == MoveStep::Fetching;
-        if fails {
-            machine.restart_after(|machine| {
-                std::fs::create_dir_all(machine.home("dev-a")).unwrap();
-                std::fs::write(machine.home("dev-a").join("other.txt"), "").unwrap();
-            });
-        }
-    });
+    // A file where its new home goes, which the check there lets pass as no directory holding files, but which cannot
+    // make room for the restored home: the move fails, and m1 serves the ant on.
+    std::fs::create_dir_all(m2.home("dev-a").parent().unwrap()).unwrap();
+    std::fs::write(m2.home("dev-a"), "other").unwrap();
+    let moved = team.moving("dev-a", &mut m1, &mut m2, |_, _| ());
     assert!(moved.as_ref().is_err_and(|e| e.contains("making room at")), "{moved:?}\n{}", team.logs());
     team.ask("dev-a", Some(&thread));
     assert!(worktree.join("draft.txt").exists() && m1.lists("dev-a") && !m2.lists("dev-a"));
-    assert!(m2.home("dev-a").join("other.txt").exists() && !m2.creds("dev-a").exists());
-    std::fs::remove_dir_all(m2.home("dev-a")).unwrap();
+    assert!(m2.home("dev-a").is_file() && !m2.creds("dev-a").exists());
+    std::fs::remove_file(m2.home("dev-a")).unwrap();
 
     // Each daemon is killed at each step.
     let said = team.moving("dev-a", &mut m1, &mut m2, |machine, _| machine.restart_after(|_| ())).unwrap();
