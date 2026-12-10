@@ -116,8 +116,7 @@ code views, is planned in anthub's tasks hub-p95.4 to hub-p95.7.
 ## What is planned
 
 Work quang has decided and the team has not finished, each area marking its part as planned with the task that carries
-it: the web client's first version and its way to parity with `ants chat` (ants-8u0, ants-rix); release builds that
-embed the web client's page (ants-vxe); the board's pilot and the questions asked again after it (ants-w76); the trail
+it: the web client's first version and its way to parity with `ants chat` (ants-8u0, ants-rix); the board's pilot and the questions asked again after it (ants-w76); the trail
 map's refinements (ants-npk); sense's depth (ants-bim); the stores' account of their own (ants-t49); a keeper, without
 the account key, taking tasks, teams, trails and reactions from `ants signer` (ants-qg9.9); the trail rule on Codex
 harnesses (ants-d76); a bound on the trail buckets' history (ants-htr); what ants gains for anthub (hub-p95.4 to

@@ -37,7 +37,7 @@ pub use self::trails::trail_worker;
 use self::trails::{check_map, check_navigator, check_runs, check_worker};
 use self::transports::{check_transports, installed_transports, same_address};
 use self::updates::{check_update, latest_release};
-use self::web::{check_exported_page, check_web_listeners};
+use self::web::check_web_listeners;
 use crate::auth;
 use crate::people::humans::{Me, Rights};
 use crate::service::Services;
@@ -168,7 +168,6 @@ async fn check_changes(ants: &[config::Ant], setup: &Setup) -> Vec<Check> {
 /// directory, the CLI's human's task changes and the task boards (teams without a lead, tasks assigned to ants no daemon
 /// serves, stalled and overdue tasks) and the trail rule switched off or mostly skipped, the channels, the humans the config file names, the hub's account resolver and store account, the
 /// account keys' backup, the leaf node and outbox, the installed services, the WebSocket listeners' origins, the
-/// version of the page `ants web export` last wrote, the
 /// webhooks' config file and notification sinks, the config file's schedules (one firing no more or sending to an ant
 /// no daemon serves), the harnesses of the summary ant served here reporting the tokens `summaries = "ahead"` counts,
 /// and the Dev
@@ -274,7 +273,6 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
     };
     checks.extend(services);
     checks.extend(check_web_listeners(setup, managed));
-    checks.extend(check_exported_page(&setup.config));
     checks.extend(check_webhooks(&setup.webhooks).await);
     checks.extend(check_transports(transports, now).await);
     checks
