@@ -24,6 +24,7 @@ pub use domain::js_domain_of;
 pub use hooks::Destination;
 pub use human::{CARD_KEYS, card_rights};
 pub use leaf::LeafRole;
+pub use services::{FORGE_EVENTS, FORGE_INBOX, FORGE_REVOCATIONS};
 pub use web::{WEB_TAG, is_web};
 
 /// Whether the permission subject `pattern` allows publishing `subject`, a permission subject too: token by token, `*`

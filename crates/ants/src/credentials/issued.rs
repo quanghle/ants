@@ -38,6 +38,7 @@ pub enum Kind {
     Host,
     Enrollment,
     Observer,
+    Forge,
     /// The bus's public bootstrap credentials, with which `ants login` asks to register a human's device.
     Bootstrap,
     /// An ant that is a human's assistant ([`Issued::assistant_of`]).

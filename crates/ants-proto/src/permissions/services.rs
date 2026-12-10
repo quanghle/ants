@@ -15,7 +15,35 @@ use crate::{
     chan_consumer, done_reader, inbox_consumer, inbox_prefix, subject,
 };
 
+pub const FORGE_EVENTS: &str = "ants.forge.>";
+pub const FORGE_INBOX: &str = "_INBOX.forge.service";
+pub const FORGE_REVOCATIONS: &str = "anthub-revocations";
+
 impl Permissions {
+    /// What `ants auth user --forge` allows: publish forge events, read boards, tasks and identities, and read and
+    /// watch device revocations without reading other records of the devices bucket.
+    pub fn for_forge() -> Self {
+        let devices = kv_stream(DEVICES_BUCKET);
+        let revoked = subject::revoked_devices();
+        let mut publish = vec![
+            FORGE_EVENTS.to_owned(),
+            format!("$JS.API.DIRECT.GET.{devices}.{revoked}"),
+            format!("$JS.API.CONSUMER.CREATE.{devices}.{FORGE_REVOCATIONS}.{revoked}"),
+            format!("$JS.API.CONSUMER.INFO.{devices}.{FORGE_REVOCATIONS}"),
+            format!("$JS.API.CONSUMER.DELETE.{devices}.{FORGE_REVOCATIONS}"),
+            format!("$JS.API.CONSUMER.MSG.NEXT.{devices}.{FORGE_REVOCATIONS}"),
+        ];
+        for bucket in [BOARDS_BUCKET, TASKS_BUCKET, IDENTITIES_BUCKET] {
+            let stream = kv_stream(bucket);
+            publish.extend([
+                format!("$JS.API.STREAM.INFO.{stream}"),
+                format!("$JS.API.DIRECT.GET.{stream}"),
+                format!("$JS.API.DIRECT.GET.{stream}.>"),
+            ]);
+        }
+        Self { publish, subscribe: vec![format!("{FORGE_INBOX}.>")] }
+    }
+
     /// What the credentials of the channel manager (`ants channel serve`) allow: hearing every channel management
     /// request, reading the colony and the humans, the assistants' records and the revocations (to check what an
     /// assistant asks for its human), the tasks, the boards and the teams (to check an ant's request to join the

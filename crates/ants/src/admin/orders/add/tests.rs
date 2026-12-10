@@ -49,7 +49,7 @@ async fn an_add_order_adds_an_ant_the_signer_signs_on_it_and_a_retire_order_revo
     ants_daemon::bus::ensure_colony(&h_js, ants_proto::COLONY_TTL).await.unwrap();
     h_js.create_stream(ants_daemon::hub::threads_config()).await.unwrap();
     h_js.create_key_value(ants_daemon::hub::machines_config()).await.unwrap();
-    h_js.create_key_value(ants_daemon::hub::devices_config()).await.unwrap();
+    let devices = h_js.create_key_value(ants_daemon::hub::devices_config()).await.unwrap();
     ants_daemon::hub::create_identities(&h_js).await.unwrap();
     let admin_creds = server.dir().join("alice-admin.creds");
     let admin = Registered { label: Some("laptop"), admin: true, ..Registered::default() };
@@ -133,6 +133,7 @@ async fn an_add_order_adds_an_ant_the_signer_signs_on_it_and_a_retire_order_revo
     assert_eq!(record.heard, ants_proto::Heard::default(), "served again, it hears nothing from before");
     assert!(!creds.exists(), "its credentials go");
     assert!(revoke::revoked(&team).unwrap().iter().any(|r| r.key == finding.key));
+    assert!(devices.get(ants_proto::revoked_device_key(&finding.key)).await.unwrap().is_some());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "its table goes, with the comment above it");
     assert!(work.exists(), "its workdir stays");
     drop(ants);

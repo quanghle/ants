@@ -4,6 +4,82 @@
 use ants_test_support::{NatsServer, free_port};
 
 use super::*;
+
+#[tokio::test]
+async fn the_forge_watches_only_revocations_through_its_leaf() {
+    use ants_proto::{DEVICES_BUCKET, FORGE_INBOX, FORGE_REVOCATIONS};
+    use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
+    use futures::StreamExt;
+
+    let leaf_port = ants_test_support::free_port();
+    let Some(hub) = crate::test_support::spawn_hub(leaf_port, "") else { return };
+    let team = hub.dir().join("auth");
+    let domain: JsDomain = "hub".parse().unwrap();
+    let human = ants_test_support::human();
+    let h_creds = team.join("human.creds");
+    issue(&team, &human, Role::Human, Some(&domain), &h_creds).unwrap();
+    let h_js = connect_to(&hub.url, &h_creds, Some(&domain), &human).await;
+    let devices = ants_daemon::hub::ensure_bucket(&h_js, ants_daemon::hub::Object::Devices).await.unwrap();
+    let ant = p("dev-a");
+    let ant_creds = team.join("dev-a.creds");
+    issue(&team, &ant, Role::Ant, Some(&domain), &ant_creds).unwrap();
+    let (_, key) = read_creds(&ant_creds).unwrap();
+
+    let forge = p("anthub");
+    let creds = team.join("anthub.creds");
+    let rights = Permissions::for_forge().with_js_domain(Some(&domain));
+    issue_with(&team, &forge, crate::credentials::issued::Kind::Forge, rights, &creds).unwrap();
+    let finding = ants_daemon::secrets::creds::check(&creds).unwrap();
+    assert_eq!(finding.kind, ants_daemon::secrets::creds::Kind::Forge);
+
+    let machine: Machine = "forge".parse().unwrap();
+    let uplink = team.join("leaf-forge.creds");
+    let members = crate::node::members::Members { forge: true, ..Default::default() };
+    issue_leaf_for(&team, &machine, &members, Some(&domain), &uplink).unwrap();
+    assert_eq!(crate::node::members::issued(&team, &machine).unwrap(), Some(members));
+    let account = load(&team.join(ACCOUNT_SEED)).unwrap().public_key();
+    let leaf = NatsServer::spawn_with(|dir| {
+        fs::copy(team.join(SERVER_CONF), dir.join(SERVER_CONF)).unwrap();
+        format!(
+            "include \"{SERVER_CONF}\"\nleafnodes {{ remotes: [{{ url: \"nats-leaf://127.0.0.1:{leaf_port}\"\n\
+                account: {account}\ncredentials: {uplink:?} }}] }}\n"
+        )
+    })
+    .unwrap();
+    let client = async_nats::ConnectOptions::with_credentials_file(&creds)
+        .await
+        .unwrap()
+        .custom_inbox_prefix(FORGE_INBOX)
+        .connect(&leaf.url)
+        .await
+        .unwrap();
+    let mut js = async_nats::jetstream::with_domain(client, domain.as_str());
+    js.set_timeout(Duration::from_secs(2));
+    let stream = js.get_stream_no_info(subject::kv_stream(DEVICES_BUCKET)).await.unwrap();
+    let config = pull::Config {
+        name: Some(FORGE_REVOCATIONS.to_owned()),
+        filter_subject: subject::revoked_devices(),
+        ack_policy: AckPolicy::None,
+        deliver_policy: DeliverPolicy::LastPerSubject,
+        ..Default::default()
+    };
+    let mut consumer = stream.create_consumer(config.clone()).await.unwrap();
+    assert_eq!(consumer.info().await.unwrap().num_pending, 0);
+
+    crate::credentials::revoke::revoke(&team, None, &[key.public_key()]).unwrap();
+    crate::people::devices::record_revocations(&hub.url, Some(&domain), &team).await.unwrap();
+    let mut batch = consumer.fetch().max_messages(1).expires(Duration::from_secs(2)).messages().await.unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(3), batch.next()).await.unwrap().unwrap().unwrap();
+    let record: ants_proto::DeviceRevocation = serde_json::from_slice(&message.payload).unwrap();
+    assert_eq!(record.key, key.public_key());
+    assert!(devices.get(ants_proto::revoked_device_key(&record.key)).await.unwrap().is_some());
+
+    stream.delete_consumer(FORGE_REVOCATIONS).await.unwrap();
+    for filter_subject in [String::new(), subject::kv_all(DEVICES_BUCKET)] {
+        let unfiltered = pull::Config { filter_subject, ..config.clone() };
+        assert!(stream.create_consumer(unfiltered).await.is_err(), "forge read outside the revocations");
+    }
+}
 use crate::test_support::uplink_for_most_ants;
 
 #[test]

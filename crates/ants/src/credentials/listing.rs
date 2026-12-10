@@ -80,6 +80,7 @@ fn renew_without_file(issued: &Issued) -> Vec<String> {
         Kind::ChannelManager => format!("ants auth channel-manager {domain}"),
         Kind::Host => format!("ants auth host {} {domain}", name.trim_prefix("host-")),
         Kind::Observer => format!("ants auth user {name} --observer {domain}"),
+        Kind::Forge => format!("ants auth user {name} --forge {domain}"),
         Kind::Enrollment => format!("ants auth enroll {}", name.trim_prefix("enroll-")),
         Kind::Bootstrap => "ants auth bootstrap".to_owned(),
         Kind::Assistant => {

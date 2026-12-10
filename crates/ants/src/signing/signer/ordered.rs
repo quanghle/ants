@@ -315,7 +315,11 @@ async fn retire(
     }
     let keys: Vec<String> = live_with(dir, ant, asked.issued_at)?.into_iter().map(|i| i.key).collect();
     let newly = if keys.is_empty() { Vec::new() } else { revoke::revoke(dir, None, &keys)? };
-    let push_error = if newly.is_empty() { None } else { push::push(url, dir).await.err().map(|e| format!("{e:#}")) };
+    let push_error = if newly.is_empty() {
+        None
+    } else {
+        push::push_revocations(url, approver.js_domain(), dir).await.err().map(|e| format!("{e:#}"))
+    };
     if push_error.is_none() {
         crate::signing::retire::clean_consumers(url, approver.js_domain(), dir, ant).await;
     }

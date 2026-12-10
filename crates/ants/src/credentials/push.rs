@@ -133,7 +133,7 @@ fn answer(payload: &[u8]) -> (String, Option<String>) {
 /// Push the bus's account to the server at `url` ([`push`]), telling `say` where it applied, or how to apply it
 /// otherwise on failure;
 /// once it is applied, record in the hub's directory of encryption keys, in JetStream domain `domain` if it has one,
-/// the revoked keys of humans' credentials not recorded yet ([`devices::record_revocations`]).
+/// the revoked keys not recorded yet ([`devices::record_revocations`]).
 pub(crate) async fn push_and_report(url: &str, domain: Option<&JsDomain>, dir: &Path, say: &mut Say) -> Result<()> {
     let pushed = match push(url, dir).await {
         Ok(pushed) => {
@@ -188,7 +188,7 @@ pub(crate) async fn push_and_report(url: &str, domain: Option<&JsDomain>, dir: &
         ))),
     };
     pushed?;
-    match devices::record_revocations(url, domain, dir).await {
+    match record_pushed(url, domain, dir).await {
         Ok(recorded) => {
             if !recorded.keys.is_empty() {
                 say.line(format!(
@@ -204,9 +204,21 @@ pub(crate) async fn push_and_report(url: &str, domain: Option<&JsDomain>, dir: &
             }
             Ok(())
         }
-        Err(e) => Err(e.context(format!(
-            "the account was pushed, but the revoked keys of humans' credentials are not all recorded in \
-             {DEVICES_BUCKET}, so messages may still be sealed for their devices: run `ants auth push --nats URL` again"
-        ))),
+        Err(e) => Err(e),
     }
+}
+
+pub(crate) async fn push_revocations(url: &str, domain: Option<&JsDomain>, dir: &Path) -> Result<()> {
+    push(url, dir).await?;
+    record_pushed(url, domain, dir).await?;
+    Ok(())
+}
+
+async fn record_pushed(url: &str, domain: Option<&JsDomain>, dir: &Path) -> Result<devices::Recorded> {
+    devices::record_revocations(url, domain, dir).await.with_context(|| {
+        format!(
+            "the account was pushed, but revocations are not all recorded in {DEVICES_BUCKET}: \
+             run `ants auth push --nats URL` again"
+        )
+    })
 }

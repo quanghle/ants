@@ -126,7 +126,8 @@ impl Asked<'_> {
         let since = revoke::revoked(dir)?.into_iter().filter(|r| r.revoked_at >= signed.issued_at && gone(&r.key));
         let keys: Vec<String> = since.map(|r| r.key).collect();
         // Asked again as well, for a push that failed.
-        let push_error = if keys.is_empty() { None } else { push::push(url, dir).await.err() };
+        let push_error =
+            if keys.is_empty() { None } else { push::push_revocations(url, approver.js_domain(), dir).await.err() };
         let (leaf_jwt, leaf_error) = leave_leaf(approver, request, machine, asked, revoked).await;
         Ok(EnrollReply::Retired {
             ant: request.ant.clone(),

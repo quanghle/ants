@@ -135,10 +135,15 @@ fn renew_as(
     if let Some(device) = finding.device {
         record = record.for_device(device, previous.and_then(|p| p.label.clone()), xkey);
     }
-    if let CredsKind::Leaf { ants, humans, webhooks, enroll_approver, .. } = &renewed.kind {
+    if let CredsKind::Leaf { ants, humans, webhooks, enroll_approver, forge, .. } = &renewed.kind {
         let (ants, humans, webhooks) = (ants.clone(), humans.clone(), webhooks.clone());
-        record.members =
-            Some(crate::node::members::Members { ants, humans, webhooks, enroll_approver: *enroll_approver });
+        record.members = Some(crate::node::members::Members {
+            ants,
+            humans,
+            webhooks,
+            enroll_approver: *enroll_approver,
+            forge: *forge,
+        });
     }
     issued::record(dir, &record)?;
     Ok(Renewed { jwt, finding: renewed, previous: claims.sub })
@@ -170,12 +175,13 @@ fn renewed_rights(
             (Permissions::for_webhook(&user()?, &destinations), json!({}))
         }
         CredsKind::Observer => (Permissions::for_observer(&user()?), json!({})),
+        CredsKind::Forge => (Permissions::for_forge(), json!({})),
         CredsKind::Host { machine } => (Permissions::for_host(machine), json!({})),
         CredsKind::ChannelManager => {
             let ttl = u64::try_from(ants_proto::CHANADM_TTL.as_nanos())?;
             (Permissions::for_channel_manager(), json!({ "resp": { "max": 1, "ttl": ttl } }))
         }
-        CredsKind::Leaf { machine, ants, humans, webhooks, enroll_approver } => {
+        CredsKind::Leaf { machine, ants, humans, webhooks, enroll_approver, forge } => {
             let members = members(ants, humans);
             let roles = members.iter().map(|(m, r)| (m, leaf_role(assistants, m, *r)));
             let mut permissions = Permissions::for_leaf(machine, roles);
@@ -192,6 +198,9 @@ fn renewed_rights(
             }
             if *enroll_approver {
                 merge(&mut permissions, signer_permissions());
+            }
+            if *forge {
+                merge(&mut permissions, Permissions::for_forge());
             }
             (permissions, json!({ "allowed_connection_types": LEAF_CONNECTIONS }))
         }
@@ -227,6 +236,7 @@ fn registry_kind(kind: &CredsKind) -> Option<Kind> {
         CredsKind::ChannelManager => Some(Kind::ChannelManager),
         CredsKind::Host { .. } => Some(Kind::Host),
         CredsKind::Observer => Some(Kind::Observer),
+        CredsKind::Forge => Some(Kind::Forge),
         CredsKind::Leaf { .. } => Some(Kind::Leaf),
         CredsKind::LeafSystem { .. }
         | CredsKind::LeafStore { .. }

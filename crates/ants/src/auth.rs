@@ -8,7 +8,7 @@
 //!
 //! The operator and account seeds stay in the auth directory on the machine that issues credentials. The server
 //! needs only `server.conf`; each machine gets the `.creds` file of the ants it runs, and its leaf node the uplink
-//! credentials of [`issue_leaf`].
+//! credentials of [`issue_leaf_for`].
 //!
 //! When the hub has a JetStream domain, credentials are issued for it: they allow the JetStream API as
 //! `$JS.<domain>.API`, the prefix every ants process then uses, besides the plain `$JS.API` the hub maps it to
@@ -46,8 +46,10 @@ pub use self::short_lived::{approver_creds, issue_bootstrap, issue_enrollment, r
 pub(crate) use self::short_lived::{
     device_entry_remover_creds, human_offboarder_creds, retired_consumer_creds, team_keeper_creds,
 };
+#[cfg(test)]
+pub use self::uplink::issue_leaf;
 pub use self::uplink::{
-    check_leaf, extend_leaf, issue_leaf, leaf_store_creds, leaf_system_creds, leaf_user, shrink_leaf,
+    check_leaf, extend_leaf, issue_leaf_for, leaf_store_creds, leaf_system_creds, leaf_user, shrink_leaf,
 };
 
 mod claims;
@@ -69,7 +71,7 @@ const STORE: &str = "ants-store";
 /// length of its user's name and of the JetStream domain, which may each take 64 characters, and the longest, an
 /// ant's, takes about 29 KB then.
 const MAX_CONTROL_LINE: u32 = 64 * 1024;
-/// The longest uplink user JWT of a leaf node ([`issue_leaf`]): within the 16 times the hub's `max_control_line`
+/// The longest uplink user JWT of a leaf node ([`issue_leaf_for`]): within the 16 times the hub's `max_control_line`
 /// nats-server takes in a leaf node's CONNECT line, and small enough for the replies carrying a renewed one (enrollment
 /// approval, `ants signer`) to stay well within NATS's 1 MB `max_payload`.
 const MAX_UPLINK_JWT: usize = 252 * 1024;

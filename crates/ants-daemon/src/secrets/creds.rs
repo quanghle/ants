@@ -51,6 +51,8 @@ pub enum Kind {
     ChannelManager,
     /// Read-only credentials of a hook observing the bus's events ([`ants_proto::Permissions::for_observer`]).
     Observer,
+    /// The forge's service credentials ([`ants_proto::Permissions::for_forge`]).
+    Forge,
     /// The uplink of `machine`'s leaf node, carrying what its members may do.
     Leaf {
         machine: Machine,
@@ -58,6 +60,7 @@ pub enum Kind {
         humans: Vec<UserId>,
         webhooks: Vec<UserId>,
         enroll_approver: bool,
+        forge: bool,
     },
     /// The system account uplink of `machine`'s leaf node, which `ants auth leaf` writes beside its uplink's
     /// credentials and through which `ants auth push` reaches the leaf.
@@ -235,6 +238,7 @@ impl Finding {
             Kind::Webhook { .. } => format!("webhook {}", self.name),
             Kind::ChannelManager => "the channel manager".to_owned(),
             Kind::Observer => format!("observer {}", self.name),
+            Kind::Forge => format!("forge {}", self.name),
             Kind::Leaf { machine, .. } => format!("the leaf node uplink of {machine}"),
             Kind::LeafSystem { machine } => format!("the system account uplink of the leaf node of {machine}"),
             Kind::LeafStore { machine } => format!("the store account uplink of the leaf node of {machine}"),
@@ -268,11 +272,15 @@ impl Finding {
             }
             Kind::ChannelManager => vec![format!("ants auth channel-manager{domain}")],
             Kind::Observer => vec![format!("ants auth user {} --observer{domain}", self.name)],
-            Kind::Leaf { machine, ants, humans, webhooks, enroll_approver } => {
+            Kind::Forge => vec![format!("ants auth user {} --forge{domain}", self.name)],
+            Kind::Leaf { machine, ants, humans, webhooks, enroll_approver, forge } => {
                 let members = format!("{}{}", flags("ant", ants), flags("human", humans));
                 let approver = if *enroll_approver { " --enroll-approver" } else { "" };
-                let mut renew =
-                    vec![format!("ants auth leaf {machine}{members}{}{approver}{domain}", flags("webhook", webhooks))];
+                let forge = if *forge { " --forge" } else { "" };
+                let mut renew = vec![format!(
+                    "ants auth leaf {machine}{members}{}{approver}{forge}{domain}",
+                    flags("webhook", webhooks)
+                )];
                 if !members.is_empty() {
                     renew.push(format!("ants leaf outbox {machine}{members}{domain}"));
                 }
@@ -570,7 +578,8 @@ fn kind(name: &str, publish: &[String], subscribe: &[String], leaf_only: bool) -
             }
         }
         let enroll_approver = has(subscribe, &format!("{ENROLL_INBOX}.>"));
-        return Ok(Kind::Leaf { machine, ants, humans, webhooks, enroll_approver });
+        let forge = has(subscribe, &format!("{}.>", ants_proto::FORGE_INBOX));
+        return Ok(Kind::Leaf { machine, ants, humans, webhooks, enroll_approver, forge });
     }
     if let Some(machine) = name.strip_prefix("host-").and_then(|machine| machine.parse::<Machine>().ok())
         && has(publish, &subject::machine_record(&machine))
@@ -595,6 +604,9 @@ fn kind(name: &str, publish: &[String], subscribe: &[String], leaf_only: bool) -
     }
     if has(subscribe, subject::DEAD_ALL) {
         return Ok(Kind::Observer);
+    }
+    if has(publish, ants_proto::FORGE_EVENTS) {
+        return Ok(Kind::Forge);
     }
     let (inbox, renewal) = (format!("{}.>", inbox_prefix(&user)), subject::renew_reply(name));
     if has(subscribe, &inbox) && subscribe.iter().all(|s| *s == inbox || *s == renewal) {

@@ -185,7 +185,12 @@ ants auth leaf worker-1 --ant dev-a --ant dev-b --ant system-messenger --human h
 ants auth leaf worker-1 --ant dev-a --webhook github --js-domain hub
 ants auth leaf worker-1 --add-ant dev-c --remove-webhook github --js-domain hub
 ants auth leaf worker-1 --js-domain hub                  # the same members again
+ants auth leaf forge-host --forge --js-domain hub
 ```
+
+`--forge` adds the forge's hub rights to the uplink independently of its member list. Reissuing the uplink keeps those
+rights unless `--no-forge` is given. The forge connects to the leaf using its own `ants auth user anthub --forge`
+credentials. Forge traffic does not use the leaf outbox.
 
 `ants auth leaf` writes `leaf-<machine>.creds` (`leafnodes.remotes[].credentials`) and `leaf-<machine>.store.creds`, the store account's outbox sourcing credentials, recorded in `issued.jsonl` with the uplink's name and lifetime (kind `leaf-store`) and revoked with it (`ants auth revoke leaf-<machine>`) (`$JS.<machine>.API.*.ANTS_OUT`, the durable consumer's lookups and resets `$JS.<machine>.API.CONSUMER.INFO.ANTS_OUT.ANTS_IN` and `$JS.<machine>.API.CONSUMER.RESET.ANTS_OUT.ANTS_IN` and its flow control down; `$JS.S.<machine>.>`, `$JSC.R.<machine>.*.ANTS_OUT.>` and `_R_.>` up). Those of the uplink:
 

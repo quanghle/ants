@@ -147,8 +147,8 @@ pub use moves::{
     MoveReply, MoveReport, MoveRequest, MoveStep, Moves, NamedPath, moves_key,
 };
 pub use permissions::{
-    CARD_KEYS, Destination, LeafRole, PERMISSIONS_VERSION, Permissions, PermissionsVersion, WEB_TAG, card_rights,
-    is_web, js_domain_of,
+    CARD_KEYS, Destination, FORGE_EVENTS, FORGE_INBOX, FORGE_REVOCATIONS, LeafRole, PERMISSIONS_VERSION, Permissions,
+    PermissionsVersion, WEB_TAG, card_rights, is_web, js_domain_of,
 };
 pub use presence::{
     DeviceId, DeviceKey, DeviceRevocation, Following, Presence, REVOKED_DEVICES, device_entry_key, device_entry_of,
