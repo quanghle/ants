@@ -421,6 +421,9 @@ async fn a_reply_after_the_run_ended_is_noted_on_its_thread_not_prompted() {
     assert_eq!((marker.run, marker.call, marker.run_thread), (run.clone(), call, thread.clone()));
     assert!(lead.reply(&step, "A").await);
     lead.ended(&run).await;
+    // The stored end precedes the run's being forgotten, until which its steps' threads still count a message of the
+    // recipient as a further reply.
+    eventually("the run is forgotten", async || lead.trails.unfinished().is_empty()).await;
     let late = |text: &str| step.reply(ant("dev"), text, Role::Ant).unwrap();
     assert!(lead.trails.take(&late("A, again")).await.unwrap(), "a reply after the end prompts no conductor");
     let noted = |text: &str| {
