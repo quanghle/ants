@@ -112,6 +112,7 @@ async fn last_sequence(js: &jetstream::Context) -> Result<u64, jetstream::contex
 }
 
 /// Read the live stream once, including stream info.
+#[cfg(test)]
 pub(crate) async fn tail(
     js: jetstream::Context,
     parser: Parser,
@@ -344,7 +345,7 @@ impl Feed {
     }
 
     /// Have reads of the stream after the first bring the tool calls and ends with no reply stored on timelines, as
-    /// entries of kind tool and no reply, and the first the ends only ([`tail`]).
+    /// entries of kind tool and no reply, and the first the ends only (`tail`).
     pub fn with_timelines(mut self) -> Self {
         self.timelines = true;
         self

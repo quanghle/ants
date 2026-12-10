@@ -7,6 +7,7 @@ pub(crate) mod compose;
 pub(crate) mod dead;
 pub(crate) mod forward;
 pub(crate) mod inbox;
+pub(crate) mod narrow;
 pub(crate) mod progress;
 pub(crate) mod reacted;
 pub(crate) mod send;

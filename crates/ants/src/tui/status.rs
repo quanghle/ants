@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use ants_client::entry::Entry;
 use ants_daemon::limits::caps::Spent;
-use ants_proto::{Activity, Reminders, STREAM, ThreadDone, ThreadId, UserId};
+use ants_proto::{Activity, Reminders, STREAM, ThreadDone, ThreadId, ThreadMarks, UserId};
 use anyhow::{Result, bail};
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
@@ -21,7 +21,6 @@ use super::home::{self, Why};
 use super::model::Model;
 use crate::live::{self, State};
 use crate::people::behalf::Checker;
-use crate::threads::thread::Parser;
 use crate::threads::thread_meta::{self, Meta};
 use crate::tools::Update;
 
@@ -53,9 +52,9 @@ pub struct Counts {
 }
 
 /// What was read in time, each part None when not.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Parts {
-    threads: Option<(State, Vec<Entry>)>,
+    threads: Option<(ThreadMarks, Vec<Entry>)>,
     marker: Option<ants_proto::ReadMarker>,
     humans: Option<ants_proto::Humans>,
     approvals: Option<Vec<ants_proto::ApprovalRequest>>,
@@ -77,12 +76,16 @@ struct Seen {
     done: bool,
     working: Option<Vec<UserId>>,
     today: bool,
+    /// Whether the messages of the ants on the threads an ant answered were read, which the finished ones need.
+    delegated: bool,
 }
 
 impl Seen {
     /// What `parts` tell `me`, at `now`.
     fn new(parts: Parts, me: &UserId, now: DateTime<Utc>) -> Self {
-        let (state, entries, threads) = match parts.threads {
+        let read =
+            parts.threads.and_then(|(marks, entries)| Some((live::state_with(me, Ok(marks), SINCE).ok()?, entries)));
+        let (state, entries, threads) = match read {
             Some((state, entries)) => (state, entries, true),
             None => (State::new(me.clone(), SINCE), Vec::new(), false),
         };
@@ -102,7 +105,7 @@ impl Seen {
         let working = parts.colony.map(|colony| {
             colony.into_iter().filter(|e| e.activity == Activity::Working).map(|e| e.ant).collect::<Vec<_>>()
         });
-        Self { model, now, threads, marker, approvals, done, working, today }
+        Self { model, now, threads, marker, approvals, done, working, today, delegated: true }
     }
 
     /// The threads whose done state decides what is counted and is yet to be read: those with a reason for an item that
@@ -117,6 +120,23 @@ impl Seen {
             .map(|reason| reason.thread)
             .filter(open)
             .collect()
+    }
+
+    /// The threads whose latest message is an ant's answer the human has yet to read, not snoozed and with no other
+    /// reason to be on home, which are finished if no other ant on them is still to answer: what the messages of those
+    /// ants are read for.
+    fn answered(&self) -> HashSet<ThreadId> {
+        let data = &self.model.data;
+        let items = ants_client::home::items(data, self.now);
+        let busy: HashSet<&ThreadId> =
+            items.iter().filter(|i| !matches!(i.why, Why::Approval | Why::Finished)).map(|i| &i.thread).collect();
+        let answered = |thread: &&ThreadId| {
+            let latest = data.facts.get(thread).and_then(|f| f.latest.as_ref());
+            latest.is_some_and(|l| data.unread(l.seq) && !data.cards.snoozed.holds(thread, self.now, Some(l.at)))
+                && ants_client::home::answered(data, thread)
+                && !busy.contains(*thread)
+        };
+        data.work().filter(answered).cloned().collect()
     }
 
     /// Read the done states [`Seen::undecided`] needs, by `deadline`.
@@ -144,7 +164,7 @@ impl Seen {
                 task: count(Why::Task, threads && marker),
                 message: count(Why::Message, threads && marker),
                 mention: count(Why::Mention, threads && marker),
-                finished: count(Why::Finished, threads && done && marker),
+                finished: count(Why::Finished, threads && done && marker && self.delegated),
             },
             working: self.working.clone(),
             spend_today: self.today.then(|| self.model.data.cards.today().map_or(0.0, |s: Spent| s.cost)),
@@ -237,17 +257,20 @@ async fn read(nats: &crate::connection::Nats<'_>, js: &jetstream::Context, deadl
     let me = nats.me.id.clone();
     let meta = thread_meta::open(nats, js).await;
     // One checker, following nothing: the command ends before a grant changes.
-    let meta = meta.map(|meta| meta.checking(Some(Arc::new(Checker::new(nats, js)))));
+    let checker = Arc::new(Checker::new(nats, js));
+    let meta = meta.map(|meta| meta.checking(Some(checker.clone())));
     let reading = async |read: &str| meta.as_ref().map_err(|e| anyhow::anyhow!("reading the {read}: {e:#}"));
+    let marker = within(deadline, async { Ok(crate::messages::inbox::Inbox::open(js, &me).await?.marker().await?.0) });
+    // The threads come from the subjects the counts derive from, so they do not wait for the window of every thread.
     let threads = within(deadline, async {
         let marks = async { reading("marks").await?.marks().await };
-        let state = live::state_with(&me, marks.await, SINCE)?;
-        let (_, read) = live::tail(js.clone(), Parser::default(), None, SINCE, false).await;
-        Ok((state, read?.0))
+        let (humans, marks) = futures::join!(crate::people::humans::read(js), marks);
+        let humans = humans?;
+        let state = live::state_with(&me, marks, SINCE)?;
+        let first = crate::messages::narrow::first(js, &checker, &me, &humans, SINCE).await?;
+        Ok((state.marks, first, humans))
     });
     let reminders = within(deadline, async { reading("reminders").await?.reminders().await });
-    let marker = within(deadline, async { Ok(crate::messages::inbox::Inbox::open(js, &me).await?.marker().await?.0) });
-    let humans = within(deadline, crate::people::humans::read(js));
     let approvals = within(deadline, async {
         let stream = js.get_stream(STREAM).await?;
         crate::tools::pending(js, &stream, Utc::now()).await
@@ -260,11 +283,27 @@ async fn read(nats: &crate::connection::Nats<'_>, js: &jetstream::Context, deadl
         let since = now.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
         within(deadline, followed::spent_since(js, &day, SystemTime::from(since) - MARGIN)).await
     };
-    let (threads, reminders, marker, humans, approvals, colony, done, today) =
-        futures::join!(threads, reminders, marker, humans, approvals, colony, done, today);
-    let parts = Parts { threads, marker, humans, approvals, colony, done, reminders, today };
-    let mut seen = Seen::new(parts, &me, Utc::now());
+    let (threads, marker, reminders, approvals, colony, done, today) =
+        futures::join!(threads, marker, reminders, approvals, colony, done, today);
+    let humans = threads.as_ref().map(|(_, _, humans)| humans.clone());
+    let read = threads.as_ref().map(|(marks, first, _)| (marks.clone(), first.entries.clone()));
+    let mut parts = Parts { threads: read, marker, humans, approvals, colony, done, reminders, today };
+    let mut seen = Seen::new(parts.clone(), &me, Utc::now());
     seen.decide(meta.as_ref().ok(), deadline).await;
+    let Some((_, mut first, humans)) = threads else { return seen };
+    let answered = seen.answered();
+    if answered.is_empty() || !seen.done {
+        return seen;
+    }
+    if within(deadline, first.delegated(js, &humans, &answered)).await.is_none() {
+        seen.delegated = false;
+        return seen;
+    }
+    let (done, now) = (seen.done, seen.now);
+    parts.done = Some(std::mem::take(&mut seen.model.data.cards.done));
+    parts.threads = parts.threads.map(|(marks, _)| (marks, first.entries));
+    let mut seen = Seen::new(parts, &me, now);
+    seen.done = done;
     seen
 }
 
@@ -339,6 +378,100 @@ mod tests {
         assert_eq!((status.home.finished, status.spend_today), (Some(3), Some(1.5)), "{status:?}");
     }
 
+    /// Every subject the direct gets of a read asked for, from the requests on `asked`.
+    fn filters(asked: &mut async_nats::Subscriber) -> Vec<String> {
+        let mut filters = Vec::new();
+        while let Some(Some(request)) = asked.next().now_or_never() {
+            let body: serde_json::Value = serde_json::from_slice(&request.payload).unwrap_or_default();
+            filters.extend(body["next_by_subj"].as_str().map(str::to_owned));
+        }
+        filters
+    }
+
+    #[tokio::test]
+    async fn a_colony_with_traffic_between_other_users_has_its_counts_read_from_the_humans_subjects() {
+        let Some(server) = ants_test_support::NatsServer::start() else { return };
+        let alice = user("alice");
+        let nats = Nats::new(&server.url, None, None, Some(&alice)).unwrap();
+        let (client, js) = nats.connect("test").await.unwrap();
+        let (dev_a, dev_b, dev_c) = (user("dev-a"), user("dev-b"), user("dev-c"));
+        let publish = async |envelope: Envelope| {
+            let subject = subject::inbox(&envelope.to, &envelope.from);
+            js.publish(subject, serde_json::to_vec(&envelope).unwrap().into()).await.unwrap().await.unwrap();
+        };
+        let stuck = ThreadId::generate();
+        let escalation = ants_proto::Escalation::new(dev_a.clone(), stuck.clone(), ants_proto::EscalationReason::Asked);
+        let help = Envelope::new(dev_a.clone(), alice.clone(), "help");
+        publish(Envelope { thread_id: stuck, escalation: Some(Box::new(escalation)), ..help }).await;
+        let ask = ants_proto::Question::new("Ship it?", &["yes".to_owned(), "no".to_owned()], true).unwrap();
+        let asking = Envelope::new(dev_a.clone(), alice.clone(), "Ship it?");
+        publish(Envelope { question: Some(ants_proto::Questions { questions: vec![ask] }), ..asking }).await;
+        for i in 0..40 {
+            let thread = ThreadId::generate();
+            publish(Envelope { thread_id: thread.clone(), ..Envelope::new(dev_b.clone(), dev_c.clone(), "build") })
+                .await;
+            let timeline = subject::timeline(&thread, &dev_b);
+            js.publish(timeline, format!(r#"{{"call":{i}}}"#).into()).await.unwrap().await.unwrap();
+        }
+        let mut asked = client.subscribe("$JS.API.DIRECT.GET.ANTS").await.unwrap();
+        client.flush().await.unwrap();
+        let status = status_of(&nats, &js).await;
+        assert_eq!(
+            (status.home.question, status.home.stuck, status.home.finished, status.home.task),
+            (Some(1), Some(1), Some(0), Some(0))
+        );
+        client.flush().await.unwrap();
+        let filters = filters(&mut asked);
+        assert!(!filters.is_empty());
+        let named = |f: &String| f.contains("alice") || f == subject::DEAD_ALL;
+        let others: Vec<&String> = filters.iter().filter(|f| !named(f)).collect();
+        assert!(others.is_empty(), "read beside the humans' subjects: {others:?}");
+    }
+
+    /// The finished count of a thread alice owns, which `hops` of messages went along: each `(from, to)` in order, a post
+    /// to the thread's notes for a `to` of `notes`.
+    async fn finished_after(hops: &[(&str, &str)]) -> Option<Option<usize>> {
+        let server = ants_test_support::NatsServer::start()?;
+        let alice = user("alice");
+        let nats = Nats::new(&server.url, None, None, Some(&alice)).unwrap();
+        let (_client, js) = nats.connect("test").await.unwrap();
+        let thread = ThreadId::generate();
+        for (from, to) in hops {
+            if *to == "notes" {
+                let post = ants_proto::NotesPost::new(thread.clone(), user(from), "done");
+                let body = serde_json::to_vec(&post).unwrap().into();
+                js.publish(subject::notes(&thread, &user(from)), body).await.unwrap().await.unwrap();
+                continue;
+            }
+            let said = Envelope::new(user(from), user(to), "on it");
+            let said = Envelope { thread_id: thread.clone(), owner: Some(alice.clone()), ..said };
+            let subject = subject::inbox(&user(to), &user(from));
+            js.publish(subject, serde_json::to_vec(&said).unwrap().into()).await.unwrap().await.unwrap();
+        }
+        Some(status_of(&nats, &js).await.home.finished)
+    }
+
+    #[tokio::test]
+    async fn a_thread_answered_after_the_ants_on_it_answered_each_other_is_finished() {
+        let hops = [("alice", "dev-a"), ("dev-a", "dev-b"), ("dev-b", "alice")];
+        let Some(finished) = finished_after(&hops).await else { return };
+        assert_eq!(finished, Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_delegated_ant_answering_in_the_notes_has_answered() {
+        let hops = [("alice", "lead"), ("lead", "worker"), ("worker", "notes"), ("lead", "alice")];
+        let Some(finished) = finished_after(&hops).await else { return };
+        assert_eq!(finished, Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_thread_answered_while_an_ant_it_was_delegated_to_has_yet_to_answer_is_not_finished() {
+        let hops = [("alice", "lead"), ("lead", "worker"), ("lead", "alice")];
+        let Some(finished) = finished_after(&hops).await else { return };
+        assert_eq!(finished, Some(0));
+    }
+
     /// A dead letter reopens no thread: the mark of one whose messages are older than the window may be too.
     #[test]
     fn a_thread_with_no_message_in_the_window_has_its_done_state_read() {
@@ -349,7 +482,7 @@ mod tests {
         asked.owner = Some(alice.clone());
         let entries = vec![dead, asked, message(3, &recent, "dev-a", "alice", "deployed")];
         let parts = Parts {
-            threads: Some((State::new(alice.clone(), SINCE), entries)),
+            threads: Some((ThreadMarks::default(), entries)),
             marker: Some(Default::default()),
             done: Some(HashMap::new()),
             ..Parts::default()
@@ -366,7 +499,7 @@ mod tests {
         let mut scout = crate::test_support::colony::entry("scout", 60, 5, at(0));
         scout.activity = Activity::Working;
         let parts = Parts {
-            threads: Some((State::new(user("alice"), SINCE), entries)),
+            threads: Some((ThreadMarks::default(), entries)),
             approvals: Some(Vec::new()),
             colony: Some(vec![scout, crate::test_support::colony::entry("dev-a", 60, 5, at(0))]),
             done: Some(HashMap::new()),

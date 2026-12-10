@@ -408,14 +408,15 @@ pub fn asked<'a>(source: &'a impl Source, thread: &ThreadId, id: Uuid) -> Option
 /// human's turn.
 pub fn finished(source: &impl Source, thread: &ThreadId) -> bool {
     let Some(fact) = source.facts().get(thread) else { return false };
-    let Some(latest) = &fact.latest else { return false };
+    answered(source, thread) && !source.working(thread) && !waiting_on_ant(source, fact)
+}
+
+/// Whether the latest message on a thread the human owns and nobody marked done is an ant's to the human: what
+/// [`finished`] needs before the other ants of the thread are looked at.
+pub fn answered(source: &impl Source, thread: &ThreadId) -> bool {
+    let Some(latest) = source.facts().get(thread).and_then(|f| f.latest.as_ref()) else { return false };
     let me = source.me();
-    !source.done(thread)
-        && source.owner(thread) == Some(me)
-        && latest.to == *me
-        && !source.is_human(&latest.from)
-        && !source.working(thread)
-        && !waiting_on_ant(source, fact)
+    !source.done(thread) && source.owner(thread) == Some(me) && latest.to == *me && !source.is_human(&latest.from)
 }
 
 /// The human's unread messages on the thread.
