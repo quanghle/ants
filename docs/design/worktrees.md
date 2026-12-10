@@ -1,0 +1,658 @@
+# Design: When a worktree goes
+
+Design for [docs/spec/ants.md](../spec/ants.md#when-a-worktree-goes), with [docs/spec/tasks.md](../spec/tasks.md#attempts)
+and [docs/spec/colony.md](../spec/colony.md#the-life-of-an-ant) (anthub PR #9, `ants-app`; build epic `ants-vd4`).
+
+## Problem and invariants
+
+Before this change, each ant runs `Pool::prune_worktrees_every` once an hour and removes a thread's worktree only after
+its session expires from `ants_sessions` (30 days), removing the directory unconditionally without checking for
+uncommitted changes. On a busy machine, ended task attempts accumulate hundreds of worktrees with their build outputs
+(`target/`, `node_modules/`), filling the disk while still risking silent loss of dirty worktrees once sessions expire.
+
+This design replaces session-expiry-only pruning with a daemon-wide worktree sweeper governed by five invariants:
+
+1. **Fail closed on loss or uncertainty.** No worktree is removed unless every uncommitted-change check and commit
+   reachability check succeeds unambiguously. Any read error (NATS outage, git error, failed fetch, missing or outdated
+   `pr-blocked` trail, unverified squash-merge) keeps the worktree and reports it in `ants doctor`.
+2. **No forge HTTP client in ants.** GitHub and Forgejo pull-request merge checks reuse the saved `pr-blocked` trail
+   under the ant's tool rules; Anthub merges arrive via durable `ANTS_FORGE` events consumed by `ants signer`'s task
+   keeper and recorded on the task. Without any forge, pushed commits still work and unpushed commits are kept.
+3. **No new NATS permissions for ants or hosts.** Every ant already holds direct-get rights on `TASKS_BUCKET` and
+   `TASK_QUEUE_BUCKET`. Keeping merged-PR facts on `Task.links` in `TASKS_BUCKET` avoids granting daemons access to
+   `ANTS_FORGE`, avoids a `PERMISSIONS_VERSION` bump, and survives `ANTS_FORGE`'s 7-day retention.
+4. **Small footprint and fast reads.** One sweeper loop per daemon process (no per-worktree timers, no new crates:
+   reuses `libc` and `windows-sys`), one `git fetch --prune` per unique repository per sweep, O(1) point lookups of
+   `TASKS_BUCKET` for worktrees on disk, and cached sizes written by the sweep so `ants doctor` runs without walking
+   worktrees or touching the network.
+5. **No TOCTOU races with live prompts.** Slow work (disk walks, `git fetch --prune`, NATS reads, `pr-blocked` trail
+   runs) never holds `Worktrees::changing` or `Repository::changes`. Every removal re-verifies live guards and git
+   cleanliness under lock immediately before deleting.
+
+---
+
+## Sweeper architecture and cadence
+
+### Process-level coordinator
+
+Replace per-ant `Pool::prune_worktrees_every` (`crates/ants-daemon/src/daemon.rs`, `pool.rs`) with a shared
+`worktrees::sweep::Sweeper` owned by the daemon process (created in `crates/ants/src/serve.rs` alongside `Restarts` and
+`Providers`, with a single-ant default in `daemon::run` for `ants daemon --ant` and tests).
+
+Each served ant that has either active worktrees (`Worktrees::find`) or worktrees left behind after disabling
+`worktrees = false` (`Worktrees::left_behind`) registers a handle (`RegisteredAnt`) on start and unregisters on drop
+(reload, stop, or retirement):
+
+- `ant: UserId`, `home: PathBuf`, `worktrees: Arc<Worktrees>`, `isolate: bool`
+- `pool: Weak<Pool>` (to inspect live/busy/`in_hand`/watched slots and evict idle harnesses)
+- `tasks: Option<crate::tasks::Stores>` (None on buses without `TASK_QUEUE_BUCKET`)
+- `trails: Option<Arc<dyn TrailChecks>>`, `allow: Vec<String>`, `unasked: bool`, `workdir: PathBuf`,
+  `env: BTreeMap<String, String>` (the same remote-check context `tasks::waits::checker` uses)
+- `cap_bytes: u64` (resolved `worktree_cap`, default 100 GB)
+
+### Cadence and single-flight execution
+
+- **Startup delay:** `INITIAL_SWEEP_DELAY = 30s`, letting ants in a multi-ant daemon register, connect, and finish
+  `Attempts::settle_held` before the first cross-ant sweep.
+- **Interval:** `SWEEP_EVERY = 15m` (reduced from 1 hour so ended attempts reclaim promptly and the 15% disk floor
+  reacts before concurrent builds exhaust free space).
+- **Single-flight:** One sweep runs at a time inside the sweeper task. A `sweep_once()` entry point is exposed for
+  tests.
+
+### Four-phase sweep
+
+Each sweep executes four phases across all currently registered ants:
+
+1. **Discover, size, and fetch (no worktree locks held).**
+   - List `<home>/worktrees/<thread>` entries per ant and load `<home>/worktrees.json`.
+   - Measure disk usage per worktree in `tokio::task::spawn_blocking` (reusing cached `size_bytes` when
+     `size_at >= last_active_at` and `now - size_at < 1h` and the thread has no live harness; always re-measuring
+     otherwise).
+   - Collect unique repositories by canonical `Worktrees::common` across ants that have at least one worktree on disk
+     to evaluate, and run **one `git fetch --prune --quiet --no-tags` per remote of each unique repository** (taking
+     `Repository::fetching`, `FETCH_TIMEOUT = 60s`), recording `fetched_remotes: HashSet<String>` per repository.
+2. **Classify and verify (no worktree locks held).**
+   - For each distinct NATS connection / JetStream domain among registered ants with a task board, scan
+     `TASK_QUEUE_BUCKET` **once** (`stores.queue.scan(">", ...)`). This small bucket holds only open/due/live entries
+     and yields:
+     - every live attempt `(ant, thread)` (`DueReason::Running | Parked | WaitFired`), and
+     - every task currently waited on by another live wait (`waited_on_tasks` and `review_wait_parents`, see below).
+   - Resolve each worktree's `TaskId` from `<home>/worktrees.json` (performing a one-time `TASKS_BUCKET` `lasts(">")`
+     backfill only if an ant has unindexed worktrees on disk, e.g., immediately after upgrading an existing machine;
+     steady-state sweeps perform strictly point lookups `stores.last(&task_id)` for task worktrees on disk).
+   - For worktrees eligible for immediate removal (ended attempts, >= 7 days idle no-task threads, expired sessions) and
+     worktrees needed as cap/floor eviction candidates, run the "nothing would be lost" check (cleanliness, tips, remote
+     reachability, and merged-PR verification when needed).
+3. **Reclaim, enforce caps, and enforce the machine floor (short lock per removal).**
+   - Remove eligible clean worktrees (ended attempts, >= 7 days idle no-task threads, expired sessions).
+   - Enforce each ant's per-ant `worktree_cap` (idlest clean non-protected worktrees first).
+   - Enforce the 15% machine disk floor per filesystem/mount across all registered ants on that mount (idlest clean
+     non-protected worktrees first).
+   - Clean up orphaned branches `refs/heads/ants/<ant>/<thread>` that have no worktree directory on disk and hold no
+     unpushed commits once their attempt ended or session expired.
+   - Immediately before each removal: acquire `Worktrees::changing`, re-verify live/busy/`in_hand`/watched guards,
+     evict any idle harness on that thread, re-verify git cleanliness, record the branch in `<home>/worktrees.json`
+     (`removed`), and delete the worktree under `Repository::changes.alone()`.
+4. **Persist cache.**
+   - Atomically write `<home>/worktrees.json` (write sibling temp file, `fsync`/rename) for each ant, carrying cached
+     sizes, kept reasons, and the latest filesystem free-space snapshot for `ants doctor`.
+
+---
+
+## Eligibility and live-work guards
+
+### Never touched (protected from normal sweep, cap, and floor)
+
+A worktree for `(ant, thread)` is **never** removed — and never evicted for the per-ant cap or machine disk floor — if
+any of the following holds:
+
+1. **Prompt or background work in flight:**
+   - `thread` is in `Pool::in_hand` (an inbox message is queued or running on this thread), OR
+   - `Pool::slots` holds `Slot::Starting` for `thread`, OR
+   - `Pool::slots` holds `Slot::Ready(live)` with `live.busy > 0` (prompt running, including a final reply after
+     `task_done`) or `live.watch.is_some()` (watched background command running).
+2. **Live attempt on the thread:**
+   - `TASK_QUEUE_BUCKET` has an entry for `Assignee::Ant { ant }` with `thread == Some(thread)` and
+     `reason ∈ {Running, Parked, WaitFired}`, OR
+   - Point lookup `stores.last(&task_id)` shows `task.live_attempt().is_some_and(|a| a.ant == ant && a.thread == thread)`.
+3. **Another live wait still waits on this thread's task:**
+   - From the sweep's single `TASK_QUEUE_BUCKET` scan, any entry with `reason == DueReason::Parked` and `wait` set:
+     - `WaitKind::Task` with `wait.on == Some(target_id)` protects `target_id`.
+     - `WaitKind::Review` on parent `parent_id` protects child review tasks (`task.kind == TaskKind::Review` and
+       `task.id.parent() == Some(parent_id)`) while the parent's review wait remains armed.
+4. **Lost or stalled attempt whose task stays with the ant:**
+   - `task.state ∈ {Open, Stalled, Deferred}` and `task.assignee == Some(Assignee::Ant { ant })`. The worktree stays
+     for the ant's next attempt until the task closes or leaves the ant.
+5. **NATS read uncertainty (fail-closed):**
+   - On a bus that has a task board (`tasks.is_some()`), if reading `TASK_QUEUE_BUCKET` or `stores.last(&task_id)` fails
+     during the sweep, the worktree is treated as protected/unsure for that sweep and is not removed.
+
+### Idle harness eviction on safe removal
+
+An ended attempt's ACP harness often remains idle in `Pool::slots` for `idle_timeout` (default 10 minutes) after its
+last reply. Leaving an idle harness running with its `cwd` pointing into a deleted worktree would fail its next turn.
+When removing a worktree that passes all guards above, the sweeper checks `Pool::slots` under lock: if `Slot::Ready(live)`
+exists with `live.busy == 0`, `live.watch.is_none()`, and `thread` not in `Pool::in_hand`, it removes and closes that
+idle harness before unlinking the worktree. If a prompt started concurrently (`busy > 0`, `Slot::Starting`, or
+`in_hand`), the removal aborts cleanly.
+
+### Decision table
+
+| Thread category | Condition | Normal sweep | Cap / Floor |
+| --- | --- | --- | --- |
+| Any | Prompt running, `in_hand`, `Slot::Starting`, or watched background work | Never touched | Never touched |
+| Task thread | Live attempt (`Running`, `Parked`, `WaitFired`) | Never touched | Never touched |
+| Task thread | Another live wait waits on `task.id` | Never touched | Never touched |
+| Task thread | Attempt lost/stalled, `task.state ∈ {Open, Stalled, Deferred}` and `assignee == ant` | Kept for next attempt | Never touched |
+| Task thread | Ended attempt (`task.state ∈ {Done, Failed}` or `assignee != Some(ant)`) | Remove if nothing lost; else keep & report | Already handled in normal sweep |
+| No-task thread | Idle `< 7d`, session alive | Keep | Evict idlest first if nothing lost |
+| No-task thread | Idle `>= 7d`, session alive | Remove if nothing lost (keep session); else keep & report | Already handled in normal sweep |
+| Any | Session expired (`ants_sessions` missing, 30d), not protected | Remove if nothing lost (emit `ThreadExpired`); else keep & report | Already handled in normal sweep |
+
+---
+
+## The "nothing would be lost" check
+
+A candidate worktree `W` at `<home>/worktrees/<thread>` passes the check only when **all** steps below pass.
+
+### 1. Structural and lock checks
+
+- If `W/.git` does not exist:
+  - Check `<common>/worktrees/<name*>` for a registration pointing to `W/.git` whose `locked` file equals
+    `"initializing"` (a cut-short `Worktrees::register` add). Only then is `W` safe to remove as an aborted add.
+  - Otherwise `W` is an unexpected non-worktree directory: **keep** and report (`"not a registered git worktree"`).
+- If the worktree's registration holds a `locked` file (set by `git worktree lock`): **keep** and report
+  (`"worktree is locked"`).
+
+### 2. Uncommitted changes and in-progress git operations
+
+- Check `<admin>` (the gitdir named by `W/.git`) for any in-progress operation marker: `MERGE_HEAD`, `REBASE_HEAD`,
+  `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `rebase-merge/`, `rebase-apply/`. If any exists: **keep** and report
+  (e.g., `"rebase in progress"`).
+- Run:
+  ```sh
+  git -C <W> status --porcelain=v2 -z --untracked-files=normal --ignored=no
+  ```
+  - `--ignored=no` ignores `.gitignore`d build outputs (`target/`, `node_modules/`, etc.), which go with the worktree.
+  - `--untracked-files=normal` catches every file git neither tracks nor ignores without descending into huge
+    untracked trees.
+  - `-z` avoids path-quoting ambiguity on spaces, quotes, and newlines.
+  - Any non-empty stdout (modified, staged, deleted, renamed, unmerged, dirty submodule, untracked `?`) or non-zero exit
+    status: **keep** and report a concise count (e.g., `"3 uncommitted changes (1 untracked)"`).
+- Note: git stashes live in `<common>/refs/stash`, shared by the repository, not inside `W`, so removing `W` never drops
+  stashes.
+
+### 3. Commit tips to verify
+
+Every commit reachable from **all** of the following tips must be accounted for:
+
+1. **Checked-out `HEAD` of `W`:**
+   - Run `git -C <W> symbolic-ref --quiet --short HEAD`.
+   - If on a branch `B` (either `ants/<ant>/<thread>` or any other branch checked out in `W`): resolve `HEAD^{commit}`
+     and label it `branch <B>`.
+   - If detached (non-zero exit): resolve `HEAD^{commit}` and label it `detached HEAD (<short-sha>)`.
+2. **Thread's own branch `refs/heads/ants/<ant>/<thread>`:**
+   - If `W` switched to another branch or detached `HEAD`, still resolve `refs/heads/ants/<ant>/<thread>^{commit}` if
+     that ref exists and differs from `HEAD^{commit}`.
+
+### 4. Remote reachability (one `fetch --prune` per repo per sweep)
+
+In Phase 1, for each unique canonical `common` dir with candidate worktrees:
+
+- List remotes with `git -C <repo> remote`.
+- For each remote `r`, run `remote_git(&repo, ["fetch", "--prune", "--quiet", "--no-tags", r], FETCH_TIMEOUT)` under
+  `Repository::fetching`. Add `r` to `fetched_remotes` only if the fetch succeeded.
+
+Why track `fetched_remotes` instead of trusting stale `refs/remotes/*`? If a fetch fails, a remote branch that was
+force-deleted without merging would still appear in stale `refs/remotes/<r>/*` and falsely pass. Only remotes freshly
+fetched in this sweep count:
+
+- **Repository has at least one remote:**
+  - If `fetched_remotes` is empty: every tip check fails closed (**keep** and report `"could not fetch remote"`).
+  - Otherwise, for each tip `tip`, run:
+    ```sh
+    git -C <repo> rev-list --count <tip> --not --remotes=<r1> [--remotes=<r2> ...]
+    ```
+  - If the count is `0`: every commit on `tip` is on a freshly fetched remote (pushed branch, fast-forward merge, or
+    merge commit). **Safe** — zero forge checks needed.
+- **Repository has no remotes at all:**
+  - There is no remote to push to. Run `git -C <repo> rev-list --count <tip> --not HEAD`.
+  - If `0`: the worktree added zero commits beyond the main repository's `HEAD`, so deleting `W` and
+    `ants/<ant>/<thread>` loses no commits. **Safe.**
+  - If `> 0`: the commits exist only on `tip` and on no remote -> **keep** and report
+    (`"N commits on <label> (repository has no remote)"`).
+
+### 5. Merged pull request inclusion (no forge client in ants)
+
+Reached **only** when `W` is clean, the repo has `fetched_remotes` non-empty, a tip has commits not reachable from
+`fetched_remotes` (the common case for squash-merged or rebase-merged PRs whose remote head branch was deleted), and
+the thread belongs to a task whose `task.links` holds one or more `Link::PullRequest` entries.
+
+If the thread has no task, or the task has no `Link::PullRequest`: **keep** and report unpushed commits.
+
+#### Proof rule
+
+A tip `tip` is included in a merged pull request `(head_sha, merge_sha)` if and only if **all** of the following hold:
+
+1. The forge reported the pull request state as **`merged`** (never `open` or unmerged `closed`).
+2. `head_sha` is known (valid hex commit SHA of the PR's head branch at merge time) and exists in the local object store.
+3. `merge_sha`, when present, is reachable from `fetched_remotes`
+   (`git rev-list --count <merge_sha> --not --remotes=<r1> ... == 0`). This verifies the merged commit actually landed
+   on a remote of **this** repository (protecting against a task linking a PR in a different repository).
+4. `git -C <repo> merge-base --is-ancestor <tip> <head_sha>` exits `0`.
+   - Every commit in `tip` is at or before the exact PR head that merged — works identically for squash merges, rebase
+     merges, and after the base branch advances.
+   - Any commit made **after** the PR merged (or amended/rebased locally and never pushed into the merged PR) is NOT an
+     ancestor of `head_sha`, fails step 4, and is **kept and reported**.
+
+A worktree with multiple linked PRs on its task passes if each unpushed tip satisfies the proof rule against at least
+one merged `Link::PullRequest` of that task.
+
+#### Where `(head_sha, merge_sha)` comes from
+
+1. **Recorded on `Task.links` (`Link::PullRequest.merged`):**
+   Add an optional field to `Link::PullRequest` in `crates/ants-proto/src/tasks.rs` (additive; unknown fields are
+   ignored by readers):
+   ```rust
+   #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+   pub struct MergedPull {
+       /// The PR's head commit SHA at merge time, when known.
+       #[serde(default, skip_serializing_if = "Option::is_none")]
+       pub head: Option<String>,
+       /// The resulting merge commit SHA on the target branch, when known.
+       #[serde(default, skip_serializing_if = "Option::is_none")]
+       pub merge: Option<String>,
+   }
+
+   // Inside Link::PullRequest:
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub merged: Option<MergedPull>,
+   ```
+   Two writers populate `Link::PullRequest.merged` in `TASKS_BUCKET`:
+   - **Anthub (`crates/ants-daemon/src/tasks/keeper/forge.rs`):** When `ants signer`'s task keeper consumes
+     `kind: "landed"` on `ANTS_FORGE` (`ants.forge.<repo>.pull.<n>`), it updates the matching `Link::PullRequest` on the
+     linked task with `MergedPull { head: event.head, merge: Some(event.merge_sha) }`.
+     - *Cross-team additive contract (`hub-q8w`):* Anthub's `landed` event (`anthub` PR #49 / `ants` PR #6) currently
+       carries `merge_sha` and not `head`. Because Anthub deletes a PR's head branch on merge and `ants` merges with
+       `--squash`, task `hub-q8w` on board `hub` asks `team anthub` to add optional `"head": "<sha>"` (the PR head
+       commit SHA that landed) to `kind: "landed"` events. Because additive fields are non-breaking, `ants` parses
+       `head: Option<String>` immediately (failing closed when absent), and `hub-q8w` gates `ants-vd4`'s end-to-end
+       acceptance (Task 7 below).
+   - **GitHub / Forgejo PR waits (`crates/ants-daemon/src/tasks/waits/checker/pull_request.rs`):** When a `pull_request`
+     wait observes `State::Merged`, it passes `MergedPull { head: seen.head, merge: seen.commit }` when updating/closing
+     the task, sparing the sweeper a duplicate `pr-blocked` run.
+2. **On-demand `pr-blocked` trail check (GitHub and Forgejo):**
+   - If `Link::PullRequest.merged` is `None` and `PullRef::parse(&url)` matches GitHub (`/pull/N`) or Forgejo
+     (`/pulls/N`):
+     - Check `<home>/worktrees.json`'s `merged_prs[url]` cache first (a merged PR is immutable).
+     - Otherwise, if the daemon runs trails (`trails.is_some()`), invoke saved trail `pr-blocked` through the same
+       `TrailChecks` path and allow-rule / `unasked` / `task.untrusted` / `FORGEJO_TOKEN` / 60s timeout rules as
+       `tasks::waits::checker::pull_request`.
+     - Extend `Seen` (`pull_request.rs`) to read optional `"head"` (valid hex SHA, <= 64 chars) alongside `"state"` and
+       `"commit"`, and update the `pr-blocked` script in `contrib/skills/ants-pr-watch/SKILL.md` to emit `"head"`
+       (`headRefOid` on GitHub, `pull["head"]["sha"]` on Forgejo).
+     - If `state == Merged`: cache `MergedPull { head, merge: commit }` in `worktrees.json`'s `merged_prs[url]`.
+     - If `state == Merged` but `head` is `None` (older saved `pr-blocked` without `head`), or `pr-blocked` is not
+       saved, or the daemon runs no trails, or the command fails: **fail closed** (keep and report why, e.g.,
+       `"PR #42 merged, but trail pr-blocked did not report its head commit"` or `"no trail pr-blocked saved"`).
+   - If `Link::PullRequest.merged` is `None` and `PullRef::parse(&url)` is `None` (e.g., an Anthub PR whose `landed`
+     event never arrived, or an unknown forge): **fail closed** (keep and report unpushed commits).
+
+### 6. Branch deletion on removal
+
+Once a worktree `W` passes all checks:
+
+- Remove `W` and its git worktree registration (`Worktrees::unregister`, falling back to `git worktree remove --force`
+  + `git worktree prune` as today).
+- Delete `refs/heads/ants/<ant>/<thread>` (`Worktrees::delete_branch`), which is guaranteed safe because every commit on
+  it was verified on a fetched remote or in a merged PR.
+- Do **not** delete custom local branches `B != ants/<ant>/<thread>` checked out in `W`: only `W` and its registration
+  are removed, while `B` is recorded in `worktrees.json`'s `removed` map for recreation (below).
+- Because worktrees holding unpushed commits are now kept rather than deleted, `tell_kept_branches` on worktree removal
+  is retired; kept worktrees are reported in `ants doctor` instead.
+
+---
+
+## Idle no-task threads, per-ant cap, and machine disk floor
+
+### Idle no-task threads (7 days)
+
+- Constant: `NO_TASK_IDLE_AFTER = Duration::from_hours(7 * 24)`.
+- Track `last_active_at: DateTime<Utc>` per thread in `<home>/worktrees.json`, updated in `Pool` when a prompt starts
+  and finishes (`Lease::drop`). For worktrees on disk with no recorded timestamp (pre-upgrade or recreated state), fall
+  back to `SESSIONS_BUCKET` KV message timestamp (`DirectKv::lookup_stored`), then the worktree directory's mtime.
+- When a no-task thread has `now - last_active_at >= 7d` and passes live guards and the "nothing would be lost" check,
+  its worktree is removed and its session in `ants_sessions` is **kept**.
+
+### Per-ant disk cap (`worktree_cap`, default 100 GB)
+
+- **Config key:** `worktree_cap` on `[[ant]]` and as a fixed key on `[[ant_template]]`.
+  - Parsed with `crate::monitoring::storage::parse_size` (raw bytes or string with `B`/`K`/`KB`/`M`/`MB`/`G`/`GB`/`T`/`TB`,
+    1024-based, consistent with `[storage] max_file_store`).
+  - Default: `DEFAULT_WORKTREE_CAP = 100 << 30` (`100GB`).
+  - Validation: must be `> 0` (rejects `0` to avoid ambiguity between "unlimited" and "evict everything").
+  - Local machine setting only (not in `SHARED_FIELDS`, because disk capacity is per machine). Editable via
+    `config/edit.rs` (`ants ant set` on local config) and emitted by `config/entry.rs` when non-default.
+- **Sizing:** Recursive **iterative** walk (bounded open FDs, no symlink traversal, ignores `ErrorKind::NotFound`
+  disappearing build temp files) in `spawn_blocking`. On Unix, sum `MetadataExt::blocks() * 512` (allocated disk bytes,
+  matching `du -sk` and avoiding sparse-file overcount); on Windows, sum `metadata.len()`.
+- **Eviction:** After Phase 3's ended-attempt and 7-day idle removals, if the ant's remaining worktree bytes exceed
+  `worktree_cap`:
+  - Gather remaining non-protected worktrees of that ant that pass the "nothing would be lost" check.
+  - Sort by `(last_active_at, thread_id)` ascending (idle longest first).
+  - Evict one by one (re-verifying under `Worktrees::changing`) until `total_bytes <= cap_bytes` or no clean evictable
+    worktree remains.
+  - If `total_bytes > cap_bytes` still holds (only live or unsaved worktrees remain), stop and record `over_cap = true`
+    in `<home>/worktrees.json` so `ants doctor` warns.
+
+### Machine disk floor (15% free)
+
+- Constant: `MACHINE_DISK_FLOOR_PERCENT = 15` (fixed; not a config knob).
+- **Measurement:** Cross-platform helper in `crates/ants-daemon/src/worktrees/disk.rs`:
+  - Unix: `libc::statvfs` on `<home>/worktrees` (or `<home>` if missing), using `f_bavail * f_frsize` (available to
+    unprivileged users) and `f_blocks * f_frsize`, grouped by filesystem device id (`MetadataExt::dev()`).
+  - Windows: `windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW`, grouped by volume root.
+  - Check via exact `u128` cross-multiplication: `avail_bytes * 100 < total_bytes * 15`.
+- **Eviction:** Runs after all per-ant caps in Phase 3, once per unique filesystem/mount hosting registered ants:
+  - While `avail_bytes * 100 < total_bytes * 15`:
+    - Pool remaining non-protected, clean worktrees across **all** registered ants on that mount.
+    - Sort globally by `(last_active_at, ant, thread_id)` ascending (idlest thread across ants first).
+    - Evict the idlest worktree (under its ant's `Worktrees::changing`), then re-query `statvfs` / `GetDiskFreeSpaceExW`
+      so copy-on-write / shared blocks and concurrent disk changes are reflected accurately.
+    - Stop as soon as free space reaches `>= 15%` or no clean evictable worktree remains (bounded by candidate count,
+      avoiding any loop if APFS snapshots or external files hold disk space).
+  - If still `< 15%` free with no clean evictable worktrees left, stop and record the snapshot in `worktrees.json` so
+    `ants doctor` warns.
+
+---
+
+## Local state cache and `ants doctor`
+
+### `<home>/worktrees.json`
+
+One small atomic JSON file per ant, written by the sweeper (and by retirement cleanup), read read-only by `ants doctor`
+and `Worktrees::checkout`:
+
+```json
+{
+  "version": 1,
+  "swept_at": "2026-12-10T04:45:00Z",
+  "cap_bytes": 107374182400,
+  "total_bytes": 14200000000,
+  "over_cap": false,
+  "disk_floor": {
+    "free_bytes": 62000000000,
+    "total_bytes": 500000000000,
+    "free_percent": 12,
+    "below_floor": true
+  },
+  "worktrees": {
+    "01a25e3c-1c42-77dc-abdb-a3255a0891ce": {
+      "task": "ants-vd4.1",
+      "task_checked": true,
+      "branch": "ants/rauru/01a25e3c-1c42-77dc-abdb-a3255a0891ce",
+      "size_bytes": 3200000000,
+      "size_at": "2026-12-10T04:45:00Z",
+      "last_active_at": "2026-12-09T18:00:00Z",
+      "state": "kept_unsaved",
+      "why": "2 modified files, 1 untracked file; 1 commit on ants/rauru/... not on a remote"
+    }
+  },
+  "removed": {
+    "01a25d00-0000-7000-8000-000000000001": {
+      "branch": "fix/custom-name",
+      "detached": false,
+      "removed_at": "2026-12-10T04:45:00Z"
+    }
+  },
+  "merged_prs": {
+    "https://github.com/org/repo/pull/42": {
+      "head": "abc123...",
+      "merge": "def456..."
+    }
+  }
+}
+```
+
+- `worktrees[thread].state` is one of `live`, `active_task` (lost/stalled owned), `idle`, or `kept_unsaved`.
+- `removed` entries older than 90 days (3x `ants_sessions` TTL) are pruned each sweep; `merged_prs` entries no longer
+  referenced by any task worktree on disk are pruned each sweep.
+- `task` is recorded immediately when a task attempt starts (`dispatch::follow::start`) or is seen on a thread
+  (`daemon/handling.rs`), setting `task_checked = true`. If any worktree on disk has `task_checked == false` (upgrade
+  from an older daemon or missing state file), Phase 2 performs a single `TASKS_BUCKET` `lasts(">")` backfill to
+  populate `task` and `task_checked = true` for all unindexed worktrees of that ant; subsequent sweeps never scan
+  `TASKS_BUCKET`.
+- Corrupt or missing `worktrees.json` logs a warning and rebuilds cleanly on the next sweep (never blocking daemon
+  startup).
+
+### `ants doctor` checks (`crates/ants/src/doctor/worktrees.rs`)
+
+Fast, read-only, zero recursive disk walks, zero git/network calls:
+
+1. **`ant <name> worktrees`** (for every configured ant with worktrees enabled or existing `<home>/worktrees/` entries):
+   - Reads `<home>/worktrees.json` and checks `std::fs::read_dir(<home>/worktrees)` (one directory listing, no
+     recursion) to notice unswept directories and filter out any kept entry the user already deleted by hand.
+   - Reports disk use against `worktree_cap` using `storage::show_size` (e.g., `14.2 GB of 100.0 GB cap`).
+   - Status is **`Warn`** if:
+     - Any `kept_unsaved` worktree remains on disk: lists each with **ant** (check name), **thread**, **task** (or
+       `no task`), **what would be lost** (`why`), and **disk taken** (`show_size(size_bytes)`), with fix pointing to
+       the worktree path (`inspect <path>, commit and push or discard changes; the next sweep removes it once clean`).
+     - `total_bytes > cap_bytes`: notes that live or unsaved worktrees alone exceed `worktree_cap`, with fix suggesting
+       freeing unsaved worktrees or raising `worktree_cap`.
+   - Status is **`Ok`** when under cap and no kept unsaved worktrees remain.
+2. **Retired ant homes with kept worktrees:**
+   - Scans `<home>/.ants/agents/*` (as `doctor/moves.rs` already does for left-behind homes) for unlisted homes whose
+     `worktrees.json` still lists existing `kept_unsaved` worktrees, emitting a `Warn` check `retired ant <name> worktrees`
+     with the same fields so kept worktrees from retired ants remain visible until resolved.
+3. **`worktree disk floor`** (once per unique filesystem hosting configured ants' worktrees):
+   - Calls `statvfs` / `GetDiskFreeSpaceExW` live (one syscall).
+   - **`Warn`** when `< 15%` free, showing free/total bytes, percent free, and aggregate cached worktree bytes across
+     ants on that mount. **`Ok`** when `>= 15%` free.
+
+---
+
+## Recreating a removed worktree on a later message
+
+When a message arrives for `thread` whose worktree was removed (indicated by either a `removed[thread]` record in
+`<home>/worktrees.json`, or `stored.cwd` in `ants_sessions` matching `<home>/worktrees/<thread>` while
+`<home>/worktrees/<thread>/.git` is missing):
+
+1. **Determine target branch `B`:**
+   - From `removed[thread]`: if `detached == false`, use `removed[thread].branch`; if `detached == true`, fall back to
+     `ants/<ant>/<thread>`.
+   - If `removed[thread]` is absent (e.g., manual deletion or > 90 days old): use `ants/<ant>/<thread>`.
+2. **Check the remote first (when the repo has a default remote `R`):**
+   - Under `Repository::fetching`, run a targeted fetch of `B`:
+     ```sh
+     git -C <repo> fetch --quiet --no-tags <R> refs/heads/<B>:refs/remotes/<R>/<B>
+     ```
+   - **If the fetch succeeds** (remote `R` still has `B`):
+     - Under `Repository::changes`, create `<home>/worktrees/<thread>` on branch `B` at `refs/remotes/<R>/<B>`:
+       - If local `refs/heads/<B>` does not exist: create `B` at `refs/remotes/<R>/<B>` (`--no-track`, matching
+         existing `Worktrees::add`).
+       - If local `refs/heads/<B>` exists (e.g., a custom branch left intact at removal) and is not checked out
+         elsewhere: if `B` is an ancestor of `refs/remotes/<R>/<B>` (no local unpushed commits), reset `B` to
+         `refs/remotes/<R>/<B>` and check it out; otherwise check out local `B` as-is so no local commits are lost.
+       - If local `refs/heads/<B>` is checked out in another worktree: fall back to creating `ants/<ant>/<thread>` at
+         `refs/remotes/<R>/<B>` and note the branch name in the `[ants]` line.
+     - Record `Recreated::FromRemote { branch, remote_ref: format!("{R}/{B}") }`.
+   - **If the remote does not have `B` (or there is no remote):**
+     - Resolve `start` from the ant's `worktree_base` (`Worktrees::start`: `HEAD` for `Base::Head`, fetched default
+       branch of default remote for `Base::Upstream`).
+     - Create `<home>/worktrees/<thread>` on branch `B` starting at `start` (if custom local `refs/heads/<B>` still
+       exists with 0 commits outside `fetched_remotes` / merged, reset `B` to `start`; if it holds local unpushed
+       commits, do not overwrite — check it out as-is or fall back to `ants/<ant>/<thread>` from `start`).
+     - Record `Recreated::FromBase { branch, base: self.base, start_ref, remote_missing: Option<String>, was_detached: bool }`.
+3. **Session resumption and `[ants]` line:**
+   - `Worktrees::checkout` returns `Checkout { cwd: PathBuf, recreated: Option<Recreated> }`.
+   - Because `cwd` is the exact same path `<home>/worktrees/<thread>`, `Pool::directory` sees `same_dir(&stored.cwd, &cwd)`
+     and `Pool::start` **resumes** the kept session in `ants_sessions` (or starts fresh if the session expired).
+   - Clear `removed[thread]` in `<home>/worktrees.json` once the worktree is created, and hold `pending_notice` on the
+     thread until the first prompt is actually handed to the harness (so a harness-start failure/retry never drops the
+     notice).
+   - Prepend one `[ants]` line to that prompt:
+     - From remote:
+       ```text
+       [ants] This thread's earlier worktree was removed and recreated on branch <branch> from <remote>/<branch>.
+       ```
+     - From `worktree_base`:
+       ```text
+       [ants] This thread's earlier worktree was removed and recreated on branch <branch> from worktree_base (<start_ref>; <remote> no longer had <branch>).
+       ```
+     - Detached-HEAD fallback:
+       ```text
+       [ants] This thread's earlier worktree (detached HEAD) was removed and recreated on branch <branch> from worktree_base (<start_ref>).
+       ```
+   - If `worktrees = false` was turned off before the later message arrives, `Pool::worktrees()` is `None` and the
+     existing `Rebuild::Relocated` path runs unchanged.
+
+---
+
+## Retirement and admin orders
+
+All three retirement paths share one helper, `worktrees::retire::clean_home(ant, home, stores, trails)` (using the same
+"nothing would be lost" verifier and `Worktrees::left_behind` repo discovery, so it works even after the ant's `[[ant]]`
+table has been removed from `config.toml`):
+
+1. **`ants ant retire ANT` (`AdminOp::Retire`):**
+   - `crates/ants-daemon/src/admin/retire.rs::apply`:
+     - After `stopped` completes (line 53):
+       - If `!stopped`: do **not** delete worktrees while the ant may still have local prompts winding down; report every
+         existing worktree in `worktrees_kept` with reason `"ant had not finished stopping"`.
+       - If `stopped`: if `<home>/worktrees/` has directories and `unlisted.creds` is present, optionally perform quick
+         point lookups of `TASKS_BUCKET` (before revoking `unlisted.creds`) to refresh any newly merged
+         `Link::PullRequest.merged` into `<home>/worktrees.json`, since `Permissions::for_host()` does not read
+         `TASKS_BUCKET`.
+     - After key revocation and credential deletion (and also on the `unlisted.key.is_none()` branch), run
+       `clean_home(...)` inside `turn.aside(...)` so JetStream progress acks continue during `git fetch --prune` and
+       directory deletion.
+     - Add two additive fields to `AdminOutcome.result` JSON:
+       ```json
+       "worktrees_removed": 12,
+       "worktrees_kept": [
+         {
+           "thread": "01a25e3c-1c42-77dc-abdb-a3255a0891ce",
+           "path": "/Users/quang/.ants/agents/foo/worktrees/01a25e3c-1c42-77dc-abdb-a3255a0891ce",
+           "task": "ants-vd4.1",
+           "why": "2 modified files; 1 commit on ants/foo/... not on a remote",
+           "size_bytes": 1420000000
+         }
+       ]
+       ```
+     - Update `<home>/worktrees.json` with the remaining kept worktrees so `ants doctor` reports them accurately.
+   - `crates/ants/src/admin/orders/retire.rs::retire`: format `worktrees_removed` and `worktrees_kept` via the shared
+     formatter below.
+2. **`ants retire ANT` (`crates/ants/src/signing/retire.rs`):**
+   - Runs `clean_home(...)` after the ant stops and its credentials are revoked (passing `colony` for optional
+     `TASKS_BUCKET` point lookups), prints the formatted summary, and updates `home_note()` to note that clean worktrees
+     were removed while memory, task database, and any kept worktrees stay.
+3. **`retire_ant` MCP tool (`crates/ants/src/signing/manager.rs`):**
+   - Runs `clean_home(...)` after stopping and revoking (passing the manager's `js` for optional `TASKS_BUCKET` point
+     lookups) and appends the formatted summary lines to the tool's response text.
+
+Shared retirement outcome format:
+
+```text
+Removed 12 worktrees with nothing to lose.
+Kept 1 worktree:
+  01a25e3c-1c42-77dc-abdb-a3255a0891ce (ants-vd4.1, 1.3 GB): 2 modified files — /Users/quang/.ants/agents/foo/worktrees/01a25e3c-...
+```
+
+---
+
+## Surfaces
+
+| Surface | What this feature offers |
+| --- | --- |
+| **CLI (`ants retire`, `ants ant retire`)** | Removes clean worktrees on retirement and prints removed count plus every kept worktree (thread, task, size, reason, path). No new subcommand or flag; routine removal is automatic. |
+| **`ants doctor`** | `ant <name> worktrees` (disk use vs `worktree_cap`; warns with ant, thread, task, what would be lost, and disk taken for kept unsaved/unsure worktrees, and warns when live/unsaved work alone passes the cap), `retired ant <name> worktrees` (kept worktrees in retired homes), and `worktree disk floor` (live free space vs 15% floor). Uses cached sweep sizes; no recursive disk walk. |
+| **Admin orders** | `AdminOp::Retire` removes clean worktrees and reports `worktrees_removed` and `worktrees_kept` in `AdminOutcome.result`. `worktree_cap` is a local machine key in `config/edit.rs` (not a shared setting). |
+| **Docs (`docs/config.md#worktrees`, `docs/architecture.md`, `docs/operations.md`)** | Documents `worktree_cap` (default `100GB`), when a worktree goes and when it is kept, live and lost/stalled guards, 7-day idle no-task rule, 15% machine floor, recreation on the earlier branch with its `[ants]` line, retirement cleanup, and `ants doctor` reporting. |
+| **`ants chat`** | Nothing: removal requires no user action; `ants doctor` and retirement outcomes surface kept worktrees. |
+| **Web client (`ants-web`)** | Nothing: same reason as `ants chat`. |
+| **MCP tools** | No new tool; existing `retire_ant` includes the shared retirement worktree outcome lines. |
+| **`contrib/skills/`** | No new skill or user workflow for worktree cleanup. Existing `pr-blocked` script in `contrib/skills/ants-pr-watch/SKILL.md` gains additive `"head"` (`headRefOid` / `pull["head"]["sha"]`) so squash/rebase-merged GitHub and Forgejo PRs verify commit inclusion. |
+
+---
+
+## Proposed build task split (under `ants-vd4`)
+
+One task per seam, sized for independent PRs with unit/integration tests:
+
+1. **Config, disk measurement, and `<home>/worktrees.json` state store**
+   - *Scope:* `worktree_cap` on `[[ant]]` and `[[ant_template]]` (default `100GB`, `> 0`, `storage::parse_size`,
+     `config/entry.rs`, `config/edit.rs`); `worktrees/disk.rs` (`statvfs` via `libc`, `GetDiskFreeSpaceExW` via
+     `windows-sys`, iterative no-symlink `spawn_blocking` size walker); atomic `<home>/worktrees.json` persistence
+     (task index, `last_active_at`, cached sizes, kept reasons, 90d `removed` map, `merged_prs` cache, `disk_floor`);
+     `Pool` `last_active_at` updates and `thread -> task_id` recording on attempt start/handling.
+   - *Depends on:* none.
+   - *Acceptance:* `worktree_cap` parses/validates on `[[ant]]` and `[[ant_template]]`; disk free/size helpers pass
+     unit tests (including symlinks and sparse/ignored files); `worktrees.json` round-trips atomically and tracks
+     `last_active_at` and `task_id`.
+
+2. **Merged-PR metadata on `Link::PullRequest`, forge keeper, and `pr-blocked`**
+   - *Scope:* Additive `MergedPull { head, merge }` on `Link::PullRequest` in `ants-proto`; populate on
+     `Change::Landed` in `tasks/keeper/forge.rs` (accepting additive `head: Option<String>` + `merge_sha`) and on
+     `State::Merged` in `tasks/waits/checker/pull_request.rs`; parse optional `"head"` in `pull_request::Seen`; update
+     `pr-blocked` snippet in `contrib/skills/ants-pr-watch/SKILL.md`.
+   - *Cross-team companion (`hub-q8w`, filed on board `hub`):* Asks `team anthub` to emit additive `"head": "<sha>"` on
+     `kind: "landed"` events in `ants.forge.<repo>.pull.<n>`. Does not block building Tasks 1–6 (which parse
+     `head: Option<String>` and fail closed when absent), and gates Task 7's end-to-end acceptance because Anthub
+     deletes merged branches and `ants` squash-merges.
+   - *Depends on:* none (parallel with Task 1; `forge.rs` wiring builds on anthub PR #6 once merged).
+   - *Acceptance:* `Link::PullRequest` round-trips with and without `merged`; `Landed` and `pr-blocked` merge paths
+     record `MergedPull` on the task; `Seen::read` accepts `head` and degrades cleanly when omitted.
+
+3. **"Nothing would be lost" verifier and safe worktree removal**
+   - *Scope:* `worktrees/verify.rs`: per-repo `git fetch --prune --quiet --no-tags` tracking `fetched_remotes`,
+     `git status --porcelain=v2 -z --untracked-files=normal --ignored=no`, in-progress op markers, lock & cut-short-add
+     checks, multi-tip check (checked-out branch, `ants/<ant>/<thread>`, detached `HEAD`, no-remote repo case),
+     merged-PR proof (`merge` on `fetched_remotes` + `merge-base --is-ancestor`), on-demand `pr-blocked` trail check
+     with `merged_prs` caching; safe removal recording `removed[thread]` and deleting only `ants/<ant>/<thread>`.
+   - *Depends on:* Tasks 1 and 2.
+   - *Acceptance:* Unit tests cover clean pushed, ignored build outputs (`target/`), dirty tracked, untracked
+     non-ignored, in-progress rebase/merge, locked worktree, custom branch unpushed, detached `HEAD` unpushed,
+     squash-merged PR included, commit after merge rejected, fetch failure fail-closed, and missing/outdated
+     `pr-blocked` fail-closed.
+
+4. **Daemon-wide `Sweeper` (cadence, live guards, 7d idle, cap, 15% machine floor)**
+   - *Scope:* `worktrees/sweep.rs` wired into `crates/ants/src/serve.rs` and `daemon::run_until` (replacing
+     `Pool::prune_worktrees_every` and `tell_kept_branches`); 30s initial delay / 15m cadence; single
+     `TASK_QUEUE_BUCKET` scan per sweep (live attempts + `WaitKind::Task` / `WaitKind::Review` waits); O(1)
+     `TASKS_BUCKET` point lookups with one-time backfill for pre-upgrade worktrees; idle harness eviction and TOCTOU
+     re-verification under `Worktrees::changing`; ended-attempt, lost/stalled-owned, 7d idle (keeping session),
+     session-expiry, per-ant cap, and 15% per-mount machine floor rules; orphaned branch cleanup.
+   - *Depends on:* Task 3.
+   - *Acceptance:* Integration tests cover every row of the eligibility table, idle harness eviction vs busy/in-hand
+     protection, cap eviction idlest-first stopping at unsaved/live, cross-ant floor eviction idlest-first stopping at
+     unsaved/live, and NATS-error fail-closed behavior.
+
+5. **Worktree recreation on earlier branch and `[ants]` prompt line**
+   - *Scope:* `Worktrees::checkout` recreation flow (targeted remote branch fetch -> from remote while present else
+     `worktree_base`, safe custom-branch handling, detached-HEAD fallback to `ants/<ant>/<thread>`); `Pool::directory`
+     / `Pool::start` / `Pool::run_for` carrying `Recreated` and prepending the `[ants]` line on the first prompt while
+     resuming the kept session (preserving pending notice across harness-start retries).
+   - *Depends on:* Tasks 1 and 3.
+   - *Acceptance:* Tests verify recreation from remote when branch exists, recreation from `worktree_base` (`head` and
+     `upstream`) when remote deleted the branch, custom branch recreation, detached-HEAD fallback, session resumption
+     in place, and exact `[ants]` line delivery (including after a simulated start retry).
+
+6. **Retirement worktree cleanup and admin order outcome**
+   - *Scope:* Shared `worktrees/retire.rs` (`clean_home` + outcome formatter) wired into `admin/retire.rs` (under
+     `turn.aside`, additive `worktrees_removed` and `worktrees_kept` in `AdminOutcome.result`, optional pre-revoke
+     task refresh), `crates/ants/src/admin/orders/retire.rs`, `crates/ants/src/signing/retire.rs` (including
+     `home_note`), and `crates/ants/src/signing/manager.rs`.
+   - *Depends on:* Task 3.
+   - *Acceptance:* Tests for `AdminOp::Retire`, `ants retire`, and `retire_ant` verify clean worktrees are removed,
+     dirty/unpushed worktrees are kept and named in the outcome (and in `worktrees.json`), `!stopped` keeps worktrees
+     safely, and the rest of the home stays intact.
+
+7. **`ants doctor` checks, docs, and end-to-end acceptance**
+   - *Scope:* `crates/ants/src/doctor/worktrees.rs` (`ant <name> worktrees`, `retired ant <name> worktrees`,
+     `worktree disk floor` using cached sizes and live `statvfs`); update `docs/config.md#worktrees`,
+     `docs/architecture.md`, and `docs/operations.md`; end-to-end test covering the full `ants-vd4` acceptance criteria.
+   - *Depends on:* Tasks 4, 5, 6, and `hub-q8w` (so end-to-end acceptance covers squash-merged Anthub PRs whose remote
+     branches are deleted on merge).
+   - *Acceptance:* `ants doctor` reports disk use vs cap, kept unsaved worktrees with all five required fields,
+     over-cap and under-floor warnings without walking worktrees; docs match config and behavior; `scripts/check.sh`
+     passes.
