@@ -105,35 +105,41 @@ impl Event {
             "the event was relayed"
         );
         let event: Self = serde_json::from_slice(&msg.payload)?;
+        let id = msg.headers.as_ref().and_then(|map| map.get(NATS_MESSAGE_ID)).map(async_nats::HeaderValue::as_str);
+        event.check(msg.subject.as_str(), id)?;
+        Ok(event)
+    }
+
+    /// Checks an event read from `subject` with the `Nats-Msg-Id` `id`. `repo` is the full name `ACCOUNT/REPO`, or a
+    /// plain `REPO` as anthub sent it before accounts; the subject carries the plain `REPO` and `url` is
+    /// `BASE/{repo}#N`.
+    fn check(&self, subject: &str, id: Option<&str>) -> Result<()> {
         ensure!(
-            !event.id.is_empty() && !event.id.chars().any(|c| c.is_whitespace() || c.is_control()),
+            !self.id.is_empty() && !self.id.chars().any(|c| c.is_whitespace() || c.is_control()),
             "the event has an invalid ID"
         );
+        ensure!(id == Some(self.id.as_str()), "the event ID does not match Nats-Msg-Id");
         ensure!(
-            msg.headers.as_ref().and_then(|map| map.get(NATS_MESSAGE_ID)).is_some_and(|id| id.as_str() == event.id),
-            "the event ID does not match Nats-Msg-Id"
-        );
-        ensure!(
-            !event.source.is_empty() && event.source.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+            !self.source.is_empty() && self.source.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
             "the event has an invalid source"
         );
-        ensure!(event.sequence > 0, "the event has no sequence");
-        ensure!(
-            !event.repo.is_empty()
-                && event.repo.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b)),
-            "the event has an invalid repository"
-        );
-        let scope = event.pull.map_or_else(|| "main".to_owned(), |n| format!("pull.{n}"));
-        ensure!(
-            msg.subject.as_str() == format!("ants.forge.{}.{scope}", event.repo),
-            "the event has the wrong subject"
-        );
-        let link = event.pull.map_or_else(String::new, |n| format!("#{n}"));
-        let origin = &event.base_url;
+        ensure!(self.sequence > 0, "the event has no sequence");
+        let name = |part: &str| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
+        };
+        let repo = match self.repo.split_once('/') {
+            Some((account, repo)) => (name(account) && name(repo)).then_some(repo),
+            None => name(&self.repo).then_some(self.repo.as_str()),
+        };
+        let Some(repo) = repo else { bail!("the event has an invalid repository") };
+        let scope = self.pull.map_or_else(|| "main".to_owned(), |n| format!("pull.{n}"));
+        ensure!(subject == format!("ants.forge.{repo}.{scope}"), "the event has the wrong subject");
+        let link = self.pull.map_or_else(String::new, |n| format!("#{n}"));
+        let origin = &self.base_url;
         let host = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"));
         ensure!(
-            event.pull != Some(0)
-                && event.url == format!("{origin}/{}{link}", event.repo)
+            self.pull != Some(0)
+                && self.url == format!("{origin}/{}{link}", self.repo)
                 && host.is_some_and(|host| {
                     !host.is_empty()
                         && !host.contains(['@', '/', '?', '#', '\\'])
@@ -141,13 +147,13 @@ impl Event {
                 }),
             "the event has an invalid URL"
         );
-        ensure!(event.thread.is_none() || event.pull.is_some(), "a main event names a task thread");
-        if let Some(thread) = &event.thread
-            && let Some((branch, author)) = event.pull_author()
+        ensure!(self.thread.is_none() || self.pull.is_some(), "a main event names a task thread");
+        if let Some(thread) = &self.thread
+            && let Some((branch, author)) = self.pull_author()
         {
             ensure!(branch == format!("ants/{author}/{thread}"), "the thread does not match the pull branch");
         }
-        Ok(event)
+        Ok(())
     }
 
     fn notice(&self, ant: &UserId) -> Option<String> {
@@ -293,4 +299,49 @@ async fn send_notice(js: &jetstream::Context, notice: &Envelope) -> Result<()> {
         .payload(serde_json::to_vec(notice)?.into());
     js.send_publish(subject, message).await?.await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Forge events checked against their subject: the full `ACCOUNT/REPO` name and the plain `REPO` of before.
+    use super::*;
+
+    fn event(repo: &str, url: &str) -> Event {
+        serde_json::from_value(serde_json::json!({
+            "id": "01JF0000000000000000000001", "kind": "pushed", "source": "src", "sequence": 1,
+            "base_url": "https://anthub.quangle.net", "repo": repo, "pull": 12, "url": url,
+            "branch": "b", "author": "hudson",
+        }))
+        .unwrap()
+    }
+
+    const ID: Option<&str> = Some("01JF0000000000000000000001");
+
+    #[test]
+    fn full_name_is_read_with_the_plain_repo_in_the_subject() {
+        let e = event("quang/ants", "https://anthub.quangle.net/quang/ants#12");
+        e.check("ants.forge.ants.pull.12", ID).unwrap();
+        assert!(e.check("ants.forge.quang/ants.pull.12", ID).is_err());
+        assert!(e.check("ants.forge.other.pull.12", ID).is_err());
+    }
+
+    #[test]
+    fn plain_repo_is_still_read() {
+        event("ants", "https://anthub.quangle.net/ants#12").check("ants.forge.ants.pull.12", ID).unwrap();
+    }
+
+    #[test]
+    fn url_must_carry_the_name_the_event_gives() {
+        let e = event("quang/ants", "https://anthub.quangle.net/ants#12");
+        assert!(e.check("ants.forge.ants.pull.12", ID).is_err());
+    }
+
+    #[test]
+    fn invalid_names_are_refused() {
+        for repo in ["quang/", "/ants", "a/b/c", "Quang/ants", "quang/an ts", ""] {
+            let e = event(repo, &format!("https://anthub.quangle.net/{repo}#12"));
+            let last = repo.rsplit('/').next().unwrap();
+            assert!(e.check(&format!("ants.forge.{last}.pull.12"), ID).is_err(), "{repo:?}");
+        }
+    }
 }
