@@ -550,7 +550,12 @@ async fn a_read_of_several_keys_tells_a_missing_bucket_from_the_hub_out_of_reach
 #[tokio::test]
 async fn a_message_held_past_the_ack_wait_keeps_its_attempts() {
     let Some((hub, uplinked)) = Uplinked::start().await else { return };
-    let (bus, _) = Bus::connect(hub, &uplinked.url(), Some(&"hub".parse().unwrap())).await;
+    let (mut bus, _) = Bus::connect(hub, &uplinked.url(), Some(&"hub".parse().unwrap())).await;
+    // The copy in hand waits for the hub, tried again this often. Just after the uplink is back, the hub may answer
+    // JetStream's requests while a publish to the stream still finds no responders: that failure spends an attempt
+    // without a prompt, and the redelivery the test is about then takes the failed copy's place. Seldom tried, the
+    // copy finds the uplink settled.
+    bus.store_every = Duration::from_secs(1);
     let (launch, log, gate) = fake::launch();
     let t1 = ThreadId::generate();
     let hold = Envelope::on_thread(t1.clone(), ants_test_support::human(), bus.dev.clone(), "hold a");
@@ -574,10 +579,13 @@ async fn a_message_held_past_the_ack_wait_keeps_its_attempts() {
         // As the daemon's pull request, through the uplink back, comes before its next progress ack.
         bus::pull_anew();
         until("the first attempt", || log.locked().doomed == 1).await;
-        // The delivery the daemon ignores comes before the copy in hand fails.
-        // A real wait: nothing marks that the hub's redelivery reached the daemon, which ignores it before the copy in
-        // hand fails.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // The delivery the daemon ignores comes before the copy in hand fails: a nak of a message the server still owes
+        // a redelivery for its ack wait takes that redelivery for its own, and no extra delivery is made. Wait for the
+        // server to have delivered both messages again, as the uplink takes as long as it takes to carry the pull request.
+        eventually_every(Duration::from_millis(5), WAIT, "the hub's redelivery of both messages", async || {
+            bus.consumer().await.delivered.consumer_sequence >= 4
+        })
+        .await;
         gate.add_permits(1);
         until("the first attempt to fail", || log.locked().doomed_failed == 1).await;
         let failed = std::time::Instant::now();

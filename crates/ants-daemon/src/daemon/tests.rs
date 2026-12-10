@@ -93,6 +93,8 @@ struct Bus {
     account: Option<String>,
     /// How long a failed message waits for its redelivery.
     retry_delay: Duration,
+    /// How often the messages the hub refused or did not answer are tried again.
+    store_every: Duration,
     lifecycle: Option<crate::provider::events::Lifecycle>,
     /// Built-in sense, for an ant using it.
     sense: Option<crate::sense::Sense>,
@@ -160,6 +162,7 @@ impl Bus {
             restarts: Restarts::default(),
             account: None,
             retry_delay: Duration::from_millis(300),
+            store_every: STORE_EVERY,
             lifecycle: None,
             sense: None,
             builtin: None,
@@ -338,7 +341,7 @@ impl Bus {
                     quota: ratelimit::Backoff { first: Duration::from_millis(200), max: Duration::from_millis(400) },
                 },
                 fallback_retry: Duration::from_millis(300),
-                store_every: STORE_EVERY,
+                store_every: self.store_every,
             },
             holds: super::holds::Holds { own_turns: self.own_turns.clone(), ..super::holds::Holds::default() },
             provider: Provider {
