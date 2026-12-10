@@ -2,7 +2,7 @@
 //! and those `ants enroll`, `ants signer`, `ants auth revoke` and `ants auth push` issue themselves from the account
 //! key.
 
-use super::{Permissions, kv_stream, ordered_consumer_subjects};
+use super::{Permissions, ack_subject, kv_stream, ordered_consumer_subjects};
 #[cfg(doc)]
 use crate::{
     AntRequest, MACHINES_BUCKET, ReactionsRequest, SaveTrailRequest, TaskRequest, TeamAdminRequest,
@@ -16,6 +16,9 @@ use crate::{
 };
 
 pub const FORGE_EVENTS: &str = "ants.forge.>";
+pub const FORGE_STREAM: &str = "ANTS_FORGE";
+pub const FORGE_CURSORS_BUCKET: &str = "ants_forge_cursors";
+pub const FORGE_CONSUMER: &str = "forge-task-notices";
 pub const FORGE_INBOX: &str = "_INBOX.forge.service";
 pub const FORGE_REVOCATIONS: &str = "anthub-revocations";
 
@@ -33,7 +36,7 @@ impl Permissions {
             format!("$JS.API.CONSUMER.DELETE.{devices}.{FORGE_REVOCATIONS}"),
             format!("$JS.API.CONSUMER.MSG.NEXT.{devices}.{FORGE_REVOCATIONS}"),
         ];
-        for bucket in [BOARDS_BUCKET, TASKS_BUCKET, IDENTITIES_BUCKET] {
+        for bucket in [BOARDS_BUCKET, TASKS_BUCKET, TASK_QUEUE_BUCKET, IDENTITIES_BUCKET] {
             let stream = kv_stream(bucket);
             publish.extend([
                 format!("$JS.API.STREAM.INFO.{stream}"),
@@ -196,6 +199,8 @@ impl Permissions {
     /// the change; and answering on the asker's own [`subject::taskadm_reply`]. The replies of its JetStream requests
     /// come under [`ENROLL_INBOX`], as those of [`Permissions::for_enroll_approver`], with which it is issued.
     pub fn for_task_keeper() -> Self {
+        let cursors = kv_stream(FORGE_CURSORS_BUCKET);
+        let notices = subject::inbox_from(&UserId::signer());
         Self {
             publish: vec![
                 format!("$JS.API.DIRECT.GET.{}", kv_stream(TASKS_BUCKET)),
@@ -208,6 +213,14 @@ impl Permissions {
                 subject::kv_all(TASKS_BUCKET),
                 subject::kv_all(TASK_QUEUE_BUCKET),
                 subject::ALL_TASKADM_REPLIES.to_owned(),
+                format!("$JS.API.CONSUMER.INFO.{FORGE_STREAM}.{FORGE_CONSUMER}"),
+                format!("$JS.API.CONSUMER.CREATE.{FORGE_STREAM}.{FORGE_CONSUMER}.{FORGE_EVENTS}"),
+                format!("$JS.API.CONSUMER.MSG.NEXT.{FORGE_STREAM}.{FORGE_CONSUMER}"),
+                ack_subject(FORGE_STREAM, FORGE_CONSUMER),
+                format!("$JS.API.DIRECT.GET.{cursors}.>"),
+                subject::kv_all(FORGE_CURSORS_BUCKET),
+                format!("$JS.API.DIRECT.GET.{STREAM}.{notices}"),
+                notices,
             ],
             subscribe: vec![
                 subject::ALL_TASKADM_REQUESTS.to_owned(),

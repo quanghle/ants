@@ -21,9 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ants_proto::{
-    Assignee, Board, BoardPrefix, JsDomain, Rights, TASKADM_REPEAT, TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskChange,
-    TaskDraft, TaskEvent, TaskId, TaskOp, TaskOutcome, TaskRecord, TaskRefusal, TaskReply, TaskRequest, TaskSet,
-    TeamDirectory, UserId, Uuid, subject,
+    Assignee, Board, BoardPrefix, JsDomain, Link, Requester, Rights, TASKADM_REPEAT, TASKADM_WAIT, TEAM_DIRECTORY_KEY,
+    Task, TaskChange, TaskDraft, TaskEvent, TaskId, TaskOp, TaskOutcome, TaskRecord, TaskRefusal, TaskReply,
+    TaskRequest, TaskSet, TeamDirectory, UserId, Uuid, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -38,6 +38,8 @@ use crate::bus::relayed;
 #[cfg(doc)]
 use crate::records::direct_kv::DirectKv;
 use crate::records::direct_kv::Lookup;
+
+mod forge;
 
 /// Queue group of the processes answering task changes: one of them takes each request.
 pub const QUEUE: &str = "taskadm";
@@ -92,6 +94,54 @@ impl Keeper {
 
     pub fn stores(&self) -> &Stores {
         &self.stores
+    }
+
+    async fn link_forge(&self, id: &TaskId, author: Option<&UserId>, link: Link) -> Result<Option<Task>> {
+        let mut state = self.state.lock().await;
+        let view = &mut state.view;
+        for _ in 0..TRIES {
+            self.catch_up(view).await?.map_err(anyhow::Error::from)?;
+            let Some(task) = view.set.get(id) else { return Ok(None) };
+            if task.links.contains(&link) {
+                return Ok(Some(task.clone()));
+            }
+            let Some(author) = author else { return Ok(None) };
+            let Some(board) = self.stores.board(&id.board()).await? else { return Ok(None) };
+            let directory = match crate::teams::read(&self.stores.teams).await? {
+                Some(read) => read.directory.map_err(|refusal| anyhow::anyhow!("the team directory: {refusal}"))?,
+                None => TeamDirectory::default(),
+            };
+            let by = if self.stores.is_human(author).await? {
+                Requester::Human(author.clone())
+            } else {
+                Requester::Ant(author.clone())
+            };
+            let change = TaskChange::Linked { link: link.clone() };
+            if let Err(refusal) = (Rights { board: &board, directory: &directory }).may_change(&by, task, &change) {
+                tracing::warn!(task = %id, %author, %refusal, "refusing a forge task link");
+                return Ok(None);
+            }
+            let event = TaskEvent {
+                task: id.clone(),
+                by: UserId::signer(),
+                at: Utc::now(),
+                fence: None,
+                request: None,
+                change,
+            };
+            let task = match Task::apply(Some(task), &event) {
+                Ok(task) => task,
+                Err(refusal) => {
+                    tracing::warn!(task = %id, %refusal, "invalid forge task link");
+                    return Ok(None);
+                }
+            };
+            let payload = serde_json::to_vec(&TaskRecord { event, task: task.clone() })?;
+            if self.stores.tasks.append(&id.key(), payload, view.upto, view.last(id)).await? {
+                return Ok(Some(task));
+            }
+        }
+        bail!("task {id} moved repeatedly while linking the pull request")
     }
 
     /// Read what the log stored since and write the whole queue from it: how many entries were put or deleted.
@@ -472,9 +522,18 @@ fn allot(view: &View, board: &BoardPrefix, request: &Uuid) -> Result<TaskId, Tas
 /// [`Permissions::for_task_keeper`]: ants_proto::Permissions::for_task_keeper
 pub async fn serve(client: async_nats::Client, js: jetstream::Context, js_domain: Option<JsDomain>) -> Result<()> {
     let keeper = Keeper::open(&js, js_domain.as_ref()).await?;
-    let ants = relayed::queue_subscribe(&client, subject::ALL_TASKADM_REQUESTS, QUEUE.to_owned());
-    let humans = relayed::queue_subscribe(&client, subject::ALL_HUMAN_TASKADM_REQUESTS, QUEUE.to_owned());
-    let webhooks = relayed::queue_subscribe(&client, subject::ALL_WEBHOOK_TASKADM_REQUESTS, QUEUE.to_owned());
+    tokio::select! {
+        result = serve_requests(&client, &keeper) => result,
+        () = Box::pin(forge::serve(&keeper, &js, js_domain.as_ref())) => {
+            unreachable!("forge notices run until the keeper stops")
+        },
+    }
+}
+
+async fn serve_requests(client: &async_nats::Client, keeper: &Keeper) -> Result<()> {
+    let ants = relayed::queue_subscribe(client, subject::ALL_TASKADM_REQUESTS, QUEUE.to_owned());
+    let humans = relayed::queue_subscribe(client, subject::ALL_HUMAN_TASKADM_REQUESTS, QUEUE.to_owned());
+    let webhooks = relayed::queue_subscribe(client, subject::ALL_WEBHOOK_TASKADM_REQUESTS, QUEUE.to_owned());
     let mut requests = futures::stream::select_all([
         ants.await.context("subscribing to task changes")?,
         humans.await.context("subscribing to task changes")?,
@@ -482,14 +541,14 @@ pub async fn serve(client: async_nats::Client, js: jetstream::Context, js_domain
     ]);
     let mut next_repair = tokio::time::Instant::now();
     loop {
-        let wake = repair_at(&keeper, next_repair).await;
+        let wake = repair_at(keeper, next_repair).await;
         tokio::select! {
             msg = requests.next() => {
                 let Some(msg) = msg else { break };
-                respond(&client, &keeper, msg).await;
+                respond(client, keeper, msg).await;
             }
             () = tokio::time::sleep_until(wake) => {
-                repair(&keeper).await;
+                repair(keeper).await;
                 let now = tokio::time::Instant::now();
                 if now >= next_repair {
                     next_repair = now + REPAIR;

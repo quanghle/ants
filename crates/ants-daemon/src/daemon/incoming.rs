@@ -1,6 +1,6 @@
 //! The messages the inbox answers, as it holds them.
 
-use ants_proto::{Attachment, AttachmentHandle, ChannelEntry, ChannelId, ChannelPost, Envelope, TaskId};
+use ants_proto::{Attachment, AttachmentHandle, ChannelEntry, ChannelId, ChannelPost, Envelope, TaskId, UserId};
 use async_nats::jetstream;
 
 pub(super) type InHand = (Incoming, jetstream::Message);
@@ -48,6 +48,14 @@ pub(super) enum Steered {
 }
 
 impl Incoming {
+    /// Forge notices come on the reserved signer's normal inbox subject, not from an external webhook.
+    pub(super) fn forge_notice(&self) -> bool {
+        self.post.is_none()
+            && !self.envelope.webhook
+            && self.envelope.approval.is_none()
+            && self.envelope.from == UserId::signer()
+    }
+
     /// The channel of the thread the message came on, as its origin names it: a post's, the channel of a thread it
     /// renewed ([`Incoming::resume`]), or that of the task's thread it wakes ([`Incoming::task_channel`]).
     pub(super) fn channel(&self) -> Option<&ChannelId> {

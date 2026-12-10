@@ -9,7 +9,7 @@
 //! - As streams: the reply inboxes push consumers deliver to and the ants stream republishes stored inbox messages
 //!   on, and the advisories dead letters come from.
 
-use ants_proto::{OUTBOX_SUBJECTS, STREAM_SUBJECTS, subject};
+use ants_proto::{FORGE_EVENTS, OUTBOX_SUBJECTS, STREAM_SUBJECTS, subject};
 use serde_json::{Value, json};
 
 /// How long a JetStream API request may take its answers: above the longest wait of a pull request (async-nats waits
@@ -27,6 +27,7 @@ fn services() -> Vec<(&'static str, bool)> {
         (subject::ALL_KV, false),
         ("$O.>", false),
         (subject::ALL_SENSE, false),
+        (FORGE_EVENTS, false),
         (OUTBOX_SUBJECTS, false),
     ];
     services.extend(STREAM_SUBJECTS.iter().map(|s| (*s, false)));

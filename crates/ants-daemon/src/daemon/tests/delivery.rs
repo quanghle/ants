@@ -590,6 +590,71 @@ async fn complete_ends_the_turn_on_an_ant_s_message_with_no_reply_but_not_on_a_h
 }
 
 #[tokio::test]
+async fn forge_notices_keep_an_active_task_thread_writable_and_do_not_reply_to_the_signer() {
+    use ants_proto::{Assignee, NoReplyWhy, Requester, TaskChange, TaskOp, TaskRequest, TimelineEntry};
+
+    use crate::tasks::keeper::tests::{applied, create, human, with_board};
+
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    with_board(&bus.js).await;
+    bus::ensure_owners(&bus.js).await.unwrap();
+    let keeping = crate::tasks::keeper::Keeping::local(bus.client.clone(), bus.js.clone(), None);
+    let assigned = create(&human(), "Fix the build", |d| d.assignee = Some(Assignee::Ant { ant: bus.dev.clone() }));
+    let (task, _) = applied(keeping.ask(&assigned).await.unwrap());
+    let thread = ThreadId::generate();
+    let change = TaskChange::AttemptStarted {
+        ant: bus.dev.clone(),
+        thread: thread.clone(),
+        machine: "m".parse().unwrap(),
+        trails: Default::default(),
+        channel: None,
+    };
+    let request = TaskRequest::new(&Requester::Ant(bus.dev.clone()), TaskOp::Change { task, change });
+    applied(keeping.ask(&request).await.unwrap());
+
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let home = bus._server.dir().join("forge-notice");
+    std::fs::create_dir_all(&home).unwrap();
+    let outbox = crate::mcp::jetstream_outbox(bus.js.clone());
+    let colony = crate::mcp::jetstream_colony(bus.js.clone());
+    let notes = Arc::new(crate::stream::notes::JetStreamNotes::new(bus.js.clone(), bus.dev.clone()));
+    bus.mcp = Some(Mcp::start(bus.dev.clone(), &home, outbox, colony, notes, bus.humans.clone(), None).await.unwrap());
+    let signer = UserId::signer();
+    let mut to_signer = bus.client.subscribe(subject::inbox_of(&signer)).await.unwrap();
+    bus.client.flush().await.unwrap();
+    let (failure, seq) = bus.send_from(signer.clone(), &thread, "the build failed").await;
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let (message, entry) = no_reply_on(&bus, &thread).await;
+        assert_eq!(message, failure.id);
+        assert!(matches!(entry, TimelineEntry::NoReply { why: NoReplyWhy::Unowned, .. }), "{entry:?}");
+        bus.until_acked(seq).await;
+
+        let (ready, seq) = bus.send_from(signer.clone(), &thread, "hold: the pull is ready").await;
+        until("the second forge notice to run", || log.locked().prompted == 2).await;
+        assert_eq!(bus.ledger.narrowed(&thread, None).await.unwrap(), None, "the task keeps its tools");
+        let done = call_tool(bus.mcp.as_ref().unwrap(), &thread, "complete", serde_json::json!({})).await;
+        assert_ne!(done.is_error, Some(true), "{done:?}");
+        gate.add_permits(1);
+        bus.until_acked(seq).await;
+        let (message, entry) = no_reply_on(&bus, &thread).await;
+        assert_eq!(message, ready.id);
+        assert!(matches!(entry, TimelineEntry::NoReply { why: NoReplyWhy::Completed, .. }), "{entry:?}");
+
+        let owner = ants_test_support::human();
+        crate::records::owners::record(&bus.js, None, &thread, &bus.dev, &owner).await.unwrap();
+        let (review, seq) = bus.send_from(signer, &thread, "the pull was reviewed").await;
+        let reply = next_envelope(&mut to_human).await;
+        assert_eq!((&reply.to, reply.in_reply_to, reply.allow), (&owner, Some(review.id), None));
+        bus.until_acked(seq).await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert!(timeout(Duration::from_millis(200), to_signer.next()).await.is_err(), "nothing goes to the signer");
+}
+
+#[tokio::test]
 async fn a_member_s_answers_to_an_ant_s_replies_to_its_own_post_are_not_posted() {
     use super::super::prompt::text::own_reply_note;
     use ants_proto::{NoReplyWhy, TimelineEntry};

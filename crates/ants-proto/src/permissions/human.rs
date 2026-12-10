@@ -1,7 +1,9 @@
 //! The rights a human's credentials hold that an ant's do not, by the streams and buckets they reach, which
 //! [`Permissions::for_user`] gives a human and of which [`Permissions::for_assistant`] gives an assistant some.
 
-use super::{ack_subject, flow_control_subject, kv_stream, ordered_consumer_subjects};
+use super::{
+    FORGE_CURSORS_BUCKET, FORGE_STREAM, ack_subject, flow_control_subject, kv_stream, ordered_consumer_subjects,
+};
 use crate::{
     ATTEMPTS_BUCKET, BOARDS_BUCKET, CHAINS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, COLONY_SETTINGS_BUCKET,
     COLONY_SETTINGS_KEY, DEVICES_BUCKET, HUMANS_BUCKET, IDENTITIES_BUCKET, INTAKE_STREAM, LINKS_BUCKET,
@@ -279,7 +281,7 @@ pub(super) fn human_notify_rights(human: &UserId) -> Vec<String> {
 }
 
 /// The streams and buckets a human sets up, and what of them it reads and writes that an ant may not.
-pub(super) fn human_store_rights(human: &UserId) -> [String; 49] {
+pub(super) fn human_store_rights(human: &UserId) -> [String; 53] {
     let colony_stream = kv_stream(COLONY_BUCKET);
     let channels = kv_stream(CHANNELS_BUCKET);
     let humans = kv_stream(HUMANS_BUCKET);
@@ -289,8 +291,13 @@ pub(super) fn human_store_rights(human: &UserId) -> [String; 49] {
     let webhooks = kv_stream(WEBHOOKS_BUCKET);
     let sessions = kv_stream(SESSIONS_BUCKET);
     let attempts = kv_stream(ATTEMPTS_BUCKET);
+    let forge_cursors = kv_stream(FORGE_CURSORS_BUCKET);
     [
         format!("$JS.API.STREAM.CREATE.{STREAM}"),
+        format!("$JS.API.STREAM.CREATE.{FORGE_STREAM}"),
+        format!("$JS.API.STREAM.INFO.{FORGE_STREAM}"),
+        format!("$JS.API.STREAM.CREATE.{forge_cursors}"),
+        format!("$JS.API.STREAM.INFO.{forge_cursors}"),
         // Creating a KV bucket first looks up the account's JetStream limits.
         "$JS.API.INFO".to_owned(),
         format!("$JS.API.STREAM.CREATE.{colony_stream}"),

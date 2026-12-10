@@ -11,6 +11,7 @@ use ants_proto::{
     TEAMS_BUCKET, THREADS_BUCKET, TRAIL_MAP_BUCKET, TRAIL_RATINGS_BUCKET, TRAIL_RUN_RETENTION, TRAIL_RUNS_BUCKET,
     TRAIL_TIPS_BUCKET, TRAILS_BUCKET, TrailLimits, WEBHOOK_RETENTION, WEBHOOKS_BUCKET, subject,
 };
+use ants_proto::{FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_STREAM};
 use async_nats::jetstream::{kv, stream};
 
 use crate::bus::{DUPLICATE_WINDOW, RETENTION};
@@ -29,6 +30,21 @@ pub fn stream_config() -> stream::Config {
         max_consumers: MAX_CONSUMERS,
         ..Default::default()
     }
+}
+
+pub(super) fn forge_stream_config() -> stream::Config {
+    stream::Config {
+        name: FORGE_STREAM.to_owned(),
+        subjects: vec![FORGE_EVENTS.to_owned()],
+        storage: stream::StorageType::File,
+        max_age: Duration::from_hours(168),
+        duplicate_window: DUPLICATE_WINDOW,
+        ..Default::default()
+    }
+}
+
+pub(super) fn forge_cursors_config() -> stream::Config {
+    bucket_stream(&lasting_config(FORGE_CURSORS_BUCKET, "Last handled event from each forge database"))
 }
 
 /// The consumers the `ANTS` stream takes. Each ant has two durable ones and up to about fifteen more while reading,

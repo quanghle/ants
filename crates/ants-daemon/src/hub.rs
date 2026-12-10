@@ -26,6 +26,7 @@ use ants_proto::{
     SESSIONS_BUCKET, STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_MAP_BUCKET,
     TRAIL_RATINGS_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, WEBHOOKS_BUCKET, subject,
 };
+use ants_proto::{FORGE_CURSORS_BUCKET, FORGE_STREAM};
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::context::{
     CreateKeyValueError, CreateStreamError, CreateStreamErrorKind, GetStreamError, GetStreamErrorKind,
@@ -48,6 +49,8 @@ pub use configs::{
 pub enum Object {
     /// The `ANTS` stream.
     Stream,
+    ForgeStream,
+    ForgeCursors,
     Colony,
     Sessions,
     Attempts,
@@ -85,8 +88,10 @@ pub enum Object {
 
 impl Object {
     /// Every object, the stream first.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 31] = [
         Self::Stream,
+        Self::ForgeStream,
+        Self::ForgeCursors,
         Self::Colony,
         Self::Sessions,
         Self::Attempts,
@@ -120,7 +125,8 @@ impl Object {
     /// The KV bucket's name; None for the stream and the attachments' store.
     pub fn bucket(self) -> Option<&'static str> {
         Some(match self {
-            Self::Stream | Self::Files => return None,
+            Self::Stream | Self::ForgeStream | Self::Files => return None,
+            Self::ForgeCursors => FORGE_CURSORS_BUCKET,
             Self::Colony => COLONY_BUCKET,
             Self::Sessions => SESSIONS_BUCKET,
             Self::Attempts => ATTEMPTS_BUCKET,
@@ -155,6 +161,7 @@ impl Object {
     pub fn stream_name(self) -> String {
         match (self, self.bucket()) {
             (Self::Files, _) => FILES_STREAM.to_owned(),
+            (Self::ForgeStream, _) => FORGE_STREAM.to_owned(),
             (_, Some(bucket)) => subject::kv_stream(bucket),
             (_, None) => STREAM.to_owned(),
         }
@@ -168,6 +175,8 @@ impl Object {
     fn spec(self) -> Spec {
         match self {
             Self::Stream => Spec::Stream(Box::new(stream_config())),
+            Self::ForgeStream => Spec::Stream(Box::new(configs::forge_stream_config())),
+            Self::ForgeCursors => Spec::Stream(Box::new(configs::forge_cursors_config())),
             Self::Owners => Spec::Stream(Box::new(owners_config())),
             Self::Reactions => Spec::Stream(Box::new(reactions_config())),
             Self::Files => Spec::Stream(Box::new(files_config())),

@@ -386,6 +386,11 @@ impl Inbox<'_> {
             return;
         }
         let claims = Claims { humans: self.humans, threads: self.threads };
+        if incoming.forge_notice() {
+            let envelope = &mut incoming.envelope;
+            envelope.owner = claims.recorded_owner(&envelope.thread_id, &envelope.to, None).await;
+            return;
+        }
         claims.sender_claims(&mut incoming.envelope, seq).await;
     }
 

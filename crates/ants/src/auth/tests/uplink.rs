@@ -6,8 +6,9 @@ use ants_test_support::{NatsServer, free_port};
 use super::*;
 
 #[tokio::test]
-async fn the_forge_watches_only_revocations_through_its_leaf() {
-    use ants_proto::{DEVICES_BUCKET, FORGE_INBOX, FORGE_REVOCATIONS};
+async fn the_forge_watches_only_revocations_and_publishes_events_through_its_leaf() {
+    use ants_daemon::hub::{Finding, Object, Problem, apply};
+    use ants_proto::{DEVICES_BUCKET, FORGE_INBOX, FORGE_REVOCATIONS, FORGE_STREAM, TASK_QUEUE_BUCKET};
     use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
     use futures::StreamExt;
 
@@ -20,6 +21,8 @@ async fn the_forge_watches_only_revocations_through_its_leaf() {
     issue(&team, &human, Role::Human, Some(&domain), &h_creds).unwrap();
     let h_js = connect_to(&hub.url, &h_creds, Some(&domain), &human).await;
     let devices = ants_daemon::hub::ensure_bucket(&h_js, ants_daemon::hub::Object::Devices).await.unwrap();
+    apply(&h_js, &Finding { object: Object::ForgeStream, problem: Problem::Missing }).await.unwrap();
+    h_js.create_stream(ants_daemon::hub::task_queue_config()).await.unwrap();
     let ant = p("dev-a");
     let ant_creds = team.join("dev-a.creds");
     issue(&team, &ant, Role::Ant, Some(&domain), &ant_creds).unwrap();
@@ -55,6 +58,11 @@ async fn the_forge_watches_only_revocations_through_its_leaf() {
         .unwrap();
     let mut js = async_nats::jetstream::with_domain(client, domain.as_str());
     js.set_timeout(Duration::from_secs(2));
+    let ack = js.publish("ants.forge.app.pull.1", b"{}".as_slice().into()).await.unwrap().await.unwrap();
+    assert_eq!(ack.stream, FORGE_STREAM);
+    let queue = js.get_stream_no_info(subject::kv_stream(TASK_QUEUE_BUCKET)).await.unwrap();
+    assert!(queue.info_with_subjects(subject::tasks_due(&ant)).await.unwrap().next().await.is_none());
+
     let stream = js.get_stream_no_info(subject::kv_stream(DEVICES_BUCKET)).await.unwrap();
     let config = pull::Config {
         name: Some(FORGE_REVOCATIONS.to_owned()),

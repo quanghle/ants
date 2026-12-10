@@ -107,13 +107,13 @@ impl Inbox<'_> {
         self.ledger.asked_step(&envelope.thread_id).await
     }
 
-    /// Whether `incoming` is a provider's wake on a thread no human owns, outside a channel: its answer stays on the
-    /// thread, sent to nobody ([`NoReplyWhy::Unowned`]).
+    /// Whether `incoming` is a provider's wake or a signer's notice on a thread no human owns, outside a channel:
+    /// its answer stays on the thread, sent to nobody ([`NoReplyWhy::Unowned`]).
     pub(super) fn unowned_wake(&self, incoming: &Incoming) -> bool {
         let envelope = &incoming.envelope;
         incoming.channel().is_none()
             && envelope.trail_step.is_none()
-            && envelope.wake_provider().is_some()
+            && (envelope.wake_provider().is_some() || incoming.forge_notice())
             && self.humans.human_owner(envelope.owner.as_ref()).is_none()
     }
 
@@ -129,9 +129,11 @@ impl Inbox<'_> {
         if envelope.trail_step.is_some() && envelope.from == *self.ant {
             return None;
         }
-        if envelope.webhook || envelope.from == *self.ant {
+        if envelope.webhook || envelope.from == *self.ant || incoming.forge_notice() {
             let owner = self.humans.human_owner(envelope.owner.as_ref());
-            return owner.or_else(|| (!envelope.webhook).then(|| self.humans.default_human().clone()));
+            return owner.or_else(|| {
+                (!envelope.webhook && envelope.from == *self.ant).then(|| self.humans.default_human().clone())
+            });
         }
         match escalation::route(self.ant, envelope).map(|(_, route)| route) {
             Some(Route::Notes) => None,
@@ -184,17 +186,13 @@ impl Inbox<'_> {
             _ if envelope.trail_step.is_some() && envelope.from == *self.ant => {
                 Reply::Message(Box::new(envelope.reply(self.ant.clone(), text, Role::Ant)?))
             }
-            _ if envelope.webhook || envelope.from == *self.ant => {
-                // Nobody reads a webhook's inbox, nor the ant's own for work it handed itself: the answer goes to the
-                // thread's owner, else only to the log for a webhook and to the default human for a handoff (a
-                // provider's wake with no owner ends unanswered before, [`Inbox::unowned_wake`]).
-                let owner = self.humans.human_owner(envelope.owner.as_ref());
-                let owner = owner.or_else(|| (!envelope.webhook).then(|| self.humans.default_human().clone()));
-                let Some(owner) = owner else {
+            _ if envelope.webhook || envelope.from == *self.ant || incoming.forge_notice() => {
+                // The answer goes to the owner, not the webhook, the signer or the ant itself.
+                let Some(owner) = self.answered_to(incoming) else {
                     if let Some(limit) = limit {
                         self.escalate_cap(incoming, limit, seq).await?;
                     }
-                    tracing::info!(%thread, webhook = %envelope.from, answer = text, "answered a webhook with no owner");
+                    tracing::info!(%thread, from = %envelope.from, answer = text, "answered a notice with no owner");
                     self.done(msg, seq).await?;
                     return Ok(None);
                 };

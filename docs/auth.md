@@ -24,10 +24,19 @@ ants auth user alice --human --store-key --js-domain hub  # seed stored in OS cr
 
 ## Issuing and revoking credentials
 
-Forge credentials publish on `ants.forge.>`, read boards, tasks and identities, and read and watch only `revoked.*` in
+Forge credentials publish on `ants.forge.>`, read boards, tasks, the task queue and identities, and read and watch only `revoked.*` in
 `ants_devices`. These credentials are not a member's credentials and cannot sign in to Anthub as a member. For Anthub
 behind a leaf node, also issue the uplink with `ants auth leaf MACHINE --forge --js-domain hub` (see
 [leaf uplink credentials](transport.md#leaf-uplink-credentials)).
+
+To enable native forge notices on an existing hub, use the current `ants auth push` to update the bus and store
+account claims, then run `ants init` with current human credentials and start the current `ants signer`. The init
+creates `ANTS_FORGE` (file storage, seven days) and the `ants_forge_cursors` bucket. Reissue the forge user and any
+`--forge` leaf uplink before starting the new forge; the additional task-queue rights allow branch-to-task resolution.
+The signer delivers notices without changing the linked task thread's tool permissions. Quoted forge content is
+untrusted data.
+Renew or reissue other credentials before updating their clients to permissions version 2, as described under
+[Credentials across upgrades](#credentials-across-upgrades).
 
 Every key issued or signed (`user`, `builtin`, `enroll`, `bootstrap`, `channel-manager`, `host`, `leaf`, `enroll approve`, `enroll renew`, `signer`) is recorded in `issued.jsonl` (public key, name, kind, issue time, expiry, permissions version, plus device ID/label, GitHub binding and grant, `admin`, `web`, `assistant_of`, or leaf members). `ants auth leaf` records its store account uplink (`leaf-<machine>.store.creds`) and system account uplink (`leaf-<machine>.system.creds`) beside the uplink, under the same name `leaf-<machine>`, as kinds `leaf-store` and `leaf-system`, with the uplink's lifetime (no expiry). Built-in credentials have the normal rights of an ant under the reserved service ID; `ants auth user` cannot issue them. Credentials stay valid until expiry unless revoked:
 
@@ -622,7 +631,7 @@ Credentials a registration granted (a device registered with `ants login`, whose
 
 ## Credentials across upgrades
 
-Each user JWT carries `ants-perms:<n>` (current: `1`), and live daemons, webhooks, schedules and `ants channel serve` publish their running `ants` and `perms` versions. Normal CLI, daemon and browser connections require the current permissions version. Use `ants doctor` to diagnose incompatible files, and explicitly run `ants renew` for eligible older credentials or reissue them with `ants auth`. Leaf uplinks whose members' rights changed also need `ants leaf outbox`. A newer permissions version requires the corresponding Ants release. Credentials expiring within 7 days still log a renewal warning.
+Each user JWT carries `ants-perms:<n>` (current: `2`), and live daemons, webhooks, schedules and `ants channel serve` publish their running `ants` and `perms` versions. Normal CLI, daemon and browser connections require the current permissions version. Use `ants doctor` to diagnose incompatible files, and explicitly run `ants renew` for eligible older credentials or reissue them with `ants auth`. Leaf uplinks whose members' rights changed also need `ants leaf outbox`. A newer permissions version requires the corresponding Ants release. Credentials expiring within 7 days still log a renewal warning.
 
 ## Private keys in the OS credential store
 
