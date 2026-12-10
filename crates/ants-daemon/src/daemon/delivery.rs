@@ -544,16 +544,22 @@ impl Spending<'_> {
     /// reached the channel since, else read again, so members answering at once each spend a turn of their own. One
     /// stored already under its id is not stored again. Fails, never spending a turn twice, when the thread cannot be
     /// read again or the channel keeps changing past [`SPEND_TRIES`] reads.
-    pub(super) async fn store(
+    pub(super) async fn store(&self, answered: &ChannelPost, seq: u64, post: ChannelPost, id: &str) -> Result<Spent> {
+        self.store_within(answered, seq, post, id, SPEND_TRIES).await
+    }
+
+    /// [`Spending::store`] within `tries` reads of the thread.
+    pub(super) async fn store_within(
         &self,
         answered: &ChannelPost,
         seq: u64,
         mut post: ChannelPost,
         id: &str,
+        tries: usize,
     ) -> Result<Spent> {
         let thread = &answered.thread_id;
         let filter = subject::chan_room(&answered.channel);
-        for tried in 0..SPEND_TRIES {
+        for tried in 0..tries {
             if tried >= SPEND_TRIES_AT_ONCE {
                 let jitter = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), tried) % 50;
                 tokio::time::sleep(std::time::Duration::from_millis(10 + jitter)).await;

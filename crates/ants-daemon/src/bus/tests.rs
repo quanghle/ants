@@ -328,6 +328,13 @@ fn tells_jetstream_not_answering_from_its_answers() {
     );
     assert!(unanswered(&timed_out.into()));
     assert!(unanswered(&anyhow::Error::new(OutOfReach).context("reading the trails")));
+    use async_nats::jetstream::stream::{ConsumerCreateStrictError, ConsumerCreateStrictErrorKind};
+    for kind in [ConsumerCreateStrictErrorKind::Request, ConsumerCreateStrictErrorKind::TimedOut] {
+        let reader = anyhow::Error::from(ConsumerCreateStrictError::new(kind.clone())).context("reading the thread");
+        assert!(unanswered(&reader), "{kind:?}");
+    }
+    let refused = ConsumerCreateStrictError::new(ConsumerCreateStrictErrorKind::AlreadyExists);
+    assert!(!unanswered(&refused.into()));
     let missing = serde_json::from_str(r#"{"code":404,"err_code":10059,"description":"stream not found"}"#).unwrap();
     assert!(!unanswered(&GetStreamError::new(GetStreamErrorKind::JetStream(missing)).into()));
     assert!(!unanswered(&anyhow::anyhow!("permissions violation")));

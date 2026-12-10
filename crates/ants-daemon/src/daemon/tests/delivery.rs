@@ -496,6 +496,59 @@ async fn a_reply_spending_a_turn_is_stored_only_while_no_other_post_reached_the_
 }
 
 #[tokio::test]
+async fn members_answering_at_once_each_spend_a_turn_of_their_own_until_none_is_left() {
+    use super::super::delivery::{Spending, Spent};
+
+    let Some((bus, _)) = Bus::start().await else { return };
+    let names = ["dev-a", "dev-b", "dev-c", "dev-d", "dev-e"];
+    let (ops, _posts) = bus.channel("ops", &names).await;
+    let mut review = ChannelPost::new(ops.clone(), ants_test_support::human(), "review");
+    review.turn_budget = 3;
+    let at = bus.post(&review).await;
+    let spending = Spending { js: &bus.js, threads: &bus.threads, humans: &bus.humans, turn_budget: 3 };
+    let answers = names.map(|name| {
+        let post = ChannelPost::on_thread(ops.clone(), review.thread_id.clone(), name.parse().unwrap(), "fine");
+        let id = format!("reply-{name}");
+        (post, id)
+    });
+    let spent = futures::future::join_all(answers.iter().map(|(post, id)| {
+        let (review, post, spending) = (&review, post.clone(), &spending);
+        async move { spending.store(review, at, post, id).await.unwrap() }
+    }))
+    .await;
+    let mut left: Vec<u32> = spent
+        .iter()
+        .filter_map(|spent| if let Spent::Stored(post) = spent { Some(post.turn_budget) } else { None })
+        .collect();
+    left.sort_unstable();
+    assert_eq!(left, [0, 1, 2], "each stored answer spent a turn of its own");
+    assert_eq!(spent.iter().filter(|spent| matches!(spent, Spent::Exhausted(_))).count(), 2);
+    let read = bus.threads.context(&review, at, crate::channel::Earlier::Omitted, &Humans::default()).await.unwrap();
+    assert_eq!(read.later.len(), 3, "the exhausted answers were not stored");
+}
+
+#[tokio::test]
+async fn a_reply_spending_a_turn_fails_unstored_once_out_of_reads_or_of_the_hub_s_reach() {
+    use super::super::delivery::Spending;
+
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let (ops, _posts) = bus.channel("ops", &["dev-a"]).await;
+    let review = ChannelPost::new(ops.clone(), ants_test_support::human(), "review");
+    let at = bus.post(&review).await;
+    let answer = ChannelPost::on_thread(ops.clone(), review.thread_id.clone(), bus.dev.clone(), "fine");
+    {
+        let spending = Spending { js: &bus.js, threads: &bus.threads, humans: &bus.humans, turn_budget: 3 };
+        let out_of_reads = spending.store_within(&review, at, answer.clone(), "reply-a", 0).await;
+        assert!(out_of_reads.is_err(), "never stored with turns read before");
+    }
+    assert_eq!(bus.stored(&subject::chan(&ops, &bus.dev)).await, 0);
+    bus._server.stop();
+    let spending = Spending { js: &bus.js, threads: &bus.threads, humans: &bus.humans, turn_budget: 3 };
+    let Err(e) = spending.store(&review, at, answer, "reply-a").await else { panic!("stored out of the hub's reach") };
+    assert!(bus::unanswered(&e), "the turn waits for the hub: {e:#}");
+}
+
+#[tokio::test]
 async fn an_ant_s_reply_to_the_ant_s_own_message_is_prompted_but_not_answered_back_even_out_of_turns() {
     use super::super::prompt::text::own_reply_note;
     use ants_proto::{NoReplyWhy, TimelineEntry};
