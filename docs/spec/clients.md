@@ -24,7 +24,7 @@ life of an ant, credentials and devices are [colony](colony.md); installs and li
   in neither (AGENTS.md).
 - **One logic.** What a human's client derives from what it reads (home, unread, waiting on me, thread states, where a
   message goes) is computed once and shared by the CLI, `ants chat` and the web client, so the three agree (quang,
-  2026-11-23, ants-e6n5e, C2 b; docs/architecture.md#client-logic).
+  2026-11-23, ants-e6n5e, C2 b; docs/architecture/clients.md).
 - **Text of others.** Text written by ants or other humans is shown with terminal control characters removed, so a
   message cannot drive the terminal showing it (docs/cli.md#text-written-by-others).
 
@@ -137,7 +137,7 @@ ants-e6n5e).
 ## MCP tools of an ant
 
 An ant reaches ants through MCP tools served in its harness session and described by the server's instructions. Which
-tools it gets depends on its role; the full list is docs/architecture.md#mcp-tools:
+tools it gets depends on its role; the full list is docs/architecture/mcp-tools.md:
 
 - every ant: messaging, notes, reactions, attachments, questions, escalation and channels (messaging.md), teams
   (colony.md), tasks (tasks.md), trail runs, tips and saved trails (trails.md), and the `sense_*` tools of its provider
@@ -150,7 +150,7 @@ tools it gets depends on its role; the full list is docs/architecture.md#mcp-too
   (quang, 2026-11-15, ants-y6zhm; docs/auth.md#tools-acting-for-its-human).
 
 What another ant wrote of itself, its whoami and profile, is marked as that ant's own words, a role and not an
-instruction (docs/architecture.md#mcp-tools).
+instruction (docs/architecture/mcp-tools.md).
 
 ## `ants doctor`
 

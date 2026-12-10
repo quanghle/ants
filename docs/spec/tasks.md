@@ -168,7 +168,7 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
   trails `pr-blocked` and `ci-run`, so supporting another host means changing a trail, not ants (docs/tasks.md#waits).
   Waits on anthub's pull requests, check runs and reviews fire on anthub's events instead, with no trail and no polling,
   and a daemon that missed events reads what it waits on from anthub on reconnecting (planned; quang, 2026-12-09,
-  hub-p95.5; see [ants and anthub](README.md#ants-and-anthub)).
+  hub-p95.5; see [ants and anthub](product.md#ants-and-anthub)).
 - **Supplied input.** An `input` wait is met only when the named person, or a lead of the board, explicitly supplies the
   input; an ordinary message does not meet it (ants-r0ilb.47).
 

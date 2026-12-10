@@ -36,7 +36,7 @@ are [tasks.md](tasks.md).
   runs its schedules; a machine serving ants of several colonies runs one daemon for each, so colonies never share a
   process (quang, 2026-12-10, ants-y8j). Each ant is served by one daemon at a time, and a standby daemon takes over
   by itself once the serving daemon has been silent for about 30 s (docs/config.md, Shared settings;
-  docs/architecture.md, Colony, identity and memory). On macOS and Linux the daemon can run the machine's NATS server
+  docs/architecture/colony.md). On macOS and Linux the daemon can run the machine's NATS server
   itself (docs/operations.md, Managed nats-server).
 - **The signer.** `ants signer`, on the machine holding the account key, signs registrations, renewals, enrollments,
   manager requests and the admin orders that add, clone, move or retire ants; `ants channel serve` and `ants webhook
@@ -94,8 +94,8 @@ are [tasks.md](tasks.md).
   (docs/operations.md, Monitoring). Reply reactions and trail ratings are exported as separate feedback signals,
   neither an automated quality score (quang, 2026-12-03, ants-tyixc).
 - **Storage warnings.** Before the hub's storage fills, the default human is warned once, naming what takes the room; a
-  full store holds messages without spending their attempts until room returns (docs/architecture.md, Dead letters,
-  JetStream storage).
+  full store holds messages without spending their attempts until room returns
+  (docs/architecture/storage.md#dead-letters, docs/architecture/storage.md#jetstream-storage).
 - **A host's caps.** On a shared cluster, ants works within the limits the host sets for the colony's account, and
   `ants doctor` warns as the colony nears its storage, stream and consumer caps; the cluster does not show a colony
   its connection and subscription caps (quang, 2026-12-10, ants-y8j).
@@ -106,7 +106,7 @@ are [tasks.md](tasks.md).
   reply, are stored, so a crash or restart redelivers rather than loses (AGENTS.md; README.md, Architecture).
 - **Bounded retries, then a human.** A message gets 5 prompt attempts, then becomes a dead letter that escalates
   and can be replayed or dropped (`ants dead`). Waiting on a sign-in, a provider limit, a full store or an unreachable
-  hub spends no attempt (docs/architecture.md, Dead letters).
+  hub spends no attempt (docs/architecture/storage.md#dead-letters).
 - **No lost or duplicate replies.** The soak test runs a colony on an isolated server for an hour, optionally a day,
   checking for lost or duplicate replies, memory, open files, child processes and storage growth (AGENTS.md).
 - **Stress probes.** Scalable end-to-end cases push volume, churn, flapping links, malformed input, a full hub, channel

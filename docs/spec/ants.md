@@ -173,7 +173,7 @@ the ant's harness.
 A message on a busy thread steers the running prompt instead of waiting for it to finish, from humans and ants alike,
 "like Buzz 1.0" (quang, 2026-11-17, ants-j69ug). A message from a human, or from another ant unless it is a reply,
 notice, escalation, approval request or a webhook's, steers unless marked to queue; an ant's own handoffs wait their
-turn (quang, 2026-11-17, ants-0mi.158; docs/architecture.md):
+turn (quang, 2026-11-17, ants-0mi.158; docs/architecture/delivery.md#pool-worktrees-and-at-least-once-retries):
 
 - **Harnesses that take steers natively** join the message into the running turn (quang, 2026-11-24, ants-bce.99).
 - **Other harnesses** cancel the running prompt and run the message next. That prompt opens with an `[ants]` line
@@ -228,8 +228,9 @@ A session's first prompt tells the ant who it is and what it was doing before th
 `whoami` (quang, 2026-11-16, ants-20j.42), its `memory` and `tasks` instructions (quang, 2026-11-17, ants-3b3.52), its
 brief from its provider (quang, 2026-11-17, ants-3b3.50.5; contents in [sense.md](sense.md)), the note of its team, and
 for a rebuilt session the thread's history (quang, 2026-11-14, ants-0mi.81), then the message, naming its sender
-([docs/architecture.md](../architecture/providers.md#briefs)). A brief that does not come in time is left out, an `[ants]` line
-saying so, and the prompt goes on ([docs/architecture.md](../architecture/providers.md#briefs)).
+([docs/architecture/providers.md](../architecture/providers.md#briefs)). A brief that does not come in time is left
+out, an `[ants]` line saying so, and the prompt goes on
+([docs/architecture/providers.md](../architecture/providers.md#briefs)).
 
 The ant's tools come through the ants MCP server, whose instructions describe them (quang, 2026-11-17, ants-3b3.52):
 messaging and colony tools such as `send_message`, `ask_ant`, `handoff`, `route` and `list_ants`, the task board and

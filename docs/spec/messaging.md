@@ -15,12 +15,12 @@ showing them are [clients](clients.md); teams are [colony](colony.md); trail ste
 
 A thread is one conversation, holding every message, post, note, tool request, question and escalation of it. A message
 has one sender and one recipient, an ant, a team or a human, on a new thread or a named one
-(docs/architecture.md#mcp-tools).
+(docs/architecture/mcp-tools.md).
 
 - **Owner.** The human who starts a thread owns it and gets its answer, escalations and questions. The first owner
   recorded wins, so no ant can claim or move a thread (quang, 2026-11-13, ants-548b). A thread an ant starts has the ant
-  as its creator instead, and follows its escalation chain (docs/architecture.md#channels). A daemon's default human
-  takes what a thread without a human owner would send to one (docs/architecture.md).
+  as its creator instead, and follows its escalation chain (docs/architecture/messaging.md#channels). A daemon's
+  default human takes what a thread without a human owner would send to one (docs/architecture/overview.md).
 - **One recipient.** A message outside a channel has exactly one recipient. A direct message whose text @mentions two
   or more others is refused with nothing sent, pointing at a channel post or one message each; an ant's final answer
   that does so is asked once to pick its recipient (quang, 2026-11-24, ants-0mi.205).
@@ -40,10 +40,10 @@ has one sender and one recipient, an ant, a team or a human, on a new thread or 
 - **A team.** `@team` reaches the team's lead as an ordinary message naming the team, and the lead hands the work on or
   answers (quang, 2026-11-24, ants-zfpeu, C4 b). A team without a lead takes the nearest lead above it; with none in it
   nor above it, the message is refused with nothing sent (quang, 2026-11-24, ants-v19gk). A human's name always means
-  the human, whatever a team is called (docs/architecture.md#teams).
+  the human, whatever a team is called (docs/architecture/messaging.md#teams).
 - **A capability.** `route` sends to the best live ant advertising a capability, preferring ants that are available,
   idle and least loaded; the ant's self-written profile only breaks a tie and is never taken as an instruction (quang,
-  2026-11-18, ants-93klj; docs/architecture.md#mcp-tools).
+  2026-11-18, ants-93klj; docs/architecture/mcp-tools.md).
 - **An unserved ant.** When no daemon serves the recipient, its harness is signed out or a provider limit holds it,
   `ask_ant` is refused at once with nothing sent, and `send_message` sends with a warning; both say why and name ants to
   ask instead (quang, 2026-11-16, ants-3b3.47). The owner of a message left waiting for an ant absent from the colony
@@ -62,7 +62,7 @@ escalates instead of looping. An ant's answer to another ant's reply reaches tha
 budget, not a one-round stop, bounds two ants trading messages, and a spent budget escalates as above (planned; quang,
 2026-12-10, ants-lxj; ants-8sq). Today that answer goes to nobody, so two ants trading replies stop after one round:
 whatever it holds, a question included, is lost, and an ant that has more to say or ask sends a new `send_message` or
-`ask_ant` (docs/architecture.md#mcp-tools).
+`ask_ant` (docs/architecture/mcp-tools.md).
 
 ## Steering and handing off
 
@@ -74,7 +74,7 @@ message do not steer (quang, 2026-11-17, ants-0mi.158).
   replies to the last message that joined (quang, 2026-11-24, ants-0mi.208); other harnesses have the prompt cancelled,
   its output kept, and run the message next in the same session (quang, 2026-11-17, ants-0mi.159).
 - **Queuing.** A message marked to wait (`ants ask --queue`, `/later` in `ants chat`) waits its turn without steering
-  (docs/architecture.md#pool-worktrees-and-at-least-once-retries).
+  (docs/architecture/delivery.md#pool-worktrees-and-at-least-once-retries).
 - **Budgets and order.** A human's steer renews the budget, an ant's does not (quang, 2026-11-17, ants-j69ug.2).
   Messages on one thread run one at a time, steers first; an ant's threads run concurrently (quang, 2026-11-17,
   ants-0mi.160).
@@ -143,21 +143,21 @@ Both reach a human who answers in one step (quang, 2026-11-17, ants-eszte).
   2026-11-17, ants-eszte.1; ants-eszte.4; ants-eszte.5). The first stored decision wins (quang, 2026-11-13, ants-548b).
 - **Assistant first.** A question or escalation for a human with a personal assistant goes to the assistant first,
   which settles what it can and passes the rest on; the human can always answer directly, and a tool request still
-  reaches the human at once (quang, 2026-11-16, ants-9ejt9.11; docs/architecture.md#escalations).
+  reaches the human at once (quang, 2026-11-16, ants-9ejt9.11; docs/architecture/storage.md#escalations).
 
 ## Escalation
 
 A stuck thread climbs toward someone who can unblock it, ants first and a human last (quang, 2026-11-13, ants-lywt).
 
 - **When.** A spent budget or cap, a dead letter, an overflowing context, or the ant asking
-  (docs/architecture.md#escalations).
+  (docs/architecture/storage.md#escalations).
 - **Where.** Up the ant's escalation chain, whose first ant leads: every member is told and may coordinate in the
   thread's notes, and only the leader answers or escalates further. A team in the chain stands for its lead, and an ant
   without a chain climbs its teams' leads. The chain ends at the thread's owner, else the default human (quang,
   2026-11-13, ants-lywt; quang, 2026-11-25, ants-h5uoq.1, C2).
 - **Climbing.** Unanswered for `escalate_after` (30 minutes by default), the escalation climbs a level, up to
   `max_escalation_hops` (3 by default), reaching a human once per stuck ant and level; only a human's message resets the
-  turns (quang, 2026-11-13, ants-lywt; docs/architecture.md#escalations).
+  turns (quang, 2026-11-13, ants-lywt; docs/architecture/storage.md#escalations).
 - **Reminders.** An escalation waiting on a human reminds at most three times, after `escalation_reminder` (4 hours by
   default), then a day and three days later (quang, 2026-11-16, ants-uj3v1.6; docs/config.md). Reminders stop once the
   human reads it, marks the thread done or mutes it, and wait out a snooze (quang, 2026-11-16, ants-0vdxm).
@@ -182,12 +182,13 @@ who wrote to whom, when and how large, but not its text, title or attachments (q
   hub; a client whose uplink is down forwards what it sent on reconnect (quang, 2026-11-13, ants-bdh;
   docs/transport.md#store-and-forward).
 - **Nothing lost, answered once.** A crash retries a message rather than losing it (quang, 2026-11-16, ants-0mi.146),
-  and a message already answered is not prompted again (docs/architecture.md#pool-worktrees-and-at-least-once-retries).
+  and a message already answered is not prompted again
+  (docs/architecture/delivery.md#pool-worktrees-and-at-least-once-retries).
 - **Withdrawal.** A human withdraws a message not yet started; of the withdrawal and the start, exactly one wins (quang,
   2026-11-14, ants-0mi.92).
 - **Dead letters.** A message that keeps failing becomes a dead letter, its owner told and the thread escalated; a human
   replays or drops it. While the store is full or the hub out of reach, messages in hand wait without spending attempts
-  (docs/architecture.md#dead-letters).
+  (docs/architecture/storage.md#dead-letters).
 - **Sent means stored.** A human's client shows a message as sent once the hub stored it (docs/cli.md#ants-chat).
 
 ## What reaches a human

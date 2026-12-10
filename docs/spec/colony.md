@@ -21,7 +21,7 @@ the bus, and nothing in a config file, grants a role (docs/auth.md, Roles). Runn
   `messenger` and `sage` are ordinary names (quang, 2026-11-19, ants-7570g).
 - **Humans.** Several people share a colony, each with an identity, inbox and credentials of their own, all with the
   same rights (quang, 2026-11-13, ants-548b). A thread belongs to the human who started it, who gets its escalations;
-  a thread with no owner goes to the default human (docs/architecture.md, Escalations).
+  a thread with no owner goes to the default human (docs/architecture/storage.md#escalations).
 - **Devices.** Each CLI, terminal client or web page of a human holds credentials of its own and is revoked alone
   (docs/auth.md, Devices).
 - **Teams.** Named groups of ants and teams with an identity of their own (quang, 2026-11-24, ants-zfpeu), below.
@@ -48,7 +48,7 @@ Team names share one namespace with the names of ants and humans: no team takes 
   prompt count, lives in the ant's home: an ant added again with the earlier home revives it, and one added with a new
   home starts afresh ([sense.md](sense.md#identity)).
 - **Everyone sees the colony.** `ants colony` shows each served ant, its machine and what holds it back
-  (docs/architecture.md, Colony, identity and memory).
+  (docs/architecture/colony.md).
 - **Shared settings.** An ant's role settings and core memories (its `memory` setting) are the same on whichever machine
   serves it (docs/config.md, Shared settings).
 
@@ -159,16 +159,16 @@ Team names share one namespace with the names of ants and humans: no team takes 
 - **Leads are optional and inherited.** A team without a lead takes the lead of the nearest team above it, and
   removing, retiring or revoking a lead clears it rather than being refused (quang, 2026-11-24, ants-v19gk). A lead
   manages its team and those beneath it: members, description, lead and sub-teams (quang, 2026-11-24, ants-zfpeu,
-  C8-C10). A team's owner is a human (docs/architecture.md, Teams).
+  C8-C10). A team's owner is a human (docs/architecture/messaging.md#teams).
 - **Escalation through teams.** An ant on a team with no chain of its own escalates to its team's lead, climbing lead
-  by lead before the thread's owner (docs/architecture.md, Escalations).
+  by lead before the thread's owner (docs/architecture/storage.md#escalations).
 
 ## Escalation chains
 
 An ant may name ants or teams to escalate to before any human is interrupted. What would otherwise go to a human goes up
 the chain first; its leader answers or passes it higher, up to a fixed number of hops, then the thread's owner gets it
-(quang, 2026-11-13, ants-lywt). Only a human's message on the thread resets the climb (docs/architecture.md,
-Escalations).
+(quang, 2026-11-13, ants-lywt). Only a human's message on the thread resets the climb
+(docs/architecture/storage.md#escalations).
 
 ## Personal assistants
 
@@ -222,7 +222,7 @@ anthub, the colony's small git forge, and later services use the colony's identi
   issued, reads that colony's revocations, and publishes its events into that colony only (quang, 2026-12-10,
   hub-wqk).
 
-The rest of how ants and anthub meet is in [ants and anthub](README.md#ants-and-anthub).
+The rest of how ants and anthub meet is in [ants and anthub](product.md#ants-and-anthub).
 
 ## Out of scope, and why
 
