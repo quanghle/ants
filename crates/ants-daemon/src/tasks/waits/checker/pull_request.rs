@@ -267,7 +267,7 @@ impl Checker<'_> {
                     && let Some(not) = self.no_forgejo(&pull, task.untrusted, now).await
                 {
                     let why = format!("{url} cannot be checked: {not}, and the check failed: {e:#}");
-                    return Ok(Look::Tell(WaitOutcome::CannotFire, why));
+                    return Ok(Look::Tell(WaitOutcome::CannotFire, fit(&why, &self.remote.redactor)));
                 }
                 tracing::warn!(task = %wait.task, %url, error = format!("{e:#}"), "checking a pull request failed");
                 None
@@ -299,22 +299,31 @@ impl Checker<'_> {
             now,
         };
         let reads = crate::sense::Reads { context, thread: None };
-        let command = format!("curl -sS --max-time 10 -w '\\n%{{http_code}}' {api}");
+        let command = format!("curl -sS --max-time 10 -w \"\\n%{{http_code}}\" {api}");
         let answer = reads.read(ants_proto::TrailFunction::Command, json!({ "command": command })).await;
         let ants_proto::CallAnswer::Ok(read) = answer else { return None };
         if read["status"] != 0 {
             return None;
         }
-        let out = read["stdout"].as_str().unwrap_or_default();
-        let (body, code) = out.rsplit_once('\n').unwrap_or(("", out));
-        let code = code.trim();
-        if code == "000" || code.is_empty() {
-            return None;
+        not_forgejo(read["stdout"].as_str().unwrap_or_default()).map(|not| format!("{api} {not}"))
+    }
+}
+
+/// Why `out`, the body of an answer to `/api/v1/version` followed by a line with its HTTP code, is a definite answer of
+/// no Forgejo: a 4xx but 401, 403, 408 and 429, or a 2xx without a non-empty JSON string `version`. None for a Forgejo
+/// version and for what may pass (no answer, a redirect, a refused sign-in, a rate limit, a server error).
+fn not_forgejo(out: &str) -> Option<String> {
+    let (body, code) = out.rsplit_once('\n').unwrap_or(("", out));
+    let code = code.trim().parse::<u16>().ok()?;
+    match code {
+        200..=299 => {
+            let version = serde_json::from_str::<Value>(body).ok();
+            let version = version.as_ref().and_then(|v| v.get("version")).and_then(Value::as_str);
+            version.is_none_or(str::is_empty).then(|| format!("answers HTTP {code} with no Forgejo version"))
         }
-        let version = serde_json::from_str::<Value>(body).ok();
-        let forgejo =
-            code == "200" && version.as_ref().and_then(|v| v.get("version")).and_then(Value::as_str).is_some();
-        (!forgejo).then(|| format!("{api} answers HTTP {code} with no Forgejo version"))
+        401 | 403 | 408 | 429 => None,
+        400..=499 => Some(format!("answers HTTP {code}, no Forgejo API")),
+        _ => None,
     }
 }
 

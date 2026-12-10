@@ -245,7 +245,7 @@ async fn a_pulls_link_to_a_host_without_the_forgejo_api_cannot_fire_at_its_first
     let history = checked_with(&fx, &task, &none, through(&forge), fired_now).await.expect("not at its deadline");
     assert_eq!(fired(&history), Some(WaitOutcome::CannotFire));
     let why = why(&history).unwrap_or_default();
-    assert!(why.contains("/api/v1/version answers HTTP 404 with no Forgejo version"), "{why}");
+    assert!(why.contains("/api/v1/version answers HTTP 404, no Forgejo API"), "{why}");
 
     // A Forgejo whose check fails keeps the wait, to its deadline.
     let forgejo = host("200 OK", r#"{"version":"11.0.0"}"#).await;
@@ -261,6 +261,22 @@ async fn a_pulls_link_to_a_host_without_the_forgejo_api_cannot_fire_at_its_first
     let (task, fence, _) = fx.started("A host not answering", "m1").await;
     park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(&url), TimeDelta::days(3))).await;
     assert!(checked_with(&fx, &task, &none, through(&forge), fired_now).await.is_none(), "still waiting");
+}
+
+#[test]
+fn only_a_definite_answer_of_no_forgejo_to_its_version_says_the_host_is_not_forgejo() {
+    let answer = |body: &str, code: &str| not_forgejo(&format!("{body}\n{code}"));
+    for code in ["404", "405", "410", "400"] {
+        assert_eq!(answer("", code), Some(format!("answers HTTP {code}, no Forgejo API")));
+    }
+    assert_eq!(answer("<html>", "200"), Some("answers HTTP 200 with no Forgejo version".to_owned()));
+    assert_eq!(answer(r#"{"version":""}"#, "200"), Some("answers HTTP 200 with no Forgejo version".to_owned()));
+    assert_eq!(answer(r#"{"version":11}"#, "204"), Some("answers HTTP 204 with no Forgejo version".to_owned()));
+    assert_eq!(answer(r#"{"version":"11.0.0"}"#, "200"), None);
+    for code in ["000", "", "x", "302", "401", "403", "408", "429", "500", "502", "503"] {
+        assert_eq!(answer("", code), None, "{code}");
+    }
+    assert_eq!(not_forgejo(""), None);
 }
 
 fn watched(task: &Task, on: Option<&str>) -> Watched {
