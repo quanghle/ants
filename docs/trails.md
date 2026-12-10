@@ -16,8 +16,8 @@ This document says what a trail is, how runs start, route, report, stop and resu
 may spend and trust, the tips their steps share, the map their moves make, and where they are kept. How to write one
 is in the authoring guide,
 [contrib/skills/ants-trails/SKILL.md](../contrib/skills/ants-trails/SKILL.md); how each part works is in
-[architecture.md](architecture.md#trail-workers) (workers) and [architecture.md](architecture.md#trails) (the
-daemon's part), and every command and setting in [cli.md](cli.md#commands) and [config.md](config.md#trails).
+[architecture.md](architecture/trails.md#trail-workers) (workers) and [architecture.md](architecture/trails.md#trails) (the
+daemon's part), and every command and setting in [cli.md](cli.md#commands) and [config.md](config/trails.md#trails).
 
 ## Trails, skills and sense
 
@@ -109,7 +109,7 @@ reached. A step to an ant no daemon serves waits in that ant's queue, as any mes
 human stops it. An exception the script does not catch fails the run with its traceback, lines numbered as in the
 file (`trail.py`).
 
-With [worktrees](config.md#worktrees) on, each step's thread works in a checkout of its own, from the repository's
+With [worktrees](config/worktrees.md#worktrees) on, each step's thread works in a checkout of its own, from the repository's
 `HEAD`, so a step does not see the commits of the steps before it. A reply whose thread's branch holds commits ends with
 `[ants] Branch NAME holds N commits not in the repository's HEAD.`; the latest such reply to an `agent()` step sets the
 run's work branch, kept in its record (`ants trail show RUN --json`, `work_branch`) and by its child runs, and each
@@ -286,7 +286,7 @@ A run is started three ways; each names a conductor, an owner and a thread to re
   [options] [ARGS]` for a goal, `--thread` also taking `here` for the thread open or selected: it shows the same
   summary over the view, and `y` starts the run ([cli.md](cli.md#ants-chat-command-bar)).
 
-- **`run_trail`**, an MCP tool of ants ([architecture.md](architecture.md#mcp-tools)): the calling ant conducts a run of
+- **`run_trail`**, an MCP tool of ants ([architecture.md](architecture/mcp-tools.md#mcp-tools)): the calling ant conducts a run of
   a saved trail (`name`), of a script of its own (`script`) or for a `goal` ([Goal starts](#goal-starts)), exactly one
   of the three, with `args`, on the current thread, owned by the thread's owner, under `limits` (`{"steps", "at_once",
   "turns", "wall", "explore", "autopilot"}`, as [Limits](#limits) names them; each left out takes its default). It returns the run's id at once, or with `wait: true` the run's result or error, waiting up to `timeout`
@@ -342,7 +342,7 @@ A run is started three ways; each names a conductor, an owner and a thread to re
   ([Saved trails](#saved-trails)). **`remove_trail(name)`** removes a trail the ant saved, refusing one a human or another ant saved
   and a name only `~/.ants/trails` holds. It leaves the trail's [tips](#tips): a trail saved later under that name
   inherits them, ranked as of an older script. Runs already started keep the script they started with.
-- **A schedule** with `trail = "NAME"` in place of `text` ([config.md](config.md#schedules)): each firing sends `ant`,
+- **A schedule** with `trail = "NAME"` in place of `text` ([config.md](config/schedules.md#schedules)): each firing sends `ant`,
   the conductor, a message `Scheduled run of trail NAME.` carrying the trail and `args` (a TOML table); its daemon
   starts the saved trail on the firing's new thread instead of prompting the ant (with `goal = "TEXT"` in place of
   `trail`, `Scheduled run of the goal "TEXT".` starts a run for the goal, [Goal starts](#goal-starts)), owned by the schedule's `owner`, under
@@ -461,7 +461,7 @@ first`).
 ## Moves: change_route
 
 A script moves its run with `goto()` and `fork()`; an ant answering a step asks the step's run to move with the MCP
-tool `change_route` ([architecture.md](architecture.md#mcp-tools)), on the step's thread while its turn on the step
+tool `change_route` ([architecture.md](architecture/mcp-tools.md#mcp-tools)), on the step's thread while its turn on the step
 runs (`change_route is for an ant answering a trail step, …` elsewhere):
 
 | `kind` | What the run does once the step is answered |
@@ -472,7 +472,7 @@ runs (`change_route is for an ant answering a trail step, …` elsewhere):
 
 `reason` (1 to 500 characters) is required, and `return_at` goes with `switch_and_return` alone. The tool sends the
 step's conductor a `route_change` notice on the step's thread, carrying the request (`route_change` in the envelope,
-[architecture.md](architecture.md#daemon-notices)). The conductor keeps it in the run's session until the step is
+[architecture.md](architecture/stores.md#daemon-notices)). The conductor keeps it in the run's session until the step is
 answered, a restart included, a later request on the same step replacing it; then it holds the step's answer from the
 script and applies the change before the script goes on, under the `route_changes` of the leg's trail's meta:
 
@@ -519,7 +519,7 @@ wait, its start, its navigator woken, a detour of the navigator's under way or e
 status event on the run's thread ([The run thread](#the-run-thread)).
 
 The conductor's daemon wakes the navigator once, with a message on the run's thread naming the run (`navigates` in the
-envelope, [architecture.md](architecture.md#daemon-notices)); its id derives from the run and the time the navigator
+envelope, [architecture.md](architecture/stores.md#daemon-notices)); its id derives from the run and the time the navigator
 was asked, so a daemon restarted before or after sending it sends it once. The message holds:
 
 - the run's journey, at most 4 KiB however long its route: its start and input, its route with each move's outcome,
@@ -926,7 +926,7 @@ A run takes the trust of the thread it started on (its origin):
   name no saver and pass no such check, so whoever writes there chooses what untrusted runs may run. An inline script is
   refused (`a run started from a webhook's thread runs only saved trails`; on an untrusted task's attempt, naming the
   task, `find_trails` and `no_trail`), a goto to one too (`… goes only to saved trails`), and each step's thread is narrowed to
-  the read-only tool rules webhook threads get by default ([config.md](config.md#tool-permissions)). A schedule
+  the read-only tool rules webhook threads get by default ([config.md](config/permissions.md#tool-permissions)). A schedule
   starting a trail sets no `allow` of its own. Such a run is rated all the same: on its own thread, `rate_trail` rates
   that run and no other, and any trusted thread rates any run the ant conducted; every other untrusted thread is
   refused. The turn of the invitation to rate the run lets `rate_trail` through a webhook's own `allow` leaving it
@@ -941,7 +941,7 @@ takes those limits up to the maxima ([Limits](#limits)), where a plain message o
 turns. Whoever holds a schedule's or a webhook's credentials ([webhooks.md](webhooks.md#trail-runs)) may so start a run
 of any saved trail, on any ant those credentials reach, with any args, under limits of their choosing: such
 credentials are the operator's to guard. What the run costs stays bounded on each ant by its spending caps, which each
-step counts against ([config.md](config.md#prompt-limits-and-spending-caps)).
+step counts against ([config.md](config/limits.md#prompt-limits-and-spending-caps)).
 
 Only humans start, stop and resume runs by request (`ants.trail.<ant>`, answered by the conductor's daemon while up),
 admins stop and resume them by [admin order](auth.md#admin-orders) as well, save and remove any trail, and read every
@@ -952,7 +952,7 @@ owner, and a step's thread keeps that owner, so replies and escalations of the s
 the run.
 
 A `human()` step's questions go to the owner's assistant first, as an `ask_human` question does
-([architecture.md](architecture.md#escalations)), while one acts for the owner: the assistant's answer on the step's
+([architecture.md](architecture/storage.md#escalations)), while one acts for the owner: the assistant's answer on the step's
 thread, in words (whatever `free_text` says), is the call's answer; passed on with `escalate`, or left unanswered past the conductor's
 `escalate_after`, the questions reach the owner as questions, whose answer then is. An answer with `answer_for_human`
 counts as the owner's as well. Once the step is answered, or given up, its questions go on to nobody.
@@ -981,7 +981,7 @@ found = await agent(f"Review {path} on branch {branch}.", schema=FINDINGS, label
 
 ### Leaving and voting
 
-Ants handle tips with three MCP tools ([architecture.md](architecture.md#mcp-tools)):
+Ants handle tips with three MCP tools ([architecture.md](architecture/mcp-tools.md#mcp-tools)):
 
 - **`leave_tip(text, force?)`**, while answering a step: leaves a tip of up to 1000 characters on the step's trail,
   under the step's tip key, else trail-wide, with its writer, run and the SHA-256 of the script the step ran, and
@@ -1132,7 +1132,7 @@ only the last, so a message a stream relayed onto a key ([auth.md](auth.md#wire-
 hides no entry: readers skip it and take the last message the key's writer put. A run's states are `running`, `waiting` (on human
 steps only), `stopped`, `done` and `failed`. Its records stay 37 days after their last write: 30 days of keeping plus
 the longest wall time, so a finished run stays at least 30 days. The full layout is in
-[architecture.md](architecture.md#stores-and-subjects).
+[architecture.md](architecture/stores.md#stores-and-subjects).
 
 ## Restarts, stops and resumes
 
@@ -1183,7 +1183,7 @@ the longest wall time, so a finished run stays at least 30 days. The full layout
   while a resume is under way stops the resumed run. A run continued from its records, by a firing delivered again or
   after a restart, is continued one at a time with these too, so a resume beside it resumes it once. An admin's `ants ant resume-trail ANT RUN`
   resumes it by admin order the same way, limit flags included.
-- **Paused conductor:** a conductor paused ([config.md](config.md#pausing-an-ant)) starts no run: `ants trail run`,
+- **Paused conductor:** a conductor paused ([config.md](config/pausing.md#pausing-an-ant)) starts no run: `ants trail run`,
   `run_trail` and a schedule's trail firing that reaches it are refused with `ANT is paused and starts no trail run:
   'ants resume ANT' resumes it`. Its runs make no pass while it is paused, so none sends a step; the replies already
   taken wait, and each run woken meanwhile makes its pass once the conductor resumes. A pass under way as it pauses
@@ -1212,7 +1212,7 @@ prints, and a resume's options replacing the run's limits they name as `ants tra
 Each start or resume of a script runs in a fresh worker, the `ants` binary started as `ants subprocess` with an empty
 environment, which computes until the script waits on its steps, ends or raises, and exits: an idle daemon runs no
 worker. `[trails] workers` in the config file caps the workers computing at once across a daemon process's runs
-(default 4, 1 to 16), bounding the memory and CPU trails take beside the harnesses ([config.md](config.md#trails)):
+(default 4, 1 to 16), bounding the memory and CPU trails take beside the harnesses ([config.md](config/trails.md#trails)):
 
 ```toml
 [trails]

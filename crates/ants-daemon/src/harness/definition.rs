@@ -230,11 +230,11 @@ impl Harness {
         match self.protocol {
             Protocol::Acp => format!(
                 "set gate in [harnesses.{}] to the args or mode that make it ask before every tool call that edits or \
-                 runs (docs/config.md#harnesses), or use a harness of protocol copilot-sdk, claude or antigravity",
+                 runs (docs/config/harnesses.md#harnesses), or use a harness of protocol copilot-sdk, claude or antigravity",
                 self.name
             ),
             _ => "use a harness of protocol copilot-sdk, claude or antigravity (on Unix), or one of protocol acp that \
-                  sets gate (docs/config.md#harnesses)"
+                  sets gate (docs/config/harnesses.md#harnesses)"
                 .to_owned(),
         }
     }
@@ -293,7 +293,7 @@ impl Harness {
     pub fn ask_fix(&self) -> String {
         format!(
             "set ask in [harnesses.{}] to the args or mode that make it ask before running tools it deems unsafe \
-             (docs/config.md#asking-ants-about-tools)",
+             (docs/config/harnesses.md#asking-ants-about-tools)",
             self.name
         )
     }
@@ -361,7 +361,7 @@ impl Harness {
         let name = &self.name;
         let fix = format!(
             "set caps of what harness {name} reports, or run the ant and its fallbacks on harnesses reporting what its \
-             caps count (docs/config.md#prompt-limits-and-spending-caps)"
+             caps count (docs/config/limits.md#prompt-limits-and-spending-caps)"
         );
         let Some(sign_in) = self.cost_with() else { return fix };
         let tokens =
@@ -398,7 +398,7 @@ impl Harness {
     pub fn review_fix(&self) -> String {
         format!(
             "set review in [harnesses.{}] to the args or mode that keep its tools read only or make it ask before \
-             running them (docs/config.md#harnesses)",
+             running them (docs/config/harnesses.md#harnesses)",
             self.name
         )
     }
@@ -409,20 +409,20 @@ impl Harness {
         if self.with_tools(Some(Tools::Ask)).is_ok() {
             return format!(
                 "set tools = \"ask\" on the ant or in [harnesses.{}] to send the tool calls it would ask a human \
-                 about to ants (docs/config.md#asking-ants-about-tools)",
+                 about to ants (docs/config/harnesses.md#asking-ants-about-tools)",
                 self.name
             );
         }
         if self.protocol.is_native() {
             return format!(
                 "restrict its tools with the native permission settings of [harnesses.{}] (protocol {}: its mode and \
-                 arguments; docs/config.md#harness-protocols), or pick a harness speaking ACP",
+                 arguments; docs/config/harnesses.md#harness-protocols), or pick a harness speaking ACP",
                 self.name, self.protocol
             );
         }
         format!(
             "{}, or redefine it without bypass_permissions, with a mode or arguments that ask before running tools \
-             (docs/config.md#harnesses), or pick another harness",
+             (docs/config/harnesses.md#harnesses), or pick another harness",
             self.ask_fix()
         )
     }

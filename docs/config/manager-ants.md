@@ -1,0 +1,41 @@
+# Manager ants
+
+An ant listed in `managers` (when `ants daemon` serves the whole config file, not `--ant`) receives MCP tool `request_ant(name, template, reason, overrides?, timeout?)` (`other:request_ant`). Requests serialize one at a time per daemon process:
+
+1. Validates `name`, `overrides` and `max_ants` against the local config's `[[ant_template]]`, refusing out-of-bounds requests immediately.
+2. Generates a local user NKey (`~/.config/ants/auth/<name>.nk`, `0600`; refuses if `<name>.creds` exists).
+3. Publishes signed `AntRequest`s on `ants.antreq.<manager>` every 5 s until `ants signer` answers or `timeout` elapses (default `15m`, max `30m`).
+4. Writes `<name>.creds`, deletes `<name>.nk`, appends `[[ant]]` to `config.toml`, and returns once `<name>` appears in `ants_colony` (or after 60 s noting it is not yet listed).
+
+Behind a leaf node, `ants signer` also renews the leaf uplink JWT and admits the ant to the outbox (refusing up front if the uplink JWT would exceed 252 KiB; see [transport.md](../transport.md#enrollment-behind-a-leaf-node)). The daemon writes the renewed uplink credentials and toggles `./` (`.\` after a Windows directory) on the `credentials` path in `leaf.conf` before reloading `ants.nats` / `ants-nats`, or the nats-server an `ants daemon` runs from that file ([Managed nats-server](../config.md#managed-nats-server)), with `SIGHUP`, reconnecting only the uplink while local clients stay connected.
+
+`ants signer` runs on the account-key machine (`scripts/install-units.sh --signer`):
+
+```sh
+ants signer --config ~/.ants/config.toml
+```
+
+It verifies the manager's account signature and evaluates the request against its **own** `--config` `[[ant_template]]` tables (reread per request) and live issued keys in `issued.jsonl` (`ants auth revoke NAME` frees a slot). Policy-compliant requests are signed immediately for the manager's `js_domain` (recording `template` and `added_by` in `issued.jsonl`). Out-of-policy requests publish a manager `ApprovalRequest` (`request_ant: add ant NAME from template T (why)`, `allow_once` or `reject`), visible in `ants tools`, `ants inbox -f`, `ants dash` and all `ants webhook serve` notification sinks, waiting up to `--approval-timeout` (default `15m`, capped by request expiry). Forged requests, human/manager/reserved/taken names, a team's name, templated managers, and > 3 pending human approvals per manager are refused outright. Pending human requests drop on signer restart and re-trigger on the manager's next 5 s retry.
+
+The signer also signs and revokes keys on admins' `add` and `retire` orders, which machines' daemons carry out with their host credentials, with no human asked again ([auth.md](../auth.md#adding-and-retiring-an-ant-by-order)): an ant added so gets an `[[ant]]` table of its own below the comment `# added by <admin>'s order <id>`, no template's.
+
+The signer also answers ants' reactions requests (MCP `react` and `list_reactions`, `ants react` with ant credentials) in queue group `reactions`: ant credentials neither read nor write `ants_reactions`, so the signer lists the reactions to a message, or adds or removes the ant's own, once it finds that the ant reads the message. With authentication, `react` therefore needs a running `ants signer` (listings are also answered by `ants webhook serve` with a `[[human]]` entry); a daemon without credentials answers its ants itself. Behind a leaf node, the signer's machine needs its uplink issued with `--enroll-approver` (see [auth.md](../auth.md#wire-acls-and-verification-invariants)).
+
+The signer also saves and removes ants' trails (MCP `save_trail` and `remove_trail`) in queue group `savetrail`: a saved trail's key is its name, which no subject ties to its saver, so ant credentials neither put nor delete in `ants_trails`, and the signer writes for an ant only a trail saved as the ant's own, under a new name or over a trail the ant saved, and removes only such a trail. With authentication, `save_trail` and `remove_trail` therefore need a running `ants signer`; a daemon without credentials writes itself, with the same checks.
+
+The signer also changes teams for their leads (MCP `manage_team`) in queue group `teamadm`: the team directory is one entry of `ants_teams`, which no subject ties to a team, so ant credentials write nothing of it, and the signer writes for an ant only what a lead may change of the team it leads and the teams beneath it (members, description, lead named or cleared, sub-teams created or deleted, a new one's name refused when an ant, a human or a reserved name holds it; never a team's owner, nor a team above), on the directory as the ant read it. With authentication, `manage_team` therefore needs a running `ants signer`; a daemon without credentials writes itself, with the same checks.
+
+The signer also keeps the task log for ants and humans in queue group `taskadm`, answering requests on `ants.taskadm.<ant>` and `ants.taskadm.<human>.person`: no subject ties a task to its assignee or creator, so neither ant nor human credentials write `ants_tasks`, and the signer appends a change only once it checked who may make it, its dependencies and the one live attempt, allotting a new task its id, then writes what each ant, team and human is due, and what each ant holds, in `ants_task_queue`, the whole queue again on start and every minute. Several signers may answer at once: each appends only on the whole log as it last read it. With authentication, task changes therefore need a running `ants signer`, which `ants doctor` checks for each ant and the CLI's human, telling credentials lacking the board's rights apart; a daemon without credentials writes the log itself, with the same checks, and the whole queue on start and every minute ([architecture.md](../architecture/tasks.md#tasks)).
+
+## Retiring an added ant
+
+Managers also get `retire_ant(name)` (`other:retire_ant`) for ants whose `added_by` matches them:
+
+1. Removes the `[[ant]]` table from `config.toml` so the daemon drains and stops the ant, deleting its durable consumers `chan-<ant>` and `done-<ant>` and telling its provider of the retirement ([lifecycle events](../architecture/providers.md#lifecycle-events)); sense keeps the ant's identity dormant, its data kept, its commitments open and its reminders paused until it is served again ([sense identity](../sense.md#identity)).
+2. Waits up to `5m` for `<name>` to leave `ants_colony`.
+3. Requests retirement from `ants signer` on `ants.antreq.<manager>` (every 5 s for up to `2m`); the signer verifies `issued.jsonl` (`template` + `added_by`), revokes `<name>`'s keys, and pushes the account to the hub. If no daemon is serving the ant and no live key remains, the signer deletes any `chan-<ant>` or `done-<ant>` consumer left behind. Behind a leaf node the request carries the uplink credentials, as `request_ant`'s does, and the signer renews them without `<name>`, drops it from the leaf's members and outbox sourcing, and the manager's machine writes them and reconnects the uplink ([transport.md](../transport.md#enrollment-behind-a-leaf-node)); when that fails, the retirement stands and the manager's reply names `ants auth leaf M --remove-ant NAME` and `ants leaf outbox M --remove-ant NAME`.
+4. Deletes `<name>.creds` (and any OS-stored seed).
+
+`~/.ants/agents/<name>` (memory, task DB, worktrees) is preserved: a later `request_ant` of `<name>` from the same template restores it, its sense identity active again, and its next brief tells of the return with the last handoff and the open commitments, overdue first. Revocation frees the name, the `max_ants` slot, and the ant's share of `pool_daily_*` (restored if re-added the same UTC day). Interrupted retirements resume from `<name>.creds` if retried.
+
+Humans retire any templated ant on the manager's machine with `ants retire NAME [--config FILE] [--dir DIR] [--no-push]`, revoking locally if `--dir` holds the account key, then dropping the ant from the leaf node it is behind as `ants auth revoke` does ([auth.md](../auth.md#issuing-and-revoking-credentials)), or printing `ants auth revoke --key U... --earlier` otherwise, which, run where the account key is, revokes the ant's key and the live keys it was renewed from, then does that. Non-templated ants are removed by editing `config.toml` and running `ants auth revoke NAME`.

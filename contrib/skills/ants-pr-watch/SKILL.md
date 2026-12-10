@@ -23,7 +23,7 @@ the ant's workdir and returns `{"status": exit status, "stdout": text}`, and ret
 check's, so `output` names only what an ant acts on: what blocks the merge, in a fixed order, with no times, counts of
 running checks or other text that changes on its own. `done` is true once the pull request is merged or closed, which
 wakes the ant a last time and retires the watcher. A task's wait on the pull request reads more
-([architecture.md](../../../docs/architecture.md#waits)): its `state` (`open`, `merged` or `closed`), its merge `commit`
+([architecture.md](../../../docs/architecture/tasks.md#waits)): its `state` (`open`, `merged` or `closed`), its merge `commit`
 once merged, and `act`, the parts of `output` the ant acts on rather than waits out, worded as in `output`: the wait's
 first check wakes the ant for one it was not told of yet.
 

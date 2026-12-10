@@ -14,7 +14,7 @@ pub(super) fn check_summary_tokens(loaded: &config::Loaded, summaries: &SummaryC
     }
     let Some(ant) = loaded.ants.iter().find(|ant| ant.name == summaries.ant) else { return Vec::new() };
     let fix = "set [cli] summary_ant to an ant whose harness and fallbacks report tokens, or summaries = \"on-demand\" \
-               (docs/config.md#catch-up-summaries)";
+               (docs/config/summaries.md#catch-up-summaries)";
     ant.unreported(&loaded.harnesses, &[("summary_daily_tokens", Reported::Tokens)])
         .into_iter()
         .map(|(why, _)| {

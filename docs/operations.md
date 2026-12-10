@@ -98,7 +98,7 @@ ants ant move dev-a --to worker-2           # waits for both machines; dev-a has
 ants ant moves                              # the moves in progress and what holds them up
 ```
 
-Before the other machine takes the ant, a failed move leaves it where it was. After that the move goes on by itself, across restarts of either daemon. Work in the ant's worktrees stays on the old machine, for 7 days where it is only there ([config.md](config.md#moving-an-ant-to-another-machine)). `ants doctor` warns of a move stuck for 10 minutes. A daemon whose last ant moved away runs on until stopped, but does not start again with no ants in its config file: keep one there, such as the messenger, for moves to that machine.
+Before the other machine takes the ant, a failed move leaves it where it was. After that the move goes on by itself, across restarts of either daemon. Work in the ant's worktrees stays on the old machine, for 7 days where it is only there ([config.md](config/moving.md#moving-an-ant-to-another-machine)). `ants doctor` warns of a move stuck for 10 minutes. A daemon whose last ant moved away runs on until stopped, but does not start again with no ants in its config file: keep one there, such as the messenger, for moves to that machine.
 
 ### Managed nats-server
 
@@ -143,13 +143,13 @@ target per bus for reply feedback: two signers observing the same reaction both 
 |---|---|---|---|
 | `ants_nats_connected` | gauge | `ant` / `user` | NATS connection state (`1` up, `0` down) |
 | `ants_harnesses` | gauge | `ant` | Live harness processes |
-| `ants_memory_low` | gauge | `ant` | `1` while memory is low and the ant caps concurrent harnesses ([config.md](config.md#memory-pressure)), else `0` |
+| `ants_memory_low` | gauge | `ant` | `1` while memory is low and the ant caps concurrent harnesses ([config.md](config/harnesses.md#memory-pressure)), else `0` |
 | `ants_memory_available_bytes` | gauge | — | System memory available at the last pool check (absent until read) |
 | `ants_messages_in_hand`, `ants_prompts_in_flight` | gauge | `ant` | Messages held by daemon; active harness prompts |
 | `ants_prompts_total`, `ants_retries_total`, `ants_dead_letters_total` | counter | `ant` | Prompts started, redelivery retries, dead letters (max-deliveries backstop included in the process running it; `ants dead watch` exports these alone) |
 | `ants_prompt_outcomes_total` | counter | `ant`, `outcome` | Ended prompt attempts: `succeeded` (normal harness end, even without a posted reply), `failed` (including refusals and start failures), `cancelled` (by a human), `capped` (a daemon or provider limit cut the prompt short), `interrupted` (steering, restart, or a harness cancellation) |
 | `ants_prompt_duration_seconds`, `ants_prompt_first_output_seconds` | histogram | `ant` | Time from getting a harness slot (including a cold start) to attempt end and to first nonempty reply text, respectively |
-| `ants_spend_tokens_total`, `ants_spend_cost_total` | counter | `ant` | Reported tokens and cost ([config.md](config.md#spend-report)) |
+| `ants_spend_tokens_total`, `ants_spend_cost_total` | counter | `ant` | Reported tokens and cost ([config.md](config/limits.md#spend-report)) |
 | `ants_daemon_cpu_seconds_total`, `ants_daemon_rss_bytes` | counter, gauge | — | Daemon user plus system CPU time and current resident memory on Linux, macOS and Windows |
 | `ants_harness_cpu_seconds_total`, `ants_harness_rss_bytes` | counter, gauge | `ant` | Observed CPU time and current sum of resident memory for the ant's direct harness processes on those platforms; excludes descendant processes |
 | `ants_held` | gauge | `ant`, `hold` | `1` while a hold keeps the ant back, else `0`, one sample per hold: `paused`, `signed_out` (the harness needs a sign-in), `limited` (rate-limited, out of quota or out of files), `failing`, `fallback` (a fallback harness answers), as `ants colony` shows them, and `capped` (its daily or pool spend cap found reached today, UTC, holding every thread; back to `0` at 00:00 UTC). Thread caps hold one thread and show in no sample |
@@ -158,9 +158,9 @@ target per bus for reply feedback: two signers observing the same reaction both 
 | `ants_trail_runs` | gauge | `ant`, `state` | Trail runs the ant conducts, by `state`: `running`, `waiting` (only on humans) or `stopped` |
 | `ants_trail_runs_ended_total` | counter | `ant`, `state` | Trail runs ended `done` or `failed` since the daemon started |
 | `ants_trail_ratings_total` | counter | `ant`, `outcome` | Trail rating writes accepted from a conductor: `worked`, `partly`, `failed`; a replacement is a new write |
-| `ants_provider_wakes_total` | counter | `ant` | Messages provider wake requests sent the ant ([wake requests](architecture.md#wake-requests)) |
+| `ants_provider_wakes_total` | counter | `ant` | Messages provider wake requests sent the ant ([wake requests](architecture/providers.md#wake-requests)) |
 | `ants_schedule_firings_total` | counter | `schedule`, `outcome` | Firings of the `[[schedule]]` entries `ants daemon` serves: `sent` (the hub took it), `skipped` (missed by more than its grace, or not taken in time). A firing another daemon sent first counts in neither |
-| `ants_jetstream_bytes`, `ants_jetstream_limit_bytes` | gauge | `domain`, `store` | Account JetStream storage used and limit ([architecture.md](architecture.md#jetstream-storage)) |
+| `ants_jetstream_bytes`, `ants_jetstream_limit_bytes` | gauge | `domain`, `store` | Account JetStream storage used and limit ([architecture.md](architecture/storage.md#jetstream-storage)) |
 | `ants_webhook_requests_in_flight` | gauge | — | Active HTTP webhook requests |
 | `ants_webhook_events_total` | counter | `webhook`, `outcome` | `delivered`, `duplicate`, `refused` (4xx), `failed` (503, request timeout included) |
 | `ants_bridge_sessions`, `ants_bridge_sessions_total` | gauge, counter | — | Open and cumulative bridge sessions |
@@ -194,4 +194,4 @@ Reply reactions and trail ratings are separate feedback signals, not an automate
 
 With `ants` 0.2.0 on macOS arm64, the idle daemon with the ant's sense data open holds 4.8 MB of private memory (18.8 MB resident), against 4.3 MB (15.8 MB resident) with `--bare`.
 
-External ACP harness child processes run outside the daemon's own memory budget. Below `[memory_pressure]` `min_available` (default `1GB`), each ant stops idle harnesses immediately and runs at most `[memory_pressure]` `max_harnesses` (default `1`) until available memory recovers ([config.md](config.md#memory-pressure)).
+External ACP harness child processes run outside the daemon's own memory budget. Below `[memory_pressure]` `min_available` (default `1GB`), each ant stops idle harnesses immediately and runs at most `[memory_pressure]` `max_harnesses` (default `1`) until available memory recovers ([config.md](config/harnesses.md#memory-pressure)).

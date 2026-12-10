@@ -1,6 +1,6 @@
 # Sense
 
-Sense is ants' built-in provider of an ant's identity, memories and work ([Providers](architecture.md#providers)),
+Sense is ants' built-in provider of an ant's identity, memories and work ([Providers](architecture/providers.md#providers)),
 the provider of every ant whose `provider` setting names no other ([config.md](config.md#providers)). It runs inside
 the daemon, one serving all the ants of a daemon process, and opens no network connection of its own. It asks nothing
 of humans: no approvals, gates, review queues or notifications.
@@ -15,10 +15,10 @@ scheduling reminders, maintenance and dreams, and making a review's checkouts.
 ### What an ant gets
 
 - **A brief** in the first prompt of each session, after the ant's configured instructions
-  ([Briefs](architecture.md#briefs)): who it is, where its work on the thread stands, its open work and the memories
+  ([Briefs](architecture/providers.md#briefs)): who it is, where its work on the thread stands, its open work and the memories
   that matter ([Brief](#brief)).
 - **Twelve tools**, served by the ants MCP server as `sense_<tool>`, each answering as brief text or, called with
-  `json: true`, as JSON ([MCP tools](architecture.md#mcp-tools)):
+  `json: true`, as JSON ([MCP tools](architecture/mcp-tools.md#mcp-tools)):
 
     | Tool | Use | Section |
     |---|---|---|
@@ -40,10 +40,10 @@ scheduling reminders, maintenance and dreams, and making a review's checkouts.
   `sense_handoff` sends nothing and records the thread's end for the briefs to show. The brief's last section lists
   the 11 session tools (all except `sense_dream`) and when to use each.
 - **Wake-ups:** reminders, and dreams the ant reviews alone, reach the ant as messages from itself, marked
-  `wake from sense` in `ants thread show` and `ants chat` ([Wake requests](architecture.md#wake-requests)).
+  `wake from sense` in `ants thread show` and `ants chat` ([Wake requests](architecture/providers.md#wake-requests)).
 
 Each call carries what ants knows of it, never taken from the ant's text: the ant, its identity, the thread and who
-started it, the harness, model, machine and repository ([calls and events](architecture.md#provider-protocol)); what
+started it, the harness, model, machine and repository ([calls and events](architecture/providers.md#provider-protocol)); what
 sense stores records that writer. Every text an ant writes passes the sanitizer first: secrets are replaced with
 `[redacted:<kind>]`, the answer counting them, and characters that hide or reorder text are stripped
 (`ants_sense::sanitize`). A thread a webhook started is untrusted: what it writes is marked untrusted, and it may not
@@ -53,10 +53,10 @@ a thread whose origin is of a kind this version of sense does not know.
 ### What an operator sees and configures
 
 - **Settings:** `provider`, sense by default ([config.md](config.md#providers)), and `sage`, the ant reviewing the
-  ant's dreams ([The sage](config.md#the-sage)). Command conditions of reminders run under the ant's `workdir`, `env`
+  ant's dreams ([The sage](config/sage.md#the-sage)). Command conditions of reminders run under the ant's `workdir`, `env`
   and `allow` rules.
 - **The bus:** the ant's sense log, every change of its sense data, signed and hash-chained, in stream `ANTS_SENSE`
-  ([Stores and subjects](architecture.md#stores-and-subjects)), reachable by machine hosts only. Nothing trims it. An
+  ([Stores and subjects](architecture/stores.md#stores-and-subjects)), reachable by machine hosts only. Nothing trims it. An
   event names the JWT of the ant's credentials only at the log's first event and where the credentials change, so an
   event takes about 300 bytes of the log beyond its change.
 - **The ant's home:** `.sense/id` (the sense id), `.sense/names` (earlier names), `.sense/cache.db` (the cache of its
@@ -72,7 +72,7 @@ a thread whose origin is of a kind this version of sense does not know.
   against the mean of up to 5 dreams before, as `prompts replied 3 (mean 1.5, +100%)`, a share of failed tool calls
   in points), its open work, then its core memories and its top 10 memories of every scope as `sense_recall` ranks
   them without a query. Each entry is keyed by its id, kind, scope and trust, the growth report and each list of open
-  work by its name, and its typed fields tell the same ([architecture.md](architecture.md#provider-protocol)): its
+  work by its name, and its typed fields tell the same ([architecture.md](architecture/providers.md#provider-protocol)): its
   `section` (`identity`, `report`, `persona`, `self_model`, `relationships`, `skills`, `dream`, `work`, `memories`,
   `left_out`), and the `id`, `kind`, `scope`, `trust`, `title` (of a dream, the title of its diary) and `revision` of
   the item it shows, `core` for a core memory; a list of open work has `kind` `findings`, `commitments`, `reminders`
@@ -135,7 +135,7 @@ a thread whose origin is of a kind this version of sense does not know.
   is still served, without memories, tasks or brief, as one whose external provider is down is. It still answers other
   ants, and as a sage their reviews, keeping no record of them.
 - **Export and import:** `ants ant export` carries the log and skill files to another bus
-  ([sense's part](config.md#senses-part)).
+  ([sense's part](config/export-import.md#senses-part)).
 - **Reviews:** a dream sent to the sage is a message from the ant on a review thread of its own. The sage's sense data
   keeps a record of each review it made and what came of its findings, never their text ([Dreams](#dreams)).
 - **The colony:** the profile of the ant's confirmed persona shows in its colony entry, the one part of its sense data
@@ -203,7 +203,7 @@ While the machine's host connection is down:
   appended meanwhile from elsewhere stays pending and visible, with the writes after it, rather than overwriting either;
 - task claims, and a claim's heartbeats, releases and closes, need the log and are refused; condition checks wait
   for it;
-- an export is refused while a write is pending ([sense's part](config.md#senses-part)).
+- an export is refused while a write is pending ([sense's part](config/export-import.md#senses-part)).
 
 While the host connection is first being made and no cache exists, events wait in the ant's queue and briefs fail.
 Sense writes the logs with the machine's host credentials (`ants auth host`), over the host connection, or, in a daemon
@@ -243,7 +243,7 @@ keep the record's, refused while writes wait in the home to be appended to the l
 and the daemon opens sense under the settled id when next used, without a restart. A record naming no sense id yet, as
 one made again after `ants auth revoke` and adding the ant again with the same home, starts from the birth and the
 prompt count of the earlier record: the earlier birth, and those prompts added to its own, so the ant keeps its
-growth stage ([Avatars](config.md#avatars)). Revocation saves the final count by sense id before deleting the record,
+growth stage ([Avatars](config/avatars.md#avatars)). Revocation saves the final count by sense id before deleting the record,
 including during service and after a daemon crash. Sense uses the greater of the saved count and the card's last
 count. A card that cannot be read holds up only a record naming no sense id yet, settled on a later call once the card
 reads. The daemon warns once per sense identity per run. A home without an id opens nothing until the daemon has read
@@ -256,7 +256,7 @@ renames, harness and model changes, moves to other machines and buses, retiremen
   `home`), as after `ants auth revoke`: when the home holds a sense id and its `.sense/chain.json` names another ant as
   the one its log was last of, the add lists that name in `.sense/names`.
 - **Other buses:** an export carries `.sense/id` and `.sense/names` but not the cache or `.sense/chain.json`; sense's
-  part of it carries the log and the skill files ([sense's part](config.md#senses-part)), which sense takes in under
+  part of it carries the log and the skill files ([sense's part](config/export-import.md#senses-part)), which sense takes in under
   the same id, the card and memories read again from the log there. With `--no-provider` they stay behind, and sense
   starts a new card under the same id.
 - **Clones:** a clone leaves `.sense` out of the home it copies, and its new identity record names no sense id, so it
@@ -275,7 +275,7 @@ renames, harness and model changes, moves to other machines and buses, retiremen
   only active time.
 
 The identity card is written by sense alone, from the ant's lifecycle events
-([Lifecycle events](architecture.md#lifecycle-events)) and the start of each session; no tool writes it, and its
+([Lifecycle events](architecture/providers.md#lifecycle-events)) and the start of each session; no tool writes it, and its
 revisions are its history. It records the sense id, the ant's name and earlier names, its ants identity ids, its birth
 (its addition or cloning, else its first brief), the harnesses, models and machines its sessions ran under, the ant it
 was cloned from, whether it is active, when it retired, returned and moved, its last 16 dormancies, and the birth and
@@ -289,7 +289,7 @@ its session last expired, and the plan its harness last reported
 ([Resume registers and handoffs](#resume-registers-and-handoffs)).
 
 A thread is done when a human marks it done (`ants thread done`, an assistant's `done_for_human`: the `thread_done`
-[lifecycle event](architecture.md#lifecycle-events)) or when the ant writes its `sense_handoff` on it, the thread's last
+[lifecycle event](architecture/providers.md#lifecycle-events)) or when the ant writes its `sense_handoff` on it, the thread's last
 write; the record keeps the time of the later. The thread starting again after, its session gone, reopens it: the
 record drops its done, and the thread is done again only by another marking or handoff. A marking or handoff from before
 the thread's last start changes nothing, nor does a session expiring. An ant's `complete` makes no thread done, and an
@@ -416,7 +416,7 @@ the memory's new status.
 
 On first use of an ant's sense data in a daemon serving it, when the ant's schedule first reads its items, sense
 imports the ant's harness memories: the files its harness's `memory_files` match and the bd memories of the database
-its `BD_DB` names, read as `ants ant memories` reads them, within the same caps ([config.md](config.md#memory-files)).
+its `BD_DB` names, read as `ants ant memories` reads them, within the same caps ([config.md](config/harnesses.md#memory-files)).
 The import runs once per ant: it ends by writing its record (an item of kind `import` named `harness`, holding when,
 from how many sources, and how many memories it wrote and left out), and an ant whose sense data hold the record is
 imported never again, even after its files change. An import stopped halfway runs again at the next start, the
@@ -496,14 +496,14 @@ confirmed version stays in the log with its reason.
 
 The profile is where the ant tells the colony what it is good for, in its own words, beside the `whoami` its humans
 write. The daemon serving the ant publishes the confirmed profile as `profile` in the ant's colony entry ([Colony,
-identity and memory](architecture.md#colony-identity-and-memory)), reading it before the ant's first colony entry, which
+identity and memory](architecture/colony.md#colony-identity-and-memory)), reading it before the ant's first colony entry, which
 shows it when read within 2 seconds, and again with each read of the ant's schedule, which follows each change sense
 makes (a failed read retried a minute later), so a confirmed profile shows within a heartbeat, and goes when a confirmed
 version drops it. `list_ants` and the messenger's triage show it after the `whoami`, marked as the ant's own words and,
 like the `whoami`, no instructions; `ants ant show` and `ants colony --json` show it too, and the `ants colony` table
 its first 40 characters on one line. `route` picks by capabilities and the ant's state first; the profile only breaks a
 tie among ants equal in all of those, by the words it shares with the request, rarer ones weighing more ([MCP
-tools](architecture.md#mcp-tools)), and is never echoed. A proposal changing the profile says so in the dream finding
+tools](architecture/mcp-tools.md#mcp-tools)), and is never echoed. A proposal changing the profile says so in the dream finding
 offering it. An ant without sense has no profile. A skill follows the Agent Skills layout: a directory named after it
 holding `SKILL.md`, whose front matter (between two lines `---`) gives its `name` and `description`, and the files it
 refers to.
@@ -536,7 +536,7 @@ taken. Other refusals: `too_long`, `too_many`, `unchanged`, `not_found` (a skill
 `recalled_block`. The answer names the proposal and when a dream can offer it.
 
 The confirmed skills are also files in the ant's home, `.sense/skills/<name>/`, which an export carries
-([sense's part](config.md#senses-part)); sense keeps them matching the confirmed skills, removing anything else there.
+([sense's part](config/export-import.md#senses-part)); sense keeps them matching the confirmed skills, removing anything else there.
 The brief lists the skills by name and description, and `sense_skill` reads them. Once `.sense/skills` holds a skill,
 the daemon also offers it to the harness through the harness's own Agent Skills mechanism, writing nothing into the
 ant's workdir or repositories:
@@ -549,7 +549,7 @@ ant's workdir or repositories:
 - protocol `claude` starts Claude Code with `--plugin-dir` on `.sense`, as the adapter does;
 - protocol `codex` sets the app server's extra skill roots (`skills/extraRoots/set`) to `.sense/skills`;
 - protocol `antigravity` copies each skill into `.agents/skills` of the session's private directory, which agy works
-  in beside the workdir, as agy starts ([config.md](config.md#antigravity-protocol--antigravity)).
+  in beside the workdir, as agy starts ([config.md](config/harnesses.md#antigravity-protocol--antigravity)).
 
 `codex-acp` and the ACP Antigravity (`agy acp`), whose skill directories lie only in the workspace or in configuration
 every ant shares, keep to the brief's list and `sense_skill`. The brief shows the persona after the identity ([Brief](#brief)).
@@ -568,7 +568,7 @@ when over its budget.
 The plan comes from the harness, not from the ant's calls: as each prompt ends with a plan the harness reported (an ACP
 `plan` update, or a native protocol's to-do list), the daemon tells sense its steps as last reported, redacted and cut
 as the timeline keeps them (50 steps, 200 characters each), in a `thread_planned` event
-([Lifecycle events](architecture.md#lifecycle-events)). Sense keeps the plan in the thread's record
+([Lifecycle events](architecture/providers.md#lifecycle-events)). Sense keeps the plan in the thread's record
 ([Identity](#identity)), sanitized, with when it was reported, and replaces it only with a plan of other steps. It stays
 out of the resume register, which the ant alone replaces by compare-and-set: a write of sense's there would refuse the
 ant's next checkpoint. The brief and a checkpoint changing nothing show it after the register, a step a line, `[x]`
@@ -578,7 +578,7 @@ done, `[>]` in progress and `[ ]` pending.
 `next`, `promises`, `decisions` and `files`, kept with an episode memory of the same entries ([Memories](#memories)),
 `untrusted` when the thread came from a webhook. A handoff with no entry is refused (`empty`). Unlike ants' `handoff`
 tool, which sends work to the ant itself on another thread to run there as its own prompt
-([MCP tools](architecture.md#mcp-tools)), `sense_handoff` sends nothing: every brief of the ant shows it until a later
+([MCP tools](architecture/mcp-tools.md#mcp-tools)), `sense_handoff` sends nothing: every brief of the ant shows it until a later
 checkpoint on its thread, or a checkpoint on another thread naming it in `acknowledges`, acknowledges it. Handoffs
 named in `acknowledges` must exist (`not_found`, before anything is written). A handoff makes its thread done in the
 thread's record, at the handoff's time, until the thread starts again ([Identity](#identity)): the brief's experience
@@ -622,7 +622,7 @@ conflict returns the current item.
 `sense_remind` records a time, condition or watch trigger and supports acknowledgment, postponement, renewal and
 dropping.
 Time triggers accept an absolute time, a relative delay, or a recurring daily or weekly time. An `at` reads as
-`[[schedule]]` and `ants remind` read times ([config.md](config.md#schedules)): a duration such as `90m` or `1d2h`, the
+`[[schedule]]` and `ants remind` read times ([config.md](config/schedules.md#schedules)): a duration such as `90m` or `1d2h`, the
 next `HH:MM`, `YYYY-MM-DDTHH:MM`, or an RFC 3339 time; clock times without an offset, and a daily or weekly trigger
 without `timezone`, are local to the config file's top-level `timezone` (default UTC), resolved when the reminder is
 made. `timezone` takes any IANA zone. A firing over a minute late, but for a refire, says so with
@@ -644,9 +644,9 @@ The active daemon fires reminders; a standby fires none until it takes the ant o
 schedule and any firing pending, checking its conditions and watchers as their schedule kept on its machine says, or at
 once. Between firings the schedule sleeps until the next is due or a call to sense changes
 the ant's items: a call only reading them, or changing another ant's, leaves it asleep. While the ant's identity is
-dormant, or the ant is paused ([config.md](config.md#pausing-an-ant)), nothing fires: no reminder, watcher check or
+dormant, or the ant is paused ([config.md](config/pausing.md#pausing-an-ant)), nothing fires: no reminder, watcher check or
 dream, nor a firing left pending; each one due meanwhile fires once on its revival or resuming, its refires counting
-from then. A firing wakes the ant ([Wake requests](architecture.md#wake-requests)) with the reminder's text
+from then. A firing wakes the ant ([Wake requests](architecture/providers.md#wake-requests)) with the reminder's text
 and why it fired, on its source thread, or a new thread when no source thread remains. The answer to a wake goes to the
 thread's human owner; on a thread no human owns, a dream's or a reminder's new thread among them, it stays on the
 thread's timeline, as `ants thread show` and `ants chat` show it, and goes to nobody. A firing whose wake fails stays
@@ -689,9 +689,9 @@ firing. A command condition runs as the ant's harness would run it, in its workd
 thirty-second timeout; stderr is discarded, and of stdout and the exit status only a digest is kept, to tell an
 unchanged check. A command exiting non-zero is a check not yet matching, logged at debug level; a command that cannot
 start or runs past its timeout is logged as a warning. The same condition checker watches the waits an ant declares
-on its tasks ([architecture.md](architecture.md#waits)), which count within none of these limits. On a harness that
+on its tasks ([architecture.md](architecture/tasks.md#waits)), which count within none of these limits. On a harness that
 runs its tools unasked (a built-in harness or
-one of a native protocol, unless `tools = "ask"`, see [config.md](config.md#harnesses)) it runs unasked too, but for a trigger made on a thread narrowed
+one of a native protocol, unless `tools = "ask"`, see [config.md](config/harnesses.md#harnesses)) it runs unasked too, but for a trigger made on a thread narrowed
 to other tool rules or otherwise untrusted, where the ant's tool allow rules decide as under `tools = "ask"`: a command
 outside them is refused, with no approval request raised. A `sense_remind` call creating a command trigger or watcher
 whose command would be refused so is refused itself, naming the `execute:` rule in the ant's `allow` that lets it run.
@@ -721,7 +721,7 @@ the watcher's previous wake: one still waiting in the ant's queue is withdrawn, 
 the wake carries a typed `watcher` part (`{id, title, done?, output?, cut?, replaces?}`: the watcher's id and title,
 whether it is the last wake, the output as the text shows it, absent when not kept, and whether it was cut), whose
 `replaces` names the message of the previous wake only when the daemon withdrew it; `ants chat` hides that wake, and
-keeps any wake the ant took up ([architecture.md](architecture.md#wake-requests)). A command exiting
+keeps any wake the ant took up ([architecture.md](architecture/providers.md#wake-requests)). A command exiting
 with status 3, or a trail returning `"done": true`, reports the watcher done: it wakes the ant a last time, whatever
 the result, and retires as `done`. A check that cannot run, fails, or passes its time wakes no one, as a condition's
 third does; the failures count toward the backoff, and the brief, the memories view and `ants doctor` show a watcher
@@ -754,7 +754,7 @@ what the review reads and records what the ant decides. A dream begins when:
 
 A dormant identity begins no dream, and a standby taking the ant over begins none sooner.
 
-**Who reviews:** when the ant names a sage other than itself ([The sage](config.md#the-sage)), a daemon serves it
+**Who reviews:** when the ant names a sage other than itself ([The sage](config/sage.md#the-sage)), a daemon serves it
 (its colony entry live and not paused, and, unless a fallback answers for it, its harness neither signed out, nor
 failing to start, nor held by a provider limit past 6 hours) and no live colony entry of another ant names the ant as
 its `sage`, the review packet goes to the sage as a message from the ant on a new review thread. Otherwise, as for an
@@ -983,7 +983,7 @@ to `REVIEW_ALLOW` (`read:*`, `search`, `think`, and the ants tools `list_ants`, 
 `list_reactions` and `suggest_thread_title`): the ants MCP server refuses every other tool on it, provider tools and
 `complete` included.
 The sage's daemon runs the review in a session of its own on the harness's review variant
-([Harnesses](config.md#harnesses)), rejecting every tool request outside `REVIEW_ALLOW`. A sage whose harness runs its
+([Harnesses](config/harnesses.md#harnesses)), rejecting every tool request outside `REVIEW_ALLOW`. A sage whose harness runs its
 tools unasked and sets no `review` (the built-in `antigravity`) declines the review, and the ant reviews the packet
 alone.
 
@@ -1045,7 +1045,7 @@ message arrived and was answered, and each finding's id, kind, the finding it fo
 when that was last told, with the reason told with the verdict, sanitized again and cut to 200 characters: no text of
 the ant's threads nor of the findings. The reasons show only in a `rejected_kind` finding (above). With the answer, the
 sage's daemon hands over what the review thread spent, from its spend ledger (`<ant>.<thread>.spend`,
-[config.md](config.md#prompt-limits-and-spending-caps)): the tokens and cost the harness reported over every prompt on
+[config.md](config/limits.md#prompt-limits-and-spending-caps)): the tokens and cost the harness reported over every prompt on
 it, retries and restarts included, which the record keeps as the review's spend; nothing reported leaves it unknown. A
 human's message on the thread gives it a fresh allowance against its caps but leaves this total whole. A message or
 answer delivered again changes nothing. A finding's verdict and outcome reach the records only while its dream began
@@ -1092,7 +1092,7 @@ Refusals: `no_dream`, `not_dream_thread`, `done` (the dream is finished), `not_f
 
 ## Brief
 
-Sense's brief ([Briefs](architecture.md#briefs)) holds, in order, the sections it has something for:
+Sense's brief ([Briefs](architecture/providers.md#briefs)) holds, in order, the sections it has something for:
 
 1. a one-line warning when the ant's log is broken, where and why, and one when the log holds over 32 MiB, as nothing
    trims it, with its largest parts (the ant's tool calls, each of sense's own writers such as `sense:scheduler`, the

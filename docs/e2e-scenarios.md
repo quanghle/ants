@@ -88,7 +88,7 @@ Left up, the fixture's own ants dream too, each once a day after 30 minutes with
 **ACP adapter variant.** Dropping the `[harnesses.claude]` table runs the built-in `claude` harness
 (`claude-agent-acp`, `npm install --global @agentclientprotocol/claude-agent-acp`), with `env = { IS_SANDBOX = "1" }`
 on each ant and, for `gate-ant`, a harness redefined with `mode = "default"`
-([config.md](config.md#asking-ants-about-tools)). The scenarios hold with three differences, each noted where it
+([config.md](config/harnesses.md#asking-ants-about-tools)). The scenarios hold with three differences, each noted where it
 applies: a steer interrupts the prompt rather than joining it (S1), `ants ant mcp` reports no servers (O5), and a
 bad login may surface as ACP `auth_required` at the first prompt rather than at the session's start (H1).
 
@@ -935,7 +935,7 @@ message resets the level): `leaf-ant` answers `ENDED-$t` and the thread is no lo
 ### E4 · A turn budget runs out between two ants (P1, about 11 prompts)
 
 A message between ants spends one turn of the thread's budget of 8, a message answering or going to a human none
-([architecture.md](architecture.md#mcp-tools)). `ask_ant` calls in a turn answering alice would all carry her fresh 8
+([architecture.md](architecture/mcp-tools.md#mcp-tools)). `ask_ant` calls in a turn answering alice would all carry her fresh 8
 turns, so the game goes by `send_message`, each answer of `leaf-ant` prompting `hub-ant` anew:
 
 ```sh
@@ -975,7 +975,7 @@ alice ant set hub-ant whoami=; alice ant set gate-ant escalate_to=
 
 **Expect** an `approval` escalation from `gate-ant` to `hub-ant` on the thread; `hub-ant` decides with
 `decide_approval allow_once` (the verdicts are `allow_once`, `allow_always` and `reject`,
-[config.md](config.md#tool-permissions)); the file exists, the reply holds `DONE-$t`, and `ants tools list` no longer
+[config.md](config/permissions.md#tool-permissions)); the file exists, the reply holds `DONE-$t`, and `ants tools list` no longer
 lists the request. `gate-ant`'s reply to `hub-ant`'s answer gets no reply, as in E2: no `turn_budget` escalation
 follows the decision.
 
@@ -1213,7 +1213,7 @@ alice, and at its end, also when it fails, closes the board's open tasks, pauses
 and deletes the teams; so the group runs alone under `-j`. `hub-ant` and `leaf-ant` both name the capability `e2e`;
 `gate-ant` names none and pulls nothing. A task's title sends the ant to its body, which the wake leaves out. W1 to W6
 test the board's machinery, not trails: the fixture's Claude Code ants enforce the trail gate
-([config.md](config.md#trail-gated-attempts)), so their tasks are created `--no-trail`, which the commands below
+([config.md](config/harnesses.md#trail-gated-attempts)), so their tasks are created `--no-trail`, which the commands below
 leave out; W7 and W8 test the gate itself:
 
 ```sh
@@ -1865,7 +1865,7 @@ review thread.
 
 ### D3 · A sage no daemon serves: the ant reviews alone (SLOW, 2 prompts, about 35 min)
 
-`ants ant set` accepts a sage that is in no colony entry ([config.md](config.md#the-sage): reviews go to the ant alone
+`ants ant set` accepts a sage that is in no colony entry ([config.md](config/sage.md#the-sage): reviews go to the ant alone
 while no daemon serves the sage).
 
 ```sh

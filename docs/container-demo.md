@@ -15,7 +15,7 @@ flowchart TD
 
 Each node is a separate Linux container (a VM of its own under Apple container) with its own NATS server, persistent volume, workdir, Copilot sign-in and
 one `ants daemon` serving exactly one ant. Every ant runs Copilot through its
-[native protocol](config.md#harness-protocols) (`protocol = "copilot-sdk"`) rather than ACP. The built-in messenger is disabled. The leaves use scoped NKey/JWT uplinks
+[native protocol](config/harnesses.md#harness-protocols) (`protocol = "copilot-sdk"`) rather than ACP. The built-in messenger is disabled. The leaves use scoped NKey/JWT uplinks
 and local JetStream domains `leaf-a` and `leaf-b`. Only the hub holds the account signing keys. The demo human `human` is
 an [admin](auth.md#admins), and each node's daemon runs with
 [host credentials](auth.md#machine-host-credentials) for its machine (`hub`, `leaf-a`, `leaf-b`), so admin orders such as
