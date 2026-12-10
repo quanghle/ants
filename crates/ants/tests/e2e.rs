@@ -116,8 +116,17 @@ fn main() {
         ("an_ant_moves_between_leaf_machines_and_back", moves::leaf::an_ant_moves_between_leaf_machines_and_back),
         ("a_loaded_task_board_closes_each_task_once", tasks::a_loaded_task_board_closes_each_task_once),
     ];
+    // As libtest takes them, for scripts/test-shard.sh: `--list` names every case, `--exact` matches whole names.
+    let flag = |f: &str| std::env::args().any(|a| a == f);
+    if flag("--list") {
+        for (name, _) in tests {
+            println!("{name}: test");
+        }
+        return;
+    }
+    let exact = flag("--exact");
     for (name, test) in tests {
-        if filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())) {
+        if filters.is_empty() || filters.iter().any(|f| if exact { name == f } else { name.contains(f.as_str()) }) {
             test();
             println!("test {name} ... ok");
         }

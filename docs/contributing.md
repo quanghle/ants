@@ -13,9 +13,11 @@ scripts/check.sh --footprint   # also the release build and the idle footprint c
 ```
 
 Anthub pull requests run the Linux lint, test, and dependency checks in [`.anthub/ci.toml`](../.anthub/ci.toml).
-The required Linux test check allows 45 minutes for setup, compilation, and the full suite. Two trials of ants#2
-hit the former 30-minute limit; the retry compiled in 4m 53s and reached the `ants-sense` suite before timing out.
-Start and finish timestamps in the job log show the elapsed time on successful runs. The check installs the
+The required Linux test check runs as three shards of up to 30 minutes each, every one compiling the tests and
+running its share: `scripts/test-shard.sh I/N` assigns each test to a shard by a hash of its binary and name, so a new
+test lands in one with no list to update (`--plan` prints the assignment; `anthub ci run test --shard 2/3` reproduces
+a shard). Every test binary answers libtest's `--list` and `--exact`, the e2e binary's own main too; one listing no
+tests fails the check. Start and finish timestamps in each job's log show its elapsed time. The check installs the
 pinned `nats-server` and fails if a test dependency is missing.
 GitHub Actions still runs the macOS and Windows checks, Linux release build and footprint check, weekly advisory
 scan, releases, and manual scaled stress tests.
