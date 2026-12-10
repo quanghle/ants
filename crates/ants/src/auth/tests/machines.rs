@@ -80,17 +80,13 @@ async fn a_host_records_only_its_own_machine_s_ants_and_humans_read_where_each_a
     let (ants, watched) = tokio::sync::watch::channel(vec![dev_a.clone(), UserId::messenger()]);
     let task = tokio::spawn(ants_daemon::host::run(host, watched));
     let recorded = async |want: &[UserId]| {
-        timeout(WAIT, async {
-            loop {
-                let records = crate::ants::machines::list(&h_js).await.unwrap();
-                if records.iter().any(|r| r.machine == m1 && r.ants == want) {
-                    return records;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        let mut records = Vec::new();
+        ants_test_support::eventually_within(WAIT, "the host records its ants", async || {
+            records = crate::ants::machines::list(&h_js).await.unwrap();
+            records.iter().any(|r| r.machine == m1 && r.ants == want)
         })
-        .await
-        .expect("the host records its ants")
+        .await;
+        records
     };
     recorded(std::slice::from_ref(&dev_a)).await;
     ants.send_replace(vec![dev_b.clone(), dev_a.clone()]);

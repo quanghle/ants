@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 
@@ -645,6 +645,7 @@ pub struct Memory {
     seeds: Mutex<BTreeMap<String, String>>,
     locked: AtomicBool,
     read_only: AtomicBool,
+    refused: AtomicUsize,
 }
 
 impl Memory {
@@ -668,6 +669,11 @@ impl Memory {
         self.read_only.store(false, Ordering::SeqCst);
     }
 
+    /// How many requests failed for the store being locked.
+    pub fn refused(&self) -> usize {
+        self.refused.load(Ordering::SeqCst)
+    }
+
     /// The public keys of the seeds stored.
     pub fn keys(&self) -> Vec<String> {
         self.seeds.locked().keys().cloned().collect()
@@ -675,6 +681,7 @@ impl Memory {
 
     fn check(&self) -> Result<()> {
         if self.locked.load(Ordering::SeqCst) {
+            self.refused.fetch_add(1, Ordering::SeqCst);
             return Err(Unavailable("the credential store is locked: unlock it".to_owned()).into());
         }
         Ok(())

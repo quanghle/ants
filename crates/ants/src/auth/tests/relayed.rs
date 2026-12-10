@@ -30,13 +30,14 @@ async fn relay(ant: &Client, key: &str, payload: Vec<u8>, onto: &str) {
     ant.flush().await.unwrap();
 }
 
-/// How long the server is given to store what it would of a relay.
-const SETTLE: Duration = Duration::from_millis(500);
+/// How long the server is given to store what it would of a relay. Nothing tells that it will not: the server stores
+/// or refuses on its own, within a millisecond or so, so the window is a generous multiple of that.
+const SETTLE: Duration = Duration::from_millis(250);
 
 /// The last message `stream` stores on `subject`, as a human gets it, once `SETTLE` passed: none for a stored subject
 /// only relays reached.
 async fn last_stored(human: &Client, stream: &str, subject: &str) -> Option<Vec<u8>> {
-    tokio::time::sleep(SETTLE).await;
+    ants_test_support::quiet_for(SETTLE, "the server stores a relay it would").await;
     let request = serde_json::json!({ "last_by_subj": subject }).to_string();
     let answer = human.request(format!("$JS.API.DIRECT.GET.{stream}"), request.into()).await.unwrap();
     answer.status.is_none().then(|| answer.payload.to_vec())
@@ -351,7 +352,7 @@ async fn a_message_a_stream_relayed_onto_a_human_an_approval_or_a_channel_is_ref
     registry.loaded().await;
     let onto = format!("$KV.{HUMANS_BUCKET}.dev-a");
     relay(&a, "dev-a.human", serde_json::to_vec(&HumanEntry::new(dev_a.clone())).unwrap(), &onto).await;
-    tokio::time::sleep(SETTLE).await;
+    ants_test_support::quiet_for(SETTLE, "the server stores a relay it would").await;
     assert!(humans.entry("dev-a").await.unwrap().is_none(), "the relay is not stored");
     let genuine = HumanEntry::new(alice.clone());
     humans.put(genuine.key(), serde_json::to_vec(&genuine).unwrap().into()).await.unwrap();

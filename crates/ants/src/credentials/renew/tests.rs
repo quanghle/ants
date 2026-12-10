@@ -173,14 +173,18 @@ async fn auto_approval_renews_asking_credentials_and_answers_a_repeat_alike() {
     client.flush().await.unwrap();
 }
 
-/// Publish `request` with the credentials at `creds`, as a holder would, a few times.
-async fn forge(server: &Server, creds: &Path, request: &RenewRequest) {
+/// Publish `requests` with the credentials at `creds`, as a holder would, and again every [`REPEAT`] as a holder still
+/// asking does, until dropped: a request is a core NATS message, lost when no approver listens yet.
+async fn forging(server: &Server, creds: &Path, requests: &[&RenewRequest]) {
     let client = async_nats::ConnectOptions::with_credentials_file(creds).await.unwrap().connect(&server.url).await;
     let client = client.unwrap();
-    for _ in 0..6 {
-        client.publish(request.subject(), serde_json::to_vec(request).unwrap().into()).await.unwrap();
+    let mut repeat = tokio::time::interval(REPEAT);
+    loop {
+        repeat.tick().await;
+        for request in requests {
+            client.publish(request.subject(), serde_json::to_vec(request).unwrap().into()).await.unwrap();
+        }
         client.flush().await.unwrap();
-        tokio::time::sleep(REPEAT).await;
     }
 }
 
@@ -216,11 +220,7 @@ async fn requests_must_prove_valid_unrevoked_credentials_of_their_name() {
         tampered,
         signed("dev-b", &revoked_jwt, &revoked_key),
     ];
-    let sending = async {
-        for request in forged.iter().chain([&good]) {
-            forge(&server, &alice, request).await;
-        }
-    };
+    let forged_and_good: Vec<&RenewRequest> = forged.iter().chain([&good]).collect();
     let listening = async {
         let mut heard = Vec::new();
         while !heard.contains(&good) {
@@ -228,7 +228,17 @@ async fn requests_must_prove_valid_unrevoked_credentials_of_their_name() {
         }
         heard
     };
-    let ((), heard) = timeout(WAIT * 4, Box::pin(async { tokio::join!(sending, listening) })).await.unwrap();
+    let heard = timeout(
+        WAIT * 4,
+        Box::pin(async {
+            tokio::select! {
+                () = forging(&server, &alice, &forged_and_good) => unreachable!("forging goes on"),
+                heard = listening => heard,
+            }
+        }),
+    )
+    .await
+    .unwrap();
     assert!(!heard.is_empty() && heard.iter().all(|r| *r == good), "{heard:?}");
     // The revoked credentials are refused by the signing too, whatever hears them.
     let err = auth::renew(&team, &revoked_jwt, &KeyPair::new_user().public_key(), None).unwrap_err();
@@ -243,10 +253,12 @@ async fn the_holder_ignores_an_answer_changing_what_its_credentials_are() {
     let user = KeyPair::new_user();
     // The approver's connection, which may answer.
     let client = Approver::connect(&server.url, &team, None, LISTEN).await.unwrap().client;
+    let mut requests = client.subscribe(subject::renew("dev-a")).await.unwrap();
+    client.flush().await.unwrap();
     let renewing = Renewal { creds: &creds, user: &user, xkey: None };
     let asking = request(&server.url, &creds, renewing, keystore::os(), REPEAT, pending());
     let answering = async {
-        tokio::time::sleep(REPEAT * 3).await;
+        timeout(WAIT, requests.next()).await.expect("the holder asks").unwrap();
         let human = auth::sign_user(&team, &p("dev-a"), Role::Human, None, &user.public_key()).unwrap();
         let other = auth::sign_user(&team, &p("dev-b"), Role::Ant, None, &user.public_key()).unwrap();
         for jwt in [human, other] {
@@ -254,7 +266,7 @@ async fn the_holder_ignores_an_answer_changing_what_its_credentials_are() {
             client.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap();
         }
         client.flush().await.unwrap();
-        tokio::time::sleep(REPEAT * 3).await;
+        ants_test_support::quiet_for(REPEAT * 3, "the holder takes the answers, which it must not").await;
     };
     tokio::select! {
         jwt = asking => panic!("took an answer changing the credentials: {jwt:?}"),

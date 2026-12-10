@@ -193,13 +193,16 @@ fn includes_are_relative_to_the_configuration() {
 }
 
 async fn reaches_hub_stream(js: &jetstream::Context, user: &UserId, expected: bool) -> bool {
-    for _ in 0..50 {
-        if bus::open_stream(js, user).await.is_ok() == expected {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    false
+    reaches_hub_stream_within(js, user, expected, Duration::from_secs(5)).await
+}
+
+/// Whether the hub stream is reached, or not when `expected` is false, within `limit`.
+async fn reaches_hub_stream_within(js: &jetstream::Context, user: &UserId, expected: bool, limit: Duration) -> bool {
+    // The inner bound only keeps a wait that never ends from hanging; the outer one is the time given.
+    let reached = ants_test_support::eventually("the hub stream is reached or not", async || {
+        bus::open_stream(js, user).await.is_ok() == expected
+    });
+    tokio::time::timeout(limit, reached).await.is_ok()
 }
 
 /// A generated leaf node reaches a real hub over nats-leaf:// and ws://, and switching its uplink is a rewrite of
@@ -361,7 +364,10 @@ async fn renewed_uplink_credentials_reconnect_the_uplink_alone_on_reload() {
     auth::write_creds(&leaf_creds, &renewed, &key).unwrap();
     let hup = || Command::new("kill").arg("-HUP").arg(leaf_node.pid().to_string()).status().unwrap().success();
     assert!(hup());
-    assert!(!reaches_hub_stream(&b_js, &dev_b, true).await, "a plain reload reconnected the uplink");
+    // A real wait for what must not happen: the uplink would be up again within a moment of the reload, and a failed
+    // request times out after the second `set_timeout` gives it.
+    let limit = Duration::from_secs(2);
+    assert!(!reaches_hub_stream_within(&b_js, &dev_b, true, limit).await, "a plain reload reconnected the uplink");
 
     let before = fs::read_to_string(&conf).unwrap();
     let said = reconnect_uplink(&conf, |action| {

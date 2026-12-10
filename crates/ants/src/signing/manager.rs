@@ -289,8 +289,8 @@ mod tests {
     use super::*;
     use crate::credentials::issued;
     use crate::credentials::revoke;
+    use crate::serve;
     use crate::test_support::Server;
-    use crate::{serve, tools};
 
     const WAIT: Duration = Duration::from_secs(30);
 
@@ -364,12 +364,8 @@ mod tests {
         let signer = Box::pin(signer::serve(&server.url, &team, None, &options, |_, _| {}, pending()));
         let lookup = ants_daemon::mcp::jetstream_lookup(js.clone());
         let listed = async |name: &str| {
-            loop {
-                if lookup(p(name)).await.unwrap().is_some() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
+            crate::test_support::eventually("the ant is listed", async || lookup(p(name)).await.unwrap().is_some())
+                .await;
         };
 
         let testing = async {
@@ -390,18 +386,7 @@ mod tests {
 
             // Outside the signer's policy: signed once a human approves.
             let approving = async {
-                let asked = loop {
-                    let mut pending = Vec::new();
-                    for (_, request) in tools::requests(&stream).await.unwrap() {
-                        if tools::decision(&stream, &request).await.unwrap().is_none() {
-                            pending.push(request);
-                        }
-                    }
-                    if let Some(request) = pending.pop() {
-                        break request;
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                };
+                let asked = crate::test_support::undecided_request(&stream).await;
                 assert!(asked.tool.title.contains("lead is not among the managers of template helper"));
                 crate::test_support::answer(
                     &js,

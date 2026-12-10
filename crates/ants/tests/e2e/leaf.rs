@@ -112,6 +112,7 @@ pub fn a_flapping_uplink_loses_no_message() {
                     assert!(out.status.success(), "{who}'s ants ask: {}", String::from_utf8_lossy(&out.stderr));
                     sent.locked().push(token);
                     n += 1;
+                    // Pacing of the load, not a wait for anything.
                     std::thread::sleep(Duration::from_millis(150));
                 }
             })
@@ -121,6 +122,7 @@ pub fn a_flapping_uplink_loses_no_message() {
     let until = Instant::now() + Duration::from_secs(10 + 100 * stress);
     let mut long = (stress > 0).then_some(Instant::now() + Duration::from_secs(50 * stress));
     let mut flap = 0u64;
+    // The flaps are the scenario: the uplink stays up and down for set times, under the senders' traffic.
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(1500 + 500 * (flap % 4)));
         proxy.cut();
@@ -146,7 +148,10 @@ pub fn a_flapping_uplink_loses_no_message() {
     let answers = || answers(&users, &hub.url);
     let tokens: Vec<&str> = sent.iter().map(String::as_str).collect();
     wait_answered(limit, Duration::from_secs(2), &tokens, answers, logs);
-    std::thread::sleep(Duration::from_secs(2));
+    ants_test_support::quiet_for_blocking(
+        Duration::from_secs(2),
+        "a message answered twice, as a redelivery would, shows within it",
+    );
     let twice: Vec<_> = answers().into_iter().filter(|(_, n)| *n > 1).collect();
     assert!(twice.is_empty(), "answered more than once: {twice:?}\n{}", logs());
     let dead = as_user("alice", &hub.url, &["thread", "search", "--since", "1h", "--type", "dead", "--json"])

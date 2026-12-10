@@ -99,7 +99,8 @@ pub fn a_full_hub_answers_once_space_returns() {
     });
     let stress: u64 = std::env::var("ANTS_STRESS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
     let hold = Duration::from_secs(if stress == 0 { 3 } else { stress * 5 * 30 + 30 });
-    // Keep the control client responding to NATS pings through the prolonged outage.
+    // A real wait: the store stays full for a set time, the outage under test, which the daemon must not spin through.
+    // The control client keeps responding to NATS pings meanwhile.
     runtime.block_on(async { tokio::time::sleep(hold).await });
     if let (Some(before), Some(after)) = (cpu, cpu_seconds(daemon.pid())) {
         let busy = after - before;
@@ -114,9 +115,9 @@ pub fn a_full_hub_answers_once_space_returns() {
     filler();
     let filled = runtime.block_on(fill(&js, 100_000, STORE * 7 / 10 / 100_000));
     assert!(filled.is_none(), "refused short of full: {filled:?}");
-    let freed = Instant::now();
     let warning = "JetStream file store of the hub";
-    loop {
+    let limit = Duration::from_secs(90).max(CHECK_EVERY + Duration::from_secs(30));
+    wait_until(limit, Duration::from_secs(5), || {
         let replies = replies(&ants);
         let answered = answers(&replies);
         let missing: Vec<_> = tokens.iter().filter(|token| !answered.contains_key(*token)).collect();
@@ -124,22 +125,20 @@ pub fn a_full_hub_answers_once_space_returns() {
         if let Some(warned) = warned {
             assert!(warned.contains("Using most: FILLER") && warned.contains("max_file_store"), "{warned}");
             if missing.is_empty() {
-                break;
+                return Ok(());
             }
         }
-        assert!(
-            missing.is_empty() || freed.elapsed() < Duration::from_secs(90),
-            "unanswered once freed: {missing:?}\n{}",
+        Err(format!(
+            "once freed, {} unanswered, such as {missing:?}, and the storage warning {}\n{}",
+            missing.len(),
+            if warned.is_some() { "came" } else { "did not come" },
             logs()
-        );
-        assert!(
-            warned.is_some() || freed.elapsed() < CHECK_EVERY + Duration::from_secs(30),
-            "no storage warning once freed\n{}",
-            logs(),
-        );
-        std::thread::sleep(Duration::from_secs(if missing.is_empty() { 5 } else { 1 }));
-    }
-    std::thread::sleep(Duration::from_secs(2));
+        ))
+    });
+    ants_test_support::quiet_for_blocking(
+        Duration::from_secs(2),
+        "a message answered twice, as a redelivery would, shows within it",
+    );
     let answered = answers(&replies(&ants));
     let twice: Vec<_> = answered.iter().filter(|(_, n)| **n > 1).collect();
     assert!(twice.is_empty(), "answered more than once: {twice:?}\n{}", logs());

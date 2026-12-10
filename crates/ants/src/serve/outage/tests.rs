@@ -4,13 +4,13 @@
 //! throwaway nats-server stopped past the threshold logging one ERROR naming the service's start command, then an INFO.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ants_test_support::{NatsServer, free_port, scratch_dir};
+use ants_test_support::{NatsServer, eventually_within, free_port, scratch_dir};
 
 use super::*;
 use crate::service::Ran;
+use crate::test_support::Logged;
 
 /// The services under `home`, with the nats-server service, if installed, not running.
 fn stopped(home: &Path) -> Services {
@@ -109,39 +109,10 @@ fn names_the_uplink_s_service_or_nothing_for_ants_doctor_to_check() {
     std::fs::remove_dir_all(&bare).unwrap();
 }
 
-/// What is logged, as fmt writes it.
-#[derive(Clone, Default)]
-struct Logged(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logged {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Logged {
-    /// The lines at `level` naming `url`.
-    fn lines(&self, level: &str, url: &str) -> Vec<String> {
-        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
-        text.lines().filter(|l| l.contains(level) && l.contains(url)).map(str::to_owned).collect()
-    }
-}
-
 #[tokio::test]
 async fn a_server_stopped_past_the_threshold_gets_one_error_naming_its_service_then_an_info() {
     let Some(mut server) = NatsServer::start_on(free_port()) else { return };
-    let logged = Logged::default();
-    let writer = logged.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-    let _logging = tracing::subscriber::set_default(subscriber);
+    let (logged, _logging) = Logged::capture();
     let home = home_with_the_service();
     let services = home.clone();
     let after = Duration::from_millis(500);
@@ -151,25 +122,22 @@ async fn a_server_stopped_past_the_threshold_gets_one_error_naming_its_service_t
     let (client, _) = connecting.await.unwrap().unwrap();
 
     server.stop();
-    let errored = async {
-        while logged.lines("ERROR", &server.url).is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), errored).await.expect("no ERROR logged");
-    tokio::time::sleep(after * 3).await;
+    eventually_within(Duration::from_secs(10), "an ERROR is logged", async || {
+        !logged.lines("ERROR", &server.url).is_empty()
+    })
+    .await;
+    ants_test_support::quiet_for(after * 3, "a second ERROR for the outage would come within a few of its checks")
+        .await;
     let errors = logged.lines("ERROR", &server.url);
     assert_eq!(errors.len(), 1, "one ERROR per outage: {errors:#?}");
     assert!(errors[0].contains(&format!("start it with `{}`", start_command())), "{}", errors[0]);
     assert!(errors[0].contains("out of reach for over 500ms"), "{}", errors[0]);
 
     server.start_again();
-    let answered = async {
-        while logged.lines("INFO", &server.url).iter().all(|l| !l.contains("answers again")) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(20), answered).await.expect("no INFO on reconnect");
+    eventually_within(Duration::from_secs(20), "an INFO on reconnect", async || {
+        logged.lines("INFO", &server.url).iter().any(|l| l.contains("answers again"))
+    })
+    .await;
     drop(client);
     std::fs::remove_dir_all(&home).unwrap();
 }

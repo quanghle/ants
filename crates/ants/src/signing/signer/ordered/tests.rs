@@ -286,7 +286,8 @@ impl Host {
     async fn ask(&self, key: &KeyPair, order: &AdminOrder) -> EnrollReply {
         let leaf = Some((self.machine.as_str(), self.uplink.as_path()));
         let reply = ask_through(&self.client, &self.creds, leaf, "dev-a", key, order, WAIT).await.expect("an answer");
-        // Past the answers to repeats of the request.
+        // A real wait: the signer answers each repeat of the request, and the last of those answers must have passed
+        // before the uplink credentials change under it.
         tokio::time::sleep(Duration::from_millis(500)).await;
         if let EnrollReply::Approved { leaf_jwt: Some(jwt), .. } | EnrollReply::Retired { leaf_jwt: Some(jwt), .. } =
             &reply

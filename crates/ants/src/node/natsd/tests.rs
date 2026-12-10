@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ants_daemon::config::NatsServer;
-use ants_test_support::{eventually_within, free_port, have, scratch_dir};
+use ants_test_support::{eventually_within, free_port, have, quiet_for, scratch_dir};
 use anyhow::{Result, bail};
 
 use super::managed::{Managed, address, alive, lock_path, probe, recorded, signal};
@@ -59,30 +59,23 @@ async fn started(settings: &NatsServer, port: u16) -> (Managed, u32) {
 /// [`start`] on `port`. Another process of the machine can listen on the port a moment, and a process another test
 /// spawns holds a copy of the lock a moment: it tries again then.
 async fn starting(settings: &NatsServer, port: u16) -> Result<Option<Managed>> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match start(settings, &url(port), FAST, std::future::pending()).await {
-            Err(e)
-                if ["a server already listens", "another ants daemon"].iter().any(|m| e.to_string().starts_with(m))
-                    && std::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            started => return started,
-        }
-    }
+    let mut started = None;
+    eventually_within(Duration::from_secs(5), "the port and the lock are free", async || {
+        let result = start(settings, &url(port), FAST, std::future::pending()).await;
+        let contended = result.as_ref().is_err_and(|e| {
+            ["a server already listens", "another ants daemon"].iter().any(|m| e.to_string().starts_with(m))
+        });
+        started = (!contended).then_some(result);
+        started.is_some()
+    })
+    .await;
+    started.unwrap()
 }
 
-/// Whether the lock of `conf` is free, or soon: a process another test spawns holds a copy of it a moment.
-async fn lock_free(conf: &Path) -> bool {
+/// Wait until the lock of `conf` is free: a process another test spawns holds a copy of it a moment.
+async fn lock_free(conf: &Path) {
     let free = || std::fs::File::open(lock_path(conf)).unwrap().try_lock().is_ok();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !free() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .is_ok()
+    eventually_within(Duration::from_secs(5), "the lock is free", async || free()).await;
 }
 
 /// How long a server has to start again or to answer.
@@ -124,7 +117,7 @@ async fn a_server_starts_ready_and_stops_reaped() {
     assert!(std::fs::File::open(lock_path(&conf)).unwrap().try_lock().is_err(), "held while it runs");
     managed.stop().await;
     assert!(!alive(pid), "reaped");
-    assert!(lock_free(&conf).await);
+    lock_free(&conf).await;
     assert_eq!(recorded_server(&conf), None);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -191,7 +184,7 @@ async fn an_occupied_port_starts_nothing() {
     let e = start(&settings(&stub, &conf), &url(port), FAST, std::future::pending()).await.err().unwrap();
     assert!(e.to_string().starts_with(&format!("a server already listens on 127.0.0.1:{port};")), "{e}");
     assert!(!ran.exists());
-    assert!(lock_free(&conf).await);
+    lock_free(&conf).await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -206,7 +199,7 @@ async fn a_missing_executable_is_named() {
         e.to_string(),
         format!("{} not found: install nats-server, or set [nats_server] command to its path", missing.display())
     );
-    assert!(lock_free(&conf).await);
+    lock_free(&conf).await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -223,7 +216,7 @@ async fn an_invalid_configuration_fails_with_the_exit_status() {
     let e = starting(&settings("nats-server", &conf), port).await.err().unwrap();
     let e = e.to_string();
     assert!(e.contains("exited before accepting connections (exit status: 1)"), "{e}");
-    assert!(lock_free(&conf).await);
+    lock_free(&conf).await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -242,7 +235,7 @@ async fn a_server_not_ready_in_time_is_stopped() {
     assert!(e.contains(&format!("did not accept connections on 127.0.0.1:{port} within 2s")), "{e}");
     let pid: u32 = std::fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
     assert!(!alive(pid), "stopped and reaped");
-    assert!(lock_free(&conf).await);
+    lock_free(&conf).await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -296,7 +289,7 @@ async fn a_server_exiting_again_and_again_is_given_up() {
     let e = tokio::time::timeout(Duration::from_secs(10), serving).await.unwrap().unwrap_err().to_string();
     assert!(e.contains("kept exiting: 3 restarts in a row"), "{e}");
     assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 4, "started once and restarted 3 times");
-    assert!(lock_free(&conf).await);
+    lock_free(&conf).await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -311,14 +304,14 @@ async fn the_server_stops_after_serving() {
     let conf = server_conf(&dir, port);
     let (managed, pid) = started(&settings("nats-server", &conf), port).await;
     let serving = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        quiet_for(Duration::from_millis(100), "a server stopped too early is gone").await;
         Ok((alive(pid), probe("127.0.0.1", port).await))
     };
     assert_eq!(run_serving(managed, serving).await.unwrap(), (true, true), "running while serving");
     assert!(!alive(pid), "stopped after");
     let (managed, pid) = started(&settings("nats-server", &conf), port).await;
     let failing = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        quiet_for(Duration::from_millis(50), "a server stopped too early is gone").await;
         bail!("serving failed, the server running: {}", alive(pid))
     };
     let e = run_serving::<()>(managed, failing).await.unwrap_err();
@@ -340,7 +333,7 @@ async fn leaf_reloads_reach_the_managed_server() {
     let (mut managed, first) = started(&settings("nats-server", &conf), port).await;
     let done = format!("kill -HUP {first} (the nats-server ants daemon runs)");
     assert_eq!(apply(&conf, Action::Reload), Outcome::Done(done));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    quiet_for(Duration::from_millis(200), "a reload that restarted the server shows").await;
     assert!(alive(first) && probe("127.0.0.1", port).await);
     assert_eq!(managed.pid(), Some(first));
 

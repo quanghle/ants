@@ -4,12 +4,12 @@
 
 use std::path::Path;
 
-use ants_proto::{CHANNELS_BUCKET, COLONY_BUCKET, Envelope, STREAM, UserId, inbox_prefix, subject};
-use ants_test_support::{NatsServer, free_port, have};
+use ants_proto::{CHANNELS_BUCKET, COLONY_BUCKET, Envelope, JsDomain, STREAM, UserId, inbox_prefix, subject};
+use ants_test_support::{NatsServer, eventually, eventually_within, free_port, have};
 use async_nats::jetstream::{consumer, stream};
 use futures::StreamExt as _;
 
-use super::connect::{RETRY_FIRST, RETRY_MAX, redacted};
+use super::connect::{Backoff, connect_retrying_backoff, redacted};
 use super::live::{Seen, as_published};
 use super::publish::{WARNED_UNCAPTURED, subject_kind};
 use super::*;
@@ -47,6 +47,24 @@ fn mismatched_credentials_are_for_diagnosis_or_manual_renewal_only() {
     ants_test_support::remove_scratch(&dir);
 }
 
+/// The delays of the retrying tests: short, not the seconds a daemon waits.
+const FAST: Backoff = Backoff { first: Duration::from_millis(100), max: Duration::from_millis(400) };
+
+/// [`connect_retrying`] with the delays [`FAST`].
+async fn connect_fast(
+    url: &str,
+    creds: Option<&Path>,
+    js_domain: Option<&JsDomain>,
+    user: &UserId,
+    stop: impl Future<Output = ()>,
+) -> anyhow::Result<Option<(async_nats::Client, jetstream::Context)>> {
+    connect_retrying_backoff(url, creds, keystore::os(), js_domain, user, "test", stop, FAST).await
+}
+
+/// A bound on what must end at once, not a time waited: a connection that retried would not end, or only after the
+/// JetStream request's own timeout of five seconds.
+const AT_ONCE: Duration = Duration::from_secs(3);
+
 #[tokio::test]
 async fn waits_for_a_server_that_starts_later() {
     if !have("nats-server") {
@@ -55,12 +73,13 @@ async fn waits_for_a_server_that_starts_later() {
     let port = free_port();
     let url = format!("nats://127.0.0.1:{port}");
     let later = async {
-        // After the first attempt has failed.
-        tokio::time::sleep(RETRY_FIRST / 2).await;
+        // A real wait for the first attempt to fail, which a refused loopback connection does in a moment, well within
+        // half the delay before the second.
+        tokio::time::sleep(FAST.first / 2).await;
         tokio::task::spawn_blocking(move || NatsServer::start_on(port).unwrap()).await.unwrap()
     };
     let dev = dev();
-    let connecting = connect_retrying(&url, None, None, &dev, "test", std::future::pending());
+    let connecting = connect_fast(&url, None, None, &dev, std::future::pending());
     let (connected, _server) = tokio::join!(tokio::time::timeout(Duration::from_secs(20), connecting), later);
     let (_client, js) = connected.expect("still waiting for the server").unwrap().unwrap();
     ensure_stream(&js).await.unwrap();
@@ -76,8 +95,9 @@ async fn waits_for_jetstream_behind_a_leaf_whose_uplink_joins_later() {
         return;
     };
     let later = async {
-        // After the first JetStream request has gone unanswered.
-        tokio::time::sleep(RETRY_FIRST / 2).await;
+        // After the first JetStream request has gone unanswered, which the no responders of a leaf node without
+        // JetStream says in a moment, well within half the delay before the second.
+        tokio::time::sleep(FAST.first / 2).await;
         tokio::task::spawn_blocking(move || {
             NatsServer::spawn_with(|dir| {
                 format!(
@@ -91,7 +111,7 @@ async fn waits_for_jetstream_behind_a_leaf_whose_uplink_joins_later() {
         .unwrap()
     };
     let (dev, hub) = (dev(), "hub".parse().unwrap());
-    let connecting = connect_retrying(&leaf.url, None, Some(&hub), &dev, "test", std::future::pending());
+    let connecting = connect_fast(&leaf.url, None, Some(&hub), &dev, std::future::pending());
     let (connected, _hub) = tokio::join!(tokio::time::timeout(Duration::from_secs(20), connecting), later);
     let (_client, js) = connected.expect("still waiting for JetStream").unwrap().unwrap();
     ensure_stream(&js).await.unwrap();
@@ -107,12 +127,9 @@ async fn fails_at_once_on_a_denied_jetstream_request() {
         return;
     };
     // Sooner than the JetStream request's own timeout.
-    let failed = tokio::time::timeout(
-        RETRY_FIRST * 3,
-        connect_retrying(&server.url, None, None, &dev(), "test", std::future::pending()),
-    )
-    .await
-    .expect("retried the denied request");
+    let failed = tokio::time::timeout(AT_ONCE, connect_fast(&server.url, None, None, &dev(), std::future::pending()))
+        .await
+        .expect("retried the denied request");
     let err = format!("{:#}", failed.err().unwrap());
     assert!(err.to_lowercase().contains("permissions violation"), "{err}");
 }
@@ -120,8 +137,9 @@ async fn fails_at_once_on_a_denied_jetstream_request() {
 #[tokio::test]
 async fn stops_waiting_on_the_stop_signal() {
     let url = format!("nats://127.0.0.1:{}", free_port());
-    let stop = tokio::time::sleep(Duration::from_millis(100));
-    let stopped = tokio::time::timeout(RETRY_MAX, connect_retrying(&url, None, None, &dev(), "test", stop)).await;
+    // The signal comes while the first attempt's refusal is being waited out, half a delay in.
+    let stop = tokio::time::sleep(FAST.first / 2);
+    let stopped = tokio::time::timeout(AT_ONCE, connect_fast(&url, None, None, &dev(), stop)).await;
     assert!(stopped.expect("ignored the stop signal").unwrap().is_none());
 }
 
@@ -140,12 +158,9 @@ async fn fails_at_once_on_what_retrying_cannot_cure() {
         ("nats://[::1", None, "NATS server URL is invalid"),
     ];
     for (url, creds, why) in cases {
-        let failed = tokio::time::timeout(
-            RETRY_FIRST * 3,
-            connect_retrying(url, creds, None, &dev(), "test", std::future::pending()),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("retried {url} with {creds:?}"));
+        let failed = tokio::time::timeout(AT_ONCE, connect_fast(url, creds, None, &dev(), std::future::pending()))
+            .await
+            .unwrap_or_else(|_| panic!("retried {url} with {creds:?}"));
         let err = format!("{:#}", failed.err().unwrap());
         assert!(err.contains(why) && !err.contains("wrong"), "{err}");
     }
@@ -163,10 +178,11 @@ async fn waits_for_a_locked_credential_store_but_not_for_a_seed_it_lacks() {
     let creds = server.dir().join("dev-a.creds");
     std::fs::write(&creds, crate::secrets::creds::stored_text(&jwt, &key.public_key())).unwrap();
     let (store, dev) = (keystore::Memory::default(), dev());
-    let connect =
-        || connect_retrying_with(&server.url, Some(&creds), &store, None, &dev, "test", std::future::pending());
+    let connect = || {
+        connect_retrying_backoff(&server.url, Some(&creds), &store, None, &dev, "test", std::future::pending(), FAST)
+    };
     let fails_at_once = async |why: &str| {
-        let failed = tokio::time::timeout(RETRY_FIRST * 3, connect()).await.expect("retried");
+        let failed = tokio::time::timeout(AT_ONCE, connect()).await.expect("retried");
         let err = format!("{:#}", failed.err().unwrap());
         assert!(err.contains(why), "{err}");
     };
@@ -178,10 +194,11 @@ async fn waits_for_a_locked_credential_store_but_not_for_a_seed_it_lacks() {
     store.set(&key.public_key(), &key.seed().unwrap()).unwrap();
     store.lock();
     let unlock = async {
-        tokio::time::sleep(RETRY_FIRST * 2).await;
+        // Once the connection has waited for the store twice.
+        eventually("the connection waits for the store", async || store.refused() >= 2).await;
         store.unlock();
     };
-    let (connected, ()) = tokio::time::timeout(RETRY_MAX, async { tokio::join!(connect(), unlock) })
+    let (connected, ()) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(connect(), unlock) })
         .await
         .expect("still waiting for the store");
     connected.unwrap().expect("connected once unlocked");
@@ -245,11 +262,7 @@ async fn through_a_leaf_a_publish_with_no_stream_on_the_hub_names_ants_init() {
     assert!(WARNED_UNCAPTURED.locked().contains("ants.chan"), "no warning naming `ants init`");
 
     drop(hub);
-    let start = std::time::Instant::now();
-    while uncaptured(&js).await {
-        assert!(start.elapsed() < Duration::from_secs(10), "the hub still answers");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    eventually_within(Duration::from_secs(10), "the hub still answers", async || !uncaptured(&js).await).await;
 }
 
 /// Through a leaf node whose uplink is down, the hub's JetStream does not answer: reading its stream says so, and a
@@ -282,14 +295,13 @@ async fn through_a_leaf_whose_uplink_is_down_a_bucket_is_out_of_reach_not_missin
     assert!(read.is_ok(), "{read:?}");
 
     hub.stop();
-    let start = std::time::Instant::now();
-    let err = loop {
-        match js.get_stream(STREAM).await {
-            Err(e) => break anyhow::Error::from(e),
-            Ok(_) => assert!(start.elapsed() < Duration::from_secs(10), "the hub still answers"),
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    let mut err = None;
+    eventually_within(Duration::from_secs(10), "the hub still answers", async || {
+        err = js.get_stream(STREAM).await.err();
+        err.is_some()
+    })
+    .await;
+    let err = anyhow::Error::from(err.unwrap());
     assert!(unanswered(&err), "{err:#}");
     let err = ensure_channels(&js).await.unwrap_err();
     let text = format!("{err:#}");
@@ -309,11 +321,10 @@ async fn through_a_leaf_whose_uplink_is_down_a_bucket_is_out_of_reach_not_missin
     }
 
     hub.start_again();
-    let start = std::time::Instant::now();
-    while let Err(e) = ensure_channels(&js).await {
-        assert!(start.elapsed() < Duration::from_secs(20), "the bucket is still out of reach: {e:#}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    eventually_within(Duration::from_secs(20), "the bucket is still out of reach", async || {
+        ensure_channels(&js).await.is_ok()
+    })
+    .await;
 }
 
 #[test]
@@ -474,7 +485,12 @@ async fn a_reader_pulled_anew_while_waiting_hears_the_next_message() {
     let stream = open_stream(&js, &dev).await.unwrap();
     let mut messages = inbox_consumer(&stream, &dev, Duration::from_secs(30), 5, 1).await.unwrap();
     let reading = tokio::spawn(async move { messages.next().await.unwrap().unwrap() });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let consumer = ants_proto::inbox_consumer(&dev);
+    eventually("the reader's pull request waits", async || {
+        let mut consumer = stream.get_consumer::<consumer::pull::Config>(&consumer).await.unwrap();
+        consumer.info().await.unwrap().num_waiting > 0
+    })
+    .await;
     pull_anew();
     publish(&js, &Envelope::new(human, dev, "after")).await.unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(5), reading).await.expect("the reader heard nothing").unwrap();

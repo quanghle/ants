@@ -173,8 +173,12 @@ async fn only_a_hub_with_a_full_resolver_keeps_a_pushed_revocation_across_restar
         let Some(server) = hub.start() else { return };
         // A MEMORY resolver skips the update of an account with no connection.
         let (_b_client, _) = watched(&server.url, &b).await.unwrap();
-        // Account JWTs carry their issue time in seconds, and the later one is kept.
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // Account JWTs carry their issue time in seconds, and the later one is kept: wait for the clock's next second.
+        let issued_by = chrono::Utc::now().timestamp();
+        ants_test_support::eventually("the clock reaches the next second", async || {
+            chrono::Utc::now().timestamp() > issued_by
+        })
+        .await;
         revoke(&team, Some("dev-a"), &[]).unwrap();
         assert_eq!(push(&server.url, &team).await.unwrap().kept, Some(full));
         assert!(watched(&server.url, &a).await.is_err(), "dev-a's credentials still work");
@@ -404,7 +408,8 @@ async fn revoking_a_leaf_s_uplink_by_name_drops_its_store_and_system_account_upl
     revoke(&team, Some("leaf-m1"), &[]).unwrap();
     push(&hub.url, &team).await.unwrap();
     crate::test_support::eventually("the three uplinks dropped", async || leaf_accounts().await.is_empty()).await;
-    // The leaf node keeps trying, refused.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The leaf node keeps trying, refused: nothing tells it did, so a window of two of its reconnect attempts, a
+    // second apart, is waited out.
+    ants_test_support::quiet_for(Duration::from_secs(2), "the leaf node's uplinks stay refused").await;
     assert_eq!(leaf_accounts().await, Vec::<String>::new());
 }

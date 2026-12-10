@@ -88,13 +88,25 @@ async fn connect_options(
     Ok((client.clone(), jetstream(client, js_domain)))
 }
 
-/// Delay before the second attempt of [`connect_retrying`], doubled after each failed one up to [`RETRY_MAX`].
-pub(super) const RETRY_FIRST: Duration = Duration::from_secs(1);
-pub(super) const RETRY_MAX: Duration = Duration::from_secs(30);
+/// The delays of [`connect_retrying`] between attempts: `first` before the second attempt, doubled after each failed
+/// one up to `max`.
+#[derive(Clone, Copy)]
+pub(super) struct Backoff {
+    pub(super) first: Duration,
+    pub(super) max: Duration,
+}
+
+impl Backoff {
+    pub(super) const DEFAULT: Self = Self { first: Duration::from_secs(1), max: Duration::from_secs(30) };
+
+    fn next(self, delay: Duration) -> Duration {
+        (delay * 2).min(self.max)
+    }
+}
 
 /// Like [`connect`], but waits for a server that cannot be reached yet, as the local nats-server when a service manager
 /// starts the daemon first: a refused, timed-out or unresolved connection is retried for as long as it takes, after
-/// `RETRY_FIRST` and then twice as long each time up to `RETRY_MAX`, with a warning each time. Once connected it
+/// one second and then twice as long each time up to 30 seconds, with a warning each time. Once connected it
 /// waits the same way for JetStream to answer, as a leaf node that listens before its uplink has joined the hub
 /// answers JetStream requests with no responders or not at all. JetStream answers when it looks up the info of the
 /// user's own inbox consumer ([`ants_proto::inbox_consumer`]) in the `ANTS` stream, found or not, which every user's
@@ -126,6 +138,21 @@ pub async fn connect_retrying_with(
     name: &str,
     stop: impl Future<Output = ()>,
 ) -> Result<Option<(async_nats::Client, jetstream::Context)>> {
+    connect_retrying_backoff(url, creds, store, js_domain, user, name, stop, Backoff::DEFAULT).await
+}
+
+/// [`connect_retrying_with`] with the delays `backoff` gives, which a test shortens.
+#[expect(clippy::too_many_arguments, reason = "connect_retrying_with's, and the delays")]
+pub(super) async fn connect_retrying_backoff(
+    url: &str,
+    creds: Option<&Path>,
+    store: &dyn Store,
+    js_domain: Option<&JsDomain>,
+    user: &UserId,
+    name: &str,
+    stop: impl Future<Output = ()>,
+    backoff: Backoff,
+) -> Result<Option<(async_nats::Client, jetstream::Context)>> {
     check_url(url)?;
     // A denied request just times out; the server's error naming it arrives through the event callback.
     let (denied_tx, mut denied) = tokio::sync::mpsc::unbounded_channel();
@@ -146,13 +173,13 @@ pub async fn connect_retrying_with(
     let shown = redacted(url);
     let attempts = async {
         let options = match creds {
-            Some(path) => authenticate_retrying(options, path, store).await?,
+            Some(path) => authenticate_retrying(options, path, store, backoff).await?,
             None => options,
         };
-        let client = connect_until_reachable(&options, url, &shown, &reporter).await?;
+        let client = connect_until_reachable(&options, url, &shown, &reporter, backoff).await?;
         check_server_version(&client.server_info().version)?;
         let js = jetstream(client.clone(), js_domain);
-        reach_jetstream_retrying(&js, user, &mut denied, &shown).await?;
+        reach_jetstream_retrying(&js, user, &mut denied, &shown, backoff).await?;
         Ok((client, js))
     };
     tokio::select! {
@@ -167,9 +194,10 @@ async fn authenticate_retrying(
     options: async_nats::ConnectOptions,
     path: &Path,
     store: &dyn Store,
+    backoff: Backoff,
 ) -> Result<async_nats::ConnectOptions> {
     crate::secrets::creds::warn(path);
-    let mut delay = RETRY_FIRST;
+    let mut delay = backoff.first;
     loop {
         match authenticate(options.clone(), path, store) {
             Ok(options) => return Ok(options),
@@ -181,7 +209,7 @@ async fn authenticate_retrying(
                     "waiting for the OS credential store to be unlocked"
                 );
                 tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(RETRY_MAX);
+                delay = backoff.next(delay);
             }
             Err(e) => return Err(e),
         }
@@ -195,8 +223,9 @@ async fn connect_until_reachable(
     url: &str,
     shown: &str,
     reporter: &Reporter,
+    backoff: Backoff,
 ) -> Result<async_nats::Client> {
-    let mut delay = RETRY_FIRST;
+    let mut delay = backoff.first;
     loop {
         match options.clone().connect(url).await {
             Ok(client) => {
@@ -207,7 +236,7 @@ async fn connect_until_reachable(
                 reporter.down();
                 tracing::warn!(url = %shown, error = %e, retry_in = ?delay, "NATS server not reachable yet");
                 tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(RETRY_MAX);
+                delay = backoff.next(delay);
             }
             Err(e) => return Err(e).with_context(|| format!("connecting to NATS at {shown}")),
         }
@@ -221,8 +250,9 @@ async fn reach_jetstream_retrying(
     user: &UserId,
     denied: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
     shown: &str,
+    backoff: Backoff,
 ) -> Result<()> {
-    let mut delay = RETRY_FIRST;
+    let mut delay = backoff.first;
     loop {
         let reached = tokio::select! {
             biased;
@@ -235,7 +265,7 @@ async fn reach_jetstream_retrying(
             Err(e) if matches!(e.kind(), ConsumerInfoErrorKind::TimedOut | ConsumerInfoErrorKind::NoResponders) => {
                 tracing::warn!(url = %shown, error = %e, retry_in = ?delay, "JetStream not reachable yet");
                 tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(RETRY_MAX);
+                delay = backoff.next(delay);
             }
             Err(e) => return Err(e).context("reaching JetStream"),
         }

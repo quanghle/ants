@@ -812,7 +812,6 @@ mod tests {
     use super::*;
     use crate::credentials::enroll::Leaf;
     use crate::test_support::Server;
-    use crate::tools;
 
     const WAIT: Duration = Duration::from_secs(20);
     const REPEAT: Duration = Duration::from_millis(200);
@@ -960,12 +959,13 @@ mod tests {
         let (_, h_js) = server.connect_as(&p("alice"), Role::Human).await;
         h_js.create_key_value(ants_daemon::hub::machines_config()).await.unwrap();
         let (recorded, _) = signing(&server, &config, async {
-            loop {
-                if let Some(holder) = crate::ants::machines::holder(&h_js).await.unwrap() {
-                    break holder;
-                }
-                tokio::time::sleep(REPEAT).await;
-            }
+            let mut holder = None;
+            crate::test_support::eventually("the signer records its machine", async || {
+                holder = crate::ants::machines::holder(&h_js).await.unwrap();
+                holder.is_some()
+            })
+            .await;
+            holder.unwrap()
         })
         .await;
         assert_eq!(recorded.machine, "keybox".parse::<ants_proto::Machine>().unwrap());
@@ -1050,19 +1050,7 @@ mod tests {
         auth::sign_added(&team, &p("lead-x"), None, &KeyPair::new_user().public_key(), "worker", &p("lead")).unwrap();
 
         let decide = async |verdict| {
-            let asked = loop {
-                let stored = tools::requests(&stream).await.unwrap();
-                let mut pending = Vec::new();
-                for (_, request) in stored {
-                    if tools::decision(&stream, &request).await.unwrap().is_none() {
-                        pending.push(request);
-                    }
-                }
-                if let Some(request) = pending.pop() {
-                    break request;
-                }
-                tokio::time::sleep(REPEAT).await;
-            };
+            let asked = crate::test_support::undecided_request(&stream).await;
             assert_eq!(asked.ant, p("lead"));
             assert!(asked.tool.title.contains("max_ants"), "{}", asked.tool.title);
             crate::test_support::answer(&js, &stream, &asked.id.to_string(), verdict, Utc::now()).await.unwrap();
@@ -1099,12 +1087,15 @@ mod tests {
         .unwrap();
         let (_, js) = server.connect_as(&p("alice"), Role::Human).await;
         let lead = Manager::new(&server).await;
+        let (logged, _logging) = crate::test_support::Logged::capture();
         let asked = async {
-            tokio::time::sleep(REPEAT * 5).await;
+            // The hub has no stream yet: the signer's attempt to store the approval request is refused.
+            ants_test_support::eventually("the signer leaves the request unanswered", async || {
+                !logged.lines("WARN", "leaving a request unanswered").is_empty()
+            })
+            .await;
             let stream = bus::ensure_stream(&js).await.unwrap();
-            while tools::requests(&stream).await.unwrap().is_empty() {
-                tokio::time::sleep(REPEAT).await;
-            }
+            crate::test_support::undecided_request(&stream).await;
         };
         let user = KeyPair::new_user();
         let asking = async {

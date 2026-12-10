@@ -9,7 +9,7 @@ use ants_daemon::stream::notes;
 use ants_daemon::stream::reading::Reading;
 use ants_daemon::{bus, files};
 use ants_proto::{ATTACHMENT_CHUNK, ChannelId, ChannelPost, DeadLetter, Envelope, JsDomain, NotesPost, ThreadId};
-use ants_test_support::{NatsServer, free_port};
+use ants_test_support::{NatsServer, free_port, quiet_for};
 use async_nats::jetstream::message::{PublishMessage, StreamMessage};
 use futures::StreamExt as _;
 
@@ -148,7 +148,7 @@ async fn the_hub_takes_what_a_leaf_kept_while_its_uplink_was_down() {
     admit(&setup, &alice_js, &m1, &on_m1).await.unwrap();
     leaf_js.get_consumer_from_stream::<consumer::push::Config, _, _>(OUTBOX_CONSUMER, OUTBOX_STREAM).await.unwrap();
     sourced(&h_js, &m1, SOURCE_WAIT).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    quiet_for(Duration::from_millis(500), "the intake takes what it took again").await;
     assert_eq!(messages(&h_js, INTAKE_STREAM).await, 2, "nothing taken twice");
 
     for replies in &mut waiters {
@@ -245,7 +245,7 @@ async fn the_hub_takes_what_a_leaf_kept_while_its_uplink_was_down() {
     let first = ants.get_raw_message(1).await.unwrap();
     assert_eq!(serde_json::from_slice::<Envelope>(&first.payload).unwrap(), direct);
     assert!(!source(first));
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    quiet_for(Duration::from_millis(500), "a copy is stored twice").await;
     assert_eq!(messages(&h_js, STREAM).await, 6, "stored once");
     assert_eq!(messages(&h_js, FILES_STREAM).await, 4, "each chunk stored once");
     for replies in &mut waiters {
@@ -665,16 +665,19 @@ async fn an_outbox_goes_on_after_a_restart_at_once_through_its_durable_consumer(
     hub.stop();
     hub.start_again();
     // The hub asks for the outbox as it starts, before the leaf node is back.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    leaf_node.start_again();
     let (_h, h_js) = connect(&hub.url, &human, &human_creds).await;
+    eventually("the hub's stream is up", async || h_js.get_stream(STREAM).await.is_ok()).await;
+    // A real wait: nothing shows the hub's first look for the outbox, which finds the leaf node gone, and the leaf
+    // node must not be back before it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    leaf_node.start_again();
     let (_a, a_js) = connect(&leaf_node.url, &dev_a, &a_creds).await;
     eventually("the leaf reaches the hub", async || bus::open_stream(&a_js, &dev_a).await.is_ok()).await;
     keep(&a_js, "after").await;
     sourced(&h_js, &m1, Duration::from_secs(15)).await.unwrap();
     eventually("the intake takes what the leaf kept", async || messages(&h_js, INTAKE_STREAM).await == 2).await;
     eventually("and so does the hub's stream", async || messages(&h_js, STREAM).await == 2).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    quiet_for(Duration::from_millis(500), "the intake takes what it took again").await;
     assert_eq!(messages(&h_js, INTAKE_STREAM).await, 2, "nothing taken twice");
 }
 
@@ -762,7 +765,7 @@ async fn each_put_of_a_leaf_client_is_stored_once() {
         PublishMessage::build().payload(serde_json::to_vec(&kept).unwrap().into()).message_id(kept.id.to_string());
     a_js.send_publish(subject::outbox(&kept.subject()).unwrap(), copy).await.unwrap().await.unwrap();
     eventually("the hub's stream takes what the outbox kept", async || last(STREAM).await == 2).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    quiet_for(Duration::from_millis(500), "a put stored twice, as a redelivery to the intake would").await;
     assert_eq!(last(&sessions_stream).await, 3, "each put stored once");
     assert_eq!(last(STREAM).await, 2, "each message stored once");
     assert_eq!(last(FILES_STREAM).await, 1, "the chunk stored once");

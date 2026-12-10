@@ -28,7 +28,7 @@ pub fn a_restarted_server_is_asked_for_nothing_denied() {
                 out.status.success().then_some(()).ok_or_else(|| format!("{ant} {when}: {said}\n{}", colony.logs()))
             });
         }
-        std::thread::sleep(SETTLED);
+        ants_test_support::quiet_for_blocking(SETTLED, "a connection that went wrong shows within it");
         assert!(colony.serving.iter().all(Daemon::running), "exited {when}\n{}", colony.logs());
         colony.assert_nothing_denied(when);
     };
@@ -75,7 +75,7 @@ fn consumers_lost(name: &str, behind_leaf: bool) {
     answered(&colony, &[before, gap]);
     ask(&colony, after);
     answered(&colony, &[before, gap, after]);
-    std::thread::sleep(SETTLED);
+    ants_test_support::quiet_for_blocking(SETTLED, "a connection that went wrong shows within it");
     let mut counts: Vec<_> = answered(&colony, &[before, gap, after]).into_iter().collect();
     counts.sort();
     let once = [before, gap, after].map(|token| (token.to_owned(), 1));

@@ -240,16 +240,13 @@ async fn a_hook_runs_once_per_dead_letter_from_where_its_consumer_left_off() {
     };
     let bury = |seq: u64, ant: &UserId| ants_proto::DeadLetter::of_payload(ant.clone(), seq, 6, "failed", b"x");
     let lines = async |want: usize| {
-        loop {
-            let text = std::fs::read_to_string(&out).unwrap_or_default();
-            if text.lines().count() >= want {
-                return text
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect::<Vec<ants_proto::DeadLetter>>();
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let mut text = String::new();
+        ants_test_support::eventually_within(WAIT, "the hook ran", async || {
+            text = std::fs::read_to_string(&out).unwrap_or_default();
+            text.lines().count() >= want
+        })
+        .await;
+        text.lines().map(|line| serde_json::from_str(line).unwrap()).collect::<Vec<ants_proto::DeadLetter>>()
     };
 
     let running = tokio::spawn({
@@ -257,9 +254,10 @@ async fn a_hook_runs_once_per_dead_letter_from_where_its_consumer_left_off() {
         async move { hook.run(&o_js, &audit).await }
     });
     let reader = Feed::DeadLetters.consumer(&audit);
-    while o_js.get_consumer_from_stream::<consumer::pull::Config, _, _>(&reader, STREAM).await.is_err() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    ants_test_support::eventually_within(WAIT, "the hook's reader exists", async || {
+        o_js.get_consumer_from_stream::<consumer::pull::Config, _, _>(&reader, STREAM).await.is_ok()
+    })
+    .await;
     // One naming another ant than its subject does is skipped.
     bus::publish_json(&a_js, subject::dead(&dev_a), &bury(1, &p("dev-b")), None).await.unwrap();
     bus::publish_json(&a_js, subject::dead(&dev_a), &bury(2, &dev_a), None).await.unwrap();
@@ -269,19 +267,17 @@ async fn a_hook_runs_once_per_dead_letter_from_where_its_consumer_left_off() {
     let _ = running.await;
     // A dead letter the server delivers to the stopped reader's pull request, until it learns the reader is gone, waits
     // out the whole ack wait: the next is stored once no pull request waits and the hook's ack is in.
-    timeout(WAIT, async {
-        loop {
+    ants_test_support::eventually_within(
+        WAIT,
+        "the stopped reader's pull request and the hook's ack reach the server",
+        async || {
             let mut reader =
                 o_js.get_consumer_from_stream::<consumer::pull::Config, _, _>(&reader, STREAM).await.unwrap();
             let info = reader.info().await.unwrap();
-            if info.num_waiting == 0 && info.num_ack_pending == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the stopped reader's pull request and the hook's ack reach the server");
+            info.num_waiting == 0 && info.num_ack_pending == 0
+        },
+    )
+    .await;
 
     // A dead letter stored while no hook runs is handed on when one starts again.
     bus::publish_json(&a_js, subject::dead(&dev_a), &bury(3, &dev_a), None).await.unwrap();

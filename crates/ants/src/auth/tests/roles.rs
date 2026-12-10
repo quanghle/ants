@@ -156,16 +156,13 @@ async fn credentials_confine_each_user_to_its_role() {
     assert_eq!(&got.payload[..], b"allow");
     // It reads back the decision stored on its own request, and on no one else's.
     // The human's publish is not acknowledged, so the stream may store it a moment after dev-a hears it.
-    let stored = timeout(WAIT, async {
-        loop {
-            match stream.direct_get_last_for_subject(subject::approval_decision(&dev_a, &request)).await {
-                Ok(stored) => break stored,
-                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-            }
-        }
+    let mut stored = None;
+    ants_test_support::eventually_within(WAIT, "the stream stores the decision", async || {
+        stored = stream.direct_get_last_for_subject(subject::approval_decision(&dev_a, &request)).await.ok();
+        stored.is_some()
     })
-    .await
-    .unwrap();
+    .await;
+    let stored = stored.unwrap();
     assert_eq!(&stored.payload[..], b"allow");
     let of_b = format!("$JS.API.DIRECT.GET.{STREAM}.{}", subject::approval_decision(&dev_b, &request));
     a_raw.publish(of_b.clone(), "".into()).await.unwrap();

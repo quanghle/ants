@@ -86,6 +86,7 @@ pub fn reloads_under_traffic_lose_no_message() {
                     assert!(out.status.success(), "ants ask: {}", String::from_utf8_lossy(&out.stderr));
                     sent.locked().push(token);
                     n += 1;
+                    // Pacing of the load, not a wait for anything.
                     std::thread::sleep(pause);
                 }
             })
@@ -104,6 +105,7 @@ pub fn reloads_under_traffic_lose_no_message() {
                     unhealthy.locked().push(format!("{status} {body}"));
                 }
                 probes += 1;
+                // Pacing of the probes, not a wait for anything.
                 std::thread::sleep(Duration::from_millis(50));
             }
             probes
@@ -124,6 +126,7 @@ pub fn reloads_under_traffic_lose_no_message() {
         write_in_pieces(&config, &render(&listed, generation), &hup);
         hup();
         reloads += 1;
+        // Pacing of the churn, the scenario: reloads close behind each other, not one waited for.
         std::thread::sleep(Duration::from_millis(150));
         assert!(daemon.running(), "the daemon exited\n{}", logs());
     }
@@ -141,7 +144,10 @@ pub fn reloads_under_traffic_lose_no_message() {
     let limit = Duration::from_secs(120 + 600 * stress);
     let tokens: Vec<&str> = sent.iter().map(String::as_str).collect();
     wait_answered(limit, Duration::from_secs(1), &tokens, || answers(&ants), logs);
-    std::thread::sleep(Duration::from_secs(2));
+    ants_test_support::quiet_for_blocking(
+        Duration::from_secs(2),
+        "a message answered twice, as a redelivery would, shows within it",
+    );
     let twice: Vec<_> = answers(&ants).into_iter().filter(|(_, n)| *n > 1).collect();
     assert!(twice.is_empty(), "answered more than once: {twice:?}\n{}", logs());
     let log = daemon.log();

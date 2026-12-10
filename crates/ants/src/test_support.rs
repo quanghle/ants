@@ -12,10 +12,13 @@ pub(crate) mod render;
 pub(crate) mod webhook;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ants_daemon::bus;
-use ants_proto::{ApprovalDecision, JsDomain, Machine, Permissions, Role, UserId, Verdict, inbox_prefix};
+use ants_proto::{
+    ApprovalDecision, ApprovalRequest, JsDomain, Machine, Permissions, Role, UserId, Verdict, inbox_prefix,
+};
 use ants_test_support::NatsServer;
 pub(crate) use ants_test_support::eventually;
 use anyhow::Result;
@@ -258,4 +261,55 @@ pub(crate) async fn answer(
     let (seq, request) = tools::find(stream, id).await?;
     let answer = tools::Answer { seq, request: &request, verdict, by: &ants_test_support::human(), now };
     tools::answer_request(js, stream, &answer).await
+}
+
+/// The next approval request on `stream` that no one decided, once there is one.
+pub(crate) async fn undecided_request(stream: &jetstream::stream::Stream) -> ApprovalRequest {
+    let mut asked = None;
+    eventually("an approval request waits for a decision", async || {
+        let mut pending = Vec::new();
+        for (_, request) in tools::requests(stream).await.unwrap() {
+            if tools::decision(stream, &request).await.unwrap().is_none() {
+                pending.push(request);
+            }
+        }
+        asked = pending.pop();
+        asked.is_some()
+    })
+    .await;
+    asked.unwrap()
+}
+
+/// What is logged while the guard of [`Logged::capture`] lives on this thread, as fmt writes it.
+#[derive(Clone, Default)]
+pub(crate) struct Logged(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logged {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logged {
+    /// Log from now on, up to INFO, into the returned record; until the guard is dropped.
+    pub(crate) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let logged = Self::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        (logged, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// The lines at `level` naming `what`.
+    pub(crate) fn lines(&self, level: &str, what: &str) -> Vec<String> {
+        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        text.lines().filter(|l| l.contains(level) && l.contains(what)).map(str::to_owned).collect()
+    }
 }

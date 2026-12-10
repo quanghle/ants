@@ -206,7 +206,7 @@ async fn a_consumer_deleted_as_it_is_no_longer_pulled_from_stays_gone() {
     assert!(pull.next().await.unwrap().is_err());
     assert!(tokio::time::timeout(CONFIRM / 4, async { while pull.next().await.is_some() {} }).await.is_err());
     drop(pull);
-    tokio::time::sleep(CONFIRM * 2).await;
+    ants_test_support::quiet_for(CONFIRM * 2, "the consumer, recreated, would show").await;
     assert!(info(&stream, &name).await.is_none());
 }
 

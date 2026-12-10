@@ -620,7 +620,12 @@ fn a_daemon_exits_once_its_executable_was_replaced() {
         .env("RUST_LOG", "info");
     let daemon = fixture.spawn_daemon(&mut daemon, "daemon.log");
     daemon.wait_log("serving inbox", 1);
-    std::thread::sleep(Duration::from_millis(1500));
+    // A real wait: the daemon checks its executable every second (--upgrade-check 1s), so a window past one check is
+    // what shows it staying while unreplaced.
+    ants_test_support::quiet_for_blocking(
+        Duration::from_millis(1500),
+        "a check of the executable, which finds it unreplaced",
+    );
     assert!(daemon.running(), "exited unreplaced\ndaemon log:\n{}", daemon.log());
 
     let staged = bin.join(".ants-new");
@@ -1247,13 +1252,8 @@ fn unbriefed(text: &str) -> String {
 /// Run `command` to completion, killing it after [`WAIT`].
 fn run(mut command: Command) -> Output {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let start = Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        if start.elapsed() > WAIT {
-            let _ = child.kill();
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    if !ants_test_support::holds_within(WAIT, || child.try_wait().unwrap().is_some()) {
+        let _ = child.kill();
     }
     child.wait_with_output().unwrap()
 }
@@ -1348,9 +1348,11 @@ fn stub_harness() {
                         std::fs::write(gate, "").unwrap();
                         let release = gate.with_extension("release");
                         let start = Instant::now();
+                        let mut pause = Duration::from_millis(2);
                         while !release.is_file() {
                             assert!(start.elapsed() < 5 * WAIT, "the prompt was not released");
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            tokio::time::sleep(pause).await;
+                            pause = (pause * 2).min(Duration::from_millis(50));
                         }
                     }
                     if let Some(ms) = std::env::var("ANTS_TEST_PROMPT_DELAY_MS").ok().and_then(|ms| ms.parse().ok()) {

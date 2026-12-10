@@ -134,14 +134,23 @@ async fn a_webhook_approval_gives_a_webhooks_credentials_for_its_destination() {
     assert_eq!(record.kind, issued::Kind::Webhook);
 }
 
-/// Publish `request` for dev-a with the enrollment credentials at `creds`, as a machine would, signed as given.
-async fn forge(server: &Server, creds: &Path, request: &EnrollRequest) {
+/// Publish `requests` for dev-a with the enrollment credentials at `creds`, as a machine would, signed as given, and
+/// again every [`REPEAT`] as a machine still asking does, until an answer comes: a request is a core NATS message, lost
+/// when no approver listens yet.
+async fn forging(server: &Server, creds: &Path, requests: &[&EnrollRequest]) {
     let client = async_nats::ConnectOptions::with_credentials_file(creds).await.unwrap().connect(&server.url).await;
     let client = client.unwrap();
-    for _ in 0..8 {
-        client.publish(request.subject(), serde_json::to_vec(request).unwrap().into()).await.unwrap();
+    let mut answers = client.subscribe(subject::enroll_reply(&p("dev-a"))).await.unwrap();
+    let mut repeat = tokio::time::interval(REPEAT);
+    loop {
+        tokio::select! {
+            _ = answers.next() => return,
+            _ = repeat.tick() => {}
+        }
+        for request in requests {
+            client.publish(request.subject(), serde_json::to_vec(request).unwrap().into()).await.unwrap();
+        }
         client.flush().await.unwrap();
-        tokio::time::sleep(REPEAT).await;
     }
 }
 
@@ -203,11 +212,7 @@ async fn requests_must_prove_their_enrollment_and_leaf_credentials() {
         host_by_stranger,
         host_moved,
     ];
-    let sending = async {
-        for request in forged.iter().chain([&good]) {
-            forge(&server, &creds, request).await;
-        }
-    };
+    let forged_and_good: Vec<&EnrollRequest> = forged.iter().chain([&good]).collect();
     let listening = async {
         let mut heard = Vec::new();
         while !heard.contains(&good) {
@@ -215,13 +220,23 @@ async fn requests_must_prove_their_enrollment_and_leaf_credentials() {
         }
         heard
     };
-    let ((), heard) = Box::pin(timeout(WAIT * 4, async { tokio::join!(sending, listening) })).await.unwrap();
+    let heard = timeout(WAIT * 4, async {
+        tokio::select! {
+            () = forging(&server, &creds, &forged_and_good) => unreachable!("forging goes on"),
+            heard = listening => heard,
+        }
+    })
+    .await
+    .unwrap();
     assert!(heard.contains(&good), "the proven request is heard");
     assert!(heard.iter().all(|r| *r == good), "{heard:#?}");
 
     let approving = once_heard(async || approver.approve(&team, &dev_a, None).await);
+    let good_only = [&good];
     let ((), approved) =
-        Box::pin(timeout(WAIT * 2, async { tokio::join!(forge(&server, &creds, &good), approving) })).await.unwrap();
+        Box::pin(timeout(WAIT * 2, async { tokio::join!(forging(&server, &creds, &good_only), approving) }))
+            .await
+            .unwrap();
     let approved = approved.unwrap_or_else(|e| panic!("{e:#}"));
     let leaf = approved.leaf.unwrap();
     assert_eq!(leaf.machine, m1);
@@ -439,6 +454,7 @@ async fn a_rejection_or_the_expiry_ends_the_request() {
     timeout(WAIT, async { while !approver.pending(Some(&dev_a)).await.unwrap().is_empty() {} })
         .await
         .expect("rejected machines keep asking");
+    // A real wait: credentials expire at a second of the wall clock, the shortest they last.
     let short = enrollment(&server, &dev_a, Duration::from_secs(1));
     let asking = request(&server.url, Enrollment::new(&short, &dev_a, &first), REPEAT, pending());
     let err = timeout(WAIT, asking).await.expect("the request outlives its enrollment credentials").unwrap_err();
@@ -451,6 +467,7 @@ async fn a_rejection_or_the_expiry_ends_the_request() {
 async fn the_expiry_or_a_stop_ends_a_request_whose_server_is_gone() {
     let Some(server) = Server::start() else { return };
     let (team, url, dev_a, dev_b) = (server.dir().join("auth"), server.url.clone(), p("dev-a"), p("dev-b"));
+    // A real wait: expiry is at a second of the wall clock, and the request must live to see the server gone.
     let expiring = enrollment(&server, &dev_a, Duration::from_secs(3));
     let lasting = enrollment(&server, &dev_b, Duration::ZERO);
     let approver = Approver::connect(&url, &team, None, LISTEN).await.unwrap();
@@ -464,7 +481,7 @@ async fn the_expiry_or_a_stop_ends_a_request_whose_server_is_gone() {
     let stopping = async {
         while approver.pending(None).await.unwrap().len() < 2 {}
         drop(server);
-        // Long enough for both requests to repeat into a flush that waits.
+        // A real wait: nothing shows a request blocked in a flush; three repeats put both there.
         tokio::time::sleep(REPEAT * 3).await;
         stop_tx.send(()).unwrap();
     };
@@ -520,8 +537,7 @@ async fn an_ant_the_uplink_has_no_room_for_is_neither_signed_nor_recorded() {
     });
     let approving = async {
         let refused = once_heard(async || approver.approve(&team, &dev_x, None).await).await;
-        // Long enough for an answer to arrive, had one gone out.
-        tokio::time::sleep(REPEAT * 3).await;
+        ants_test_support::quiet_for(REPEAT * 3, "an answer arrives, had one gone out").await;
         stop_tx.send(()).unwrap();
         refused
     };

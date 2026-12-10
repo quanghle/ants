@@ -5,10 +5,10 @@
 //! is answered once with the reply cut to fit.
 
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ants_proto::Uuid;
-use ants_test_support::NatsServer;
+use ants_test_support::{NatsServer, wait_until};
 use async_nats::HeaderMap;
 use serde_json::{Value, json};
 
@@ -190,24 +190,21 @@ pub fn junk_on_the_subjects_is_dead_lettered_once_and_the_ant_answers_on() {
     assert!(!std::fs::read_to_string(&log).unwrap().contains("max payload"), "{}", tail());
 
     // Every junk message settled at its first delivery: none pending, none redelivered, each malformed one a dead letter.
-    let start = Instant::now();
-    loop {
+    let info = wait_until(Duration::from_secs(60), Duration::from_millis(200), || {
         let mut consumer = consumer.clone();
         let info = runtime.block_on(consumer.info()).unwrap().clone();
         let dead = run(ants(&["dead", "list"]));
         let letters = String::from_utf8_lossy(&dead.stdout).lines().filter(|l| l.contains("\tdev-a\t")).count();
         if info.num_ack_pending == 0 && info.num_pending == 0 && letters == buried {
-            assert_eq!(info.num_redelivered, 0, "junk redelivered\n{}", tail());
-            break;
+            return Ok(info);
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(60),
+        Err(format!(
             "unsettled: {} in hand, {} pending, {letters} of {buried} dead letters\n{}",
             info.num_ack_pending,
             info.num_pending,
             tail()
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+        ))
+    });
+    assert_eq!(info.num_redelivered, 0, "junk redelivered\n{}", tail());
     assert!(daemon.running(), "the daemon exited\n{}", tail());
 }

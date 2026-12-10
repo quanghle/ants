@@ -134,6 +134,7 @@ pub fn an_ant_moves_between_leaf_machines_and_back() {
     let renewed = m2.renews_uplink(&team);
     m2.uplink.cut();
     signer = team.signer(&format!("{CONFIG}{template}"));
+    // The scenario: the uplink stays cut for a set time, past the signer's start and, in a stress run, the ack wait.
     std::thread::sleep(Duration::from_secs(if std::env::var_os("ANTS_STRESS").is_some() { 130 } else { 5 }));
     m2.uplink.restore();
     let said = moved(moving).unwrap_or_else(|e| panic!("{e}\n{}", team.logs()));
@@ -231,6 +232,7 @@ impl Sending {
                     let entry: Value = serde_json::from_str(line).unwrap();
                     (entry["ant"] == "lead-docs").then(|| entry["machine"].as_str().unwrap().to_owned())
                 }));
+                // Pacing of the load, not a wait for anything.
                 std::thread::sleep(Duration::from_secs(1));
             }
             served.dedup();

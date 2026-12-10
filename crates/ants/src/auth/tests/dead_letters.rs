@@ -162,7 +162,8 @@ async fn messages_jetstream_stops_delivering_become_one_dead_letter() {
         .reading(Reading::Gets);
         let claims = Claims { humans: &humans, threads: &threads };
         assert_eq!(dead::bury_undelivered(&h_js, &stream, &advisory, &claims).await.unwrap(), None);
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Nothing to wait for: a second report would come live, a moment after the first.
+        ants_test_support::quiet_for(Duration::from_millis(500), "a second watcher reports the dead letter").await;
         assert!(buried.try_recv().is_err(), "one watcher reports the dead letter");
         assert_eq!(ants_daemon::monitoring::metrics::ant(&dev_a).dead_letters(), 1, "and counts it");
         let (_, exposition) = scrape(metrics, "/metrics").await.unwrap();

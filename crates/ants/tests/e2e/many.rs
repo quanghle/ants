@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ants_proto::SESSIONS_BUCKET;
 use ants_test_support::{NatsServer, have, wait_until};
@@ -101,7 +101,10 @@ pub fn many_ants_in_worktrees_answer_once_and_clean_up() {
 
     let tokens: Vec<&str> = sent.iter().map(|(_, token, _)| token.as_str()).collect();
     wait_answered(limit, Duration::from_secs(1), &tokens, || answers(&ants), || logs(1));
-    std::thread::sleep(Duration::from_secs(2));
+    ants_test_support::quiet_for_blocking(
+        Duration::from_secs(2),
+        "a message answered twice, as a redelivery would, shows within it",
+    );
     let twice: Vec<_> = answers(&ants).into_iter().filter(|(_, n)| *n > 1).collect();
     assert!(twice.is_empty(), "answered more than once: {twice:?}\n{}", logs(1));
     let worktree = |name: &str, thread: &str| dir.join("homes").join(name).join("worktrees").join(thread);
@@ -125,24 +128,21 @@ pub fn many_ants_in_worktrees_answer_once_and_clean_up() {
         }
     });
     let daemon = start_daemon(2);
-    let start = Instant::now();
-    loop {
+    wait_until(limit, Duration::from_millis(500), || {
         let left: Vec<_> = sent.iter().filter(|(name, _, thread)| worktree(name, thread).exists()).collect();
         let branches: HashSet<String> = repos.iter().flat_map(|repo| branches(repo)).collect();
         if left.is_empty() && branches.is_empty() {
-            break;
+            return Ok(());
         }
-        assert!(
-            start.elapsed() < limit,
-            "{} worktrees and {} branches left after {limit:?}, such as {:?} {:?}\n{}",
+        Err(format!(
+            "{} worktrees and {} branches left, such as {:?} {:?}\n{}",
             left.len(),
             branches.len(),
             left.first(),
             branches.iter().next(),
             logs(2)
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
+        ))
+    });
     drop(daemon);
 }
 

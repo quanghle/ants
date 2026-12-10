@@ -88,7 +88,9 @@ pub fn a_flood_of_messages_is_answered_once_each() {
     if stress > 0 {
         assert!(!withdrawn.is_empty(), "nothing withdrawn of {} waiting\n{}", waiting.len(), logs());
         for run in [2, 3] {
-            std::thread::sleep(Duration::from_secs(2));
+            // Kill the daemon with the backlog under way: once it answered one more message, if any are left.
+            let answered = answers(&ants).len();
+            ants_test_support::holds_within(Duration::from_secs(30), || answers(&ants).len() > answered);
             daemon.kill();
             daemon = start_daemon(run);
         }
@@ -99,7 +101,10 @@ pub fn a_flood_of_messages_is_answered_once_each() {
         sent.iter().map(|(token, ..)| token.as_str()).filter(|token| !withdrawn.contains(*token)).collect();
     let limit = Duration::from_secs(60 + 300 * stress as u64);
     wait_answered(limit, Duration::from_secs(1), &expected, || answers(&ants), logs);
-    std::thread::sleep(Duration::from_secs(2));
+    ants_test_support::quiet_for_blocking(
+        Duration::from_secs(2),
+        "a message answered twice, as a redelivery would, shows within it",
+    );
     let answered = answers(&ants);
     let twice: Vec<_> = answered.iter().filter(|(_, n)| **n > 1).collect();
     assert!(twice.is_empty(), "answered more than once: {twice:?}\n{}", logs());

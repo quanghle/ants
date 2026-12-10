@@ -3,14 +3,14 @@
 
 use std::future::pending;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ants_daemon::bus;
 use ants_daemon::secrets::creds::{Finding, Kind as CredsKind};
 use ants_daemon::secrets::keystore;
 use ants_proto::{AntRequest, DeviceKey, LoginReply, Role, UserId, Verdict, subject};
-use ants_test_support::user as p;
+use ants_test_support::{eventually_within, user as p};
 use async_nats::jetstream::stream::Stream;
 use data_encoding::BASE64URL_NOPAD;
 use futures::StreamExt as _;
@@ -19,11 +19,11 @@ use tokio::time::timeout;
 
 use super::offboard::{Offboarded, Offboarder};
 use super::*;
+use crate::auth;
 use crate::credentials::{devices, issued, renew, revoke};
 use crate::signing::signer;
 use crate::test_support::Server;
 use crate::test_support::github::fake;
-use crate::{auth, tools};
 
 const WAIT: Duration = Duration::from_secs(20);
 const REPEAT: Duration = Duration::from_millis(200);
@@ -198,18 +198,7 @@ async fn registering(server: &Server, team: &Path, config: &Path, asking: impl F
 /// Decide, as the default human with `js` on `stream`, `verdict` on the next approval request of the signer,
 /// which asks about GitHub user `login`.
 async fn decide(js: &async_nats::jetstream::Context, stream: &Stream, login: &str, verdict: Verdict) {
-    let asked = loop {
-        let mut pending = Vec::new();
-        for (_, request) in tools::requests(stream).await.unwrap() {
-            if tools::decision(stream, &request).await.unwrap().is_none() {
-                pending.push(request);
-            }
-        }
-        if let Some(request) = pending.pop() {
-            break request;
-        }
-        tokio::time::sleep(REPEAT).await;
-    };
+    let asked = crate::test_support::undecided_request(stream).await;
     assert_eq!(asked.ant, UserId::signer());
     assert!(asked.tool.title.contains(&format!("GitHub user {login} ")), "{}", asked.tool.title);
     crate::test_support::answer(js, stream, &asked.id.to_string(), verdict, Utc::now()).await.unwrap();
@@ -585,14 +574,22 @@ async fn the_sweep_revokes_a_member_who_left_only_when_github_definitely_says_so
     let team = server.dir().join("auth");
     let flag = || Arc::new(AtomicBool::new(true));
     let (member, visible, answering) = (flag(), flag(), flag());
+    // How often a sweep looked at the policy, and how often GitHub failed for bobby.
+    let (policies, failures) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let signing_in = signing_in(USERS);
     let url = fake(Arc::new({
         let (member, visible, answering) = (member.clone(), visible.clone(), answering.clone());
+        let (policies, failures) = (policies.clone(), failures.clone());
         move |what: &str, auth: Option<&str>, body: &str| {
             if auth != Some("Bearer signer") {
                 return signing_in(what, auth, body);
             }
             let on = |flag: &AtomicBool| flag.load(Ordering::SeqCst);
+            if what == "GET /orgs/acme" {
+                policies.fetch_add(1, Ordering::SeqCst);
+            } else if what == "GET /orgs/acme/members/bobby" && !on(&answering) {
+                failures.fetch_add(1, Ordering::SeqCst);
+            }
             let not_found = (404, r#"{"message":"Not Found"}"#.to_owned());
             match what {
                 "GET /orgs/acme" if on(&visible) => (200, r#"{"login":"acme"}"#.to_owned()),
@@ -615,29 +612,36 @@ async fn the_sweep_revokes_a_member_who_left_only_when_github_definitely_says_so
     let client = bootstrap(&server, &team).await;
     let revoked = |device: &Device| revoke::revoked(&team).unwrap().iter().any(|r| r.key == device.key.public_key());
 
+    // Sweeps run every second, the shortest interval the config takes: a wait for two more looks at the policy is a
+    // wait for a whole sweep that started after the change, the first look being at the start of a sweep that may
+    // have begun before it.
+    let two_more_sweeps = async |what: &str| {
+        let seen = policies.load(Ordering::SeqCst);
+        eventually_within(WAIT * 2, what, async || policies.load(Ordering::SeqCst) >= seen + 2).await;
+    };
     let asking = async {
         let (alice, bob) = (Device::new("alice"), Device::new("bob"));
         assert!(signed(&alice.ask(&client, WAIT).await) && signed(&bob.ask(&client, WAIT).await));
-        tokio::time::sleep(SWEEP_PACE * 3).await;
+        two_more_sweeps("the sweep looks at the policy again").await;
         assert!(!revoked(&alice) && !revoked(&bob), "members are kept");
 
         // GitHub hides the organization from the signer's token: a missing membership tells nothing.
         visible.store(false, Ordering::SeqCst);
         member.store(false, Ordering::SeqCst);
-        tokio::time::sleep(SWEEP_PACE * 3).await;
+        two_more_sweeps("the sweep looks at the policy it cannot see").await;
         assert!(!revoked(&alice) && !revoked(&bob), "a sweep the token cannot see the policy for revokes nobody");
 
         // GitHub fails for bobby: kept, while octocat, definitely gone, is revoked.
         visible.store(true, Ordering::SeqCst);
         answering.store(false, Ordering::SeqCst);
-        timeout(WAIT, async {
-            while !revoked(&alice) {
-                tokio::time::sleep(REPEAT).await;
-            }
+        eventually_within(WAIT, "the sweep revokes alice", async || revoked(&alice)).await;
+        // Alice, first in the sweep, may be revoked before bobby is asked in that sweep: two more failures for bobby
+        // are one in a sweep after the one that revoked alice, which dealt with the earlier one.
+        let failed = failures.load(Ordering::SeqCst);
+        eventually_within(WAIT * 3, "GitHub fails for bobby in a later sweep", async || {
+            failures.load(Ordering::SeqCst) >= failed + 2
         })
-        .await
-        .expect("the sweep revokes alice");
-        tokio::time::sleep(SWEEP_PACE * 3).await;
+        .await;
         assert!(!revoked(&bob), "a member GitHub could not check is kept");
         let offboarded = offboarded(&team);
         let [line] = offboarded.as_slice() else { panic!("{offboarded:?}") };

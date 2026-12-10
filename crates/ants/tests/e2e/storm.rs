@@ -78,6 +78,7 @@ pub fn a_channel_storm_ends_at_the_turn_budget() {
     let (mut last, mut quiet) = (activity(), 0);
     while quiet < 3 {
         assert!(start.elapsed() < limit, "the storms went on past {limit:?}\n{}", logs());
+        // The quiet is what is waited for: three looks a second apart that see no more activity.
         std::thread::sleep(Duration::from_secs(1));
         let now = activity();
         quiet = if now == last { quiet + 1 } else { 0 };

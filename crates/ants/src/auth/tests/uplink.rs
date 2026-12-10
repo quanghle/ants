@@ -331,15 +331,12 @@ async fn the_longest_uplink_credentials_connect() {
     .unwrap();
     let last = ants.last().unwrap();
     let js = connect_to(&leaf.url, &hub.creds_in(last, Some(&domain)), Some(&domain), last).await;
-    let mut reached = false;
-    for _ in 0..50 {
-        if bus::open_stream(&js, last).await.is_ok() {
-            reached = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(reached, "{last} on the leaf reaches the hub stream");
+    ants_test_support::eventually_within(
+        Duration::from_secs(5),
+        "the last ant on the leaf reaches the hub stream",
+        async || bus::open_stream(&js, last).await.is_ok(),
+    )
+    .await;
 }
 
 /// A hub with a JetStream domain, and a leaf node without JetStream whose uplink uses `ants auth leaf` credentials
@@ -411,14 +408,16 @@ async fn clients_on_a_leaf_node_reach_the_hub_stream_through_its_domain() {
     let a_plain = connect_to(&leaf.url, &hub.creds(&dev_a), None, &dev_a).await;
     let a_js = connect_to(&leaf.url, &hub.creds_in(&dev_a, Some(&domain)), Some(&domain), &dev_a).await;
     let mut stream = None;
-    for _ in 0..50 {
-        if let Ok(s) = bus::open_stream(&a_js, &dev_a).await {
-            stream = Some(s);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let stream = stream.expect("dev-a on the leaf reaches the hub stream");
+    ants_test_support::eventually_within(
+        Duration::from_secs(5),
+        "dev-a on the leaf reaches the hub stream",
+        async || {
+            stream = bus::open_stream(&a_js, &dev_a).await.ok();
+            stream.is_some()
+        },
+    )
+    .await;
+    let stream = stream.unwrap();
     assert!(bus::open_stream(&a_plain, &dev_a).await.is_err(), "no JetStream without the domain");
     let usages = ants_daemon::monitoring::storage::measure(&a_js, Some(&domain), &Default::default()).await.unwrap();
     assert!(usages.iter().all(|u| !u.leaf && u.domain.as_deref() == Some("hub")), "{usages:?}");
@@ -426,15 +425,12 @@ async fn clients_on_a_leaf_node_reach_the_hub_stream_through_its_domain() {
     // github, as `ants webhook serve` on the leaf, keeps its events in the bucket and delivers to dev-b's inbox.
     let hook_js = connect_to(&leaf.url, &team.join("github.creds"), Some(&domain), &github).await;
     let seen = DirectKv::new(&hook_js, Some(&domain), ants_proto::WEBHOOKS_BUCKET).await.unwrap();
-    let mut found = false;
-    for _ in 0..50 {
-        if seen.exists(&github).await.unwrap_or(false) {
-            found = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(found, "github on the leaf reaches the hub's webhooks bucket");
+    ants_test_support::eventually_within(
+        Duration::from_secs(5),
+        "github on the leaf reaches the hub's webhooks bucket",
+        async || seen.exists(&github).await.unwrap_or(false),
+    )
+    .await;
     assert!(seen.create(ants_proto::webhook_seen_key(&github, "e1"), "{}").await.unwrap());
     let event = Envelope::new(github.clone(), dev_b.clone(), "build red").from_webhook();
     let stored = hook_js.publish(event.subject(), serde_json::to_vec(&event).unwrap().into()).await.unwrap();
@@ -480,11 +476,11 @@ async fn clients_on_a_leaf_node_reach_the_hub_stream_through_its_domain() {
     let mut b_live = b_client.subscribe(subject::inbox_of(&dev_b)).await.unwrap();
     let mut statuses = h_client.subscribe("ants.status.>").await.unwrap();
     // dev-a's round trip goes up the uplink behind its subscription and comes back behind the human's, so the hub and
-    // the leaf know both before anyone publishes; dev-b's, which is to stay on the leaf, gets time to cross anyway.
+    // the leaf know both before anyone publishes; dev-b's, which is to stay on the leaf, would have crossed ahead of
+    // dev-a's, on the same connection, were it to cross.
+    b_client.flush().await.unwrap();
     subscribed(&h_js, &human).await;
     subscribed(&a_js, &dev_a).await;
-    b_client.flush().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let thread = &ask.thread_id;
     b_client.publish(subject::status(&dev_b, thread), "b".into()).await.unwrap();
     b_client.flush().await.unwrap();
@@ -495,7 +491,10 @@ async fn clients_on_a_leaf_node_reach_the_hub_stream_through_its_domain() {
     h_client.publish(subject::inbox(&dev_a, &human), "to a".into()).await.unwrap();
     h_client.flush().await.unwrap();
     assert_eq!(&timeout(WAIT, a_live.next()).await.unwrap().unwrap().payload[..], b"to a");
-    assert!(timeout(Duration::from_millis(300), b_live.next()).await.is_err(), "nothing for dev-b crosses");
+    // What crossed for dev-b would have come ahead of "to a" on the uplink; the round trip of dev-b's own connection
+    // drains whatever the leaf queued for it behind that.
+    b_client.flush().await.unwrap();
+    assert!(futures::FutureExt::now_or_never(b_live.next()).is_none(), "nothing for dev-b crosses");
 }
 
 /// A human whose CLI goes through a leaf node decides approval requests, the signer's included, on which nothing on

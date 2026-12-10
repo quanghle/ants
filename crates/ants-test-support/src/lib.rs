@@ -1,7 +1,8 @@
 //! Test helpers shared by the ants crates (dev-dependency only): external tools, a throwaway nats-server, a scripted
 //! stub CLI ([`StubCli`]), the `ants` command free of the caller's `ANTS_*` variables ([`ants_command`]), waits for a
-//! condition ([`eventually`], and [`wait_until`] without a runtime), a client's transport over async-nats
-//! ([`NatsTransport`]) and sample records ([`user`], [`human`], [`colony_entry`], [`trail_run`]).
+//! condition ([`eventually`], [`holds_within`] and [`wait_until`] without a runtime) or for nothing to happen
+//! ([`quiet_for`]), a client's transport over async-nats ([`NatsTransport`]) and sample records ([`user`], [`human`],
+//! [`colony_entry`], [`trail_run`]).
 //!
 //! A test that needs `nats-server` skips when the tool is not on PATH, unless [`REQUIRE_TOOLS`] is set to `1`
 //! (CI sets it), where it fails instead, so a broken install cannot pass as skipped tests. Every test nats-server uses
@@ -54,16 +55,15 @@ pub fn scratch_dir(name: &str) -> PathBuf {
 /// finishing a file in it (a store's cache, a log), which makes the removal fail with the directory not empty, so it
 /// tries again for up to a second before failing.
 pub fn remove_scratch(dir: &Path) {
-    for _ in 0..20 {
-        match std::fs::remove_dir_all(dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            result => return result.unwrap(),
-        }
+    let mut result = Ok(());
+    holds_within(Duration::from_secs(1), || {
+        result = std::fs::remove_dir_all(dir);
+        !matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty)
+    });
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        result => result.unwrap(),
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The ports [`free_port`] hands out: below the ephemeral ports of Linux (from 32768) and macOS (from 49152), which
@@ -105,36 +105,84 @@ pub fn free_port() -> u16 {
     panic!("no free port left in {RESERVED_PORTS:?}");
 }
 
+/// The pauses of a poll: 2 ms, doubling up to 100 ms, so a condition that holds soon is seen soon and one that takes
+/// long costs few checks.
+fn pauses() -> impl Iterator<Item = Duration> {
+    pauses_up_to(Duration::from_millis(100))
+}
+
+/// [`pauses`] growing up to `longest`.
+fn pauses_up_to(longest: Duration) -> impl Iterator<Item = Duration> {
+    let first = Duration::from_millis(2).min(longest);
+    std::iter::successors(Some(first), move |pause| Some(pause.saturating_mul(2).min(longest)))
+}
+
 /// Wait until `check` holds, for up to a minute; panics naming `what` otherwise.
 pub async fn eventually(what: &str, check: impl AsyncFnMut() -> bool) {
     eventually_within(Duration::from_secs(60), what, check).await;
 }
 
-/// Wait until `check` holds, polling every 100 ms for up to `limit`; panics naming `what` otherwise.
+/// Wait until `check` holds, polling at growing pauses (2 ms up to 100 ms) for up to `limit`, a bound for a failure and
+/// not a time waited; panics naming `what` otherwise.
 pub async fn eventually_within(limit: Duration, what: &str, check: impl AsyncFnMut() -> bool) {
     eventually_every(Duration::from_millis(100), limit, what, check).await;
 }
 
-/// [`eventually_within`], polling `every` so often: for a wait whose end a test times, or that many tests make.
+/// [`eventually_within`] for a thread that blocks, as a test of a child process does: whether `check` held within
+/// `limit`. The caller asserts, with what it knows of the failure, such as a child's log.
+pub fn holds_within(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    for pause in pauses() {
+        if check() {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(pause);
+    }
+    unreachable!("the pauses never end")
+}
+
+/// Wait `window` to see that nothing happens in it, where the thing that must not happen has no event to wait for,
+/// such as a message taken twice or one that crosses a boundary it must not. A window is a guess at how long the
+/// thing would take: keep it short, and say in `why` what is waited out.
+pub async fn quiet_for(window: Duration, why: &str) {
+    let _ = why;
+    tokio::time::sleep(window).await;
+}
+
+/// [`quiet_for`] on a thread that blocks.
+pub fn quiet_for_blocking(window: Duration, why: &str) {
+    let _ = why;
+    std::thread::sleep(window);
+}
+
+/// [`eventually_within`] with pauses growing up to `every` instead of 100 ms: for a check that costs much, such as a
+/// search of a large store, or one that many tests make.
 pub async fn eventually_every(every: Duration, limit: Duration, what: &str, mut check: impl AsyncFnMut() -> bool) {
     let start = tokio::time::Instant::now();
-    while !check().await {
+    for pause in pauses_up_to(every) {
+        if check().await {
+            return;
+        }
         assert!(start.elapsed() < limit, "{what}: timed out after {limit:?}");
-        tokio::time::sleep(every).await;
+        tokio::time::sleep(pause).await;
     }
 }
 
-/// Wait until `check` gives a value, polling `every` so often for up to `limit`, without an async runtime; panics
-/// with the state `check` last described otherwise.
+/// Wait until `check` gives a value, polling at pauses growing from 2 ms up to `every` for up to `limit`, without an
+/// async runtime; panics with the state `check` last described otherwise.
 pub fn wait_until<T>(limit: Duration, every: Duration, mut check: impl FnMut() -> Result<T, String>) -> T {
     let start = std::time::Instant::now();
-    loop {
+    for pause in pauses_up_to(every) {
         match check() {
             Ok(value) => return value,
             Err(state) => assert!(start.elapsed() < limit, "timed out after {limit:?}: {state}"),
         }
-        std::thread::sleep(every);
+        std::thread::sleep(pause);
     }
+    unreachable!("the pauses never end")
 }
 
 /// The command running the `ants` executable `program` with none of the `ANTS_*` variables of this process, so what
@@ -262,15 +310,19 @@ fn launch(dir: &Path) -> (Child, String) {
         .spawn()
         .unwrap();
     let ports = dir.join(format!("nats-server_{}.ports", child.id()));
-    for _ in 0..100 {
-        let url = std::fs::read_to_string(&ports).ok().and_then(|json| {
+    let url = || {
+        std::fs::read_to_string(&ports).ok().and_then(|json| {
             let ports: serde_json::Value = serde_json::from_str(&json).ok()?;
             Some(ports["nats"][0].as_str()?.to_owned())
-        });
-        if let Some(url) = url {
-            return (child, url);
-        }
-        std::thread::sleep(Duration::from_millis(100));
+        })
+    };
+    let mut started = None;
+    if holds_within(Duration::from_secs(10), || {
+        started = url();
+        started.is_some()
+    }) && let Some(url) = started
+    {
+        return (child, url);
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -472,5 +524,29 @@ mod tests {
         assert_eq!(config.matches("feature_flags").count(), 1, "{config}");
         assert!(config.contains("js_ack_fc_v2: true") && config.contains("js_api_reply_v2: true"), "{config}");
         assert!(with_ack_fc_v2("jetstream {}\n").ends_with("feature_flags { js_ack_fc_v2: true }\n"));
+    }
+
+    #[test]
+    fn a_blocking_wait_returns_as_the_condition_holds_and_gives_up_at_its_limit() {
+        let start = std::time::Instant::now();
+        let mut checks = 0;
+        assert!(holds_within(Duration::from_secs(10), || {
+            checks += 1;
+            checks == 4
+        }));
+        assert!(start.elapsed() < Duration::from_secs(1), "polled at growing pauses from 2 ms: {:?}", start.elapsed());
+        assert!(!holds_within(Duration::from_millis(50), || false));
+    }
+
+    #[tokio::test]
+    async fn an_async_wait_ends_with_its_condition_and_panics_at_its_limit() {
+        let mut checks = 0;
+        eventually("the fourth check", async || {
+            checks += 1;
+            checks == 4
+        })
+        .await;
+        let late = tokio::spawn(eventually_within(Duration::from_millis(30), "never", async || false));
+        assert!(late.await.unwrap_err().is_panic());
     }
 }

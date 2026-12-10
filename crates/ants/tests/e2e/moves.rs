@@ -98,6 +98,7 @@ pub fn ants_move_between_machines_and_back() {
         let (from, to) = if round % 2 == 0 { (&mut m1, &mut m2) } else { (&mut m2, &mut m1) };
         let said = team.moving("dev-a", from, to, |machine, _| {
             moment.set(moment.get() + 1);
+            // The scenario: the machine is restarted at a different moment of the move each time.
             std::thread::sleep(Duration::from_millis(
                 [0, 10, 40, 90, 200, 450, 1000, 2000, 3050, 3150, 3300][moment.get() % 11],
             ));
@@ -214,6 +215,7 @@ impl Team {
                     at(machine, record.step);
                 }
             }
+            // A tight poll, to see every step of the move as it passes.
             std::thread::sleep(Duration::from_millis(5));
         }
         println!("{ant} from {} to {} in {:.1?}: {seen:?}", from.name, to.name, started.elapsed());
