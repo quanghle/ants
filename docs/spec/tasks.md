@@ -170,9 +170,9 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
   (planned; quang, 2026-12-09, hub-p95.5). What they wait on is read from the state the forge keeps on the bus, never
   from anthub itself, so a keeper that missed events, or a forge down for a while, loses no wait (planned; quang,
   2026-12-10, ants-y7z, hub-p95.5.1; see [ants and anthub](product.md#ants-and-anthub)).
-- **Supplied input.** An `input` wait is met only when the named person, a lead of the board, the board's owner or an
-  admin explicitly supplies the input; an ordinary message does not meet it (ants-r0ilb.47; quang, 2026-12-10,
-  ants-gt0, the owner and an admin planned).
+- **Supplied input.** An `input` wait is met only when the named person, a lead of the board, or, as below, the board's
+  owner or an admin explicitly supplies the input; an ordinary message does not meet it (ants-r0ilb.47; quang,
+  2026-12-10, ants-gt0, the owner and an admin planned).
 - **A key, never content, answers a person.** A `person` wait ends as answered only on a message carrying an exact key
   to it; nothing reads a message's content to decide (quang, 2026-12-10, ants-gt0). Three keys answer it, and the
   message is the ant's next prompt (quang, 2026-12-10, ants-gt0):
@@ -181,17 +181,20 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
   - an `ants answer` to a question the ant asked on the attempt's thread, by the person waited on, as the question
     names its thread;
   - `ants reply TASK TEXT`, by which the waited human replies to the ant on the thread of the task's live attempt; it
-    fails, sending nothing, when no attempt at the task waits on that human (planned).
+    fails, sending nothing, when no attempt at the task waits on that human, or on anyone that human may answer for
+    (planned).
 
   Today a channel post on the attempt's thread and an answer to a question asked there leave the wait armed, so only a
   direct message on the thread ends it ([roadmap](roadmap.md#limits-today), ants-gt0). A message carrying none of
   these keys, on a new thread, another thread, or a direct message naming no task, ends no wait: the ant gets it as any
   other message and may end its own wait (quang, 2026-12-10, ants-gt0).
-- **The board's owner answers for anyone.** The board's owner, and an admin, may answer a `person` wait or supply an
-  `input` wait on anyone of the board, by the same keys as the person waited on, so a task parked on a busy lead or a
-  worker need not wait for that one: the task log records it as answered for the person waited on by the one who
-  answered, and the ant is told who answered. A wait on a lead stays answerable by that lead, as any wait by its person
-  (planned; quang, 2026-12-10, ants-gt0).
+- **The board's owner or an admin answers for anyone.** The human who owns the board, and an admin from a device
+  carrying the admin role, may answer a `person` or `input` wait at any task of the board, whoever it names, so a task
+  parked on a busy lead or worker does not wait on them for what the owner already knows: a person wait by the keys
+  above, as if the person waited on had sent them, and an input wait by supplying the input (planned; quang,
+  2026-12-10, ants-gt0, ants-niz). The task's log records who answered for whom ("answered for ganondorf by quang"),
+  and the wake tells the ant who answered. The person named still answers their own wait, a lead its own included
+  (quang, 2026-12-10, ants-gt0).
 - **Approvals are reviews, not persons.** An ant waiting on an approval of its anthub pull request waits on the review,
   never on a person (quang, 2026-12-10, ants-gt0; hub-p95.5), and an ant's `whoami` and the task docs say so.
 
@@ -250,15 +253,25 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
 
 - **CLI.** `ants task`, `ants board` and `ants colony set --trails`, with a human's credentials
   (docs/tasks.md#where-it-shows); `ants reply TASK TEXT` answers a person wait on the CLI's human (planned; quang,
-  2026-12-10, ants-gt0).
-- **`ants chat`.** Boards under Work, `/task`, `/board`, `/colony`, and Home (docs/tasks.md#where-it-shows).
+  2026-12-10, ants-gt0). For the board's owner or an admin, `ants reply` and `ants task supply-input` answer a wait on
+  anyone of the board (planned; quang, 2026-12-10, ants-gt0, ants-niz).
+- **`ants chat`.** Boards under Work, `/task`, `/board`, `/colony`, and Home (docs/tasks.md#where-it-shows). Under
+  Work, the board's owner and an admin get **Reply on task** and **Supply input** on any person or input wait of the
+  board, as on their own, and a message they post on the attempt's thread answers its person wait (planned; quang,
+  2026-12-10, ants-gt0, ants-niz).
 - **Web client.** No board yet; a board view with the trail gate, references and supplied input comes with parity with
   `ants chat` (planned, ants-rix).
-- **MCP tools of an ant.** `task`, `task_wait`, `task_done` and `task_release` (docs/tasks.md#where-it-shows).
-- **Admin orders.** None: task rights cover the board (ants-r0ilb.48).
+- **MCP tools of an ant.** `task`, `task_wait`, `task_done` and `task_release` (docs/tasks.md#where-it-shows). An
+  answer for another gives ants no new tool: the board's owner and an admin are humans, and an ant's `supply_input`
+  stays the named ant's and a lead's; the wake names who answered.
+- **Admin orders.** None: task rights cover the board (ants-r0ilb.48), and an admin answers a wait with the admin
+  device's own credentials, not by an order to a machine.
 - **`ants doctor`.** Warns of boards without a lead or channel, unserved ants' tasks, stalls, harnesses unable to
-  enforce the trail gate, and the trail rule off or often skipped (docs/tasks.md#where-it-shows).
-- **Docs and skills.** docs/tasks.md and `contrib/skills/ants-tasks`.
+  enforce the trail gate, and the trail rule off or often skipped (docs/tasks.md#where-it-shows). Nothing new for an
+  answer for another: it is a person's choice, recorded in the task's log, not a fault of the colony.
+- **Docs and skills.** docs/tasks.md and `contrib/skills/ants-tasks`, which say who may answer each wait: the skill
+  tells an ant that the board's owner or an admin may answer for the person it waits on, named in the wake (planned;
+  ants-niz).
 
 ## Out of scope, and why
 
