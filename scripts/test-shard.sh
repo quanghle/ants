@@ -61,6 +61,7 @@ sed -n '/"test":true},"features"/{
     /"executable":"/!d
     s/.*"manifest_path":"\([^"]*\)\/Cargo.toml".*"target":{"kind":\["\([a-z-]*\)"\][^}]*"name":"\([^"]*\)".*"executable":"\([^"]*\)".*/\1 \2 \3 \4/p
 }' "$tmp/build.json" >"$tmp/binaries"
+[ "$plan" = 1 ] || date -u "+test-shard $shard: tests built at %Y-%m-%dT%H:%M:%SZ"
 [ -s "$tmp/binaries" ] || { echo "test-shard: cargo built no test binary" >&2; exit 1; }
 
 # Runs the binary as `cargo test` does, from its package's directory; through cargo, each package's own feature
