@@ -151,6 +151,39 @@ Team names share one namespace with the names of ants and humans: no team takes 
   [ants.md](ants.md#when-a-worktree-goes)). A revoked ant leaves every channel and ends the trail runs it left
   unfinished (docs/auth.md, Issuing and revoking credentials).
 
+### An ant's commit signing key
+
+An ant whose commits are signed signs them with a key of its own. Workers added with `request_ant` got none: nothing
+made the key their template names, so their commits failed to sign or went unsigned until a human made each key by hand
+(quang, 2026-12-10, ants-5xv). What follows is planned (ants-5xv):
+
+- **Made when the ant is added, however it is added.** Every ant whose commits are signed gets a signing key of its own
+  as it is added, so its first commit is signed and verified on the forge: from a template by `request_ant`, by a human
+  (`ants add`, `ants ant add`), by an admin's order or by an import alike, the ant's settings or its template saying
+  that it signs (quang, 2026-12-10, ants-5xv).
+- **Kept on its machine, never shared.** The private key is made on the ant's machine and stays there, and no two ants
+  share one (quang, 2026-12-10, ants-5xv), as with every key of the colony (quang, 2026-11-23, ants-e6n5e, C5). A clone
+  and an imported ant get keys of their own: the private key is never copied with a home or carried in an export. A
+  moved ant gets a new key on its new machine, and the old one is retired (quang, 2026-12-10, ants-5xv).
+- **Registered where its commits are checked, with no forge needed.** The public key reaches the forge that checks the
+  ant's commits through what the template, the ant's settings or the forge names, never by ants calling anthub, so a
+  colony with no forge still makes the key and signs with it (quang, 2026-12-10, ants-5xv). Whether that is a hook or
+  command or the forge reading the key from the bus with its `forge` role is rauru's design.
+- **Retired with the ant, back with its home.** Retiring the ant retires its key: the commits it signed before stay
+  verified, and the key is refused only for commits made after. A later add of the same name with its home brings the
+  same key back, accepted again (quang, 2026-12-10, ants-5xv).
+- **A missing key is told.** Before keys are made this way, and whenever the key an ant's settings or template name is
+  gone, `ants doctor` and `request_ant`'s outcome say that it does not exist (quang, 2026-12-10, ants-5xv).
+
+Where it shows: the outcomes of `request_ant`, `ants add`, `ants ant add`, an admin's add order, a clone, a move and an
+import name the key made, or say it is missing or could not be registered or published; retiring the ant by any way it
+is retired (`retire_ant`, `ants retire`, `ants ant retire`, `ants chat`'s `/retire`, an admin's retire order, or
+`ants auth revoke` where the account key is) retires its key, and the outcomes of those run on its machine name the key
+retired; `ants doctor` warns of a signing ant whose key, public or private half, does not exist; docs/config.md (Ant
+templates, Retiring an added ant, Cloning an ant, Exporting and importing an ant) and docs/auth.md say how. `ants chat`
+and the web client show nothing else new, a key being no more of the ant's colony entry than its credentials are, and
+`contrib/skills/` has no step that makes keys.
+
 ## Teams
 
 - **A forest.** A team holds ants and other teams; each is on at most one team (quang, 2026-11-24, ants-zfpeu, C1).

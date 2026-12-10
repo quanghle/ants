@@ -16,8 +16,9 @@ the host of a shared hub (ants-wju); and, decided on 2026-12-10 (quang, 2026-12-
 (ants-oki), `sense_task` (ants-qyj) and an ant's own skip of the trail rule (ants-v7k), compacting an ant's sense data
 on an operator's request (ants-ija), delivering an ant's answer to another ant's reply (ants-8sq), and a task's
 dependencies changed after its creation and seen across boards (ants-0tb); and, decided the same day, the keys that
-answer a person wait, `ants reply TASK TEXT` among them (quang, 2026-12-10, ants-gt0). Their order is quang's to
-set, and the ants board lead turns them into tasks on board ants.
+answer a person wait, `ants reply TASK TEXT` among them (quang, 2026-12-10, ants-gt0), and a signing key of its own for
+every ant whose commits are signed (quang, 2026-12-10, ants-5xv). Their order is quang's to set, and the ants board lead
+turns them into tasks on board ants.
 
 ## Limits today
 
