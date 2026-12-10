@@ -574,12 +574,13 @@ async fn the_sweep_revokes_a_member_who_left_only_when_github_definitely_says_so
     let team = server.dir().join("auth");
     let flag = || Arc::new(AtomicBool::new(true));
     let (member, visible, answering) = (flag(), flag(), flag());
-    // How often a sweep looked at the policy, and how often GitHub failed for bobby.
-    let (policies, failures) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    // How often a sweep looked at the policy, at the policy it could not see, and how often GitHub failed for bobby.
+    let (policies, hidden, failures) =
+        (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let signing_in = signing_in(USERS);
     let url = fake(Arc::new({
         let (member, visible, answering) = (member.clone(), visible.clone(), answering.clone());
-        let (policies, failures) = (policies.clone(), failures.clone());
+        let (policies, hidden, failures) = (policies.clone(), hidden.clone(), failures.clone());
         move |what: &str, auth: Option<&str>, body: &str| {
             if auth != Some("Bearer signer") {
                 return signing_in(what, auth, body);
@@ -593,6 +594,10 @@ async fn the_sweep_revokes_a_member_who_left_only_when_github_definitely_says_so
             let not_found = (404, r#"{"message":"Not Found"}"#.to_owned());
             match what {
                 "GET /orgs/acme" if on(&visible) => (200, r#"{"login":"acme"}"#.to_owned()),
+                "GET /orgs/acme" => {
+                    hidden.fetch_add(1, Ordering::SeqCst);
+                    not_found
+                }
                 "GET /user/1" => (200, r#"{"id":1,"login":"octocat"}"#.to_owned()),
                 "GET /user/2" => (200, r#"{"id":2,"login":"bobby"}"#.to_owned()),
                 "GET /orgs/acme/members/octocat" if on(&member) => (204, String::new()),
@@ -626,7 +631,13 @@ async fn the_sweep_revokes_a_member_who_left_only_when_github_definitely_says_so
         assert!(!revoked(&alice) && !revoked(&bob), "members are kept");
 
         // GitHub hides the organization from the signer's token: a missing membership tells nothing.
+        // Sweeps run one at a time: once one looks at the hidden policy, none that saw it visible is still checking
+        // memberships, so octocat may leave without any sweep finding the membership missing while it can see.
         visible.store(false, Ordering::SeqCst);
+        eventually_within(WAIT * 2, "a sweep looks at the policy it cannot see", async || {
+            hidden.load(Ordering::SeqCst) >= 1
+        })
+        .await;
         member.store(false, Ordering::SeqCst);
         two_more_sweeps("the sweep looks at the policy it cannot see").await;
         assert!(!revoked(&alice) && !revoked(&bob), "a sweep the token cannot see the policy for revokes nobody");
