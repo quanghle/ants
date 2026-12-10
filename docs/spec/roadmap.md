@@ -42,7 +42,8 @@ What the current build does not yet do, so no area promises it:
 - **Growth.** Sense data is append-only and nothing compacts it yet (ants-x39hk.11.1), and the trail buckets keep every
   version of an entry (ants-htr).
 - **Answering a person wait.** Only a direct message by the person on the attempt's thread ends a `person` wait: a
-  channel post there and an answer to a question asked there leave it armed until its deadline (ants-gt0).
+  channel post there and an answer to a question asked there leave it armed until its deadline, and the board's owner
+  can neither answer it nor supply an `input` wait for someone else (ants-gt0).
 - **Turn budgets under concurrent posts.** A channel thread's turn budget bounds a conversation, but concurrent posts
   can overspend it slightly (ants-wu8).
 

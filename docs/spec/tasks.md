@@ -170,8 +170,9 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
   (planned; quang, 2026-12-09, hub-p95.5). What they wait on is read from the state the forge keeps on the bus, never
   from anthub itself, so a keeper that missed events, or a forge down for a while, loses no wait (planned; quang,
   2026-12-10, ants-y7z, hub-p95.5.1; see [ants and anthub](product.md#ants-and-anthub)).
-- **Supplied input.** An `input` wait is met only when the named person, or a lead of the board, explicitly supplies the
-  input; an ordinary message does not meet it (ants-r0ilb.47).
+- **Supplied input.** An `input` wait is met only when the named person, a lead of the board, the board's owner or an
+  admin explicitly supplies the input; an ordinary message does not meet it (ants-r0ilb.47; quang, 2026-12-10,
+  ants-gt0, the owner and an admin planned).
 - **A key, never content, answers a person.** A `person` wait ends as answered only on a message carrying an exact key
   to it; nothing reads a message's content to decide (quang, 2026-12-10, ants-gt0). Three keys answer it, and the
   message is the ant's next prompt (quang, 2026-12-10, ants-gt0):
@@ -186,6 +187,11 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
   direct message on the thread ends it ([roadmap](roadmap.md#limits-today), ants-gt0). A message carrying none of
   these keys, on a new thread, another thread, or a direct message naming no task, ends no wait: the ant gets it as any
   other message and may end its own wait (quang, 2026-12-10, ants-gt0).
+- **The board's owner answers for anyone.** The board's owner, and an admin, may answer a `person` wait or supply an
+  `input` wait on anyone of the board, by the same keys as the person waited on, so a task parked on a busy lead or a
+  worker need not wait for that one: the task log records it as answered for the person waited on by the one who
+  answered, and the ant is told who answered. A wait on a lead stays answerable by that lead, as any wait by its person
+  (planned; quang, 2026-12-10, ants-gt0).
 - **Approvals are reviews, not persons.** An ant waiting on an approval of its anthub pull request waits on the review,
   never on a person (quang, 2026-12-10, ants-gt0; hub-p95.5), and an ant's `whoami` and the task docs say so.
 
