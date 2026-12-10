@@ -35,8 +35,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ants_proto::{ThreadId, UserId};
+use ants_proto::{TaskId, ThreadId, UserId};
 use anyhow::{Context as _, Result, bail};
+use chrono::Utc;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
@@ -44,9 +45,11 @@ use self::repository::{Repository, repository};
 use crate::process::{git, run};
 
 mod branches;
+pub mod disk;
 mod policy;
 mod register;
 mod repository;
+pub mod state;
 
 pub use self::branches::Branch;
 pub(crate) use self::branches::branch_name;
@@ -58,6 +61,9 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest the making of one thread's worktree may take, its checkout and the repository's `post-checkout` hook
 /// included.
 pub const ADD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The default of the ant config key `worktree_cap`: bytes of disk the ant's worktrees may take, 100 GB.
+pub const DEFAULT_WORKTREE_CAP: u64 = 100 << 30;
 
 /// How many worktrees are made at once in one repository, across the daemon's ants.
 const ADDS_AT_ONCE: u32 = 4;
@@ -133,6 +139,8 @@ pub struct Worktrees {
     base: Base,
     /// Longest the making of one worktree may take.
     add_timeout: Duration,
+    /// What is kept of the worktrees in `<home>/worktrees.json` ([`state`]).
+    state: Arc<state::Store>,
 }
 
 impl Worktrees {
@@ -218,13 +226,38 @@ impl Worktrees {
             within,
             workdir: PathBuf::new(),
             born: AtomicBool::new(true),
-            dir,
             changing: Mutex::new(()),
             repository: repository(&common),
             common,
             by_hand: false,
             base: Base::Head,
             add_timeout: ADD_TIMEOUT,
+            state: Arc::new(state::Store::open(dir.parent().unwrap_or(Path::new("")))),
+            dir,
+        }
+    }
+
+    /// What is kept of the worktrees on disk ([`state`]).
+    pub fn state(&self) -> &Arc<state::Store> {
+        &self.state
+    }
+
+    /// Whether `cwd` is in one of the ant's worktrees.
+    pub(crate) fn holds(&self, cwd: &Path) -> bool {
+        cwd.starts_with(&self.dir)
+    }
+
+    /// Note that a prompt of `thread` started or ended now, saving the file when that is due ([`state::Store::touch`]).
+    pub(crate) async fn touched(&self, thread: &ThreadId) {
+        if self.state.touch(thread, Utc::now()) {
+            self.state.save_or_warn().await;
+        }
+    }
+
+    /// Note that `thread` works on `task`, saved at once.
+    pub async fn works_on(&self, thread: &ThreadId, task: &TaskId) {
+        if self.state.record_task(thread, task) {
+            self.state.save_or_warn().await;
         }
     }
 

@@ -41,9 +41,11 @@ fn entries_read_back_as_written() {
     full.max_daily_tokens = Some(1000);
     full.spend_warn_percent = 0;
     full.worktree_base = Base::Upstream;
+    full.worktree_cap = 250 << 30;
     full.publish = Publish::DraftPr;
     let text = entry(&full).unwrap();
     assert!(text.contains("\nidle_timeout = \"1h30m\"\nprompt_timeout = \"0\"\n"), "{text}");
+    assert!(text.contains("\nworktree_cap = \"250GB\"\n"), "{text}");
     let read: Vec<_> = parse_here(&text).unwrap().into_iter().filter(|ant| ant.builtin.is_none()).collect();
     assert_eq!(read, [full]);
 }

@@ -72,6 +72,11 @@ impl Settings {
 }
 
 fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    deserialize_size(deserializer).map(Some)
+}
+
+/// A size given as bytes or as text [`parse_size`] reads, for a config key.
+pub(crate) fn deserialize_size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Size {
@@ -79,8 +84,8 @@ fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Er
         Text(String),
     }
     match Size::deserialize(deserializer)? {
-        Size::Bytes(bytes) => Ok(Some(bytes)),
-        Size::Text(text) => parse_size(&text).map(Some).map_err(serde::de::Error::custom),
+        Size::Bytes(bytes) => Ok(bytes),
+        Size::Text(text) => parse_size(&text).map_err(serde::de::Error::custom),
     }
 }
 
@@ -100,6 +105,13 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
         _ => return Err(invalid()),
     };
     number.checked_mul(1 << shift).ok_or_else(invalid)
+}
+
+/// `bytes` as text [`parse_size`] reads back to the same number: in the largest unit dividing it evenly.
+pub fn format_size(bytes: u64) -> String {
+    let units = ["", "KB", "MB", "GB", "TB"];
+    let at = (0..units.len()).rev().find(|i| bytes != 0 && bytes.is_multiple_of(1u64 << (10 * i))).unwrap_or(0);
+    format!("{}{}", bytes >> (10 * at), units[at])
 }
 
 /// `bytes` in the largest unit [`parse_size`] reads that keeps a whole number in front, to one decimal.
@@ -402,6 +414,12 @@ mod tests {
         assert_eq!(show_size(512), "512 B");
         assert_eq!(show_size(64 << 20), "64.0 MB");
         assert_eq!(show_size((10 << 30) + (1 << 29)), "10.5 GB");
+        for (bytes, text) in
+            [(0, "0"), (700, "700"), (100 << 30, "100GB"), ((100 << 30) + 1, "107374182401"), (3 << 19, "1536KB")]
+        {
+            assert_eq!(format_size(bytes), text);
+            assert_eq!(parse_size(text), Ok(bytes));
+        }
     }
 
     #[test]

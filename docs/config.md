@@ -99,6 +99,7 @@ worktrees = true                           # git worktree per thread; default: o
                                            # not ignored by git, with max_harnesses > 1 (see Worktrees);
                                            # false shares the workdir
 worktree_base = "head"                     # default; "upstream" starts its branch from the fetched remote default branch
+worktree_cap = "100GB"                     # default; disk its worktrees may take: bytes or a 1024-based K/M/G/T[B] size, above 0
 publish = "off"                            # default; "draft-pr" pushes a branch with new commits, opens a draft PR
 idle_timeout = "10m"                       # default; a harness whose turn left work running in the
                                            # background is kept while it runs, up to prompt_timeout

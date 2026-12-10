@@ -468,6 +468,9 @@ impl Pool {
         let review = self.launch.policy().reviewing(thread);
         let (began, human) = (prompt.began.take(), prompt.from_human);
         let lease = self.checkout(thread, fallback, (review, human), began, gate).await.map_err(on)?;
+        if let Some(worktrees) = self.worktrees().filter(|worktrees| worktrees.holds(&lease.cwd)) {
+            worktrees.touched(thread).await;
+        }
         let before = lease.session.id();
         let mut reply = lease.session.run(prompt).await.map_err(on);
         let after = lease.session.id();
@@ -1018,6 +1021,12 @@ impl Drop for Lease<'_> {
         }
         drop(slots);
         self.pool.changed.notify_waiters();
+        if let Some(worktrees) = self.pool.shared_worktrees().filter(|worktrees| worktrees.holds(&self.cwd))
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let thread = self.thread.clone();
+            runtime.spawn(async move { worktrees.touched(&thread).await });
+        }
     }
 }
 

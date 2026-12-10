@@ -344,3 +344,32 @@ fn durations_need_a_unit() {
     let err = format!("{:#}", idle("escalate_after = \"30\"").unwrap_err());
     assert!(err.contains("a number without a unit"), "{err}");
 }
+
+#[test]
+fn the_worktree_cap_reads_bytes_or_a_size_and_is_more_than_zero() {
+    let cap = |line: &str| parse_here(&format!("[[ant]]\nname = \"dev-a\"\nworkdir = \".\"\n{line}"));
+    assert_eq!(cap("").unwrap()[0].worktree_cap, 100 << 30, "100GB by default");
+    assert_eq!(config(cap("").unwrap().remove(0)).unwrap().worktrees.cap, 100 << 30);
+    for (line, bytes) in [
+        ("worktree_cap = \"50GB\"", 50 << 30),
+        ("worktree_cap = \"2 tb\"", 2 << 40),
+        ("worktree_cap = \"512M\"", 512 << 20),
+        ("worktree_cap = 1048576", 1 << 20),
+    ] {
+        assert_eq!(cap(line).unwrap()[0].worktree_cap, bytes, "{line}");
+    }
+    assert_eq!(config(cap("worktree_cap = \"7GB\"").unwrap().remove(0)).unwrap().worktrees.cap, 7 << 30);
+    for bad in ["worktree_cap = 0", "worktree_cap = \"0GB\""] {
+        let err = format!("{:#}", cap(bad).unwrap_err());
+        assert!(err.contains("worktree_cap must be more than 0"), "{bad}: {err}");
+    }
+    for bad in [
+        "worktree_cap = \"big\"",
+        "worktree_cap = -1",
+        "worktree_cap = 1.5",
+        "worktree_cap = \"10 parsecs\"",
+        "worktree_cap = true",
+    ] {
+        assert!(cap(bad).is_err(), "{bad} loaded");
+    }
+}

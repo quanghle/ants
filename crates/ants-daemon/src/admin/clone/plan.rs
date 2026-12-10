@@ -188,6 +188,7 @@ fn resolved(ant: &config::Ant) -> Map<String, Value> {
         "spend_warn_percent": ant.spend_warn_percent,
         "escalate_to": escalate_to,
         "worktree_base": ant.worktree_base.as_str(),
+        "worktree_cap": crate::monitoring::storage::format_size(ant.worktree_cap),
         "publish": ant.publish.as_str(),
     });
     let Value::Object(mut table) = table else { unreachable!("an object") };

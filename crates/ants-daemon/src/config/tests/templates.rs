@@ -370,3 +370,25 @@ fn an_added_ant_needs_trails_as_it_says_else_as_its_template_says() {
     let e = format!("{:#}", parse_all(&text("", "trails = \"sometimes\"")).unwrap_err());
     assert!(e.contains("sometimes"), "{e}");
 }
+
+#[test]
+fn an_ant_added_from_a_template_takes_the_templates_worktree_cap() {
+    let entry = r#"
+            [[ant]]
+            name = "lead-a"
+            template = "worker"
+            added_by = "lead"
+            model = "gpt-5"
+        "#;
+    let cap = |text: &str| {
+        parse_all(text).map(|loaded| loaded.ants.iter().find(|a| a.name.as_str() == "lead-a").unwrap().worktree_cap)
+    };
+    assert_eq!(cap(&with_ants(entry)).unwrap(), 100 << 30, "100GB when the template sets none");
+    let capped = with_ants(entry).replace("env = {", "worktree_cap = \"20GB\"\nenv = {");
+    assert_eq!(cap(&capped).unwrap(), 20 << 30);
+    let err = format!("{:#}", cap(&with_ants(entry).replace("env = {", "worktree_cap = 0\nenv = {")).unwrap_err());
+    assert!(err.contains("ant template worker: worktree_cap must be more than 0"), "{err}");
+    let own = with_ants(entry).replace("model = \"gpt-5\"", "model = \"gpt-5\"\nworktree_cap = \"1GB\"");
+    let err = format!("{:#}", cap(&own).unwrap_err());
+    assert!(err.contains("ant lead-a: worktree_cap comes from template worker"), "{err}");
+}

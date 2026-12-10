@@ -17,9 +17,9 @@
 //! pool_daily_cost = 40.0                 # all its ants together in a UTC day; also pool_daily_tokens
 //! whoami = "Implement what the manager assigns."   # defaults a request may replace: whoami, memory, tasks,
 //! capabilities = ["rust"]                # capabilities
-//! env = { CARGO_TARGET_DIR = "target" }  # fixed: env, worktrees, worktree_base, publish, idle_timeout,
-//! worktrees = true                       # approval_timeout, spend_warn_percent, fallback; in env, <ant> and
-//!                                        # <manager> stand for the ant's name and its manager's
+//! env = { CARGO_TARGET_DIR = "target" }  # fixed: env, worktrees, worktree_base, worktree_cap, publish,
+//! worktrees = true                       # idle_timeout, approval_timeout, spend_warn_percent, fallback; in env,
+//! worktree_cap = "50GB"                  # <ant> and <manager> stand for the ant's name and its manager's
 //! fallback = ["copilot", ":claude-haiku-4-5"]   # less the entry naming the harness and model an ant runs
 //! ```
 //!
@@ -163,6 +163,9 @@ pub struct AntTemplate {
     pub spend_warn_percent: u8,
     #[serde(default)]
     pub worktree_base: Base,
+    /// The `worktree_cap` of its ants, as the key of an `[[ant]]` reads it.
+    #[serde(default = "default_worktree_cap", deserialize_with = "crate::monitoring::storage::deserialize_size")]
+    pub worktree_cap: u64,
     #[serde(default)]
     pub publish: Publish,
     /// The fallbacks of its ants ([`crate::limits::fallback::inherit`]), whichever harness and model a request picks.
@@ -184,6 +187,10 @@ fn default_prompt_timeout() -> Duration {
 
 fn default_max_tool_calls() -> usize {
     DEFAULT_MAX_TOOL_CALLS
+}
+
+fn default_worktree_cap() -> u64 {
+    crate::worktrees::DEFAULT_WORKTREE_CAP
 }
 
 fn default_idle_timeout() -> Duration {
@@ -308,6 +315,9 @@ impl AntTemplate {
         if self.workdirs.is_empty() {
             bail!("{}: workdirs must list at least one directory", at());
         }
+        if self.worktree_cap == 0 {
+            bail!("{}: worktree_cap must be more than 0", at());
+        }
         for harness in &self.harnesses {
             known(harness).with_context(at)?;
         }
@@ -429,6 +439,7 @@ impl AntTemplate {
             spend_warn_percent: self.spend_warn_percent,
             turn_budget: self.turn_budget,
             worktree_base: self.worktree_base,
+            worktree_cap: self.worktree_cap,
             publish: self.publish,
             escalate_to: vec![manager.clone()],
             ..Ant::new(name.clone(), workdir)

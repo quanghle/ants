@@ -137,6 +137,10 @@ pub struct Ant {
     /// Where a thread's new worktree branch starts.
     #[serde(default)]
     pub worktree_base: Base,
+    /// Bytes the ant's worktrees may take on disk before the idlest clean ones go: the key reads bytes or a size such as
+    /// `100GB` ([`storage::parse_size`]). More than 0.
+    #[serde(default = "default_worktree_cap", deserialize_with = "storage::deserialize_size")]
+    pub worktree_cap: u64,
     /// What becomes of a thread's worktree branch holding new commits.
     #[serde(default)]
     pub publish: Publish,
@@ -215,6 +219,10 @@ fn default_max_building() -> usize {
 
 fn default_max_parked_on_review() -> usize {
     crate::tasks::dispatch::DEFAULT_MAX_PARKED_ON_REVIEW
+}
+
+fn default_worktree_cap() -> u64 {
+    crate::worktrees::DEFAULT_WORKTREE_CAP
 }
 
 fn default_idle_timeout() -> Duration {
@@ -296,6 +304,7 @@ impl Ant {
             escalation_reminder: DEFAULT_ESCALATION_REMINDER,
             stand_in: None,
             worktree_base: Base::Head,
+            worktree_cap: crate::worktrees::DEFAULT_WORKTREE_CAP,
             publish: Publish::Off,
             sage: None,
             paused: false,
@@ -327,6 +336,7 @@ impl Ant {
         let instructions = self.prompt_instructions();
         let core = crate::admin::memories::core_memories(&self);
         let caps = self.caps();
+        let worktrees = self.worktree_settings();
         let turn_budget = self.effective_turn_budget();
         let sage = self.reviewed_by();
         let named = harnesses.named(self.harness.as_deref()).with_context(|| format!("ant {}", self.name))?;
@@ -386,7 +396,7 @@ impl Ant {
                 memory_pressure: self.memory_pressure,
                 trail_workers: self.trail_workers,
             },
-            worktrees: WorktreeSettings { per_thread: self.worktrees, base: self.worktree_base, publish: self.publish },
+            worktrees,
             policy: Policy {
                 human,
                 allow: if self.allow_tools { [self.allow, vec!["*".to_owned()]].concat() } else { self.allow },
@@ -419,6 +429,15 @@ impl Ant {
             drift: crate::profile::shared::Drift::default(),
             timezone: self.timezone,
         })
+    }
+
+    fn worktree_settings(&self) -> WorktreeSettings {
+        WorktreeSettings {
+            per_thread: self.worktrees,
+            base: self.worktree_base,
+            cap: self.worktree_cap,
+            publish: self.publish,
+        }
     }
 
     /// The turns a thread gets from a human's message to it ([`Chain::turn_budget`]): its own `turn_budget` or its
@@ -484,6 +503,9 @@ impl Ant {
         }
         if self.spend_warn_percent >= 100 {
             bail!("ant {}: spend_warn_percent must be below 100 (0 for no warning)", self.name);
+        }
+        if self.worktree_cap == 0 {
+            bail!("ant {}: worktree_cap must be more than 0", self.name);
         }
         if self.turn_budget == Some(0) {
             bail!("ant {}: turn_budget must be at least 1", self.name);

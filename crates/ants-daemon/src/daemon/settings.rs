@@ -140,6 +140,8 @@ pub struct WorktreeSettings {
     pub per_thread: Option<bool>,
     /// Where a thread's new worktree branch starts ([`crate::worktrees::Worktrees::with_base`]).
     pub base: crate::worktrees::Base,
+    /// Bytes the ant's worktrees may take on disk: the ant's `worktree_cap`.
+    pub cap: u64,
     /// What becomes of a thread's worktree branch holding new commits ([`crate::publish`]).
     pub(crate) publish: Publish,
 }

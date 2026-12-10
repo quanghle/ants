@@ -1,0 +1,274 @@
+//! What worktrees take of the disk, and what the disk has left: the size of a directory tree as `du` counts it, and the
+//! free space of the file system a path is on.
+//!
+//! The size walk is iterative, so a deep tree takes no stack, and reads one directory at a time, so it holds one open
+//! directory however large the tree. It never follows a symbolic link (a link counts as itself), counts a file with
+//! several hard links once (as a cargo `target/` has many), takes what a file allocates rather than its length (a sparse
+//! file takes what it has written; Windows, which tells no more, counts lengths), and skips what vanishes under it, as
+//! the temporary files of a build do.
+
+use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// What a size walk counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Bytes allocated on disk.
+    pub bytes: u64,
+    /// Entries that could not be read for a reason other than being gone: not counted in `bytes`.
+    pub unreadable: u64,
+}
+
+/// The space of one file system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Space {
+    /// Which file system: paths with the same volume share their space.
+    pub volume: String,
+    /// Bytes the file system holds.
+    pub total: u64,
+    /// Bytes an unprivileged user may still take.
+    pub free: u64,
+}
+
+impl Space {
+    /// Whether less than `percent` of the file system is free, exactly: by cross-multiplication, never a rounded
+    /// share.
+    pub fn below(&self, percent: u8) -> bool {
+        u128::from(self.free) * 100 < u128::from(self.total) * u128::from(percent)
+    }
+
+    /// The free share, in whole percent, rounded down; 0 for a file system with no size.
+    pub fn free_percent(&self) -> u8 {
+        let percent = (u128::from(self.free) * 100).checked_div(u128::from(self.total)).unwrap_or(0);
+        u8::try_from(percent.min(100)).unwrap_or(100)
+    }
+}
+
+/// The bytes the tree at `path` takes on disk ([`Usage`]), measured in the blocking pool. Fails when `path` itself
+/// cannot be read.
+pub async fn measure(path: PathBuf) -> io::Result<Usage> {
+    tokio::task::spawn_blocking(move || usage(&path)).await.map_err(io::Error::other)?
+}
+
+/// [`measure`], on the calling thread.
+pub fn usage(path: &Path) -> io::Result<Usage> {
+    let mut seen = HashSet::new();
+    let mut usage = Usage::default();
+    let root = std::fs::symlink_metadata(path)?;
+    count(&root, &mut usage, &mut seen);
+    if !root.is_dir() {
+        return Ok(usage);
+    }
+    let mut pending = vec![path.to_owned()];
+    let mut first = true;
+    while let Some(dir) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if first => return Err(e),
+            Err(e) => {
+                unread(&e, &mut usage);
+                continue;
+            }
+        };
+        first = false;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    unread(&e, &mut usage);
+                    continue;
+                }
+            };
+            // The entry itself, never what a link points to.
+            match entry.metadata() {
+                Ok(meta) => {
+                    count(&meta, &mut usage, &mut seen);
+                    if meta.is_dir() {
+                        pending.push(entry.path());
+                    }
+                }
+                Err(e) => unread(&e, &mut usage),
+            }
+        }
+    }
+    Ok(usage)
+}
+
+fn unread(e: &io::Error, usage: &mut Usage) {
+    if e.kind() != io::ErrorKind::NotFound {
+        usage.unreadable += 1;
+    }
+}
+
+#[cfg(unix)]
+fn count(meta: &std::fs::Metadata, usage: &mut Usage, seen: &mut HashSet<(u64, u64)>) {
+    use std::os::unix::fs::MetadataExt as _;
+    if meta.nlink() > 1 && !meta.is_dir() && !seen.insert((meta.dev(), meta.ino())) {
+        return;
+    }
+    usage.bytes = usage.bytes.saturating_add(meta.blocks().saturating_mul(512));
+}
+
+#[cfg(not(unix))]
+fn count(meta: &std::fs::Metadata, usage: &mut Usage, _: &mut HashSet<(u64, u64)>) {
+    usage.bytes = usage.bytes.saturating_add(meta.len());
+}
+
+/// The space of the file system `path` is on, read with one system call. The nearest directory above `path` that exists
+/// is asked when `path` is not there yet.
+pub fn space(path: &Path) -> io::Result<Space> {
+    let mut at = path;
+    while !at.is_dir() {
+        match at.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => at = parent,
+            _ => break,
+        }
+    }
+    volume_space(at)
+}
+
+#[cfg(unix)]
+fn volume_space(path: &Path) -> io::Result<Space> {
+    use std::os::unix::fs::MetadataExt as _;
+    let stat = rustix::fs::statvfs(path)?;
+    let unit = if stat.f_frsize > 0 { stat.f_frsize } else { stat.f_bsize };
+    Ok(Space {
+        volume: std::fs::metadata(path)?.dev().to_string(),
+        total: stat.f_blocks.saturating_mul(unit),
+        free: stat.f_bavail.saturating_mul(unit),
+    })
+}
+
+#[cfg(windows)]
+fn volume_space(path: &Path) -> io::Result<Space> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let path = std::path::absolute(path)?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated, `free` and `total` are writable u64s, and the total of free bytes for all users
+    // is not asked for (null).
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &raw mut free, &raw mut total, std::ptr::null_mut()) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let volume = path.components().next().map(|c| c.as_os_str().to_string_lossy().to_ascii_uppercase());
+    Ok(Space { volume: volume.unwrap_or_default(), total, free })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn volume_space(_: &Path) -> io::Result<Space> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the free space of a disk is not read on this system"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        ants_test_support::scratch_dir(name).canonicalize().unwrap()
+    }
+
+    #[test]
+    fn a_tree_counts_what_it_allocates() {
+        let root = dir("disk-tree");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("one"), vec![1u8; 100_000]).unwrap();
+        std::fs::write(root.join("a/two"), vec![2u8; 300_000]).unwrap();
+        std::fs::write(root.join("a/b/three"), b"x").unwrap();
+        let got = usage(&root).unwrap();
+        assert!(got.bytes >= 400_000 && got.bytes < 500_000, "{got:?}");
+        assert_eq!(got.unreadable, 0);
+        let one = usage(&root.join("one")).unwrap();
+        assert!(one.bytes >= 100_000 && one.bytes < 200_000, "a file alone: {one:?}");
+        assert!(usage(&root.join("missing")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_not_followed_and_hard_links_count_once() {
+        let outside = dir("disk-outside");
+        std::fs::write(outside.join("big"), vec![0u8; 2_000_000]).unwrap();
+        let root = dir("disk-links");
+        std::fs::write(root.join("file"), vec![1u8; 200_000]).unwrap();
+        let alone = usage(&root).unwrap().bytes;
+        std::os::unix::fs::symlink(&outside, root.join("to-dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("big"), root.join("to-file")).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
+        let linked = usage(&root).unwrap();
+        assert!(linked.bytes < alone + 100_000, "followed a link: {} > {alone}", linked.bytes);
+        assert_eq!(linked.unreadable, 0);
+        std::fs::hard_link(root.join("file"), root.join("again")).unwrap();
+        std::fs::hard_link(root.join("file"), root.join("thrice")).unwrap();
+        let hard = usage(&root).unwrap().bytes;
+        assert!(hard < linked.bytes + 50_000, "a hard link counted twice: {hard} vs {}", linked.bytes);
+        std::fs::remove_file(root.join("loop")).unwrap();
+        let top = usage(&root.join("to-dir"));
+        assert!(top.unwrap().bytes < 100_000, "a link asked for is itself");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sparse_file_counts_what_it_has_written_and_ignored_files_count() {
+        let root = dir("disk-sparse");
+        let file = std::fs::File::create(root.join("sparse")).unwrap();
+        file.set_len(50_000_000).unwrap();
+        drop(file);
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        std::fs::create_dir(root.join("target")).unwrap();
+        std::fs::write(root.join("target/out"), vec![7u8; 600_000]).unwrap();
+        let got = usage(&root).unwrap().bytes;
+        assert!(got >= 600_000, "an ignored file counts: {got}");
+        assert!(got < 5_000_000, "a hole counted as bytes: {got}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_read_is_counted_apart_and_a_gone_file_is_not() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = dir("disk-unreadable");
+        std::fs::create_dir(root.join("locked")).unwrap();
+        std::fs::write(root.join("locked/f"), vec![1u8; 100_000]).unwrap();
+        std::fs::write(root.join("open"), vec![1u8; 100_000]).unwrap();
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let got = usage(&root);
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let got = got.unwrap();
+        // Run as root, nothing is locked.
+        assert!(got.unreadable == 1 && got.bytes < 200_000 || got.unreadable == 0 && got.bytes >= 200_000, "{got:?}");
+        assert!(usage(&root.join("open")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn measuring_runs_off_the_runtime() {
+        let root = dir("disk-measure");
+        std::fs::write(root.join("f"), vec![1u8; 10_000]).unwrap();
+        assert_eq!(measure(root.clone()).await.unwrap(), usage(&root).unwrap());
+    }
+
+    #[test]
+    fn the_space_of_a_disk_is_read_for_a_path_not_there_yet() {
+        let root = dir("disk-space");
+        let here = space(&root).unwrap();
+        assert!(here.total > 0 && here.free <= here.total, "{here:?}");
+        let missing = space(&root.join("no/such/dir")).unwrap();
+        assert_eq!((missing.volume, missing.total), (here.volume.clone(), here.total));
+        assert!(here.free_percent() <= 100);
+    }
+
+    #[test]
+    fn the_floor_is_exact() {
+        let space = |free, total| Space { volume: String::new(), total, free };
+        assert!(!space(15, 100).below(15) && space(14, 100).below(15));
+        let total = 10_000_000_000_000_000_000;
+        let edge = total / 100 * 15;
+        assert!(!space(edge, total).below(15) && space(edge - 1, total).below(15), "products past u64 compare exactly");
+        assert!(!space(0, 0).below(15), "no size, no floor");
+        assert_eq!(
+            (space(62, 500).free_percent(), space(0, 0).free_percent(), space(9, 3).free_percent()),
+            (12, 0, 100)
+        );
+    }
+}

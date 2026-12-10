@@ -139,6 +139,9 @@ fn entry_limits(ant: &Ant, out: &mut String) {
     if ant.worktree_base != default.worktree_base {
         set("worktree_base", toml_string(ant.worktree_base.as_str()));
     }
+    if ant.worktree_cap != default.worktree_cap {
+        set("worktree_cap", toml_string(&crate::monitoring::storage::format_size(ant.worktree_cap)));
+    }
     if ant.publish != default.publish {
         set("publish", toml_string(ant.publish.as_str()));
     }

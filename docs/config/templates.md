@@ -26,7 +26,7 @@ capabilities = ["rust"]
 dispatch = true                            # default; false: its ants start no task by themselves, unless an [[ant]] says otherwise
 trails = "required"                        # default; "optional": its ants' task attempts need no trail, unless an [[ant]] says otherwise
 env = { CARGO_TARGET_DIR = "target" }      # fixed on template: env, worktrees (unset: the ant default),
-worktrees = true                           # worktree_base, publish, idle_timeout, approval_timeout,
+worktrees = true                           # worktree_base, worktree_cap, publish, idle_timeout, approval_timeout,
                                            # spend_warn_percent, fallback
 fallback = ["copilot", ":claude-haiku-4-5"] # fallbacks of every ant from this template, see below
 ```

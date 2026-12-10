@@ -40,9 +40,9 @@ tower-service = "0.3.3"
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
-# Stopping a harness with the processes it started (crate::harness::native).
+# Stopping a harness with the processes it started (crate::harness::native); the free space of a disk (crate::worktrees::disk).
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", default-features = false, features = ["param"] }
@@ -56,7 +56,7 @@ security-framework = { version = "3.7.0", default-features = false }
 # The Windows Credential Manager holding NKey seeds (crate::keystore), the MCP pipe's access list (crate::ipc) and the
 # memory available (crate::pressure).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 ants-sense = { workspace = true, features = ["test-support"] }

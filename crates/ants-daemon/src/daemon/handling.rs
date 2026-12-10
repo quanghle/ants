@@ -294,6 +294,9 @@ impl Inbox<'_> {
         }
         match stores.task(&task).await {
             Ok(Some(history)) if crate::tasks::dispatch::wake_is_current(&history, fence, what) => {
+                if let Some(worktrees) = self.pool.worktrees() {
+                    worktrees.works_on(thread, &task).await;
+                }
                 return TaskWake::Current(history.task.thread_channel(thread).cloned());
             }
             Ok(_) => {}

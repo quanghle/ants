@@ -202,3 +202,37 @@ async fn a_thread_under_review_works_among_its_checkouts() {
     assert_eq!(log.locked().cwds[2..], [home.join("worktrees/t1")]);
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
+
+#[tokio::test]
+async fn a_thread_working_in_its_worktree_is_noted_with_when_it_last_worked() {
+    let Some(repo) = crate::test_support::repo("pool-worktrees-active") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let (launch, _, _) = fake::launch();
+    let worktrees = Worktrees::find(&"dev-a".parse().unwrap(), &repo, &home).await.unwrap();
+    let state = worktrees.state().clone();
+    let pool = Pool::new(launch.in_dir(repo.clone()), SessionStore::memory(), 4, IDLE).with_worktrees(worktrees);
+    let before = chrono::Utc::now();
+    pool.prompt(&thread(1), "a").await.unwrap();
+    let noted = state.snapshot().last_active(&thread(1)).expect("noted at the prompt");
+    assert!(noted >= before && noted <= chrono::Utc::now());
+    assert_eq!(state.snapshot().last_active(&thread(2)), None);
+    let saved = crate::worktrees::state::State::read(&home).unwrap().expect("saved with the first prompt");
+    assert_eq!(saved.last_active(&thread(1)), Some(noted));
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_thread_sharing_the_workdir_is_not_noted() {
+    let Some(repo) = crate::test_support::repo("pool-worktrees-shared-active") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&"dev-a".parse().unwrap(), &repo, &home).await.unwrap();
+    worktrees.checkout(&thread(1)).await.unwrap();
+    let left = Worktrees::left_behind(&"dev-a".parse().unwrap(), &home).await.unwrap();
+    let state = left.state().clone();
+    let (launch, _, _) = fake::launch();
+    let pool = Pool::new(launch.in_dir(repo.clone()), SessionStore::memory(), 4, IDLE).with_worktrees_left_behind(left);
+    pool.prompt(&thread(1), "a").await.unwrap();
+    assert_eq!(state.snapshot().last_active(&thread(1)), None);
+    assert!(!home.join("worktrees.json").exists());
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
