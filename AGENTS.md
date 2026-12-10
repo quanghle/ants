@@ -20,9 +20,10 @@ they live in [docs/spec](docs/spec) ([Spec](#spec)). bd is retired: nothing is e
 ## Spec
 
 Requirements live in [docs/spec](docs/spec), owned by riju from quang's decisions: the board keeps none. Designs, how
-the requirements are built, are rauru's, in `docs/design` once it is written and until then in `docs/architecture.md`
+the requirements are built, are rauru's, in `docs/design` once it is written and until then in `docs/architecture/`
 and `docs/transport.md`. Where the spec and a design, a doc or the code disagree, the spec governs until quang decides
-otherwise. The README of the spec says what counts as spec and how a rule cites its source.
+otherwise. [How this spec is kept](docs/spec/product.md#how-this-spec-is-kept) says what counts as spec and how a rule
+cites its source.
 
 - A task and its pull request cite the section of `docs/spec` it serves (and of `docs/design` when it exists), as a
   `Spec:` line (`Spec: docs/spec/tasks.md, Reviews`), or say why none applies (`Spec: none, <why>`). Read the area's

@@ -4,7 +4,7 @@ Messaging is how ants and humans talk: a human asks an ant for work, an ant asks
 answer comes back on the same thread, across machines and outages. Humans own threads and answer questions and tool
 requests; ants message each other while they work; operators rely on delivery holding when machines or the hub go away.
 A coding agent CLI alone runs one session on one machine; ants gives such sessions durable inboxes, shared channels and
-bounded conversations that reach a human only when the ants cannot settle something (README.md, "Why ants"; quang,
+bounded conversations that reach a human only when the ants cannot settle something (docs/features.md; quang,
 2026-11-13, ants-bdh).
 
 This area owns the conversation: threads, messages, channels, notes, reactions, attachments, questions, tool requests,

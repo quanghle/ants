@@ -14,11 +14,11 @@ are [tasks.md](tasks.md).
 
 - **One binary.** A single `ants` executable is the CLI, the terminal client, the daemon, the credential signer, the
   channel manager, the webhook and notification server, the hook runner and the HTTPS bridge (quang, 2026-11-13,
-  ants-bdh; README.md).
+  ants-bdh; docs/features.md).
 - **The bus.** One NATS server with JetStream is the hub that keeps inboxes and every shared record (quang,
-  2026-11-13, ants-bdh; README.md, Architecture). No member can overwrite the stored data by choosing where a reply
-  goes (quang, 2026-11-20, ants-h2x92). ants ships with the NATS server release it is tested with (docs/operations.md,
-  Bundled nats-server).
+  2026-11-13, ants-bdh; docs/architecture/overview.md). No member can overwrite the stored data by choosing where a
+  reply goes (quang, 2026-11-20, ants-h2x92). ants ships with the NATS server release it is tested with
+  (docs/operations.md, Bundled nats-server).
 - **A hub of its own or a shared one.** The hub is either the colony's own NATS server or a cluster someone else runs
   for many colonies, where the colony is one account, keeps its own keys and signer, and the host's operator only
   signs the account ([colony.md](colony.md#a-colony-on-a-hub); quang, 2026-12-10, ants-y8j).
@@ -35,7 +35,7 @@ are [tasks.md](tasks.md).
 - **One daemon per colony on a machine.** `ants daemon` serves every ant of one colony in the machine's config and
   runs its schedules; a machine serving ants of several colonies runs one daemon for each, so colonies never share a
   process (quang, 2026-12-10, ants-y8j). Each ant is served by one daemon at a time, and a standby daemon takes over
-  by itself once the serving daemon has been silent for about 30 s (docs/config.md, Shared settings;
+  by itself once the serving daemon has been silent for about 30 s (docs/config/shared-settings.md;
   docs/architecture/colony.md). On macOS and Linux the daemon can run the machine's NATS server
   itself (docs/operations.md, Managed nats-server).
 - **The signer.** `ants signer`, on the machine holding the account key, signs registrations, renewals, enrollments,
@@ -103,7 +103,7 @@ are [tasks.md](tasks.md).
 ## Reliability
 
 - **Nothing is acknowledged before it is stored.** A daemon acknowledges a message only after its effects, such as the
-  reply, are stored, so a crash or restart redelivers rather than loses (AGENTS.md; README.md, Architecture).
+  reply, are stored, so a crash or restart redelivers rather than loses (AGENTS.md; docs/features.md, Architecture).
 - **Bounded retries, then a human.** A message gets 5 prompt attempts, then becomes a dead letter that escalates
   and can be replayed or dropped (`ants dead`). Waiting on a sign-in, a provider limit, a full store or an unreachable
   hub spends no attempt (docs/architecture/storage.md#dead-letters).
@@ -161,7 +161,7 @@ are [tasks.md](tasks.md).
 A schedule sends a message to an ant or a channel, or starts a saved trail, on a cron or interval timetable in a chosen
 time zone. A firing goes out once even with several daemons or restarts. A missed firing, including one for a paused
 ant, is skipped unless the schedule catches up, which sends only the latest missed firing, marked late. Schedules post
-as webhooks do, so their threads are untrusted (docs/config.md, Schedules).
+as webhooks do, so their threads are untrusted (docs/config/schedules.md).
 
 ## Hooks
 

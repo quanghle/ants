@@ -50,7 +50,7 @@ Team names share one namespace with the names of ants and humans: no team takes 
 - **Everyone sees the colony.** `ants colony` shows each served ant, its machine and what holds it back
   (docs/architecture/colony.md).
 - **Shared settings.** An ant's role settings and core memories (its `memory` setting) are the same on whichever machine
-  serves it (docs/config.md, Shared settings).
+  serves it (docs/config/shared-settings.md).
 
 ## A colony on a hub
 
@@ -98,7 +98,7 @@ Team names share one namespace with the names of ants and humans: no team takes 
   id: a renamed account keeps it, no other user takes it, and the same user registering again adds a device (quang,
   2026-11-15, ants-c0jr0).
 - **No token kept.** The person's GitHub token is never sent over the bus or stored (quang, 2026-11-15, ants-c0jr0).
-- **GitHub is the only identity provider** (quang, 2026-12-05, ants-ay3y0, D2; docs/config.md, Human registration).
+- **GitHub is the only identity provider** (quang, 2026-12-05, ants-ay3y0, D2; docs/config/humans.md).
 - **Short-lived, renewed only while entitled.** Registered credentials expire and renew only while the grant still
   holds; an email-domain grant needs a fresh sign-in (docs/auth.md, Lifetime and renewal).
 - **Offboarding is bounded.** A person who leaves a listed organization or team loses every device at the next
@@ -132,9 +132,9 @@ Team names share one namespace with the names of ants and humans: no team takes 
   template names as manager adds and retires workers within those bounds, never widens them, and a request outside
   them goes to a human (quang, 2026-11-14, ants-o6t7). Workers are for distinct, lasting roles that grow expertise,
   not for parallelism, which threads and worktrees already give (quang, 2026-11-14, ants-o6t7). A templated ant
-  escalates to its manager first (docs/config.md, Ant templates).
+  escalates to its manager first (docs/config/templates.md).
 - **Cloned.** An admin starts a new ant as a copy of another: a key and identity of its own, a copy of the home,
-  threads and sessions, but not its queued messages, channels or spend (docs/config.md, Cloning an ant).
+  threads and sessions, but not its queued messages, channels or spend (docs/config/cloning.md).
 - **Moved between machines of one bus.** Only admins move ants, and only idle ones. The ant arrives with a new key,
   the old one revoked once the move finishes, and nothing of its home is kept on the hub. It keeps its name, identity,
   shared settings, team, channels, task assignments, waiting messages and memories; its worktrees stay behind ("only
@@ -143,13 +143,13 @@ Team names share one namespace with the names of ants and humans: no team takes 
   (docs/operations.md, Moving ants to another machine).
 - **Exported and imported between buses.** An ant goes to another bus as a file, never with its keys: the new bus
   gives it a new key, and an export marked as a move seals the ant on the old bus, so no bus serves two copies of it.
-  Nothing signs the file, so whoever carries it is trusted with the ant's memories (docs/config.md, Exporting and
-  importing an ant; docs/auth.md, Moving an ant to another bus).
+  Nothing signs the file, so whoever carries it is trusted with the ant's memories (docs/config/export-import.md;
+  docs/auth.md, Moving an ant to another bus).
 - **Retired.** Retiring stops the ant and revokes its key; its home and memories are kept, so a later add using that
-  home restores what sense knew of it (docs/config.md, Retiring an added ant), but for its worktrees with nothing to
-  lose, which go, the others named in the retirement's outcome (quang, 2026-12-10, ants-app;
-  [ants.md](ants.md#when-a-worktree-goes)). A revoked ant leaves every channel and
-  ends the trail runs it left unfinished (docs/auth.md, Issuing and revoking credentials).
+  home restores what sense knew of it (docs/config/manager-ants.md, Retiring an added ant), but for its worktrees
+  with nothing to lose, which go, the others named in the retirement's outcome (quang, 2026-12-10, ants-app;
+  [ants.md](ants.md#when-a-worktree-goes)). A revoked ant leaves every channel and ends the trail runs it left
+  unfinished (docs/auth.md, Issuing and revoking credentials).
 
 ## Teams
 

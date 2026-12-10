@@ -143,10 +143,10 @@ them, 255 GB with their build outputs, and its disk was 93% full (quang, 2026-12
   ants-app; [colony.md](colony.md#the-life-of-an-ant)).
 
 The rule offers, on each surface: in `ants doctor`, the kept worktrees above and each ant's disk use against its cap;
-in admin orders, the kept worktrees a retirement names; in the docs, `docs/config.md` saying when a worktree goes,
-when it is kept, the cap's setting and the floor (quang, 2026-12-10, ants-app). `ants chat`, the web client, the MCP
-tools and `contrib/skills/` offer nothing for it: removal needs no one's action, and the next attempt's wake already
-names a branch left unpushed ([tasks.md](tasks.md#attempts)).
+in admin orders, the kept worktrees a retirement names; in the docs, `docs/config/worktrees.md` saying when a
+worktree goes, when it is kept, the cap's setting and the floor (quang, 2026-12-10, ants-app). `ants chat`, the web
+client, the MCP tools and `contrib/skills/` offer nothing for it: removal needs no one's action, and the next
+attempt's wake already names a branch left unpushed ([tasks.md](tasks.md#attempts)).
 
 ## Threads and prompts
 
