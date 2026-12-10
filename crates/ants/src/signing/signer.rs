@@ -892,7 +892,12 @@ mod tests {
         }
 
         async fn ask(&self, name: &str, request: &str, user: &KeyPair) -> Result<Signed> {
-            let until = Utc::now() + WAIT;
+            self.ask_for(name, request, user, WAIT).await
+        }
+
+        /// Like [`Self::ask`], the manager waiting `wait` for the answer.
+        async fn ask_for(&self, name: &str, request: &str, user: &KeyPair, wait: Duration) -> Result<Signed> {
+            let until = Utc::now() + wait;
             let thread = ThreadId::generate();
             let (jwt, key) = auth::read_creds(&self.creds).unwrap();
             let (template, reason) = ("worker", "more hands");
@@ -1072,6 +1077,8 @@ mod tests {
     }
 
     /// A hub not taking the approval request, as while it starts, neither refuses the manager nor stops the signer.
+    /// The manager waits long enough for a loaded machine to take its time before the hub has its stream: the signer
+    /// refuses a request with less than [`LEAST_ASKING`] left once [`ENROLL_REPEAT`] is deducted.
     #[tokio::test]
     async fn the_humans_are_asked_once_the_hub_takes_the_approval_request() {
         let Some(server) = Server::start() else { return };
@@ -1100,7 +1107,7 @@ mod tests {
         let user = KeyPair::new_user();
         let asking = async {
             tokio::select! {
-                answer = lead.ask("lead-a", "{}", &user) => panic!("answered: {answer:?}"),
+                answer = lead.ask_for("lead-a", "{}", &user, WAIT * 3) => panic!("answered: {answer:?}"),
                 () = asked => {}
             }
         };
