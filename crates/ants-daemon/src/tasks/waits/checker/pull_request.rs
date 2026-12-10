@@ -24,7 +24,9 @@
 //! - **Closed** without a merge fires the wait.
 //!
 //! A check that fails (`gh` signed out, the server unreachable, a result of another shape) fires nothing, as a
-//! watcher's; the deadline still does. A URL of neither forge, a daemon that runs no trails, or a colony with no trail
+//! watcher's, and is logged as a warning; the deadline still does. But a first check of a Forgejo pull request that
+//! fails while its host answers `/api/v1/version` with no Forgejo version ends the wait as cannot fire, saying why; a
+//! host that does not answer, or a read the allow rules refuse, keeps it. A URL of neither forge, a daemon that runs no trails, or a colony with no trail
 //! `pr-blocked` saved, can never fire it.
 
 use ants_client::tasks::TaskHistory;
@@ -259,7 +261,15 @@ impl Checker<'_> {
                 decide(wait, &task, &url, seen, news, &mut memory.seen, redactor)
             }
             Err(e) => {
-                tracing::debug!(task = %wait.task, %url, error = format!("{e:#}"), "checking a pull request");
+                let first = !memory.seen.iter().any(|(w, at, _)| w == wait && *at == url);
+                if first
+                    && pull.forge == Forge::Forgejo
+                    && let Some(not) = self.no_forgejo(&pull, task.untrusted, now).await
+                {
+                    let why = format!("{url} cannot be checked: {not}, and the check failed: {e:#}");
+                    return Ok(Look::Tell(WaitOutcome::CannotFire, why));
+                }
+                tracing::warn!(task = %wait.task, %url, error = format!("{e:#}"), "checking a pull request failed");
                 None
             }
         };
@@ -271,6 +281,40 @@ impl Checker<'_> {
         *next = next_check(now, *unchanged);
         pass.at(*next);
         Ok(Look::Waits)
+    }
+}
+
+impl Checker<'_> {
+    /// Why the host of the Forgejo pull request `pull` is not Forgejo: it answers `/api/v1/version`, asked with `curl`
+    /// as the trail's reads are, with no Forgejo version. None when it does, and when it does not answer or the read is
+    /// refused, which keeps the wait.
+    async fn no_forgejo(&self, pull: &PullRef, untrusted: bool, now: DateTime<Utc>) -> Option<String> {
+        let api = format!("{}/api/v1/version", pull.origin);
+        let context = crate::conditions::Context {
+            workdir: self.workdir,
+            env: self.env,
+            allow: self.remote.allow,
+            unasked: self.remote.unasked && !untrusted,
+            items: None,
+            now,
+        };
+        let reads = crate::sense::Reads { context, thread: None };
+        let command = format!("curl -sS --max-time 10 -w '\\n%{{http_code}}' {api}");
+        let answer = reads.read(ants_proto::TrailFunction::Command, json!({ "command": command })).await;
+        let ants_proto::CallAnswer::Ok(read) = answer else { return None };
+        if read["status"] != 0 {
+            return None;
+        }
+        let out = read["stdout"].as_str().unwrap_or_default();
+        let (body, code) = out.rsplit_once('\n').unwrap_or(("", out));
+        let code = code.trim();
+        if code == "000" || code.is_empty() {
+            return None;
+        }
+        let version = serde_json::from_str::<Value>(body).ok();
+        let forgejo =
+            code == "200" && version.as_ref().and_then(|v| v.get("version")).and_then(Value::as_str).is_some();
+        (!forgejo).then(|| format!("{api} answers HTTP {code} with no Forgejo version"))
     }
 }
 
