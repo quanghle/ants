@@ -55,7 +55,7 @@ are [tasks.md](tasks.md).
 
 - **One machine.** `ants setup` brings up a local NATS server, the config file with its first ant, background services,
   shell completions and a health check, and picks the installed harness (docs/cli.md, Identity, setup, completions and
-  doctor).
+  doctor). `ants setup --web` adds what the web client's page needs (docs/operations.md, WebSocket listeners for pages).
 - **Many machines.** The operator issues a leaf node's credentials and an enrollment where the account key is,
   configures the leaf on the worker, adds the ant there and approves it (docs/transport.md, Leaf nodes; README.md, Quick
   start). Adding, moving and retiring ants afterwards is [colony.md](colony.md#the-life-of-an-ant).
@@ -80,7 +80,7 @@ are [tasks.md](tasks.md).
 
 - **`ants doctor`** is a read-only, end-to-end check of a machine and its bus, from config and credentials to the hub's
   storage, versions across the colony, harnesses, leaf nodes, services, schedules, teams, boards, trail runs, moves and
-  the web listeners. Each problem names the command that fixes it (docs/cli.md, Identity, setup, completions and doctor).
+  the web page. Each problem names the command that fixes it (docs/cli.md, Identity, setup, completions and doctor).
 - **Logs say what to do.** When a NATS server or the hub's storage has been out of reach for a minute, the daemon logs
   one error naming the command to start or restart it, and logs again when it answers (docs/operations.md, Services).
 - **Metrics.** The daemon and the services serve health and Prometheus metrics on request, off by default
@@ -130,7 +130,9 @@ are [tasks.md](tasks.md).
   releases from tags (quang, 2026-12-10, ants-lxj); installs come from the GitHub mirror (quang, 2026-12-10,
   ants-lxj). Each release publishes archives for every supported platform with
   digests and build provenance, the NATS server inside, and release notes listing the work closed and requirements
-  added since the previous release (README.md, Install a release).
+  added since the previous release (README.md, Install a release). Release binaries leave out the web client's page
+  until the web client publishes releases and release builds take it from there (quang, 2026-12-10, ants-lxj; planned,
+  ants-vxe).
 
 ## Webhooks and notifications
 

@@ -98,12 +98,14 @@ ants-e6n5e).
 - **Its key stays in the browser.** The browser's key cannot be copied out of it, and a browser that cannot keep one so
   is refused (quang, 2026-11-23, ants-e6n5e, C5 b).
 - **Same logic.** The page runs the client logic the CLI and `ants chat` share (quang, 2026-11-23, ants-e6n5e, C2 b).
-- **Not served by ants.** ants serves no page of the web client: no `ants web`, no `ants web export`, no page in its
-  binaries. The page is released and hosted on its own, and ants never fetches, pins, embeds or serves it (quang,
-  2026-12-10, web-c8k, ants-vxe; docs/operations.md#the-web-clients-page).
-- **Its own repo.** The page is built in the repo ants-web (quang, 2026-11-23, ants-a7pr0: "we should separate web app
-  into another repo"). ants-web is the web client of the colony and of anthub, and its repo lives on anthub
-  (ants-web.git); the GitHub copy is no longer pushed (quang, 2026-12-10, web-cc9).
+- **Served by ants, for one version.** `ants web` serves the page and `ants web export` writes it out for any static
+  host; a page works only with the ants version it was built for (quang, 2026-11-23, ants-e6n5e, C7 a;
+  docs/operations.md#the-web-clients-page). Release binaries ship without the page until ants-web publishes releases and
+  release builds take it from there (quang, 2026-12-10, ants-lxj; planned, ants-vxe)
+  ([operations.md](operations.md#upgrades-and-releases)).
+- **Its own repo.** The page is built in the repo ants-web, and ants pins the page it serves (quang, 2026-11-23,
+  ants-a7pr0: "we should separate web app into another repo"). ants-web is the web client of the colony and of anthub,
+  and its repo lives on anthub (ants-web.git); the GitHub copy is no longer pushed (quang, 2026-12-10, web-cc9).
 - **Messages first, then parity.** The first version reads and sends messages on threads, light and dark, phone first;
   then the page grows to the rest of `ants chat` (quang, 2026-11-23, ants-e6n5e, C3 c). The first version is messages
   only, Home left out; after it come tool requests and questions first, then the rest of parity (quang, 2026-12-10,
@@ -136,7 +138,7 @@ instruction (docs/architecture.md#mcp-tools).
 
 `ants doctor` audits a machine without changing it: each check reports ok, warn, fail or skip, with the fix for anything
 not ok. It covers config and credentials, the bus and the colony, ants and sense, trails, schedules, teams, channels,
-tasks, the services and the web listeners, including a listener's allowed origins
+tasks, the services and the web listeners, including a listener's allowed origins and an exported page's version
 (docs/cli.md#identity-setup-completions-and-doctor; quang, 2026-11-23, ants-9tty7.21).
 
 ## Admin orders
