@@ -160,6 +160,7 @@ impl Colony {
         // None of its requests is denied: only a slow server leaves one unanswered for a second.
         js.set_timeout(WAIT);
         bus::ensure_stream(&js).await.unwrap();
+        ants_daemon::hub::ensure_bucket(&js, ants_daemon::hub::Object::Devices).await.unwrap();
         bus::ensure_links(&js).await.unwrap();
         js.create_stream(hub::files_config()).await.unwrap();
         hub::create_identities(&js).await.unwrap();

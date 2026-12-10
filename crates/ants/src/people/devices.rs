@@ -151,16 +151,36 @@ pub async fn record_revocations(url: &str, js_domain: Option<&JsDomain>, dir: &P
         .with_context(|| format!("opening the bucket {DEVICES_BUCKET} (`ants init` as a human creates it)"))?;
     let mut recorded = Recorded::default();
     for revocation in &revocations {
-        let key = revoked_device_key(&revocation.key);
-        if kv.guarded_get(&key).await.with_context(|| format!("reading {key} in {DEVICES_BUCKET}"))?.is_some() {
-            continue;
+        if record_revocation(&kv, revocation).await? {
+            recorded.keys.push(revocation.key.clone());
         }
-        let record = serde_json::to_vec(revocation)?;
-        kv.put(&key, record.into()).await.with_context(|| format!("putting {key} in {DEVICES_BUCKET}"))?;
-        recorded.keys.push(revocation.key.clone());
     }
     recorded.cleared = Box::pin(clear(url, js_domain, dir, &kv, &revocations)).await?;
     Ok(recorded)
+}
+
+async fn record_revocation(kv: &kv::Store, revocation: &DeviceRevocation) -> Result<bool> {
+    let key = revoked_device_key(&revocation.key);
+    let payload = serde_json::to_vec(revocation)?;
+    for _ in 0..4 {
+        let entry = kv.guarded_entry(&key).await.with_context(|| format!("reading {key} in {DEVICES_BUCKET}"))?;
+        if let Some(entry) = &entry
+            && entry.operation == kv::Operation::Put
+        {
+            let previous: DeviceRevocation =
+                serde_json::from_slice(&entry.value).with_context(|| format!("reading {key} in {DEVICES_BUCKET}"))?;
+            if previous.revoked_at >= revocation.revoked_at {
+                return Ok(false);
+            }
+        }
+        let revision = entry.map_or(0, |entry| entry.revision);
+        match kv.update(&key, payload.clone().into(), revision).await {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {}
+            Err(e) => return Err(e).with_context(|| format!("putting {key} in {DEVICES_BUCKET}")),
+        }
+    }
+    anyhow::bail!("{key} in {DEVICES_BUCKET} changed repeatedly while recording its revocation")
 }
 
 /// Delete the device entries [`stale_entries`] finds, returning those deleted.

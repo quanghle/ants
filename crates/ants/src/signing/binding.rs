@@ -66,6 +66,7 @@ fn kind(kind: Kind) -> &'static str {
         Kind::Host => "a machine's host",
         Kind::Enrollment => "enrollment",
         Kind::Observer => "an observer's",
+        Kind::Forge => "a forge's",
         Kind::Bootstrap => "bootstrap",
         Kind::Assistant => "an assistant's",
     }

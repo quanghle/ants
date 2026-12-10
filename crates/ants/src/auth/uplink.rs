@@ -21,13 +21,26 @@ use super::{
 use crate::credentials::issued::{self, Issued, Kind};
 use crate::credentials::push;
 use crate::credentials::revoke;
-use crate::node::members::EnrollApprover;
+use crate::node::members::Members;
+
+#[cfg(test)]
+pub fn issue_leaf(
+    dir: &Path,
+    machine: &Machine,
+    members: &[(UserId, Role)],
+    webhooks: &[UserId],
+    approver: crate::node::members::EnrollApprover,
+    js_domain: Option<&JsDomain>,
+    out: &Path,
+) -> Result<()> {
+    issue_leaf_for(dir, machine, &Members::new(members, webhooks, approver), js_domain, out)
+}
 
 /// Issue the uplink user of `machine`'s leaf node and write its `.creds` file to `out`. It may carry only what
 /// `members`, ants and humans each in its role ([`members`]), an ant the registry makes a human's assistant as one
 /// ([`assistants`]), may do and the sourcing of the machine's outbox
 /// ([`Permissions::for_leaf`]), plus what the credentials of `webhooks` allow, for an `ants webhook serve` on the
-/// machine ([`webhook_permissions`]), plus [`EnrollApprover::With`] what `ants enroll` and `ants signer` on the machine
+/// machine ([`webhook_permissions`]), what a forge on that leaf needs, and what `ants enroll` and `ants signer` on the machine
 /// need ([`Permissions::for_enroll_approver`], [`Permissions::for_reactions_responder`],
 /// [`Permissions::for_trail_keeper`], [`Permissions::for_team_keeper`], [`Permissions::for_task_keeper`]), and connect
 /// only as a leaf node, not as a client. Also writes the store account credentials of the leaf's second uplink beside them
@@ -36,32 +49,34 @@ use crate::node::members::EnrollApprover;
 ///
 /// nats-server applies a leaf user's permissions from the leaf's side, as for a client: publish limits what the leaf
 /// sends to the hub, subscribe what the hub sends to the leaf (the hub swaps them internally).
-pub fn issue_leaf(
+pub fn issue_leaf_for(
     dir: &Path,
     machine: &Machine,
-    members: &[(UserId, Role)],
-    webhooks: &[UserId],
-    approver: EnrollApprover,
+    members: &Members,
     js_domain: Option<&JsDomain>,
     out: &Path,
 ) -> Result<()> {
-    if members.is_empty() && webhooks.is_empty() {
-        bail!("a leaf node needs at least one ant, human or webhook");
+    let roles = members.roles();
+    if roles.is_empty() && members.webhooks.is_empty() && !members.forge {
+        bail!("a leaf node needs at least one ant, human, webhook or forge");
     }
-    members.iter().map(|(member, _)| member).chain(webhooks).try_for_each(check_not_reserved)?;
+    roles.iter().map(|(member, _)| member).chain(&members.webhooks).try_for_each(check_not_reserved)?;
     if js_domain.is_some_and(|domain| domain.as_str() == machine.as_str()) {
         bail!("machine {machine} would take the hub's JetStream domain; name it otherwise");
     }
     let account = load(&dir.join(ACCOUNT_SEED))?;
     let user = KeyPair::new_user();
     let assistants = assistants(dir)?;
-    let roles = members.iter().map(|(member, role)| (member, leaf_role(&assistants, member, *role)));
+    let roles = roles.iter().map(|(member, role)| (member, leaf_role(&assistants, member, *role)));
     let mut permissions = Permissions::for_leaf(machine, roles);
-    for webhook in webhooks {
+    for webhook in &members.webhooks {
         merge(&mut permissions, webhook_permissions(dir, webhook)?);
     }
-    if approver == EnrollApprover::With {
+    if members.enroll_approver {
         merge(&mut permissions, signer_permissions());
+    }
+    if members.forge {
+        merge(&mut permissions, Permissions::for_forge());
     }
     let mut permissions = permissions.with_uplink_js_domain(js_domain);
     dedup(&mut permissions);
@@ -73,13 +88,12 @@ pub fn issue_leaf(
     check_uplink_size(&jwt, machine)?;
     write_secret(out, &creds(&jwt, &seed(&user)?))?;
     let issued = Issued::new(&user.public_key(), &name, Kind::Leaf, exp)?;
-    let members = crate::node::members::Members::new(members, webhooks, approver);
-    issued::record(dir, &Issued { members: Some(members), ..issued })?;
+    issued::record(dir, &Issued { members: Some(members.clone()), ..issued })?;
     issue_leaf_store(dir, machine, exp, &leaf_store_creds(out))?;
     issue_leaf_system(dir, machine, &account.public_key(), exp, &leaf_system_creds(out))
 }
 
-/// Where [`issue_leaf`] writes the store account credentials of a leaf node whose uplink credentials are at `uplink`:
+/// Where [`issue_leaf_for`] writes the store account credentials of a leaf node whose uplink credentials are at `uplink`:
 /// beside them, `leaf-<machine>.store.creds` for `leaf-<machine>.creds`.
 pub fn leaf_store_creds(uplink: &Path) -> PathBuf {
     uplink.with_extension("store.creds")
@@ -100,7 +114,7 @@ fn issue_leaf_store(dir: &Path, machine: &Machine, exp: Option<u64>, out: &Path)
     issued::record(dir, &Issued::new(&user.public_key(), &name, Kind::LeafStore, exp)?)
 }
 
-/// Where [`issue_leaf`] writes the system account credentials of a leaf node whose uplink credentials are at
+/// Where [`issue_leaf_for`] writes the system account credentials of a leaf node whose uplink credentials are at
 /// `uplink`: beside them, `leaf-<machine>.system.creds` for `leaf-<machine>.creds`.
 pub fn leaf_system_creds(uplink: &Path) -> PathBuf {
     uplink.with_extension("system.creds")
@@ -183,7 +197,7 @@ pub(super) fn allowed(claims: &Value) -> Permissions {
     Permissions { publish: list("pub"), subscribe: list("sub") }
 }
 
-/// Check that `jwt` is the uplink user JWT of `machine`'s leaf node ([`issue_leaf`]), issued by `account` and not
+/// Check that `jwt` is the uplink user JWT of `machine`'s leaf node ([`issue_leaf_for`]), issued by `account` and not
 /// expired; returns its claims. Only a leaf node may connect with it, so an ant or human named `leaf-<machine>` does
 /// not pass.
 pub fn check_leaf(account: &str, jwt: &str, machine: &Machine) -> Result<Claims> {
@@ -245,7 +259,7 @@ pub fn shrink_leaf(dir: &Path, jwt: &str, machine: &Machine, ant: &UserId, role:
     }
     let finding = Finding::from_claims(&body)?;
     let domain = finding.js_domain.as_ref();
-    let CredsKind::Leaf { ants, humans, webhooks, enroll_approver, .. } = finding.kind else {
+    let CredsKind::Leaf { ants, humans, webhooks, enroll_approver, forge, .. } = finding.kind else {
         bail!("the uplink credentials of {machine} carry no members");
     };
     let others: Vec<(UserId, Role)> = members(&ants, &humans).into_iter().filter(|(member, _)| member != ant).collect();
@@ -259,6 +273,9 @@ pub fn shrink_leaf(dir: &Path, jwt: &str, machine: &Machine, ant: &UserId, role:
     }
     if enroll_approver {
         merge(&mut kept, signer_permissions());
+    }
+    if forge {
+        merge(&mut kept, Permissions::for_forge());
     }
     let kept = kept.with_uplink_js_domain(domain);
     let only = Permissions::for_leaf(machine, [(ant, role)]).with_uplink_js_domain(domain);

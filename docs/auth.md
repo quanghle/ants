@@ -18,10 +18,16 @@ ants auth user ci --webhook --board sq --js-domain hub  # creates tasks of untru
 ants auth channel-manager --js-domain hub               # channel-manager.creds
 ants auth host worker-1 --js-domain hub                 # host-worker-1.creds (the machine's daemon)
 ants auth user audit --observer --js-domain hub         # audit.creds (read-only, for hooks)
+ants auth user anthub --forge --js-domain hub            # anthub.creds (the forge service)
 ants auth user alice --human --store-key --js-domain hub  # seed stored in OS credential store
 ```
 
 ## Issuing and revoking credentials
+
+Forge credentials publish on `ants.forge.>`, read boards, tasks and identities, and read and watch only `revoked.*` in
+`ants_devices`. These credentials are not a member's credentials and cannot sign in to Anthub as a member. For Anthub
+behind a leaf node, also issue the uplink with `ants auth leaf MACHINE --forge --js-domain hub` (see
+[leaf uplink credentials](transport.md#leaf-uplink-credentials)).
 
 Every key issued or signed (`user`, `builtin`, `enroll`, `bootstrap`, `channel-manager`, `host`, `leaf`, `enroll approve`, `enroll renew`, `signer`) is recorded in `issued.jsonl` (public key, name, kind, issue time, expiry, permissions version, plus device ID/label, GitHub binding and grant, `admin`, `web`, `assistant_of`, or leaf members). `ants auth leaf` records its store account uplink (`leaf-<machine>.store.creds`) and system account uplink (`leaf-<machine>.system.creds`) beside the uplink, under the same name `leaf-<machine>`, as kinds `leaf-store` and `leaf-system`, with the uplink's lifetime (no expiry). Built-in credentials have the normal rights of an ant under the reserved service ID; `ants auth user` cannot issue them. Credentials stay valid until expiry unless revoked:
 

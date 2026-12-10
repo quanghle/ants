@@ -225,6 +225,16 @@ async fn humans_publish_their_devices_and_readers_take_only_verified_unrevoked_k
     revoke::revoke(&team, None, &[KeyPair::new_user().public_key()]).unwrap();
     assert!(record_revocations(&unreachable, None, &team).await.is_err());
     assert_eq!(record_revocations(&server.url, None, &team).await.unwrap().keys.len(), 1);
+
+    // Reissuing with the same NKey leaves the old cutoff in place until the key is revoked again.
+    let revoker = connect(&server.url, None, &auth::revoker_creds(&team, None).unwrap()).await.unwrap();
+    let revoker = revoker.get_key_value(DEVICES_BUCKET).await.unwrap();
+    let newer = DeviceRevocation { key: record.key.clone(), revoked_at: record.revoked_at + 1 };
+    assert!(record_revocation(&revoker, &newer).await.unwrap());
+    assert!(!record_revocation(&revoker, &record).await.unwrap());
+    let stored: DeviceRevocation =
+        serde_json::from_slice(&kv.guarded_get(&revoked_device_key(&newer.key)).await.unwrap().unwrap()).unwrap();
+    assert_eq!(stored.revoked_at, newer.revoked_at);
 }
 
 /// Before any human put a key, the directory is empty, not an error.

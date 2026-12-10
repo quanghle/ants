@@ -15,7 +15,6 @@ use crate::connection::Connection;
 use crate::credentials::push::push_and_report;
 use crate::credentials::{self, backup, issued, keys, listing, revoke};
 use crate::node::members;
-use crate::node::members::EnrollApprover;
 use crate::people::devices;
 use crate::signing::binding;
 use crate::text::Say;
@@ -32,7 +31,8 @@ pub(crate) enum AuthCommand {
     /// Issue credentials for an ant, allowing only the subjects of its role, with --human for a human, a CLI user,
     /// with --human --web for a human's web device, a page of the web client, with only the rights the page uses,
     /// with --webhook for a webhook of `ants webhook serve`, with --observer for a hook observing the bus's
-    /// events, or with --assistant-of for an ant assisting a human. `human` always gets a human's. Give the hub's
+    /// events, with --forge for anthub, or with --assistant-of for an ant assisting a human.
+    /// `human` always gets a human's. Give the hub's
     /// --js-domain, if it has one, so they work with it.
     User(UserArgs),
     /// Issue credentials for a reserved built-in ant. Give the hub's --js-domain if it has one.
@@ -264,6 +264,9 @@ pub(crate) struct UserArgs {
     /// publishes nothing.
     #[arg(long, conflicts_with_all = ["human", "webhook", "label"])]
     observer: bool,
+    /// Issue anthub's credentials: publish forge events, watch device revocations and read boards and identities.
+    #[arg(long, conflicts_with_all = ["human", "web", "observer", "webhook", "assistant_of", "label", "admin", "xkey"])]
+    forge: bool,
     /// Issue a webhook's credentials: it may only message the ants of --to, post to the channels of --channel and
     /// ask the keeper for tasks of untrusted origin on the boards of --board, as itself, and record the events it
     /// delivered.
@@ -476,6 +479,7 @@ async fn issue_user(args: UserArgs, conn: &Connection<'_>) -> Result<()> {
         human,
         web,
         observer,
+        forge,
         webhook,
         to,
         channels,
@@ -503,7 +507,7 @@ async fn issue_user(args: UserArgs, conn: &Connection<'_>) -> Result<()> {
     if let Some(human) = &assistant_of {
         auth::check_assistant(&dir, &user, human)?;
     }
-    let kind = Kind { human, web, observer, webhook, assistant_of: assistant_of.as_ref() };
+    let kind = Kind { human, web, observer, webhook, forge, assistant_of: assistant_of.as_ref() };
     let destinations = webhook_destinations(to, channels, boards);
     let (kind, permissions) = user_rights(&user, kind, &destinations, domain)?;
     check_name_free(&dir, &user, kind, conn).await?;
@@ -599,6 +603,7 @@ struct Kind<'a> {
     web: bool,
     observer: bool,
     webhook: bool,
+    forge: bool,
     assistant_of: Option<&'a UserId>,
 }
 
@@ -609,7 +614,10 @@ fn user_rights(
     destinations: &[Destination],
     domain: Option<&JsDomain>,
 ) -> Result<(issued::Kind, Permissions)> {
-    let Kind { human, web, observer, webhook, assistant_of } = asked;
+    let Kind { human, web, observer, webhook, forge, assistant_of } = asked;
+    if forge {
+        return Ok((issued::Kind::Forge, Permissions::for_forge().with_js_domain(domain)));
+    }
     if let Some(of) = assistant_of {
         return Ok((issued::Kind::Assistant, Permissions::for_assistant(user, of).with_js_domain(domain)));
     }
@@ -731,10 +739,9 @@ fn leaf_creds(
         println!("{ant} left the members of {machine} already: the uplink is issued without it");
     }
     let set = change.apply(&machine, kept, || {
-        anyhow::anyhow!("{} keeps no members of {machine}: name them with --ant, --human or --webhook", dir.display())
+        anyhow::anyhow!("{} keeps no members of {machine}: add --ant, --human, --webhook or --forge", dir.display())
     })?;
-    let approver = EnrollApprover::from(set.enroll_approver);
-    auth::issue_leaf(&dir, &machine, &set.roles(), &set.webhooks, approver, domain, &out)?;
+    auth::issue_leaf_for(&dir, &machine, &set, domain, &out)?;
     println!(
         "{}\n{}\n{}\nmembers of {machine}: {set}",
         out.display(),

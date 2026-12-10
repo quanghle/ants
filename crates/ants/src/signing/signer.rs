@@ -524,7 +524,10 @@ impl Signer<'_> {
         let push_error = if revoked.is_empty() {
             None
         } else {
-            crate::credentials::push::push(self.url, self.dir).await.err().map(|e| format!("{e:#}"))
+            crate::credentials::push::push_revocations(self.url, approver.js_domain(), self.dir)
+                .await
+                .err()
+                .map(|e| format!("{e:#}"))
         };
         if push_error.is_none() {
             super::retire::clean_consumers(self.url, approver.js_domain(), self.dir, name).await;
@@ -1155,6 +1158,7 @@ mod tests {
         let (team, config) = (server.dir().join("auth"), templates(&server, 1));
         let (_, js) = server.connect_as(&p("alice"), Role::Human).await;
         bus::ensure_stream(&js).await.unwrap();
+        let devices = ants_daemon::hub::ensure_bucket(&js, ants_daemon::hub::Object::Devices).await.unwrap();
         let m1: ants_proto::Machine = "m1".parse().unwrap();
         let leaf = Leaf { machine: m1.clone(), creds: server.dir().join("leaf-m1.creds") };
         let renew_uplink = || {
@@ -1193,7 +1197,10 @@ mod tests {
             assert_eq!(members::issued(&team, &m1).unwrap().unwrap().ants, [p("lead"), p("lead-a")]);
             std::fs::write(&config, policy).unwrap();
 
-            assert_eq!(retire(&user).await.revoked, [user.public_key()]);
+            let retired = retire(&user).await;
+            assert_eq!(retired.revoked, [user.public_key()]);
+            assert!(retired.push_error.is_none(), "{retired:?}");
+            assert!(devices.get(ants_proto::revoked_device_key(&user.public_key())).await.unwrap().is_some());
             renew_uplink();
             let refused = format!("{:#}", add(&user, "worker").await.unwrap_err());
             assert!(refused.contains(&format!("the key {} of lead-a was revoked", user.public_key())), "{refused}");
