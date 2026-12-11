@@ -1,5 +1,6 @@
 //! A task board's view, under Work in the nav: the board as `ants board show` prints it ([`BoardView`]), its triage,
-//! its pause and its stalled tasks among it, read every while ([`super::reads`]). A task's line is selected: Enter shows
+//! its pause and its stalled tasks among it, read every while ([`super::reads`]), a task in hand marked that has an open
+//! question to the human, from the questions the chat read. A task's line is selected: Enter shows
 //! the task (`/task show`), `a` writes `/task assign`, `i` writes `/task supply-input` for a named input wait, `r`
 //! opens the thread of a wait on this human, `c` writes `/task create`, and `p` writes `/board pause` or `/board resume`.
 //! Home's line ([`home_line`]) tells the tasks assigned to the
@@ -7,6 +8,7 @@
 
 use std::fmt::Write as _;
 
+use ants_client::questions::Open;
 use ants_proto::{
     Assignee, Board, BoardPrefix, Task, TaskId, TaskSet, TaskState, TeamDirectory, UserId, Wait, WaitKind,
 };
@@ -52,9 +54,16 @@ impl Boards {
         self.boards.iter().find(|b| b.prefix == *prefix)
     }
 
-    /// The view of the board `prefix` at `now`, its members those of `directory`.
-    pub fn view(&self, prefix: &BoardPrefix, directory: &TeamDirectory, now: DateTime<Utc>) -> Option<BoardView> {
-        Some(BoardView::of(self.board(prefix)?, &self.set, directory, now))
+    /// The view of the board `prefix` at `now`, its members those of `directory`, a task in hand marked that has one
+    /// of the questions `asked` open on its threads, as `ants board show` marks it.
+    pub fn view(
+        &self,
+        prefix: &BoardPrefix,
+        directory: &TeamDirectory,
+        asked: &[Open],
+        now: DateTime<Utc>,
+    ) -> Option<BoardView> {
+        Some(BoardView::of(self.board(prefix)?, &self.set, directory, now).with_questions(&self.set, asked))
     }
 
     /// How many tasks of the board `prefix` are open, and how many stalled.
@@ -78,7 +87,8 @@ impl Page {
 
     fn view(&self, data: &Data, now: DateTime<Utc>) -> Option<BoardView> {
         let none = TeamDirectory::default();
-        data.boards.as_ref()?.view(&self.prefix, data.teams.as_ref().unwrap_or(&none), now)
+        let asked = ants_client::home::open_questions(data);
+        data.boards.as_ref()?.view(&self.prefix, data.teams.as_ref().unwrap_or(&none), &asked, now)
     }
 
     /// The tasks of the view's lines, in order, each once.
@@ -237,7 +247,7 @@ pub fn nav_line(data: &Data, prefix: &BoardPrefix, now: DateTime<Utc>) -> Line<'
         spans.push(Span::styled(format!(" {stalled} stalled"), Style::new().fg(style::ERROR)));
     }
     let none = TeamDirectory::default();
-    let triage = boards.view(prefix, data.teams.as_ref().unwrap_or(&none), now).map_or(0, |v| v.triage.len());
+    let triage = boards.view(prefix, data.teams.as_ref().unwrap_or(&none), &[], now).map_or(0, |v| v.triage.len());
     if triage > 0 {
         spans.push(Span::styled(format!(" {triage} triage"), Style::new().fg(style::WARNING)));
     }

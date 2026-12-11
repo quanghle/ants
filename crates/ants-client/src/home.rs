@@ -399,6 +399,29 @@ pub fn question<'a>(source: &'a impl Source, thread: &ThreadId) -> Option<&'a As
     source.facts().get(thread)?.questions.iter().rev().find(|q| !source.answering(q.id))
 }
 
+/// Every question to the human with no answer yet, read or being sent ([`Source::answering`]), on any thread read, as
+/// the questions of `ants board show` are ([`crate::questions::Open`]): the human is who they were asked of.
+pub fn open_questions(source: &impl Source) -> Vec<crate::questions::Open> {
+    let facts = source.facts();
+    let mut open: Vec<_> = facts
+        .threads()
+        .flat_map(|thread| {
+            let asked = facts.get(thread).into_iter().flat_map(|f| &f.questions);
+            asked.filter(|q| !source.answering(q.id)).map(move |q| crate::questions::Open {
+                id: q.id,
+                seq: q.seq,
+                at: q.at,
+                thread: thread.clone(),
+                from: q.from.clone(),
+                to: source.me().clone(),
+                questions: q.question.clone(),
+            })
+        })
+        .collect();
+    open.sort_by_key(|q| q.seq);
+    open
+}
+
 /// The question to the human asked in the message `id` on the thread, while it has no answer yet, read or being sent.
 pub fn asked<'a>(source: &'a impl Source, thread: &ThreadId, id: Uuid) -> Option<&'a Asked> {
     source.facts().get(thread)?.questions.iter().find(|q| q.id == id && !source.answering(q.id))

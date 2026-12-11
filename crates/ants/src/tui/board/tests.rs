@@ -4,7 +4,7 @@
 //! `/task` and `/board` read as `ants task` and `ants board` read their words, a follow refused; `/colony` showing or
 //! setting the colony's settings; a task's trail flag marked on its line; and a bus without boards showing none.
 
-use ants_proto::{Assignee, Board, BoardPause, Task, TaskDraft, TaskSet, TaskState, Team, TeamDirectory};
+use ants_proto::{Assignee, Board, BoardPause, Task, TaskDraft, TaskSet, TaskState, Team, TeamDirectory, ThreadId};
 
 use super::*;
 use crate::cmd::board::BoardCommand;
@@ -254,4 +254,62 @@ fn task_and_board_run_as_the_cli_reads_their_words_and_a_follow_is_refused() {
     assert_eq!(submitted(&mut m, set), Some(Action::Run(Job::Colony(Some(optional)), set.to_owned())));
     assert_eq!(submitted(&mut m, "/colony set --trails sometimes"), None);
     assert!(m.ui.bar.status.as_ref().unwrap().text.contains("sometimes"), "{:?}", m.ui.bar.status);
+}
+
+/// Board sq of `boards` with sq-d in hand of dev-a on `thread`, and a question of dev-a to alice read on that thread.
+fn asking(thread: &ThreadId, answered: bool) -> Model {
+    let mut m = showing(false);
+    let mut task = task("sq-d", "Pick the port");
+    task.assignee = Some(Assignee::Ant { ant: user("dev-a") });
+    task.state = TaskState::Active;
+    task.no_trail = true;
+    task.attempts = 1;
+    task.attempt = Some(ants_proto::Attempt {
+        fence: 1,
+        ant: user("dev-a"),
+        thread: thread.clone(),
+        machine: "mac".parse().unwrap(),
+        started_at: at(-600),
+        branch: None,
+        ended: None,
+        trails: Default::default(),
+        trail_runs: Vec::new(),
+        no_trail: None,
+    });
+    let mut boards = boards(false);
+    boards.set = TaskSet::new(boards.set.tasks().cloned().chain([task]));
+    m.read(Read::Boards(boards), at(0));
+    let mut parser = crate::threads::thread::Parser::default();
+    let question = ants_proto::Question::new("Which port?", &["80".to_owned(), "443".to_owned()], false).unwrap();
+    let asked = ants_proto::Envelope::asking(thread.clone(), user("dev-a"), user("alice"), question);
+    let subject = ants_proto::subject::inbox(&asked.to, &asked.from);
+    let mut entries = vec![parser.entry(5, at(5), &subject, &serde_json::to_vec(&asked).unwrap()).unwrap()];
+    if answered {
+        let picks = vec![ants_proto::Pick::option(1)];
+        let answer = ants_proto::Envelope::answering(&asked, user("alice"), picks).unwrap();
+        let subject = ants_proto::subject::inbox(&answer.to, &answer.from);
+        entries.push(parser.entry(6, at(6), &subject, &serde_json::to_vec(&answer).unwrap()).unwrap());
+    }
+    m.stored(entries, at(7));
+    m
+}
+
+#[test]
+fn a_task_in_hand_with_an_open_question_to_the_human_is_marked_as_ants_board_show_marks_it() {
+    let thread = ThreadId::generate();
+    let m = asking(&thread, false);
+    let id = ants_client::home::open_questions(&m.data)[0].id;
+    let mark = format!("[asks a human, unanswered: message {id}]");
+    let View::Board(page) = m.page() else { panic!("not a board") };
+    let shown = rendered(200, 24, |f| page.draw(f, f.area(), &m, at(1), true));
+    let line = shown.lines().find(|l| l.contains("sq-d")).unwrap_or_else(|| panic!("{shown}"));
+    assert!(line.contains(&mark), "{shown}");
+    assert_eq!(shown.lines().filter(|l| l.contains("asks a human")).count(), 1, "only the task it asks on: {shown}");
+}
+
+#[test]
+fn an_answered_question_leaves_no_mark_on_the_board() {
+    let m = asking(&ThreadId::generate(), true);
+    assert!(ants_client::home::open_questions(&m.data).is_empty());
+    assert!(!screen(&m).contains("asks a human"), "{}", screen(&m));
 }
