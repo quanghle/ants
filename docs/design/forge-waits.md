@@ -63,8 +63,7 @@ by seven invariants:
     granting `$JS.API.STREAM.PURGE`; verified in authenticated tests)
   - `max_consumers`: `MAX_CONSUMERS` (consistent with other watched KV buckets).
 - `ANTS_FORGE` (`ants#6`): remains a 7-day file stream on `ants.forge.>`. Its event payloads are likewise ants'
-  contract under Principle 7 (`ants-y7z`); moving them from private deserialization structs in `keeper/forge.rs` into
-  `ants_proto::forge` is tracked as follow-up task `ants-yfz` (see below).
+  contract under Principle 7 (`ants-y7z`), defined in `ants_proto::forge` (`ants-yfz`, see below).
 
 ### Permissions and leaf export
 
@@ -147,14 +146,31 @@ are logged and ignored by the keeper, never crashing it):
   **untrusted data**, redacted via `Redactor`, control chars scrubbed, quoted when rendered, and bounded to
   `MAX_TASK_REASON`.
 
-### `ANTS_FORGE` event payloads (follow-up `ants-yfz`)
+### `ANTS_FORGE` event payloads (`ants-yfz`)
 
-The `ANTS_FORGE` edge event payloads from `ants#6` (`Event`, `Change`, `Check`, and `Event::check`) currently sit as
-private deserialization structs in `crates/ants-daemon/src/tasks/keeper/forge.rs`. Under Principle 7 (`ants-y7z`),
-they are likewise ants' contract. Moving them into `ants_proto::forge` (with `Serialize` + `Deserialize`, subject
-helpers, validation, and wire snapshot tests, switching `keeper/forge.rs` to import them) is tracked as follow-up
-task **`ants-yfz`**, with the companion `anthub` event-publisher migration noted for `hudson` at a pinned `ants-proto`
-release.
+The `ANTS_FORGE` edge event payloads from `ants#6` are ants' contract under Principle 7 (`ants-y7z`), defined in
+`ants_proto::forge` beside the state types (`crates/ants-proto/src/forge/event.rs`):
+
+- **`ForgeSubject`:** `ants.forge.REPO.main` and `ants.forge.REPO.pull.N`, built by `ForgeSubject::main` and
+  `ForgeSubject::pull` and read by `ForgeSubject::parse`. `REPO` is the plain repository name (`[a-z0-9_-]+`), never
+  `ACCOUNT/REPO`, as in the state keys; `N` is above zero, with no leading zero.
+- **`ForgeEvent`:** the JSON payload, `Serialize` and `Deserialize`: `id`, `source`, `sequence`, `base_url`, `url`,
+  `repo`, and optional `pull`, `task`, `thread`, `actor`, then the change flattened. `repo` is `ACCOUNT/REPO`, or a plain
+  `REPO` as a forge sent it before accounts.
+- **`ForgeChange`**, tagged by `kind`: `opened`, `pushed`, `closed` (`branch`, `author`), `reviewed` (`reviewer`,
+  `verdict` as `ForgeReviewVerdict`, optional `body`), `commented` (`author`, `body`), `checks` (`checks`: `ForgeCheck`
+  with `name`, `state`, optional `runner`, `summary`, `log_tail`, `run_id`), `armed`, `queued`, `left_queue` (`reason`),
+  `landed` (optional `head`, `merge_sha`), `conflict`, `ready`. A reader ignores a kind and a field it does not know.
+- **Validation (`ForgeEvent::check`, `ForgeEvent::read`):** the id is the message's `Nats-Msg-Id` and has no whitespace
+  or control character; the source is a state-contract source; the sequence is above zero; the subject is the one the
+  event's repository and pull request give; `base_url` is an origin of a bus forge and `url` is `BASE_URL/REPO` (with
+  `#N` for a pull request); a `thread` is only on a pull request's event, and on an `opened`, `pushed` or `closed`
+  event the branch is `ants/AUTHOR/THREAD`. An event that does not pass is dropped by the keeper with a warning.
+- **Wire snapshots:** one per kind in `crates/ants-proto/tests/wire_snapshots/forge.rs`.
+
+`keeper/forge.rs` reads these types and only decides what a task's thread is told of them. The companion task for
+`hudson` is to serialize `ants_proto::forge::ForgeEvent` in `anthub`'s event publisher at a pinned `ants-proto` release
+instead of its own structs (`anthub#48`/`#49`/`#63`).
 
 ---
 
@@ -392,7 +408,7 @@ Because `keeper/forge.rs` handles both `ANTS_FORGE` notices (`ants#6`) and `KV_a
 
 | Surface | Behavior |
 |---|---|
-| **Wire contract (`ants-proto`)** | `ants_proto::forge` defines `FORGE_STATE_BUCKET`, `ForgeMeta`, `ForgePull`, `ForgePullState`, `ForgeBlocker`, `ForgeReview`, `ForgeReviewVerdict`, `ForgeRun`, `ForgeRunState`, KV key helpers, payload validation, and bus-forge URL parsers (`ants-snm`); `ANTS_FORGE` event types move alongside them in follow-up `ants-yfz`. Anthub pins a released `ants-proto` version. |
+| **Wire contract (`ants-proto`)** | `ants_proto::forge` defines `FORGE_STATE_BUCKET`, `ForgeMeta`, `ForgePull`, `ForgePullState`, `ForgeBlocker`, `ForgeReview`, `ForgeReviewVerdict`, `ForgeRun`, `ForgeRunState`, KV key helpers, payload validation, and bus-forge URL parsers (`ants-snm`); `ForgeEvent`, `ForgeChange`, `ForgeCheck` and `ForgeSubject` define the `ANTS_FORGE` events (`ants-yfz`). Anthub pins a released `ants-proto` version. |
 | **CLI (`ants init`, `ants task`, `ants board`, `ants auth`)** | `ants init` provisions `KV_ants_forge_state` alongside `ANTS_FORGE`. `ants task show` / `ants board show` render bus-forge PR (`BASE/ACCOUNT/REPO#N`) and run (`BASE/ACCOUNT/REPO/runs/ID`) links and waits unchanged. `ants auth` issues updated `PERMISSIONS_VERSION` (`2 -> 3`) credentials for `forge` and `signer` (keeper); no ant credential change required for waits themselves. |
 | **`ants chat`** | Displays bus-forge PR/run links and wait status in board and task detail unchanged; no new slash commands. |
 | **Web client (`ants-web`)** | Unchanged for waits; displays bus-forge links/waits from existing `Task` wire records (forge code views remain `hub-p95.6`/`hub-p95.7`). |
@@ -429,7 +445,7 @@ Because `keeper/forge.rs` handles both `ANTS_FORGE` notices (`ants#6`) and `KV_a
    `docs/architecture/tasks.md`, and `contrib/skills`.
 7. **`hub-ari`** (P3, `ganondorf-trails`, `area: cli`): `ants doctor` check for `KV_ants_forge_state` flags and stale
    `meta.<source>` while tasks are parked on bus-forge waits.
-8. **`ants-yfz`** (P2, `area: wire`, blocked by `ants-snm`, follow-up): move `ANTS_FORGE` event payloads (`Event`,
+8. **`ants-yfz`** (P2, `area: wire`, blocked by `ants-snm`, landed): moved `ANTS_FORGE` event payloads (`Event`,
    `Change`, `Check`, and subject/URL validation from `ants#6`) out of `keeper/forge.rs` into `ants_proto::forge` with
    wire snapshot tests; companion `anthub` follow-up (`hudson`) to serialize `ants_proto::forge` event types at a
    pinned `ants-proto` release.
@@ -452,8 +468,8 @@ cache of the bucket and the server's clock, `waits.rs`: the judgments). Where it
   (authenticated test in `crates/ants/src/auth/tests/forge_state.rs`).
 - **Wire contract migration (`ants-snm`, `ants-yfz`):** `#53` (`c05e83ca`) shipped before `ants-snm`; `ants-snm.1` moved
   the `ants_forge_state` types, KV keys, validation and account-qualified bus-forge URL parsers into
-  `ants_proto::forge` (`keeper/forge/state.rs` and `waits.rs` import them). `keeper/forge.rs` still holds private
-  `ANTS_FORGE` event structs, which `ants-yfz` moves there.
+  `ants_proto::forge` (`keeper/forge/state.rs` and `waits.rs` import them); `ants-yfz` moved the `ANTS_FORGE` event
+  payloads there too, and `keeper/forge.rs` imports them.
 - **Not part of `hub-p95.5.4`:** the ant daemon's `Checker` still treats a bus-forge URL as an unknown one (`hub-p95.5.5`
   moves it aside), and the `ants doctor` check for a stale `meta.<source>` while tasks are parked on bus-forge waits
   (`hub-ari`). The doctor's audit of the hub's stores covers the bucket's flags already.
