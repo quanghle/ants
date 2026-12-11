@@ -38,7 +38,7 @@ async fn messages_wait_unspent_while_the_harness_is_signed_out() {
         let starts = log.locked().starts;
         until("checks of the harness", || log.locked().starts >= starts + 3).await;
         assert!(timeout(Duration::from_millis(100), replies.next()).await.is_err(), "told once");
-        assert!(!bus.marked(seq).await, "no attempt is recorded");
+        bus.until_unmarked(seq).await;
         assert_eq!(bus.consumer().await.num_redelivered, 0);
         assert_eq!(log.locked().prompted, 0);
 
@@ -163,7 +163,7 @@ async fn messages_wait_unspent_while_the_harness_keeps_failing_to_start() {
         let starts = log.locked().starts;
         until("checks of the harness", || log.locked().starts >= starts + 3).await;
         assert!(timeout(Duration::from_millis(100), replies.next()).await.is_err(), "told once");
-        assert!(!bus.marked(seq).await, "no attempt is recorded");
+        bus.until_unmarked(seq).await;
         assert_eq!(bus.consumer().await.num_redelivered, redelivered);
         assert!(bus.workload.failing().is_some_and(|f| f.since == shown.since), "the same failing period");
 
@@ -217,7 +217,7 @@ async fn messages_wait_unspent_while_the_daemon_is_out_of_open_files() {
         assert_eq!(shown.kind, LimitKind::OpenFiles);
         assert_eq!(bus.workload.failing(), None, "no harness breaker opens");
         assert!(timeout(Duration::from_millis(100), replies.next()).await.is_err(), "the hold tells nobody");
-        assert!(!bus.marked(seq).await, "no attempt is recorded");
+        bus.until_unmarked(seq).await;
         assert_eq!(bus.consumer().await.num_redelivered, 0);
 
         log.locked().knobs.broken_with = None;
@@ -257,7 +257,7 @@ async fn messages_wait_unspent_through_a_provider_rate_limit() {
         assert_eq!(shown.kind, LimitKind::RateLimit);
         assert!(shown.until > shown.since);
         assert!(timeout(Duration::from_millis(100), replies.next()).await.is_err(), "a rate limit tells nobody");
-        assert!(!bus.marked(seq).await, "no attempt is recorded");
+        bus.until_unmarked(seq).await;
         assert_eq!(bus.consumer().await.num_redelivered, 0);
 
         log.locked().knobs.limited = None;
@@ -296,10 +296,12 @@ async fn an_exhausted_quota_is_told_once_and_spends_no_attempt() {
         assert_eq!(notice.thread_id, thread);
         assert!(notice.text.contains("harness test on") && notice.text.contains("out of quota"), "{notice:?}");
         assert!(notice.text.contains("spending no attempts"), "{}", notice.text);
-        assert_eq!(bus.workload.limited().map(|l| l.kind), Some(LimitKind::Quota));
+        // Each backoff clears the limit until the next try meets it again.
+        until("the colony shows the quota", || bus.workload.limited().is_some_and(|l| l.kind == LimitKind::Quota))
+            .await;
         until("prompts tried again", || log.locked().prompted >= 3).await;
         assert!(timeout(Duration::from_millis(100), replies.next()).await.is_err(), "told once");
-        assert!(!bus.marked(seq).await, "no attempt is recorded");
+        bus.until_unmarked(seq).await;
         assert_eq!(bus.consumer().await.num_redelivered, 0);
 
         log.locked().knobs.limited = None;
@@ -373,9 +375,13 @@ async fn a_model_the_provider_says_is_unavailable_holds_the_messages_without_spe
         assert!(notice.text.contains("held for its model") && notice.escalation.is_none(), "{}", notice.text);
         assert!(notice.text.contains("spending no attempts"), "{}", notice.text);
         until("prompts tried again", || log.locked().prompted >= 3).await;
-        assert_eq!(bus.workload.limited().map(|l| l.kind), Some(LimitKind::ModelUnavailable));
+        // Each backoff clears the limit until the next try meets it again.
+        until("the colony shows the model not available", || {
+            bus.workload.limited().is_some_and(|l| l.kind == LimitKind::ModelUnavailable)
+        })
+        .await;
         assert!(timeout(Duration::from_millis(100), replies.next()).await.is_err(), "told once");
-        assert!(!bus.marked(seq).await, "no attempt is recorded");
+        bus.until_unmarked(seq).await;
         assert_eq!(bus.consumer().await.num_redelivered, 0, "no delivery is spent");
 
         log.locked().knobs.limited = None;
@@ -411,7 +417,8 @@ async fn a_model_unavailable_past_its_limit_is_escalated_once() {
         let prompted = log.locked().prompted;
         until("more tries", || log.locked().prompted >= prompted + 3).await;
         assert!(timeout(Duration::from_millis(300), replies.next()).await.is_err(), "escalated once");
-        assert!(!bus.marked(seq).await && bus.consumer().await.num_redelivered == 0);
+        bus.until_unmarked(seq).await;
+        assert_eq!(bus.consumer().await.num_redelivered, 0);
 
         log.locked().knobs.limited = None;
         assert_eq!(next_reply(&mut replies).await, (thread.clone(), "a".to_owned()));

@@ -286,6 +286,13 @@ impl Bus {
         self.markers.get(ants_proto::attempt_key(&self.dev, seq)).await.unwrap().is_some()
     }
 
+    /// Until the message at `seq` has no attempt marker: a held message is marked while each try runs and unmarked
+    /// when the limit turns it away, so a held message spends no attempt when it is unmarked between tries.
+    async fn until_unmarked(&self, seq: u64) {
+        eventually_every(Duration::from_millis(10), WAIT, "no attempt is recorded", async || !self.marked(seq).await)
+            .await;
+    }
+
     /// Serve the inbox until a permit is added to `ctrl_c` (twice to stop mid-prompt).
     async fn serve(&self, pool: &Pool, ctrl_c: &Arc<Semaphore>) {
         Box::pin(self.serve_timed(pool, ctrl_c, PROGRESS_EVERY, ACK_WAIT)).await;
