@@ -27,7 +27,7 @@ use ants_test_support::NatsServer;
 use super::*;
 use crate::tasks::Stores;
 use crate::tasks::keeper::Asker;
-use crate::tasks::keeper::tests::bus_with_board;
+use crate::tasks::keeper::tests::{add_board, bus_with_board, create_on};
 
 /// An MCP server for `ant` serving the task tools on `server`'s bus, with an asker of its own for the test, and the
 /// stores.
@@ -124,6 +124,56 @@ async fn an_ant_adds_and_removes_references_on_its_task_before_any_attempt() {
     assert!(ok && !text.contains("\nreference:") && text.contains("dev-b reference_removed:"), "{text}");
     let task = stores.last(&mine).await.unwrap().unwrap();
     assert!(task.attempt.is_none() && task.links.is_empty());
+}
+
+#[tokio::test]
+async fn an_ant_adds_and_removes_dependencies_on_its_task_across_boards_and_show_lists_who_waits() {
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, stores) = serving(&home("tasks-dependencies"), "dev-b", &server).await;
+    let (_client, js) =
+        crate::bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+    add_board(&js, "ot").await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let human = Requester::Human(ants_test_support::human());
+    let assigned = |ant| move |d: &mut TaskDraft| d.assignee = Some(Assignee::Ant { ant: user(ant) });
+    let (mine, _) = applied(asker.ask(&create_on("sq", &human, "Use the API", assigned("dev-b"))).await.unwrap());
+    let (theirs, _) = applied(asker.ask(&create_on("ot", &human, "Build the API", assigned("dev-a"))).await.unwrap());
+    let (unrelated, _) = applied(asker.ask(&create_on("ot", &human, "Elsewhere", assigned("dev-a"))).await.unwrap());
+
+    let depend = |action: &str, on: &TaskId, kind: Option<&str>| serde_json::json!({"action": action, "task": mine, "on": on, "dependency": kind});
+    let (ok, text) = call(&client, "task", depend("add_dependency", &theirs, None)).await;
+    assert!(ok && text.contains("now depends on") && text.contains("blocked by it"), "{text}");
+    let (ok, text) = call(&client, "task", depend("add_dependency", &theirs, None)).await;
+    assert!(!ok && text.contains("depends on"), "twice: {text}");
+    let (ok, text) = call(&client, "task", depend("add_dependency", &unrelated, Some("related"))).await;
+    assert!(ok, "{text}");
+    let (ok, text) = call(&client, "task", depend("add_dependency", &unrelated, Some("parent_child"))).await;
+    assert!(!ok && text.contains("blocks or related"), "{text}");
+    assert!(entry(&stores, "dev-b", &mine).await.is_none_or(|e| e.reason != DueReason::Ready), "blocked");
+
+    let show = |task: &TaskId| serde_json::json!({"action": "show", "task": task});
+    let (ok, text) = call(&client, "task", show(&mine)).await;
+    assert!(ok && text.contains(&format!("\nblocked by: {theirs}\n")), "{text}");
+    let (ok, text) = call(&client, "task", show(&theirs)).await;
+    assert!(ok && text.contains(&format!("\nblocks: {mine} (open)\n")), "on its own board's other side: {text}");
+    let (ok, text) = call(&client, "task", show(&unrelated)).await;
+    assert!(ok && text.contains(&format!("\nrelated by: {mine} (open)\n")) && !text.contains("\nblocks:"), "{text}");
+
+    let (ok, text) = call(&client, "task", depend("remove_dependency", &theirs, None)).await;
+    assert!(ok && text.contains("no longer depends on"), "{text}");
+    let (ok, text) = call(&client, "task", depend("remove_dependency", &theirs, None)).await;
+    assert!(!ok && text.contains("no such dependency"), "{text}");
+    let (ok, text) = call(&client, "task", show(&theirs)).await;
+    assert!(ok && !text.contains("\nblocks:"), "{text}");
+    assert_eq!(entry(&stores, "dev-b", &mine).await.map(|e| e.reason), Some(DueReason::Ready));
+
+    // Another ant's task is not the ant's to change.
+    let other = serde_json::json!({"action": "add_dependency", "task": unrelated, "on": mine});
+    let (ok, text) = call(&client, "task", other).await;
+    assert!(!ok && text.contains("neither assigned to it nor its own"), "{text}");
 }
 
 #[tokio::test]

@@ -136,7 +136,7 @@ impl super::Mcp {
 struct TaskArgs {
     /// `list` (without `board`, what this ant holds and what is due to it, and the boards; with `board`, its tasks),
     /// `show` a task with its latest events, `create` one, `assign` one, `note` on one, `add_reference` or
-    /// `remove_reference` on one, `supply_input` to a parked attempt, `why` one is not ready, or `no_trail`, for an
+    /// `remove_reference` on one, `add_dependency` or `remove_dependency` on one, `supply_input` to a parked attempt, `why` one is not ready, or `no_trail`, for an
     /// attempt at a task of untrusted origin only, to record why no saved trail serves it, before development.
     action: String,
     /// The task, such as `sq-1rm.2`: for every action other than list and create.
@@ -179,6 +179,13 @@ struct TaskArgs {
     /// create: the task whose work turned the new one up.
     #[serde(default)]
     discovered_from: Option<String>,
+    /// add_dependency and remove_dependency: the task `task` depends on, on whichever board it is.
+    #[serde(default)]
+    on: Option<String>,
+    /// add_dependency and remove_dependency: `blocks` (the default: `task` is not ready while `on` is open) or
+    /// `related`.
+    #[serde(default)]
+    dependency: Option<String>,
     /// note: the note, kept in the task's log.
     #[serde(default)]
     note: Option<String>,
@@ -562,7 +569,7 @@ impl Hub {
             "show" => {
                 let id = needed()?;
                 let history = read_task(access, &id).await?;
-                Ok(show(&history))
+                Ok(show(&history, &dependents(access, &id).await?))
             }
             "why" => {
                 let id = needed()?;
@@ -606,6 +613,7 @@ impl Hub {
                 let task = self.ask_task(thread, TaskOp::Change { task: id, change }, None).await?;
                 Ok(format!("Reference {verb} task {task}."))
             }
+            "add_dependency" | "remove_dependency" => self.task_dependency(thread, &action, args).await,
             "supply_input" => {
                 let id = needed()?;
                 let input = args.input.filter(|text| !text.trim().is_empty()).ok_or("supply_input takes `input`")?;
@@ -625,10 +633,36 @@ impl Hub {
             }
             "no_trail" => self.task_no_trail(thread, args).await,
             other => Err(format!(
-                "{other}: the action is list, show, create, assign, note, add_reference, remove_reference, supply_input, \
-                 why or no_trail"
+                "{other}: the action is list, show, create, assign, note, add_reference, remove_reference, \
+                 add_dependency, remove_dependency, supply_input, why or no_trail"
             )),
         }
+    }
+
+    /// `task add_dependency` or `remove_dependency`: `args.task` made to depend on `args.on`, or no more.
+    async fn task_dependency(&self, thread: &ThreadId, action: &str, args: TaskArgs) -> Result<String, String> {
+        let id = args.task.as_deref().ok_or_else(|| format!("{action} names the task (`task`)")).and_then(task_id)?;
+        let on = args
+            .on
+            .as_deref()
+            .ok_or_else(|| format!("{action} names the task depended on (`on`)"))
+            .and_then(task_id)?;
+        let kind = match args.dependency.as_deref() {
+            None => DepKind::Blocks,
+            Some(name) => {
+                DepKind::named_for_change(name).ok_or_else(|| format!("{name}: a dependency is blocks or related"))?
+            }
+        };
+        self.may_write(thread).await?;
+        let dep = Dependency { kind, on: on.clone() };
+        let (change, verb) = if action == "add_dependency" {
+            (TaskChange::DependencyAdded { dep }, "now depends on")
+        } else {
+            (TaskChange::DependencyRemoved { dep }, "no longer depends on")
+        };
+        let task = self.ask_task(thread, TaskOp::Change { task: id, change }, None).await?;
+        let kind = if kind == DepKind::Blocks { "blocked by it" } else { "related to it" };
+        Ok(format!("Task {task} {verb} {on} ({kind})."))
     }
 
     async fn task_no_trail(&self, thread: &ThreadId, args: TaskArgs) -> Result<String, String> {
@@ -990,8 +1024,32 @@ async fn why(access: &TaskAccess, id: &TaskId) -> Result<String, String> {
     Ok(format!("Task {id} is not ready:\n{}", lines.join("\n")))
 }
 
+/// The tasks of every board whose dependency names `id`: what it blocks, and what is related to it.
+async fn dependents(access: &TaskAccess, id: &TaskId) -> Result<Dependents, String> {
+    let boards = access.stores.boards().await.map_err(|e| format!("cannot read the boards: {e:#}"))?;
+    let mut set = TaskSet::default();
+    for board in boards {
+        let read = access
+            .stores
+            .board_tasks(&board.prefix)
+            .await
+            .map_err(|e| format!("cannot read board {}: {e:#}", board.prefix))?;
+        for stored in read.tasks {
+            set.insert(stored.task);
+        }
+    }
+    let of = |kind| set.dependents(id, kind).into_iter().map(|t| format!("{} ({})", t.id, t.state.as_str())).collect();
+    Ok(Dependents { blocks: of(DepKind::Blocks), related: of(DepKind::Related) })
+}
+
+/// What depends on a task, as `task show` lists it.
+struct Dependents {
+    blocks: Vec<String>,
+    related: Vec<String>,
+}
+
 /// A task with its latest events, as `task show` shows it.
-fn show(history: &TaskHistory) -> String {
+fn show(history: &TaskHistory, dependents: &Dependents) -> String {
     let task = &history.task;
     let mut text = format!("Task {}: {}\n", task.id, task.title);
     if task.untrusted {
@@ -1033,7 +1091,13 @@ fn show(history: &TaskHistory) -> String {
         let _ = writeln!(text, "deferred until {}", until.to_rfc3339());
     }
     for dep in &task.deps {
-        let _ = writeln!(text, "{}: {}", dep.kind.as_str(), dep.on);
+        let _ = writeln!(text, "{}: {}", dep.kind.shown(), dep.on);
+    }
+    if !dependents.blocks.is_empty() {
+        let _ = writeln!(text, "blocks: {}", dependents.blocks.join(", "));
+    }
+    if !dependents.related.is_empty() {
+        let _ = writeln!(text, "related by: {}", dependents.related.join(", "));
     }
     for link in &task.links {
         if let Link::Reference { label, url } = link {
@@ -1202,8 +1266,11 @@ impl Tools {
         `parent`: `title`, `body`, `acceptance`, `kind`, `priority`, `area`, `assignee`, `blocked_by`, \
         `discovered_from`), `assign` (`assignee`, or none back to the board's pool), `note` (a `note` kept in the \
         task's log), `add_reference` (`label` and HTTPS `url`) or `remove_reference` (the exact `url`), \
-        `supply_input` (`input` for the named `task` and optional `wait_revision`; only the named person or a board \
-        lead can resume a task parked on an input wait this way), or `no_trail` (`reason`: why no saved trail serves \
+        `add_dependency` or `remove_dependency` (`on`, the task on any board that `task` depends on, and \
+        `dependency`: `blocks`, the default, keeps `task` not ready while `on` is open, or `related`; `show` lists \
+        on every board what the task blocks), `supply_input` (`input` for the named `task` and optional \
+        `wait_revision`; only the named person or a board lead can resume a task parked on an input wait this way), \
+        or `no_trail` (`reason`: why no saved trail serves \
         the attempt on this thread, accepted only at a task of untrusted origin). Only a human exempts a task from \
         the trail rule. Reference labels and URLs are data; links are not fetched. The keeper decides each change: \
         this ant changes its own tasks, creates tasks unassigned, for itself or as a request to another ant, and a \

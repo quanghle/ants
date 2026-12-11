@@ -5,7 +5,8 @@
 //! meanwhile, a task an ant creates from an untrusted thread waiting in triage until the lead accepts it, and a task's
 //! trail flag set by `create --no-trail`, changed by `update` and shown; a board's channel named, its team's ants added
 //! to it, and cleared. The named human supplies input with the observed wait revision, and the task's history records
-//! the real supplier and changes to its labeled references.
+//! the real supplier and changes to its labeled references; a dependency on a task of another board is added and removed
+//! after creation, each task showing it.
 
 use std::time::Duration;
 
@@ -188,6 +189,7 @@ async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
     let as_ant = Nats::new(&server.url, Some(&ant), None, None).unwrap();
     ant_credentials_read_but_do_not_write(&as_ant, &docs, &ship).await;
     references_with_human_credentials(&nats, &ship).await;
+    dependencies_with_human_credentials(&nats).await;
     supply_input_with_human_credentials(&nats, &as_ant).await;
     signer.abort();
 }
@@ -237,6 +239,47 @@ async fn references_with_human_credentials(nats: &Nats<'_>, id: &str) {
     let history = run_task(nats, &format!("history {id}")).await.unwrap();
     assert!(history.contains(&format!("alice: linked reference Design draft: {url}")), "{history}");
     assert!(history.contains(&format!("alice: removed reference {url}")), "{history}");
+}
+
+/// A dependency on a task of another board is added and removed after creation, and each side shows it.
+async fn dependencies_with_human_credentials(nats: &Nats<'_>) {
+    run_board(nats, "create ot --title Other --team squid").await.unwrap();
+    let work = created(&run_task(nats, "create 'Build the API' --board ot").await.unwrap());
+    let uses = created(&run_task(nats, "create 'Use the API' --board sq").await.unwrap());
+    let info = created(&run_task(nats, "create 'Read the notes' --board ot").await.unwrap());
+
+    run_task(nats, &format!("add-dependency {uses} {work}")).await.unwrap();
+    run_task(nats, &format!("add-dependency {uses} {info} --kind related")).await.unwrap();
+    let twice = run_task(nats, &format!("add-dependency {uses} {work}")).await.unwrap_err();
+    assert!(twice.contains(&format!("depends on {work} already")), "{twice}");
+    let why = run_task(nats, &format!("why {uses}")).await.unwrap();
+    assert_eq!(why, format!("{uses} is not ready:\n  {work} blocks it (open)"));
+    let shown = run_task(nats, &format!("show {uses}")).await.unwrap();
+    assert!(shown.contains(&format!("  blocked by: {work} (open)")), "{shown}");
+    assert!(shown.contains(&format!("  related: {info} (open)")), "{shown}");
+    let shown = run_task(nats, &format!("show {work}")).await.unwrap();
+    assert!(shown.contains(&format!("  blocks: {uses} (open)")), "the board of the one waiting differs: {shown}");
+    let shown = run_task(nats, &format!("show {info}")).await.unwrap();
+    assert!(shown.contains(&format!("  related by: {uses} (open)")), "{shown}");
+    let json: serde_json::Value =
+        serde_json::from_str(&run_task(nats, &format!("show {work} --json")).await.unwrap()).unwrap();
+    assert_eq!(json["blocks"], serde_json::json!([uses]));
+    let cycle = run_task(nats, &format!("add-dependency {work} {uses}")).await.unwrap_err();
+    assert!(cycle.contains("cycle"), "{cycle}");
+
+    run_task(nats, &format!("close {work} --reason built")).await.unwrap();
+    assert!(run_task(nats, &format!("why {uses}")).await.unwrap().ends_with("is ready"));
+    run_task(nats, &format!("remove-dependency {uses} {work}")).await.unwrap();
+    run_task(nats, &format!("remove-dependency {uses} {info} --kind related")).await.unwrap();
+    let gone = run_task(nats, &format!("remove-dependency {uses} {work}")).await.unwrap_err();
+    assert!(gone.contains("no such dependency"), "{gone}");
+    let shown = run_task(nats, &format!("show {work}")).await.unwrap();
+    assert!(!shown.contains("blocks:"), "{shown}");
+    let history = run_task(nats, &format!("history {uses}")).await.unwrap();
+    assert!(
+        history.contains("alice: dependency added: blocks") && history.contains("alice: dependency removed: related"),
+        "{history}"
+    );
 }
 
 async fn supply_input_with_human_credentials(nats: &Nats<'_>, as_ant: &Nats<'_>) {

@@ -4,6 +4,8 @@
 //! no longer fire; a message of the
 //! person waited on fires the strict wait as answered but a child task closing does not, and ordinary messages do
 //! not supply input (the waits checked by a trail are tested in [`super::pull_request`] and [`super::ci_run`]);
+//! a wait on a blocker on another board fires as it closes, which readies the task blocked by it, a dependency found
+//! after the task was created too;
 //! a wait replaced while armed fires no more, even when its firing races the replacement.
 //! Then the parts each relies on: the id of the wake a new wait replaces, and the deadlines' defaults.
 
@@ -11,8 +13,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use ants_proto::{
-    Assignee, Resolution, TASK_QUEUE_BUCKET, TaskChange, TaskDue, TaskId, TaskOp, TaskRequest, ThreadId, WaitKind,
-    WaitOutcome, WaitSpec, subject,
+    Assignee, DepKind, Dependency, DueReason, Resolution, TASK_QUEUE_BUCKET, TaskChange, TaskDraft, TaskDue, TaskId,
+    TaskOp, TaskRequest, ThreadId, WaitKind, WaitOutcome, WaitSpec, subject,
 };
 use ants_test_support::{human as person, user as p};
 use chrono::{TimeDelta, Utc};
@@ -21,7 +23,7 @@ use tokio::sync::watch;
 use super::*;
 use crate::bus::relayed;
 use crate::tasks::attempts::tests::{BOUND, Fixture, quiet};
-use crate::tasks::keeper::tests::{applied, create, human};
+use crate::tasks::keeper::tests::{add_board, applied, create, create_on, human};
 use crate::tasks::waits::{Deadlines, prompted, replaced_wake, wake_id};
 use ants_client::tasks::TaskHistory;
 
@@ -167,6 +169,41 @@ async fn a_wait_on_a_task_fires_as_it_closes_and_one_on_no_such_task_cannot_fire
     let (itself, fence, _) = fx.started("Wait on itself", "m1").await;
     park(&fx, &itself, fence, wait(WaitKind::Task, Some(itself.as_str()), TimeDelta::days(1))).await;
     assert_eq!(checked(&fx, &itself, &none).await, Some(WaitOutcome::CannotFire));
+}
+
+#[tokio::test]
+async fn a_blocker_closing_on_another_board_readies_its_dependent_and_fires_a_wait_on_it() {
+    let Some(fx) = Fixture::start().await else { return };
+    add_board(&fx.js, "ot").await;
+    let assigned = |d: &mut TaskDraft| d.assignee = Some(Assignee::Ant { ant: p("dev-b") });
+    let (blocker, _) = applied(fx.lead.ask(&create_on("ot", &human(), "Build the API", assigned)).await.unwrap());
+    let (dependent, _) = applied(fx.lead.ask(&create_on("sq", &human(), "Use the API", assigned)).await.unwrap());
+    let reason = async |task: &TaskId| {
+        fx.stores.due(&p("dev-b")).await.unwrap().into_iter().find(|d| d.task == *task).map(|d| d.reason)
+    };
+    assert_eq!(reason(&dependent).await, Some(DueReason::Ready));
+
+    // The dependency is found after the task was created, and held on the other board.
+    let dep = Dependency { kind: DepKind::Blocks, on: blocker.clone() };
+    let request = TaskRequest::new(
+        &human(),
+        TaskOp::Change { task: dependent.clone(), change: TaskChange::DependencyAdded { dep } },
+    );
+    applied(fx.lead.ask(&request).await.unwrap());
+    assert_eq!(reason(&dependent).await, None, "not due while the blocker on the other board is open");
+
+    let (waiting, fence, _) = fx.started("Wait for the API", "m1").await;
+    park(&fx, &waiting, fence, wait(WaitKind::Task, Some(blocker.as_str()), TimeDelta::days(1))).await;
+    let closing = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(fired(&fx.task(&waiting).await), None, "waits while the blocker is open");
+        close(&fx, &blocker).await;
+    };
+    let none = BTreeMap::new();
+    let (outcome, ()) = tokio::join!(checked(&fx, &waiting, &none), closing);
+    assert_eq!(outcome, Some(WaitOutcome::Fired), "heard from the log");
+
+    assert_eq!(reason(&dependent).await, Some(DueReason::Ready), "due as soon as the blocker closed");
 }
 
 #[tokio::test]

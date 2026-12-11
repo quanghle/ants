@@ -11,7 +11,7 @@ use ants_client::tasks::StoredTask;
 use ants_daemon::tasks::Stores;
 use ants_daemon::tasks::keeper::Asker;
 use ants_proto::{
-    Assignee, Board, Humans, Requester, TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskChange, TaskEvent, TaskId,
+    Assignee, Board, DepKind, Humans, Requester, TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskChange, TaskEvent, TaskId,
     TaskKind, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskSet, TaskState, TeamDirectory, UserId, WaitKind,
 };
 use anyhow::{Context as _, Result, bail};
@@ -182,6 +182,11 @@ pub fn parse_kind(s: &str) -> Result<TaskKind, String> {
         .map_err(|_| format!("{s}: a kind is task, bug, review, decision or epic"))
 }
 
+/// The kind of a dependency changed after creation as the command line names it: blocks or related.
+pub fn parse_dep_kind(s: &str) -> Result<DepKind, String> {
+    DepKind::named_for_change(s).ok_or_else(|| format!("{s}: a dependency kind is blocks or related"))
+}
+
 /// A review's verdict as the command line names it: approve or changes.
 pub fn parse_verdict(s: &str) -> Result<ants_proto::ReviewVerdict, String> {
     serde_json::from_value(serde_json::Value::String(s.to_owned()))
@@ -307,7 +312,14 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> 
     }
     for dep in &task.deps {
         let state = set.get(&dep.on).map_or("missing", |t| t.state.as_str());
-        field(dep.kind.as_str(), format!("{} ({state})", dep.on));
+        field(dep.kind.shown(), format!("{} ({state})", dep.on));
+    }
+    for (label, kind) in [("blocks", DepKind::Blocks), ("related by", DepKind::Related)] {
+        let dependents: Vec<String> =
+            set.dependents(&task.id, kind).iter().map(|t| format!("{} ({})", t.id, t.state.as_str())).collect();
+        if !dependents.is_empty() {
+            field(label, dependents.join(", "));
+        }
     }
     let children: Vec<String> = set
         .children(&task.id)

@@ -36,7 +36,15 @@ an ant works its tasks, and how a lead triages, is the skill
   exempts its attempts from using a trail, as the colony's setting and the ant's own `trails` key may
   ([Attempts](#attempts)).
 - **Dependencies:** `blocks` and `parent_child` (a dotted parent counts as one) gate readiness; `discovered_from` and
-  `related` only inform. A change that would make a task wait on itself is refused, naming the cycle.
+  `related` only inform. A change that would make a task wait on itself is refused, naming the cycle. A task's
+  dependencies are given at creation and changed later: `ants task add-dependency ID ON [--kind blocks|related]` and
+  `remove-dependency` (the same under `/task` in `ants chat`), the tool's `add_dependency` and `remove_dependency`
+  (`task`, `on`, and `dependency` `blocks` or `related`), asked of the keeper as any other change of the task, so an
+  ant changes its own tasks, a lead those of its board's team and a human any. `ON` may be on any board: the team
+  needing work from another files a task on the other's board and blocks its own by it. A task shows what blocks it
+  (`blocked by`) and, read from every board, what it `blocks` and what is `related by`, in `ants task show` (JSON
+  `blocks`) and the tool's `show`. A blocker closing, on whichever board, makes its dependents ready and fires the
+  `task` waits on it.
 - **Ready:** a task is ready when it is open (or deferred to a time that came), no blocker is open or missing, no child
   is open, it is not in triage and not stalled. A closed blocker, done or failed, blocks nothing. Ready tasks come by
   priority, then age, then id, the same for every reader; `ants task why ID` (or the tool's `why`) names every reason
@@ -491,7 +499,7 @@ one running.
   `ants task list` marks nothing, its columns kept. `ants colony` shows the colony's
   setting and `ants colony set --trails` changes it, as `/colony` does in `ants chat`.
 - **MCP tools** of an ant: `task` (`list`, `show`, `why`, `create`, `assign`, `note`, `add_reference`,
-  `remove_reference`, `supply_input`, `no_trail` for an untrusted task's attempt; `create` has no `no_trail` flag, as
+  `remove_reference`, `add_dependency`, `remove_dependency`, `supply_input`, `no_trail` for an untrusted task's attempt; `create` has no `no_trail` flag, as
   only a human sets one),
   `task_wait`, `task_done` (a review's `verdict`) and `task_release` (allowlist rule
   `other:task*`). A daemon on a bus without the task queue serves none of them and adds

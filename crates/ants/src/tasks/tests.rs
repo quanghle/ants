@@ -240,8 +240,10 @@ fn tasks_print_with_their_state_as_a_reader_sees_it_and_why_they_are_not_ready()
     assert_eq!(why_lines(&set, blocked, now()), ["sq-f is not ready:", "  sq-a blocks it (active)"]);
     let shown = show_lines(&set, blocked, 12, now());
     assert_eq!(shown[..3], ["task sq-f: Ship it", "  state: blocked (record 12)", "  priority: 0"]);
-    assert!(shown.contains(&"  blocks: sq-a (active)".to_owned()), "{shown:?}");
+    assert!(shown.contains(&"  blocked by: sq-a (active)".to_owned()), "{shown:?}");
     assert_eq!(shown.last().unwrap(), "  sq-a blocks it (active)");
+    let blocking = show_lines(&set, get("sq-a"), 12, now());
+    assert!(blocking.contains(&"  blocks: sq-f (open)".to_owned()), "{blocking:?}");
     let waiting = show_lines(&set, get("sq-b"), 3, now());
     assert!(waiting.iter().any(|l| l.starts_with("  wait: pull_request https://forge/pr/7, for 1h")), "{waiting:?}");
     assert!(waiting.iter().any(|l| l.contains("branch fields/port (commits not pushed)")), "{waiting:?}");

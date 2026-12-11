@@ -8,7 +8,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{Task, TaskId, TaskRefusal, TaskState};
+use super::{DepKind, Task, TaskId, TaskRefusal, TaskState};
 
 /// One reason a task is not ready.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +120,12 @@ impl TaskSet {
     /// The ids of the children of `id`.
     pub fn children(&self, id: &TaskId) -> impl Iterator<Item = &TaskId> {
         self.children.get(id).into_iter().flatten()
+    }
+
+    /// The tasks whose dependency of `kind` names `id`, on whichever board they are, by id: those `id` blocks for
+    /// [`DepKind::Blocks`].
+    pub fn dependents(&self, id: &TaskId, kind: DepKind) -> Vec<&Task> {
+        self.tasks.values().filter(|t| t.deps.iter().any(|d| d.kind == kind && d.on == *id)).collect()
     }
 
     /// Every reason `task` is not ready at `now`, none when it is: it is open (or deferred to a time that came), out of

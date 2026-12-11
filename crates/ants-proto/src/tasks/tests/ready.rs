@@ -44,6 +44,10 @@ fn only_blocks_and_parent_child_gate_and_a_closed_task_blocks_nothing() {
         set.insert(closed(blocker.clone(), state));
         assert!(set.is_ready(set.get(&tid("sq-a")).unwrap(), at(10)), "a {} blocker", state.as_str());
     }
+    let blocks: Vec<&str> = set.dependents(&tid("sq-b"), DepKind::Blocks).iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(blocks, ["sq-a"]);
+    let related: Vec<&str> = set.dependents(&tid("sq-b"), DepKind::Related).iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(related, ["sq-r"]);
     let mut missing = set.clone();
     missing.insert(with_dep(task("sq-m", "alice", 1, 2, None), DepKind::Blocks, "sq-zz"));
     let m = missing.get(&tid("sq-m")).unwrap();

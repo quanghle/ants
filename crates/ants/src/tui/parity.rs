@@ -101,6 +101,8 @@ const CLI: &[(&str, Chat)] = &[
     ("task update", Slash("task")),
     ("task add-reference", Slash("task")),
     ("task remove-reference", Slash("task")),
+    ("task add-dependency", Slash("task")),
+    ("task remove-dependency", Slash("task")),
     ("task show", Press(View::Board, Key::Enter, "show")),
     ("task list", Slash("task")),
     ("task ready", Slash("task")),

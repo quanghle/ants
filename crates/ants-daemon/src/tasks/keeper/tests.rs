@@ -68,9 +68,14 @@ pub(crate) async fn with_board(js: &jetstream::Context) {
     }
     let teams = crate::teams::open(js, None).await.unwrap();
     assert!(crate::teams::write(&teams, &forest(), 0).await.unwrap());
+    add_board(js, "sq").await;
+}
+
+/// Make board `prefix` of team backend on `js`, whose stores [`with_board`] made.
+pub(crate) async fn add_board(js: &jetstream::Context, prefix: &str) {
     let board = Board {
-        prefix: "sq".parse().unwrap(),
-        title: "Squid".to_owned(),
+        prefix: prefix.parse().unwrap(),
+        title: if prefix == "sq" { "Squid".to_owned() } else { format!("Board {prefix}") },
         description: None,
         team: p("backend"),
         owner: ants_test_support::human(),
@@ -81,7 +86,7 @@ pub(crate) async fn with_board(js: &jetstream::Context) {
         channel: None,
     };
     let boards = Stores::open(js, None).await.unwrap().boards;
-    boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    boards.put(prefix, serde_json::to_vec(&board).unwrap()).await.unwrap();
 }
 
 pub(crate) fn human() -> Requester {
@@ -93,9 +98,14 @@ fn ant(name: &str) -> Requester {
 }
 
 pub(crate) fn create(by: &Requester, title: &str, edit: impl FnOnce(&mut TaskDraft)) -> TaskRequest {
+    create_on("sq", by, title, edit)
+}
+
+/// [`create`] on board `board`.
+pub(crate) fn create_on(board: &str, by: &Requester, title: &str, edit: impl FnOnce(&mut TaskDraft)) -> TaskRequest {
     let mut draft = TaskDraft::new(title, 2);
     edit(&mut draft);
-    TaskRequest::new(by, TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft })
+    TaskRequest::new(by, TaskOp::Create { board: board.parse().unwrap(), parent: None, draft })
 }
 
 fn change(by: &Requester, task: &TaskId, change: TaskChange) -> TaskRequest {

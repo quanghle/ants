@@ -96,6 +96,27 @@ pub(crate) enum TaskCommand {
         #[arg(long, conflicts_with = "who")]
         no_assignee: bool,
     },
+    /// Add a dependency to a task: another task, on any board, that blocks it (it is not ready while that one is open)
+    /// or is related to it.
+    AddDependency {
+        /// The task that depends.
+        id: TaskId,
+        /// The task it depends on.
+        on: TaskId,
+        /// blocks (the default) or related.
+        #[arg(long, value_name = "KIND", value_parser = tasks::parse_dep_kind, default_value = "blocks")]
+        kind: DepKind,
+    },
+    /// Remove a dependency of a task, of the kind it was added with.
+    RemoveDependency {
+        /// The task that depends.
+        id: TaskId,
+        /// The task it depends on.
+        on: TaskId,
+        /// blocks (the default) or related.
+        #[arg(long, value_name = "KIND", value_parser = tasks::parse_dep_kind, default_value = "blocks")]
+        kind: DepKind,
+    },
     /// Leave an open or stalled task until a time: no daemon starts it before.
     Defer {
         /// The task.
@@ -354,6 +375,12 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
             };
             TaskOp::Change { task: id, change: TaskChange::Assigned { to } }
         }
+        TaskCommand::AddDependency { id, on, kind } => {
+            TaskOp::Change { task: id, change: TaskChange::DependencyAdded { dep: Dependency { kind, on } } }
+        }
+        TaskCommand::RemoveDependency { id, on, kind } => {
+            TaskOp::Change { task: id, change: TaskChange::DependencyRemoved { dep: Dependency { kind, on } } }
+        }
         TaskCommand::Defer { id, until } => TaskOp::Change { task: id, change: TaskChange::Deferred { until } },
         TaskCommand::Undefer { id } => TaskOp::Change { task: id, change: TaskChange::Undeferred },
         TaskCommand::Close { id, reason, failed, verdict } => {
@@ -417,8 +444,10 @@ async fn show(stores: &Stores, id: &TaskId, json: bool, now: DateTime<Utc>) -> R
     if json {
         let why = read.set.why(&history.task, now);
         let trail_gate = ants_client::tasks::trail_gate(&history.task);
-        let shown =
-            serde_json::json!({ "task": history.task, "last": history.last, "why": why, "trail_gate": trail_gate });
+        let blocks: Vec<&TaskId> = read.set.dependents(id, DepKind::Blocks).into_iter().map(|t| &t.id).collect();
+        let shown = serde_json::json!({
+            "task": history.task, "last": history.last, "why": why, "trail_gate": trail_gate, "blocks": blocks,
+        });
         return Ok(vec![shown.to_string()]);
     }
     Ok(tasks::show_lines(&read.set, &history.task, history.last, now))

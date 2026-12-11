@@ -387,6 +387,25 @@ impl DepKind {
         }
     }
 
+    /// The kind a dependency added to or removed from an existing task has, as named: `blocks` or `related`. A parent
+    /// is a dotted id's, and a task is discovered from another once, when it is created.
+    pub fn named_for_change(name: &str) -> Option<Self> {
+        match name.trim() {
+            "blocks" => Some(Self::Blocks),
+            "related" => Some(Self::Related),
+            _ => None,
+        }
+    }
+
+    /// How a task shows the dependency it has: the other task blocks it, so `blocked by`; the others as
+    /// [`DepKind::as_str`].
+    pub fn shown(self) -> &'static str {
+        match self {
+            Self::Blocks => "blocked by",
+            other => other.as_str(),
+        }
+    }
+
     /// Whether the dependency gates readiness: only blocks and parent-child do.
     pub fn gates(self) -> bool {
         matches!(self, Self::Blocks | Self::ParentChild)
