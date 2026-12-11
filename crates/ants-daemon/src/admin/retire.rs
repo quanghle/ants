@@ -7,6 +7,10 @@
 //! On a machine running a leaf node, the request carries its uplink credentials too, and the signer, once it revoked
 //! the key, renews them without the ant, which the leaf node then connects its uplink with ([`shrink`]). The ant is
 //! retired all the same when that fails, the outcome's `uplink` saying how to drop it from the uplink.
+//!
+//! Once the ant stopped, the worktrees of its home that nothing would be lost by removing are removed
+//! ([`crate::worktrees::retire`]), the outcome's `worktrees_removed` counting them and `worktrees_kept` naming the
+//! others; an ant not known to have stopped keeps all of them, as a prompt of it may still work in one.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,6 +31,8 @@ use crate::config;
 use crate::records::direct_kv::{DirectKv, Lookup};
 use crate::secrets::creds::{self, Finding, Seed};
 use crate::secrets::keystore;
+use crate::tasks::Stores;
+use crate::worktrees::retire::{self as worktrees, Cleaned, Tasks};
 
 /// How long the daemon waits for the ant to leave the colony before revoking its key, as `ants retire` does.
 const STOP_WAIT: Duration = Duration::from_mins(5);
@@ -52,11 +58,15 @@ pub(super) async fn apply(
     }
     let stopped = turn.aside(stopped(js, orders, ant, STOP_WAIT)).await;
     let home = unlisted.home.display().to_string();
+    let tasks = match (&unlisted.creds, stopped) {
+        (Some(creds), true) => turn.aside(Box::pin(read_tasks(orders, creds, ant, &unlisted.home))).await,
+        _ => Tasks::new(),
+    };
     let Some(key) = unlisted.key else {
-        return applied(
-            order,
-            Some(json!({ "stopped": stopped, "revoked": [], "home": home, "note": "no credentials to revoke" })),
-        );
+        let cleaned = turn.aside(Box::pin(clean(ant, &unlisted.home, stopped, &tasks))).await;
+        let mut result = json!({ "stopped": stopped, "revoked": [], "home": home, "note": "no credentials to revoke" });
+        add_worktrees(&mut result, &cleaned);
+        return applied(order, Some(result));
     };
     // The retirement does not wait on the leaf node: without its configuration, the uplink is left as it is.
     let leaf = leaf_uplink(orders.leaf.as_ref()).and_then(|leaf| {
@@ -88,6 +98,7 @@ pub(super) async fn apply(
         tracing::warn!(ant = %ant, error = format!("{e:#}"), "deleting the credentials of a retired ant");
     }
     let creds = unlisted.creds.map(|c| c.display().to_string());
+    let cleaned = turn.aside(Box::pin(clean(ant, &unlisted.home, stopped, &tasks))).await;
     let mut result = json!({
         "stopped": stopped,
         "revoked": revoked,
@@ -95,10 +106,51 @@ pub(super) async fn apply(
         "creds": creds,
         "home": home,
     });
+    add_worktrees(&mut result, &cleaned);
     if !uplink.is_empty() {
         result["uplink"] = uplink.into();
     }
     applied(order, Some(result))
+}
+
+/// The tasks of the threads with a worktree in `home`, read with the credentials `creds` of `ant`, which are revoked
+/// after: what a worktree's commits are proved merged by. None are read, with a warning, where the bus cannot be.
+async fn read_tasks(orders: &Orders, creds: &Path, ant: &UserId, home: &Path) -> Tasks {
+    if !home.join("worktrees").is_dir() {
+        return Tasks::new();
+    }
+    let read = async {
+        let domain = orders.js_domain.as_ref();
+        let (_client, js) = crate::bus::connect(&orders.nats, Some(creds), domain, ant, "retire").await?;
+        let stores = Stores::open(&js, domain).await?;
+        anyhow::Ok(worktrees::read_tasks(&stores, home).await)
+    };
+    match tokio::time::timeout(SIGNER_WAIT, read).await {
+        Ok(Ok(tasks)) => tasks,
+        Ok(Err(e)) => {
+            tracing::warn!(%ant, error = format!("{e:#}"), "reading the tasks of the worktrees of a retired ant");
+            Tasks::new()
+        }
+        Err(_) => {
+            tracing::warn!(%ant, "reading the tasks of the worktrees of a retired ant took too long");
+            Tasks::new()
+        }
+    }
+}
+
+/// Remove the worktrees of `ant` under `home` nothing would be lost by removing, once it `stopped`; without, keep all.
+async fn clean(ant: &UserId, home: &Path, stopped: bool, tasks: &Tasks) -> Cleaned {
+    if stopped {
+        worktrees::clean_home(ant, home, tasks).await
+    } else {
+        worktrees::keep_all(home, "ant had not finished stopping").await
+    }
+}
+
+/// Add to the order's `result` how many worktrees were removed and which stay.
+fn add_worktrees(result: &mut serde_json::Value, cleaned: &Cleaned) {
+    result["worktrees_removed"] = cleaned.removed.into();
+    result["worktrees_kept"] = json!(cleaned.kept);
 }
 
 /// Have `ants signer` revoke a key of `ant`, as `ask` asks it to with the uplink credentials of `leaf`, the machine's

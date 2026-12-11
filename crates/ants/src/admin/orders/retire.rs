@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use ants_daemon::worktrees::retire::Cleaned;
 use ants_proto::{AdminOp, JsDomain, Machine, UserId};
 use anyhow::{Result, bail};
 use async_nats::jetstream;
@@ -57,6 +58,11 @@ pub async fn retire(
     if let Some(home) = result["home"].as_str() {
         lines.push(format!("Its home {home} stays on {}.", order.machine));
     }
+    let cleaned = Cleaned {
+        removed: result["worktrees_removed"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or_default(),
+        kept: serde_json::from_value(result["worktrees_kept"].clone()).unwrap_or_default(),
+    };
+    lines.extend(cleaned.lines());
     lines.extend(crate::teams::drop_ant_or_say(js, js_domain, ant).await.map(|line| format!("{}.", capital(&line))));
     Ok(lines.join("\n"))
 }

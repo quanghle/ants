@@ -10,6 +10,7 @@ pub(crate) mod orders;
 pub(crate) mod presence;
 pub(crate) mod render;
 pub(crate) mod webhook;
+pub(crate) mod worktrees;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

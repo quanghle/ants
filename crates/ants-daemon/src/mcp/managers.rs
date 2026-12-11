@@ -169,7 +169,8 @@ impl Tools {
     #[tool(description = "Retire a worker ant this ant added with request_ant, once its work is done: its entry \
         leaves the config file, this machine's daemon stops it once its prompts in flight end (waiting up to 5 \
         minutes, past which they are cut off), and its credentials are revoked where the bus's account key is. \
-        Its home stays, memory, task database and worktrees included: a later request_ant of the same name from \
+        Its home stays, memory and task database included, and the worktrees holding work that is not on a remote \
+        or merged (the others are removed, the answer names those kept): a later request_ant of the same name from \
         the same template brings it back with them. A retired ant no longer counts toward the template's max_ants \
         or its pool's daily spend. Only ants this ant added can be retired.")]
     async fn retire_ant(

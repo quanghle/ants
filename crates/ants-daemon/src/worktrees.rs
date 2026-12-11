@@ -49,6 +49,7 @@ pub mod disk;
 mod policy;
 mod register;
 mod repository;
+pub mod retire;
 pub mod state;
 #[cfg_attr(not(test), expect(dead_code, reason = "the daemon-wide sweeper calls the verifier (Worktrees 4)"))]
 mod verify;

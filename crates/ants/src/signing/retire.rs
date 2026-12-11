@@ -141,8 +141,9 @@ pub struct Unlisted {
 }
 
 /// Remove the `[[ant]]` entry of `name` from the config file at `path`, after checking that it was added from a
-/// template, by `manager` when given. The daemon serving the file stops the ant on its next reload.
-pub fn unlist(path: &Path, name: &UserId, manager: Option<&UserId>) -> Result<Unlisted> {
+/// template, by `manager` when given. The daemon serving the file stops the ant on its next reload. An ant whose entry
+/// names no home has the default one under `user_home`.
+pub fn unlist(path: &Path, name: &UserId, manager: Option<&UserId>, user_home: &Path) -> Result<Unlisted> {
     let loaded = config::load(path)?;
     let ant = loaded
         .ants
@@ -167,7 +168,7 @@ pub fn unlist(path: &Path, name: &UserId, manager: Option<&UserId>) -> Result<Un
     let key = ant.creds.as_deref().and_then(|creds| key_of(creds).ok());
     let home = match &ant.home {
         Some(home) => home.clone(),
-        None => ants_daemon::config::default_home(&std::env::home_dir().context("no home directory")?, name.as_str()),
+        None => ants_daemon::config::default_home(user_home, name.as_str()),
     };
     ants_daemon::provider::events::mark_retired(&home)?;
     if let Err(e) = config::without_ant(path, name).and_then(|text| config::write(path, &text)) {
@@ -224,10 +225,41 @@ pub fn stop_note(name: &UserId, stopped: bool) -> String {
 /// What `ants retire` and `retire_ant` say of the home left.
 pub fn home_note(name: &UserId, template: &str, home: &Path) -> String {
     format!(
-        "Its home {} stays: a request_ant of {name} from template {template} brings it back with its memory, task \
-         database and worktrees.",
+        "Its home {} stays, its worktrees removed but for those kept: a request_ant of {name} from template \
+         {template} brings it back with its memory, task database and the worktrees kept.",
         home.display()
     )
+}
+
+/// Remove the worktrees nothing would be lost by removing from the home of `ant`, retired, and say what stays, a line
+/// each: [`ants_daemon::worktrees::retire`]. Where `stopped` is not `Some(true)`, the ant not known to have stopped, all
+/// stay. The tasks the worktrees are of are read through `colony`, with the credentials it is connected with, whose
+/// pull requests merged count as proof; unread when it is none or cannot read them.
+pub async fn clean_worktrees(
+    colony: Option<&Context>,
+    js_domain: Option<&JsDomain>,
+    ant: &UserId,
+    home: &Path,
+    stopped: Option<bool>,
+) -> Vec<String> {
+    let cleaned = match stopped {
+        Some(true) => {
+            let tasks = match colony {
+                Some(js) => match ants_daemon::tasks::Stores::open(js, js_domain).await {
+                    Ok(stores) => ants_daemon::worktrees::retire::read_tasks(&stores, home).await,
+                    Err(e) => {
+                        tracing::warn!(%ant, error = format!("{e:#}"), "reading the tasks of a retired ant's worktrees");
+                        Default::default()
+                    }
+                },
+                None => Default::default(),
+            };
+            ants_daemon::worktrees::retire::clean_home(ant, home, &tasks).await
+        }
+        Some(false) => ants_daemon::worktrees::retire::keep_all(home, "ant had not finished stopping").await,
+        None => ants_daemon::worktrees::retire::keep_all(home, "ant not known to have stopped").await,
+    };
+    cleaned.lines()
 }
 
 /// Drop `ant`, whose keys `ants retire` or `ants auth revoke` revoked in the auth directory `dir`, from the leaf nodes
@@ -383,12 +415,30 @@ pub struct RetireArgs {
     pub revocation_url: Option<String>,
 }
 
+/// What `ants retire` says of the worktrees in the home of `name`, retired, and of what stays of the home: where
+/// `unlisted` says, else the default home under `user_home`. The ant is not known to have stopped when `stopped` is none.
+async fn home_lines(
+    colony: Option<&Context>,
+    js_domain: Option<&JsDomain>,
+    name: &UserId,
+    unlisted: Option<&Unlisted>,
+    user_home: &Path,
+    stopped: Option<bool>,
+) -> Vec<String> {
+    let home = unlisted.map_or_else(|| config::default_home(user_home, name.as_str()), |u| u.home.clone());
+    let mut lines = clean_worktrees(colony, js_domain, name, &home, stopped).await;
+    lines.extend(unlisted.map(|u| home_note(name, &u.template, &u.home)));
+    lines
+}
+
 /// Retire the ant `args` names, as a human: any ant added from a template, whichever manager added it, unless it leads
 /// a team. `colony`, the connection to read the colony and the teams through, if any, waits up to `wait` for the
 /// daemon to stop the ant, and takes the ant off its team; `url` is where to
-/// push the revocation, and `js_domain` the hub's JetStream domain, if it has one.
+/// push the revocation, and `js_domain` the hub's JetStream domain, if it has one. An ant with no home of its own in
+/// the config file has the default one under `user_home`.
 pub async fn retire(
     args: &RetireArgs,
+    user_home: &Path,
     colony: Option<&async_nats::jetstream::Context>,
     wait: Duration,
     url: &str,
@@ -403,7 +453,7 @@ pub async fn retire(
     let listed = config::load(&path)?.ants.iter().any(|a| a.name == *name);
     let (unlisted, creds) = match listed {
         true => {
-            let unlisted = unlist(&path, name, None)?;
+            let unlisted = unlist(&path, name, None, user_home)?;
             println!(
                 "unlisted {name} from {}: the daemon serving it stops it, its prompts in flight ending first",
                 path.display()
@@ -418,10 +468,15 @@ pub async fn retire(
         Some(key) => Some(key),
         None => key_of(&creds).ok(),
     };
-    if let Some(js) = colony {
-        println!("waiting up to {}m for {name} to stop", wait.as_secs().div_ceil(60));
-        println!("{}", stop_note(name, stopped(js, name, wait).await));
-    }
+    let stopped = match colony {
+        Some(js) => {
+            println!("waiting up to {}m for {name} to stop", wait.as_secs().div_ceil(60));
+            let stopped = stopped(js, name, wait).await;
+            println!("{}", stop_note(name, stopped));
+            Some(stopped)
+        }
+        None => None,
+    };
     let dir = crate::auth::team_dir(args.dir.clone())?;
     let revoked = match crate::auth::account_key(&dir) {
         Ok(_) => {
@@ -465,8 +520,8 @@ pub async fn retire(
     } {
         println!("{line}");
     }
-    if let Some(u) = &unlisted {
-        println!("{}", home_note(name, &u.template, &u.home));
+    for line in home_lines(colony, js_domain, name, unlisted.as_ref(), user_home, stopped).await {
+        println!("{line}");
     }
     if let Some(revoked) = revoked {
         if args.no_push {
@@ -502,6 +557,69 @@ mod tests {
     /// An ant retired behind this machine's leaf node leaves its uplink, renewed for the same key and reconnected, and
     /// its members; for another machine's leaf node, or when the uplink credentials do not read, what to run is said
     /// and the members stay.
+    /// The worktrees of a retired ant with nothing to lose go, once it stopped; the others stay, each named; an ant not
+    /// known to have stopped keeps all.
+    #[tokio::test]
+    async fn the_worktrees_of_a_retired_ant_go_but_for_those_with_work_to_lose() {
+        let dir = ants_test_support::scratch_dir("retire-worktrees").canonicalize().unwrap();
+        let ant = p("dev-w");
+        let home = dir.join("home");
+        if !crate::test_support::worktrees::make_worktrees(&dir, &home, &ant).await {
+            return;
+        }
+        std::fs::write(home.join("memory"), "kept").unwrap();
+        let kept = clean_worktrees(None, None, &ant, &home, None).await;
+        assert_eq!(kept.len(), 5, "{kept:?}");
+        assert_eq!(kept[0], "Removed no worktree.");
+        assert!(kept[2..].iter().all(|line| line.contains("ant not known to have stopped")), "{kept:?}");
+        let running = clean_worktrees(None, None, &ant, &home, Some(false)).await;
+        assert!(running[2..].iter().all(|line| line.contains("ant had not finished stopping")), "{running:?}");
+        assert!(home.join("worktrees/clean/.git").is_file(), "nothing removed yet");
+
+        let lines = clean_worktrees(None, None, &ant, &home, Some(true)).await;
+        assert_eq!(lines[..2], ["Removed 1 worktree with nothing to lose.", "Kept 2 worktrees:"], "{lines:?}");
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[2].contains("ahead") && lines[2].contains("1 commit on branch ants/dev-w/ahead"), "{lines:?}");
+        assert!(lines[3].contains("dirty") && lines[3].contains("1 uncommitted change"), "{lines:?}");
+        assert!(lines[3].ends_with(&home.join("worktrees/dirty").display().to_string()), "{lines:?}");
+        crate::test_support::worktrees::assert_only_unsaved_stay(&home);
+        assert!(home.join("worktrees.json").is_file());
+        assert_eq!(std::fs::read_to_string(home.join("memory")).unwrap(), "kept", "the rest of the home stays");
+        assert!(clean_worktrees(None, None, &ant, &dir.join("no-home"), Some(true)).await.is_empty());
+    }
+
+    /// `ants retire` with no connection to the colony does not know the ant stopped: every worktree stays, named, and the
+    /// home note follows, the rest of the home untouched.
+    #[tokio::test]
+    async fn an_ant_retired_with_no_connection_to_the_colony_keeps_every_worktree_and_the_rest_of_its_home() {
+        let dir = ants_test_support::scratch_dir("retire-offline").canonicalize().unwrap();
+        let (ant, user_home) = (p("dev-o"), dir.join("user"));
+        let home = config::default_home(&user_home, "dev-o");
+        if !crate::test_support::worktrees::make_worktrees(&dir, &home, &ant).await {
+            return;
+        }
+        for kept in ["memory", "tasks.db"] {
+            std::fs::write(home.join(kept), kept).unwrap();
+        }
+        let unlisted = Unlisted { template: "worker".to_owned(), creds: None, key: None, home: home.clone() };
+        let lines = home_lines(None, None, &ant, Some(&unlisted), &user_home, None).await;
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        assert_eq!(lines[..2], ["Removed no worktree.", "Kept 3 worktrees:"], "{lines:?}");
+        for (line, thread) in lines[2..5].iter().zip(["ahead", "clean", "dirty"]) {
+            assert!(line.contains(thread) && line.contains("ant not known to have stopped"), "{lines:?}");
+        }
+        assert_eq!(lines[5], home_note(&ant, "worker", &home));
+        assert!(lines[5].contains("worktrees removed but for those kept"), "{lines:?}");
+        for thread in ["ahead", "clean", "dirty"] {
+            assert!(home.join("worktrees").join(thread).join("file").is_file(), "{thread} stays");
+        }
+        for kept in ["memory", "tasks.db"] {
+            assert_eq!(std::fs::read_to_string(home.join(kept)).unwrap(), kept, "the rest of the home stays");
+        }
+        let unknown = home_lines(None, None, &p("dev-x"), None, &user_home, Some(true)).await;
+        assert!(unknown.is_empty(), "no home, nothing to say: {unknown:?}");
+    }
+
     #[tokio::test]
     async fn a_retired_ant_leaves_the_uplink_of_this_machine_s_leaf_node() {
         let dir = ants_test_support::scratch_dir("leave-leaves");

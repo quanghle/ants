@@ -34,6 +34,8 @@ pub struct Manager {
     pub keys: PathBuf,
     /// The configuration of the machine's leaf node, when it has one there.
     pub leaf_config: Option<PathBuf>,
+    /// The user's home directory, where an added ant's home is unless its entry names one.
+    pub user_home: PathBuf,
 }
 
 /// How long to wait for an answer of the signer that takes no human.
@@ -46,7 +48,8 @@ impl Manager {
     pub fn new(config: PathBuf, nats: String, creds: Option<PathBuf>, js_domain: Option<JsDomain>) -> Result<Self> {
         let keys = auth::default_dir()?;
         let leaf_config = Some(crate::node::leaf::default_path()?);
-        Ok(Self { config, nats, creds, js_domain, keys, leaf_config })
+        let user_home = std::env::home_dir().context("no home directory")?;
+        Ok(Self { config, nats, creds, js_domain, keys, leaf_config, user_home })
     }
 
     /// The requester of `request_ant` and `retire_ant`, refusing with the reason as its text.
@@ -152,7 +155,7 @@ impl Manager {
         let listed = config::load(&self.config)?.ants.iter().any(|a| a.name == name);
         let (template, path, key, home) = match listed {
             true => {
-                let unlisted = retire::unlist(&self.config, &name, Some(&manager))?;
+                let unlisted = retire::unlist(&self.config, &name, Some(&manager), &self.user_home)?;
                 let path = unlisted.creds.unwrap_or(left);
                 (Some(unlisted.template), path, unlisted.key, Some(unlisted.home))
             }
@@ -211,10 +214,15 @@ impl Manager {
                 format!("{} stays ({e:#}): request_ant of {name} needs it gone; a human removes it.", path.display())
             }
         });
+        let mut tail = Vec::new();
+        if let Some(home) = &home {
+            tail = retire::clean_worktrees(Some(&js), self.js_domain.as_ref(), &name, home, Some(stopped)).await;
+        }
         if let (Some(template), Some(home)) = (&template, &home) {
             said.push(retire::home_note(&name, template, home));
         }
-        Ok(said.join(" "))
+        let said = said.join(" ");
+        Ok(std::iter::once(said).chain(tail).collect::<Vec<_>>().join("\n"))
     }
 }
 
@@ -341,6 +349,7 @@ mod tests {
             js_domain: None,
             keys: dir.join("keys"),
             leaf_config: None,
+            user_home: dir.join("user"),
         };
         let served = || {
             let loaded = config::load(&config)?;
@@ -383,6 +392,7 @@ mod tests {
             assert!(entry.contains("template = \"worker\"\nadded_by = \"lead\"\ncreds = "), "{text}");
             assert!(!dir.join("keys/lead-a.nk").exists(), "the seed is in the credentials now");
             timeout(WAIT, listed("lead-a")).await.expect("lead-a served after the reload");
+            let home_a = config::default_home(&dir.join("user"), "lead-a");
 
             // Outside the signer's policy: signed once a human approves.
             let approving = async {
@@ -401,6 +411,7 @@ mod tests {
             let (added, ()) = tokio::join!(manager.add(ask("lead-h", "helper", Request::default())), approving);
             assert!(added.unwrap().starts_with("Added lead-h from template helper"));
             timeout(WAIT, listed("lead-h")).await.expect("lead-h served after the reload");
+            let home_h = config::default_home(&dir.join("user"), "lead-h");
 
             // Only the manager that added an ant retires it: refused here, and by the signer.
             let retire_ask = |manager: &str, name: &str| RetireAsk {
@@ -416,15 +427,30 @@ mod tests {
             assert!(revoke::revoked(&team).unwrap().is_empty());
 
             // Retired: unlisted, stopped, its credentials revoked and removed, its home kept.
-            let home_a = dir.join("homes/lead-a");
             std::fs::create_dir_all(&home_a).unwrap();
             std::fs::write(home_a.join("kept"), "memory").unwrap();
+            let worktrees = crate::test_support::worktrees::make_worktrees(&dir, &home_a, &p("lead-a")).await;
             let old_a = dir.join("lead-a-retired.creds");
             std::fs::copy(&creds_a, &old_a).unwrap();
             let said = manager.retire(retire_ask("lead", "lead-a")).await.unwrap();
             assert!(said.starts_with("Retired lead-a"), "{said}");
             assert!(said.contains("lead-a stopped") && said.contains("revoked 1 key(s)"), "{said}");
             assert!(!said.contains("failed"), "{said}");
+            if worktrees {
+                let lines: Vec<&str> = said.lines().skip(1).collect();
+                assert_eq!(lines[..2], ["Removed 1 worktree with nothing to lose.", "Kept 2 worktrees:"], "{said}");
+                assert_eq!(lines.len(), 4, "{said}");
+                assert!(
+                    lines[2].contains("ahead") && lines[2].contains("1 commit on branch ants/lead-a/ahead"),
+                    "{said}"
+                );
+                assert!(
+                    lines[3].contains("dirty")
+                        && lines[3].ends_with(&format!("{}", home_a.join("worktrees/dirty").display()))
+                );
+                assert!(!said.contains("not known to have stopped") && !said.contains("had not finished"), "{said}");
+                crate::test_support::worktrees::assert_only_unsaved_stay(&home_a);
+            }
             assert!(config::load(&config).unwrap().ants.iter().all(|a| a.name != p("lead-a")));
             assert_eq!(lookup(p("lead-a")).await.unwrap(), None);
             assert!(revoke::revoked(&team).unwrap().iter().any(|r| r.key == key_a));
@@ -443,6 +469,7 @@ mod tests {
             // A human retires any ant added from a template, but not the others.
             let creds_h = dir.join("keys/lead-h.creds");
             let key_h = retire::key_of(&creds_h).unwrap();
+            let user_home = dir.join("user");
             let args = |name: &str| retire::RetireArgs {
                 name: p(name),
                 config: Some(config.clone()),
@@ -450,10 +477,20 @@ mod tests {
                 no_push: false,
                 revocation_url: None,
             };
-            let err =
-                format!("{:#}", retire::retire(&args("lead"), Some(&js), WAIT, &server.url, None).await.unwrap_err());
+            let err = format!(
+                "{:#}",
+                retire::retire(&args("lead"), &user_home, Some(&js), WAIT, &server.url, None).await.unwrap_err()
+            );
             assert!(err.contains("lead was not added from a template"), "{err}");
-            retire::retire(&args("lead-h"), Some(&js), WAIT, &server.url, None).await.unwrap();
+            std::fs::create_dir_all(&home_h).unwrap();
+            std::fs::write(home_h.join("kept"), "memory").unwrap();
+            let worktrees = crate::test_support::worktrees::make_worktrees(&dir, &home_h, &p("lead-h")).await;
+            retire::retire(&args("lead-h"), &user_home, Some(&js), WAIT, &server.url, None).await.unwrap();
+            assert_eq!(std::fs::read_to_string(home_h.join("kept")).unwrap(), "memory", "the rest of the home stays");
+            if worktrees {
+                crate::test_support::worktrees::assert_only_unsaved_stay(&home_h);
+                assert!(home_h.join("worktrees.json").is_file());
+            }
             assert!(config::load(&config).unwrap().ants.iter().all(|a| a.name != p("lead-h")));
             assert_eq!(lookup(p("lead-h")).await.unwrap(), None);
             assert!(revoke::revoked(&team).unwrap().iter().any(|r| r.key == key_h));

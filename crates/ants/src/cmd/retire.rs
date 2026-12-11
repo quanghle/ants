@@ -1,6 +1,6 @@
 //! `ants retire`: retire an ant added from a template, as a human.
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 use crate::connection::Connection;
 use crate::signing::retire::{self, RetireArgs};
@@ -8,7 +8,8 @@ use crate::signing::retire::{self, RetireArgs};
 pub(crate) async fn run(conn: &Connection<'_>, args: RetireArgs) -> Result<()> {
     let args = &args;
     let colony = colony(conn, &args.name).await;
-    retire::retire(args, colony.as_ref(), retire::STOP_WAIT, conn.nats, conn.js_domain).await
+    let user_home = std::env::home_dir().context("no home directory")?;
+    retire::retire(args, &user_home, colony.as_ref(), retire::STOP_WAIT, conn.nats, conn.js_domain).await
 }
 
 /// The colony `ants retire` waits on for `name` to stop, None (said) when it cannot be read.

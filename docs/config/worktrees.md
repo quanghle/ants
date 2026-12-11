@@ -15,3 +15,17 @@ Trade-offs of worktrees:
 - **Branches:** a branch `ants/<ant>/<thread>` per thread in the repository; branches with unmerged commits remain after their worktree is removed until merged or deleted by hand.
 - **Starting point:** a worktree starts from `HEAD` without uncommitted changes of the workdir, and edits land on the thread's branch, not in the workdir, until merged; tools keyed by the workdir path (trust prompts, per-directory config, caches) see a new directory per thread.
 - **Passing work on:** a reply whose thread's branch holds commits `HEAD` lacks ends with `[ants] Branch ants/<ant>/<thread> holds N commits not in the repository's HEAD.`; a `handoff` from such a thread ends its message with `[ants] The work so far is on branch ants/<ant>/<thread>, N commits not in the repository's HEAD: this thread works in a checkout of its own, so merge ants/<ant>/<thread> to build on it.`, and a trail's later `agent()` steps name the branch the same way ([trails.md](../trails.md#the-script)). Nothing merges it: the thread taking the work on merges the branch into its own.
+
+## Retirement
+
+Retiring an ant (`ants retire`, `ants ant retire`, a manager's `retire_ant`) removes the worktrees of its home that nothing would be lost by removing, once the ant stopped, and keeps the others with their home. A worktree is removed only when it is a worktree registered with its repository, not locked, with no merge, rebase, cherry-pick, revert or bisect in progress, no uncommitted change (ignored files, such as `target/`, go with it), and every commit of its `HEAD` and of its branch `ants/<ant>/<thread>` on a remote just fetched (`git fetch --prune` of each remote) or, in a repository with no remote, in `HEAD`, or else in a pull request the thread's task records merged, the commit being at or before the head that was merged. Any check that cannot be made keeps the worktree: a failed fetch, a task that cannot be read, a merge the task does not record (the saved trail `pr-blocked`, which needs the ant's tool rules and environment, is not asked). An ant not known to have stopped, as when it was still in the colony after the 5 minutes waited or `ants retire` ran with no connection to the colony, keeps every worktree. Commands run on the ant's own machine: `ants retire` and `retire_ant` read the tasks with the credentials they connect with, and the daemon of an order with the ant's own, read before they are revoked.
+
+The retirement's outcome says what happened:
+
+```text
+Removed 12 worktrees with nothing to lose.
+Kept 1 worktree:
+  01a25e3c-1c42-77dc-abdb-a3255a0891ce (ants-vd4.1, 1.3 GB): 1 uncommitted change — /home/ant/.ants/agents/foo/worktrees/01a25e3c-1c42-77dc-abdb-a3255a0891ce
+```
+
+Each kept worktree is listed with its thread, task, size and path, and why: what removing it would lose. The admin order's outcome carries the same as `worktrees_removed` and `worktrees_kept`. The kept worktrees are noted in `<home>/worktrees.json`.

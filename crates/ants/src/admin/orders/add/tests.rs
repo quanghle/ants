@@ -76,7 +76,9 @@ async fn an_add_order_adds_an_ant_the_signer_signs_on_it_and_a_retire_order_revo
     let (ants, task) = host_of_m1(&server, &js, true, Some(config)).await;
     let m1: ants_proto::Machine = "m1".parse().unwrap();
 
-    let settings = json!({ "workdir": work, "model": "gpt-5" });
+    let home_b = server.dir().join("home-b");
+    let home_b = crate::test_support::worktrees::make_worktrees(server.dir(), &home_b, &dev_b).await.then_some(home_b);
+    let settings = json!({ "workdir": work, "model": "gpt-5", "home": home_b });
     let Value::Object(settings) = settings else { unreachable!() };
     let add = AdminOp::Add { settings, assistant_of: None };
     let (order, added) =
@@ -127,6 +129,9 @@ async fn an_add_order_adds_an_ant_the_signer_signs_on_it_and_a_retire_order_revo
     assert_eq!((retired.state, retired.reason.as_deref()), (OrderState::Applied, None));
     let result = retired.result.unwrap();
     assert_eq!((&result["stopped"], &result["revoked"]), (&json!(true), &json!([finding.key])));
+    if let Some(home) = &home_b {
+        crate::test_support::worktrees::assert_retire_outcome(&result, home);
+    }
     assert!(channel_stream.consumer_info(chan_consumer(&dev_b)).await.is_err(), "offline ant's channel consumer");
     assert!(done_stream.consumer_info(done_reader(&dev_b)).await.is_err(), "offline ant's done consumer");
     let record = Identity::new(&h_js, None, &dev_b).await.unwrap().read().await.unwrap().unwrap();
