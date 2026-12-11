@@ -16,9 +16,9 @@ use ants_daemon::secrets::creds;
 use ants_daemon::tasks::leads::{self, Clocks};
 use ants_daemon::tasks::{Stores, keeper};
 use ants_proto::{
-    Assignee, AttemptEnd, BOARDS_BUCKET, Board, ChannelId, ColonyEntry, ColonySettings, Requester, TASK_QUEUE_BUCKET,
-    TASKS_BUCKET, TaskChange, TaskDue, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskState, TeamDirectory,
-    TrailRule, UserId, subject,
+    Assignee, AttemptEnd, BOARDS_BUCKET, Board, ChannelId, ColonyEntry, ColonySettings, FORGE_STATE_BUCKET, Requester,
+    TASK_QUEUE_BUCKET, TASKS_BUCKET, TaskChange, TaskDue, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskState,
+    TeamDirectory, TrailRule, UserId, subject,
 };
 use chrono::{DateTime, Utc};
 
@@ -164,9 +164,74 @@ pub(super) async fn check_tasks(
         check_boards(connected, setup, &clocks),
         read_settings(connected, setup)
     );
+    let forge = check_forge_state(connected, setup, tasks.as_deref()).await;
     let switches: Vec<(&UserId, TrailRule)> = ants.iter().map(|ant| (&ant.name, ant.trails)).collect();
     let trails = trail_findings(settings, &switches, tasks.as_deref());
-    [human, boards, trails].concat()
+    [human, boards, forge, trails].concat()
+}
+
+/// Whether the forge's announcement `meta.<source>` is fresh while a task of `tasks`, when read, is parked on a wait
+/// for a pull request or check run of the forge: the read of the bucket is made only then, so a colony with no forge
+/// or no such wait sees no check ([`forge_findings`]).
+async fn check_forge_state(connected: Option<&Connected>, setup: &Setup, tasks: Option<&[StoredTask]>) -> Vec<Check> {
+    let parked: Vec<&str> = tasks
+        .unwrap_or_default()
+        .iter()
+        .map(|s| &s.task)
+        .filter(|t| keeper::parked_on_forge(t))
+        .map(|t| t.id.as_str())
+        .collect();
+    let Some(connected) = connected.filter(|_| !parked.is_empty()) else { return Vec::new() };
+    if !forge_reads().iter().all(|subject| connected.rights.may_publish(subject)) {
+        return vec![Check::skip(FORGE_CHECK, "the credentials may not read the forge's state")];
+    }
+    let read = keeper::announcement(&connected.js, setup.js_domain.as_ref());
+    let announced = match tokio::time::timeout(NETWORK_TIMEOUT, read).await {
+        Ok(read) => read.map_err(|e| format!("{e:#}")),
+        Err(_) => Err(format!("no answer within {}s", NETWORK_TIMEOUT.as_secs())),
+    };
+    forge_findings(&parked, announced)
+}
+
+const FORGE_CHECK: &str = "forge state";
+
+/// The subjects the read of the forge's announcement publishes to: batched direct gets naming no subject, and the
+/// stream info answering with the server's time.
+pub(super) fn forge_reads() -> [String; 2] {
+    let stream = subject::kv_stream(FORGE_STATE_BUCKET);
+    [format!("$JS.API.DIRECT.GET.{stream}"), format!("$JS.API.STREAM.INFO.{stream}")]
+}
+
+/// What the forge's `announced` announcement tells while the tasks `parked` (ids) wait on its pull requests or check
+/// runs: a warning when it is stale, as then the keeper judges no key missing as gone, so a wait on a pull request or
+/// check run the forge pruned never fires, and the forge, which puts it again at each start and each time it covers
+/// more, is not running or not reaching the bus; ok when fresh; nothing when the colony has none.
+pub(super) fn forge_findings(parked: &[&str], announced: Result<Option<keeper::Announcement>, String>) -> Vec<Check> {
+    match announced {
+        Ok(Some(forge)) if forge.is_stale() => vec![Check::warn(
+            FORGE_CHECK,
+            format!(
+                "the forge's announcement meta.{} ({}) was stored {} ago; parked on its pull requests or \
+                 check runs: {}. A pull request or check run missing from the forge's state is never judged gone, so a \
+                 wait on one the forge pruned or never had does not fire, and a wait on one the state holds changes \
+                 only when the forge puts the change",
+                forge.source,
+                forge.base_url,
+                crate::text::short(forge.age),
+                counted(parked, "task"),
+            ),
+            vec![
+                "run the forge (anthub serve) where it reaches the colony's bus; its logs say why it does not"
+                    .to_owned(),
+            ],
+        )],
+        Ok(Some(forge)) => vec![Check::ok(
+            FORGE_CHECK,
+            format!("the forge's announcement meta.{} was stored {} ago", forge.source, crate::text::short(forge.age)),
+        )],
+        Ok(None) => Vec::new(),
+        Err(why) => vec![Check::skip(FORGE_CHECK, format!("the forge's announcement is not read: {why}"))],
+    }
 }
 
 /// The colony's settings, read with the CLI's credentials, or why not.

@@ -567,7 +567,12 @@ one running.
   `no_trail` in more than half of its latest 20 attempts at tasks of untrusted origin closed done under the rule (at
   least 4 of them; attempts at other tasks are not counted), as the boards' tasks keep each one's latest attempt,
   quoting up to 3 of its reasons. Else
-  `trail rule` is ok.
+  `trail rule` is ok. While a task is parked on a wait for a pull request or check run of the colony's forge
+  (`https://HOST/ACCOUNT/REPO#N`, `https://HOST/ACCOUNT/REPO/runs/ID`), `forge state` warns when the newest forge
+  announcement `meta.<source>` in `ants_forge_state` was stored 5 minutes ago or more, by the server's clock (the
+  keeper then judges no missing key gone, so a wait on a pruned pull request or check run never fires; fix: run the
+  forge and reach the bus) and is ok otherwise; a colony with no forge, or with no such wait, gets no `forge state`
+  check.
 - **Webhooks:** a `[[webhook]]` naming a `board` creates a task per event ([webhooks.md](webhooks.md#tasks-on-a-board)).
 
 ## Limits

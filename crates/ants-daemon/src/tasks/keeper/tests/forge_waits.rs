@@ -2,7 +2,8 @@
 //! made after its event, one parked while the forge puts its keys again, a keeper restarted, a restore that moves a
 //! pull request's state backwards and leaves keys of its lost source, a check run still in the forge's outbox, a pull
 //! request merged that closes the task linked to it, one that is the result of several tasks closing each as it lands
-//! and waking each as it closes unlanded, and a review on the forge that closes its review task.
+//! and waking each as it closes unlanded, a review on the forge that closes its review task, and what the doctor
+//! reads of them: the newest announcement and how old it is, and the tasks parked on the forge.
 
 use std::time::Duration;
 
@@ -196,6 +197,37 @@ async fn a_wait_made_after_its_event_a_restart_and_a_restore_are_judged_from_the
     let (outcome, output) = colony.fired(&other.0).await;
     assert_eq!(outcome, WaitOutcome::CannotFire);
     assert!(output.contains("no longer on the forge"), "{output}");
+}
+
+#[tokio::test]
+async fn the_newest_announcement_and_the_tasks_parked_on_the_forge_are_what_the_doctor_reads() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    assert_eq!(forge::announcement(&js, None).await.unwrap(), None);
+
+    announce(&js, "s1", Utc::now()).await;
+    sleep(Duration::from_millis(1100)).await;
+    announce(&js, "s2", Utc::now()).await;
+    let announced = forge::announcement(&js, None).await.unwrap().unwrap();
+    assert_eq!((announced.source.as_str(), announced.base_url.as_str()), ("s2", BASE));
+    assert!(!announced.is_stale(), "{announced:?}");
+    let age = |secs| forge::Announcement { age: Duration::from_secs(secs), ..announced.clone() };
+    assert!(!age(299).is_stale());
+    assert!(age(300).is_stale());
+
+    let (on_pull, fence) = colony.task("Wait for a pull request").await;
+    colony.park(&on_pull, fence, WaitKind::PullRequest, Some(&pull_url(7))).await;
+    let (on_run, fence) = colony.task("Wait for a check run").await;
+    colony.park(&on_run, fence, WaitKind::CiRun, Some(&format!("{BASE}/quang/ants/runs/r1"))).await;
+    let (on_github, fence) = colony.task("Wait for a pull request of GitHub").await;
+    colony.park(&on_github, fence, WaitKind::PullRequest, Some("https://github.com/quang/ants/pull/7")).await;
+    let (on_time, fence) = colony.task("Wait for a time").await;
+    colony.park(&on_time, fence, WaitKind::Time, None).await;
+    let (active, _) = colony.task("Work on").await;
+    for (task, parked) in [(on_pull, true), (on_run, true), (on_github, false), (on_time, false), (active, false)] {
+        assert_eq!(forge::parked_on_forge(&colony.task_now(&task).await), parked, "{task}");
+    }
 }
 
 #[tokio::test]

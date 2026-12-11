@@ -282,7 +282,7 @@ pub(super) fn human_notify_rights(human: &UserId) -> Vec<String> {
 }
 
 /// The streams and buckets a human sets up, and what of them it reads and writes that an ant may not.
-pub(super) fn human_store_rights(human: &UserId) -> [String; 56] {
+pub(super) fn human_store_rights(human: &UserId) -> [String; 57] {
     let colony_stream = kv_stream(COLONY_BUCKET);
     let channels = kv_stream(CHANNELS_BUCKET);
     let humans = kv_stream(HUMANS_BUCKET);
@@ -304,6 +304,8 @@ pub(super) fn human_store_rights(human: &UserId) -> [String; 56] {
         format!("$JS.API.STREAM.CREATE.{forge_state}"),
         format!("$JS.API.STREAM.INFO.{forge_state}"),
         format!("$JS.API.STREAM.UPDATE.{forge_state}"),
+        // Reading it by batched direct gets naming no subject, for `ants doctor`: how old the forge's announcement is.
+        format!("$JS.API.DIRECT.GET.{forge_state}"),
         // Creating a KV bucket first looks up the account's JetStream limits.
         "$JS.API.INFO".to_owned(),
         format!("$JS.API.STREAM.CREATE.{colony_stream}"),

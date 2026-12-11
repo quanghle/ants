@@ -56,6 +56,16 @@ impl State {
         Ok(changed)
     }
 
+    /// Take the announcements `meta.<source>` of the bucket alone.
+    pub async fn refresh_metas(&mut self, kv: &DirectKv) -> Result<()> {
+        for entry in kv.entries_after("meta.*", 0).await? {
+            if let Entry::Put { key, value, at, .. } = entry {
+                self.take(&key, value.as_deref(), at.into());
+            }
+        }
+        Ok(())
+    }
+
     /// Take the change of `key`; whether it changed what the state holds.
     fn take(&mut self, key: &str, value: Option<&[u8]>, at: DateTime<Utc>) -> bool {
         let Ok(parsed) = ForgeKey::parse(key) else { return false };

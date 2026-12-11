@@ -40,6 +40,7 @@ use crate::records::direct_kv::DirectKv;
 use crate::records::direct_kv::Lookup;
 
 mod forge;
+pub use forge::{Announcement, announcement, parked_on_forge};
 
 /// Queue group of the processes answering task changes: one of them takes each request.
 pub const QUEUE: &str = "taskadm";

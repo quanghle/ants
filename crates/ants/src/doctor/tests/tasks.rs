@@ -3,7 +3,7 @@
 //! the boards hold that nothing moves: a team with no lead, a channel named that does not exist, tasks of ants no
 //! daemon serves, stalled and overdue tasks;
 //! and the trail rule switched off by the colony or an ant here, or skipped by an ant in most of its recent attempts at
-//! tasks of untrusted origin.
+//! tasks of untrusted origin; and a forge's announcement stale while tasks wait on the forge.
 
 use ants_client::tasks::StoredTask;
 use ants_daemon::tasks::leads::Clocks;
@@ -13,7 +13,7 @@ use ants_proto::{
 };
 use chrono::{DateTime, TimeDelta, Utc};
 
-use super::super::tasks::{Look, check_task_changes, findings, trail_findings};
+use super::super::tasks::{Look, check_task_changes, findings, forge_findings, forge_reads, trail_findings};
 use super::*;
 use crate::test_support::colony::entry;
 
@@ -307,4 +307,40 @@ fn an_ant_skipping_the_trail_in_most_of_its_latest_attempts_closed_done_warns_wi
     // Too few attempts tell nothing.
     let few = [closed("sq-a", "dev-a", 1, req, Some("a hook: x")), closed("sq-b", "dev-a", 2, req, Some("a hook: y"))];
     assert_eq!(trail_findings(Ok(ColonySettings::default()), &[], Some(&few))[0].status, Status::Ok);
+}
+
+fn announced(secs: u64) -> Result<Option<ants_daemon::tasks::keeper::Announcement>, String> {
+    let age = std::time::Duration::from_secs(secs);
+    Ok(Some(ants_daemon::tasks::keeper::Announcement {
+        source: "s1".to_owned(),
+        base_url: "https://hub.example".to_owned(),
+        age,
+    }))
+}
+
+#[test]
+fn a_stale_forge_announcement_warns_while_tasks_wait_on_the_forge_and_a_fresh_one_is_ok() {
+    let stale = forge_findings(&["sq-1", "sq-2"], announced(300));
+    assert_eq!(stale.len(), 1, "{stale:#?}");
+    assert_eq!(stale[0].check, "forge state");
+    assert_eq!(stale[0].status, Status::Warn);
+    assert!(stale[0].detail.contains("meta.s1 (https://hub.example) was stored 5m ago"), "{}", stale[0].detail);
+    assert!(stale[0].detail.contains("check runs: 2 tasks (sq-1, sq-2)."), "{}", stale[0].detail);
+
+    let fresh = forge_findings(&["sq-1"], announced(299));
+    assert_eq!((fresh.len(), fresh[0].status), (1, Status::Ok), "{fresh:#?}");
+
+    assert!(forge_findings(&["sq-1"], Ok(None)).is_empty());
+    let unread = forge_findings(&["sq-1"], Err("no answer".to_owned()));
+    assert_eq!((unread.len(), unread[0].status), (1, Status::Skip), "{unread:#?}");
+}
+
+/// The credentials the CLI's human runs `ants doctor` with list, as published subjects (which `may_publish` matches
+/// exactly), what the read of the forge's announcement publishes to, else the check skips on every colony.
+#[test]
+fn a_humans_credentials_hold_every_right_the_forge_announcement_read_needs() {
+    let human = ants_proto::Permissions::for_user(&p("alice"), ants_proto::Role::Human);
+    for subject in forge_reads() {
+        assert!(human.publish.contains(&subject), "a human may not publish to {subject}");
+    }
 }

@@ -25,6 +25,51 @@ use crate::tasks::waits::checker::pull_request::waited_on;
 mod state;
 mod waits;
 
+/// How the forge's announcement `meta.<source>` stands, as `ants doctor` reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Announcement {
+    /// The source announcing: the newest of the announcements by when the server stored it.
+    pub source: String,
+    /// The origin of the forge's URLs.
+    pub base_url: String,
+    /// How long ago the server stored it, by the server's own clock.
+    pub age: Duration,
+}
+
+impl Announcement {
+    /// Whether it is too old for the keeper to judge a key missing from the state as gone.
+    pub fn is_stale(&self) -> bool {
+        self.age >= state::FRESH.to_std().unwrap_or_default()
+    }
+}
+
+/// The announcement of the colony's forge, the newest of its sources: none when the bucket holds none, as on a colony
+/// with no forge, or has not been created. Fails when the bucket or the server's clock cannot be read.
+pub async fn announcement(js: &jetstream::Context, domain: Option<&JsDomain>) -> Result<Option<Announcement>> {
+    let kv = DirectKv::whole(js, domain, ants_proto::FORGE_STATE_BUCKET).await?;
+    let mut state = state::State::default();
+    state.refresh_metas(&kv).await?;
+    let Some((source, meta)) = state.active() else { return Ok(None) };
+    let age = (state::server_now(js).await? - meta.put_at).to_std().unwrap_or_default();
+    Ok(Some(Announcement { source: source.to_owned(), base_url: meta.base_url.clone(), age }))
+}
+
+/// Whether `task` is parked on a wait for a pull request or a check run of the form of the colony's forge's URLs
+/// (`https://HOST/ACCOUNT/REPO#N`, `https://HOST/ACCOUNT/REPO/runs/ID`), which only the keeper judges, from the state.
+pub fn parked_on_forge(task: &Task) -> bool {
+    use ants_proto::TaskState;
+    let Some(wait) = task.wait.as_ref().filter(|w| task.state == TaskState::Waiting && w.is_armed()) else {
+        return false;
+    };
+    match wait.kind {
+        WaitKind::PullRequest => {
+            waited_on(task, wait.on.as_deref()).is_some_and(|url| waits::Target::pull(&url).is_some())
+        }
+        WaitKind::CiRun => wait.on.as_deref().is_some_and(|url| waits::Target::run(url).is_some()),
+        _ => false,
+    }
+}
+
 const RETRY: Duration = Duration::from_secs(3);
 
 /// What the armed wait of a task already delivers of an event, as the notice leaves out.
