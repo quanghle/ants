@@ -554,9 +554,6 @@ mod tests {
         std::fs::write(path, format!("server_name: \"{machine}\"\ncredentials: {creds:?}\n")).unwrap();
     }
 
-    /// An ant retired behind this machine's leaf node leaves its uplink, renewed for the same key and reconnected, and
-    /// its members; for another machine's leaf node, or when the uplink credentials do not read, what to run is said
-    /// and the members stay.
     /// The worktrees of a retired ant with nothing to lose go, once it stopped; the others stay, each named; an ant not
     /// known to have stopped keeps all.
     #[tokio::test]
@@ -620,6 +617,9 @@ mod tests {
         assert!(unknown.is_empty(), "no home, nothing to say: {unknown:?}");
     }
 
+    /// An ant retired behind this machine's leaf node leaves its uplink, renewed for the same key and reconnected, and
+    /// its members; for another machine's leaf node, or when the uplink credentials do not read, what to run is said
+    /// and the members stay.
     #[tokio::test]
     async fn a_retired_ant_leaves_the_uplink_of_this_machine_s_leaf_node() {
         let dir = ants_test_support::scratch_dir("leave-leaves");
