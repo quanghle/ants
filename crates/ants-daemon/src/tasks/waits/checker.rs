@@ -366,14 +366,29 @@ impl Checker<'_> {
             items: None,
             now,
         };
-        let reads = crate::sense::Reads { context, thread: None };
-        crate::sense::check_trail(trails, name, args, TRAIL_LIMIT, &reads).await
+        run_trail(trails, name, args, context).await
     }
 
     /// Whether [`TOKEN_ENV`] is set for the trail's reads: in the ant's `env` or the daemon's environment.
     fn token(&self) -> bool {
-        self.env.contains_key(TOKEN_ENV) || std::env::var_os(TOKEN_ENV).is_some()
+        has_token(self.env)
     }
+}
+
+/// Run the saved trail `name` with `args` through `trails` as a watcher, within [`TRAIL_LIMIT`], its reads in `context`.
+pub(crate) async fn run_trail(
+    trails: &dyn TrailChecks,
+    name: &str,
+    args: serde_json::Value,
+    context: conditions::Context<'_>,
+) -> Result<serde_json::Value> {
+    let reads = crate::sense::Reads { context, thread: None };
+    crate::sense::check_trail(trails, name, args, TRAIL_LIMIT, &reads).await
+}
+
+/// Whether [`TOKEN_ENV`] is set for a trail's reads: in the ant's `env` or the daemon's environment.
+pub(crate) fn has_token(env: &BTreeMap<String, String>) -> bool {
+    env.contains_key(TOKEN_ENV) || std::env::var_os(TOKEN_ENV).is_some()
 }
 
 /// When to check again a wait checked by a trail, `unchanged` checks having found it as it was.

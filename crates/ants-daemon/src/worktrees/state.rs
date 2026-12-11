@@ -274,6 +274,32 @@ impl Store {
         })
     }
 
+    /// The merged pull request found at `url`, as noted.
+    pub fn merged_pr(&self, url: &str) -> Option<MergedPr> {
+        self.state.locked().state.merged_prs.get(url).cloned()
+    }
+
+    /// Note that the pull request at `url` merged so.
+    pub fn record_merged_pr(&self, url: &str, merged: MergedPr) {
+        self.change(|state| {
+            let changed = state.merged_prs.insert(url.to_owned(), merged.clone()) != Some(merged);
+            ((), changed)
+        });
+    }
+
+    /// Note that `thread`'s worktree was removed, for making it again.
+    pub fn record_removed(&self, thread: &ThreadId, removed: Removed) {
+        self.change(|state| {
+            state.removed.insert(thread.clone(), removed);
+            ((), true)
+        });
+    }
+
+    /// Forget that `thread`'s worktree was removed, as when making it again, or its removal failed.
+    pub fn forget_removed(&self, thread: &ThreadId) {
+        self.change(|state| ((), state.removed.remove(thread).is_some()));
+    }
+
     /// Whether the state in memory is not in the file.
     pub fn is_dirty(&self) -> bool {
         self.state.locked().dirty

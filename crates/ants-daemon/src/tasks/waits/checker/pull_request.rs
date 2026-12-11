@@ -107,6 +107,11 @@ impl PullRef {
         })
     }
 
+    /// The pull request's number.
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
     /// Where the bus forge holds it, as `(origin, repo, number)` with the plain `REPO` that its state key `pull.REPO.N`
     /// names, the account's own bus holding no other account's: none for a GitHub or Forgejo pull request.
     pub fn bus(&self) -> Option<(&str, &str, u64)> {

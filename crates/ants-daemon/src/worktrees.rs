@@ -50,10 +50,13 @@ mod policy;
 mod register;
 mod repository;
 pub mod state;
+#[cfg_attr(not(test), expect(dead_code, reason = "the daemon-wide sweeper calls the verifier (Worktrees 4)"))]
+mod verify;
 
 pub use self::branches::Branch;
 pub(crate) use self::branches::branch_name;
 pub use self::policy::{per_thread, shares_git_workdir};
+pub use self::verify::{Fetched, Outcome, Verdict, Verified};
 
 /// Longest a git fetch for a thread's new branch may take.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -439,18 +442,7 @@ impl Worktrees {
     async fn remove(&self, thread: &ThreadId) -> Result<Option<Branch>> {
         let path = self.path(thread);
         let _alone = self.repository.changes.alone().await;
-        if let Err(e) = self.unregister(&path) {
-            tracing::debug!(%thread, error = format!("{e:#}"), "removing the thread's git worktree with git");
-            let removed =
-                git(&self.repo, [OsStr::new("worktree"), "remove".as_ref(), "--force".as_ref(), path.as_ref()]).await;
-            if let Err(e) = removed {
-                if path.join(".git").exists() {
-                    return Err(e);
-                }
-                std::fs::remove_dir_all(&path).with_context(|| format!("removing {}", path.display()))?;
-            }
-            git(&self.repo, ["worktree", "prune"]).await?;
-        }
+        self.unlink(thread, &path).await?;
         let counted = self.count(thread).await;
         let kept = counted.as_ref().ok().filter(|b| b.commits > 0).cloned();
         let branch = self.branch(thread);
@@ -469,6 +461,26 @@ impl Worktrees {
         }
         tracing::info!(%thread, worktree = %path.display(), "removed the git worktree of the expired thread");
         Ok(kept)
+    }
+}
+
+impl Worktrees {
+    /// Remove the worktree `path` of `thread` and its registration, by hand where it can be ([`Worktrees::unregister`]),
+    /// else with git. Held alone ([`repository::Changes::alone`]) by the caller.
+    async fn unlink(&self, thread: &ThreadId, path: &Path) -> Result<()> {
+        if let Err(e) = self.unregister(path) {
+            tracing::debug!(%thread, error = format!("{e:#}"), "removing the thread's git worktree with git");
+            let removed =
+                git(&self.repo, [OsStr::new("worktree"), "remove".as_ref(), "--force".as_ref(), path.as_ref()]).await;
+            if let Err(e) = removed {
+                if path.join(".git").exists() {
+                    return Err(e);
+                }
+                std::fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))?;
+            }
+            git(&self.repo, ["worktree", "prune"]).await?;
+        }
+        Ok(())
     }
 }
 
