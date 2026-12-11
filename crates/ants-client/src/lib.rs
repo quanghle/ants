@@ -6,8 +6,8 @@
 //!   which a reader refuses ([`relayed`]), the human's inbox with what its read marker tells unread ([`inbox`]), what
 //!   the entries tell of each thread ([`facts`]), the questions to humans no answer was read to ([`questions`]) and
 //!   what waits on the human, its home ([`home`]), the teams with
-//!   the changes a human makes of them ([`teams`]), the tasks as read from their stores ([`tasks`]), and a message's
-//!   markdown as a tree safe to show ([`markdown`]);
+//!   the changes a human makes of them ([`teams`]), the tasks as read from their stores ([`tasks`]), the threads a
+//!   pull request is linked to ([`pulls`]), and a message's markdown as a tree safe to show ([`markdown`]);
 //! - what a human sends ([`sending`]), and the requests of its reads and writes with the reading of their answers
 //!   ([`requests`]), the last message of each key of a bucket among them ([`lasts`]);
 //! - those reads and writes themselves ([`client`]), over a transport of four calls that names no runtime
@@ -32,6 +32,7 @@ pub mod inbox;
 pub mod lasts;
 pub mod markdown;
 pub mod parser;
+pub mod pulls;
 pub mod questions;
 pub mod relayed;
 pub mod requests;

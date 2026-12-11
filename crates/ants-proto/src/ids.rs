@@ -332,6 +332,26 @@ impl ThreadId {
         Self(format!("{prefix}{}-{hash:016x}", &human.as_str()[..keep]))
     }
 
+    /// When the thread started, as its id tells: the time of a generated id ([`ThreadId::generate`], the id of a task's
+    /// thread or of the post that starts one), the start of the day (UTC) of an activity thread's. None for any other
+    /// id. The clock that made the id may differ from the stream's, so a thread's first message is stored at about
+    /// this time, not exactly then.
+    pub fn started_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        if let Some(day) = self.activity_day() {
+            return Some(day.and_hms_opt(0, 0, 0)?.and_utc());
+        }
+        let (secs, nanos) = Uuid::parse_str(&self.0).ok()?.get_timestamp()?.to_unix();
+        chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, nanos)
+    }
+
+    /// The day (UTC) an activity thread gathers the reports of.
+    fn activity_day(&self) -> Option<chrono::NaiveDate> {
+        if !self.is_activity() {
+            return None;
+        }
+        chrono::NaiveDate::parse_from_str(self.0.get(ACTIVITY_PREFIX.len()..ACTIVITY_PREFIX.len() + 8)?, "%Y%m%d").ok()
+    }
+
     /// Whether the thread gathers an assistant's reports to its human ([`ThreadId::activity`]).
     pub fn is_activity(&self) -> bool {
         self.0.strip_prefix(ACTIVITY_PREFIX).is_some_and(|rest| {
@@ -380,6 +400,21 @@ mod tests {
     fn generated_thread_ids_are_valid_tokens() {
         let t = ThreadId::generate();
         assert_eq!(t.as_str().parse::<ThreadId>().unwrap(), t);
+    }
+
+    #[test]
+    fn a_thread_s_id_tells_when_it_started_if_it_is_time_ordered_or_an_activity_thread() {
+        let before = chrono::Utc::now() - chrono::TimeDelta::seconds(1);
+        let started = ThreadId::generate().started_at().unwrap();
+        assert!(started > before && started <= chrono::Utc::now(), "{started}");
+        let post = ThreadId::of_post("0190a3b4-5c6d-7e8f-9a0b-1c2d3e4f5a6b".parse().unwrap());
+        assert_eq!(post.started_at().unwrap().to_rfc3339(), "2024-07-11T21:30:24.749+00:00");
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 17).unwrap();
+        let acts = ThreadId::activity(&p("alice"), day).started_at();
+        assert_eq!(acts.unwrap().to_rfc3339(), "2026-11-17T00:00:00+00:00");
+        for other in ["t1", "acts-x", "acts-20261399-alice", "9f1c3f3e-3f0e-4b8e-8f3e-0b8f3e3f0e3f"] {
+            assert_eq!(other.parse::<ThreadId>().unwrap().started_at(), None, "{other}");
+        }
     }
 
     #[test]

@@ -26,6 +26,8 @@ struct Kept {
     subject: String,
     headers: Vec<(String, String)>,
     payload: Vec<u8>,
+    /// When the stream stored it, by default a second of 2026-11-20 10:00 told by its sequence.
+    time: Option<String>,
 }
 
 #[derive(Default)]
@@ -38,6 +40,10 @@ struct Inner {
     asked: Vec<String>,
     /// What another device does to the read marker of `alice` right after it is next read.
     racing: VecDeque<ReadMarker>,
+    /// The time the next message stored is stored at, once.
+    next_time: Option<String>,
+    /// How many messages the batched direct gets of the streams answered with.
+    served: std::cell::Cell<usize>,
 }
 
 /// A server in memory: the `ANTS` stream over `ants.>`, a stream per bucket over `$KV.<bucket>.>`, of which the
@@ -110,7 +116,8 @@ impl Inner {
         }
         let seq = self.last_seq(&stream) + 1;
         let (headers, payload) = (message.headers.clone(), message.payload.clone());
-        self.kept.push(Kept { stream: stream.clone(), seq, subject, headers, payload });
+        let time = self.next_time.take();
+        self.kept.push(Kept { stream: stream.clone(), seq, subject, headers, payload, time });
         Some(serde_json::json!({ "stream": stream, "domain": "hub", "seq": seq }).to_string().into_bytes())
     }
 
@@ -122,28 +129,44 @@ impl Inner {
             .header("Nats-Stream", kept.stream.clone())
             .header("Nats-Subject", kept.subject.clone())
             .header("Nats-Sequence", kept.seq.to_string())
-            .header("Nats-Time-Stamp", format!("2026-11-20T10:00:{:02}Z", kept.seq % 60))
+            .header(
+                "Nats-Time-Stamp",
+                kept.time.clone().unwrap_or_else(|| format!("2026-11-20T10:00:{:02}Z", kept.seq % 60)),
+            )
     }
 
-    /// Answer a batched direct get of `ANTS` on its reply subject.
-    fn batch(&self, get: &Message) {
+    /// Answer a batched direct get of `stream` on its reply subject.
+    fn batch(&self, stream: &str, get: &Message) {
         let request: serde_json::Value = serde_json::from_slice(&get.payload).unwrap();
         let reply = get.reply.as_deref().unwrap();
         let (from, filter) = (request["seq"].as_u64().unwrap_or(1), request["next_by_subj"].as_str().unwrap());
         let batch = request["batch"].as_u64().unwrap() as usize;
-        let found: Vec<&Kept> =
-            self.kept.iter().filter(|k| k.stream == "ANTS" && k.seq >= from && matches(filter, &k.subject)).collect();
+        let since = request["start_time"].as_str().map(|time| time.parse::<DateTime<Utc>>().unwrap());
+        let stamp = |k: &Kept| {
+            k.time
+                .clone()
+                .unwrap_or_else(|| format!("2026-11-20T10:00:{:02}Z", k.seq % 60))
+                .parse::<DateTime<Utc>>()
+                .unwrap()
+        };
+        let found: Vec<&Kept> = self
+            .kept
+            .iter()
+            .filter(|k| k.stream == stream && k.seq >= from && matches(filter, &k.subject))
+            .filter(|k| since.is_none_or(|since| stamp(k) >= since))
+            .collect();
         if found.is_empty() {
             self.deliver(&Message { status: Some(404), ..Message::new(reply, "") });
             return;
         }
         for kept in found.iter().take(batch) {
+            self.served.set(self.served.get() + 1);
             self.deliver(&Self::got(kept, reply));
         }
         let end = Message { status: Some(204), description: Some("EOB".into()), ..Message::new(reply, "") };
         let pending = found.len().saturating_sub(batch);
         let end = end.header("Nats-Num-Pending", pending.to_string());
-        self.deliver(&end.header("Nats-Last-Sequence", self.last_seq("ANTS").to_string()));
+        self.deliver(&end.header("Nats-Last-Sequence", self.last_seq(stream).to_string()));
     }
 }
 
@@ -160,6 +183,12 @@ impl Server {
 
     fn send(&self, envelope: &Envelope) -> u64 {
         self.put(&envelope.subject(), serde_json::to_vec(envelope).unwrap())
+    }
+
+    /// Store `payload` on `subject` at `time`, as another client's publish stored then.
+    fn put_at(&self, time: &str, subject: &str, payload: impl Into<Vec<u8>>) -> u64 {
+        self.0.borrow_mut().next_time = Some(time.to_owned());
+        self.put(subject, payload)
     }
 
     /// Publish `message` live, as another client does.
@@ -188,8 +217,10 @@ impl Transport for Server {
     fn publish(&self, message: Message) -> Pending<'_, Result<(), TransportError>> {
         let mut inner = self.0.borrow_mut();
         inner.asked.push(message.subject.clone());
-        if message.subject == format!("{API}DIRECT.GET.ANTS") {
-            inner.batch(&message);
+        let batch = message.subject.strip_prefix(&format!("{API}DIRECT.GET.")).filter(|stream| !stream.contains('.'));
+        if let Some(stream) = batch {
+            let stream = stream.to_owned();
+            inner.batch(&stream, &message);
         } else if let (Some(answer), Some(reply)) = (inner.store(&message), &message.reply) {
             inner.deliver(&Message::new(reply.clone(), answer));
         }
@@ -535,3 +566,5 @@ fn live_updates_are_taken_only_as_their_subjects_name_them() {
     assert_eq!(block_on(inbox.next()).unwrap(), reply);
     assert!(block_on(inbox.next()).is_err());
 }
+
+mod threads;

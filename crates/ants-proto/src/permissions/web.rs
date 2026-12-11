@@ -6,7 +6,7 @@ use super::{Permissions, kv_stream};
 use crate::{ACCOUNT_HOLDER_KEY, PRESENCE_BUCKET, ReadMarker};
 use crate::{
     COLONY_BUCKET, HUMANS_BUCKET, IDENTITIES_BUCKET, MACHINES_BUCKET, OWNERS_BUCKET, READ_BUCKET, Role, STREAM,
-    TEAM_DIRECTORY_KEY, TEAMS_BUCKET, UserId, inbox_prefix, subject,
+    TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, UserId, inbox_prefix, subject,
 };
 
 /// The user JWT tag of web credentials: a human's device that is a page of the web client, with the rights of
@@ -33,7 +33,8 @@ impl Permissions {
     /// them; reads the team directory ([`TEAMS_BUCKET`]) by direct gets naming no subject and puts it by
     /// compare-and-set under its one key, [`TEAM_DIRECTORY_KEY`], reading the ants' identity records
     /// ([`IDENTITIES_BUCKET`]) by direct gets naming no subject to check a team's members and name; asks for its
-    /// own renewal; and asks the daemon serving an ant for its core and provider memories ([`subject::memories`]), as
+    /// own renewal; reads the task log ([`TASKS_BUCKET`]) by direct gets naming no subject, which a pull request's
+    /// linked threads are resolved from; and asks the daemon serving an ant for its core and provider memories ([`subject::memories`]), as
     /// any human may, which is no admin order; and reads the hub's ants version, the one record
     /// [`ACCOUNT_HOLDER_KEY`] of [`MACHINES_BUCKET`] by a direct get naming its subject, never the bucket's other
     /// records. It hears its reply inboxes, the messages to it and those sent under its
@@ -60,6 +61,7 @@ impl Permissions {
             format!("$JS.API.DIRECT.GET.{}", kv_stream(TEAMS_BUCKET)),
             subject::kv(TEAMS_BUCKET, TEAM_DIRECTORY_KEY),
             format!("$JS.API.DIRECT.GET.{}", kv_stream(IDENTITIES_BUCKET)),
+            format!("$JS.API.DIRECT.GET.{}", kv_stream(TASKS_BUCKET)),
             format!("$JS.API.DIRECT.GET.{}.{}", kv_stream(MACHINES_BUCKET), subject::account_holder()),
             subject::renew(human.as_str()),
             subject::ALL_MEMORIES_REQUESTS.to_owned(),
@@ -107,6 +109,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "the page's every right, and every right it is refused, listed whole")]
     fn web_credentials_allow_what_the_page_s_views_use_and_nothing_else() {
         let alice = p("alice");
         let web = Permissions::for_web(&alice);
@@ -125,6 +128,7 @@ mod tests {
                 "$JS.API.DIRECT.GET.KV_ants_teams",
                 "$KV.ants_teams.directory",
                 "$JS.API.DIRECT.GET.KV_ants_identities",
+                "$JS.API.DIRECT.GET.KV_ants_tasks",
                 "$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account",
                 "ants.renew.alice",
                 "ants.memories.*",
@@ -211,6 +215,24 @@ mod tests {
     }
 
     #[test]
+    fn web_credentials_read_the_task_log_by_direct_gets_and_nothing_else_of_the_tasks() {
+        let alice = p("alice");
+        let web = Permissions::for_web(&alice);
+        let allowed = |subject: &str| web.publish.iter().any(|have| covers(have, subject));
+        assert!(allowed("$JS.API.DIRECT.GET.KV_ants_tasks"));
+        for refused in [
+            "$JS.API.STREAM.INFO.KV_ants_tasks",
+            "$JS.API.CONSUMER.CREATE.KV_ants_tasks",
+            "$JS.API.DIRECT.GET.KV_ants_boards",
+            "$JS.API.DIRECT.GET.KV_ants_task_queue",
+            "$KV.ants_tasks.sq.1rm",
+        ] {
+            assert!(!allowed(refused), "{refused} is allowed");
+        }
+        assert!(!allowed(&subject::taskadm_human(&alice)));
+    }
+
+    #[test]
     fn web_credentials_are_the_same_for_every_human_and_take_a_hub_s_domain() {
         let renamed = |p: Permissions| -> Vec<String> {
             p.publish.into_iter().chain(p.subscribe).map(|s| s.replace("bob", "alice")).collect()
@@ -236,6 +258,7 @@ mod tests {
                 "$JS.hub.API.DIRECT.GET.KV_ants_teams",
                 "$JS.hub.API.$KV.ants_teams.directory",
                 "$JS.hub.API.DIRECT.GET.KV_ants_identities",
+                "$JS.hub.API.DIRECT.GET.KV_ants_tasks",
                 "$JS.hub.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account",
             ]
         );

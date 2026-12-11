@@ -84,6 +84,12 @@ pub struct Window {
     /// the last message stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until_seq: Option<u64>,
+    /// Up to the last message stored at this time or before; the read ends at the first stored later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+    /// Only the entries of this thread: the window is still read in full, so bound it ([`Client::thread_reader`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadId>,
 }
 
 /// What one batched get of a [`Reader`] found.
@@ -191,6 +197,8 @@ impl Client {
             filter: window.scope.filter(),
             at,
             until: window.until_seq,
+            until_at: window.until,
+            thread: window.thread,
             replies: None,
             done: false,
         }
@@ -380,6 +388,8 @@ pub struct Reader {
     filter: &'static str,
     at: Position,
     until: Option<u64>,
+    until_at: Option<DateTime<Utc>>,
+    thread: Option<ThreadId>,
     /// Where the answers to this reader's gets come, once it asked for a page.
     replies: Option<(String, Box<dyn Subscription>)>,
     done: bool,
@@ -413,8 +423,9 @@ impl Reader {
         let Some((reply, replies)) = &mut self.replies else { return Ok(()) };
         let get = requests::batch_get(self.client.session.domain.as_ref(), self.filter, &self.at, reply.clone());
         self.client.transport.publish(get).await.map_err(|e| Error::transport(WHAT, e))?;
-        let until = self.until;
+        let (until, until_at) = (self.until, self.until_at);
         let past = |seq: u64| until.is_some_and(|until| seq > until);
+        let late = |at: DateTime<Utc>| until_at.is_some_and(|until| at > until);
         let mut got = 0;
         loop {
             let answer = replies.next(Some(REQUEST_WAIT)).await.map_err(|e| Error::transport(WHAT, e))?;
@@ -428,11 +439,12 @@ impl Reader {
                     self.at.after(seq);
                     continue;
                 }
-                Got::Stored(stored) if past(stored.seq) => self.done = true,
+                Got::Stored(stored) if past(stored.seq) || late(stored.stored_at) => self.done = true,
                 Got::Stored(stored) => {
                     got += 1;
                     self.at.after(stored.seq);
                     match self.parser.entry(stored.seq, stored.stored_at, &stored.subject, &stored.payload) {
+                        Some(entry) if self.thread.as_ref().is_some_and(|thread| entry.thread_id != *thread) => {}
                         Some(entry) => page.entries.push(entry),
                         None => page.skipped += 1,
                     }
@@ -483,6 +495,7 @@ impl InboxFeed {
 
 pub mod tasks;
 pub mod teams;
+pub mod threads;
 
 #[cfg(test)]
 mod tests;
