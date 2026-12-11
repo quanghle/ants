@@ -8,7 +8,7 @@ use ants_proto::PERMISSIONS_VERSION;
 
 use super::{Check, Identity, Setup, Status};
 use crate::auth;
-use crate::credentials::backup;
+use crate::credentials::{backup, revoke};
 use crate::people::humans::{Me, Rights};
 
 pub(super) fn check_cli_creds(setup: &Setup, now: u64, checks: &mut Vec<Check>) -> Option<Identity> {
@@ -160,6 +160,52 @@ fn unloaded(check: &str, e: &anyhow::Error, issue: Vec<String>) -> Check {
     }
     let restore = "restore the seed from a backup of the OS credential store, or issue the credentials again:";
     Check::fail(check, format!("{e:#}"), std::iter::once(restore.to_owned()).chain(issue).collect())
+}
+
+/// The most revocations an account carries before its JWT nears the 1 MiB NATS accepts in an update (about 93 bytes
+/// each on top of the account's exports): a push or a host's revocation request is refused from there on.
+pub(super) const REVOCATION_CAP: usize = 8_000;
+/// The revocations from which `account revocations` warns: 80% of [`REVOCATION_CAP`].
+const REVOCATION_WARN: usize = REVOCATION_CAP / 5 * 4;
+
+/// How many revocations of credentials still valid at `now` the bus's account and the store account of `team` carry,
+/// each against [`REVOCATION_CAP`]: a warning from [`REVOCATION_WARN`], a failure at the cap; none without account
+/// keys.
+pub(super) fn check_revocations(team: &Path, now: u64) -> Vec<Check> {
+    if !auth::holds_colony(team) {
+        return Vec::new();
+    }
+    let check = "account revocations";
+    let counts = match revoke::active(team, now) {
+        Ok(counts) => counts,
+        Err(e) => return vec![Check::warn(check, format!("{e:#}"), Vec::new())],
+    };
+    let fix = || {
+        vec![
+            "expired revocations leave with the next `ants auth revoke` or `ants auth push`; for the rest, issue the \
+             live credentials that never expire again and rotate to a new colony account"
+                .to_owned(),
+        ]
+    };
+    ["bus", "store"]
+        .into_iter()
+        .zip(counts)
+        .map(|(account, count)| {
+            let detail = format!(
+                "the {account} account carries {count} of {REVOCATION_CAP} revocations ({}%)",
+                count * 100 / REVOCATION_CAP
+            );
+            if count >= REVOCATION_CAP {
+                let detail = format!("{detail}: a push of its JWT and a host's revocation request are refused");
+                Check::fail(check, detail, fix())
+            } else if count >= REVOCATION_WARN {
+                let detail = format!("{detail}: its JWT nears what NATS accepts in an update");
+                Check::warn(check, detail, fix())
+            } else {
+                Check::ok(check, detail)
+            }
+        })
+        .collect()
 }
 
 /// Whether a backup of `ants auth backup` holds the account keys of `team` and every key issued and revoked since

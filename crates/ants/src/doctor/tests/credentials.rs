@@ -23,6 +23,42 @@ fn the_backup_check_warns_until_a_backup_holds_every_key_issued() {
 }
 
 #[test]
+fn the_revocations_check_counts_the_unexpired_ones_per_account_and_warns_at_80_percent_and_fails_at_the_cap() {
+    let root = ants_test_support::scratch_dir("doctor-revocations");
+    let team = root.join("auth");
+    assert!(check_revocations(&team, 100).is_empty(), "no account keys here");
+    let shared = root.join("shared");
+    auth::init(&team).unwrap();
+    auth::init_shared(&shared).unwrap();
+    for dir in [&team, &shared] {
+        let [bus, store] = check_revocations(dir, 100).try_into().unwrap();
+        assert_eq!((bus.status, store.status), (Status::Ok, Status::Ok));
+        assert_eq!(bus.detail, "the bus account carries 0 of 8000 revocations (0%)");
+    }
+    let revoked = |expiring: usize, forever: usize| {
+        let entry = |n: usize, expires_at: Option<u64>| serde_json::json!({ "key": format!("U{n:055}"), "revoked_at": 50, "expires_at": expires_at });
+        let all: Vec<_> = (0..expiring)
+            .map(|n| entry(n, Some(90)))
+            .chain((expiring..expiring + forever).map(|n| entry(n, None)))
+            .collect();
+        std::fs::write(team.join(revoke::REVOKED), serde_json::to_vec(&all).unwrap()).unwrap();
+    };
+    revoked(7_000, 6_399);
+    let checks = check_revocations(&team, 100);
+    assert!(checks.iter().all(|c| c.status == Status::Ok), "the expired are not counted: {checks:#?}");
+    assert_eq!(checks[0].detail, "the bus account carries 6399 of 8000 revocations (79%)");
+    revoked(0, 6_400);
+    let checks = check_revocations(&team, 100);
+    assert!(checks.iter().all(|c| c.status == Status::Warn), "{checks:#?}");
+    assert!(checks[1].detail.starts_with("the store account carries 6400 of 8000 revocations (80%)"), "{}", checks[1]);
+    revoked(0, 8_000);
+    let checks = check_revocations(&team, 100);
+    assert!(checks.iter().all(|c| c.status == Status::Fail), "{checks:#?}");
+    assert!(checks[0].detail.contains("are refused") && !checks[0].fix.is_empty(), "{}", checks[0]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn the_host_check_wants_host_credentials_of_the_machine_once_ants_have_credentials() {
     let dir = ants_test_support::scratch_dir("doctor-host");
     let team = dir.join("team");

@@ -23,7 +23,7 @@ use self::ants::{
     check_trail_gates, check_trail_saves, check_turn_budgets,
 };
 use self::channels::check_channels;
-use self::credentials::{check_backup, check_cli_creds};
+use self::credentials::{check_backup, check_cli_creds, check_revocations};
 use self::humans::check_config_humans;
 use self::leaf_node::{Leaf, check_leaf};
 use self::moves::check_moves;
@@ -266,6 +266,7 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
     // After the CLI's connection, which has the hub load the bus's account if no member connected yet.
     checks.push(check_store_account(setup, through_leaf).await);
     checks.extend(check_backup(&setup.team));
+    checks.extend(check_revocations(&setup.team, now));
     checks.extend(check_leaf(setup, leaf, ants, human, connected.as_ref(), managed, now).await);
     let (services, transports) = {
         let mut services = Services::under(setup.home.clone());

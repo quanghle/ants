@@ -94,18 +94,79 @@ fn consumers_warn_near_the_limit_the_hub_enforces() {
 fn storage_warns_past_the_share_naming_the_largest_streams() {
     let config = Path::new("ants.toml");
     let usage = |used, limit| Usage { domain: None, leaf: false, store: storage::Store::File, used, limit };
-    assert_eq!(storage_check(&usage(79, Some(100)), &[], 80, config).status, Status::Ok);
-    let full = storage_check(&usage(90, Some(100)), &[("ANTS".to_owned(), 70)], 80, config);
+    assert_eq!(storage_check(&usage(79, Some(100)), &[], 80, config, false).status, Status::Ok);
+    let full = storage_check(&usage(90, Some(100)), &[("ANTS".to_owned(), 70)], 80, config, false);
     assert_eq!(full.status, Status::Warn);
     assert!(full.detail.ends_with("past 80%: once full, JetStream refuses new messages; using most: ANTS 70 B"));
     assert!(full.fix[0].contains("max_file_store"), "{:?}", full.fix);
-    let unknown = storage_check(&usage(90, None), &[], 80, config);
+    let unknown = storage_check(&usage(90, None), &[], 80, config, false);
     assert_eq!(unknown.status, Status::Ok);
     assert!(
         unknown
             .detail
             .ends_with("limit unknown: set max_file_store in [storage] of ants.toml to be warned before it fills")
     );
+}
+
+#[test]
+fn a_hosted_account_s_full_storage_is_the_host_s_to_raise() {
+    let config = Path::new("ants.toml");
+    let usage = |leaf, store| Usage { domain: None, leaf, store, used: 90, limit: Some(100) };
+    let hosted = storage_check(&usage(false, storage::Store::Memory), &[], 80, config, true);
+    assert_eq!(hosted.status, Status::Warn);
+    assert!(hosted.fix[0].contains("ants dead list") && hosted.fix[0].contains("host to raise"), "{:?}", hosted.fix);
+    assert!(hosted.fix[0].ends_with("max_memory"), "{:?}", hosted.fix);
+    let leaf = storage_check(&usage(true, storage::Store::File), &[], 80, config, true);
+    assert!(leaf.fix[0].contains("uplink"), "the leaf node's is this machine's: {:?}", leaf.fix);
+}
+
+#[test]
+fn account_caps_warn_past_the_share_and_a_required_max_bytes_always() {
+    use ants_daemon::monitoring::storage::{AccountCaps, Count};
+    let count = |noun, used, limit| Count { noun, used, limit };
+    let caps = |streams, consumers, max_bytes_required| AccountCaps {
+        streams: count("streams", streams, Some(10)),
+        consumers: count("consumers", consumers, None),
+        max_bytes_required,
+    };
+    let quiet = account_checks(&caps(7, 5000, false), 80, true);
+    assert_eq!(
+        quiet.iter().map(|c| (c.check.as_str(), c.status, c.detail.as_str())).collect::<Vec<_>>(),
+        [
+            ("account streams", Status::Ok, "7 of 10 streams (70%)"),
+            ("account consumers", Status::Ok, "5000 consumers, no account limit"),
+        ]
+    );
+    let near = account_checks(&caps(8, 0, true), 80, true);
+    assert_eq!(
+        near.iter().map(|c| (c.check.as_str(), c.status)).collect::<Vec<_>>(),
+        [("account streams", Status::Warn), ("account consumers", Status::Ok), ("account limits", Status::Warn),]
+    );
+    assert_eq!(near[0].detail, "8 of 10 streams (80%), past 80%: once full, no more streams can be created");
+    assert!(near[0].fix[0].starts_with("ask the hub host to raise the account's max_streams"), "{:?}", near[0].fix);
+    assert!(near[2].fix[0].contains("max_bytes_required: false"), "{:?}", near[2].fix);
+    let own = account_checks(&caps(10, 0, true), 80, false);
+    assert!(own[0].fix[0].starts_with("raise max_streams in the limits of the store account"), "{:?}", own[0].fix);
+    let consumers = AccountCaps { consumers: count("consumers", 90, Some(100)), ..caps(0, 0, false) };
+    assert_eq!(account_checks(&consumers, 80, true)[1].status, Status::Warn);
+    assert_eq!(account_checks(&consumers, 0, true)[1].status, Status::Ok, "no warning at 0");
+}
+
+/// A colony on a shared cluster holds no operator and system account keys: the hub's resolver and store account are
+/// its host's, and their checks skip, naming the host, without connecting.
+#[tokio::test]
+async fn the_resolver_and_store_account_checks_skip_cleanly_in_a_shared_cluster_colony() {
+    let Some(server) = Server::start() else { return };
+    let team = server.dir().join("shared-auth");
+    auth::init_shared(&team).unwrap();
+    assert!(auth::holds_colony(&team) && !auth::holds_operator(&team));
+    let setup = Setup { team, ..setup(&server, None) };
+    for through_leaf in [false, true] {
+        for check in [check_resolver(&setup, through_leaf).await, check_store_account(&setup, through_leaf).await] {
+            assert_eq!(check.status, Status::Skip, "{check}");
+            assert!(check.detail.starts_with("shared-cluster colony (no operator/system account keys)"), "{check}");
+        }
+    }
 }
 
 #[tokio::test]

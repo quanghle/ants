@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use ants_daemon::monitoring::storage::{self, Usage};
+use ants_daemon::monitoring::storage::{self, AccountCaps, Usage};
 use ants_daemon::secrets::keystore;
 use ants_daemon::{bus, hub};
 use ants_proto::{STREAM, UserId, inbox_consumer};
@@ -296,32 +296,88 @@ pub(super) async fn check_storage(
     if !rights.may_publish("$JS.API.INFO") {
         return vec![Check::skip(check, "the credentials may not read the account's JetStream info")];
     }
-    let measured = tokio::time::timeout(NETWORK_TIMEOUT * 2, storage::measure(js, setup.js_domain.as_ref(), &settings));
-    let usages = match measured.await {
-        Ok(Ok(usages)) => usages,
+    let measured =
+        tokio::time::timeout(NETWORK_TIMEOUT * 2, storage::measure_with_caps(js, setup.js_domain.as_ref(), &settings));
+    let measured = match measured.await {
+        Ok(Ok(measured)) => measured,
         Ok(Err(e)) => return vec![Check::skip(check, format!("{e:#}"))],
         Err(_) => return vec![Check::skip(check, "no account info in time")],
     };
     let warn_percent = Some(settings.warn_percent).filter(|p| *p > 0).unwrap_or(storage::DEFAULT_WARN_PERCENT);
+    let hosted = !auth::holds_operator(&setup.team);
     let mut checks = Vec::new();
-    for usage in &usages {
+    for usage in &measured.usages {
         let mut largest = Vec::new();
         if usage.over(warn_percent) && rights.may_publish("$JS.API.STREAM.LIST") {
             largest = storage::largest(js, usage, 3).await.unwrap_or_default();
         }
-        checks.push(storage_check(usage, &largest, warn_percent, &setup.config));
+        checks.push(storage_check(usage, &largest, warn_percent, &setup.config, hosted));
+    }
+    checks.extend(measured.caps.iter().flat_map(|caps| account_checks(caps, warn_percent, hosted)));
+    checks
+}
+
+/// The `account streams`, `account consumers` and, when the account requires `max_bytes`, `account limits` checks
+/// of the hub account's `caps`. `hosted` when the account's limits are the NATS host's to raise, not this machine's:
+/// a shared cluster's, or one whose operator keys are elsewhere.
+pub(super) fn account_checks(caps: &AccountCaps, warn_percent: u8, hosted: bool) -> Vec<Check> {
+    let mut checks = Vec::new();
+    for (check, count, setting) in
+        [("account streams", caps.streams, "max_streams"), ("account consumers", caps.consumers, "max_consumers")]
+    {
+        if !count.over(warn_percent) {
+            checks.push(Check::ok(check, count.to_string()));
+            continue;
+        }
+        let detail = format!("{count}, past {warn_percent}%: once full, no more {} can be created", count.noun);
+        let raise = if hosted {
+            format!("ask the hub host to raise the account's {setting}, or remove {} no longer needed", count.noun)
+        } else {
+            format!(
+                "raise {setting} in the limits of the store account's JetStream, or remove {} no longer needed",
+                count.noun
+            )
+        };
+        checks.push(Check::warn(check, detail, vec![raise]));
+    }
+    if caps.max_bytes_required {
+        let detail = "the account requires max_bytes on every stream and bucket, which ants creates without: creating \
+                      one fails";
+        let fix = if hosted {
+            "ask the hub host to set max_bytes_required: false on the account"
+        } else {
+            "set max_bytes_required: false in the limits of the store account's JetStream"
+        };
+        checks.push(Check::warn("account limits", detail, vec![fix.to_owned()]));
     }
     checks
 }
 
-pub(super) fn storage_check(usage: &Usage, largest: &[(String, u64)], warn_percent: u8, config: &Path) -> Check {
+/// A `storage` check of `usage`; `hosted` as for [`account_checks`], when the fix to a full account store is removing
+/// data or asking the host, not editing a `nats-server` configuration this machine does not hold.
+pub(super) fn storage_check(
+    usage: &Usage,
+    largest: &[(String, u64)],
+    warn_percent: u8,
+    config: &Path,
+    hosted: bool,
+) -> Check {
     let check = "storage";
     if usage.over(warn_percent) {
         let mut detail = format!("{usage}, past {warn_percent}%: once full, JetStream refuses new messages");
         if let Some(streams) = storage::using_most(largest) {
             let _ = write!(detail, "; using most: {streams}");
         }
-        return Check::warn(check, detail, vec![usage.fix()]);
+        let fix = if usage.leaf || !hosted {
+            usage.fix()
+        } else {
+            format!(
+                "remove what is no longer needed (`ants dead list` shows dead letters), or ask the hub host to raise \
+                 the account's {}",
+                usage.store.account_limit()
+            )
+        };
+        return Check::warn(check, detail, vec![fix]);
     }
     if usage.limit.is_none() {
         let setting = usage.store.setting();
@@ -391,6 +447,11 @@ pub(super) async fn check_resolver(setup: &Setup, through_leaf: bool) -> Check {
 /// sign; else the `check` named `check` saying why there is none.
 async fn connect_hub_system(setup: &Setup, through_leaf: bool, check: &str) -> Result<async_nats::Client, Check> {
     let conf = setup.team.join(auth::SERVER_CONF);
+    if auth::holds_colony(&setup.team) && !auth::holds_operator(&setup.team) {
+        let detail = "shared-cluster colony (no operator/system account keys): the hub host manages the resolver and \
+                      store account";
+        return Err(Check::skip(check, detail));
+    }
     if !auth::holds_operator(&setup.team) {
         let detail = format!(
             "no operator and system account keys in {}: only the bus's system account can ask, so run `ants doctor` \

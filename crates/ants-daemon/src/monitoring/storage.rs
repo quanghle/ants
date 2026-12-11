@@ -147,6 +147,14 @@ impl Store {
         }
     }
 
+    /// Its limit in an account's JetStream limits.
+    pub fn account_limit(self) -> &'static str {
+        match self {
+            Self::File => "max_storage",
+            Self::Memory => "max_memory",
+        }
+    }
+
     fn holds(self, storage: StorageType) -> bool {
         matches!((self, storage), (Self::File, StorageType::File) | (Self::Memory, StorageType::Memory))
     }
@@ -231,6 +239,15 @@ impl fmt::Display for Usage {
     }
 }
 
+/// What one read of the account's JetStream info tells: the usage of the hub's JetStream and of the leaf node's own
+/// (when the client connects through one), and the hub account's [`AccountCaps`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Measured {
+    pub usages: Vec<Usage>,
+    /// The hub account's caps; none when the hub's JetStream did not answer.
+    pub caps: Option<AccountCaps>,
+}
+
 /// The usage of the hub's JetStream, through `js` (of `hub_domain`), and of the leaf node's the client of `js`
 /// connects to, when it has one: the JetStream answering without a domain, in another domain. Fails when neither
 /// answers.
@@ -239,18 +256,87 @@ pub async fn measure(
     hub_domain: Option<&JsDomain>,
     settings: &Settings,
 ) -> Result<Vec<Usage>> {
+    measure_with_caps(js, hub_domain, settings).await.map(|measured| measured.usages)
+}
+
+/// [`measure`], with the hub account's [`AccountCaps`] from the same two requests.
+pub async fn measure_with_caps(
+    js: &jetstream::Context,
+    hub_domain: Option<&JsDomain>,
+    settings: &Settings,
+) -> Result<Measured> {
     let plain = jetstream::new(js.client());
     let (hub, own) = tokio::join!(js.query_account(), plain.query_account());
-    let mut found = Vec::new();
-    let hub = hub.map(|account| found.extend(usages(&account, JetStream::Hub, settings)));
+    let mut measured = Measured::default();
+    let hub = hub.map(|account| {
+        measured.usages.extend(usages(&account, JetStream::Hub, settings));
+        measured.caps = Some(AccountCaps::of(&account));
+    });
     if let Ok(account) = own
         && domain(&account).is_some_and(|d| Some(d) != hub_domain.map(JsDomain::as_str))
     {
-        found.extend(usages(&account, JetStream::Leaf, settings));
+        measured.usages.extend(usages(&account, JetStream::Leaf, settings));
     }
     match hub {
-        Err(e) if found.is_empty() => Err(e).context("reading the account's JetStream info"),
-        _ => Ok(found),
+        Err(e) if measured.usages.is_empty() => Err(e).context("reading the account's JetStream info"),
+        _ => Ok(measured),
+    }
+}
+
+/// How many streams or consumers an account holds, against its limit when it has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Count {
+    /// What is counted, such as `streams`.
+    pub noun: &'static str,
+    pub used: u64,
+    pub limit: Option<u64>,
+}
+
+impl Count {
+    fn new(noun: &'static str, used: usize, limit: Option<i64>) -> Self {
+        let limit = limit.and_then(|n| u64::try_from(n).ok()).filter(|n| *n > 0);
+        Self { noun, used: used as u64, limit }
+    }
+
+    /// The share of its limit held, in percent, when the limit is known.
+    pub fn percent(&self) -> Option<u64> {
+        let limit = self.limit?;
+        Some((u128::from(self.used) * 100 / u128::from(limit)) as u64)
+    }
+
+    /// Whether it is past `warn_percent` of its limit; never when that is 0.
+    pub fn over(&self, warn_percent: u8) -> bool {
+        warn_percent > 0 && self.percent().is_some_and(|p| p >= u64::from(warn_percent))
+    }
+}
+
+impl fmt::Display for Count {
+    /// Such as `8 of 10 streams (80%)`, or `8 streams, no account limit`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.limit, self.percent()) {
+            (Some(limit), Some(percent)) => write!(f, "{} of {limit} {} ({percent}%)", self.used, self.noun),
+            _ => write!(f, "{} {}, no account limit", self.used, self.noun),
+        }
+    }
+}
+
+/// The limits of an account's JetStream besides its storage ([`Usage`]): what a host sets per account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountCaps {
+    pub streams: Count,
+    pub consumers: Count,
+    /// Whether the account refuses a stream or bucket without `max_bytes`, which ants creates without.
+    pub max_bytes_required: bool,
+}
+
+impl AccountCaps {
+    pub fn of(account: &Account) -> Self {
+        let limits = &account.limits;
+        Self {
+            streams: Count::new("streams", account.streams, limits.max_streams),
+            consumers: Count::new("consumers", account.consumers, limits.max_consumers),
+            max_bytes_required: limits.max_bytes_required,
+        }
     }
 }
 
@@ -444,6 +530,34 @@ mod tests {
         let leaf = usages(&account(None, "m1"), JetStream::Leaf, &configured);
         assert_eq!(leaf.iter().map(|u| u.limit).collect::<Vec<_>>(), [Some(LEAF_FILE_STORE), Some(LEAF_MEMORY_STORE)]);
         assert_eq!(leaf[0].domain.as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn caps_come_from_the_account_s_limits_and_count_only_positive_ones() {
+        let account = |streams, consumers, limits: async_nats::jetstream::account::Limits| Account {
+            streams,
+            consumers,
+            limits,
+            ..Default::default()
+        };
+        let limits = async_nats::jetstream::account::Limits {
+            max_streams: Some(10),
+            max_consumers: Some(200),
+            max_bytes_required: true,
+            ..Default::default()
+        };
+        let caps = AccountCaps::of(&account(8, 100, limits));
+        assert_eq!((caps.streams.percent(), caps.consumers.percent()), (Some(80), Some(50)));
+        assert!(caps.streams.over(80) && !caps.consumers.over(80) && !caps.streams.over(0));
+        assert!(caps.max_bytes_required);
+        assert_eq!(caps.streams.to_string(), "8 of 10 streams (80%)");
+        for unlimited in [None, Some(0)] {
+            let none = async_nats::jetstream::account::Limits { max_streams: unlimited, ..Default::default() };
+            let caps = AccountCaps::of(&account(8, 0, none));
+            assert_eq!((caps.streams.percent(), caps.streams.over(80)), (None, false), "{unlimited:?}");
+            assert_eq!(caps.streams.to_string(), "8 streams, no account limit");
+            assert!(!caps.max_bytes_required);
+        }
     }
 
     #[test]

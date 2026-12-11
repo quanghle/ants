@@ -191,6 +191,15 @@ pub(crate) fn live(dir: &Path, now: u64) -> Result<auth::Revocations> {
     revocations(dir, all)
 }
 
+/// How many revocations the bus's account and the store account of `dir` carry at `now`, those of credentials that
+/// expired left out, as [`apply`] drops them: what `ants doctor` weighs against the cap an account JWT bears.
+pub(crate) fn active(dir: &Path, now: u64) -> Result<[usize; 2]> {
+    let mut all = revoked(dir)?;
+    all.retain(|r| !r.expired(now));
+    let revocations = revocations(dir, all)?;
+    Ok([revocations.team.len(), revocations.store.len()])
+}
+
 /// The accounts' revocations of `revoked`: a key the registry of `dir` records as a leaf node's store account uplink
 /// ([`Kind::LeafStore`]) in the store account, one it records as a leaf node's system account uplink
 /// ([`Kind::LeafSystem`]) in the system account, one it records otherwise in the team's, and one it does not know in
