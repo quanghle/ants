@@ -15,7 +15,7 @@
 //!   each answering this wait is closed, or one is closed as failed, asking for changes, with every verdict.
 //! - **On a pull request:** the saved trail `pr-blocked` run as a watcher runs it, firing as what blocks the pull
 //!   request changes, as it closes, and as it merges, but for the task's own, whose merge closes the task
-//!   ([`pull_request`]).
+//!   ([`pull_request`]); the ant is told on its thread once, with the last error, as the checks keep failing.
 //!
 //! A firing is asked of the keeper as the ant under the attempt's fence, while the wait is still the task's
 //! (`Attempts::ask_of_wait`). The dispatcher wakes the attempt, except that a command deadline uses the same wake
@@ -38,7 +38,7 @@ use tokio::sync::watch;
 use crate::conditions;
 use crate::secrets::redact::Redactor;
 use crate::sense::TrailChecks;
-use crate::tasks::attempts::Attempts;
+use crate::tasks::attempts::{Attempts, Held};
 
 pub mod ci_run;
 pub mod pull_request;
@@ -82,6 +82,8 @@ pub struct Remote<'a> {
     pub(crate) unasked: bool,
     /// What the output hides before the task's log keeps it.
     pub(crate) redactor: Redactor,
+    /// How many checks of a pull request failing in a row tell the ant, [`pull_request::FAILED_CHECKS`] when none.
+    pub(crate) tell_after: Option<u32>,
 }
 
 /// A wait the loop watches: its attempt's task and fence, and the wait as the queue names it.
@@ -109,6 +111,8 @@ struct Memory {
     probes: Vec<(Watched, DateTime<Utc>, u32)>,
     /// The output of the last check of each pull request waited on, by its URL.
     seen: Vec<(Watched, String, String)>,
+    /// The checks of each pull request waited on, by its URL, that failed in a row, since the last one that did not.
+    failing: Vec<(Watched, String, pull_request::Failing)>,
 }
 
 /// What one pass decided.
@@ -203,6 +207,7 @@ impl Checker<'_> {
         memory.asked.retain(|(w, _)| watched.contains(w));
         memory.probes.retain(|(w, _, _)| watched.contains(w));
         memory.seen.retain(|(w, _, _)| watched.contains(w));
+        memory.failing.retain(|(w, _, _)| watched.contains(w));
         let mut pass = Pass::default();
         for wait in watched {
             if let Some((_, again)) = memory.asked.iter().find(|(w, _)| w == wait) {
@@ -291,20 +296,8 @@ impl Checker<'_> {
     /// it is still the attempt's armed wait.
     async fn fire(&self, wait: &Watched, record: Option<Link>, change: TaskChange) {
         let attempts = self.attempts;
-        let Some(due) =
-            attempts.read_due().await.and_then(|due| due.into_iter().find(|d| Watched::of(d).as_ref() == Some(wait)))
-        else {
-            return;
-        };
-        let Some(held) = attempts.held(due).await else { return };
+        let Some(held) = self.armed(wait).await else { return };
         let spec = &wait.wait;
-        let armed = held.task().wait.as_ref().is_some_and(|w| {
-            let same = w.kind == spec.kind && w.on == spec.on && w.deadline == spec.deadline;
-            w.is_armed() && w.fence == held.fence && same
-        });
-        if !armed {
-            return;
-        }
         if spec.kind == WaitKind::Command {
             super::command_deadline(attempts, &held).await;
             return;
@@ -322,6 +315,22 @@ impl Checker<'_> {
         if attempts.ask_of_wait(&held, change).await.is_some() {
             tracing::info!(task = %wait.task, kind = wait.wait.kind.as_str(), change = name, "a wait fired");
         }
+    }
+
+    /// The live attempt `wait` belongs to, while `wait` is still its armed wait.
+    async fn armed(&self, wait: &Watched) -> Option<Held> {
+        let attempts = self.attempts;
+        let due = attempts
+            .read_due()
+            .await
+            .and_then(|due| due.into_iter().find(|d| Watched::of(d).as_ref() == Some(wait)))?;
+        let held = attempts.held(due).await?;
+        let spec = &wait.wait;
+        let armed = held.task().wait.as_ref().is_some_and(|w| {
+            let same = w.kind == spec.kind && w.on == spec.on && w.deadline == spec.deadline;
+            w.is_armed() && w.fence == held.fence && same
+        });
+        armed.then_some(held)
     }
 
     /// Follow the keys of the task log matching `filters`, as a signal to look again.

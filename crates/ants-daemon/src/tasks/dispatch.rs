@@ -15,6 +15,7 @@ use ants_proto::{
     AttemptTrails, DueReason, Task, TaskChange, TaskDue, TaskId, TaskKind, TrailExemption, TrailRule, WaitKind,
     WaitOutcome, due_order,
 };
+use chrono::{DateTime, Utc};
 
 use super::attempts::REMINDED;
 use super::note::{TURN_END_RULE, UNTRUSTED_TEXT, trail_text};
@@ -292,6 +293,12 @@ pub fn remind_wake_id(task: &TaskId, fence: u64) -> String {
     format!("task:{task}:{fence}:remind")
 }
 
+/// The id of the wake telling the ant, under the attempt of fence `fence` on `task`, that the checks of its wait set at
+/// `set_at` keep failing, one per streak of failed checks, which began at `since` ([`super::waits::checker::pull_request`]).
+pub fn checks_wake_id(task: &TaskId, fence: u64, set_at: DateTime<Utc>, since: DateTime<Utc>) -> String {
+    format!("task:{task}:{fence}:checks:{}:{}", set_at.timestamp_micros(), since.timestamp_micros())
+}
+
 /// What ants' own wake of an attempt at a task is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptWake {
@@ -299,6 +306,8 @@ pub enum AttemptWake {
     Start,
     /// The firing of its wait set at this time, in microseconds ([`super::waits::wake_id`]).
     Wait { set_at: i64 },
+    /// The failing checks of its armed wait set at this time, in microseconds ([`checks_wake_id`]).
+    Checks { set_at: i64 },
     /// The firing of an input wait, identified by its log revision.
     Input { revision: u64 },
     /// Its one more prompt for a declaration ([`remind_wake_id`]).
@@ -313,6 +322,11 @@ pub fn wake_attempt(id: &str) -> Option<(TaskId, u64, AttemptWake)> {
     let what = match what {
         "start" => AttemptWake::Start,
         "remind" => AttemptWake::Remind,
+        _ if what.starts_with("checks:") => {
+            let (set_at, since) = what["checks:".len()..].split_once(':')?;
+            since.parse::<i64>().ok()?;
+            AttemptWake::Checks { set_at: set_at.parse().ok()? }
+        }
         _ if what.starts_with("input:") => AttemptWake::Input { revision: what["input:".len()..].parse().ok()? },
         _ => AttemptWake::Wait { set_at: what.strip_prefix("wait:")?.parse().ok()? },
     };
@@ -322,7 +336,7 @@ pub fn wake_attempt(id: &str) -> Option<(TaskId, u64, AttemptWake)> {
 /// Whether ants' own wake of the attempt of fence `fence`, for `what`, still has its turn to come, as the task's log
 /// `history` holds it: the attempt is live and has not moved past what the wake is for. A start wake has its turn
 /// while the attempt has set no wait, a wait's wake while that wait, fired, is the attempt's last, the one more prompt
-/// while the attempt has set no wait since it was noted. One whose turn passed is the redelivery of a wake a stopped
+/// while the attempt has set no wait since it was noted, a failing checks' wake while that wait is still armed. One whose turn passed is the redelivery of a wake a stopped
 /// daemon took up, whose turn the ant acted on already, or of the wake of an attempt ended since.
 pub fn wake_is_current(history: &TaskHistory, fence: u64, what: AttemptWake) -> bool {
     let task = &history.task;
@@ -333,6 +347,7 @@ pub fn wake_is_current(history: &TaskHistory, fence: u64, what: AttemptWake) -> 
     match what {
         AttemptWake::Start => wait.is_none(),
         AttemptWake::Wait { set_at } => wait.is_some_and(|w| !w.is_armed() && w.set_at.timestamp_micros() == set_at),
+        AttemptWake::Checks { set_at } => wait.is_some_and(|w| w.is_armed() && w.set_at.timestamp_micros() == set_at),
         AttemptWake::Input { revision } => wait.is_some_and(|w| !w.is_armed() && w.revision == Some(revision)),
         AttemptWake::Remind => {
             let reminded = history.events.iter().rev().find(|(_, e)| {

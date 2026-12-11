@@ -65,7 +65,7 @@ impl TrailChecks for Ci {
 
 /// The waits checked by `ci`, their reads running unasked.
 fn through(ci: &Arc<Ci>) -> Remote<'static> {
-    Remote { trails: Some(ci.clone()), allow: &[], unasked: true, redactor: Redactor::default() }
+    Remote { trails: Some(ci.clone()), allow: &[], unasked: true, redactor: Redactor::default(), tell_after: None }
 }
 
 /// How the wait of the history fired and the output it carried.

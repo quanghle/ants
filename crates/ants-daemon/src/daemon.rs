@@ -512,6 +512,7 @@ fn waits<'a>(
             allow: &config.policy.allow,
             unasked: config.harness.harness.bypasses_permissions(),
             redactor: inbox.redactor.clone(),
+            tell_after: None,
         },
     }
 }

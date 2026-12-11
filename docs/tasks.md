@@ -300,7 +300,10 @@ A daemon that runs no trails, or a colony with no trail `pr-blocked` saved, fail
 succeeded asks the host's `/api/v1/version` with `curl`, and a definite answer of no Forgejo (a 4xx but 401, 403, 408
 and 429, or a 2xx without a version) ends the wait. A check failing otherwise (`gh` signed out, the forge out of
 reach, a sign-in refused, a rate limit, a server error) is logged as a warning and tried again later, until the
-deadline.
+deadline. At the third failed check of a `pull_request` wait in a row the daemon wakes the ant once on the task's
+thread with the last error (redacted, as data), the wait staying armed so a later success fires it as usual, and a
+check that does not fail starts the count again: the ant can choose another wait instead of learning nothing until
+the deadline. A wake that fails is sent again at the next failed check.
 
 ### Waits on the forge's own pull requests and runs
 

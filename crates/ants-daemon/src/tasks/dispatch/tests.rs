@@ -391,8 +391,19 @@ fn wake_ids_are_one_per_attempt_and_one_per_wait() {
     assert_eq!(wake_attempt(&start_wake_id(&task, 7)), Some((task.clone(), 7, AttemptWake::Start)));
     let set_at = at(1).timestamp_micros();
     assert_eq!(wake_attempt(&first), Some((task.clone(), 1, AttemptWake::Wait { set_at })));
-    assert_eq!(wake_attempt(&remind_wake_id(&task, 3)), Some((task, 3, AttemptWake::Remind)));
-    let others = ["digest:boss:00ff", "task:sq-a1:start", "task:sq-a1:x:start", "task:sq-a1:2:", "task:sq-a1:2:wait:x"];
+    assert_eq!(wake_attempt(&remind_wake_id(&task, 3)), Some((task.clone(), 3, AttemptWake::Remind)));
+    let checks = checks_wake_id(&task, 2, at(1), at(5));
+    assert_eq!(wake_attempt(&checks), Some((task, 2, AttemptWake::Checks { set_at })));
+    assert_ne!(checks, checks_wake_id(&id("a1"), 2, at(1), at(9)), "a new streak is a new wake");
+    let others = [
+        "digest:boss:00ff",
+        "task:sq-a1:start",
+        "task:sq-a1:x:start",
+        "task:sq-a1:2:",
+        "task:sq-a1:2:wait:x",
+        "task:sq-a1:2:checks:1",
+        "task:sq-a1:2:checks:x:1",
+    ];
     for other in others.into_iter().chain(["task:sq-a1:2:other", "r1"]) {
         assert_eq!(wake_attempt(other), None, "{other}");
     }
@@ -474,6 +485,14 @@ fn a_wake_has_its_turn_until_its_attempt_moves_past_what_it_is_for() {
     let again = [(1, set()), (2, fired()), (3, set()), (4, fired())];
     assert!(!current(&again, 4, wait(1)), "a later wait");
     assert!(current(&again, 4, wait(3)));
+    // The failing checks' wake: current only while its wait is armed.
+    let checks = |minute: i64| AttemptWake::Checks { set_at: at(minute).timestamp_micros() };
+    assert!(current(&[(1, set())], 4, checks(1)));
+    assert!(!current(&[(1, set())], 4, checks(2)), "another wait");
+    assert!(!current(&[(1, set()), (2, fired())], 4, checks(1)), "the wait fired");
+    assert!(!current(&[(1, set()), (2, set())], 4, checks(1)), "the wait was replaced");
+    assert!(!current(&[(1, set()), (2, TaskChange::AttemptLost)], 4, checks(1)), "the attempt ended");
+    assert!(!current(&[], 4, checks(1)), "no wait");
     // The one more prompt: current until the ant sets a wait after its note.
     assert!(current(&[(1, noted())], 4, AttemptWake::Remind));
     assert!(current(&[(1, set()), (2, fired()), (3, noted())], 4, AttemptWake::Remind), "a resumed turn reminded");

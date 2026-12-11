@@ -7,7 +7,9 @@
 //! forge, a daemon running no trails, a colony with no trail pr-blocked saved or a /pulls/N link to a host answering
 //! without the Forgejo API can never fire it, one not answering keeps it, saying why. Then the parts: what each check decides (the first sets what
 //! later ones are compared with, a change fires), what of a first check is news to the ant, the reading of a pull request's URL and the trail's args, of the
-//! trail's result, of an acceptance asking for work after the merge, and the output made fit for the log.
+//! trail's result, of an acceptance asking for work after the merge, and the output made fit for the log. Checks failing
+//! in a row wake the ant once with the last error, the wait staying armed, and one that does not fail starts the count
+//! again (a streak of its own telling again).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -81,7 +83,7 @@ fn merged(commit: &str) -> Value {
 
 /// The waits on pull requests answered by `forge`, their reads running unasked.
 fn through(forge: &Arc<Forge>) -> Remote<'static> {
-    Remote { trails: Some(forge.clone()), allow: &[], unasked: true, redactor: Redactor::default() }
+    Remote { trails: Some(forge.clone()), allow: &[], unasked: true, redactor: Redactor::default(), tell_after: None }
 }
 
 async fn edit_acceptance(fx: &Fixture, task: &TaskId, acceptance: &str) {
@@ -548,4 +550,89 @@ fn the_task_s_own_pull_request_is_the_latest_linked() {
     assert_eq!(waited_on(&self::task("", &[]), None), None);
     assert!(is_result(&task, "https://github.com/o/r/pull/1/"));
     assert!(!is_result(&task, "https://github.com/o/r/pull/3"));
+}
+
+#[tokio::test]
+async fn checks_failing_in_a_row_tell_the_ant_on_its_thread_with_the_last_error_and_the_wait_stays_armed() {
+    let Some(fx) = Fixture::start().await else { return };
+    let forge = Arc::new(Forge::default());
+    let none = BTreeMap::new();
+    let (task, fence, thread) = fx.started("Ship it", "m1").await;
+    let url = "https://github.com/o/r/pull/7";
+    park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(url), TimeDelta::days(3))).await;
+    let remote = Remote { tell_after: Some(1), ..through(&forge) };
+    let told = |_: &TaskHistory| !fx.sent().is_empty();
+    let history = checked_with(&fx, &task, &none, remote, told).await.expect("told");
+    assert_eq!((history.task.state, fired(&history)), (TaskState::Waiting, None), "still waiting");
+    let sent = fx.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].thread_id, thread);
+    assert!(sent[0].text.contains(url) && sent[0].text.contains("no pull request o/r#7"), "{}", sent[0].text);
+}
+
+#[test]
+fn the_ant_is_told_once_at_the_nth_failed_check_in_a_row_and_never_before() {
+    let mut streak = Failing::new(Utc::now());
+    assert_eq!((0..FAILED_CHECKS - 1).filter(|_| streak.failed(FAILED_CHECKS)).count(), 0);
+    assert!(streak.failed(FAILED_CHECKS), "the Nth");
+    streak.told = true;
+    assert!(!streak.failed(FAILED_CHECKS), "once");
+
+    // A wake that failed is tried again with the next check.
+    let mut streak = Failing::new(Utc::now());
+    assert!(streak.failed(1));
+    assert!(streak.failed(1), "not told yet");
+}
+
+#[tokio::test]
+async fn a_check_that_does_not_fail_starts_the_count_again_and_each_streak_tells_once() {
+    let Some(fx) = Fixture::start().await else { return };
+    let forge = Arc::new(Forge::default());
+    let none = BTreeMap::new();
+    let (task, fence, thread) = fx.started("Ship it", "m1").await;
+    let url = "https://github.com/o/r/pull/7";
+    park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(url), TimeDelta::days(3))).await;
+    let due = fx.stores.due(&p("dev-b")).await.unwrap();
+    let watched = due.iter().find_map(Watched::of).expect("parked");
+    let attempts = fx.attempts();
+    let (_entries, receiver) = tokio::sync::watch::channel(Vec::new());
+    let workdir = std::env::temp_dir();
+    let checker = Checker {
+        attempts: &attempts,
+        js: &fx.js,
+        entries: receiver,
+        workdir: &workdir,
+        env: &none,
+        remote: through(&forge),
+    };
+    let mut memory = Memory::default();
+    let start = Utc::now();
+    let mut checks = 0;
+    // One check, at least CI_EVERY after the one before.
+    let mut check = async |memory: &mut Memory| {
+        let now = start + TimeDelta::minutes(6 * checks);
+        checks += 1;
+        let mut pass = Pass::default();
+        checker.on_pull_request(&watched, now, memory, &mut pass).await.unwrap();
+        fx.sent().len()
+    };
+
+    for _ in 0..FAILED_CHECKS - 1 {
+        assert_eq!(check(&mut memory).await, 0, "not told before the Nth failed check");
+    }
+    forge.answer("o/r#7", json!({"output": "o/r#7 is open", "done": false, "state": "open", "act": []}));
+    assert_eq!(check(&mut memory).await, 0, "a check that did not fail");
+    assert!(memory.failing.is_empty(), "the count starts again");
+    forge.results.locked().clear();
+    for _ in 0..FAILED_CHECKS - 1 {
+        assert_eq!(check(&mut memory).await, 0, "the count started again");
+    }
+    assert_eq!(check(&mut memory).await, 1, "told at the Nth failed check of the new streak");
+    for _ in 0..3 {
+        assert_eq!(check(&mut memory).await, 1, "once");
+    }
+    let sent = fx.sent();
+    assert_eq!(sent[0].thread_id, thread);
+    assert!(sent[0].text.contains("no pull request o/r#7") && sent[0].text.contains(url), "{}", sent[0].text);
+    assert_eq!(fx.task(&task).await.task.state, TaskState::Waiting, "the wait stays armed");
 }
