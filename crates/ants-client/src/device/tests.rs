@@ -73,7 +73,7 @@ fn the_nkey_of_a_raw_public_key_is_the_one_nkeys_gives() {
 }
 
 #[test]
-fn a_device_connects_only_with_unexpired_web_credentials_of_its_key_and_the_current_permissions() {
+fn a_device_connects_only_with_unexpired_web_credentials_of_its_key_with_a_device_id() {
     let team = Team::new();
     let (key, device) = (KeyPair::new_user(), DeviceId::generate());
     let account = team.account.public_key();
@@ -98,19 +98,19 @@ fn a_device_connects_only_with_unexpired_web_credentials_of_its_key_and_the_curr
     let Error::Credentials(why) = refused(&not_web, &key.public_key(), &account) else { panic!() };
     assert!(why.contains("--web"), "{why}");
 
-    let newer = PermissionsVersion(PERMISSIONS_VERSION.0 + 1);
-    let newer = jwt(&team.account, &key.public_key(), "alice", json!({ "tags": web_tags(device, newer) }), None);
     let ours = PERMISSIONS_VERSION;
-    let theirs = PermissionsVersion(ours.0 + 1);
-    assert_eq!(refused(&newer, &key.public_key(), &account), Error::NewerPermissions { theirs, ours });
-
-    for tags in
-        [web_tags(device, PermissionsVersion(ours.0 - 1)), json!([WEB_TAG, device.tag()]), json!([WEB_TAG, ours.tag()])]
-    {
-        let older = jwt(&team.account, &key.public_key(), "alice", json!({ "tags": tags }), None);
-        let Error::Credentials(why) = refused(&older, &key.public_key(), &account) else { panic!() };
-        assert!(why.contains("reissue"), "{why}");
+    for version in [PermissionsVersion(ours.0 + 1), PermissionsVersion(ours.0 - 1), PermissionsVersion(0)] {
+        let other = jwt(&team.account, &key.public_key(), "alice", json!({ "tags": web_tags(device, version) }), None);
+        let credentials = Credentials::read(&other, &key.public_key(), Some(&account)).unwrap();
+        assert_eq!((credentials.device, credentials.capabilities.permissions_version), (device, Some(version)));
     }
+    let untagged = jwt(&team.account, &key.public_key(), "alice", json!({ "tags": [WEB_TAG, device.tag()] }), None);
+    let credentials = Credentials::read(&untagged, &key.public_key(), Some(&account)).unwrap();
+    assert_eq!((credentials.device, credentials.capabilities.permissions_version), (device, None));
+
+    let no_device = jwt(&team.account, &key.public_key(), "alice", json!({ "tags": [WEB_TAG, ours.tag()] }), None);
+    let Error::Credentials(why) = refused(&no_device, &key.public_key(), &account) else { panic!() };
+    assert!(why.contains("device id") && why.contains("reissue"), "{why}");
 
     let tags = web_tags(device, PERMISSIONS_VERSION);
     let expired = jwt(&team.account, &key.public_key(), "alice", json!({ "tags": tags }), Some(-1));
@@ -191,7 +191,7 @@ fn credentials_session(team: &Team, key: &KeyPair, device: DeviceId, rights: &Pe
 }
 
 #[test]
-fn bootstrap_credentials_read_only_when_they_are_the_team_s_bootstrap_ones_with_their_seed() {
+fn bootstrap_credentials_read_when_they_are_the_team_s_bootstrap_ones_with_their_seed_of_any_permissions_version() {
     let team = Team::new();
     assert_eq!(team.bootstrap.account(), team.account.public_key());
     let nonce = b"nonce";
@@ -211,6 +211,14 @@ fn bootstrap_credentials_read_only_when_they_are_the_team_s_bootstrap_ones_with_
     let other = KeyPair::new_user().seed().unwrap();
     assert!(Bootstrap::read(&creds(team.bootstrap.jwt(), &other)).is_err(), "a seed of another key");
     assert!(Bootstrap::read("no creds").is_err());
+
+    for tags in
+        [json!([PermissionsVersion(PERMISSIONS_VERSION.0 + 1).tag()]), json!([PermissionsVersion(0).tag()]), json!([])]
+    {
+        let other = jwt(&team.account, &key.public_key(), ants_proto::BOOTSTRAP_USER, json!({ "tags": tags }), None);
+        let read = Bootstrap::read(&creds(&other, &key.seed().unwrap())).unwrap();
+        assert_eq!(read.account(), team.account.public_key(), "{tags}");
+    }
 }
 
 #[test]

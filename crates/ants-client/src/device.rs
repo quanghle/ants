@@ -10,9 +10,8 @@ pub mod registration;
 pub mod renewal;
 
 use ants_proto::{
-    DeviceId, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, JwtError, MACHINES_BUCKET, PERMISSIONS_VERSION, Permissions,
-    PermissionsVersion, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, UserId, is_web, js_domain_of, subject, verified_jwt,
-    verify_user_jwt,
+    DeviceId, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, JwtError, MACHINES_BUCKET, Permissions, PermissionsVersion,
+    TEAM_DIRECTORY_KEY, TEAMS_BUCKET, UserId, is_web, js_domain_of, subject, verified_jwt, verify_user_jwt,
 };
 use chrono::{DateTime, Utc};
 use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD};
@@ -31,13 +30,6 @@ pub enum Error {
     /// The credentials, or an answer carrying them, are not what the device may connect with, and why.
     #[error("{0}")]
     Credentials(String),
-    /// The credentials carry a newer permissions version than this client knows: they were issued by a newer ants,
-    /// whose page it takes.
-    #[error(
-        "the credentials carry permissions version {theirs}, newer than this page's {ours}: they come from a newer \
-         ants, whose page is to be loaded"
-    )]
-    NewerPermissions { theirs: PermissionsVersion, ours: PermissionsVersion },
     /// The bus's bootstrap credentials do not read.
     #[error("the bootstrap credentials: {0}")]
     Bootstrap(String),
@@ -133,7 +125,7 @@ impl Capabilities {
 }
 
 /// The credentials of a device: the user JWT of its key, read and checked to be web credentials of a human, issued to
-/// that key and of the current permissions version.
+/// that key, of any permissions version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Credentials {
     pub human: UserId,
@@ -157,7 +149,8 @@ pub struct Credentials {
 impl Credentials {
     /// The credentials `jwt` holds for the key `public_key`, verified to be signed by `account` when given, else by
     /// the issuer the JWT names (the server checks that one); refused when they are expired, of another key, no web
-    /// device's ([`ants_proto::WEB_TAG`]) or of a different permissions version.
+    /// device's ([`ants_proto::WEB_TAG`]) or carry no device id. Their permissions version gates nothing: the views follow
+    /// their rights ([`Capabilities`]).
     pub fn read(jwt: &str, public_key: &str, account: Option<&str>) -> Result<Self, Error> {
         let refused = |e: JwtError| Error::Credentials(e.to_string());
         let (claims, body) = verified_jwt(jwt).map_err(refused)?;
@@ -179,13 +172,9 @@ impl Credentials {
             )));
         }
         let version = PermissionsVersion::from_tags(tags());
-        if let Some(theirs) = version.filter(|theirs| *theirs > PERMISSIONS_VERSION) {
-            return Err(Error::NewerPermissions { theirs, ours: PERMISSIONS_VERSION });
-        }
-        let device = DeviceId::from_tags(tags());
-        let Some(device) = device.filter(|_| version == Some(PERMISSIONS_VERSION)) else {
+        let Some(device) = DeviceId::from_tags(tags()) else {
             return Err(Error::Credentials(format!(
-                "web credentials require a device id and permissions version {PERMISSIONS_VERSION}; reissue with \
+                "web credentials require a device id; reissue with \
                  `ants auth user {} --human --web --public-key {public_key}`",
                 user.id
             )));
@@ -252,24 +241,18 @@ pub struct Bootstrap {
 
 impl Bootstrap {
     /// The bootstrap credentials of a `.creds` file's text, checked to be signed by their account and named
-    /// [`ants_proto::BOOTSTRAP_USER`], with the current permissions version.
+    /// [`ants_proto::BOOTSTRAP_USER`], of any permissions version.
     pub fn read(creds: &str) -> Result<Self, Error> {
         let invalid = |why: &str| Error::Bootstrap(why.to_owned());
         let jwt = creds_block(creds, "BEGIN NATS USER JWT").ok_or_else(|| invalid("no user JWT"))?;
         let seed = creds_block(creds, "BEGIN USER NKEY SEED").ok_or_else(|| invalid("no seed"))?;
         let key = KeyPair::from_seed(seed).map_err(|e| Error::Bootstrap(format!("the seed: {e}")))?;
-        let (claims, body) = verified_jwt(jwt).map_err(|e| Error::Bootstrap(e.to_string()))?;
+        let (claims, _) = verified_jwt(jwt).map_err(|e| Error::Bootstrap(e.to_string()))?;
         if claims.name != ants_proto::BOOTSTRAP_USER {
             return Err(Error::Bootstrap(format!("credentials of {}, not the bus's bootstrap ones", claims.name)));
         }
         if claims.sub != key.public_key() {
             return Err(invalid("a seed of another key than their JWT's"));
-        }
-        let tags = body["nats"]["tags"].as_array().into_iter().flatten().filter_map(|tag| tag.as_str());
-        if PermissionsVersion::from_tags(tags) != Some(PERMISSIONS_VERSION) {
-            return Err(Error::Bootstrap(format!(
-                "credentials require permissions version {PERMISSIONS_VERSION}; reissue and export the page again"
-            )));
         }
         Ok(Self { jwt: jwt.to_owned(), key, account: claims.iss })
     }
