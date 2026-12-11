@@ -5,11 +5,14 @@
 use std::ops::ControlFlow;
 use std::time::{Duration, SystemTime};
 
-use ants_proto::{Acting, Envelope, Pick, UserId, Uuid, sent_reader, subject};
+use ants_client::questions::{Open, Unanswered};
+use ants_proto::{Acting, Envelope, Pick, UserId, Uuid, inbox_consumer, sent_reader, subject};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::{self, consumer};
 
 use crate::channel::CLOCK_SLACK;
+use crate::people::behalf::Records;
+use crate::people::humans::Registry;
 use crate::stream::reading::{self, Reading};
 
 /// Most characters of a question an `[ants]` line about its answer repeats.
@@ -48,6 +51,58 @@ pub async fn find(
 fn made_at(id: Uuid) -> Option<SystemTime> {
     let (secs, nanos) = id.get_timestamp()?.to_unix();
     Some(SystemTime::UNIX_EPOCH + Duration::new(secs, nanos))
+}
+
+/// The questions `ant` asked since `since` that no answer to it was read to, oldest first: found among the messages it
+/// sent (through its [`sent_reader`], as `reading` says) and the answers it received (beside it), a message not read
+/// back for its own subject left out. An answer claiming to be on behalf of a human counts as the human's only where
+/// `behalf` and `humans` verify the claim ([`Records::acting`]), else as its sender's.
+pub async fn open_asked(
+    js: &jetstream::Context,
+    ant: &UserId,
+    reading: Reading,
+    since: SystemTime,
+    humans: &Registry,
+    behalf: &Records,
+) -> Result<Vec<Open>> {
+    let start = consumer::DeliverPolicy::ByStartTime { start_time: since.into() };
+    let mut unanswered = Unanswered::default();
+    {
+        let _one = crate::stream::history::sent_turn(reading).await;
+        let filter = subject::inbox_from(ant);
+        reading::read_back(js, &sent_reader(ant), reading, &filter, start, |seq, at, subject, payload| {
+            if let Ok(envelope) = serde_json::from_slice::<Envelope>(payload)
+                && envelope.check_subject(subject).is_ok()
+                && envelope.from == *ant
+            {
+                unanswered.ask(seq, at.into(), &envelope);
+            }
+            ControlFlow::Continue(())
+        })
+        .await
+        .context("reading back the questions asked")?;
+    }
+    let filter = subject::inbox_of(ant);
+    let mut answers = Vec::new();
+    reading::read_back(js, &inbox_consumer(ant), reading.beside(), &filter, start, |_, _, subject, payload| {
+        if let Ok(envelope) = serde_json::from_slice::<Envelope>(payload)
+            && envelope.answer.is_some()
+            && envelope.check_subject(subject).is_ok()
+        {
+            answers.push(envelope);
+        }
+        ControlFlow::Continue(())
+    })
+    .await
+    .context("reading back the answers received")?;
+    for envelope in answers {
+        let by = match behalf.acting(humans, &envelope.from, envelope.on_behalf_of.as_ref()).await {
+            Acting::For(human) => human,
+            Acting::Own | Acting::Forged(_) => envelope.from.clone(),
+        };
+        unanswered.answer(&envelope, by);
+    }
+    Ok(unanswered.open())
 }
 
 /// The question `ant` asked that `envelope`, a message to it, answers validly ([`Envelope::answers`]), or answers for

@@ -238,13 +238,13 @@ fn tasks_print_with_their_state_as_a_reader_sees_it_and_why_they_are_not_ready()
     assert_eq!(line(stalled), "sq-e [stalled] P2 dev-c: Review the split view");
     assert_eq!(why_lines(&set, ready, now()), ["sq-c is ready"]);
     assert_eq!(why_lines(&set, blocked, now()), ["sq-f is not ready:", "  sq-a blocks it (active)"]);
-    let shown = show_lines(&set, blocked, 12, now());
+    let shown = show_lines(&set, blocked, 12, &[], now());
     assert_eq!(shown[..3], ["task sq-f: Ship it", "  state: blocked (record 12)", "  priority: 0"]);
     assert!(shown.contains(&"  blocked by: sq-a (active)".to_owned()), "{shown:?}");
     assert_eq!(shown.last().unwrap(), "  sq-a blocks it (active)");
-    let blocking = show_lines(&set, get("sq-a"), 12, now());
+    let blocking = show_lines(&set, get("sq-a"), 12, &[], now());
     assert!(blocking.contains(&"  blocks: sq-f (open)".to_owned()), "{blocking:?}");
-    let waiting = show_lines(&set, get("sq-b"), 3, now());
+    let waiting = show_lines(&set, get("sq-b"), 3, &[], now());
     assert!(waiting.iter().any(|l| l.starts_with("  wait: pull_request https://forge/pr/7, for 1h")), "{waiting:?}");
     assert!(waiting.iter().any(|l| l.contains("branch fields/port (commits not pushed)")), "{waiting:?}");
 }
@@ -297,10 +297,10 @@ fn a_task_shows_its_no_trail_flag_and_its_attempt_s_trail_rule_and_the_board_mar
     attempt.no_trail = Some(ants_proto::NoTrail { reason: "one-off\nrename".to_owned(), untrusted: true });
     let set = TaskSet::new([flagged.clone(), optional.clone(), skipped.clone()]);
 
-    let shown = show_lines(&set, &flagged, 4, now());
+    let shown = show_lines(&set, &flagged, 4, &[], now());
     assert!(shown.contains(&"  no_trail: new attempts are exempt from using a trail".to_owned()), "{shown:?}");
     assert!(shown.contains(&"  trail: trail optional (exempt by the task); no trail run yet".to_owned()), "{shown:?}");
-    let shown = show_lines(&set, &skipped, 4, now());
+    let shown = show_lines(&set, &skipped, 4, &[], now());
     assert!(
         shown.contains(&"  trail: trail required; no trail (untrusted task): one-off rename".to_owned()),
         "{shown:?}"
@@ -325,7 +325,7 @@ fn a_task_shows_its_no_trail_flag_and_its_attempt_s_trail_rule_and_the_board_mar
         text.contains("[trail gate]: development waits for a linked trail run or a recorded skip reason"),
         "{text}"
     );
-    for lines in [show_lines(&set, &blocked, 7, now()), why_lines(&set, &blocked, now())] {
+    for lines in [show_lines(&set, &blocked, 7, &[], now()), why_lines(&set, &blocked, now())] {
         assert!(lines.iter().any(|line| line.contains("requires a trail before development")), "{lines:?}");
     }
 
@@ -352,7 +352,7 @@ fn a_task_shows_the_channel_of_each_thread_and_a_board_the_one_its_tasks_start_i
         },
     ];
     let set = TaskSet::new([task.clone()]);
-    let shown = show_lines(&set, &task, 4, now());
+    let shown = show_lines(&set, &task, 4, &[], now());
     assert!(shown.iter().any(|l| l.starts_with("  attempt: 7 by dev-a on t-1 in #ops from mac")), "{shown:?}");
     assert!(shown.contains(&"  thread: t-0 for dev-b (the ant's own)".to_owned()), "{shown:?}");
     assert!(shown.contains(&"  thread: t-1 for dev-a in #ops".to_owned()), "{shown:?}");
@@ -361,4 +361,47 @@ fn a_task_shows_the_channel_of_each_thread_and_a_board_the_one_its_tasks_start_i
     board.channel = Some(ops);
     let text = BoardView::of(&board, &set, &directory(), now()).text(now());
     assert!(text.contains("  team squid (lead zelda); owner alice; tasks' threads start in #ops\n"), "{text}");
+}
+
+#[test]
+fn a_task_shows_the_questions_to_a_human_open_on_its_threads_whatever_it_waits_on() {
+    use ants_client::questions::Open;
+
+    let mut waiting = started(task("a", "Port the button", 2, 30), "dev-a", 5);
+    waiting.state = TaskState::Waiting;
+    waiting.wait = Some(Wait {
+        kind: WaitKind::PullRequest,
+        on: Some("https://forge/pr/7".to_owned()),
+        deadline: now() + TimeDelta::hours(3),
+        fence: 7,
+        set_at: ago(2),
+        revision: None,
+        fired: None,
+    });
+    let quiet = {
+        let mut quiet = started(task("b", "Port the field", 2, 30), "dev-b", 5);
+        quiet.attempt.as_mut().unwrap().thread = "t-2".parse().unwrap();
+        quiet
+    };
+    let question = ants_proto::Question::new("Which port?", &["80".to_owned(), "443".to_owned()], true).unwrap();
+    let open = Open {
+        id: ants_proto::Uuid::from_u128(7),
+        seq: 4,
+        at: ago(20),
+        thread: "t-1".parse().unwrap(),
+        from: p("dev-a"),
+        to: p("alice"),
+        questions: ants_proto::Questions { questions: vec![question] },
+    };
+    let set = TaskSet::new([waiting.clone(), quiet.clone()]);
+
+    let shown = show_lines(&set, &waiting, 3, std::slice::from_ref(&open), now());
+    let asks = format!(
+        "  asks: dev-a asked alice 20m ago, open: message {} on t-1: Which port?",
+        ants_proto::Uuid::from_u128(7)
+    );
+    assert!(shown.contains(&asks), "{shown:?}");
+    assert!(shown.iter().any(|l| l.starts_with("  wait: pull_request")), "{shown:?}");
+    let others = show_lines(&set, &quiet, 3, std::slice::from_ref(&open), now());
+    assert!(!others.iter().any(|l| l.contains("asks")), "{others:?}");
 }

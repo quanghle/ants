@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use clap::Subcommand;
 
 use crate::connection::Nats;
+use crate::messages::questions;
 use crate::people::humans;
 use crate::tasks::{self, Who, parse_kind, parse_state, parse_time};
 
@@ -305,7 +306,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
     let stores = Stores::open(&js, nats.domain).await?;
     let now = Utc::now();
     let op = match command {
-        TaskCommand::Show { id, json } => return show(&stores, &id, json, now).await,
+        TaskCommand::Show { id, json } => return show(nats, &js, &stores, &id, json, now).await,
         TaskCommand::List { filter, all, state, json } => {
             let (_, read) = tasks::read_all(&stores).await?;
             let shown: Vec<_> = read
@@ -436,21 +437,31 @@ async fn known(stores: &Stores, read: &tasks::Tasks, id: &TaskId) -> Result<ants
     }
 }
 
-async fn show(stores: &Stores, id: &TaskId, json: bool, now: DateTime<Utc>) -> Result<Vec<String>> {
+async fn show(
+    nats: &Nats<'_>,
+    js: &async_nats::jetstream::Context,
+    stores: &Stores,
+    id: &TaskId,
+    json: bool,
+    now: DateTime<Utc>,
+) -> Result<Vec<String>> {
     let (_, read) = tasks::read_all(stores).await?;
     let Some(history) = stores.task(id).await? else {
         bail!(tasks::refusal(&TaskRefusal::NoSuchTask { task: id.clone() }))
     };
+    let asked = questions::open_for_humans(nats, js).await?.unwrap_or_default();
     if json {
         let why = read.set.why(&history.task, now);
         let trail_gate = ants_client::tasks::trail_gate(&history.task);
         let blocks: Vec<&TaskId> = read.set.dependents(id, DepKind::Blocks).into_iter().map(|t| &t.id).collect();
+        let asks = ants_client::questions::on_task(&asked, &history.task);
         let shown = serde_json::json!({
             "task": history.task, "last": history.last, "why": why, "trail_gate": trail_gate, "blocks": blocks,
+            "asks": asks,
         });
         return Ok(vec![shown.to_string()]);
     }
-    Ok(tasks::show_lines(&read.set, &history.task, history.last, now))
+    Ok(tasks::show_lines(&read.set, &history.task, history.last, &asked, now))
 }
 
 async fn history(stores: &Stores, id: TaskId, json: bool) -> Result<Vec<String>> {

@@ -31,6 +31,7 @@ use serde::Deserialize;
 
 use super::Hub;
 use super::tools::{Tools, text};
+use crate::stream::reading::Reading;
 use crate::tasks::Stores;
 use crate::tasks::gate::AttemptGate;
 use crate::tasks::keeper::Keeping;
@@ -83,18 +84,40 @@ pub struct TaskAccess {
     keeping: Keeping,
     /// How long a wait lasts when `task_wait` names no deadline.
     deadlines: Deadlines,
+    /// Where the questions this ant asked are read back, for `show`; None where they cannot be.
+    questions: Option<QuestionReads>,
+}
+
+/// How far back `task show` looks for the questions an ant asked on a task's threads.
+const QUESTIONS_SINCE: std::time::Duration = std::time::Duration::from_hours(24 * 30);
+
+/// The stream the questions an ant asked are read back from, and how the daemon reads it.
+#[derive(Clone)]
+pub struct QuestionReads {
+    pub js: async_nats::jetstream::Context,
+    pub ant: UserId,
+    pub reading: Reading,
+    /// With `behalf`, what verifies that an answer given on behalf of a human is the human's.
+    pub humans: crate::people::humans::Registry,
+    pub behalf: crate::people::behalf::Records,
 }
 
 impl TaskAccess {
     /// Reading `stores` and asking for changes through `keeping`, its waits lasting the default [`Deadlines`].
     pub fn new(stores: Stores, keeping: Keeping) -> Self {
-        Self { stores, keeping, deadlines: Deadlines::default() }
+        Self { stores, keeping, deadlines: Deadlines::default(), questions: None }
     }
 
     /// Its waits lasting `deadlines` when `task_wait` names none.
     #[must_use]
     pub fn lasting(self, deadlines: Deadlines) -> Self {
         Self { deadlines, ..self }
+    }
+
+    /// Reading the questions the ant asked back through `reads`, to list those open on a task's threads.
+    #[must_use]
+    pub fn asking(self, reads: QuestionReads) -> Self {
+        Self { questions: Some(reads), ..self }
     }
 
     /// Reading `stores` and asking `ants signer` on `client`.
@@ -569,7 +592,8 @@ impl Hub {
             "show" => {
                 let id = needed()?;
                 let history = read_task(access, &id).await?;
-                Ok(show(&history, &dependents(access, &id).await?))
+                let asked = open_questions(access, &history.task).await;
+                Ok(show(&history, &dependents(access, &id).await?, &asked))
             }
             "why" => {
                 let id = needed()?;
@@ -1048,8 +1072,44 @@ struct Dependents {
     related: Vec<String>,
 }
 
-/// A task with its latest events, as `task show` shows it.
-fn show(history: &TaskHistory, dependents: &Dependents) -> String {
+/// The questions this ant asked on the threads of `task` that no answer was read to, or why they could not be read.
+async fn open_questions(access: &TaskAccess, task: &Task) -> Result<Vec<ants_client::questions::Open>, String> {
+    let Some(QuestionReads { js, ant, reading, humans, behalf }) = &access.questions else { return Ok(Vec::new()) };
+    let since = std::time::SystemTime::now() - QUESTIONS_SINCE;
+    let open = crate::stream::questions::open_asked(js, ant, *reading, since, humans, behalf)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(ants_client::questions::on_task(&open, task).into_iter().cloned().collect())
+}
+
+/// The lines of `asked`, the questions to humans open on a task's threads, or why they could not be read.
+fn asked_lines(text: &mut String, asked: &Result<Vec<ants_client::questions::Open>, String>) {
+    match asked {
+        Ok(open) => {
+            for question in open {
+                let _ = writeln!(
+                    text,
+                    "open question: message {} to {} on thread {}, no answer read yet: {}",
+                    question.id,
+                    question.to,
+                    question.thread,
+                    question.gist()
+                );
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(text, "open questions: not read ({e})");
+        }
+    }
+}
+
+/// A task with its latest events, as `task show` shows it, what depends on it (`dependents`) and the questions to
+/// humans open on its threads (`asked`).
+fn show(
+    history: &TaskHistory,
+    dependents: &Dependents,
+    asked: &Result<Vec<ants_client::questions::Open>, String>,
+) -> String {
     let task = &history.task;
     let mut text = format!("Task {}: {}\n", task.id, task.title);
     if task.untrusted {
@@ -1128,6 +1188,7 @@ fn show(history: &TaskHistory, dependents: &Dependents) -> String {
             thread.channel.as_ref().map_or_else(|| " (the ant's own)".to_owned(), |c| format!(" in channel {c}"));
         let _ = writeln!(text, "thread {} for {}{place}", thread.thread, thread.assignee);
     }
+    asked_lines(&mut text, asked);
     if let Some(wait) = &task.wait {
         let spec = WaitSpec { kind: wait.kind, on: wait.on.clone(), deadline: wait.deadline };
         let state =

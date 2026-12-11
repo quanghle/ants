@@ -581,7 +581,7 @@ pub(super) struct Tasks {
 /// ([`crate::tasks::Stores::served`]). Returns the board, which the dispatcher shares.
 async fn tasks(mcp: &Mcp, bus: Bus<'_>) -> Option<Tasks> {
     use crate::tasks::keeper::Keeping;
-    let Bus { config, client, js, .. } = bus;
+    let Bus { config, client, js, humans, .. } = bus;
     let domain = config.connection.js_domain.clone();
     let stores = crate::tasks::Stores::served(js, domain.as_ref(), &config.ant).await?;
     let colony = crate::colony::settings::Reader::open(js, domain.as_ref()).await;
@@ -592,7 +592,14 @@ async fn tasks(mcp: &Mcp, bus: Bus<'_>) -> Option<Tasks> {
         Keeping::local(client.clone(), js.clone(), domain)
     };
     let deadlines = config.dispatch.deadlines.with_command(config.harness.limits.timeout);
-    mcp.with_tasks(crate::mcp::TaskAccess::new(stores.clone(), keeping.clone()).lasting(deadlines));
+    let reading = crate::stream::reading::Reading::daemon(crate::secrets::creds::is_assistant(
+        config.connection.creds.as_deref(),
+    ));
+    let account = crate::people::humans::account(config.connection.creds.as_deref());
+    let behalf = Records::new(js.clone(), config.connection.js_domain.clone(), account);
+    let questions =
+        crate::mcp::QuestionReads { js: js.clone(), ant: config.ant.clone(), reading, humans: humans.clone(), behalf };
+    mcp.with_tasks(crate::mcp::TaskAccess::new(stores.clone(), keeping.clone()).lasting(deadlines).asking(questions));
     let (events, receiver) = crate::tasks::attempts::Events::channel();
     Some(Tasks { stores, keeping, events, receiver: std::sync::Mutex::new(Some(receiver)), colony })
 }

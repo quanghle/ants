@@ -9,5 +9,6 @@ pub(crate) mod forward;
 pub(crate) mod inbox;
 pub(crate) mod narrow;
 pub(crate) mod progress;
+pub(crate) mod questions;
 pub(crate) mod reacted;
 pub(crate) mod send;

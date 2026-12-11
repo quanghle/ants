@@ -7,6 +7,7 @@
 
 use std::str::FromStr;
 
+use ants_client::questions::Open;
 use ants_client::tasks::StoredTask;
 use ants_daemon::tasks::Stores;
 use ants_daemon::tasks::keeper::Asker;
@@ -283,8 +284,19 @@ pub fn why_lines(set: &TaskSet, task: &Task, now: DateTime<Utc>) -> Vec<String> 
     lines
 }
 
-/// Task `task`, its last record at stream sequence `last`, as `ants task show` prints it at `now`.
-pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> Vec<String> {
+/// `question`, open on a task's thread, as `ants task show` tells it at `now`.
+fn asks_text(question: &Open, now: DateTime<Utc>) -> String {
+    let gist = crate::text::one_line(&ants_proto::lines(&question.gist()), REASON_WIDTH);
+    let ago = crate::text::ago(question.at, now);
+    format!(
+        "{} asked {} {ago}, open: message {} on {}: {gist}",
+        question.from, question.to, question.id, question.thread
+    )
+}
+
+/// Task `task`, its last record at stream sequence `last`, as `ants task show` prints it at `now`, with the questions of
+/// `asked` that are on its threads.
+pub fn show_lines(set: &TaskSet, task: &Task, last: u64, asked: &[Open], now: DateTime<Utc>) -> Vec<String> {
     let mut lines = vec![format!("{} {}: {}", task.kind.as_str(), task.id, task.title)];
     let mut field = |label: &str, value: String| lines.push(format!("  {label}: {value}"));
     field("state", format!("{} (record {last})", status(set, task, now)));
@@ -352,6 +364,9 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, now: DateTime<Utc>) -> 
     }
     if let Some(wait) = &task.wait {
         field("wait", wait_text(wait, now));
+    }
+    for question in ants_client::questions::on_task(asked, task) {
+        field("asks", asks_text(question, now));
     }
     for thread in &task.threads {
         let place = thread.channel.as_ref().map_or_else(|| " (the ant's own)".to_owned(), |c| format!(" in #{c}"));

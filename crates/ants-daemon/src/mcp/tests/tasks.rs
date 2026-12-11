@@ -1122,3 +1122,79 @@ async fn a_thread_whose_attempt_cannot_be_read_is_untrusted_but_still_declares()
     let (ok, text) = call(&client, "task_release", serde_json::json!({"reason": "?"})).await;
     assert!(!ok && !text.contains("untrusted"), "its own declaration reaches the keeper all the same: {text}");
 }
+
+#[tokio::test]
+async fn show_lists_the_open_questions_the_ant_asked_on_the_task_s_threads_whatever_the_task_waits_on() {
+    use ants_proto::{Pick, Question, WaitSpec};
+
+    let Some(server) = NatsServer::start() else { return };
+    let (nats, js) = bus_with_board(&server).await;
+    crate::bus::ensure_stream(&js).await.unwrap();
+    let ant = user("dev-b");
+    let colony: Colony = Arc::new(|| Box::pin(async { Ok(Vec::new()) }));
+    let outbox: Outbox = Arc::new(|_| Box::pin(async { Ok(()) }));
+    let humans = Registry::new(ants_test_support::human());
+    let home = home("tasks-questions");
+    let mcp = Mcp::start(ant.clone(), &home, outbox, colony, Arc::<MemoryNotes>::default(), humans.clone(), None)
+        .await
+        .unwrap();
+    let reads = QuestionReads {
+        js: js.clone(),
+        ant: ant.clone(),
+        reading: crate::stream::reading::Reading::daemon(false),
+        humans,
+        behalf: crate::people::behalf::Records::new(js.clone(), None, None),
+    };
+    let stores = Stores::open(&js, None).await.unwrap();
+    mcp.with_tasks(TaskAccess::local(stores.clone(), nats.clone(), js.clone(), None).asking(reads));
+    let asker = Asker::local(nats, &js, None).await.unwrap();
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+
+    let request = crate::tasks::keeper::tests::create(&Requester::Human(current.from.clone()), "Pick a color", |d| {
+        d.assignee = Some(Assignee::Ant { ant: ant.clone() });
+    });
+    let (id, _) = applied(asker.ask(&request).await.unwrap());
+    let attempt = ThreadId::generate();
+    start_attempt(&asker, "dev-b", &id, &attempt).await;
+    let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline: chrono::Utc::now() + chrono::Duration::hours(2) };
+    let waiting = TaskChange::WaitSet { wait };
+    let mut request =
+        TaskRequest::new(&Requester::Ant(ant.clone()), TaskOp::Change { task: id.clone(), change: waiting });
+    request.fence = entry(&stores, "dev-b", &id).await.unwrap().fence;
+    request.thread_id = Some(attempt.clone());
+    applied(asker.ask(&request).await.unwrap());
+
+    let show = serde_json::json!({"action": "show", "task": id});
+    let (ok, text) = call(&client, "task", show.clone()).await;
+    assert!(ok && !text.contains("open question"), "{text}");
+
+    let choices = ["red".to_owned(), "blue".to_owned()];
+    let question = Question::new("Which color?", &choices, false).unwrap();
+    let asked = Envelope::asking(attempt.clone(), ant.clone(), ants_test_support::human(), question.clone());
+    crate::bus::publish_json(&js, asked.subject(), &asked, None).await.unwrap();
+    let elsewhere = Envelope::asking(ThreadId::generate(), ant.clone(), ants_test_support::human(), question);
+    crate::bus::publish_json(&js, elsewhere.subject(), &elsewhere, None).await.unwrap();
+    let (ok, text) = call(&client, "task", show.clone()).await;
+    let line = format!(
+        "\nopen question: message {} to {} on thread {attempt}, no answer read yet: Which color?\n",
+        asked.id,
+        ants_test_support::human()
+    );
+    assert!(ok && text.contains(&line), "{text}");
+    assert!(text.contains("\nwait: the time "), "the wait is shown too: {text}");
+    assert_eq!(text.matches("open question").count(), 1, "the question on another thread is not the task's: {text}");
+
+    let mut forged = Envelope::answering(&asked, user("dev-c"), vec![Pick::option(1)]).unwrap();
+    forged.on_behalf_of = Some(ants_test_support::human());
+    crate::bus::publish_json(&js, forged.subject(), &forged, None).await.unwrap();
+    let (ok, text) = call(&client, "task", show.clone()).await;
+    assert!(ok && text.contains(&line), "an answer on behalf of a human nobody verified closes nothing: {text}");
+
+    let picked = Envelope::answering(&asked, ants_test_support::human(), vec![Pick::option(1)]).unwrap();
+    crate::bus::publish_json(&js, picked.subject(), &picked, None).await.unwrap();
+    let (ok, text) = call(&client, "task", show).await;
+    assert!(ok && !text.contains("open question"), "an answered question is not open: {text}");
+}

@@ -491,6 +491,16 @@ one running.
   each thread of the task (`thread: THREAD for WHO in #CHANNEL`, or `(the ant's own)`) and names the channel of the
   attempt's thread, as MCP `task show` does; `ants task show --json` carries it as each thread's `channel`, and
   `ants task history` says `attempt started by ANT on THREAD in #CHANNEL`. The web client shows none of it yet.
+- **Open questions:** a question an ant asked a human with `ask_human` on one of a task's threads (the attempt's, or
+  one the task lists) that no answer was read to shows in `ants task show` as `asks: ANT asked HUMAN AGO, open:
+  message ID on THREAD: GIST` whatever the task waits on, the message id being the one `ants answer` takes
+  (`--json`: `asks`, each with its `id`, `thread`, `from`, `to`, `at` and `questions`), and in MCP `task show` as
+  `open question: message ID to HUMAN on thread THREAD, no answer read yet: GIST`. The CLI finds them by the subjects
+  of the humans' inboxes and of what they and their assistants sent, so it answers at once on a colony with a large
+  stream, looking back 30 days, and shows none to an ant's credentials. The tool lists only the questions the calling
+  ant asked, read back from its own sent messages and its inbox, looking back 30 days, an answer sent on behalf of a
+  human counting only where the claim is verified as for any message (a forged one closes nothing); where they cannot
+  be read it says `open questions: not read (WHY)`.
 - **The trail rule:** `ants task create --no-trail` sets a task's flag and `ants task update ID --no-trail` or
   `--trail` sets or clears it; `ants task show` prints `no_trail: …` for a task with the flag and, under its attempt,
   `trail: …`: the rule (`trail required`, or `trail optional (exempt by the kind|task|colony|ant)`), then the runs

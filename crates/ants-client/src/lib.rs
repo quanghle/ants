@@ -4,7 +4,8 @@
 //! - what a client shows, derived from what it reads: the entries of stored messages ([`entry`], [`parser`]) with
 //!   their attachments ([`attachments`]) and what a sealed one shows as ([`sealed`]), the messages a stream relayed,
 //!   which a reader refuses ([`relayed`]), the human's inbox with what its read marker tells unread ([`inbox`]), what
-//!   the entries tell of each thread ([`facts`]) and what waits on the human, its home ([`home`]), the teams with
+//!   the entries tell of each thread ([`facts`]), the questions to humans no answer was read to ([`questions`]) and
+//!   what waits on the human, its home ([`home`]), the teams with
 //!   the changes a human makes of them ([`teams`]), the tasks as read from their stores ([`tasks`]), and a message's
 //!   markdown as a tree safe to show ([`markdown`]);
 //! - what a human sends ([`sending`]), and the requests of its reads and writes with the reading of their answers
@@ -31,6 +32,7 @@ pub mod inbox;
 pub mod lasts;
 pub mod markdown;
 pub mod parser;
+pub mod questions;
 pub mod relayed;
 pub mod requests;
 pub mod sealed;
