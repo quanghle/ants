@@ -27,6 +27,8 @@ pub enum Prompt {
     Start(trail::Planned),
     /// How long to snooze a thread from home, or when to be reminded of it, being asked.
     Snooze(snooze::Prompt),
+    /// `/colony use` with drafts kept for other conversations, waiting for y to put them away and switch.
+    Switch(super::super::colonies::Switching),
 }
 
 impl Prompt {
@@ -39,6 +41,7 @@ impl Prompt {
             Self::Disable(disabling) => disabling.line(),
             Self::Start(planned) => planned.line(),
             Self::Snooze(prompt) => prompt.line(data),
+            Self::Switch(switching) => switching.line(),
         }
     }
 
@@ -68,6 +71,7 @@ impl Prompt {
             Self::Interrupt(confirm) => (None, confirm.key(key, model)),
             Self::Drop(letter) => (None, letter.key(key, model)),
             Self::Disable(disabling) => (None, disabling.key(key, model)),
+            Self::Switch(switching) => (None, switching.key(key, model)),
             Self::Start(planned) => {
                 let (planned, action) = planned.key(key, model);
                 (planned.map(Self::Start), action)
@@ -207,7 +211,9 @@ impl Model {
         !self.overlays.is_empty()
             || matches!(
                 self.prompt,
-                Some(Prompt::Interrupt(_) | Prompt::Drop(_) | Prompt::Disable(_) | Prompt::Start(_))
+                Some(
+                    Prompt::Interrupt(_) | Prompt::Drop(_) | Prompt::Disable(_) | Prompt::Start(_) | Prompt::Switch(_)
+                )
             )
     }
 

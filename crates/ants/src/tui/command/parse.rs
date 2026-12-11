@@ -168,9 +168,9 @@ pub const COMMANDS: &[Row] = &[
     ),
     row(
         "colony",
-        "[set --trails RULE] | [set --navigator ANT]",
-        "show the colony's settings, or change them as ants colony set does, RULE required or optional, ANT an ant \
-         or none",
+        "[list] | [list --json] | [use NAME] | [set --trails RULE] | [set --navigator ANT]",
+        "show the colony's settings, list the colonies of the config file, switch this chat to one of them for the \
+         session, or change the settings as ants colony set does, RULE required or optional, ANT an ant or none",
         Needs::Nothing,
     ),
     row(

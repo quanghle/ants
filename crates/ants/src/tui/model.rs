@@ -94,6 +94,9 @@ pub enum Action {
     Refresh,
     /// Run the command bar's job, for the bar's text.
     Run(Job, String),
+    /// End the chat in this colony and start it over in the colony of the config file by this name, as `/colony use`
+    /// asks.
+    Switch(String),
     /// Store a decision on a tool request.
     Decide(Box<ApprovalRequest>, Verdict),
     /// Allow each of the tool requests once, in turn, as one batch.
@@ -154,6 +157,8 @@ pub struct Data {
     pub live: State,
     /// The server, as the header names it.
     pub server: String,
+    /// The colonies of the config file, and the one connected to.
+    pub colonies: super::colonies::Colonies,
     /// What each thread's messages tell of its state.
     pub facts: Facts,
     /// The top-level posts of each channel, and the replies on their threads.
@@ -425,6 +430,7 @@ impl Model {
         let data = Data {
             live,
             server,
+            colonies: super::colonies::Colonies::default(),
             facts: Facts::default(),
             feeds: channel::Feeds::default(),
             activity: channel::Activity::default(),

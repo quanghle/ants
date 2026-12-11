@@ -28,7 +28,8 @@ enum Chat {
     Shown(&'static str),
     /// Why ants chat has none.
     Exempt(&'static str),
-    /// A gap to close: the bd issue tracking it.
+    /// A gap to close: the bd issue tracking it. No row names one while every command has its place.
+    #[expect(dead_code, reason = "a row names a gap only while one is open")]
     Missing(&'static str),
 }
 
@@ -50,12 +51,12 @@ const CLI: &[(&str, Chat)] = &[
     ("inbox", Shown("home: the replies not read yet, read once their thread shows; `u` marks them unread")),
     ("colony", Shown("the nav's ants with their states, and the ant view of each")),
     ("colony set", Slash("colony")),
-    ("colony list", Missing("ants-dgk.6")),
-    ("colony use", Missing("ants-dgk.6")),
-    ("colony add", Exempt("edits the config file of the machine running it, which ants chat reads once at its start")),
+    ("colony list", Slash("colony")),
+    ("colony use", Slash("colony")),
+    ("colony add", Exempt("edits the config file of the machine running it: /colony use switches among the colonies")),
     (
         "colony remove",
-        Exempt("edits the config file of the machine running it, which ants chat reads once at its start"),
+        Exempt("edits the config file of the machine running it: /colony use switches among the colonies"),
     ),
     ("ant show", Shown("the ant view, which an ant of the nav opens")),
     ("ant orders", Shown("the ant view's settings pane, listing the latest admin orders to the ant")),

@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 
 use super::{COMMANDS, Goto, Needs, Notify, OnThread, Slash, Trail, parse};
 use crate::cmd::assistant::AssistantCommand;
+use crate::cmd::colony::ColonyCommand;
 use crate::messages::forward;
 use crate::people::quiet;
 use crate::tui::exec::Job;
@@ -122,6 +123,14 @@ impl Model {
             Slash::Assistant(command) => run(Job::Assistant(command)),
             Slash::Task(command) => run(Job::Task(command)),
             Slash::Board(command) => run(Job::Board(command)),
+            Slash::Colony(Some(ColonyCommand::List { json })) => {
+                run(Job::ColonyList { active: self.data.colonies.active.clone(), json })
+            }
+            Slash::Colony(Some(ColonyCommand::Use { name })) => self.switch_to(name),
+            Slash::Colony(Some(ColonyCommand::Add { .. } | ColonyCommand::Remove { .. })) => Err(
+                "/colony add and remove edit the config file: `ants colony add` and `ants colony remove` do, in a shell"
+                    .to_owned(),
+            ),
             Slash::Colony(command) => run(Job::Colony(command)),
             Slash::Dead(dead) => self.dead(dead, now),
             Slash::Trail(Trail::Run { source, conductor, args, limits, thread }) => {

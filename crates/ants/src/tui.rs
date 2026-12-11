@@ -17,6 +17,7 @@ mod cards;
 mod catchup;
 mod channel;
 mod clipboard;
+mod colonies;
 mod command;
 mod compact;
 mod complete;
@@ -75,6 +76,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use ants_daemon::config::colonies::{Colony, Profiles};
 use ants_proto::Following;
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_nats::ConnectErrorKind;
@@ -84,6 +86,7 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use self::acts::Acts;
+use self::colonies::Colonies;
 use self::exec::{Exec, Finished};
 use self::model::{Action, Key, Level, Model};
 use self::reads::Reads;
@@ -170,9 +173,81 @@ fn host(url: &str) -> &str {
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
 }
 
-/// `ants chat`, as the two-line pane when `compact`.
-pub async fn run(nats: &crate::connection::Nats<'_>, since: Duration, compact: bool) -> Result<()> {
+/// `ants chat`, as the two-line pane when `compact`, connected as `nats` says; `asked` whether `--colony` or
+/// `ANTS_COLONY` named the colony. `/colony use` ends a session and starts the next one in the other colony, as
+/// `ants chat --colony` would, nothing of the old carried over; one that cannot be started puts the chat back where it
+/// was, saying why.
+pub async fn run(nats: &crate::connection::Nats<'_>, since: Duration, compact: bool, asked: bool) -> Result<()> {
     terminal_check(std::io::stdin().is_terminal(), std::io::stdout().is_terminal())?;
+    let file = crate::defaults::path()?;
+    let load = |file: &Path| {
+        Profiles::load(file).unwrap_or_else(|e| {
+            tracing::debug!("not reading the colonies of the config file: {e:#}");
+            Profiles::default()
+        })
+    };
+    let active = crate::defaults::active().map(|active| active.name.as_str());
+    let mut colonies = Colonies::of(&load(&file), active, asked);
+    // The colony the session is connected to, none for the connection the command line gave.
+    let mut at: Option<Colony> = None;
+    // Where a failing switch goes back to.
+    let mut back: Option<(Option<Colony>, Colonies)> = None;
+    let mut notice = None;
+    loop {
+        let mut started = false;
+        let ran = match &at {
+            None => {
+                Box::pin(session(nats, since, compact, &colonies, team_dir(None), notice.take(), &mut started)).await
+            }
+            Some(colony) => {
+                match crate::connection::Nats::new(&colony.nats, Some(&colony.creds), colony.js_domain.as_ref(), None) {
+                    Ok(own) => {
+                        let keys = colony.auth_dir.clone().map_or_else(crate::auth::default_dir, Ok);
+                        Box::pin(session(&own, since, compact, &colonies, keys, notice.take(), &mut started)).await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        match ran {
+            Ok(None) => return Ok(()),
+            Ok(Some(name)) => {
+                let profiles = load(&file);
+                match profiles.colonies.get(&name) {
+                    Some(colony) => {
+                        back = Some((at.take(), colonies));
+                        colonies = Colonies::of(&profiles, Some(&name), true);
+                        at = Some(colony.clone());
+                    }
+                    None => {
+                        notice = Some(format!("no colony {name}: {}", profiles.names()));
+                        colonies = Colonies::of(&profiles, colonies.active.as_deref(), true);
+                    }
+                }
+            }
+            Err(e) => match back.take().filter(|_| !started) {
+                Some((previous, before)) => {
+                    let name = colonies.active.clone().unwrap_or_default();
+                    notice = Some(format!("not switched to colony {name}: {e:#}"));
+                    (at, colonies) = (previous, before);
+                }
+                None => return Err(e),
+            },
+        }
+    }
+}
+
+/// One run of the chat as `nats` connects, until it quits or switches colonies: the colony to switch to. `keys` is the
+/// auth directory of the colony, where the account key of a hub this machine holds would be.
+async fn session(
+    nats: &crate::connection::Nats<'_>,
+    since: Duration,
+    compact: bool,
+    colonies: &Colonies,
+    keys: Result<std::path::PathBuf>,
+    notice: Option<String>,
+    started: &mut bool,
+) -> Result<Option<String>> {
     let me = &nats.me.id;
     if !nats.me.role.is_human() {
         bail!("the credentials of {me} are an ant's; `ants chat` shows what a human reads and answers");
@@ -216,12 +291,11 @@ pub async fn run(nats: &crate::connection::Nats<'_>, since: Duration, compact: b
     let mcp = mcp::Io::new(nats, js.clone());
     let settings = settings::Io::new(nats, js.clone());
     let (credentials, holder) =
-        credentials::Io::new(js.clone(), nats.url, nats.domain.cloned(), team_dir(None), approver::LISTEN);
+        credentials::Io::new(js.clone(), nats.url, nats.domain.cloned(), keys, approver::LISTEN);
     let creds = crate::people::assistant::signing_creds(nats).map(Path::to_path_buf).map_err(|e| format!("{e:#}"));
     let held = held::Io::new(js.clone(), me.clone(), nats.account.clone(), creds);
     let cards = cards::Io::new(cards::Source::open(nats, &js).await.checking(feed.behalf()));
-    let mut model = Model::new(state, host(nats.url).to_owned());
-    model.compact = compact;
+    let mut model = fresh(state, host(nats.url), compact, colonies, notice);
     model.data.credentials.holder = Some(holder);
     restore(&mut model, kept, chat_state.as_deref().ok())?;
     model.catchup.ahead = summaries.ahead();
@@ -260,9 +334,14 @@ pub async fn run(nats: &crate::connection::Nats<'_>, since: Duration, compact: b
             clipboard: None,
             mouse: mouse::Mouse::default(),
             hyperlinks: hyperlinks::supported(),
+            switching: None,
         };
+        *started = true;
         let ran = Box::pin(chat.run(&mut screen.terminal)).await;
-        if let Err(e) = chat_state.and_then(|path| catchup::keep(&path, |kept| kept.ended = Some(Utc::now()))) {
+        // A switch ends no chat: the next colony catches up from where the last one left off.
+        if !matches!(ran, Ok(Some(_)))
+            && let Err(e) = chat_state.and_then(|path| catchup::keep(&path, |kept| kept.ended = Some(Utc::now())))
+        {
             tracing::debug!("not keeping when ants chat ended: {e:#}");
         }
         ran
@@ -270,6 +349,17 @@ pub async fn run(nats: &crate::connection::Nats<'_>, since: Duration, compact: b
     let (domain, device) = (nats.domain, nats.device);
     let approvals = presence::while_following(&js, domain, me, device, Following::Approvals, shown);
     Box::pin(presence::while_following(&js, domain, me, device, Following::Inbox, Box::pin(approvals))).await
+}
+
+/// The model of a session just starting: nothing of the colony read yet, `notice` the error to show first.
+fn fresh(state: live::State, server: &str, compact: bool, colonies: &Colonies, notice: Option<String>) -> Model {
+    let mut model = Model::new(state, server.to_owned());
+    model.compact = compact;
+    model.data.colonies = colonies.clone();
+    if let Some(notice) = notice {
+        model.notify(notice, Level::Error, Utc::now());
+    }
+    model
 }
 
 /// Connect to the server within [`CONNECT_WITHIN`]; failing, say how to reach one when it is the first run's fault.
@@ -373,6 +463,8 @@ struct Chat {
     clipboard: Option<tokio::task::JoinHandle<Result<String>>>,
     mouse: mouse::Mouse,
     hyperlinks: bool,
+    /// The colony to start over in, once the UI ended for it.
+    switching: Option<String>,
 }
 
 /// What takes the terminal for a while.
@@ -438,11 +530,11 @@ impl Chat {
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Show the UI until it quits, keeping the bar's history and drafts.
-    async fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+    /// Show the UI until it quits, keeping the bar's history and drafts: the colony it ended for, if it did.
+    async fn run(mut self, terminal: &mut DefaultTerminal) -> Result<Option<String>> {
         let ran = self.serve(terminal).await;
         self.model.keep_history(Utc::now());
-        ran
+        ran.map(|()| self.switching.take())
     }
 
     async fn serve(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
@@ -618,6 +710,10 @@ impl Chat {
     fn act(&mut self, action: Action) -> ControlFlow<()> {
         match action {
             Action::Quit => return ControlFlow::Break(()),
+            Action::Switch(name) => {
+                self.switching = Some(name);
+                return ControlFlow::Break(());
+            }
             Action::Suspend => self.handover = Some(Handover::Suspend),
             Action::Open(thread) => {
                 self.feed.load_history(thread.clone(), true);

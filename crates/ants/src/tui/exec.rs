@@ -152,6 +152,12 @@ pub enum Job {
     Board(crate::cmd::board::BoardCommand),
     /// The colony's settings shown, or changed as `ants colony set` does.
     Colony(Option<crate::cmd::colony::ColonyCommand>),
+    /// The colonies of the config file listed as `ants colony list` does, `active` marked, the one this chat is
+    /// connected to.
+    ColonyList {
+        active: Option<String>,
+        json: bool,
+    },
     /// Change `team` as `ants team add|remove|set` does, refused as it refuses it.
     Team {
         team: UserId,
@@ -475,6 +481,11 @@ impl Job {
             Self::Colony(command) => {
                 let lines = crate::cmd::colony::settings_lines(&ctx.js, ctx.domain.as_ref(), &ctx.me, command).await?;
                 Ok(super::assistant::said(lines, "ants colony"))
+            }
+            Self::ColonyList { active, json } => {
+                let profiles = ants_daemon::config::colonies::Profiles::load(&crate::defaults::path()?)?;
+                let lines = crate::cmd::colony::list_lines(&profiles, active.as_deref(), json)?;
+                Ok(super::assistant::said(lines, "ants colony list"))
             }
             Self::Team { team, change } => change_team(ctx, &team, &change).await,
             Self::TeamCreate(create) => create_team(ctx, &create).await,

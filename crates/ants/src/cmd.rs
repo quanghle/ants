@@ -84,7 +84,7 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
     let nats = || conn.nats();
     let Some(command) = cli.command else {
         tui::usage_without_terminal();
-        return Box::pin(tui::run(&nats()?, tui::SINCE, cli.compact)).await;
+        return Box::pin(tui::run(&nats()?, tui::SINCE, cli.compact, cli.colony.is_some())).await;
     };
     match command {
         Command::Ask(args) => Box::pin(send::ask(&nats()?, args)).await,
@@ -114,7 +114,7 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
         Command::Schedule(command) => schedule::run(&nats()?, command).await,
         Command::Assistant(command) => assistant::run(&conn, command).await,
         Command::Watch { subject, thread } => watch::run(&nats()?, subject, thread).await,
-        Command::Chat { since, compact } => Box::pin(tui::run(&nats()?, since, compact)).await,
+        Command::Chat { since, compact } => Box::pin(tui::run(&nats()?, since, compact, cli.colony.is_some())).await,
         Command::Status { tmux, json } => tui::status(&nats()?, tmux, json).await,
         Command::Dash { since } => dash::run(&nats()?, since).await,
         Command::Cancel { ant, thread } => cancel::run(&nats()?, ant, thread).await,

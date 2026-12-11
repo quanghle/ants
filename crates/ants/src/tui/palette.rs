@@ -47,6 +47,8 @@ pub enum Act {
     Key(Key),
     /// Leave the bar and show the place.
     Go(Place),
+    /// Leave the bar and switch to the colony, as `/colony use` does.
+    Switch(String),
 }
 
 impl Model {
@@ -90,7 +92,16 @@ impl Model {
             let entry = Entry { word: s.word, detail: s.detail, why: None, act: Act::Go(s.place) };
             (s.name, (entry, false))
         });
-        let mut entries = narrow(&typed, commands.chain(keys).chain(places));
+        let colonies = self.data.colonies.others().map(|name| {
+            let entry = Entry {
+                word: format!("switch colony {name}"),
+                detail: "end this chat and start it over in the colony, as /colony use does".to_owned(),
+                why: None,
+                act: Act::Switch(name.to_owned()),
+            };
+            (format!("switch colony {name}"), (entry, false))
+        });
+        let mut entries = narrow(&typed, commands.chain(keys).chain(places).chain(colonies));
         // A key matched by its description alone comes after the commands and places matched by name.
         entries.sort_by_key(|(name, (e, weak))| (!name.eq_ignore_ascii_case(&typed), e.why.is_some(), *weak));
         entries.into_iter().map(|(_, (e, _))| e).collect()
@@ -171,6 +182,17 @@ impl Model {
                 self.ui.bar.set_text("");
                 self.ui.bar.focused = false;
                 return self.visit(place);
+            }
+            Act::Switch(name) => {
+                self.ui.bar.set_text("");
+                self.ui.bar.focused = false;
+                return match self.switch_to(name) {
+                    Ok(action) => action,
+                    Err(why) => {
+                        self.notify(why, super::model::Level::Error, now);
+                        None
+                    }
+                };
             }
         }
         None

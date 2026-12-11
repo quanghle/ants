@@ -76,6 +76,11 @@ impl Drafts {
         self.kept.iter()
     }
 
+    /// Drop the drafts of the conversations not shown.
+    pub fn forget(&mut self) {
+        self.kept.clear();
+    }
+
     /// Keep `draft` for `conversation` unless it holds one already: whether it was kept.
     pub fn keep(&mut self, conversation: Conversation, draft: Draft) -> bool {
         if self.holds(&conversation) {

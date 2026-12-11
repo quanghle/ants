@@ -81,7 +81,7 @@ fn header_line(model: &Model, now: DateTime<Utc>, width: u16) -> Line<'static> {
         Page::Thread(page) => page.place(data),
         page => page.name().to_owned(),
     };
-    let who = format!(" ants · {}@{}", data.me(), data.server);
+    let who = format!(" ants · {}{}@{}", data.colonies.mark(), data.me(), data.server);
     let link = style::link(data.live.link, now, "");
     let room = usize::from(width).saturating_sub(who.width() + link.width() + 6);
     let spans = vec![

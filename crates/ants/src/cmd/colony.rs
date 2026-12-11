@@ -177,7 +177,7 @@ pub(crate) fn check_creds(path: &Path) -> Result<()> {
 
 /// What `ants colony list` prints of `profiles`, a line each (a header first): the colony `explicit` names, else the
 /// file's default, marked with `*`.
-fn list_lines(profiles: &Profiles, explicit: Option<&str>, json: bool) -> Result<Vec<String>> {
+pub(crate) fn list_lines(profiles: &Profiles, explicit: Option<&str>, json: bool) -> Result<Vec<String>> {
     let active = explicit.or(profiles.default.as_deref());
     let mut rows = Vec::new();
     let name_width = profiles.colonies.keys().map(String::len).max().unwrap_or(0);
