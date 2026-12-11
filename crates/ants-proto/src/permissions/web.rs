@@ -5,8 +5,8 @@ use super::{Permissions, kv_stream};
 #[cfg(doc)]
 use crate::{ACCOUNT_HOLDER_KEY, PRESENCE_BUCKET, ReadMarker};
 use crate::{
-    COLONY_BUCKET, HUMANS_BUCKET, IDENTITIES_BUCKET, MACHINES_BUCKET, OWNERS_BUCKET, READ_BUCKET, Role, STREAM,
-    TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, UserId, inbox_prefix, subject,
+    COLONY_BUCKET, FORGE_EVENTS, HUMANS_BUCKET, IDENTITIES_BUCKET, MACHINES_BUCKET, OWNERS_BUCKET, READ_BUCKET, Role,
+    STREAM, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, UserId, inbox_prefix, subject,
 };
 
 /// The user JWT tag of web credentials: a human's device that is a page of the web client, with the rights of
@@ -38,7 +38,8 @@ impl Permissions {
     /// any human may, which is no admin order; and reads the hub's ants version, the one record
     /// [`ACCOUNT_HOLDER_KEY`] of [`MACHINES_BUCKET`] by a direct get naming its subject, never the bucket's other
     /// records. It hears its reply inboxes, the messages to it and those sent under its
-    /// name, every ant's status, the answers to its renewal and those to memories requests ([`subject::memoried`]).
+    /// name, every ant's status, the answers to its renewal, those to memories requests ([`subject::memoried`]) and
+    /// the events of the forge ([`FORGE_EVENTS`]), which a reader takes only as the forge published them.
     ///
     /// It gets no stream info, creates, updates and purges no stream or bucket, deletes no message, creates no
     /// consumer, sets up no leaf outbox and publishes in none, writes no channel's, other human's or machine's
@@ -73,6 +74,7 @@ impl Permissions {
             subject::ALL_STATUS.to_owned(),
             subject::renew_reply(human.as_str()),
             subject::ALL_MEMORIES_REPLIES.to_owned(),
+            FORGE_EVENTS.to_owned(),
         ];
         Self { publish, subscribe }
     }
@@ -143,6 +145,7 @@ mod tests {
                 "ants.status.*.*",
                 "ants.renew.alice.reply",
                 "ants.memoried.*",
+                "ants.forge.>",
             ]
         );
         let (m1, thread): (Machine, ThreadId) = ("m1".parse().unwrap(), "t1".parse().unwrap());
@@ -230,6 +233,21 @@ mod tests {
             assert!(!allowed(refused), "{refused} is allowed");
         }
         assert!(!allowed(&subject::taskadm_human(&alice)));
+    }
+
+    #[test]
+    fn web_credentials_hear_the_forge_s_events_and_never_publish_or_read_its_state() {
+        let web = Permissions::for_web(&p("alice"));
+        assert!(web.hears("ants.forge.ants.pull.1") && web.hears("ants.forge.ants.main"));
+        for subject in [
+            "ants.forge.ants.pull.1",
+            "$KV.ants_forge_state.pull.1",
+            "$JS.API.DIRECT.GET.KV_ants_forge_state",
+            "$JS.API.CONSUMER.CREATE.ANTS_FORGE",
+        ] {
+            assert!(!web.publishes(subject), "{subject} is allowed");
+        }
+        assert!(!web.hears("$KV.ants_forge_state.pull.1"));
     }
 
     #[test]

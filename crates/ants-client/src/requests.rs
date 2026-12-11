@@ -12,6 +12,7 @@
 
 use std::time::Duration;
 
+use ants_proto::forge::ForgeEvent;
 use ants_proto::{
     COLONY_BUCKET, ColonyEntry, Envelope, HUMANS_BUCKET, JsDomain, MemoriesOutcome, MemoriesReply, MemoriesRequest,
     OWNERS_BUCKET, PRESENCE_BUCKET, Presence, READ_BUCKET, ReadMarker, STREAM, StatusEvent, ThreadId, UserId,
@@ -393,6 +394,15 @@ pub(crate) fn heard(message: &Message) -> Option<Envelope> {
         return None;
     }
     crate::inbox::parse(&message.subject, &message.payload).ok()
+}
+
+/// The event `message`, heard live on a forge subject, carries; none for one a stream relayed and one that does not
+/// fit its subject and `Nats-Msg-Id` ([`ForgeEvent::read`]).
+pub(crate) fn forge_event(message: &Message) -> Option<ForgeEvent> {
+    if relayed::heard_relayed(message.reply.as_deref(), message.header_names()) {
+        return None;
+    }
+    ForgeEvent::read(&message.payload, &message.subject, message.stored_header_value("Nats-Msg-Id")).ok()
 }
 
 /// The answer to `request` that `message`, heard on the ant's memories reply subject, carries; none for one a stream

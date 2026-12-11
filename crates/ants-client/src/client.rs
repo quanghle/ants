@@ -14,6 +14,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use ants_proto::forge::{ForgeEvent, ForgeSubject};
 use ants_proto::{
     ACCOUNT_HOLDER_KEY, AccountHolder, AssistantGrant, ColonyEntry, DeviceId, Envelope, Following, JsDomain,
     MACHINES_BUCKET, MemoriesOutcome, MemoriesRequest, Presence, ReadMarker, StatusEvent, ThreadId, UserId, Uuid,
@@ -339,6 +340,18 @@ impl Client {
         Ok(InboxFeed { messages })
     }
 
+    /// The events of the forge on the pull request `number` of the repository `repo` as they are published, from now
+    /// on: the page's live hints of a pull request, which a client takes as the sign to read the forge on. Fails
+    /// for a name or number no forge subject has. Credentials that may not hear the forge
+    /// ([`Capabilities::forge_read`]) get no error, as the server refuses a subscription after it was made: the feed
+    /// yields nothing, so a client asks `forge_read` first.
+    pub async fn forge_pull(&self, repo: &str, number: u64) -> Result<ForgePullFeed, Error> {
+        const WHAT: &str = "following the pull request";
+        let subject = ForgeSubject::pull(repo, number).map_err(|e| Error::invalid(WHAT, e))?.to_string();
+        let events = self.subscribe(WHAT, subject.clone()).await?;
+        Ok(ForgePullFeed { subject, events })
+    }
+
     /// The version of ants the hub runs, as the signer holding the account key recorded it ([`AccountHolder`]): none
     /// when the credentials may not read it ([`Capabilities::hub_version_read`]), when no record or no version is
     /// there, as on a server without a signer, or when the read fails or takes over [`HUB_VERSION_WAIT`]. Informational:
@@ -488,6 +501,29 @@ impl InboxFeed {
             let message = self.messages.next(None).await.map_err(|e| Error::transport("following the inbox", e))?;
             if let Some(envelope) = requests::heard(&message) {
                 return Ok(envelope);
+            }
+        }
+    }
+}
+
+/// The forge's events of one pull request as they are published ([`Client::forge_pull`]). Dropping it ends the
+/// subscription.
+pub struct ForgePullFeed {
+    subject: String,
+    events: Box<dyn Subscription>,
+}
+
+impl ForgePullFeed {
+    /// The next event, waited for; those a stream relayed and those that do not fit the subject and `Nats-Msg-Id`
+    /// they came with ([`ForgeEvent::read`]) are passed over. Fails once the subscription has ended.
+    pub async fn next(&mut self) -> Result<ForgeEvent, Error> {
+        loop {
+            let message =
+                self.events.next(None).await.map_err(|e| Error::transport("following the pull request", e))?;
+            if message.subject == self.subject
+                && let Some(event) = requests::forge_event(&message)
+            {
+                return Ok(event);
             }
         }
     }

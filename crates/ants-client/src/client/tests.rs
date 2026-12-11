@@ -567,4 +567,34 @@ fn live_updates_are_taken_only_as_their_subjects_name_them() {
     assert!(block_on(inbox.next()).is_err());
 }
 
+#[test]
+fn a_pull_request_s_forge_events_are_taken_only_as_the_forge_published_them() {
+    let (server, client) = alice();
+    let mut feed = block_on(client.forge_pull("ants", 12)).unwrap();
+    let event = |id: &str, pull: u64| {
+        serde_json::to_vec(&serde_json::json!({
+            "id": id, "kind": "ready", "source": "src", "sequence": 1, "base_url": "https://hub.example",
+            "repo": "ants", "pull": pull, "url": format!("https://hub.example/ants#{pull}"),
+        }))
+        .unwrap()
+    };
+    let (subject, id) = ("ants.forge.ants.pull.12", "01JF0000000000000000000001");
+    let said = |payload: Vec<u8>, id: &str| Message::new(subject, payload).header("Nats-Msg-Id", id);
+    server.say(Message::new("ants.forge.ants.pull.13", event(id, 13)).header("Nats-Msg-Id", id));
+    server.say(said(event(id, 12), id).header("Nats-Stream", "ANTS_FORGE"));
+    server.say(Message { reply: Some("$JS.ACK.x".into()), ..said(event(id, 12), id) });
+    server.say(said(event(id, 12), "other"));
+    server.say(Message::new(subject, event(id, 12)));
+    server.say(said(event(id, 13), id));
+    server.say(said(b"not json".to_vec(), id));
+    server.say(said(event(id, 12), id));
+    let heard = block_on(feed.next()).unwrap();
+    assert_eq!((heard.id.as_str(), heard.pull), (id, Some(12)));
+    let ended = Error::transport("following the pull request", TransportError::Closed);
+    assert_eq!(block_on(feed.next()).unwrap_err(), ended, "nothing else was taken");
+
+    assert!(matches!(block_on(client.forge_pull("a.b", 1)), Err(Error { kind: ErrorKind::Invalid(_), .. })));
+    assert!(matches!(block_on(client.forge_pull("ants", 0)), Err(Error { kind: ErrorKind::Invalid(_), .. })));
+}
+
 mod threads;
