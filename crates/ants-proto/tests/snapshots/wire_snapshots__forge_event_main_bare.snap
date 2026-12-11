@@ -1,0 +1,13 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "id": "01JF0000000000000000000001",
+  "source": "S-01",
+  "sequence": 42,
+  "base_url": "https://hub.example",
+  "url": "https://hub.example/quang/ants",
+  "repo": "quang/ants",
+  "kind": "landed"
+}

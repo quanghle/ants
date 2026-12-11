@@ -117,3 +117,92 @@ fn forge_keys() {
     ];
     snap_line("forge_urls", &urls.join("\n"));
 }
+
+/// An event of the pull request 7, fully populated, with `change`.
+fn event(change: ForgeChange) -> ForgeEvent {
+    ForgeEvent {
+        id: "01JF0000000000000000000001".to_owned(),
+        source: "S-01".to_owned(),
+        sequence: 42,
+        base_url: "https://hub.example".to_owned(),
+        url: "https://hub.example/quang/ants#7".to_owned(),
+        repo: "quang/ants".to_owned(),
+        pull: Some(7),
+        task: Some("ants-yfz".parse().unwrap()),
+        thread: Some(thread()),
+        actor: Some(user("hudson")),
+        change,
+    }
+}
+
+#[test]
+fn forge_events() {
+    let branch = format!("ants/dev-a/{}", thread());
+    let sha = "0123456789abcdef0123456789abcdef01234567".to_owned();
+    let changes = [
+        ("opened", ForgeChange::Opened { branch: branch.clone(), author: user("dev-a") }),
+        ("pushed", ForgeChange::Pushed { branch: branch.clone(), author: user("dev-a") }),
+        ("closed", ForgeChange::Closed { branch, author: user("dev-a") }),
+        (
+            "reviewed",
+            ForgeChange::Reviewed {
+                reviewer: user("rauru"),
+                verdict: ForgeReviewVerdict::Changes,
+                body: Some("The key names the account.".to_owned()),
+            },
+        ),
+        ("commented", ForgeChange::Commented { author: user("riju"), body: "Is the lint rule on?".to_owned() }),
+        (
+            "checks",
+            ForgeChange::Checks {
+                checks: vec![ForgeCheck {
+                    name: "test".to_owned(),
+                    state: "failure".to_owned(),
+                    runner: Some("runner-1".to_owned()),
+                    summary: Some("2 tests failed".to_owned()),
+                    log_tail: Some("error: test failed".to_owned()),
+                    run_id: Some("R-1".to_owned()),
+                }],
+            },
+        ),
+        ("armed", ForgeChange::Armed),
+        ("queued", ForgeChange::Queued),
+        ("left_queue", ForgeChange::LeftQueue { reason: "a check failed".to_owned() }),
+        ("landed", ForgeChange::Landed { head: Some(sha.clone()), merge_sha: Some(sha) }),
+        ("conflict", ForgeChange::Conflict),
+        ("ready", ForgeChange::Ready),
+    ];
+    for (kind, change) in changes {
+        snap(&format!("forge_event_{kind}"), &event(change));
+    }
+}
+
+#[test]
+fn forge_event_of_the_main_branch_and_with_fields_left_out() {
+    let main = ForgeEvent {
+        pull: None,
+        task: None,
+        thread: None,
+        actor: None,
+        url: "https://hub.example/quang/ants".to_owned(),
+        ..event(ForgeChange::Landed { head: None, merge_sha: None })
+    };
+    snap("forge_event_main_bare", &main);
+    let checks = ForgeChange::Checks {
+        checks: vec![ForgeCheck {
+            name: "lint".to_owned(),
+            state: "success".to_owned(),
+            runner: None,
+            summary: None,
+            log_tail: None,
+            run_id: None,
+        }],
+    };
+    snap("forge_event_checks_bare", &event(checks));
+}
+
+#[test]
+fn forge_subjects() {
+    let subjects = [ForgeSubject::main("ants").unwrap(), ForgeSubject::pull("ants", 7).unwrap()];
+    snap_line("forge_subjects", &subjects.map(|subject| subject.to_string()).join("\n"));
+}

@@ -1,0 +1,23 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "id": "01JF0000000000000000000001",
+  "source": "S-01",
+  "sequence": 42,
+  "base_url": "https://hub.example",
+  "url": "https://hub.example/quang/ants#7",
+  "repo": "quang/ants",
+  "pull": 7,
+  "task": "ants-yfz",
+  "thread": "019a7d2c-0000-7000-8000-000000000001",
+  "actor": "hudson",
+  "kind": "checks",
+  "checks": [
+    {
+      "name": "lint",
+      "state": "success"
+    }
+  ]
+}

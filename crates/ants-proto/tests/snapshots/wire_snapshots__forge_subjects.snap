@@ -1,0 +1,6 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: line
+---
+ants.forge.ants.main
+ants.forge.ants.pull.7

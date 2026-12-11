@@ -1,6 +1,6 @@
-//! What a bus forge puts in the KV bucket [`FORGE_STATE_BUCKET`](crate::FORGE_STATE_BUCKET) for ants to read: the
-//! contract of docs/design/forge-waits.md, which anthub or any other bus forge implements at a pinned `ants-proto`
-//! release and the keeper of `ants signer` reads.
+//! What a bus forge puts on the bus for ants to read, in the KV bucket [`FORGE_STATE_BUCKET`] and as events on the
+//! stream [`FORGE_STREAM`]: the contract of docs/design/forge-waits.md, which anthub or any other bus forge implements
+//! at a pinned `ants-proto` release and the keeper of `ants signer` reads.
 //!
 //! - The keys ([`ForgeKey`]): `meta.<source>`, the forge's announcement of itself, `clock.<source>`, put only to read
 //!   the NATS server's time off its entry, `pull.<repo>.<n>` and `run.<repo>.<run_id>`. A key names the plain
@@ -10,6 +10,8 @@
 //!   `https://HOST/ACCOUNT/REPO#N` and `https://HOST/ACCOUNT/REPO/runs/ID`, which no GitHub or Forgejo URL is.
 //! - What makes a value fit its key ([`ForgeKey::read`], [`ForgeValue::check`]): a value that does not is as good as
 //!   absent to a reader, and a writer checks what it puts.
+//! - The events a forge publishes on the stream [`FORGE_STREAM`] ([`ForgeEvent`], [`ForgeChange`], [`ForgeCheck`]),
+//!   their subjects ([`ForgeSubject`]) and what makes an event fit its message ([`ForgeEvent::check`]).
 //!
 //! Every free-form text of a value (`text`, `body`, `summary`, `log_tail`, `name`, `runner`) is untrusted data to a
 //! reader.
@@ -21,6 +23,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{TaskId, ThreadId, UserId};
+
+mod event;
+
+pub use crate::{FORGE_CONSUMER, FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_STATE_BUCKET, FORGE_STREAM};
+pub use event::{ForgeChange, ForgeCheck, ForgeEvent, ForgeSubject};
 
 /// Why a key or a value of the forge's state, or a URL, is not as the contract has it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -37,6 +44,10 @@ pub enum ForgeError {
     Misfit(String),
     #[error("the value is unreadable: {0}")]
     Unreadable(String),
+    #[error("{0:?} is no subject of a forge's events")]
+    Subject(String),
+    #[error("the event does not fit its message: {0}")]
+    Event(String),
 }
 
 /// Whether `text` is a `source`: letters of either case, digits, `-` and `_`.
