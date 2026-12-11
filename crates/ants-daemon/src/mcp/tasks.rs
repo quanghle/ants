@@ -404,6 +404,16 @@ impl Hub {
 
     async fn ask_task_request(&self, request: &TaskRequest, declaring: bool) -> Result<(TaskId, u64), String> {
         let outcome = self.task_access()?.ask(request).await.map_err(|e| format!("the change was not asked: {e:#}"))?;
+        self.settled(request, outcome, declaring)
+    }
+
+    /// The task and record `outcome` of `request` stored, or the sentence saying why it was not.
+    fn settled(
+        &self,
+        request: &TaskRequest,
+        outcome: Option<TaskOutcome>,
+        declaring: bool,
+    ) -> Result<(TaskId, u64), String> {
         match outcome {
             Some(TaskOutcome::Applied { task, last }) => Ok((task, last)),
             Some(TaskOutcome::Changed { task }) => {
@@ -894,16 +904,16 @@ impl Hub {
 
     /// Link the pull request at `url` to the task of `held` as its result, unless it is already.
     async fn link_result(&self, thread: &ThreadId, held: &TaskDue, url: &str) -> Result<(), String> {
+        let history = read_task(self.task_access()?, &held.task).await?;
+        if is_result(&history.task, url) {
+            return Ok(());
+        }
         if PullRef::parse(url).is_none() {
             return Err(format!(
                 "{url} is no pull request of GitHub (https://github.com/OWNER/REPO/pull/N), Forgejo \
                  (https://HOST/OWNER/REPO/pulls/N) or the colony's forge (https://HOST/ACCOUNT/REPO#N), so it cannot be \
                  the task's result"
             ));
-        }
-        let history = read_task(self.task_access()?, &held.task).await?;
-        if is_result(&history.task, url) {
-            return Ok(());
         }
         let change = TaskChange::Linked { link: link(url) };
         self.ask_task(thread, TaskOp::Change { task: held.task.clone(), change }, held.fence).await.map(drop)
@@ -923,8 +933,17 @@ impl Hub {
         let held = self.in_hand(thread, args.task.as_deref()).await?;
         self.may_declare(thread, &held).await?;
         self.record_branch(&held).await;
-        let change = TaskChange::Closed { resolution, reason: args.reason, verdict };
-        let task = self.ask_task(thread, TaskOp::Change { task: held.task, change }, held.fence).await?;
+        let change = TaskChange::Closed { resolution, reason: args.reason.clone(), verdict };
+        let mut request =
+            TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task: held.task.clone(), change });
+        request.fence = held.fence;
+        request.thread_id = Some(thread.clone());
+        let outcome =
+            self.task_access()?.ask(&request).await.map_err(|e| format!("the change was not asked: {e:#}"))?;
+        if let Some(TaskOutcome::Refused { refusal: TaskRefusal::ResultUnlanded { url, .. } }) = &outcome {
+            return self.wait_for_result(thread, &held, args.task, url, &args.reason).await;
+        }
+        let (task, _) = self.settled(&request, outcome, true)?;
         let verdict = match verdict {
             Some(ReviewVerdict::Approve) => ", approving the work",
             Some(ReviewVerdict::Changes) => ", asking for changes",
@@ -947,6 +966,40 @@ impl Hub {
             let _ = write!(text, "\n{suggestion}");
         }
         Ok(text)
+    }
+
+    /// `task_done` done on the task `held`, whose result pull request `url` has not landed, with `reason`: a wait on it
+    /// as the result instead, the task closing as done once its commits land. The reason is kept as a note on the task.
+    async fn wait_for_result(
+        &self,
+        thread: &ThreadId,
+        held: &TaskDue,
+        task: Option<String>,
+        url: &str,
+        reason: &str,
+    ) -> Result<String, String> {
+        let (id, fence) = (&held.task, held.fence);
+        let wait = TaskWait {
+            kind: "pull_request".to_owned(),
+            on: Some(url.to_owned()),
+            result: true,
+            pull_request: None,
+            deadline: None,
+            task,
+        };
+        let parked = self.task_wait(thread, wait).await?;
+        let note = format!("task_done done, waiting for {url} to land: {reason}");
+        let note: String = note.chars().take(ants_proto::MAX_TASK_REASON).collect();
+        let op = TaskOp::Change { task: id.clone(), change: TaskChange::Noted { note } };
+        if let Err(e) = self.ask_task(thread, op, fence).await {
+            tracing::debug!(task = %id, %thread, error = e, "noting the reason of a close turned into a wait");
+        }
+        Ok(format!(
+            "Not closed: the result of the task, pull request {url}, has not landed, so `task_done` done turned into \
+             a wait on it. {parked} The task closes as done once the pull request lands; if it is closed unlanded, \
+             this ant is woken to link a new pull request (`task_wait` on it with `result`) or to close the task \
+             as failed with the reason. A lead of the board or a human closes it as done at once, as an override."
+        ))
     }
 
     /// The suggestion to save the script that was the trail of `task`, just closed as done ([`Hub::suggest_saving`]);
@@ -1298,7 +1351,7 @@ fn refused(refusal: &TaskRefusal, declared: bool) -> String {
                                  one running `ants signer` disagree; tell the thread's owner"
             .to_owned(),
         TaskRefusal::Invalid { .. } => format!("{refusal}; correct it and call again"),
-        TaskRefusal::TrailNeeded { .. } => refusal.to_string(),
+        TaskRefusal::TrailNeeded { .. } | TaskRefusal::ResultUnlanded { .. } => refusal.to_string(),
         TaskRefusal::BoardPaused { board, .. } => {
             format!("{refusal}: a human resumes it with `ants board resume {board}`; tell the thread's owner")
         }
@@ -1370,8 +1423,11 @@ impl Tools {
         done and where. A review closed as done gives its `verdict`, `approve` or `changes` (the reason saying what to \
         change); failed says the review could not be made. Done requires a run linked from this thread on a \
         trail-required attempt (a saved trail, a script or a goal; an attempt at a task of untrusted origin may \
-        instead record task(action: \"no_trail\", reason: …)). Failed needs neither. One of the three ways a turn \
-        holding a task ends. `task` names another task this ant holds instead.")]
+        instead record task(action: \"no_trail\", reason: …)). Failed needs neither. Done on a task whose result is \
+        a pull request that has not landed closes nothing: it becomes a wait on that pull request as the result, and \
+        the task closes as done once it lands (a lead of the board or a human may close it at once, as an \
+        override). One of the three ways a turn holding a task ends. `task` names another task this ant holds \
+        instead.")]
     async fn task_done(
         &self,
         Parameters(args): Parameters<TaskDone>,

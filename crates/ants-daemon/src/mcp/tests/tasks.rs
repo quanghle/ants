@@ -1198,3 +1198,131 @@ async fn show_lists_the_open_questions_the_ant_asked_on_the_task_s_threads_whate
     let (ok, text) = call(&client, "task", show).await;
     assert!(ok && !text.contains("open question"), "an answered question is not open: {text}");
 }
+
+/// A task of `ant` with a live attempt on `current`'s thread, a trail run linked, and the pull request `pr` linked as
+/// its result.
+async fn task_with_result(
+    asker: &Asker,
+    stores: &Stores,
+    client: &Client,
+    ant: &str,
+    current: &Envelope,
+    pr: &str,
+) -> TaskId {
+    let args = serde_json::json!({"action": "create", "board": "sq", "title": "Parse dates", "assignee": "me"});
+    let (_, text) = call(client, "task", args).await;
+    let task: TaskId = text["Created task ".len()..text.find(',').unwrap()].parse().unwrap();
+    start_attempt(asker, ant, &task, &current.thread_id).await;
+    let fence = entry(stores, ant, &task).await.unwrap().fence;
+    let run = TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() };
+    let request = TaskRequest {
+        fence,
+        thread_id: Some(current.thread_id.clone()),
+        ..TaskRequest::new(&Requester::Ant(user(ant)), TaskOp::Change { task: task.clone(), change: run })
+    };
+    applied(asker.ask(&request).await.unwrap());
+    let link = TaskChange::Linked { link: crate::tasks::waits::checker::pull_request::link(pr) };
+    let request = TaskRequest {
+        fence,
+        ..TaskRequest::new(&Requester::Ant(user(ant)), TaskOp::Change { task: task.clone(), change: link })
+    };
+    applied(asker.ask(&request).await.unwrap());
+    task
+}
+
+#[tokio::test]
+async fn task_done_on_a_task_whose_result_pull_request_has_not_landed_waits_on_it_instead() {
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, stores) = serving(&home("tasks-unlanded"), "dev-b", &server).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let pr = "https://dev.forge.test/o/r/pulls/7";
+    let task = task_with_result(&asker, &stores, &client, "dev-b", &current, pr).await;
+
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "PR opened"})).await;
+    assert!(ok && text.starts_with(&format!("Not closed: the result of the task, pull request {pr}")), "{text}");
+    assert!(text.contains(&format!("Task {task} is parked, waiting on pull request {pr} until")), "{text}");
+    let held = entry(&stores, "dev-b", &task).await.unwrap();
+    assert_eq!((held.reason, held.wait.map(|w| w.kind)), (DueReason::Parked, Some(WaitKind::PullRequest)));
+    let (ok, shown) = call(&client, "task", serde_json::json!({"action": "show", "task": task.to_string()})).await;
+    assert!(ok && shown.contains(&format!("task_done done, waiting for {pr} to land: PR opened")), "{shown}");
+    let now = stores.task(&task).await.unwrap().unwrap().task;
+    assert!(!now.state.is_closed(), "{:?}", now.state);
+
+    // A failed close is no claim of the work done: it closes.
+    let failed = serde_json::json!({"reason": "PR closed, abandoned", "resolution": "failed"});
+    let (ok, text) = call(&client, "task_done", failed).await;
+    assert_eq!((ok, text), (true, format!("Task {task} is closed as failed; its attempt has ended.")));
+}
+
+#[tokio::test]
+async fn task_done_closes_a_task_whose_result_pull_request_recorded_its_merge() {
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, stores) = serving(&home("tasks-landed"), "dev-a", &server).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let pr = "https://dev.forge.test/o/r/pulls/8";
+    let task = task_with_result(&asker, &stores, &client, "dev-a", &current, pr).await;
+    let fence = entry(&stores, "dev-a", &task).await.unwrap().fence;
+    let merged = ants_proto::MergedPull { head: None, merge: Some("abc123".to_owned()) };
+    let link = ants_proto::Link::PullRequest { url: pr.to_owned(), number: Some(8), merged: Some(merged) };
+    let request = TaskRequest {
+        fence,
+        ..TaskRequest::new(
+            &Requester::Ant(user("dev-a")),
+            TaskOp::Change { task: task.clone(), change: TaskChange::Linked { link } },
+        )
+    };
+    applied(asker.ask(&request).await.unwrap());
+
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "merged"})).await;
+    assert_eq!((ok, text), (true, format!("Task {task} is closed as done; its attempt has ended.")));
+}
+
+#[tokio::test]
+async fn a_lead_closes_a_task_whose_result_pull_request_has_not_landed_as_an_override() {
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, stores) = serving(&home("tasks-override"), "boss", &server).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let pr = "https://dev.forge.test/o/r/pulls/9";
+    let task = task_with_result(&asker, &stores, &client, "boss", &current, pr).await;
+
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "carried by #12"})).await;
+    assert_eq!((ok, text), (true, format!("Task {task} is closed as done; its attempt has ended.")));
+    let (ok, text) = call(&client, "task", serde_json::json!({"action": "show", "task": task.to_string()})).await;
+    let said = format!("override: result pull request {pr} not landed; carried by #12");
+    assert!(ok && text.contains(&format!("closed done: {said}")), "{text}");
+}
+
+#[tokio::test]
+async fn task_done_without_the_trail_an_attempt_needs_is_refused_before_it_could_wait_on_the_result() {
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, stores) = serving(&home("tasks-unlanded-trail"), "dev-b", &server).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let args = serde_json::json!({"action": "create", "board": "sq", "title": "Parse dates", "assignee": "me"});
+    let (_, text) = call(&client, "task", args).await;
+    let task: TaskId = text["Created task ".len()..text.find(',').unwrap()].parse().unwrap();
+    start_attempt(&asker, "dev-b", &task, &current.thread_id).await;
+    let fence = entry(&stores, "dev-b", &task).await.unwrap().fence;
+    let link = TaskChange::Linked {
+        link: crate::tasks::waits::checker::pull_request::link("https://dev.forge.test/o/r/pulls/5"),
+    };
+    let op = TaskOp::Change { task: task.clone(), change: link };
+    let request = TaskRequest { fence, ..TaskRequest::new(&Requester::Ant(user("dev-b")), op) };
+    applied(asker.ask(&request).await.unwrap());
+
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "PR opened"})).await;
+    assert!(!ok && text.contains("find_trails and run_trail") && text.contains("no_trail"), "{text}");
+    let held = entry(&stores, "dev-b", &task).await.unwrap();
+    assert_eq!(held.reason, DueReason::Running, "no wait was set");
+}

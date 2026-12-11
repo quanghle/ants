@@ -1,7 +1,8 @@
 //! Tests of the keeper's waits on the forge, read from the bucket `ants_forge_state` (docs/design/forge-waits.md): a wait
 //! made after its event, one parked while the forge puts its keys again, a keeper restarted, a restore that moves a
 //! pull request's state backwards and leaves keys of its lost source, a check run still in the forge's outbox, a pull
-//! request merged that closes the task linked to it, and a review on the forge that closes its review task.
+//! request merged that closes the task linked to it, one that is the result of several tasks closing each as it lands
+//! and waking each as it closes unlanded, and a review on the forge that closes its review task.
 
 use std::time::Duration;
 
@@ -246,6 +247,10 @@ async fn a_pull_request_landed_closes_the_task_it_is_the_result_of_and_wakes_a_w
     // An attempt that has not met its trail rule is woken rather than closed: `task_done` would be refused.
     colony.park(&task, fence, WaitKind::PullRequest, None).await;
     assert_eq!(colony.fired(&task).await, (WaitOutcome::Fired, "quang/ants#7 is landed as commit 9a8b7c6d".to_owned()));
+    let recorded = colony.task_now(&task).await.links;
+    let Some(Link::PullRequest { url, merged: Some(merged), .. }) = recorded.first() else { panic!("{recorded:?}") };
+    assert_eq!((url.as_str(), merged.merge.as_deref()), (pull_url(7).as_str(), Some("9a8b7c6d")), "{merged:?}");
+    assert!(merged.head.is_some(), "the landing is recorded on the link, whatever wakes or closes the task");
     let mut run = change(&ant("dev-b"), &task, TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() });
     (run.fence, run.thread_id) = (Some(fence), Some(thread()));
     applied(Some(colony.keeper.answer(&run).await.unwrap()));
@@ -402,4 +407,34 @@ async fn a_pull_request_that_begins_to_conflict_wakes_the_wait_once_whatever_the
     put(&js, "pull.ants.9", &pull_at(9, "def5678", &[("conflict", true, "conflicts with main: c.rs")], json!([])))
         .await;
     assert!(colony.fired(&task).await.1.starts_with("The pull request conflicts with its base"));
+}
+
+#[tokio::test]
+async fn one_pull_request_the_result_of_several_tasks_closes_each_as_it_lands_and_wakes_each_as_it_closes_unlanded() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let mut tasks = Vec::new();
+    for title in ["First", "Second", "Third"] {
+        let (task, fence) = colony.task(title).await;
+        let mut run = change(&ant("dev-b"), &task, TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() });
+        (run.fence, run.thread_id) = (Some(fence), Some(thread()));
+        applied(Some(colony.keeper.answer(&run).await.unwrap()));
+        colony.link(&task, fence, &pull_url(9)).await;
+        colony.park(&task, fence, WaitKind::PullRequest, None).await;
+        tasks.push(task);
+    }
+    put(&js, "pull.ants.9", &pull_value("s1", 9, "landed", &[], json!([]))).await;
+    for task in &tasks {
+        let closed = colony.until(task, "the task to close", |t| t.state.is_closed()).await;
+        assert_eq!(closed.state, TaskState::Done, "{task}");
+    }
+
+    let (task, fence) = colony.task("Abandoned").await;
+    colony.link(&task, fence, &pull_url(10)).await;
+    colony.park(&task, fence, WaitKind::PullRequest, None).await;
+    put(&js, "pull.ants.10", &pull_value("s1", 10, "closed", &[], json!([]))).await;
+    assert_eq!(colony.fired(&task).await, (WaitOutcome::Fired, "quang/ants#10 is closed".to_owned()));
+    assert_eq!(colony.task_now(&task).await.state, TaskState::Active);
 }

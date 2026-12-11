@@ -18,7 +18,8 @@
 //!   ant's wake.
 //! - **Merged**, a pull request linked as the task's result closes the task as done with the merged commit, under the
 //!   attempt's fence, with no turn (choice C4 of ants-h38qy), unless the task's acceptance asks for work after the
-//!   merge ([`after_merge`]), or its attempt uses a trail and has neither run one nor given a reason for none
+//!   merge ([`after_merge`]), or the merge told no commit to record (the keeper refuses to close a result that has not
+//!   landed), or its attempt uses a trail and has neither run one nor given a reason for none
 //!   ([`ants_proto::Attempt::lacks_trail`]): then, and for a pull request not the task's result, the merge fires the
 //!   wait.
 //! - **Closed** without a merge fires the wait.
@@ -453,7 +454,8 @@ fn decide(
     let output = fit(&seen.output, redactor);
     match seen.state {
         State::Merged => {
-            let look = if is_result(task, url) && !after_merge(&task.acceptance) && !lacks_trail(task) {
+            let recorded = merge_link(task, url, &seen).is_some() || merge_known(task, url);
+            let look = if recorded && is_result(task, url) && !after_merge(&task.acceptance) && !lacks_trail(task) {
                 let reason = match &seen.commit {
                     Some(commit) => format!("pull request {url} merged as commit {commit}"),
                     None => format!("pull request {url} merged"),
@@ -478,6 +480,14 @@ fn decide(
             }
         },
     }
+}
+
+/// Whether `task` links the pull request at `url` with a merge recorded: only then may the task close as done, which
+/// the keeper refuses for a result that has not landed.
+fn merge_known(task: &Task, url: &str) -> bool {
+    task.links.iter().any(|link| {
+        matches!(link, Link::PullRequest { url: linked, merged: Some(merged), .. } if same(linked, url) && merged.is_known())
+    })
 }
 
 /// The link of `task` to the pull request at `url`, as `seen` tells it merged, unless it records that already, or the

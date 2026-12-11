@@ -187,7 +187,9 @@ A turn on a thread holding a live attempt ends by declaring where the task stand
 - **`task_done`**: done, or failed (`resolution: failed`), with the reason: what was done and where. Done is refused
   on a required attempt without a linked run or a previously recorded skip ([Attempts](#attempts)). When the
   attempt's trail was a script of the ant's own that worked and is not saved, the answer suggests saving it with
-  `save_trail` ([trails.md](trails.md#starting-a-run)).
+  `save_trail` ([trails.md](trails.md#starting-a-run)). Done on a task whose result is a pull request that has not
+  landed closes nothing: it becomes a `task_wait` on that pull request as the result, and the answer says so
+  ([A pull request as the task's result](#waits)).
 - **`task_wait`**: parked on something named, until a deadline ([Waits](#waits)). The slot is free meanwhile.
 - **`task_release`**: this ant cannot or should not finish it, with the reason. A request goes back to the
   requester's lead, anything else to the board's pool, unless `to` names someone the ant may choose.
@@ -294,6 +296,20 @@ request), the pull request is linked to the task as its result; once merged, the
 the merge commit, with no turn, unless the acceptance asks for work after the merge (it says `after the merge`,
 `after merging`, `after merge` or `post-merge`). With `publish = "draft-pr"`, the draft pull request the daemon opens at
 a turn's end is linked so, and a `pull_request` wait with no `on` waits on it.
+
+A task whose result is a pull request is not closed as done before its commits land. The result is the latest pull
+request linked, as a wait with no `on` takes it, and it landed when its link records a merge (`merged`: the keeper's
+forge state, or the check of a GitHub or Forgejo pull request, records the commits as it lands, and a merge that told
+no commit fires the wait rather than close the task). A pull request that carried the commits of an earlier one lands
+the task once it is linked after it (a pull request may be the result of several tasks, and its landing closes each).
+
+The keeper holds to it for every close as done of such a task, after the trail rule and the checks of the reason: an
+ant that manages no board is refused (`task N is not done: its result, pull request URL, has not landed`), and a lead
+of the board or a human has the close go through with its reason recorded as `override: result pull request URL not
+landed; REASON`. `task_done` done turns the refusal into a `task_wait` on that pull request with `result` and says so,
+keeping the reason given as a note on the task; the task closes `done` as the pull request lands. A pull request
+closed unlanded wakes the ant, which links a new one (`task_wait` on it with `result`) or closes the task as `failed`
+with the reason. A task with no pull request linked, a review, a decision and any close as failed are unaffected.
 
 A daemon that runs no trails, or a colony with no trail `pr-blocked` saved, fails every GitHub or Forgejo `pull_request` wait at once
 (`cannot_fire`, saying why). So does a `/pulls/N` link to a host that is not Forgejo: a check failing before one has

@@ -29,6 +29,41 @@ fn fenced(mut event: TaskEvent, fence: u64) -> TaskEvent {
 }
 
 #[test]
+fn a_task_whose_result_pull_request_recorded_no_merge_has_it_unlanded() {
+    let pull = |url: &str, merged| Link::PullRequest { url: url.into(), number: None, merged };
+    let merge = Some(MergedPull { head: None, merge: Some("f00dcafe".into()) });
+    let mut task = Task::apply(None, &created("sq-a", "dev-a", None)).unwrap();
+    assert_eq!(task.unlanded_result(), None, "no pull request linked");
+    task.links.push(Link::Reference { label: "Design".into(), url: "https://example.com/d".into() });
+    assert_eq!(task.unlanded_result(), None, "a reference is no result");
+    task.links.push(pull("https://x/o/r/pulls/1", None));
+    task.links.push(pull("https://x/o/r/pulls/2", None));
+    assert_eq!(task.unlanded_result(), Some("https://x/o/r/pulls/2"), "the latest");
+    task.links.push(pull("https://x/o/r/pulls/3", Some(MergedPull::default())));
+    assert_eq!(task.unlanded_result(), Some("https://x/o/r/pulls/3"), "a merge told no commit records none");
+    task.links.pop();
+    task.links.push(pull("https://x/o/r/pulls/3", merge));
+    assert_eq!(task.unlanded_result(), None, "the latest landed: it carried the commits of the earlier ones");
+    task.links.push(pull("https://x/o/r/pulls/5", None));
+    assert_eq!(task.unlanded_result(), Some("https://x/o/r/pulls/5"), "a follow-up pull request after a merge");
+    for kind in [TaskKind::Review, TaskKind::Decision] {
+        let mut task = task.clone();
+        task.links = vec![pull("https://x/o/r/pulls/4", None)];
+        task.kind = kind;
+        assert_eq!(task.unlanded_result(), None, "{kind:?} is carried by no pull request");
+    }
+}
+
+#[test]
+fn an_override_names_the_pull_request_and_keeps_within_the_reason_s_limit() {
+    let said = override_reason("https://x/o/r/pulls/2", "  carried by #3 ");
+    assert_eq!(said, "override: result pull request https://x/o/r/pulls/2 not landed; carried by #3");
+    let long = override_reason("https://x/o/r/pulls/2", &"x".repeat(3 * MAX_TASK_REASON));
+    assert_eq!(long.chars().count(), MAX_TASK_REASON);
+    assert!(long.starts_with("override: ") && long.ends_with('\u{2026}'));
+}
+
+#[test]
 fn named_references_are_unique_by_exact_url_and_removal_leaves_other_links() {
     let url = "https://example.com/design?version=1#notes";
     let add = |label, url: &str| {

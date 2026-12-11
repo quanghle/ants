@@ -363,7 +363,8 @@ fn the_first_check_sets_what_later_ones_are_compared_with_and_a_change_fires() {
     let again = decide(&wait, &recorded_task, url, known, false, &mut last, &redactor);
     assert!(matches!(again, Some(Look::Close(_))), "a merge recorded already is not recorded again: {again:?}");
     let told_nothing = decide(&wait, &task, url, merged(None), false, &mut last, &redactor);
-    assert!(matches!(told_nothing, Some(Look::Close(_))), "no commit told, nothing to record");
+    let tell = Look::Tell(WaitOutcome::Fired, "o/r#7 is merged".to_owned());
+    assert_eq!(told_nothing, Some(tell), "no commit told, nothing recorded: the keeper would refuse the close");
 }
 
 #[test]

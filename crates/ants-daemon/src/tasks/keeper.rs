@@ -21,9 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ants_proto::{
-    Assignee, Board, BoardPrefix, JsDomain, Link, Requester, Rights, TASKADM_REPEAT, TASKADM_WAIT, TEAM_DIRECTORY_KEY,
-    Task, TaskChange, TaskDraft, TaskEvent, TaskId, TaskOp, TaskOutcome, TaskRecord, TaskRefusal, TaskReply,
-    TaskRequest, TaskSet, TeamDirectory, UserId, Uuid, subject,
+    Assignee, Board, BoardPrefix, JsDomain, Link, Requester, Resolution, Rights, TASKADM_REPEAT, TASKADM_WAIT,
+    TEAM_DIRECTORY_KEY, Task, TaskChange, TaskDraft, TaskEvent, TaskId, TaskOp, TaskOutcome, TaskRecord, TaskRefusal,
+    TaskReply, TaskRequest, TaskSet, TeamDirectory, UserId, Uuid, override_reason, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -529,17 +529,30 @@ fn decide(view: &View, context: &Context, request: &TaskRequest, now: DateTime<U
             {
                 reviews::check_wait(&context.board, task).map_err(refused)?;
             }
-            let event = event(id, change.clone());
-            let changed = Task::apply(Some(task), &event).map_err(refused)?;
+            let mut change = change.clone();
+            let mut stored = event(id, change.clone());
+            // The trail rule and the other refusals of the fold come first: a close as done of a task whose result
+            // has not landed is then refused for a requester who manages no board, and a lead's or a human's marked.
+            let mut changed = Task::apply(Some(task), &stored).map_err(refused)?;
+            if let TaskChange::Closed { resolution: Resolution::Done, reason, .. } = &mut change
+                && let Some(url) = task.unlanded_result()
+            {
+                if !rights.manages(&by) {
+                    return Err(refused(TaskRefusal::ResultUnlanded { task: id.clone(), url: url.to_owned() }));
+                }
+                *reason = override_reason(url, reason);
+                stored = event(id, change.clone());
+                changed = Task::apply(Some(task), &stored).map_err(refused)?;
+            }
             if matches!(change, TaskChange::AttemptStarted { .. }) {
                 check_unpaused(&context.board).map_err(refused)?;
-                check_channel(&context.board, task, change).map_err(refused)?;
+                check_channel(&context.board, task, &change).map_err(refused)?;
                 check_ready(&view.set, task, now).map_err(refused)?;
             }
             if changed.deps != task.deps {
                 view.set.check_write(&changed).map_err(refused)?;
             }
-            Ok(Write { key: id.key(), key_last: last, record: TaskRecord { event, task: changed } })
+            Ok(Write { key: id.key(), key_last: last, record: TaskRecord { event: stored, task: changed } })
         }
     }
 }

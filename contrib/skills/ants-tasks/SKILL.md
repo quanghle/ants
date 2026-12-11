@@ -89,7 +89,7 @@ settings say `trails` optional (`ants colony set --trails optional`), or an ant 
 
 | Where the task stands | Call |
 |---|---|
-| Done, the acceptance met | `task_done` `{"reason": "what was done, and where: branch, pull request, commit"}`, with the gate already open ([above](#find-or-write-a-trail-first)) |
+| Done, the acceptance met | `task_done` `{"reason": "what was done, and where: branch, pull request, commit"}`, with the gate already open ([above](#find-or-write-a-trail-first)); on a task whose result pull request has not landed it turns into a wait on that pull request, the task closing as it lands |
 | Cannot be done | `task_done` `{"resolution": "failed", "reason": "why, and what was tried"}` |
 | Waiting on something named | `task_wait` `{"kind": …, "on": …}` (below) |
 | Not this ant's to finish | `task_release` `{"reason": "what stands in the way, and what was done so far"}` |

@@ -134,7 +134,9 @@ pub fn refusal(refusal: &TaskRefusal) -> String {
         TaskRefusal::Unreadable { .. } => {
             format!("{refusal}: a task whose last record is broken changes no more; `ants task list` lists the others")
         }
-        TaskRefusal::Busy { .. } | TaskRefusal::TrailNeeded { .. } => refusal.to_string(),
+        TaskRefusal::Busy { .. } | TaskRefusal::TrailNeeded { .. } | TaskRefusal::ResultUnlanded { .. } => {
+            refusal.to_string()
+        }
         TaskRefusal::Expired => "the request expired before the keeper took it: check that the clocks of this machine \
                                  and of the one running `ants signer` agree, then ask again"
             .to_owned(),

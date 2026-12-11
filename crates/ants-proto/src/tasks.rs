@@ -477,6 +477,18 @@ impl MergedPull {
     }
 }
 
+/// The reason of a close as done that overrides the wait for the result pull request `url`, which has not landed: a
+/// board lead or a human closing so says it in the close, cut to [`MAX_TASK_REASON`] characters.
+pub fn override_reason(url: &str, reason: &str) -> String {
+    let text = format!("override: result pull request {url} not landed; {}", reason.trim());
+    if text.chars().count() <= MAX_TASK_REASON {
+        return text;
+    }
+    let mut cut: String = text.chars().take(MAX_TASK_REASON - 1).collect();
+    cut.push('\u{2026}');
+    cut
+}
+
 /// Whether `sha` names a commit as a pull request's merge records it: 1 to 64 hex digits, a SHA-256 object name at
 /// most.
 pub fn is_commit_sha(sha: &str) -> bool {
@@ -944,6 +956,25 @@ impl Task {
         self.attempt.as_ref().filter(|a| a.is_live())
     }
 
+    /// The pull request that is the task's result and has not landed: the latest one linked, as a wait with no `on`
+    /// takes it, unless it recorded a merge ([`MergedPull`]), so closing the task as done waits for it. A pull request
+    /// that carried the commits of an earlier one, linked after it, so lands the task. None for a task with no pull
+    /// request linked, a review and a decision, whose work no pull request carries.
+    pub fn unlanded_result(&self) -> Option<&str> {
+        if matches!(self.kind, TaskKind::Review | TaskKind::Decision) {
+            return None;
+        }
+        self.links
+            .iter()
+            .rev()
+            .find_map(|link| match link {
+                Link::PullRequest { url, merged, .. } => Some((url, merged)),
+                _ => None,
+            })
+            .filter(|(_, merged)| !merged.as_ref().is_some_and(MergedPull::is_known))
+            .map(|(url, _)| url.as_str())
+    }
+
     /// Check that a change made under the attempt of fence `fence`, if any, is made under the live attempt.
     pub fn check_fence(&self, fence: Option<u64>) -> Result<(), TaskRefusal> {
         let Some(fence) = fence else { return Ok(()) };
@@ -1147,6 +1178,12 @@ pub enum TaskRefusal {
          task(action: \"no_trail\", reason: …)"
     )]
     TrailNeeded { task: TaskId },
+    #[error(
+        "task {task} is not done: its result, pull request {url}, has not landed. Wait on it as the result (`task_wait` \
+         on it with `result`) and the task closes as it lands; a lead of the board or a human may close it with a \
+         reason, recorded as an override"
+    )]
+    ResultUnlanded { task: TaskId, url: String },
 }
 
 /// Check a title: one line of 1 to [`MAX_TASK_TITLE`] characters, nothing a terminal or a reader would take for

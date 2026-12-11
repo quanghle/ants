@@ -24,8 +24,8 @@ use ants_proto::forge::{
     ForgeRunState, ForgeRunUrl,
 };
 use ants_proto::{
-    Assignee, FORGE_STATE_BUCKET, JsDomain, Link, Resolution, ReviewVerdict, Task, TaskChange, TaskId, TaskKind,
-    TaskState, WaitKind, WaitOutcome,
+    Assignee, FORGE_STATE_BUCKET, JsDomain, Link, MergedPull, Resolution, ReviewVerdict, Task, TaskChange, TaskId,
+    TaskKind, TaskState, WaitKind, WaitOutcome, is_commit_sha,
 };
 use anyhow::{Result, bail};
 use async_nats::jetstream;
@@ -277,6 +277,11 @@ impl Engine {
                 Target::Pull(pull) => match self.state.pull(&pull.account, &pull.repo, pull.number).cloned() {
                     Some(pull) => {
                         let requested = asked(view, &target, &pull);
+                        if pull.state == ForgePullState::Landed
+                            && let Some(link) = landing(&task, &target, &pull)
+                        {
+                            keeper.sign(view, id, None, TaskChange::Linked { link }).await?;
+                        }
                         self.on_pull(keeper, &task, &round, &target, &pull, requested).await?
                     }
                     None => {
@@ -453,6 +458,24 @@ impl Engine {
         };
         Some((verdict, fit(&reason, &self.redactor)))
     }
+}
+
+/// The link of `task` to the landed pull request `pull` with its commits recorded, in the link's own form, as
+/// [`Task::unlanded_result`] reads a landing; none when it links it not, or records them already.
+fn landing(task: &Task, target: &Target, pull: &ForgePull) -> Option<Link> {
+    let valid = |sha: &str| is_commit_sha(sha).then(|| sha.to_owned());
+    let merged = MergedPull { head: valid(&pull.head), merge: pull.merge_sha.as_deref().and_then(valid) };
+    if !merged.is_known() {
+        return None;
+    }
+    task.links.iter().find_map(|link| match link {
+        Link::PullRequest { url, number, merged: before }
+            if Target::pull(url).as_ref() == Some(target) && before.as_ref() != Some(&merged) =>
+        {
+            Some(Link::PullRequest { url: url.clone(), number: *number, merged: Some(merged.clone()) })
+        }
+        _ => None,
+    })
 }
 
 /// Whether `task` links the pull request `target` as its result, whatever the case of its scheme and host.
