@@ -333,6 +333,10 @@ conflicts with its base: rebase it.`) and then the rendering above. They read `h
 
 Anthub names the kinds `review` and `conflict` and sends `head`, which `ants.md` already lists.
 
+A blocker whose text is `checking mergeability` (`ForgeBlocker::is_transient`, case-insensitive) is a state the forge
+passes through: while an open pull request has one, the keeper judges nothing of it and keeps the last hash and
+standing, so the blocker coming and going wakes nothing, and what the pull request settles in is judged against them.
+
 ### Evaluating `ci_run` waits
 
 For every task with a live attempt and an armed `WaitKind::CiRun` whose `on` parses as `RunRef::Bus`

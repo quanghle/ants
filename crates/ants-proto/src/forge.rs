@@ -255,6 +255,10 @@ pub const BLOCKER_REVIEW: &str = "review";
 /// The `kind` of a blocker that the pull request conflicts with its base.
 pub const BLOCKER_CONFLICT: &str = "conflict";
 
+/// The `text` of the blocker a forge shows while it works out whether a pull request merges: a state that ends by
+/// itself, whatever the pull request holds, so no one's change.
+pub const BLOCKER_CHECKING: &str = "checking mergeability";
+
 /// One thing that blocks a pull request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgeBlocker {
@@ -263,6 +267,14 @@ pub struct ForgeBlocker {
     /// Whether the ant that owns the pull request is the one to act on it.
     pub act: bool,
     pub text: String,
+}
+
+impl ForgeBlocker {
+    /// Whether it is a state the forge passes through ([`BLOCKER_CHECKING`]), which neither ends nor begins anything the
+    /// ant acts on.
+    pub fn is_transient(&self) -> bool {
+        self.text.trim().eq_ignore_ascii_case(BLOCKER_CHECKING)
+    }
 }
 
 /// What a review says of a pull request.

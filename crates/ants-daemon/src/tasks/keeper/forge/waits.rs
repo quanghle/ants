@@ -10,6 +10,8 @@
 //!   changes nothing); the first judgment of a wait, or after a restart, wakes it only for news the ant was not told.
 //!   Landed, a pull request linked as the task's result closes the task as done with no turn, as the daemon's checker
 //!   does a GitHub one, unless its acceptance asks for work after the merge or its attempt lacks a trail.
+//!   While the forge shows the transient blocker `checking mergeability` the pull request is not judged, so it coming and
+//!   going wakes nothing.
 //! - A **check run** wakes the wait with its conclusion once it ended.
 //! - A key **missing** from the state means the item is gone only when the forge's announcement covers what the wait
 //!   followed (`covered` after the wait's record was stored) and was put in the last [`FRESH`], by the server's clock;
@@ -20,8 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ants_proto::forge::{
-    BLOCKER_CONFLICT, BLOCKER_REVIEW, ForgePull, ForgePullState, ForgePullUrl, ForgeReviewVerdict, ForgeRun,
-    ForgeRunState, ForgeRunUrl,
+    BLOCKER_CONFLICT, BLOCKER_REVIEW, ForgeBlocker, ForgePull, ForgePullState, ForgePullUrl, ForgeReviewVerdict,
+    ForgeRun, ForgeRunState, ForgeRunUrl,
 };
 use ants_proto::{
     Assignee, FORGE_STATE_BUCKET, JsDomain, Link, MergedPull, Resolution, ReviewVerdict, Task, TaskChange, TaskId,
@@ -347,6 +349,10 @@ impl Engine {
             }
             ForgePullState::Closed => Ok(fired(format!("{repo}#{number} is closed"))),
             ForgePullState::Open => {
+                // A state the forge passes through changes nothing: judged once it settles, against the last settled.
+                if pull.blockers.iter().any(ForgeBlocker::is_transient) {
+                    return Ok(None);
+                }
                 let seen = render(pull, &self.redactor);
                 let standing = Standing::of(pull, requested);
                 let told_with = |notes: &[&str], text: &str| {

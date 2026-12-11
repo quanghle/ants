@@ -438,3 +438,38 @@ async fn one_pull_request_the_result_of_several_tasks_closes_each_as_it_lands_an
     assert_eq!(colony.fired(&task).await, (WaitOutcome::Fired, "quang/ants#10 is closed".to_owned()));
     assert_eq!(colony.task_now(&task).await.state, TaskState::Active);
 }
+
+#[tokio::test]
+async fn a_blocker_the_forge_passes_through_wakes_nothing_coming_or_going_and_the_state_it_settles_in_is_judged() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let (task, fence) = colony.task("Wait for approvals").await;
+    let url = pull_url(10);
+    let waiting = ("review", false, "0 of 1 approvals");
+    let checking = ("mergeability", false, "checking mergeability");
+    put(&js, "pull.ants.10", &pull_at(10, "abc1234", &[waiting], json!([]))).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
+
+    // The forge works out mergeability and settles on what it was: nothing came of it.
+    for blockers in [vec![waiting, checking], vec![waiting], vec![checking, waiting], vec![waiting]] {
+        put(&js, "pull.ants.10", &pull_at(10, "abc1234", &blockers, json!([]))).await;
+        colony.stays_waiting(&task).await;
+    }
+
+    // Settling on a pull request ready to merge is a change.
+    put(&js, "pull.ants.10", &pull_at(10, "abc1234", &[checking], json!([]))).await;
+    colony.stays_waiting(&task).await;
+    put(&js, "pull.ants.10", &pull_at(10, "abc1234", &[], json!([]))).await;
+    assert_eq!(colony.fired(&task).await.1, "quang/ants#10 is ready to merge");
+
+    // A wait made while the forge is working it out is judged once it settles.
+    put(&js, "pull.ants.10", &pull_at(10, "def5678", &[checking, waiting], json!([]))).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
+    put(&js, "pull.ants.10", &pull_at(10, "def5678", &[("conflict", true, "conflicts with main: a.rs")], json!([])))
+        .await;
+    assert!(colony.fired(&task).await.1.starts_with("The pull request conflicts with its base"));
+}
