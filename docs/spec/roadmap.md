@@ -14,11 +14,10 @@ gains for anthub (hub-p95.4 to hub-p95.7); many colonies on one hub, with an ins
 daemon per colony and a host's optional way to take a colony's revocations (ants-y8j), and after it, tools in ants for
 the host of a shared hub (ants-wju); and, decided on 2026-12-10 (quang, 2026-12-10, ants-lxj), removing `ants dash`
 (ants-oki), `sense_task` (ants-qyj) and an ant's own skip of the trail rule (ants-v7k), compacting an ant's sense data
-on an operator's request (ants-ija), delivering an ant's answer to another ant's reply (ants-8sq), and a task's
-dependencies changed after its creation and seen across boards (ants-0tb); and, decided the same day, the board's
-owner and an admin answering a person or input wait for anyone of the board (quang, 2026-12-10, ants-gt0, ants-niz),
-and a signing key of its own for every ant whose commits are signed (quang, 2026-12-10, ants-5xv). Their order is
-quang's to set, and the ants board lead turns them into tasks on board ants.
+on an operator's request (ants-ija) and delivering an ant's answer to another ant's reply (ants-8sq); and, decided the
+same day, the board's owner and an admin answering a person or input wait for anyone of the board (quang, 2026-12-10,
+ants-gt0, ants-niz), and a signing key of its own for every ant whose commits are signed (quang, 2026-12-10,
+ants-5xv). Their order is quang's to set, and the ants board lead turns them into tasks on board ants.
 
 ## Limits today
 

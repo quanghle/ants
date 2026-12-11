@@ -43,11 +43,11 @@ its own task by that one (quang, 2026-12-10, ants-0tb).
 - **Changed at any time.** Blockers and related tasks are added and removed after a task is created, not only when it
   is, by whoever may change the task (see [Who may change what](#who-may-change-what)): an ant with its task tool, a
   human with the CLI. A dependency found in the middle of the work is recorded on the board, not kept as a `task_wait`
-  alone (planned; quang, 2026-12-10, ants-0tb).
+  alone (quang, 2026-12-10, ants-0tb).
 - **Seen from both sides.** A task shows the tasks that block it and the tasks it blocks, on every board, so the team
-  doing the work sees who waits on it (planned; quang, 2026-12-10, ants-0tb).
+  doing the work sees who waits on it (quang, 2026-12-10, ants-0tb).
 - **Across boards as within one.** Closing a blocker makes its dependents ready, and ends the `task` waits on it,
-  whichever board each is on (planned; quang, 2026-12-10, ants-0tb).
+  whichever board each is on (quang, 2026-12-10, ants-0tb).
 
 ## Who may change what
 
