@@ -1,0 +1,83 @@
+#!/bin/sh
+# Run a command of a CI check in a persistent workspace of the runner, so that its build starts from the previous run's
+# instead of from nothing: `scripts/ci-workspace.sh NAME COMMAND [ARG...]`, with the command run from the root of the
+# workspace.
+#
+# A CI checkout is new for each job at a path of its own, which the tests compile into their binaries (the
+# CARGO_MANIFEST_DIR of their package), so a build cannot be shared between checkouts, only kept in one place. The
+# workspace is a git clone under $ANTS_CI_CACHE (default ~/.cache/ants-ci), one of up to $ANTS_CI_SLOTS (default 3) slots
+# named NAME-1, NAME-2, …, the first one no other job holds: a job takes it with flock, moves it to the commit of the
+# checkout that runs it, which rewrites only the files that differ from the slot's last commit, and so rebuilds only the
+# crates that changed or depend on one that did, besides what the toolchain or Cargo.lock changed. Its target directory
+# above $ANTS_CI_TARGET_MAX_MB (default 6144) is removed first, bounding the disk a slot takes.
+#
+# Where this cannot be done (no flock or git, an unwritable cache, no free slot) the command runs in the checkout as it
+# is, as it would without this script.
+set -u
+
+[ $# -ge 2 ] || { echo "usage: scripts/ci-workspace.sh NAME COMMAND [ARG...]" >&2; exit 2; }
+name=$1
+shift
+case $name in
+*[!a-z0-9-]* | '') echo "ci-workspace: NAME is lower-case letters, digits and dashes, got '$name'" >&2; exit 2 ;;
+esac
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cache=${ANTS_CI_CACHE:-${HOME:-/nonexistent}/.cache/ants-ci}
+slots=${ANTS_CI_SLOTS:-3}
+max_mb=${ANTS_CI_TARGET_MAX_MB:-6144}
+
+fall_back() {
+    reason=$1
+    shift
+    echo "ci-workspace: $reason: running in the checkout $root" >&2
+    cd "$root" && exec "$@"
+}
+
+command -v flock >/dev/null 2>&1 || fall_back "no flock" "$@"
+command -v git >/dev/null 2>&1 || fall_back "no git" "$@"
+sha=$(git -C "$root" rev-parse HEAD 2>/dev/null) || fall_back "the checkout is no git repository" "$@"
+mkdir -p "$cache" 2>/dev/null && [ -w "$cache" ] || fall_back "$cache is not writable" "$@"
+
+slot=
+k=1
+while [ "$k" -le "$slots" ]; do
+    exec 9>"$cache/$name-$k.lock"
+    if flock -n 9; then
+        slot=$k
+        break
+    fi
+    k=$((k + 1))
+done
+[ -n "$slot" ] || fall_back "all $slots slots of $name are taken" "$@"
+
+dir=$cache/$name-$slot
+start=$(date +%s)
+prev=none
+if [ -d "$dir/.git" ]; then
+    prev=$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || echo none)
+else
+    mkdir -p "$dir" && git -C "$dir" init -q || fall_back "cannot create the workspace $dir" "$@"
+fi
+if ! {
+    git -C "$dir" fetch -q --no-tags "$root" "$sha" &&
+        git -C "$dir" checkout -q -f --detach FETCH_HEAD &&
+        git -C "$dir" clean -q -f -d
+}; then
+    echo "ci-workspace: the workspace $dir does not take $sha, starting it again" >&2
+    rm -rf "$dir" && mkdir -p "$dir" && git -C "$dir" init -q &&
+        git -C "$dir" fetch -q --no-tags "$root" "$sha" &&
+        git -C "$dir" checkout -q -f --detach FETCH_HEAD || fall_back "cannot fill the workspace $dir" "$@"
+    prev=none
+fi
+rm -rf "$dir/target/tmp"
+if [ -d "$dir/target" ]; then
+    used_mb=$(($(du -sk "$dir/target" | cut -f 1) / 1024))
+    if [ "$used_mb" -gt "$max_mb" ]; then
+        echo "ci-workspace: target is $used_mb MB, over $max_mb MB: removed" >&2
+        rm -rf "$dir/target"
+        prev=none
+    fi
+fi
+echo "ci-workspace: $(hostname) $name-$slot at $(git -C "$dir" rev-parse --short HEAD), last at $prev, ready in $(($(date +%s) - start)) s" >&2
+cd "$dir" && "$@" 9>&-

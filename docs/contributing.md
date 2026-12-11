@@ -17,7 +17,7 @@ Anthub pull requests run the Linux lint, test, and dependency checks and a Windo
 `x86_64-pc-windows-gnu` on a Linux runner (no linking, so no Windows host), failing a change that uses unix-only code
 where Windows builds it; the runner needs `x86_64-w64-mingw32-gcc` (`gcc-mingw-w64-x86-64`) for the bundled SQLite, and
 `anthub ci run windows` reproduces it.
-The required Linux test check runs as three shards of up to 30 minutes each, every one compiling the tests and
+The required Linux test check runs as three shards of up to 30 minutes each, every one building the tests and
 running its share: `scripts/test-shard.sh I/N` assigns each test to a shard by a hash of its binary and name, so a new
 test lands in one with no list to update (`--plan` prints the assignment; `anthub ci run test --shard 2/3` reproduces
 a shard). Every test binary answers libtest's `--list` and `--exact`, the e2e binary's own main too; one listing no
@@ -25,6 +25,15 @@ tests, or a built test binary the script does not parse, fails the check. `I/N` 
 `1/2/3` exit 2), and `-- -p PKG` limits the doc tests, which run in shard 1, to that package. Start and finish
 timestamps in each job's log show its elapsed time. The check installs the pinned `nats-server` and fails if a test
 dependency is missing.
+A shard builds in a persistent workspace of its runner rather than in its fresh checkout: `scripts/ci-workspace.sh`
+(`scripts/ci-test.sh` is the shard's own script) keeps a git clone with its `target` directory under
+`~/.cache/ants-ci` (`ANTS_CI_CACHE`), up to three slots named `test-1` to `test-3` (`ANTS_CI_SLOTS`), each held by one
+job at a time with `flock`, moves it to the commit under test, and so recompiles only the crates that changed or
+depend on one that did. A checkout cannot share its build: tests compile their package directory into their binaries
+(`env!("CARGO_MANIFEST_DIR")`), and a checkout lives at a new path for each job. A `target` above 6 GiB
+(`ANTS_CI_TARGET_MAX_MB`) is removed first. With no `flock`, no git or no free slot the shard builds in the checkout, as it does with
+`anthub ci run test` on a machine without `flock`. The log's `ci-workspace:` line names the host, the slot and the
+commit of its last run.
 GitHub Actions still runs the macOS and Windows test checks, Linux release build and footprint check, weekly advisory
 scan, releases, and manual scaled stress tests.
 

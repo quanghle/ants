@@ -25,20 +25,13 @@ rustup target add x86_64-pc-windows-gnu
 cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu
 '''
 
+# Each shard runs in a persistent workspace of its runner (scripts/ci-workspace.sh), so its build starts from the
+# previous run's and recompiles what changed instead of everything.
 [check.test]
 runner = "anthub-linux-amd64"
 shards = 3
 timeout = "30m"
-run = '''
-set -eu
-date -u "+Linux test check $ANTHUB_SHARD started at %Y-%m-%dT%H:%M:%SZ"
-scripts/nats-server.sh linux-amd64 "$PWD/target/ci-bin"
-export PATH="$PWD/target/ci-bin:$PATH"
-export ANTS_REQUIRE_TOOLS=1 CARGO_BUILD_JOBS=3 CARGO_BUILD_WARNINGS=deny
-export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=4
-scripts/test-shard.sh "$ANTHUB_SHARD"
-date -u "+Linux test check $ANTHUB_SHARD finished at %Y-%m-%dT%H:%M:%SZ"
-'''
+run = "scripts/ci-workspace.sh test scripts/ci-test.sh"
 
 [check.deny]
 runner = "anthub-linux-light"
