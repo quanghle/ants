@@ -5,11 +5,10 @@
 //! branch of its default remote, fetched first ([`Worktrees::with_base`]). A branch rather than a detached `HEAD` keeps
 //! what the thread committed reachable after its worktree is removed, and two worktrees never need the same branch.
 //! The worktree is created on the thread's first prompt, reused whenever its harness starts again (so session/load
-//! sees the same directory) and removed once the thread's session expired from the session store, along with its
-//! branch unless that holds commits not merged into the repository's `HEAD` (nor, with [`Base::Upstream`], into the
-//! remote's default branch). Worktrees left behind once the option is turned off are removed the same way
-//! ([`Worktrees::left_behind`]), no new one being created. A branch holding such commits is reported
-//! ([`Worktrees::ahead`], [`Pruned::kept`]), so its work is not forgotten.
+//! sees the same directory) and removed by the daemon-wide [`sweep::Sweeper`] once nothing would be lost by it
+//! (`Worktrees::verify`), along with its branch. Worktrees left behind once the option is turned off are swept the
+//! same way ([`Worktrees::left_behind`]), no new one being created. A worktree holding work that would be lost is kept,
+//! and reported by `ants doctor` ([`state`]).
 //!
 //! A repository with no commit has nothing to start a branch from: its threads work in the workdir, shared, until it
 //! has one. From then on each new thread gets its worktree, while the threads that started in the workdir stay there,
@@ -27,7 +26,8 @@
 //! a branch made by an add that failed is deleted; an add git does not finish within [`ADD_TIMEOUT`] is stopped, and
 //! failed. Fetches of one repository go one at a time, apart from those changes, so they do not clash on the remote's
 //! refs while other ants' worktrees need not wait for the remote. A branch of the ant left without a worktree, as by a
-//! daemon killed while adding one, is deleted once its thread has no session, unless it holds commits.
+//! daemon killed while adding one, is deleted once its thread has no session, unless it holds commits
+//! ([`Worktrees::prune_orphans`]).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -51,12 +51,13 @@ mod register;
 mod repository;
 pub mod retire;
 pub mod state;
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon-wide sweeper calls the verifier (Worktrees 4)"))]
+pub mod sweep;
 mod verify;
 
 pub use self::branches::Branch;
 pub(crate) use self::branches::branch_name;
 pub use self::policy::{per_thread, shares_git_workdir};
+pub(crate) use self::verify::PrChecks;
 pub use self::verify::{Fetched, Outcome, Verdict, Verified};
 
 /// Longest a git fetch for a thread's new branch may take.
@@ -105,15 +106,6 @@ impl std::fmt::Display for WorktreeFailed {
 }
 
 impl std::error::Error for WorktreeFailed {}
-
-/// What a [`Worktrees::prune`] did.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Pruned {
-    /// How many worktrees were removed.
-    pub removed: usize,
-    /// The branches of the removed worktrees kept for the commits they hold.
-    pub kept: Vec<Branch>,
-}
 
 pub struct Worktrees {
     ant: UserId,
@@ -284,6 +276,7 @@ impl Worktrees {
             }
             let began = Instant::now();
             self.add(thread, &path).await?;
+            self.state.note_new(thread);
             tracing::info!(
                 %thread,
                 worktree = %path.display(),
@@ -314,33 +307,21 @@ impl Worktrees {
         false
     }
 
-    /// Remove the worktree of each thread `expired` tells, one at a time, and tell how many were removed and which
-    /// branches were kept. A thread whose worktree is being set up waits for the removal to end, and `expired` is asked
-    /// with no change going on. A branch of the ant without a worktree that holds no commits goes too once `expired`
-    /// tells its thread: one left by an add cut short, as when the daemon was killed.
-    pub async fn prune(&self, mut expired: impl AsyncFnMut(&ThreadId) -> bool) -> Pruned {
-        let mut pruned = Pruned::default();
+    /// Delete the branch of each thread of the ant that has no worktree and holds no commits, once `expired` tells the
+    /// thread has no session: one left by an add cut short, as when the daemon was killed. `expired` is asked with no
+    /// lock held, as it may take long; the branch is checked again under the worktree lock before it goes.
+    pub async fn prune_orphans(&self, mut expired: impl AsyncFnMut(&ThreadId) -> bool) {
         let threads = self.threads();
-        for thread in &threads {
-            let _changing = self.changing.lock().await;
-            if !expired(thread).await {
-                continue;
-            }
-            match self.remove(thread).await {
-                Ok(kept) => {
-                    pruned.removed += 1;
-                    pruned.kept.extend(kept);
-                }
-                Err(e) => tracing::warn!(%thread, error = format!("{e:#}"), "removing the thread's git worktree"),
-            }
-        }
         for thread in self.branched().await.into_iter().filter(|t| !threads.contains(t)) {
-            let _changing = self.changing.lock().await;
             // Counted first, so a branch kept for its commits is never taken for an expired thread again.
             if self.path(&thread).exists() || !self.count(&thread).await.is_ok_and(|b| b.commits == 0) {
                 continue;
             }
             if !expired(&thread).await {
+                continue;
+            }
+            let _changing = self.changing.lock().await;
+            if self.path(&thread).exists() || !self.count(&thread).await.is_ok_and(|b| b.commits == 0) {
                 continue;
             }
             let branch = self.branch(&thread);
@@ -350,12 +331,26 @@ impl Worktrees {
                 Err(e) => tracing::warn!(%thread, %branch, error = format!("{e:#}"), "deleting the thread's branch"),
             }
         }
-        pruned
     }
 
     /// The repository the worktrees belong to.
     pub fn repo(&self) -> &Path {
         &self.repo
+    }
+
+    /// The ant the worktrees are of.
+    pub fn ant(&self) -> &UserId {
+        &self.ant
+    }
+
+    /// The directory holding a directory per thread.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The repository's git common directory, which tells ants working in one repository apart from those that do not.
+    pub fn common(&self) -> &Path {
+        &self.common
     }
 
     /// The threads with a worktree.
@@ -435,33 +430,6 @@ impl Worktrees {
             }
         };
         run("git", &self.repo, args, &[], Some(self.add_timeout)).await.map(drop)
-    }
-
-    /// Remove the thread's worktree, and its branch unless that holds commits not in the repository's `HEAD`: then the
-    /// branch kept. Both by hand where they can be ([`Worktrees::unregister`], [`Worktrees::delete_branch`]), which
-    /// takes the same time however many worktrees the repository has.
-    async fn remove(&self, thread: &ThreadId) -> Result<Option<Branch>> {
-        let path = self.path(thread);
-        let _alone = self.repository.changes.alone().await;
-        self.unlink(thread, &path).await?;
-        let counted = self.count(thread).await;
-        let kept = counted.as_ref().ok().filter(|b| b.commits > 0).cloned();
-        let branch = self.branch(thread);
-        let deleted = match (&kept, &counted) {
-            (Some(branch), _) => {
-                tracing::info!(%thread, branch = branch.name, commits = branch.commits, "keeping the thread's branch");
-                Ok(())
-            }
-            // Known to hold nothing new, the branch goes even when started from a remote branch HEAD lacks.
-            (None, Ok(_)) => self.delete_branch(&branch).await,
-            // Should counting have failed, git refuses to delete a branch with commits not merged into HEAD.
-            (None, Err(_)) => git(&self.repo, ["branch", "--delete", "--quiet", &branch]).await.map(drop),
-        };
-        if let Err(e) = deleted {
-            tracing::info!(%thread, %branch, error = format!("{e:#}"), "keeping the thread's branch");
-        }
-        tracing::info!(%thread, worktree = %path.display(), "removed the git worktree of the expired thread");
-        Ok(kept)
     }
 }
 

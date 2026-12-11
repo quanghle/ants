@@ -1,0 +1,593 @@
+//! The daemon-wide sweep of the worktrees of threads: which are removed, which are kept and why.
+//!
+//! One [`Sweeper`] serves the daemon process. Each ant it serves registers itself (`Sweeper::register`) while it
+//! serves, and one loop ([`Sweeper::run`]) sweeps every registered ant's worktrees, `INITIAL_SWEEP_DELAY` after start
+//! and then every `SWEEP_EVERY`. No sweep overlaps another, and none holds a lock of the worktrees while it measures,
+//! fetches or reads the board: only a removal does, checking the worktree again (`Worktrees::remove_verified`).
+//!
+//! A sweep goes through four steps:
+//!
+//! 1. **Classify** each worktree on disk. Work in flight on its thread (a message in hand, a harness starting, a prompt
+//!    running, background work watched), a live attempt of the thread or of a task another live wait waits on, and a
+//!    task lost or stalled that stays with the ant, all keep a worktree: never removed, nor evicted for the cap or the
+//!    disk floor. So does a board that could not be read: the sweep is closed on any doubt.
+//!    A task's ended attempt (the task done or failed, or no longer the ant's), a thread with no task idle for
+//!    `NO_TASK_IDLE_AFTER` and a thread whose session expired are removed when nothing would be lost
+//!    (`Worktrees::verify`); another thread with no task stays while it is young.
+//! 2. **Remove** those, then delete the branches left without a worktree.
+//! 3. **Cap**: while an ant's worktrees take more than its `worktree_cap`, remove those of young threads with nothing to
+//!    lose, the idlest first.
+//! 4. **Floor**: while a file system has less than `MACHINE_DISK_FLOOR_PERCENT` free, the same across every ant of the
+//!    daemon whose worktrees are on it, the free space read again after each removal.
+//!
+//! What a sweep found is kept for `ants doctor` in each ant's `worktrees.json` ([`super::state`]).
+
+mod board;
+mod link;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use ants_proto::{Link, Task, TaskId, ThreadId, UserId};
+use chrono::{DateTime, Utc};
+
+pub use self::board::{Board, Queue};
+pub use self::link::{Answers, Link as ThreadsLink, SessionState, Threads, channel};
+use super::disk;
+use super::state::{DiskFloor, Kind, Worktree};
+use super::verify::{Evidence, PrChecks};
+use super::{Fetched, Outcome, Verdict, Worktrees, branch_name};
+use crate::sync::MutexExt as _;
+
+/// How long after start the first sweep waits, so the ants of a daemon register, connect and settle the attempts they
+/// held before it looks at their worktrees.
+pub const INITIAL_SWEEP_DELAY: Duration = Duration::from_secs(30);
+
+/// How often worktrees are swept.
+pub const SWEEP_EVERY: Duration = Duration::from_mins(15);
+
+/// How long a thread with no task is left idle before its worktree goes, its session kept.
+pub const NO_TASK_IDLE_AFTER: Duration = Duration::from_hours(7 * 24);
+
+/// The share of a file system that must stay free, in whole percent: worktrees go, idlest first, while less is.
+pub const MACHINE_DISK_FLOOR_PERCENT: u8 = 15;
+
+/// How long a size measured stands, for a thread with no work since.
+const SIZE_STANDS: chrono::Duration = chrono::Duration::hours(1);
+
+/// What an ant gives the sweeper to sweep its worktrees.
+pub(crate) struct Ant {
+    pub ant: UserId,
+    pub worktrees: Arc<Worktrees>,
+    /// What the ant's harness pool answers.
+    pub threads: Arc<dyn Threads>,
+    /// The task board and a key of the connection it is read over, so ants of one connection share one read of the queue
+    /// in a sweep; none on a bus without it, where no thread has a task.
+    pub board: Option<(String, Arc<dyn Board>)>,
+    /// How a pull request the task does not record merged is checked.
+    pub checks: Option<PrChecks>,
+    /// The ant's `worktree_cap`, in bytes.
+    pub cap: u64,
+}
+
+/// The sweeper of the daemon's worktrees; clones share it.
+#[derive(Clone, Default)]
+pub struct Sweeper(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    ants: Mutex<Vec<(u64, Arc<Ant>)>>,
+    next: AtomicU64,
+    /// Held for the length of a sweep, so none overlaps another.
+    sweeping: tokio::sync::Mutex<()>,
+    /// What reads the space of a file system, the system's unless a test stands one in.
+    space: Option<SpaceOf>,
+}
+
+type SpaceOf = Arc<dyn Fn(&Path) -> std::io::Result<disk::Space> + Send + Sync>;
+
+/// An ant registered with the sweeper, until dropped.
+pub struct Registration {
+    shared: Weak<Shared>,
+    id: u64,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.ants.locked().retain(|(id, _)| *id != self.id);
+        }
+    }
+}
+
+/// What a sweep did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    /// The worktrees removed, by ant and thread.
+    pub removed: Vec<(UserId, ThreadId)>,
+}
+
+impl Sweeper {
+    /// A sweeper reading the space of file systems with `space`, which a test controls.
+    #[cfg(test)]
+    fn reading_space(space: impl Fn(&Path) -> std::io::Result<disk::Space> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(Shared { space: Some(Arc::new(space)), ..Shared::default() }))
+    }
+
+    /// Sweep the worktrees of `ant` with the others', until the registration is dropped. Registered again, as after a
+    /// reload, the ant is swept once: the newest registration of an ant is the one that counts.
+    pub(crate) fn register(&self, ant: Ant) -> Registration {
+        let id = self.0.next.fetch_add(1, Ordering::Relaxed);
+        self.0.ants.locked().push((id, Arc::new(ant)));
+        Registration { shared: Arc::downgrade(&self.0), id }
+    }
+
+    /// Sweep every `SWEEP_EVERY`, the first after `INITIAL_SWEEP_DELAY`. Never returns.
+    pub async fn run(&self) -> Infallible {
+        tokio::time::sleep(INITIAL_SWEEP_DELAY).await;
+        let mut tick = tokio::time::interval(SWEEP_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let report = self.sweep_once().await;
+            if !report.removed.is_empty() {
+                tracing::info!(removed = report.removed.len(), "swept the worktrees of threads");
+            }
+        }
+    }
+
+    /// The registered ants, the newest registration of each.
+    fn registered(&self) -> Vec<Arc<Ant>> {
+        let mut ants: Vec<Arc<Ant>> = Vec::new();
+        for (_, ant) in self.0.ants.locked().iter().rev() {
+            if ants.iter().all(|seen| seen.ant != ant.ant) {
+                ants.push(ant.clone());
+            }
+        }
+        ants.reverse();
+        ants
+    }
+
+    /// One sweep of every registered ant's worktrees, after any other ends.
+    pub async fn sweep_once(&self) -> Report {
+        let _sweeping = self.0.sweeping.lock().await;
+        let ants = self.registered();
+        let mut sweep = Sweep::new(&ants, self.0.space.clone());
+        sweep.classify().await;
+        sweep.measure().await;
+        sweep.reclaim().await;
+        sweep.enforce_caps().await;
+        sweep.enforce_floor().await;
+        sweep.persist().await;
+        Report { removed: sweep.removed }
+    }
+}
+
+/// What a worktree is to the sweep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Class {
+    /// Work is in flight, or a live attempt or wait needs it.
+    Live,
+    /// Its task is lost or stalled and stays with the ant for the next attempt.
+    Owned,
+    /// Not known to be safe: why.
+    Unsure(String),
+    /// Removed once nothing would be lost by it.
+    Idle(&'static str),
+    /// A thread with no task, idle for less than `NO_TASK_IDLE_AFTER`, its session alive: removed only to make room.
+    Young,
+    /// Checked and kept: what would be lost.
+    Kept(String),
+}
+
+struct Row {
+    ant: usize,
+    thread: ThreadId,
+    path: PathBuf,
+    task: Option<Task>,
+    last_active: DateTime<Utc>,
+    size: u64,
+    size_at: Option<DateTime<Utc>>,
+    class: Class,
+    gone: bool,
+}
+
+struct Sweep<'a> {
+    ants: &'a [Arc<Ant>],
+    now: DateTime<Utc>,
+    rows: Vec<Row>,
+    /// The queue of each connection, read once: or why it could not be.
+    queues: HashMap<String, Result<Queue, String>>,
+    /// The remotes of each repository, fetched once, when a worktree of it needs them.
+    fetched: HashMap<PathBuf, Fetched>,
+    /// The pull requests the tasks of each ant link, or none when a task could not be read.
+    linked: Vec<Option<HashSet<String>>>,
+    floors: Vec<Option<DiskFloor>>,
+    removed: Vec<(UserId, ThreadId)>,
+    space: Option<SpaceOf>,
+}
+
+impl<'a> Sweep<'a> {
+    fn new(ants: &'a [Arc<Ant>], space: Option<SpaceOf>) -> Self {
+        Self {
+            space,
+            ants,
+            now: Utc::now(),
+            rows: Vec::new(),
+            queues: HashMap::new(),
+            fetched: HashMap::new(),
+            linked: vec![Some(HashSet::new()); ants.len()],
+            floors: vec![None; ants.len()],
+            removed: Vec::new(),
+        }
+    }
+
+    /// Classify the worktrees on disk of every ant.
+    async fn classify(&mut self) {
+        for index in 0..self.ants.len() {
+            let ant = self.ants[index].clone();
+            let threads = ant.worktrees.threads();
+            if threads.is_empty() {
+                continue;
+            }
+            let backfill = self.backfill(&ant, &threads).await;
+            let state = ant.worktrees.state().snapshot();
+            for thread in threads {
+                let known = state.worktrees.get(&thread);
+                let (task_id, checked) = (known.and_then(|w| w.task.clone()), known.is_some_and(|w| w.task_checked));
+                let recorded = known.and_then(|w| w.last_active_at);
+                let sized = known.and_then(|w| Some((w.size_bytes?, w.size_at?)));
+                let path = ant.worktrees.path(&thread);
+                let mtime = || std::fs::metadata(&path).and_then(|m| m.modified()).ok().map(DateTime::<Utc>::from);
+                let mut row = Row {
+                    ant: index,
+                    thread: thread.clone(),
+                    path: path.clone(),
+                    task: None,
+                    last_active: recorded.or_else(mtime).unwrap_or(self.now),
+                    size: 0,
+                    size_at: None,
+                    class: Class::Live,
+                    gone: false,
+                };
+                if let Some((bytes, at)) = sized {
+                    let stands = self.now - at < SIZE_STANDS && recorded.is_none_or(|active| at >= active);
+                    if stands {
+                        (row.size, row.size_at) = (bytes, Some(at));
+                    }
+                }
+                row.class = match (checked, &backfill) {
+                    (false, Err(why)) if ant.board.is_some() => Class::Unsure(why.clone()),
+                    _ => self.classify_thread(&ant, &mut row, task_id.as_ref()).await,
+                };
+                if row.class == Class::Live {
+                    // Work may have changed what it takes since it was measured.
+                    (row.size, row.size_at) = (0, None);
+                }
+                self.rows.push(row);
+            }
+        }
+    }
+
+    /// Look for the task of the threads of `ant` the state file never looked a task up for, among all the tasks, once:
+    /// the file is missing or from before the file was kept. Err: why they could not be looked up.
+    async fn backfill(&mut self, ant: &Ant, threads: &[ThreadId]) -> Result<(), String> {
+        let state = ant.worktrees.state();
+        let snapshot = state.snapshot();
+        let unchecked: Vec<&ThreadId> =
+            threads.iter().filter(|t| !snapshot.worktrees.get(*t).is_some_and(|w| w.task_checked)).collect();
+        let Some((_, board)) = ant.board.as_ref().filter(|_| !unchecked.is_empty()) else { return Ok(()) };
+        let found = board.threads_of(&ant.ant).await.map_err(|e| format!("could not read the tasks: {e:#}"))?;
+        let by_thread: HashMap<&ThreadId, &TaskId> = found.iter().map(|(thread, task)| (thread, task)).collect();
+        for thread in unchecked {
+            match by_thread.get(thread) {
+                Some(task) => drop(state.record_task(thread, task)),
+                None => state.note_new(thread),
+            }
+        }
+        state.save_or_warn().await;
+        Ok(())
+    }
+
+    /// What the worktree of `row` is to the sweep, given the task the state file noted for its thread.
+    async fn classify_thread(&mut self, ant: &Ant, row: &mut Row, task_id: Option<&TaskId>) -> Class {
+        let thread = row.thread.clone();
+        match ant.threads.working(&thread).await {
+            Some(false) => {}
+            Some(true) => return Class::Live,
+            None => return Class::Unsure("its ant's harness pool could not be asked".to_owned()),
+        }
+        let mut task = None;
+        let mut queue = None;
+        if let Some((key, board)) = &ant.board {
+            let read = match self.queues.get(key) {
+                Some(read) => read.clone(),
+                None => {
+                    let read = board.queue().await.map(|entries| Queue::of(&entries)).map_err(|e| format!("{e:#}"));
+                    self.queues.insert(key.clone(), read.clone());
+                    read
+                }
+            };
+            match read {
+                Ok(read) => queue = Some(read),
+                Err(why) => {
+                    self.note_unread(row.ant);
+                    return Class::Unsure(format!("could not read the task queue: {why}"));
+                }
+            }
+            if queue.as_ref().is_some_and(|q| q.attempts.contains(&(ant.ant.clone(), thread.clone()))) {
+                return Class::Live;
+            }
+            if let Some(id) = task_id {
+                match board.task(id).await {
+                    Ok(found) => task = found,
+                    Err(e) => {
+                        self.note_unread(row.ant);
+                        return Class::Unsure(format!("could not read task {id}: {e:#}"));
+                    }
+                }
+            }
+        }
+        if let Some(task) = task {
+            let class = task_class(ant, &thread, &task, queue.as_ref());
+            for link in &task.links {
+                if let (Link::PullRequest { url, .. }, Some(linked)) = (link, &mut self.linked[row.ant]) {
+                    linked.insert(url.clone());
+                }
+            }
+            row.task = Some(task);
+            return class;
+        }
+        match ant.threads.session(&thread).await {
+            SessionState::Gone => Class::Idle("its session expired"),
+            SessionState::Unknown => Class::Unsure("its session could not be read".to_owned()),
+            SessionState::Kept { at } => {
+                row.last_active = row.last_active.max(at.unwrap_or(row.last_active));
+                let idle = (self.now - row.last_active).to_std().unwrap_or_default();
+                if idle >= NO_TASK_IDLE_AFTER { Class::Idle("idle for 7 days") } else { Class::Young }
+            }
+        }
+    }
+
+    /// Note that a task of `ant` could not be read, so the pull requests the tasks link are not all known.
+    fn note_unread(&mut self, ant: usize) {
+        self.linked[ant] = None;
+    }
+
+    /// Measure the worktrees whose size is not known to stand.
+    async fn measure(&mut self) {
+        for row in &mut self.rows {
+            if row.size_at.is_some() {
+                continue;
+            }
+            match disk::measure(row.path.clone()).await {
+                Ok(usage) => (row.size, row.size_at) = (usage.bytes, Some(self.now)),
+                Err(e) => tracing::warn!(thread = %row.thread, error = %e, "measuring a thread's worktree"),
+            }
+        }
+    }
+
+    /// Remove the worktrees of ended attempts, idle threads and expired sessions that nothing would be lost by, and
+    /// delete the branches left without a worktree.
+    async fn reclaim(&mut self) {
+        for i in 0..self.rows.len() {
+            if matches!(self.rows[i].class, Class::Idle(_)) {
+                self.remove(i).await;
+            }
+        }
+        for ant in self.ants {
+            ant.worktrees
+                .prune_orphans(async |thread: &ThreadId| match ant.threads.session(thread).await {
+                    SessionState::Gone => {
+                        ant.threads.expired(thread).await;
+                        true
+                    }
+                    _ => false,
+                })
+                .await;
+        }
+    }
+
+    /// Check the worktree of row `i` and remove it when nothing would be lost, else keep it, saying why. True when it
+    /// was removed.
+    async fn remove(&mut self, i: usize) -> bool {
+        let ant = self.ants[self.rows[i].ant].clone();
+        let thread = self.rows[i].thread.clone();
+        let fetched = match self.fetched.get(ant.worktrees.common()) {
+            Some(fetched) => fetched.clone(),
+            None => {
+                let fetched = ant.worktrees.fetch_remotes().await;
+                self.fetched.insert(ant.worktrees.common().to_owned(), fetched.clone());
+                fetched
+            }
+        };
+        let evidence = Evidence { fetched: &fetched, task: self.rows[i].task.as_ref(), checks: ant.checks.as_ref() };
+        let verified = match ant.worktrees.verify(&thread, &evidence).await {
+            Verdict::Safe(verified) => verified,
+            Verdict::Kept(why) => {
+                tracing::info!(ant = %ant.ant, %thread, why, "keeping the thread's worktree: it holds work");
+                self.rows[i].class = Class::Kept(why);
+                return false;
+            }
+        };
+        let release = async |thread: &ThreadId| ant.threads.release(thread).await;
+        match ant.worktrees.remove_verified(&thread, &verified, release).await {
+            Ok(Outcome::Removed) => {
+                ant.worktrees.state().forget_worktree(&thread);
+                if ant.threads.session(&thread).await == SessionState::Gone {
+                    ant.threads.expired(&thread).await;
+                }
+                self.rows[i].gone = true;
+                self.removed.push((ant.ant.clone(), thread));
+                true
+            }
+            Ok(Outcome::Kept(why)) => {
+                tracing::info!(ant = %ant.ant, %thread, why, "keeping the thread's worktree");
+                self.rows[i].class = Class::Kept(why);
+                false
+            }
+            Err(e) => {
+                tracing::warn!(ant = %ant.ant, %thread, error = format!("{e:#}"), "removing the thread's worktree");
+                self.rows[i].class = Class::Kept(format!("could not be removed: {e:#}"));
+                false
+            }
+        }
+    }
+
+    /// The rows still to evict for room, of the ants `of` tells, the idlest thread first.
+    fn evictable(&self, of: impl Fn(usize) -> bool) -> Vec<usize> {
+        let mut rows: Vec<usize> = (0..self.rows.len())
+            .filter(|&i| !self.rows[i].gone && self.rows[i].class == Class::Young && of(self.rows[i].ant))
+            .collect();
+        rows.sort_by_key(|&i| {
+            (self.rows[i].last_active, self.ants[self.rows[i].ant].ant.clone(), self.rows[i].thread.clone())
+        });
+        rows
+    }
+
+    fn total(&self, ant: usize) -> u64 {
+        self.rows.iter().filter(|row| row.ant == ant && !row.gone).map(|row| row.size).sum()
+    }
+
+    /// Remove the worktrees of young threads, the idlest first, of each ant whose worktrees take more than its cap,
+    /// until they do not.
+    async fn enforce_caps(&mut self) {
+        for index in 0..self.ants.len() {
+            let cap = self.ants[index].cap;
+            if self.total(index) <= cap {
+                continue;
+            }
+            for i in self.evictable(|ant| ant == index) {
+                if self.total(index) <= cap {
+                    break;
+                }
+                self.remove(i).await;
+            }
+        }
+    }
+
+    /// Remove the worktrees of young threads, the idlest first across the ants on a file system with less than
+    /// `MACHINE_DISK_FLOOR_PERCENT` free, until it has that, reading its free space again after each.
+    async fn enforce_floor(&mut self) {
+        let mut volumes: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, ant) in self.ants.iter().enumerate() {
+            match space_at(self.space.as_ref(), ant.worktrees.dir()) {
+                Ok(space) => volumes.entry(space.volume).or_default().push(index),
+                Err(e) => tracing::warn!(ant = %ant.ant, error = %e, "reading the free space of the worktrees' disk"),
+            }
+        }
+        for on in volumes.into_values() {
+            let (probe, source) = (self.ants[on[0]].clone(), self.space.clone());
+            let read = move || space_at(source.as_ref(), probe.worktrees.dir());
+            let Ok(mut space) = read() else { continue };
+            if space.below(MACHINE_DISK_FLOOR_PERCENT) {
+                tracing::warn!(
+                    free_percent = space.free_percent(),
+                    "the disk of the worktrees is below its floor; removing the idlest worktrees with nothing to lose"
+                );
+                for i in self.evictable(|ant| on.contains(&ant)) {
+                    if !space.below(MACHINE_DISK_FLOOR_PERCENT) {
+                        break;
+                    }
+                    if !self.remove(i).await {
+                        continue;
+                    }
+                    // Read again after each removal, as other writers move the free space too: with no reading, the
+                    // disk is not known to be short any more, so no worktree goes for it.
+                    match read() {
+                        Ok(again) => space = again,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "reading the free space of the worktrees' disk again");
+                            break;
+                        }
+                    }
+                }
+                // What `ants doctor` is told is the disk as it is when the sweep ends.
+                space = read().unwrap_or(space);
+            }
+            let floor = DiskFloor {
+                free_bytes: space.free,
+                total_bytes: space.total,
+                free_percent: space.free_percent(),
+                below_floor: space.below(MACHINE_DISK_FLOOR_PERCENT),
+            };
+            for &ant in &on {
+                self.floors[ant] = Some(floor.clone());
+            }
+        }
+    }
+
+    /// Save what the sweep found in each ant's state file.
+    async fn persist(&mut self) {
+        for (index, ant) in self.ants.iter().enumerate() {
+            let rows: Vec<&Row> = self.rows.iter().filter(|row| row.ant == index && !row.gone).collect();
+            let on_disk: HashSet<ThreadId> = ant.worktrees.threads().into_iter().collect();
+            let state = ant.worktrees.state();
+            if rows.is_empty() && on_disk.is_empty() && state.snapshot().worktrees.is_empty() {
+                continue;
+            }
+            let total = self.total(index);
+            let (now, linked, floor) = (self.now, &self.linked[index], &self.floors[index]);
+            state.change(|file| {
+                file.swept_at = Some(now);
+                file.cap_bytes = ant.cap;
+                file.total_bytes = total;
+                file.over_cap = total > ant.cap;
+                file.disk_floor = floor.clone();
+                for row in &rows {
+                    let entry: &mut Worktree = file.worktrees.entry(row.thread.clone()).or_default();
+                    entry.branch = Some(branch_name(&ant.ant, &row.thread));
+                    entry.last_active_at.get_or_insert(row.last_active);
+                    (entry.size_bytes, entry.size_at) = (Some(row.size), row.size_at);
+                    entry.task = row.task.as_ref().map(|task| task.id.clone()).or(entry.task.take());
+                    let (kind, why) = match &row.class {
+                        Class::Live => (Kind::Live, None),
+                        Class::Owned => (Kind::ActiveTask, None),
+                        Class::Idle(_) | Class::Young => (Kind::Idle, None),
+                        Class::Unsure(why) | Class::Kept(why) => (Kind::KeptUnsaved, Some(why.clone())),
+                    };
+                    (entry.state, entry.why) = (Some(kind), why);
+                }
+                // What was seen on disk by an earlier sweep and is gone is forgotten.
+                file.worktrees.retain(|thread, worktree| on_disk.contains(thread) || worktree.size_at.is_none());
+                file.prune(now, |url| linked.as_ref().is_none_or(|linked| linked.contains(url)));
+                ((), true)
+            });
+            state.save_or_warn().await;
+        }
+    }
+}
+
+/// What a worktree of `task`'s thread is, `queue` being the queue's entries: it stays while a live attempt of the task is
+/// the ant's or another live wait waits on the task, and while the task is the ant's to attempt again.
+fn task_class(ant: &Ant, thread: &ThreadId, task: &Task, queue: Option<&Queue>) -> Class {
+    use ants_proto::{Assignee, TaskState};
+    if task.live_attempt().is_some_and(|attempt| attempt.ant == ant.ant && attempt.thread == *thread) {
+        return Class::Live;
+    }
+    if queue.is_some_and(|queue| queue.is_waited_on(task)) {
+        return Class::Live;
+    }
+    let ours = task.assignee == Some(Assignee::Ant { ant: ant.ant.clone() });
+    match task.state {
+        TaskState::Done | TaskState::Failed => Class::Idle("its task ended"),
+        _ if !ours => Class::Idle("its task is no longer the ant's"),
+        TaskState::Open | TaskState::Stalled | TaskState::Deferred | TaskState::Active | TaskState::Waiting => {
+            Class::Owned
+        }
+    }
+}
+
+/// The space of the file system `path` is on, as `source` reads it, else the system.
+fn space_at(source: Option<&SpaceOf>, path: &Path) -> std::io::Result<disk::Space> {
+    match source {
+        Some(space) => space(path),
+        None => disk::space(path),
+    }
+}

@@ -13,6 +13,7 @@ use ants_daemon::leaving::Marker;
 use ants_daemon::profile::shared::{Shared, Via};
 use ants_daemon::provider::Providers;
 use ants_daemon::schedule::Schedule;
+use ants_daemon::worktrees::sweep::Sweeper;
 use ants_daemon::{Config, Stop};
 use ants_proto::{JsDomain, Machine, UserId};
 use anyhow::{Result, bail};
@@ -191,7 +192,11 @@ pub async fn run(
     let mut running = HashMap::new();
     // The ants served, which the host connection's admin orders restart, and their providers, which they reach.
     let (restarts, providers) = (Restarts::default(), Providers::default());
-    let serve = |ant| serve(ant, restarts.clone(), providers.clone());
+    // Sweeps the worktrees of every ant served, which each registers its with it.
+    let sweeper = Sweeper::default();
+    let sweeping = sweeper.run();
+    tokio::pin!(sweeping);
+    let serve = |ant| serve(ant, restarts.clone(), providers.clone(), sweeper.clone());
     let mut links = Links::new(providers.clone());
     links.reconcile(hosted(served.host.clone(), &restarts, &providers), Some(&served));
     let served = after_first_read(served, &reload, &mut links, &restarts, &providers).await;
@@ -230,6 +235,7 @@ pub async fn run(
                     r.restart();
                 }
             }
+            never = &mut sweeping, if !stopping => match never {},
             () = &mut shutdown, if !stopping => {
                 stopping = true;
                 renewals.reconcile(&[]);
@@ -344,15 +350,16 @@ fn outcome(ended: Ended, served: usize, mut errors: Vec<anyhow::Error>) -> Resul
 }
 
 /// Serve one ant until it stops, reporting which, restarting its harnesses on the admin orders `restarts` passes on,
-/// with its provider among `providers`.
+/// with its provider among `providers`, and its worktrees swept by `sweeper`.
 fn serve(
     (config, stop): (Config, Stop),
     restarts: Restarts,
     providers: Providers,
+    sweeper: Sweeper,
 ) -> impl Future<Output = (UserId, Result<()>)> {
     let ant = config.ant.clone();
     let span = tracing::info_span!("ant", name = %ant);
-    async move { (ant, ants_daemon::run_until(config, &stop, &restarts, &providers).await) }.instrument(span)
+    async move { (ant, ants_daemon::run_until(config, &stop, &restarts, &providers, &sweeper).await) }.instrument(span)
 }
 
 /// Run `schedule` in a task of its own until aborted.

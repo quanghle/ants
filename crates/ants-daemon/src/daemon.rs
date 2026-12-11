@@ -38,7 +38,7 @@ use crate::stream::notes::NotesStore;
 use crate::stream::reading::Reading;
 use crate::sync::boxed;
 use crate::trail::Trails;
-use crate::worktrees::Branch;
+use crate::worktrees::sweep::{self, Sweeper};
 use crate::{bus, colony};
 
 mod admission;
@@ -94,8 +94,6 @@ const OWNER_LANDS_WITHIN: Duration = Duration::from_secs(10);
 const STREAM_SOURCE: &str = "Nats-Stream-Source";
 /// How often idle harnesses are looked for.
 const EVICT_EVERY: Duration = Duration::from_secs(30);
-/// How often the worktrees of threads whose session expired are looked for, besides at start.
-const PRUNE_WORKTREES_EVERY: Duration = Duration::from_hours(1);
 /// Inbox messages in hand per harness: prompting, or waiting for their thread or for a free harness. A thread's
 /// messages past its first two widen that ([`window`]).
 const IN_HAND_PER_HARNESS: usize = 2;
@@ -117,7 +115,12 @@ const fn ack_wait(progress_every: Duration) -> Duration {
 /// the NATS server can be reached and its JetStream answers the daemon keeps trying ([`bus::connect_retrying`]). A daemon
 /// that serves a built-in ant and hands it over waits for its turn again.
 pub async fn run(config: Config) -> Result<()> {
-    run_until(config, &Stop::default(), &Restarts::default(), &Providers::default()).await
+    let (stop, restarts, providers, sweeper) =
+        (Stop::default(), Restarts::default(), Providers::default(), Sweeper::default());
+    tokio::select! {
+        served = boxed(|| run_until(config, &stop, &restarts, &providers, &sweeper)) => served,
+        never = sweeper.run() => match never {},
+    }
 }
 
 /// A request to stop serving one ant, as the first Ctrl-C does: it takes no more messages, hands back those waiting
@@ -133,14 +136,21 @@ impl Stop {
 }
 
 /// [`run`], also stopping on `stop`'s request, restarting the ant's harnesses on the admin orders `restarts` passes on,
-/// and serving the ant with its provider among `providers`, those of the process. Serving that fails, as when the
+/// serving the ant with its provider among `providers`, those of the process, and registering its worktrees with
+/// `sweeper`, whose loop ([`Sweeper::run`]) the caller runs beside it. Serving that fails, as when the
 /// `ANTS` stream is at its consumer limit or the server stumbles, is tried again, after a wait doubling from
 /// 1 s up to 60 s while it keeps failing; only an error of the ant's configuration
 /// ([`Misconfigured`]) ends it. While it waits, the ant's colony entry says why and when it is tried again
 /// ([`ants_proto::ColonyEntry::unserved`]), but for a built-in ant, whose entry would keep the other daemons serving it
 /// from taking over. The first call of a process ends, in the background, what native harness CLIs of a daemon gone
 /// left running (`harness::native::sweep_at_start`).
-pub async fn run_until(config: Config, stop: &Stop, restarts: &Restarts, providers: &Providers) -> Result<()> {
+pub async fn run_until(
+    config: Config,
+    stop: &Stop,
+    restarts: &Restarts,
+    providers: &Providers,
+    sweeper: &Sweeper,
+) -> Result<()> {
     crate::harness::native::sweep_at_start();
     let _serving = crate::monitoring::metrics::ant(&config.ant).serving();
     let _served = restarts.serve(&config.ant);
@@ -165,7 +175,7 @@ pub async fn run_until(config: Config, stop: &Stop, restarts: &Restarts, provide
         }
         let started = tokio::time::Instant::now();
         let mut connected = None;
-        match boxed(|| serve(&config, stop, restarts, providers, &mut connected)).await {
+        match boxed(|| serve(&config, stop, restarts, providers, sweeper, &mut connected)).await {
             Ok(Served::Stopped) => return Ok(()),
             Ok(Served::HandedOver) => tracing::info!("another daemon serves the ant; waiting for it to stop"),
             Ok(Served::Moved | Served::Leaving) => {}
@@ -273,6 +283,7 @@ async fn serve(
     stop: &Stop,
     restarts: &Restarts,
     providers: &Providers,
+    sweeper: &Sweeper,
     connected: &mut Option<jetstream::Context>,
 ) -> Result<Served> {
     let allow = Allowlist::parse(&config.policy.allow).context(Misconfigured("the ant's `allow` rules"))?;
@@ -358,14 +369,14 @@ async fn serve(
         attempts: services.tasks.as_ref().map_or_else(Default::default, |tasks| tasks.events.clone()),
         takeover: services.tasks.as_ref().map_or_else(Default::default, |_| before.settled()),
     };
-    let wakes = waking.own();
     let beside = Beside {
         config,
         stop,
         registration: &registration,
         storage: &storage,
         providers,
-        wakes: &wakes,
+        sweeper,
+        wakes: &waking.own(),
         tasks: services.tasks.as_ref(),
         before: &before,
     };
@@ -471,6 +482,45 @@ fn attempts<'a>(
     }
 }
 
+/// What ants share a read of the task queue by: the queue is an account's, so ants of other credentials, servers or
+/// JetStream domains do not.
+fn queue_read_key(config: &Config) -> String {
+    let connection = &config.connection;
+    format!("{}|{:?}|{:?}", connection.nats_url, connection.js_domain, connection.creds)
+}
+
+/// Register the ant's worktrees with `sweeper` while it serves, and what answers it with the ant's harness pool.
+fn sweeping(
+    inbox: &Inbox<'_>,
+    config: &Config,
+    sweeper: &Sweeper,
+    tasks: Option<&setup::Tasks>,
+) -> (Option<sweep::Registration>, sweep::Answers) {
+    let (link, answers) = sweep::channel();
+    let Some(worktrees) = inbox.pool.swept_worktrees() else { return (None, answers) };
+    let board = tasks.map(|tasks| {
+        (queue_read_key(config), std::sync::Arc::new(tasks.stores.clone()) as std::sync::Arc<dyn sweep::Board>)
+    });
+    let trails =
+        inbox.trails.clone().map(|trails| std::sync::Arc::new(trails) as std::sync::Arc<dyn crate::sense::TrailChecks>);
+    let checks = crate::worktrees::PrChecks {
+        trails,
+        workdir: config.harness.workdir.clone(),
+        env: config.harness.env.clone(),
+        allow: config.policy.allow.clone(),
+        unasked: config.harness.harness.bypasses_permissions(),
+    };
+    let ant = sweep::Ant {
+        ant: config.ant.clone(),
+        worktrees,
+        threads: std::sync::Arc::new(link),
+        board,
+        checks: Some(checks),
+        cap: config.worktrees.cap,
+    };
+    (Some(sweeper.register(ant)), answers)
+}
+
 /// The leads' loop of the ant: the clocks, stalls, digest and notices of the boards it leads ([`crate::tasks::leads`]).
 fn leads<'a>(
     inbox: &Inbox<'a>,
@@ -528,6 +578,8 @@ struct Beside<'a> {
     storage: &'a crate::monitoring::storage::Watcher,
     /// The providers of the process, among which the ant's.
     providers: &'a Providers,
+    /// The sweeper of the worktrees of the process's ants, which the ant registers its with.
+    sweeper: &'a Sweeper,
     /// The wakes ants sends the ant itself, starting its tasks ([`crate::tasks::dispatch`]).
     wakes: &'a wake::OwnWakes,
     /// The task board, None on a bus without it, where nothing is dispatched.
@@ -543,7 +595,7 @@ where
     S: Stream<Item = Result<jetstream::Message, E>> + Unpin,
     E: Display,
 {
-    let Beside { config, stop, registration, storage, providers, wakes, tasks, before } = beside;
+    let Beside { config, stop, registration, storage, providers, sweeper, wakes, tasks, before } = beside;
     log_serving(config);
     let mut unserved = unserved::Watch::new(
         inbox.js,
@@ -612,12 +664,11 @@ where
     let attempt_events = tasks.and_then(|tasks| crate::sync::MutexExt::locked(&tasks.receiver).take());
     let waits = attempts.as_ref().map(|attempts| waits(inbox, config, attempts, entries_read));
     let leads = tasks.map(|tasks| leads(inbox, config, tasks, wakes));
+    let (_swept, answers) = sweeping(inbox, config, sweeper, tasks);
     tokio::select! {
         () = boxed(|| inbox.serve(messages, channels, config.pooling.idle_timeout, stop_or_hand_over)) => {}
         () = boxed(|| inbox.escalator.deadlines()) => {}
-        () = boxed(|| inbox.pool.prune_worktrees_every(PRUNE_WORKTREES_EVERY, async |kept| {
-            tell_kept_branches(inbox.js, inbox.threads, inbox.humans, &config.ant, kept).await;
-        })) => {}
+        () = answers.serve(inbox.pool) => {}
         () = boxed(|| inbox.hear_cancels()) => {}
         () = inbox.hear_restarts() => {}
         () = boxed(|| inbox.hear_clones()) => {}
@@ -861,31 +912,6 @@ impl Inbox<'_> {
     }
 }
 
-/// Tell the owner of the thread of each branch in `kept`, else the default human of `humans`, that the thread's
-/// worktree was removed and its branch kept for the commits it holds. Failing to is only logged.
-async fn tell_kept_branches(
-    js: &jetstream::Context,
-    threads: &Threads,
-    humans: &Registry,
-    ant: &UserId,
-    kept: Vec<Branch>,
-) {
-    for branch in kept {
-        let thread = &branch.thread;
-        let owner = match threads.owner_for(thread, ant, None).await {
-            Ok(owner) => humans.human_owner(owner.as_ref()),
-            Err(e) => {
-                tracing::warn!(%thread, error = format!("{e:#}"), "reading the thread's owner");
-                None
-            }
-        };
-        let notice = kept_branch_notice(ant, &branch, owner, humans);
-        if let Err(e) = bus::publish_json(js, notice.subject(), &notice, None).await {
-            tracing::warn!(%thread, error = format!("{e:#}"), "telling a human of the thread's kept branch");
-        }
-    }
-}
-
 /// Tell a human of the messages the ant sent that keep waiting for an ant no daemon serves ([`unserved`]): the owner
 /// they name, else the default human, on a thread of its own.
 async fn tell_unserved(js: &jetstream::Context, humans: &Registry, watch: &mut unserved::Watch) {
@@ -901,22 +927,6 @@ async fn tell_unserved(js: &jetstream::Context, humans: &Registry, watch: &mut u
             }
         }
     }
-}
-
-/// The message on the thread of `branch` that tells `owner`, else the default human of `humans`, that the thread's
-/// worktree was removed and its branch kept.
-fn kept_branch_notice(ant: &UserId, branch: &Branch, owner: Option<UserId>, humans: &Registry) -> Envelope {
-    let Branch { thread, name, .. } = branch;
-    let text = format!(
-        "[ants] The session of thread {thread} expired and its git worktree was removed; branch {name} is kept, \
-         holding {} not in {}.",
-        branch.commits_text(),
-        branch.outside()
-    );
-    let to = owner.clone().unwrap_or_else(|| humans.default_human().clone());
-    Envelope::on_thread(thread.clone(), ant.clone(), to, text)
-        .with_owner(owner)
-        .as_notice(ants_proto::NoticeKind::Expired)
 }
 
 /// Whether `msg` came through the channel consumer.

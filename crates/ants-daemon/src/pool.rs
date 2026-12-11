@@ -48,10 +48,11 @@ use crate::harness::{Background, Launch, Prompt, Reply, Session, Work};
 use crate::limits::fallback::OnFallback;
 use crate::limits::pressure;
 use crate::provider::events::Lifecycle;
-use crate::records::direct_kv::DirectKv;
+use crate::records::direct_kv::{DirectKv, Lookup};
 use crate::stream::history::Rebuild;
 use crate::sync::MutexExt as _;
-use crate::worktrees::{Branch, Pruned, WorktreeFailed, Worktrees};
+use crate::worktrees::sweep::SessionState;
+use crate::worktrees::{Branch, WorktreeFailed, Worktrees};
 
 /// Most prompts a thread with messages in hand runs back to back on its harness while other threads wait for one.
 pub const BURST: usize = 8;
@@ -182,6 +183,16 @@ enum Slot {
     Ready(Live),
 }
 
+impl Slot {
+    /// Whether work is in flight: the harness starting, a prompt running or background work watched.
+    fn working(&self) -> bool {
+        match self {
+            Self::Starting => true,
+            Self::Ready(live) => live.busy > 0 || live.watch.is_some(),
+        }
+    }
+}
+
 enum Claim {
     /// The session, the directory its harness works in, and the harness's number.
     Live(Arc<Session>, PathBuf, u64),
@@ -209,7 +220,7 @@ pub struct Pool {
     reread: Mutex<Option<Instant>>,
     /// Signalled when a harness becomes free, starts or stops.
     changed: Notify,
-    /// The git worktrees of threads, pruned as their sessions expire.
+    /// The git worktrees of threads, swept for those nothing would be lost by removing ([`crate::worktrees::sweep`]).
     worktrees: Option<Arc<Worktrees>>,
     /// Each thread works in its worktree, instead of the shared workdir.
     isolate: bool,
@@ -355,48 +366,62 @@ impl Pool {
         Self { worktrees: Some(Arc::new(worktrees)), isolate: false, ..self }
     }
 
-    /// Remove the worktrees of threads with no live harness whose session is no longer in the store, at once and then
-    /// every `every`, handing the branches kept for their commits to `kept`. Never returns; pending for good without
-    /// worktrees.
-    pub async fn prune_worktrees_every(&self, every: Duration, kept: impl AsyncFn(Vec<Branch>)) {
-        if self.worktrees.is_none() {
-            return std::future::pending().await;
+    /// Whether work is in flight on the thread: a message of it in hand, its harness starting, a prompt running or
+    /// background work watched. Its worktree is never removed meanwhile ([`crate::worktrees::sweep`]).
+    pub(crate) fn working(&self, thread: &ThreadId) -> bool {
+        let slots = self.slots();
+        let in_hand = self.in_hand.locked();
+        in_hand.contains(thread) || slots.get(thread).is_some_and(Slot::working)
+    }
+
+    /// Stop the thread's idle harness, which a removal of its worktree would leave with a directory gone. False, with
+    /// the harness left alone, when work is in flight on the thread ([`Pool::working`]), checked as it is stopped.
+    pub(crate) fn release_idle(&self, thread: &ThreadId) -> bool {
+        let mut slots = self.slots();
+        let in_hand = self.in_hand.locked();
+        if in_hand.contains(thread) || slots.get(thread).is_some_and(Slot::working) {
+            return false;
         }
-        let mut tick = tokio::time::interval(every);
-        loop {
-            tick.tick().await;
-            let pruned = self.prune_worktrees().await;
-            if !pruned.kept.is_empty() {
-                kept(pruned.kept).await;
+        drop(in_hand);
+        if slots.remove(thread).is_some() {
+            drop(slots);
+            tracing::info!(%thread, "stopping idle harness: its worktree is removed");
+            self.changed.notify_waiters();
+        }
+        true
+    }
+
+    /// What the pool knows of the thread's session, for the sweep of worktrees: a live harness or a stored session
+    /// keeps it, a store that cannot be read leaves it unknown.
+    pub(crate) async fn session_of(&self, thread: &ThreadId) -> SessionState {
+        if self.slots().contains_key(thread) {
+            return SessionState::Kept { at: None };
+        }
+        match &self.store {
+            SessionStore::Memory(map) => {
+                if map.locked().contains_key(thread) {
+                    SessionState::Kept { at: None }
+                } else {
+                    SessionState::Gone
+                }
             }
+            SessionStore::Kv { kv, ant } => match kv.lookup_stored(session_key(ant, thread)).await {
+                Ok((Lookup::Value(_), _, at)) => SessionState::Kept { at: at.map(chrono::DateTime::from) },
+                Ok((Lookup::NoValue, ..)) => SessionState::Gone,
+                Ok((Lookup::NoBucket, ..)) => SessionState::Unknown,
+                Err(e) => {
+                    tracing::warn!(%thread, error = format!("{e:#}"), "reading the session of the thread");
+                    SessionState::Unknown
+                }
+            },
         }
     }
 
-    /// Remove the worktrees of threads with no live harness whose session is no longer in the store. A store that
-    /// cannot be read removes none.
-    pub async fn prune_worktrees(&self) -> Pruned {
-        let Some(worktrees) = &self.worktrees else { return Pruned::default() };
-        worktrees
-            .prune(async |thread: &ThreadId| {
-                let live = self.slots().contains_key(thread);
-                if live {
-                    return false;
-                }
-                match self.store.get(thread).await {
-                    Ok(Some(_)) => false,
-                    Ok(None) => {
-                        if let Some(lifecycle) = &self.lifecycle {
-                            lifecycle.emit(EventKind::ThreadExpired, Some(thread)).await;
-                        }
-                        true
-                    }
-                    Err(e) => {
-                        tracing::warn!(%thread, error = format!("{e:#}"), "keeping the thread's git worktree");
-                        false
-                    }
-                }
-            })
-            .await
+    /// Tell that the thread's session expired, as its worktree goes ([`Lifecycle`]).
+    pub(crate) async fn tell_expired(&self, thread: &ThreadId) {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.emit(EventKind::ThreadExpired, Some(thread)).await;
+        }
     }
 
     /// Whether the thread has a session: a live harness or one stored. A store that cannot be read counts as one.
@@ -424,6 +449,12 @@ impl Pool {
     /// [`Pool::worktrees`], shared.
     pub fn shared_worktrees(&self) -> Option<Arc<Worktrees>> {
         self.worktrees.clone().filter(|_| self.isolate)
+    }
+
+    /// The worktrees of the ant's threads, those left behind with worktrees turned off too: what the sweep of worktrees
+    /// goes through.
+    pub(crate) fn swept_worktrees(&self) -> Option<Arc<Worktrees>> {
+        self.worktrees.clone()
     }
 
     /// Run a prompt in the thread's session, starting or resuming its harness when none is live. Waits while the cap

@@ -3,7 +3,7 @@
 use super::*;
 
 #[tokio::test]
-async fn each_thread_works_in_its_own_worktree_until_its_session_expires() {
+async fn each_thread_works_in_its_own_worktree_and_its_branch_is_told_of() {
     let Some(repo) = crate::test_support::repo("pool-worktrees") else { return };
     let home = repo.parent().unwrap().join("home");
     let (launch, log, _) = fake::launch();
@@ -19,18 +19,12 @@ async fn each_thread_works_in_its_own_worktree_until_its_session_expires() {
     crate::test_support::commit(&t2, "work of t2");
     assert_eq!(pool.branch_ahead(&thread(1)).await, None);
     assert_eq!(pool.branch_ahead(&thread(2)).await.map(|b| (b.name, b.commits)), Some(("ants/dev-a/t2".to_owned(), 1)));
-    assert_eq!(pool.prune_worktrees().await.removed, 0, "sessions still stored");
-    let SessionStore::Memory(sessions) = &store else { unreachable!() };
-    sessions.locked().clear();
-    let pruned = pool.prune_worktrees().await;
-    assert_eq!(pruned.removed, 1, "only the thread without a live harness");
-    assert_eq!(pruned.kept.iter().map(|b| &b.thread).collect::<Vec<_>>(), [&thread(2)], "its branch holds a commit");
-    assert!(t1.is_dir() && !t2.exists());
+    assert!(t1.is_dir() && t2.is_dir());
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
 
 #[tokio::test]
-async fn worktrees_left_behind_are_pruned_while_threads_share_the_workdir() {
+async fn worktrees_left_behind_stay_while_threads_share_the_workdir() {
     let Some(repo) = crate::test_support::repo("pool-worktrees-off") else { return };
     let home = repo.parent().unwrap().join("home");
     let worktrees = Worktrees::find(&"dev-a".parse().unwrap(), &repo, &home).await.unwrap();
@@ -45,12 +39,7 @@ async fn worktrees_left_behind_are_pruned_while_threads_share_the_workdir() {
     assert_eq!(log.locked().cwds, [repo.clone(), repo.clone()], "threads share the workdir");
     crate::test_support::commit(&home.join("worktrees/t1"), "work of t1");
     assert_eq!(pool.branch_ahead(&thread(1)).await, None, "the thread works in the workdir");
-    assert_eq!(pool.prune_worktrees().await.removed, 1, "only the thread with no session and no live harness");
-    let SessionStore::Memory(sessions) = &store else { unreachable!() };
-    sessions.locked().clear();
-    pool.evict_idle(Instant::now() + IDLE * 2);
-    assert_eq!(pool.prune_worktrees().await.removed, 1);
-    assert!(!home.join("worktrees/t1").exists() && !home.join("worktrees/t3").exists());
+    assert!(home.join("worktrees/t1").is_dir() && home.join("worktrees/t2").is_dir());
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
 
@@ -99,7 +88,6 @@ async fn threads_get_worktrees_once_the_repository_has_a_commit_and_those_sharin
     let cwds = [repo.clone(), t2.clone(), repo.clone()];
     assert_eq!(log.locked().cwds, cwds, "no restart; session/load of the first thread where it started");
     assert_eq!(pool.branch_ahead(&thread(1)).await, None, "no branch");
-    assert_eq!(pool.prune_worktrees().await.removed, 0);
     pool.shutdown().await;
 
     let worktrees = Worktrees::find(&"dev-a".parse().unwrap(), &repo, &home).await.unwrap();
@@ -171,10 +159,6 @@ async fn a_session_whose_directory_is_no_longer_the_thread_s_starts_over_told_wh
     };
     assert_eq!((cwds, loaded), (vec![repo.clone()], 1), "the session of the worktree is not loaded in the workdir");
     assert_eq!(store.get(&thread(1)).await.unwrap().map(|s| s.cwd), Some(repo.clone()));
-    assert_eq!(pool.prune_worktrees().await.removed, 0, "its session is stored still");
-    pool.evict_idle(Instant::now() + IDLE * 2);
-    store.delete(&thread(1)).await.unwrap();
-    assert_eq!(pool.prune_worktrees().await.removed, 1, "the worktree left behind goes with the session");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
 

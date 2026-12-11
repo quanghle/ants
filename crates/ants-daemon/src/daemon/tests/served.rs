@@ -15,6 +15,7 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 
 use super::*;
 use crate::harness::Connector;
+use crate::worktrees::sweep::Sweeper;
 
 /// Fake harnesses taking HTTP MCP servers that, on a prompt with a line `ask ANT QUESTION`, call `ask_ant` with it
 /// through the session's server and reply with what the call returns; `prompts` gets every prompt's text.
@@ -132,6 +133,25 @@ fn configs(url: &str, harness: &str, dir: &Path, ants: &[&str]) -> Vec<Config> {
     loaded.ants.into_iter().map(|ant| ant.into_config(url, &loaded.harnesses).unwrap()).collect()
 }
 
+/// Ants share the sweeper's read of the task queue only with the same server, domain and credentials: another account's
+/// queue holds other attempts and waits.
+#[test]
+fn ants_share_a_queue_read_only_on_the_same_server_domain_and_credentials() {
+    let dir = std::env::temp_dir();
+    let [one, same] = <[Config; 2]>::try_from(configs("nats://hub", "stub", &dir, &["dev-a", "dev-b"]))
+        .unwrap_or_else(|_| panic!("two ants"));
+    let mut creds = same.clone();
+    creds.connection.creds = Some(dir.join("other.creds"));
+    let mut domain = same.clone();
+    domain.connection.js_domain = Some("leaf".parse().unwrap());
+    let mut server = same.clone();
+    server.connection.nats_url = "nats://other".to_owned();
+    assert_eq!(queue_read_key(&one), queue_read_key(&same), "ants of one account share a read");
+    for (what, other) in [("credentials", creds), ("domain", domain), ("server", server)] {
+        assert_ne!(queue_read_key(&one), queue_read_key(&other), "ants of other {what} read apart");
+    }
+}
+
 /// A harness calling `ask_ant` mid-prompt gets the reply through the live inbox subscription, and the inbox consumer's
 /// copy of it, queued on the thread busy with the prompt, is claimed and acked rather than prompted.
 #[tokio::test]
@@ -153,7 +173,8 @@ async fn a_harness_asking_an_ant_mid_prompt_gets_its_reply_through_the_daemon() 
     client.flush().await.unwrap();
 
     let (stop, restarts, providers) = (Stop::default(), Restarts::default(), crate::provider::Providers::default());
-    let mut daemon = crate::sync::boxed(|| run_until(config, &stop, &restarts, &providers));
+    let sweeper = Sweeper::default();
+    let mut daemon = crate::sync::boxed(|| run_until(config, &stop, &restarts, &providers, &sweeper));
     let stream = bus::open_stream(&js, &dev_a).await.unwrap();
     let talk = async {
         // Until the daemon reads its inbox.
@@ -217,7 +238,8 @@ async fn an_ant_started_while_the_stream_is_full_is_served_once_consumers_are_fr
     let mut replies = client.subscribe(subject::inbox_of(&ants_test_support::human())).await.unwrap();
     client.flush().await.unwrap();
     let (stop, restarts, providers) = (Stop::default(), Restarts::default(), crate::provider::Providers::default());
-    let mut daemon = crate::sync::boxed(|| run_until(config, &stop, &restarts, &providers));
+    let sweeper = Sweeper::default();
+    let mut daemon = crate::sync::boxed(|| run_until(config, &stop, &restarts, &providers, &sweeper));
     let message = Envelope::new(ants_test_support::human(), dev_a.clone(), "hello");
     let talk = async {
         // Listed as unserved once a start has failed for want of room.
@@ -265,7 +287,8 @@ async fn a_daemon_stopped_while_its_ant_waits_to_be_served_leaves_the_colony() {
     let [config] = <[Config; 1]>::try_from(configs(&server.url, fake.name(), server.dir(), &["dev-a"]))
         .unwrap_or_else(|_| panic!("one ant"));
     let (stop, restarts, providers) = (Stop::default(), Restarts::default(), crate::provider::Providers::default());
-    let mut daemon = crate::sync::boxed(|| run_until(config, &stop, &restarts, &providers));
+    let sweeper = Sweeper::default();
+    let mut daemon = crate::sync::boxed(|| run_until(config, &stop, &restarts, &providers, &sweeper));
     let listed = eventually_every(Duration::from_millis(5), WAIT, "the ant to be listed as unserved", async || {
         colony_entry(&js, &dev_a).await.is_some_and(|e| e.unserved.is_some())
     });

@@ -586,22 +586,6 @@ async fn a_thread_branch_with_new_commits_is_pushed_with_a_draft_pull_request() 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn a_kept_branch_is_told_to_the_thread_owner_else_the_default_human() {
-    let humans = Registry::new("alice".parse().unwrap());
-    let (ant, thread): (UserId, ThreadId) = ("dev-a".parse().unwrap(), "t1".parse().unwrap());
-    let branch = Branch { thread: thread.clone(), name: "ants/dev-a/t1".to_owned(), commits: 2, upstream: None };
-    let notice = kept_branch_notice(&ant, &branch, None, &humans);
-    assert_eq!((notice.to.as_str(), notice.owner.as_ref(), &notice.thread_id), ("alice", None, &thread));
-    assert_eq!(
-        notice.text,
-        "[ants] The session of thread t1 expired and its git worktree was removed; branch ants/dev-a/t1 is kept, \
-             holding 2 commits not in the repository's HEAD."
-    );
-    let notice = kept_branch_notice(&ant, &branch, Some(ants_test_support::human()), &humans);
-    assert_eq!((&notice.to, notice.owner.as_ref()), (&ants_test_support::human(), Some(&ants_test_support::human())));
-}
-
 /// Start the MCP server of `bus`'s ant with `stored` as its `mcp.json`, as left by an earlier run.
 async fn with_mcp_state(bus: &mut Bus, stored: &serde_json::Value) {
     let home = bus._server.dir().join("late");

@@ -1,0 +1,657 @@
+//! What a sweep of worktrees removes and keeps, against real repositories and stand-ins for the board and the ants'
+//! harness pools: every row of the eligibility table (work in flight, live attempt, another wait on the task, a task
+//! lost or stalled, an ended attempt, an idle thread with no task, an expired session), an idle harness stopped before
+//! its worktree goes and a busy one that keeps it, the per-ant cap and the machine floor evicting the idlest first and
+//! stopping at what is live or unsaved, a board that cannot be read keeping every worktree, and the file kept for
+//! `ants doctor`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ants_proto::{
+    Assignee, Attempt, AttemptTrails, DueReason, Machine, Task, TaskDraft, TaskDue, TaskId, TaskKind, TaskState,
+    WaitKind, WaitSpec,
+};
+use ants_test_support::user;
+use futures::future::BoxFuture;
+
+use super::*;
+use crate::test_support::{commit, repo, run};
+use crate::worktrees::state::{FILE, State};
+
+fn thread(name: &str) -> ThreadId {
+    name.parse().unwrap()
+}
+
+fn ago(days: i64) -> DateTime<Utc> {
+    Utc::now() - chrono::Duration::days(days)
+}
+
+/// What stands in for an ant's harness pool.
+#[derive(Default)]
+struct Pool {
+    working: Mutex<HashSet<ThreadId>>,
+    sessions: Mutex<HashMap<ThreadId, SessionState>>,
+    released: Mutex<Vec<ThreadId>>,
+    expired: Mutex<Vec<ThreadId>>,
+    /// A harness that starts work between the check and the removal: refuses to be released.
+    busy_at_release: Mutex<HashSet<ThreadId>>,
+    deaf: std::sync::atomic::AtomicBool,
+}
+
+impl Threads for Pool {
+    fn working<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, Option<bool>> {
+        let deaf = self.deaf.load(Ordering::Relaxed);
+        Box::pin(async move { (!deaf).then(|| self.working.locked().contains(thread)) })
+    }
+
+    fn release<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            self.released.locked().push(thread.clone());
+            !self.busy_at_release.locked().contains(thread)
+        })
+    }
+
+    fn session<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, SessionState> {
+        let session = self.sessions.locked().get(thread).copied().unwrap_or(SessionState::Kept { at: None });
+        Box::pin(async move { session })
+    }
+
+    fn expired<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, ()> {
+        self.expired.locked().push(thread.clone());
+        Box::pin(async {})
+    }
+}
+
+impl Pool {
+    fn work_on(&self, thread: &str) {
+        self.working.locked().insert(thread.parse().unwrap());
+    }
+
+    fn expire(&self, thread: &str) {
+        self.sessions.locked().insert(thread.parse().unwrap(), SessionState::Gone);
+    }
+}
+
+/// What stands in for the task board.
+#[derive(Default)]
+struct FakeBoard {
+    queue: Mutex<Vec<TaskDue>>,
+    tasks: Mutex<HashMap<TaskId, Task>>,
+    threads_of: Mutex<Vec<(ThreadId, TaskId)>>,
+    /// Reads fail while set.
+    down: std::sync::atomic::AtomicBool,
+    queue_reads: AtomicUsize,
+    backfills: AtomicUsize,
+}
+
+impl Board for FakeBoard {
+    fn queue(&self) -> BoxFuture<'_, anyhow::Result<Vec<TaskDue>>> {
+        self.queue_reads.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async {
+            anyhow::ensure!(!self.down.load(Ordering::Relaxed), "the bus is out of reach");
+            Ok(self.queue.locked().clone())
+        })
+    }
+
+    fn task<'a>(&'a self, id: &'a TaskId) -> BoxFuture<'a, anyhow::Result<Option<Task>>> {
+        Box::pin(async {
+            anyhow::ensure!(!self.down.load(Ordering::Relaxed), "the bus is out of reach");
+            Ok(self.tasks.locked().get(id).cloned())
+        })
+    }
+
+    fn threads_of<'a>(&'a self, _: &'a UserId) -> BoxFuture<'a, anyhow::Result<Vec<(ThreadId, TaskId)>>> {
+        self.backfills.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async {
+            anyhow::ensure!(!self.down.load(Ordering::Relaxed), "the bus is out of reach");
+            Ok(self.threads_of.locked().clone())
+        })
+    }
+}
+
+impl FakeBoard {
+    fn put(&self, task: &Task) {
+        self.tasks.locked().insert(task.id.clone(), task.clone());
+    }
+
+    fn enter(&self, task: &Task, holder: &str, thread: Option<&str>, reason: DueReason, wait: Option<WaitSpec>) {
+        self.queue.locked().push(TaskDue {
+            task: task.id.clone(),
+            holder: Assignee::Ant { ant: user(holder) },
+            reason,
+            priority: task.priority,
+            created_at: task.created_at,
+            kind: task.kind,
+            area: None,
+            thread: thread.map(self::thread),
+            since: Utc::now(),
+            fence: Some(1),
+            wait,
+        });
+    }
+}
+
+fn task(id: &str, state: TaskState, assignee: Option<&str>) -> Task {
+    let mut task = TaskDraft::new("Ship it", 2).task(id.parse().unwrap(), &user("dev-a"), Utc::now()).unwrap();
+    task.state = state;
+    task.assignee = assignee.map(|ant| Assignee::Ant { ant: user(ant) });
+    task
+}
+
+fn attempt(ant: &str, thread: &str) -> Attempt {
+    Attempt {
+        fence: 1,
+        ant: user(ant),
+        thread: self::thread(thread),
+        machine: Machine::from_hostname("m1"),
+        started_at: Utc::now(),
+        branch: None,
+        ended: None,
+        trails: AttemptTrails::Required,
+        trail_runs: Vec::new(),
+        no_trail: None,
+    }
+}
+
+/// An ant of the sweeper: its worktrees in `repo`, its pool stand-in and the board it reads.
+struct Rig {
+    ant: UserId,
+    home: PathBuf,
+    worktrees: Arc<Worktrees>,
+    pool: Arc<Pool>,
+    registration: Option<Registration>,
+}
+
+impl Rig {
+    async fn new(sweeper: &Sweeper, repo: &Path, name: &str, board: Option<Arc<FakeBoard>>, cap: u64) -> Self {
+        let ant = user(name);
+        let home = repo.parent().unwrap().join(format!("home-{name}"));
+        let worktrees = Arc::new(Worktrees::find(&ant, repo, &home).await.unwrap());
+        let pool = Arc::new(Pool::default());
+        let registration = sweeper.register(Ant {
+            ant: ant.clone(),
+            worktrees: worktrees.clone(),
+            threads: pool.clone(),
+            board: board.map(|board| ("bus".to_owned(), board as Arc<dyn Board>)),
+            checks: None,
+            cap,
+        });
+        Self { ant, home, worktrees, pool, registration: Some(registration) }
+    }
+
+    /// A worktree of `thread`, last worked in `days` ago, as `ants-vd4` would have it.
+    async fn worktree(&self, thread: &str, days: i64) -> PathBuf {
+        let thread = self::thread(thread);
+        self.worktrees.checkout(&thread).await.unwrap();
+        self.worktrees.state().touch(&thread, ago(days));
+        self.home.join("worktrees").join(thread.as_str())
+    }
+
+    /// The worktree of `thread` for the task `id`, as a wake of its attempt noted.
+    async fn task_worktree(&self, thread: &str, task: &Task) -> PathBuf {
+        let path = self.worktree(thread, 0).await;
+        self.worktrees.works_on(&self.thread(thread), &task.id).await;
+        path
+    }
+
+    fn thread(&self, name: &str) -> ThreadId {
+        self::thread(name)
+    }
+
+    fn exists(&self, thread: &str) -> bool {
+        self.home.join("worktrees").join(thread).exists()
+    }
+
+    fn state(&self) -> State {
+        State::read(&self.home).unwrap().expect("a sweep saved the state")
+    }
+
+    fn kept(&self, thread: &str) -> (Kind, Option<String>) {
+        let state = self.state();
+        let worktree = &state.worktrees[&self.thread(thread)];
+        (worktree.state.expect("a state"), worktree.why.clone())
+    }
+}
+
+struct Fx {
+    repo: PathBuf,
+    sweeper: Sweeper,
+}
+
+/// A repository ignoring `target/`, whose worktrees get a megabyte of it with `weigh`.
+fn fixture(name: &str) -> Option<Fx> {
+    let repo = repo(name)?;
+    std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    run(&repo, &["add", ".gitignore"]);
+    commit(&repo, "ignore target");
+    Some(Fx { repo, sweeper: Sweeper::default() })
+}
+
+fn weigh(worktree: &Path) {
+    std::fs::create_dir_all(worktree.join("target")).unwrap();
+    std::fs::write(worktree.join("target/big"), vec![7u8; 1 << 20]).unwrap();
+}
+
+fn removed(report: &Report) -> Vec<String> {
+    let mut removed: Vec<String> = report.removed.iter().map(|(ant, thread)| format!("{ant}/{thread}")).collect();
+    removed.sort();
+    removed
+}
+
+#[tokio::test]
+async fn a_thread_with_work_in_flight_keeps_its_worktree_whatever_else_says() {
+    let Some(fx) = fixture("sweep-in-flight") else { return };
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, 1).await;
+    rig.worktree("busy", 30).await;
+    rig.worktree("gone", 30).await;
+    rig.pool.expire("busy");
+    rig.pool.expire("gone");
+    rig.pool.work_on("busy");
+    let report = fx.sweeper.sweep_once().await;
+    assert_eq!(removed(&report), ["dev-a/gone"], "an expired session, but work is in flight on the other");
+    assert!(rig.exists("busy") && !rig.exists("gone"));
+    assert_eq!(rig.kept("busy").0, Kind::Live);
+    assert!(rig.state().over_cap, "what is live alone takes more than the cap");
+    assert_eq!(*rig.pool.expired.locked(), [thread("gone")]);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn the_worktree_of_a_live_attempt_or_a_task_another_wait_waits_on_stays() {
+    let Some(fx) = fixture("sweep-live") else { return };
+    let board = Arc::new(FakeBoard::default());
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", Some(board.clone()), 1).await;
+    // Done tasks, whose worktrees go but for what holds them.
+    let (running, waited, reviewed, ended) = (
+        task("ants-1", TaskState::Done, Some("dev-a")),
+        task("ants-2", TaskState::Done, Some("dev-a")),
+        task("ants-3.1", TaskState::Done, Some("dev-a")),
+        task("ants-4", TaskState::Done, Some("dev-a")),
+    );
+    let mut with_attempt = running.clone();
+    with_attempt.state = TaskState::Active;
+    with_attempt.attempt = Some(attempt("dev-a", "t1"));
+    let mut review = reviewed.clone();
+    review.kind = TaskKind::Review;
+    for (thread, task) in [("t1", &with_attempt), ("t2", &waited), ("t3", &review), ("t4", &ended)] {
+        board.put(task);
+        rig.task_worktree(thread, task).await;
+    }
+    // t1 is in the queue as running; t2's task is waited on by another attempt; t3's review by its parent's wait.
+    board.enter(&with_attempt, "dev-a", Some("t1"), DueReason::Running, None);
+    let other = task("ants-9", TaskState::Waiting, Some("dev-b"));
+    let wait = |kind, on: Option<&str>| WaitSpec { kind, on: on.map(str::to_owned), deadline: Utc::now() };
+    board.enter(&other, "dev-b", Some("x"), DueReason::Parked, Some(wait(WaitKind::Task, Some("ants-2"))));
+    let parent = task("ants-3", TaskState::Waiting, Some("dev-b"));
+    board.enter(&parent, "dev-b", Some("y"), DueReason::Parked, Some(wait(WaitKind::Review, Some("abc"))));
+    let report = fx.sweeper.sweep_once().await;
+    assert_eq!(removed(&report), ["dev-a/t4"]);
+    assert_eq!([rig.exists("t1"), rig.exists("t2"), rig.exists("t3")], [true; 3]);
+    assert_eq!(rig.kept("t1").0, Kind::Live);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_task_lost_or_stalled_stays_with_its_ant_and_an_ended_attempt_goes_when_nothing_is_lost() {
+    let Some(fx) = fixture("sweep-tasks") else { return };
+    let board = Arc::new(FakeBoard::default());
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", Some(board.clone()), 1).await;
+    let tasks = [
+        ("open", task("ants-1", TaskState::Open, Some("dev-a"))),
+        ("stalled", task("ants-2", TaskState::Stalled, Some("dev-a"))),
+        ("deferred", task("ants-3", TaskState::Deferred, Some("dev-a"))),
+        ("done", task("ants-4", TaskState::Done, Some("dev-a"))),
+        ("failed", task("ants-5", TaskState::Failed, Some("dev-a"))),
+        ("moved", task("ants-6", TaskState::Open, Some("dev-b"))),
+        ("dirty", task("ants-7", TaskState::Done, Some("dev-a"))),
+    ];
+    for (thread, task) in &tasks {
+        board.put(task);
+        let path = rig.task_worktree(thread, task).await;
+        if *thread == "dirty" {
+            std::fs::write(path.join("notes"), "unsaved").unwrap();
+        }
+    }
+    let report = fx.sweeper.sweep_once().await;
+    assert_eq!(removed(&report), ["dev-a/done", "dev-a/failed", "dev-a/moved"]);
+    for thread in ["open", "stalled", "deferred"] {
+        assert!(rig.exists(thread), "{thread}: kept for the ant's next attempt, even past the cap");
+        assert_eq!(rig.kept(thread).0, Kind::ActiveTask);
+    }
+    let (kind, why) = rig.kept("dirty");
+    assert_eq!(kind, Kind::KeptUnsaved);
+    assert!(why.unwrap().contains("1 uncommitted change"), "an ended attempt with work in it is kept, and said why");
+    assert!(rig.state().over_cap);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_thread_with_no_task_goes_after_seven_idle_days_keeping_its_session_or_with_its_session() {
+    let Some(fx) = fixture("sweep-idle") else { return };
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    rig.worktree("week", 8).await;
+    rig.worktree("young", 6).await;
+    rig.worktree("expired", 1).await;
+    rig.pool.expire("expired");
+    let report = fx.sweeper.sweep_once().await;
+    assert_eq!(removed(&report), ["dev-a/expired", "dev-a/week"]);
+    assert_eq!(*rig.pool.expired.locked(), [thread("expired")], "only the thread whose session is gone is told");
+    assert!(rig.exists("young"));
+    assert_eq!(rig.kept("young").0, Kind::Idle);
+    let removed_state = rig.state().removed;
+    assert!(removed_state.contains_key(&thread("week")), "noted for making the worktree again");
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+const DEFAULT_CAP: u64 = 100 << 30;
+
+#[tokio::test]
+async fn an_idle_harness_is_stopped_before_its_worktree_goes_and_a_busy_one_keeps_it() {
+    let Some(fx) = fixture("sweep-release") else { return };
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    rig.worktree("idle", 9).await;
+    rig.worktree("late", 9).await;
+    rig.pool.busy_at_release.locked().insert(thread("late"));
+    let report = fx.sweeper.sweep_once().await;
+    assert_eq!(removed(&report), ["dev-a/idle"]);
+    let mut released = rig.pool.released.locked().clone();
+    released.sort();
+    assert_eq!(released, [thread("idle"), thread("late")], "asked under the worktree's lock, as a removal begins");
+    assert!(rig.exists("late"));
+    let (kind, why) = rig.kept("late");
+    assert_eq!((kind, why.as_deref()), (Kind::KeptUnsaved, Some("work began on the thread")));
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_cap_exceeded_removes_the_idlest_young_worktrees_and_stops_at_what_is_live_or_unsaved() {
+    let Some(fx) = fixture("sweep-cap") else { return };
+    let board = Arc::new(FakeBoard::default());
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", Some(board.clone()), 3 << 19).await;
+    // About 1.5 MiB allowed: two worktrees of a megabyte each are too many, the idlest goes.
+    for (name, days) in [("newest", 1), ("middle", 2), ("oldest", 3)] {
+        weigh(&rig.worktree(name, days).await);
+    }
+    let report = fx.sweeper.sweep_once().await;
+    assert_eq!(removed(&report), ["dev-a/middle", "dev-a/oldest"], "the idlest first, until under the cap");
+    assert!(!rig.state().over_cap && rig.exists("newest"));
+
+    // What is unsaved or live stays: nothing is removed for the cap, which is then said to be exceeded.
+    let rig = rig.worktree_set(&["unsaved", "owned", "live"], 4).await;
+    let path = rig.home.join("worktrees/unsaved");
+    std::fs::write(path.join("notes"), "unsaved").unwrap();
+    let owned = task("ants-1", TaskState::Open, Some("dev-a"));
+    board.put(&owned);
+    rig.worktrees.works_on(&thread("owned"), &owned.id).await;
+    rig.pool.work_on("live");
+    let report = fx.sweeper.sweep_once().await;
+    assert_eq!(removed(&report), ["dev-a/newest"], "the one young worktree left, nothing it holds being lost");
+    assert!(rig.exists("unsaved") && rig.exists("owned") && rig.exists("live"));
+    assert!(rig.state().over_cap);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+impl Rig {
+    /// Worktrees of the threads `names`, each of a megabyte, idle `days`.
+    async fn worktree_set(self, names: &[&str], days: i64) -> Self {
+        for name in names {
+            weigh(&self.worktree(name, days).await);
+        }
+        self
+    }
+}
+
+#[tokio::test]
+async fn a_disk_below_its_floor_removes_the_idlest_worktrees_across_ants_until_it_is_not() {
+    let Some(mut fx) = fixture("sweep-floor") else { return };
+    let homes: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+    let counted = homes.clone();
+    // 10 % free, and 3 % more for each worktree gone of the 6 made: 15 % takes two removals.
+    fx.sweeper = Sweeper::reading_space(move |_| {
+        let left: usize = counted
+            .locked()
+            .iter()
+            .map(|home| std::fs::read_dir(home.join("worktrees")).map_or(0, Iterator::count))
+            .sum();
+        let gone = 6 - left as u64;
+        Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 + 3 * gone })
+    });
+    let board = Arc::new(FakeBoard::default());
+    let a = Rig::new(&fx.sweeper, &fx.repo, "dev-a", Some(board.clone()), DEFAULT_CAP).await;
+    let b = Rig::new(&fx.sweeper, &fx.repo, "dev-b", None, DEFAULT_CAP).await;
+    homes.locked().extend([a.home.clone(), b.home.clone()]);
+    // From the idlest: a unsaved, a live, b's, a's, b's, a's.
+    let unsaved = a.worktree("unsaved", 6).await;
+    std::fs::write(unsaved.join("notes"), "unsaved").unwrap();
+    a.worktree("live", 6).await;
+    a.pool.work_on("live");
+    b.worktree("b1", 5).await;
+    a.worktree("a1", 4).await;
+    b.worktree("b2", 3).await;
+    a.worktree("a2", 2).await;
+    let report = fx.sweeper.sweep_once().await;
+    assert_eq!(removed(&report), ["dev-a/a1", "dev-b/b1"], "the idlest across the ants, which stops at 15 % free");
+    assert!(a.exists("unsaved") && a.exists("live") && b.exists("b2") && a.exists("a2"));
+    let floor = a.state().disk_floor.unwrap();
+    assert_eq!((floor.free_percent, floor.below_floor), (16, false));
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn floor_eviction_stops_when_the_free_space_cannot_be_read_again() {
+    let Some(mut fx) = fixture("sweep-floor-blind") else { return };
+    let home: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let watched = home.clone();
+    // Short of the floor, readable while all four worktrees stand and unreadable once one is gone.
+    fx.sweeper = Sweeper::reading_space(move |_| {
+        let left =
+            watched.locked().as_ref().map_or(4, |home| std::fs::read_dir(home.join("worktrees")).unwrap().count());
+        if left < 4 {
+            Err(std::io::Error::other("no reading"))
+        } else {
+            Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 5 })
+        }
+    });
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    *home.locked() = Some(rig.home.clone());
+    let rig = rig.worktree_set(&["w1", "w2", "w3", "w4"], 3).await;
+    let report = fx.sweeper.sweep_once().await;
+    assert_eq!(removed(&report).len(), 1, "one removal, then the disk is no longer known to be short");
+    assert_eq!(std::fs::read_dir(rig.home.join("worktrees")).unwrap().count(), 3);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_floor_that_cannot_be_reached_is_said_and_removes_only_what_nothing_is_lost_by() {
+    let Some(mut fx) = fixture("sweep-floor-short") else { return };
+    fx.sweeper = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 2 }));
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    rig.worktree("young", 1).await;
+    let live = rig.worktree("live", 9).await;
+    rig.pool.work_on("live");
+    std::fs::write(live.join("notes"), "work").unwrap();
+    let report = fx.sweeper.sweep_once().await;
+    assert_eq!(removed(&report), ["dev-a/young"]);
+    assert!(rig.exists("live"));
+    let floor = rig.state().disk_floor.unwrap();
+    assert_eq!((floor.free_percent, floor.below_floor), (2, true), "still below, for `ants doctor` to warn");
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_board_that_cannot_be_read_keeps_every_worktree() {
+    let Some(fx) = fixture("sweep-down") else { return };
+    let board = Arc::new(FakeBoard::default());
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", Some(board.clone()), 1).await;
+    let done = task("ants-1", TaskState::Done, Some("dev-a"));
+    board.put(&done);
+    rig.task_worktree("ended", &done).await;
+    rig.worktree("idle", 30).await;
+    rig.pool.expire("idle");
+    board.down.store(true, Ordering::Relaxed);
+    let report = fx.sweeper.sweep_once().await;
+    assert_eq!(removed(&report), Vec::<String>::new(), "no worktree goes on a bus that cannot be read");
+    for thread in ["ended", "idle"] {
+        let (kind, why) = rig.kept(thread);
+        assert_eq!(kind, Kind::KeptUnsaved);
+        assert!(why.unwrap().contains("could not read the task queue"), "{thread}");
+    }
+    assert_eq!(board.queue_reads.load(Ordering::Relaxed), 1, "read once for the two threads");
+
+    board.down.store(false, Ordering::Relaxed);
+    rig.pool.deaf.store(true, Ordering::Relaxed);
+    assert!(fx.sweeper.sweep_once().await.removed.is_empty(), "nor when the ant's pool cannot be asked");
+    rig.pool.deaf.store(false, Ordering::Relaxed);
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/ended", "dev-a/idle"], "all goes once it can be");
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn the_tasks_of_worktrees_never_looked_up_are_read_once() {
+    let Some(fx) = fixture("sweep-backfill") else { return };
+    let board = Arc::new(FakeBoard::default());
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", Some(board.clone()), DEFAULT_CAP).await;
+    let (done, open) = (task("ants-1", TaskState::Done, Some("dev-a")), task("ants-2", TaskState::Open, Some("dev-a")));
+    board.put(&done);
+    board.put(&open);
+    // As left by a daemon from before the state file: worktrees on disk, nothing known of them.
+    for name in ["ended", "owned", "plain"] {
+        rig.worktree(name, 0).await;
+        rig.worktrees.state().forget_worktree(&thread(name));
+    }
+    *board.threads_of.locked() = vec![(thread("ended"), done.id.clone()), (thread("owned"), open.id.clone())];
+    let report = fx.sweeper.sweep_once().await;
+    assert_eq!(removed(&report), ["dev-a/ended"]);
+    assert_eq!(board.backfills.load(Ordering::Relaxed), 1);
+    let state = rig.state();
+    assert_eq!(state.task_of(&thread("owned")), Some(&open.id));
+    assert!(state.worktrees[&thread("plain")].task_checked && state.task_of(&thread("plain")).is_none());
+
+    rig.worktree("fresh", 0).await;
+    fx.sweeper.sweep_once().await;
+    assert_eq!(board.backfills.load(Ordering::Relaxed), 1, "a worktree made since is known to have no task");
+
+    board.down.store(true, Ordering::Relaxed);
+    rig.worktrees.state().forget_worktree(&thread("fresh"));
+    fx.sweeper.sweep_once().await;
+    let (kind, why) = rig.kept("fresh");
+    assert_eq!(kind, Kind::KeptUnsaved);
+    assert!(why.unwrap().contains("could not read the tasks"));
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn ants_of_one_connection_share_the_queue_read_and_a_dropped_registration_is_swept_no_more() {
+    let Some(fx) = fixture("sweep-shared") else { return };
+    let board = Arc::new(FakeBoard::default());
+    let a = Rig::new(&fx.sweeper, &fx.repo, "dev-a", Some(board.clone()), DEFAULT_CAP).await;
+    let mut b = Rig::new(&fx.sweeper, &fx.repo, "dev-b", Some(board.clone()), DEFAULT_CAP).await;
+    let done = task("ants-1", TaskState::Done, Some("dev-a"));
+    board.put(&done);
+    a.task_worktree("a1", &done).await;
+    b.task_worktree("b1", &done).await;
+    drop(b.registration.take());
+    let report = fx.sweeper.sweep_once().await;
+    assert_eq!(removed(&report), ["dev-a/a1"]);
+    assert!(b.exists("b1"), "the ant that stopped serving is left alone");
+    b.registration = Some(fx.sweeper.register(Ant {
+        ant: b.ant.clone(),
+        worktrees: b.worktrees.clone(),
+        threads: b.pool.clone(),
+        board: Some(("bus".to_owned(), board.clone() as Arc<dyn Board>)),
+        checks: None,
+        cap: DEFAULT_CAP,
+    }));
+    let reads = board.queue_reads.load(Ordering::Relaxed);
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-b/b1"]);
+    assert_eq!(board.queue_reads.load(Ordering::Relaxed), reads + 1);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_branch_left_without_a_worktree_goes_once_its_session_is_gone_and_the_file_tells_what_was_found() {
+    let Some(fx) = fixture("sweep-orphans") else { return };
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, 5 << 20).await;
+    run(&fx.repo, &["branch", "ants/dev-a/orphan"]);
+    run(&fx.repo, &["branch", "ants/dev-a/alive"]);
+    rig.pool.expire("orphan");
+    let kept = rig.worktree("kept", 1).await;
+    weigh(&kept);
+    std::fs::write(kept.join("notes"), "unsaved").unwrap();
+    rig.pool.expire("kept");
+    fx.sweeper.sweep_once().await;
+    let branches = run(&fx.repo, &["branch", "--list", "ants/*", "--format=%(refname:short)"]);
+    assert_eq!(branches.lines().collect::<Vec<_>>(), ["ants/dev-a/alive", "ants/dev-a/kept"]);
+    let state = rig.state();
+    assert!(state.swept_at.is_some() && state.cap_bytes == 5 << 20);
+    let worktree = &state.worktrees[&thread("kept")];
+    assert!(worktree.size_bytes.unwrap() >= 1 << 20 && worktree.size_at.is_some());
+    assert_eq!(state.total_bytes, worktree.size_bytes.unwrap());
+    assert_eq!(worktree.state, Some(Kind::KeptUnsaved));
+    assert_eq!(worktree.why.as_deref(), Some("1 uncommitted change (1 untracked)"));
+    assert_eq!(worktree.branch.as_deref(), Some("ants/dev-a/kept"));
+    let text = std::fs::read_to_string(rig.home.join(FILE)).unwrap();
+    assert!(text.contains("kept_unsaved"), "{text}");
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_size_measured_stands_for_an_hour_while_no_work_came_and_is_measured_again_otherwise() {
+    let Some(fx) = fixture("sweep-sizes") else { return };
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    weigh(&rig.worktree("a", 1).await);
+    fx.sweeper.sweep_once().await;
+    let first = rig.state().worktrees[&thread("a")].clone();
+    let big = first.size_bytes.unwrap();
+    assert!(big >= 1 << 20);
+    std::fs::remove_file(rig.home.join("worktrees/a/target/big")).unwrap();
+    fx.sweeper.sweep_once().await;
+    assert_eq!(rig.state().worktrees[&thread("a")].size_bytes, Some(big), "the size stands");
+    assert_eq!(rig.state().worktrees[&thread("a")].size_at, first.size_at);
+    rig.worktrees.state().touch(&thread("a"), Utc::now());
+    fx.sweeper.sweep_once().await;
+    assert!(rig.state().worktrees[&thread("a")].size_bytes.unwrap() < big, "work since: measured again");
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn the_sweeper_asks_a_real_pool_through_its_channel_and_stops_idle_harnesses_before_their_worktrees_go() {
+    use crate::pool::{Pool as RealPool, SessionStore, fake};
+
+    let Some(fx) = fixture("sweep-pool") else { return };
+    let ant = user("dev-a");
+    let home = fx.repo.parent().unwrap().join("home");
+    let (launch, log, _) = fake::launch();
+    let store = SessionStore::memory();
+    let worktrees = Worktrees::find(&ant, &fx.repo, &home).await.unwrap();
+    let pool = RealPool::new(launch.in_dir(fx.repo.clone()), store.clone(), 4, std::time::Duration::from_secs(60))
+        .with_worktrees(worktrees);
+    let board = Arc::new(FakeBoard::default());
+    let (link, answers) = channel();
+    let _registration = fx.sweeper.register(Ant {
+        ant: ant.clone(),
+        worktrees: pool.swept_worktrees().unwrap(),
+        threads: Arc::new(link),
+        board: Some(("bus".to_owned(), board.clone() as Arc<dyn Board>)),
+        checks: None,
+        cap: DEFAULT_CAP,
+    });
+    let done = task("ants-1", TaskState::Done, Some("dev-a"));
+    board.put(&done);
+    for name in ["t1", "t2", "t3"] {
+        pool.swept_worktrees().unwrap().works_on(&thread(name), &done.id).await;
+        pool.prompt(&thread(name), "work").await.unwrap();
+    }
+    // t1 has a message in hand; t2 and t3 idle harnesses, whose prompts ended.
+    pool.set_in_hand(HashSet::from([thread("t1")]));
+    assert_eq!((pool.live(), log.locked().starts), (3, 3));
+    let report = tokio::select! {
+        report = fx.sweeper.sweep_once() => report,
+        () = answers.serve(&pool) => unreachable!("the channel stays open"),
+    };
+    assert_eq!(removed(&report), ["dev-a/t2", "dev-a/t3"], "t1 has a message in hand");
+    assert_eq!(pool.live(), 1, "the idle harnesses stopped with their worktrees");
+    assert!(home.join("worktrees/t1").is_dir() && !home.join("worktrees/t2").exists());
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}

@@ -81,7 +81,7 @@ pub(crate) async fn run(conn: &Connection<'_>, args: serve::DaemonArgs) -> Resul
     let idle = if managed.is_some() { serve::Idle::Wait } else { serve::Idle::Exit };
     let serving = async { serve::run(served(startup()?)?, reload, triggers, replaced, stop, idle).await };
     let ended = match managed {
-        Some(managed) => natsd::run_serving(managed, serving).await?,
+        Some(managed) => Box::pin(natsd::run_serving(managed, serving)).await?,
         None => serving.await?,
     };
     match ended {

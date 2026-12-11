@@ -192,6 +192,12 @@ impl State {
         true
     }
 
+    /// Note that `thread` was looked at for a task: a thread with none stays without. True when that changed anything.
+    pub fn note_checked(&mut self, thread: &ThreadId) -> bool {
+        let entry = self.worktrees.entry(thread.clone()).or_default();
+        !std::mem::replace(&mut entry.task_checked, true)
+    }
+
     /// The task `thread` was noted to work on.
     pub fn task_of(&self, thread: &ThreadId) -> Option<&TaskId> {
         self.worktrees.get(thread)?.task.as_ref()
@@ -272,6 +278,17 @@ impl Store {
             let changed = state.record_task(thread, task);
             (changed, changed)
         })
+    }
+
+    /// Note that `thread`'s worktree was just made, so a thread no task was noted for works on none: the sweep need not
+    /// look for it among the tasks. The thread's task, if it has one, was noted before ([`Store::record_task`]).
+    pub fn note_new(&self, thread: &ThreadId) {
+        self.change(|state| ((), state.note_checked(thread)));
+    }
+
+    /// Forget what is noted of `thread`'s worktree, as once it is removed.
+    pub fn forget_worktree(&self, thread: &ThreadId) {
+        self.change(|state| ((), state.worktrees.remove(thread).is_some()));
     }
 
     /// The merged pull request found at `url`, as noted.

@@ -11,6 +11,50 @@ fn ant() -> UserId {
     "dev-a".parse().unwrap()
 }
 
+/// What a [`Worktrees::prune`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Pruned {
+    removed: usize,
+    /// The branches of the removed worktrees kept for the commits they hold.
+    kept: Vec<Branch>,
+}
+
+impl Worktrees {
+    /// Remove the worktree of each thread `expired` tells, whatever it holds, and its branch unless that holds commits
+    /// not in the repository's `HEAD`: how the sweep removes, but for the checks that nothing is lost, which
+    /// `verify` has its tests for. Then the branches left without a worktree ([`Worktrees::prune_orphans`]).
+    async fn prune(&self, mut expired: impl AsyncFnMut(&ThreadId) -> bool) -> Pruned {
+        let mut pruned = Pruned::default();
+        for thread in &self.threads() {
+            let _changing = self.changing.lock().await;
+            if !expired(thread).await {
+                continue;
+            }
+            match self.remove(thread).await {
+                Ok(kept) => {
+                    pruned.removed += 1;
+                    pruned.kept.extend(kept);
+                }
+                Err(e) => panic!("removing {thread}: {e:#}"),
+            }
+        }
+        self.prune_orphans(expired).await;
+        pruned
+    }
+
+    async fn remove(&self, thread: &ThreadId) -> Result<Option<Branch>> {
+        let path = self.path(thread);
+        let _alone = self.repository.changes.alone().await;
+        self.unlink(thread, &path).await?;
+        let counted = self.count(thread).await?;
+        let kept = Some(counted).filter(|b| b.commits > 0);
+        if kept.is_none() {
+            self.delete_branch(&self.branch(thread)).await?;
+        }
+        Ok(kept)
+    }
+}
+
 fn thread(name: &str) -> ThreadId {
     name.parse().unwrap()
 }

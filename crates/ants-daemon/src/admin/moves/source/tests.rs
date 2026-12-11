@@ -32,6 +32,7 @@ use crate::daemon::{Stop, run_until};
 use crate::harness::{Connector, fakes};
 use crate::records::direct_kv::{DirectKv, Lookup};
 use crate::secrets::creds;
+use crate::worktrees::sweep::Sweeper;
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -136,7 +137,9 @@ impl Colony {
         let loaded = config::load(path).unwrap();
         let ant = loaded.ants.into_iter().next().unwrap().into_config(&self.server.url, &loaded.harnesses).unwrap();
         let stop = Stop::default();
-        let mut daemon = crate::sync::boxed(|| run_until(ant, &stop, &self.source.restarts, &self.source.providers));
+        let sweeper = Sweeper::default();
+        let mut daemon =
+            crate::sync::boxed(|| run_until(ant, &stop, &self.source.restarts, &self.source.providers, &sweeper));
         let worked = tokio::select! {
             served = &mut daemon => panic!("the daemon stopped: {served:?}"),
             worked = timeout(WAIT * 2, work) => worked.expect("done in time"),
