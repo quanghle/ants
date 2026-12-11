@@ -213,7 +213,7 @@ async fn outbox(
     };
     let nats = conn.nats()?;
     let (_, js) = nats.connect("ants-cli").await?;
-    let dir = auth::default_dir()?;
+    let dir = team_dir(None)?;
     for ant in outbox::left_already(&js, &machine, &dir, &mut change, kept.as_ref()).await? {
         println!("{ant} left the members of {machine} already: the hub takes nothing more of it from the outbox");
     }

@@ -70,7 +70,7 @@ use crate::release::update;
 use crate::threads::summary;
 use crate::{
     ants::{add, machines, queue},
-    completions, tui,
+    completions, defaults, tui,
 };
 
 /// Run the command `cli` names, or the terminal UI without one.
@@ -90,6 +90,9 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
         Command::Ask(args) => Box::pin(send::ask(&nats()?, args)).await,
         Command::Reply(args) => Box::pin(send::reply(&nats()?, args)).await,
         Command::Inbox(args) => Box::pin(inbox::run(&nats()?, args)).await,
+        Command::Colony { command: Some(command), .. } if command.is_local() => {
+            colony::profiles(command, &defaults::path()?, cli.colony.as_deref())
+        }
         Command::Colony { command, json, team } => colony::run(&nats()?, command, json, team).await,
         Command::Ant(command) => ant::run(&nats()?, command).await,
         Command::Machines { ant, json } => machines::show(&nats()?, ant, json).await,
@@ -130,7 +133,7 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
         Command::Auth(command) => auth::run(&conn, command).await,
         Command::Add(args) => Box::pin(add::add(&conn, *args)).await,
         Command::Retire(args) => retire::run(&conn, *args).await,
-        Command::Login(args) => login::run(args).await,
+        Command::Login(args) => login::run(args, cli.colony.as_deref(), cli.js_domain.as_ref()).await,
         Command::Renew(args) => renew::run(&conn, args).await,
         Command::Keys(command) => keys::run(&conn, command).await,
         Command::Signer(args) => signer::run(&conn, args).await,

@@ -58,6 +58,14 @@ pub(crate) struct Ants<C: Subcommand> {
     #[arg(long, global = true, env = "ANTS_JS_DOMAIN")]
     pub(crate) js_domain: Option<JsDomain>,
 
+    /// The colony of the config file's `[colonies]` to act in, which sets the server, credentials and JetStream domain
+    /// that none of the options above give, and the auth directory and daemon config of `ants auth`, `ants signer`
+    /// and `ants doctor`. Unset, `[cli]` `colony` applies; without one, `[cli]` and the top level, as before.
+    /// `ants login` registers a device in it, writing its credentials apart from the other colonies'; `ants daemon`,
+    /// `ants add` and `ants colony list|use|add|remove` take no connection from it.
+    #[arg(long, global = true, env = "ANTS_COLONY", value_name = "NAME", value_parser = crate::defaults::colony_name, add = ArgValueCandidates::new(completions::colonies))]
+    pub(crate) colony: Option<String>,
+
     /// Whom the CLI acts as without credentials ([`HUMAN_ENV`], else the config file's `human`); none when unset.
     #[arg(skip)]
     pub(crate) human: Option<UserId>,

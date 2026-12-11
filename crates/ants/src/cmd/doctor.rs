@@ -45,7 +45,7 @@ pub(crate) async fn run(conn: &Connection<'_>, args: DoctorArgs) -> Result<()> {
         js_domain: conn.js_domain.cloned(),
         config: match config {
             Some(path) => path,
-            None => ants_daemon::config::default_path()?,
+            None => crate::defaults::config_file()?,
         },
         leaf_config: match leaf_config {
             Some(path) => path,

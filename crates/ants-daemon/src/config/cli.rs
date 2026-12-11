@@ -9,6 +9,7 @@ use ants_proto::{JsDomain, UserId};
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
+use super::colonies::{Colony, Profiles};
 use super::{home_dir, resolve};
 
 #[derive(Default, Deserialize)]
@@ -18,6 +19,9 @@ pub(super) struct CliSection {
     creds: Option<PathBuf>,
     js_domain: Option<JsDomain>,
     human: Option<UserId>,
+    /// The colony of `[colonies]` the CLI acts in without `--colony`, which [`Profiles`] reads.
+    #[serde(rename = "colony")]
+    _colony: Option<String>,
     #[serde(default, deserialize_with = "ants_proto::duration::deserialize")]
     auto_archive: Duration,
     #[serde(default)]
@@ -124,6 +128,9 @@ pub struct CliDefaults {
     pub animate: bool,
     pub mouse: bool,
     pub notify: Notify,
+    /// The colony the connection above comes from, when `--colony` or `[cli]` `colony` selected one: its `nats`,
+    /// `creds` and `js_domain` replace those of `[cli]` and the top level, which the other colonies must not share.
+    pub colony: Option<Colony>,
 }
 
 impl Default for CliDefaults {
@@ -140,15 +147,22 @@ impl Default for CliDefaults {
             animate: true,
             mouse: true,
             notify: Notify::Bell,
+            colony: None,
         }
     }
 }
 
 impl CliDefaults {
-    /// Read the defaults of the file at `path`; none when there is no file.
+    /// Read the defaults of the file at `path`, of its default colony if `[cli]` names one; none when there is no file.
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_in(path, None)
+    }
+
+    /// Read the defaults of the file at `path` for the colony `explicit` names, else the default one
+    /// ([`Profiles::select`]); none when there is no file.
+    pub fn load_in(path: &Path, explicit: Option<&str>) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text, &std::path::absolute(path)?, &home_dir()?),
+            Ok(text) => Self::parse_in(&text, &std::path::absolute(path)?, &home_dir()?, explicit),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading config {}", path.display())),
         }
@@ -157,6 +171,10 @@ impl CliDefaults {
     /// Only the keys the CLI uses are read and checked, so that a mistake in the ants' settings does not stop every
     /// command; the daemon refuses it.
     pub(super) fn parse(text: &str, path: &Path, home: &Path) -> Result<Self> {
+        Self::parse_in(text, path, home, None)
+    }
+
+    pub(super) fn parse_in(text: &str, path: &Path, home: &Path, explicit: Option<&str>) -> Result<Self> {
         #[derive(Deserialize)]
         struct View {
             nats: Option<String>,
@@ -168,14 +186,21 @@ impl CliDefaults {
         let view: View = toml::from_str(text).with_context(|| format!("parsing config {}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
         let summaries = view.cli.summary().with_context(|| format!("config {}", path.display()))?;
-        let nats = view.cli.nats.or(view.nats);
+        let profiles = Profiles::parse(text, path, home)?;
+        let colony = profiles.select(explicit).with_context(|| format!("config {}", path.display()))?.cloned();
+        let (nats, creds, js_domain, human) = match &colony {
+            Some(colony) => (Some(colony.nats.clone()), Some(colony.creds.clone()), colony.js_domain.clone(), None),
+            None => (
+                view.cli.nats.or(view.nats),
+                view.cli.creds.map(|c| resolve(&c, base, home)),
+                view.cli.js_domain.or(view.js_domain),
+                view.cli.human.or(view.human),
+            ),
+        };
         if let Some(url) = &nats {
             crate::bus::check_url(url).with_context(|| format!("config {}", path.display()))?;
         }
-        let creds = view.cli.creds.map(|c| resolve(&c, base, home));
         let auto_archive = Some(view.cli.auto_archive).filter(|d| !d.is_zero());
-        let js_domain = view.cli.js_domain.or(view.js_domain);
-        let human = view.cli.human.or(view.human);
         let (inline_images, theme, animate) =
             (view.cli.inline_images, view.cli.theme, view.cli.animate.unwrap_or(true));
         let mouse = view.cli.mouse.unwrap_or(true);
@@ -192,6 +217,7 @@ impl CliDefaults {
             animate,
             mouse,
             notify,
+            colony,
         })
     }
 }

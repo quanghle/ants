@@ -16,6 +16,7 @@ use crate::publish::Publish;
 use crate::worktrees::Base;
 
 mod cli;
+mod colonies;
 mod editing;
 mod harnesses;
 mod host;

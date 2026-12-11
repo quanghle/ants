@@ -228,6 +228,17 @@ pub fn channels() -> Vec<CompletionCandidate> {
     })
 }
 
+/// The colonies of the config file's `[colonies]`.
+pub fn colonies() -> Vec<CompletionCandidate> {
+    let config = Connection::of(&words()).config;
+    let Ok(profiles) = ants_daemon::config::colonies::Profiles::load(&config) else { return Vec::new() };
+    profiles
+        .colonies
+        .into_values()
+        .map(|colony| CompletionCandidate::new(colony.name).help(Some(colony.nats.into())))
+        .collect()
+}
+
 /// The teams.
 pub fn teams() -> Vec<CompletionCandidate> {
     let domain = Connection::of(&words()).js_domain;
@@ -383,12 +394,14 @@ impl Connection {
                 "nats" => "ANTS_NATS_URL",
                 "creds" => "ANTS_CREDS",
                 "js-domain" => "ANTS_JS_DOMAIN",
+                "colony" => "ANTS_COLONY",
                 _ => ants_daemon::config::ENV,
             }
         }
         let config = flag("config").filter(|c| !c.is_empty()).map(PathBuf::from).or_else(|| defaults::path().ok());
         let config = config.unwrap_or_default();
-        let file = CliDefaults::load(&config).unwrap_or_default();
+        let colony = flag("colony").filter(|c| !c.is_empty());
+        let file = CliDefaults::load_in(&config, colony.as_deref()).unwrap_or_default();
         Connection {
             nats: flag("nats").or(file.nats).unwrap_or_else(|| crate::cli::DEFAULT_NATS.to_owned()),
             creds: flag("creds").map(PathBuf::from).or(file.creds),

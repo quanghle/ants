@@ -90,9 +90,9 @@ pub fn default_dir() -> Result<PathBuf> {
     Ok(std::env::home_dir().context("no home directory")?.join(".config/ants/auth"))
 }
 
-/// `dir`, else [`default_dir`].
+/// `dir`, else the `auth_dir` of the active colony ([`crate::defaults::active`]), else [`default_dir`].
 pub fn team_dir(dir: Option<PathBuf>) -> Result<PathBuf> {
-    match dir {
+    match dir.or_else(|| crate::defaults::active().and_then(|active| active.auth_dir.clone())) {
         Some(dir) => Ok(dir),
         None => default_dir(),
     }

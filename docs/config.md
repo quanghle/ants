@@ -18,6 +18,7 @@ auto_update = "check"                      # "off" (default), "check" or "instal
 provider = "sense"                         # default provider of every ant: "sense" (default), "none" or a [providers] name (see Providers)
 
 [cli]                                      # CLI defaults when no flag or env var is set
+colony = "work"                            # default colony of [colonies.NAME] below, which gives the connection in place of the keys here (`ants colony use`)
 creds = "~/.config/ants/auth/alice.creds"  # human credentials (ant credentials are not used here)
 nats = "nats://127.0.0.1:4222"             # default: top-level nats
 js_domain = "hub"                          # default: top-level js_domain
@@ -31,6 +32,13 @@ theme = "auto"                             # avatar palette: "dark", "light" or 
 animate = true                             # avatar heads and spinners in ants chat move (default true; false keeps heads still and spinners at a frame a second)
 mouse = true                               # mouse wheel and clicks in ants chat (default true; false leaves native terminal selection)
 notify = "bell"                            # new home items while chat is unfocused: "bell" (default), "terminal" or "off"
+
+[colonies.work]                            # a colony this person belongs to, for the CLI only (see Colonies of the CLI)
+nats = "wss://hub.work.example/nats"       # required: the colony's server
+creds = "~/.config/ants/colonies/work/alice.creds"  # required: the person's credentials in the colony
+js_domain = "hub"                          # the colony's JetStream domain, if its hub runs one
+auth_dir = "~/.config/ants/colonies/work"  # default --dir of ants auth, signer, doctor, ... (default ~/.config/ants/auth)
+config = "~/.ants/colonies/work/config.toml"  # the daemon config of the colony on this machine: default --config of ants doctor and signer
 
 [storage]                                  # JetStream capacity warnings (see docs/architecture.md, JetStream storage)
 warn_percent = 80                          # warn past this share of a store's limit (default 80; 0 disables)
@@ -164,6 +172,15 @@ limits = { explore = 1, autopilot = true }
 `machine` (1–64 characters, no control characters) labels where the file's ants run, such as a VM or container whose host name is generated: `ants colony`, `ants dash`, `list_ants` and the sign-in, quota and failing-harness notices show it in place of the host name. A daemon serving a single ant from CLI flags alone uses the host name. When it is also a machine name (1–64 letters, digits, `-` and `_`, starting with a letter or digit) it names the machine for its [host credentials](auth.md#machine-host-credentials), its record in `ants_machines`, its admin orders (`--on MACHINE`) and the signer's record, where neither the `[host]` table's `machine` nor the host credentials name one; otherwise those use the host name's first label, and `ants doctor` warns.
 
 `~` expands to the home directory; other relative paths resolve against the config file's directory (`env` values stay literal). Unknown keys, duplicate ant/template/schedule names, a schedule named after an ant, or an ant naming itself as its sage or a sage naming one ([The sage](config/sage.md#the-sage)) fail config loading. Unreachable NATS or JetStream endpoints retry with exponential backoff (`1s` to `30s`); credential or permission errors fail that ant immediately while remaining ants keep running, exiting non-zero only if none start.
+
+## Colonies of the CLI
+
+A person in several colonies keeps one `[colonies.NAME]` table for each, and the CLI acts in one at a time. `ants colony add`, `use` and `remove` and `ants login --colony` edit the tables in place, comments kept ([docs/cli.md](cli.md#several-colonies)).
+
+- `NAME`: lowercase letters, digits, `-` and `_`, at most 63 bytes; local to this file, never in a JWT.
+- Keys: `nats` and `creds` are required; `js_domain`, `auth_dir` and `config` are optional. Relative paths resolve against the config file's directory, `~` to the home directory. Any other key fails loading, as in `[cli]`.
+- `[cli]` `colony = "NAME"` makes a colony the default; `--colony NAME` or `ANTS_COLONY` selects one for a command. A name the file does not define fails the command, listing those it does. A selected colony gives `nats`, `creds` and `js_domain` where no flag or environment variable does, in place of `[cli]`'s and the top level's. Without `[colonies]`, nothing changes.
+- `auth_dir` and `config` are the defaults of `--dir` and `--config` for the commands that take them, of `ants auth` and `ants doctor` among them. Neither is read by the daemon, which ignores the `[colonies]` tables and refuses `--colony`: a machine serving a colony runs its daemon on that colony's file (`ants daemon --config FILE`).
 
 ## Precedence and reload
 

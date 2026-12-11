@@ -41,7 +41,7 @@ pub(crate) async fn run(conn: &Connection<'_>, args: SignerArgs) -> Result<()> {
     let dir = team_dir(dir)?;
     let config = match config {
         Some(path) => path,
-        None => ants_daemon::config::default_path()?,
+        None => crate::defaults::config_file()?,
     };
     let templates = ants_daemon::config::signer_templates(&config)?;
     let names: Vec<_> = templates.iter().map(|t| t.name.as_str()).collect();

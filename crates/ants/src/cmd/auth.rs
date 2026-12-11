@@ -770,7 +770,7 @@ async fn github_binding(
 ) -> Result<ants_daemon::config::registration::GithubAccount> {
     let config = match config {
         Some(config) => Some(config),
-        None => Some(ants_daemon::config::default_path()?).filter(|path| path.exists()),
+        None => Some(crate::defaults::config_file()?).filter(|path| path.exists()),
     };
     let registration = match config {
         Some(config) => ants_daemon::config::registration::signer_registration(&config)?,

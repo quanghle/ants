@@ -8,16 +8,22 @@
 //! credentials hears it, and only this machine opens it. A sign-in page is shown only when it is the device login page
 //! of the GitHub named by `--github-url`, and a JWT is taken only when the account of the bootstrap credentials issued
 //! it to the device's key, for a human of the name asked for.
+//!
+//! With `--colony NAME` the device belongs to one of several colonies: its credentials go to
+//! `~/.config/ants/colonies/NAME/` so that humans of the same name in two colonies never overwrite each other, the
+//! config file's `[colonies.NAME]` names them, and credentials of another bus account than the bootstrap
+//! credentials' are never replaced ([`check_account`]).
 
 use ants_client::device::registration;
 use ants_daemon::bus::relayed;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ants_daemon::config::colonies::Activate;
 use ants_daemon::secrets::creds::{self, Finding, Kind, Seed};
 use ants_daemon::secrets::keystore::{self, Store};
 use ants_daemon::{bus, config};
-use ants_proto::{BOOTSTRAP_USER, LOGIN_REPEAT, LoginAnswer, LoginReply, LoginRequest, UserId, subject};
+use ants_proto::{BOOTSTRAP_USER, JsDomain, LOGIN_REPEAT, LoginAnswer, LoginReply, LoginRequest, UserId, subject};
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::Utc;
 use data_encoding::BASE64URL_NOPAD;
@@ -59,6 +65,20 @@ pub struct LoginArgs {
     /// login page, <URL>/login/device. Give a GitHub Enterprise Server's URL when the hub's `[registration]` names one.
     #[arg(long, value_name = "URL", default_value = GITHUB_URL)]
     pub github_url: String,
+    /// With `--colony`: also make the colony the default one, which is done anyway where `[cli]` names neither a colony
+    /// nor credentials yet.
+    #[arg(long = "use")]
+    pub use_it: bool,
+}
+
+/// The colony of `ants login --colony`: its `[colonies]` table gets the credentials and the hub.
+#[derive(Debug, Clone, Copy)]
+pub struct InColony<'a> {
+    pub name: &'a str,
+    /// The JetStream domain to record, when `--js-domain` gave one.
+    pub js_domain: Option<&'a JsDomain>,
+    /// Whether to make it the default colony whatever `[cli]` names.
+    pub activate: bool,
 }
 
 /// A registration to ask for, and where its credentials go.
@@ -70,8 +90,11 @@ pub struct Login<'a> {
     pub bootstrap: &'a Path,
     /// Where the credentials are written.
     pub out: &'a Path,
-    /// The config file whose `[cli]` gets the credentials and the hub when it names no credentials.
+    /// The config file whose `[cli]` gets the credentials and the hub when it names no credentials, or whose
+    /// `[colonies]` gets the colony.
     pub config: &'a Path,
+    /// The colony the device is registered in, if any.
+    pub colony: Option<InColony<'a>>,
     /// The only sign-in page shown: the [`device_page`] of `--github-url`.
     pub device_page: &'a str,
     /// How often the request is repeated: [`LOGIN_REPEAT`].
@@ -79,9 +102,13 @@ pub struct Login<'a> {
 }
 
 /// Run `ants login`: register a device of `--name`, writing `<name>.creds` in `~/.config/ants/auth` and pointing the
-/// config file's `[cli]` at them and at the hub when it names no credentials.
-pub async fn run(args: LoginArgs) -> Result<()> {
-    let dir = auth::default_dir()?;
+/// config file's `[cli]` at them and at the hub when it names no credentials. In `colony` (`--colony`), the credentials
+/// go to `~/.config/ants/colonies/<colony>` and `[colonies.<colony>]` names them.
+pub async fn run(args: LoginArgs, colony: Option<&str>, js_domain: Option<&JsDomain>) -> Result<()> {
+    let dir = match colony {
+        Some(name) => colony_dir(name)?,
+        None => auth::default_dir()?,
+    };
     let bootstrap = args.bootstrap.unwrap_or_else(|| dir.join("bootstrap.creds"));
     let out = dir.join(format!("{}.creds", args.name));
     let config = defaults::path()?;
@@ -94,6 +121,7 @@ pub async fn run(args: LoginArgs) -> Result<()> {
         bootstrap: &bootstrap,
         out: &out,
         config: &config,
+        colony: colony.map(|name| InColony { name, js_domain, activate: args.use_it }),
         device_page: &device_page,
         repeat: LOGIN_REPEAT,
     };
@@ -101,6 +129,40 @@ pub async fn run(args: LoginArgs) -> Result<()> {
         let _ = tokio::signal::ctrl_c().await;
     };
     register(&login, keystore::os(), stop).await
+}
+
+/// Where the credentials of the colony `name` are kept: `~/.config/ants/colonies/<name>`.
+fn colony_dir(name: &str) -> Result<PathBuf> {
+    config::colonies::check_name(name)?;
+    Ok(auth::default_dir()?.with_file_name("colonies").join(name))
+}
+
+/// Refuse a registration in the colony `colony.name` with the bootstrap credentials of `account` when the colony's
+/// credentials in the config file, or a file at `login.out`, were signed by another bus account: such credentials
+/// belong to another colony, and replacing them would leave the name pointing at a colony it never meant.
+fn check_account(login: &Login<'_>, colony: &InColony<'_>, account: &str) -> Result<()> {
+    let other = |creds: &Path| {
+        crate::people::devices::account_of(Some(creds))
+            .ok()
+            .flatten()
+            .filter(|issuer| issuer != account)
+            .map(|issuer| (creds.to_owned(), issuer))
+    };
+    let profiles = config::colonies::Profiles::load(login.config)?;
+    let listed = profiles.colonies.get(colony.name).and_then(|listed| other(&listed.creds));
+    let Some((creds, issuer)) = listed.or_else(|| other(login.out)) else { return Ok(()) };
+    bail!(check_account_message(colony.name, &creds, &issuer, account))
+}
+
+/// Why [`check_account`] refuses: the credentials at `creds` of the colony `name` are signed by the bus account
+/// `issuer`, not by `account` of the bootstrap credentials.
+fn check_account_message(name: &str, creds: &Path, issuer: &str, account: &str) -> String {
+    format!(
+        "the colony {name} holds credentials {} signed by the bus account {issuer}, not by the account {account} of \
+         the bootstrap credentials: another colony's; nothing was replaced. Take another name for this colony, or \
+         `ants colony remove {name}` and remove the credentials file if the colony moved to another account",
+        creds.display()
+    )
 }
 
 /// Register a device of `login.name`: ask until the signer answers with its credentials, a refusal, the request
@@ -113,6 +175,9 @@ pub async fn register(login: &Login<'_>, store: &dyn Store, stop: impl Future<Ou
     }
     bus::check_url(login.hub)?;
     let account = bootstrap_account(login.bootstrap)?;
+    if let Some(colony) = &login.colony {
+        check_account(login, colony, &account)?;
+    }
     let key = KeyPair::new_user();
     let xkey = XKey::new();
     let reply_key = XKey::new();
@@ -313,6 +378,26 @@ async fn write(login: &Login<'_>, jwt: &str, key: &KeyPair, xkey: &XKey, store: 
 fn use_in_config(login: &Login<'_>) -> Result<()> {
     let out = std::path::absolute(login.out)?;
     let path = login.config;
+    if let Some(colony) = &login.colony {
+        let new = config::colonies::New {
+            name: colony.name,
+            nats: login.hub,
+            creds: &out,
+            js_domain: colony.js_domain,
+            auth_dir: None,
+            config: None,
+        };
+        let activate = if colony.activate { Activate::Yes } else { Activate::IfUnset };
+        let added = config::colonies::add(path, &new, true, activate)?;
+        let verb = if added.updated { "updated" } else { "added" };
+        let act = if added.active {
+            format!("ants commands now act as {} in it", login.name)
+        } else {
+            format!("`ants colony use {}` makes it the default", colony.name)
+        };
+        eprintln!("{verb} [colonies.{}] in {}: {act}", colony.name, path.display());
+        return Ok(());
+    }
     match config::with_cli_login(path, login.hub, &out)? {
         Some((text, nats)) => {
             if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
@@ -391,6 +476,74 @@ mod tests {
         }
     }
 
+    /// A colony's credentials are never replaced by those of another bus account's bootstrap, and a registration in
+    /// a colony is written to the config file's `[colonies]`, the default colony only where `[cli]` names none.
+    #[test]
+    fn a_colony_keeps_to_the_account_of_its_credentials() {
+        let dir = ants_test_support::scratch_dir("login-colony");
+        let (work, other) = (dir.join("work"), dir.join("other"));
+        let (mine, theirs) = (dir.join("mine.creds"), dir.join("theirs.creds"));
+        for (keys, bootstrap) in [(&work, &mine), (&other, &theirs)] {
+            auth::init(keys).unwrap();
+            auth::issue_bootstrap(keys, Duration::ZERO, bootstrap).unwrap();
+        }
+        let (mine_account, their_account) = (bootstrap_account(&mine).unwrap(), bootstrap_account(&theirs).unwrap());
+        assert_ne!(mine_account, their_account);
+        let config = dir.join("config.toml");
+        let out = dir.join("colonies/work/alice.creds");
+        let alice: UserId = "alice".parse().unwrap();
+        let login = |colony: Option<InColony<'static>>| Login {
+            hub: "wss://hub.work.example/nats",
+            name: &alice,
+            label: None,
+            store_key: false,
+            bootstrap: &mine,
+            out: &out,
+            config: &config,
+            colony,
+            device_page: PAGE,
+            repeat: REPEAT,
+        };
+        let work_colony = InColony { name: "work", js_domain: None, activate: false };
+        let (first, again) = (login(Some(work_colony)), login(Some(work_colony)));
+
+        check_account(&first, &work_colony, &mine_account).unwrap();
+        use_in_config(&first).unwrap();
+        let profiles = config::colonies::Profiles::load(&config).unwrap();
+        assert_eq!(profiles.default.as_deref(), Some("work"), "the first colony is the default");
+        assert_eq!(profiles.colonies["work"].nats, "wss://hub.work.example/nats");
+        assert_eq!(profiles.colonies["work"].creds, std::path::absolute(&out).unwrap());
+
+        std::fs::write(
+            &config,
+            format!("[colonies.work]\nnats = \"nats://h\"\ncreds = {:?}\n", theirs.display().to_string()),
+        )
+        .unwrap();
+        check_account(&again, &work_colony, &their_account).unwrap();
+        let err = check_account(&again, &work_colony, &mine_account).unwrap_err().to_string();
+        let expected = check_account_message("work", &theirs, &their_account, &mine_account);
+        assert_eq!(err, expected);
+        assert!(!err.contains("  "), "no runs of spaces: {err}");
+        assert!(
+            err.contains(&format!("not by the account {mine_account} of the bootstrap credentials: another colony's"))
+        );
+
+        std::fs::remove_file(&config).unwrap();
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::fs::copy(&theirs, &out).unwrap();
+        let err = check_account(&again, &work_colony, &mine_account).unwrap_err().to_string();
+        assert!(err.contains(&out.display().to_string()), "a file of another account's is not replaced: {err}");
+
+        std::fs::write(&config, "[cli]\ncreds = \"legacy.creds\"\n").unwrap();
+        use_in_config(&again).unwrap();
+        let profiles = config::colonies::Profiles::load(&config).unwrap();
+        assert_eq!(profiles.default, None, "[cli] names credentials");
+        assert!(profiles.colonies.contains_key("work"));
+        use_in_config(&login(Some(InColony { activate: true, ..work_colony }))).unwrap();
+        assert_eq!(config::colonies::Profiles::load(&config).unwrap().default.as_deref(), Some("work"), "--use");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn no_device_registers_under_a_reserved_name() {
         let dir = ants_test_support::scratch_dir("login-reserved");
@@ -404,6 +557,7 @@ mod tests {
             bootstrap: &bootstrap,
             out: &bootstrap,
             config: &config,
+            colony: None,
             device_page: PAGE,
             repeat: REPEAT,
         };
@@ -441,6 +595,7 @@ mod tests {
             bootstrap: &bootstrap,
             out: &alice_out,
             config: &config,
+            colony: None,
             device_page: PAGE,
             repeat: REPEAT,
         };

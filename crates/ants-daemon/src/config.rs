@@ -145,6 +145,7 @@ mod amend;
 mod ant;
 pub mod builtins;
 mod cli;
+pub mod colonies;
 mod dropin;
 pub mod edit;
 mod entry;
@@ -259,6 +260,9 @@ struct File {
     clocks: crate::tasks::leads::Clocks,
     #[serde(default)]
     cli: CliSection,
+    /// The CLI's colonies ([`colonies::Profiles`]), which the daemon does not read.
+    #[serde(default, rename = "colonies")]
+    _colonies: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     host: HostSection,
     #[serde(default)]
