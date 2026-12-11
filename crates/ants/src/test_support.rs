@@ -81,7 +81,7 @@ impl Server {
         self.stop();
         let (conf, log) = (self.dir().join("nats.conf"), self.dir().join("server.log"));
         let with_log = format!("{}\nlog_file: {log:?}\n", std::fs::read_to_string(&conf).unwrap());
-        std::fs::write(&conf, with_log).unwrap();
+        ants_test_support::write_conf(&conf, &with_log);
         self.start_again();
         log
     }

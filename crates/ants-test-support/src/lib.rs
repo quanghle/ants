@@ -270,7 +270,7 @@ impl NatsServer {
         let dir = scratch_dir("nats");
         let path = dir.join("nats.conf");
         let config = format!("listen: {listen}\nports_file_dir: {dir:?}\n{}", conf(&dir));
-        std::fs::write(&path, with_ack_fc_v2(&config)).unwrap();
+        write_conf(&path, &with_ack_fc_v2(&config));
         let (child, url) = launch(&dir);
         Some(Self { child, dir, url })
     }
@@ -298,6 +298,14 @@ impl NatsServer {
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
+}
+
+/// Replace the nats-server configuration `path` with `text` at once (written beside it, then renamed over it), so a
+/// server starting or reloading never reads it half written.
+pub fn write_conf(path: &Path, text: &str) {
+    let temporary = path.with_extension("conf.tmp");
+    std::fs::write(&temporary, text).unwrap();
+    std::fs::rename(&temporary, path).unwrap();
 }
 
 /// Start nats-server on the configuration in `dir`; the child and its client URL, from its ports file.

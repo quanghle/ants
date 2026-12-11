@@ -181,8 +181,7 @@ pub fn write_server_conf(dir: &Path, revocations: &Revocations) -> Result<[Accou
         let operator = keys.operator.public_key();
         verified(jwt).is_ok_and(|claims| claims.sub == operator && claims.iss == operator)
     });
-    fs::write(&path, server_conf(&keys, operator_jwt, revocations)?)
-        .with_context(|| format!("writing {}", path.display()))?;
+    files::replace_file(&path, &server_conf(&keys, operator_jwt, revocations)?)?;
     Ok([
         (keys.account.public_key(), account_jwt(&keys, &revocations.team)?),
         (keys.store.public_key(), store_jwt(&keys, &revocations.store)?),
@@ -443,7 +442,7 @@ pub(crate) fn write_server_conf_team_jetstream(dir: &Path) -> Result<()> {
             None => format!("{line}\n"),
         })
         .collect();
-    fs::write(dir.join(SERVER_CONF), conf)?;
+    files::replace_file(&dir.join(SERVER_CONF), &conf)?;
     Ok(())
 }
 
