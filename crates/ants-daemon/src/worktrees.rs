@@ -10,6 +10,10 @@
 //! same way ([`Worktrees::left_behind`]), no new one being created. A worktree holding work that would be lost is kept,
 //! and reported by `ants doctor` ([`state`]).
 //!
+//! A worktree removed whose thread gets a message later is made again at the same path, so the thread's kept session
+//! resumes there, on the branch it was on: from the remote while that still has the branch, else from the base, a local
+//! branch holding commits the remote lacks being checked out as it is ([`Worktrees::checkout`], [`Recreated`]).
+//!
 //! A repository with no commit has nothing to start a branch from: its threads work in the workdir, shared, until it
 //! has one. From then on each new thread gets its worktree, while the threads that started in the workdir stay there,
 //! where their sessions are: the pool asks for no worktree for a thread whose stored session worked in the workdir
@@ -47,6 +51,7 @@ use crate::process::{git, run};
 mod branches;
 pub mod disk;
 mod policy;
+mod recreate;
 mod register;
 mod repository;
 pub mod retire;
@@ -57,6 +62,7 @@ mod verify;
 pub use self::branches::Branch;
 pub(crate) use self::branches::branch_name;
 pub use self::policy::{per_thread, shares_git_workdir};
+pub use self::recreate::{Checkout, Recreated};
 pub(crate) use self::verify::PrChecks;
 pub use self::verify::{Fetched, Outcome, Verdict, Verified};
 
@@ -264,31 +270,41 @@ impl Worktrees {
         Self { base, ..self }
     }
 
-    /// The directory the thread works in, in its worktree, which is created when missing. The workdir instead, shared,
-    /// while the repository has no commit: whoever asks keeps a thread that started there in it.
-    pub async fn checkout(&self, thread: &ThreadId) -> Result<PathBuf> {
+    /// The directory the thread works in, in its worktree, which is created when missing, and how it was made again
+    /// when the thread's earlier worktree was removed ([`Recreated`]). The workdir instead, shared, while the
+    /// repository has no commit: whoever asks keeps a thread that started there in it.
+    pub async fn checkout(&self, thread: &ThreadId) -> Result<Checkout> {
         let _changing = self.changing.lock().await;
         let path = self.path(thread);
+        let mut recreated = None;
         if !path.join(".git").is_file() {
             if self.unborn().await {
                 tracing::info!(%thread, workdir = %self.workdir.display(), "the thread works in the shared workdir");
-                return Ok(self.workdir.clone());
+                return Ok(Checkout { cwd: self.workdir.clone(), recreated: None });
             }
             let began = Instant::now();
-            self.add(thread, &path).await?;
+            match self.state.removed(thread) {
+                Some(removed) => recreated = Some(self.recreate(thread, &path, &removed).await?),
+                None => self.add(thread, &path).await?,
+            }
             self.state.note_new(thread);
             tracing::info!(
                 %thread,
                 worktree = %path.display(),
                 took_ms = began.elapsed().as_millis(),
+                recreated = recreated.is_some(),
                 "created the thread's git worktree"
             );
+        }
+        if self.state.removed(thread).is_some() {
+            self.state.forget_removed(thread);
+            self.state.save_or_warn().await;
         }
         let cwd = if self.within.as_os_str().is_empty() { path } else { path.join(&self.within) };
         if !cwd.is_dir() {
             bail!("{} is not in the thread's worktree", self.within.display());
         }
-        Ok(cwd)
+        Ok(Checkout { cwd, recreated })
     }
 
     /// Whether the repository still has no commit, looked for until there is one.
@@ -373,10 +389,15 @@ impl Worktrees {
         let existed = self.has_branch(&branch).await;
         // Fetched before the repository is taken, so other ants' worktrees need not wait for the remote.
         let start = if existed { None } else { Some(self.start(thread).await) };
-        let start = start.as_deref().unwrap_or("HEAD");
+        self.add_on(thread, path, &branch, start.as_deref()).await
+    }
+
+    /// [`Worktrees::add`] on `branch`: made at `new` when given, else checked out as it is.
+    async fn add_on(&self, thread: &ThreadId, path: &Path, branch: &str, new: Option<&str>) -> Result<()> {
+        let start = new.unwrap_or("HEAD");
         let first = {
             let _adding = self.repository.changes.adding().await;
-            self.try_add(path, &branch, (!existed).then_some(start)).await
+            self.try_add(path, branch, new).await
         };
         let Err(first) = first else { return Ok(()) };
         tracing::info!(%thread, error = format!("{first:#}"), "creating the thread's git worktree again");
@@ -388,17 +409,17 @@ impl Worktrees {
                 std::fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))?;
             }
             git(&self.repo, ["worktree", "prune"]).await?;
-            let exists = self.has_branch(&branch).await;
-            self.try_add(path, &branch, (!exists).then_some(start)).await
+            let exists = self.has_branch(branch).await;
+            self.try_add(path, branch, (!exists).then_some(start)).await
         };
         let Err(e) = retried.await else { return Ok(()) };
         if path.exists() {
             let _ = std::fs::remove_dir_all(path);
         }
-        if !existed && self.has_branch(&branch).await {
+        if new.is_some() && self.has_branch(branch).await {
             // Left by the failed add, the branch would otherwise outlive the thread: no worktree tells of it.
             let _ = git(&self.repo, ["worktree", "prune"]).await;
-            if let Err(e) = self.delete_branch(&branch).await {
+            if let Err(e) = self.delete_branch(branch).await {
                 tracing::warn!(%thread, %branch, error = format!("{e:#}"), "deleting the branch of a failed worktree");
             }
         }

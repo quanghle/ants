@@ -64,13 +64,13 @@ async fn each_thread_gets_its_own_worktree_and_keeps_it() {
     let Some(repo) = repo("worktrees-own") else { return };
     let home = repo.parent().unwrap().join("home");
     let worktrees = Worktrees::find(&ant(), &repo.join("sub"), &home).await.unwrap();
-    let a = worktrees.checkout(&thread("a")).await.unwrap();
-    let b = worktrees.checkout(&thread("b")).await.unwrap();
+    let a = worktrees.checkout(&thread("a")).await.unwrap().cwd;
+    let b = worktrees.checkout(&thread("b")).await.unwrap().cwd;
     assert_eq!((a.clone(), b.clone()), (home.join("worktrees/a/sub"), home.join("worktrees/b/sub")));
     assert_eq!(std::fs::read_to_string(a.join("file")).unwrap(), "one");
     assert_eq!(run(&a, &["branch", "--show-current"]).trim(), "ants/dev-a/a");
     std::fs::write(a.join("file"), "edited").unwrap();
-    assert_eq!(worktrees.checkout(&thread("a")).await.unwrap(), a);
+    assert_eq!(worktrees.checkout(&thread("a")).await.unwrap().cwd, a);
     assert_eq!(std::fs::read_to_string(a.join("file")).unwrap(), "edited", "the worktree is reused");
     assert_eq!(std::fs::read_to_string(b.join("file")).unwrap(), "one");
     assert_eq!(std::fs::read_to_string(repo.join("sub/file")).unwrap(), "one");
@@ -99,7 +99,7 @@ async fn expired_threads_lose_their_worktree_and_merged_branch() {
     let branches = run(&repo, &["branch", "--list", "ants/*", "--format=%(refname:short)"]);
     assert_eq!(branches.lines().collect::<Vec<_>>(), ["ants/dev-a/b", "ants/dev-a/c"], "unmerged work is kept");
     assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 2);
-    let again = worktrees.checkout(&b).await.unwrap();
+    let again = worktrees.checkout(&b).await.unwrap().cwd;
     assert_eq!(run(&again, &["log", "-1", "--format=%s"]).trim(), "work of b", "a kept branch is checked out again");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
@@ -133,11 +133,11 @@ async fn a_missing_or_broken_worktree_is_created_again() {
     let home = repo.parent().unwrap().join("home");
     let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
     let a = thread("a");
-    let path = worktrees.checkout(&a).await.unwrap();
+    let path = worktrees.checkout(&a).await.unwrap().cwd;
     std::fs::remove_dir_all(&path).unwrap();
-    assert_eq!(worktrees.checkout(&a).await.unwrap(), path, "a registered worktree whose directory is gone");
+    assert_eq!(worktrees.checkout(&a).await.unwrap().cwd, path, "a registered worktree whose directory is gone");
     std::fs::remove_file(path.join(".git")).unwrap();
-    assert_eq!(worktrees.checkout(&a).await.unwrap(), path, "a directory that is no worktree");
+    assert_eq!(worktrees.checkout(&a).await.unwrap().cwd, path, "a directory that is no worktree");
     assert_eq!(std::fs::read_to_string(path.join("sub/file")).unwrap(), "one");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
@@ -155,7 +155,7 @@ async fn ants_sharing_a_repository_check_out_and_prune_at_once() {
     let threads: Vec<ThreadId> = (0..3).map(|j| thread(&format!("t{j}"))).collect();
     let checkouts = all.iter().flat_map(|w| threads.iter().map(move |t| w.checkout(t)));
     for dir in futures::future::join_all(checkouts).await {
-        let dir = dir.unwrap();
+        let dir = dir.unwrap().cwd;
         assert!(dir.join("file").is_file() || dir.join("sub/file").is_file(), "{}", dir.display());
     }
     let branches = run(&repo, &["branch", "--list", "ants/*", "--format=%(refname:short)"]);
@@ -205,7 +205,7 @@ async fn an_add_git_does_not_end_in_time_fails_and_leaves_nothing() {
     assert!(!home.join("worktrees/a").exists());
     std::fs::remove_file(repo.join(".git/hooks/post-checkout")).unwrap();
     let worktrees = Worktrees { add_timeout: ADD_TIMEOUT, ..hurried };
-    assert_eq!(worktrees.checkout(&thread("a")).await.unwrap(), home.join("worktrees/a"), "tried again later");
+    assert_eq!(worktrees.checkout(&thread("a")).await.unwrap().cwd, home.join("worktrees/a"), "tried again later");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
 
@@ -266,7 +266,7 @@ async fn a_branch_left_without_a_worktree_goes_once_its_thread_has_no_session() 
         ["ants/dev-a/b", "ants/dev-a/c", "ants/dev-b/a"],
         "a's goes; b's thread has a session, c's holds a commit, and another ant's is not this ant's"
     );
-    let path = worktrees.checkout(&thread("b")).await.unwrap();
+    let path = worktrees.checkout(&thread("b")).await.unwrap().cwd;
     assert_eq!(run(&path, &["branch", "--show-current"]).trim(), "ants/dev-a/b", "the branch is checked out");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
@@ -295,18 +295,18 @@ async fn a_repository_without_commits_is_shared_until_it_has_one() {
     let top = Worktrees::find(&ant(), &repo, &home).await.unwrap();
     let below = Worktrees::find(&"dev-b".parse().unwrap(), &repo.join("sub"), &dir.join("home-b")).await.unwrap();
     let (a, b, c) = (thread("a"), thread("b"), thread("c"));
-    assert_eq!(top.checkout(&a).await.unwrap(), repo, "an unborn HEAD");
-    assert_eq!(below.checkout(&a).await.unwrap(), repo.join("sub"), "below the top level");
+    assert_eq!(top.checkout(&a).await.unwrap().cwd, repo, "an unborn HEAD");
+    assert_eq!(below.checkout(&a).await.unwrap().cwd, repo.join("sub"), "below the top level");
     assert!(!home.join("worktrees").exists() && run(&repo, &["branch", "--list", "ants/*"]).is_empty());
     assert_eq!(top.prune(async |_: &ThreadId| true).await, Pruned::default());
 
     run(&repo, &["add", "."]);
     commit(&repo, "first");
-    assert_eq!(top.checkout(&b).await.unwrap(), home.join("worktrees/b"), "a new thread, once there is a commit");
-    assert_eq!(top.checkout(&c).await.unwrap(), home.join("worktrees/c"));
+    assert_eq!(top.checkout(&b).await.unwrap().cwd, home.join("worktrees/b"), "a new thread, once there is a commit");
+    assert_eq!(top.checkout(&c).await.unwrap().cwd, home.join("worktrees/c"));
     assert_eq!(top.threads(), [b, c]);
-    assert_eq!(below.checkout(&thread("d")).await.unwrap(), dir.join("home-b/worktrees/d/sub"));
-    assert_eq!(top.checkout(&a).await.unwrap(), home.join("worktrees/a"), "only its stored session keeps it out");
+    assert_eq!(below.checkout(&thread("d")).await.unwrap().cwd, dir.join("home-b/worktrees/d/sub"));
+    assert_eq!(top.checkout(&a).await.unwrap().cwd, home.join("worktrees/a"), "only its stored session keeps it out");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -374,7 +374,7 @@ async fn an_upstream_base_starts_the_branch_from_the_fetched_remote_default_bran
     let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap().with_base(Base::Upstream);
     assert_eq!(worktrees.remote().await.as_deref(), Some("origin"));
     let (a, b) = (thread("a"), thread("b"));
-    let path = worktrees.checkout(&a).await.unwrap();
+    let path = worktrees.checkout(&a).await.unwrap().cwd;
     assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "upstream work");
     assert_eq!(run(&repo, &["log", "-1", "--format=%s"]).trim(), "first", "the workdir's checkout is untouched");
     assert!(
@@ -413,7 +413,7 @@ async fn ants_sharing_a_repository_fetch_one_at_a_time() {
     let t = thread("t");
     let paths = futures::future::join_all(all.iter().map(|w| w.checkout(&t))).await;
     for path in paths {
-        let path = path.unwrap();
+        let path = path.unwrap().cwd;
         assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "upstream work", "{}", path.display());
     }
     std::fs::remove_dir_all(root).unwrap();
@@ -425,22 +425,22 @@ async fn an_upstream_base_falls_back_to_head() {
     let home = repo.parent().unwrap().join("home");
     commit(&repo, "local work");
     let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap().with_base(Base::Upstream);
-    let path = worktrees.checkout(&thread("a")).await.unwrap();
+    let path = worktrees.checkout(&thread("a")).await.unwrap().cwd;
     assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "local work", "no remote");
 
     let (remote, other) = with_remote(&repo, false);
     commit(&other, "upstream work");
     run(&other, &["push", "--quiet", "origin", "main"]);
-    let path = worktrees.checkout(&thread("b")).await.unwrap();
+    let path = worktrees.checkout(&thread("b")).await.unwrap().cwd;
     let shown = "the remote has no HEAD and main no upstream";
     assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "local work", "{shown}");
 
     run(&repo, &["branch", "--quiet", "--set-upstream-to=origin/main"]);
-    let path = worktrees.checkout(&thread("c")).await.unwrap();
+    let path = worktrees.checkout(&thread("c")).await.unwrap().cwd;
     assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "upstream work", "main's upstream instead");
 
     std::fs::remove_dir_all(&remote).unwrap();
-    let path = worktrees.checkout(&thread("d")).await.unwrap();
+    let path = worktrees.checkout(&thread("d")).await.unwrap().cwd;
     assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "local work", "the fetch fails");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
@@ -454,7 +454,7 @@ async fn a_worktree_registered_by_hand_is_one_to_git() {
     hook(&repo, &format!("echo \"$* $(pwd)\" >> '{}'", log.display()));
     let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
     assert!(worktrees.by_hand);
-    let path = worktrees.checkout(&thread("a")).await.unwrap();
+    let path = worktrees.checkout(&thread("a")).await.unwrap().cwd;
     worktrees.checkout(&thread("b")).await.unwrap();
     let head = run(&repo, &["rev-parse", "HEAD"]);
     let zero = "0".repeat(head.trim().len());
@@ -487,12 +487,12 @@ async fn a_worktree_cut_short_while_made_is_made_again() {
     let home = repo.parent().unwrap().join("home");
     let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
     let a = thread("a");
-    let path = worktrees.checkout(&a).await.unwrap();
+    let path = worktrees.checkout(&a).await.unwrap().cwd;
     // As left by a daemon killed before the worktree was unlocked: no .git file yet, which git would not add again.
     std::fs::remove_file(path.join(".git")).unwrap();
     std::fs::write(repo.join(".git/worktrees/a/locked"), "initializing").unwrap();
     assert!(run(&repo, &["worktree", "list", "--porcelain"]).contains("locked initializing"));
-    assert_eq!(worktrees.checkout(&a).await.unwrap(), path);
+    assert_eq!(worktrees.checkout(&a).await.unwrap().cwd, path);
     assert_eq!(run(&path, &["branch", "--show-current"]).trim(), "ants/dev-a/a");
     let listed = run(&repo, &["worktree", "list", "--porcelain"]);
     assert_eq!(listed.matches("worktree ").count(), 2, "{listed}");
@@ -511,7 +511,7 @@ async fn a_sparse_checkout_gets_its_worktrees_from_git() {
     run(&repo, &["sparse-checkout", "set", "sub"]);
     let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
     assert!(!worktrees.by_hand, "git worktree add copies the sparse checkout");
-    let path = worktrees.checkout(&thread("a")).await.unwrap();
+    let path = worktrees.checkout(&thread("a")).await.unwrap().cwd;
     assert!(path.join("sub/file").is_file() && !path.join("other").exists(), "sparse as the repository");
     assert_eq!(run(&path, &["branch", "--show-current"]).trim(), "ants/dev-a/a");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();

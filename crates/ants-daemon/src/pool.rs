@@ -226,6 +226,9 @@ pub struct Pool {
     isolate: bool,
     /// The checkouts of reviews: a thread with some works among them.
     checkouts: Option<Checkouts>,
+    /// The `[ants]` line telling a thread its worktree was made again ([`crate::worktrees::Recreated::line`]), kept until the thread's
+    /// first prompt after that reaches a harness.
+    recreated: Mutex<HashMap<ThreadId, String>>,
     /// Told the agent each harness starts with, and whether memory is low, for the colony.
     workload: Option<Arc<Workload>>,
     /// Watches for low memory, with the cap while it is low.
@@ -280,6 +283,7 @@ impl Pool {
             worktrees: None,
             isolate: false,
             checkouts: None,
+            recreated: Mutex::default(),
             workload: None,
             pressure: None,
             memory_low: AtomicBool::new(false),
@@ -499,6 +503,9 @@ impl Pool {
         let review = self.launch.policy().reviewing(thread);
         let (began, human) = (prompt.began.take(), prompt.from_human);
         let lease = self.checkout(thread, fallback, (review, human), began, gate).await.map_err(on)?;
+        if let Some(line) = self.recreated.locked().remove(thread) {
+            prompt.text = format!("{line}\n\n{}", prompt.text);
+        }
         if let Some(worktrees) = self.worktrees().filter(|worktrees| worktrees.holds(&lease.cwd)) {
             worktrees.touched(thread).await;
         }
@@ -899,13 +906,23 @@ impl Pool {
                 workdir.to_owned()
             }
             // Never in the workdir other threads share, which the worktree is there to keep them out of.
-            Some(worktrees) => match worktrees.checkout(thread).await {
-                Ok(dir) => dir,
-                Err(e) => {
-                    tracing::warn!(%thread, error = format!("{e:#}"), "the thread's git worktree failed; its message waits");
-                    return Err(e.context(WorktreeFailed));
+            Some(worktrees) => {
+                if let Some(was) = was {
+                    worktrees.gone(thread, was);
                 }
-            },
+                match worktrees.checkout(thread).await {
+                    Ok(checkout) => {
+                        if let Some(recreated) = checkout.recreated {
+                            self.recreated.locked().insert(thread.clone(), recreated.line());
+                        }
+                        checkout.cwd
+                    }
+                    Err(e) => {
+                        tracing::warn!(%thread, error = format!("{e:#}"), "the thread's git worktree failed; its message waits");
+                        return Err(e.context(WorktreeFailed));
+                    }
+                }
+            }
             None => workdir.to_owned(),
         };
         let left = was.filter(|was| !same_dir(was, &dir)).map(Path::to_owned);

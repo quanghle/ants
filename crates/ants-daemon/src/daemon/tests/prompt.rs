@@ -459,7 +459,7 @@ async fn a_reply_names_the_thread_branch_holding_new_commits() {
     let home = repo.parent().unwrap().join("home");
     let (t1, t2) = (ThreadId::generate(), ThreadId::generate());
     let setup = Worktrees::find(&bus.dev, &repo, &home).await.unwrap();
-    let worktree = setup.checkout(&t1).await.unwrap();
+    let worktree = setup.checkout(&t1).await.unwrap().cwd;
     crate::test_support::commit(&worktree, "work of t1");
     let (launch, _, _) = fake::launch();
     let worktrees = Worktrees::find(&bus.dev, &repo, &home).await.unwrap();
@@ -525,7 +525,7 @@ async fn a_thread_branch_with_new_commits_is_pushed_with_a_draft_pull_request() 
     let key = format!("$KV.{}.{}", ants_proto::THREADS_BUCKET, ants_proto::title_key(&t1));
     bus.js.publish(key, serde_json::to_vec(&title).unwrap().into()).await.unwrap().await.unwrap();
     let setup = Worktrees::find(&bus.dev, &repo, &home).await.unwrap();
-    let (w1, w2) = (setup.checkout(&t1).await.unwrap(), setup.checkout(&t2).await.unwrap());
+    let (w1, w2) = (setup.checkout(&t1).await.unwrap().cwd, setup.checkout(&t2).await.unwrap().cwd);
     commit(&w1, "work of t1");
     commit(&w2, "work of t2");
     let (launch, _, _) = fake::launch();

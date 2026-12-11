@@ -139,7 +139,9 @@ async fn a_session_whose_directory_is_no_longer_the_thread_s_starts_over_told_wh
     pool.evict_idle(Instant::now() + IDLE * 2);
     let t1 = home.join("worktrees/t1");
     std::fs::remove_dir_all(&t1).unwrap();
-    assert_eq!(pool.prompt(&thread(1), "b").await.unwrap(), "s1: b", "its worktree gone, made again at its place");
+    let told = "s1: [ants] This thread's earlier worktree was removed and recreated on branch ants/dev-a/t1 from \
+                worktree_base (HEAD).\n\nb";
+    assert_eq!(pool.prompt(&thread(1), "b").await.unwrap(), told, "its worktree gone, made again at its place");
     assert_eq!(log.locked().cwds, [t1.clone(), t1.clone()]);
     pool.shutdown().await;
 
@@ -218,5 +220,41 @@ async fn a_thread_sharing_the_workdir_is_not_noted() {
     pool.prompt(&thread(1), "a").await.unwrap();
     assert_eq!(state.snapshot().last_active(&thread(1)), None);
     assert!(!home.join("worktrees.json").exists());
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_worktree_made_again_resumes_the_session_and_tells_the_thread_once() {
+    use crate::worktrees::state::Removed;
+    let Some(repo) = crate::test_support::repo("pool-worktrees-recreated") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let (launch, log, _) = fake::launch();
+    let store = SessionStore::memory();
+    let worktrees = Worktrees::find(&"dev-a".parse().unwrap(), &repo, &home).await.unwrap();
+    let pool = Pool::new(launch.in_dir(repo.clone()), store.clone(), 4, IDLE).with_worktrees(worktrees);
+    let t1 = home.join("worktrees/t1");
+    let first = pool.run(&thread(1), Prompt::new("a")).await.unwrap().text;
+    assert_eq!(first, "s1: a", "no line for a worktree made the first time");
+    pool.evict_idle(Instant::now() + IDLE * 2);
+
+    let worktrees = pool.worktrees().unwrap();
+    let removed = Removed { branch: "ants/dev-a/t1".to_owned(), detached: false, removed_at: chrono::Utc::now() };
+    worktrees.state().record_removed(&thread(1), removed);
+    std::fs::remove_dir_all(&t1).unwrap();
+    crate::test_support::run(&repo, &["worktree", "prune"]);
+    crate::test_support::run(&repo, &["branch", "--delete", "ants/dev-a/t1"]);
+
+    // The harness fails to start: the worktree is made again, but the prompt does not reach a harness.
+    log.locked().knobs.broken = true;
+    assert!(pool.run(&thread(1), Prompt::new("b")).await.is_err());
+    assert!(t1.is_dir());
+    log.locked().knobs.broken = false;
+    let line = "[ants] This thread's earlier worktree was removed and recreated on branch ants/dev-a/t1 from \
+                worktree_base (HEAD).";
+    let second = pool.run(&thread(1), Prompt::new("c")).await.unwrap().text;
+    assert_eq!(second, format!("s1: {line}\n\nc"), "the kept session, told once the prompt reaches the harness");
+    assert_eq!(log.locked().loaded, ["s1"], "session/load, not a new session");
+    assert_eq!(log.locked().cwds.last(), Some(&t1));
+    assert_eq!(pool.run(&thread(1), Prompt::new("d")).await.unwrap().text, "s1: d");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }

@@ -81,7 +81,7 @@ async fn a_run_started_from_a_thread_whose_branch_holds_commits_names_it_to_its_
         Envelope::new(ants_test_support::human(), ant("dev"), "fan out").with_owner(Some(ants_test_support::human()));
     let thread = &asked.thread_id;
     let _asked = dev.begin(&asked);
-    let work = worktrees.checkout(thread).await.unwrap();
+    let work = worktrees.checkout(thread).await.unwrap().cwd;
     let client = mcp_client(&dev, thread).await;
     let script = "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\n\
                   await agent(\"check\", ant=\"qa\")\n";

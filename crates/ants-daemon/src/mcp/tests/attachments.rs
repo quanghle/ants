@@ -400,7 +400,7 @@ async fn handoff_carries_attachments_and_names_the_branch_holding_the_threads_co
     mcp.with_worktrees(worktrees.clone());
     let current = from_human();
     let thread = &current.thread_id;
-    let work = worktrees.checkout(thread).await.unwrap();
+    let work = worktrees.checkout(thread).await.unwrap().cwd;
     std::fs::write(work.join("plan.md"), "the plan").unwrap();
     let _turn = mcp.begin(&current);
     let client = client_in(&mcp, thread, &work).await;

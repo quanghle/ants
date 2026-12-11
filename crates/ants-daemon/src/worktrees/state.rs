@@ -304,6 +304,11 @@ impl Store {
         });
     }
 
+    /// How `thread`'s worktree was removed, if it was and has not been made again.
+    pub fn removed(&self, thread: &ThreadId) -> Option<Removed> {
+        self.state.locked().state.removed.get(thread).cloned()
+    }
+
     /// Note that `thread`'s worktree was removed, for making it again.
     pub fn record_removed(&self, thread: &ThreadId, removed: Removed) {
         self.change(|state| {

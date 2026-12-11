@@ -232,7 +232,7 @@ impl Worktrees {
 }
 
 /// `ref_name` without its `refs/remotes/` or `refs/heads/` prefix, as git shows it.
-fn shorten(ref_name: &str) -> &str {
+pub(super) fn shorten(ref_name: &str) -> &str {
     ref_name.strip_prefix("refs/remotes/").or_else(|| ref_name.strip_prefix("refs/heads/")).unwrap_or(ref_name)
 }
 
