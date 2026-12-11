@@ -18,7 +18,7 @@ use async_nats::jetstream::{
 use futures::StreamExt as _;
 
 use super::Keeper;
-use crate::bus::relayed;
+use crate::bus::{self, relayed};
 use crate::records::direct_kv::{DirectKv, Lookup};
 use crate::tasks::waits::checker::pull_request::waited_on;
 
@@ -199,7 +199,13 @@ async fn follow(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDoma
     while let Some(message) = messages.next().await {
         let message = message?;
         match read(&message) {
-            Ok(event) => handle(keeper, js, &cursors, event).await?,
+            Ok(event) => {
+                if let Err(e) = handle(keeper, js, &cursors, event).await {
+                    // Else the event waits out the consumer's ack wait, and `max_ack_pending` holds the later ones.
+                    bus::nak(&message, None).await;
+                    return Err(e);
+                }
+            }
             Err(e) => tracing::warn!(subject = %message.subject, error = %e, "dropping an invalid forge event"),
         }
         message.ack().await.map_err(anyhow::Error::from_boxed)?;

@@ -182,8 +182,7 @@ pub fn write_server_conf(dir: &Path, revocations: &Revocations) -> Result<[Accou
     let keys = Keys::load(dir)?;
     let path = dir.join(SERVER_CONF);
     let operator_jwt = kept_operator_jwt(&path, &keys.operator);
-    fs::write(&path, server_conf(&keys, operator_jwt.as_deref(), revocations, SERVER_CONF_HEADER)?)
-        .with_context(|| format!("writing {}", path.display()))?;
+    files::replace_file(&path, &server_conf(&keys, operator_jwt.as_deref(), revocations, SERVER_CONF_HEADER)?)?;
     Ok([
         (keys.account.public_key(), account_jwt(&keys, &revocations.team)?),
         (keys.store.public_key(), store_jwt(&keys, &revocations.store)?),
@@ -229,7 +228,7 @@ pub fn write_leaf_server_conf(dir: &Path) -> Result<PathBuf> {
     let path = dir.join(LEAF_SERVER_CONF);
     let operator_jwt = kept_operator_jwt(&path, &keys.operator);
     let text = server_conf(&keys, operator_jwt.as_deref(), &revocations, LEAF_SERVER_CONF_HEADER)?;
-    fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    files::replace_file(&path, &text)?;
     Ok(path)
 }
 
@@ -507,7 +506,7 @@ pub(crate) fn write_server_conf_team_jetstream(dir: &Path) -> Result<()> {
             None => format!("{line}\n"),
         })
         .collect();
-    fs::write(dir.join(SERVER_CONF), conf)?;
+    files::replace_file(&dir.join(SERVER_CONF), &conf)?;
     Ok(())
 }
 

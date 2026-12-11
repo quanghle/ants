@@ -77,11 +77,23 @@ pub fn replace_creds(path: &Path, jwt: &str, user: &KeyPair, xkey: Option<&XKey>
 /// Replace the file at `path` with `contents` at once: written beside it, readable by its owner only, then renamed
 /// over it.
 pub(crate) fn replace_secret(path: &Path, contents: &str) -> Result<()> {
+    replace_with(path, contents, write_secret)
+}
+
+/// Replace the file at `path` with `contents` at once, as [`replace_secret`] does but with the default permissions:
+/// what reads it, such as a nats-server reloading its configuration, never finds it half written.
+pub(crate) fn replace_file(path: &Path, contents: &str) -> Result<()> {
+    replace_with(path, contents, |path, contents| {
+        fs::write(path, contents).with_context(|| format!("writing {}", path.display()))
+    })
+}
+
+fn replace_with(path: &Path, contents: &str, write: impl FnOnce(&Path, &str) -> Result<()>) -> Result<()> {
     let name = path.file_name().with_context(|| format!("{} names no file", path.display()))?;
     let mut temporary = name.to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = path.with_file_name(temporary);
-    let written = write_secret(&temporary, contents)
+    let written = write(&temporary, contents)
         .and_then(|()| fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display())));
     if written.is_err() {
         let _ = fs::remove_file(&temporary);

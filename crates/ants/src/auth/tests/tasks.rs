@@ -174,9 +174,10 @@ async fn the_signer_keeps_the_task_log_ants_and_humans_ask_it_to_change() {
     serving.abort();
 }
 
-/// The next message in `ant`'s inbox, read as its daemon reads it, within 10 s.
+/// The next message in `ant`'s inbox, read as its daemon reads it: awaited for as long as a loaded CI machine may take
+/// the keeper to retry, a bound only against a hang.
 pub(super) async fn next_in_inbox(inbox: &mut bus::Pull) -> Envelope {
-    let msg = timeout(Duration::from_secs(10), inbox.next()).await.expect("a message in the inbox").unwrap().unwrap();
+    let msg = timeout(Duration::from_secs(60), inbox.next()).await.expect("a message in the inbox").unwrap().unwrap();
     msg.double_ack().await.unwrap();
     serde_json::from_slice(&msg.payload).unwrap()
 }
