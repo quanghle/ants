@@ -1,6 +1,7 @@
 //! A task board's view, under Work in the nav: the board as `ants board show` prints it ([`BoardView`]), its triage,
-//! its pause and its stalled tasks among it, read every while ([`super::reads`]), a task in hand marked that has an open
-//! question to the human, from the questions the chat read. A task's line is selected: Enter shows
+//! its pause and its stalled tasks among it, read every while ([`super::reads`]). A task in hand is marked when an open
+//! question to the human is on its threads: one in the human's own inbox that no answer was read to or is being sent
+//! to. A task's line is selected: Enter shows
 //! the task (`/task show`), `a` writes `/task assign`, `i` writes `/task supply-input` for a named input wait, `r`
 //! opens the thread of a wait on this human, `c` writes `/task create`, and `p` writes `/board pause` or `/board resume`.
 //! Home's line ([`home_line`]) tells the tasks assigned to the
@@ -85,6 +86,9 @@ impl Page {
         Self { prefix, selected: Selection::default() }
     }
 
+    /// The questions are not cached with the board read: they come from the threads' facts and the answers being sent,
+    /// which change between board reads, and a question answered in the chat must drop its mark at once. They are
+    /// found by walking the threads' facts, which hold only the questions still unanswered.
     fn view(&self, data: &Data, now: DateTime<Utc>) -> Option<BoardView> {
         let none = TeamDirectory::default();
         let asked = ants_client::home::open_questions(data);
