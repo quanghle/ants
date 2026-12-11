@@ -49,6 +49,7 @@ const CLI: &[(&str, Chat)] = &[
         Shown("Work: `r` on a task waiting on this human opens its attempt's thread, where a text alone replies"),
     ),
     ("inbox", Shown("home: the replies not read yet, read once their thread shows; `u` marks them unread")),
+    ("questions", Shown("home: the questions to the human not answered yet, each with its options to pick from")),
     ("colony", Shown("the nav's ants with their states, and the ant view of each")),
     ("colony set", Slash("colony")),
     ("colony list", Slash("colony")),

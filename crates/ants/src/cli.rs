@@ -196,6 +196,18 @@ pub(crate) enum Command {
         #[arg(value_name = "PICK", required = true, num_args = 1..)]
         answer: Vec<String>,
     },
+    /// List every question an ant asked the CLI's human with ask_human that no answer was read to, whatever its thread
+    /// and whether it was read: the message id `ants answer` takes, the thread, the asking ant, how long ago, and the
+    /// questions with their options numbered. Read from the human's own inbox and what it and its assistant sent, not
+    /// from every thread, so it answers at once on a colony with a large stream. Needs a human's credentials.
+    Questions {
+        /// How far back to read, such as 90m, 24h or 7d; 0 for everything the stream keeps.
+        #[arg(long, value_name = "DURATION", value_parser = ants_proto::duration::parse, default_value = "7d")]
+        since: Duration,
+        /// One JSON object per question message: `id`, `seq`, `at`, `thread`, `from`, `to` and `questions`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Threads read back from the stream across inboxes (both ways), channel posts, notes, escalations, tool requests
     /// and decisions, and dead letters: list the recent ones, find those mentioning a text, show one's whole history,
     /// or search messages by sender, recipient, channel, kind, time and text; title, pin, archive or summarise one.
@@ -659,6 +671,16 @@ mod tests {
         assert_matches!(cli.command.unwrap(), Command::Reply(send::ReplyArgs { task, words, .. })
             if task.as_str() == "sq-1rm.2" && words == ["not", "before", "Friday"]);
         assert!(Cli::try_parse_from(["ants", "reply"]).is_err(), "no task");
+    }
+
+    #[test]
+    fn questions_looks_back_a_week_unless_told_otherwise_and_prints_json_on_request() {
+        let cli = Cli::try_parse_from(["ants", "questions"]).unwrap();
+        assert_matches!(cli.command.unwrap(), Command::Questions { since, json: false }
+            if since == std::time::Duration::from_hours(168));
+        let cli = Cli::try_parse_from(["ants", "questions", "--since", "2h", "--json"]).unwrap();
+        assert_matches!(cli.command.unwrap(), Command::Questions { since, json: true }
+            if since == std::time::Duration::from_hours(2));
     }
 
     #[test]

@@ -138,11 +138,7 @@ async fn scan_opening(
 /// Connect as the CLI's human: only a human's credentials get stream messages by sequence.
 pub async fn connect(nats: &Nats<'_>) -> Result<jetstream::Context> {
     if !nats.me.role.is_human() {
-        bail!(
-            "the credentials of {} are an ant's, which read no other inbox; `ants thread` reads them all with a \
-             human's",
-            nats.me.id
-        );
+        bail!("the credentials of {} are an ant's, which read no other inbox; a human's read them all", nats.me.id);
     }
     Ok(nats.connect("ants-thread").await?.1)
 }

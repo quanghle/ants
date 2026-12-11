@@ -46,6 +46,7 @@ pub(crate) mod keys;
 pub(crate) mod leaf;
 pub(crate) mod login;
 pub(crate) mod notify;
+pub(crate) mod questions;
 pub(crate) mod remind;
 pub(crate) mod renew;
 pub(crate) mod retire;
@@ -105,6 +106,7 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
         Command::Notes { thread, attach, text, json } => send::notes(&nats()?, thread, attach, text, json).await,
         Command::React { message, reaction, remove } => send::react(&nats()?, message, reaction, remove).await,
         Command::Answer { message, answer } => send::answer(&nats()?, message, answer).await,
+        Command::Questions { since, json } => Box::pin(questions::run(&nats()?, since, json)).await,
         Command::Thread(command) => thread::run(&nats()?, command).await,
         Command::Trail(command) => trail::run(&nats()?, command).await,
         Command::Digest { since } => summary::digest(&nats()?, since).await,
