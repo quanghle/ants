@@ -1,7 +1,8 @@
 # The built-in harness definitions. A config file's [harnesses.<name>] table of the same name replaces one whole.
-# `sign_in` is the command a human runs when the harness reports it is not signed in. `rate_limited` and
-# `quota_exhausted` add phrases of the harness's errors that mean a provider rate limit or an exhausted quota to the
-# common ones (HTTP 429/529, "rate limit", "overloaded", "quota exceeded", "usage limit" and the like).
+# `sign_in` is the command a human runs when the harness reports it is not signed in. `rate_limited`,
+# `quota_exhausted` and `model_unavailable` add phrases of the harness's errors that mean a provider rate limit, an
+# exhausted quota or a model the provider says is not available to the common ones (HTTP 429/529, "rate limit",
+# "overloaded", "quota exceeded", "usage limit", "model ... is not available" and the like).
 # `context_overflow` lists phrases of its prompt errors that mean the session outgrew the model's context window,
 # besides those every harness shares. `window` is the model's context window in tokens, when known, and
 # `history_budget` the bytes of the thread's history a rebuilt session is seeded with; a `context` value may set

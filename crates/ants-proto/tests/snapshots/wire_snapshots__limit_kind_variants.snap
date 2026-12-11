@@ -5,5 +5,6 @@ expression: value
 [
   "rate_limit",
   "quota",
+  "model_unavailable",
   "unknown"
 ]

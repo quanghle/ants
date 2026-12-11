@@ -355,3 +355,68 @@ mod hub {
         assert_eq!(stall.of(&anyhow::anyhow!("a harness failed"), SETTLES, async || true).await, None);
     }
 }
+
+#[tokio::test]
+async fn a_model_the_provider_says_is_unavailable_holds_the_messages_without_spending_an_attempt() {
+    let Some((bus, mut replies)) = Bus::start().await else { return };
+    let (launch, log, _) = fake::launch();
+    log.locked().knobs.limited = Some("Execution failed: Model \"claude-opus-5.5\" is not available.".to_owned());
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let thread = ThreadId::generate();
+    let (_, seq) = bus.send(&thread, "a").await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let notice = next_envelope(&mut replies).await;
+        assert_eq!(notice.thread_id, thread);
+        assert_eq!(notice.notice, Some(NoticeKind::ModelUnavailable));
+        assert!(notice.text.contains("held for its model") && notice.escalation.is_none(), "{}", notice.text);
+        assert!(notice.text.contains("spending no attempts"), "{}", notice.text);
+        until("prompts tried again", || log.locked().prompted >= 3).await;
+        assert_eq!(bus.workload.limited().map(|l| l.kind), Some(LimitKind::ModelUnavailable));
+        assert!(timeout(Duration::from_millis(100), replies.next()).await.is_err(), "told once");
+        assert!(!bus.marked(seq).await, "no attempt is recorded");
+        assert_eq!(bus.consumer().await.num_redelivered, 0, "no delivery is spent");
+
+        log.locked().knobs.limited = None;
+        assert_eq!(next_reply(&mut replies).await, (thread.clone(), "a".to_owned()));
+        until("the hold cleared", || bus.workload.limited().is_none()).await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(log.locked().answered, ["a"]);
+    assert!(dead::list(&bus.stream).await.unwrap().is_empty());
+    assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
+async fn a_model_unavailable_past_its_limit_is_escalated_once() {
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    bus.model_escalate_after = Duration::from_millis(500);
+    let (launch, log, _) = fake::launch();
+    log.locked().knobs.limited = Some("Execution failed: Model \"claude-opus-5.5\" is not available.".to_owned());
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let thread = ThreadId::generate();
+    let (_, seq) = bus.send(&thread, "a").await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let told = next_envelope(&mut replies).await;
+        assert!(told.escalation.is_none(), "the first notice only says so on the thread");
+        let escalated = next_envelope(&mut replies).await;
+        assert_eq!(escalated.notice, Some(NoticeKind::ModelUnavailable));
+        let escalation = escalated.escalation.as_ref().expect("a level-0 escalation");
+        assert_eq!((escalation.reason, escalation.level), (EscalationReason::Harness, 0));
+        assert!(escalated.text.contains("has been held for its model"), "{}", escalated.text);
+        let prompted = log.locked().prompted;
+        until("more tries", || log.locked().prompted >= prompted + 3).await;
+        assert!(timeout(Duration::from_millis(300), replies.next()).await.is_err(), "escalated once");
+        assert!(!bus.marked(seq).await && bus.consumer().await.num_redelivered == 0);
+
+        log.locked().knobs.limited = None;
+        assert_eq!(next_reply(&mut replies).await, (thread.clone(), "a".to_owned()));
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert!(dead::list(&bus.stream).await.unwrap().is_empty());
+}

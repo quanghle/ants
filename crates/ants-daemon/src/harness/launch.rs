@@ -291,6 +291,7 @@ impl Launch {
             mcp_sign_in: Vec::new(),
             rate_limited: Vec::new(),
             quota_exhausted: Vec::new(),
+            model_unavailable: Vec::new(),
             context_overflow: Vec::new(),
             window: None,
             history_budget: None,

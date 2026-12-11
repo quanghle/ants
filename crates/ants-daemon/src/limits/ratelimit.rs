@@ -1,13 +1,15 @@
-//! Provider limits a harness runs into: a rate limit or an overloaded provider, which passes within minutes, and an
-//! exhausted quota, which may take hours or a plan change. A message that meets one waits in hand, spending no
-//! attempt, and is tried again after a backoff, sooner when the error says when; an exhausted quota is told to a human
-//! once until a message gets past it.
+//! Provider limits a harness runs into: a rate limit or an overloaded provider, which passes within minutes, an
+//! exhausted quota, which may take hours or a plan change, and a model the provider says is not available, which
+//! usually comes back within minutes too. A message that meets one waits in hand, spending no attempt, and is tried
+//! again after a backoff, sooner when the error says when; an exhausted quota is told to a human once until a message
+//! gets past it, and a model not available is told on the thread once, then escalated once if it stays so for
+//! [`MODEL_ESCALATE_AFTER`].
 
 use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use ants_proto::{Envelope, HarnessLimit, LimitKind};
+use ants_proto::{Envelope, Escalation, EscalationReason, HarnessLimit, LimitKind};
 use chrono::{DateTime, Utc};
 use tokio::time::Instant;
 
@@ -50,6 +52,25 @@ const QUOTA_TEXTS: &[&str] = &[
     "credit balance is too low",
     "out of credits",
 ];
+
+/// Phrases, lowercase, that say something "is not available" or the like: a model unavailable when `model` comes
+/// shortly before one ([`MODEL_REACH`]); a definition adds phrases that need no `model` ([`Harness::model_unavailable`]).
+/// The model not existing, or the account having no access to it, says none of these: that is a failure to fix in the
+/// ant's settings, not a wait.
+const UNAVAILABLE_TEXTS: &[&str] = &[
+    "is not available",
+    "isn't available",
+    "is unavailable",
+    "is currently unavailable",
+    "is temporarily unavailable",
+    "not currently available",
+    "is not currently available",
+    "unavailable at this time",
+    "model_not_available",
+];
+
+/// How many bytes before a phrase of [`UNAVAILABLE_TEXTS`] the word `model` may stand.
+const MODEL_REACH: usize = 80;
 
 /// HTTP statuses of a rate limit and of an overloaded provider, counted only after a word that makes them one
 /// ([`STATUS_WORDS`]), so that a number in a path or a timestamp is none.
@@ -106,6 +127,7 @@ impl fmt::Display for Limited {
             LimitKind::OpenFiles => {
                 write!(f, "{} cannot start, the daemon out of open files: {}", self.harness, self.detail)
             }
+            LimitKind::ModelUnavailable => write!(f, "{}'s model is not available: {}", self.harness, self.detail),
             _ => write!(f, "{} is rate limited: {}", self.harness, self.detail),
         }
     }
@@ -122,7 +144,13 @@ pub fn classify(harness: &Harness, detail: &str) -> Option<Limited> {
     };
     let quota = says(QUOTA_TEXTS, &harness.quota_exhausted);
     if !quota && !says(RATE_LIMITED_TEXTS, &harness.rate_limited) && !has_status(&text) {
-        return None;
+        let own = harness.model_unavailable.iter().any(|phrase| text.contains(&phrase.trim().to_lowercase()));
+        return (own || model_unavailable(&text)).then(|| Limited {
+            harness: harness.name().to_owned(),
+            kind: LimitKind::ModelUnavailable,
+            retry_after: retry_after(&text, Utc::now()),
+            detail: detail.to_owned(),
+        });
     }
     let retry_after = retry_after(&text, Utc::now());
     let kind = if quota && retry_after.is_none_or(|wait| wait > SHORT_QUOTA) {
@@ -131,6 +159,19 @@ pub fn classify(harness: &Harness, detail: &str) -> Option<Limited> {
         LimitKind::RateLimit
     };
     Some(Limited { harness: harness.name().to_owned(), kind, retry_after, detail: detail.to_owned() })
+}
+
+/// Whether `text`, lowercase, says the model is not available: `model` a little before one of [`UNAVAILABLE_TEXTS`].
+fn model_unavailable(text: &str) -> bool {
+    UNAVAILABLE_TEXTS.iter().any(|phrase| {
+        text.match_indices(phrase).any(|(at, _)| {
+            let mut from = at.saturating_sub(MODEL_REACH);
+            while !text.is_char_boundary(from) {
+                from += 1;
+            }
+            text[from..at].contains("model")
+        })
+    })
 }
 
 /// Whether `chunk`, a piece of a streamed reply, reads as a harness's error or notice rather than as part of an answer:
@@ -229,21 +270,31 @@ impl Backoff {
 pub struct Backoffs {
     pub rate_limit: Backoff,
     pub quota: Backoff,
+    pub model: Backoff,
+    /// How long after the first report of a model not available a human is told, once, that it lasts.
+    pub model_escalate_after: Duration,
 }
 
 impl Backoffs {
     fn of(&self, kind: LimitKind) -> &Backoff {
         match kind {
             LimitKind::Quota => &self.quota,
+            LimitKind::ModelUnavailable => &self.model,
             _ => &self.rate_limit,
         }
     }
 }
 
-/// 30 s doubling to 10 min for a rate limit, 15 min doubling to 2 h for an exhausted quota.
+/// How long a model not available holds the messages before a human is told that it lasts.
+pub const MODEL_ESCALATE_AFTER: Duration = Duration::from_hours(1);
+
+/// 30 s doubling to 10 min for a rate limit, 15 min doubling to 2 h for an exhausted quota, 1 min doubling to 10 min
+/// for a model not available.
 pub const BACKOFFS: Backoffs = Backoffs {
     rate_limit: Backoff { first: Duration::from_secs(30), max: Duration::from_mins(10) },
     quota: Backoff { first: Duration::from_mins(15), max: Duration::from_hours(2) },
+    model: Backoff { first: Duration::from_mins(1), max: Duration::from_mins(10) },
+    model_escalate_after: MODEL_ESCALATE_AFTER,
 };
 
 /// Whether messages wait out a provider limit, and since when the harness has reported limits.
@@ -258,8 +309,10 @@ struct Period {
     since: Option<DateTime<Utc>>,
     /// The waits since then, each a step of the backoff.
     hits: u32,
-    /// A human has been told of an exhausted quota since then.
+    /// A human has been told of an exhausted quota, or the thread of a model not available, since then.
     told: bool,
+    /// A human has been told since then that a model stays not available.
+    escalated: bool,
     /// The wait is for an exhausted quota.
     quota: bool,
 }
@@ -269,8 +322,11 @@ struct Period {
 pub struct Hold {
     /// What the colony entry shows.
     pub shown: HarnessLimit,
-    /// Whether a human is to be told of it: an exhausted quota, first since a message got past a limit.
+    /// Whether a human is to be told of it: an exhausted quota, or a model not available, first since a message got
+    /// past a limit.
     pub tell: bool,
+    /// Whether a human is to be told that a model has stayed not available past [`Backoffs::model_escalate_after`], once.
+    pub escalate: bool,
 }
 
 impl Throttle {
@@ -292,8 +348,12 @@ impl Throttle {
         };
         period.until = Some(until);
         period.quota = limited.kind == LimitKind::Quota || waiting.is_some() && period.quota;
-        let tell = limited.kind == LimitKind::Quota && !std::mem::replace(&mut period.told, true);
-        Hold { shown: HarnessLimit { kind: limited.kind, since, until: until.1 }, tell }
+        let tell = matches!(limited.kind, LimitKind::Quota | LimitKind::ModelUnavailable)
+            && !std::mem::replace(&mut period.told, true);
+        let lasting = (wall - since).to_std().is_ok_and(|held| held >= backoffs.model_escalate_after);
+        let escalate =
+            limited.kind == LimitKind::ModelUnavailable && lasting && !std::mem::replace(&mut period.escalated, true);
+        Hold { shown: HarnessLimit { kind: limited.kind, since, until: until.1 }, tell, escalate }
     }
 
     /// Whether prompts wait.
@@ -327,6 +387,11 @@ impl Throttle {
         self.period().told = false;
     }
 
+    /// Telling a human that a model stays not available failed: the next limit tries again.
+    pub fn unescalated(&self) {
+        self.period().escalated = false;
+    }
+
     /// A message was handled without a limit: the next one starts the backoff over and is told again.
     pub fn settled(&self) {
         let mut period = self.period();
@@ -340,22 +405,33 @@ impl Throttle {
     }
 }
 
+/// The most of what the harness said that a notice quotes, cut with an ellipsis.
+fn excerpt(detail: &str) -> String {
+    let mut excerpt: String = detail.trim().chars().take(DETAIL_CHARS).collect();
+    if detail.trim().chars().nth(DETAIL_CHARS).is_some() {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+/// `span` as a notice says it: `2 h`, `10 min`, else as Rust shows it.
+fn span(span: Duration) -> String {
+    match span.as_secs() {
+        s if s >= 3600 && s % 3600 == 0 => format!("{} h", s / 3600),
+        s if s >= 60 && s % 60 == 0 => format!("{} min", s / 60),
+        _ => format!("{span:?}"),
+    }
+}
+
 /// The notice `to` the owner of the thread whose message found the quota of the ant's harness exhausted
 /// ([`OutageNotice`]) that messages wait, or go to the ant's fallbacks ([`crate::limits::fallback`]), and when the harness is
 /// tried again, at most `max` apart.
 pub fn notice(to: &OutageNotice<'_>, limited: &Limited, shown: &HarnessLimit, max: Duration) -> Envelope {
     let (ant, machine) = (to.ant, to.machine);
-    let mut detail: String = limited.detail.trim().chars().take(DETAIL_CHARS).collect();
-    if limited.detail.trim().chars().nth(DETAIL_CHARS).is_some() {
-        detail.push('…');
-    }
+    let detail = excerpt(&limited.detail);
     let harness = &limited.harness;
     let until = shown.until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let max = match max.as_secs() {
-        s if s >= 3600 && s % 3600 == 0 => format!("{} h", s / 3600),
-        s if s >= 60 && s % 60 == 0 => format!("{} min", s / 60),
-        _ => format!("{max:?}"),
-    };
+    let max = span(max);
     let back = format!("{harness} once its quota is back, tried at {until}, then at most {max} apart");
     let meanwhile = to.meanwhile(&back).unwrap_or_else(|| {
         format!(
@@ -369,6 +445,48 @@ pub fn notice(to: &OutageNotice<'_>, limited: &Limited, shown: &HarnessLimit, ma
         own = to.own(),
     );
     to.with_text(text).as_notice(ants_proto::NoticeKind::Quota)
+}
+
+/// The notice `to` the owner of the thread whose message found the ant's model not available ([`OutageNotice`]), that
+/// messages wait, spending no attempts, and when the model is tried again, at most `max` apart. With `escalate`, the
+/// hold having lasted past its limit (`held` long), it carries a level-0 `harness` escalation, so `ants webhook serve`
+/// pushes it, and says a human has to look at the model.
+pub fn model_notice(
+    to: &OutageNotice<'_>,
+    limited: &Limited,
+    shown: &HarnessLimit,
+    max: Duration,
+    escalate: bool,
+) -> Envelope {
+    let (ant, machine) = (to.ant, to.machine);
+    let (detail, harness) = (excerpt(&limited.detail), &limited.harness);
+    let until = shown.until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let (max, wait) = (span(max), "spending no attempts");
+    let text = if escalate {
+        let held = (Utc::now() - shown.since).to_std().unwrap_or_default();
+        let held = span(Duration::from_secs(held.as_secs() / 60 * 60));
+        format!(
+            "[ants] {ant} has been held for its model for {held}: harness {harness} on {machine} still reports it not \
+             available ({detail}).\nMessages to {ant} keep waiting, {wait}, tried again at {until}, then at most {max} \
+             apart. Check that the model is still offered to the account, or change the model in {ant}'s settings.",
+        )
+    } else {
+        format!(
+            "[ants] {ant} is held for its model: harness {harness} on {machine} reports its model not available \
+             ({detail}).\nMessages to {ant} wait meanwhile, {wait}; they are tried again at {until}, then at most {max} \
+             apart until the model answers.",
+        )
+    };
+    let notice = to.with_text(text).as_notice(ants_proto::NoticeKind::ModelUnavailable);
+    let level0 = escalate.then(|| {
+        Escalation::new_from(
+            ant.clone(),
+            to.envelope.thread_id.clone(),
+            EscalationReason::Harness,
+            notice.creator.as_ref(),
+        )
+    });
+    notice.with_escalation(level0)
 }
 
 #[cfg(test)]
@@ -627,17 +745,43 @@ mod tests {
     }
 
     #[test]
+    fn a_model_the_provider_says_is_not_available_is_told_from_one_that_does_not_exist() {
+        let model = |detail: &str| classified("copilot", detail).map(|(kind, _)| kind);
+        let unavailable = Some(LimitKind::ModelUnavailable);
+        assert_eq!(model("Execution failed: Model \"claude-opus-5.5\" is not available."), unavailable);
+        assert_eq!(model("Error: The model `gpt-5` is currently unavailable. Try again later."), unavailable);
+        assert_eq!(model("Error: Model claude-opus-5.5 isn't available right now, retry in 90s"), unavailable);
+        assert_eq!(
+            classified("copilot", "Model gpt-5 is not available. retry in 90s"),
+            Some((LimitKind::ModelUnavailable, Some(Duration::from_secs(90))))
+        );
+        for failure in [
+            "Execution failed: Model \"nope\" does not exist",
+            "Error: unknown model nope",
+            "The model `nope` was not found or you do not have access to it",
+            "Error: tool `lint` is not available",
+            "Error: the build is not available because the model of the sandbox is unrelated to a very long stretch of text that goes on",
+        ] {
+            assert_eq!(model(failure), None, "{failure}");
+        }
+        assert_eq!(model("Model overloaded: model is not available, 529 Overloaded"), Some(LimitKind::RateLimit));
+    }
+
+    #[test]
     fn a_definition_adds_its_own_phrases() {
         let defined = crate::harness::parse_definitions(
-            "[harnesses.custom]\ncommand = \"x\"\nrate_limited = [\"Slow Down\"]\nquota_exhausted = [\"plan cap\"]",
+            "[harnesses.custom]\ncommand = \"x\"\nrate_limited = [\"Slow Down\"]\nquota_exhausted = [\"plan cap\"]\n\
+             model_unavailable = [\"Brain Down\"]",
         )
         .unwrap();
         let harnesses = Harnesses::builtin().define(defined).unwrap();
         let custom = harnesses.get("custom").unwrap();
         assert_eq!(classify(&custom, "please SLOW DOWN").map(|l| l.kind), Some(LimitKind::RateLimit));
         assert_eq!(classify(&custom, "plan cap reached").map(|l| l.kind), Some(LimitKind::Quota));
+        assert_eq!(classify(&custom, "the brain down").map(|l| l.kind), Some(LimitKind::ModelUnavailable));
         let copilot = harnesses.get("copilot").unwrap();
         assert_eq!(classify(&copilot, "please slow down"), None, "only the defining harness's phrases");
+        assert_eq!(classify(&copilot, "the brain down"), None);
     }
 
     #[test]
@@ -659,6 +803,8 @@ mod tests {
         let backoffs = Backoffs {
             rate_limit: Backoff { first: Duration::from_secs(30), max: Duration::from_secs(100) },
             quota: Backoff { first: Duration::from_secs(600), max: Duration::from_secs(3600) },
+            model: Backoff { first: Duration::from_secs(60), max: Duration::from_secs(600) },
+            model_escalate_after: Duration::from_secs(3600),
         };
         let limited = |kind, retry_after| Limited { harness: "h".to_owned(), kind, retry_after, detail: String::new() };
         let rate = limited(LimitKind::RateLimit, None);
@@ -703,5 +849,53 @@ mod tests {
         let again = throttle.hit(&quota, &backoffs);
         assert!(again.tell && again.shown.since > first.shown.since, "a new period, told again");
         assert!((598..=600).contains(&waited(&again)), "the backoff starts over");
+    }
+
+    #[test]
+    fn a_model_not_available_is_told_on_its_thread_once_and_escalated_once_past_its_limit() {
+        let backoffs = Backoffs {
+            rate_limit: Backoff { first: Duration::from_secs(30), max: Duration::from_secs(100) },
+            quota: Backoff { first: Duration::from_secs(600), max: Duration::from_secs(3600) },
+            model: Backoff { first: Duration::from_secs(60), max: Duration::from_secs(600) },
+            model_escalate_after: Duration::from_secs(3600),
+        };
+        let model = Limited {
+            harness: "h".to_owned(),
+            kind: LimitKind::ModelUnavailable,
+            retry_after: None,
+            detail: String::new(),
+        };
+        let throttle = Throttle::default();
+        let waited = |hold: &Hold| (hold.shown.until - Utc::now()).num_seconds();
+        let lifted = |throttle: &Throttle| {
+            throttle.0.locked().until = Some((Instant::now(), Utc::now()));
+            assert!(throttle.lift());
+        };
+
+        let first = throttle.hit(&model, &backoffs);
+        assert!(first.tell && !first.escalate, "told on the thread when the hold starts");
+        assert!(throttle.is_held() && !throttle.is_quota_held(), "no fallback answers for a model");
+        assert!((58..=60).contains(&waited(&first)), "{first:?}");
+        for step in [120, 240, 480, 600, 600] {
+            lifted(&throttle);
+            let hold = throttle.hit(&model, &backoffs);
+            assert!(!hold.tell && !hold.escalate, "told once, not yet lasting");
+            assert!((step - 2..=step).contains(&waited(&hold)), "{step}: {hold:?}");
+        }
+
+        throttle.0.locked().since = Some(Utc::now() - chrono::Duration::minutes(61));
+        lifted(&throttle);
+        let lasting = throttle.hit(&model, &backoffs);
+        assert!(!lasting.tell && lasting.escalate, "lasting past the limit: escalated");
+        lifted(&throttle);
+        assert!(!throttle.hit(&model, &backoffs).escalate, "once");
+        throttle.unescalated();
+        lifted(&throttle);
+        assert!(throttle.hit(&model, &backoffs).escalate, "telling failed: again");
+
+        lifted(&throttle);
+        throttle.settled();
+        let again = throttle.hit(&model, &backoffs);
+        assert!(again.tell && !again.escalate, "a message got past it: a new hold, told on its thread again");
     }
 }

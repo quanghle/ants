@@ -62,7 +62,7 @@ pub enum EscalationReason {
     Asked,
     /// A prompt does not fit the model's context window, even in a fresh session.
     ContextWindow,
-    /// The ant's harness keeps failing to start, so messages wait for a human to fix it.
+    /// The ant's harness keeps failing to start, or its model stays unavailable, so messages wait for a human to fix it.
     Harness,
     /// JetStream storage passed its warning share ([`storage_warning_key`]); the stuck ant is the one that noticed.
     Storage,

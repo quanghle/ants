@@ -165,7 +165,7 @@ pub(super) fn reason_text(reason: EscalationReason) -> &'static str {
         EscalationReason::Approval => "a tool request awaits a decision",
         EscalationReason::Asked => "asked for help",
         EscalationReason::ContextWindow => "context window exceeded",
-        EscalationReason::Harness => "the harness keeps failing to start",
+        EscalationReason::Harness => "the harness cannot answer",
         EscalationReason::Question => "a question for a human",
         EscalationReason::Storage => "JetStream storage filling up",
         EscalationReason::Unknown => "reason unknown",

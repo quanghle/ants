@@ -72,6 +72,10 @@ pub struct Harness {
     /// Phrases of its errors that mean an exhausted provider quota, besides the common ones.
     #[serde(default)]
     pub(crate) quota_exhausted: Vec<String>,
+    /// Phrases of its errors that mean the provider says the model is not available, besides the common ones: messages
+    /// wait for the model, spending no attempts. An error that the model does not exist is no such phrase.
+    #[serde(default)]
+    pub(crate) model_unavailable: Vec<String>,
     /// Phrases of its prompt errors that mean the session outgrew the model's context window, besides the ones every
     /// harness shares ([`crate::limits::overflow`]).
     #[serde(default)]
@@ -476,8 +480,9 @@ impl Harness {
                 bail!("harness {name}: mcp_sign_in names {server} twice");
             }
         }
-        if self.rate_limited.iter().chain(&self.quota_exhausted).any(|phrase| phrase.trim().is_empty()) {
-            bail!("harness {name}: rate_limited and quota_exhausted phrases must not be blank");
+        let limits = self.rate_limited.iter().chain(&self.quota_exhausted).chain(&self.model_unavailable);
+        if limits.into_iter().any(|phrase| phrase.trim().is_empty()) {
+            bail!("harness {name}: rate_limited, quota_exhausted and model_unavailable phrases must not be blank");
         }
         if self.context_overflow.iter().any(|phrase| phrase.trim().is_empty()) {
             bail!("harness {name}: context_overflow phrases must not be blank");

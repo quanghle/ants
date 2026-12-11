@@ -354,7 +354,8 @@ impl Inbox<'_> {
 
     /// Hold the messages, `incoming` having met a provider limit, for the backoff, and show that in the colony entry.
     /// A rate limit passes quietly; an exhausted quota is told to the thread's owner, else the default human, once
-    /// until a message gets past a limit.
+    /// until a message gets past a limit, and so is a model not available, which is told once more, to be escalated,
+    /// if it stays so past its limit.
     pub(super) async fn wait_out_limit(&self, incoming: &Incoming, limited: &Limited) {
         let thread = &incoming.envelope.thread_id;
         status::state(self.client, self.ant, thread, State::Idle);
@@ -363,6 +364,10 @@ impl Inbox<'_> {
         let until = hold.shown.until;
         if limited.kind == ants_proto::LimitKind::OpenFiles {
             tracing::warn!(%thread, error = %limited, %until, "the daemon is out of open files; messages wait");
+            return;
+        }
+        if limited.kind == ants_proto::LimitKind::ModelUnavailable {
+            self.wait_for_model(incoming, limited, &hold).await;
             return;
         }
         if !hold.tell {
@@ -377,6 +382,38 @@ impl Inbox<'_> {
         if let Err(e) = bus::publish_json(self.js, notice.subject(), &notice, Some(&id)).await {
             tracing::warn!(%thread, error = format!("{e:#}"), "telling a human of the exhausted quota");
             self.holds.throttle.untold();
+        }
+    }
+
+    /// The notices of a hold for a model not available, `hold` being the hit that `limited` made: one on the thread when
+    /// the hold starts, and one carrying an escalation when it has lasted past its limit.
+    async fn wait_for_model(&self, incoming: &Incoming, limited: &Limited, hold: &ratelimit::Hold) {
+        let thread = &incoming.envelope.thread_id;
+        let until = hold.shown.until;
+        if !hold.tell && !hold.escalate {
+            tracing::info!(%thread, error = %limited, %until, "model not available; messages wait");
+            return;
+        }
+        let fallbacks = self.pool.fallbacks();
+        let max = self.pacing.backoffs.model.max;
+        let since = hold.shown.since.timestamp_millis();
+        for (escalate, due, kind) in [(false, hold.tell, "model"), (true, hold.escalate, "model-lasts")] {
+            if !due {
+                continue;
+            }
+            tracing::warn!(%thread, error = %limited, %until, escalate, "model not available; messages wait");
+            let to = self.outage_notice(incoming, &fallbacks);
+            let mut notice = ratelimit::model_notice(&to, limited, &hold.shown, max, escalate);
+            self.redactor.redact_string(&mut notice.text);
+            let id = format!("{kind}-{}-{since}", self.ant);
+            if let Err(e) = bus::publish_json(self.js, notice.subject(), &notice, Some(&id)).await {
+                tracing::warn!(%thread, error = format!("{e:#}"), "telling of the model not available");
+                if escalate {
+                    self.holds.throttle.unescalated();
+                } else {
+                    self.holds.throttle.untold();
+                }
+            }
         }
     }
 

@@ -234,6 +234,8 @@ pub enum LimitKind {
     /// Not the provider's limit but the machine's: the daemon ran out of open files starting the harness, passing as
     /// harnesses stop.
     OpenFiles,
+    /// The provider says the ant's model is not available: the ant is held for its model, which answers again unaided.
+    ModelUnavailable,
     /// A value from a newer daemon.
     #[serde(other)]
     Unknown,
@@ -246,6 +248,7 @@ impl LimitKind {
             Self::RateLimit => "rate-limited",
             Self::Quota => "out-of-quota",
             Self::OpenFiles => "out-of-files",
+            Self::ModelUnavailable => "model-unavailable",
             Self::Unknown => "limited",
         }
     }

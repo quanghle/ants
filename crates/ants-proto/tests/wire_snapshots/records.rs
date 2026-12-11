@@ -91,7 +91,10 @@ fn colony() {
         },
     );
     snap("activity_variants", &[Activity::Idle, Activity::Working, Activity::Unknown]);
-    snap("limit_kind_variants", &[LimitKind::RateLimit, LimitKind::Quota, LimitKind::Unknown]);
+    snap(
+        "limit_kind_variants",
+        &[LimitKind::RateLimit, LimitKind::Quota, LimitKind::ModelUnavailable, LimitKind::Unknown],
+    );
 }
 
 #[test]

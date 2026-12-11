@@ -38,7 +38,7 @@ fn every_wire_enum_s_as_str_is_the_name_serde_writes() {
     named_as_on_the_wire!(NoticeKind:
         Spend, SignedOut, Quota, Failing, NoFallback, GaveUp, Withdrawn, Expired, Unserved, Assistant, InPlace,
         RequestExpired, RequestCancelled, Steered, McpSignIn, RunSpent, RouteChange, Navigate, Unanswered, Asked,
-        TaskAssigned, TaskWaiting, TaskStalled, BoardEmpty
+        TaskAssigned, TaskWaiting, TaskStalled, BoardEmpty, ModelUnavailable
     );
     named_as_on_the_wire!(OrderState: Pending, Held, Underway, Applied, Refused);
     named_as_on_the_wire!(PromptEnd: Replied, NoReply, Cancelled, Capped, Failed, Unknown);

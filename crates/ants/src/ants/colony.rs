@@ -45,7 +45,7 @@ fn chain(entry: &ColonyEntry) -> String {
 
 /// What the ant is doing: `unserved` while its daemon cannot serve it, `paused` while an admin or its config pauses it,
 /// `fallback` while a fallback answers for its harness, `signed-out` while its harness is, `failing` while its harness
-/// keeps failing to start, `rate-limited` or `out-of-quota` while a provider limit holds its
+/// keeps failing to start, `rate-limited`, `out-of-quota` or `model-unavailable` while a provider limit holds its
 /// messages, else its activity.
 pub(crate) fn activity(entry: &ColonyEntry) -> &'static str {
     ants_client::teams::activity(entry)
@@ -139,6 +139,7 @@ fn limited_line(e: &ColonyEntry, now: DateTime<Utc>) -> Option<String> {
         LimitKind::Quota => "out of quota",
         LimitKind::RateLimit => "rate limited",
         LimitKind::OpenFiles => "out of open files on its machine",
+        LimitKind::ModelUnavailable => "held for its model (not available)",
         LimitKind::Unknown => "held back by a provider limit",
     };
     let wait = format!("messages to {} wait, spending no attempts", e.ant);

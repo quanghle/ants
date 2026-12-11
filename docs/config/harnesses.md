@@ -114,6 +114,7 @@ gate = { mode = "default" }                    # args and/or mode of a trail-gat
 context_overflow = ["context too long"]        # extra context-overflow error substrings
 rate_limited = ["slow down"]                   # extra rate-limit error substrings
 quota_exhausted = ["monthly cap reached"]      # extra quota-exhausted error substrings
+model_unavailable = ["model is down"]          # extra model-not-available error substrings
 window = 200000                                # optional context window (tokens); sizes history seed
 history_budget = 65536                         # optional history seed budget (bytes)
 memory_files = ["AGENTS.md", "~/.custom/*.md"] # memory files an admin's read shows (see Memory files)
@@ -386,14 +387,15 @@ When a harness cannot run prompts for an environmental reason, the daemon holds 
 - **Provider limits** (classified from prompt errors, or from Copilot/Antigravity replies ≤ 4096 chars whose streamed chunks all start with `Error:`, `API Error:`, `Info:` or `⚠`):
   - *Rate limit / overload* (HTTP `429`/`529`, `rate limit`, `too many requests`, `overloaded`, `resource_exhausted`, `exhausted your capacity`, `rate_limited`, or a quota resetting within 5 m): backs off `30s` doubling to `10m` (logged only).
   - *Exhausted quota* (`insufficient_quota`, `quota exceeded`, `usage limit`, `spending limit`, `credit balance is too low`, `quota_exhausted`, plus built-in Copilot/Claude/Antigravity quota phrases): notifies the owner once on the thread and backs off `15m` doubling to `2h`.
-  - Explicit retry hints in the error (`retry after 30s`, `resets in 2h27m3s`, `retryDelay`, epoch after `|`) override the delay within the cap. Publishes `limited` (`rate_limit` or `quota`, `since`, `until`) in `ants_colony`.
+  - *Model not available* (the provider says the ant's model is not available, as copilot-sdk's `Execution failed: Model "claude-opus-5.5" is not available.`: an error saying `model` shortly before `is not available`, `is unavailable`, `is currently unavailable` or the like, or a `model_unavailable` phrase of the harness's definition): holds the ant's messages as a rate limit does, spending no attempt or delivery, and backs off `1m` doubling to `10m`. The thread's owner is told once on the thread that the ant is held for its model. If the hold lasts `1h` from the first report, a second notice carrying a level-0 `harness` escalation goes out, once; no more are sent until a message gets past the hold. A model that does not exist, or that the account has no access to, is no such error: the prompt fails as any other and is retried and dead-lettered as usual, so a wrong `model` in the ant's settings shows at once. Fallbacks do not answer for a model hold.
+  - Explicit retry hints in the error (`retry after 30s`, `resets in 2h27m3s`, `retryDelay`, epoch after `|`) override the delay within the cap. Publishes `limited` (`rate_limit`, `quota` or `model_unavailable`, `since`, `until`) in `ants_colony`.
   - Retry notices the harness streams before an attempt that succeeds (Copilot's `Info: … Retrying...`, Antigravity's `⚠ API error (attempt N): …`) are dropped from the answer when the last of them ends a line, or ends a sentence the answer does not continue on the same line; status updates still show them. An answer whose own first chunk starts like an error line (`Error:` followed by more of the same sentence) is sent whole.
 - **Out of open files** (an error saying `Too many open files`, EMFILE or ENFILE, at a harness start or prompt): a hold of the machine, not of the message, so no startup failure either: backs off as a rate limit (`30s` doubling to `10m`, logged as a warning), publishing `limited` of kind `open_files` ([operations.md](../operations.md#services)).
 - **Startup failures** (missing/broken binary, bad flags/mode/model): retried as normal prompt failures on a single thread (dead-lettered after 5 attempts). After **3 startup failures within 10 m across ≥ 2 threads** with no success in between, a breaker opens: holds messages, publishes `failing` (`since`, `error`) in `ants_colony`, sends one direct notice with a level-0 `harness` escalation (`ants harness check --harness NAME`), and probes every 60 s with the ant's settings. After a probe succeeds, one failure before a message completes reopens the breaker immediately without re-notifying.
 
 ## Fallbacks
 
-An ant's optional `fallback` list names harnesses and models tried in order while its own harness is signed out, out of quota or behind an open startup breaker; a rate limit is still waited out. Each entry is one of:
+An ant's optional `fallback` list names harnesses and models tried in order while its own harness is signed out, out of quota or behind an open startup breaker; a rate limit, or a model not available, is still waited out. Each entry is one of:
 
 - `"<harness>"`: that harness with its default model, e.g. `"claude"`.
 - `"<harness>:<model>"`: that harness with that model (split at the first `:`), e.g. `"copilot:gpt-5"`.

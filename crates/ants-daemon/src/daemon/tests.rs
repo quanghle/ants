@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use ants_proto::{
     Attachment, AttachmentHandle, ChannelEntry, ChannelId, ChannelPost, DEFAULT_TURN_BUDGET, EscalationReason, Hold,
-    Humans, JsDomain, LimitKind, Pick, PromptEnd, QueueRequest, QueuedMessage, Role, State, StatusEvent, StatusUpdate,
-    ThreadId, Uuid, WEBHOOK_ALLOW,
+    Humans, JsDomain, LimitKind, NoticeKind, Pick, PromptEnd, QueueRequest, QueuedMessage, Role, State, StatusEvent,
+    StatusUpdate, ThreadId, Uuid, WEBHOOK_ALLOW,
 };
 use ants_test_support::{NatsServer as Server, eventually_every, free_port};
 use async_nats::jetstream::consumer::PullConsumer;
@@ -95,6 +95,8 @@ struct Bus {
     retry_delay: Duration,
     /// How often the messages the hub refused or did not answer are tried again.
     store_every: Duration,
+    /// How long a model not available holds the messages before a human is told that it lasts.
+    model_escalate_after: Duration,
     lifecycle: Option<crate::provider::events::Lifecycle>,
     /// Built-in sense, for an ant using it.
     sense: Option<crate::sense::Sense>,
@@ -163,6 +165,7 @@ impl Bus {
             account: None,
             retry_delay: Duration::from_millis(300),
             store_every: STORE_EVERY,
+            model_escalate_after: Duration::from_hours(1),
             lifecycle: None,
             sense: None,
             builtin: None,
@@ -339,6 +342,8 @@ impl Bus {
                         max: Duration::from_millis(300),
                     },
                     quota: ratelimit::Backoff { first: Duration::from_millis(200), max: Duration::from_millis(400) },
+                    model: ratelimit::Backoff { first: Duration::from_millis(100), max: Duration::from_millis(300) },
+                    model_escalate_after: self.model_escalate_after,
                 },
                 fallback_retry: Duration::from_millis(300),
                 store_every: self.store_every,

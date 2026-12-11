@@ -44,6 +44,9 @@ pub enum NoticeKind {
     /// A run the ant started with `run_trail` while answering a trail step ended or stopped: the notice, on the step's
     /// thread to its conductor, tells what the runs started answering the step spent ([`Envelope::trail_spent`]).
     RunSpent,
+    /// The provider says the ant's model is not available: messages wait, spending no attempts, until it answers.
+    /// Sent when the hold starts, and once more, carrying an escalation, if it outlasts its limit.
+    ModelUnavailable,
     /// The ant answering a trail step asks the step's run to change its route with change_route, or tells it of a run it
     /// started answering the step with run_trail, a detour: the notice, on the step's thread to its conductor, carries
     /// the change ([`Envelope::route_change`]).
@@ -89,6 +92,7 @@ impl NoticeKind {
             Self::Steered => "steered",
             Self::McpSignIn => "mcp_sign_in",
             Self::RunSpent => "run_spent",
+            Self::ModelUnavailable => "model_unavailable",
             Self::RouteChange => "route_change",
             Self::Navigate => "navigate",
             Self::Unanswered => "unanswered",

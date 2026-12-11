@@ -18,12 +18,12 @@ if connection fails, report the error rather than guessing a server.
 ## Find a recipient
 
 ```sh
-ants colony            # state (live/stale), activity (idle/working/paused/signed-out/failing/rate-limited/out-of-quota/fallback), harness, agent, machine, capabilities, escalate_to, profile
+ants colony            # state (live/stale), activity (idle/working/paused/signed-out/failing/rate-limited/out-of-quota/model-unavailable/fallback), harness, agent, machine, capabilities, escalate_to, profile
 ants colony --json     # the colony's settings ({"settings": …}), then one JSON entry per line
 ```
 
 Pick a `live` ant whose capabilities match the request. Avoid a `signed-out` or `failing` ant: its messages wait
-unanswered until a human signs in or fixes the harness as listed below the table. A `rate-limited` or `out-of-quota`
+unanswered until a human signs in or fixes the harness as listed below the table. A `rate-limited`, `out-of-quota` or `model-unavailable`
 ant answers late: its messages wait, spending no attempts, until the time listed below the table. Without a clear
 match, omit `@ant` so `system-messenger` routes by capability if no personal assistant is assigned.
 
