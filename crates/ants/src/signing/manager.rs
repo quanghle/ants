@@ -448,6 +448,7 @@ mod tests {
                 config: Some(config.clone()),
                 dir: Some(team.clone()),
                 no_push: false,
+                revocation_url: None,
             };
             let err =
                 format!("{:#}", retire::retire(&args("lead"), Some(&js), WAIT, &server.url, None).await.unwrap_err());

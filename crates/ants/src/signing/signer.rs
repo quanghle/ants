@@ -124,7 +124,7 @@ pub fn print(request: &AntRequest, event: &Event) {
         match event {
             Event::Retired { revoked, push_error: None } => println!("retired for {asked}: {revoked} keys revoked"),
             Event::Retired { revoked, push_error: Some(e) } => println!(
-                "retired for {asked}: {revoked} keys revoked, but pushing the account failed ({e}): `ants auth push`"
+                "retired for {asked}: {revoked} keys revoked, but recording or enforcing the revocations failed ({e}): `ants auth push`"
             ),
             Event::Refused(reason) => println!("refused {asked}: {reason}"),
             other => println!("{asked}: {other:?}"),

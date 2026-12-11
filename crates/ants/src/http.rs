@@ -118,9 +118,35 @@ pub(crate) async fn fetch_with_headers(
     body: Option<(&str, Vec<u8>)>,
     limit: usize,
 ) -> Result<(StatusCode, HeaderMap, Bytes)> {
+    fetch_trusting(method, url, headers, body, limit, None).await
+}
+
+/// [`fetch_with_headers`], an https:// server trusted through `tls` instead of the system's CA certificates when given.
+pub(crate) async fn fetch_trusting(
+    method: Method,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<(&str, Vec<u8>)>,
+    limit: usize,
+    tls: Option<&TlsConnector>,
+) -> Result<(StatusCode, HeaderMap, Bytes)> {
     let uri: Uri = url.parse().map_err(|_| anyhow!("a malformed URL"))?;
-    let (status, answer_headers, answer) = request(method, &uri, headers, body, limit, None).await?;
+    let (status, answer_headers, answer) = request(method, &uri, headers, body, limit, None, tls).await?;
     Ok((status, answer_headers, answer.unwrap_or_default()))
+}
+
+/// A TLS client trusting only the certificates of the PEM file at `path`.
+pub(crate) fn tls_connector_from_pem(path: &std::path::Path) -> Result<TlsConnector> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(path).with_context(|| format!("reading {}", path.display()))? {
+        let cert = cert.with_context(|| format!("reading {}", path.display()))?;
+        roots.add(cert).with_context(|| format!("{} holds a certificate that is not usable", path.display()))?;
+    }
+    if roots.is_empty() {
+        bail!("{} holds no certificate", path.display());
+    }
+    client_config(roots)
 }
 
 /// Most redirects [`download`] follows.
@@ -144,7 +170,7 @@ pub(crate) async fn download(url: &str, headers: &[(&str, String)], limit: usize
         }
         let host = uri.host().context("a URL without a host")?;
         let proxy = proxy.as_ref().filter(|_| !bypasses(host, &no_proxy));
-        let (status, answer_headers, body) = request(Method::GET, &uri, headers, None, limit, proxy).await?;
+        let (status, answer_headers, body) = request(Method::GET, &uri, headers, None, limit, proxy, None).await?;
         if status.is_redirection() {
             let location = answer_headers.get(header::LOCATION).and_then(|l| l.to_str().ok());
             let location = location.with_context(|| format!("{status} without a location from {host}"))?;
@@ -183,7 +209,8 @@ fn redirected(from: &Uri, location: &str) -> Result<Uri> {
 }
 
 /// One request: the status, the headers and the body of the answer, none when it is longer than `limit` bytes or
-/// breaks off. Through `proxy` (its `host:port` and Proxy-Authorization), a CONNECT tunnel, for an https:// `uri`.
+/// breaks off. Through `proxy` (its `host:port` and Proxy-Authorization), a CONNECT tunnel, for an https:// `uri`; an
+/// https:// `uri` is trusted through `tls_override` rather than the system's CA certificates when it is given.
 async fn request(
     method: Method,
     uri: &Uri,
@@ -191,7 +218,9 @@ async fn request(
     body: Option<(&str, Vec<u8>)>,
     limit: usize,
     proxy: Option<&(String, Option<String>)>,
+    tls_override: Option<&TlsConnector>,
 ) -> Result<(StatusCode, HeaderMap, Option<Bytes>)> {
+    let connector = || tls_override.map_or_else(tls, |tls| Ok(tls.clone()));
     let https = uri.scheme_str() == Some("https");
     let host = uri.host().context("a URL without a host")?;
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
@@ -202,14 +231,14 @@ async fn request(
             let mut tcp = TcpStream::connect(dial.as_str()).await.with_context(|| format!("connecting to {dial}"))?;
             tunnel(&mut tcp, &format!("{host}:{port}"), auth.as_deref()).await?;
             let name = ServerName::try_from(bare_host.to_owned()).context("the URL's host name")?;
-            Box::new(tls()?.connect(name, tcp).await.context("TLS handshake")?)
+            Box::new(connector()?.connect(name, tcp).await.context("TLS handshake")?)
         }
         _ => {
             let tcp =
                 TcpStream::connect((bare_host, port)).await.with_context(|| format!("connecting to {host}:{port}"))?;
             if https {
                 let name = ServerName::try_from(bare_host.to_owned()).context("the URL's host name")?;
-                Box::new(tls()?.connect(name, tcp).await.context("TLS handshake")?)
+                Box::new(connector()?.connect(name, tcp).await.context("TLS handshake")?)
             } else {
                 Box::new(tcp)
             }

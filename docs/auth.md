@@ -139,7 +139,7 @@ An existing colony whose server holds the earlier, public exports upgrades in pl
 
 ## Shared cluster
 
-Several colonies may share one NATS cluster whose host holds the operator and the system account. `ants auth init --shared` creates only `store.nk` and `account.nk` and writes no `server.conf`: the host signs the colony's two account JWTs, and the seeds never leave the directory. The seeds present tell the modes apart (`operator.nk`, `system.nk` and `server.conf` beside them: self-hosted). Revoking, pushing and `ants auth leaf` need the operator and system account seeds, so they fail with a message naming that in a shared directory; the host does them.
+Several colonies may share one NATS cluster whose host holds the operator and the system account. `ants auth init --shared` creates only `store.nk` and `account.nk` and writes no `server.conf`: the host signs the colony's two account JWTs, and the seeds never leave the directory. The seeds present tell the modes apart (`operator.nk`, `system.nk` and `server.conf` beside them: self-hosted). `ants auth leaf` needs the operator and system account seeds, so it fails with a message naming that in a shared directory. Revoking and pushing need only the colony's seeds: they [record the revocations](#revoking-on-a-shared-cluster) in the hub and tell the host, which signs the account JWTs.
 
 ```sh
 ants auth keys                    # bus:   A...   (give to anthub, ants-web, and the NATS host)
@@ -155,6 +155,33 @@ ants auth host-spec --out spec.json
 - `required_server_settings` (`max_control_line`, JetStream on, the feature flags `js_ack_fc_v2` and `js_api_reply_v2`) and `recommended_limits` (the bus account without JetStream, the store account with it).
 
 The spec holds no seed. The host signs the store account's JWT with the exports and the bus account's with the imports as given, adding its limits, and loads both into its server.
+
+### Revoking on a shared cluster
+
+`ants auth revoke`, `ants auth push`, `ants retire` and the revocations of `ants signer` (retirements, moves, offboarding) work in a shared directory with the colony's seeds alone, needing neither `operator.nk` nor `system.nk`. They write `revoked.json` (no `server.conf`, which a shared directory has none of), and then, always first and whether or not the host is in reach, record each revoked key in `ants_devices` with short-lived credentials signed by `account.nk`. That stops at once, wherever the host stands, what reads the bucket: anthub's forge watcher, admin orders, assistant grants and orders, sealing and renewals. Only then do they enforce the revocations in the cluster: a self-hosted colony pushes its accounts as before, a colony on a shared cluster tells its host. A failure of either does not withhold the other, and the command fails after both were tried.
+
+The host closes connections and refuses the revoked keys' JWTs only when its account JWT carries the revocations. A colony tells it through an optional HTTPS endpoint, named by `revocation_url` in `host.toml` of the auth directory, by `ANTS_REVOCATION_URL`, or by `--revocation-url` of `ants auth revoke`, `ants auth push` and `ants retire` (the flag over the variable over the file):
+
+```toml
+revocation_url = "https://hub.example/ants/v1/revocations"
+ca_file = "/path/to/ca.pem"   # optional: the CA certificates trusted for the endpoint instead of the system's
+```
+
+The endpoint must be `https://`; plain `http://` is refused except for `127.0.0.1` and `[::1]`, which tests use. With no endpoint, the commands succeed after recording and print:
+
+> revocations recorded in ants_devices (anthub, admin orders, assistant orders, sealing, and renewals refuse these keys at once); no host revocation endpoint configured, so bus permissions stay open until the host updates the account JWT or credentials expire.
+
+and `ants signer` treats it as no error. With one, each command posts, for the bus account and, when it has some, the store account (revoked leaf store uplinks), the whole snapshot of its active revocations, so the host replaces its earlier one with it (a revocation of credentials all expired drops out of the snapshot):
+
+```
+POST <revocation_url>
+Content-Type: application/json
+
+{"account":"AB...","expires_at":1765335900,"issued_at":1765335600,"kind":"bus","nonce":"<16 random bytes, hex>",
+ "revocations":{"UKEY1...":1765335590},"signature":"<base64url Ed25519>","version":1}
+```
+
+The signature, by `account.nk` for `kind` `bus` and by `store.nk` for `store`, covers `ants-host-revoke-v1`, a newline, and the compact JSON of the same object without `signature`, its keys in lexicographic order. `expires_at` is `issued_at` plus 300 s. The host answers `200` with `{"applied":true,"server":"...","revoked_count":N}` once it re-signed the account JWT and pushed it; any other answer is a failure, a `503` safe to retry with `ants auth push`. A failure leaves the revocations recorded in `ants_devices` and `revoked.json`, and `ants signer` reports it in its retirement's `push_error`.
 
 ## Devices
 
@@ -230,7 +257,7 @@ An assistant's daemon also puts its own user JWT there, under `<assistant>.assis
 
 A reader takes a device's key only from a JWT it verifies itself: signed by the account that signed the reader's own credentials, a human's user JWT named for that human, tagged with that device and binding an `ants-xkey:`, unexpired, and with no `revoked.<U...>` record for its user key. It skips every other entry of the humans it reads, and never uses its key, reporting it as a warning, or at debug level when the entry's key has a `revoked.<U...>` record, since the revocation is recorded already.
 
-`ants auth revoke`, and `ants auth push` for those not recorded yet, put `revoked.<U...>` (`{key, revoked_at}`) for each revocation in `revoked.json` of a human's, an assistant's or an ant's credentials, or of a key `issued.jsonl` does not know, once the hub applied the pushed account. They use short-lived credentials issued from the account key that may put only those records and read the bucket's entries. They then delete each `<human>.<device>` entry still holding the user JWT of a revoked key `issued.jsonl` knows as a human device's, revoked now or earlier, so readers stop skipping it, with short-lived credentials allowed only those entries; an entry put again since it was read (a renewal of the device) is kept. When the hub cannot take them, or has no `ants_devices` bucket yet (`ants init` as a human creates it; these credentials cannot), the command fails after the push, and the next `ants auth push` records them. `ants doctor` checks it as **credentials xkey**: no key bound warns with `ants renew` as the fix; a seed missing, unreadable or not that of the JWT's tag fails.
+`ants auth revoke`, and `ants auth push` for those not recorded yet, put `revoked.<U...>` (`{key, revoked_at}`) for each revocation in `revoked.json` of a human's, an assistant's or an ant's credentials, or of a key `issued.jsonl` does not know, before the account is pushed, or the host told on a shared cluster ([below](#revoking-on-a-shared-cluster)), so a push the hub refuses leaves them recorded. They use short-lived credentials issued from the account key that may put only those records and read the bucket's entries. They then delete each `<human>.<device>` entry still holding the user JWT of a revoked key `issued.jsonl` knows as a human device's, revoked now or earlier, so readers stop skipping it, with short-lived credentials allowed only those entries; an entry put again since it was read (a renewal of the device) is kept. When the hub cannot take them, or has no `ants_devices` bucket yet (`ants init` as a human creates it; these credentials cannot), the command fails, after the push was tried too, and the next `ants auth push` records them. `ants doctor` checks it as **credentials xkey**: no key bound warns with `ants renew` as the fix; a seed missing, unreadable or not that of the JWT's tag fails.
 
 #### Sealed messages between humans
 

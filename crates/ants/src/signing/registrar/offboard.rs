@@ -16,14 +16,14 @@ use crate::auth;
 use crate::credentials::issued;
 use crate::credentials::push;
 use crate::credentials::revoke;
-use crate::people::{devices, humans};
+use crate::people::humans;
 use crate::signing::github::Github;
 use crate::signing::signer::AbortOnDrop;
 
 impl Registrar<'_> {
     /// Revoke every key of `name`, bound to the GitHub user `account`, which left the registration policy for the
     /// reason `why`, as `ants auth revoke` does: record it in [`OFFBOARDED`], push the account, and record the revoked
-    /// devices in the hub's directory ([`devices::record_revocations`]). A human's dedicated assistant is revoked with
+    /// devices in the hub's directory ([`crate::people::devices::record_revocations`]). A human's dedicated assistant is revoked with
     /// it, and the human taken out of the humans bucket ([`humans::forget`]). Returns what happened, in words.
     pub(super) async fn offboard(&self, name: &str, account: &GithubAccount, why: &str, by: Offboarder) -> String {
         let human = issued::issued(self.dir)
@@ -50,12 +50,9 @@ impl Registrar<'_> {
         if let Err(e) = record_offboarded(self.dir, &line) {
             tracing::warn!(name, "recording the revocation in {OFFBOARDED}: {e:#}");
         }
-        let pushed = match push::push(self.url, self.dir).await {
-            Ok(_) => match devices::record_revocations(self.url, self.js_domain, self.dir).await {
-                Ok(_) => String::new(),
-                Err(e) => format!(", but recording the revoked devices failed ({e:#}): `ants auth push`"),
-            },
-            Err(e) => format!(", but pushing the account failed ({e:#}): `ants auth push`"),
+        let pushed = match push::push_revocations(self.url, self.js_domain, self.dir).await {
+            Ok(()) => String::new(),
+            Err(e) => format!(", but recording or enforcing the revocations failed ({e:#}): `ants auth push`"),
         };
         let mut said = vec![format!("{n} keys of {name} revoked{pushed}")];
         if !assistant_names.is_empty() {

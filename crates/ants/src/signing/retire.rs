@@ -377,6 +377,10 @@ pub struct RetireArgs {
     /// Only record the revocation and write server.conf; push later with `ants auth push`.
     #[arg(long)]
     pub no_push: bool,
+    /// The https:// endpoint of the NATS host of a colony on a shared cluster, which closes the connections of the
+    /// revoked keys (default: `revocation_url` of host.toml in the auth directory, else $ANTS_REVOCATION_URL).
+    #[arg(long, value_name = "URL")]
+    pub revocation_url: Option<String>,
 }
 
 /// Retire the ant `args` names, as a human: any ant added from a template, whichever manager added it, unless it leads
@@ -471,7 +475,9 @@ pub async fn retire(
             }
         } else {
             if !revoked.is_empty() {
-                crate::credentials::push::push_and_report(url, js_domain, &dir, &mut crate::text::Say::Print).await?;
+                let say = &mut crate::text::Say::Print;
+                crate::credentials::push::push_and_report_to(url, js_domain, &dir, args.revocation_url.as_deref(), say)
+                    .await?;
             }
             for line in clean_consumers(url, js_domain, &dir, name).await {
                 println!("{line}");

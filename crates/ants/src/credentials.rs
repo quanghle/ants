@@ -7,6 +7,7 @@ pub(crate) mod approver;
 pub(crate) mod backup;
 pub(crate) mod devices;
 pub(crate) mod enroll;
+pub(crate) mod host;
 pub(crate) mod issued;
 pub(crate) mod keys;
 pub(crate) mod listing;

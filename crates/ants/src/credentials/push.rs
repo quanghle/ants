@@ -1,6 +1,8 @@
-//! The bus's account pushed to a server through its system account: [`push`] sends the JWTs of the accounts with
-//! their revocations, and [`push_and_report`] prints what was applied where, and how to apply it otherwise, as `ants
-//! auth push` does and every command that revokes credentials after it.
+//! The revocations of a colony enforced in its cluster: [`push`] sends the JWTs of the accounts with their
+//! revocations to a server through its system account, and [`push_and_report`] prints what was applied where, and how
+//! to apply it otherwise, as `ants auth push` does and every command that revokes credentials after it. A colony on a
+//! shared cluster, which holds no system account key, tells its host over HTTPS instead ([`host`]). Either way, the
+//! revocations are recorded in the devices bucket first, with the colony's keys alone.
 
 use std::path::Path;
 use std::time::Duration;
@@ -10,7 +12,8 @@ use ants_proto::{DEVICES_BUCKET, JsDomain};
 use anyhow::{Context as _, Result, bail};
 use futures::StreamExt as _;
 
-use super::revoke::apply;
+use super::host;
+use super::revoke::{self, REVOKED, apply};
 use crate::auth;
 use crate::people::devices;
 use crate::text::Say;
@@ -131,12 +134,99 @@ fn answer(payload: &[u8]) -> (String, Option<String>) {
     (server, error)
 }
 
-/// Push the bus's account to the server at `url` ([`push`]), telling `say` where it applied, or how to apply it
-/// otherwise on failure;
-/// once it is applied, record in the hub's directory of encryption keys, in JetStream domain `domain` if it has one,
-/// the revoked keys not recorded yet ([`devices::record_revocations`]).
+/// Record the revoked keys not recorded yet in the hub's directory of encryption keys at `url`, in JetStream domain
+/// `domain` if it has one ([`devices::record_revocations`]), then enforce the revocations in the cluster, telling
+/// `say` what was done and how to do the rest on failure: where `dir` holds the operator's keys, push the bus's
+/// account to the server ([`push`]); on a shared cluster, post the revocations to the host's endpoint if the colony has
+/// one ([`host::send`]), else say that the host keeps the connections open. The first is never withheld by the
+/// second: the recording runs with the colony's keys alone, stopping the hub's own services at once, and fails the
+/// command after the enforcement was tried too.
 pub(crate) async fn push_and_report(url: &str, domain: Option<&JsDomain>, dir: &Path, say: &mut Say) -> Result<()> {
-    let pushed = match push(url, dir).await {
+    push_and_report_to(url, domain, dir, None, say).await
+}
+
+/// [`push_and_report`], the host of a shared cluster reached at `revocation_url` rather than at the endpoint of
+/// `host.toml` when given.
+pub(crate) async fn push_and_report_to(
+    url: &str,
+    domain: Option<&JsDomain>,
+    dir: &Path,
+    revocation_url: Option<&str>,
+    say: &mut Say,
+) -> Result<()> {
+    auth::require_colony(dir)?;
+    let recorded = record_pushed(url, domain, dir).await;
+    if let Ok(recorded) = &recorded {
+        if !recorded.keys.is_empty() {
+            say.line(format!(
+                "recorded in {DEVICES_BUCKET} as revoked, so no message is sealed for their devices any more: {}",
+                recorded.keys.join(", ")
+            ));
+        }
+        if !recorded.cleared.is_empty() {
+            say.line(format!(
+                "deleted from {DEVICES_BUCKET} the entries of devices whose keys are revoked: {}",
+                recorded.cleared.join(", ")
+            ));
+        }
+    }
+    let enforced = enforce(url, dir, revocation_url, say).await;
+    both(recorded.map(drop), enforced)
+}
+
+/// Record the revoked keys not recorded yet ([`devices::record_revocations`]) and enforce the revocations in the
+/// cluster as [`push_and_report`] does, saying nothing: the account pushed, or the host told when the colony has an
+/// endpoint for it, which is no error when it has none.
+pub(crate) async fn push_revocations(url: &str, domain: Option<&JsDomain>, dir: &Path) -> Result<()> {
+    auth::require_colony(dir)?;
+    let recorded = record_pushed(url, domain, dir).await;
+    let enforced = enforce(url, dir, None, &mut Say::Gather(Vec::new())).await;
+    both(recorded.map(drop), enforced)
+}
+
+/// The outcome of recording and enforcing: an error of either, of both together.
+fn both(recorded: Result<()>, enforced: Result<()>) -> Result<()> {
+    match (recorded, enforced) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+        (Err(recorded), Err(enforced)) => Err(enforced.context(format!("{recorded:#}; and"))),
+    }
+}
+
+/// Enforce the revocations of `dir` in the cluster at `url`: push the accounts where `dir` holds the operator's keys,
+/// else post them to the host's endpoint, [`host::Host::load`] telling which.
+async fn enforce(url: &str, dir: &Path, revocation_url: Option<&str>, say: &mut Say) -> Result<()> {
+    if auth::holds_operator(dir) {
+        return push_accounts(url, dir, say).await;
+    }
+    let host = host::Host::load(dir, revocation_url)?;
+    let revocations = revoke::settle(dir)?;
+    if host.revocation_url.is_none() {
+        if !(revocations.team.is_empty() && revocations.store.is_empty()) {
+            say.line(host::UNSET_NOTICE);
+        }
+        return Ok(());
+    }
+    let sent = host::send(dir, &host, &revocations).await.with_context(|| {
+        format!(
+            "the host was not told of the revocations, which stay recorded in {DEVICES_BUCKET} and {}: tell it with \
+             `ants auth push --nats URL` once its endpoint is in reach",
+            dir.join(REVOKED).display()
+        )
+    })?;
+    for sent in sent {
+        say.line(format!(
+            "host {} applied the {} account's {} revocations; connections of revoked credentials are closed",
+            sent.server, sent.kind, sent.revoked
+        ));
+    }
+    Ok(())
+}
+
+/// Push the accounts to the server at `url` ([`push`]), telling `say` where it applied, or how to apply it otherwise on
+/// failure.
+async fn push_accounts(url: &str, dir: &Path, say: &mut Say) -> Result<()> {
+    match push(url, dir).await {
         Ok(pushed) => {
             say.line(format!(
                 "account pushed to server {} ({url}); connections of revoked credentials are closed",
@@ -187,39 +277,14 @@ pub(crate) async fn push_and_report(url: &str, domain: Option<&JsDomain>, dir: &
              --nats URL` once the hub is in reach, or copy server.conf to the hub and reload it (SIGHUP)",
             dir.display()
         ))),
-    };
-    pushed?;
-    match record_pushed(url, domain, dir).await {
-        Ok(recorded) => {
-            if !recorded.keys.is_empty() {
-                say.line(format!(
-                    "recorded in {DEVICES_BUCKET} as revoked, so no message is sealed for their devices any more: {}",
-                    recorded.keys.join(", ")
-                ));
-            }
-            if !recorded.cleared.is_empty() {
-                say.line(format!(
-                    "deleted from {DEVICES_BUCKET} the entries of devices whose keys are revoked: {}",
-                    recorded.cleared.join(", ")
-                ));
-            }
-            Ok(())
-        }
-        Err(e) => Err(e),
     }
-}
-
-pub(crate) async fn push_revocations(url: &str, domain: Option<&JsDomain>, dir: &Path) -> Result<()> {
-    push(url, dir).await?;
-    record_pushed(url, domain, dir).await?;
-    Ok(())
 }
 
 async fn record_pushed(url: &str, domain: Option<&JsDomain>, dir: &Path) -> Result<devices::Recorded> {
     devices::record_revocations(url, domain, dir).await.with_context(|| {
         format!(
-            "the account was pushed, but revocations are not all recorded in {DEVICES_BUCKET}: \
-             run `ants auth push --nats URL` again"
+            "revocations are not all recorded in {DEVICES_BUCKET}: run `ants auth push --nats URL` again once the \
+             hub is in reach"
         )
     })
 }

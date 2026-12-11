@@ -215,6 +215,14 @@ pub(crate) fn require_operator(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Fail unless `dir` holds the keys of a colony ([`holds_colony`]), whatever cluster it is on.
+pub(crate) fn require_colony(dir: &Path) -> Result<()> {
+    if !holds_colony(dir) {
+        bail!("{} holds no colony keys ({ACCOUNT_SEED}, {STORE_SEED}): run `ants auth init`", dir.display());
+    }
+    Ok(())
+}
+
 /// The public key of the store account in `dir`.
 pub fn store_key(dir: &Path) -> Result<String> {
     Ok(load(&dir.join(STORE_SEED))?.public_key())

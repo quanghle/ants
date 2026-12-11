@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, ACCOUNT_SEED, OPERATOR_SEED, SERVER_CONF, STORE_SEED, SYSTEM_SEED};
 use crate::credentials::age;
+use crate::credentials::host::HOST_FILE;
 use crate::credentials::issued::ISSUED;
 use crate::credentials::revoke::REVOKED;
 
@@ -38,8 +39,6 @@ const LEAF_SEEDS: [(&str, char); 2] = [(LEAF_OPERATOR_SEED, 'O'), (LEAF_SYSTEM_S
 const LEAF_OPERATOR_SEED: &str = "leaf-operator.nk";
 const LEAF_SYSTEM_SEED: &str = "leaf-system.nk";
 const LEAF_SERVER_CONF: &str = "leaf-server.conf";
-/// The settings of a colony on a shared cluster for the host's revocation endpoint.
-const HOST_FILE: &str = "host.toml";
 /// The other files of the auth directory a backup holds, each only once there.
 const FILES: [&str; 5] = [SERVER_CONF, ISSUED, REVOKED, HOST_FILE, LEAF_SERVER_CONF];
 

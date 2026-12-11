@@ -12,7 +12,7 @@ use clap::Subcommand;
 
 use crate::auth::team_dir;
 use crate::connection::Connection;
-use crate::credentials::push::push_and_report;
+use crate::credentials::push::push_and_report_to;
 use crate::credentials::{self, backup, issued, keys, listing, revoke};
 use crate::node::members;
 use crate::people::devices;
@@ -166,7 +166,9 @@ pub(crate) enum AuthCommand {
     /// `leaf-<machine>`, its store and system account uplinks' too, `host-<machine>`, `channel-manager` or
     /// `enroll-<ant>`) and each --key. The bus's account in server.conf, or its store or system account for a leaf
     /// node's store or system account uplink, refuses them from then on, and the accounts are pushed to the server of --nats, which closes their connections,
-    /// as do the leaf nodes connected to it through a system account uplink. Revoking an ant's last live key also
+    /// as do the leaf nodes connected to it through a system account uplink. A colony on a shared cluster records them in
+    /// the hub's devices bucket instead, which stops its services at once, and tells its host to close the connections
+    /// when it has a revocation endpoint (host.toml, --revocation-url). Revoking an ant's last live key also
     /// drops it from the uplink, members and outbox sourcing of this machine's leaf node, if it is behind it, and
     /// names what to run for a leaf node of another machine.
     Revoke {
@@ -188,6 +190,10 @@ pub(crate) enum AuthCommand {
         /// Only record the revocation and write server.conf; push later with `ants auth push`.
         #[arg(long)]
         no_push: bool,
+        /// The https:// endpoint of the NATS host of a colony on a shared cluster, which closes the connections of
+        /// revoked users (default: `revocation_url` of host.toml in the auth directory, else $ANTS_REVOCATION_URL).
+        #[arg(long, value_name = "URL")]
+        revocation_url: Option<String>,
         /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
         #[arg(long, env = "ANTS_AUTH_DIR")]
         dir: Option<PathBuf>,
@@ -233,8 +239,14 @@ pub(crate) enum AuthCommand {
         dir: Option<PathBuf>,
     },
     /// Push the bus's account, with its revocations, to the server of --nats (the hub) and through it to the leaf
-    /// nodes connected with a system account uplink, as `ants auth revoke` does.
+    /// nodes connected with a system account uplink, as `ants auth revoke` does. A colony on a shared cluster records its
+    /// revocations in the hub's devices bucket and tells its host, when it has a revocation endpoint (host.toml,
+    /// --revocation-url).
     Push {
+        /// The https:// endpoint of the NATS host of a colony on a shared cluster (default: `revocation_url` of
+        /// host.toml in the auth directory, else $ANTS_REVOCATION_URL).
+        #[arg(long, value_name = "URL")]
+        revocation_url: Option<String>,
         /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
         #[arg(long, env = "ANTS_AUTH_DIR")]
         dir: Option<PathBuf>,
@@ -432,11 +444,11 @@ pub(crate) async fn run(conn: &Connection<'_>, command: AuthCommand) -> Result<(
         }
         AuthCommand::Host { machine, dir, out } => host_creds(&machine, dir, out, domain),
         AuthCommand::Leaf { machine, members, dir, out } => leaf_creds(machine, members, dir, out, domain),
-        AuthCommand::Revoke { name, mut keys, earlier, devices, no_push, dir } => {
+        AuthCommand::Revoke { name, mut keys, earlier, devices, no_push, revocation_url, dir } => {
             if earlier {
                 keys.extend(issued::renewed_from(&team_dir(dir.clone())?, &keys)?);
             }
-            revoke_credentials(name, keys, devices, no_push, dir, conn).await
+            revoke_credentials_to(name, keys, devices, no_push, revocation_url.as_deref(), dir, conn).await
         }
         AuthCommand::Revoked { dir } => listing::list(&team_dir(dir)?),
         AuthCommand::Issued { json, dir } => listing::list_issued(&team_dir(dir)?, json),
@@ -446,7 +458,9 @@ pub(crate) async fn run(conn: &Connection<'_>, command: AuthCommand) -> Result<(
             println!("{} of {human} is now labelled {label:?}", renamed.device);
             Ok(())
         }
-        AuthCommand::Push { dir } => push_and_report(conn.nats, domain, &team_dir(dir)?, &mut Say::Print).await,
+        AuthCommand::Push { revocation_url, dir } => {
+            push_and_report_to(conn.nats, domain, &team_dir(dir)?, revocation_url.as_deref(), &mut Say::Print).await
+        }
         AuthCommand::Backup { file, passphrase_file, dir } => {
             backup::run_backup(&team_dir(dir)?, &file, passphrase_file.as_deref())
         }
@@ -830,15 +844,29 @@ fn leaf_creds(
 /// `ants auth revoke`.
 pub(crate) async fn revoke_credentials(
     name: Option<String>,
-    mut keys: Vec<String>,
+    keys: Vec<String>,
     devices: Vec<String>,
     no_push: bool,
     dir: Option<PathBuf>,
     conn: &Connection<'_>,
 ) -> Result<()> {
+    revoke_credentials_to(name, keys, devices, no_push, None, dir, conn).await
+}
+
+/// [`revoke_credentials`], the host of a colony on a shared cluster reached at `revocation_url` rather than at the
+/// endpoint of its `host.toml` when given.
+pub(crate) async fn revoke_credentials_to(
+    name: Option<String>,
+    mut keys: Vec<String>,
+    devices: Vec<String>,
+    no_push: bool,
+    revocation_url: Option<&str>,
+    dir: Option<PathBuf>,
+    conn: &Connection<'_>,
+) -> Result<()> {
     let (url, domain) = (conn.nats, conn.js_domain);
     let dir = team_dir(dir)?;
-    auth::require_operator(&dir)?;
+    auth::require_colony(&dir)?;
     let now = auth::now()?;
     let mut name = name;
     if let (Some(human), false) = (&name, devices.is_empty()) {
@@ -866,7 +894,11 @@ pub(crate) async fn revoke_credentials(
         let expired = if r.expires_at.is_some_and(|exp| exp <= now) { " (already expired)" } else { "" };
         println!("revoked {} ({}){expired}", r.key, r.name.as_deref().unwrap_or("name unknown"));
     }
-    println!("{} carries the revocations", dir.join(auth::SERVER_CONF).display());
+    if auth::holds_operator(&dir) {
+        println!("{} carries the revocations", dir.join(auth::SERVER_CONF).display());
+    } else {
+        println!("{} carries the revocations", dir.join(revoke::REVOKED).display());
+    }
     let retired = retired_ants(&dir, &revoked)?;
     let behind_leaf = retired.iter().any(|ant| members::behind(&dir, ant).is_ok_and(|m| !m.is_empty()));
     let hub = match (behind_leaf && !no_push).then(|| conn.nats()) {
@@ -904,7 +936,7 @@ pub(crate) async fn revoke_credentials(
         }
         return Ok(());
     }
-    push_and_report(url, domain, &dir, &mut Say::Print).await?;
+    push_and_report_to(url, domain, &dir, revocation_url, &mut Say::Print).await?;
     for ant in &retired {
         for line in crate::signing::retire::clean_consumers(url, domain, &dir, ant).await {
             println!("{line}");

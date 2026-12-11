@@ -5,6 +5,9 @@
 //! JWT to a running server through the system account, which closes the revoked users' connections at once. The
 //! update reaches every leaf node connected to that server through a system account uplink (`ants leaf config`),
 //! which applies it too and keeps it across restarts.
+//!
+//! A colony on a shared cluster holds no operator key to sign that JWT: it records the revocations in [`REVOKED`] and
+//! leaves it to the host ([`super::host`]) to apply them.
 
 use std::fs;
 use std::path::Path;
@@ -57,10 +60,11 @@ fn write_revoked(dir: &Path, revoked: &[Revoked]) -> Result<()> {
     fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
 }
 
-/// Revoke every key the registry of `dir` knows for `name`, and each of `keys`, then write `server.conf` again ([`apply`]). Returns the keys revoked, some perhaps already expired;
-/// fails without a change when `name` has no known key.
+/// Revoke every key the registry of `dir` knows for `name`, and each of `keys`, then write `server.conf` again
+/// ([`apply`]) where `dir` holds the operator's keys. Returns the keys revoked, some perhaps already expired; fails
+/// without a change when `name` has no known key.
 pub fn revoke(dir: &Path, name: Option<&str>, keys: &[String]) -> Result<Vec<Revoked>> {
-    auth::require_operator(dir)?;
+    auth::require_colony(dir)?;
     let now = auth::now()?;
     let issued = issued(dir)?;
     let mut targets: Vec<Revoked> = Vec::new();
@@ -103,7 +107,11 @@ pub fn revoke(dir: &Path, name: Option<&str>, keys: &[String]) -> Result<Vec<Rev
     all.retain(|r| !targets.iter().any(|t| t.key == r.key));
     all.extend(targets.iter().cloned());
     write_revoked(dir, &all)?;
-    apply_at(dir, now)?;
+    if auth::holds_operator(dir) {
+        apply_at(dir, now)?;
+    } else {
+        settle_at(dir, now)?;
+    }
     if let Some(name) = name {
         withdraw_approvals(dir, &issued, name, now)?;
     }
@@ -113,7 +121,7 @@ pub fn revoke(dir: &Path, name: Option<&str>, keys: &[String]) -> Result<Vec<Rev
 /// Revoke by name, as [`revoke`] does, every assistant of `human` ([`Issued::assistant_of`]) holding a live key: its
 /// dedicated assistant, which acts for no one once its human is revoked whole. Returns the keys revoked.
 pub fn revoke_assistants(dir: &Path, human: &str) -> Result<Vec<Revoked>> {
-    auth::require_operator(dir)?;
+    auth::require_colony(dir)?;
     let now = auth::now()?;
     let gone: Vec<String> = revoked(dir)?.into_iter().map(|r| r.key).collect();
     let mut names: Vec<String> = issued(dir)?
@@ -150,13 +158,26 @@ pub fn apply(dir: &Path) -> Result<[auth::AccountJwt; 3]> {
 /// [`apply`] at `now`, in seconds since the epoch.
 fn apply_at(dir: &Path, now: u64) -> Result<[auth::AccountJwt; 3]> {
     auth::require_operator(dir)?;
+    auth::write_server_conf(dir, &settle_at(dir, now)?)
+}
+
+/// Drop the revocations whose credentials have all expired, and return what each account of the colony of `dir`
+/// revokes with the rest: what the host of a colony on a shared cluster is told ([`super::host::send`]), as the account
+/// JWTs of `server.conf` carry it where `dir` holds the operator's keys.
+pub fn settle(dir: &Path) -> Result<auth::Revocations> {
+    settle_at(dir, auth::now()?)
+}
+
+/// [`settle`] at `now`, in seconds since the epoch.
+fn settle_at(dir: &Path, now: u64) -> Result<auth::Revocations> {
+    auth::require_colony(dir)?;
     let mut all = revoked(dir)?;
     let before = all.len();
     all.retain(|r| !r.expired(now));
     if all.len() != before {
         write_revoked(dir, &all)?;
     }
-    auth::write_server_conf(dir, &revocations(dir, all)?)
+    revocations(dir, all)
 }
 
 /// The accounts' revocations of `revoked`: a key the registry of `dir` records as a leaf node's store account uplink

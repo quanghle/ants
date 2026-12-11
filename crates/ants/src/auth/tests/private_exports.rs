@@ -394,18 +394,73 @@ fn a_shared_colony_s_directory_issues_no_leaf_uplink_and_writes_nothing() {
 }
 
 #[test]
-fn revoking_in_a_shared_colony_s_directory_fails_before_it_writes_anything() {
-    let dir = scratch_dir("shared-no-revoke");
+fn revoking_in_a_shared_colony_s_directory_records_it_without_an_operator() {
+    let dir = scratch_dir("shared-revoke");
     init_shared(&dir).unwrap();
-    let before = listing(&dir);
     let key = KeyPair::new_user().public_key();
-    let e = crate::credentials::revoke::revoke(&dir, None, &[key]).unwrap_err();
-    assert!(e.to_string().contains("shared cluster"), "{e:#}");
-    let e = crate::credentials::revoke::revoke_assistants(&dir, "someone").unwrap_err();
-    assert!(e.to_string().contains("shared cluster"), "{e:#}");
-    assert_eq!(listing(&dir), before, "no revoked.json or server.conf");
-    assert!(!dir.join(crate::credentials::revoke::REVOKED).exists());
+    let revoked = crate::credentials::revoke::revoke(&dir, None, std::slice::from_ref(&key)).unwrap();
+    assert_eq!(revoked.len(), 1);
+    assert!(crate::credentials::revoke::revoke_assistants(&dir, "someone").unwrap().is_empty());
+    assert_eq!(listing(&dir).iter().filter(|name| *name == crate::credentials::revoke::REVOKED).count(), 1);
+    assert!(!dir.join(SERVER_CONF).exists(), "no account JWT is signed without the operator");
+    let snapshot = crate::credentials::revoke::settle(&dir).unwrap();
+    assert!(snapshot.team.contains_key(&key) && snapshot.store.contains_key(&key));
     remove_scratch(&dir);
+}
+
+#[tokio::test]
+async fn a_shared_colony_records_its_revocations_and_tells_its_host_without_operator_keys() {
+    let Some(server) = Server::start_full_resolver() else { return };
+    let host = server.dir().join("auth");
+    let c = Tenant::new(&host, server.dir().join("colony-c"));
+    let own = store::imports(&c.keys.store, &c.keys.account.public_key()).unwrap();
+    push_jwt(&server.url, &host, &c.keys.store.public_key(), store_jwt(&c.keys, &BTreeMap::new()).unwrap()).await;
+    push_jwt(&server.url, &host, &c.keys.account.public_key(), c.bus_jwt(own)).await;
+    let creds = c.dir.join("human.creds");
+    issue(&c.dir, &ants_test_support::human(), Role::Human, None, &creds).unwrap();
+    let human = ants_test_support::human();
+    let (_, js) = bus::connect(&server.url, Some(&creds), None, &human, "test").await.unwrap();
+    ants_daemon::hub::ensure_bucket(&js, ants_daemon::hub::Object::Devices).await.unwrap();
+    let kv = js.get_key_value(ants_proto::DEVICES_BUCKET).await.unwrap();
+
+    assert!(!holds_operator(&c.dir));
+    let key = KeyPair::new_user().public_key();
+    crate::credentials::revoke::revoke(&c.dir, None, std::slice::from_ref(&key)).unwrap();
+    assert!(kv.get(ants_proto::revoked_device_key(&key)).await.unwrap().is_none(), "recorded by the push only");
+
+    // Without an endpoint, the revocation is recorded, and the command says what stays open.
+    let mut say = crate::text::Say::Gather(Vec::new());
+    crate::credentials::push::push_and_report_to(&server.url, None, &c.dir, None, &mut say).await.unwrap();
+    let said = say.into_lines().join("\n");
+    assert!(said.contains("no host revocation endpoint configured"), "{said}");
+    assert!(kv.get(ants_proto::revoked_device_key(&key)).await.unwrap().is_some());
+
+    // With one, the host is told as well, and a host that fails to apply it fails the command, the record kept.
+    let other = KeyPair::new_user().public_key();
+    crate::credentials::revoke::revoke(&c.dir, None, std::slice::from_ref(&other)).unwrap();
+    let (endpoint, posted) = crate::credentials::host::tests::serve(vec![
+        (200, r#"{"applied":true,"server":"hub-1","revoked_count":2}"#),
+        (200, r#"{"applied":true,"server":"hub-1","revoked_count":2}"#),
+        (503, "{}"),
+    ])
+    .await;
+    let mut say = crate::text::Say::Gather(Vec::new());
+    crate::credentials::push::push_and_report_to(&server.url, None, &c.dir, Some(&endpoint), &mut say).await.unwrap();
+    let said = say.into_lines().join("\n");
+    assert!(said.contains("host hub-1 applied the bus account's 2 revocations"), "{said}");
+    assert!(kv.get(ants_proto::revoked_device_key(&other)).await.unwrap().is_some());
+    let third = KeyPair::new_user().public_key();
+    crate::credentials::revoke::revoke(&c.dir, None, std::slice::from_ref(&third)).unwrap();
+    let mut say = crate::text::Say::Gather(Vec::new());
+    let e = crate::credentials::push::push_and_report_to(&server.url, None, &c.dir, Some(&endpoint), &mut say)
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("503"), "{e:#}");
+    assert!(kv.get(ants_proto::revoked_device_key(&third)).await.unwrap().is_some(), "recorded before the host");
+    let bodies = posted.await.unwrap();
+    let sent: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(sent["account"], account_key(&c.dir).unwrap().as_str());
+    assert!(sent["revocations"].as_object().unwrap().len() == 2);
 }
 
 #[tokio::test]
