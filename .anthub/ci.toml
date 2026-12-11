@@ -41,5 +41,5 @@ date -u "+Linux test check $ANTHUB_SHARD finished at %Y-%m-%dT%H:%M:%SZ"
 '''
 
 [check.deny]
-runner = "anthub-linux-amd64"
+runner = "anthub-linux-light"
 run = "cargo deny --locked check"
