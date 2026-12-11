@@ -405,3 +405,45 @@ fn a_task_shows_the_questions_to_a_human_open_on_its_threads_whatever_it_waits_o
     let others = show_lines(&set, &quiet, 3, std::slice::from_ref(&open), now());
     assert!(!others.iter().any(|l| l.contains("asks")), "{others:?}");
 }
+
+#[test]
+fn a_board_marks_the_task_in_hand_with_a_question_to_a_human_open_on_its_threads_whatever_it_waits_on() {
+    use ants_client::questions::Open;
+
+    let mut waiting = started(task("a", "Port the button", 2, 30), "dev-a", 5);
+    waiting.state = TaskState::Waiting;
+    waiting.wait = Some(Wait {
+        kind: WaitKind::PullRequest,
+        on: Some("https://forge/pr/7".to_owned()),
+        deadline: now() + TimeDelta::hours(3),
+        fence: 7,
+        set_at: ago(2),
+        revision: None,
+        fired: None,
+    });
+    let quiet = {
+        let mut quiet = started(task("b", "Port the field", 2, 30), "dev-b", 5);
+        quiet.attempt.as_mut().unwrap().thread = "t-2".parse().unwrap();
+        quiet
+    };
+    let question = ants_proto::Question::new("Which port?", &["80".to_owned(), "443".to_owned()], true).unwrap();
+    let open = Open {
+        id: ants_proto::Uuid::from_u128(7),
+        seq: 4,
+        at: ago(20),
+        thread: "t-1".parse().unwrap(),
+        from: p("dev-a"),
+        to: p("alice"),
+        questions: ants_proto::Questions { questions: vec![question] },
+    };
+    let set = TaskSet::new([waiting, quiet]);
+
+    let view = BoardView::of(&board(), &set, &directory(), now()).with_questions(&set, std::slice::from_ref(&open));
+    let text = view.text(now());
+    let marked = format!("[asks a human, unanswered: message {}]", open.id);
+    let lines: Vec<&str> = text.lines().filter(|l| l.contains(&marked)).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains("sq-a waiting"), "{text}");
+    assert!(serde_json::to_string(&view).unwrap().contains(&format!(r#""asking":["{}"]"#, open.id)));
+    assert!(!BoardView::of(&board(), &set, &directory(), now()).text(now()).contains("asks a human"));
+}

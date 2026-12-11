@@ -503,7 +503,9 @@ one running.
   stream, looking back 30 days, and shows none to an ant's credentials. The tool lists only the questions the calling
   ant asked, read back from its own sent messages and its inbox, looking back 30 days, an answer sent on behalf of a
   human counting only where the claim is verified as for any message (a forged one closes nothing); where they cannot
-  be read it says `open questions: not read (WHY)`.
+  be read it says `open questions: not read (WHY)`. `ants board show` (and `--follow`) marks a task in hand with such a
+  question `[asks a human, unanswered: message ID]` whatever it waits on (`--json`: the in-hand task's `asking`, the
+  message ids, left out when none); the board in `ants chat` does not mark them yet.
 - **The trail rule:** `ants task create --no-trail` sets a task's flag and `ants task update ID --no-trail` or
   `--trail` sets or clears it; `ants task show` prints `no_trail: …` for a task with the flag and, under its attempt,
   `trail: …`: the rule (`trail required`, or `trail optional (exempt by the kind|task|colony|ant)`), then the runs

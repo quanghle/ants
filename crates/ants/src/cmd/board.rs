@@ -178,7 +178,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
     match command {
         BoardCommand::List { json } => list(&stores, json, now).await,
         BoardCommand::Show { prefix, json, follow: _ } => {
-            let view = view(&stores, &prefix, now).await?;
+            let view = view(nats, &js, &stores, &prefix, now).await?;
             if json {
                 return Ok(vec![serde_json::to_string(&view)?]);
             }
@@ -272,12 +272,20 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
 }
 
 /// Board `prefix` as `ants board show` prints it at `now`.
-async fn view(stores: &Stores, prefix: &BoardPrefix, now: chrono::DateTime<Utc>) -> Result<BoardView> {
+async fn view(
+    nats: &Nats<'_>,
+    js: &async_nats::jetstream::Context,
+    stores: &Stores,
+    prefix: &BoardPrefix,
+    now: chrono::DateTime<Utc>,
+) -> Result<BoardView> {
     let Some(board) = stores.board(prefix).await? else {
         bail!(tasks::refusal(&TaskRefusal::NoSuchBoard { board: prefix.clone() }))
     };
     let (_, read) = tasks::read_all(stores).await?;
-    Ok(BoardView::of(&board, &read.set, &directory(stores).await?, now))
+    let view = BoardView::of(&board, &read.set, &directory(stores).await?, now);
+    let asked = crate::messages::questions::open_for_humans(nats, js).await?.unwrap_or_default();
+    Ok(view.with_questions(&read.set, &asked))
 }
 
 /// Follow board `prefix` until interrupted, read every [`FOLLOW_EVERY`]: on a terminal, drawn again in place as it
@@ -295,7 +303,7 @@ async fn follow(nats: &Nats<'_>, prefix: &BoardPrefix, json: bool) -> Result<()>
     loop {
         every.tick().await;
         let now = Utc::now();
-        let view = match view(&stores, prefix, now).await {
+        let view = match view(nats, &js, &stores, prefix, now).await {
             Ok(view) => view,
             Err(e) if last.is_none() => return Err(e),
             Err(e) => {

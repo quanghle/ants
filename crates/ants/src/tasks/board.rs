@@ -7,8 +7,9 @@
 
 use std::fmt::Write as _;
 
+use ants_client::questions::{Open, on_task};
 use ants_client::tasks::{TrailMark, trail_mark};
-use ants_proto::{Assignee, Board, Branch, Task, TaskId, TaskSet, TaskState, TeamDirectory, UserId, WaitKind};
+use ants_proto::{Assignee, Board, Branch, Task, TaskId, TaskSet, TaskState, TeamDirectory, UserId, Uuid, WaitKind};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -64,6 +65,10 @@ pub struct InHand {
     /// Its live trail gate, skip or exemption ([`trail_mark`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trail: Option<TrailMark>,
+    /// The ids of the messages with questions to a human on the task's threads that no answer was read to, whatever
+    /// the task waits on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asking: Vec<Uuid>,
 }
 
 /// What a waiting task waits on, and until when.
@@ -183,6 +188,17 @@ impl BoardView {
         stalled.sort_by(|a, b| (a.priority, a.since, &a.task).cmp(&(b.priority, b.since, &b.task)));
         let idle = members.iter().filter(|m| m.on_team && m.in_hand.is_empty()).map(|m| m.ant.clone()).collect();
         Self { board: board.clone(), lead, members, triage, unassigned, stalled, idle }
+    }
+
+    /// The view with each task in hand marked that has a question of `asked` on its threads, as `set` holds the task.
+    #[must_use]
+    pub fn with_questions(mut self, set: &TaskSet, asked: &[Open]) -> Self {
+        for hand in self.members.iter_mut().flat_map(|m| &mut m.in_hand) {
+            if let Some(task) = set.get(&hand.task) {
+                hand.asking = on_task(asked, task).into_iter().map(|q| q.id).collect();
+            }
+        }
+        self
     }
 
     /// The view as text at `now`.
@@ -312,6 +328,7 @@ fn in_hand(task: &Task) -> InHand {
         wait: waiting.map(|w| WaitView { kind: w.kind, on: w.on.clone(), deadline: w.deadline }),
         branch: attempt.branch.clone(),
         trail: trail_mark(task),
+        asking: Vec::new(),
     }
 }
 
@@ -324,8 +341,15 @@ fn in_hand_text(hand: &InHand, now: DateTime<Utc>) -> String {
     });
     let branch = hand.branch.as_ref().filter(|b| b.unpushed).map_or_default(|b| format!(" [{} not pushed]", b.name));
     let trail = hand.trail.map_or_default(|m| format!(" {}", m.as_str()));
+    let asking = match hand.asking.as_slice() {
+        [] => String::new(),
+        ids => {
+            let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+            format!(" [asks a human, unanswered: message {}]", ids.join(", "))
+        }
+    };
     format!(
-        "{} {} for {long}{wait}{branch}{trail}: {}",
+        "{} {} for {long}{wait}{branch}{trail}{asking}: {}",
         hand.task,
         hand.state.as_str(),
         excerpt(&hand.title, TITLE_WIDTH)
