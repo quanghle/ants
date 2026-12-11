@@ -144,7 +144,10 @@ pub(crate) enum AuthCommand {
     /// ants and humans on the machine may do and usable only by a leaf node connection, the store account credentials
     /// of its second uplink, through which the hub sources the machine's outbox, and the system account credentials of
     /// its third, which only hears the account updates `ants auth push` sends the hub, both recorded and revoked with
-    /// the uplink (`ants auth revoke leaf-<machine>`) and as long-lived.
+    /// the uplink (`ants auth revoke leaf-<machine>`) and as long-lived. For a colony on a shared cluster (`ants auth
+    /// init --shared`), which has no system account of the hub's to join, it writes no system account credentials,
+    /// but leaf-server.conf instead: the trust file of the leaf node, naming the colony's accounts and their
+    /// revocations; copy it to the leaf node's machine, and again after a revocation.
     /// Without --ant, --human or --webhook, it reissues them for the members of the last run, changed by --add-* and
     /// --remove-*.
     Leaf {
@@ -158,7 +161,7 @@ pub(crate) enum AuthCommand {
         dir: Option<PathBuf>,
         /// Where to write the credentials (default: <dir>/leaf-<machine>.creds); the store account credentials of
         /// the leaf's second uplink go beside them, as <stem>.store.creds, and the system account credentials of its
-        /// third, as <stem>.system.creds.
+        /// third, as <stem>.system.creds (leaf-server.conf stays in --dir).
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -820,7 +823,6 @@ fn leaf_creds(
     domain: Option<&JsDomain>,
 ) -> Result<()> {
     let dir = team_dir(dir)?;
-    auth::require_operator(&dir)?;
     let out = out.unwrap_or_else(|| dir.join(format!("leaf-{machine}.creds")));
     let kept = members::issued(&dir, &machine)?;
     let mut change = members::Change::from(members);
@@ -832,11 +834,13 @@ fn leaf_creds(
         anyhow::anyhow!("{} keeps no members of {machine}: add --ant, --human, --webhook or --forge", dir.display())
     })?;
     auth::issue_leaf_for(&dir, &machine, &set, domain, &out)?;
+    let third =
+        if auth::holds_operator(&dir) { auth::leaf_system_creds(&out) } else { dir.join(auth::LEAF_SERVER_CONF) };
     println!(
         "{}\n{}\n{}\nmembers of {machine}: {set}",
         out.display(),
         auth::leaf_store_creds(&out).display(),
-        auth::leaf_system_creds(&out).display()
+        third.display()
     );
     Ok(())
 }

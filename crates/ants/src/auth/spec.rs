@@ -44,7 +44,7 @@ pub struct PublicKeys {
     pub system: Option<String>,
 }
 
-fn check_colony(dir: &Path) -> Result<()> {
+pub(super) fn check_colony(dir: &Path) -> Result<()> {
     if !holds_colony(dir) {
         bail!("no colony keys ({ACCOUNT_SEED}, {STORE_SEED}) in {}: `ants auth init` makes them", dir.display());
     }

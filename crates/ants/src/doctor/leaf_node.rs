@@ -79,6 +79,10 @@ fn check_leaf_system(
     generic: String,
     now: u64,
 ) -> Check {
+    if leaf::is_shared(&leaf.text) {
+        let detail = "shared-cluster leaf (no hub system account uplink)";
+        return Check::ok("leaf system uplink", detail);
+    }
     let path = setup.leaf_config.display();
     let machine = &leaf.machine;
     let system = auth::leaf_system_creds(&leaf.uplink);

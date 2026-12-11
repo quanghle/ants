@@ -261,7 +261,7 @@ fn write_public_server_conf(dir: &Path) {
         "version": 2,
     });
     let bus_jwt = jwt(&keys.operator, &keys.account.public_key(), TEAM, bus_nats, None).unwrap();
-    let conf = server_conf(&keys, None, &Revocations::default()).unwrap();
+    let conf = server_conf(&keys, None, &Revocations::default(), SERVER_CONF_HEADER).unwrap();
     let conf: String = conf
         .lines()
         .map(|line| {
@@ -379,17 +379,48 @@ fn a_shared_colony_s_directory_signs_no_account() {
 }
 
 #[test]
-fn a_shared_colony_s_directory_issues_no_leaf_uplink_and_writes_nothing() {
-    let dir = scratch_dir("shared-no-leaf");
+fn a_shared_colony_s_leaf_gets_bus_and_store_credentials_and_a_trust_file_but_no_system_credentials() {
+    let dir = scratch_dir("shared-leaf");
     init_shared(&dir).unwrap();
-    let before = listing(&dir);
     let machine: Machine = "m1".parse().unwrap();
     let members = crate::node::members::Members::new(&[(p("dev-a"), Role::Ant)], &[], EnrollApprover::Without);
     let out = dir.join("leaf-m1.creds");
-    let e = issue_leaf_for(&dir, &machine, &members, None, &out).unwrap_err();
-    assert!(e.to_string().contains("shared cluster"), "{e:#}");
-    assert_eq!(listing(&dir), before, "no leaf-m1.creds, .store.creds or issued.jsonl entry");
-    assert!(!out.exists() && !dir.join(crate::credentials::issued::ISSUED).exists());
+    issue_leaf_for(&dir, &machine, &members, None, &out).unwrap();
+    assert_eq!(
+        listing(&dir),
+        [
+            "account.nk",
+            "issued.jsonl",
+            "leaf-m1.creds",
+            "leaf-m1.store.creds",
+            "leaf-operator.nk",
+            "leaf-server.conf",
+            "leaf-system.nk",
+            "store.nk"
+        ]
+    );
+    let trust = fs::read_to_string(dir.join(LEAF_SERVER_CONF)).unwrap();
+    assert!(is_leaf_server_conf(&trust) && !is_leaf_server_conf(&format!("\n{trust}")));
+    let (bus, store) = (account_key(&dir).unwrap(), store_key(&dir).unwrap());
+    assert!(trust.contains(&format!("{bus}: ")) && trust.contains(&format!("{store}: ")), "{trust}");
+    for seed in ["SA", "SO", "SU"] {
+        assert!(!trust.contains(&format!("\n{seed}")), "the trust file carries a seed");
+    }
+    // The trusted operator is the leaf node's own, never the host's, and stays as it is when the file is rewritten.
+    let operator = |text: &str| text.lines().find(|l| l.starts_with("operator: ")).map(str::to_owned).unwrap();
+    issue_leaf_for(&dir, &machine, &members, None, &out).unwrap();
+    assert_eq!(operator(&fs::read_to_string(dir.join(LEAF_SERVER_CONF)).unwrap()), operator(&trust));
+
+    // A revocation is in the trust file's bus account at once, written by the revoking itself.
+    let key = KeyPair::new_user().public_key();
+    crate::credentials::revoke::revoke(&dir, None, std::slice::from_ref(&key)).unwrap();
+    let bus_jwt = fs::read_to_string(dir.join(LEAF_SERVER_CONF))
+        .unwrap()
+        .lines()
+        .find_map(|l| l.trim().strip_prefix(&format!("{bus}: ")).map(str::to_owned))
+        .unwrap();
+    let (_, body) = verified_body(&bus_jwt).unwrap();
+    assert!(body["nats"]["revocations"].get(&key).is_some(), "{body}");
     remove_scratch(&dir);
 }
 

@@ -378,6 +378,7 @@ async fn revoking_a_leaf_s_uplink_by_name_drops_its_store_and_system_account_upl
             uplinks: &uplinks,
             creds: &creds,
             system_creds: Some(&system_creds),
+            shared: false,
             server_conf: &server_conf,
             ca_file: None,
             proxy: None,

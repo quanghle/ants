@@ -176,6 +176,25 @@ With `jetstream { domain: hub }` on the hub, every `ants` process sets `--js-dom
 - Each leaf runs local JetStream in domain `<machine>` (never `hub`) solely for `ANTS_OUT`. Plain `$JS.API.>` resolves to the leaf, so local clients reach the hub stream and KV buckets only via `$JS.hub.API.>`. The leaf blocks local `$JS.<machine>.API.>` traffic from crossing up while allowing the hub to query `$JS.<machine>.API.>` for outbox sourcing, through the store account uplink only.
 - Issue all user, leaf, and channel-manager credentials with `--js-domain hub`. Because the hub checks publish permissions before and after mapping `$JS.hub.API.>` to `$JS.API.>` (and `$JS.hub.API.$KV.>` to `$KV.>`), domain credentials allow both forms and work on the hub and on leaves. Leaf uplink credentials allow the domain form only: between a hub and a leaf of different domains, `nats-server` denies `$JS.API.>`, `$KV.>` and `$OBJ.>` on the leaf connection both ways and checks what the leaf sends before mapping, so the plain forms never cross the uplink.
 
+### Leaf nodes on a shared cluster
+
+A colony on a shared cluster ([auth.md](auth.md#shared-cluster)) has no system account of the hub's to join: the host keeps it, and the colony's seeds never include it. Its leaf node has two uplinks, the bus's and the store's, and no third. `ants auth leaf` writes `leaf-<machine>.creds`, `leaf-<machine>.store.creds` and `leaf-server.conf` (no `leaf-<machine>.system.creds`); `ants leaf config` takes the shared mode from the missing system account credentials beside the uplink credentials when `leaf-server.conf` is in the auth directory, or with `--no-system` (which also makes `leaf-server.conf` the default `--server-conf`):
+
+```sh
+ants auth leaf worker-1 --ant dev-a --human alice --js-domain hub     # in a directory of `ants auth init --shared`
+ants leaf config worker-1 --uplink wss://shared.example.com/nats
+ants leaf config worker-1 --uplink wss://shared.example.com/nats --no-system --server-conf ~/leaf-server.conf
+```
+
+The configuration differs from the one above in two places: it includes `leaf-server.conf` and has no `resolver` block (the file's memory resolver holds the colony's accounts, so a reload or restart never leaves a stale pushed copy), and it has two remotes. A comment line says `A colony on a shared cluster: no uplink to the hub's system account.`, which `ants doctor` reads. A `server.conf` of a self-hosted colony is refused with `--no-system`, and a `leaf-server.conf` without it.
+
+- **Local clients** connect to the leaf node with their own credentials and are checked against the colony's bus and store accounts as `leaf-server.conf` names them, signed by an operator of the leaf node's own (`leaf-operator.nk`), so the leaf node needs neither the host's operator nor its system account. The hub checks the uplinks against the host's account JWTs, which carry the same account keys.
+- **Outbox:** the second remote joins the store account exactly as above, so the hub's `ANTS_IN` sources `ANTS_OUT` over it: what the machine's ants send while the uplink is down waits on the leaf node and the hub takes it once back (`ants leaf outbox`, with `feature_flags { js_api_reply_v2: true }` on the host's servers).
+- **Revocation:** no push reaches the leaf node, as a leaf node of a shared cluster hears no system account. A revocation reaches its local clients by copying a new `leaf-server.conf` (from `ants auth leaf MACHINE`, which writes it again with the revocations in force) to the leaf node's machine and reloading the leaf node (`SIGHUP`, as for an uplink switch): `nats-server` 2.15.3 reads the included accounts again, closes the revoked client's connection and refuses its credentials from then on, and leaves the other local connections open (a restart does the same, cutting them all). The uplinks' revocation is the host's, at the hub.
+- **Doctor:** `ants doctor` reports `ok leaf system uplink: shared-cluster leaf (no hub system account uplink)` and checks the rest as for a self-hosted leaf node: the uplink and store uplink credentials, the local listener and the hub's sourcing of the outbox.
+
+A machine running more than one leaf node (a colony on each) gives each `--listen 127.0.0.1:<port>` and `--out ~/.config/ants/colonies/<name>/leaf.conf`; its JetStream store sits beside that file, so the outboxes never collide.
+
 ### Leaf uplink credentials
 
 ```sh

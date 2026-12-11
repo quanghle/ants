@@ -1,6 +1,6 @@
 //! A leaf node's uplink credentials: issued for the machine's ants and humans, checked, extended to an ant added and
-//! shrunk to one removed, with the store account credentials of the leaf's second uplink and the system account
-//! credentials of its third.
+//! shrunk to one removed, with the store account credentials of the leaf's second uplink and, of a self-hosted colony,
+//! the system account credentials of its third.
 
 use std::path::{Path, PathBuf};
 
@@ -45,7 +45,12 @@ pub fn issue_leaf(
 /// [`Permissions::for_trail_keeper`], [`Permissions::for_team_keeper`], [`Permissions::for_task_keeper`]), and connect
 /// only as a leaf node, not as a client. Also writes the store account credentials of the leaf's second uplink beside them
 /// ([`leaf_store_creds`]), and the system account credentials of its third ([`leaf_system_creds`]), both recorded and
-/// revoked with them under the same name and with the same lifetime.
+/// revoked with them under the same name and with the same lifetime. A colony on a shared cluster ([`holds_operator`]
+/// is false) has no system account of the hub's to join: it gets the leaf node's trust file instead
+/// ([`write_leaf_server_conf`]).
+///
+/// [`holds_operator`]: super::holds_operator
+/// [`write_leaf_server_conf`]: super::write_leaf_server_conf
 ///
 /// nats-server applies a leaf user's permissions from the leaf's side, as for a client: publish limits what the leaf
 /// sends to the hub, subscribe what the hub sends to the leaf (the hub swaps them internally).
@@ -56,7 +61,7 @@ pub fn issue_leaf_for(
     js_domain: Option<&JsDomain>,
     out: &Path,
 ) -> Result<()> {
-    super::require_operator(dir)?;
+    super::spec::check_colony(dir)?;
     let roles = members.roles();
     if roles.is_empty() && members.webhooks.is_empty() && !members.forge {
         bail!("a leaf node needs at least one ant, human, webhook or forge");
@@ -91,7 +96,12 @@ pub fn issue_leaf_for(
     let issued = Issued::new(&user.public_key(), &name, Kind::Leaf, exp)?;
     issued::record(dir, &Issued { members: Some(members.clone()), ..issued })?;
     issue_leaf_store(dir, machine, exp, &leaf_store_creds(out))?;
-    issue_leaf_system(dir, machine, &account.public_key(), exp, &leaf_system_creds(out))
+    if super::holds_operator(dir) {
+        issue_leaf_system(dir, machine, &account.public_key(), exp, &leaf_system_creds(out))
+    } else {
+        // No hub system account to join: the leaf node's clients are checked by a trust file of its own.
+        super::write_leaf_server_conf(dir).map(drop)
+    }
 }
 
 /// Where [`issue_leaf_for`] writes the store account credentials of a leaf node whose uplink credentials are at `uplink`:

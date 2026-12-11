@@ -15,6 +15,8 @@ use super::*;
 use crate::auth;
 use crate::node::members::EnrollApprover;
 
+mod shared;
+
 fn uplink(raw: &str) -> Result<String> {
     Uplink::parse(raw).map(|u| u.url())
 }
@@ -60,6 +62,7 @@ fn leaf<'a>(uplinks: &'a [String], creds: &'a Path, server_conf: &'a Path) -> Le
         uplinks,
         creds,
         system_creds: None,
+        shared: false,
         server_conf,
         ca_file: None,
         proxy: None,

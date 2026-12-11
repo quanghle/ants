@@ -66,7 +66,13 @@ pub(crate) const OPERATOR_SEED: &str = "operator.nk";
 pub(crate) const ACCOUNT_SEED: &str = "account.nk";
 pub(crate) const STORE_SEED: &str = "store.nk";
 pub(crate) const SYSTEM_SEED: &str = "system.nk";
+/// The operator and system account of a leaf node on a shared cluster, which only its own clients trust
+/// ([`write_leaf_server_conf`]).
+pub(crate) const LEAF_OPERATOR_SEED: &str = "leaf-operator.nk";
+pub(crate) const LEAF_SYSTEM_SEED: &str = "leaf-system.nk";
 pub const SERVER_CONF: &str = "server.conf";
+/// What a leaf node on a shared cluster includes in place of [`SERVER_CONF`] ([`write_leaf_server_conf`]).
+pub const LEAF_SERVER_CONF: &str = "leaf-server.conf";
 const TEAM: &str = "ants";
 const STORE: &str = "ants-store";
 /// `max_control_line` of the servers that include [`SERVER_CONF`], hub and leaf nodes alike: a user JWT grows with the
@@ -136,7 +142,7 @@ pub fn init(dir: &Path) -> Result<()> {
     write_secret(&dir.join(SYSTEM_SEED), &seed(&keys.system)?)?;
     write_secret(&dir.join(STORE_SEED), &seed(&keys.store)?)?;
     write_secret(&dir.join(ACCOUNT_SEED), &seed(&keys.account)?)?;
-    fs::write(dir.join(SERVER_CONF), server_conf(&keys, None, &Revocations::default())?)?;
+    fs::write(dir.join(SERVER_CONF), server_conf(&keys, None, &Revocations::default(), SERVER_CONF_HEADER)?)?;
     Ok(())
 }
 
@@ -175,19 +181,61 @@ pub fn write_server_conf(dir: &Path, revocations: &Revocations) -> Result<[Accou
     require_operator(dir)?;
     let keys = Keys::load(dir)?;
     let path = dir.join(SERVER_CONF);
-    // nats-server reloads no change of the trusted operator, so the operator JWT already there stays.
-    let earlier = fs::read_to_string(&path).unwrap_or_default();
-    let operator_jwt = earlier.lines().find_map(|line| line.strip_prefix("operator: ")).filter(|jwt| {
-        let operator = keys.operator.public_key();
-        verified(jwt).is_ok_and(|claims| claims.sub == operator && claims.iss == operator)
-    });
-    fs::write(&path, server_conf(&keys, operator_jwt, revocations)?)
+    let operator_jwt = kept_operator_jwt(&path, &keys.operator);
+    fs::write(&path, server_conf(&keys, operator_jwt.as_deref(), revocations, SERVER_CONF_HEADER)?)
         .with_context(|| format!("writing {}", path.display()))?;
     Ok([
         (keys.account.public_key(), account_jwt(&keys, &revocations.team)?),
         (keys.store.public_key(), store_jwt(&keys, &revocations.store)?),
         (keys.system.public_key(), system_jwt(&keys, &revocations.system)?),
     ])
+}
+
+/// The operator JWT already in the server configuration at `path`, if it is `operator`'s: nats-server reloads no
+/// change of the trusted operator, so it stays.
+fn kept_operator_jwt(path: &Path, operator: &KeyPair) -> Option<String> {
+    let earlier = fs::read_to_string(path).unwrap_or_default();
+    let operator = operator.public_key();
+    earlier
+        .lines()
+        .find_map(|line| line.strip_prefix("operator: "))
+        .filter(|jwt| verified(jwt).is_ok_and(|claims| claims.sub == operator && claims.iss == operator))
+        .map(str::to_owned)
+}
+
+/// Write the `leaf-server.conf` of a leaf node on a shared cluster in `dir`: what the leaf node includes in place of
+/// the hub's configuration, which a colony on a shared cluster does not hold. It trusts an operator and a system
+/// account of the leaf node's own (`leaf-operator.nk` and `leaf-system.nk`, made on first use), which sign the bus
+/// account's and the store account's JWTs from the colony's own keys, with the revocations of `dir`
+/// ([`revoke::live`]), so the leaf node checks the credentials of its own clients against the colony's accounts
+/// without the host's operator or system account, which no leaf node of a shared cluster reaches. Copy it to the
+/// machine of the leaf node, and again after a revocation.
+pub fn write_leaf_server_conf(dir: &Path) -> Result<PathBuf> {
+    spec::check_colony(dir)?;
+    let revocations = revoke::live(dir, now()?)?;
+    for name in [LEAF_OPERATOR_SEED, LEAF_SYSTEM_SEED] {
+        let path = dir.join(name);
+        if !path.exists() {
+            let key = if name == LEAF_OPERATOR_SEED { KeyPair::new_operator() } else { KeyPair::new_account() };
+            write_secret(&path, &seed(&key)?)?;
+        }
+    }
+    let keys = Keys {
+        operator: load(&dir.join(LEAF_OPERATOR_SEED))?,
+        system: load(&dir.join(LEAF_SYSTEM_SEED))?,
+        store: load(&dir.join(STORE_SEED))?,
+        account: load(&dir.join(ACCOUNT_SEED))?,
+    };
+    let path = dir.join(LEAF_SERVER_CONF);
+    let operator_jwt = kept_operator_jwt(&path, &keys.operator);
+    let text = server_conf(&keys, operator_jwt.as_deref(), &revocations, LEAF_SERVER_CONF_HEADER)?;
+    fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
+}
+
+/// Whether `text` is a [`LEAF_SERVER_CONF`] of [`write_leaf_server_conf`], not the bus's `server.conf`.
+pub fn is_leaf_server_conf(text: &str) -> bool {
+    text.starts_with(LEAF_SERVER_CONF_HEADER)
 }
 
 /// Whether `dir` holds the keys of a colony: the seeds of its bus account and of its store account, all a colony on a
@@ -347,8 +395,16 @@ pub fn check_not_reserved(user: &UserId) -> Result<()> {
     bail!("{user} is a reserved name; choose another name")
 }
 
-/// The `server.conf` of the bus, with `operator_jwt` if given, else a new one.
-fn server_conf(keys: &Keys, operator_jwt: Option<&str>, revocations: &Revocations) -> Result<String> {
+/// The comment heading the `server.conf` of the bus.
+const SERVER_CONF_HEADER: &str =
+    "# Written by `ants auth init`. Include it from the server configuration: include \"server.conf\"\n";
+/// The comment heading a `leaf-server.conf`, which [`is_leaf_server_conf`] tells it by.
+const LEAF_SERVER_CONF_HEADER: &str = "# Written by `ants auth leaf` for a leaf node on a shared cluster: the leaf node's own operator signs these accounts.\n\
+     # Include it from the leaf node's configuration (`ants leaf config` does), and copy it again after a revocation.\n";
+
+/// The server configuration of an operator, a system account and the colony's two accounts, with `header`, and
+/// `operator_jwt` if given, else a new one.
+fn server_conf(keys: &Keys, operator_jwt: Option<&str>, revocations: &Revocations, header: &str) -> Result<String> {
     let Keys { operator, system, store, account } = keys;
     let operator_jwt = match operator_jwt {
         Some(jwt) => jwt.to_owned(),
@@ -361,7 +417,7 @@ fn server_conf(keys: &Keys, operator_jwt: Option<&str>, revocations: &Revocation
         )?,
     };
     Ok(format!(
-        "# Written by `ants auth init`. Include it from the server configuration: include \"{SERVER_CONF}\"\n\
+        "{header}\
          # Credentials carry their permissions in the CONNECT line, longer than the 4 KB nats-server allows by default.\n\
          max_control_line: {MAX_CONTROL_LINE}\n\
          operator: {operator_jwt}\n\
@@ -442,7 +498,7 @@ pub(crate) fn write_server_conf_team_jetstream(dir: &Path) -> Result<()> {
         "version": 2,
     });
     let account_jwt = jwt(&keys.operator, &keys.account.public_key(), TEAM, nats, None)?;
-    let conf = server_conf(&keys, None, &Revocations::default())?;
+    let conf = server_conf(&keys, None, &Revocations::default(), SERVER_CONF_HEADER)?;
     let conf: String = conf
         .lines()
         .filter(|line| !line.trim_start().starts_with(&keys.store.public_key()))

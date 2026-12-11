@@ -139,7 +139,7 @@ An existing colony whose server holds the earlier, public exports upgrades in pl
 
 ## Shared cluster
 
-Several colonies may share one NATS cluster whose host holds the operator and the system account. `ants auth init --shared` creates only `store.nk` and `account.nk` and writes no `server.conf`: the host signs the colony's two account JWTs, and the seeds never leave the directory. The seeds present tell the modes apart (`operator.nk`, `system.nk` and `server.conf` beside them: self-hosted). `ants auth leaf` needs the operator and system account seeds, so it fails with a message naming that in a shared directory. Revoking and pushing need only the colony's seeds: they [record the revocations](#revoking-on-a-shared-cluster) in the hub and tell the host, which signs the account JWTs.
+Several colonies may share one NATS cluster whose host holds the operator and the system account. `ants auth init --shared` creates only `store.nk` and `account.nk` and writes no `server.conf`: the host signs the colony's two account JWTs, and the seeds never leave the directory. The seeds present tell the modes apart (`operator.nk`, `system.nk` and `server.conf` beside them: self-hosted). `ants auth leaf` works in a shared directory too, with a trust file for the leaf node in place of the system account credentials ([below](#leaf-nodes-on-a-shared-cluster)). Revoking and pushing need only the colony's seeds: they [record the revocations](#revoking-on-a-shared-cluster) in the hub and tell the host, which signs the account JWTs.
 
 ```sh
 ants auth keys                    # bus:   A...   (give to anthub, ants-web, and the NATS host)
@@ -182,6 +182,14 @@ Content-Type: application/json
 ```
 
 The signature, by `account.nk` for `kind` `bus` and by `store.nk` for `store`, covers `ants-host-revoke-v1`, a newline, and the compact JSON of the same object without `signature`, its keys in lexicographic order. `expires_at` is `issued_at` plus 300 s. The host answers `200` with `{"applied":true,"server":"...","revoked_count":N}` once it re-signed the account JWT and pushed it; any other answer is a failure, a `503` safe to retry with `ants auth push`. A failure leaves the revocations recorded in `ants_devices` and `revoked.json`, and `ants signer` reports it in its retirement's `push_error`.
+
+### Leaf nodes on a shared cluster
+
+A leaf node reaches a shared cluster only where the host allows leaf connections (`leaf` limit above 0) on the colony's two accounts, and never reaches the cluster's system account. `ants auth leaf MACHINE ...` in a shared directory issues the same uplink as in a self-hosted one, bus account and store account credentials (`leaf-<machine>.creds`, `leaf-<machine>.store.creds`, recorded in `issued.jsonl` and revoked by name), and no `leaf-<machine>.system.creds`. Instead it writes `leaf-server.conf`, the trust file of the leaf node, which `ants leaf config` includes in place of the hub's `server.conf`:
+
+- It trusts a local operator and system account the first run makes (`leaf-operator.nk`, `leaf-system.nk`, kept in the directory like the other seeds, and in a backup of it), which sign the colony's own bus and store accounts (the same `A...` keys the host signs) and name their revocations, those of `revoked.json` still in force. The leaf node checks every local ant and human against them, with no operator or system account of the host's. The hub checks the uplinks itself, against the host's accounts.
+- A revocation reaches the leaf node by writing `leaf-server.conf` again (`ants auth revoke` does, once the file exists; so does `ants auth leaf MACHINE`, which keeps the members of the last run), copying it to the leaf node's machine and reloading the leaf node (`SIGHUP`), which closes the revoked client's connection and refuses its credentials from then on; the hub does its own through the host.
+- The trust file holds no seed and carries nothing a client could use to issue credentials.
 
 ## Devices
 

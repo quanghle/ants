@@ -27,6 +27,7 @@ async fn a_leaf_reports_an_ant_its_uplink_misses_and_a_node_not_listening() {
         uplinks: &uplinks,
         creds: &uplink,
         system_creds: None,
+        shared: false,
         server_conf: &dir.join(auth::SERVER_CONF),
         ca_file: None,
         proxy: None,
@@ -115,6 +116,7 @@ async fn a_leaf_s_store_and_system_uplinks_pass_after_the_uplink_is_respelled() 
         uplinks: &uplinks,
         creds: &uplink,
         system_creds: Some(&system_creds),
+        shared: false,
         server_conf: &dir.join(auth::SERVER_CONF),
         ca_file: None,
         proxy: None,
@@ -155,4 +157,57 @@ fn the_cli_targets_the_leaf_by_its_listen_address() {
     assert!(same_address("127.0.0.1", "127.0.0.1:4222"));
     assert!(!same_address("nats://127.0.0.1:4223", "127.0.0.1:4222"));
     assert!(!same_address("wss://hub.example/nats", "127.0.0.1:4222"));
+}
+
+/// A leaf node of a colony on a shared cluster has no system account credentials and no third uplink: the doctor
+/// reports no system uplink failure, and checks the rest as for any leaf node.
+#[tokio::test]
+async fn a_shared_cluster_leaf_has_no_system_uplink_to_fail() {
+    let dir = ants_test_support::scratch_dir("doctor-leaf-shared").canonicalize().unwrap();
+    auth::init_shared(&dir).unwrap();
+    let machine: Machine = "m1".parse().unwrap();
+    let uplink = dir.join("leaf-m1.creds");
+    let ants = [("dev-a".parse().unwrap(), Role::Ant)];
+    auth::issue_leaf(&dir, &machine, &ants, &[], EnrollApprover::Without, None, &uplink).unwrap();
+    assert!(!auth::leaf_system_creds(&uplink).exists());
+    let leaf_config = dir.join("leaf.conf");
+    let uplinks = ["nats-leaf://127.0.0.1:7422".to_owned()];
+    let leaf = leaf::Leaf {
+        machine: &machine,
+        hub_domain: None,
+        uplinks: &uplinks,
+        creds: &uplink,
+        system_creds: None,
+        shared: true,
+        server_conf: &dir.join(auth::LEAF_SERVER_CONF),
+        ca_file: None,
+        proxy: None,
+        listen: "127.0.0.1:1",
+    };
+    leaf::write(&leaf, &leaf_config).unwrap();
+    let setup = Setup {
+        nats: "nats://127.0.0.1:1".to_owned(),
+        creds: None,
+        js_domain: None,
+        human: None,
+        config: dir.join("config.toml"),
+        leaf_config: leaf_config.clone(),
+        hub_config: dir.join("no-nats.conf"),
+        nats_conf: None,
+        harnesses: false,
+        team: dir.clone(),
+        webhooks: dir.join("no-webhooks.toml"),
+        home: None,
+        worker: None,
+    };
+
+    let checks = check_leaf(&setup, Leaf::read(&leaf_config), &[], None, None, None, 0).await;
+    let system = named(&checks, "leaf system uplink")[0];
+    assert_eq!(system.status, Status::Ok, "{system}");
+    assert!(system.detail.contains("shared-cluster leaf (no hub system account uplink)"), "{system}");
+    for check in ["leaf", "leaf uplink", "leaf store uplink"] {
+        assert_eq!(named(&checks, check)[0].status, Status::Ok, "{checks:#?}");
+    }
+    assert_eq!(named(&checks, "leaf node")[0].status, Status::Fail, "nothing listens on the port: {checks:#?}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -53,10 +53,18 @@ pub(crate) struct ConfigArgs {
     pub(crate) uplink_creds: Option<PathBuf>,
     /// System account credentials from `ants auth leaf`, for the third uplink bringing the account updates
     /// `ants auth push` sends the hub, revocations included (default: leaf-<machine>.system.creds beside the
-    /// uplink credentials).
-    #[arg(long)]
+    /// uplink credentials). A colony on a shared cluster has none: with no such file beside the uplink credentials
+    /// and a leaf-server.conf, the leaf node has two uplinks only.
+    #[arg(long, conflicts_with = "no_system")]
     pub(crate) system_creds: Option<PathBuf>,
-    /// The bus's server.conf from `ants auth init` (default: <dir>/server.conf).
+    /// A colony on a shared cluster (`ants auth init --shared`): no third uplink to the hub's system account, and
+    /// the leaf-server.conf of `ants auth leaf` in place of server.conf, which the leaf node checks its clients'
+    /// credentials against, revocations included.
+    #[arg(long)]
+    pub(crate) no_system: bool,
+    /// The bus's server.conf from `ants auth init`, or for a colony on a shared cluster the leaf-server.conf from
+    /// `ants auth leaf` (default: <dir>/server.conf, or <dir>/leaf-server.conf when the leaf has no system account
+    /// credentials).
     #[arg(long)]
     pub(crate) server_conf: Option<PathBuf>,
     /// Auth directory holding server.conf and the credentials (default: ~/.config/ants/auth).
@@ -85,14 +93,55 @@ pub(crate) async fn run(conn: &Connection<'_>, command: LeafCommand) -> Result<(
     }
 }
 
+/// What a leaf node of a machine trusts and whether it has a system account uplink.
+struct Trust {
+    system_creds: PathBuf,
+    server_conf: PathBuf,
+    /// A colony on a shared cluster: no system account uplink, the colony's own `leaf-server.conf`.
+    shared: bool,
+}
+
+/// The trust of the leaf node with uplink credentials `creds`, for the auth directory `dir`: shared with `no_system`,
+/// or when no system account credentials were named and none lie beside `creds`, and the server configuration, named
+/// or `leaf-server.conf` in `dir` when that exists, is a `leaf-server.conf`. A self-hosted colony missing its system
+/// account credentials is no shared one: its leaf node still asks for them.
+fn trust(
+    dir: &std::path::Path,
+    creds: &std::path::Path,
+    system_creds: Option<PathBuf>,
+    no_system: bool,
+    server_conf: Option<PathBuf>,
+) -> Trust {
+    let named_system = system_creds.is_some();
+    let system_creds = system_creds.unwrap_or_else(|| auth::leaf_system_creds(creds));
+    let without_system = no_system || (!named_system && !system_creds.is_file());
+    let leaf_conf = dir.join(auth::LEAF_SERVER_CONF);
+    let server_conf = server_conf.unwrap_or_else(|| {
+        if without_system && (no_system || leaf_conf.is_file()) { leaf_conf } else { dir.join(auth::SERVER_CONF) }
+    });
+    let shared = no_system
+        || (without_system && std::fs::read_to_string(&server_conf).is_ok_and(|text| auth::is_leaf_server_conf(&text)));
+    Trust { system_creds, server_conf, shared }
+}
+
 /// `ants leaf config`, for the hub's JetStream `domain` if it has one.
 fn config(domain: Option<&JsDomain>, args: ConfigArgs) -> Result<()> {
-    let ConfigArgs { machine, uplinks, uplink_creds, system_creds, server_conf, dir, ca_file, proxy, listen, out } =
-        args;
+    let ConfigArgs {
+        machine,
+        uplinks,
+        uplink_creds,
+        system_creds,
+        no_system,
+        server_conf,
+        dir,
+        ca_file,
+        proxy,
+        listen,
+        out,
+    } = args;
     let dir = team_dir(dir)?;
     let creds = uplink_creds.unwrap_or_else(|| dir.join(format!("leaf-{machine}.creds")));
-    let system_creds = system_creds.unwrap_or_else(|| auth::leaf_system_creds(&creds));
-    let server_conf = server_conf.unwrap_or_else(|| dir.join(auth::SERVER_CONF));
+    let Trust { system_creds, server_conf, shared } = trust(&dir, &creds, system_creds, no_system, server_conf);
     let default_out = out.is_none();
     let out = match out {
         Some(out) => out,
@@ -104,6 +153,7 @@ fn config(domain: Option<&JsDomain>, args: ConfigArgs) -> Result<()> {
         uplinks: &uplinks,
         creds: &creds,
         system_creds: Some(&system_creds),
+        shared,
         server_conf: &server_conf,
         ca_file: ca_file.as_deref(),
         proxy: proxy.as_deref(),
@@ -113,13 +163,20 @@ fn config(domain: Option<&JsDomain>, args: ConfigArgs) -> Result<()> {
     leaf::write(&config, &out)?;
     ants_daemon::secrets::creds::warn(&creds);
     ants_daemon::secrets::creds::warn(&auth::leaf_store_creds(&creds));
-    ants_daemon::secrets::creds::warn(&system_creds);
+    if !shared {
+        ants_daemon::secrets::creds::warn(&system_creds);
+    }
     let new = std::fs::read_to_string(&out).with_context(|| format!("reading {}", out.display()))?;
     let taken = leaf::take(&out, old.as_deref(), &new, |action| natsd::apply(&out, action));
+    let revocations = if shared {
+        format!("\nrevocations: {} (it checks the credentials of its clients)", leaf::SHARED_REVOCATION)
+    } else {
+        String::new()
+    };
     println!(
         "{}\n{taken}\n\
          switch the uplink: run this again\n\
-         clients on this machine: nats://{listen} (the default) with the hub's --js-domain\n\
+         clients on this machine: nats://{listen} (the default) with the hub's --js-domain{revocations}\n\
          once the leaf is up: ants leaf outbox {machine}{1}",
         out.display(),
         if default_out { String::new() } else { format!(" --leaf-config {}", out.display()) }
@@ -166,4 +223,48 @@ async fn outbox(
     outbox::sourced(&js, &machine, outbox::SOURCE_WAIT).await?;
     println!("outbox of {machine} ready; the hub takes from it what its members send ({set})");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Tests of `ants leaf config`'s choice between a self-hosted colony's leaf node and a shared cluster's.
+
+    use ants_proto::{Machine, Role};
+    use ants_test_support::{remove_scratch, scratch_dir};
+
+    use super::*;
+    use crate::node::members::EnrollApprover;
+
+    fn issued(init: fn(&std::path::Path) -> Result<()>, name: &str) -> (PathBuf, PathBuf) {
+        let dir = scratch_dir(name);
+        init(&dir).unwrap();
+        let creds = dir.join("leaf-m1.creds");
+        let machine: Machine = "m1".parse().unwrap();
+        let ants = [("dev-a".parse().unwrap(), Role::Ant)];
+        auth::issue_leaf(&dir, &machine, &ants, &[], EnrollApprover::Without, None, &creds).unwrap();
+        (dir, creds)
+    }
+
+    #[test]
+    fn a_leaf_without_system_credentials_and_with_a_leaf_server_conf_is_a_shared_cluster_s() {
+        let (dir, creds) = issued(auth::init_shared, "leaf-trust-shared");
+        let found = trust(&dir, &creds, None, false, None);
+        assert!(found.shared);
+        assert_eq!(found.server_conf, dir.join(auth::LEAF_SERVER_CONF));
+        let forced = trust(&dir, &creds, None, true, Some(dir.join("copy.conf")));
+        assert!(forced.shared && forced.server_conf == dir.join("copy.conf"));
+        remove_scratch(&dir);
+    }
+
+    #[test]
+    fn a_self_hosted_leaf_stays_one_with_or_without_its_system_credentials() {
+        let (dir, creds) = issued(auth::init, "leaf-trust-hosted");
+        let found = trust(&dir, &creds, None, false, None);
+        assert!(!found.shared && found.server_conf == dir.join(auth::SERVER_CONF));
+        assert_eq!(found.system_creds, auth::leaf_system_creds(&creds));
+        std::fs::remove_file(&found.system_creds).unwrap();
+        let missing = trust(&dir, &creds, None, false, None);
+        assert!(!missing.shared && missing.server_conf == dir.join(auth::SERVER_CONF), "a mistake, not a shared one");
+        remove_scratch(&dir);
+    }
 }

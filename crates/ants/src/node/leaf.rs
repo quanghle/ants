@@ -21,6 +21,12 @@
 //! accounts in a `full` resolver of its own, so the last one pushed outlives restarts with an older `server.conf`.
 //! That resolver also asks the hub's, if the hub runs a `full` one, for its accounts every [`RESOLVER_SYNC`], so a leaf
 //! offline during a push catches up once it reconnects.
+//!
+//! A colony on a shared cluster ([`Leaf::shared`]) has no system account of the hub's to join, so its leaf node has
+//! two uplinks, the bus's and the store's, and trusts the leaf-server.conf `ants auth leaf` writes in place of the
+//! hub's `server.conf`: an operator and system account of its own that sign the colony's two accounts, revocations
+//! included, kept in the memory resolver of that file. A revocation reaches the leaf node by copying the new file
+//! there and reloading it ([`SHARED_REVOCATION`]).
 
 use std::fmt::Write as _;
 use std::fs;
@@ -46,6 +52,19 @@ const LEAFNODE_PORT: u16 = 7422;
 /// a leaf applies the pushes it missed. The hub answers with nothing while their accounts match, so this costs little.
 const RESOLVER_SYNC: &str = "10s";
 
+/// How a leaf node of a shared cluster takes a revocation: its clients are checked against the accounts of its
+/// `leaf-server.conf`, which a reload (SIGHUP) reads again, closing the revoked client's connection and no other.
+pub const SHARED_REVOCATION: &str =
+    "copy the new leaf-server.conf to the leaf node's machine and reload the leaf node (SIGHUP)";
+
+/// The line of a leaf node configuration of a colony on a shared cluster ([`Leaf::shared`]) saying so.
+const SHARED_MARKER: &str = "# A colony on a shared cluster: no uplink to the hub's system account.";
+
+/// Whether the leaf node configuration `text`, as [`write()`] writes it, is of a colony on a shared cluster.
+pub fn is_shared(text: &str) -> bool {
+    text.lines().any(|line| line == SHARED_MARKER)
+}
+
 /// Where `ants leaf config` writes the configuration by default, `~/.config/ants/leaf.conf`.
 pub fn default_path() -> Result<PathBuf> {
     Ok(crate::auth::default_dir()?.with_file_name("leaf.conf"))
@@ -62,9 +81,13 @@ pub struct Leaf<'a> {
     /// Uplink credentials from `ants auth leaf`.
     pub creds: &'a Path,
     /// System account credentials from `ants auth leaf`, for the third uplink bringing the hub's account updates;
-    /// defaults to `leaf-<machine>.system.creds` beside [`Leaf::creds`] when `None`.
+    /// defaults to `leaf-<machine>.system.creds` beside [`Leaf::creds`] when `None`. Not used when [`Leaf::shared`].
     pub system_creds: Option<&'a Path>,
-    /// The team's `server.conf` from `ants auth init`.
+    /// A colony on a shared cluster: no third uplink to the hub's system account, which the colony cannot reach, and
+    /// [`Leaf::server_conf`] is the colony's own leaf-server.conf.
+    pub shared: bool,
+    /// The team's `server.conf` from `ants auth init`, or, when [`Leaf::shared`], the `leaf-server.conf` of
+    /// `ants auth leaf`.
     pub server_conf: &'a Path,
     /// CA of a hub certificate the platform does not trust (`tls://` and `wss://` only).
     pub ca_file: Option<&'a Path>,
@@ -291,6 +314,21 @@ fn render(leaf: &Leaf, dir: &Path) -> Result<String> {
     let include = relative(&dir, &accounts.server_conf)?;
 
     let remotes = remotes(leaf, &uplinks, secure, &accounts)?;
+    let resolver = match accounts.system {
+        Some(_) => format!(
+            "# Keeps the bus's account as last pushed (`ants auth push`, through the hub and the system account's uplink)\n\
+             # across restarts and reloads, even with an older server.conf, and every {RESOLVER_SYNC} asks a hub with a full\n\
+             # resolver for a newer one, missed while the uplink was down.\n\
+             resolver {{ type: full, dir: {jwt}, interval: {sync} }}\n",
+            jwt = quote(&dir.join("jwt").to_string_lossy()),
+            sync = quote(RESOLVER_SYNC),
+        ),
+        None => format!(
+            "{SHARED_MARKER}\n\
+             # The colony's accounts and their revocations are those of the leaf-server.conf above: the hub sends a\n\
+             # leaf node no account updates.\n"
+        ),
+    };
     Ok(format!(
         "# Written by `ants leaf config {machine}`: the leaf node every ants process on {machine} connects to, and its\n\
          # uplink to the hub. To switch the uplink, run `ants leaf config` again: it reloads the leaf (SIGHUP).\n\
@@ -299,10 +337,7 @@ fn render(leaf: &Leaf, dir: &Path) -> Result<String> {
          # Notices a dead uplink in about a minute, and keeps proxies with idle timeouts from dropping it.\n\
          ping_interval: \"20s\"\n\
          include {include}\n\
-         # Keeps the bus's account as last pushed (`ants auth push`, through the hub and the system account's uplink)\n\
-         # across restarts and reloads, even with an older server.conf, and every {sync} asks a hub with a full\n\
-         # resolver for a newer one, missed while the uplink was down.\n\
-         resolver {{ type: full, dir: {jwt}, interval: {sync_quoted} }}\n\
+         {resolver}\
          # Only for the outbox, which keeps what the hub could not take while the uplink was down; clients reach the\n\
          # hub's JetStream through its domain.\n\
          jetstream {{\n  domain: {name}\n  store_dir: {store}\n  max_memory_store: 64MB\n  max_file_store: 1GB\n}}\n\
@@ -313,9 +348,6 @@ fn render(leaf: &Leaf, dir: &Path) -> Result<String> {
         listen = quote(&listen.to_string()),
         include = quote(&include.to_string_lossy()),
         store = quote(&dir.join("jetstream").to_string_lossy()),
-        jwt = quote(&dir.join("jwt").to_string_lossy()),
-        sync = RESOLVER_SYNC,
-        sync_quoted = quote(RESOLVER_SYNC),
     ))
 }
 
@@ -326,8 +358,8 @@ struct Accounts {
     /// The store account's credentials and the account, for the second uplink.
     store: (PathBuf, String),
     server_conf: PathBuf,
-    /// The system account's credentials and the account, for the third uplink.
-    system: (PathBuf, String),
+    /// The system account's credentials and the account, for the third uplink; none for a colony on a shared cluster.
+    system: Option<(PathBuf, String)>,
 }
 
 impl Accounts {
@@ -336,8 +368,22 @@ impl Accounts {
     fn read(leaf: &Leaf, scheme: Scheme) -> Result<Self> {
         let creds = existing(leaf.creds, "uplink credentials (`ants auth leaf` writes them)")?;
         let account = leaf_account(&creds, scheme)?;
-        let server_conf = existing(leaf.server_conf, "server.conf (copy it from the auth directory)")?;
+        let what = if leaf.shared {
+            "leaf-server.conf (`ants auth leaf` writes it; copy it from the auth directory)"
+        } else {
+            "server.conf (copy it from the auth directory)"
+        };
+        let server_conf = existing(leaf.server_conf, what)?;
         let trust = fs::read_to_string(&server_conf).with_context(|| format!("reading {}", server_conf.display()))?;
+        if leaf.shared && !crate::auth::is_leaf_server_conf(&trust) {
+            bail!(
+                "{} is not the leaf-server.conf of a colony on a shared cluster (`ants auth leaf` writes it)",
+                server_conf.display()
+            );
+        }
+        if !leaf.shared && crate::auth::is_leaf_server_conf(&trust) {
+            bail!("{} is the trust file of a leaf node on a shared cluster: give --no-system", server_conf.display());
+        }
         if !trust.contains(&account) {
             bail!(
                 "{} does not trust the account of {}; use the bus's server.conf",
@@ -353,6 +399,9 @@ impl Accounts {
         if store_account == account || !trust.contains(&store_account) {
             bail!("{} are not for the store account of {}", store.display(), server_conf.display());
         }
+        if leaf.shared {
+            return Ok(Self { creds, account, store: (store, store_account), server_conf, system: None });
+        }
         let system_path = leaf.system_creds.map_or_else(|| crate::auth::leaf_system_creds(&creds), Path::to_path_buf);
         let system = existing(&system_path, "system account credentials (`ants auth leaf` writes them)")?;
         let system_account = leaf_account(&system, scheme)?;
@@ -362,12 +411,13 @@ impl Accounts {
         {
             bail!("{} are not for the system account of {}", system.display(), server_conf.display());
         }
-        Ok(Self { creds, account, store: (store, store_account), server_conf, system: (system, system_account) })
+        let system = Some((system, system_account));
+        Ok(Self { creds, account, store: (store, store_account), server_conf, system })
     }
 }
 
 /// The `remotes` of the leaf node: the uplink to `uplinks` with `accounts`' credentials, then the store account's and
-/// the system account's, with TLS when `secure`.
+/// the system account's, if the colony has one to join, with TLS when `secure`.
 fn remotes(leaf: &Leaf, uplinks: &[Uplink], secure: bool, accounts: &Accounts) -> Result<String> {
     let urls: Vec<String> = uplinks.iter().map(|u| quote(&u.url())).collect();
     let mut transport = String::new();
@@ -395,7 +445,9 @@ fn remotes(leaf: &Leaf, uplinks: &[Uplink], secure: bool, accounts: &Accounts) -
     // The uplink comes first: `read_uplink` takes the first credentials.
     let mut remotes = remote(&accounts.account, &accounts.creds);
     remotes += &remote(&accounts.store.1, &accounts.store.0);
-    remotes += &remote(&accounts.system.1, &accounts.system.0);
+    if let Some((creds, account)) = &accounts.system {
+        remotes += &remote(account, creds);
+    }
     Ok(remotes)
 }
 

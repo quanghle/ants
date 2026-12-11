@@ -537,6 +537,7 @@ async fn a_human_behind_a_leaf_node_stores_decisions_on_approval_requests() {
             uplinks: &uplinks,
             creds: &leaf_creds,
             system_creds: Some(&system_creds),
+            shared: false,
             server_conf: &server_conf,
             ca_file: None,
             proxy: None,

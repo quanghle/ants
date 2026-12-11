@@ -343,6 +343,7 @@ async fn an_ant_new_to_a_leaf_enrolls_through_it_and_reaches_the_hub() {
             uplinks: &uplinks,
             creds: &leaf_creds,
             system_creds: None,
+            shared: false,
             server_conf: &team.join(auth::SERVER_CONF),
             ca_file: None,
             proxy: None,

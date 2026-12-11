@@ -111,6 +111,10 @@ pub fn revoke(dir: &Path, name: Option<&str>, keys: &[String]) -> Result<Vec<Rev
         apply_at(dir, now)?;
     } else {
         settle_at(dir, now)?;
+        // The trust file of a leaf node on a shared cluster names the revocations: copy it there and reload the leaf.
+        if dir.join(auth::LEAF_SERVER_CONF).is_file() {
+            auth::write_leaf_server_conf(dir)?;
+        }
     }
     if let Some(name) = name {
         withdraw_approvals(dir, &issued, name, now)?;
@@ -177,6 +181,13 @@ fn settle_at(dir: &Path, now: u64) -> Result<auth::Revocations> {
     if all.len() != before {
         write_revoked(dir, &all)?;
     }
+    revocations(dir, all)
+}
+
+/// The accounts' revocations of `dir` still in force at `now`, without writing anything.
+pub(crate) fn live(dir: &Path, now: u64) -> Result<auth::Revocations> {
+    let mut all = revoked(dir)?;
+    all.retain(|r| !r.expired(now));
     revocations(dir, all)
 }
 

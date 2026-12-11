@@ -17,7 +17,10 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use nkeys::KeyPair;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{self, ACCOUNT_SEED, OPERATOR_SEED, SERVER_CONF, STORE_SEED, SYSTEM_SEED};
+use crate::auth::{
+    self, ACCOUNT_SEED, LEAF_OPERATOR_SEED, LEAF_SERVER_CONF, LEAF_SYSTEM_SEED, OPERATOR_SEED, SERVER_CONF, STORE_SEED,
+    SYSTEM_SEED,
+};
 use crate::credentials::age;
 use crate::credentials::host::HOST_FILE;
 use crate::credentials::issued::ISSUED;
@@ -36,9 +39,6 @@ const REQUIRED_SEEDS: [(&str, char); 2] = [(ACCOUNT_SEED, 'A'), (STORE_SEED, 'A'
 const OPERATOR_SEEDS: [(&str, char); 2] = [(OPERATOR_SEED, 'O'), (SYSTEM_SEED, 'A')];
 /// The seeds of a leaf node's local trust on a shared cluster, regenerated from the colony's by `ants auth leaf`.
 const LEAF_SEEDS: [(&str, char); 2] = [(LEAF_OPERATOR_SEED, 'O'), (LEAF_SYSTEM_SEED, 'A')];
-const LEAF_OPERATOR_SEED: &str = "leaf-operator.nk";
-const LEAF_SYSTEM_SEED: &str = "leaf-system.nk";
-const LEAF_SERVER_CONF: &str = "leaf-server.conf";
 /// The other files of the auth directory a backup holds, each only once there.
 const FILES: [&str; 5] = [SERVER_CONF, ISSUED, REVOKED, HOST_FILE, LEAF_SERVER_CONF];
 

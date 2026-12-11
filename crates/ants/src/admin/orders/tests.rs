@@ -119,6 +119,7 @@ async fn a_machine_s_daemon_decides_each_order_to_its_ants_once_and_records_why(
 /// from m1 fails at once, saying the hub is out of reach, and nothing sends it later; one sent from the hub
 /// waits, pending, until the uplink is back.
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one scenario: the uplink up, down and back, with the orders each way")]
 async fn an_admin_behind_a_leaf_node_sends_orders_through_its_uplink_and_none_while_it_is_down() {
     use std::process::Command;
 
@@ -158,6 +159,7 @@ async fn an_admin_behind_a_leaf_node_sends_orders_through_its_uplink_and_none_wh
             uplinks: &uplinks,
             creds: &leaf_creds,
             system_creds: None,
+            shared: false,
             server_conf: &server_conf,
             ca_file: None,
             proxy: None,
