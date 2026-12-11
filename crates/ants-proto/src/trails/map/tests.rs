@@ -567,3 +567,22 @@ fn autopilot_takes_a_pinned_edge_or_one_of_five_credited_runs_four_fifths_worked
     assert_eq!(EdgeSummary { retired: true, ..pinned }.autopilot(), None, "never into a retired place");
     assert!(!EdgeSummary { banned: true, ..strong }.proven());
 }
+
+#[test]
+fn a_start_sharing_more_words_with_the_goal_ranks_above_a_better_credited_one_sharing_two() {
+    let mut map = TrailMap::new(day(10));
+    for _ in 0..8 {
+        let taken = took("dev-a", &edge(None, None, "gate"), day(1));
+        map.add(MapRecord::Credit(credit(&taken, RatingOutcome::Worked, CreditSource::Task, day(2))));
+        map.add(MapRecord::Move(taken));
+    }
+    let places =
+        [(place("gate"), "Check the pull request"), (place("fix-flaky-test"), "Fix a flaky test of a pull request")];
+    let query = Query::new("fix a flaky test: review the pull request run");
+    for _ in 0..30 {
+        let given = places.iter().map(|(place, description)| (place, *description));
+        let starts = map.starts(given, &query, &ThreadId::generate());
+        let order: Vec<_> = starts.iter().map(|e| e.summary.edge.to.to_string()).collect();
+        assert_eq!(order, ["fix-flaky-test", "gate"]);
+    }
+}

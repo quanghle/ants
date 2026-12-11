@@ -224,3 +224,33 @@ fn a_summary_counts_the_ratings_of_untrusted_runs() {
     let json = serde_json::to_value(&summary.latest[0]).unwrap();
     assert!(json.get("untrusted").is_none(), "a trusted run's rating names no mark: {json}");
 }
+
+#[test]
+fn a_trail_whose_own_text_fits_outranks_one_found_through_ratings_whatever_their_draws() {
+    let task = "Flaky test of the pull request gate: review the failing run and fix the intermittent test";
+    for _ in 0..50 {
+        let mut finder = finder(
+            task,
+            &[
+                ("fix-flaky-test", "Fixes a flaky test or an intermittent failure"),
+                ("diff-check", "Checks a diff before approval"),
+                ("lint", "Runs the linter"),
+            ],
+        );
+        for _ in 0..30 {
+            finder.rating(rating("diff-check", RatingOutcome::Worked, "review the pull request and test its run", 9));
+        }
+        let found = finder.rank(&ThreadId::generate(), MAX_FIND_TRAILS);
+        assert_eq!(names(&found), ["fix-flaky-test", "diff-check"]);
+    }
+}
+
+#[test]
+fn a_trail_sharing_two_words_ranks_below_one_sharing_more() {
+    let search = finder(
+        "review rust changes",
+        &[("review-rust-changes", ""), ("rust-review", "Reviews a diff"), ("changes-only", "")],
+    );
+    let found = search.rank(&ThreadId::generate(), MAX_FIND_TRAILS);
+    assert_eq!(names(&found), ["review-rust-changes", "rust-review"]);
+}

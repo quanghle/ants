@@ -2,7 +2,9 @@
 //! ([`TrailRating`]), kept in [`TRAIL_RATINGS_BUCKET`], and the search ranking saved trails by them for a task
 //! ([`Finder`]): the trails whose name, description or rated tasks match the task, ranked by one draw per trail from
 //! Beta(1 + worked + partly/2, 1 + failed + partly/2) over its ratings on matching tasks, seeded by the thread and the
-//! task, so the same question on a thread gets the same order and a new thread explores.
+//! task, so the same question on a thread gets the same order and a new thread explores. The draw orders only trails of
+//! one [`Fit`]: a trail whose own name and description share words with the task ranks above one found through its
+//! ratings' tasks alone, whose generic words ("test", "pull", "request") match nearly any task.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -28,6 +30,9 @@ pub const MAX_RATING_TASK: usize = 300;
 pub const MAX_RATING_WHY: usize = 500;
 /// The fewest words of a search ([`Query`]) a text shares to match it, or all of a search of fewer.
 pub const RATING_MATCH_WORDS: usize = 2;
+/// The fewest words of a search a trail's name and description share for it to fit [`Fit::Close`], or all of a search of
+/// fewer.
+pub(crate) const CLOSE_MATCH_WORDS: usize = RATING_MATCH_WORDS + 1;
 /// How long a rating weighs fully: an older one, or one of another script than its trail's current one, weighs half.
 pub const RATING_FULL_WEIGHT: Duration = Duration::from_hours(90 * 24);
 /// Trails a search finds unless asked for another number.
@@ -141,6 +146,19 @@ impl TrailRating {
     }
 }
 
+/// How a trail's own text fits a search, which ranks a trail above any of a lesser fit whatever their ratings: a long
+/// search, such as a task's body, shares two words with most trails' ratings' tasks, and a trail rated on many tasks
+/// would top them all by its draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Fit {
+    /// Its name and description share too few words: only its ratings' tasks match, if any.
+    Rated,
+    /// Its name and description share [`RATING_MATCH_WORDS`] words, or all of a shorter search.
+    Described,
+    /// Its name and description share [`CLOSE_MATCH_WORDS`] words, or all of a shorter search.
+    Close,
+}
+
 /// The words a search looks for: those of [`tip_words`], each [`stem()`]med.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Query {
@@ -160,8 +178,29 @@ impl Query {
     /// Whether `text` shares at least [`RATING_MATCH_WORDS`] of its stemmed words, or all of them when it has fewer:
     /// never when it has none.
     pub fn matches(&self, text: &str) -> bool {
-        let shared = stemmed(text).intersection(&self.words).count();
-        !self.is_empty() && shared >= RATING_MATCH_WORDS.min(self.words.len())
+        self.matches_at_least(self.shared(text), RATING_MATCH_WORDS)
+    }
+
+    /// How many of its stemmed words `text` shares.
+    fn shared(&self, text: &str) -> usize {
+        stemmed(text).intersection(&self.words).count()
+    }
+
+    fn matches_at_least(&self, shared: usize, words: usize) -> bool {
+        !self.is_empty() && shared >= words.min(self.words.len())
+    }
+
+    /// How a trail's name and description fit it: [`Fit::Rated`] when they do not match, the trail then fitting by its
+    /// ratings' tasks if at all.
+    pub(crate) fn fit(&self, name: &TrailName, description: &str) -> Fit {
+        let shared = self.shared(&format!("{name} {description}"));
+        if self.matches_at_least(shared, CLOSE_MATCH_WORDS) {
+            Fit::Close
+        } else if self.matches_at_least(shared, RATING_MATCH_WORDS) {
+            Fit::Described
+        } else {
+            Fit::Rated
+        }
     }
 
     /// Whether a trail's name, its words split on `-` and `_`, with its description, matches.
@@ -256,7 +295,7 @@ pub struct Finder<T> {
 struct Evidence<T> {
     item: T,
     script: Option<String>,
-    described: bool,
+    fit: Fit,
     alpha: f64,
     beta: f64,
     matching: RatingSummary,
@@ -268,7 +307,7 @@ pub struct Found<T> {
     pub name: TrailName,
     /// What the caller gave with the trail.
     pub item: T,
-    /// Its draw, which ranks it.
+    /// Its draw, which ranks it among those of its fit to the search.
     pub draw: f64,
     /// Its ratings on tasks matching the search.
     pub matching: RatingSummary,
@@ -288,8 +327,8 @@ impl<T> Finder<T> {
 
     /// Add a saved trail, `script` the hash of its current script, and `item` what to find it with.
     pub fn trail(&mut self, name: TrailName, description: &str, script: Option<String>, item: T) {
-        let described = self.query.matches_trail(&name, description);
-        let evidence = Evidence { item, script, described, alpha: 1.0, beta: 1.0, matching: RatingSummary::default() };
+        let fit = self.query.fit(&name, description);
+        let evidence = Evidence { item, script, fit, alpha: 1.0, beta: 1.0, matching: RatingSummary::default() };
         self.trails.insert(name, evidence);
     }
 
@@ -312,22 +351,24 @@ impl<T> Finder<T> {
         evidence.matching.add(rating);
     }
 
-    /// The trails matching the search, by name and description or by a rating's task, ranked by their draws for a
-    /// search on `thread`, highest first, at most `limit`.
+    /// The trails matching the search, by name and description or by a rating's task, ranked by how their name and description fit it, then by
+    /// their draws for a search on `thread`, highest first, at most `limit`.
     pub fn rank(self, thread: &ThreadId, limit: usize) -> Vec<Found<T>> {
         let seed = self.query.seed(thread);
         let mut found: Vec<_> = self
             .trails
             .into_iter()
-            .filter(|(_, evidence)| evidence.described || evidence.matching.counts.total() > 0)
+            .filter(|(_, evidence)| evidence.fit > Fit::Rated || evidence.matching.counts.total() > 0)
             .map(|(name, evidence)| {
                 let draw = beta_draw(&seed, name.as_str(), evidence.alpha, evidence.beta);
-                Found { name, item: evidence.item, draw, matching: evidence.matching }
+                (evidence.fit, Found { name, item: evidence.item, draw, matching: evidence.matching })
             })
             .collect();
-        found.sort_by(|a, b| b.draw.total_cmp(&a.draw).then_with(|| a.name.cmp(&b.name)));
+        found.sort_by(|(fit_a, a), (fit_b, b)| {
+            fit_b.cmp(fit_a).then_with(|| b.draw.total_cmp(&a.draw)).then_with(|| a.name.cmp(&b.name))
+        });
         found.truncate(limit);
-        found
+        found.into_iter().map(|(_, found)| found).collect()
     }
 }
 

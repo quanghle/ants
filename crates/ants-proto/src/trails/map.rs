@@ -22,7 +22,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::ratings::{Query, beta_draw};
+use super::ratings::{Fit, Query, beta_draw};
 #[cfg(doc)]
 use crate::TRAIL_MAP_BUCKET;
 use crate::{
@@ -764,7 +764,10 @@ impl TrailMap {
             .chain_update(outcome.unwrap_or("*"))
             .finalize()
             .into();
-        rank(&seed, self.edges_from(from, outcome).into_iter().filter(EdgeSummary::offered))
+        rank(
+            &seed,
+            self.edges_from(from, outcome).into_iter().filter(EdgeSummary::offered).map(|edge| (edge, Fit::Close)),
+        )
     }
 
     /// The places a run for the goal `query` may start at, ranked for a search on `thread`: of `places`, each given
@@ -780,20 +783,23 @@ impl TrailMap {
         let mut known: BTreeMap<Place, EdgeSummary> =
             self.edges_from(None, None).into_iter().map(|summary| (summary.edge.to.clone(), summary)).collect();
         let mut matching = BTreeMap::new();
+        let mut fits = BTreeMap::new();
         for (place, description) in places {
             let described = format!("{} {description}", place.at.as_deref().unwrap_or_default());
-            if self.retired.contains_key(place)
-                || !self.is_saved(place)
-                || !query.matches_trail(&place.trail, &described)
-            {
+            if self.retired.contains_key(place) || !self.is_saved(place) {
                 continue;
             }
+            let fit = query.fit(&place.trail, &described);
+            if fit == Fit::Rated {
+                continue;
+            }
+            fits.insert(place.clone(), fit);
             let start = MapEdge { from: None, outcome: None, to: place.clone() };
             let summary = known.remove(place).unwrap_or_else(|| EdgeSummary::new(start));
             matching.insert(place.clone(), summary);
         }
         let seed: [u8; 32] = Sha256::new().chain_update(query.seed(thread)).chain_update(b"start").finalize().into();
-        rank(&seed, matching.into_values())
+        rank(&seed, matching.into_iter().map(|(place, summary)| (summary, fits[&place])))
     }
 
     fn summaries(&self, wanted: impl Fn(&MapEdge) -> bool) -> Vec<EdgeSummary> {
@@ -817,15 +823,16 @@ impl TrailMap {
     }
 }
 
-/// `edges` ranked by their draws from `seed`: the pinned ones first, then the others neither pinned nor banned by a
-/// draw from Beta([`Credits::alpha`], [`Credits::beta`]), highest first, then the banned ones; ties by edge.
-fn rank(seed: &[u8; 32], edges: impl IntoIterator<Item = EdgeSummary>) -> Vec<RankedEdge> {
-    let mut ranked: Vec<RankedEdge> = edges
+/// `edges`, each with how its place fits a goal, ranked by their draws from `seed`: the pinned ones first, then the
+/// others neither pinned nor banned, the closer fit first, by a draw from Beta([`Credits::alpha`], [`Credits::beta`]),
+/// highest first, then the banned ones; ties by edge.
+fn rank(seed: &[u8; 32], edges: impl IntoIterator<Item = (EdgeSummary, Fit)>) -> Vec<RankedEdge> {
+    let mut ranked: Vec<(Fit, RankedEdge)> = edges
         .into_iter()
-        .map(|summary| {
+        .map(|(summary, fit)| {
             let (alpha, beta) = (summary.credits.alpha(), summary.credits.beta());
             let draw = beta_draw(seed, &summary.edge.to_string(), alpha, beta);
-            RankedEdge { summary, draw }
+            (fit, RankedEdge { summary, draw })
         })
         .collect();
     let tier = |edge: &RankedEdge| match (edge.summary.pinned, edge.summary.banned) {
@@ -833,10 +840,14 @@ fn rank(seed: &[u8; 32], edges: impl IntoIterator<Item = EdgeSummary>) -> Vec<Ra
         (true, false) => 0,
         (false, false) => 1,
     };
-    ranked.sort_by(|a, b| {
-        tier(a).cmp(&tier(b)).then_with(|| b.draw.total_cmp(&a.draw)).then_with(|| a.summary.edge.cmp(&b.summary.edge))
+    ranked.sort_by(|(fit_a, a), (fit_b, b)| {
+        tier(a)
+            .cmp(&tier(b))
+            .then_with(|| fit_b.cmp(fit_a))
+            .then_with(|| b.draw.total_cmp(&a.draw))
+            .then_with(|| a.summary.edge.cmp(&b.summary.edge))
     });
-    ranked
+    ranked.into_iter().map(|(_, edge)| edge).collect()
 }
 
 #[cfg(test)]

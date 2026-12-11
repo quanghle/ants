@@ -684,8 +684,8 @@ trail of the colony has, or an outcome the place does not
 declare, is refused, naming those it has; `outcome` without `from` is refused. After the edges come the live tips
 left at that fork: tips of the place's trail under the tip key `fork:PLACE` (`fork:triage@classify`), the 3 best, as
 hints to verify. Without `from`, after the trails it ranks the places to start the task at: the places of the
-colony's saved trails whose waypoint or trail description matches `query` as trails match, by a draw from the credits
-of the start edge into each, pinned first, banned last, retired places left out.
+colony's saved trails whose waypoint or trail description matches `query` as trails match, ranked
+by the same fit, then by a draw from the credits of the start edge into each, pinned first, banned last, retired places left out.
 
 `ants trail map [PLACE] [--outcome OUTCOME] [--json]` lists the edges with their runs, credits, last
 use and marks, grouped by the place they leave and the outcome, pinned first, banned last, the rest by the mean of
@@ -1094,8 +1094,11 @@ or `-ly`, then a final `e`, each only when three letters or more remain), and a 
 query's stems, or all of them when the query has fewer; a query without such words (as `CI` or `do it`) matches none,
 and `find_trails` refuses it. Each trail's ratings on matching tasks are counted, a `partly`
 as half worked and half failed, a rating older than 90 days or of a script other than the trail's current one weighing
-half, and the trails are ranked by a draw from each one's Beta(1 + worked, 1 + failed): proven trails mostly win, and
-those with few ratings get tried. The draws are seeded by the thread and the query, so a search repeated on a thread
+half. The trails are ranked by their fit first: a trail whose name and description share three of the query's stems (or
+all of a shorter query) first, then one sharing two, then one found only through its ratings' tasks, whose generic words
+(`test`, `pull`, `request`) match nearly any task body. Within a fit they are ranked by a draw from each one's
+Beta(1 + worked, 1 + failed): proven trails mostly win, and those with few ratings get tried. A description that names
+what the trail is for, and the repository when it serves one only, fits the tasks it serves. The draws are seeded by the thread and the query, so a search repeated on a thread
 ranks alike. It lists `limit` trails (5 by default, at most 20), each with its description, saver, the share that
 worked over its matching ratings with the counts, how many of them are untrusted runs', or `worth exploring` without
 any, and its 3 latest matching ratings with their outcome, `an untrusted run's` where it applies, age, task and reason;
