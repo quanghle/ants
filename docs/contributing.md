@@ -12,7 +12,11 @@ scripts/check.sh               # fmt, clippy, the wasm32 check of ants-client, t
 scripts/check.sh --footprint   # also the release build and the idle footprint check
 ```
 
-Anthub pull requests run the Linux lint, test, and dependency checks in [`.anthub/ci.toml`](../.anthub/ci.toml).
+Anthub pull requests run the Linux lint, test, and dependency checks and a Windows lint check in
+[`.anthub/ci.toml`](../.anthub/ci.toml). The Windows check runs `cargo clippy --all-targets` for
+`x86_64-pc-windows-gnu` on a Linux runner (no linking, so no Windows host), failing a change that uses unix-only code
+where Windows builds it; the runner needs `x86_64-w64-mingw32-gcc` (`gcc-mingw-w64-x86-64`) for the bundled SQLite, and
+`anthub ci run windows` reproduces it.
 The required Linux test check runs as three shards of up to 30 minutes each, every one compiling the tests and
 running its share: `scripts/test-shard.sh I/N` assigns each test to a shard by a hash of its binary and name, so a new
 test lands in one with no list to update (`--plan` prints the assignment; `anthub ci run test --shard 2/3` reproduces
@@ -21,7 +25,7 @@ tests, or a built test binary the script does not parse, fails the check. `I/N` 
 `1/2/3` exit 2), and `-- -p PKG` limits the doc tests, which run in shard 1, to that package. Start and finish
 timestamps in each job's log show its elapsed time. The check installs the pinned `nats-server` and fails if a test
 dependency is missing.
-GitHub Actions still runs the macOS and Windows checks, Linux release build and footprint check, weekly advisory
+GitHub Actions still runs the macOS and Windows test checks, Linux release build and footprint check, weekly advisory
 scan, releases, and manual scaled stress tests.
 
 - **Dependencies:** `.cargo/config.toml` enforces a 24-hour minimum publish age; `deny.toml` governs allowed permissive licenses and advisories.

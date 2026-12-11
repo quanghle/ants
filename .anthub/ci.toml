@@ -11,6 +11,20 @@ cargo check --locked -p ants-client --target wasm32-unknown-unknown
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --document-private-items
 '''
 
+# The merge queue only has Linux runners: this builds ants for Windows (clippy over every target, no linking), so
+# unix-only code fails before merge instead of on the GitHub mirror's Windows job. The bundled SQLite compiles C for the
+# target: the runner needs x86_64-w64-mingw32-gcc (Debian/Ubuntu: apt install gcc-mingw-w64-x86-64).
+[check.windows]
+runner = "anthub-linux-amd64"
+timeout = "20m"
+run = '''
+set -eu
+export CARGO_BUILD_JOBS=2 CARGO_BUILD_WARNINGS=deny CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+command -v x86_64-w64-mingw32-gcc >/dev/null || { echo "install gcc-mingw-w64-x86-64 on the runner" >&2; exit 1; }
+rustup target add x86_64-pc-windows-gnu
+cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu
+'''
+
 [check.test]
 runner = "anthub-linux-amd64"
 shards = 3
