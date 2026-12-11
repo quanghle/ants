@@ -15,11 +15,10 @@ daemon per colony and a host's optional way to take a colony's revocations (ants
 the host of a shared hub (ants-wju); and, decided on 2026-12-10 (quang, 2026-12-10, ants-lxj), removing `ants dash`
 (ants-oki), `sense_task` (ants-qyj) and an ant's own skip of the trail rule (ants-v7k), compacting an ant's sense data
 on an operator's request (ants-ija), delivering an ant's answer to another ant's reply (ants-8sq), and a task's
-dependencies changed after its creation and seen across boards (ants-0tb); and, decided the same day, the keys that
-answer a person wait, `ants reply TASK TEXT` among them (quang, 2026-12-10, ants-gt0), the board's owner and an admin
-answering a person or input wait for anyone of the board (quang, 2026-12-10, ants-gt0, ants-niz), and a signing key
-of its own for every ant whose commits are signed (quang, 2026-12-10, ants-5xv). Their order is quang's to set, and the
-ants board lead turns them into tasks on board ants.
+dependencies changed after its creation and seen across boards (ants-0tb); and, decided the same day, the board's
+owner and an admin answering a person or input wait for anyone of the board (quang, 2026-12-10, ants-gt0, ants-niz),
+and a signing key of its own for every ant whose commits are signed (quang, 2026-12-10, ants-5xv). Their order is
+quang's to set, and the ants board lead turns them into tasks on board ants.
 
 ## Limits today
 
@@ -42,10 +41,8 @@ What the current build does not yet do, so no area promises it:
   key, also serves tasks, teams, trails and reactions.
 - **Growth.** Sense data is append-only and nothing compacts it yet (ants-x39hk.11.1), and the trail buckets keep every
   version of an entry (ants-htr).
-- **Answering a person wait.** Only a direct message by the person on the attempt's thread ends a `person` wait: a
-  channel post there and an answer to a question asked there leave it armed until its deadline (ants-gt0). Only the
-  person named answers it, and only that person or a lead of the board supplies input: the board's owner and an admin
-  cannot answer for them (ants-niz).
+- **Answering for someone else.** Only the person named answers a `person` wait, and only that person or a lead of the
+  board supplies input: the board's owner and an admin cannot answer for them (ants-niz).
 - **Turn budgets under concurrent posts.** A channel thread's turn budget bounds a conversation, but concurrent posts
   can overspend it slightly (ants-wu8).
 

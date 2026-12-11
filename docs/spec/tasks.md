@@ -175,19 +175,17 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
   2026-12-10, ants-gt0, the owner and an admin planned).
 - **A key, never content, answers a person.** A `person` wait ends as answered only on a message carrying an exact key
   to it; nothing reads a message's content to decide (quang, 2026-12-10, ants-gt0). Three keys answer it, and the
-  message is the ant's next prompt (quang, 2026-12-10, ants-gt0):
+  message is the ant's next prompt (quang, 2026-12-10, ants-gt0; docs/tasks.md#what-ends-a-person-wait):
   - any message by the waited person on the attempt's thread, a channel post or a direct message, however addressed:
     the thread names the attempt, which has one wait at most;
   - an `ants answer` to a question the ant asked on the attempt's thread, by the person waited on, as the question
     names its thread;
   - `ants reply TASK TEXT`, by which the waited human replies to the ant on the thread of the task's live attempt; it
     fails, sending nothing, when no attempt at the task waits on that human, or on anyone that human may answer for
-    (planned).
+    (the latter planned, ants-niz).
 
-  Today a channel post on the attempt's thread and an answer to a question asked there leave the wait armed, so only a
-  direct message on the thread ends it ([roadmap](roadmap.md#limits-today), ants-gt0). A message carrying none of
-  these keys, on a new thread, another thread, or a direct message naming no task, ends no wait: the ant gets it as any
-  other message and may end its own wait (quang, 2026-12-10, ants-gt0).
+  A message carrying none of these keys, on a new thread, another thread, or a direct message naming no task, ends no
+  wait: the ant gets it as any other message and may end its own wait (quang, 2026-12-10, ants-gt0).
 - **The board's owner or an admin answers for anyone.** The human who owns the board, and an admin from a device
   carrying the admin role, may answer a `person` or `input` wait at any task of the board, whoever it names, so a task
   parked on a busy lead or worker does not wait on them for what the owner already knows: a person wait by the keys
@@ -252,8 +250,8 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
 ## Surfaces
 
 - **CLI.** `ants task`, `ants board` and `ants colony set --trails`, with a human's credentials
-  (docs/tasks.md#where-it-shows); `ants reply TASK TEXT` answers a person wait on the CLI's human (planned; quang,
-  2026-12-10, ants-gt0). For the board's owner or an admin, `ants reply` and `ants task supply-input` answer a wait on
+  (docs/tasks.md#where-it-shows); `ants reply TASK TEXT` answers a person wait on the CLI's human (quang, 2026-12-10,
+  ants-gt0; docs/cli.md). For the board's owner or an admin, `ants reply` and `ants task supply-input` answer a wait on
   anyone of the board (planned; quang, 2026-12-10, ants-gt0, ants-niz).
 - **`ants chat`.** Boards under Work, `/task`, `/board`, `/colony`, and Home (docs/tasks.md#where-it-shows). Under
   Work, the board's owner and an admin get **Reply on task** and **Supply input** on any person or input wait of the
