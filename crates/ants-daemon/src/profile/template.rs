@@ -21,6 +21,7 @@
 //! worktrees = true                       # idle_timeout, approval_timeout, spend_warn_percent, fallback; in env,
 //! worktree_cap = "50GB"                  # <ant> and <manager> stand for the ant's name and its manager's
 //! fallback = ["copilot", ":claude-haiku-4-5"]   # less the entry naming the harness and model an ant runs
+//! ttl = "30d"                            # validity of its ants' credentials, renewed while the ant lives
 //! ```
 //!
 //! An ant added from a template ([`Request`], [`AntTemplate::resolve`]) is an `[[ant]]` entry carrying
@@ -100,6 +101,10 @@ impl FromStr for Effort {
 #[serde(deny_unknown_fields)]
 pub struct AntTemplate {
     pub name: String,
+    /// How long the credentials of an ant added from it stay valid before the ant's daemon renews them, so that the
+    /// revocations of retired ants age out; at least [`MIN_TTL`].
+    #[serde(default = "default_ttl", deserialize_with = "ants_proto::duration::deserialize")]
+    pub ttl: Duration,
     /// The ants that may add ants from it, by exact name.
     #[serde(default)]
     pub managers: Vec<UserId>,
@@ -171,6 +176,15 @@ pub struct AntTemplate {
     /// The fallbacks of its ants ([`crate::limits::fallback::inherit`]), whichever harness and model a request picks.
     #[serde(default)]
     pub(crate) fallback: Vec<String>,
+}
+
+/// How long the credentials of an added ant are valid unless its template says.
+pub const DEFAULT_TTL: Duration = Duration::from_hours(30 * 24);
+/// The shortest `ttl` of a template.
+pub const MIN_TTL: Duration = Duration::from_hours(1);
+
+fn default_ttl() -> Duration {
+    DEFAULT_TTL
 }
 
 fn default_name_pattern() -> String {
@@ -317,6 +331,14 @@ impl AntTemplate {
         }
         if self.worktree_cap == 0 {
             bail!("{}: worktree_cap must be more than 0", at());
+        }
+        if self.ttl < MIN_TTL {
+            bail!(
+                "{}: ttl {} is under {}",
+                at(),
+                ants_proto::duration::format(self.ttl),
+                ants_proto::duration::format(MIN_TTL)
+            );
         }
         for harness in &self.harnesses {
             known(harness).with_context(at)?;
@@ -755,6 +777,20 @@ mod tests {
         }
         let err = t.resolve(&id("lead"), &id("dev-c"), &sonnet).unwrap_err().to_string();
         assert!(err.contains("does not fit name_pattern \"<manager>-*\" of template worker"), "{err}");
+    }
+
+    #[test]
+    fn a_template_s_ttl_defaults_to_30_days_and_is_at_least_an_hour() {
+        assert_eq!(template().ttl, DEFAULT_TTL);
+        let text = "name = \"w\"\nmax_ants = 1\nworkdirs = [\".\"]\n";
+        let t: AntTemplate = toml::from_str(&format!("{text}ttl = \"7d\"")).unwrap();
+        assert_eq!(t.ttl, Duration::from_hours(7 * 24));
+        t.check(|_| Ok(())).unwrap();
+        for ttl in ["0", "59m"] {
+            let t: AntTemplate = toml::from_str(&format!("{text}ttl = \"{ttl}\"")).unwrap();
+            let err = format!("{:#}", t.check(|_| Ok(())).unwrap_err());
+            assert!(err.contains("ant template w: ttl"), "{err}");
+        }
     }
 
     #[test]

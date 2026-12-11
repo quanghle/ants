@@ -48,12 +48,20 @@ impl Approver {
     }
 
     /// A checked renewal request of `msg` for `ants enroll renew`, or why it is ignored: credentials a registration
-    /// granted are `ants signer`'s to renew ([`issued::registered`]).
+    /// granted ([`issued::registered`]) and an ant a manager added from a template ([`issued::templated`]) are `ants signer`'s
+    /// to renew.
     pub(crate) fn renewal(&self, msg: &async_nats::Message) -> Result<RenewRequest> {
         let (request, current) = self.checked_renewal(msg)?;
-        if issued::registered(&issued::issued(&self.dir)?, &current.sub).is_some() {
+        let issued = issued::issued(&self.dir)?;
+        if issued::registered(&issued, &current.sub).is_some() {
             bail!(
                 "renewal request of {}: a registration granted the credentials, which ants signer renews",
+                request.name
+            );
+        }
+        if issued::templated(&issued, &current.sub).is_some() {
+            bail!(
+                "renewal request of {}: a manager added the ant from a template, whose renewals ants signer answers",
                 request.name
             );
         }

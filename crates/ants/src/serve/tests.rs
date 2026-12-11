@@ -445,6 +445,21 @@ fn a_reload_restarts_an_ant_whose_credentials_file_changed() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn an_ant_whose_credentials_were_renewed_is_served_again_once_unless_it_is_stopping_for_good() {
+    let mut p = ant("dev-a");
+    p.creds = None;
+    let config = configs(vec![p], &Harnesses::builtin(), "nats://cli:4222", None, None).unwrap().remove(0);
+    let mut running = HashMap::new();
+    assert_eq!(reconcile(&mut running, vec![config.clone()]).len(), 1);
+    let r = running.get_mut(&config.ant).unwrap();
+    r.restart();
+    assert!(r.stopping && r.next.as_ref() == Some(&config));
+    r.next = None;
+    r.restart();
+    assert!(r.next.is_none(), "stopping for good, as unlisted");
+}
+
 #[tokio::test]
 async fn a_reload_starts_stops_or_restarts_schedules() {
     use std::cell::RefCell;

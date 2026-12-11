@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use ants_daemon::config::registration::{GithubAccount, Grant};
 use ants_daemon::secrets::creds::{Finding, Kind as CredsKind};
@@ -45,7 +46,15 @@ pub struct Renewed {
 /// for a new key revoked or already issued to other credentials. Proving that the holder has the seed of `current` is
 /// the caller's part.
 pub fn renew(dir: &Path, current: &str, public_key: &str, xkey: Option<&DeviceKey>) -> Result<Renewed> {
-    renew_as(dir, current, public_key, xkey, None)
+    renew_as(dir, current, public_key, xkey, None, None)
+}
+
+/// [`renew`] the credentials of an ant added from a template, as `ants signer` does while its template still lists
+/// its manager: valid for the template's `ttl` from now, not for the lifetime they had, with the template and the manager
+/// the registry recorded kept, and the superseded key left to expire. Refused for credentials that were not added from a
+/// template ([`issued::templated`]).
+pub fn renew_templated(dir: &Path, current: &str, public_key: &str, ttl: Duration) -> Result<Renewed> {
+    renew_as(dir, current, public_key, None, None, Some(ttl))
 }
 
 /// [`renew`] the credentials of a device a registration granted, as `ants signer` does once their grant still holds:
@@ -59,7 +68,7 @@ pub fn renew_registered(
     github: GithubAccount,
     grant: Grant,
 ) -> Result<Renewed> {
-    renew_as(dir, current, public_key, xkey, Some((github, grant)))
+    renew_as(dir, current, public_key, xkey, Some((github, grant)), None)
 }
 
 fn renew_as(
@@ -68,6 +77,7 @@ fn renew_as(
     public_key: &str,
     xkey: Option<&DeviceKey>,
     registered: Option<(GithubAccount, Grant)>,
+    ttl: Option<Duration>,
 ) -> Result<Renewed> {
     check_user_key(public_key)?;
     let account = load(&dir.join(ACCOUNT_SEED))?;
@@ -115,7 +125,10 @@ fn renew_as(
     let mut permissions = in_domain(permissions, &finding.kind, finding.js_domain.as_ref());
     dedup(&mut permissions);
     let lifetime = claims.exp.map(|exp| exp.saturating_sub(body["iat"].as_u64().unwrap_or(now)));
-    let exp = lifetime.map(|lifetime| now + lifetime.max(1));
+    let exp = match ttl {
+        Some(ttl) => Some(now + ttl.as_secs().max(1)),
+        None => lifetime.map(|lifetime| now + lifetime.max(1)),
+    };
     let jwt = user_jwt(&account, public_key, name, permissions, extra, exp)?;
     if let CredsKind::Leaf { machine, .. } = &finding.kind {
         check_uplink_size(&jwt, machine)?;
@@ -125,6 +138,9 @@ fn renew_as(
         bail!("renewing {} would change what they are: {:?} into {:?}", finding.holder(), finding.kind, renewed.kind);
     }
     let previous = issued.iter().rev().find(|i| i.key == claims.sub);
+    if ttl.is_some() && previous.is_none_or(|p| p.template.is_none() || p.added_by.is_none()) {
+        bail!("the credentials of {} were not added from a template", claims.name);
+    }
     let mut record = inherited(Issued::new(public_key, name, kind, exp)?, previous, registered);
     record.renewed_from = Some(claims.sub.clone());
     record.admin = renewed.admin;

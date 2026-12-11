@@ -98,6 +98,8 @@ pub struct Presence {
     pub machine: Option<String>,
     /// Built-in ants serve only while holding their colony entry ([`crate::colony::hold`]).
     pub builtin: Option<BuiltinAnt>,
+    /// The `[[ant_template]]` the ant was added from, whose `ants signer` renews its credentials while it lives.
+    pub template: Option<String>,
 }
 
 /// What the ant's harnesses run, where and with what.

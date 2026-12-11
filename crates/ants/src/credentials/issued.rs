@@ -210,6 +210,12 @@ pub fn registered<'a>(issued: &'a [Issued], key: &str) -> Option<&'a Issued> {
     issued.iter().rev().find(|i| i.key == key).filter(|i| i.grant.is_some())
 }
 
+/// The latest line of the key `key` in the registry `issued`, if a manager added the ant from a template
+/// ([`Issued::template`], [`Issued::added_by`]): `ants signer` renews those, not `ants enroll renew`.
+pub fn templated<'a>(issued: &'a [Issued], key: &str) -> Option<&'a Issued> {
+    issued.iter().rev().find(|i| i.key == key).filter(|i| i.template.is_some() && i.added_by.is_some())
+}
+
 /// The approval grant that stands for the GitHub user `github` (a GitHub user id) on the name `name` in the registry
 /// `issued`: a human's approval that registered a key of the name for the user, not withdrawn since
 /// ([`Issued::withdrawn`]).

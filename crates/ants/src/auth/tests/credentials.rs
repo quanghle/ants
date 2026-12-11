@@ -37,7 +37,11 @@ fn no_user_device_or_enrollment_takes_a_reserved_name() {
             assert!(err.contains("is reserved"), "{name}: {err}");
         }
         assert!(issue_enrollment(&team, &user, Duration::ZERO, &out).is_err(), "{name}");
-        assert!(sign_added(&team, &user, None, &key, "worker", &p("lead")).is_err(), "{name}");
+        assert!(
+            sign_added(&team, &user, None, &key, "worker", &p("lead"), ants_daemon::profile::template::DEFAULT_TTL)
+                .is_err(),
+            "{name}"
+        );
         assert!(!out.exists() || name == "bootstrap", "{name}");
     }
     let issued = issued::issued(&team).unwrap();
@@ -299,6 +303,38 @@ fn only_credentials_a_registration_granted_are_marked_registered() {
     let bound = Registered { github: Some(github()), ..Registered::default() };
     let (issued, _) = Issue::new(&team, &p("alice"), Kind::Human, human()).with(&bound).for_key(&new(), None).unwrap();
     assert!(!registered(&issued), "bound with `ants auth user --github`, without a grant");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_added_ant_s_credentials_expire_and_a_renewal_takes_the_template_s_ttl_leaving_the_earlier_key_to_expire() {
+    let dir = ants_test_support::scratch_dir("renew-templated");
+    let team = dir.join("auth");
+    init(&team).unwrap();
+    let (first, second) = (KeyPair::new_user(), KeyPair::new_user());
+    let (week, month) = (Duration::from_hours(7 * 24), Duration::from_hours(30 * 24));
+    let jwt = sign_added(&team, &p("lead-a"), None, &first.public_key(), "worker", &p("lead"), week).unwrap();
+    let exp = verified(&jwt).unwrap().exp.expect("an added ant's credentials expire");
+    assert!(exp.abs_diff(now().unwrap() + week.as_secs()) <= 2, "{exp}");
+
+    let renewed = renew_templated(&team, &jwt, &second.public_key(), month).unwrap();
+    let renewed_exp = verified(&renewed.jwt).unwrap().exp.unwrap();
+    assert!(
+        renewed_exp.abs_diff(now().unwrap() + month.as_secs()) <= 2,
+        "the template's ttl, not the lifetime they had"
+    );
+    let issued = issued::issued(&team).unwrap();
+    let line = issued.iter().find(|i| i.key == second.public_key()).unwrap();
+    assert_eq!((line.template.as_deref(), line.added_by.as_ref()), (Some("worker"), Some(&p("lead"))));
+    assert_eq!((line.renewed_from.as_deref(), line.expires_at), (Some(first.public_key().as_str()), Some(renewed_exp)));
+    assert!(issued::templated(&issued, &second.public_key()).is_some());
+    assert!(!revoke::revoked(&team).unwrap().iter().any(|r| r.key == first.public_key()), "never revoked");
+
+    let other = KeyPair::new_user();
+    issue(&team, &p("dev-a"), Role::Ant, None, &dir.join("dev-a.creds")).unwrap();
+    let plain = read_creds(&dir.join("dev-a.creds")).unwrap().0;
+    let err = renew_templated(&team, &plain, &other.public_key(), month).unwrap_err().to_string();
+    assert!(err.contains("not added from a template"), "{err}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

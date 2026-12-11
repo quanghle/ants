@@ -62,6 +62,7 @@ use crate::signing::registrar::{self, Registrar};
 mod asking;
 mod feedback;
 mod ordered;
+mod renewing;
 
 pub use asking::{Requester, Retired, ask, retire};
 
@@ -179,7 +180,8 @@ pub async fn serve(
     } else {
         (None, None)
     };
-    let mut signer = Signer { url, dir, options, answered: HashMap::new(), waiting: Vec::new() };
+    let mut signer =
+        Signer { url, dir, options, answered: HashMap::new(), renewals: HashMap::new(), waiting: Vec::new() };
     let mut registrar = Registrar::new(url, dir, options.config, js_domain, options.approval_timeout, registrar::print);
     let mut ordered = ordered::Ordered::default();
     let holder = holder(options.config).await;
@@ -240,6 +242,7 @@ pub async fn serve(
                 msg = renewals.next() => {
                     let msg = msg.context("the NATS connection closed")?;
                     registrar.renewal(&approver, &msg).await?;
+                    signer.renewal(&approver, &msg).await?;
                 }
                 msg = enrollments.next() => {
                     let msg = msg.context("the NATS connection closed")?;
@@ -257,6 +260,16 @@ pub async fn serve(
             }
         }
     }
+}
+
+/// How long the credentials of an ant added from `template` are valid, as the signer's own config file says: the
+/// default when the file does not load or lacks the template, as with the request a human approved though no template
+/// of the signer's allows it.
+pub(crate) fn template_ttl(config: &Path, template: &str) -> Duration {
+    config::signer_templates(config)
+        .ok()
+        .and_then(|templates| templates.into_iter().find(|t| t.name == template))
+        .map_or(ants_daemon::profile::template::DEFAULT_TTL, |t| t.ttl)
 }
 
 /// What came of a request heard: one failing with an error that may pass ([`bus::passing`]) is neither answered nor
@@ -329,6 +342,9 @@ struct Signer<'a> {
     /// The answer to each manager, ant, key and whether to retire it, with the leaf node and its uplink credentials the
     /// request carried: a machine that missed it asks again and gets the same.
     answered: HashMap<Key, (AntReply, DateTime<Utc>, Option<EnrollLeaf>)>,
+    /// The answer to each renewal of an added ant's credentials, by name and new key, since when: a holder that missed
+    /// it asks again and gets the same, rather than a second key in the registry.
+    renewals: HashMap<(String, String), (tokio::time::Instant, ants_proto::RenewReply)>,
     waiting: Vec<Waiting>,
 }
 
@@ -494,7 +510,10 @@ impl Signer<'_> {
         let jwt = match by {
             ApprovedBy::Earlier(jwt) if live(self.dir)?.iter().any(|i| i.key == *key) => jwt.clone(),
             ApprovedBy::Earlier(_) => bail!("the key {key} of {name} was revoked"),
-            _ => auth::sign_added(self.dir, name, domain, key, &request.template, &request.manager)?,
+            _ => {
+                let ttl = template_ttl(self.options.config, &request.template);
+                auth::sign_added(self.dir, name, domain, key, &request.template, &request.manager, ttl)?
+            }
         };
         let (Some(leaf), Some(renewed)) = (&request.leaf, renewed) else {
             return Ok((jwt, None));
@@ -701,7 +720,12 @@ pub fn revoke_added(
         None if issued.iter().any(added) => u64::MAX,
         None => bail!("the bus issued no credentials of {name} as an ant added from a template{by}"),
     };
-    let live = live_with(dir, name, before)?;
+    let mut live = live_with(dir, name, before)?;
+    if let Some(key) = key {
+        let renewals = renewed_after(&issued, key);
+        let later = self::live(dir)?.into_iter().filter(|i| renewals.contains(i.key.as_str()));
+        live.extend(later.filter(|i| !live.iter().any(|l| l.key == i.key)).collect::<Vec<_>>());
+    }
     // A key signed on an order beside one of the added ant's is of a move.
     let moving = live.iter().any(added);
     if let Some(other) = live.iter().find(|i| !added(i) && !(moving && i.order.is_some())) {
@@ -712,6 +736,21 @@ pub fn revoke_added(
     }
     let keys: Vec<String> = live.into_iter().map(|i| i.key).collect();
     revoke::revoke(dir, None, &keys)
+}
+
+/// The keys `key` was renewed into in `issued`, and those in turn: a renewal that signed a key after the one a
+/// retirement names was made for the same ant, which the retirement takes along.
+fn renewed_after<'a>(issued: &'a [issued::Issued], key: &str) -> BTreeSet<&'a str> {
+    let mut found: BTreeSet<&str> = BTreeSet::new();
+    let mut from: Vec<&str> = vec![key];
+    while let Some(from_key) = from.pop() {
+        for next in issued.iter().filter(|i| i.renewed_from.as_deref() == Some(from_key)) {
+            if found.insert(next.key.as_str()) {
+                from.push(next.key.as_str());
+            }
+        }
+    }
+    found
 }
 
 /// The keys the bus issued that are neither revoked nor expired.
@@ -826,7 +865,8 @@ mod tests {
         let (ant, lead) = (p("dev-a"), p("lead"));
         let [own, next, moved] = std::array::from_fn(|_| KeyPair::new_user().public_key());
         let order = ants_proto::Uuid::now_v7;
-        auth::sign_added(&team, &ant, None, &own, "worker", &lead).unwrap();
+        auth::sign_added(&team, &ant, None, &own, "worker", &lead, ants_daemon::profile::template::DEFAULT_TTL)
+            .unwrap();
         auth::sign_ordered(&team, &ant, None, &next, order(), None).unwrap();
         let revoked = revoke_added(&team, &ant, Some(&lead), Some(&own)).unwrap();
         assert_eq!(revoked.into_iter().map(|r| r.key).collect::<Vec<_>>(), [own.clone(), next]);
@@ -835,6 +875,102 @@ mod tests {
         revoke_added(&team, &ant, Some(&lead), Some(&own)).ok();
         assert!(live(&team).unwrap().iter().any(|i| i.key == moved));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Retiring the key an ant was asked about takes the keys renewed from it with it, even ones signed after the
+    /// request was made.
+    #[test]
+    fn retiring_an_added_ant_revokes_the_keys_renewed_from_its_key() {
+        let dir = ants_test_support::scratch_dir("retire-renewed");
+        let team = dir.join("auth");
+        auth::init(&team).unwrap();
+        let (ant, lead) = (p("dev-a"), p("lead"));
+        let ttl = ants_daemon::profile::template::DEFAULT_TTL;
+        let first = KeyPair::new_user();
+        let jwt = auth::sign_added(&team, &ant, None, &first.public_key(), "worker", &lead, ttl).unwrap();
+        let (second, third) = (KeyPair::new_user(), KeyPair::new_user());
+        let renewed = auth::renew_templated(&team, &jwt, &second.public_key(), ttl).unwrap();
+        auth::renew_templated(&team, &renewed.jwt, &third.public_key(), ttl).unwrap();
+        let mut revoked: Vec<String> = revoke_added(&team, &ant, Some(&lead), Some(&first.public_key()))
+            .unwrap()
+            .into_iter()
+            .map(|r| r.key)
+            .collect();
+        revoked.sort();
+        let mut all = vec![first.public_key(), second.public_key(), third.public_key()];
+        all.sort();
+        assert_eq!(revoked, all);
+        assert!(live(&team).unwrap().is_empty());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The signer renews the credentials of an added ant for the template's ttl while its config lists the manager,
+    /// answers a repeat with the same credentials, and refuses without revoking once the manager is gone.
+    #[tokio::test]
+    async fn the_signer_renews_an_added_ant_s_credentials_while_its_template_lists_the_manager() {
+        let Some(server) = Server::start() else { return };
+        let team = server.dir().join("auth");
+        let config = templates(&server, 1);
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, text + "ttl = \"7d\"\n").unwrap();
+        let (own, lead) = (KeyPair::new_user(), p("lead"));
+        let ant = p("lead-a");
+        let jwt =
+            auth::sign_added(&team, &ant, None, &own.public_key(), "worker", &lead, Duration::from_secs(3600)).unwrap();
+        let path = server.dir().join("lead-a.creds");
+        auth::write_creds(&path, &jwt, &own).unwrap();
+
+        let asking = async {
+            let renewing = async |path: &Path| {
+                let user = KeyPair::new_user();
+                let renewal = crate::credentials::renew::Renewal { creds: path, user: &user, xkey: None };
+                let renewed =
+                    crate::credentials::renew::request(&server.url, path, renewal, keystore_os(), REPEAT, pending())
+                        .await;
+                (user, renewed)
+            };
+            let (key, renewed) = renewing(&path).await;
+            let renewed = renewed.unwrap();
+            let exp = auth::verified(&renewed).unwrap().exp.unwrap();
+            let week = Duration::from_hours(7 * 24).as_secs();
+            assert!(exp.abs_diff(auth::now().unwrap() + week) <= 5, "the template's ttl, not the hour it had: {exp}");
+            let issued = issued::issued(&team).unwrap();
+            let line = issued.iter().find(|i| i.key == key.public_key()).unwrap();
+            assert_eq!(
+                (line.template.as_deref(), line.renewed_from.as_deref()),
+                (Some("worker"), Some(own.public_key().as_str()))
+            );
+            assert!(!revoke::revoked(&team).unwrap().iter().any(|r| r.key == own.public_key()));
+
+            let approver =
+                crate::credentials::approver::Approver::connect(&server.url, &team, None, REPEAT).await.unwrap();
+            let err = approver.renewal(&renewal_msg(&path)).unwrap_err().to_string();
+            assert!(err.contains("ants signer"), "`ants enroll renew` leaves it to the signer: {err}");
+
+            std::fs::write(&config, std::fs::read_to_string(&config).unwrap().replace("\"lead\"", "\"boss\"")).unwrap();
+            let renewed_path = server.dir().join("lead-a-renewed.creds");
+            auth::write_creds(&renewed_path, &renewed, &key).unwrap();
+            let err = format!("{:#}", renewing(&renewed_path).await.1.unwrap_err());
+            assert!(err.contains("no longer among the managers of template worker"), "{err}");
+            assert!(revoke::revoked(&team).unwrap().is_empty(), "a refusal revokes nothing");
+        };
+        Box::pin(signing(&server, &config, asking)).await;
+    }
+
+    fn renewal_msg(path: &Path) -> async_nats::Message {
+        let (jwt, key) = auth::read_creds(path).unwrap();
+        let mut request =
+            ants_proto::RenewRequest::new(&auth::verified(&jwt).unwrap().name, KeyPair::new_user().public_key(), "h");
+        request.current = jwt;
+        request.signature = auth::sign(&key, &request.signed()).unwrap();
+        let payload = hyper::body::Bytes::from(serde_json::to_vec(&request).unwrap());
+        let (subject, length) = (request.subject().into(), payload.len());
+        async_nats::Message { subject, reply: None, payload, headers: None, status: None, description: None, length }
+    }
+
+    fn keystore_os() -> &'static dyn ants_daemon::secrets::keystore::Store {
+        ants_daemon::secrets::keystore::os()
     }
 
     fn asked(name: &str, template: &str, request: &str, reason: &str) -> ants_proto::AskedAnt {
@@ -950,7 +1086,16 @@ mod tests {
         assert!(err.contains("the name crew is taken by a team"), "{err}");
 
         // An ant added from a template never adds ants, whatever the signer's templates say.
-        auth::sign_added(&team, &p("lead"), None, &KeyPair::new_user().public_key(), "worker", &p("boss")).unwrap();
+        auth::sign_added(
+            &team,
+            &p("lead"),
+            None,
+            &KeyPair::new_user().public_key(),
+            "worker",
+            &p("boss"),
+            ants_daemon::profile::template::DEFAULT_TTL,
+        )
+        .unwrap();
         let (added, _) = signing(&server, &config, lead.ask("lead-b", "{}", &KeyPair::new_user())).await;
         let err = format!("{:#}", added.unwrap_err());
         assert!(err.contains("added ants never add ants"), "{err}");
@@ -1052,7 +1197,16 @@ mod tests {
         let stream = bus::ensure_stream(&js).await.unwrap();
         let lead = Manager::new(&server).await;
         // The template's one ant, from an earlier request.
-        auth::sign_added(&team, &p("lead-x"), None, &KeyPair::new_user().public_key(), "worker", &p("lead")).unwrap();
+        auth::sign_added(
+            &team,
+            &p("lead-x"),
+            None,
+            &KeyPair::new_user().public_key(),
+            "worker",
+            &p("lead"),
+            ants_daemon::profile::template::DEFAULT_TTL,
+        )
+        .unwrap();
 
         let decide = async |verdict| {
             let asked = crate::test_support::undecided_request(&stream).await;
@@ -1090,6 +1244,7 @@ mod tests {
             &KeyPair::new_user().public_key(),
             "worker",
             &p("lead"),
+            ants_daemon::profile::template::DEFAULT_TTL,
         )
         .unwrap();
         let (_, js) = server.connect_as(&p("alice"), Role::Human).await;
@@ -1122,7 +1277,16 @@ mod tests {
         let Some(server) = Server::start() else { return };
         let (team, config) = (server.dir().join("auth"), templates(&server, 1));
         // Outside the policy: the template's one ant is there already, so only a human could approve.
-        auth::sign_added(&team, &p("lead-x"), None, &KeyPair::new_user().public_key(), "worker", &p("lead")).unwrap();
+        auth::sign_added(
+            &team,
+            &p("lead-x"),
+            None,
+            &KeyPair::new_user().public_key(),
+            "worker",
+            &p("lead"),
+            ants_daemon::profile::template::DEFAULT_TTL,
+        )
+        .unwrap();
         let m1: ants_proto::Machine = "m1".parse().unwrap();
         let uplink = server.dir().join("leaf-m1.creds");
         crate::test_support::uplink_for_most_ants(&team, &m1, None, &uplink);

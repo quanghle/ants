@@ -41,7 +41,7 @@ pub use self::issuing::{
     Issue, Registered, issue_builtin, issue_channel_manager, issue_host, sign_added, sign_builtin,
     sign_channel_manager, sign_host, sign_ordered, sign_user, sign_with,
 };
-pub use self::renewal::{Renewed, renew, renew_registered};
+pub use self::renewal::{Renewed, renew, renew_registered, renew_templated};
 pub use self::short_lived::{approver_creds, issue_bootstrap, issue_enrollment, revoker_creds, signer_creds};
 pub(crate) use self::short_lived::{
     device_entry_remover_creds, human_offboarder_creds, retired_consumer_creds, team_keeper_creds,

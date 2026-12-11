@@ -376,6 +376,7 @@ impl Ant {
                 capabilities: self.capabilities,
                 machine: self.machine,
                 builtin: self.builtin,
+                template: self.template,
             },
             harness: HarnessSettings {
                 harness,

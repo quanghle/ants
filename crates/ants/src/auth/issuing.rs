@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use ants_daemon::config::registration::{GithubAccount, Grant};
 use ants_daemon::secrets::creds::Kind as CredsKind;
@@ -14,7 +15,7 @@ use anyhow::{Context as _, Result, bail};
 use nkeys::{KeyPair, XKey};
 use serde_json::{Value, json};
 
-use super::claims::{check_user_key, user_jwt, verified_body};
+use super::claims::{check_user_key, now, user_jwt, verified_body};
 use super::files::{creds, creds_jwt, creds_with, load, seed, write_secret};
 use super::uplink::allowed;
 use super::{ACCOUNT_SEED, check_not_reserved};
@@ -303,7 +304,8 @@ pub fn sign_with(dir: &Path, user: &UserId, kind: Kind, permissions: Permissions
 }
 
 /// Sign the user JWT of `ant`, added by `manager` from `template`, for `public_key`, with the permissions of an ant,
-/// and record the key with its template and manager, which the signer counts against the template's `max_ants`.
+/// valid for `ttl`, and record the key with its template and manager, which the signer counts against the template's
+/// `max_ants`.
 pub fn sign_added(
     dir: &Path,
     ant: &UserId,
@@ -311,9 +313,12 @@ pub fn sign_added(
     public_key: &str,
     template: &str,
     manager: &UserId,
+    ttl: Duration,
 ) -> Result<String> {
     let permissions = Permissions::for_user(ant, Role::Ant).with_js_domain(js_domain);
-    let new = Registered { template: Some(template), added_by: Some(manager.clone()), ..Registered::default() };
+    let expires_at = Some(now()? + ttl.as_secs());
+    let new =
+        Registered { template: Some(template), added_by: Some(manager.clone()), expires_at, ..Registered::default() };
     Issue { dir, user: ant, kind: Kind::Ant, permissions, new }.for_key(public_key, None).map(|(jwt, _)| jwt)
 }
 

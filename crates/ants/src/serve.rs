@@ -28,6 +28,7 @@ pub(crate) use self::running::creds_snapshot;
 pub use self::selection::{AntOptions, DaemonArgs, Listed, ants, ants_on_reload, config_file, configs};
 
 pub(crate) mod outage;
+mod renewing;
 mod running;
 mod selection;
 
@@ -196,6 +197,8 @@ pub async fn run(
     let served = after_first_read(served, &reload, &mut links, &restarts, &providers).await;
     providers.reconcile(served.configs.iter().map(|c| (&c.ant, &c.provider)));
     serve_sense(&providers, &served.configs);
+    let (mut renewals, mut renewed) = renewing::Renewals::new();
+    renewals.reconcile(&served.configs);
     let mut tasks: FuturesUnordered<_> = reconcile(&mut running, served.configs).into_iter().map(serve).collect();
     let mut schedules = Schedules::default();
     schedules.reconcile(served.schedules, run_schedule);
@@ -222,14 +225,21 @@ pub async fn run(
                     tasks.push(serve(Running::insert(&mut running, config)));
                 }
             }
+            Some(ant) = renewed.recv() => {
+                if let Some(r) = running.get_mut(&ant) {
+                    r.restart();
+                }
+            }
             () = &mut shutdown, if !stopping => {
                 stopping = true;
+                renewals.reconcile(&[]);
                 schedules.reconcile(Vec::new(), run_schedule);
                 links.reconcile(None, None);
             }
             () = &mut replaced, if !stopping => {
                 tracing::info!("stopping every ant as on SIGTERM, finishing the prompts in flight");
                 (stopping, ended) = (true, Ended::Replaced);
+                renewals.reconcile(&[]);
                 schedules.reconcile(Vec::new(), run_schedule);
                 links.reconcile(None, None);
                 for r in running.values_mut() {
@@ -246,6 +256,7 @@ pub async fn run(
                     links.reconcile(hosted(served.host.clone(), &restarts, &providers), Some(&served));
                     providers.reconcile(served.configs.iter().map(|c| (&c.ant, &c.provider)));
                     serve_sense(&providers, &served.configs);
+                    renewals.reconcile(&served.configs);
                     tasks.extend(reconcile(&mut running, served.configs).into_iter().map(serve));
                     schedules.reconcile(served.schedules, run_schedule);
                 }

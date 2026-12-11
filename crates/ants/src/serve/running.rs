@@ -280,6 +280,16 @@ impl Running {
         (config, stop)
     }
 
+    /// Serve the ant again with the same config once it stopped, as its credentials file was replaced: unless it is
+    /// being stopped for good, or for the config a reload listed, which reads the new credentials as well.
+    pub(super) fn restart(&mut self) {
+        if self.stopping {
+            return;
+        }
+        self.next = Some(self.config.clone());
+        self.ask_to_stop();
+    }
+
     pub(super) fn ask_to_stop(&mut self) {
         if !self.stopping {
             self.stop.request();

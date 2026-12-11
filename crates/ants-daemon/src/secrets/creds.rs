@@ -121,6 +121,9 @@ pub struct Finding {
     pub version: PermissionsVersion,
     /// Seconds since the epoch; none for credentials that never expire.
     pub expires_at: Option<u64>,
+    /// Seconds since the epoch they were issued, when their user JWT says.
+    #[serde(skip)]
+    pub issued_at: Option<u64>,
     /// The hub's JetStream domain they were issued for, if any.
     pub js_domain: Option<JsDomain>,
     /// The human's device they are for ([`DeviceId::tag`]), which a human's user JWT names; none for others.
@@ -198,6 +201,7 @@ impl Finding {
             version: PermissionsVersion::from_tags(tags.iter().map(String::as_str))
                 .context("no permissions version")?,
             expires_at: claims["exp"].as_u64(),
+            issued_at: claims["iat"].as_u64(),
             js_domain: js_domain(&publish),
             device,
             xkey: DeviceKey::from_tags(tags.iter().map(String::as_str)),
@@ -217,12 +221,18 @@ impl Finding {
         }
     }
 
-    /// When they expire, seen at `now` (seconds since the epoch).
+    /// When they expire, seen at `now` (seconds since the epoch): soon when within [`EXPIRY_WARNING`], or within a
+    /// quarter of their lifetime when that is shorter, as the credentials of an ant added from a template with a
+    /// `ttl` of a few days are.
     pub fn expiry(&self, now: u64) -> Expiry {
+        let window = match (self.issued_at, self.expires_at) {
+            (Some(iat), Some(exp)) => (exp.saturating_sub(iat) / 4).min(EXPIRY_WARNING.as_secs()),
+            _ => EXPIRY_WARNING.as_secs(),
+        };
         match self.expires_at {
             None => Expiry::Never,
             Some(exp) if exp <= now => Expiry::Expired,
-            Some(exp) if exp - now <= EXPIRY_WARNING.as_secs() => Expiry::Soon,
+            Some(exp) if exp - now <= window => Expiry::Soon,
             Some(_) => Expiry::Later,
         }
     }
@@ -706,6 +716,26 @@ mod tests {
         assert!(enroll(now + 60).warnings(None, now).is_empty(), "enrollment credentials are short-lived by design");
         assert_eq!(enroll(now).renew(), ["ants auth enroll dev-a"]);
         assert_eq!(enroll(now).warnings(None, now).len(), 1);
+    }
+
+    #[test]
+    fn credentials_of_a_few_days_warn_only_in_their_last_quarter() {
+        let tags = [PERMISSIONS_VERSION.tag()];
+        let ant = Permissions::for_user(&p("dev-a"), Role::Ant);
+        let (iat, day) = (1_000_000_000, 86_400);
+        let at = |lifetime: u64| {
+            let finding = Finding::from_claims(&claims("dev-a", &ant, &tags, Some(iat + lifetime))).unwrap();
+            Finding { issued_at: Some(iat), ..finding }
+        };
+        let week = at(7 * day);
+        assert_eq!(week.expiry(iat), Expiry::Later, "within 7 days of expiry from the start, yet only a week long");
+        assert_eq!(week.expiry(iat + 5 * day), Expiry::Later);
+        assert_eq!(week.expiry(iat + 6 * day), Expiry::Soon);
+        assert_eq!(week.expiry(iat + 7 * day), Expiry::Expired);
+        assert_eq!(at(30 * day).expiry(iat + 22 * day), Expiry::Later, "a month's: the usual 7 days");
+        assert_eq!(at(30 * day).expiry(iat + 24 * day), Expiry::Soon);
+        let unknown = Finding { issued_at: None, ..at(7 * day) };
+        assert_eq!(unknown.expiry(iat), Expiry::Soon, "without an issue time, 7 days");
     }
 
     #[test]

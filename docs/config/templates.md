@@ -29,6 +29,7 @@ env = { CARGO_TARGET_DIR = "target" }      # fixed on template: env, worktrees (
 worktrees = true                           # worktree_base, worktree_cap, publish, idle_timeout, approval_timeout,
                                            # spend_warn_percent, fallback
 fallback = ["copilot", ":claude-haiku-4-5"] # fallbacks of every ant from this template, see below
+ttl = "30d"                                # validity of its ants' credentials (default 30d, at least 1h), see below
 ```
 
 Allowed per-ant overrides within template bounds:
@@ -48,4 +49,6 @@ env = { GIT_CONFIG_COUNT = "2", GIT_CONFIG_KEY_0 = "user.name", GIT_CONFIG_VALUE
         FORGE_TOKEN_FILE = "/srv/tokens/<ant>.token" }
 ```
 
-Removing a manager from `managers` blocks new additions while keeping existing workers.
+The credentials `ants signer` signs for an ant added from the template expire after its `ttl`, and the ant's daemon renews them while the ant is served ([Added ants' credentials](../auth.md#added-ants-credentials)): at half of their lifetime it asks the signer, which gives new credentials valid for the template's `ttl` at that time, so a changed `ttl` reaches an ant at its next renewal. `ttl` is fixed on the template: a request cannot set it, and it is not an `[[ant]]` key. Retiring an ant revokes its keys, whose revocations the account drops once the keys' credentials have expired, so a short `ttl` (`7d`, `1d`) keeps a template whose workers come and go from filling the account's revocation list; a long one outlasts more days without a running signer. Zero and anything under `1h` fail config loading.
+
+Removing a manager from `managers` blocks new additions and the renewal of the credentials of the workers it added, which keep running until their credentials expire; removing the template does the same for its workers.

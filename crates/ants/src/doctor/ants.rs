@@ -8,7 +8,7 @@ use ants_daemon::config::{self, Ant};
 use ants_daemon::harness::{self, Harnesses, Readiness};
 use ants_daemon::limits::files::{self, Limit};
 use ants_daemon::records::reactions;
-use ants_daemon::secrets::creds::{self, Kind};
+use ants_daemon::secrets::creds::{self, Expiry, Kind};
 use ants_daemon::secrets::keystore;
 use ants_daemon::trail::keeper;
 use ants_daemon::{Launch, PermissionPolicy};
@@ -131,6 +131,38 @@ fn check_ant_creds(ant: &Ant, now: u64) -> Check {
     {
         let detail = format!("{} were not issued for JetStream domain {used}, which the ant uses", path.display());
         return Check::fail(check, detail, vec![issue]);
+    }
+    if ant.template.is_some() && finding.expires_at.is_some() {
+        match finding.expiry(now) {
+            Expiry::Soon => {
+                let detail = format!(
+                    "{} ({}): expire at {}, soon, though the daemon renews them from half of their lifetime on",
+                    finding.holder(),
+                    path.display(),
+                    creds::time(finding.expires_at.unwrap_or_default())
+                );
+                let by = ant.added_by.as_ref().map_or_default(|m| format!(" and lists {m} among the managers"));
+                let fix = format!(
+                    "the daemon asks `ants signer` on the machine holding the account key, which must run, have the                      ant's template in its config file{by}; or `ants renew {}`",
+                    path.display()
+                );
+                return Check::warn(check, detail, vec![fix]);
+            }
+            Expiry::Expired => {
+                let detail = format!(
+                    "{} ({}): expired at {}",
+                    finding.holder(),
+                    path.display(),
+                    creds::time(finding.expires_at.unwrap_or_default())
+                );
+                let fix = format!(
+                    "`ants retire {name}` (or its manager's `retire_ant`), then its manager's `request_ant` again; \
+                     `ants auth user` would issue credentials outside the template"
+                );
+                return Check::fail(check, detail, vec![fix]);
+            }
+            _ => {}
+        }
     }
     check_creds(&check, path, &finding, now)
 }
