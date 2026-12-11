@@ -159,6 +159,8 @@ pub struct Data {
     pub server: String,
     /// The colonies of the config file, and the one connected to.
     pub colonies: super::colonies::Colonies,
+    /// The origin of the colony's forge, whose pull requests and queue `/pr` and `/queue` show; none leaves them off.
+    pub forge: Option<String>,
     /// What each thread's messages tell of its state.
     pub facts: Facts,
     /// The top-level posts of each channel, and the replies on their threads.
@@ -431,6 +433,7 @@ impl Model {
             live,
             server,
             colonies: super::colonies::Colonies::default(),
+            forge: None,
             facts: Facts::default(),
             feeds: channel::Feeds::default(),
             activity: channel::Activity::default(),

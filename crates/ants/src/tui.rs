@@ -197,13 +197,15 @@ pub async fn run(nats: &crate::connection::Nats<'_>, since: Duration, compact: b
         let mut started = false;
         let ran = match &at {
             None => {
-                Box::pin(session(nats, since, compact, &colonies, team_dir(None), notice.take(), &mut started)).await
+                let start = Start { keys: team_dir(None), forge: first_forge(), notice: notice.take() };
+                Box::pin(session(nats, since, compact, &colonies, start, &mut started)).await
             }
             Some(colony) => {
                 match crate::connection::Nats::new(&colony.nats, Some(&colony.creds), colony.js_domain.as_ref(), None) {
                     Ok(own) => {
                         let keys = colony.auth_dir.clone().map_or_else(crate::auth::default_dir, Ok);
-                        Box::pin(session(&own, since, compact, &colonies, keys, notice.take(), &mut started)).await
+                        let start = Start { keys, forge: colony.forge.clone(), notice: notice.take() };
+                        Box::pin(session(&own, since, compact, &colonies, start, &mut started)).await
                     }
                     Err(e) => Err(e),
                 }
@@ -237,6 +239,14 @@ pub async fn run(nats: &crate::connection::Nats<'_>, since: Duration, compact: b
     }
 }
 
+/// What a session starts with besides its connection: the auth directory of the colony, where the account key of a
+/// hub this machine holds would be; the origin of its forge, if it has one; and the error to show first.
+struct Start {
+    keys: Result<std::path::PathBuf>,
+    forge: Option<String>,
+    notice: Option<String>,
+}
+
 /// One run of the chat as `nats` connects, until it quits or switches colonies: the colony to switch to. `keys` is the
 /// auth directory of the colony, where the account key of a hub this machine holds would be.
 async fn session(
@@ -244,8 +254,7 @@ async fn session(
     since: Duration,
     compact: bool,
     colonies: &Colonies,
-    keys: Result<std::path::PathBuf>,
-    notice: Option<String>,
+    start: Start,
     started: &mut bool,
 ) -> Result<Option<String>> {
     let me = &nats.me.id;
@@ -274,6 +283,7 @@ async fn session(
         keyring: feed.keyring(),
         admin: crate::admin::orders::Admin::of(nats).map_err(|e| format!("{e:#}")),
         reach: nats.reach(),
+        forge: start.forge.clone(),
     };
     let feed = feed.with_timelines();
     let reads = Reads::new(js.clone(), nats.domain.cloned(), me.clone(), crate::channel::reads::allowed(nats));
@@ -291,16 +301,15 @@ async fn session(
     let mcp = mcp::Io::new(nats, js.clone());
     let settings = settings::Io::new(nats, js.clone());
     let (credentials, holder) =
-        credentials::Io::new(js.clone(), nats.url, nats.domain.cloned(), keys, approver::LISTEN);
+        credentials::Io::new(js.clone(), nats.url, nats.domain.cloned(), start.keys, approver::LISTEN);
     let creds = crate::people::assistant::signing_creds(nats).map(Path::to_path_buf).map_err(|e| format!("{e:#}"));
     let held = held::Io::new(js.clone(), me.clone(), nats.account.clone(), creds);
     let cards = cards::Io::new(cards::Source::open(nats, &js).await.checking(feed.behalf()));
-    let mut model = fresh(state, host(nats.url), compact, colonies, notice);
+    let mut model = fresh(state, host(nats.url), compact, colonies, start.forge.clone(), start.notice);
     model.data.credentials.holder = Some(holder);
     restore(&mut model, kept, chat_state.as_deref().ok(), colonies.active.as_deref())?;
     model.catchup.ahead = summaries.ahead();
     let cli = appearance(&mut model)?;
-    let looks = faces::Io::new(js.clone());
     // The UI shows the replies and the tool requests as they come, so notifications spare this device theirs meanwhile.
     let shown = async {
         let mut screen = Screen::open_telling_keys_apart()?;
@@ -321,7 +330,7 @@ async fn session(
             cards,
             summaries,
             images,
-            looks,
+            looks: faces::Io::new(js.clone()),
         };
         let chat = Chat {
             feed,
@@ -351,11 +360,27 @@ async fn session(
     Box::pin(presence::while_following(&js, domain, me, device, Following::Inbox, Box::pin(approvals))).await
 }
 
+/// The forge of the connection the command line gave: the selected colony's, else `[cli]`'s.
+fn first_forge() -> Option<String> {
+    match crate::defaults::active() {
+        Some(active) => active.forge.clone(),
+        None => crate::defaults::cli().ok().and_then(|cli| cli.forge),
+    }
+}
+
 /// The model of a session just starting: nothing of the colony read yet, `notice` the error to show first.
-fn fresh(state: live::State, server: &str, compact: bool, colonies: &Colonies, notice: Option<String>) -> Model {
+fn fresh(
+    state: live::State,
+    server: &str,
+    compact: bool,
+    colonies: &Colonies,
+    forge: Option<String>,
+    notice: Option<String>,
+) -> Model {
     let mut model = Model::new(state, server.to_owned());
     model.compact = compact;
     model.data.colonies = colonies.clone();
+    model.data.forge = forge;
     if let Some(notice) = notice {
         model.notify(notice, Level::Error, Utc::now());
     }

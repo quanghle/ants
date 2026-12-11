@@ -16,6 +16,7 @@ use crate::tui::{nav, thread};
 mod assistant;
 mod attach;
 mod channel;
+mod forge;
 mod notes;
 mod quoting;
 mod send;

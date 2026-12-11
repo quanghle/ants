@@ -86,6 +86,7 @@ impl Model {
             Slash::Unremind => Ok(Some(self.set_reminder(self.target(now)?, None))),
             Slash::Reminders => run(Job::Reminders),
             Slash::Schedules(machine) => run(Job::Schedules(machine)),
+            view @ (Slash::Pull(_) | Slash::Queue(_)) => self.forge_view(view, now).map(Some),
             Slash::Title(text) => run(Job::Title { thread: self.target(now)?, text }),
             Slash::Notes(text) => run(Job::Notes { thread: self.target(now)?, text }),
             Slash::React(reaction) => {
@@ -169,6 +170,7 @@ impl Model {
             Needs::Attachment => _ = self.marked()?,
             Needs::Letter => _ = self.letter(None, now)?,
             Needs::Forwardable => _ = self.forwardable(now)?,
+            Needs::Forge => _ = self.forge()?,
         }
         Ok(())
     }
@@ -178,6 +180,48 @@ impl Model {
     pub(in crate::tui) fn unfit(&self, name: &str, now: DateTime<Utc>) -> Option<String> {
         let row = COMMANDS.iter().find(|row| row.name == name)?;
         self.need(row.needs, now).err().map(Unmet::listed)
+    }
+
+    /// `/pr` or `/queue`: the job showing it, for the forge of the colony.
+    fn forge_view(&self, view: Slash, now: DateTime<Utc>) -> Result<Action, String> {
+        let origin = self.forge()?;
+        let job = match view {
+            Slash::Pull(Some(named)) => Job::Pull(named),
+            Slash::Pull(None) => Job::Pull(self.linked_pull(origin, now)?),
+            Slash::Queue(repo) => Job::Queue(repo),
+            _ => unreachable!("a view is /pr or /queue"),
+        };
+        Ok(Action::Run(job, String::new()))
+    }
+
+    /// The origin of the colony's forge, or why there is none.
+    fn forge(&self) -> Result<&str, String> {
+        self.data.forge.as_deref().ok_or_else(|| {
+            "no forge: `forge = \"https://HOST\"` in the colony's table or in [cli] of the config file names one"
+                .to_owned()
+        })
+    }
+
+    /// The latest pull request of the forge at `origin` linked to the task the thread open or selected is an attempt
+    /// at, as its URL.
+    fn linked_pull(&self, origin: &str, now: DateTime<Utc>) -> Result<String, String> {
+        let name = || "name a pull request: /pr URL, or show the thread of a task whose pull request is linked";
+        let thread = self.target(now).map_err(|_| name())?;
+        let boards = self.data.boards.as_ref().ok_or_else(name)?;
+        let task = boards.set.tasks().find(|task| task.threads.iter().any(|t| t.thread == thread)).ok_or_else(name)?;
+        let origin = origin.to_ascii_lowercase();
+        task.links
+            .iter()
+            .rev()
+            .find_map(|link| match link {
+                ants_proto::Link::PullRequest { url, .. }
+                    if ants_proto::forge::ForgePullUrl::parse(url).is_some_and(|pull| pull.origin == origin) =>
+                {
+                    Some(url.clone())
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("{} has no pull request of the forge {origin} linked: /pr URL names one", task.id))
     }
 
     /// The thread slash commands act on: the open one, else the one selected in the view.

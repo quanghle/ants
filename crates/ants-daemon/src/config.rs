@@ -23,6 +23,7 @@
 //! nats = "wss://hub.example/nats"   # default: the top-level nats
 //! js_domain = "hub"                 # default: the top-level js_domain
 //! human = "alice"                   # whom the CLI acts as without credentials (default: the top-level human)
+//! forge = "https://anthub.example"  # the colony's anthub, whose pull requests and queue `ants chat` shows (default: none)
 //! auto_archive = "14d"              # archive threads idle this long for the CLI's human (default 0: never)
 //! summaries = "on-demand"           # or "ahead": also ask for TL;DRs of the threads shown (needs the next key)
 //! summary_daily_tokens = 50000      # most tokens a human's summaries spend a UTC day ahead of time (default 0)

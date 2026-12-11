@@ -54,6 +54,8 @@ pub enum Needs {
     Letter,
     /// A message selected on the thread open, else a TL;DR of the thread open or selected.
     Forwardable,
+    /// A forge: `forge` of the colony or of `[cli]` names one.
+    Forge,
 }
 
 const fn row(name: &'static str, args: &'static str, about: &'static str, needs: Needs) -> Row {
@@ -90,6 +92,19 @@ pub const COMMANDS: &[Row] = &[
     ),
     row("unremind", "", "clear the thread's reminder", Needs::Thread),
     row("reminders", "", "every reminder, the soonest due first, in the pager", Needs::Nothing),
+    row(
+        "pr",
+        "[PULL]",
+        "a pull request of the colony's forge (its URL, ACCOUNT/REPO#N or REPO#N), else the thread's task's: its \
+         conversation, checks by shard, queue entry and what blocks the merge, in the pager",
+        Needs::Forge,
+    ),
+    row(
+        "queue",
+        "REPO",
+        "the colony's forge's merge queue of the repository (ACCOUNT/REPO or REPO), in the pager",
+        Needs::Forge,
+    ),
     row(
         "schedules",
         "[--machine MACHINE]",
@@ -246,6 +261,10 @@ pub enum Slash {
     Reminders,
     /// List the schedules of this machine, else of the machine given, as `ants schedule list` does.
     Schedules(Option<Machine>),
+    /// Show a pull request of the colony's forge, as named, else the open or selected thread's task's.
+    Pull(Option<String>),
+    /// Show the merge queue of a repository of the colony's forge.
+    Queue(String),
     Title(String),
     /// Post the text to the thread's notes.
     Notes(String),
@@ -353,6 +372,25 @@ pub fn parse(text: &str) -> Result<Command, String> {
     })
 }
 
+/// `/pr [PULL]` or `/queue REPO`, if `args` are as the command takes them.
+fn forge_view(name: &str, args: &str) -> Option<Slash> {
+    match (name, args.split_whitespace().count()) {
+        ("pr", 0) => Some(Slash::Pull(None)),
+        ("pr", 1) => Some(Slash::Pull(Some(args.to_owned()))),
+        ("queue", 1) => Some(Slash::Queue(args.to_owned())),
+        _ => None,
+    }
+}
+
+/// `/schedules [--machine MACHINE]`: None when its flags are wrong, for the command's usage.
+fn schedules(args: &str) -> Result<Slash, Option<String>> {
+    if args.is_empty() {
+        return Ok(Slash::Schedules(None));
+    }
+    let args: SchedulesArgs = flags("/schedules", args)?;
+    Ok(Slash::Schedules(args.machine))
+}
+
 /// The slash command `text`, after its `/`.
 fn slash(text: &str) -> Result<Slash, String> {
     let (name, args) = first_word(text);
@@ -397,11 +435,8 @@ fn slash(text: &str) -> Result<Slash, String> {
         "remind" => text().map(Slash::Remind),
         "unremind" => bare(Slash::Unremind),
         "reminders" => bare(Slash::Reminders),
-        "schedules" if args.is_empty() => Ok(Slash::Schedules(None)),
-        "schedules" => {
-            let args: SchedulesArgs = flags("/schedules", args).map_err(|why| why.unwrap_or_else(usage))?;
-            Ok(Slash::Schedules(args.machine))
-        }
+        "pr" | "queue" => forge_view(&name, args).ok_or_else(usage),
+        "schedules" => schedules(args).map_err(|why| why.unwrap_or_else(usage)),
         "title" => text().map(Slash::Title),
         "notes" => text().map(Slash::Notes),
         "react" => text()?.parse().map(Slash::React).map_err(|e| e.to_string()),
@@ -660,6 +695,11 @@ pub(super) mod tests {
         assert_eq!(ok("/schedules"), Slash::Schedules(None));
         assert_eq!(ok("/schedules --machine m1"), Slash::Schedules(Some("m1".parse().unwrap())));
         assert_eq!(parse("/schedules m1").unwrap_err(), "unexpected argument 'm1' found");
+        assert_eq!(ok("/pr"), Slash::Pull(None));
+        assert_eq!(ok("/pr quang/ants#7"), Slash::Pull(Some("quang/ants#7".to_owned())));
+        assert_eq!(parse("/pr a b").unwrap_err(), "usage: /pr [PULL]");
+        assert_eq!(ok("/queue ants"), Slash::Queue("ants".to_owned()));
+        assert_eq!(parse("/queue").unwrap_err(), "usage: /queue REPO");
         assert_eq!(parse("/remind").unwrap_err(), "usage: /remind DURATION|TIME [NOTE]");
         assert_eq!(ok("/forward @dev-b"), Slash::Forward { to: user("dev-b"), note: String::new() });
         assert_eq!(ok("/forward @dev-b take it"), Slash::Forward { to: user("dev-b"), note: "take it".into() });
@@ -824,6 +864,8 @@ pub(super) mod tests {
             "RULE..." => "'dev-a/execute:cargo test*' '*/read:/work/*'",
             "RULE" => "optional",
             "TASK" => "sq-1rm",
+            "PULL" => "quang/ants#7",
+            "REPO" => "ants",
             "PREFIX" => "sq",
             "WHO" => "dev-a",
             "WHEN" => "2h",

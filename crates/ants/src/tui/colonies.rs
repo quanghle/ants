@@ -156,6 +156,7 @@ mod tests {
             nats: "nats://hub:4222".to_owned(),
             creds: "alice.creds".into(),
             js_domain: None,
+            forge: None,
             auth_dir: None,
             config: None,
         };

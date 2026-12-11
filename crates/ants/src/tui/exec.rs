@@ -56,6 +56,8 @@ pub struct Ctx {
     pub admin: Result<orders::Admin, String>,
     /// What the CLI's connection is made of, for the commands that connect as the CLI does (`ants assistant`).
     pub reach: Reach,
+    /// The origin of the colony's forge, if it has one: where `/pr` and `/queue` read.
+    pub forge: Option<String>,
 }
 
 impl Ctx {
@@ -181,6 +183,10 @@ pub enum Job {
     /// List the schedules of the machine's config file, else of the config file of the machine given by admin order,
     /// as `ants schedule list` does.
     Schedules(Option<Machine>),
+    /// Show the pull request `/pr` names, as a URL or `ACCOUNT/REPO#N` or `REPO#N`, of the colony's forge.
+    Pull(String),
+    /// Show the merge queue of the repository `/queue` names, of the colony's forge.
+    Queue(String),
     Title {
         thread: ThreadId,
         text: String,
@@ -496,6 +502,8 @@ impl Job {
             Self::Notify(job) => job.run(ctx).await,
             Self::Reminders => remind::listed(ctx).await,
             Self::Schedules(machine) => schedules(ctx, machine.as_ref()).await,
+            Self::Pull(pull) => pull_of(ctx, &pull).await,
+            Self::Queue(repo) => queue_of(ctx, &repo).await,
             Self::Title { thread, text } => {
                 Ok(Done::line(thread_meta::retitle(&ctx.js, ctx.meta()?, &ctx.sealing, &thread, &text, false).await?))
             }
@@ -732,6 +740,37 @@ async fn schedules(ctx: &Ctx, machine: Option<&Machine>) -> Result<Done> {
     Ok(Done { line, page: Some(page), ..Done::default() })
 }
 
+/// The forge of the colony, signed in to with the credentials the chat connects with: its origin and the way to ask it.
+fn forge_of(ctx: &Ctx) -> Result<(String, crate::forge::anthub::Anthub)> {
+    let origin =
+        ctx.forge.as_deref().ok_or_else(|| anyhow!("the colony has no forge: `forge` in the config file names one"))?;
+    let nats = ctx.reach.nats()?;
+    let creds = nats.creds.ok_or_else(|| anyhow!("the CLI has no credentials to sign in to the forge with"))?;
+    Ok((origin.to_owned(), crate::forge::anthub::Anthub::new(origin, creds)?))
+}
+
+/// The pull request `text` names, of the colony's forge, as text for the pager.
+async fn pull_of(ctx: &Ctx, text: &str) -> Result<Done> {
+    use crate::forge::Forge as _;
+    let (origin, forge) = forge_of(ctx)?;
+    let found = forge.pull(&crate::forge::PullRef::parse(text, &origin)?).await?;
+    let line = format!("{}/{}#{}: the pager shows it", found.account, found.repo, found.value.number);
+    Ok(Done { line, page: Some(crate::forge::text::pull(&found)), ..Done::default() })
+}
+
+/// The merge queue of the repository `text` names, of the colony's forge, as text for the pager.
+async fn queue_of(ctx: &Ctx, text: &str) -> Result<Done> {
+    use crate::forge::Forge as _;
+    let (_, forge) = forge_of(ctx)?;
+    let found = forge.queue(&crate::forge::RepoRef::parse(text)?).await?;
+    let line = match found.value.len() {
+        0 => format!("the merge queue of {}/{} is empty", found.account, found.repo),
+        n => format!("{n} in the merge queue of {}/{}: the pager lists them", found.account, found.repo),
+    };
+    let page = (!found.value.is_empty()).then(|| crate::forge::text::queue(&found));
+    Ok(Done { line, page, ..Done::default() })
+}
+
 #[cfg(test)]
 mod tests {
     use ants_client::entry::Kind;
@@ -765,6 +804,7 @@ mod tests {
             keyring: None,
             admin: Err("unused".into()),
             reach: nats.reach(),
+            forge: None,
         };
         let mut exec = Exec::new(ctx);
         let job = Job::Ask { to: ant.clone(), thread: None, text: "work".into(), quote: None, team: None };
@@ -804,7 +844,19 @@ mod tests {
         let (me, sealing) = (nats[0].me.clone(), Sealing::of(&nats[0]));
         let admin = Err("unused".into());
         let reach = nats[0].reach();
-        let ctx = Ctx { client, js, me, domain: None, meta, sealing, account: None, keyring: None, admin, reach };
+        let ctx = Ctx {
+            client,
+            js,
+            me,
+            domain: None,
+            meta,
+            sealing,
+            account: None,
+            keyring: None,
+            admin,
+            reach,
+            forge: None,
+        };
         let source = server.dir().join("menu.txt");
         std::fs::write(&source, b"soup").unwrap();
         let files: Rc<[File]> = attachments::read_all(std::slice::from_ref(&source)).unwrap().into();
@@ -900,8 +952,19 @@ mod tests {
         let (me, sealing) = (nats.me.clone(), Sealing::of(&nats));
         let (meta, admin) = (Err("unused".into()), Err("unused".into()));
         let reach = nats.reach();
-        let ctx =
-            Ctx { client, js: js.clone(), me, domain: None, meta, sealing, account: None, keyring: None, admin, reach };
+        let ctx = Ctx {
+            client,
+            js: js.clone(),
+            me,
+            domain: None,
+            meta,
+            sealing,
+            account: None,
+            keyring: None,
+            admin,
+            reach,
+            forge: None,
+        };
         let done = job.clone().run(&ctx).await.unwrap();
         assert_eq!(done.line, format!("answered dev-a on thread {thread}"));
         let entries = thread::history(&js, &thread, None, thread::Activity::None, None).await.unwrap();
@@ -932,8 +995,19 @@ mod tests {
         let meta = Err("unused".into());
         let admin = Err("unused".into());
         let reach = nats.reach();
-        let ctx =
-            Ctx { client, js: js.clone(), me, domain: None, meta, sealing, account: None, keyring: None, admin, reach };
+        let ctx = Ctx {
+            client,
+            js: js.clone(),
+            me,
+            domain: None,
+            meta,
+            sealing,
+            account: None,
+            keyring: None,
+            admin,
+            reach,
+            forge: None,
+        };
         let ask = Job::Ask { to: user("dev-a"), thread: None, text: "see the plan".into(), quote: None, team: None };
         let done = Job::Attached { job: Box::new(ask), files: Rc::clone(&files) }.run(&ctx).await.unwrap();
         assert!(
@@ -990,8 +1064,19 @@ mod tests {
         let (me, sealing) = (nats.me.clone(), Sealing::of(&nats));
         let (meta, admin) = (Err("unused".into()), Err("unused".into()));
         let reach = nats.reach();
-        let ctx =
-            Ctx { client, js: js.clone(), me, domain: None, meta, sealing, account: None, keyring: None, admin, reach };
+        let ctx = Ctx {
+            client,
+            js: js.clone(),
+            me,
+            domain: None,
+            meta,
+            sealing,
+            account: None,
+            keyring: None,
+            admin,
+            reach,
+            forge: None,
+        };
 
         let seq = bury().await;
         let done = Job::DeadReplay(seq).run(&ctx).await.unwrap();
@@ -1048,7 +1133,19 @@ mod tests {
         let (me, sealing) = (nats.me.clone(), Sealing::of(&nats));
         let (meta, admin) = (Err("unused".into()), orders::Admin::of(&nats).map_err(|e| format!("{e:#}")));
         let reach = nats.reach();
-        let ctx = Ctx { client, js, me, domain: None, meta, sealing, account: None, keyring: None, admin, reach };
+        let ctx = Ctx {
+            client,
+            js,
+            me,
+            domain: None,
+            meta,
+            sealing,
+            account: None,
+            keyring: None,
+            admin,
+            reach,
+            forge: None,
+        };
         let mut m = crate::tui::test_support::model();
         let mut job = |text: String| match m.submit(text.clone(), chrono::Utc::now()) {
             Some(Action::Run(job, _)) => job,
@@ -1101,8 +1198,19 @@ mod tests {
         let (me, sealing) = (nats.me.clone(), Sealing::of(&nats));
         let (meta, admin) = (Err("unused".into()), orders::Admin::of(&nats).map_err(|e| format!("{e:#}")));
         let (reach, js_of) = (nats.reach(), js.clone());
-        let ctx =
-            Ctx { client, js: js_of, me, domain: None, meta, sealing, account: None, keyring: None, admin, reach };
+        let ctx = Ctx {
+            client,
+            js: js_of,
+            me,
+            domain: None,
+            meta,
+            sealing,
+            account: None,
+            keyring: None,
+            admin,
+            reach,
+            forge: None,
+        };
         let mut m = crate::tui::test_support::model();
         let now = chrono::Utc::now();
 
@@ -1170,7 +1278,19 @@ mod tests {
         let (me, sealing) = (nats[0].me.clone(), Sealing::of(&nats[0]));
         let (meta, admin) = (Err("unused".into()), Err("unused".into()));
         let reach = nats[0].reach();
-        let ctx = Ctx { client, js, me, domain: None, meta, sealing, account: None, keyring: None, admin, reach };
+        let ctx = Ctx {
+            client,
+            js,
+            me,
+            domain: None,
+            meta,
+            sealing,
+            account: None,
+            keyring: None,
+            admin,
+            reach,
+            forge: None,
+        };
         let run = |change: Change| Job::Channel { channel: ops.clone(), change }.run(&ctx);
 
         let add = Change { add: vec![user("dev-b"), bob.clone()], ..Change::default() };
@@ -1242,7 +1362,19 @@ mod tests {
         let (me, sealing) = (nats[0].me.clone(), Sealing::of(&nats[0]));
         let (meta, admin) = (Err("unused".into()), Err("unused".into()));
         let reach = nats[0].reach();
-        let ctx = Ctx { client, js, me, domain: None, meta, sealing, account: None, keyring: None, admin, reach };
+        let ctx = Ctx {
+            client,
+            js,
+            me,
+            domain: None,
+            meta,
+            sealing,
+            account: None,
+            keyring: None,
+            admin,
+            reach,
+            forge: None,
+        };
         let run = |change: Change| Job::Team { team: backend.clone(), change }.run(&ctx);
 
         let done = run(Change { add: vec![user("dev-b")], ..Change::default() }).await.unwrap();

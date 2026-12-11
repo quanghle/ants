@@ -23,6 +23,7 @@ struct Section {
     nats: String,
     creds: PathBuf,
     js_domain: Option<JsDomain>,
+    forge: Option<String>,
     auth_dir: Option<PathBuf>,
     config: Option<PathBuf>,
 }
@@ -36,6 +37,8 @@ pub struct Colony {
     /// The credentials of the person in this colony.
     pub creds: PathBuf,
     pub js_domain: Option<JsDomain>,
+    /// The origin of the colony's anthub, whose pull requests and merge queue `ants chat` shows; none without one.
+    pub forge: Option<String>,
     /// Where `ants auth`, `ants signer` and `ants doctor` look for the colony's keys without `--dir`.
     pub auth_dir: Option<PathBuf>,
     /// The daemon config of this colony on this machine, which `ants doctor` reads without `--config`.
@@ -79,10 +82,13 @@ impl Profiles {
         let mut colonies = std::collections::BTreeMap::new();
         for (name, section) in view.colonies {
             check_name(&name).with_context(|| format!("config {}: [colonies.{name}]", path.display()))?;
+            check_forge(section.forge.as_deref())
+                .with_context(|| format!("config {}: [colonies.{name}]", path.display()))?;
             let colony = Colony {
                 nats: section.nats,
                 creds: resolve(&section.creds, base, home),
                 js_domain: section.js_domain,
+                forge: section.forge,
                 auth_dir: section.auth_dir.map(|dir| resolve(&dir, base, home)),
                 config: section.config.map(|config| resolve(&config, base, home)),
                 name: name.clone(),
@@ -112,6 +118,18 @@ impl Profiles {
             return "it defines none (`ants colony add` or `ants login --colony` adds one)".to_owned();
         }
         format!("it defines {}", self.colonies.keys().cloned().collect::<Vec<_>>().join(", "))
+    }
+}
+
+/// Whether `forge`, if any, is the origin of a bus forge: `[cli]` `forge` and `[colonies.<name>]` `forge`.
+pub(super) fn check_forge(forge: Option<&str>) -> Result<()> {
+    match forge {
+        Some(forge) if !ants_proto::forge::origin_ok(forge) => {
+            bail!(
+                "forge = {forge:?} is no origin of a forge: an http or https URL of a host, no path, no trailing slash"
+            )
+        }
+        _ => Ok(()),
     }
 }
 

@@ -95,6 +95,8 @@ pub struct Active {
     pub auth_dir: Option<PathBuf>,
     /// The daemon config `ants doctor`, `ants signer` and `ants auth` read without `--config` ([`config_file`]).
     pub config: Option<PathBuf>,
+    /// The origin of the colony's forge, if the profile names one.
+    pub forge: Option<String>,
 }
 
 static ACTIVE: OnceLock<Active> = OnceLock::new();
@@ -167,7 +169,12 @@ fn connection(cli: &mut Cli, matches: &ArgMatches, path: &Path) -> Result<Option
 }
 
 fn active_of(colony: Option<config::colonies::Colony>) -> Option<Active> {
-    colony.map(|colony| Active { name: colony.name, auth_dir: colony.auth_dir, config: colony.config })
+    colony.map(|colony| Active {
+        name: colony.name,
+        auth_dir: colony.auth_dir,
+        config: colony.config,
+        forge: colony.forge,
+    })
 }
 
 /// The `--colony` value: a colony name.

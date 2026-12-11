@@ -136,6 +136,8 @@ const THREADLESS: &[&str] = &[
     "notify",
     "reminders",
     "schedules",
+    "pr",
+    "queue",
     "trail",
 ];
 

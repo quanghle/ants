@@ -16,6 +16,7 @@ mod completions;
 mod connection;
 mod defaults;
 mod files;
+mod forge;
 mod http;
 mod text;
 

@@ -77,6 +77,7 @@ async fn the_notify_jobs_snooze_show_and_resume_as_ants_notify_does() {
         keyring: None,
         admin: Err("unused".into()),
         reach: nats.reach(),
+        forge: None,
     };
     let mut exec = Exec::new(ctx);
     let mut done = async |job| {

@@ -298,6 +298,7 @@ async fn human(server: &crate::test_support::Server, me: &UserId) -> Ctx {
         keyring: None,
         admin: Err("unused".into()),
         reach: nats.reach(),
+        forge: None,
     }
 }
 

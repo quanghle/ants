@@ -22,6 +22,7 @@ colony = "work"                            # default colony of [colonies.NAME] b
 creds = "~/.config/ants/auth/alice.creds"  # human credentials (ant credentials are not used here)
 nats = "nats://127.0.0.1:4222"             # default: top-level nats
 js_domain = "hub"                          # default: top-level js_domain
+forge = "https://anthub.example"           # the colony's forge, whose pull requests and merge queue `/pr` and `/queue` show in ants chat (default none; config/forge.md)
 human = "alice"                            # whom the CLI acts as without credentials (ANTS_HUMAN first; default: top-level human)
 auto_archive = "14d"                       # hide threads idle this long from thread lists, channel reads and chat (default "0": never; docs/cli.md)
 summary_ant = "system-messenger"           # default ant asked for TL;DRs and digests (see Catch-up summaries)
@@ -37,6 +38,7 @@ notify = "bell"                            # new home items while chat is unfocu
 nats = "wss://hub.work.example/nats"       # required: the colony's server
 creds = "~/.config/ants/colonies/work/alice.creds"  # required: the person's credentials in the colony
 js_domain = "hub"                          # the colony's JetStream domain, if its hub runs one
+forge = "https://anthub.work.example"      # the colony's forge, if it runs one (config/forge.md)
 auth_dir = "~/.config/ants/colonies/work"  # default --dir of ants auth, signer, doctor, ... (default ~/.config/ants/auth)
 config = "~/.ants/colonies/work/config.toml"  # the daemon config of the colony on this machine: default --config of ants doctor and signer
 
@@ -178,8 +180,8 @@ limits = { explore = 1, autopilot = true }
 A person in several colonies keeps one `[colonies.NAME]` table for each, and the CLI acts in one at a time. `ants colony add`, `use` and `remove` and `ants login --colony` edit the tables in place, comments kept ([docs/cli.md](cli.md#several-colonies)).
 
 - `NAME`: lowercase letters, digits, `-` and `_`, at most 63 bytes; local to this file, never in a JWT.
-- Keys: `nats` and `creds` are required; `js_domain`, `auth_dir` and `config` are optional. Relative paths resolve against the config file's directory, `~` to the home directory. Any other key fails loading, as in `[cli]`.
-- `[cli]` `colony = "NAME"` makes a colony the default; `--colony NAME` or `ANTS_COLONY` selects one for a command. A name the file does not define fails the command, listing those it does. A selected colony gives `nats`, `creds` and `js_domain` where no flag or environment variable does, in place of `[cli]`'s and the top level's. Without `[colonies]`, nothing changes.
+- Keys: `nats` and `creds` are required; `js_domain`, `forge` ([The colony's forge in `ants chat`](config/forge.md)), `auth_dir` and `config` are optional. Relative paths resolve against the config file's directory, `~` to the home directory. Any other key fails loading, as in `[cli]`.
+- `[cli]` `colony = "NAME"` makes a colony the default; `--colony NAME` or `ANTS_COLONY` selects one for a command. A name the file does not define fails the command, listing those it does. A selected colony gives `nats`, `creds`, `js_domain` and `forge` where no flag or environment variable does, in place of `[cli]`'s and the top level's. Without `[colonies]`, nothing changes.
 - `auth_dir` and `config` are the defaults of `--dir` and `--config` for the commands that take them, of `ants auth` and `ants doctor` among them. Neither is read by the daemon, which ignores the `[colonies]` tables and refuses `--colony`: a machine serving a colony runs its daemon on that colony's file (`ants daemon --config FILE`).
 
 ## Precedence and reload
@@ -272,6 +274,7 @@ Each topic has a file of its own; a change documents itself in the file of its t
 - [Avatars](config/avatars.md)
 - [Exporting and importing an ant](config/export-import.md)
 - [Catch-up summaries](config/summaries.md)
+- [The colony's forge in `ants chat`](config/forge.md)
 - [Prompt limits and spending caps](config/limits.md)
 - [Tool permissions](config/permissions.md)
 - [Schedules](config/schedules.md)

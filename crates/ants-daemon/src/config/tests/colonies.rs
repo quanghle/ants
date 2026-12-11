@@ -126,3 +126,34 @@ fn colonies_are_added_defaulted_and_removed_with_the_comments_kept() {
     assert_eq!(std::fs::read_to_string(&fresh).unwrap().trim(), "", "no empty [cli] stays");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_forge_is_the_selected_colonys_else_cli_and_is_the_origin_of_one() {
+    let file = FILE
+        .replace("[cli]\n", "[cli]\nforge = \"https://anthub.cli.example\"\n")
+        .replace("[colonies.work]\n", "[colonies.work]\nforge = \"https://anthub.work.example:8443\"\n");
+    assert_eq!(cli(&file, None).unwrap().forge.as_deref(), Some("https://anthub.work.example:8443"));
+    let other = cli(&file, Some("personal")).unwrap();
+    assert_eq!(
+        other.forge, None,
+        "a colony without a forge does not take [cli]'s, which another colony's credentials may not meet"
+    );
+    assert_eq!(other.colony.unwrap().forge, None);
+    let legacy = cli(&file.replace("colony = \"work\"\n", ""), None).unwrap();
+    assert_eq!(legacy.forge.as_deref(), Some("https://anthub.cli.example"), "[cli]'s without a colony");
+    assert_eq!(cli(FILE, None).unwrap().forge, None, "none leaves the views off");
+    assert!(parse_all(&file).is_ok(), "the daemon accepts the key");
+    for bad in [
+        "https://anthub.example/",
+        "https://anthub.example/path",
+        "ftp://anthub.example",
+        "anthub.example",
+        "https://github.com",
+    ] {
+        let in_cli = format!("[cli]\nforge = {bad:?}\n");
+        let in_colony = format!("[colonies.work]\nnats = \"nats://h\"\ncreds = \"c\"\nforge = {bad:?}\n");
+        for text in [in_cli, in_colony] {
+            assert!(format!("{:#}", cli(&text, None).unwrap_err()).contains("is no origin of a forge"), "{text}");
+        }
+    }
+}

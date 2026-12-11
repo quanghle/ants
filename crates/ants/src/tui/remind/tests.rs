@@ -68,6 +68,7 @@ async fn the_reminders_job_lists_every_reminder_as_ants_remind_list_does() {
         keyring: None,
         admin: Err("unused".into()),
         reach: nats.reach(),
+        forge: None,
     };
     let mut exec = Exec::new(ctx);
     exec.run(Job::Reminders, String::new());

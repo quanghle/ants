@@ -18,6 +18,7 @@ pub(super) struct CliSection {
     pub(super) nats: Option<String>,
     creds: Option<PathBuf>,
     js_domain: Option<JsDomain>,
+    forge: Option<String>,
     human: Option<UserId>,
     /// The colony of `[colonies]` the CLI acts in without `--colony`, which [`Profiles`] reads.
     #[serde(rename = "colony")]
@@ -113,6 +114,9 @@ pub struct CliDefaults {
     pub nats: Option<String>,
     pub creds: Option<PathBuf>,
     pub js_domain: Option<JsDomain>,
+    /// The origin of the anthub whose pull requests and merge queue `ants chat` shows: the selected colony's, else
+    /// `[cli]`'s; none without one, which leaves those views off.
+    pub forge: Option<String>,
     /// Whom the CLI acts as without credentials.
     pub human: Option<UserId>,
     /// How long a thread goes without a message before `ants thread list`, `ants dash`, `ants channel` and `ants chat`
@@ -139,6 +143,7 @@ impl Default for CliDefaults {
             nats: None,
             creds: None,
             js_domain: None,
+            forge: None,
             human: None,
             auto_archive: None,
             summaries: SummaryConfig::default(),
@@ -188,12 +193,21 @@ impl CliDefaults {
         let summaries = view.cli.summary().with_context(|| format!("config {}", path.display()))?;
         let profiles = Profiles::parse(text, path, home)?;
         let colony = profiles.select(explicit).with_context(|| format!("config {}", path.display()))?.cloned();
-        let (nats, creds, js_domain, human) = match &colony {
-            Some(colony) => (Some(colony.nats.clone()), Some(colony.creds.clone()), colony.js_domain.clone(), None),
+        super::colonies::check_forge(view.cli.forge.as_deref())
+            .with_context(|| format!("config {}: [cli]", path.display()))?;
+        let (nats, creds, js_domain, forge, human) = match &colony {
+            Some(colony) => (
+                Some(colony.nats.clone()),
+                Some(colony.creds.clone()),
+                colony.js_domain.clone(),
+                colony.forge.clone(),
+                None,
+            ),
             None => (
                 view.cli.nats.or(view.nats),
                 view.cli.creds.map(|c| resolve(&c, base, home)),
                 view.cli.js_domain.or(view.js_domain),
+                view.cli.forge,
                 view.cli.human.or(view.human),
             ),
         };
@@ -209,6 +223,7 @@ impl CliDefaults {
             nats,
             creds,
             js_domain,
+            forge,
             human,
             auto_archive,
             summaries,

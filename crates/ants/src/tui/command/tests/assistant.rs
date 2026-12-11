@@ -102,6 +102,7 @@ async fn the_assistant_jobs_show_allow_clear_and_refuse_as_ants_assistant_does()
         keyring: None,
         admin: Err("unused".into()),
         reach: nats.reach(),
+        forge: None,
     };
     let mut exec = Exec::new(ctx);
     let mut m = model();

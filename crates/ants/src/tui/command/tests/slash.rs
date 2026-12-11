@@ -234,6 +234,8 @@ fn views() -> Vec<(&'static str, Model)> {
         tokens: 9,
     };
     summarised.data.cards.tldr.insert(thread.clone(), tldr);
+    let mut forged = model();
+    forged.data.forge = Some("https://anthub.example".to_owned());
     vec![
         ("nothing read", model()),
         ("a thread selected", selected),
@@ -244,12 +246,13 @@ fn views() -> Vec<(&'static str, Model)> {
         ("an attachment on the thread open", reading(&thread, vec![ask.clone(), sent])),
         ("a dead letter on the thread open", reading(&thread, vec![ask, dead])),
         ("a TL;DR of the thread open", summarised),
+        ("a forge", forged),
     ]
 }
 
 #[test]
 fn every_listed_command_is_refused_for_want_of_what_its_row_says_it_needs_and_of_nothing_else() {
-    const NEEDS: [Needs; 9] = [
+    const NEEDS: [Needs; 10] = [
         Needs::Nothing,
         Needs::Thread,
         Needs::Request,
@@ -259,6 +262,7 @@ fn every_listed_command_is_refused_for_want_of_what_its_row_says_it_needs_and_of
         Needs::Attachment,
         Needs::Letter,
         Needs::Forwardable,
+        Needs::Forge,
     ];
     let now = at(9);
     let told = |m: &Model, needs| m.need(needs, now).err().map(String::from);
