@@ -20,7 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ants_proto::forge::{
-    ForgePull, ForgePullState, ForgePullUrl, ForgeReviewVerdict, ForgeRun, ForgeRunState, ForgeRunUrl,
+    BLOCKER_CONFLICT, BLOCKER_REVIEW, ForgePull, ForgePullState, ForgePullUrl, ForgeReviewVerdict, ForgeRun,
+    ForgeRunState, ForgeRunUrl,
 };
 use ants_proto::{
     Assignee, FORGE_STATE_BUCKET, JsDomain, Link, Resolution, ReviewVerdict, Task, TaskChange, TaskId, TaskKind,
@@ -74,12 +75,68 @@ impl Target {
 /// what it follows.
 type Round = (TaskId, u64, DateTime<Utc>, String);
 
+/// What a wait last saw of an open pull request: the hash of its rendering and what it stood at.
+struct Seen {
+    hash: Vec<u8>,
+    standing: Standing,
+}
+
+/// Where an open pull request stands in two respects the ant acts on, each told once as it begins to hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Standing {
+    /// An approval it had is of an earlier commit, the approvals it needs are short, and no review of it is asked.
+    short: bool,
+    /// It conflicts with its base.
+    conflict: bool,
+}
+
+/// What the wake says when approvals fell short.
+const SHORT: &str = "Approvals fell short after a push and no review is asked: ask for a re-review of the new head.";
+/// What the wake says when the pull request began to conflict.
+const CONFLICT: &str = "The pull request conflicts with its base: rebase it.";
+
+impl Standing {
+    /// Where `pull` stands, `asked` whether a review task of its head is open. The forge's `review` blocker says the
+    /// approvals it needs are short; an approval of another commit than the head says one was lost to a push.
+    fn of(pull: &ForgePull, asked: bool) -> Self {
+        let blocked = |kind: &str| pull.blockers.iter().any(|b| b.kind == kind);
+        let lost = !pull.head.is_empty()
+            && pull.reviews.iter().any(|r| r.verdict == ForgeReviewVerdict::Approve && !is_head(&r.sha, &pull.head));
+        Self { short: blocked(BLOCKER_REVIEW) && lost && !asked, conflict: blocked(BLOCKER_CONFLICT) }
+    }
+
+    /// What the wake tells of what began to hold since `before`.
+    fn news(self, before: Self) -> Vec<&'static str> {
+        [(self.short && !before.short, SHORT), (self.conflict && !before.conflict, CONFLICT)]
+            .into_iter()
+            .filter_map(|(began, note)| began.then_some(note))
+            .collect()
+    }
+}
+
+/// Whether `sha`, a commit reviewed, is `head`, the one the pull request is at, whichever is shortened. Neither empty:
+/// no commit is the head of a pull request the forge tells none of.
+fn is_head(sha: &str, head: &str) -> bool {
+    let (sha, head) = (sha.to_ascii_lowercase(), head.to_ascii_lowercase());
+    !sha.is_empty() && !head.is_empty() && (sha.starts_with(&head) || head.starts_with(&sha))
+}
+
+/// Whether a review task of the head of `pull` is open on the pull request `target`: someone is asked to review it.
+fn asked(view: &crate::tasks::view::View, target: &Target, pull: &ForgePull) -> bool {
+    view.set.tasks().filter(|t| t.kind == TaskKind::Review && !t.state.is_closed()).any(|t| {
+        t.review.as_ref().is_some_and(|of| {
+            of.pull_request.as_deref().and_then(Target::pull).as_ref() == Some(target)
+                && of.head.as_deref().is_none_or(|head| is_head(head, &pull.head))
+        })
+    })
+}
+
 /// The keeper's judgment of the waits and reviews on the forge's state.
 pub(super) struct Engine {
     kv: DirectKv,
     state: State,
-    /// The hash of the state of each pull request a wait followed when last judged, held while the wait is armed.
-    seen: BTreeMap<Round, Vec<u8>>,
+    /// What each pull request a wait followed stood at when last judged, held while the wait is armed.
+    seen: BTreeMap<Round, Seen>,
     redactor: Redactor,
 }
 
@@ -218,7 +275,10 @@ impl Engine {
         } else {
             match &target {
                 Target::Pull(pull) => match self.state.pull(&pull.account, &pull.repo, pull.number).cloned() {
-                    Some(pull) => self.on_pull(keeper, &task, &round, &target, &pull).await?,
+                    Some(pull) => {
+                        let requested = asked(view, &target, &pull);
+                        self.on_pull(keeper, &task, &round, &target, &pull, requested).await?
+                    }
                     None => {
                         let why = format!("pull request {url} is no longer on the forge");
                         Self::gone(keeper, &task, &meta, clock, why).await?
@@ -262,6 +322,7 @@ impl Engine {
         round: &Round,
         target: &Target,
         pull: &ForgePull,
+        requested: bool,
     ) -> Result<Option<TaskChange>> {
         let (url, repo, number) = (&round.3, pull.name(), pull.pull);
         let fired = |output: String| Some(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some(output) });
@@ -282,20 +343,40 @@ impl Engine {
             ForgePullState::Closed => Ok(fired(format!("{repo}#{number} is closed"))),
             ForgePullState::Open => {
                 let seen = render(pull, &self.redactor);
+                let standing = Standing::of(pull, requested);
+                let told_with = |notes: &[&str], text: &str| {
+                    let notes: String = notes.iter().map(|note| format!("{note}\n\n")).collect();
+                    fired(fit(&format!("{notes}{text}"), &self.redactor))
+                };
                 match self.seen.get(round) {
-                    Some(hash) if *hash == seen.hash => Ok(None),
-                    Some(_) => Ok(fired(seen.text)),
-                    None => {
-                        let news = !seen.actionable.is_empty() && {
-                            let history = keeper.stores.task(&task.id).await?;
-                            let told = history.as_ref().and_then(|h| told_before(h, round.1, url)).unwrap_or_default();
-                            let acts = seen.actionable.iter();
-                            seen.text != told && acts.into_iter().any(|act| !told.contains(&fit(act, &self.redactor)))
-                        };
-                        if news {
-                            return Ok(fired(seen.text));
+                    Some(before) => {
+                        let notes = standing.news(before.standing);
+                        if before.hash != seen.hash || !notes.is_empty() {
+                            return Ok(told_with(&notes, &seen.text));
                         }
-                        self.seen.insert(round.clone(), seen.hash);
+                        self.seen.insert(round.clone(), Seen { hash: seen.hash, standing });
+                        Ok(None)
+                    }
+                    None => {
+                        let notable = !seen.actionable.is_empty() || standing != Standing::default();
+                        let told = if notable {
+                            let history = keeper.stores.task(&task.id).await?;
+                            history.as_ref().and_then(|h| told_before(h, round.1, url)).unwrap_or_default().to_owned()
+                        } else {
+                            String::new()
+                        };
+                        let notes: Vec<&str> = standing
+                            .news(Standing::default())
+                            .into_iter()
+                            .filter(|note| !told.contains(note))
+                            .collect();
+                        let acts = seen.actionable.iter();
+                        let news =
+                            seen.text != told && acts.into_iter().any(|act| !told.contains(&fit(act, &self.redactor)));
+                        if news || !notes.is_empty() {
+                            return Ok(told_with(&notes, &seen.text));
+                        }
+                        self.seen.insert(round.clone(), Seen { hash: seen.hash, standing });
                         Ok(None)
                     }
                 }
@@ -403,7 +484,12 @@ fn render(pull: &ForgePull, redactor: &Redactor) -> Rendered {
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     digest.update(pull.state.as_str().as_bytes());
     digest.update(b"\0");
-    digest.update(text.as_bytes());
+    for blocker in &pull.blockers {
+        // Which files conflict moves with the base: only whether it conflicts is a change of mergeability.
+        let said = if blocker.kind == BLOCKER_CONFLICT { BLOCKER_CONFLICT.to_owned() } else { line(&blocker.text) };
+        digest.update(said.as_bytes());
+        digest.update(b"\0");
+    }
     Rendered { text, actionable, hash: digest.finish().as_ref().to_vec() }
 }
 

@@ -313,7 +313,15 @@ each append to the task log, at its start and every minute. The ant's own daemon
   same blockers, wakes nothing), at its first look when the pull request is ready to merge or blocked by something the ant
   acts on that no wake of the attempt told yet, and as the pull request lands (`landed as commit SHA`) or closes. A
   pull request linked as the task's result that lands closes the task `done` with the merge commit, with no turn, under
-  the rules of [a pull request as the task's result](#waits).
+  the rules of [a pull request as the task's result](#waits). Two changes of the pull request's standing wake the wait
+  once as each begins, the wake naming it before what blocks the pull request:
+  - **Approvals fell short:** the forge blocks on a review (a `review` blocker), an approval it holds is of an earlier
+    commit than the head (a push cleared it), and no review task of the head is open. The wake says to ask for a
+    re-review (wait on `review` for the new head); with one asked, nothing is told, since the reviewers are known.
+  - **It conflicts with its base:** the forge has a `conflict` blocker. The base moving on while it conflicts, or other
+    files coming to conflict, wake nothing: only whether it conflicts is a change.
+
+  Waiting again on a pull request in a standing the last wake of the attempt told stays parked.
 - **Check run:** the wait fires as the run ends, the wake carrying its conclusion, and for a failure its summary and log
   tail as quoted data from outside trust.
 - **Reviews:** a review task of a pull request whose reviewer the forge records as having reviewed its head commit closes by

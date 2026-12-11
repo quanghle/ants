@@ -239,6 +239,11 @@ impl ForgePullState {
     }
 }
 
+/// The `kind` of a blocker the approvals of a pull request fall short of.
+pub const BLOCKER_REVIEW: &str = "review";
+/// The `kind` of a blocker that the pull request conflicts with its base.
+pub const BLOCKER_CONFLICT: &str = "conflict";
+
 /// One thing that blocks a pull request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgeBlocker {

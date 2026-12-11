@@ -301,6 +301,22 @@ verifying the attempt is still live and the exact wait is still armed (compare-a
 `link_forge`). Once `TASKS_BUCKET` accepts the change, the keeper updates `TASK_QUEUE_BUCKET` (`DueReason::WaitFired`
 or deletes on close) and the ant's daemon dispatcher wakes the attempt on its thread—no model, no duplicate wake.
 
+#### Approvals fell short, and conflicts
+
+Two standings of an open pull request are told once as each begins, the output starting with the sentence of each
+(`Approvals fell short after a push and no review is asked: ask for a re-review of the new head.`, `The pull request
+conflicts with its base: rebase it.`) and then the rendering above. They read `head`, `blockers[].kind` and
+`reviews[]` of the key, and the task log:
+
+- **Short:** a blocker of kind `review`, a review with verdict `approve` of a commit that is not `head` (either may be
+  shortened), and no open review task of the pull request whose `head` is unset or is the head. The keeper keeps the
+  last standing of each wait next to its hash; a wait's first look wakes for a standing the attempt's last firing on
+  the URL (`told`) did not say, so a wait set again after the wake stays parked.
+- **Conflict:** a blocker of kind `conflict`. The hash of the rendering leaves the text of a conflict blocker out (which
+  files conflict moves with the base), so only a change of whether it conflicts wakes a wait by itself.
+
+Anthub names the kinds `review` and `conflict` and sends `head`, which `ants.md` already lists.
+
 ### Evaluating `ci_run` waits
 
 For every task with a live attempt and an armed `WaitKind::CiRun` whose `on` parses as `RunRef::Bus`

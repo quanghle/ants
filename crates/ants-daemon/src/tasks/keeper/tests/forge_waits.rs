@@ -294,3 +294,112 @@ async fn a_review_on_the_forge_closes_the_review_task_of_its_reviewer_for_the_he
     assert!(reason.starts_with(&format!("changes requested on {} at abc1234ffff", pull_url(7))), "{reason}");
     assert!(reason.contains("> Handle an unknown kind."), "{reason}");
 }
+
+/// An open pull request at `head` with blockers of the kinds given, and the reviews of its reviewers.
+fn pull_at(number: u64, head: &str, blockers: &[(&str, bool, &str)], reviews: Value) -> Value {
+    let mut value = pull_value("s1", number, "open", &[], reviews);
+    value["head"] = json!(head);
+    value["blockers"] =
+        blockers.iter().map(|(kind, act, text)| json!({"kind": kind, "act": act, "text": text})).collect();
+    value
+}
+
+fn approval(reviewer: &str, sha: &str) -> Value {
+    json!({"reviewer": reviewer, "verdict": "approve", "sha": sha, "at": "2026-12-10T09:10:00Z"})
+}
+
+#[tokio::test]
+async fn approvals_fallen_short_after_a_push_wake_the_wait_once_unless_a_review_is_asked() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let (task, fence) = colony.task("Land it").await;
+    let url = pull_url(7);
+    let approved = json!([approval("dev-a", "abc1234")]);
+    put(&js, "pull.ants.7", &pull_at(7, "abc1234", &[], approved.clone())).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    assert_eq!(colony.fired(&task).await.1, "quang/ants#7 is ready to merge");
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
+
+    // A push clears the approval: the forge blocks on a review, the approval it holds is of the head before.
+    let short = [("review", false, "needs 1 approval")];
+    put(&js, "pull.ants.7", &pull_at(7, "def5678", &short, approved.clone())).await;
+    let (outcome, output) = colony.fired(&task).await;
+    assert_eq!(outcome, WaitOutcome::Fired);
+    assert!(output.starts_with("Approvals fell short after a push and no review is asked"), "{output}");
+    assert!(output.ends_with("quang/ants#7 is blocked:\n- needs 1 approval"), "{output}");
+
+    // Told once: waiting again, the put again of the same state, or a push that changes nothing of it wakes nothing.
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
+    put(&js, "pull.ants.7", &pull_at(7, "def5678", &short, approved.clone())).await;
+    put(&js, "pull.ants.7", &pull_at(7, "0123abc", &short, approved.clone())).await;
+    colony.stays_waiting(&task).await;
+
+    // The approval given again at the head ends it, and losing it to a later push is a new change.
+    let again = json!([approval("dev-a", "0123abc")]);
+    put(&js, "pull.ants.7", &pull_at(7, "0123abc", &[], again.clone())).await;
+    assert_eq!(colony.fired(&task).await.1, "quang/ants#7 is ready to merge");
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
+    put(&js, "pull.ants.7", &pull_at(7, "4567def", &short, again)).await;
+    let output = colony.fired(&task).await.1;
+    assert!(output.starts_with("Approvals fell short after a push"), "{output}");
+
+    // With a review of the head asked, the wait is not told to ask for one.
+    let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.reviews = vec![ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") } }];
+    colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    let (asking, fence) = colony.task("Ask first").await;
+    colony.link(&asking, fence, &pull_url(8)).await;
+    colony.park(&asking, fence, WaitKind::Review, Some("89abcde")).await;
+    colony.park(&asking, fence, WaitKind::PullRequest, Some(&pull_url(8))).await;
+    put(&js, "pull.ants.8", &pull_at(8, "89abcde", &short, json!([approval("dev-a", "abc1234")]))).await;
+    colony.stays_waiting(&asking).await;
+}
+
+#[tokio::test]
+async fn a_pull_request_that_begins_to_conflict_wakes_the_wait_once_whatever_the_base_does_after() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let (task, fence) = colony.task("Keep it mergeable").await;
+    let url = pull_url(9);
+    put(&js, "pull.ants.9", &pull_at(9, "abc1234", &[], json!([]))).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    assert_eq!(colony.fired(&task).await.1, "quang/ants#9 is ready to merge");
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
+
+    // The base moved on and the pull request conflicts with it.
+    put(&js, "pull.ants.9", &pull_at(9, "abc1234", &[("conflict", true, "conflicts with main: a.rs")], json!([])))
+        .await;
+    let output = colony.fired(&task).await.1;
+    assert_eq!(
+        output,
+        "The pull request conflicts with its base: rebase it.\n\nquang/ants#9 is blocked:\n- conflicts with main: a.rs"
+    );
+
+    // Told once; the base moving on while it conflicts, and more files conflicting, wake nothing.
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
+    put(
+        &js,
+        "pull.ants.9",
+        &pull_at(9, "abc1234", &[("conflict", true, "conflicts with main: a.rs, b.rs")], json!([])),
+    )
+    .await;
+    colony.stays_waiting(&task).await;
+
+    // Rebased, it is ready, and a new conflict is a new change.
+    put(&js, "pull.ants.9", &pull_at(9, "def5678", &[], json!([]))).await;
+    assert_eq!(colony.fired(&task).await.1, "quang/ants#9 is ready to merge");
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
+    put(&js, "pull.ants.9", &pull_at(9, "def5678", &[("conflict", true, "conflicts with main: c.rs")], json!([])))
+        .await;
+    assert!(colony.fired(&task).await.1.starts_with("The pull request conflicts with its base"));
+}

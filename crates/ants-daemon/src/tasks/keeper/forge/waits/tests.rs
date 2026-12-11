@@ -1,7 +1,7 @@
 //! Judgments of the waits on the forge: the URLs of its pull requests and check runs, what an open pull request renders
 //! as and when that changes.
 
-use ants_proto::forge::ForgeBlocker;
+use ants_proto::forge::{ForgeBlocker, ForgeReview};
 
 use super::*;
 
@@ -54,4 +54,68 @@ fn an_open_pull_request_renders_the_same_whatever_else_changes() {
 fn a_blocker_cannot_add_lines_to_the_rendering() {
     let rendered = render(&pull(&[("one\n- two", true)]), &Redactor::off());
     assert_eq!(rendered.text, "quang/ants#7 is blocked:\n- one - two");
+}
+
+fn with_kinds(mut pull: ForgePull, kinds: &[&str]) -> ForgePull {
+    for (blocker, kind) in pull.blockers.iter_mut().zip(kinds) {
+        blocker.kind = (*kind).to_owned();
+    }
+    pull
+}
+
+fn approved(sha: &str) -> ForgeReview {
+    ForgeReview {
+        reviewer: "dev-a".parse().unwrap(),
+        verdict: ForgeReviewVerdict::Approve,
+        sha: sha.to_owned(),
+        at: None,
+        body: None,
+        truncated: false,
+    }
+}
+
+#[test]
+fn approvals_are_short_for_an_approval_of_an_earlier_commit_with_no_review_asked() {
+    let mut pull = with_kinds(pull(&[("needs 1 approval", false)]), &["review"]);
+    pull.reviews = vec![approved("0000000")];
+    assert_eq!(Standing::of(&pull, false), Standing { short: true, conflict: false });
+    assert_eq!(Standing::of(&pull, true), Standing::default(), "a review of the head is asked");
+    pull.reviews = vec![approved("ABC1234FFFF")];
+    assert_eq!(Standing::of(&pull, false), Standing::default(), "the approval is of the head, whichever is shortened");
+    pull.reviews = Vec::new();
+    assert_eq!(Standing::of(&pull, false), Standing::default(), "none was lost: the pull request was never approved");
+    pull.reviews = vec![approved("0000000")];
+    pull.blockers[0].kind = "check".to_owned();
+    assert_eq!(Standing::of(&pull, false), Standing::default(), "the forge does not say approvals are short");
+    pull.blockers[0].kind = "review".to_owned();
+    pull.head = String::new();
+    assert_eq!(Standing::of(&pull, false), Standing::default(), "a forge that does not tell the head");
+}
+
+#[test]
+fn what_began_to_hold_is_told_once() {
+    let held = Standing { short: true, conflict: true };
+    assert_eq!(held.news(Standing::default()), [SHORT, CONFLICT]);
+    assert_eq!(held.news(Standing { short: true, conflict: false }), [CONFLICT]);
+    assert!(held.news(held).is_empty());
+    assert!(Standing::default().news(held).is_empty());
+}
+
+#[test]
+fn which_files_conflict_does_not_change_the_hash_but_whether_they_do_does() {
+    let redactor = Redactor::off();
+    let one = render(&with_kinds(pull(&[("conflicts with main: a.rs", true)]), &["conflict"]), &redactor);
+    let two = render(&with_kinds(pull(&[("conflicts with main: a.rs, b.rs", true)]), &["conflict"]), &redactor);
+    assert_ne!(one.text, two.text);
+    assert_eq!(one.hash, two.hash);
+    assert_ne!(one.hash, render(&pull(&[]), &redactor).hash);
+}
+
+#[test]
+fn a_commit_is_the_head_when_either_is_the_other_shortened_and_none_is_the_head_of_none() {
+    assert!(is_head("abc1234ffff", "ABC1234"));
+    assert!(is_head("abc1234", "abc1234ffff"));
+    assert!(!is_head("abc1234", "def5678"));
+    assert!(!is_head("abc1234", ""), "a pull request the forge tells no head of");
+    assert!(!is_head("", "abc1234"));
 }
