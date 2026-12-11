@@ -1,7 +1,8 @@
 //! The history of the bar: the texts sent from it, latest first, which Ctrl-P and Ctrl-N recall and Ctrl-R searches,
 //! and those Esc twice emptied it of. The latest [`KEPT`] are kept on the device in [`FILE`] beside
-//! `chat-state.json`, readable by its owner only, with the drafts of the conversations; a text or draft addressed to
-//! another human, which goes sealed, or a slash command acting on a thread where it would, is kept for the run only.
+//! `chat-state.json`, one file of each per colony ([`crate::tui::catchup::scoped`]), readable by its owner only, with
+//! the drafts of the conversations; a text or draft addressed to another human, which goes sealed, or a slash command
+//! acting on a thread where it would, is kept for the run only.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};

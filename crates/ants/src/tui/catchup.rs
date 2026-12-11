@@ -42,7 +42,7 @@ use crate::text::ago;
 use crate::threads::summary;
 use crate::threads::thread_meta::Meta;
 
-/// The file beside the config file that keeps when the last `ants chat` on the device ended, how its thread view
+/// The file beside the config file that keeps when the last `ants chat` of the colony ended, how its thread view
 /// shows tool calls, the tab chosen in each channel's view, and whether the nav and the side panel show.
 pub const STATE_FILE: &str = "chat-state.json";
 /// How far back home's first line counts when no `ants chat` ended on the device before.
@@ -65,9 +65,18 @@ pub struct ChatState {
     pub folds: super::fold::Folds,
 }
 
-/// [`STATE_FILE`] beside the config file.
-pub fn state_path() -> Result<PathBuf> {
-    Ok(crate::defaults::path()?.with_file_name(STATE_FILE))
+/// `file` of the device's chat state as the colony `colony` keeps it: `chat-state.json` is `chat-state.work.json` for
+/// the colony `work`, so what one colony's chat keeps never shows in another's. Without a colony profile, `file` itself.
+pub fn scoped(file: &str, colony: Option<&str>) -> String {
+    match (colony, file.strip_suffix(".json")) {
+        (Some(colony), Some(stem)) => format!("{stem}.{colony}.json"),
+        _ => file.to_owned(),
+    }
+}
+
+/// [`STATE_FILE`] beside the config file, for the colony `colony` ([`scoped`]).
+pub fn state_path(colony: Option<&str>) -> Result<PathBuf> {
+    Ok(crate::defaults::path()?.with_file_name(scoped(STATE_FILE, colony)))
 }
 
 /// What the file at `path` keeps; the defaults only when the file is absent.
@@ -568,6 +577,21 @@ mod tests {
         assert!(load(&path).unwrap_err().to_string().contains("migrate or remove"));
         assert!(keep(&path, |kept| kept.tools = Tools::Collapsed).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn each_colony_keeps_its_own_chat_state_and_bar_files_and_without_one_the_names_stay() {
+        assert_eq!(scoped(STATE_FILE, None), "chat-state.json");
+        assert_eq!(scoped(STATE_FILE, Some("work")), "chat-state.work.json");
+        assert_eq!(scoped(crate::tui::command::HISTORY_FILE, Some("home-2")), "chat-bar.home-2.json");
+        let dir = ants_test_support::scratch_dir("chat-state-colonies");
+        let (work, home) = (dir.join(scoped(STATE_FILE, Some("work"))), dir.join(scoped(STATE_FILE, Some("home"))));
+        keep(&work, |kept| kept.ended = Some(at(5))).unwrap();
+        keep(&work, |kept| kept.tools = Tools::None).unwrap();
+        let other = load(&home).unwrap();
+        assert_eq!((other.ended, other.tools), (None, Tools::Collapsed), "another colony's state is its own");
+        assert_eq!(load(&work).unwrap().ended, Some(at(5)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -252,7 +252,7 @@ async fn session(
     if !nats.me.role.is_human() {
         bail!("the credentials of {me} are an ant's; `ants chat` shows what a human reads and answers");
     }
-    let chat_state = catchup::state_path();
+    let chat_state = catchup::state_path(colonies.active.as_deref());
     let kept = chat_state.as_deref().map_or_else(|_| Ok(catchup::ChatState::default()), catchup::load)?;
     // The connection's log lines would go on the main screen before the full screen takes it.
     let _held = live::HeldLogs::hold();
@@ -297,7 +297,7 @@ async fn session(
     let cards = cards::Io::new(cards::Source::open(nats, &js).await.checking(feed.behalf()));
     let mut model = fresh(state, host(nats.url), compact, colonies, notice);
     model.data.credentials.holder = Some(holder);
-    restore(&mut model, kept, chat_state.as_deref().ok())?;
+    restore(&mut model, kept, chat_state.as_deref().ok(), colonies.active.as_deref())?;
     model.catchup.ahead = summaries.ahead();
     let cli = appearance(&mut model)?;
     let looks = faces::Io::new(js.clone());
@@ -382,13 +382,13 @@ fn appearance(model: &mut Model) -> Result<ants_daemon::config::CliDefaults> {
     Ok(cli)
 }
 
-/// Set `model` as the previous `ants chat` on the device left it.
-fn restore(model: &mut Model, kept: catchup::ChatState, path: Option<&Path>) -> Result<()> {
+/// Set `model` as the previous `ants chat` of the colony `colony` left it.
+fn restore(model: &mut Model, kept: catchup::ChatState, path: Option<&Path>, colony: Option<&str>) -> Result<()> {
     model.catchup.since = kept.ended;
     model.ui.tools = kept.tools;
     model.ui.channel_tabs = kept.channel_tabs;
     model.ui.fold.folds = kept.folds;
-    model.load_history(path.map(|path| path.with_file_name(command::HISTORY_FILE)))
+    model.load_history(path.map(|path| path.with_file_name(catchup::scoped(command::HISTORY_FILE, colony))))
 }
 
 /// The key `key` is to the UI, if any.
@@ -702,7 +702,8 @@ impl Chat {
 
     /// Keep `what` in the chat's state file as `change` sets it, a failure told in a notice.
     fn keep(&mut self, what: &str, change: impl FnOnce(&mut catchup::ChatState)) {
-        if let Err(e) = catchup::state_path().and_then(|path| catchup::keep(&path, change)) {
+        let colony = self.model.data.colonies.active.as_deref();
+        if let Err(e) = catchup::state_path(colony).and_then(|path| catchup::keep(&path, change)) {
             self.model.notify(format!("keeping {what}: {e:#}"), Level::Error, Utc::now());
         }
     }

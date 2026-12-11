@@ -19,7 +19,7 @@ ants update --pre              # consider pre-releases too
 
 Binary installation does not migrate state. Before starting an upgraded deployment, stop the services and back up the
 bus, credentials and local homes. Review the release for incompatible formats and migrate or remove the affected
-state manually. For example, an unreadable `ants_sessions` entry, `chat-state.json` or `chat-bar.json` is left in place.
+state manually. For example, an unreadable `ants_sessions` entry, `chat-state.json` or `chat-bar.json` (`chat-state.COLONY.json` and `chat-bar.COLONY.json` under a colony profile) is left in place.
 Recover pending sense writes before replacing a cache. An incompatible trail snapshot is kept and its run fails;
 manually migrate the run's records or start a new run. Do not remove a whole store to repair one record.
 
