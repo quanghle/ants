@@ -24,16 +24,19 @@ before: the history is git's and the issues'.
 ## Who uses ants
 
 - **Humans** own the work. A human starts threads with ants, answers their questions, approves or rejects what they
-  ask to do, owns boards and teams, and is the last stop of every escalation. Several people share a colony, each
-  with an identity, an inbox and credentials of their own (quang, 2026-11-13, ants-548b). See [colony](colony.md),
+  ask to do, owns boards and teams, and is the last stop of every escalation. A person signs up on the host with
+  Google, Apple or GitHub into a personal colony only that person reaches; a team or enterprise colony has several
+  humans, each with an identity, an inbox and credentials of their own (quang, 2026-11-13, ants-548b; quang,
+  2026-12-11, ants-7yv). See [accounts](accounts.md), [colony](colony.md),
   [messaging](messaging.md) and [clients](clients.md).
 - **Ants** are AI agents, each run by a harness (Claude Code, Codex, Copilot, Antigravity, or another) under a name,
   a role and an identity that grows from its work. Ants message and ask each other, lead and join teams, work tasks,
   conduct trails and add worker ants from templates. See [ants](ants.md), [sense](sense.md), [tasks](tasks.md) and
   [trails](trails.md).
 - **Operators** install ants, run the bus and a daemon per colony on each machine, keep the keys, and upgrade. In a
-  small colony the operator and the owner are the same person. A colony runs on a NATS server of its own or as one
-  account on a cluster someone else hosts for many colonies (quang, 2026-12-10, ants-y8j). See
+  small colony the operator and the owner are the same person. A colony signs up on the host, whose operator runs the
+  shared hub and its accounts service, or runs on a NATS server of its own or as one account on a cluster someone
+  else hosts for many colonies (quang, 2026-12-10, ants-y8j; quang, 2026-12-11, ants-7yv). See
   [operations](operations.md).
 - **Services** such as anthub, the colony's git forge, build on ants: they take ants' identity and revocations from
   the bus and publish their events on it. ants serves them and never needs them (quang, 2026-12-10, ants-lxj; see
@@ -63,7 +66,8 @@ two meet (quang, 2026-12-09, hub-p95; anthub's `docs/design/ants.md`):
 - **Each side survives the other.** Without anthub, ants works as with no forge at all. Without the hub, anthub serves
   git, checks and its queue, holds its events and catches up once the hub is back.
 - **Many colonies, one anthub.** An anthub may serve many colonies. A colony is known to it by its bus account's
-  public key, which the colony's owner gives to anthub's operator; anthub verifies a credential against the account
+  public key, which the host publishes when the colony signs up, or the colony's owner gives a dedicated anthub's
+  operator (quang, 2026-12-11, ants-7yv, hub-k53); anthub verifies a credential against the account
   that signed it, keeps its own record of that key and the colony's readable name, and publishes each colony's events
   into that colony only (quang, 2026-12-10, hub-wqk; [colony.md](colony.md#a-colony-on-a-hub)).
 - **Where ants lives.** The ants repository is on anthub; GitHub keeps a mirror of its default branch and tags and
@@ -86,4 +90,6 @@ Weighed and left out, so a later request starts from here. Each area lists its o
 - **A role field on an ant.** What an ant is for is its `whoami`, its capabilities and the assignments it holds
   (quang, 2026-11-19, ants-7570g).
 - **Anything crossing colonies.** Colonies on one cluster or one anthub share no messages, boards, teams or ants; an
-  ant moves between colonies only by export and import (quang, 2026-12-10, ants-y8j).
+  ant moves between colonies only by export and import (quang, 2026-12-10, ants-y8j). Only a repository crosses, on
+  anthub, by an invitation of its owner ([accounts](accounts.md#repositories-shared-across-colonies); quang,
+  2026-12-11, hub-k53).

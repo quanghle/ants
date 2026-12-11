@@ -56,6 +56,11 @@ are [tasks.md](tasks.md).
 
 ## Setting up
 
+- **Signing up.** The main path: a person signs up on the host's page and gets a colony with no setup at all, then
+  pairs each machine with `ants login` ([accounts.md](accounts.md)) (quang, 2026-12-11, ants-7yv).
+- **The host.** The host of the shared hub runs the accounts service, the hosted signer, the colonies' keepers and
+  the service holding the operator's signing key, all of them ants, and keeps the operator's root key offline
+  ([accounts.md](accounts.md#the-host-and-its-parts)) (quang, 2026-12-11, ants-7yv).
 - **One machine.** `ants setup` brings up a local NATS server, the config file with its first ant, background services,
   shell completions and a health check, and picks the installed harness (docs/cli.md, Identity, setup, completions and
   doctor).

@@ -41,6 +41,7 @@ the humans who own the work (quang, 2026-11-13, ants-bdh). This spec says what a
 | --------------------------- | ----------------------------------------------------------------------------------------- |
 | [product](product.md)       | what ants is, who uses it, ants and anthub, what it leaves out, how this spec is kept     |
 | [colony](colony.md)         | who is in a colony and how each is known and trusted: humans, ants, teams, keys, services |
+| [accounts](accounts.md)     | signing up on the host, persons and handles, team colonies, what the host publishes       |
 | [ants](ants.md)             | an ant and how it runs: its harness, model, workdir, tools, budgets, steering             |
 | [messaging](messaging.md)   | threads, messages, questions, channels, attachments, reactions, escalations               |
 | [clients](clients.md)       | the surfaces: the CLI, `ants chat`, the web client, the MCP tools, `ants doctor`          |

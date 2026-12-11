@@ -59,9 +59,10 @@ Team names share one namespace with the names of ants and humans: no team takes 
   it (quang, 2026-12-10, ants-y8j).
 - **Its own server or a shared one.** A colony runs either on a NATS server of its own or as one account on a shared
   cluster that someone else runs, hosting many colonies; ants supports both (quang, 2026-12-10, ants-y8j).
-- **The colony keeps its keys.** On a shared cluster the colony keeps its account key and its own signer, and the
-  host's operator only signs the account: the host holds no key of the colony's, so trust stays with the colony. A
-  signer hosted for individuals may come later as an option (quang, 2026-12-10, ants-y8j).
+- **Who keeps the keys.** A colony signed up on the host has its account key held by the host's hosted signer, and
+  its owner can take the keys out and run it on a hub of its own ([accounts.md](accounts.md#taking-the-keys-out))
+  (quang, 2026-12-11, ants-7yv). A self-hosted colony keeps its account key and its own signer, on a server of its own
+  or on a shared cluster, whose operator then only signs the account (quang, 2026-12-10, ants-y8j).
 - **Joining a host with ants alone.** The owner sets up the colony with ants, which shows the owner the public keys
   of its accounts, the bus account and the store account behind it, and gives them to the host; no private key leaves
   the colony. ants depends on nothing hosted (quang, 2026-12-10, ants-y8j). A service such as anthub gets the bus
@@ -88,17 +89,23 @@ Team names share one namespace with the names of ants and humans: no team takes 
 
 ## Humans joining and leaving
 
+- **On the host, through the accounts service.** A person signs up into a personal colony, joins a team colony by an
+  owner's invitation link, and leaves when removed; [accounts.md](accounts.md) says how (quang, 2026-12-11, ants-7yv).
+- **Google, Apple or GitHub**, on the host and in a self-hosted colony alike (quang, 2026-12-11, ants-7yv).
+
+In a self-hosted colony:
+
 - **Issued by hand** where the account key is, with `ants auth user NAME --human` (docs/auth.md).
-- **Self-registration with GitHub sign-in.** A person joins with `ants login`, signs in to GitHub, and gets the
-  device's credentials signed when the GitHub user meets the bus's registration policy (quang, 2026-11-15,
-  ants-c0jr0).
+- **Self-registration.** A person joins with `ants login`, signs in with a provider, and gets the device's credentials
+  signed when the person meets the bus's registration policy (quang, 2026-11-15, ants-c0jr0; quang, 2026-12-11,
+  ants-7yv).
 - **Registration policy.** Members of listed GitHub organizations or teams, or of a listed email domain, are signed at
   once; anyone else waits for a human of the bus to allow it (docs/auth.md, Registration policy).
-- **A name belongs to one GitHub user for good.** The first registration binds the name to the GitHub user's numeric
-  id: a renamed account keeps it, no other user takes it, and the same user registering again adds a device (quang,
-  2026-11-15, ants-c0jr0).
-- **No token kept.** The person's GitHub token is never sent over the bus or stored (quang, 2026-11-15, ants-c0jr0).
-- **GitHub is the only identity provider** (quang, 2026-12-05, ants-ay3y0, D2; docs/config/humans.md).
+- **A name belongs to one provider's user for good.** The first registration binds the name to the provider's stable
+  id of the user, never an email: a renamed account keeps it, no other user takes it, and the same user registering
+  again adds a device (quang, 2026-11-15, ants-c0jr0; ants-7yv).
+- **No token kept.** The person's provider tokens are never sent over the bus or stored (quang, 2026-11-15,
+  ants-c0jr0).
 - **Short-lived, renewed only while entitled.** Registered credentials expire and renew only while the grant still
   holds; an email-domain grant needs a fresh sign-in (docs/auth.md, Lifetime and renewal).
 - **Offboarding is bounded.** A person who leaves a listed organization or team loses every device at the next
@@ -242,8 +249,9 @@ page (quang, 2026-11-23, ants-2txhn); sealed messages in the web client are plan
 
 anthub, the colony's small git forge, and later services use the colony's identity rather than accounts of their own.
 
-- **ants keeps the accounts.** There is no separate account service: ants issues credentials, and services check them
-  offline against the bus's account key (quang, 2026-12-05, ants-ay3y0, D1).
+- **ants keeps the accounts.** ants issues credentials, through the host's accounts service and hosted signer or a
+  self-hosted colony's own signer, and services check them offline against the bus's account key (quang, 2026-12-05,
+  ants-ay3y0, D1; quang, 2026-12-11, ants-7yv).
 - **One way only.** ants never depends on anthub and works fully without it; anthub depends on ants one way, through a
   released ants-proto and the bus, for identity, revocation and events pushed instantly. Neither side keeps backward
   compatibility with the other (quang, 2026-12-10, ants-lxj).
@@ -252,10 +260,11 @@ anthub, the colony's small git forge, and later services use the colony's identi
   refuses a revoked key at once and keeps the last list it read while the bus is away (quang, 2026-12-09, hub-p95.3).
   The role also keeps the current state of the forge's pull requests and check runs on the bus, which the board's
   waits read (planned; quang, 2026-12-10, ants-y7z, hub-p95.5.1).
-- **One anthub, many colonies.** An anthub may serve many colonies. Each is known to it by its bus account's public
-  key, which the colony's owner gives to anthub's operator; anthub connects to each with forge credentials that colony
-  issued, reads that colony's revocations, and publishes its events into that colony only (quang, 2026-12-10,
-  hub-wqk).
+- **One anthub, many colonies.** An anthub may serve many colonies. Each is known to it by its bus account's public key:
+  the shared anthub learns it from the host when the colony signs up
+  ([accounts.md](accounts.md#what-the-host-publishes)), and a dedicated anthub from its operator. anthub connects to
+  each with forge credentials that colony issued, reads that colony's revocations, and publishes its events into that
+  colony only (quang, 2026-12-10, hub-wqk; quang, 2026-12-11, ants-7yv, hub-k53).
 
 The rest of how ants and anthub meet is in [ants and anthub](product.md#ants-and-anthub).
 
@@ -264,9 +273,6 @@ The rest of how ants and anthub meet is in [ants and anthub](product.md#ants-and
 - **A role field on an ant.** Assignments are scoped (a channel's messenger, an ant's sage) and instructions come per
   turn, so one ant does different jobs without carrying special instructions into ordinary work (quang, 2026-11-19,
   ants-7570g).
-- **A separate account service, OpenID Connect, or identity providers other than GitHub.** The bus accepts only
-  credentials signed by the account key, so another service would have to hold it or ask ants; OpenID Connect returns
-  only when an app that cannot use ants' code needs colony sign-in (quang, 2026-12-05, ants-ay3y0, D1, D2).
 - **Team memory.** None in the first version of teams (quang, 2026-11-24, ants-zfpeu, C6).
 - **Moving work with an ant, or moving a busy ant.** Only idle ants move, and worktrees stay behind (quang,
   2026-12-03, ants-axnl0, C4, C7).
@@ -279,7 +285,8 @@ The rest of how ants and anthub meet is in [ants and anthub](product.md#ants-and
   its operator copies the store by hand with NATS's own backup while the colony is stopped (quang, 2026-12-10,
   ants-y8j).
 - **Anything shared across colonies.** Colonies on one cluster share no messages, boards, teams or ants; an ant moves
-  between them only by export and import (quang, 2026-12-10, ants-y8j).
+  between them only by export and import (quang, 2026-12-10, ants-y8j). Repositories are shared on anthub, per
+  repository, without the colonies meeting ([accounts.md](accounts.md#repositories-shared-across-colonies)).
 - **Keeping an ant's key from its own harness.** A harness can read its ant's credentials, so the colony's safeguards
   hold against mistakes and injected instructions, not against code that hunts for the key; separating them by OS
   user or container is deferred (quang, 2026-12-05, ants-ay3y0, C6).

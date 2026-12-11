@@ -92,20 +92,28 @@ terminal's mouse, notifications and clipboard (quang, 2026-11-18, ants-yyiru).
 The web client lets a human use ants from a browser, phone first, without installing ants (quang, 2026-11-23,
 ants-e6n5e).
 
-- **The browser is a device of its human.** It reaches the bus itself with web credentials of its own, which an admin
-  grants; no server holds a human's credentials for it (quang, 2026-11-23, ants-e6n5e, C1 a, C4 b; quang, 2026-11-23,
-  ants-9tty7.22). The browser talks to the hub's WebSocket and to anthub's API directly, with nothing between them,
-  and the CDN that serves the page is one more server that holds no credentials and keeps no session (quang,
-  2026-12-10, web-c8k; ants-9tty7.1, .22).
+- **The browser is a device of its human.** It reaches the bus itself with web credentials of its own, signed when
+  the person signs in on the host or registers with a self-hosted colony's signer, or granted by an admin; no server
+  holds a human's credentials for it (quang, 2026-11-23, ants-e6n5e, C1 a, C4 b; quang, 2026-11-23, ants-9tty7.22;
+  quang, 2026-12-11, ants-7yv). The browser talks to the hub's WebSocket, to anthub's API and, on the host, to the
+  accounts service directly, with nothing between them, and the CDN that serves the page is one more server that holds
+  no credentials and keeps no session (quang, 2026-12-10, web-c8k; ants-9tty7.1, .22; ants-7yv).
+- **Signing up.** On the host, the page signs a person up or in with Google, Apple or GitHub, shows the person's
+  colonies, creates team colonies and their invitation links, approves a terminal's pairing, and lists the person's
+  devices and linked providers ([accounts.md](accounts.md)) (quang, 2026-12-11, ants-7yv).
 - **Its key stays in the browser.** The browser's key cannot be copied out of it, and a browser that cannot keep one so
   is refused (quang, 2026-11-23, ants-e6n5e, C5 b).
 - **Same logic.** The page runs the client logic the CLI and `ants chat` share (quang, 2026-11-23, ants-e6n5e, C2 b).
 - **Released and hosted apart from ants.** ants-web releases on its own and its page is hosted on its own, as a
-  Cloudflare Worker, scaling apart from ants (quang, 2026-12-10, web-c8k; quang, 2026-12-10, ants-vxe). Each colony
-  has an origin of its own; a hosted page learns its hub, its anthub when the colony runs one, and the bootstrap
-  credentials it registers its device with from its host's entry in the deployment's directory, not from anything ants
-  generates (quang, 2026-12-10, web-c8k; ants-9tty7.12). Its content security policy allows its own origin, its
-  colony's hub and, when configured, its anthub only, set per host from that directory (ants-9tty7.38; web-c8k).
+  Cloudflare Worker, scaling apart from ants (quang, 2026-12-10, web-c8k; quang, 2026-12-10, ants-vxe). Every colony
+  signed up on the host shares one origin, the colony named in the path, and a self-hosted colony has an origin of its
+  own (quang, 2026-12-11, ants-7yv). A self-hosted colony's page learns its hub, its anthub when the colony runs one,
+  and the bootstrap credentials it registers its device with from its host's entry in the deployment's directory, not
+  from anything ants generates (quang, 2026-12-10, web-c8k; ants-9tty7.12); its content security policy allows its own
+  origin, its colony's hub and, when configured, its anthub only, set per host from that directory (ants-9tty7.38;
+  web-c8k). On the host the page needs no bootstrap credentials, as its device's credentials come from signing in, and
+  its content security policy allows its own origin, the shared hub, the shared anthub and the accounts service only
+  (ants-7yv).
 - **ants serves no page.** ants never fetches, pins, embeds or serves the web client's page, on a hub or on a single
   machine: ants has no `ants web` or `ants web export`, no build feature for the page and no pinned digest of it
   (quang, 2026-12-10, ants-vxe; ants-9tty7.21, .29) ([operations.md](operations.md#upgrades-and-releases)).
@@ -182,8 +190,9 @@ running trails, working the task board, and watching a pull request with a trail
 ## Out of scope, and why
 
 - **A hosted service holding humans' credentials.** The web page is a device of its human, and no server, the CDN
-  serving the page included, signs in for anyone or keeps a session (quang, 2026-11-23, ants-9tty7.22; quang,
-  2026-12-10, web-c8k).
+  serving the page included, signs in for anyone or keeps a session; the host's accounts service checks who a person
+  is when the person signs in, and keeps no session or token of it (quang, 2026-11-23, ants-9tty7.22; quang,
+  2026-12-10, web-c8k; ants-7yv).
 - **A page served by ants.** ants serves no page of the web client, not even on a single machine; ants-web's own
   hosting serves it (quang, 2026-12-10, ants-vxe).
 - **Everything in the web client's first version.** It leaves out tool requests, questions, home, channels, reactions,

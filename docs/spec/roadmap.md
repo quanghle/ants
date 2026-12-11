@@ -17,7 +17,10 @@ the host of a shared hub (ants-wju); and, decided on 2026-12-10 (quang, 2026-12-
 on an operator's request (ants-ija) and delivering an ant's answer to another ant's reply (ants-8sq); and, decided the
 same day, the board's owner and an admin answering a person or input wait for anyone of the board (quang, 2026-12-10,
 ants-gt0, ants-niz), and a signing key of its own for every ant whose commits are signed (quang, 2026-12-10,
-ants-5xv). Their order is quang's to set, and the ants board lead turns them into tasks on board ants.
+ants-5xv); and signing up on the host with Google, Apple or GitHub into a personal colony, team colonies and what the
+host publishes for repositories shared on anthub, with the accounts service, the hosted signer and ants-web's pages
+for them (quang, 2026-12-11, ants-7yv; anthub's hub-k53). Their order is quang's to set, and the ants board lead turns
+them into tasks on board ants.
 
 ## Limits today
 
@@ -25,6 +28,8 @@ What the current build does not yet do, so no area promises it:
 
 - **One hub.** The colony runs on one hub, with no failover: while it is down nothing is delivered, and only machines
   running a leaf node keep what their ants send until it is back (docs/transport.md).
+- **No sign-up.** There is no host to sign up on yet: no accounts service, hosted signer or sign-in with Google or
+  Apple, and a colony is set up by its operator (ants-7yv).
 - **One colony.** ants does not yet run a colony as one account of a shared cluster, an install holds the credentials
   of one colony, and a machine runs one daemon (ants-y8j).
 - **An offline machine.** A machine cut off from the hub keeps what its ants send in its own store and forwards it once
@@ -52,3 +57,26 @@ A rule nobody decided goes here, as a question with its options, until quang ans
 - **A question and its wait as one thing** ([tasks](tasks.md#waits), ants-gt0). Should `ask_human` with a task set
   the attempt's `person` wait on the human asked, so asking and waiting are one call? Options: (a) yes, `ask_human`
   takes the task and parks it on the answer; (b) no, the ant asks, then calls `task_wait`, as today.
+- **Handle renames** ([accounts](accounts.md#persons-and-handles), ants-7yv). Can a person change the handle that
+  names the personal colony and its repositories on anthub? Options: (a) never; (b) yes, the old handle reserved for
+  the person and the old addresses redirected for a time; (c) yes, the old handle freed at once. As a handle is
+  also the person's name in each hosted colony, (b) and (c) either part that name from the handle or move the
+  colony's records to the new name.
+- **Team colony roles** ([accounts](accounts.md#team-colonies), ants-7yv). Proposed: the creator is the owner and may
+  make other humans owners; only owners make invitation links and remove humans; any human may pair an admin terminal,
+  as in a self-hosted colony, where admin is per device. Options: (a) as proposed; (b) owners alone hold admin
+  devices; (c) one owner only.
+- **Invitation links** ([accounts](accounts.md#team-colonies), ants-7yv). Proposed: one person per link, expiring
+  after 7 days, withdrawable by an owner until used. Options: (a) as proposed; (b) a link several people may use until
+  it expires.
+- **Deleting a colony or a person** ([accounts](accounts.md#trust-and-limits), ants-7yv). Options: (a) at once; (b)
+  after 30 days, during which the owner can undo it and the colony is stopped.
+- **A person with no provider left** ([accounts](accounts.md#devices-and-terminals), ants-7yv). A person who loses
+  every linked provider account can no longer sign in. Options: (a) the person is lost, and a device still signed in
+  can link a new provider; (b) the host can bind a new provider by hand after its own checks.
+- **The self-hosted registration policy** ([colony](colony.md#humans-joining-and-leaving), ants-7yv). Team colonies on
+  the host admit no email domain. Does a self-hosted colony keep its grants by GitHub organization or team and by
+  email domain, and does a Google Workspace domain count as one? Options: (a) all kept, Google Workspace domains
+  included; (b) GitHub grants kept, email domains dropped; (c) only approval by a human of the colony.
+- **The shared origin's domain** ([accounts](accounts.md#signing-up), ants-7yv). Which domain serves the host's page,
+  and so is registered with Google, Apple and GitHub?
