@@ -172,11 +172,13 @@ impl Trails {
     }
 
     /// Take `message`, on the thread of a step to `to` the run `run` no longer waits on, when it is a notice, an
-    /// escalation or a further reply of `to`, reporting it on the run's thread, and charging the run what it tells the
-    /// runs answering the step spent.
+    /// escalation or a further reply of `to`, a message replying or answering, reporting it on the run's thread, and
+    /// charging the run what it tells the runs answering the step spent.
     async fn take_retired(&self, run: &RunId, to: &UserId, message: &Envelope, answerer: &UserId) -> Result<bool> {
-        // The conductor's invitation to rate a run started on the step's thread is no reply.
-        let reply = answerer == to && message.trail_step.is_none() && message.rating_of.is_none();
+        // As in take_late: a message replying to nothing is no reply, and the conductor's invitation to rate a run
+        // started on the step's thread is none either.
+        let replying = message.in_reply_to.is_some() || message.answer.is_some();
+        let reply = answerer == to && replying && message.trail_step.is_none() && message.rating_of.is_none();
         if !reply && message.notice.is_none() && message.escalation.is_none() {
             return Ok(false);
         }

@@ -407,6 +407,27 @@ await go()
 }
 
 #[tokio::test]
+async fn a_message_replying_to_nothing_on_a_retired_step_of_a_waiting_run_is_prompted() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
+    let thread = ThreadId::generate();
+    let script = r#"await agent("a", ant="dev"); await agent("b", ant="dev")"#;
+    let run = lead.start_on(script, TrailLimits::default(), thread.clone()).await;
+    let first = lead.step().await;
+    assert!(lead.reply(&first, "A").await);
+    let second = lead.step().await;
+    assert!(!lead.header(&run).await.finished(), "the second step is still waited on");
+
+    let plain = Envelope::on_thread(first.thread_id.clone(), ant("dev"), ant("lead"), "something else");
+    assert!(!lead.trails.take(&plain).await.unwrap(), "a message replying to nothing is prompted");
+    let late = first.reply(ant("dev"), "A, again", Role::Ant).unwrap();
+    assert!(lead.trails.take(&late).await.unwrap(), "a reply to the retired step is noted");
+    assert!(lead.reply(&second, "B").await);
+    lead.ended(&run).await;
+}
+
+#[tokio::test]
 async fn a_reply_after_the_run_ended_is_noted_on_its_thread_not_prompted() {
     let Some(server) = NatsServer::start() else { return };
     init(&server).await;
