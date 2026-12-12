@@ -30,8 +30,8 @@ pub const MAX_RATING_TASK: usize = 300;
 pub const MAX_RATING_WHY: usize = 500;
 /// The fewest words of a search ([`Query`]) a text shares to match it, or all of a search of fewer.
 pub const RATING_MATCH_WORDS: usize = 2;
-/// The fewest words of a search a trail's name and description share for it to fit [`Fit::Close`], or all of a search of
-/// fewer.
+/// The fewest words of a search a trail's name and description share for it to fit [`Fit::Close`], or all of a search
+/// of fewer.
 pub(crate) const CLOSE_MATCH_WORDS: usize = RATING_MATCH_WORDS + 1;
 /// How long a rating weighs fully: an older one, or one of another script than its trail's current one, weighs half.
 pub const RATING_FULL_WEIGHT: Duration = Duration::from_hours(90 * 24);
@@ -351,8 +351,8 @@ impl<T> Finder<T> {
         evidence.matching.add(rating);
     }
 
-    /// The trails matching the search, by name and description or by a rating's task, ranked by how their name and description fit it, then by
-    /// their draws for a search on `thread`, highest first, at most `limit`.
+    /// The trails matching the search, by name and description or by a rating's task, ranked by how their name and
+    /// description fit it, then by their draws for a search on `thread`, highest first, at most `limit`.
     pub fn rank(self, thread: &ThreadId, limit: usize) -> Vec<Found<T>> {
         let seed = self.query.seed(thread);
         let mut found: Vec<_> = self
@@ -373,7 +373,8 @@ impl<T> Finder<T> {
 }
 
 /// A draw from Beta(`alpha`, `beta`), both 1 or more, for `item` from `seed`: a stream of its own, so adding or
-/// removing another item leaves its draw as it was. The trails a search finds and the edges of the trail map rank by it.
+/// removing another item leaves its draw as it was. The trails a search finds and the edges of the trail map rank by
+/// it.
 pub(super) fn beta_draw(seed: &[u8; 32], item: &str, alpha: f64, beta: f64) -> f64 {
     let hash = Sha256::new().chain_update(seed).chain_update(item).finalize();
     let mut first = [0; 8];
