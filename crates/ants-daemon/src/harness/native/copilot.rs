@@ -132,7 +132,12 @@ impl Shared {
     /// The handler answering the CLI's permission requests of a session whose prompt running sends them to `asking`
     /// and whose ants MCP servers are `ants` ([`Permissions`]).
     fn permissions(&self, asking: Asking, ants: &Map<String, Value>) -> Arc<dyn sdk::handler::PermissionHandler> {
-        Arc::new(Permissions { cli: self.cli.clone(), asking, ants: ants.keys().cloned().collect() })
+        Arc::new(Permissions {
+            cli: self.cli.clone(),
+            client: self.client.clone(),
+            asking,
+            ants: ants.keys().cloned().collect(),
+        })
     }
 }
 
@@ -560,6 +565,9 @@ async fn route(
     }
 }
 
+/// How long a turn cancelled for a refused permission decision has to end before the prompt fails.
+const REFUSAL_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Clears a slot of the prompt running, such as where the session's events go, when it ends, however it does.
 struct Running<'a, T>(&'a Mutex<Option<T>>);
 
@@ -599,14 +607,18 @@ impl NativeSession for CopilotSession {
         let (sender, mut events) = mpsc::unbounded_channel();
         *self.current.locked() = Some(sender);
         let _running = Running(&self.current);
-        *self.asking.locked() = Some(updates.clone());
-        let _asking = Running(&self.asking);
+        *self.asking.updates.locked() = Some(updates.clone());
+        let _asking = Running(&self.asking.updates);
+        let (undelivered, mut refused) = mpsc::unbounded_channel();
+        *self.asking.undelivered.locked() = Some(undelivered);
+        let _undelivered = Running(&self.asking.undelivered);
         self.steers.open();
         if let Err(e) = self.session.send(message(prompt)).await {
             self.steers.state.locked().open = false;
             return Err(self.shared.error(&e).await);
         }
         let mut turn = Turn::default();
+        let (mut refusal, mut deadline): (Option<Error>, Option<tokio::time::Instant>) = (None, None);
         loop {
             let event = tokio::select! {
                 biased;
@@ -616,6 +628,23 @@ impl NativeSession for CopilotSession {
                         return turn.end();
                     }
                     continue;
+                }
+                Some(error) = refused.recv(), if refusal.is_none() => {
+                    // Its tool call waits for a decision it will never get: cancel the turn, which ends with an
+                    // idle, and tell the thread why. Without one soon, the prompt fails with the error.
+                    updates.message(format!(
+                        "\n\n[ants] {error}, so its tool call would wait for it forever; the prompt was cancelled."
+                    ));
+                    let error = failed(error);
+                    if self.session.abort().await.is_err() {
+                        return Err(error);
+                    }
+                    refusal = Some(error);
+                    deadline = Some(tokio::time::Instant::now() + REFUSAL_GRACE);
+                    continue;
+                }
+                () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
+                    return Err(refusal.take().unwrap_or_else(|| failed("a permission decision was refused")));
                 }
                 () = self.shared.ended() => None,
             };

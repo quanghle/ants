@@ -590,6 +590,70 @@ async fn copilot_asking_runs_the_ants_tools_unasked_and_matches_other_mcp_tools_
     );
 }
 
+#[tokio::test]
+async fn a_copilot_prompt_is_cancelled_at_once_when_the_cli_refuses_a_permission_decision() {
+    let played = Played::new("copilot-undelivered", "", |method, params| {
+        let id = &params["sessionId"];
+        let ask = json!({ "kind": "shell", "toolCallId": "t1", "fullCommandText": "cargo test" });
+        match method {
+            "session.send" => Some(default_answer(method, params).then(vec![event(
+                id,
+                "permission.requested",
+                json!({ "requestId": "p1", "permissionRequest": ask }),
+            )])),
+            "session.permissions.handlePendingPermissionRequest" => Some(Answer {
+                result: Err("ENOSPC: no space left on device, append events.jsonl".into()),
+                then: Vec::new(),
+                close: false,
+            }),
+            "session.abort" => {
+                let mut events = vec![event(id, "abort", json!({ "reason": "user_initiated" }))];
+                events.extend(idle(id, true));
+                Some(Answer::ok(json!({})).then(events))
+            }
+            _ => None,
+        }
+    });
+    let session = Session::start(&played.launch(ModelSettings::default()), None).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), session.prompt("test it"))
+        .await
+        .expect("the prompt does not wait for a decision the CLI never took")
+        .unwrap();
+    assert!(
+        reply.starts_with("\n\n[ants] ") && reply.contains("refused a permission decision") && reply.contains("ENOSPC"),
+        "{reply:?}"
+    );
+    assert!(session.is_alive(), "the CLI ended the turn itself");
+    session.close().await;
+    assert_eq!(played.requests("session.abort").len(), 1, "the tool call waiting is aborted");
+}
+
+#[tokio::test]
+async fn a_copilot_prompt_fails_when_the_cli_refuses_a_permission_decision_and_the_abort() {
+    let refuse = || Answer { result: Err("ENOSPC: no space left on device".into()), then: Vec::new(), close: false };
+    let played = Played::new("copilot-undelivered-abort", "", move |method, params| {
+        let id = &params["sessionId"];
+        let ask = json!({ "kind": "shell", "toolCallId": "t1", "fullCommandText": "cargo test" });
+        match method {
+            "session.send" => Some(default_answer(method, params).then(vec![event(
+                id,
+                "permission.requested",
+                json!({ "requestId": "p1", "permissionRequest": ask }),
+            )])),
+            "session.permissions.handlePendingPermissionRequest" | "session.abort" => Some(refuse()),
+            _ => None,
+        }
+    });
+    let session = Session::start(&played.launch(ModelSettings::default()), None).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), session.prompt("test it"))
+        .await
+        .expect("the prompt does not wait for a decision the CLI never took")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("refused a permission decision") && error.contains("ENOSPC"), "{error}");
+    session.close().await;
+}
+
 /// A `session.error` ending a turn.
 fn failing(params: &Value, error: Value) -> Answer {
     let id = &params["sessionId"];
