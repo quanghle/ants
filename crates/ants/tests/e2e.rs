@@ -51,6 +51,8 @@ mod many;
 mod moves;
 #[path = "e2e/restart.rs"]
 mod restart;
+#[path = "e2e/shared_hub.rs"]
+mod shared_hub;
 #[path = "e2e/soak.rs"]
 mod soak;
 #[path = "e2e/storm.rs"]
@@ -72,7 +74,7 @@ fn main() {
         [mode, log] if mode == "lifecycle-probe-provider" => return lifecycle_burst::provider(Path::new(log)),
         _ => {}
     }
-    let tests: [(&str, fn()); 25] = [
+    let tests: [(&str, fn()); 26] = [
         ("ask_gets_the_reply_of_a_daemon_harness", ask_gets_the_reply_of_a_daemon_harness),
         ("a_daemon_exits_once_its_executable_was_replaced", a_daemon_exits_once_its_executable_was_replaced),
         ("custom_whoami_and_tools_reach_the_harness", custom_whoami_and_tools_reach_the_harness),
@@ -107,6 +109,10 @@ fn main() {
         (
             "credentials_of_another_colony_or_half_written_are_refused_and_the_ants_stay",
             colonies::credentials_of_another_colony_or_half_written_are_refused_and_the_ants_stay,
+        ),
+        (
+            "two_colonies_on_a_shared_hub_each_served_by_its_own_daemon",
+            shared_hub::two_colonies_on_a_shared_hub_each_served_by_its_own_daemon,
         ),
         ("a_flapping_uplink_loses_no_message", leaf::a_flapping_uplink_loses_no_message),
         ("a_restarted_server_is_asked_for_nothing_denied", restart::a_restarted_server_is_asked_for_nothing_denied),
