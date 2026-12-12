@@ -7,6 +7,7 @@ all-features = true
 # Every advisory (vulnerability, unmaintained, unsound, notice) in the RustSec database fails the check; ignore one
 # here, with a reason, only after review.
 version = 2
+db-path = "target/cargo-deny/advisory-dbs"
 yanked = "deny"
 ignore = [
     # chrono is unmaintained, no fix release. Moving the workspace's own uses to jiff is tracked by ants-no9u1.
