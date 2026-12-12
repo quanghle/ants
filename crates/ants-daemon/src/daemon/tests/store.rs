@@ -120,8 +120,12 @@ async fn a_dead_letter_refused_by_a_full_store_is_buried_once_there_is_room() {
         fill(&bus.js).await;
         gate.add_permits(1);
         until("the last attempt to fail", || log.locked().doomed_failed == attempts).await;
+        eventually_every(Duration::from_millis(20), WAIT, "the dead letter is kept on the machine", async || {
+            bus.marks.buried.get(&doomed).await.is_some()
+        })
+        .await;
         tokio::time::sleep(STORE_RETRIES).await;
-        let kept = bus.marks.buried.get(&doomed).await.expect("the dead letter is kept on the machine");
+        let kept = bus.marks.buried.get(&doomed).await.expect("the dead letter stays on the machine");
         assert!(kept.dead.error.contains("doomed"), "{}", kept.dead.error);
         assert!(dead::list(&bus.stream).await.unwrap().is_empty(), "not stored while full");
         assert!(timeout(Duration::from_millis(100), replies.next()).await.is_err(), "nobody told yet");
@@ -219,6 +223,10 @@ async fn an_answer_whose_escalation_a_full_store_refuses_is_sent_once_there_is_r
         fill(&bus.js).await;
         gate.add_permits(1);
         until("the prompt to be cancelled", || log.locked().cancelled == 1).await;
+        eventually_every(Duration::from_millis(20), WAIT, "the answer is kept on the machine", async || {
+            bus.marks.answered.given(&held).await.is_some()
+        })
+        .await;
         tokio::time::sleep(STORE_RETRIES).await;
         assert!(stored_texts(&bus, &to_human).await.is_empty(), "no escalation stored while full");
         assert!(stored_texts(&bus, &to_dev_b).await.is_empty(), "no reply stored while full");
