@@ -18,7 +18,7 @@ use ants_daemon::bus::relayed;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ants_daemon::config::{self, Summary};
+use ants_daemon::config::Summary;
 use ants_daemon::secrets::creds::{self, Finding, Kind};
 use ants_daemon::secrets::keystore::Store;
 use ants_daemon::{bus, colony};
@@ -206,7 +206,7 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 pub(crate) fn reload(path: &Path, config: Option<&Path>, leaf_config: Option<&Path>) -> Result<()> {
     let config = match config {
         Some(config) => config.to_owned(),
-        None => config::default_path()?,
+        None => crate::defaults::config_file()?,
     };
     let summary = Summary::load(&config)?;
     let ants: Vec<&UserId> =

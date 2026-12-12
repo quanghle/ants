@@ -31,7 +31,6 @@ use crate::credentials::issued::{self, Issued, Kind};
 use crate::credentials::revoke;
 
 pub(crate) use self::claims::now;
-#[cfg(test)]
 pub(crate) use self::claims::verified_body;
 pub use self::claims::{Claims, allows_all, check_signature, check_user_key, sign, verified};
 pub use self::files::{creds_jwt, read_creds, read_seed, replace_creds, write_creds, write_seed};

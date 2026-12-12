@@ -27,6 +27,28 @@ pub enum Service {
 }
 
 impl Service {
+    /// Whether one machine runs a service of this kind for each colony it serves: the daemon and the nats-server
+    /// ([`Services::colony`]). The others are the machine's.
+    fn per_colony(self) -> bool {
+        matches!(self, Service::Daemon | Service::Nats)
+    }
+
+    /// The launchd label: `ants.daemon`, and `ants.daemon.<colony>` of the daemon of a colony named.
+    fn label_of(self, colony: Option<&str>) -> String {
+        match colony.filter(|_| self.per_colony()) {
+            Some(colony) => format!("{}.{colony}", self.label()),
+            None => self.label().to_owned(),
+        }
+    }
+
+    /// The systemd unit: `ants-daemon`, and `ants-daemon@<colony>` of the daemon of a colony named.
+    fn unit_of(self, colony: Option<&str>) -> String {
+        match colony.filter(|_| self.per_colony()) {
+            Some(colony) => format!("{}@{colony}", self.unit()),
+            None => self.unit().to_owned(),
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Service::Daemon => "ants.daemon",
@@ -132,6 +154,9 @@ pub struct Services {
     manager: Option<Manager>,
     home: PathBuf,
     run: Runner,
+    /// The colony whose daemon and nats-server these are, where the machine serves several: `ants-daemon@<colony>`
+    /// and `ants.daemon.<colony>` in place of `ants-daemon` and `ants.daemon`. None for the machine's one colony.
+    colony: Option<String>,
 }
 
 impl Services {
@@ -141,6 +166,13 @@ impl Services {
         Self::under(std::env::home_dir())
     }
 
+    /// The services of the current user for the daemon and nats-server of the active colony, where it names a daemon
+    /// config of its own (`[colonies.<name>].config`), as the commands reading that file reach the daemon serving it;
+    /// otherwise [`Self::local`].
+    pub fn active() -> Self {
+        Self::local().colony(active_colony())
+    }
+
     /// The services of the current user whose units are under `home`.
     pub fn under(home: Option<PathBuf>) -> Self {
         let manager = match std::env::consts::OS {
@@ -148,7 +180,12 @@ impl Services {
             "linux" => Some(Manager::Systemd),
             _ => None,
         };
-        Services { manager: manager.filter(|_| home.is_some()), home: home.unwrap_or_default(), run: Box::new(run) }
+        Services {
+            manager: manager.filter(|_| home.is_some()),
+            home: home.unwrap_or_default(),
+            run: Box::new(run),
+            colony: None,
+        }
     }
 
     /// The services under `home` of this platform's manager, answering commands with `answer`.
@@ -156,7 +193,15 @@ impl Services {
     pub(crate) fn answering(home: &Path, answer: impl Fn(&str) -> Ran + 'static) -> Self {
         let manager = if cfg!(target_os = "macos") { Manager::Launchd } else { Manager::Systemd };
         let run = move |args: &[&str]| Ok(answer(&args.join(" ")));
-        Services { manager: Some(manager), home: home.to_owned(), run: Box::new(run) }
+        Services { manager: Some(manager), home: home.to_owned(), run: Box::new(run), colony: None }
+    }
+
+    /// These services for the daemon and nats-server of the colony `colony` ([`Services::colony`]), the machine's one
+    /// colony for None.
+    #[must_use]
+    pub fn colony(mut self, colony: Option<&str>) -> Self {
+        self.colony = colony.map(str::to_owned);
+        self
     }
 
     /// `action` on the installed `service` running `file`, when it runs; the service of another file is left alone.
@@ -201,8 +246,10 @@ impl Services {
     pub fn by_hand(&self, service: Service, action: Action) -> Option<String> {
         Some(
             match self.manager? {
-                Manager::Launchd => command(Manager::Launchd, action, &format!("gui/$(id -u)/{}", service.label())),
-                Manager::Systemd => command(Manager::Systemd, action, service.unit()),
+                Manager::Launchd => {
+                    command(Manager::Launchd, action, &format!("gui/$(id -u)/{}", service.label_of(self.instance())))
+                }
+                Manager::Systemd => command(Manager::Systemd, action, &service.unit_of(self.instance())),
             }
             .join(" "),
         )
@@ -215,9 +262,11 @@ impl Services {
         let unit = self.unit_file(manager, service);
         Some(match manager {
             Manager::Launchd => {
-                format!("launchctl bootout gui/$(id -u)/{} && rm {}", service.label(), unit.display())
+                format!("launchctl bootout gui/$(id -u)/{} && rm {}", service.label_of(self.instance()), unit.display())
             }
-            Manager::Systemd => format!("systemctl --user disable --now {} && rm {}", service.unit(), unit.display()),
+            Manager::Systemd => {
+                format!("systemctl --user disable --now {} && rm {}", service.unit_of(self.instance()), unit.display())
+            }
         })
     }
 
@@ -235,10 +284,18 @@ impl Services {
         }
     }
 
+    fn instance(&self) -> Option<&str> {
+        self.colony.as_deref()
+    }
+
     fn unit_file(&self, manager: Manager, service: Service) -> PathBuf {
         match manager {
-            Manager::Launchd => self.home.join("Library/LaunchAgents").join(format!("{}.plist", service.label())),
-            Manager::Systemd => self.home.join(".config/systemd/user").join(format!("{}.service", service.unit())),
+            Manager::Launchd => {
+                self.home.join("Library/LaunchAgents").join(format!("{}.plist", service.label_of(self.instance())))
+            }
+            Manager::Systemd => {
+                self.home.join(".config/systemd/user").join(format!("{}.service", service.unit_of(self.instance())))
+            }
         }
     }
 
@@ -254,10 +311,10 @@ impl Services {
         }
         let target = match manager {
             Manager::Launchd => match self.output(&["id", "-u"]) {
-                Ok(uid) => format!("gui/{}/{}", uid.trim(), service.label()),
+                Ok(uid) => format!("gui/{}/{}", uid.trim(), service.label_of(self.instance())),
                 Err(e) => return Err(State::Unknown("id -u".to_owned(), e)),
             },
-            Manager::Systemd => service.unit().to_owned(),
+            Manager::Systemd => service.unit_of(self.instance()),
         };
         Ok((manager, target))
     }
@@ -332,7 +389,7 @@ impl Services {
             Err(State::NotInstalled) => {
                 let Some(template) = template(manager, service) else { return Installed::Unsupported };
                 let unit = self.unit_file(manager, service);
-                let text = render(manager, template, &file, values, &self.logs());
+                let text = render(manager, (service, self.instance()), template, &file, values, &self.logs());
                 self.write_and_start(manager, &unit, &text, dry_run)
             }
             Err(State::Other(unit)) => Installed::Other(unit),
@@ -342,12 +399,14 @@ impl Services {
         if manager == Manager::Launchd && !matches!(installed, Installed::Failed(..)) {
             let unit = self.home.join("Library/LaunchAgents").join(format!("{LOGROTATE}.plist"));
             if !unit.exists() {
+                let logs = self.home.join("Library/Logs/ants");
                 let text = render(
                     manager,
+                    (Service::Daemon, None),
                     include_str!("../../../contrib/launchd/ants.logrotate.plist"),
                     &file,
                     values,
-                    &self.logs(),
+                    &logs,
                 );
                 if let Installed::Failed(command, e) = self.write_and_start(manager, &unit, &text, dry_run) {
                     return Installed::Failed(command, e);
@@ -357,9 +416,14 @@ impl Services {
         installed
     }
 
-    /// Where launchd agents log.
+    /// Where launchd agents log: `~/Library/Logs/ants`, and `~/Library/Logs/ants/<colony>` of the agents of a colony
+    /// ([`Self::colony`]), which the log rotation reaches one directory down.
     fn logs(&self) -> PathBuf {
-        self.home.join("Library/Logs/ants")
+        let logs = self.home.join("Library/Logs/ants");
+        match self.instance() {
+            Some(colony) => logs.join(colony),
+            None => logs,
+        }
     }
 
     fn started(&mut self, command: Vec<String>, dry_run: bool) -> Installed {
@@ -426,9 +490,17 @@ fn template(manager: Manager, service: Service) -> Option<&'static str> {
     })
 }
 
-/// `template` with its placeholders filled in as scripts/install-units.sh fills them, for a unit running `file`
-/// (the daemon's config file, or nats-server's configuration).
-fn render(manager: Manager, template: &str, file: &Path, values: &Values, logs: &Path) -> String {
+/// `template` with its placeholders filled in as scripts/install-units.sh fills them, for a unit of `service` running
+/// `file` (the daemon's config file, or nats-server's configuration), as the unit of the `colony` named: its label or
+/// unit name, and the unit of the nats-server it waits for, carrying the colony's name.
+fn render(
+    manager: Manager,
+    (service, colony): (Service, Option<&str>),
+    template: &str,
+    file: &Path,
+    values: &Values,
+    logs: &Path,
+) -> String {
     let escape = |value: &str| match manager {
         Manager::Launchd => value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"),
         Manager::Systemd => value.replace('%', "%%"),
@@ -442,7 +514,18 @@ fn render(manager: Manager, template: &str, file: &Path, values: &Values, logs: 
         ("@PATH@", values.path.as_str().into()),
         ("@LOGS@", logs.to_string_lossy()),
     ];
-    values.iter().fold(template.to_owned(), |text, (placeholder, value)| text.replace(placeholder, &escape(value)))
+    let text =
+        values.iter().fold(template.to_owned(), |text, (placeholder, value)| text.replace(placeholder, &escape(value)));
+    let Some(colony) = colony.filter(|_| service.per_colony()) else { return text };
+    match manager {
+        Manager::Launchd => text.replace(
+            &format!("<string>{}</string>", service.label()),
+            &format!("<string>{}</string>", service.label_of(Some(colony))),
+        ),
+        Manager::Systemd => [Service::Nats, Service::Daemon].into_iter().fold(text, |text, of| {
+            text.replace(&format!("{}.service", of.unit()), &format!("{}.service", of.unit_of(Some(colony))))
+        }),
+    }
 }
 
 /// `outcome` of a failed command, as the start of a message.
@@ -453,12 +536,23 @@ pub fn failure(outcome: Outcome) -> String {
     }
 }
 
+/// The active colony ([`crate::defaults::active`]) when it names a daemon config of its own, whose daemon and
+/// nats-server are then the colony's services ([`Services::colony`]).
+pub fn active_colony() -> Option<&'static str> {
+    crate::defaults::active().filter(|active| active.config.is_some()).map(|active| active.name.as_str())
+}
+
 /// The commands doing `action` on `service` by hand, on macOS and on Linux.
 pub fn manual(service: Service, action: Action) -> String {
+    manual_for(service, action, None)
+}
+
+/// [`manual`] for the service of the colony named, where the machine serves several ([`Services::colony`]).
+pub fn manual_for(service: Service, action: Action, colony: Option<&str>) -> String {
     format!(
         "macOS: {}, Linux: {}",
-        command(Manager::Launchd, action, &format!("gui/$(id -u)/{}", service.label())).join(" "),
-        command(Manager::Systemd, action, service.unit()).join(" ")
+        command(Manager::Launchd, action, &format!("gui/$(id -u)/{}", service.label_of(colony))).join(" "),
+        command(Manager::Systemd, action, &service.unit_of(colony)).join(" ")
     )
 }
 

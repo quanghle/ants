@@ -366,7 +366,10 @@ fn entry(nats: &Nats<'_>, args: &EnableArgs, ant: &UserId, summary: &Summary, ou
     let (human, js_domain, nats) = (&nats.me.id, nats.domain, nats.url);
     let home = match &args.home {
         Some(home) => std::path::absolute(home)?,
-        None => config::default_home(&std::env::home_dir().context("no home directory")?, ant.as_str()),
+        None => match &summary.homes {
+            Some(homes) => homes.join(ant.as_str()),
+            None => config::default_home(&std::env::home_dir().context("no home directory")?, ant.as_str()),
+        },
     };
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let mut p = Ant::new(ant.clone(), home.clone());

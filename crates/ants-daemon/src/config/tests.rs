@@ -20,6 +20,7 @@ mod colonies;
 mod editing;
 mod harnesses;
 mod host;
+mod isolation;
 mod parsing;
 mod tables;
 mod templates;

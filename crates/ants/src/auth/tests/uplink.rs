@@ -58,8 +58,20 @@ async fn the_forge_watches_only_revocations_and_publishes_events_through_its_lea
         .unwrap();
     let mut js = async_nats::jetstream::with_domain(client, domain.as_str());
     js.set_timeout(Duration::from_secs(2));
-    let ack = js.publish("ants.forge.app.pull.1", b"{}".as_slice().into()).await.unwrap().await.unwrap();
-    assert_eq!(ack.stream, FORGE_STREAM);
+    let mut stream_acked = None;
+    ants_test_support::eventually(
+        "the leaf's uplink to the hub is up and the forge stream acks through it",
+        async || {
+            let published = js.publish("ants.forge.app.pull.1", b"{}".as_slice().into()).await;
+            stream_acked = match published {
+                Ok(ack) => ack.await.ok().map(|ack| ack.stream),
+                Err(_) => None,
+            };
+            stream_acked.is_some()
+        },
+    )
+    .await;
+    assert_eq!(stream_acked.as_deref(), Some(FORGE_STREAM));
     let queue = js.get_stream_no_info(subject::kv_stream(TASK_QUEUE_BUCKET)).await.unwrap();
     assert!(queue.info_with_subjects(subject::tasks_due(&ant)).await.unwrap().next().await.is_none());
 

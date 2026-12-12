@@ -91,7 +91,7 @@ fn check_managed(setup: &Setup, services: &mut Services, check: &str, conf: &Pat
 pub(super) fn start_server(setup: &Setup, conf: &Path, managed: Option<&Path>) -> String {
     let config = setup.config.display();
     if managed.is_some_and(|m| same_file(m, conf)) {
-        return match Services::local().state(Service::Daemon, &setup.config) {
+        return match Services::active().state(Service::Daemon, &setup.config) {
             State::Stopped(start) => start,
             State::Running => format!(
                 "the log of `ants daemon` tells why the nats-server of [nats_server] in {config} is down \
@@ -103,7 +103,7 @@ pub(super) fn start_server(setup: &Setup, conf: &Path, managed: Option<&Path>) -
             ),
         };
     }
-    match Services::local().state(Service::Nats, conf) {
+    match Services::active().state(Service::Nats, conf) {
         State::Stopped(start) => start,
         _ => format!("nats-server -c {}, or scripts/install-units.sh to run it as a service", conf.display()),
     }

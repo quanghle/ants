@@ -15,7 +15,7 @@ fn fake(manager: Manager, home: &Path, answer: impl Fn(&str) -> Ran + 'static) -
         noted.locked().push(command.clone());
         Ok(answer(&command))
     };
-    (Services { manager: Some(manager), home: home.to_owned(), run: Box::new(run) }, log)
+    (Services { manager: Some(manager), home: home.to_owned(), run: Box::new(run), colony: None }, log)
 }
 
 fn ok(stdout: &str) -> Ran {
@@ -267,6 +267,161 @@ fn install_writes_and_starts_a_missing_unit_and_starts_or_keeps_an_installed_one
     assert_eq!(*log.locked(), ["systemctl --user daemon-reload", "systemctl --user enable --now ants-nats.service"]);
     assert_eq!(services.state(Service::Nats, &conf), State::Stopped("systemctl --user start ants-nats".to_owned()));
     std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_colonys_daemon_and_nats_server_are_units_of_their_own_beside_the_machines() {
+    let home = ants_test_support::scratch_dir("service-colony").canonicalize().unwrap();
+    let work = home.join(".ants/colonies/work/config.toml");
+    let values =
+        Values { ants: "/bin/ants".into(), nats_server: "/bin/nats-server".into(), path: "/bin:/usr/bin".into() };
+    let launchd = |colony: Option<&str>| {
+        let (services, log) = fake(Manager::Launchd, &home, |command| match command {
+            "id -u" => ok("501\n"),
+            c if c.starts_with("launchctl print") => failed("Could not find service"),
+            _ => ok(""),
+        });
+        (services.colony(colony), log)
+    };
+    let (mut services, log) = launchd(Some("work"));
+    let plist = home.join("Library/LaunchAgents/ants.daemon.work.plist");
+    let bootstrap = format!("launchctl bootstrap gui/501 {}", plist.display());
+    assert_eq!(
+        services.install(Service::Daemon, &work, &values, false),
+        Installed::New(plist.clone(), bootstrap.clone())
+    );
+    let text = std::fs::read_to_string(&plist).unwrap();
+    assert!(text.contains("<string>ants.daemon.work</string>"), "its own label: {text}");
+    assert!(!text.contains("<string>ants.daemon</string>"), "{text}");
+    let logs = home.join("Library/Logs/ants/work");
+    assert!(text.contains(&format!("<string>{}/daemon.log</string>", logs.display())), "its own logs: {text}");
+    assert!(logs.is_dir(), "created");
+    assert!(log.locked().contains(&bootstrap));
+    assert!(!home.join("Library/LaunchAgents/ants.daemon.plist").exists(), "the machine's own is untouched");
+    assert_eq!(services.state(Service::Daemon, &work), State::Stopped(bootstrap));
+    assert_eq!(
+        services.by_hand(Service::Daemon, Action::Reload).unwrap(),
+        "launchctl kill SIGHUP gui/$(id -u)/ants.daemon.work"
+    );
+    assert_eq!(
+        services.removal(Service::Nats).unwrap(),
+        format!(
+            "launchctl bootout gui/$(id -u)/ants.nats.work && rm {}",
+            home.join("Library/LaunchAgents/ants.nats.work.plist").display()
+        )
+    );
+    assert_eq!(
+        services.by_hand(Service::Webhook, Action::Restart).unwrap(),
+        "launchctl kickstart -k gui/$(id -u)/ants.webhook",
+        "the services of the machine have no colony"
+    );
+    let (mut machine, _) = launchd(None);
+    assert_eq!(machine.state(Service::Daemon, &work), State::NotInstalled, "the colony's unit is not the machine's");
+
+    let (services, log) = fake(Manager::Systemd, &home, |command| match command {
+        c if c.starts_with("systemctl --user is-active") => failed(""),
+        _ => ok(""),
+    });
+    let mut services = services.colony(Some("work"));
+    let unit = home.join(".config/systemd/user/ants-daemon@work.service");
+    let start = "systemctl --user daemon-reload && systemctl --user enable --now ants-daemon@work.service".to_owned();
+    assert_eq!(services.install(Service::Daemon, &work, &values, false), Installed::New(unit.clone(), start));
+    let text = std::fs::read_to_string(&unit).unwrap();
+    assert!(text.contains("Wants=ants-nats@work.service") && text.contains("After=ants-nats@work.service"), "{text}");
+    assert!(text.contains(&format!("daemon --config \"{}\"", work.display())), "{text}");
+    assert_eq!(
+        *log.locked(),
+        ["systemctl --user daemon-reload", "systemctl --user enable --now ants-daemon@work.service"]
+    );
+    assert_eq!(
+        services.state(Service::Daemon, &work),
+        State::Stopped("systemctl --user start ants-daemon@work".to_owned())
+    );
+    assert_eq!(
+        manual_for(Service::Daemon, Action::Reload, Some("work")),
+        "macOS: launchctl kill SIGHUP gui/$(id -u)/ants.daemon.work, Linux: systemctl --user reload ants-daemon@work"
+    );
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// `scripts/install-units.sh --colony` writes the units of a colony's daemon, nats-server and signer under names of their
+/// own and leaves the machine's other services as they are, as [`Services::install`] does for the daemon and nats-server.
+#[cfg(unix)]
+#[test]
+fn install_units_names_a_colonys_units_after_it() {
+    let dir = ants_test_support::scratch_dir("service-units").canonicalize().unwrap();
+    let units = dir.join("units");
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/install-units.sh");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("sh")
+            .arg(script)
+            .args(["--out", units.to_str().unwrap(), "--ants", "/bin/sh", "--nats-server", "/bin/sh"])
+            .args(["--config", "/c/work/config.toml", "--nats-conf", "/c/work/leaf.conf"])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let launchd = std::env::consts::OS == "macos";
+    let written = |ok: (bool, String, String)| {
+        assert!(ok.0, "{}", ok.2);
+        let mut names: Vec<String> =
+            ok.1.lines().map(|line| Path::new(line).file_name().unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    let read = |name: &str| std::fs::read_to_string(units.join(name)).unwrap();
+
+    let names = written(run(&["--colony", "work", "--signer"]));
+    if launchd {
+        assert_eq!(
+            names,
+            ["ants.daemon.work.plist", "ants.logrotate.plist", "ants.nats.work.plist", "ants.signer.work.plist"]
+        );
+        let daemon = read("ants.daemon.work.plist");
+        assert!(
+            daemon.contains("<string>ants.daemon.work</string>") && !daemon.contains("<string>ants.daemon</string>")
+        );
+        assert!(daemon.contains("Library/Logs/ants/work/daemon.log"), "{daemon}");
+        assert!(read("ants.nats.work.plist").contains("<string>ants.nats.work</string>"));
+        let signer = read("ants.signer.work.plist");
+        assert!(signer.contains("<string>ants.signer.work</string>"), "{signer}");
+        assert!(
+            signer.contains("<string>--colony</string>\n\t\t<string>work</string>"),
+            "acts in its colony: {signer}"
+        );
+        let rotate = read("ants.logrotate.plist");
+        assert!(rotate.contains("Library/Logs/ants</string>") && !rotate.contains("ants/work"), "{rotate}");
+    } else if std::env::consts::OS == "linux" {
+        assert_eq!(names, ["ants-daemon@work.service", "ants-nats@work.service", "ants-signer@work.service"]);
+        let daemon = read("ants-daemon@work.service");
+        assert!(daemon.contains("Wants=ants-nats@work.service") && daemon.contains("After=ants-nats@work.service"));
+        assert!(daemon.contains("daemon --config \"/c/work/config.toml\""), "{daemon}");
+        let signer = read("ants-signer@work.service");
+        assert!(signer.contains("After=ants-nats@work.service"), "{signer}");
+        assert!(
+            signer.contains("signer --colony \"work\" --config \"/c/work/config.toml\""),
+            "acts in its colony: {signer}"
+        );
+    } else {
+        return;
+    }
+
+    written(run(&["--signer"]));
+    let machines_signer = read(if launchd { "ants.signer.plist" } else { "ants-signer.service" });
+    assert!(!machines_signer.contains("--colony") && !machines_signer.contains("@COLONY@"), "{machines_signer}");
+    let machine = written(run(&[]));
+    assert!(machine.iter().all(|name| !name.contains("work") && !name.contains('@')), "the machine's own: {machine:?}");
+    for args in [&["--colony", "Work"][..], &["--colony", "a/b"], &["--colony", "-x"], &["--colony", "w", "--webhook"]]
+    {
+        let (ok, _, err) = run(args);
+        assert!(!ok && err.contains("--colony"), "{args:?}: {err}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

@@ -260,7 +260,7 @@ pub async fn export(
     }
     let path = match config {
         Some(path) => path,
-        None => config::default_path()?,
+        None => crate::defaults::config_file()?,
     };
     let loaded = config::load(&path)?;
     let listed = loaded.ants.iter().find(|a| a.name == *ant).with_context(|| {
@@ -539,7 +539,7 @@ async fn import_with(nats: &crate::connection::Nats<'_>, args: ImportArgs, store
     };
     let path = match &add.config {
         Some(path) => path.clone(),
-        None => config::default_path()?,
+        None => crate::defaults::config_file()?,
     };
     if provider_only {
         if !config::load(&path)?.ants.iter().any(|ant| ant.name == name) {

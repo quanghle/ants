@@ -269,7 +269,7 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
     checks.extend(check_revocations(&setup.team, now));
     checks.extend(check_leaf(setup, leaf, ants, human, connected.as_ref(), managed, now).await);
     let (services, transports) = {
-        let mut services = Services::under(setup.home.clone());
+        let mut services = Services::under(setup.home.clone()).colony(crate::service::active_colony());
         (check_services(setup, &mut services, managed), installed_transports(&mut services))
     };
     checks.extend(services);

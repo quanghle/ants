@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use ants_proto::{JsDomain, Machine};
 use serde::Deserialize;
 
-use super::{File, resolve};
+use super::{Dirs, File, resolve};
 
 /// The `[host]` table: the machine's host connection ([`crate::host`]).
 #[derive(Debug, Default, Deserialize)]
@@ -35,8 +35,8 @@ impl Default for AdminSection {
 /// file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSettings {
-    /// The host credentials (`ants auth host`): the `[host]` table's `creds`, else `~/.config/ants/auth/host.creds`,
-    /// else `host-<machine>.creds` there for the table's `machine`, else for the top-level `machine` or the host
+    /// The host credentials (`ants auth host`): the `[host]` table's `creds`, else `host.creds` in the auth directory
+    /// ([`Dirs::auth`]), else `host-<machine>.creds` there for the table's `machine`, else for the top-level `machine` or the host
     /// name's first label, whichever exists first; None for none.
     pub creds: Option<PathBuf>,
     /// The `[host]` table's `machine`.
@@ -67,14 +67,14 @@ impl Default for HostSettings {
 }
 
 impl HostSettings {
-    pub(super) fn resolve(file: &mut File, base: &Path, home: &Path) -> Self {
+    pub(super) fn resolve(file: &mut File, dirs: &Dirs, base: &Path, home: &Path) -> Self {
         let section = std::mem::take(&mut file.host);
         let top_machine = file.machine.clone();
         let fallback = top_machine.as_deref().and_then(|m| m.parse().ok());
         let (creds, looked_in) = match section.creds {
             Some(creds) => (Some(resolve(&creds, base, home)), None),
             None => {
-                let dir = home.join(".config/ants/auth");
+                let dir = dirs.auth.clone();
                 (default_host_creds(&dir, section.machine.as_ref(), fallback.as_ref()), Some(dir))
             }
         };

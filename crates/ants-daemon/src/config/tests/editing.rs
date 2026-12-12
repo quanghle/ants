@@ -86,7 +86,9 @@ fn appending_keeps_the_file_as_it_was_and_checks_it() {
     assert_eq!(summary.creds_of(&"dev-c".parse().unwrap()), None);
     let none = Summary::load(&dir.join("none.toml")).unwrap();
     assert!(none.host.looked_in.is_some(), "a missing file looks for the host credentials where they belong");
-    assert_eq!(Summary { host: HostSettings { looked_in: None, ..none.host.clone() }, ..none }, Summary::default());
+    assert!(none.leaf_config.ends_with(".config/ants/leaf.conf"), "the machine's leaf node");
+    let host = HostSettings { looked_in: None, ..none.host.clone() };
+    assert_eq!(Summary { host, leaf_config: PathBuf::new(), ..none }, Summary::default());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

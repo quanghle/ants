@@ -147,7 +147,7 @@ impl Listed {
         ensure!(ant.builtin.is_none(), "{} is built in: it does not move", ant.name);
         let home = match &ant.home {
             Some(home) => home.clone(),
-            None => config::default_home(&config::home_dir()?, ant.name.as_str()),
+            None => loaded.dirs.home_of(ant.name.as_str()),
         };
         let harness = loaded.harnesses.named(ant.harness.as_deref());
         let harness_args = harness.map_or_default(|harness| harness.args.clone());

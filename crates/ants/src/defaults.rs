@@ -135,7 +135,11 @@ fn apply(cli: &mut Cli, matches: &ArgMatches, path: &Path) -> Result<Option<Acti
     }
     let colony = cli.colony.clone();
     let mut active = None;
-    if !matches!(cli.command, Some(Command::Daemon(_) | Command::Add(_))) {
+    if matches!(cli.command, Some(Command::Add(_))) {
+        // The flags of `ants add` describe the ant, so the colony gives none of them; it gives the config file and the
+        // auth directory, and the daemon the ant is added to.
+        active = active_of(CliDefaults::load_in(path, colony.as_deref())?.colony);
+    } else if !matches!(cli.command, Some(Command::Daemon(_))) {
         active = connection(cli, matches, path)?;
     }
     if cli.creds.is_none() {
@@ -270,6 +274,11 @@ mod tests {
             (active.name.as_str(), active.auth_dir, active.config),
             ("work", Some(path("work-auth")), Some(path("work.toml")))
         );
+
+        let (add, active) = resolved_in("--colony work add dev-a", &file).unwrap();
+        assert_eq!(connection(&add), ("nats://127.0.0.1:4222", None, None), "the flags of `ants add` describe the ant");
+        let active = active.unwrap();
+        assert_eq!((active.name.as_str(), active.config), ("work", Some(path("work.toml"))), "its config and daemon");
 
         let (flag, active) = resolved_in("--colony home thread list", &file).unwrap();
         assert_eq!(connection(&flag), ("wss://home.example/nats", path("home.creds").to_str(), None));

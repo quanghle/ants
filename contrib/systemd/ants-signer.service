@@ -11,7 +11,8 @@ Wants=ants-nats.service
 After=ants-nats.service
 
 [Service]
-ExecStart="@ANTS@" signer --config "@CONFIG@"
+@IF_NO_COLONY@ExecStart="@ANTS@" signer --config "@CONFIG@"
+@IF_COLONY@ExecStart="@ANTS@" signer --colony "@COLONY@" --config "@CONFIG@"
 Environment=NO_COLOR=1
 Restart=always
 RestartSec=10

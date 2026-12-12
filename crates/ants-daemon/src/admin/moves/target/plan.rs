@@ -43,7 +43,8 @@ pub(super) fn plan(orders: &Orders, order: &AdminOrder, offer: &MoveOffer) -> Re
     let path = &orders.config.as_ref().context(NO_CONFIG)?.path;
     let (base, user_home) = (path.parent().unwrap_or(Path::new(".")), config::home_dir()?);
     check_given(given, ant)?;
-    if config::load(path)?.ants.iter().any(|a| a.name == *ant) {
+    let loaded = config::load(path)?;
+    if loaded.ants.iter().any(|a| a.name == *ant) {
         bail!("config {} lists {ant} already", path.display());
     }
     let creds = Staged::of(orders, order)?.creds;
@@ -51,7 +52,7 @@ pub(super) fn plan(orders: &Orders, order: &AdminOrder, offer: &MoveOffer) -> Re
     leaf_uplink(orders.leaf.as_ref())?;
     let home = match given.get("home") {
         Some(home) => config::resolve(Path::new(home.as_str().context("home is no string")?), base, &user_home),
-        None => config::default_home(&user_home, ant.as_str()),
+        None => loaded.dirs.home_of(ant.as_str()),
     };
     if std::fs::read_dir(&home).is_ok_and(|mut dir| dir.next().is_some()) {
         bail!("{ant}'s home {} holds files already", home.display());

@@ -15,6 +15,13 @@
 //! redact = true                     # redact secrets from what the ants publish (the default; crate::secrets::redact)
 //! machine = "dev-vm1"               # the machine the colony names for the ants, and the host's where [host] and
 //!                                   # its credentials name none (default: the host name)
+//! auth_dir = "~/.config/ants/colonies/work"  # where the host and built-in ants' credentials are looked for
+//!                                   # (default ~/.config/ants/auth); set for each colony but the first on a machine
+//! homes = "~/.ants/colonies/work/agents"     # the directory of the homes of the ants naming none (default
+//!                                   # ~/.ants/agents; crate::config::Dirs)
+//! leaf_config = "~/.config/ants/colonies/work/leaf.conf"  # the leaf node this daemon inspects and renews the uplink
+//!                                   # of: default the [nats_server] config, else ~/.config/ants/leaf.conf with the
+//!                                   # default auth_dir, else leaf.conf in auth_dir
 //! provider = "sense"               # provider of every ant naming none: "sense" (the default), "none" or one of
 //!                                   # [providers] (crate::provider::Setting)
 //!
@@ -147,6 +154,7 @@ mod ant;
 pub mod builtins;
 mod cli;
 pub mod colonies;
+mod dirs;
 mod dropin;
 pub mod edit;
 mod entry;
@@ -161,6 +169,7 @@ mod templated;
 pub use amend::{append, template_of, with_allow_rule, without_ant, write};
 pub use ant::{Ant, builtin_messenger, builtin_sage};
 pub use cli::{CliDefaults, Notify, Summaries, SummaryConfig, Theme, with_cli_login};
+pub use dirs::Dirs;
 pub use dropin::{dropin_dir, dropin_files};
 pub use entry::{entry, template_entry, toml_string};
 pub use host::HostSettings;
@@ -241,6 +250,12 @@ struct File {
     redact: bool,
     /// The machine the file's ants are served on, as their colony entries name it; the host name when absent.
     machine: Option<String>,
+    /// Where the colony's credentials are looked for ([`Dirs::auth`]).
+    auth_dir: Option<PathBuf>,
+    /// Where the homes of the ants naming none are ([`Dirs::homes`]).
+    homes: Option<PathBuf>,
+    /// The leaf node's configuration ([`Dirs::leaf_config`]).
+    leaf_config: Option<PathBuf>,
     /// Whether the daemon keeps ants current from the GitHub releases ([`AutoUpdate`]).
     #[serde(default)]
     auto_update: AutoUpdate,
@@ -348,6 +363,10 @@ pub struct Loaded {
     pub host: HostSettings,
     /// The `[nats_server]` table: the nats-server a daemon serving the whole file starts and supervises.
     pub nats_server: Option<NatsServer>,
+    /// Where the colony's credentials are looked for and its ants' homes are ([`Dirs`]).
+    pub dirs: Dirs,
+    /// The configuration of the leaf node the daemon inspects ([`Dirs::leaf_config`]).
+    pub leaf_config: PathBuf,
     /// The top-level `auto_update`.
     pub auto_update: AutoUpdate,
     /// The built-in ants the file serves but the machine leaves to another, the server taking credentials and they
@@ -381,7 +400,9 @@ pub fn parse(text: &str, path: &Path, home: &Path) -> Result<Loaded> {
     let providers = crate::provider::define(std::mem::take(&mut file.providers), |p| resolve(p, base, home))
         .with_context(|| format!("config {}", path.display()))?;
     check_top_level(&file, &harnesses, &providers, path)?;
-    let host = HostSettings::resolve(&mut file, base, home);
+    let dirs =
+        Dirs::resolve((file.auth_dir.as_deref(), file.homes.as_deref(), file.leaf_config.as_deref()), base, home);
+    let host = HostSettings::resolve(&mut file, &dirs, base, home);
     let nats_server = file
         .nats_server
         .take()
@@ -403,7 +424,7 @@ pub fn parse(text: &str, path: &Path, home: &Path) -> Result<Loaded> {
         ants.push(settle_ant(ant, &file, (&harnesses, &providers), base, home, path)?);
     }
     if file.messenger {
-        let messenger = builtin_messenger(file.harness.as_deref(), home);
+        let messenger = builtin_messenger(file.harness.as_deref(), &dirs);
         names.insert(messenger.name.clone());
         ants.push(settle_ant(messenger, &file, (&harnesses, &providers), base, home, path)?);
     }
@@ -420,13 +441,13 @@ pub fn parse(text: &str, path: &Path, home: &Path) -> Result<Loaded> {
         tracing::warn!(config = %path.display(), "{warning}");
     }
     if settled.serves_sage {
-        let sage = builtin_sage(file.harness.as_deref(), home);
+        let sage = builtin_sage(file.harness.as_deref(), &dirs);
         names.insert(sage.name.clone());
         let sage = settle_ant(sage, &file, (&harnesses, &providers), base, home, path)?;
         ants.push(Ant { file_sage, is_sage: true, ..sage });
     }
     let takes = builtins::takes_credentials(&ants, &host, file.cli.has_creds());
-    let elsewhere = builtins::leave(&mut ants, takes, home);
+    let elsewhere = builtins::leave(&mut ants, takes, &dirs);
     for ant in &ants {
         builtins::harness_set(ant).with_context(|| format!("config {}", path.display()))?;
     }
@@ -444,6 +465,8 @@ pub fn parse(text: &str, path: &Path, home: &Path) -> Result<Loaded> {
         metrics: file.metrics,
         storage: file.storage,
         host,
+        leaf_config: dirs.leaf_config(nats_server.as_ref().map(|server| server.config.as_path())),
+        dirs,
         nats_server,
         auto_update: file.auto_update,
         elsewhere,

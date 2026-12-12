@@ -16,7 +16,7 @@
 		<string>/bin/sh</string>
 		<string>-c</string>
 		<string>cd "$1" || exit 1
-for f in $(find . -maxdepth 1 -type f -name '*.log' -size +"$2"c); do
+for f in $(find . -maxdepth 2 -type f -name '*.log' -size +"$2"c); do
     i=$3
     while [ "$i" -gt 1 ]; do
         [ ! -f "$f.$((i - 1)).gz" ] || mv -f "$f.$((i - 1)).gz" "$f.$i.gz"

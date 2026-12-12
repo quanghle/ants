@@ -8,7 +8,7 @@ use ants_proto::{JsDomain, UserId};
 use anyhow::{Context as _, Result};
 
 use super::dropin::define;
-use super::{Ant, File, HostSettings, home_dir, resolve};
+use super::{Ant, Dirs, File, HostSettings, home_dir, resolve};
 use crate::harness::{Harness, Harnesses};
 use crate::limits::caps::Caps;
 use crate::profile::template::AntTemplate;
@@ -29,6 +29,12 @@ pub struct Summary {
     pub caps: BTreeMap<UserId, Caps>,
     /// The machine's host connection.
     pub host: HostSettings,
+    /// The top-level `auth_dir`, resolved, where the file sets one.
+    pub auth_dir: Option<PathBuf>,
+    /// The top-level `homes`, resolved, where the file sets one: the directory of the homes of the ants naming none.
+    pub homes: Option<PathBuf>,
+    /// The leaf node's configuration the daemon of the file inspects ([`Dirs::leaf_config`]).
+    pub leaf_config: PathBuf,
 }
 
 impl Summary {
@@ -47,7 +53,13 @@ impl Summary {
     pub(super) fn parse(text: &str, path: &Path, home: &Path) -> Result<Self> {
         let mut file: File = toml::from_str(text).with_context(|| format!("parsing config {}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
-        let host = HostSettings::resolve(&mut file, base, home);
+        let dirs =
+            Dirs::resolve((file.auth_dir.as_deref(), file.homes.as_deref(), file.leaf_config.as_deref()), base, home);
+        let host = HostSettings::resolve(&mut file, &dirs, base, home);
+        let homes = file.homes.is_some().then(|| dirs.homes.clone());
+        let auth_dir = file.auth_dir.is_some().then(|| dirs.auth.clone());
+        let managed = file.nats_server.take().map(|section| section.settle(base, home)).transpose()?;
+        let leaf_config = dirs.leaf_config(managed.as_ref().map(|server| server.config.as_path()));
         let harnesses = define(file.harnesses, path, home)?;
         let caps = file.ants.iter().map(|ant| (ant.name.clone(), summary_caps(ant, &file.ant_templates))).collect();
         let ants = file.ants.into_iter().map(|ant| (ant.name, ant.creds.map(|c| resolve(&c, base, home)))).collect();
@@ -60,6 +72,9 @@ impl Summary {
             ants,
             caps,
             host,
+            homes,
+            auth_dir,
+            leaf_config,
         })
     }
 

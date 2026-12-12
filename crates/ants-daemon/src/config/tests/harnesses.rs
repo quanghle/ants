@@ -329,10 +329,10 @@ fn without_a_top_level_harness_each_ant_and_template_names_its_own() {
 fn the_builtin_messenger_finds_its_credentials_and_creates_its_workdir() {
     let home = ants_test_support::scratch_dir("config-home").canonicalize().unwrap();
     let auth = home.join(".config/ants/auth");
-    assert_eq!(builtin_messenger(Some("copilot"), &home).creds, None, "no credentials issued");
+    assert_eq!(builtin_messenger(Some("copilot"), &Dirs::default_in(&home)).creds, None, "no credentials issued");
     std::fs::create_dir_all(&auth).unwrap();
     std::fs::write(auth.join("system-messenger.creds"), "").unwrap();
-    let messenger = builtin_messenger(Some("copilot"), &home);
+    let messenger = builtin_messenger(Some("copilot"), &Dirs::default_in(&home));
     assert_eq!(messenger.creds, Some(auth.join("system-messenger.creds")));
     let config = config(messenger).unwrap();
     assert_eq!(config.presence.builtin, Some(ants_proto::BuiltinAnt::Messenger));

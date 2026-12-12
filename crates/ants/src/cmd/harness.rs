@@ -38,7 +38,7 @@ impl HarnessPick {
     pub(crate) fn resolve(&self) -> Result<std::sync::Arc<ants_daemon::Harness>> {
         let path = match &self.config {
             Some(path) => path.clone(),
-            None => ants_daemon::config::default_path()?,
+            None => crate::defaults::config_file()?,
         };
         ants_daemon::config::Summary::load(&path)?.harness(self.harness.as_deref())
     }

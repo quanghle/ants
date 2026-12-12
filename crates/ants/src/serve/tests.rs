@@ -270,6 +270,12 @@ fn creds_given_stand_for_the_one_ant_named_or_listed_never_a_builtin_ant_unnamed
     let dir = ants_test_support::scratch_dir("serve-creds").canonicalize().unwrap();
     let config = dir.join("config.toml");
     let cli = dir.join("cli.creds");
+    // Real credentials of one account, which the single-colony guard reads.
+    let team = dir.join("team");
+    crate::auth::init(&team).unwrap();
+    for (machine, creds) in [("m1", &cli), ("m2", &dir.join("own.creds"))] {
+        crate::auth::issue_host(&team, &machine.parse().unwrap(), None, creds).unwrap();
+    }
     let listing = |text: &str, line: &str| {
         std::fs::write(&config, format!("harness = \"copilot\"\nhuman = \"human\"\n{text}")).unwrap();
         ants(&args(&format!("--config {} {line}", config.display())), &config, "box", Some(&cli))
@@ -483,6 +489,27 @@ async fn a_reload_starts_stops_or_restarts_schedules() {
     tokio::task::yield_now().await;
     assert!(pulse.is_finished(), "a schedule no longer listed stops");
     assert_eq!(schedules.0.len(), 2);
+}
+
+/// A daemon serving one ant of a file with a `[nats_server]` table does not run that server, so the leaf node it
+/// inspects is not the server's: the file's `leaf_config`, else the default of its auth directory.
+#[tokio::test]
+async fn a_daemon_serving_some_of_the_ants_does_not_take_the_managed_servers_leaf_node() {
+    let dir = ants_test_support::scratch_dir("serve-leaf").canonicalize().unwrap();
+    let config = dir.join("config.toml");
+    let conf = dir.join("managed.conf");
+    std::fs::write(&conf, "listen: 127.0.0.1:4222\n").unwrap();
+    let text = format!(
+        "messenger = false\nsage = \"none\"\nharness = \"copilot\"\n[nats_server]\nconfig = {conf:?}\n\n[[ant]]\nname = \"dev-a\"\nworkdir = {dir:?}\n"
+    );
+    std::fs::write(&config, text).unwrap();
+    let line = format!("--config {}", config.display());
+    let whole = ants(&args(&line), &config, "gen-4f2a.internal", None).unwrap();
+    assert_eq!(whole.leaf_config, conf, "the server it runs");
+    let some = ants(&args(&format!("{line} --ant dev-a")), &config, "gen-4f2a.internal", None).unwrap();
+    assert_eq!(some.leaf_config, some.dirs.leaf_config(None), "not the server it does not run");
+    assert_ne!(some.leaf_config, conf);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A file having the daemon manage the machine's nats-server is served with no ants, at start as after a reload: the

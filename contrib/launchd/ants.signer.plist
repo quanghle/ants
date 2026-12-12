@@ -17,6 +17,8 @@
 	<array>
 		<string>@ANTS@</string>
 		<string>signer</string>
+		<string>--colony</string><!-- @IF_COLONY@ -->
+		<string>@COLONY@</string><!-- @IF_COLONY@ -->
 		<string>--config</string>
 		<string>@CONFIG@</string>
 	</array>

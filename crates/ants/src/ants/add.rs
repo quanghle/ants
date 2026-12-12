@@ -124,6 +124,10 @@ pub(crate) struct Listing {
     pub harness: Option<String>,
     /// The file's `[host]` settings, for the host credentials an enrollment asks for too.
     host: HostSettings,
+    /// The auth directory of the file's colony: where the host credentials an enrollment asks for go.
+    auth: PathBuf,
+    /// The leaf node of the file's colony ([`config::Dirs::leaf_config`]), the one an enrollment renews the uplink of.
+    leaf_config: PathBuf,
 }
 
 /// Check `ants add` of `args` before anything is written: the ant's new entry, from `base` with the flags' settings
@@ -133,20 +137,21 @@ pub(crate) fn listing(args: &AddArgs, base: Ant, nats: &str, js_domain: Option<&
     crate::auth::check_not_reserved(name)?;
     let path = match &args.config {
         Some(path) => path.clone(),
-        None => config::default_path()?,
+        None => crate::defaults::config_file()?,
     };
     let summary = Summary::load(&path)?;
     let listed = summary.creds_of(name);
     if listed.is_some() && args.options.sets_any() {
         bail!("{name} is already listed in {}; change its settings there", path.display());
     }
-    let out = creds_out(args, listed, &path)?;
+    let auth = summary.auth_dir.clone().map_or_else(auth::default_dir, Ok)?;
+    let out = creds_out(args, listed, &path, &auth)?;
     let entry = match listed {
         Some(_) => None,
         None => Some(entry(args, base, &summary, &out, nats, js_domain)?),
     };
     let harness = entry.as_ref().and_then(|(ant, _)| ant.harness.clone()).or_else(|| summary.harness.clone());
-    Ok(Listing { path, out, entry, harness, host: summary.host })
+    Ok(Listing { path, out, entry, harness, host: summary.host, auth, leaf_config: summary.leaf_config })
 }
 
 /// Give the ant of `listing` its credentials, then list it in the config file if new there, taking over its home's
@@ -165,7 +170,7 @@ pub(crate) async fn credentials(args: &AddArgs, listing: &Listing, nats: &str, s
         }
         (None, Some(enrollment)) => {
             url = args.hub.as_deref().unwrap_or(nats);
-            let (jwt, renewed) = enrolled(args, &listing.host, enrollment, url, &user, &public_key).await?;
+            let (jwt, renewed) = enrolled(args, listing, enrollment, url, &user, &public_key).await?;
             uplink = renewed;
             Some(jwt)
         }
@@ -209,8 +214,8 @@ fn take_over_home(ant: &Ant) -> Result<()> {
 }
 
 /// Where the credentials of the ant go: `--out`, else where its entry in the file at `path` keeps them, else the
-/// default directory.
-fn creds_out(args: &AddArgs, listed: Option<Option<&Path>>, path: &Path) -> Result<PathBuf> {
+/// auth directory of the file's colony.
+fn creds_out(args: &AddArgs, listed: Option<Option<&Path>>, path: &Path, auth: &Path) -> Result<PathBuf> {
     let name = &args.name;
     Ok(match (&args.out, listed) {
         (Some(out), _) => std::path::absolute(out)?,
@@ -218,7 +223,7 @@ fn creds_out(args: &AddArgs, listed: Option<Option<&Path>>, path: &Path) -> Resu
         (None, Some(None)) => {
             bail!("the entry of {name} in {} names no creds; give --out or add `creds` to it", path.display())
         }
-        (None, None) => auth::default_dir()?.join(format!("{name}.creds")),
+        (None, None) => auth.join(format!("{name}.creds")),
     })
 }
 
@@ -231,7 +236,7 @@ type Uplink = (bool, enroll::Leaf, PathBuf);
 /// granted too are written where the daemon looks for them.
 async fn enrolled(
     args: &AddArgs,
-    host_settings: &HostSettings,
+    listing: &Listing,
     enrollment: &Path,
     url: &str,
     user: &KeyPair,
@@ -239,13 +244,19 @@ async fn enrolled(
 ) -> Result<(String, Option<Uplink>)> {
     let name = &args.name;
     let mut uplink = None;
-    let leaf = leaf_node(args.leaf_config.as_deref())?;
+    let host_settings = &listing.host;
+    // The file's colony's leaf node, never the machine's default of another colony: none where its file is absent.
+    let conf = args.leaf_config.clone().or_else(|| Some(listing.leaf_config.clone()).filter(|conf| conf.exists()));
+    let leaf = match conf {
+        Some(conf) => leaf_node(Some(&conf))?,
+        None => None,
+    };
     let through = leaf.as_ref().map_or_default(|(_, l)| format!(" through the leaf node of {}", l.machine));
     let plan = HostPlan::new(
         host_settings,
         leaf.as_ref().map(|(_, l)| &l.machine),
         &ants_daemon::colony::machine().await,
-        auth::default_dir()?.join("host.creds"),
+        listing.auth.join("host.creds"),
     );
     let host = match plan {
         HostPlan::Have => None,
@@ -395,14 +406,14 @@ fn tell_completed(name: &UserId, out: &Path, uplink: Option<&Uplink>, path: &Pat
              `ants leaf outbox MACHINE --add-ant {name}`"
         ),
     }
-    let mut services = Services::local();
+    let mut services = Services::active();
     match services.apply(Service::Daemon, Action::Reload, path) {
         Outcome::Done(command) => println!("daemon reloaded to serve {name} ({command})"),
         Outcome::NotRunning => println!("the daemon service is not running; it serves {name} once started"),
         outcome => println!(
             "{}serve {name}: reload `ants daemon` with SIGHUP, or its service ({}); the ants it serves carry on",
             failure(outcome),
-            crate::service::manual(Service::Daemon, Action::Reload)
+            crate::service::manual_for(Service::Daemon, Action::Reload, crate::service::active_colony())
         ),
     }
     if let Some((true, _, conf)) = uplink {
@@ -441,6 +452,10 @@ fn entry(
     }
     checked.into_config(nats, &summary.harnesses)?;
     let entry = config::entry(&p)?;
+    // Not written to the entry: the daemon puts the home of an ant naming none under the file's `homes` itself.
+    if let (None, Some(homes)) = (&p.home, &summary.homes) {
+        p.home = Some(homes.join(p.name.as_str()));
+    }
     Ok((p, entry))
 }
 
@@ -570,6 +585,30 @@ mod tests {
         std::fs::write(dir.join("h.creds"), "").unwrap();
         assert_eq!(HostPlan::new(&named, Some(&m("m2")), "box", out), HostPlan::Have, "the daemon's credentials exist");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_ant_added_to_a_colonys_file_has_its_home_credentials_and_leaf_node_of_the_colony() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cmd {
+            #[command(flatten)]
+            add: AddArgs,
+        }
+        let dir = ants_test_support::scratch_dir("add-homes").canonicalize().unwrap();
+        let config = dir.join("config.toml");
+        std::fs::write(&config, "harness = \"copilot\"\nhuman = \"human\"\nhomes = \"agents\"\nauth_dir = \"keys\"\n")
+            .unwrap();
+        let args = Cmd::try_parse_from(["add", "dev-a", "--config", config.to_str().unwrap()]).unwrap().add;
+        let base = Ant::new(args.name.clone(), dir.clone());
+        let listing = listing(&args, base, "nats://127.0.0.1:4222", None).unwrap();
+        assert_eq!(listing.out, dir.join("keys/dev-a.creds"), "its credentials go to the colony's auth directory");
+        assert_eq!(listing.auth, dir.join("keys"), "so do the host credentials an enrollment asks for");
+        assert_eq!(listing.leaf_config, dir.join("keys/leaf.conf"), "the leaf node it renews is the colony's");
+        let (ant, entry) = listing.entry.unwrap();
+        assert_eq!(crate::ants::export::home_of(&ant).unwrap(), dir.join("agents/dev-a"));
+        assert!(!entry.contains("\nhome = "), "the daemon puts it there itself: {entry}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

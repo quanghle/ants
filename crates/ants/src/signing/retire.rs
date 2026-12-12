@@ -447,7 +447,7 @@ pub async fn retire(
     let name = &args.name;
     let path = match &args.config {
         Some(path) => path.clone(),
-        None => config::default_path()?,
+        None => crate::defaults::config_file()?,
     };
     let left = crate::auth::default_dir()?.join(format!("{name}.creds"));
     let listed = config::load(&path)?.ants.iter().any(|a| a.name == *name);

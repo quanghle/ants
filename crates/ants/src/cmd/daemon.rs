@@ -1,7 +1,7 @@
 //! `ants daemon`: serve the ants of the config file.
 
 use ants_daemon::admin::ConfigFile;
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::connection::Connection;
 use crate::node::natsd;
@@ -19,11 +19,12 @@ pub(crate) async fn run(conn: &Connection<'_>, args: serve::DaemonArgs) -> Resul
     let mut triggers = reload::Triggers::new(config.clone(), Some(dropins), reload::CHECK_EVERY)?;
     let edited = ConfigFile::new(config.clone(), triggers.edits());
     triggers.watch_shared(edited.shared.subscribe());
-    triggers.watch_creds(ants_daemon::config::builtins::creds_files()?);
     let host_creds = triggers.host_creds();
     let hostname = ants_daemon::colony::machine().await;
     let startup = || serve::ants(args, &default_path, &hostname, conn.creds);
     let listed = startup()?;
+    let dirs = listed.dirs.clone();
+    triggers.watch_creds(ants_daemon::config::builtins::creds_files(&dirs));
     ants_daemon::limits::files::raise_for(ants_daemon::limits::files::needed(
         listed.ants.iter().map(|a| a.max_harnesses),
     ));
@@ -33,6 +34,14 @@ pub(crate) async fn run(conn: &Connection<'_>, args: serve::DaemonArgs) -> Resul
     let managed = nats_server.as_ref().map(|_| serve::outage::Managed { url: local_url.clone(), config });
     let _outages = serve::outage::watch(managed);
     let served = |listed: serve::Listed| {
+        if (&listed.dirs.auth, &listed.dirs.homes) != (&dirs.auth, &dirs.homes) {
+            bail!(
+                "auth_dir or homes changed (now {} and {}): they name the files of the colony this daemon serves; \
+                 restart the daemon to serve them",
+                listed.dirs.auth.display(),
+                listed.dirs.homes.display()
+            );
+        }
         if listed.nats_server != nats_server {
             tracing::warn!("the [nats_server] table changed; it takes effect on a restart");
         }
@@ -50,10 +59,11 @@ pub(crate) async fn run(conn: &Connection<'_>, args: serve::DaemonArgs) -> Resul
             }
         }
         let schedules = scheduler::resolve(listed.schedules, conn.nats, domain)?;
+        let leaf_config = listed.leaf_config.clone();
         let settings = listed.host.clone().or(listed.sense_link);
         host_creds.watch(settings.as_ref().map_or_default(|s| s.creds_candidates(&hostname)));
         let host = serve::host(listed.host, &configs, conn.nats, domain, Some(edited.clone()))
-            .map(|(host, ants)| (ants_daemon::host::Host { leaf: serve::leaf_node(), ..host }, ants));
+            .map(|(host, ants)| (ants_daemon::host::Host { leaf: Some(serve::leaf_node(&leaf_config)), ..host }, ants));
         let sense = serve::sense_link(host.as_ref().map(|(h, _)| h), settings, &configs, conn.nats, domain, &hostname);
         let shared = Some(edited.shared.clone());
         Ok(serve::Served { configs, schedules, metrics: listed.metrics, host, sense, shared, machine: listed.machine })

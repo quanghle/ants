@@ -28,6 +28,7 @@ use crate::scheduler;
 pub(crate) use self::running::creds_snapshot;
 pub use self::selection::{AntOptions, DaemonArgs, Listed, ants, ants_on_reload, config_file, configs};
 
+mod guard;
 pub(crate) mod outage;
 mod renewing;
 mod running;
@@ -140,16 +141,15 @@ pub fn sense_link(
 /// to serve the ants with them rather than restart them once read.
 const SHARED_FIRST_READ: Duration = Duration::from_secs(5);
 
-/// The machine's leaf node, at ~/.config/ants/leaf.conf, whose uplink an add order renews to carry the ant added
-/// ([`crate::node::leaf::uplink::renew_and_reconnect`]); none without a home directory.
-pub fn leaf_node() -> Option<LeafNode> {
-    let conf = crate::node::leaf::default_path().ok()?;
-    Some(LeafNode {
-        conf,
+/// The leaf node of the daemon's colony, configured at `conf` ([`ants_daemon::config::Dirs::leaf_config`]), whose
+/// uplink an add order renews to carry the ant added ([`crate::node::leaf::uplink::renew_and_reconnect`]).
+pub fn leaf_node(conf: &std::path::Path) -> LeafNode {
+    LeafNode {
+        conf: conf.to_owned(),
         uplink: crate::node::leaf::read_uplink,
         renew: crate::node::leaf::uplink::renew_and_reconnect,
         shrink: |conf, asked, shrunk| crate::node::leaf::uplink::shrink_and_reconnect(conf, Some(asked), shrunk),
-    })
+    }
 }
 
 /// How [`run`] ended.

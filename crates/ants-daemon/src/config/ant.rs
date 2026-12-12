@@ -3,7 +3,7 @@
 //! otherwise ([`builtin_messenger`]), and the sage while an ant names it ([`builtin_sage`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use serde::Deserialize;
 use super::sage::Sage;
 use super::{
     DEFAULT_APPROVAL_TIMEOUT, DEFAULT_ESCALATE_AFTER, DEFAULT_ESCALATION_REMINDER, DEFAULT_IDLE_TIMEOUT,
-    DEFAULT_MAX_HARNESSES, DEFAULT_MAX_TOOL_CALLS, DEFAULT_PROMPT_TIMEOUT, DEFAULT_SPEND_WARN_PERCENT, home_dir,
+    DEFAULT_MAX_HARNESSES, DEFAULT_MAX_TOOL_CALLS, DEFAULT_PROMPT_TIMEOUT, DEFAULT_SPEND_WARN_PERCENT, Dirs, home_dir,
 };
 use crate::daemon::{
     Config, Connection, Dispatch, HarnessSettings, Policy, Pooling, Presence, Spending, Storage, WorktreeSettings,
@@ -556,30 +556,25 @@ impl Ant {
 
 /// The ant a file serves unless it sets `messenger = false`: the file's `harness`, with its default model, reasoning
 /// effort and context, and otherwise the settings of an ant that sets nothing. Its home and workdir are
-/// `~/.ants/agents/system-messenger`, created when it starts, and its credentials
-/// `~/.config/ants/auth/system-messenger.creds` (from `ants auth builtin messenger`) if that file exists; on a
-/// server taking credentials, a machine without that file leaves it to another ([`super::builtins`]).
-pub fn builtin_messenger(harness: Option<&str>, home: &Path) -> Ant {
-    builtin(BuiltinAnt::Messenger, harness, home)
+/// `system-messenger` in the homes directory (`~/.ants/agents`), created when it starts, and its credentials
+/// `system-messenger.creds` in the auth directory (`~/.config/ants/auth`, from `ants auth builtin messenger`) if that
+/// file exists, both as `dirs` has them; on a server taking credentials, a machine without that file leaves it to
+/// another ([`super::builtins`]).
+pub fn builtin_messenger(harness: Option<&str>, dirs: &Dirs) -> Ant {
+    builtin(BuiltinAnt::Messenger, harness, dirs)
 }
 
 /// The ant a file serves while one of its ants names `system-sage` as its sage (`super::sage::settle`); set up,
 /// and left to another machine, as the built-in messenger is ([`builtin_messenger`]), with its own home and
 /// credentials. Its shared settings, such as its model and reasoning effort, change as any ant's.
-pub fn builtin_sage(harness: Option<&str>, home: &Path) -> Ant {
-    builtin(BuiltinAnt::Sage, harness, home)
+pub fn builtin_sage(harness: Option<&str>, dirs: &Dirs) -> Ant {
+    builtin(BuiltinAnt::Sage, harness, dirs)
 }
 
-/// Where the credentials of the built-in ant `name` belong: `~/.config/ants/auth/<name>.creds`, `home` standing for
-/// `~`.
-pub(super) fn builtin_creds(name: &UserId, home: &Path) -> PathBuf {
-    home.join(".config/ants/auth").join(format!("{name}.creds"))
-}
-
-fn builtin(kind: BuiltinAnt, harness: Option<&str>, home: &Path) -> Ant {
+fn builtin(kind: BuiltinAnt, harness: Option<&str>, dirs: &Dirs) -> Ant {
     let name = kind.id();
-    let dir = super::default_home(home, name.as_str());
-    let creds = builtin_creds(&name, home);
+    let dir = dirs.home_of(name.as_str());
+    let creds = dirs.creds_of(name.as_str());
     Ant {
         harness: harness.map(str::to_owned),
         home: Some(dir.clone()),

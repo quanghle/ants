@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 use ants_proto::{BuiltinAnt, UserId};
 use anyhow::{Result, bail};
 
-use super::ant::builtin_creds;
-use super::{Ant, HostSettings, Loaded, home_dir};
+use super::{Ant, Dirs, HostSettings, Loaded};
 use crate::harness;
 
 /// A built-in ant the file serves but the machine leaves to another, the server taking credentials and the ant having
@@ -18,14 +17,14 @@ use crate::harness;
 pub struct Elsewhere {
     /// The ant as the machine would serve it, without credentials.
     pub ant: Ant,
-    /// Where its credentials belong: `~/.config/ants/auth/<name>.creds`.
+    /// Where its credentials belong: `<name>.creds` in the auth directory.
     pub creds: PathBuf,
 }
 
-/// Where the credentials of each built-in ant belong, which the machine serving it or not depends on.
-pub fn creds_files() -> Result<Vec<PathBuf>> {
-    let home = home_dir()?;
-    Ok(BuiltinAnt::ALL.into_iter().map(|builtin| builtin_creds(&builtin.id(), &home)).collect())
+/// Where the credentials of each built-in ant belong in the auth directory of `dirs`, which the machine serving it or
+/// not depends on.
+pub fn creds_files(dirs: &Dirs) -> Vec<PathBuf> {
+    BuiltinAnt::ALL.into_iter().map(|builtin| dirs.creds_of(builtin.id().as_str())).collect()
 }
 
 /// Whether the server takes credentials, as the machine's `host` credentials, those of one of `ants` or the CLI's
@@ -36,13 +35,13 @@ pub(super) fn takes_credentials(ants: &[Ant], host: &HostSettings, cli: bool) ->
 }
 
 /// Take out of `ants` the built-in ones the machine leaves to another, those without credentials, where the server
-/// takes some (`takes`, [`takes_credentials`]), `home` standing for `~`.
-pub(super) fn leave(ants: &mut Vec<Ant>, takes: bool, home: &Path) -> Vec<Elsewhere> {
+/// takes some (`takes`, [`takes_credentials`]), their credentials belonging in the auth directory of `dirs`.
+pub(super) fn leave(ants: &mut Vec<Ant>, takes: bool, dirs: &Dirs) -> Vec<Elsewhere> {
     if !takes {
         return Vec::new();
     }
     ants.extract_if(.., |ant| ant.builtin.is_some() && ant.creds.is_none())
-        .map(|ant| Elsewhere { creds: builtin_creds(&ant.name, home), ant })
+        .map(|ant| Elsewhere { creds: dirs.creds_of(ant.name.as_str()), ant })
         .collect()
 }
 
@@ -87,10 +86,10 @@ impl Loaded {
             ),
             (None, _) => bail!(
                 "--creds (ANTS_CREDS) stands for one ant's credentials, and the file lists no [[ant]]: a built-in \
-                 ant takes them from ~/.config/ants/auth/<name>.creds, or from --creds with --ant naming it"
+                 ant takes them from <name>.creds in the auth directory, or from --creds with --ant naming it"
             ),
         }
-        self.elsewhere.extend(leave(&mut self.ants, true, &self.home));
+        self.elsewhere.extend(leave(&mut self.ants, true, &self.dirs));
         Ok(())
     }
 }

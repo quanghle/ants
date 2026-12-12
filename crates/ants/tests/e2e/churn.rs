@@ -157,7 +157,7 @@ pub fn reloads_under_traffic_lose_no_message() {
 
 /// Write `text` over `path` in place, 64 bytes at a time, calling `midway` halfway and leaving the file half written
 /// a while after.
-fn write_in_pieces(path: &Path, text: &str, midway: &impl Fn()) {
+pub(super) fn write_in_pieces(path: &Path, text: &str, midway: &impl Fn()) {
     let mut file = std::fs::File::create(path).unwrap();
     let half = text.len() / 2 / 64;
     for (i, piece) in text.as_bytes().chunks(64).enumerate() {
@@ -172,7 +172,7 @@ fn write_in_pieces(path: &Path, text: &str, midway: &impl Fn()) {
 }
 
 /// How many replies, by any ant, carry each token.
-fn answers(ants: &impl Fn(&[&str]) -> Command) -> HashMap<String, usize> {
+pub(super) fn answers(ants: &impl Fn(&[&str]) -> Command) -> HashMap<String, usize> {
     let mut search = ants(&["thread", "search", "--since", "1h", "--limit", "100000", "--json"]);
     count_tokens(&mut search, None, |text| {
         let (sender, n) = text[4..].split_once('x')?;

@@ -34,7 +34,7 @@ pub(crate) async fn run(
     }
     let path = match config {
         Some(path) => path,
-        None => config::default_path()?,
+        None => crate::defaults::config_file()?,
     };
     let loaded = config::load(&path)?;
     let listed = loaded.ants.iter().find(|a| a.name == *ant).with_context(|| {

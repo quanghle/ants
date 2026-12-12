@@ -43,7 +43,7 @@ pub(crate) async fn run(nats: &Nats<'_>, command: ScheduleCommand) -> Result<()>
         ScheduleCommand::List { ant, json, config, machine: None } => {
             let path = match config {
                 Some(path) => path,
-                None => ants_daemon::config::default_path()?,
+                None => crate::defaults::config_file()?,
             };
             schedules::list(nats, schedules::Source::Here(&path), ant.as_ref(), json).await
         }

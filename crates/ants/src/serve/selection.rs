@@ -290,6 +290,11 @@ pub struct Listed {
     pub nats_server: Option<config::NatsServer>,
     /// The file's `auto_update`: only when the daemon serves the whole file, off otherwise.
     pub auto_update: config::AutoUpdate,
+    /// Where the file has the colony's credentials looked for and its ants' homes ([`config::Dirs`]); the defaults for
+    /// an ant described by flags.
+    pub dirs: config::Dirs,
+    /// The leaf node's configuration the daemon inspects and renews the uplink of ([`config::Dirs::leaf_config`]).
+    pub leaf_config: PathBuf,
 }
 
 /// The ants to serve, the harnesses they may name and the schedules to run: those of the config file, or for an ant
@@ -342,6 +347,9 @@ fn select(
             let (managers, host, machine, nats_server) = (None, None, None, None);
             let sense_link = Some(HostSettings { nats: None, js_domain: None, ..summary.host });
             let auto_update = config::AutoUpdate::Off;
+            super::guard::one_colony(std::slice::from_ref(&ant), &[], sense_link.as_ref())?;
+            let dirs = config::Dirs::default_in(&std::env::home_dir().context("no home directory")?);
+            let leaf_config = dirs.leaf_config(None);
             Ok(Listed {
                 ants: vec![ant],
                 harnesses,
@@ -353,6 +361,8 @@ fn select(
                 machine,
                 nats_server,
                 auto_update,
+                dirs,
+                leaf_config,
             })
         }
         Source::File(path) => {
@@ -388,7 +398,13 @@ fn select(
             let nats_server = loaded.nats_server.filter(|_| whole);
             let auto_update = if whole { loaded.auto_update } else { config::AutoUpdate::Off };
             let ants = pick(loaded.ants, &loaded.elsewhere, args, &path)?;
+            let host_settings = host.as_ref().or(sense_link.as_ref());
+            super::guard::one_colony(&ants, &schedules, host_settings)
+                .with_context(|| format!("config {}", path.display()))?;
             let harnesses = loaded.harnesses;
+            // A daemon not serving the whole file does not run its `[nats_server]`, so that server's leaf node is not its.
+            let leaf_config = if whole { loaded.leaf_config } else { loaded.dirs.leaf_config(None) };
+            let dirs = loaded.dirs;
             Ok(Listed {
                 ants,
                 harnesses,
@@ -400,6 +416,8 @@ fn select(
                 machine,
                 nats_server,
                 auto_update,
+                dirs,
+                leaf_config,
             })
         }
     }

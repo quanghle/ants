@@ -14,7 +14,7 @@ use clap_complete::engine::ArgValueCandidates;
 use crate::completions;
 use crate::connection::{Connection, Nats};
 use crate::messages::send;
-use crate::service::{Action, Outcome, Service, Services, failure, manual};
+use crate::service::{Action, Outcome, Service, Services, active_colony, failure, manual_for};
 use crate::tools::{
     self, Answer, Update, answer_request, details, find, pending, qualified, row, state, suggestion, suggestion_text,
 };
@@ -78,7 +78,7 @@ pub(crate) async fn run(conn: &Connection<'_>, command: ToolsCommand) -> Result<
             let config = match (rule, config) {
                 (false, _) => None,
                 (true, Some(path)) => Some(path),
-                (true, None) => Some(ants_daemon::config::default_path()?),
+                (true, None) => Some(crate::defaults::config_file()?),
             };
             decide_request(&nats()?, &id, verdict, config.as_deref(), None).await
         }
@@ -234,7 +234,7 @@ pub(crate) async fn decide_request(
 
 /// Reload the daemon serving the config file at `path`, for `ant` to take its new allow list, or say how.
 fn reload_daemon(path: &Path, ant: &UserId) {
-    match Services::local().apply(Service::Daemon, Action::Reload, path) {
+    match Services::active().apply(Service::Daemon, Action::Reload, path) {
         Outcome::Done(command) => {
             println!("daemon reloaded ({command}): {ant} restarts with the rule once its prompts in flight finish");
         }
@@ -242,7 +242,7 @@ fn reload_daemon(path: &Path, ant: &UserId) {
         outcome => println!(
             "{}reload `ants daemon` with SIGHUP, or its service ({}), for {ant} to take the rule",
             failure(outcome),
-            manual(Service::Daemon, Action::Reload)
+            manual_for(Service::Daemon, Action::Reload, active_colony())
         ),
     }
 }

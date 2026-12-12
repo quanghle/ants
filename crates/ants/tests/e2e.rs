@@ -33,6 +33,8 @@ const POLL: Duration = Duration::from_millis(100);
 
 #[path = "e2e/churn.rs"]
 mod churn;
+#[path = "e2e/colonies.rs"]
+mod colonies;
 #[path = "e2e/flood.rs"]
 mod flood;
 #[path = "e2e/full.rs"]
@@ -70,7 +72,7 @@ fn main() {
         [mode, log] if mode == "lifecycle-probe-provider" => return lifecycle_burst::provider(Path::new(log)),
         _ => {}
     }
-    let tests: [(&str, fn()); 23] = [
+    let tests: [(&str, fn()); 25] = [
         ("ask_gets_the_reply_of_a_daemon_harness", ask_gets_the_reply_of_a_daemon_harness),
         ("a_daemon_exits_once_its_executable_was_replaced", a_daemon_exits_once_its_executable_was_replaced),
         ("custom_whoami_and_tools_reach_the_harness", custom_whoami_and_tools_reach_the_harness),
@@ -98,6 +100,14 @@ fn main() {
         ),
         ("a_flood_of_messages_is_answered_once_each", flood::a_flood_of_messages_is_answered_once_each),
         ("reloads_under_traffic_lose_no_message", churn::reloads_under_traffic_lose_no_message),
+        (
+            "two_colonies_on_a_machine_share_no_file_or_socket",
+            colonies::two_colonies_on_a_machine_share_no_file_or_socket,
+        ),
+        (
+            "credentials_of_another_colony_or_half_written_are_refused_and_the_ants_stay",
+            colonies::credentials_of_another_colony_or_half_written_are_refused_and_the_ants_stay,
+        ),
         ("a_flapping_uplink_loses_no_message", leaf::a_flapping_uplink_loses_no_message),
         ("a_restarted_server_is_asked_for_nothing_denied", restart::a_restarted_server_is_asked_for_nothing_denied),
         ("lost_consumers_are_created_again", restart::lost_consumers_are_created_again),

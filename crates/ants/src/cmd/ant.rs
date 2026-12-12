@@ -291,7 +291,7 @@ pub(crate) async fn run(nats: &crate::connection::Nats<'_>, command: AntCommand)
         AntCommand::Show { ant, json, config } => {
             let path = match config {
                 Some(path) => path,
-                None => ants_daemon::config::default_path()?,
+                None => crate::defaults::config_file()?,
             };
             let caps = ants_daemon::config::Summary::load(&path)?.caps;
             Box::pin(ant::show(nats, ant, &caps, json)).await

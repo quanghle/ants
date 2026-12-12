@@ -79,6 +79,9 @@ pub(super) fn settle_ant(
         })?;
         ant.home = ant.home.as_deref().map(abs);
         ant.creds = ant.creds.as_deref().map(abs);
+        if let (None, Some(homes)) = (&ant.home, &file.homes) {
+            ant.home = Some(abs(homes).join(ant.name.as_str()));
+        }
     }
     if ant.nats.is_none() {
         ant.nats.clone_from(&file.nats);

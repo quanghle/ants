@@ -37,7 +37,7 @@ pub(crate) async fn run(conn: &Connection<'_>, args: SpendArgs) -> Result<()> {
     let SpendArgs { ant, thread, days, json, config } = args;
     let path = match config {
         Some(path) => path,
-        None => ants_daemon::config::default_path()?,
+        None => crate::defaults::config_file()?,
     };
     let caps = ants_daemon::config::Summary::load(&path)?.caps;
     spend::show(&conn.nats()?, &spend::Select { ant, thread, days }, &caps, json).await

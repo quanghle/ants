@@ -15,6 +15,7 @@
 #   scripts/install-units.sh --bridge https://hub.example/bridge --bridge-token FILE   # and `ants bridge connect`
 #   scripts/install-units.sh --no-daemon --bridge-serve --bridge-token FILE           # on the hub, `ants bridge serve`
 #   scripts/install-units.sh --out DIR               # only write the filled-in units into DIR, for review
+#   scripts/install-units.sh --colony work           # the units of the colony `work`, beside the machine's own
 #   scripts/install-units.sh --managed-nats          # the daemon only; it runs nats-server from [nats_server]
 #
 # Options:  --ants PATH              ants binary (default: ants on PATH)
@@ -22,6 +23,14 @@
 #                                    or on PATH)
 #           --nats-conf FILE         nats-server configuration (default: ~/.config/ants/leaf.conf)
 #           --config FILE            daemon config file (default: ~/.ants/config.toml)
+#           --colony NAME            install the daemon, nats-server and signer units of a second colony on this
+#                                    machine, each colony served by a daemon of its own (docs/operations.md,
+#                                    Several colonies on one machine): ants-daemon@NAME.service on Linux,
+#                                    ants.daemon.NAME.plist on macOS, logging in ~/Library/Logs/ants/NAME; the
+#                                    defaults become ~/.ants/colonies/NAME/config.toml for --config and
+#                                    ~/.config/ants/colonies/NAME/leaf.conf for --nats-conf. NAME is a-z, 0-9, - and _,
+#                                    starting with a letter or digit; the machine's other services (channel manager,
+#                                    webhook, tunnels, bridge) take no colony
 #           --managed-nats           no nats-server service: the daemon starts nats-server itself, from the
 #                                    [nats_server] table of --config (see docs/config.md); not with --nats-conf,
 #                                    --nats-server or --no-daemon. Refuses while an ants-nats service is installed
@@ -86,10 +95,12 @@ find_nats_server() {
 root=$(cd "$(dirname "$0")/.." && pwd)
 ants=
 nats_server=
-nats_conf=$HOME/.config/ants/leaf.conf
+nats_conf=
 nats_conf_given=
 managed=
-config=$HOME/.ants/config.toml
+config=
+config_given=
+colony=
 daemon=1
 devtunnel=
 tunnel=
@@ -112,7 +123,8 @@ while [ $# -gt 0 ]; do
     --nats-server) nats_server=$2; shift 2 ;;
     --nats-conf) nats_conf=$2; nats_conf_given=1; shift 2 ;;
     --managed-nats) managed=1; shift ;;
-    --config) config=$2; shift 2 ;;
+    --config) config=$2; config_given=1; shift 2 ;;
+    --colony) colony=$2; shift 2 ;;
     --no-daemon) daemon=; shift ;;
     --channel-manager) channel_creds=$2; shift 2 ;;
     --signer) signer=1; shift ;;
@@ -128,10 +140,27 @@ while [ $# -gt 0 ]; do
     --webhook) webhook=1; shift ;;
     --webhook-config) webhook_config=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
-    -h | --help) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,62p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
     esac
 done
+
+if [ -n "$colony" ]; then
+    case "$colony" in
+    [a-z0-9]*) ;;
+    *) die "--colony $colony: a colony's name starts with a letter or digit" ;;
+    esac
+    case "$colony" in
+    *[!a-z0-9_-]*) die "--colony $colony: a colony's name takes only a-z, 0-9, - and _" ;;
+    esac
+    [ ${#colony} -le 63 ] || die "--colony: a colony's name takes at most 63 characters"
+    [ -z "$channel_creds$webhook$tunnel$host_tunnel$bridge_url$bridge_serve" ] ||
+        die "--colony: the channel manager, webhook, tunnels and bridge are the machine's services; install them without --colony"
+    [ -n "$nats_conf" ] || nats_conf=$HOME/.config/ants/colonies/$colony/leaf.conf
+    [ -n "$config" ] || config=$HOME/.ants/colonies/$colony/config.toml
+fi
+[ -n "$nats_conf" ] || nats_conf=$HOME/.config/ants/leaf.conf
+[ -n "$config" ] || config=$HOME/.ants/config.toml
 
 if [ -n "$managed" ]; then
     [ -z "$nats_conf_given" ] || die "--managed-nats and --nats-conf: give one (the daemon runs the config of its [nats_server])"
@@ -195,6 +224,21 @@ if [ -z "$managed" ] && [ -z "$tunnel$bridge_url" ] && [ -f "$nats_conf" ] &&
         "$nats_conf" '--devtunnel TUNNEL or --bridge URL' >&2
 fi
 
+# The installed name of the unit file $1 of contrib/: the daemon's, the nats-server's and the signer's carry the
+# colony's name where one is given, as ants-daemon@NAME.service and ants.daemon.NAME.plist.
+installed_as() {
+    if [ -n "$colony" ]; then
+        case "$1" in
+        ants.daemon.plist | ants.nats.plist | ants.signer.plist) printf '%s.%s.plist\n' "${1%.plist}" "$colony"; return ;;
+        ants-daemon.service | ants-nats.service | ants-signer.service)
+            printf '%s@%s.service\n' "${1%.service}" "$colony"
+            return
+            ;;
+        esac
+    fi
+    printf '%s\n' "$1"
+}
+
 with_nats=1
 [ -z "$managed" ] || with_nats=
 case "$(uname -s)" in
@@ -203,7 +247,8 @@ Darwin)
     nats_unit=ants.nats.plist
     units="${tunnel:+ants.devtunnel.plist }${bridge_url:+ants.bridge.plist }${with_nats:+$nats_unit}${daemon:+ ants.daemon.plist}${channel_creds:+ ants.channels.plist}${signer:+ ants.signer.plist}${webhook:+ ants.webhook.plist}${host_tunnel:+ ants.devtunnel-host.plist}${bridge_serve:+ ants.bridge-serve.plist} ants.logrotate.plist"
     dest=${out:-$HOME/Library/LaunchAgents}
-    logs=$HOME/Library/Logs/ants
+    logs_root=$HOME/Library/Logs/ants
+    logs=$logs_root${colony:+/$colony}
     ;;
 Linux)
     kind=systemd
@@ -211,9 +256,11 @@ Linux)
     units="${tunnel:+ants-devtunnel.service }${bridge_url:+ants-bridge.service }${with_nats:+$nats_unit}${daemon:+ ants-daemon.service}${channel_creds:+ ants-channels.service}${signer:+ ants-signer.service}${webhook:+ ants-webhook.service}${host_tunnel:+ ants-devtunnel-host.service}${bridge_serve:+ ants-bridge-serve.service}"
     dest=${out:-$HOME/.config/systemd/user}
     logs=
+    logs_root=
     ;;
 *) die "unsupported system: $(uname -s)" ;;
 esac
+nats_unit=$(installed_as "$nats_unit")
 if [ -n "$managed" ] && [ -z "$out" ] && [ -f "$dest/$nats_unit" ]; then
     if [ "$kind" = launchd ]; then
         remove="launchctl bootout gui/$(id -u)/${nats_unit%.plist} && rm $dest/$nats_unit"
@@ -235,9 +282,9 @@ escape() {
 }
 
 # Lines marked @IF_X@ stay only when X is given, those marked @IF_NO_X@ only when not; the marker goes. X: TOKEN (a
-# devtunnel token file), BRIDGE_TOKEN, BRIDGE_PROXY, BRIDGE_CA.
+# devtunnel token file), BRIDGE_TOKEN, BRIDGE_PROXY, BRIDGE_CA, COLONY (`--colony`, the colony the signer acts in).
 drop=
-for flag in "TOKEN=$token_file" "BRIDGE_TOKEN=$bridge_token" "BRIDGE_PROXY=$bridge_proxy" "BRIDGE_CA=$bridge_ca"; do
+for flag in "TOKEN=$token_file" "BRIDGE_TOKEN=$bridge_token" "BRIDGE_PROXY=$bridge_proxy" "BRIDGE_CA=$bridge_ca" "COLONY=$colony"; do
     if [ -n "${flag#*=}" ]; then
         drop="$drop/@IF_NO_${flag%%=*}@/d;"
     else
@@ -245,15 +292,34 @@ for flag in "TOKEN=$token_file" "BRIDGE_TOKEN=$bridge_token" "BRIDGE_PROXY=$brid
     fi
 done
 
+# Names the colony in the units that carry it: the launchd labels, and the systemd units they wait for.
+colony_names=
+if [ -n "$colony" ]; then
+    for name in daemon nats signer; do
+        if [ "$kind" = launchd ]; then
+            colony_names="$colony_names/<string>ants\\.$name<\\/string>/s//<string>ants.$name.$colony<\\/string>/;"
+        else
+            colony_names="$colony_names/ants-$name\\.service/s//ants-$name@$colony.service/g;"
+        fi
+    done
+fi
+
 mkdir -p "$dest"
+targets=
 for unit in $units; do
+    target=$(installed_as "$unit")
+    targets="$targets $target"
+    unit_logs=$logs
+    [ "$unit" != ants.logrotate.plist ] || unit_logs=$logs_root
     sed -e "$drop" \
+        -e "$colony_names" \
         -e 's/[[:space:]]*<!-- @IF_[A-Z_]*@ -->//' \
         -e 's/^@IF_[A-Z_]*@//' \
         -e "s|@ANTS@|$(escape "$ants")|g" \
         -e "s|@NATS_SERVER@|$(escape "$nats_server")|g" \
         -e "s|@NATS_CONF@|$(escape "$nats_conf")|g" \
         -e "s|@CONFIG@|$(escape "$config")|g" \
+        -e "s|@COLONY@|$(escape "$colony")|g" \
         -e "s|@WEBHOOK_CONFIG@|$(escape "$webhook_config")|g" \
         -e "s|@DEVTUNNEL@|$(escape "$devtunnel")|g" \
         -e "s|@TUNNEL@|$(escape "$tunnel")|g" \
@@ -265,19 +331,19 @@ for unit in $units; do
         -e "s|@BRIDGE_PROXY@|$(escape "$bridge_proxy")|g" \
         -e "s|@BRIDGE_CA@|$(escape "$bridge_ca")|g" \
         -e "s|@PATH@|$(escape "$PATH")|g" \
-        -e "s|@LOGS@|$(escape "$logs")|g" \
-        "$root/contrib/$kind/$unit" >"$dest/$unit"
+        -e "s|@LOGS@|$(escape "$unit_logs")|g" \
+        "$root/contrib/$kind/$unit" >"$dest/$target"
     if [ "$kind" = launchd ] && command -v plutil >/dev/null 2>&1; then
-        plutil -lint -s "$dest/$unit" || die "$dest/$unit is not a valid property list"
+        plutil -lint -s "$dest/$target" || die "$dest/$target is not a valid property list"
     fi
-    printf '%s\n' "$dest/$unit"
+    printf '%s\n' "$dest/$target"
 done
 [ -z "$out" ] || exit 0
 
 if [ "$kind" = launchd ]; then
     mkdir -p "$logs"
     domain=gui/$(id -u)
-    for unit in $units; do
+    for unit in $targets; do
         label=${unit%.plist}
         if launchctl bootout "$domain/$label" 2>/dev/null; then
             i=0
@@ -290,15 +356,16 @@ if [ "$kind" = launchd ]; then
     done
     printf 'started; logs in %s\n' "$logs"
 else
-    names=$(printf '%s\n' $units | tr '\n' ' ')
+    names=$(printf '%s\n' $targets | tr '\n' ' ')
     systemctl --user daemon-reload
     # shellcheck disable=SC2086
     systemctl --user enable $names
     # shellcheck disable=SC2086
     systemctl --user restart $names
+    at=${colony:+@$colony}
     printf 'started; logs: journalctl --user%s%s%s%s%s%s%s%s%s\n' "${tunnel:+ -u ants-devtunnel}" \
-        "${bridge_url:+ -u ants-bridge}" "${with_nats:+ -u ants-nats}" "${daemon:+ -u ants-daemon}" "${channel_creds:+ -u ants-channels}" \
-        "${signer:+ -u ants-signer}" \
+        "${bridge_url:+ -u ants-bridge}" "${with_nats:+ -u ants-nats$at}" "${daemon:+ -u ants-daemon$at}" "${channel_creds:+ -u ants-channels}" \
+        "${signer:+ -u ants-signer$at}" \
         "${webhook:+ -u ants-webhook}" "${host_tunnel:+ -u ants-devtunnel-host}" "${bridge_serve:+ -u ants-bridge-serve}"
     if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
         printf 'to keep them running without a login session: loginctl enable-linger %s\n' "$(id -un)"
