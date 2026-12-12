@@ -1,0 +1,1297 @@
+# Design: Sign-up on the host, accounts service, hosted colony signer, and terminal pairing
+
+Design for `docs/spec/accounts.md`, with
+[docs/spec/colony.md](../spec/colony.md#a-colony-on-a-hub),
+[docs/spec/colony.md](../spec/colony.md#humans-joining-and-leaving),
+[docs/spec/clients.md](../spec/clients.md#the-web-client),
+[docs/spec/operations.md](../spec/operations.md#setting-up), and
+[docs/spec/roadmap.md](../spec/roadmap.md) (`ants-7yv`, anthub PR #111 `1181e639`; build epic `ants-292`, step 1
+`ants-292.1`; un-deferring `ants-qg9.9`), aligned with anthub's multi-colony sharing spec (`hub-k53`, anthub PR #96
+`a9a883b0`; anthub design PR #104 `docs/design/sharing.md`) and ants-web's host page epic (`web-idv`, cross-team tasks
+`ants-k4m`, `ants-404`, `ants-9lt`). Builds on [docs/design/multi-colony.md](multi-colony.md).
+
+---
+
+## Problem and invariants
+
+Today `ants` requires an operator to provision every colony by hand (`ants auth init` / `ants auth init --shared`),
+run a single-colony `ants signer` that also embeds all four colony keepers (tasks, teams, trails, reactions) beside
+`account.nk`, and register humans exclusively through GitHub's device flow over public NATS bootstrap credentials
+(`crates/ants/src/signing/registrar.rs`, `crates/ants/src/cmd/login.rs`). A person with no colony cannot sign up on a
+shared host, Google and Apple sign-in do not exist, and a shared forge such as anthub cannot discover new colonies,
+verify cross-colony person identity, or receive rotated forge credentials without operator intervention.
+
+This design adds self-service sign-up on a shared host, splits the keyless colony keepers off `ants signer`
+(`ants-qg9.9`), defines the published directory and lifecycle contract in `ants-proto`, adds HTTPS terminal pairing
+(`ants login`) and two-phase key export (`ants colony export`), and generalizes self-hosted `ants signer` to Google,
+Apple, and GitHub — governed by nine invariants:
+
+1. **Zero new binary crates; single `ants` binary with opt-in `host` feature.** The standalone keyless keeper
+   (`ants keeper`) is compiled into the default `ants` binary for every colony. All four multi-tenant host services
+   (`ants host operator`, `ants host signer`, `ants host keeper`, `ants host accounts`) and `crates/ants`'s direct
+   `rusqlite` dependency sit behind a Cargo feature **`host`** (default off in user release archives, enabled via
+   `--features host` for host builds), keeping the user binary lean while staying one `ants` binary (Principle 6;
+   `scripts/check.sh --footprint` must stay `< 10 MB` idle RSS for `ants daemon` under both feature sets). Everything
+   reuses crates already in `Cargo.lock` (`ring`, `nkeys`, `hyper`, `tokio-rustls`, `async-nats`, `scrypt`,
+   `crypto_secretbox`, plus promoting bundled `rusqlite` from `ants-sense` and `zeroize` from `nkeys` to
+   `[workspace.dependencies]`).
+2. **Strict secret and process isolation.** Four host processes run under four distinct OS users with disjoint `0700`
+   state directories and zero shared secret files:
+   - The operator **root** key (`O…`) stays offline; only a delegated operator signing key lives in `ants host operator`
+     on a private network unreachable from the internet.
+   - Colonies' `(account.nk, store.nk)` keys live only in `ants host signer`, encrypted at rest, decrypted for one
+     signing call into `Zeroizing` memory, and cryptographically bound to their colony public key so one colony's key
+     can never sign for another.
+   - Colony keepers (`ants keeper` / `ants host keeper`) hold **no** account key (`ants-qg9.9`).
+   - OAuth/OIDC provider secrets and the accounts record-signing key live only in `ants host accounts`.
+3. **Identity check only at boundaries; never on the runtime path.** Google, Apple, and GitHub are contacted only at
+   sign-up, device pairing/sign-in, provider linking *(being added to `docs/spec/accounts.md` by `riju`)*, invitation
+   acceptance, recovery, and fresh-check gates for privileged actions *(admin pairing is spec; fresh checks on key
+   export, deletion, and unlinking are pending `quang`'s confirmation — see [Open questions](#open-questions-for-quang))*.
+   Renewals and all colony runtime traffic never call any identity provider. Provider tokens are used once to read
+   `(provider, sub)` and discarded immediately — never stored and never sent over NATS.
+4. **Stateless accounts API; zero sessions or cookies.** Following `docs/spec/clients.md`, neither the CDN Worker nor
+   the accounts service keeps bearer sessions or cookies. Authenticated API calls carry an unrevoked hosted-colony
+   device JWT (or, for a person with zero active hosted colonies, a short-lived person-only `ants-accounts-only` JWT
+   with zero NATS permissions) and a per-request Ed25519 signature with timestamp + nonce replay protection.
+5. **No private key ever travels.** Devices generate their own Ed25519 NKeys (`U…`, non-exportable WebCrypto in the
+   browser; local NKey + XKey in `ants login`). Registered services (anthub, hosted keeper) register their public `U…`
+   keys and receive only signed user JWTs. When an owner takes a colony's keys out, seeds are end-to-end X25519-sealed
+   to an ephemeral CLI key — never exposed to the browser or plaintext HTTP logs.
+6. **One-way boundary with anthub and external services (Principle 7).** `ants` never calls anthub and never depends on
+   it. `ants host accounts` publishes pinned-key-signed, zero-PII records on its own NATS bus account; readers (anthub,
+   and `ants host signer` for renewal membership checks) read them via a read-only `directory-reader` NATS role and keep
+   their last verified state across host outages.
+7. **Person identity is vouched by the host, not self-asserted by a colony.** Hosted human user JWTs carry
+   `ants-person:<person_id>`, but services like anthub honor that claim only when the host-signed `ColonyMembership`
+   record for `jwt.iss` currently lists `(person_id, jwt.name)`.
+8. **Shared-hub colony isolation preserved (`docs/design/multi-colony.md`).** Every hosted colony is an isolated
+   `(bus, store)` NATS account pair with `token_req: true` private store exports, per-colony activation JWTs, and
+   host-enforced JetStream/connection caps. Nothing in `ants` crosses colonies.
+9. **Self-hosted colonies stay first-class.** Every colony can still run on its own hub (`ants setup`, `ants auth`,
+   `ants signer`, `ants keeper`) with zero host dependency, and any hosted colony owner can take its keys out and adopt
+   them onto a self-hosted hub.
+
+---
+
+## Host topology, process isolation, and the operator's keys
+
+### Single-binary process topology
+
+All four host services are subcommands under `ants host` (compiled under Cargo feature `host`):
+
+| Subcommand | Role | OS user | State dir (`0700`) | Exclusive secrets (`0400` / systemd `LoadCredential=`) | Network exposure |
+| --- | --- | --- | --- | --- | --- |
+| `ants host operator --config FILE` | Operator-key service (NATS account CRUD & revocations) | `ants-operator` | `/var/lib/ants-operator` | `operator-signing.nk` (`O…`), `$SYS` account signing/user creds, internal peer CA | Private only (Unix domain socket or loopback mTLS); never public |
+| `ants host signer --config FILE` | Multi-tenant hosted colony signer | `ants-signer` | `/var/lib/ants-signer` | `signer.kek` (32-byte KEK), encrypted `signer.db` (`account.nk`/`store.nk` per colony), `directory-reader` creds for `accounts-bus`, internal mTLS key | Private internal RPC from `ants-accounts` + outbound internal RPC to `ants-operator` + outbound NATS to shared hub |
+| `ants host keeper --config FILE` | Multi-tenant keyless colony keeper pool (tasks, teams, trails, reactions, channels, in-memory buckets) | `ants-keeper` | `/var/lib/ants-keeper` | Keeper's own `U…` NKey seed(s) + colony-issued keeper/channel-manager JWTs (**no `A…`/`O…` keys**) | Private internal RPC from `ants-accounts` + outbound NATS to shared hub |
+| `ants host accounts --config FILE` | Accounts service, identity check, lifecycle orchestrator, directory publisher | `ants-accounts` | `/var/lib/ants-accounts` | Google/GitHub OAuth secrets, Apple `.p8` key, accounts record-signing key (`U…`), `accounts-bus` account key + NATS creds, internal mTLS client key | Public HTTPS (behind TLS reverse proxy) + private internal RPC to operator/signer/keeper + outbound NATS to `accounts-bus` |
+
+Internal RPC edges are strictly: `accounts -> operator`, `accounts -> signer`, `accounts -> keeper`, and
+`signer -> operator` (no `signer -> accounts` RPC; `ants host signer` reads membership from `accounts-bus` as a
+read-only `directory-reader`). Internal RPCs use HTTP/1.1 over Unix domain sockets (`/run/ants-<svc>/rpc.sock`, mode
+`0660`, verified by peer credentials: `SO_PEERCRED` on Linux — the production host target — and
+`getpeereid`/`LOCAL_PEERCRED` on macOS/BSD for local development and tests) when co-located, or loopback/private-VLAN
+mTLS with distinct client certificates per caller when split across hosts. No ambient bearer token files are shared on
+disk.
+
+Because `crates/ants/src/main.rs:83` uses `#[tokio::main(flavor = "current_thread")]`, all SQLite transactions and
+cryptographic operations (`ring` HKDF/AEAD/RSA/ECDSA, `scrypt`/`age` export) run inside `tokio::task::spawn_blocking`
+(matching `ants-sense`) so NATS pings and HTTP keepalives are never starved.
+
+Four hardened Linux systemd system units live under `contrib/systemd/host/` (`ants-operator.service`,
+`ants-hosted-signer.service`, `ants-hosted-keeper.service`, `ants-accounts.service`) using `DynamicUser=no`, dedicated
+system users, `StateDirectory=`, `RuntimeDirectory=`, `LoadCredential=`, `ProtectSystem=strict`, `NoNewPrivileges=true`,
+and `PrivateTmp=true`.
+
+### The operator's keys and `ants host operator`
+
+Today `crates/ants/src/auth.rs:406-433` signs account JWTs directly with `operator.nk` under `resolver: MEMORY`. On a
+shared host, the operator root key never sits on an online machine (`docs/spec/accounts.md#the-host-and-its-parts`).
+`ants` already requires `nats-server >= 2.15.3` (`crates/ants-daemon/src/bus/connect.rs:21-31`), which supports
+`resolver: FULL`, `allow_delete: true`, `$JS.API.ACCOUNT.PURGE.<account>`, and multi-subject consumer `filter_subjects`
+(added in NATS 2.10).
+
+1. **Offline root initialization (`ants host operator init-offline --out DIR`):** Run on an air-gapped or operator
+   workstation. Generates:
+   - `operator-root.nk` (`O…`) — kept offline in cold storage.
+   - `operator-signing.nk` (`O…`) — deployed online to `ants-operator` only.
+   - `system.nk` (`A…`) — the hub's `$SYS` account key.
+   - `operator.jwt` — signed once by `operator-root.nk` with:
+     ```json
+     {
+       "system_account": "<SYS_A...>",
+       "signing_keys": ["<ONLINE_OP_SIGNING_O...>"],
+       "strict_signing_key_usage": true,
+       "type": "operator",
+       "version": 2
+     }
+     ```
+     `strict_signing_key_usage: true` forces `nats-server` to require delegated signing keys for all account claims,
+     preventing accidental online use of the root key.
+   - `system.jwt` — signed by `operator-signing.nk`.
+   - `hub-base.conf` — NATS hub configuration using `resolver: FULL` with `allow_delete: true` (required by
+     `nats-server` for account deletion; off by default), `max_control_line: 65536`, `jetstream: enabled`,
+     `feature_flags` (`js_ack_fc_v2`, `js_api_reply_v2`), `operator: <operator.jwt>`, `system_account: <SYS_A...>`, and
+     exact `websocket { allowed_origins: ["https://<shared-origin>"] }`.
+2. **Online signing key rotation:** Two-step offline procedure: (a) offline, re-sign `operator.jwt` adding the new
+   `O_new` to `signing_keys` alongside `O_old` and restart `nats-server` (`nats-server` does not hot-reload `operator:`);
+   (b) deploy `O_new` to `ants host operator` and run `ants host operator resign-all` to push every account JWT signed
+   by `O_new`; (c) offline, remove `O_old` from `signing_keys` and restart `nats-server`.
+3. **Full-resolver account CRUD (reusing `crates/ants/src/credentials/push.rs:61-135`):**
+   - **Create (`POST /internal/v1/accounts`):** Idempotent on `bus_pub`. Validates the `host_spec`
+     (`crates/ants/src/auth/spec.rs:70-89`: `token_req: true` store exports and `store.nk`-signed activation JWTs),
+     applies `ColonyLimits`, signs `store` and `bus` account JWTs with `operator-signing.nk`
+     (`iss = <online_op_signing_pub>`), persists the colony metadata in `operator.db` (SQLite WAL), and pushes
+     **`store` before `bus`** via `$SYS.REQ.ACCOUNT.<A>.CLAIMS.UPDATE` so the store exports exist before bus imports
+     bind.
+   - **Update / upgrade (`PUT /internal/v1/accounts/{bus_pub}`):** Applies new `ColonyLimits`, updated `host_spec`
+     exports/imports, or revocations; pushes **`bus` before `store`** (`crates/ants/src/auth.rs:176-179`) so existing
+     connections never hit a window where `store` demands new activation tokens before `bus` holds them.
+   - **Revocation push (`POST /internal/v1/accounts/{bus_pub}/revocations`):** Merges pruned revocations
+     (`expires_at > now`), enforces the `<= 8,000` active keys / `<= 900 KiB` signed JWT ceiling
+     (`docs/design/multi-colony.md#bounding-revocations-per-account`), re-signs the account JWT, and pushes via
+     `$SYS.REQ.ACCOUNT.<A>.CLAIMS.UPDATE` so `nats-server` disconnects revoked users immediately. Optionally also
+     serves the colony-signed HTTPS revocation contract (`crates/ants/src/credentials/host.rs`) for self-hosted
+     colonies hosted on the same shared cluster (`ants-wju`).
+   - **Delete (`DELETE /internal/v1/accounts/{bus_pub}`):** Idempotent — deleting an already-deleted or unknown
+     `bus_pub` returns `200 OK` so crashed delete sagas can retry safely. Execution order:
+     1. Push a wildcard revocation (`"*": now`) on both `bus` and `store` via `$SYS.REQ.ACCOUNT.<A>.CLAIMS.UPDATE`,
+        dropping every live client connection immediately.
+     2. **Purge JetStream state before deleting the account claim:** send a request on the `$SYS` connection to
+        **`$JS.API.ACCOUNT.PURGE.<store_A>`** and **await its reply** (acknowledgement returns only after JetStream
+        purge effects are stored on the server).
+     3. Sign a NATS v2 `generic` delete claim (`nats: { "type": "generic", "version": 2, "accounts": [bus_pub,
+        store_pub] }`) with `operator-signing.nk` and publish it to `$SYS.REQ.CLAIMS.DELETE` (removing `bus` and
+        `store` from the full resolver).
+     - **Verification & fallback requirement (Task 5):** Task 5 MUST pin both `$JS.API.ACCOUNT.PURGE.<store_A>` and
+       `$SYS.REQ.CLAIMS.DELETE` signed by a delegated operator signing key under `strict_signing_key_usage: true` in a
+       real-`nats-server` (`>= 2.15.3`) integration test. If the bundled `nats-server` rejects a signing-key-signed
+       `CLAIMS.DELETE` (requiring the offline root key), `ants host operator` instead follows step 2 by pushing
+       `revoke "*"` with zeroed limits (`conn: 0, leaf: 0, mem_storage: 0, disk_storage: 0, streams: 0, consumer: 0`) via
+       `CLAIMS.UPDATE` (making the purged accounts immediately dead and unusable) and records `(bus_pub, store_pub)` in
+       a `pending_root_delete` table for periodic offline root-key `CLAIMS.DELETE` sweeps.
+4. **Parameterized `ColonyLimits`:** Replaces the hardcoded `-1` values in `crates/ants/src/auth.rs:447-454`. Configurable
+   per tier (`personal`, `team`) in `operator.toml` and reloadable on `SIGHUP`:
+   - **Store account:** `disk_storage`, `mem_storage`, `streams` (minimum 50 per `auth/spec.rs:87`), `consumer`,
+     `max_bytes_required: false` (required by `docs/design/multi-colony.md:671-672`), `conn: 0` (or `leaf` limit if host
+     permits leaf uplinks), `exports: -1`, `wildcards: true`.
+   - **Bus account:** `conn`, `subs`, `payload: 1048576`, `data: -1`, `leaf: 0` (configurable if host permits leaf
+     uplinks), `imports: -1`, `exports: 0`, `wildcards: true`, all JetStream fields `0`.
+
+   Proposed operational defaults (host-configurable in `operator.toml`; not product-spec decisions):
+
+   | Tier | `disk_storage` | `mem_storage` | `streams` | `consumer` | `conn` (bus) | `leaf` |
+   | --- | --- | --- | --- | --- | --- | --- |
+   | `personal` | 1 GiB | 64 MiB | 64 | 256 | 64 | 0 |
+   | `team` | 10 GiB | 256 MiB | 128 | 1024 | 256 | 0 |
+
+---
+
+## Multi-tenant hosted colony signer (`ants host signer`)
+
+### Envelope encryption at rest and per-call signing
+
+`credentials/age.rs` (`scrypt WORK_FACTOR = 18`, ~256 MiB and hundreds of ms per decrypt) is designed for offline backup
+files, not hot-path multi-tenant signing. `ants host signer` uses fast envelope AEAD built solely on workspace `ring`
+and `zeroize`:
+
+- **Master KEK (`signer.kek`):** 32-byte random key loaded at startup into `Zeroizing<[u8; 32]>` from a mode-`0400`
+  credential file (via systemd `LoadCredential=`), tagged with `kek_id: u32`. A keyring file may hold previous KEKs
+  (`kek_id -> [u8; 32]`) during online rotation (`ants host signer rotate-kek` re-wraps DEKs without decrypting any
+  colony seed).
+- **Per-colony envelope in `signer.db` (SQLite WAL, `synchronous = FULL`):**
+  1. On colony creation, generate a random 32-byte per-colony DEK (`Zeroizing<[u8; 32]>`).
+  2. Derive a wrapping key via `ring::hkdf::HKDF_SHA256(salt = wrap_salt_16B, ikm = KEK[kek_id], info =
+     b"ants-hosted-signer-dek-v1\0" || colony_bus_pub)` and wrap the DEK with `ring::aead::CHACHA20_POLY1305` using
+     random 12-byte nonce and `AAD = b"dek-v1\0" || kek_id_be4 || colony_bus_pub`.
+  3. Encrypt `account.nk` and `store.nk` seeds individually under the colony DEK with random 12-byte nonces and
+     `AAD = b"seed-v1\0" || colony_bus_pub || b"\0" || key_kind` (`"bus"` or `"store"`).
+  - Binding `colony_bus_pub` and `key_kind` into both HKDF `info` and AEAD AAD makes cross-colony key substitution
+    cryptographically impossible even under a storage bug or tampering (`docs/spec/accounts.md#the-host-and-its-parts`).
+- **Per-call load and zeroize:** Every signing operation loads the row for `colony_bus_pub`, unwraps the DEK into
+  `Zeroizing<[u8; 32]>`, decrypts only the needed seed into `Zeroizing<String>`, asserts
+  `keypair.public_key() == colony_bus_pub` (or `store_pub`), executes the single Ed25519 sign call, and immediately
+  drops the `KeyPair`, seed, and DEK before returning. Decrypted keys are **never** cached across requests.
+
+### Storage schema (`signer.db`)
+
+Replaces per-directory `issued.jsonl` and `revoked.json` for hosted colonies:
+
+- `colonies(colony_id TEXT PRIMARY KEY, bus_pub TEXT UNIQUE NOT NULL, store_pub TEXT UNIQUE NOT NULL, kek_id INTEGER
+  NOT NULL, wrap_salt BLOB NOT NULL, wrap_nonce BLOB NOT NULL, wrapped_dek BLOB NOT NULL, bus_nonce BLOB NOT NULL,
+  enc_bus_seed BLOB NOT NULL, store_nonce BLOB NOT NULL, enc_store_seed BLOB NOT NULL, state TEXT NOT NULL,
+  last_revocation_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`
+- `issued(colony_id TEXT NOT NULL, key TEXT NOT NULL, name TEXT NOT NULL, person_id TEXT, kind TEXT NOT NULL,
+  device_id TEXT, label TEXT, xkey TEXT, admin INTEGER NOT NULL, web INTEGER NOT NULL, template TEXT, added_by TEXT,
+  order_id TEXT, renewed_from TEXT, issued_at INTEGER NOT NULL, expires_at INTEGER, PRIMARY KEY (colony_id, key))`
+- `revoked(colony_id TEXT NOT NULL, key TEXT NOT NULL, revoked_at INTEGER NOT NULL, expires_at INTEGER,
+  PRIMARY KEY (colony_id, key))` — automatically prunes rows where `expires_at <= now` before pushing to
+  `ants host operator`.
+- `directory_cache(bus_pub TEXT PRIMARY KEY, colony_state TEXT NOT NULL, members_json TEXT NOT NULL,
+  last_seq INTEGER NOT NULL, updated_at INTEGER NOT NULL)` — verified snapshot
+  materialized from `accounts-bus` via `ants host signer`'s read-only `directory-reader` connection (`last_seq` tracks
+  the shared `colony:<bus_pub>` entity counter; enables renewals without any `signer -> accounts` RPC and across
+  `ants host accounts` outages).
+
+### Responsibilities and runtime behavior
+
+`ants host signer` holds **only** signing duties — no tasks, teams, trails, reactions, or channel-manager keepers:
+
+1. **Internal RPCs (called by `ants host accounts`):**
+   - `POST /internal/v1/colonies/{id}/create` (idempotent): generates `(account.nk, store.nk)`, stores encrypted
+     envelope, builds `host_spec` (`auth/spec.rs`), returns `{ bus_pub, store_pub, host_spec }`.
+   - `POST /internal/v1/colonies/{id}/bootstrap`: mints short-lived bootstrap creds, runs `ants_daemon::hub::init`
+     (creating `ANTS` stream and all KV buckets), writes the creator's `HumanEntry` (`HUMANS_BUCKET`), and signs the
+     initial user JWTs: owner browser device JWT (`WEB_TAG`, `ants-person:<person_id>`), keeper JWT (`for_keeper`),
+     channel-manager JWT (`for_channel_manager`), and one `for_forge` JWT per host-registered service public key `U…`.
+   - `POST /internal/v1/colonies/{id}/sign-human`: signs a human device JWT (`web` or `terminal`, optional `ADMIN_TAG`,
+     always carrying `ants-person:<person_id>`, `DeviceId::tag`, and optional `DeviceKey::tag`), records it in `issued`,
+     and writes the device entry to `ants_devices` (for non-web devices with an `xkey`).
+   - `POST /internal/v1/colonies/{id}/sign-service`: signs a `for_forge`, `for_keeper`, or `for_channel_manager` JWT for
+     a caller-supplied public key `U…` with explicit TTL (default **30 days** for hosted `for_forge` and `for_keeper`
+     JWTs). Used on colony creation, before expiry (at 15 days remaining), on `PERMISSIONS_VERSION` / role change, and
+     when a registered service rotates its public key.
+   - `POST /internal/v1/colonies/{id}/revoke`: revokes specific device keys or every key of a `(colony_id, person_id)`
+     (used when removing a human from a team colony or revoking a single device): writes to `revoked`, records in
+     `ants_devices` via short-lived `revoker_creds`, removes `HUMANS_BUCKET` entry if offboarding the human from the
+     colony, and calls `ants host operator` to push the updated bus account JWT immediately.
+   - `POST /internal/v1/colonies/{id}/drain` / `export` / `delete`: freezes new signing (`state = 'draining'`), seals
+     export bundle to an ephemeral X25519 recipient key (see [Taking the keys out](#taking-the-keys-out-ants-colony-export-and-self-hosted-adoption)), or wipes all
+     rows for `colony_id`. Both `drain` and `delete` are **idempotent** (succeed on an already-drained or missing
+     colony so delete sagas can retry safely after crashes).
+2. **Per-colony NATS signing loop:** Because NATS binds each connection to one bus account, `ants host signer` connects
+   per active hosted colony with short-lived `signer_creds` (`for_enroll_approver` + `for_account_holder` only — no
+   registrar and no keepers!) using **jittered exponential backoff per colony** so a shared-hub restart never triggers a
+   synchronized reconnect storm. It serves:
+   - Manager ant requests & retirements (`ALL_ANT_REQUESTS`), reading templates from the colony's settings or refusing
+     to human approval as today.
+   - Admin-order enrollments (`ALL_ENROLL_REQUESTS`, `ordered::Ordered`), including an existing admin terminal approving
+     another admin terminal without an identity check (`docs/spec/accounts.md#devices-and-terminals`).
+   - **Credential renewals (`ALL_RENEW_REQUESTS`) without any identity check or `signer -> accounts` RPC:** Unlike
+     self-hosted `signing/registrar/renewal.rs`, hosted renewals **never** contact Google, Apple, or GitHub and **never**
+     call `ants host accounts` synchronously. For a human device renewal, the signer verifies:
+     (a) the current JWT is validly signed by this colony's `bus_pub`, unexpired, and unrevoked in `signer.db`; and
+     (b) its `directory_cache` (maintained from `accounts-bus` via its own read-only `directory-reader` credentials with
+     pinned key verification and monotonic `seq` checking) shows `colony_state == Active` and `(person_id, jwt.name)` is
+     still listed in `ColonyMembership`.
+     If `ants host accounts` is temporarily unreachable, renewals continue smoothly against the last verified
+     `directory_cache` snapshot (matching Invariant 6), while any revocation already recorded in `signer.db` still stops
+     renewals immediately. It re-signs with the same `ants-person:<person_id>`, `ADMIN_TAG`, and `WEB_TAG` flags (plus a
+     rotated `U_next` key and `xkey`) for the standard TTL (30d terminal / 7d web).
+   - **Scaling & sharding budget (measured in Task 6):** Target capacity is **up to 2,000 active colonies per signer
+     shard** on the `current_thread` runtime (`RLIMIT_NOFILE >= 16384`), with per-colony RSS and SQLite
+     `spawn_blocking` latency **measured by a benchmark/load test at `N = 200` colonies** in Task 6 (extrapolated to set
+     the real shard ceiling before production). Above the measured ceiling, `ants host signer` shards horizontally by
+     consistent hash of `bus_pub` (each shard owns a disjoint subset of `signer.db` and receives routed calls from
+     `ants host accounts`).
+
+---
+
+## Splitting the colony keepers off `ants signer` (`ants-qg9.9`)
+
+`ants-qg9.9` (currently deferred on board `ants`) is a prerequisite for hosted colonies and immediately improves
+self-hosted security by removing all non-signing workloads from the process holding `account.nk`.
+
+### Exact split of `signing/signer.rs`
+
+Audit of `signer::serve` (`crates/ants/src/signing/signer.rs:169-263`):
+
+| Component | Current location | Needs `account.nk`? | Target |
+| --- | --- | --- | --- |
+| Manager ant requests & retirements (`ALL_ANT_REQUESTS`) | `signing/signer.rs:193, 234-237, 256` | Yes | **Stays in `ants signer`** |
+| Human registrations & OAuth (`ALL_LOGIN_REQUESTS`, `Registrar`) | `signing/signer.rs:194, 238-241, 251-255` | Yes | **Stays in `ants signer`** (self-hosted) |
+| Credential renewals (`ALL_RENEW_REQUESTS`) | `signing/signer.rs:195, 242-246` | Yes | **Stays in `ants signer`** |
+| Admin-order enrollments (`ALL_ENROLL_REQUESTS`, `ordered::Ordered`) | `signing/signer.rs:196, 247-250` | Yes | **Stays in `ants signer`** |
+| `record_holder` (`MACHINES_BUCKET` / `ACCOUNT_HOLDER_KEY`) | `signing/signer.rs:192, 289-314` | Names key holder | **Stays in `ants signer`** |
+| **Tasks keeper** (`tasks::keeper::serve`, `ants_task_queue`, 60 s `REPAIR`, `forge::serve` notices & `ants_forge_state` waits) | `signing/signer.rs:220-226`, `ants-daemon/src/tasks/keeper.rs:608-661` | No | **Moves to `ants keeper`** |
+| **Teams keeper** (`teams::keeper::serve`) | `signing/signer.rs:214-219`, `ants-daemon/src/teams/keeper.rs:113-125` | No | **Moves to `ants keeper`** |
+| **Trails keeper** (`trail::keeper::serve`) | `signing/signer.rs:208-213`, `ants-daemon/src/trail/keeper.rs:138-147` | No | **Moves to `ants keeper`** |
+| **Reactions responder** (`records::reactions::serve(..., ListsAndChanges)`) | `signing/signer.rs:197-207`, `ants-daemon/src/records/reactions.rs:357-377` | No | **Moves to `ants keeper`** |
+| **Reply-feedback Prometheus metrics** (`--metrics ADDR`, `feedback::Feedback`) | `cmd/signer.rs:31-33`, `signing/signer/feedback.rs:17-89` | No | **Moves to `ants keeper`** |
+| **In-memory bucket keeper** (`keep_in_memory` for `COLONY_BUCKET`, `PRESENCE_BUCKET`) | `signing/signer.rs:227, 319-328`, `permissions/services.rs:343-350` | No | **Moves to `ants keeper`** (hub-only; omitted on leaf uplinks) |
+
+**Cleanups required by the split:**
+
+1. **`leave_team` on ant retirement** (`signing/signer.rs:556, 766-774`, `signing/signer/ordered.rs:326`) currently
+   writes `TEAMS_BUCKET` over the signer's main connection only because `signer_creds` merges `for_team_keeper()`. After
+   the split, `leave_team` connects with short-lived `auth::team_keeper_creds` (already used by `ants auth revoke` at
+   `crates/ants/src/teams.rs:112`, narrowed to `DIRECT.GET.KV_ants_teams` + `$KV.ants_teams.directory`).
+2. **Rename `ReactionsResponder::Signer` -> `ReactionsResponder::Keeper`** (`crates/ants-proto/src/reactions.rs:162`,
+   `crates/ants-daemon/src/records/reactions.rs:350`; pre-1.0, no backward compat).
+3. **`UserId::keeper()` migration:** Add reserved `UserId::keeper()` (`"keeper"`) to `UserId::is_reserved()`
+   (`crates/ants-proto/src/ids.rs:124-139`). `UserId::signer()` stays reserved for self-hosted registrar approval
+   requests (`signing/registrar/login.rs:285`). Migrate task-keeper events and forge wake notices from `UserId::signer()`
+   to `UserId::keeper()` in `tasks/keeper.rs:140, 190`, `tasks/keeper/forge.rs:241`, `daemon/incoming.rs:56`,
+   `delivery/unserved.rs:399`, `mcp/messages.rs:153`, and `mcp/routing.rs:127`.
+
+### Keeper credentials, `Permissions::for_keeper()`, and single-cutover `PERMISSIONS_VERSION` 3 -> 4
+
+Mirroring `Permissions::for_channel_manager()` (`crates/ants-proto/src/permissions/services.rs:73-105`):
+
+- **Identity & credential kind:** Add `Kind::Keeper` (`crates/ants/src/credentials/issued.rs`) and `CredsKind::Keeper`
+  (`crates/ants-daemon/src/secrets/creds.rs`), issued by `ants auth keeper [--dir DIR] [--out FILE] [--store-key]`
+  (default `<dir>/keeper.creds`) and renewable via `ants enroll renew` / `renewal.rs`.
+- **Dedicated inbox:** Replace hardcoded `ENROLL_INBOX` in `for_reactions_responder`, `for_trail_keeper`,
+  `for_team_keeper`, and `for_task_keeper` with `KEEPER_INBOX = "_INBOX.keeper"` (from `inbox_prefix(&UserId::keeper())`),
+  so `CredsKind` cleanly distinguishes `Keeper` from `EnrollApprover`.
+- **`Permissions::for_keeper(hub_buckets: bool)`:** Composes:
+  - Self-renewal & heartbeat: `subject::renew("keeper")`, `subject::renew_reply("keeper")`,
+    `subject::keeper_serving()` (`WEBHOOKS_BUCKET` key `keeper_serving_key() = "keeper.serve"`, mirroring
+    `channel_manager_serving_key()`), `$JS.API.CONSUMER.INFO.{STREAM}.{inbox_consumer(&UserId::keeper())}`.
+  - `for_reactions_responder()`, `for_trail_keeper()`, `for_team_keeper()`, and `for_task_keeper()` (with
+    `subject::inbox_from(&UserId::keeper())`).
+  - `for_bucket_keeper()` (`$JS.API.INFO`, `$JS.API.STREAM.{CREATE,UPDATE}.{KV_ants_colony, KV_ants_presence}`) only
+    when `hub_buckets == true` (hub-connected keepers); omitted on leaf uplinks (`ants auth leaf --keeper`).
+  - Holds **no** `DEVICES_BUCKET`, **no** enrollment/login/ant-request rights, **no** `STREAM.UPDATE.{ANTS,LINKS,FILES}`,
+    and **no** `ACCOUNT_HOLDER_KEY`.
+- **What `ants signer` sheds:** `auth/short_lived.rs:70-90` (`signer_creds` / `signer_permissions`) drops
+  `for_reactions_responder`, `for_trail_keeper`, `for_team_keeper`, `for_task_keeper`, and `for_bucket_keeper`, keeping
+  only `for_enroll_approver`, `for_account_holder`, and (for self-hosted) `for_registrar`.
+- **Single-cutover `PERMISSIONS_VERSION` 3 -> 4 rule:** `v0.12.0` shipped `PermissionsVersion(3)`
+  (`crates/ants-proto/src/permissions.rs:108`). Task 1 (`for_keeper`, `UserId::keeper()`, `ants auth leaf --keeper`) and
+  Task 3 (`ants_proto::accounts`, `ants-person:` tag, `for_directory_reader`, and any `for_forge` adjustment) **must
+  land under one single `PermissionsVersion(3) -> PermissionsVersion(4)` bump, with no `ants` release cut between
+  Task 1 and Task 3**, and **`quang` signs off the release carrying the bump**.
+
+### Hosted multi-tenant keeper pool (`ants host keeper`)
+
+Running one OS process per hosted colony (~8–10 MB RSS each) does not scale to 1,000+ personal colonies (Principle 6).
+`ants host keeper` runs as a horizontally shardable multi-tenant pool holding **zero account keys**:
+
+- **Per-colony isolation:** Opens one isolated `async_nats::Client` per colony using that colony's `keeper` JWT
+  (signed by `ants host signer` for the keeper service's registered public NKey `U_keeper` — no private key travels),
+  spawning the four keeper loops (`tasks`, `teams`, `trails`, `reactions`) + `keep_in_memory` under a per-colony
+  `AbortOnDrop` handle with zero shared mutable state across colonies.
+- **Hosted channel manager (`chanadm::serve`):** Hosted colonies also need channel management (`manage_channel`,
+  task-board channel joins). Rather than adding a fifth host process, `ants host keeper` also runs `chanadm::serve` per
+  hosted colony on a distinct per-colony `channel-manager` JWT (signed to the keeper's `U_chanmgr` public NKey,
+  preserving `UserId::channel_manager()` separation). Self-hosted colonies keep `ants channel serve` separate as today.
+- **Memory & background work bounds (target budget measured in Task 7):**
+  1. **Idle `View` eviction:** After 10 minutes without `taskadm` or forge activity, drop `tasks::keeper::State.view`
+     and `answered` (rebuilt lazily via `DirectKv` on the next request).
+  2. **Jittered skip-when-clean `REPAIR`:** Jitter the 60 s `REPAIR` timer per colony and skip rewriting
+     `ants_task_queue` when `ants_tasks` `last_seq` is unchanged and no deferred task is due.
+  3. **Back off absent forge buckets:** Replace the fixed 3 s retry loop in `tasks/keeper/forge/waits.rs:44` with
+     exponential backoff (3 s -> 5 min) when `ants_forge_state` / `ANTS_FORGE` do not yet exist.
+  4. **Jittered reconnect backoff:** Apply per-colony jittered exponential backoff on NATS disconnects so a shared-hub
+     restart does not trigger a synchronized reconnect storm across all colonies' keeper and channel-manager clients.
+  - Target budget is up to **1,000 idle colonies per keeper shard** (2 NATS clients per colony: keeper +
+    channel-manager) under `< 350 MB` RSS; Task 7 MUST include a benchmark/load test at **`N = 200` colonies** measuring
+    actual RSS and wake latency on the `current_thread` runtime to calibrate the production shard cap.
+- **Lifecycle & sharding:** `ants host accounts` notifies the owning shard (`POST /internal/v1/colonies/{id}` on create
+  or JWT refresh, `DELETE /internal/v1/colonies/{id}` on delete/departure — idempotent on missing colony), and
+  `ants host keeper` reconciles on startup from its local registry. Shards partition colonies by consistent hash of
+  `bus_pub`; because all keepers use NATS queue groups (`taskadm`, `teamadm`, `savetrail`, `reactions`, `chanadm`) and
+  JetStream CAS appends, overlapping handoffs during rolling upgrades or rebalances are race-free.
+
+### `ants doctor`, `ants setup`, and units for `ants keeper`
+
+- **New `ants doctor` check `"keeper key isolation"` (`ants-qg9.9` acceptance):** Runs whenever `Service::Keeper` is
+  installed, `keeper.creds` exists, or `auth::holds_colony(&setup.team)` is true on the machine. Checks whether the OS
+  user running `ants keeper` (from systemd `User=` / launchd user / current UID for user units) can read `account.nk`
+  or `store.nk` (owner/group/mode + `access(R_OK)` when same UID). Emits **`Status::Warn`** naming the readable key
+  file(s) and advising running `ants keeper` under a separate OS user or machine without read access to `setup.team`.
+- **Service units & `ants setup`:** Add `Service::Keeper` (`ants-keeper.service` / `ants.keeper.plist`, plus templated
+  `ants-keeper@.service` matching `multi-colony.md` Task 8), `Service::Signer`, and `scripts/install-units.sh --keeper
+  CREDS`. On a local single-machine hub (`ants setup`), automatically issue `keeper.creds` and install/start
+  `Service::Keeper` alongside `Service::Daemon` so boards, teams, trails, and reactions work without running
+  `ants signer`. Update `doctor/{services,tasks,teams,ants,colony}.rs` and `release/versions.rs` to report `ants keeper`
+  and `keeper_serving_key()`.
+
+---
+
+## The accounts service (`ants host accounts`) and identity check
+
+### Generic identity check (Option A, `ants-7yv`)
+
+A single internal module (`crates/ants/src/oidc/` — shared between `ants host accounts` and self-hosted `ants signer`)
+implements all three providers using workspace `hyper`, `tokio-rustls`, and `ring` (zero new crypto or HTTP crates):
+
+1. **Generic OIDC verifier (Google and Apple):**
+   - Authorization Code flow with PKCE (`S256` via `ring::digest::SHA256`), HMAC-SHA256 signed `state` (binding
+     `state_id`, `provider`, `purpose`, optional `colony` `bus_pub`, `expires_at`), and random `nonce`.
+   - Caches provider JWKS by `kid` (refreshing on unknown `kid` with rate-limited cooldown) and verifies ID-token
+     signatures using `ring::signature` (`RSA_PKCS1_2048_8192_SHA256` for RS256 and `ECDSA_P256_SHA256_FIXED` for
+     ES256).
+   - Strictly validates `iss`, `aud == client_id`, `exp` (with <= 60 s skew), `nonce` match, and non-empty `sub`.
+   - **Google specifics:** Standard `GET` callback (`response_mode=query`), scope `openid` (plus `email` only for
+     self-hosted colonies that enable `email_domains` or Workspace `hd`; hosted sign-up requests `openid` only so zero
+     email PII is even fetched).
+   - **Apple specifics:** Supports both `GET` (`query`, when no scope beyond bare `openid` is requested) and `POST`
+     (`application/x-www-form-urlencoded`, `response_mode=form_post`, required by Apple whenever `email`/`name` scope is
+     requested). Signs the short-lived ES256 `client_secret` JWT (<= 5 min TTL) using `ring::signature::EcdsaKeyPair`
+     from the `.p8` key (`kid`, `iss = team_id`, `sub = client_id`, `aud = https://appleid.apple.com`).
+   - **Apple Server-to-Server Notifications (`POST /v1/webhooks/apple`):** Verifies the signed `payload` JWT against
+     Apple's JWKS (`iss == https://appleid.apple.com`, `aud == client_id`), parses `events` JSON (`sub`, `type`), and:
+     - On `account-delete`: triggers person deletion for `(apple, sub)` (idempotent if already deleted).
+     - On `consent-revoked`: unlinks `(apple, sub)` if another provider remains; if Apple was the person's sole provider,
+       marks the Apple link revoked without deleting the person (any existing signed-in device can link another
+       provider; see Open Question 5).
+2. **GitHub OAuth verifier:**
+   - Standard Authorization Code + PKCE (`S256`) + signed `state` against `github.com/login/oauth/authorize` and
+     `login/oauth/access_token`, then `GET /user` with the one-shot access token to read the stable numeric `id` (stored
+     as `("github", id.to_string())`). Requests zero scopes on the hosted service (`scope=""` — public profile/numeric
+     `id` only).
+3. **Zero token retention:** The authorization code, access token, refresh token, and raw ID token live strictly as
+   local variables inside the callback handler and are dropped before returning. Only `(provider, provider_sub)` is
+   persisted.
+
+### Data model (`accounts.db`) and unified namespace
+
+SQLite WAL (`synchronous = FULL`, `foreign_keys = ON`):
+
+- `persons(person_id TEXT PRIMARY KEY, handle TEXT UNIQUE NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL,
+  deleted_at INTEGER)` — `person_id` is a UUIDv7 (`PersonId`), never reused.
+- `namespaces(name TEXT PRIMARY KEY, kind TEXT NOT NULL, owner_id TEXT NOT NULL, state TEXT NOT NULL)` — enforces the
+  single namespace shared across handles and team colony names (`docs/spec/accounts.md#persons-and-handles`).
+  - **Syntax:** `[a-z0-9][a-z0-9-]{0,38}` (1–39 ASCII chars, lowercase letters, digits, hyphens, starting with
+    alphanumeric; no trailing hyphen, no `--`, no `_`). This is the exact intersection of `ants_proto::UserId`
+    (`a-z`, `0-9`, `-`) and `anthub`'s 39-byte account name rule (`anthub` `docs/design/accounts.md`).
+  - Checked against the sole canonical reserved-names list in `ants_proto::accounts::reserved` (no host-only config
+    extension, so the accounts service, `ants-web`, and `anthub` always honor the exact same list).
+- `provider_links(provider TEXT NOT NULL, provider_sub TEXT NOT NULL, person_id TEXT NOT NULL, linked_at INTEGER NOT
+  NULL, PRIMARY KEY (provider, provider_sub))` — never keyed on email.
+- `colonies(colony_id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, bus_pub TEXT UNIQUE,
+  store_pub TEXT UNIQUE, creator_person_id TEXT NOT NULL, state TEXT NOT NULL, saga_step TEXT NOT NULL,
+  created_at INTEGER NOT NULL, deleted_at INTEGER)` — `kind ∈ {'personal', 'team'}`; `state ∈ {'provisioning',
+  'active', 'exporting', 'suspended', 'deleting', 'deleted', 'departed', 'failed'}`.
+- `colony_members(colony_id TEXT NOT NULL, person_id TEXT NOT NULL, role TEXT NOT NULL, joined_at INTEGER NOT NULL,
+  PRIMARY KEY (colony_id, person_id))` — `role ∈ {'owner', 'member'}`. Personal colonies have a single row
+  (`role = 'owner'`) and reject inserts of any second person.
+- `invitations(invite_id TEXT PRIMARY KEY, colony_id TEXT NOT NULL, token_hash BLOB UNIQUE NOT NULL,
+  created_by TEXT NOT NULL, max_uses INTEGER NOT NULL, uses INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+  revoked_at INTEGER, created_at INTEGER NOT NULL)` — stores only `SHA-256(token)` (256-bit random token).
+- `auth_states(state_id TEXT PRIMARY KEY, provider TEXT NOT NULL, device_pub TEXT NOT NULL, purpose TEXT NOT NULL,
+  colony_bus_pub TEXT, return_path TEXT NOT NULL, pkce_verifier TEXT NOT NULL, nonce TEXT, expires_at INTEGER NOT NULL,
+  consumed INTEGER NOT NULL)` — 10-minute TTL, single-use.
+- `redeem_codes(code_hash BLOB PRIMARY KEY, device_pub TEXT NOT NULL, provider TEXT NOT NULL, provider_sub TEXT NOT
+  NULL, purpose TEXT NOT NULL, colony_bus_pub TEXT, checked_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+  consumed INTEGER NOT NULL)` — 120-second TTL, single-use.
+- `signup_tokens(token_hash BLOB PRIMARY KEY, device_pub TEXT NOT NULL, provider TEXT NOT NULL, provider_sub TEXT NOT
+  NULL, invite_token_hash BLOB, checked_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, consumed INTEGER NOT NULL)` —
+  10-minute TTL, bound to `device_pub`.
+- `pairing_sessions(pair_id TEXT PRIMARY KEY, user_code TEXT UNIQUE NOT NULL, terminal_pub TEXT NOT NULL,
+  terminal_xkey TEXT NOT NULL, label TEXT, requested_admin INTEGER NOT NULL, colony_hint TEXT, state TEXT NOT NULL,
+  pending_colony_bus_pub TEXT, pending_admin INTEGER, pending_by_person_id TEXT, approved_colony_id TEXT,
+  approved_admin INTEGER, issued_jwt TEXT, denied_reason TEXT, failed_lookups INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)` — 10-minute TTL (`PAIRING_TTL = 600s`), single-use.
+- `export_sessions(export_id TEXT PRIMARY KEY, colony_id TEXT NOT NULL, owner_person_id TEXT NOT NULL,
+  user_code TEXT UNIQUE NOT NULL, recipient_xkey TEXT, confirm_challenge TEXT, state TEXT NOT NULL,
+  expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)` — 15-minute TTL for two-phase key export.
+- `registered_services(service_id TEXT PRIMARY KEY, user_pub TEXT NOT NULL, role TEXT NOT NULL,
+  updated_at INTEGER NOT NULL)` — host-registered services (such as `anthub`) whose public `U…` keys receive `for_forge`
+  JWTs on colony create, before expiry, on role/`PERMISSIONS_VERSION` change, and on key rotation.
+- `record_seqs(counter_key TEXT PRIMARY KEY, last_seq INTEGER NOT NULL)` — strictly monotonic counter per logical
+  entity (`colony:<bus_A>`, `person:<person_id>`, `service:<service_id>:<bus_A>`), incremented once per mutation inside
+  the same SQLite transaction as `outbox` and stamped identically on both the KV write(s) and the stream event(s) of
+  that mutation; never reset across record-signing key rotation.
+- `outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE NOT NULL, target TEXT NOT NULL,
+  record_key TEXT NOT NULL, payload BLOB NOT NULL, published_at INTEGER)` — written in the same SQLite transaction as
+  every domain mutation; a background publisher drains unacknowledged rows to `accounts-bus` and sets `published_at`
+  **only after JetStream ack**.
+- `rate_windows(bucket TEXT PRIMARY KEY, count INTEGER NOT NULL, window_start INTEGER NOT NULL)` + bounded in-memory
+  token buckets for per-IP / per-person burst and daily sign-up caps, plus nonces table/ring for 240 s request-replay
+  deduplication.
+
+### Atomic colony lifecycle sagas and crash recovery
+
+1. **Provisioning (personal colony at sign-up, or team colony creation):**
+   - `reserved` (`accounts.db` tx): validate syntax, reserved list, namespace uniqueness, and quota (1 personal colony;
+     proposed operational default `max_team_colonies = 5` per person, host-configurable in `accounts.toml`); insert
+     `colonies(state='provisioning', saga_step='reserved')`.
+   - `keys_created`: `ants host signer` `POST /internal/v1/colonies/{id}/create` (idempotent) -> `{ bus_pub, store_pub,
+     host_spec }`.
+   - `accounts_pushed`: `ants host operator` `POST /internal/v1/accounts` (idempotent) -> pushes `store` then `bus` with
+     tier `ColonyLimits`.
+   - `bootstrapped`: `ants host signer` `POST /internal/v1/colonies/{id}/bootstrap` -> runs `hub::init`, writes creator
+     `HumanEntry`, signs browser device JWT, keeper JWT, channel-manager JWT, and registered-service `for_forge` JWTs.
+   - `keeper_attached`: `ants host keeper` `POST /internal/v1/colonies/{id}` -> starts colony keeper + channel manager.
+   - `active` (`accounts.db` tx): mark `state = 'active'`, insert `colony_members`, enqueue signed `HandleEntry` (for
+     personal), `ColonyEntry`, `ColonyMembership`, `ColonyCreated`, and `ServiceCredsIssued` records into `outbox` (in
+     stream order: `ColonyCreated` before `ServiceCredsIssued`).
+   - **Startup reconciliation & rollback:** On restart, `ants host accounts` resumes any row in `provisioning`,
+     `deleting`, or `exporting`. Transient failures retry with backoff; permanent failures compensate in reverse
+     (`keeper DELETE` -> `operator DELETE` -> `signer DELETE` -> release namespace row -> mark `failed`).
+2. **Colony deletion (owner delete or person-deletion cascade — fully idempotent across crashes):**
+   - Every step is safe to retry if the process crashes between steps:
+     1. Mark `state = 'deleting'` in `accounts.db`.
+     2. `keeper DELETE /internal/v1/colonies/{id}` (succeeds on missing colony).
+     3. `signer POST /internal/v1/colonies/{id}/drain` (succeeds on already-drained or missing colony).
+     4. `operator DELETE /internal/v1/accounts/{bus_pub}` (revokes `"*"`, awaits `$JS.API.ACCOUNT.PURGE.<store_A>`,
+        issues `CLAIMS.DELETE`; succeeds on already-deleted account).
+     5. `signer DELETE /internal/v1/colonies/{id}` (wipes encrypted seeds, `issued`, `revoked`; succeeds on missing
+        colony).
+     6. `accounts.db` tx marks `deleted` and enqueues signed `ColonyEntry { state: Deleted }`,
+        `ColonyMembership { members: [] }`, and `ColonyDeleted { reason: Deleted }` (plus `HandleEntry { state: Deleted }`
+        and `PersonDeleted` on person cascade) into `outbox` using deterministic `idempotency_key`s so retries never
+        duplicate events.
+   - *(Soft-delete readiness for Open Question 4: if quang chooses 30-day soft deletion, the state machine inserts
+     `state = 'suspended'` with `purge_after = now + 30d` after detaching the keeper and pushing `"*"` revocation on
+     `bus`/`store`, running steps 4–6 only once `purge_after` elapses.)*
+3. **Periodic forge & keeper credential re-signing loop:** Runs hourly (and immediately on `ants host accounts` startup
+   or `register-service` update): scans `registered_services` and active colonies; whenever a published `for_forge` JWT
+   is within **15 days** of expiry (half of the 30-day TTL), its `permissions_version < PERMISSIONS_VERSION`, or the
+   service's registered `user_pub` changed, calls `ants host signer` `sign-service` and writes a new signed
+   `ServiceCreds` + `ServiceCredsIssued` event into `outbox`. Repeats the same refresh for `ants host keeper` JWTs via
+   internal RPC.
+
+### Test mode for `ants-web` headless runs (`ants-404`)
+
+`ants host accounts --test-mode --config FILE` ships in the `ants` binary (built with `--features host`, or in a
+dedicated test build published with the `ants` release for `ants-web`'s headless harness):
+
+- **Hard production safety gate:** Startup **refuses** `--test-mode` with a non-zero exit if:
+  1. `listen` (the accounts service's own HTTP listen address, e.g., `127.0.0.1:8787`) is not strictly loopback
+     (`127.0.0.1` or `[::1]`), OR
+  2. any real OAuth/OIDC client secret or Apple `.p8` key file is configured, OR
+  3. `public_origin` (the **web page's loopback origin**, e.g., `http://127.0.0.1:4173`, which CORS
+     `Access-Control-Allow-Origin` and `/auth/done` + `/auth/error` redirects use — distinct from `listen`) is not
+     loopback (`http://127.0.0.1:...` or `http://localhost:...`).
+- **Built-in stub providers (zero consent page, deterministic identity selection):** Serves local stub Google OIDC,
+  Apple OIDC (including `response_mode=form_post`), and GitHub OAuth endpoints backed by ephemeral in-memory test
+  signing keys. Each stub redirects back immediately with **no interactive consent UI**, selecting the identity
+  `{ sub, email?, display? }` deterministically in one of two ways:
+  - `POST /__test/next-identity { "provider": "google"|"apple"|"github", "sub": "...", "email": "...", "display": "..." }`
+    (enqueues the next identity for that provider, so production `/v1/auth/start` URLs need zero test-only parameters);
+    OR
+  - optional `login_hint` query parameter on `GET /v1/auth/start` (accepted only in `--test-mode`, useful for parallel
+    tests).
+- **Simulated Apple S2S webhooks:** `POST /__test/apple-event { "event_type": "account-delete"|"consent-revoked",
+  "sub": "..." }` signs and dispatches a valid stub Apple Server-to-Server notification JWT to `/v1/webhooks/apple`.
+- **Clock control:** Exposes loopback-only `POST /__test/clock { "advance_secs": N }` and `{ "set_unix": T }` so
+  `ants-web` tests can deterministically exercise stale fresh checks (`> 5m`), `ClockSkew`, pairing expiry (`> 10m`),
+  and invitation expiry (`> 7d`).
+
+---
+
+## Wire contract and published records in `ants-proto`
+
+### Accounts service NATS account topology
+
+`ants host accounts` owns a dedicated `(accounts-bus, accounts-store)` NATS account pair on the shared hub, using the
+exact same `token_req: true` private store exports (`crates/ants/src/auth/store.rs`) as a colony account pair, exported
+specifically for the directory buckets and stream below. External services connect only to `accounts-bus` and never
+directly to JetStream on `accounts-store`.
+
+### New `ants_proto::accounts` module (no I/O, `wasm32`-clean)
+
+1. **Core identifiers, JWT tags, and unified credentials response:**
+   - `PersonId(Uuid)` — UUIDv7 formatted as canonical lowercase 36-char hyphenated string (safe as NATS subject token
+     and KV key).
+   - `PERSON_TAG: &str = "ants-person:"` — carried in every hosted human's NATS user JWT tags (`ants-person:<uuid>`).
+     Add `PersonTag::tag(&PersonId)`, `PersonTag::from_tags(...)`, and `VerifiedUser::person_id(&self) -> Option<PersonId>`
+     in `crates/ants-proto/src/roles.rs`.
+   - `ACCOUNTS_ONLY_TAG: &str = "ants-accounts-only"` — carried on short-lived (15 m) person-only JWTs signed by
+     `accounts-bus` (with zero NATS pub/sub permissions) for a person who currently has zero active hosted colonies.
+   - `ColonyKind`: `Personal | Team`.
+   - `ColonyRole`: `Owner | Member`.
+   - `ColonyState`: `Active | Deleted | Departed`.
+   - `DepartureReason`: `Deleted | Departed`.
+   - `ColonyCredentials` (shared between `ants-web` and `ants login` via `ants_client::accounts`):
+     ```rust
+     pub struct ColonyCredentials {
+         /// Immutable colony bus account public key (`A...`).
+         pub colony: String,
+         /// Display name (handle or team colony name).
+         pub name: String,
+         pub kind: ColonyKind,
+         pub role: ColonyRole,
+         /// Hub URL (`wss://...` for web devices, `tls://` or `wss://` for terminals).
+         pub hub_url: String,
+         #[serde(default, skip_serializing_if = "Option::is_none")]
+         pub js_domain: Option<String>,
+         pub user_jwt: String,
+         pub expires_at: DateTime<Utc>,
+     }
+     ```
+2. **Signed record envelope (pinned `U…` Ed25519 key, shared entity-counter monotonic `seq`, zero PII):**
+   ```rust
+   pub const ACCOUNTS_RECORD_VERSION: u32 = 1;
+   pub const ACCOUNTS_RECORD_CONTEXT: &str = "ants-accounts-record-v1";
+
+   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+   pub struct SignedRecord<T> {
+       pub version: u32,
+       /// Accounts service record-signing public user NKey (`U...`, KeyPairType::User),
+       /// never an account (`A...`) or operator (`O...`) key.
+       pub signer: String,
+       /// Strictly monotonic per entity counter (`colony:<A>`, `person:<id>`, or
+       /// `service:<service_id>:<A>`), starting at 1. Shared between KV records and stream
+       /// events of the same change; never restarts, including across record-signing key rotation.
+       pub seq: u64,
+       pub issued_at: DateTime<Utc>,
+       pub payload: T,
+       /// Base64url-nopad Ed25519 signature over `ACCOUNTS_RECORD_CONTEXT + "\n" + canonical_json(...)`.
+       pub signature: String,
+   }
+   ```
+   - `SignedRecord::verify(&self, pinned_keys: &[&str]) -> Result<(), AccountsRecordError>` verifies `version == 1`,
+     `self.signer` is a valid `KeyPairType::User` (`U…`) present in `pinned_keys`, and the Ed25519 signature over
+     `"ants-accounts-record-v1\n"` + `ants_proto::canonical_json` (`crates/ants-proto/src/admin.rs:622`) of
+     `{ version, signer, seq, issued_at, payload }`. Accepting a slice of pinned `U…` keys supports zero-downtime key
+     rotation (add new `U…` to readers -> switch writer -> remove old `U…`).
+   - **Shared entity-counter monotonic `seq` rule:** `seq` is drawn from **three entity counters** (stored in
+     `record_seqs`, keyed by counter — not separately by KV key and stream subject):
+     - **One per colony `<A>` (`colony:<A>`):** shared by `ants_directory_colonies/<A>`,
+       `ants_directory_members/<A>`, and `ants.accounts.colony.<A>`.
+     - **One per person (`person:<person_id>`):** shared by `ants_directory_handles/<handle>` and
+       `ants.accounts.person.<person_id>`.
+     - **One per `(service_id, <A>)` (`service:<service_id>:<A>`):** shared by
+       `ants_directory_creds/<service_id>.<A>` and `ants.accounts.service.<service_id>.<A>`.
+
+     Each mutation increments its entity counter once and stamps that **same `seq`** on its KV write(s) and on its
+     stream event(s). Counters **never restart**, including across a record-signing key rotation. A reader tracks
+     `last_seq` per entity counter and ignores (and logs) any KV record or stream event with `seq <= last_seq` — so
+     after a KV resync, older stream events still within the 7-day retention window can never overwrite newer KV state.
+   - **Zero PII invariant:** No payload struct carries an email address, provider name, provider `sub`, OAuth token, or
+     private key. Enforced by `insta` wire snapshot tests in `crates/ants-proto/tests/`.
+3. **Published KV buckets and event stream:**
+
+   | Kind | Name | Key / Subject | Payload (`SignedRecord<T>`) |
+   | --- | --- | --- | --- |
+   | KV | `ants_directory_handles` | `<handle>` | `HandleEntry { handle: String, person_id: PersonId, state: HandleState }` (`Active \| Deleted`) |
+   | KV | `ants_directory_members` | `<bus_A…>` | `ColonyMembership { colony: String, name: String, kind: ColonyKind, members: Vec<ColonyMember> }` where `ColonyMember { person_id: PersonId, name: UserId, role: ColonyRole }` |
+   | KV | `ants_directory_colonies` | `<bus_A…>` | `ColonyEntry { colony: String, name: String, kind: ColonyKind, state: ColonyState }` |
+   | KV | `ants_directory_creds` | `<service_id>.<bus_A…>` | `ServiceCreds { service_id: String, colony: String, name: String, user_key: String, jwt: String, permissions_version: PermissionsVersion, expires_at: DateTime<Utc> }` |
+   | Stream | `ANTS_ACCOUNTS` | `ants.accounts.colony.<bus_A…>` | `ColonyEvent`: `ColonyCreated { colony, name, kind }` \| `ColonyDeleted { colony, name, reason: DepartureReason }` \| `MembershipChanged { colony, name, members }` |
+   | Stream | `ANTS_ACCOUNTS` | `ants.accounts.person.<person_id>` | `PersonEvent`: `PersonDeleted { person_id, handle }` |
+   | Stream | `ANTS_ACCOUNTS` | `ants.accounts.service.<service_id>.<bus_A…>` | `ServiceEvent`: `ServiceCredsIssued(ServiceCreds)` |
+
+   - **Gone colonies and handles stay in KV forever:** `ants_directory_colonies` keeps `Deleted` and `Departed` entries
+     and **never deletes the key**; `ants_directory_handles` keeps `Deleted` entries and **never deletes the key**
+     (and `ants_directory_members` writes `members: []` on deletion/departure). A reader offline longer than
+     `ANTS_ACCOUNTS`'s 7-day retention resyncs from KV alone and always sees an explicit terminal state rather than an
+     ambiguous missing key.
+   - Keeping materialized current state in KV buckets **plus** ordered lifecycle events in `ANTS_ACCOUNTS` lets readers
+     cold-start or recover after outages via KV direct-gets while reacting instantly in strict stream order via a single
+     durable pull consumer, keeping their last verified snapshot on disk whenever the host is unreachable
+     (`docs/spec/accounts.md#what-the-host-publishes`).
+4. **Read-only `directory-reader` NATS role (`Permissions::for_directory_reader(service_id: &str)`):**
+   Issued on `accounts-bus` (separate from colony accounts) with `service_id` validated as a single lowercase token.
+   Uses **one durable pull consumer `dir-<service_id>`** on `ANTS_ACCOUNTS` with NATS multi-subject `filter_subjects =
+   ["ants.accounts.colony.>", "ants.accounts.person.>", "ants.accounts.service.<service_id>.>"]` (supported by the
+   hub's required `nats-server >= 2.15.3`, `bus/connect.rs:21-31`), preserving strict global stream order
+   (`ColonyCreated` before `ServiceCredsIssued`, `MembershipChanged` before `PersonDeleted`) with a single cursor
+   (`host_position`):
+   - `publish` (JetStream API requests only — zero data-write subjects):
+     - For each of `ants_directory_handles`, `ants_directory_members`, `ants_directory_colonies`:
+       `$JS.API.STREAM.INFO.<kv>`, `$JS.API.DIRECT.GET.<kv>`, `$JS.API.DIRECT.GET.<kv>.>`, and
+       `ordered_consumer_subjects(&kv)`.
+     - For `ants_directory_creds` (strictly scoped to `<service_id>`):
+       `$JS.API.STREAM.INFO.KV_ants_directory_creds`,
+       `$JS.API.DIRECT.GET.KV_ants_directory_creds.$KV.ants_directory_creds.<service_id>.>`, and scoped consumer
+       `CREATE`/`INFO`/`DELETE`/`MSG.NEXT` on `dir-<service_id>-creds` filtering `$KV.ants_directory_creds.<service_id>.>`.
+     - For `ANTS_ACCOUNTS` (single durable `dir-<service_id>`):
+       `$JS.API.STREAM.INFO.ANTS_ACCOUNTS`,
+       `$JS.API.CONSUMER.CREATE.ANTS_ACCOUNTS.dir-<service_id>`,
+       `$JS.API.CONSUMER.INFO.ANTS_ACCOUNTS.dir-<service_id>`,
+       `$JS.API.CONSUMER.DELETE.ANTS_ACCOUNTS.dir-<service_id>`,
+       `$JS.API.CONSUMER.MSG.NEXT.ANTS_ACCOUNTS.dir-<service_id>`,
+       `$JS.ACK.*.*.ANTS_ACCOUNTS.dir-<service_id>.>`, and
+       `$JS.FC.*.*.ANTS_ACCOUNTS.>`.
+   - `subscribe`: `["_INBOX.dir.<service_id>.>"]`.
+   - Zero `$KV.>`, zero `ants.accounts.>`, zero `STREAM.CREATE/UPDATE/DELETE/PURGE`.
+   - *Security note on `CONSUMER.CREATE.ANTS_ACCOUNTS.dir-<service_id>`:* NATS does not ACL-check JSON `filter_subjects`
+     at consumer creation, so another service with `for_directory_reader` could theoretically request `ANTS_ACCOUNTS`
+     events for another `service_id`. That leaks **zero secrets and zero PII**: `ServiceCredsIssued` carries only a
+     public user JWT bound to `sub = U_<service_id>`, unusable without that service's private seed `SU_<service_id>`.
+     `ants_directory_creds` KV remains strictly subject-scoped to `$KV.ants_directory_creds.<service_id>.>`.
+5. **How anthub (`hub-k53`, anthub PR #104 `docs/design/sharing.md`) consumes the contract:**
+   - anthub connects to `accounts-bus` using its `directory-reader` credentials (`service_id = "anthub"`), pinning the
+     accounts service's `U…` record-signing public key(s) in `anthub.toml`, and reads its single durable consumer
+     `dir-anthub` with `filter_subjects = ["ants.accounts.colony.>", "ants.accounts.person.>",
+     "ants.accounts.service.anthub.>"]`, tracking one stream `host_position` and per-entity `last_seq`
+     (`colony:<A>`, `person:<id>`, `service:anthub:<A>`).
+   - On `ColonyCreated` followed by `ServiceCredsIssued`, anthub verifies `SignedRecord`, validates `ServiceCreds.jwt`
+     against `colony` (`AB…`) and its own local `U_anthub` seed (no private key traveled), activates the account with no
+     operator step, and opens that colony's bus connection. On subsequent `ServiceCredsIssued` (15d refresh,
+     `PERMISSIONS_VERSION`/role change, or key rotation), anthub swaps the creds file and reconnects.
+   - On `ColonyDeleted { reason: Deleted | Departed }`, anthub treats both identically: stops serving the account as
+     host-sourced and lapses all sharing invitations to/from it.
+   - On repo invitation creation: anthub resolves the invitee's handle via `ants_directory_handles` (`handle ->
+     person_id`).
+   - On invitation acceptance: the invitee authenticates with credentials from their own hosted colony (`iss == AB…`);
+     anthub verifies the JWT against `AB…`, extracts `person_id` from `VerifiedUser::person_id()`, and checks its cached
+     host-signed `ColonyMembership` for `AB…` to confirm `(person_id, jwt.name)` is an active member. On
+     `MembershipChanged` removing the person or `PersonDeleted`, anthub ends the grant in the same transaction.
+6. **Canonical reserved-names list (`ants_proto::accounts::reserved`):**
+   Compiled into `ants-proto` as the **sole** canonical reserved-names list shared by `ants host accounts`,
+   `ants-client` (`wasm32`), `ants-web` (which asserts in CI that every top-level static route segment is present), and
+   `anthub` (which honors the list from `ants-proto` and may enforce its own local check as well; there is no
+   host-only config extension that the page or `anthub` would not see). **Ownership & updates:** whenever `ants-web` or
+   `anthub` introduces a new top-level path segment, that team files a task on board `ants` to add it to
+   `ants_proto::accounts::reserved` and ships it in the next `ants-proto` release:
+   - **ants bus-reserved names:** `system-messenger`, `system-sage`, `messenger`, `sage`, `channel-manager`, `signer`,
+     `keeper`, `revoked`, `bootstrap`.
+   - **ants-web top-level routes & static assets:** `auth`, `login`, `logout`, `pair`, `invite`, `invites`, `welcome`,
+     `new`, `settings`, `account`, `accounts`, `colonies`, `colony`, `devices`, `providers`, `assets`, `static`,
+     `site.json`, `version.json`, `csp`, `shell.html`, `_`, `.well-known`, `well-known`.
+   - **anthub & generic reserved slugs:** `api`, `releases`, `anthub`, `health`, `healthz`, `metrics`, `git`, `ssh`,
+     `webhooks`, `admin`, `org`, `orgs`, `repo`, `repos`, `user`, `users`, `explore`, `search`, `help`, `docs`,
+     `status`, `raw`, `blobs`, `issues`, `pulls`.
+
+---
+
+## HTTP API, `ants-web` contract, `ants_client::accounts`, and `ants login` pairing
+
+This section settles all cross-team contract questions from `ants-web` (`web-idv`, impa's architecture outline and
+navi's flows) and specifies `ants-k4m` and `ants-9lt`.
+
+### Settled cross-team contract decisions (`ants-web` / `web-idv`)
+
+1. **Colonies on the wire are always `bus_pub` (`A…`), never names:**
+   - Every path parameter `{colony}`, every `fresh:delete-colony:<bus_pub>` purpose, and every JSON `colony` field uses
+     the colony's immutable **`bus_pub` (`A…`)**. Colony `name` is used strictly for creation
+     (`POST /v1/colonies { name }`), display, and web routes (`/:colony`).
+   - Every endpoint that mints colony device credentials returns the unified `ColonyCredentials` struct (`{ colony,
+     name, kind, role, hub_url, js_domain?, user_jwt, expires_at }`).
+2. **Provider callbacks on the shared origin (`ants-9lt`, `docs/spec/accounts.md#outside-setup`):**
+   - Provider redirect URIs live on the **shared origin**: `https://<shared-origin>/auth/<provider>/callback`
+     (`provider ∈ {google, apple, github}`), registered once per provider.
+   - The Cloudflare Worker transparently forwards `GET` and `POST` (`application/x-www-form-urlencoded` for Apple
+     `form_post`) on `/auth/<provider>/callback` to `ants host accounts`, storing and logging nothing, and returns the
+     accounts service's `303 See Other` redirect to `https://<shared-origin>/auth/done#code=<redeem_code>` (or
+     `/auth/error#reason=<typed_code>`). Putting the one-time code in the URL fragment ensures it never appears in
+     server logs, proxies, or `Referer` headers.
+   - The Worker also serves `/.well-known/apple-developer-domain-association.txt` on the shared origin for Apple
+     Services ID verification.
+   - `ants host accounts` serves its JSON API on its own origin (`https://accounts.<domain>`, listed in the host page's
+     CSP per `docs/spec/clients.md#the-web-client`) with strict CORS:
+     - `Access-Control-Allow-Origin: https://<shared-origin>` (exact match only; never `*`)
+     - `Vary: Origin`
+     - No `Access-Control-Allow-Credentials`
+     - `Access-Control-Allow-Methods: GET, POST, PUT, DELETE`
+     - `Access-Control-Allow-Headers: Authorization, Content-Type, X-Ants-Timestamp, X-Ants-Nonce, X-Ants-Signature`
+     - `Access-Control-Expose-Headers: Retry-After` (for `429 RateLimited`)
+     - `Access-Control-Max-Age: 600`
+   - The shared NATS hub's `websocket.allowed_origins` lists `["https://<shared-origin>"]` exactly (unchanged when new
+     colonies sign up; audited by `ants doctor`).
+3. **Stateless per-request authentication after sign-in & clock-skew recovery:**
+   - Every authenticated request carries:
+     - `Authorization: Ants-Device <user_jwt>`
+     - `X-Ants-Timestamp: <RFC3339 UTC>` (accepted within ±120 s of server clock)
+     - `X-Ants-Nonce: <UUIDv4>` (rejected on replay within the 240 s window)
+     - `X-Ants-Signature: <base64url-nopad Ed25519 signature by jwt.sub>`
+   - Canonical signed bytes (domain-separated, fixed by test vectors in `ants_client::accounts`):
+     ```text
+     ants-accounts-req-v1
+     <UPPERCASE_METHOD>
+     <PATH_AND_QUERY>
+     <LOWERCASE_HEX_SHA256_OF_RAW_BODY>
+     <X-Ants-Timestamp>
+     <X-Ants-Nonce>
+     ```
+   - **Clock skew (`ClockSkew`):** If `|X-Ants-Timestamp - server_now| > 120s`, `ants host accounts` responds with HTTP
+     `401` JSON `{ "error": "clock_skew", "server_time": "<RFC3339 UTC>" }` (parsed as `AccountsErrorKind::ClockSkew {
+     server_time }`), letting cross-origin browsers compute a local offset and retry once without needing
+     `Access-Control-Expose-Headers: Date`.
+   - **Which JWT names the person (including zero-active-colonies):**
+     - Normally, **any** unrevoked, unexpired hosted-colony human device JWT carrying `ants-person:<person_id>`
+       (personal or team colony) authenticates person-level calls; colony-scoped calls additionally verify `person_id`
+       holds the required role (`owner` or `member`) in the target `bus_pub`, regardless of which colony issued the
+       authenticating JWT.
+     - **Zero active hosted colonies** (e.g., personal colony taken out or deleted, and zero team colonies): `redeem`
+       for `signin`/`recover` mints a short-lived (**15-minute**, never renewed — expiry triggers a new sign-in),
+       person-only JWT signed by `accounts-bus` (`iss = accounts_bus_pub`, `sub = device_pub`, `name = handle`, tags
+       `[ants-person:<person_id>, ants-web, ants-accounts-only]`, **zero NATS publish/subscribe permissions** so it can
+       never connect to any colony) and returns `{ status: "no_colonies", person_id, handle, accounts_jwt, expires_at }`.
+       `ants host accounts` accepts this `ants-accounts-only` JWT for all person-level endpoints (`GET /v1/me`,
+       `POST /v1/colonies`, `POST /v1/invites/{token}/accept`, `DELETE /v1/providers/{p}`, `DELETE /v1/me`,
+       `GET /v1/devices`, `POST /v1/auth/redeem`). Once the person creates a team colony or accepts an invitation, they
+       receive a normal `ColonyCredentials` JWT for that colony.
+4. **Which colony a `signin` / `recover` redeem issues credentials for & cross-colony browser enrollment:**
+   - `GET /v1/auth/start` accepts an optional `colony=<bus_pub>` query parameter (bound into signed `state`). On
+     `signin` / `recover` redeem, `ants host accounts` issues `ColonyCredentials` for:
+     1. the requested `colony` (if specified and the person is an active member of it; `403 NotMember` otherwise), else
+     2. the person's active personal colony (if still hosted), else
+     3. the person's earliest-joined active team colony, else
+     4. `{ status: "no_colonies", person_id, handle, accounts_jwt, expires_at }` as above.
+   - **Enrolling a signed-in browser in another of the person's colonies without a new identity check:** **Allowed.**
+     Because a web device is never an admin (`WEB_TAG`), a browser already holding a valid JWT for any colony of
+     `person_id` generates a fresh non-exportable WebCrypto Ed25519 keypair `U_new` for target colony `{colony}`
+     (`bus_pub`) and calls `POST /v1/colonies/{colony}/devices/web` carrying `{ public_key: U_new, label?,
+     proof_signature }` in the JSON body (where `proof_signature` is by `U_new` over
+     `"ants-web-enroll-v1\n{colony}\n{U_new}\n{timestamp}\n{nonce}"`, authenticated with the standard device-signed
+     headers of the existing JWT). Returns `ColonyCredentials`.
+5. **Authentication and identity-binding rules per `/v1/auth/redeem` purpose:**
+   - **`signin` / `recover`:** Page generates a **new** WebCrypto keypair `U_new` for the target colony;
+     `POST /v1/auth/redeem` requires only `device_key` (`U_new`) PoP (plus optional `label`, default `"Web browser"`).
+   - **`link` and `fresh:*`:** `device_key` MUST be the page's **existing** device key (`jwt.sub`), and
+     `POST /v1/auth/redeem` MUST carry **both** the standard device-signed request headers
+     (`Authorization: Ants-Device <jwt>`, `X-Ants-Timestamp`, `X-Ants-Nonce`, `X-Ants-Signature`) **and** the
+     `device_key` redeem PoP (made by that same key):
+     - **`fresh:*`:** The verified provider identity `(provider, sub)` MUST resolve to the **exact same `person_id`** as
+       the authenticating JWT; otherwise return `403 IdentityMismatch`. Must satisfy `now - checked_at <= 300s`;
+       executes the bound action atomically.
+     - **`link`:** If `(provider, sub)` is already linked to a **different** `person_id`, return
+       `409 ProviderAlreadyLinked`. If already linked to the caller's `person_id`, succeed idempotently.
+   - **`invite:<token>`:**
+     - If already signed in: page calls `POST /v1/invites/{token}/accept` directly (device-signed + `U_new` PoP for the
+       team colony) — no IdP round-trip required; returns `ColonyCredentials`.
+     - If not signed in yet: page runs `GET /v1/auth/start?purpose=invite:<token>&device_key=<U_new>&...`. On redeem
+       (PoP by `U_new`), an **existing** `person_id` joins the team colony and receives `ColonyCredentials` for that
+       team colony (keyed to `U_new`); a **new** person receives `{ status: "needs_handle", signup_token, invite_token }`
+       and `POST /v1/auth/signup` creates the personal colony (issuing `personal: ColonyCredentials` for `U_new`) and
+       records membership in the invited team colony (`joined_colony: { colony, name, kind, role }`), after which the
+       page enrolls a distinct WebCrypto key in `joined_colony` via `POST /v1/colonies/{colony}/devices/web` — preserving
+       one-key-per-colony cleanly.
+6. **Device granularity & labels:**
+   - **One device per `(colony, DeviceId / public_key)`**, matching `ants`'s existing `DeviceId` and per-colony renewal
+     key rotation (`crates/ants-client/src/device.rs`). `GET /v1/devices` returns all live devices of `person_id` across
+     all colonies: `{ colony, name, device_id, public_key, kind: "web"|"terminal", admin, label, created_at,
+     expires_at }`.
+   - **Web device `label`:** Optional `label?: String` accepted from the page on `POST /v1/auth/redeem`,
+     `POST /v1/auth/signup`, and `POST /v1/colonies/{colony}/devices/web` (validated via `devices::check_label`,
+     defaulting to `"Web browser"` when omitted).
+7. **Admin pairing flow, pairing code format, lifetime, and lockouts:**
+   - **Code format & alphabet:** 8 characters from unambiguous 32-char uppercase alphabet
+     `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no `0/O/1/I/L`; 40 bits entropy), displayed as `XXXX-XXXX` and normalized
+     (strip spaces/hyphens, uppercase) on lookup.
+   - **Lifetime & lockouts:** `PAIRING_TTL = 10m` (600 s), single-use. **5 failed/denied attempts against a pairing
+     code lock that code (`state = 'locked'`)**, and **per-IP + per-`person_id` rate limiting (10 lookups/min)** caps
+     unknown-code guesses so an attacker cannot brute-force active codes across users.
+   - **Two-step admin binding before the fresh check:** The terminal sends `requested_admin: bool` (`ants login
+     --admin`, default `false`) and optional `colony_hint` (colony name or `bus_pub`). **The approving human on `/pair`
+     is the final decider:**
+     1. Page calls `POST /v1/pair/{pair_id}/approve { "colony": "<bus_pub>", "admin": bool }` (device-signed).
+     2. When `admin == false`: approves immediately and returns `200 { "status": "approved" }`.
+     3. When `admin == true`: verifies the caller may approve an admin terminal in `colony` (whether personal colony's
+        first terminal or any later one), records `{ pending_colony_bus_pub: colony, pending_admin: true,
+        pending_by_person_id: person_id }` on the pairing row, and returns `202 Accepted` with
+        `{ "status": "needs_fresh_check", "purpose": "fresh:pair:<pair_id>" }`.
+     4. Page runs `GET /v1/auth/start?purpose=fresh:pair:<pair_id>&device_key=<existing_key>&...` and redeems at
+        `POST /v1/auth/redeem` (with device-signed headers + PoP): server verifies `now - checked_at <= 300s`
+        (`FRESH_CHECK_WINDOW = 5m`) and `verified_person_id == pending_by_person_id`, then atomically approves the
+        recorded `(pending_colony_bus_pub, admin = true)` pairing. No reusable `fresh_until` privilege token is ever
+        minted (`checked_at` is returned for display/diagnostics only).
+     - An existing admin terminal can still enroll another admin terminal over NATS without an identity check.
+8. **Invitation preview before sign-in:** `GET /v1/invites/{token}` (unauthenticated, rate-limited) returns non-PII
+   preview metadata `{ colony, name, inviter_handle, expires_at, status: "valid"|"expired"|"revoked"|"used" }` (and
+   opaque `404` for unknown tokens).
+9. **Destructive actions, personal colony deletion, and sole-owner handling:**
+   - **Fresh check gates:** Admin pairing (`fresh:pair:<pair_id>`) is required by `docs/spec/accounts.md`. Fresh checks
+     (`<= 5m`, purpose-bound) for key export (`fresh:export:<export_id>`), colony deletion
+     (`fresh:delete-colony:<bus_pub>`), person deletion (`fresh:delete-person`), and provider unlinking
+     (`fresh:unlink-provider:<provider>`) are designed in and **marked pending `quang`'s confirmation** (requested by
+     `riju`; dropping the fresh-check gate on any of them is a one-line policy toggle that leaves the rest of the API
+     unchanged). Unlinking the last remaining provider is always refused (`409 LastProvider`).
+   - **Standard device signature (no fresh check):** revoking a single device, creating/revoking invite links, removing
+     another member from a team colony (owner check), leaving a team colony.
+   - **Deleting a personal colony on its own:** Following `docs/spec/accounts.md` as written ("Deleting a colony. Its
+     owner deletes it"), `DELETE /v1/colonies/{colony}` (or `fresh:delete-colony:<bus_pub>`) deletes **any** colony
+     owned by the caller — personal or team. Deleting a personal colony keeps the person's `person_id`, handle,
+     provider links, and team memberships intact; if zero hosted colonies remain, the person authenticates via the
+     `ants-accounts-only` JWT above (see Open Question 9 for `quang`'s pending ruling on personal-colony deletion and
+     recreation).
+   - **Sole owner of a team colony (pending `quang`, Open Question 10):** `docs/spec/accounts.md` does not yet settle
+     what happens when the sole owner of a team colony tries to leave, delete their person, or triggers a mandatory
+     Apple `account-delete` notice (`riju` has put options to `quang`, recommending `409 LastOwner` on self-service
+     leave/delete and auto-promoting the longest-standing remaining human on mandatory Apple `account-delete`, deleting
+     the colony if no other human remains). `colony_members.joined_at` supports auto-promotion with zero schema change;
+     this design holds any host-operator ownership transfer mechanism until `quang` decides.
+
+### HTTP API summary (`ants host accounts`)
+
+All `{colony}` path parameters are `bus_pub` (`A…`).
+
+| Method & path | Auth | Purpose |
+| --- | --- | --- |
+| `GET /v1/auth/start?provider=&device_key=&purpose=&colony=&return_path=` | Public (top-level nav; validates `device_key` is `U…`, optional `colony` is `A…`, `return_path` matches allow-listed page route patterns — no open redirects) | Generates PKCE + signed `state` (`purpose ∈ {signin, link, invite:<token>, recover, fresh:pair:<id>, fresh:export:<id>, fresh:delete-colony:<bus_pub>, fresh:delete-person, fresh:unlink-provider:<p>}`) and `302` redirects to provider |
+| `GET\|POST /auth/<provider>/callback` *(shared origin, forwarded by Worker)* | Signed `state` | Exchanges code + PKCE, verifies ID token / GitHub `/user`, discards tokens, issues 120 s `redeem_code`, `303` redirects to `/auth/done#code=…` |
+| `POST /v1/auth/redeem` | `U_new` PoP (`signin`/`recover`/`invite:`); existing `device_key` PoP + device-signed headers (`link`/`fresh:*`) | Redeems `redeem_code` once (body takes optional `label`); returns `ColonyCredentials` (or `{ status: "no_colonies", accounts_jwt, ... }`), `{ status: "needs_handle", signup_token, invite_token? }`, or executes bound `link`/`fresh:*` action atomically |
+| `POST /v1/auth/signup` | `U_new` PoP (`signup_token`, `handle`, optional `label`) | Validates handle + reserved list + namespace, provisions personal colony (and joins `invite_token` if present), returns `{ person_id, handle, personal: ColonyCredentials, joined_colony? }` |
+| `GET /v1/me` | Device-signed (colony or `accounts_jwt`) | Returns `person_id`, `handle`, linked providers (names + linked timestamps only; no emails/subs), and colonies (`{ colony, name, kind, role }`) |
+| `POST /v1/colonies` | Device-signed (colony or `accounts_jwt`) + `U_new` PoP | Creates a team colony `{ name, public_key, label?, proof_signature }` (checks reserved list, namespace, per-person cap), returns `ColonyCredentials` |
+| `POST /v1/colonies/{colony}/devices/web` | Device-signed + `U_new` PoP in body | Enrolls this browser in another colony of `person_id` without a new IdP check; returns `ColonyCredentials` |
+| `GET /v1/colonies/{colony}/members` | Device-signed (member) | Lists colony members `{ person_id, handle, role, joined_at }` |
+| `PUT /v1/colonies/{colony}/members/{person_id}/role` | Device-signed (owner) | Promotes/demotes owner |
+| `DELETE /v1/colonies/{colony}/members/{person_id}` | Device-signed (owner or self) | Removes human or leaves colony, revokes all their devices in that colony immediately, updates `ColonyMembership` |
+| `POST /v1/colonies/{colony}/invites` | Device-signed (owner) | Creates expiring invite link (default 7d, single-use) |
+| `GET /v1/colonies/{colony}/invites` / `DELETE .../{invite_id}` | Device-signed (owner) | Lists or withdraws pending invites |
+| `GET /v1/invites/{token}` | Public (rate-limited) | Non-PII invite preview `{ colony, name, inviter_handle, expires_at, status }` |
+| `POST /v1/invites/{token}/accept` | Device-signed (colony or `accounts_jwt`) + `U_new` PoP | Joins caller's `person_id` to the team colony, returns `ColonyCredentials` |
+| `POST /v1/pair` | `terminal_pub` PoP (`ants-pair-v1`) | `ants login` starts pairing session -> `{ pair_id, user_code, verification_url, expires_at, poll_interval_secs }` |
+| `GET /v1/pair/{user_code}` | Device-signed | `/pair` looks up pairing details (`pair_id`, key fingerprint, label, `requested_admin`, `colony_hint`, `expires_at`) |
+| `POST /v1/pair/{pair_id}/approve` | Device-signed | Body `{ colony: <bus_pub>, admin: bool }`: approves immediately when `admin == false`; records pending approval and returns `202 { status: "needs_fresh_check", purpose: "fresh:pair:<pair_id>" }` when `admin == true` |
+| `POST /v1/pair/{pair_id}/deny` | Device-signed | Denies pairing session |
+| `POST /v1/pair/{pair_id}/poll` | `terminal_pub` PoP (`ants-pair-poll-v1`) | `ants login` polls until `pending \| expired \| denied \| approved { handle, credentials: ColonyCredentials }` |
+| `GET /v1/devices` / `DELETE /v1/devices/{colony}/{public_key}` | Device-signed (colony or `accounts_jwt`) | Lists all of `person_id`'s devices across colonies / revokes one device immediately |
+| `POST /v1/colonies/{colony}/export/begin` / `fetch` / `confirm` | Device-signed (owner) + `fresh:export:<id>` + `account.nk` proof on confirm | Two-phase X25519-sealed key takeout (see [Taking the keys out](#taking-the-keys-out-ants-colony-export-and-self-hosted-adoption)) |
+| `POST /v1/webhooks/apple` | Apple JWKS-signed JWT | Handles `account-delete` and `consent-revoked` server-to-server notices |
+
+### `ants_client::accounts` sans-IO client (`ants-k4m`)
+
+Added as `crates/ants-client/src/accounts/` (no I/O, no runtime, `wasm32-unknown-unknown` clean, mirroring `ants-web`'s
+`anthub` client pattern) and shipped in an `ants` release tag so `ants-web` and `ants login` share one wire
+implementation:
+
+- **Request builders & response parsers** for every endpoint in the table above (using `ColonyCredentials` and `bus_pub`
+  everywhere), returning plain `HttpRequest { method, url, headers, body }` structs and parsing `(status, body)` into
+  typed responses.
+- **Canonical signing helpers:** `request_signing_bytes`, `redeem_signing_bytes`, `web_enroll_signing_bytes`,
+  `pair_signing_bytes`, `pair_poll_signing_bytes`, `export_confirm_signing_bytes` — pinned by deterministic test
+  vectors.
+- **Typed error enum (`AccountsErrorKind`):** `Reserved`, `Taken`, `InvalidName`, `Expired`, `Replayed`, `WrongKey`,
+  `IdentityMismatch`, `ProviderAlreadyLinked`, `StaleCheck`, `ClockSkew { server_time: DateTime<Utc> }`, `RateLimited`,
+  `NotOwner`, `NotMember`, `LastOwner`, `LastProvider`, `QuotaExceeded`, `NotFound`, `Conflict`, `Unavailable`.
+- **Reserved names & handle rule:** Re-exports `ants_proto::accounts::reserved` (`RESERVED_NAMES`, `is_reserved`,
+  `validate_name`) for `ants-web`'s `/:colony` route filter and CI check.
+
+### `ants login` pairing over HTTPS
+
+Clean pre-1.0 split in `crates/ants/src/cmd/login.rs`:
+
+- **Hosted pairing (default when `--hub` is omitted):**
+  `ants login [--host URL] [--colony ALIAS] [--label TEXT] [--admin] [--store-key] [--use]` (`ANTS_HOST` fallback;
+  once quang chooses the shared domain, it becomes the compiled default for `--host`). No `--name` (comes from the
+  person's handle) and **no bootstrap credentials**.
+- **Self-hosted registration (when `--hub URL` is passed):**
+  `ants login --hub URL --name HUMAN [--provider github|google|apple] [--bootstrap FILE] [--auth-url URL] ...`
+- **Hosted pairing flow:**
+  1. Generate local `KeyPair::new_user()` (`U…`) and `XKey::new()` (`X…`) in memory (never written to disk until
+     settled).
+  2. Call `POST /v1/pair` over `crates/ants/src/http.rs` (`hyper` + `tokio-rustls`) using `ants_client::accounts`,
+     proving possession of `U…` and sending `xkey`, `label`, `requested_admin`, and optional `colony_hint`.
+  3. **Anti-phishing check:** Verify `verification_url` starts with the trusted `--host` origin's `/pair` path before
+     displaying `XXXX-XXXX`, URL, and local expiry.
+  4. Human opens `/pair` (or `/pair#code=XXXX-XXXX`), confirms key fingerprint, label, target colony, and admin toggle
+     (completing `POST /v1/pair/{pair_id}/approve` + `purpose = fresh:pair:<pair_id>` if approving admin).
+  5. CLI polls `POST /v1/pair/{pair_id}/poll` (signed by `U…`, respecting `poll_interval_secs`, `429` backoff,
+     `expires_at`, Ctrl-C).
+  6. On `approved { handle, credentials: ColonyCredentials }`, verify `user_jwt` with `auth::verified` +
+     `Finding::from_jwt`: `claims.iss == credentials.colony`, `claims.sub == key.public_key()`,
+     `claims.name == handle`, `finding.kind == Kind::Human`, `!finding.web`, `finding.xkey == Some(xkey_pub)`,
+     `finding.person_id == Some(...)`, and check whether `finding.admin` matches request (printing clearly if the
+     approving human granted or withheld admin).
+  7. Resolve local alias (defaults to `credentials.name`, overridden by `--colony`), run `check_account` so an existing
+     profile for another bus account is never overwritten, write `~/.config/ants/colonies/<alias>/<handle>.creds` (or
+     OS keystore with `--store-key`), and update `[colonies.<alias>]` in `~/.ants/config.toml` — extending
+     `config::colonies::Section` (`crates/ants-daemon/src/config/colonies.rs:20-28`) with optional `host: Option<String>`
+     so `ants colony export` and `ants doctor` recognize hosted profiles.
+
+---
+
+## Taking the keys out (`ants colony export`) and self-hosted adoption
+
+Taking a hosted colony's account keys out must never lose the sole copy of `account.nk` if an HTTP response drops, must
+never expose raw account seeds to a browser, and must cleanly remove the colony from the shared hub and shared anthub
+(`docs/spec/accounts.md#taking-the-keys-out`).
+
+### Two-phase X25519-sealed CLI export
+
+Command: `ants colony export [--colony NAME] --out FILE [--passphrase-file FILE]` (in `crates/ants/src/cmd/colony.rs`).
+
+1. **Warning & begin (`POST /v1/colonies/{colony}/export/begin`):** Requires a hosted profile (`[colonies.<name>].host`)
+   and owner device credentials. Before confirming, `ants colony export` **explicitly warns the owner** that taking the
+   keys out moves the colony's identity and keys only — **stored threads, boards, teams, trails, and attachments stay
+   behind on the host and the colony starts empty on its new hub**, and its shared anthub account and sharing
+   invitations end. CLI generates an ephemeral `XKey` (`recipient_xkey`) in memory and begins an export session,
+   receiving `{ export_id, user_code, verification_url, expires_at }`.
+2. **Fresh owner confirmation on the page:** Owner confirms `user_code` on `/pair` (with fresh identity check
+   `purpose = fresh:export:<export_id>`, pending `quang` on Open Question 11; keeps account seeds completely out of the
+   browser and protects against a stolen terminal key evicting a colony).
+3. **Fetch & local durable write (`POST /v1/colonies/{colony}/export/fetch`):** Accounts service marks colony
+   `state = 'exporting'`, detaches `ants host keeper`, freezes mutations on `ants host signer`, and asks the signer to
+   assemble `{ account.nk, store.nk, issued.jsonl, revoked.json }` and X25519-seal it to `recipient_xkey` (returning
+   `{ sealed_bundle, confirm_challenge }`). CLI opens `sealed_bundle`, verifies both `A…` seeds match the colony's
+   `bus_pub` and `store_pub`, writes a standard Format 2 `age`-encrypted `ants auth backup` archive
+   (`crates/ants/src/credentials/backup.rs:33-65`, directly readable by `ants auth restore`), and `fsync`s the file.
+4. **Cryptographic confirm & host teardown (`POST /v1/colonies/{colony}/export/confirm`):** CLI signs
+   `"ants-export-confirm-v1\n{export_id}\n{bus_pub}\n{confirm_challenge}"` **using the decrypted `account.nk` itself** —
+   cryptographically proving the owner possesses the live account key on disk. Only upon verifying this signature does
+   the host execute idempotent teardown:
+   - `ants host operator` revokes `"*"`, awaits `$JS.API.ACCOUNT.PURGE.<store_A>`, and issues `$SYS.REQ.CLAIMS.DELETE`
+     for `bus` and `store`.
+   - `ants host signer` wipes all encrypted seeds, `issued`, and `revoked` rows for the colony.
+   - `ants host accounts` marks `state = 'departed'` and publishes `ColonyEntry { state: Departed }`,
+     `ColonyMembership { members: [] }`, and `ColonyDeleted { reason: Departed }` on `accounts-bus`, causing the shared
+     anthub to drop the account and lapse its sharing invitations.
+   *(If never confirmed before `expires_at`, the owner can re-fetch or cancel back to `active`; no keys are destroyed.)*
+
+### Adopting onto a self-hosted hub (`ants auth init-operator`)
+
+Today `auth::init` (`crates/ants/src/auth.rs:132`) calls `refuse_keys_held`, refusing to generate an operator when
+`account.nk` and `store.nk` already exist. Add **`ants auth init-operator [--dir DIR]`**: verifies `holds_colony(dir)`
+and `!holds_operator(dir)`, generates `operator.nk` + `system.nk`, and writes `server.conf` wrapping the preserved
+`(account.nk, store.nk)` with `revoked.json` applied.
+
+Full self-hosted migration sequence:
+`ants colony export --out colony.age` -> `ants auth restore colony.age --dir DIR` -> `ants auth init-operator --dir DIR`
+-> start self-hosted `nats-server` -> `ants init` -> `ants auth keeper` + `ants auth channel-manager` -> start
+`ants signer`, `ants keeper`, `ants channel serve`, `ants daemon` -> update `[colonies.<name>]` `nats` URL (removing
+`host`). All existing member and ant credentials continue working under the preserved `AB…` key. **A hosted colony
+taken out starts empty on its new hub** (threads, boards, teams, trails, and attachments are not migrated, because the
+host operates the store account and the owner holds no store-account credentials; exporting stored JetStream state is
+out of scope without a separate product decision from `quang`).
+
+---
+
+## Self-hosted `ants signer` registration with Google, Apple, and GitHub
+
+Replaces GitHub-device-flow-only registration (`crates/ants-daemon/src/config/registration.rs`,
+`crates/ants/src/signing/binding.rs`, `crates/ants/src/credentials/issued.rs:100`) with the shared multi-provider
+verifier:
+
+### Generalized identity binding
+
+Replace `Issued::github: Option<GithubAccount>` with:
+```rust
+pub enum IdentityProvider { Google, Apple, Github }
+
+pub struct ExternalIdentity {
+    pub provider: IdentityProvider,
+    /// Stable provider subject: OIDC `sub` for Google/Apple; numeric user id string for GitHub. Never email.
+    pub subject: String,
+    /// Optional human-readable hint for logs/approval prompts (e.g., GitHub login); never used for matching.
+    pub display: Option<String>,
+}
+```
+`signing/binding.rs` binds a colony `UserId` to `(provider, subject)` for good: no other external identity can claim
+that name, and the same `(provider, subject)` registering again adds a device.
+
+### Config schema (`[registration]` in signer config)
+
+```toml
+[registration]
+public_url = "https://signer.acme.example"  # required for Apple and web-callback Google/GitHub
+listen = "127.0.0.1:8443"                   # optional minimal HTTP listener behind TLS reverse proxy
+ttl = "30d"
+web_ttl = "7d"
+sweep = "6h"
+email_domains = ["acme.example"]            # self-hosted auto-grant (pending Open Question 6)
+
+[registration.google]
+client_id = "..."
+client_secret_file = "~/.config/ants/google-secret"  # or client_secret_store
+hosted_domains = ["acme.example"]                    # optional Google Workspace `hd` auto-grant (pending OQ 6)
+
+[registration.apple]
+client_id = "net.acme.ants.signin"          # Apple Services ID
+team_id = "..."
+key_id = "..."
+private_key_file = "~/.config/ants/apple-key.p8"     # or private_key_store
+
+[registration.github]
+client_id = "Ov23li..."
+client_secret_file = "~/.config/ants/github-secret"  # optional when using device flow only
+orgs = ["acme"]
+teams = ["acme/core"]
+token_file = "~/.config/ants/github-token"           # or token_store
+```
+
+### Apple HTTPS return URL and `ants login` in self-hosted colonies
+
+Apple has no device flow and rejects `http://localhost` redirect URIs (`docs/spec/accounts.md#self-hosted-colonies`):
+
+- When `[registration.apple]` is configured, `ants signer` requires `public_url` (`https://…` on an Apple-verified
+  domain). Either `ants signer` serves `listen` behind a TLS proxy at `public_url`, or the colony's self-hosted
+  `ants-web` origin forwards `/auth/<provider>/callback` and `/v1/pair*` to `ants signer`'s listener (exact same
+  Worker-forwarding model as the host).
+- `ants login --hub URL --name HUMAN --provider github` keeps the existing NATS bootstrap device flow when no
+  `public_url` is set (and can also use the HTTPS flow when `--auth-url` is given).
+- `ants login --hub URL --name HUMAN --provider apple` (or `google` with web callback) reuses the **same HTTPS pairing
+  protocol** (`POST /v1/pair` -> browser signs in at `public_url` -> `POST /v1/pair/{id}/poll`) against `--auth-url`
+  (or `public_url` advertised in the colony's `site.json`), avoiding a second pairing implementation.
+- **Renewals:** Self-hosted GitHub org/team grants keep their existing membership check and 6 h sweep; Google, Apple,
+  and human-approved grants renew via standing approval over NATS without calling the provider; email-domain grants
+  require re-signing in (unchanged, subject to Open Question 6).
+
+---
+
+## Surface summary
+
+| Surface | Changes |
+| --- | --- |
+| **CLI** | `ants login` default hosted HTTPS pairing (`--host`, `--colony`, `--label`, `--admin`, `--store-key`, `--use`) without bootstrap creds; self-hosted `--provider github\|google\|apple` + `--auth-url`; `ants colony export` (two-phase X25519-sealed takeout with empty-start warning); `ants auth init-operator`; `ants auth keeper` + `ants auth leaf --keeper`; `ants keeper`; `ants host operator\|signer\|keeper\|accounts` (behind Cargo feature `host`, including `--test-mode` for `ants-404`); optional `host` field on `[colonies.<name>]`. `ants auth` and `ants signer` remain for self-hosted colonies. |
+| **`ants chat`** | Nothing new: already opens and switches `[colonies.<name>]` profiles written by `ants login` (`7e6c4023`). |
+| **Web client (`ants-web`)** | Owned by `ants-web` (`web-idv`). `ants` provides the shared-origin `/auth/<provider>/callback` contract, stateless device-signed HTTP API (`ants host accounts`, `bus_pub` everywhere, `ColonyCredentials`, `accounts_jwt` for zero-colony users, `ClockSkew`), exact shared-origin CORS and hub `allowed_origins` (`ants-9lt`), sans-IO `wasm32` client + canonical reserved names in `ants_client::accounts` (`ants-k4m`), and loopback `--test-mode` with stub providers & clock control (`ants-404`). |
+| **MCP tools** | None: signing up, pairing, and human membership are human-only (`docs/spec/accounts.md#where-it-shows`). |
+| **Admin orders** | None: hosted human membership goes through the accounts service (`docs/spec/accounts.md#where-it-shows`). |
+| **`ants doctor`** | (1) Hosted credentials (`doctor/credentials.rs`): when `[colonies.<name>].host` is set, suggest `ants renew` / `ants login` instead of `ants auth user` on an account-key machine; (2) Shared-hub checks (`doctor/server.rs`): clean skip text for hosted colonies without local keys (`account streams/consumers/limits` already landed in `00860103`); (3) Hub `allowed_origins` check on host config (`ants-9lt`); (4) New `"keeper key isolation"` `Status::Warn` check when `ants keeper`'s OS user can read `account.nk` or `store.nk` (`ants-qg9.9`), plus updating `doctor/{services,tasks,teams,ants,colony}.rs` from `ants signer` to `ants keeper`. |
+| **Services / units** | Colony-side `Service::Keeper` (`contrib/systemd/ants-keeper.service`, `ants-keeper@.service`, `contrib/launchd/ants.keeper.plist`, `scripts/install-units.sh --keeper`, `ants setup` integration); host-side hardened Linux system units in `contrib/systemd/host/`. |
+| **Docs** | Update `docs/auth.md` (Hosted colonies section, multi-provider self-hosted `[registration]`, `ants keeper` split), `docs/cli.md` (all new commands/flags, enforced by CLI doc tests), `docs/operations.md` (host services & offline root key runbook), and `docs/tasks.md` / `docs/trails.md` (`ants signer` -> `ants keeper`). |
+| **`contrib/skills/`** | Nothing new: no ant signs anyone up (`docs/spec/accounts.md#where-it-shows`). |
+
+---
+
+## Outside setup and secrets inventory
+
+What the host operator registers outside `ants` (`docs/spec/accounts.md#outside-setup`) and where every secret lives:
+
+| Provider / Key | Registration / Generation | Public material | Secret & exact owner |
+| --- | --- | --- | --- |
+| **Google** | OAuth 2.0 Web Client for `https://<shared-origin>`, redirect URI `https://<shared-origin>/auth/google/callback` | `client_id` | `client_secret` -> `ants-accounts` only (`0400` / `LoadCredential`) |
+| **Apple** | Apple Developer Program, App ID (Sign in with Apple), Services ID with verified domain `<shared-origin>` (`/.well-known/apple-developer-domain-association.txt`), return URL `https://<shared-origin>/auth/apple/callback`, S2S notification URL `https://accounts.<domain>/v1/webhooks/apple` | `client_id` (Services ID), `team_id`, `key_id` | Sign in with Apple `.p8` private key -> `ants-accounts` only |
+| **GitHub** | GitHub OAuth App for `https://<shared-origin>`, callback `https://<shared-origin>/auth/github/callback` | `client_id` | `client_secret` -> `ants-accounts` only |
+| **Operator root key** | `ants host operator init-offline` | `operator.jwt` (in hub `nats-server.conf`) | `operator-root.nk` (`O…`) -> **offline cold storage only** |
+| **Operator signing key** | `ants host operator init-offline` | Listed in `operator.jwt` `signing_keys` | `operator-signing.nk` (`O…`) + `$SYS` key -> `ants-operator` only |
+| **Accounts record-signing key** | `ants host accounts init` | User NKey `U…` pinned by `anthub` and `ants host signer` | `accounts-signing.nk` (`SU…`) -> `ants-accounts` only |
+| **Hosted signer KEK** | 32 random bytes (`ants host signer init`) | None (`kek_id` in DB) | `signer.kek` -> `ants-signer` only (separate backup from `signer.db`) |
+| **Colonies' `(account.nk, store.nk)`** | Generated per colony by `ants host signer` | `bus_pub` (`A…`) published; `store_pub` internal | Envelope-encrypted in `signer.db` -> `ants-signer` only |
+
+Self-hosted colonies enabling Google, Apple, or GitHub register their own clients with their colony's domain and keep
+the provider secrets on their `ants signer` machine.
+
+---
+
+## Open questions for `quang`
+
+All seven questions in [docs/spec/roadmap.md](../spec/roadmap.md), plus the three product questions `riju` escalated
+during review of this design (9–11) and operational defaults (8). The table shows what each blocks and the
+forward-compatible default this design prepares:
+
+| # | Question | Sections blocked | Design default / forward-compatible preparation |
+| --- | --- | --- | --- |
+| 1 | **Handle renames** (`roadmap.md`): (a) never; (b) rename with old handle reserved/redirected; (c) rename freeing old handle at once. | Handle-rename API/UI and whether colony `UserId` decouples from handle. | Design defaults to immutable handles (a) while keying every internal table, HTTP path (`bus_pub`), JWT tag (`ants-person:<uuid>`), and directory record on immutable `PersonId` and `bus_pub`, so (b)/(c) remain cleanly addable later. |
+| 2 | **Team colony roles** (`roadmap.md`): (a) multi-owner, any member may pair `--admin`; (b) owners alone hold admin devices; (c) single owner only. | Final policy check on `PUT .../members/.../role` and `/pair` admin approval in team colonies. | Implements (a) with `ColonyRole::{Owner, Member}` stored in `colony_members` and published in `ColonyMembership`; switching to (b) or (c) is a single policy predicate. |
+| 3 | **Invitation links** (`roadmap.md`): (a) single-use, 7-day expiry, withdrawable; (b) multi-use until expiry. | Invite creation flags and UI copy. | Schema stores `max_uses INTEGER` (default `1`) and `expires_at` (default `7d`), so (b) needs no schema migration. |
+| 4 | **Deleting a colony or a person** (`roadmap.md`): (a) immediate; (b) 30-day soft delete with undo while stopped. | Final deletion saga path & undo endpoint. | Implements (a) with `state = 'suspended'` reserved in the `colonies`/`persons` state machine so (b) inserts a `suspended` hold (`revoke "*"` + detach keeper + `purge_after`) cleanly before `deleting`. |
+| 5 | **A person with no provider left** (`roadmap.md`): (a) unrecoverable once all devices + providers are lost (signed-in device can link a new one); (b) host operator can manually bind a new provider. | Whether to add `ants host accounts bind-provider` operator CLI. | Refuses unlinking the last provider; existing signed-in devices can link a new provider via `purpose=link`. Operator CLI is an additive command if (b) is chosen. |
+| 6 | **Self-hosted registration policy** (`roadmap.md`): (a) keep GitHub org/team + email domains (incl. Google Workspace `hd`); (b) keep GitHub grants, drop email domains; (c) human approval only. | Self-hosted auto-grant rules in `[registration]`. | Config schema models `[registration.github]` orgs/teams, `email_domains`, and `[registration.google] hosted_domains` cleanly; trimming for (b) or (c) removes fields cleanly before 1.0. |
+| 7 | **The shared origin's domain** (`roadmap.md`). | Production deploy, default `--host` baked into `ants login`, and outside setup (Google/Apple/GitHub/CORS/`allowed_origins`). | All code takes `--host` / `public_origin` / `accounts_origin` from config and flags; the default constant drops in once decided. |
+| 8 | **Hosted tier caps, leaf policy, & team-colony quota** *(operational, non-blocking for wire)*. | Production `operator.toml` / `accounts.toml` defaults (`personal` vs `team` caps, `leaf = 0` vs allowed, proposed `max_team_colonies = 5`). | Host-configurable operational defaults (not product-spec decisions). |
+| 9 | **Deleting a personal colony on its own** *(escalated by `riju`)*: may a person delete their personal colony without deleting themselves, and if so can they create a new personal colony later? | Whether `DELETE /v1/colonies/{personal}` stays open and whether a recreate endpoint is needed. | Follows `docs/spec/accounts.md` as written (owner can delete any colony; `accounts_jwt` keeps the person functional with zero colonies). |
+| 10 | **Sole owner of a team colony leaving / deleted** *(escalated by `riju`)*: refuse self-service leave & `DELETE /v1/me` with `LastOwner`? On mandatory Apple `account-delete`, auto-promote longest-standing remaining human (or delete if solo)? | Final policy in `DELETE .../members/...`, `DELETE /v1/me`, and `/v1/webhooks/apple`. | `colony_members.joined_at` is stored so auto-promotion needs zero schema change; holds any host-operator ownership transfer until decided. |
+| 11 | **Fresh identity check on destructive actions** *(escalated by `riju`)*: require `<= 5m` fresh check before key export, deleting a colony, deleting the person, and unlinking a provider (mirroring admin pairing)? | Whether `fresh:export:*`, `fresh:delete-*`, `fresh:unlink-provider:*` are enforced or optional. | Included in the `purpose` enum and redeem flow; dropping the gate on any of them is a one-line policy change. |
+
+---
+
+## Build plan (proposed task split)
+
+Sized for independent PRs with unit and real-`nats-server` integration tests. Each task names its specialist area on
+board `ants` (`wire`, `auth`, `tasks`, `cli`, `daemon`) and updates its own `docs/*.md` files. None of these tasks edit
+`docs/spec/` (owned by `riju`). **Release cutover rule:** no `ants` release may be cut between Task 1 and Task 3; both
+land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`.
+
+1. **Task 1 — Keeper permissions, `UserId::keeper()`, `Kind::Keeper`, and `PERMISSIONS_VERSION` 3 -> 4**
+   *(area: `wire`, reviewed by `auth`)*
+   - *Scope:* `crates/ants-proto/src/{ids.rs, keys.rs, reactions.rs, permissions.rs, permissions/services.rs}`,
+     `crates/ants-daemon/src/{secrets/creds.rs, tasks/keeper.rs, tasks/keeper/forge.rs, daemon/incoming.rs,
+     delivery/unserved.rs, mcp/messages.rs, mcp/routing.rs}`, `crates/ants/src/{auth/issuing.rs, auth/renewal.rs,
+     auth/uplink.rs, credentials/issued.rs, cmd/auth.rs}`.
+   - *Depends on:* none.
+   - *Acceptance:* `Permissions::for_keeper(hub_buckets)`, `UserId::keeper()`, `KEEPER_INBOX`, `keeper_serving_key()`,
+     `ReactionsResponder::Keeper`, `ants auth keeper`, `ants auth leaf --keeper`, and `PERMISSIONS_VERSION = 4` land
+     with full permission & wire tests; task-keeper events and forge wake notices use `UserId::keeper()`.
+
+2. **Task 2 — Split `ants keeper` off `ants signer` (`ants-qg9.9`, un-deferred)** *(area: `tasks`)*
+   - *Scope:* `crates/ants/src/{cmd/keeper.rs, signing/signer.rs, signing/signer/ordered.rs, auth/short_lived.rs,
+     service.rs, cmd/setup.rs, doctor/{services,tasks,teams,ants,colony,credentials}.rs, release/versions.rs}`,
+     `contrib/systemd/ants-keeper.service`, `contrib/launchd/ants.keeper.plist`, `scripts/install-units.sh`,
+     `docs/{auth,cli,operations,tasks,trails}.md`.
+   - *Depends on:* Task 1.
+   - *Acceptance:* `ants keeper` serves tasks, teams, trails, reactions, `--metrics`, and hub-only `keep_in_memory` with
+     zero access to `account.nk`/`store.nk`; `ants signer` drops those keepers and `leave_team` uses short-lived
+     team-directory creds; `ants doctor` emits `Status::Warn` on `"keeper key isolation"` when the keeper's OS user can
+     read `account.nk` or `store.nk`; `ants setup`, units, and real-`nats-server` E2E tests pass.
+
+3. **Task 3 — `ants-proto::accounts` directory records, `PersonId`/`ants-person:`, reserved names, and `for_directory_reader`**
+   *(area: `wire`, batched with Task 1 under `PERMISSIONS_VERSION = 4`)*
+   - *Scope:* `crates/ants-proto/src/{accounts.rs, accounts/*, roles.rs, permissions/services.rs}`,
+     `crates/ants/src/auth/store.rs`, `crates/ants-proto/tests/`.
+   - *Depends on:* Task 1.
+   - *Acceptance:* `PersonId`, `PersonTag` (`VerifiedUser::person_id()`), `ACCOUNTS_ONLY_TAG`, `ColonyCredentials`,
+     `SignedRecord<T>` + `verify(pinned_u_keys)` with `KeyPairType::User` check and shared entity-counter monotonic `seq`, all
+     KV/stream record types, `Permissions::for_directory_reader(service_id)` (single durable `dir-<service_id>` on
+     `ANTS_ACCOUNTS` + scoped `ants_directory_creds`), and canonical `ants_proto::accounts::reserved` compile natively
+     and for `wasm32-unknown-unknown`, with `insta` wire snapshots proving zero PII and real-`nats-server` (`>= 2.15.3`)
+     tests verifying `filter_subjects` stream ordering and read-only enforcement.
+
+4. **Task 4 — `ants_client::accounts` sans-IO client (`ants-k4m`, unblocks `ants-web` W4)** *(area: `wire`)*
+   - *Scope:* `crates/ants-client/src/accounts/**`, `crates/ants-client/src/lib.rs`.
+   - *Depends on:* Task 3.
+   - *Acceptance:* Sans-IO, `wasm32`-clean request builders, response parsers (`bus_pub` everywhere, `ColonyCredentials`,
+     `no_colonies` `accounts_jwt`), canonical signing-byte helpers with fixed test vectors, `AccountsErrorKind`
+     (including `ClockSkew { server_time }`, `IdentityMismatch`, `ProviderAlreadyLinked`), and re-exported `reserved`
+     names/validator for every `ants-web` and `ants login` flow; ready for the `quang`-approved `ants` release tag
+     consumed by `ants-web` (`web-idv`).
+
+5. **Task 5 — Operator-key service (`ants host operator`) and offline root initialization** *(area: `auth`)*
+   - *Scope:* `Cargo.toml` (`host` feature, promote `rusqlite` & `zeroize` to workspace), `crates/ants/src/{auth.rs,
+     auth/claims.rs, credentials/push.rs, host/operator/**, cmd/host.rs}`, `docs/operations.md`, `docs/auth.md`.
+   - *Depends on:* none (can run in parallel with Tasks 1–3; aligns with `ants-dgk`).
+   - *Acceptance:* `ants host operator init-offline` generates offline root `operator.jwt` (`signing_keys` +
+     `strict_signing_key_usage: true`) and `resolver: FULL` (`allow_delete: true`) config; `ants host operator` serves
+     internal UDS (`SO_PEERCRED` / `getpeereid`) & mTLS account create (`store` before `bus`), update (`bus` before
+     `store`), parameterized `ColonyLimits` (`max_bytes_required: false`), revocation push (`<= 8,000` / `<= 900 KiB`),
+     and idempotent delete (`revoke "*"` -> awaited `$JS.API.ACCOUNT.PURGE.<store_A>` -> `$SYS.REQ.CLAIMS.DELETE` with
+     verified signing-key behavior or documented zero-limit + `pending_root_delete` fallback), verified end-to-end
+     against bundled `nats-server` (`>= 2.15.3`).
+
+6. **Task 6 — Multi-tenant hosted colony signer (`ants host signer`) and encrypted SQLite key store** *(area: `auth`)*
+   - *Scope:* `crates/ants/src/host/signer/**`, `crates/ants/src/cmd/host.rs`.
+   - *Depends on:* Tasks 1, 3, 5 *(does not depend on Task 2: hosted signer never embedded keepers)*.
+   - *Acceptance:* Envelope encryption (`ring` HKDF + ChaCha20-Poly1305, AAD bound to `(kek_id, bus_pub, key_kind)`,
+     `Zeroizing` per-call load/drop, `rotate-kek`), SQLite WAL `signer.db`, `directory-reader` cache for outage-resilient
+     renewals (zero IdP calls, zero `signer -> accounts` RPC), idempotent colony create/bootstrap/sign-human (with
+     `ants-person:`)/sign-service (`for_forge` 30d TTL)/revoke/drain/X25519-sealed export/delete RPCs, jittered
+     per-colony reconnect backoff, and an **`N = 200` colony RSS & latency benchmark** on `current_thread` runtime.
+
+7. **Task 7 — Multi-tenant hosted keeper pool (`ants host keeper`)** *(area: `tasks`)*
+   - *Scope:* `crates/ants/src/host/keeper/**`, `crates/ants-daemon/src/tasks/keeper/**` (idle `View` eviction, jittered
+     skip-when-clean `REPAIR`, forge-watch backoff).
+   - *Depends on:* Tasks 2, 3.
+   - *Acceptance:* Keyless multi-tenant pool runs per-colony `tasks`, `teams`, `trails`, `reactions`, `chanadm`, and
+     `keep_in_memory` over isolated per-colony NATS clients using colony-signed JWTs, supports idempotent dynamic
+     add/refresh/drop RPCs + consistent-hash sharding + jittered per-colony reconnect backoff, and passes an **`N = 200`
+     colony RSS & idle-eviction benchmark** on `current_thread` runtime.
+
+8. **Task 8 — Generic OIDC (Google/Apple) + GitHub provider verifier module** *(area: `auth`)*
+   - *Scope:* `crates/ants/src/oidc/**` (reusing `http.rs` + `ring::signature` RS256/ES256 + `EcdsaKeyPair`).
+   - *Depends on:* none (can run in parallel with Tasks 1–5).
+   - *Acceptance:* Authorization Code + PKCE (`S256`) + signed `state` + `nonce` + JWKS verification for Google and
+     Apple (`form_post` + ES256 client secret + S2S `account-delete`/`consent-revoked` webhook verifier), plus GitHub
+     OAuth Authorization Code + PKCE; zero token retention; comprehensive stub-HTTP unit tests.
+
+9. **Task 9a — Accounts service core: SQLite schema, signed outbox publisher, lifecycle sagas & reconciler**
+   *(area: `daemon`)*
+   - *Scope:* `crates/ants/src/host/accounts/{db,outbox,saga,resign}.rs`.
+   - *Depends on:* Tasks 3, 5, 6, 7.
+   - *Acceptance:* Full SQLite WAL schema (`record_seqs`, `outbox` with `published_at` set only after JetStream ack,
+     terminal `Deleted`/`Departed` KV retention), transactional signed `U…` record publishing to `accounts-bus`,
+     idempotent provisioning/deletion/two-phase export sagas + crash startup reconciler, and periodic/event-driven
+     `for_forge` + keeper credential re-signing; verified against real `nats-server`.
+
+10. **Task 9b — Accounts service HTTP API, stateless request signing, CORS/origin checks (`ants-9lt`), and host units**
+    *(area: `daemon`)*
+    - *Scope:* `crates/ants/src/host/accounts/{http,auth,cors,apple_webhook}.rs`, `crates/ants/src/cmd/host.rs`,
+      `crates/ants/src/doctor/web.rs`, `contrib/systemd/host/*.service`, `docs/operations.md`.
+    - *Depends on:* Tasks 4, 8, 9a.
+    - *Acceptance:* All HTTP endpoints with `bus_pub` paths, `ColonyCredentials`, `ants-accounts-only` JWT for
+      zero-colony users, two-step admin pairing binding + purpose-bound fresh checks, `ClockSkew { server_time }`,
+      complete strict shared-origin CORS (`Vary: Origin`, `Access-Control-Allow-Methods`, `Retry-After`, `Max-Age`, no
+      `*`, no credentials mode), `ants doctor` host `allowed_origins` check (`ants-9lt`), Apple S2S webhook, hardened
+      Linux systemd units, and `scripts/check.sh --footprint` `< 10 MB` idle RSS for `ants daemon` with and without
+      `--features host`.
+
+11. **Task 9c — Accounts service loopback `--test-mode` with stub providers & clock control (`ants-404`)**
+    *(area: `daemon`)*
+    - *Scope:* `crates/ants/src/host/accounts/test_mode.rs`.
+    - *Depends on:* Task 9b.
+    - *Acceptance:* `ants host accounts --test-mode` serves stub Google/Apple (`form_post`)/GitHub providers with zero
+      consent UI, deterministic identity selection via `POST /__test/next-identity` and `login_hint`,
+      `POST /__test/apple-event`, and `POST /__test/clock`; strictly refuses startup on any non-loopback `listen`,
+      non-loopback `public_origin`, or real provider secret. Full E2E test covers all `ants-404` scenarios.
+
+12. **Task 10 — Hosted `ants login` HTTPS pairing, `ants colony export`, `ants auth init-operator`, and `ants doctor` hosted checks**
+    *(area: `cli`)*
+    - *Scope:* `crates/ants-daemon/src/config/colonies.rs` (`host` field), `crates/ants/src/cmd/{login.rs, colony.rs,
+      auth.rs}`, `crates/ants/src/{auth.rs, doctor/credentials.rs, doctor/server.rs}`, `docs/{auth.md, cli.md}`.
+    - *Depends on:* Tasks 4, 9c (CLI client work can begin after Task 4; full E2E runs against Task 9c `--test-mode`).
+    - *Acceptance:* Hosted `ants login` pairs over HTTPS without bootstrap creds (non-admin + `--admin` with fresh check
+      + anti-phishing origin check), writes `~/.config/ants/colonies/<alias>/<handle>.creds` and `[colonies.<alias>]`;
+      `ants colony export` warns clearly that the colony starts empty on its new hub, completes two-phase X25519-sealed
+      Format 2 `age` export + `account.nk`-signed confirm; `ants auth restore` + `ants auth init-operator` brings up an
+      exported colony on a self-hosted `nats-server` with existing credentials still valid; `ants doctor` gives
+      hosted-appropriate remediation and passes CLI doc tests.
+
+13. **Task 11 — Self-hosted `ants signer` multi-provider registration (Google, Apple, GitHub)** *(area: `auth` + `cli`)*
+    - *Scope:* `crates/ants-daemon/src/config/registration.rs`, `crates/ants/src/{credentials/issued.rs,
+      signing/binding.rs, signing/registrar/**, cmd/login.rs}`, `docs/auth.md`, `docs/cli.md`.
+    - *Depends on:* Tasks 2 and 8 for generalized `ExternalIdentity` binding and GitHub/Google provider registration;
+      depends on Task 10 only for reusing the HTTPS pairing flow in `ants login --hub ... --provider apple|google`.
+    - *Acceptance:* `[registration.{google,apple,github}]` + `public_url`/`listen` config, generalized
+      `ExternalIdentity` binding in `issued.jsonl`, Apple HTTPS callback + shared HTTPS pairing reuse for `ants login
+      --hub ... --provider apple|google|github`, and integration tests covering all three providers on a self-hosted
+      colony.
