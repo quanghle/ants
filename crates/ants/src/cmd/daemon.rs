@@ -79,6 +79,7 @@ pub(crate) async fn run(conn: &Connection<'_>, args: serve::DaemonArgs) -> Resul
         None => None,
     };
     let every = args.upgrade.upgrade_check;
+    let drain = Some(args.upgrade_drain).filter(|drain| !drain.is_zero());
     let auto_update = listed.auto_update;
     let replaced = async {
         tokio::select! {
@@ -89,7 +90,7 @@ pub(crate) async fn run(conn: &Connection<'_>, args: serve::DaemonArgs) -> Resul
     let reload = || serve::ants_on_reload(args, &default_path, &hostname, conn.creds).and_then(&served);
     // A daemon managing the nats-server goes on serving it, and the machine's admin orders, with no ants left.
     let idle = if managed.is_some() { serve::Idle::Wait } else { serve::Idle::Exit };
-    let serving = async { serve::run(served(startup()?)?, reload, triggers, replaced, stop, idle).await };
+    let serving = async { serve::run(served(startup()?)?, reload, triggers, replaced, drain, stop, idle).await };
     let ended = match managed {
         Some(managed) => Box::pin(natsd::run_serving(managed, serving)).await?,
         None => serving.await?,

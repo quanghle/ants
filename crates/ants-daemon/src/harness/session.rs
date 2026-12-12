@@ -26,6 +26,9 @@ pub const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_mins(30);
 /// Tool calls a prompt may start by default.
 pub const DEFAULT_MAX_TOOL_CALLS: usize = 300;
 
+/// How long [`Session::close`] waits for the harness to finish a prompt still running and exit before killing it.
+const CLOSE_GRACE: Duration = Duration::from_secs(10);
+
 /// Limits every prompt runs under, whatever the harness. A prompt that reaches one is cancelled with `session/cancel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptLimits {
@@ -244,11 +247,17 @@ impl Session {
         answer.await.map_err(|_| anyhow!("harness exited mid-prompt"))?
     }
 
-    /// Stop the harness and wait for it to exit.
-    pub async fn close(self) {
+    /// Stop the harness and wait for it to exit, killing it after `CLOSE_GRACE`: a prompt abandoned mid-way, as on
+    /// a second stop, does not keep the daemon running.
+    pub async fn close(mut self) {
         drop(self.turns);
-        if let Err(e) = self.task.await {
-            tracing::warn!(error = %e, "harness task");
+        match tokio::time::timeout(CLOSE_GRACE, &mut self.task).await {
+            Ok(Err(e)) => tracing::warn!(error = %e, "harness task"),
+            Ok(Ok(())) => {}
+            Err(_) => {
+                tracing::warn!("the harness did not exit; killing it");
+                self.task.abort();
+            }
         }
     }
 }

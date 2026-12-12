@@ -530,14 +530,15 @@ async fn a_daemon_managing_the_nats_server_goes_on_with_no_ants() {
         anyhow::Ok(Served { configs: Vec::new(), schedules: Vec::new(), metrics: None, host, sense, shared, machine })
     };
     let triggers = || crate::reload::Triggers::new(config.clone(), None, Duration::from_mins(1)).unwrap();
-    let ended = run(empty().unwrap(), empty, triggers(), std::future::pending(), std::future::ready(()), Idle::Exit);
+    let ended =
+        run(empty().unwrap(), empty, triggers(), std::future::pending(), None, std::future::ready(()), Idle::Exit);
     assert_eq!(tokio::time::timeout(Duration::from_secs(5), ended).await.unwrap().unwrap(), Ended::Stopped);
 
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let shutdown = async move {
         let _ = stopped.await;
     };
-    let serving = run(empty().unwrap(), empty, triggers(), std::future::pending(), shutdown, Idle::Wait);
+    let serving = run(empty().unwrap(), empty, triggers(), std::future::pending(), None, shutdown, Idle::Wait);
     tokio::pin!(serving);
     // On paused time the wait costs none: the clock moves on once `serving` has nothing left to do.
     tokio::time::pause();

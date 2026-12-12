@@ -35,6 +35,12 @@ pub struct DaemonArgs {
     pub(super) options: AntOptions,
     #[command(flatten)]
     pub upgrade: crate::release::upgrade::UpgradeArgs,
+    /// Once the executable was replaced, finish the prompts in flight for at most this long (a duration such as 10m;
+    /// 0 never gives up) before stopping them mid-prompt, their messages redelivered: the daemon takes no messages
+    /// meanwhile.
+    #[arg(long, value_name = "DURATION", env = "ANTS_UPGRADE_DRAIN", default_value = "10m",
+          value_parser = ants_proto::duration::parse)]
+    pub upgrade_drain: Duration,
 }
 
 /// The settings of an ant on the command line, of `ants daemon` and `ants add`.

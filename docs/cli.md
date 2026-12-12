@@ -219,6 +219,7 @@ The `[ant-flags...]` of `ants daemon` and `ants add`, and the settings of `ants 
 | `ANTS_BRIDGE_TOKEN` | `--token` (`bridge serve`, `bridge connect`) | Optional bearer token (`--token-file FILE` preferred) |
 | `ANTS_MCP_TOKEN` | `--token` (`ants mcp`) | Per-thread session token passed by `ants daemon` |
 | `ANTS_UPGRADE_CHECK` | `--upgrade-check` (`daemon`, `channel serve`, `webhook serve`, `signer`, `bridge serve`, `bridge connect`) | `30s` (`0` disables) |
+| `ANTS_UPGRADE_DRAIN` | `--upgrade-drain` (`daemon`) | `10m` (`0`: no limit); how long prompts in flight may finish after the executable was replaced |
 | `ANTS_LOG` | All commands | `tracing` stderr filter, default `info,rmcp=warn` |
 | `SSL_CERT_FILE` | TLS / `ants bridge connect` | PEM CA bundle trusted by `rustls` |
 | `ANTS_REQUIRE_TOOLS` | `cargo test` | When `1`, fail instead of skipping when `nats-server` is missing |

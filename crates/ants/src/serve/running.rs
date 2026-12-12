@@ -290,6 +290,13 @@ impl Running {
         self.ask_to_stop();
     }
 
+    /// Ask a stopping ant to stop at once, abandoning the prompts it still finishes.
+    pub(super) fn stop_now(&mut self) {
+        if self.stopping {
+            self.stop.request();
+        }
+    }
+
     pub(super) fn ask_to_stop(&mut self) {
         if !self.stopping {
             self.stop.request();

@@ -72,9 +72,13 @@ fn main() {
         [mode, log] if mode == "lifecycle-probe-provider" => return lifecycle_burst::provider(Path::new(log)),
         _ => {}
     }
-    let tests: [(&str, fn()); 25] = [
+    let tests: [(&str, fn()); 26] = [
         ("ask_gets_the_reply_of_a_daemon_harness", ask_gets_the_reply_of_a_daemon_harness),
         ("a_daemon_exits_once_its_executable_was_replaced", a_daemon_exits_once_its_executable_was_replaced),
+        (
+            "a_daemon_gives_up_draining_for_an_upgrade_after_the_drain_limit",
+            a_daemon_gives_up_draining_for_an_upgrade_after_the_drain_limit,
+        ),
         ("custom_whoami_and_tools_reach_the_harness", custom_whoami_and_tools_reach_the_harness),
         ("channels_are_managed_posted_to_and_read", channels_are_managed_posted_to_and_read),
         ("files_are_attached_listed_and_saved", files_are_attached_listed_and_saved),
@@ -654,6 +658,54 @@ fn a_daemon_exits_once_its_executable_was_replaced() {
     assert_eq!(status.code(), Some(75), "daemon log:\n{}", daemon.log());
     let log = daemon.log();
     assert!(log.contains("the executable was replaced") && log.contains("stopped"), "{log}");
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A prompt that never finishes does not keep a daemon whose executable was replaced off the bus: once
+/// `--upgrade-drain` passed it stops mid-prompt and exits with status 75.
+fn a_daemon_gives_up_draining_for_an_upgrade_after_the_drain_limit() {
+    let Some(server) = NatsServer::start() else { return };
+    let fixture = Fixture::new("upgrade-drain", &server, "copilot");
+    let (dir, bin) = (&fixture.dir, &fixture.bin);
+    let installed = bin.join("ants");
+    std::fs::copy(ANTS, &installed).unwrap();
+    assert!(run(fixture.ants(&["init"])).status.success());
+    let gate = dir.join("gate");
+    let mut daemon = ants_command(&installed);
+    daemon
+        .args(["--nats", &server.url, "daemon", "--ant", "dev-a", "--harness", "copilot", "--human", "human"])
+        .args(["--upgrade-check", "1s", "--upgrade-drain", "2s"])
+        .arg("--workdir")
+        .arg(dir)
+        .arg("--home")
+        .arg(dir.join("home"))
+        .env("ANTS_TEST_PROMPT_GATE", &gate)
+        .env("PATH", bin)
+        .env("RUST_LOG", "info");
+    let daemon = fixture.spawn_daemon(&mut daemon, "daemon.log");
+    daemon.wait_log("serving inbox", 1);
+    let asked = run(fixture.ants(&["ask", "@dev-a", "never", "finishes"]));
+    assert!(
+        asked.status.success(),
+        "ants ask: {}\ndaemon log:\n{}",
+        String::from_utf8_lossy(&asked.stderr),
+        daemon.log()
+    );
+    wait_until(WAIT, POLL, || {
+        if gate.is_file() { Ok(()) } else { Err(format!("no prompt in flight\ndaemon log:\n{}", daemon.log())) }
+    });
+
+    let staged = bin.join(".ants-new");
+    std::fs::copy(ANTS, &staged).unwrap();
+    std::fs::rename(&staged, &installed).unwrap();
+    let replaced = Instant::now();
+    let status = daemon.wait_exit();
+    assert_eq!(status.code(), Some(75), "daemon log:\n{}", daemon.log());
+    let log = daemon.log();
+    assert!(log.contains("finishing prompts in flight"), "{log}");
+    assert!(log.contains("outlasted the upgrade drain"), "{log}");
+    assert!(replaced.elapsed() < Duration::from_secs(30), "{log}");
     drop(server);
     let _ = std::fs::remove_dir_all(dir);
 }
