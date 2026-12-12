@@ -6,7 +6,7 @@ use super::*;
 async fn failed_messages_become_dead_letters_the_human_replays() {
     let Some(server) = Server::start() else { return };
     let (human, dev_a) = (ants_test_support::human(), p("dev-a"));
-    let (h_client, h_js) = server.connect(&human).await;
+    let (h_client, h_js) = server.connect_patient(&human).await;
     let (_, a_js) = server.connect(&dev_a).await;
     let stream = bus::ensure_stream(&h_js).await.unwrap();
 
@@ -94,8 +94,8 @@ async fn messages_jetstream_stops_delivering_become_one_dead_letter() {
     let Some(server) = Server::start() else { return };
     // An ant of its own: the metrics of an ant are the process's.
     let (human, dev_a) = (ants_test_support::human(), p("dev-backstop"));
-    let (h_client, h_js) = server.connect(&human).await;
-    let (_, a_js) = server.connect(&dev_a).await;
+    let (h_client, h_js) = server.connect_patient(&human).await;
+    let (_, a_js) = server.connect_patient(&dev_a).await;
     let stream = bus::ensure_stream(&h_js).await.unwrap();
     let mut human_inbox = h_client.subscribe(subject::inbox_of(&human)).await.unwrap();
 

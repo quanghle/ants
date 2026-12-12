@@ -32,6 +32,9 @@ use crate::credentials::issued::Kind;
 use crate::node::members::EnrollApprover;
 use crate::tools;
 
+/// How long a patient connection waits for a JetStream answer.
+pub(crate) const PATIENT: Duration = Duration::from_secs(30);
+
 /// A nats-server trusting a fresh team, whose keys are in its directory.
 pub(crate) struct Server(NatsServer);
 
@@ -112,6 +115,15 @@ impl Server {
 
     pub(crate) async fn connect(&self, user: &UserId) -> (Client, jetstream::Context) {
         self.connect_as(user, role_of(user)).await
+    }
+
+    /// A connection whose JetStream requests and acks wait as long as a loaded runner may take to answer, for a user
+    /// no JetStream request of the test is denied (a human's, say) and for tests asserting no denial by timeout:
+    /// [`Server::connect`]'s wait is as short as a denied request's.
+    pub(crate) async fn connect_patient(&self, user: &UserId) -> (Client, jetstream::Context) {
+        let (client, mut js) = self.connect(user).await;
+        js.set_timeout(PATIENT);
+        (client, js)
     }
 
     /// Credentials of `user` issued in `role`.
