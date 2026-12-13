@@ -476,6 +476,73 @@ async fn a_pull_request_that_begins_to_conflict_wakes_the_wait_once_whatever_the
 }
 
 #[tokio::test]
+async fn a_pull_request_of_the_forge_is_stored_as_account_repo_and_number_whatever_form_the_wait_names_it_in() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let (task, fence) = colony.task("Wait in any form").await;
+    let stored = format!("{BASE}/quang/ants#7");
+
+    // The forge has announced nothing yet: no origin is the forge's, so the URL stays as named.
+    let before = format!("{BASE}/quang/ants/pulls/7");
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&before)).await;
+    assert_eq!(colony.task_now(&task).await.wait.unwrap().on.as_deref(), Some(before.as_str()));
+
+    announce(&colony.js, "s1", Utc::now()).await;
+    let forms = [
+        format!("{BASE}/quang/ants/pulls/7"),
+        format!("{BASE}/quang/ants/pull/7"),
+        format!("{BASE}/quang/ants/pulls/7/files?w=1"),
+        "HTTPS://Hub.Example/quang/ants/pulls/7".to_owned(),
+        format!("{BASE}/quang/ants#7"),
+    ];
+    for form in &forms {
+        let stored_on = timeout(Duration::from_secs(10), async {
+            loop {
+                colony.park(&task, fence, WaitKind::PullRequest, Some(form)).await;
+                let on = colony.task_now(&task).await.wait.unwrap().on.unwrap();
+                if on == stored || on != *form || form == &stored {
+                    return on;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(stored_on, stored, "{form}");
+    }
+
+    // A link is stored so too, with its number, and an equivalent link is the same one.
+    colony.link(&task, fence, &format!("{BASE}/quang/ants/pulls/9")).await;
+    let links = colony.task_now(&task).await.links;
+    assert!(
+        links.contains(&Link::PullRequest { url: format!("{BASE}/quang/ants#9"), number: Some(9), merged: None }),
+        "{links:?}"
+    );
+
+    // A pull request the forge cannot hold is refused with why, and another host's is left as named.
+    for wrong in [
+        format!("{BASE}/ants#7"),
+        format!("{BASE}/Quang/ants/pulls/7"),
+        format!("{BASE}/quang/ants/pulls/0"),
+        format!("{BASE}/quang/ants/issues/7"),
+    ] {
+        let wait = WaitSpec {
+            kind: WaitKind::PullRequest,
+            on: Some(wrong.clone()),
+            deadline: Utc::now() + chrono::TimeDelta::hours(1),
+        };
+        let mut ask = change(&ant("dev-b"), &task, TaskChange::WaitSet { wait });
+        ask.fence = Some(fence);
+        let outcome = colony.keeper.answer(&ask).await.unwrap();
+        let TaskOutcome::Refused { refusal } = outcome else { panic!("{wrong}: {outcome:?}") };
+        assert!(refusal.to_string().contains(&format!("{BASE}/ACCOUNT/REPO#N")), "{wrong}: {refusal}");
+    }
+    let elsewhere = "https://dev.example.net/quang/ants/pulls/7";
+    colony.park(&task, fence, WaitKind::PullRequest, Some(elsewhere)).await;
+    assert_eq!(colony.task_now(&task).await.wait.unwrap().on.as_deref(), Some(elsewhere));
+}
+
+#[tokio::test]
 async fn one_pull_request_the_result_of_several_tasks_closes_each_as_it_lands_and_wakes_each_as_it_closes_unlanded() {
     let Some(server) = NatsServer::start() else { return };
     let colony = Colony::start(&server).await;

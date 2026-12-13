@@ -370,6 +370,18 @@ each append to the task log, at its start and every minute. The ant's own daemon
   silences no notice.
 - **Colonies with no such forge** run none of it: without the bucket the keeper retries quietly every minute.
 
+- **One form.** A task stores a pull request of the forge as `https://HOST/ACCOUNT/REPO#N` only. A `pull_request` wait
+  or a pull request link naming one on the forge's origin (the `base_url` its announcement gives) in the form of a page
+  (`https://HOST/ACCOUNT/REPO/pulls/N`, `/pull/N`, a path after the number, a query or a fragment ignored) is stored in that form
+  (the wait's `on` and the link's `url` and `number`), and `task_wait` with `result: true` or on `review` takes the two
+  forms for one pull request. A URL of that origin naming no pull request the forge can hold (no account, as
+  `https://HOST/REPO#N`; `ACCOUNT` or `REPO` not of lowercase letters, digits, `-` and `_`; a number of 0; another kind
+  of page) is refused with the form to name. Only the syntax is checked: the forge is not asked at arming, so a
+  repository the forge lacks is stored as named and its wait ends as `cannot_fire` once the forge's announcement covers
+  the wait. Until the keeper has read an announcement, and on a colony with no forge, every URL stays as named, a
+  `/pulls/N` one a Forgejo page. Linking a non-GitHub `/pull/N` page as a result or for review requires an
+  announcement naming that origin. URLs of another host, and GitHub's, are never rewritten.
+
 The design, with the bucket's keys and its guarantees, is [design/forge-waits.md](design/forge-waits.md).
 
 ### What ends a person wait

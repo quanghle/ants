@@ -40,6 +40,7 @@ use crate::records::direct_kv::DirectKv;
 use crate::records::direct_kv::Lookup;
 
 mod forge;
+pub(crate) use forge::canonical::forge_page;
 pub use forge::{Announcement, announcement, parked_on_forge};
 
 /// Queue group of the processes answering task changes: one of them takes each request.
@@ -64,6 +65,8 @@ pub struct Keeper {
     state: Mutex<State>,
     /// Signalled as a change is stored, for the judgment of the waits on the forge to look at the log again.
     forge_wake: Notify,
+    /// The origin the colony's forge announced, once the keeper read it.
+    forge_origin: std::sync::Mutex<Option<String>>,
 }
 
 #[derive(Default)]
@@ -86,6 +89,8 @@ enum Signed {
 struct Context {
     board: Board,
     directory: TeamDirectory,
+    /// The origin of the colony's forge, once announced: the pull requests of it are stored in its one form.
+    forge: Option<String>,
 }
 
 /// A record to append, under `key` expecting its last message at `key_last`.
@@ -97,12 +102,20 @@ struct Write {
 
 impl Keeper {
     pub fn new(stores: Stores) -> Self {
-        Self { stores, state: Mutex::default(), forge_wake: Notify::new() }
+        Self { stores, state: Mutex::default(), forge_wake: Notify::new(), forge_origin: std::sync::Mutex::default() }
     }
 
     /// The keeper of the stores of `js` ([`Stores::open`]).
     pub async fn open(js: &jetstream::Context, js_domain: Option<&JsDomain>) -> Result<Self> {
         Ok(Self::new(Stores::open(js, js_domain).await?))
+    }
+
+    fn set_forge(&self, origin: Option<String>) {
+        *self.forge_origin.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = origin;
+    }
+
+    fn forge(&self) -> Option<String> {
+        self.forge_origin.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     pub fn stores(&self) -> &Stores {
@@ -464,7 +477,7 @@ impl Keeper {
         if let Some(why) = unknown {
             return Ok(Err(TaskRefusal::Invalid { why }));
         }
-        Ok(Ok(Context { board, directory }))
+        Ok(Ok(Context { board, directory, forge: self.forge() }))
     }
 }
 
@@ -514,6 +527,16 @@ fn decide(view: &View, context: &Context, request: &TaskRequest, now: DateTime<U
                 return Err(TaskOutcome::Changed { task: id.clone() });
             }
             rights.may_change(&by, task, change).map_err(refused)?;
+            let stored = forge::canonical::change(change, context.forge.as_deref())
+                .map_err(|why| refused(TaskRefusal::Invalid { why }))?;
+            if request.fence.is_some()
+                && forge::canonical::already_linked(task, change, stored.as_ref())
+                    .map_err(|why| refused(TaskRefusal::Invalid { why }))?
+            {
+                task.check_fence(request.fence).map_err(refused)?;
+                return Err(TaskOutcome::Applied { task: id.clone(), last });
+            }
+            let change = stored.as_ref().unwrap_or(change);
             if matches!(change, TaskChange::AttemptNoTrail { .. } | TaskChange::AttemptTrailRun { .. })
                 && let Some(attempt) = task.live_attempt().filter(|a| Some(a.fence) == request.fence)
                 && request.thread_id.as_ref() != Some(&attempt.thread)

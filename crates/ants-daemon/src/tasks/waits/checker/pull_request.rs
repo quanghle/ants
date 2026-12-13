@@ -142,6 +142,22 @@ impl PullRef {
         self.number
     }
 
+    /// Whether `other` is the same pull request: equal, or a Forgejo page and a bus forge URL of one host naming the
+    /// same `ACCOUNT/REPO` and number.
+    fn is(&self, other: &Self) -> bool {
+        let full = |pull: &Self| match &pull.account {
+            Some(account) => format!("{account}/{}", pull.repo),
+            None => pull.repo.clone(),
+        };
+        let apart =
+            |a: Forge, b: Forge| (a, b) == (Forge::Forgejo, Forge::Bus) || (a, b) == (Forge::Bus, Forge::Forgejo);
+        self == other
+            || (apart(self.forge, other.forge)
+                && self.origin == other.origin
+                && self.number == other.number
+                && full(self) == full(other))
+    }
+
     /// Where the bus forge holds it, as `(origin, account, repo, number)`, which its state key
     /// `pull.ACCOUNT.REPO.N` names: none for a GitHub or Forgejo pull request.
     pub fn bus(&self) -> Option<(&str, &str, &str, u64)> {
@@ -237,9 +253,10 @@ pub fn is_result(task: &Task, url: &str) -> bool {
     task.links.iter().any(|link| matches!(link, Link::PullRequest { url: linked, .. } if same(linked, url)))
 }
 
-/// Whether two URLs name one pull request, whatever their form.
+/// Whether two URLs name one pull request, whatever their form: a Forgejo page `HOST/ACCOUNT/REPO/pulls/N` and the
+/// bus forge's `HOST/ACCOUNT/REPO#N` name one, as the keeper stores the second for the first on the colony's forge.
 pub(crate) fn same(a: &str, b: &str) -> bool {
-    a.trim() == b.trim() || PullRef::parse(a).is_some_and(|pull| PullRef::parse(b) == Some(pull))
+    a.trim() == b.trim() || PullRef::parse(a).is_some_and(|pull| PullRef::parse(b).is_some_and(|other| pull.is(&other)))
 }
 
 /// What the last firing of a wait on the pull request at `url` told the ant under the attempt of fence `fence`; none

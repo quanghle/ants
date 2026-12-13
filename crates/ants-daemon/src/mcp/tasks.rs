@@ -238,7 +238,8 @@ struct TaskWait {
     /// board's review policy names, which the keeper creates as children of the task and assigns). Use `person`
     /// for personal decisions, not `input`; an approval of a pull request is a `review` wait, never a `person` one.
     kind: String,
-    /// What it waits on: a task's id, a pull request's URL (GitHub, Forgejo or the colony's forge, `https://HOST/ACCOUNT/REPO#N`), a CI run's
+    /// What it waits on: a task's id, a pull request's URL (GitHub, Forgejo or the colony's forge, stored as
+    /// `https://HOST/ACCOUNT/REPO#N`, a `/pulls/N` or `/pull/N` page of it rewritten so), a CI run's
     /// URL (GitHub or Forgejo Actions, the colony's forge `https://HOST/ACCOUNT/REPO/runs/ID`, or what the colony's trail ci-run
     /// reads), a background command's name or part of its command line (none: every command the turn leaves running), a
     /// person's name, the commit under review; none for a time, or for the task's own pull request:
@@ -908,7 +909,7 @@ impl Hub {
         if is_result(&history.task, url) {
             return Ok(());
         }
-        if PullRef::parse(url).is_none() {
+        if PullRef::parse(url).is_none() && !crate::tasks::keeper::forge_page(url) {
             return Err(format!(
                 "{url} is no pull request of GitHub (https://github.com/OWNER/REPO/pull/N), Forgejo \
                  (https://HOST/OWNER/REPO/pulls/N) or the colony's forge (https://HOST/ACCOUNT/REPO#N), so it cannot be \

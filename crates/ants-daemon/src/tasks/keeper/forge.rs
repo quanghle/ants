@@ -24,6 +24,7 @@ use crate::bus::{self, relayed};
 use crate::records::direct_kv::{DirectKv, Lookup};
 use crate::tasks::waits::checker::pull_request::waited_on;
 
+pub(super) mod canonical;
 mod state;
 mod waits;
 

@@ -220,6 +220,7 @@ impl Engine {
     /// another keeper's, and so the judgment is to be made again.
     async fn pass(&mut self, keeper: &Keeper, js: &jetstream::Context) -> Result<bool> {
         self.state.refresh(&self.kv).await?;
+        keeper.set_forge(self.state.active().map(|(_, meta)| meta.base_url.clone()));
         let mut guard = keeper.state.lock().await;
         let view = &mut guard.view;
         keeper.catch_up(view).await?.map_err(anyhow::Error::from)?;
