@@ -30,3 +30,18 @@ Per-ant prompt instructions and state isolation:
 - `memory` and `tasks` (`--memory`, `--tasks`): private instructions prepended to every prompt.
 - The provider's brief: in the first prompt of a session, after these instructions ([Briefs](providers.md#briefs)).
 - `env` (`--env NAME=VALUE`): literal environment overrides passed to the harness and tool subprocesses (e.g. `BD_DB = "/srv/ants/dev-a/.bd/bd.db"`).
+
+## Hosted accounts directory
+
+`ants_proto::accounts` defines the [accounts directory](../design/accounts.md) separately from daemon presence.
+A hosted person's JWT carries `ants-person:<uuidv7>`. Handles and team names share the rules in
+`accounts::reserved`. Directory payloads contain public handles and identifiers, with no provider identities,
+email addresses, OAuth tokens or private keys.
+
+Writers use `SignedRecord::sign`. Readers use `SignedRecord::verify_slice` to authenticate the complete JSON
+before decoding timestamps or payloads. The signature covers unknown fields, timestamp spellings and the
+difference between omitted fields and explicit JSON nulls. Events use a snake-case
+`type` discriminator. Verification checks version 1, a positive sequence, a pinned user NKey and the Ed25519 signature over
+`ants-accounts-record-v1`, a newline and the canonical JSON envelope excluding the signature. Readers track
+sequences per colony, person or service-colony pair across signer rotations. KV records and stream events
+from the same change share a sequence.

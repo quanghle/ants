@@ -122,3 +122,23 @@ fn verifies_an_assistant_of_a_human() {
         Err(JwtError::NotAssistant { user: "pa".parse().unwrap(), human: bob })
     );
 }
+
+#[test]
+fn hosted_person_tags_ignore_case_and_reject_duplicates() {
+    use crate::accounts::{ACCOUNTS_ONLY_TAG, PersonId, PersonTag};
+    let id = PersonId::generate();
+    assert_eq!(id.as_uuid().get_version_num(), 7);
+    let mut user = VerifiedUser {
+        id: "alice".parse().unwrap(),
+        public_key: KeyPair::new_user().public_key(),
+        issued_at: None,
+        expires_at: None,
+        tags: vec![PersonTag::tag(&id).to_ascii_uppercase()],
+    };
+    assert_eq!(user.person_id(), Some(id));
+    assert!(!user.is_accounts_only());
+    user.tags.push(ACCOUNTS_ONLY_TAG.to_ascii_uppercase());
+    assert!(user.is_accounts_only());
+    user.tags.push(PersonTag::tag(&id));
+    assert_eq!(user.person_id(), None);
+}

@@ -139,6 +139,16 @@ pub struct VerifiedUser {
 }
 
 impl VerifiedUser {
+    /// Whether the JWT carries the accounts-only tag.
+    pub fn is_accounts_only(&self) -> bool {
+        crate::accounts::is_accounts_only(self.tags.iter().map(String::as_str))
+    }
+
+    /// Hosted person identified by the signed JWT tags.
+    pub fn person_id(&self) -> Option<crate::accounts::PersonId> {
+        crate::accounts::PersonTag::from_tags(self.tags.iter().map(String::as_str))
+    }
+
     /// Whether the JWT carries [`ADMIN_TAG`]; a web device's ([`crate::WEB_TAG`]) never counts, whatever it carries.
     pub fn is_admin(&self) -> bool {
         is_admin(self.tags.iter().map(String::as_str)) && !crate::is_web(self.tags.iter().map(String::as_str))

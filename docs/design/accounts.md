@@ -627,10 +627,12 @@ directly to JetStream on `accounts-store`.
        pub signature: String,
    }
    ```
-   - `SignedRecord::verify(&self, pinned_keys: &[&str]) -> Result<(), AccountsRecordError>` verifies `version == 1`,
-     `self.signer` is a valid `KeyPairType::User` (`U…`) present in `pinned_keys`, and the Ed25519 signature over
+   - Readers call `SignedRecord::<T>::verify_slice(bytes, pinned_keys)` on the received JSON. Verification precedes
+     typed decoding so equivalent timestamp spellings and omitted versus null fields remain distinct. Reserve
+     `SignedRecord::verify` for locally constructed records. Both methods check `version == 1`,
+     that `signer` is a valid `KeyPairType::User` (`U…`) present in `pinned_keys`, and the Ed25519 signature over
      `"ants-accounts-record-v1\n"` + `ants_proto::canonical_json` (`crates/ants-proto/src/admin.rs:622`) of
-     `{ version, signer, seq, issued_at, payload }`. Accepting a slice of pinned `U…` keys supports zero-downtime key
+     the complete envelope excluding only the top-level `signature`. Accepting a slice of pinned `U…` keys supports zero-downtime key
      rotation (add new `U…` to readers -> switch writer -> remove old `U…`).
    - **Shared entity-counter monotonic `seq` rule:** `seq` is drawn from **three entity counters** (stored in
      `record_seqs`, keyed by counter — not separately by KV key and stream subject):

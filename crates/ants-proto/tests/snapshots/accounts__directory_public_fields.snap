@@ -1,0 +1,86 @@
+---
+source: crates/ants-proto/tests/accounts.rs
+expression: "[round_trip(HandleEntry\n{ handle: \"alice\".into(), person_id, state: HandleState::Active }),\nround_trip(ColonyMembership\n{\n    colony: colony.clone(), name: name.clone(), kind, members: members.clone()\n}),\nround_trip(ColonyEntry\n{\n    colony: colony.clone(), name: name.clone(), kind, state:\n    ColonyState::Active\n}), round_trip(service.clone()),\nround_trip(ColonyEvent::ColonyCreated\n{ colony: colony.clone(), name: name.clone(), kind }),\nround_trip(ColonyEvent::MembershipChanged\n{ colony: colony.clone(), name: name.clone(), members }),\nround_trip(ColonyEvent::ColonyDeleted\n{\n    colony: colony.clone(), name: name.clone(), reason:\n    DepartureReason::Departed\n}),\nround_trip(PersonEvent::PersonDeleted { person_id, handle: \"alice\".into() }),\nround_trip(ServiceEvent::ServiceCredsIssued(service)),\nround_trip(ColonyCredentials\n{\n    colony, name, kind, role: ColonyRole::Member, hub_url:\n    \"wss://hub.example\".into(), js_domain: None, user_jwt: \"grant\".into(),\n    expires_at\n}),]"
+---
+[
+  {
+    "handle": "alice",
+    "person_id": "01912345-6789-7abc-8def-0123456789ab",
+    "state": "active"
+  },
+  {
+    "colony": "A_BUS",
+    "kind": "team",
+    "members": [
+      {
+        "name": "alice",
+        "person_id": "01912345-6789-7abc-8def-0123456789ab",
+        "role": "owner"
+      }
+    ],
+    "name": "studio"
+  },
+  {
+    "colony": "A_BUS",
+    "kind": "team",
+    "name": "studio",
+    "state": "active"
+  },
+  {
+    "colony": "A_BUS",
+    "expires_at": "2026-01-01T00:00:00Z",
+    "jwt": "public-grant",
+    "name": "studio",
+    "permissions_version": 3,
+    "service_id": "forge",
+    "user_key": "U_SERVICE"
+  },
+  {
+    "colony": "A_BUS",
+    "kind": "team",
+    "name": "studio",
+    "type": "colony_created"
+  },
+  {
+    "colony": "A_BUS",
+    "members": [
+      {
+        "name": "alice",
+        "person_id": "01912345-6789-7abc-8def-0123456789ab",
+        "role": "owner"
+      }
+    ],
+    "name": "studio",
+    "type": "membership_changed"
+  },
+  {
+    "colony": "A_BUS",
+    "name": "studio",
+    "reason": "departed",
+    "type": "colony_deleted"
+  },
+  {
+    "handle": "alice",
+    "person_id": "01912345-6789-7abc-8def-0123456789ab",
+    "type": "person_deleted"
+  },
+  {
+    "colony": "A_BUS",
+    "expires_at": "2026-01-01T00:00:00Z",
+    "jwt": "public-grant",
+    "name": "studio",
+    "permissions_version": 3,
+    "service_id": "forge",
+    "type": "service_creds_issued",
+    "user_key": "U_SERVICE"
+  },
+  {
+    "colony": "A_BUS",
+    "expires_at": "2026-01-01T00:00:00Z",
+    "hub_url": "wss://hub.example",
+    "kind": "team",
+    "name": "studio",
+    "role": "member",
+    "user_jwt": "grant"
+  }
+]
