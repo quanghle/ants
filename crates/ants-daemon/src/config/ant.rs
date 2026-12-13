@@ -164,6 +164,9 @@ pub struct Ant {
     /// Tasks parked on review at which the ant starts no new one.
     #[serde(default = "default_max_parked_on_review")]
     pub max_parked_on_review: usize,
+    /// Tasks the ant holds, not closed and on whatever wait, at which it starts no new one; the template's, else the
+    /// file's top-level `max_held` where it sets none, else no cap.
+    pub max_held: Option<u32>,
     /// The built-in messenger or sage, served only while no other daemon lists an ant of its name in the colony.
     #[serde(skip)]
     pub builtin: Option<BuiltinAnt>,
@@ -312,6 +315,7 @@ impl Ant {
             trails: TrailRule::Required,
             max_building: crate::tasks::dispatch::DEFAULT_MAX_BUILDING,
             max_parked_on_review: crate::tasks::dispatch::DEFAULT_MAX_PARKED_ON_REVIEW,
+            max_held: None,
             builtin: None,
             file_sage: Sage::default(),
             is_sage: false,
@@ -424,6 +428,7 @@ impl Ant {
                 trails: self.trails,
                 max_building: self.max_building,
                 max_parked_on_review: self.max_parked_on_review,
+                max_held: self.max_held,
                 deadlines: self.waits,
                 clocks: self.clocks,
             },
@@ -510,6 +515,9 @@ impl Ant {
         }
         if self.turn_budget == Some(0) {
             bail!("ant {}: turn_budget must be at least 1", self.name);
+        }
+        if self.max_held == Some(0) {
+            bail!("ant {}: max_held must be at least 1", self.name);
         }
         if self.stand_in.as_ref() == Some(&self.name) {
             bail!("ant {}: stand_in names the ant itself, not a human", self.name);

@@ -45,6 +45,7 @@ pub fn colony_entry(ant: &str, machine: &str) -> ColonyEntry {
         unserved: None,
         fallback: None,
         memory_low: None,
+        max_held: None,
         model: None,
         paused: None,
         drift: Vec::new(),

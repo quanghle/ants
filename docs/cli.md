@@ -188,7 +188,7 @@ With a colony selected, `ants auth`, `ants enroll`, `ants signer`, `ants doctor`
 `ants task show` and `ants task why` explain a live attempt's [trail gate](tasks.md#where-it-shows).
 For a blocked attempt, `show` prints `trail gate blocked` rather than `no trail run yet`.
 Both commands also include `trail_gate` in JSON: the refusal while development is blocked, or `null` otherwise.
-`ants board show` and the board in `ants chat` mark blocked attempts `[trail gate]`.
+`ants board show` and the board in `ants chat` mark blocked attempts `[trail gate]`, and name a member whose ant sets `max_held` as `(held 2/2, at its cap)`, the colony's entry of the ant telling the cap.
 `ants doctor` warns as `ant NAME trail gate` for each primary or fallback
 harness of a trail-required ant that cannot enforce the prerequisite, naming what to change
 ([config.md](config/harnesses.md#trail-gated-attempts)).

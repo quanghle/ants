@@ -25,6 +25,9 @@ whoami = "Implement what the manager assigns." # overridable defaults: whoami, m
 capabilities = ["rust"]
 dispatch = true                            # default; false: its ants start no task by themselves, unless an [[ant]] says otherwise
 trails = "required"                        # default; "optional": its ants' task attempts need no trail, unless an [[ant]] says otherwise
+max_building = 1                           # default 1; tasks its ants build at once, unless an [[ant]] says otherwise
+max_parked_on_review = 3                   # default 3; tasks parked on review at which its ants start no new one, unless an [[ant]] says otherwise
+max_held = 2                               # optional; tasks its ants hold, on any wait, at which they start no new one, unless an [[ant]] says otherwise (default: the top-level one, else no cap)
 env = { CARGO_TARGET_DIR = "target" }      # fixed on template: env, worktrees (unset: the ant default),
 worktrees = true                           # worktree_base, worktree_cap, publish, idle_timeout, approval_timeout,
                                            # spend_warn_percent, fallback
@@ -36,7 +39,7 @@ Allowed per-ant overrides within template bounds:
 
 - `workdir` (in `workdirs`), `harness` (in `harnesses`), `context` (in `contexts`), `allow_sets` (keys of `allow_sets`, appended to `allow`).
 - `model` (required when `models` is non-empty, forbidden when empty) and `reasoning_effort` (`low` < `medium` < `high` < `xhigh` < `max`, at most the model's ceiling).
-- `whoami`, `memory`, `tasks`, `capabilities`, `paused`, `dispatch`, `trails` (set in the added ant's `[[ant]]` table, as `paused`; without them, `dispatch` and `trails` are the template's).
+- `whoami`, `memory`, `tasks`, `capabilities`, `paused`, `dispatch`, `trails`, `max_building`, `max_parked_on_review`, `max_held` (set in the added ant's `[[ant]]` table, as `paused`; without them, `dispatch`, `trails`, `max_building`, `max_parked_on_review` and `max_held` are the template's).
 - `max_thread_tokens`, `max_thread_cost`, `max_daily_tokens`, `max_daily_cost`, `max_harnesses`, `prompt_timeout`, `max_tool_calls` — each at most the template ceiling (unset caps have no ceiling; `0` for `prompt_timeout` or `max_tool_calls` is allowed only when the template's is `0`).
 
 A template's `fallback` list ([Fallbacks](harnesses.md#fallbacks)) is the fallback list of every ant added from it: a request cannot set or change it, and the template's `harnesses` and `models` bound what a manager picks, not the fallbacks. Its entries must name a known harness, name a model after a colon and appear once; anything else fails config loading. Each ant leaves out an entry naming the harness and model it runs (such as `":claude-haiku-4-5"` for an ant whose manager picked that model) or a fallback an earlier entry names for its harness, and keeps the rest in order.

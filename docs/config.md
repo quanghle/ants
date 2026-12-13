@@ -10,6 +10,7 @@ nats = "wss://hub.example/nats"            # default NATS URL for ants and sched
 js_domain = "hub"                          # default hub JetStream domain; also per ant and schedule
 human = "alice"                            # default human: ownerless escalations and notices, the CLI without credentials; required (here or per ant); also per ant
 turn_budget = 100                          # default; turns a thread gets from a human's message; also per ant and template
+max_held = 2                               # optional; tasks an ant holds, on any wait, at which it starts no new one; also per ant and template (see Starting tasks)
 metrics = "127.0.0.1:9464"                 # serve /healthz and /metrics (default: off)
 timezone = "America/New_York"              # IANA time zone of schedule cron and sense's clock times (default UTC)
 redact = true                              # redact secrets from daemon publications (default true)
@@ -133,6 +134,7 @@ dispatch = true                            # default; false starts none of its t
 trails = "required"                        # default; "optional" exempts its task attempts from the trail rule
 max_building = 1                           # default; tasks built at once (see Starting tasks)
 max_parked_on_review = 3                   # default; parked on review at which no new task starts
+max_held = 2                               # optional; overrides the template's and the top-level max_held: tasks held, on any wait, at which no new task starts
 
 [[ant_template]]
 name = "worker"

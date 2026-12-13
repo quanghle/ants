@@ -6,9 +6,9 @@
 mod commands;
 
 use ants_proto::{
-    Assignee, Attempt, AttemptTrails, Board, Branch, DepKind, Dependency, Humans, NotReady, Task, TaskDraft, TaskId,
-    TaskKind, TaskOutcome, TaskRefusal, TaskSet, TaskState, Team, TeamDirectory, TrailExemption, UserId, Wait,
-    WaitKind,
+    Assignee, Attempt, AttemptTrails, Board, Branch, ColonyEntry, DepKind, Dependency, Humans, NotReady, Task,
+    TaskDraft, TaskId, TaskKind, TaskOutcome, TaskRefusal, TaskSet, TaskState, Team, TeamDirectory, TrailExemption,
+    UserId, Wait, WaitKind,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 
@@ -446,4 +446,57 @@ fn a_board_marks_the_task_in_hand_with_a_question_to_a_human_open_on_its_threads
     assert!(lines[0].contains("sq-a waiting"), "{text}");
     assert!(serde_json::to_string(&view).unwrap().contains(&format!(r#""asking":["{}"]"#, open.id)));
     assert!(!BoardView::of(&board(), &set, &directory(), now()).text(now()).contains("asks a human"));
+}
+
+#[test]
+fn a_board_shows_a_member_held_against_its_max_held_and_whether_it_is_at_the_cap() {
+    let mut review = started(task("r", "Review the port", 2, 60), "dev-a", 5);
+    review.kind = TaskKind::Review;
+    let set = TaskSet::new([started(task("a", "Port the button", 2, 60), "dev-a", 5), review]);
+    let view = BoardView::of(&board(), &set, &directory(), now());
+    assert!(view.members.iter().all(|m| m.max_held.is_none()), "no entry names a cap");
+    assert!(!view.text(now()).contains("held "), "no cap, nothing to show");
+
+    let capped = |max| ColonyEntry {
+        max_held: Some(max),
+        heartbeat_at: now(),
+        ..ants_test_support::colony_entry("dev-a", "mac")
+    };
+    let text = view.clone().with_caps(&[capped(2)], now()).text(now());
+    assert!(text.contains("  dev-a (held 1/2): sq-a active"), "a review in hand is not held: {text}");
+    let at_cap = view.clone().with_caps(&[capped(1)], now());
+    assert!(at_cap.text(now()).contains("dev-a (held 1/1, at its cap): sq-a active"), "{}", at_cap.text(now()));
+    let dev_a = at_cap.members.iter().find(|m| m.ant == p("dev-a")).unwrap();
+    assert!(dev_a.at_cap());
+    assert_eq!(serde_json::to_value(dev_a).unwrap()["max_held"], 1);
+
+    let stale = ColonyEntry { heartbeat_at: ago(60), ..capped(1) };
+    assert!(
+        view.clone().with_caps(std::slice::from_ref(&stale), now()).members.iter().all(|m| m.max_held.is_none()),
+        "a dead entry"
+    );
+    let newest = ColonyEntry { max_held: Some(5), heartbeat_at: now(), ..stale };
+    let older = ColonyEntry { heartbeat_at: now() - TimeDelta::seconds(5), ..capped(1) };
+    let view_of = view.with_caps(&[older, newest], now());
+    assert_eq!(
+        view_of.members.iter().find(|m| m.ant == p("dev-a")).unwrap().max_held,
+        Some(5),
+        "the newest live entry"
+    );
+}
+
+#[test]
+fn a_member_counts_its_held_tasks_over_all_boards_and_at_its_cap_is_not_idle() {
+    let elsewhere = started(TaskDraft::new("Elsewhere", 2).task(id("ot-x"), &p("alice"), ago(30)).unwrap(), "dev-b", 5);
+    let set = TaskSet::new([elsewhere]);
+    let view = BoardView::of(&board(), &set, &directory(), now());
+    let dev_b = |view: &BoardView| view.members.iter().find(|m| m.ant == p("dev-b")).unwrap().clone();
+    assert_eq!((dev_b(&view).held, dev_b(&view).in_hand.len()), (1, 0), "a task of another board is held");
+    assert!(view.idle.contains(&p("dev-b")));
+    let entry =
+        ColonyEntry { max_held: Some(1), heartbeat_at: now(), ..ants_test_support::colony_entry("dev-b", "mac") };
+    let capped = view.with_caps(&[entry], now());
+    assert!(dev_b(&capped).at_cap());
+    assert!(!capped.idle.contains(&p("dev-b")), "an ant at its cap starts nothing: not idle");
+    assert!(capped.idle.contains(&p("dev-a")));
 }

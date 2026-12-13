@@ -117,9 +117,11 @@ change reads them again. It starts an attempt when a slot is free and something 
 3. **A new task**, while fewer than `max_building` attempts (default 1) are `running` and fewer than
    `max_parked_on_review` (default 3) are parked on reviews: the entry due first, `ready` for the ant, or `pool` of one
    of its teams whose area one of its `capabilities` names (trimmed, ASCII case ignored). A pool task with no area is
-   pulled by no one; the lead's digest names it while members are idle.
+   pulled by no one; the lead's digest names it while members are idle. With `max_held` set, a new task also needs the
+   ant to hold fewer tasks than it: every task of its not closed, running or parked on any wait (a pull request
+   included, until it merges), but reviews; the pool tasks stay to the other ants at the cap.
 
-A parked task frees its slot. Of two daemons pulling one pool task, the keeper takes the first `attempt_started` and
+A parked task frees its slot of `max_building`, not its place under `max_held`. Of two daemons pulling one pool task, the keeper takes the first `attempt_started` and
 refuses the other, whose daemon takes its next entry. Nothing starts for an ant that is paused, signed out, waiting
 out a provider limit, failing to start its harness, or set `dispatch = false`, nor on a paused board; its pool tasks
 stay open to the other ants, and what is due to it starts once the hold ends (the daemon looks again every minute
@@ -482,7 +484,7 @@ one running.
   turn a cap cuts stalls the task.
 - **Misses:** three attempts ending lost or stalled stall the task; only the board's lead or a human assigns or reopens
   it, which counts again from none.
-- **Slots:** `max_building`, `max_parked_on_review` and `max_harnesses` per ant, and the hourly cap of wakes
+- **Slots:** `max_building`, `max_parked_on_review`, `max_held` and `max_harnesses` per ant, and the hourly cap of wakes
   ([config.md](config/tasks.md#starting-tasks)).
 - **Pause:** `ants board pause PREFIX` stops new attempts on a board within a minute; attempts under way, their waits
   and fired waits go on. `ants board resume PREFIX` makes its ready tasks due again within a minute.

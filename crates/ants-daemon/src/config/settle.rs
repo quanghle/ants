@@ -40,6 +40,9 @@ pub(super) fn check_top_level(
     if file.turn_budget == Some(0) {
         bail!("config {}: turn_budget must be at least 1", path.display());
     }
+    if file.max_held == Some(0) {
+        bail!("config {}: max_held must be at least 1", path.display());
+    }
     if let Some(machine) = &file.machine {
         check_machine(machine).with_context(|| format!("config {}", path.display()))?;
     }
@@ -97,6 +100,9 @@ pub(super) fn settle_ant(
     }
     if ant.turn_budget.is_none() {
         ant.turn_budget = file.turn_budget;
+    }
+    if ant.max_held.is_none() {
+        ant.max_held = file.max_held;
     }
     ant.redact = file.redact;
     ant.machine.clone_from(&file.machine);

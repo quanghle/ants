@@ -56,6 +56,7 @@ pub async fn entry(config: &Config) -> ColonyEntry {
         paused: config.pause.get(),
         drift: config.drift.get(),
         mcp: harness.harness.reports_mcp(),
+        max_held: config.dispatch.max_held,
         model: AntModel::of(
             harness.model_settings.model.clone(),
             harness.model_settings.reasoning_effort.clone(),

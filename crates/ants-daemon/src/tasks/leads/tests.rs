@@ -240,6 +240,55 @@ fn the_boards_lead_hears_of_held_assignees() {
 }
 
 #[test]
+fn the_boards_lead_hears_of_a_ready_task_of_an_assignee_at_its_cap() {
+    let mut case = Case::new(
+        "dev-c",
+        "web",
+        vec![task("ready"), task("pr"), task("poll")],
+        vec![
+            due("ready", ant("dev-d"), DueReason::Ready, 1),
+            due("pr", ant("dev-d"), DueReason::Parked, 1),
+            due("poll", ant("dev-d"), DueReason::Parked, 1),
+        ],
+    );
+    case.colony.iter_mut().filter(|e| e.ant == p("dev-d")).for_each(|e| e.max_held = Some(2));
+    let plan = case.plan();
+    assert_eq!(concerns(&plan), [(Concern::Held, "sq-ready".to_owned())]);
+    assert!(
+        plan.digest.items[0].line.contains("dev-d is at its cap, holding 2 of 2 tasks"),
+        "{}",
+        plan.digest.items[0].line
+    );
+    case.colony.iter_mut().filter(|e| e.ant == p("dev-d")).for_each(|e| e.max_held = Some(3));
+    assert!(case.plan().digest.items.is_empty(), "below the cap");
+}
+
+#[test]
+fn a_ready_review_of_an_assignee_at_its_cap_is_not_held_and_an_ant_at_its_cap_is_not_idle() {
+    let mut review = due("review", ant("dev-d"), DueReason::Ready, 1);
+    review.kind = ants_proto::TaskKind::Review;
+    let mut case = Case::new(
+        "dev-c",
+        "web",
+        vec![task("review"), task("pr")],
+        vec![review, due("pr", ant("dev-d"), DueReason::Parked, 1)],
+    );
+    case.colony.iter_mut().filter(|e| e.ant == p("dev-d")).for_each(|e| e.max_held = Some(1));
+    assert!(case.plan().digest.items.is_empty(), "a review starts at the cap");
+
+    let mut case = Case::new(
+        "zelda",
+        "squid",
+        vec![task("ready"), task("pr")],
+        vec![due("pr", ant("dev-b"), DueReason::Parked, 1), due("ready", pool("squid"), DueReason::Pool, 10)],
+    );
+    idle(&mut case.colony, "dev-b");
+    assert_eq!(concerns(&case.plan()), [(Concern::Unrouted, "sq-ready".to_owned())], "dev-b is idle below its cap");
+    case.colony.iter_mut().filter(|e| e.ant == p("dev-b")).for_each(|e| e.max_held = Some(1));
+    assert!(case.plan().digest.items.is_empty(), "dev-b is at its cap, not idle");
+}
+
+#[test]
 fn ready_work_no_member_pulls_is_unrouted_while_members_are_idle() {
     let mut case = Case::new(
         "zelda",
