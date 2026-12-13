@@ -463,8 +463,8 @@ SQLite WAL (`synchronous = FULL`, `foreign_keys = ON`):
   created_by TEXT NOT NULL, max_uses INTEGER NOT NULL, uses INTEGER NOT NULL, expires_at INTEGER NOT NULL,
   revoked_at INTEGER, created_at INTEGER NOT NULL)` — stores only `SHA-256(token)` (256-bit random token).
 - `auth_states(state_id TEXT PRIMARY KEY, provider TEXT NOT NULL, device_pub TEXT NOT NULL, purpose TEXT NOT NULL,
-  colony_bus_pub TEXT, return_path TEXT NOT NULL, pkce_verifier TEXT NOT NULL, nonce TEXT, expires_at INTEGER NOT NULL,
-  consumed INTEGER NOT NULL)` — 10-minute TTL, single-use.
+  colony_bus_pub TEXT, pkce_verifier TEXT NOT NULL, nonce TEXT, expires_at INTEGER NOT NULL,
+  consumed INTEGER NOT NULL)` — 10-minute TTL, single-use. No return path is stored: it is always `/auth/done`.
 - `redeem_codes(code_hash BLOB PRIMARY KEY, device_pub TEXT NOT NULL, provider TEXT NOT NULL, provider_sub TEXT NOT
   NULL, purpose TEXT NOT NULL, colony_bus_pub TEXT, checked_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
   consumed INTEGER NOT NULL)` — 120-second TTL, single-use.
@@ -544,7 +544,8 @@ dedicated test build published with the `ants` release for `ants-web`'s headless
 - **Hard production safety gate:** Startup **refuses** `--test-mode` with a non-zero exit if:
   1. `listen` (the accounts service's own HTTP listen address, e.g., `127.0.0.1:8787`) is not strictly loopback
      (`127.0.0.1` or `[::1]`), OR
-  2. any real OAuth/OIDC client secret or Apple `.p8` key file is configured, OR
+  2. any real OAuth/OIDC client secret or Apple `.p8` key file is configured (the Apple domain-association file is
+     public and allowed, so the headless run covers both its `200` and its `404`), OR
   3. `public_origin` (the **web page's loopback origin**, e.g., `http://127.0.0.1:4173`, which CORS
      `Access-Control-Allow-Origin` and `/auth/done` + `/auth/error` redirects use — distinct from `listen`) is not
      loopback (`http://127.0.0.1:...` or `http://localhost:...`).
@@ -736,7 +737,10 @@ directly to JetStream on `accounts-store`.
 ## HTTP API, `ants-web` contract, `ants_client::accounts`, and `ants login` pairing
 
 This section settles all cross-team contract questions from `ants-web` (`web-idv`, impa's architecture outline and
-navi's flows) and specifies `ants-k4m` and `ants-9lt`.
+navi's flows) and specifies `ants-k4m` and `ants-9lt`. It follows the page's half as reviewed on quang/ants-web#44 at
+`a00eb610` (`web-idv.1.3`, `ants-292.14`): one return path, typed callback errors, the three `DELETE`s and their
+preconditions, the invitation and pairing answers, `LastOwner`'s colonies, the Apple file, recovery by `signin`, and a
+`U_new` proof for every request that binds a new key.
 
 ### Settled cross-team contract decisions (`ants-web` / `web-idv`)
 
@@ -753,9 +757,31 @@ navi's flows) and specifies `ants-k4m` and `ants-9lt`.
      `form_post`) on `/auth/<provider>/callback` to `ants host accounts`, storing and logging nothing, and returns the
      accounts service's `303 See Other` redirect to `https://<shared-origin>/auth/done#code=<redeem_code>` (or
      `/auth/error#reason=<typed_code>`). Putting the one-time code in the URL fragment ensures it never appears in
-     server logs, proxies, or `Referer` headers.
-   - The Worker also serves `/.well-known/apple-developer-domain-association.txt` on the shared origin for Apple
-     Services ID verification.
+     server logs, proxies, or `Referer` headers. The Worker passes only a `303` whose `Location` is `/auth/done#…` or
+     `/auth/error#…` on the shared origin and turns anything else into a `502` (`ants-web`
+     `docs/design/accounts-page.md`, "Forwarding the providers' returns", quang/ants-web#44 at `a00eb610`).
+   - **The return path is always `/auth/done`:** `GET /v1/auth/start` takes `return_path=/auth/done` and refuses any
+     other value with `400`; the page keeps where to go next in its own `sessionStorage`, so the service holds no
+     page routes and no open redirect is possible.
+   - **Callback errors are typed (`ants_client::accounts::AuthCallbackError`):** a callback that yields no redeem code
+     redirects to `/auth/error#reason=<code>`, where `<code>` is one of:
+
+     | `reason` | `AuthCallbackError` | When |
+     | --- | --- | --- |
+     | `expired_state` | `ExpiredState` | The `auth_states` row is past its 10-minute TTL or already consumed. |
+     | `invalid_state` | `InvalidState` | The `state` is missing, malformed or fails its HMAC, or the callback lacks its parameters. |
+     | `cancelled` | `Cancelled` | The person cancelled or denied consent at the provider. |
+     | `provider_error` | `ProviderError` | Any other provider error, a failed code exchange or JWKS fetch, or an ID token or GitHub `/user` answer that fails verification. |
+     | `rate_limited` | `RateLimited` | A callback or provider rate limit was hit. |
+
+     `AuthCallbackError::parse` maps any other `reason` to `Unknown(String)`, which the service never emits, so the
+     service can add a reason before the page knows it. A reason carries no detail from the provider, which stays in
+     the service's log.
+   - **The Apple file is served by `ants host accounts` and forwarded by the Worker:**
+     `GET /.well-known/apple-developer-domain-association.txt` answers `200 text/plain` with the file configured for
+     the Apple provider in `accounts.toml`, or `404` when none is configured. The Worker forwards the path from the
+     shared origin like the callbacks, so Apple's registration stays in `accounts.toml` with the rest of the Apple
+     provider (`web-idv.2`).
    - `ants host accounts` serves its JSON API on its own origin (`https://accounts.<domain>`, listed in the host page's
      CSP per `docs/spec/clients.md#the-web-client`) with strict CORS:
      - `Access-Control-Allow-Origin: https://<shared-origin>` (exact match only; never `*`)
@@ -792,7 +818,7 @@ navi's flows) and specifies `ants-k4m` and `ants-9lt`.
        holds the required role (`owner` or `member`) in the target `bus_pub`, regardless of which colony issued the
        authenticating JWT.
      - **Zero active hosted colonies** (e.g., personal colony taken out or deleted, and zero team colonies): `redeem`
-       for `signin`/`recover` mints a short-lived (**15-minute**, never renewed — expiry triggers a new sign-in),
+       for `signin` mints a short-lived (**15-minute**, never renewed — expiry triggers a new sign-in),
        person-only JWT signed by `accounts-bus` (`iss = accounts_bus_pub`, `sub = device_pub`, `name = handle`, tags
        `[ants-person:<person_id>, ants-web, ants-accounts-only]`, **zero NATS publish/subscribe permissions** so it can
        never connect to any colony) and returns `{ status: "no_colonies", person_id, handle, accounts_jwt, expires_at }`.
@@ -800,9 +826,9 @@ navi's flows) and specifies `ants-k4m` and `ants-9lt`.
        `POST /v1/colonies`, `POST /v1/invites/{token}/accept`, `DELETE /v1/providers/{p}`, `DELETE /v1/me`,
        `GET /v1/devices`, `POST /v1/auth/redeem`). Once the person creates a team colony or accepts an invitation, they
        receive a normal `ColonyCredentials` JWT for that colony.
-4. **Which colony a `signin` / `recover` redeem issues credentials for & cross-colony browser enrollment:**
+4. **Which colony a `signin` redeem issues credentials for & cross-colony browser enrollment:**
    - `GET /v1/auth/start` accepts an optional `colony=<bus_pub>` query parameter (bound into signed `state`). On
-     `signin` / `recover` redeem, `ants host accounts` issues `ColonyCredentials` for:
+     `signin` redeem, `ants host accounts` issues `ColonyCredentials` for:
      1. the requested `colony` (if specified and the person is an active member of it; `403 NotMember` otherwise), else
      2. the person's active personal colony (if still hosted), else
      3. the person's earliest-joined active team colony, else
@@ -815,8 +841,10 @@ navi's flows) and specifies `ants-k4m` and `ants-9lt`.
      `"ants-web-enroll-v1\n{colony}\n{U_new}\n{timestamp}\n{nonce}"`, authenticated with the standard device-signed
      headers of the existing JWT). Returns `ColonyCredentials`.
 5. **Authentication and identity-binding rules per `/v1/auth/redeem` purpose:**
-   - **`signin` / `recover`:** Page generates a **new** WebCrypto keypair `U_new` for the target colony;
+   - **`signin`:** Page generates a **new** WebCrypto keypair `U_new` for the target colony;
      `POST /v1/auth/redeem` requires only `device_key` (`U_new`) PoP (plus optional `label`, default `"Web browser"`).
+     Recovery on a new browser is this same `signin` with a linked provider, which finds the existing person
+     (`docs/spec/accounts.md#devices-and-terminals`); there is no separate `recover` purpose.
    - **`link` and `fresh:*`:** `device_key` MUST be the page's **existing** device key (`jwt.sub`), and
      `POST /v1/auth/redeem` MUST carry **both** the standard device-signed request headers
      (`Authorization: Ants-Device <jwt>`, `X-Ants-Timestamp`, `X-Ants-Nonce`, `X-Ants-Signature`) **and** the
@@ -876,6 +904,22 @@ navi's flows) and specifies `ants-k4m` and `ants-9lt`.
      (`fresh:unlink-provider:<provider>`) are designed in and **marked pending `quang`'s confirmation** (requested by
      `riju`; dropping the fresh-check gate on any of them is a one-line policy toggle that leaves the rest of the API
      unchanged). Unlinking the last remaining provider is always refused (`409 LastProvider`).
+   - **Preconditions before the fresh check:** `DELETE /v1/colonies/{colony}`, `DELETE /v1/me` and
+     `DELETE /v1/providers/{provider}` are device-signed and check their preconditions first: `403 NotMember` or
+     `403 NotOwner` (colony not owned by the caller), `404 NotFound` (unknown, deleted or departed colony, or provider
+     not linked), `409 Conflict` (a colony concerned is `exporting` or already `deleting`), `409 LastOwner` (the caller
+     is the sole owner of an active team colony) and `409 LastProvider` end the request before any trip to the
+     provider. Only then does an action that needs a fresh check answer
+     `202 { "status": "needs_fresh_check", "purpose": "<fresh:…>" }`, as admin pairing does; an action that needs none
+     completes with `200` (`{ "status": "deleted", "colony": "<bus_pub>" }`, `{ "status": "deleted" }` or
+     `{ "status": "unlinked", "provider": "<provider>" }`). Deleting a colony mints no replacement credential: a
+     browser left without a colony JWT signs in again and gets the `accounts_jwt`. Redeeming the fresh check checks
+     the same preconditions again inside the transaction that executes the bound action, and refuses with the same
+     error and details if they changed meanwhile; the page never sends the `DELETE` again.
+   - **`LastOwner` names the colonies:** `409 { "error": "last_owner", "colonies": [{ "colony": "<bus_pub>", "name":
+     "<name>" }] }`, parsed as `AccountsErrorKind::LastOwner { colonies: Vec<ColonyRef> }` with
+     `ColonyRef { colony: String, name: String }`: every team colony whose sole owner the caller is, so the page can
+     show where another owner is needed.
    - **Standard device signature (no fresh check):** revoking a single device, creating/revoking invite links, removing
      another member from a team colony (owner check), leaving a team colony.
    - **Deleting a personal colony on its own:** Following `docs/spec/accounts.md` as written ("Deleting a colony. Its
@@ -897,21 +941,24 @@ All `{colony}` path parameters are `bus_pub` (`A…`).
 
 | Method & path | Auth | Purpose |
 | --- | --- | --- |
-| `GET /v1/auth/start?provider=&device_key=&purpose=&colony=&return_path=` | Public (top-level nav; validates `device_key` is `U…`, optional `colony` is `A…`, `return_path` matches allow-listed page route patterns — no open redirects) | Generates PKCE + signed `state` (`purpose ∈ {signin, link, invite:<token>, recover, fresh:pair:<id>, fresh:export:<id>, fresh:delete-colony:<bus_pub>, fresh:delete-person, fresh:unlink-provider:<p>}`) and `302` redirects to provider |
-| `GET\|POST /auth/<provider>/callback` *(shared origin, forwarded by Worker)* | Signed `state` | Exchanges code + PKCE, verifies ID token / GitHub `/user`, discards tokens, issues 120 s `redeem_code`, `303` redirects to `/auth/done#code=…` |
-| `POST /v1/auth/redeem` | `U_new` PoP (`signin`/`recover`/`invite:`); existing `device_key` PoP + device-signed headers (`link`/`fresh:*`) | Redeems `redeem_code` once (body takes optional `label`); returns `ColonyCredentials` (or `{ status: "no_colonies", accounts_jwt, ... }`), `{ status: "needs_handle", signup_token, invite_token? }`, or executes bound `link`/`fresh:*` action atomically |
+| `GET /v1/auth/start?provider=&device_key=&purpose=&colony=&return_path=/auth/done` | Public (top-level nav; validates `device_key` is `U…`, optional `colony` is `A…`, `return_path` is exactly `/auth/done` — no open redirects) | Generates PKCE + signed `state` (`purpose ∈ {signin, link, invite:<token>, fresh:pair:<id>, fresh:export:<id>, fresh:delete-colony:<bus_pub>, fresh:delete-person, fresh:unlink-provider:<p>}`) and `302` redirects to provider |
+| `GET\|POST /auth/<provider>/callback` *(shared origin, forwarded by Worker)* | Signed `state` | Exchanges code + PKCE, verifies ID token / GitHub `/user`, discards tokens, issues 120 s `redeem_code`, `303` redirects to `/auth/done#code=…`, or to `/auth/error#reason=<AuthCallbackError>` without a code |
+| `POST /v1/auth/redeem` | `U_new` PoP (`signin`/`invite:`); existing `device_key` PoP + device-signed headers (`link`/`fresh:*`) | Redeems `redeem_code` once (body takes optional `label`); returns `ColonyCredentials` (or `{ status: "no_colonies", accounts_jwt, ... }`), `{ status: "needs_handle", signup_token, invite_token? }`, or executes bound `link`/`fresh:*` action atomically |
 | `POST /v1/auth/signup` | `U_new` PoP (`signup_token`, `handle`, optional `label`) | Validates handle + reserved list + namespace, provisions personal colony (and joins `invite_token` if present), returns `{ person_id, handle, personal: ColonyCredentials, joined_colony? }` |
 | `GET /v1/me` | Device-signed (colony or `accounts_jwt`) | Returns `person_id`, `handle`, linked providers (names + linked timestamps only; no emails/subs), and colonies (`{ colony, name, kind, role }`) |
+| `DELETE /v1/me` | Device-signed (colony or `accounts_jwt`) | Deletes the person after preconditions (`409 LastOwner { colonies }`, `409 Conflict` while an owned colony is exporting): `202 { status: "needs_fresh_check", purpose: "fresh:delete-person" }` when a fresh check is required, else `200` |
+| `DELETE /v1/providers/{provider}` | Device-signed (colony or `accounts_jwt`) | Unlinks a provider after preconditions (`404 NotFound` if not linked, `409 LastProvider`): `202 { status: "needs_fresh_check", purpose: "fresh:unlink-provider:<provider>" }` when a fresh check is required, else `200` |
 | `POST /v1/colonies` | Device-signed (colony or `accounts_jwt`) + `U_new` PoP | Creates a team colony `{ name, public_key, label?, proof_signature }` (checks reserved list, namespace, per-person cap), returns `ColonyCredentials` |
 | `POST /v1/colonies/{colony}/devices/web` | Device-signed + `U_new` PoP in body | Enrolls this browser in another colony of `person_id` without a new IdP check; returns `ColonyCredentials` |
+| `DELETE /v1/colonies/{colony}` | Device-signed (owner) | Deletes the colony after preconditions (`404 NotFound`, `403 NotMember`/`NotOwner`, `409 Conflict` while exporting or deleting): `202 { status: "needs_fresh_check", purpose: "fresh:delete-colony:<bus_pub>" }` when a fresh check is required, else `200` |
 | `GET /v1/colonies/{colony}/members` | Device-signed (member) | Lists colony members `{ person_id, handle, role, joined_at }` |
 | `PUT /v1/colonies/{colony}/members/{person_id}/role` | Device-signed (owner) | Promotes/demotes owner |
 | `DELETE /v1/colonies/{colony}/members/{person_id}` | Device-signed (owner or self) | Removes human or leaves colony, revokes all their devices in that colony immediately, updates `ColonyMembership` |
-| `POST /v1/colonies/{colony}/invites` | Device-signed (owner) | Creates expiring invite link (default 7d, single-use) |
+| `POST /v1/colonies/{colony}/invites` | Device-signed (owner) | Creates expiring invite link (default 7d, single-use); returns `{ invite_id, token, expires_at, max_uses }`, the plaintext `token` only here (the page builds `https://<shared-origin>/invite#token=<token>`) |
 | `GET /v1/colonies/{colony}/invites` / `DELETE .../{invite_id}` | Device-signed (owner) | Lists or withdraws pending invites |
 | `GET /v1/invites/{token}` | Public (rate-limited) | Non-PII invite preview `{ colony, name, inviter_handle, expires_at, status }` |
 | `POST /v1/invites/{token}/accept` | Device-signed (colony or `accounts_jwt`) + `U_new` PoP | Joins caller's `person_id` to the team colony, returns `ColonyCredentials` |
-| `POST /v1/pair` | `terminal_pub` PoP (`ants-pair-v1`) | `ants login` starts pairing session -> `{ pair_id, user_code, verification_url, expires_at, poll_interval_secs }` |
+| `POST /v1/pair` | `terminal_pub` PoP (`ants-pair-v1`) | `ants login` starts pairing session -> `{ pair_id, user_code, verification_url, expires_at, poll_interval_secs }`, `verification_url` being `https://<public_origin>/pair#code=XXXX-XXXX` |
 | `GET /v1/pair/{user_code}` | Device-signed | `/pair` looks up pairing details (`pair_id`, key fingerprint, label, `requested_admin`, `colony_hint`, `expires_at`) |
 | `POST /v1/pair/{pair_id}/approve` | Device-signed | Body `{ colony: <bus_pub>, admin: bool }`: approves immediately when `admin == false`; records pending approval and returns `202 { status: "needs_fresh_check", purpose: "fresh:pair:<pair_id>" }` when `admin == true` |
 | `POST /v1/pair/{pair_id}/deny` | Device-signed | Denies pairing session |
@@ -930,11 +977,27 @@ implementation:
   everywhere), returning plain `HttpRequest { method, url, headers, body }` structs and parsing `(status, body)` into
   typed responses.
 - **Canonical signing helpers:** `request_signing_bytes`, `redeem_signing_bytes`, `web_enroll_signing_bytes`,
-  `pair_signing_bytes`, `pair_poll_signing_bytes`, `export_confirm_signing_bytes` — pinned by deterministic test
-  vectors.
+  `signup_signing_bytes`, `colony_create_signing_bytes`, `invite_accept_signing_bytes`, `pair_signing_bytes`,
+  `pair_poll_signing_bytes`, `export_confirm_signing_bytes` — pinned by deterministic test vectors. Each request that
+  binds a new key `U_new` carries a proof by `U_new` over its own domain-separated bytes, so a proof made for one
+  request never verifies for another:
+
+  | Request | Helper | Bytes signed by `U_new` |
+  | --- | --- | --- |
+  | `POST /v1/auth/redeem` (`signin`, `invite:<token>`) | `redeem_signing_bytes` | the redeem PoP |
+  | `POST /v1/auth/signup` | `signup_signing_bytes` | `"ants-signup-v1\n{signup_token}\n{handle}\n{U_new}"` (the token is single-use and bound to `U_new` at redeem, so no headers are needed) |
+  | `POST /v1/colonies` | `colony_create_signing_bytes` | `"ants-colony-create-v1\n{name}\n{U_new}\n{timestamp}\n{nonce}"` |
+  | `POST /v1/colonies/{colony}/devices/web` | `web_enroll_signing_bytes` | `"ants-web-enroll-v1\n{colony}\n{U_new}\n{timestamp}\n{nonce}"` |
+  | `POST /v1/invites/{token}/accept` | `invite_accept_signing_bytes` | `"ants-invite-accept-v1\n{token}\n{U_new}\n{timestamp}\n{nonce}"` |
+
+  `{timestamp}` and `{nonce}` are the request's `X-Ants-Timestamp` and `X-Ants-Nonce`, so the device-signed headers'
+  replay window covers the proof too.
+- **Callback errors (`AuthCallbackError`):** `ExpiredState`, `InvalidState`, `Cancelled`, `ProviderError`,
+  `RateLimited`, `Unknown(String)`, parsed from `/auth/error#reason=` (see settled decision 2).
 - **Typed error enum (`AccountsErrorKind`):** `Reserved`, `Taken`, `InvalidName`, `Expired`, `Replayed`, `WrongKey`,
   `IdentityMismatch`, `ProviderAlreadyLinked`, `StaleCheck`, `ClockSkew { server_time: DateTime<Utc> }`, `RateLimited`,
-  `NotOwner`, `NotMember`, `LastOwner`, `LastProvider`, `QuotaExceeded`, `NotFound`, `Conflict`, `Unavailable`.
+  `NotOwner`, `NotMember`, `LastOwner { colonies: Vec<ColonyRef> }`, `LastProvider`, `QuotaExceeded`, `NotFound`,
+  `Conflict`, `Unavailable`.
 - **Reserved names & handle rule:** Re-exports `ants_proto::accounts::reserved` (`RESERVED_NAMES`, `is_reserved`,
   `validate_name`) for `ants-web`'s `/:colony` route filter and CI check.
 
@@ -953,10 +1016,11 @@ Clean pre-1.0 split in `crates/ants/src/cmd/login.rs`:
      settled).
   2. Call `POST /v1/pair` over `crates/ants/src/http.rs` (`hyper` + `tokio-rustls`) using `ants_client::accounts`,
      proving possession of `U…` and sending `xkey`, `label`, `requested_admin`, and optional `colony_hint`.
-  3. **Anti-phishing check:** Verify `verification_url` starts with the trusted `--host` origin's `/pair` path before
+  3. **Anti-phishing check:** Verify `verification_url` is the trusted `--host` origin's `/pair#code=<user_code>` before
      displaying `XXXX-XXXX`, URL, and local expiry.
-  4. Human opens `/pair` (or `/pair#code=XXXX-XXXX`), confirms key fingerprint, label, target colony, and admin toggle
-     (completing `POST /v1/pair/{pair_id}/approve` + `purpose = fresh:pair:<pair_id>` if approving admin).
+  4. Human opens `/pair#code=XXXX-XXXX` (or `/pair` and types the code), confirms key fingerprint, label, target
+     colony, and admin toggle (completing `POST /v1/pair/{pair_id}/approve` + `purpose = fresh:pair:<pair_id>` if
+     approving admin).
   5. CLI polls `POST /v1/pair/{pair_id}/poll` (signed by `U…`, respecting `poll_interval_secs`, `429` backoff,
      `expires_at`, Ctrl-C).
   6. On `approved { handle, credentials: ColonyCredentials }`, verify `user_jwt` with `auth::verified` +
@@ -1122,7 +1186,7 @@ What the host operator registers outside `ants` (`docs/spec/accounts.md#outside-
 | Provider / Key | Registration / Generation | Public material | Secret & exact owner |
 | --- | --- | --- | --- |
 | **Google** | OAuth 2.0 Web Client for `https://<shared-origin>`, redirect URI `https://<shared-origin>/auth/google/callback` | `client_id` | `client_secret` -> `ants-accounts` only (`0400` / `LoadCredential`) |
-| **Apple** | Apple Developer Program, App ID (Sign in with Apple), Services ID with verified domain `<shared-origin>` (`/.well-known/apple-developer-domain-association.txt`), return URL `https://<shared-origin>/auth/apple/callback`, S2S notification URL `https://accounts.<domain>/v1/webhooks/apple` | `client_id` (Services ID), `team_id`, `key_id` | Sign in with Apple `.p8` private key -> `ants-accounts` only |
+| **Apple** | Apple Developer Program, App ID (Sign in with Apple), Services ID with verified domain `<shared-origin>` (`/.well-known/apple-developer-domain-association.txt`, configured in `accounts.toml`, served by `ants host accounts` and forwarded by the Worker), return URL `https://<shared-origin>/auth/apple/callback`, S2S notification URL `https://accounts.<domain>/v1/webhooks/apple` | `client_id` (Services ID), `team_id`, `key_id` | Sign in with Apple `.p8` private key -> `ants-accounts` only |
 | **GitHub** | GitHub OAuth App for `https://<shared-origin>`, callback `https://<shared-origin>/auth/github/callback` | `client_id` | `client_secret` -> `ants-accounts` only |
 | **Operator root key** | `ants host operator init-offline` | `operator.jwt` (in hub `nats-server.conf`) | `operator-root.nk` (`O…`) -> **offline cold storage only** |
 | **Operator signing key** | `ants host operator init-offline` | Listed in `operator.jwt` `signing_keys` | `operator-signing.nk` (`O…`) + `$SYS` key -> `ants-operator` only |
@@ -1202,8 +1266,11 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
    - *Scope:* `crates/ants-client/src/accounts/**`, `crates/ants-client/src/lib.rs`.
    - *Depends on:* Task 3.
    - *Acceptance:* Sans-IO, `wasm32`-clean request builders, response parsers (`bus_pub` everywhere, `ColonyCredentials`,
-     `no_colonies` `accounts_jwt`), canonical signing-byte helpers with fixed test vectors, `AccountsErrorKind`
-     (including `ClockSkew { server_time }`, `IdentityMismatch`, `ProviderAlreadyLinked`), and re-exported `reserved`
+     `no_colonies` `accounts_jwt`), canonical signing-byte helpers with fixed test vectors (the device-signed
+     headers and every `U_new` proof: redeem, signup, colony creation, web enrollment, invitation acceptance),
+     `AccountsErrorKind` (including `ClockSkew { server_time }`, `IdentityMismatch`, `ProviderAlreadyLinked`,
+     `LastOwner { colonies: Vec<ColonyRef> }`), `AuthCallbackError` for `/auth/error#reason=`, the start URL with
+     `return_path=/auth/done`, and re-exported `reserved`
      names/validator for every `ants-web` and `ants login` flow; ready for the `quang`-approved `ants` release tag
      consumed by `ants-web` (`web-idv`).
 
@@ -1259,7 +1326,10 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
       `crates/ants/src/doctor/web.rs`, `contrib/systemd/host/*.service`, `docs/operations.md`.
     - *Depends on:* Tasks 4, 8, 9a.
     - *Acceptance:* All HTTP endpoints with `bus_pub` paths, `ColonyCredentials`, `ants-accounts-only` JWT for
-      zero-colony users, two-step admin pairing binding + purpose-bound fresh checks, `ClockSkew { server_time }`,
+      zero-colony users, two-step admin pairing binding + purpose-bound fresh checks (preconditions of the three
+      `DELETE`s checked before `202 needs_fresh_check` and again at redeem), typed `/auth/error#reason=` callback
+      errors, `return_path` refused unless `/auth/done`, `GET /.well-known/apple-developer-domain-association.txt`
+      (`200 text/plain` or `404`), `ClockSkew { server_time }`,
       complete strict shared-origin CORS (`Vary: Origin`, `Access-Control-Allow-Methods`, `Retry-After`, `Max-Age`, no
       `*`, no credentials mode), `ants doctor` host `allowed_origins` check (`ants-9lt`), Apple S2S webhook, hardened
       Linux systemd units, and `scripts/check.sh --footprint` `< 10 MB` idle RSS for `ants daemon` with and without
