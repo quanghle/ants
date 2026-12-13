@@ -28,9 +28,28 @@ async fn put(js: &jetstream::Context, key: &str, value: &Value) {
     js.publish(subject, serde_json::to_vec(value).unwrap().into()).await.unwrap().await.unwrap();
 }
 
-/// The forge announcing itself, covering what was committed before `covered`.
+/// The forge announcing itself for the bus of the account `quang`, covering what was committed before `covered`.
 async fn announce(js: &jetstream::Context, source: &str, covered: chrono::DateTime<Utc>) {
-    put(js, &format!("meta.{source}"), &json!({"base_url": BASE, "covered": covered})).await;
+    put(js, &format!("meta.{source}"), &json!({"base_url": BASE, "covered": covered, "account": "quang"})).await;
+}
+
+/// The same, saying it covers the boards of other accounts up to `boards` too.
+async fn announce_boards(
+    js: &jetstream::Context,
+    source: &str,
+    covered: chrono::DateTime<Utc>,
+    boards: chrono::DateTime<Utc>,
+) {
+    let meta = json!({"base_url": BASE, "covered": covered, "account": "quang", "boards_covered": boards});
+    put(js, &format!("meta.{source}"), &meta).await;
+}
+
+/// `value` of a pull request or a check run of `quang/ants`, as one of `account/ants`.
+fn of_account(mut value: Value, account: &str) -> Value {
+    let url = value["url"].as_str().unwrap().replace("/quang/", &format!("/{account}/"));
+    value["url"] = json!(url);
+    value["repo"] = json!(format!("{account}/ants"));
+    value
 }
 
 fn pull_value(source: &str, number: u64, state: &str, blockers: &[(&str, bool)], reviews: Value) -> Value {
@@ -75,7 +94,7 @@ impl Colony {
     async fn judge(js: &jetstream::Context) -> (std::sync::Arc<Keeper>, tokio::task::JoinHandle<()>) {
         let keeper = std::sync::Arc::new(Keeper::open(js, None).await.unwrap());
         let (k, j) = (keeper.clone(), js.clone());
-        (keeper, tokio::spawn(async move { Box::pin(forge::serve(&k, &j, None)).await }))
+        (keeper, tokio::spawn(async move { Box::pin(forge::serve(&k, &j, None, forge::ANNOUNCEMENT_GRACE)).await }))
     }
 
     /// Stop the keeper and start another, as a restart does.
@@ -152,7 +171,7 @@ async fn a_wait_made_after_its_event_a_restart_and_a_restore_are_judged_from_the
     let js = colony.js.clone();
     announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
     let blocked = [("CI check test failed", true), ("waiting for review", false)];
-    put(&js, "pull.ants.7", &pull_value("s1", 7, "open", &blocked, json!([]))).await;
+    put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &blocked, json!([]))).await;
     let (task, fence) = colony.task("Fix the checks").await;
 
     // The event came first: the first look finds news the ant was not told.
@@ -165,18 +184,18 @@ async fn a_wait_made_after_its_event_a_restart_and_a_restore_are_judged_from_the
     colony.park(&task, fence, WaitKind::PullRequest, Some(&pull_url(7))).await;
     colony.stays_waiting(&task).await;
     announce(&js, "s1", Utc::now() - chrono::TimeDelta::minutes(30)).await;
-    put(&js, "pull.ants.7", &pull_value("s1", 7, "open", &blocked, json!([]))).await;
+    put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &blocked, json!([]))).await;
     colony.stays_waiting(&task).await;
 
     // A change of what blocks it wakes the wait.
-    put(&js, "pull.ants.7", &pull_value("s1", 7, "open", &[], json!([]))).await;
+    put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &[], json!([]))).await;
     assert_eq!(colony.fired(&task).await.1, "quang/ants#7 is ready to merge");
 
     // A change while the keeper is down is news to the first look of its successor.
     colony.park(&task, fence, WaitKind::PullRequest, Some(&pull_url(7))).await;
     colony.stays_waiting(&task).await;
     colony.judging.abort();
-    put(&js, "pull.ants.7", &pull_value("s1", 7, "open", &[("conflicts with its base", true)], json!([]))).await;
+    put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &[("conflicts with its base", true)], json!([]))).await;
     colony.restart().await;
     assert_eq!(colony.fired(&task).await.1, "quang/ants#7 is blocked:\n- conflicts with its base");
 
@@ -184,11 +203,11 @@ async fn a_wait_made_after_its_event_a_restart_and_a_restore_are_judged_from_the
     // pull request of the lost source and another it has only are none of its.
     colony.park(&task, fence, WaitKind::PullRequest, Some(&pull_url(7))).await;
     let other = colony.task("Wait for the lost one").await;
-    put(&js, "pull.ants.9", &pull_value("s1", 9, "open", &[("waiting for review", false)], json!([]))).await;
+    put(&js, "pull.quang.ants.9", &pull_value("s1", 9, "open", &[("waiting for review", false)], json!([]))).await;
     colony.park(&other.0, other.1, WaitKind::PullRequest, Some(&pull_url(9))).await;
     colony.stays_waiting(&task).await;
     announce(&js, "s2", Utc::now() - chrono::TimeDelta::hours(2)).await;
-    put(&js, "pull.ants.7", &pull_value("s2", 7, "open", &blocked, json!([]))).await;
+    put(&js, "pull.quang.ants.7", &pull_value("s2", 7, "open", &blocked, json!([]))).await;
     assert_eq!(colony.fired(&task).await.1, "quang/ants#7 is blocked:\n- CI check test failed\n- waiting for review");
     // The lost source's pull request 9 is gone for the restored forge only once it covers what the wait followed.
     colony.stays_waiting(&other.0).await;
@@ -242,11 +261,11 @@ async fn a_check_run_still_in_the_forges_outbox_pends_until_it_is_put_and_ends()
 
     // The forge's announcement does not cover the wait yet: the run may be on its way.
     colony.stays_waiting(&task).await;
-    put(&js, "run.ants.R1-1", &run_value("s1", "R1-1", "running")).await;
+    put(&js, "run.quang.ants.R1-1", &run_value("s1", "R1-1", "running")).await;
     colony.stays_waiting(&task).await;
     let mut failed = run_value("s1", "R1-1", "failure");
     failed["log_tail"] = json!("error[E0308]: mismatched types");
-    put(&js, "run.ants.R1-1", &failed).await;
+    put(&js, "run.quang.ants.R1-1", &failed).await;
     let (outcome, output) = colony.fired(&task).await;
     assert_eq!(outcome, WaitOutcome::Fired);
     assert!(output.starts_with("conclusion: failure\nquang/ants run R1-1 (test): failure on macmini64"), "{output}");
@@ -274,7 +293,7 @@ async fn a_pull_request_landed_closes_the_task_it_is_the_result_of_and_wakes_a_w
     announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
     let (task, fence) = colony.task("Land it").await;
     colony.link(&task, fence, &pull_url(7)).await;
-    put(&js, "pull.ants.7", &pull_value("s1", 7, "landed", &[], json!([]))).await;
+    put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "landed", &[], json!([]))).await;
 
     // An attempt that has not met its trail rule is woken rather than closed: `task_done` would be refused.
     colony.park(&task, fence, WaitKind::PullRequest, None).await;
@@ -294,7 +313,7 @@ async fn a_pull_request_landed_closes_the_task_it_is_the_result_of_and_wakes_a_w
     // A pull request that is not the task's result only wakes the wait.
     let (task, fence) = colony.task("Wait for another's merge").await;
     colony.park(&task, fence, WaitKind::PullRequest, Some(&pull_url(8))).await;
-    put(&js, "pull.ants.8", &pull_value("s1", 8, "landed", &[], json!([]))).await;
+    put(&js, "pull.quang.ants.8", &pull_value("s1", 8, "landed", &[], json!([]))).await;
     assert_eq!(colony.fired(&task).await, (WaitOutcome::Fired, "quang/ants#8 is landed as commit 9a8b7c6d".to_owned()));
     assert_eq!(colony.task_now(&task).await.state, TaskState::Active);
 }
@@ -317,14 +336,21 @@ async fn a_review_on_the_forge_closes_the_review_task_of_its_reviewer_for_the_he
     assert_eq!(reviews[0].kind, TaskKind::Review);
 
     let by = |reviewer: &str, verdict: &str, sha: &str, body: &str| json!({"reviewer": reviewer, "verdict": verdict, "sha": sha, "at": "2026-12-10T09:10:00Z", "body": body});
-    // Another reviewer's, and one of an older head, close nothing.
-    let others = json!([by("boss", "approve", "abc1234ffff", ""), by("dev-a", "approve", "0000000ffff", "")]);
-    put(&js, "pull.ants.7", &pull_value("s1", 7, "open", &[], others)).await;
+    // Another reviewer's, one of an older head and another account's member of the same name close nothing.
+    let others = json!([
+        by("quang/boss", "approve", "abc1234ffff", ""),
+        by("quang/dev-a", "approve", "0000000ffff", ""),
+        by("other/dev-a", "approve", "abc1234ffff", "")
+    ]);
+    put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &[], others)).await;
     sleep(Duration::from_millis(700)).await;
     assert_eq!(colony.task_now(&review).await.state, TaskState::Open);
 
-    let mine = json!([by("dev-a", "changes", "abc1234ffff", "Handle an unknown kind.")]);
-    put(&js, "pull.ants.7", &pull_value("s1", 7, "open", &[], mine)).await;
+    let mine = json!([
+        by("other/dev-a", "approve", "abc1234ffff", ""),
+        by("quang/dev-a", "changes", "abc1234ffff", "Handle an unknown kind.")
+    ]);
+    put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &[], mine)).await;
     let closed = colony.until(&review, "the review to close", |t| t.state.is_closed()).await;
     assert_eq!((closed.state, closed.verdict), (TaskState::Done, Some(ReviewVerdict::Changes)));
     let reason = closed.reason.unwrap();
@@ -353,8 +379,8 @@ async fn approvals_fallen_short_after_a_push_wake_the_wait_once_unless_a_review_
     announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
     let (task, fence) = colony.task("Land it").await;
     let url = pull_url(7);
-    let approved = json!([approval("dev-a", "abc1234")]);
-    put(&js, "pull.ants.7", &pull_at(7, "abc1234", &[], approved.clone())).await;
+    let approved = json!([approval("quang/dev-a", "abc1234")]);
+    put(&js, "pull.quang.ants.7", &pull_at(7, "abc1234", &[], approved.clone())).await;
     colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
     assert_eq!(colony.fired(&task).await.1, "quang/ants#7 is ready to merge");
     colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
@@ -362,7 +388,7 @@ async fn approvals_fallen_short_after_a_push_wake_the_wait_once_unless_a_review_
 
     // A push clears the approval: the forge blocks on a review, the approval it holds is of the head before.
     let short = [("review", false, "needs 1 approval")];
-    put(&js, "pull.ants.7", &pull_at(7, "def5678", &short, approved.clone())).await;
+    put(&js, "pull.quang.ants.7", &pull_at(7, "def5678", &short, approved.clone())).await;
     let (outcome, output) = colony.fired(&task).await;
     assert_eq!(outcome, WaitOutcome::Fired);
     assert!(output.starts_with("Approvals fell short after a push and no review is asked"), "{output}");
@@ -371,17 +397,17 @@ async fn approvals_fallen_short_after_a_push_wake_the_wait_once_unless_a_review_
     // Told once: waiting again, the put again of the same state, or a push that changes nothing of it wakes nothing.
     colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
     colony.stays_waiting(&task).await;
-    put(&js, "pull.ants.7", &pull_at(7, "def5678", &short, approved.clone())).await;
-    put(&js, "pull.ants.7", &pull_at(7, "0123abc", &short, approved.clone())).await;
+    put(&js, "pull.quang.ants.7", &pull_at(7, "def5678", &short, approved.clone())).await;
+    put(&js, "pull.quang.ants.7", &pull_at(7, "0123abc", &short, approved.clone())).await;
     colony.stays_waiting(&task).await;
 
     // The approval given again at the head ends it, and losing it to a later push is a new change.
-    let again = json!([approval("dev-a", "0123abc")]);
-    put(&js, "pull.ants.7", &pull_at(7, "0123abc", &[], again.clone())).await;
+    let again = json!([approval("quang/dev-a", "0123abc")]);
+    put(&js, "pull.quang.ants.7", &pull_at(7, "0123abc", &[], again.clone())).await;
     assert_eq!(colony.fired(&task).await.1, "quang/ants#7 is ready to merge");
     colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
     colony.stays_waiting(&task).await;
-    put(&js, "pull.ants.7", &pull_at(7, "4567def", &short, again)).await;
+    put(&js, "pull.quang.ants.7", &pull_at(7, "4567def", &short, again)).await;
     let output = colony.fired(&task).await.1;
     assert!(output.starts_with("Approvals fell short after a push"), "{output}");
 
@@ -393,7 +419,7 @@ async fn approvals_fallen_short_after_a_push_wake_the_wait_once_unless_a_review_
     colony.link(&asking, fence, &pull_url(8)).await;
     colony.park(&asking, fence, WaitKind::Review, Some("89abcde")).await;
     colony.park(&asking, fence, WaitKind::PullRequest, Some(&pull_url(8))).await;
-    put(&js, "pull.ants.8", &pull_at(8, "89abcde", &short, json!([approval("dev-a", "abc1234")]))).await;
+    put(&js, "pull.quang.ants.8", &pull_at(8, "89abcde", &short, json!([approval("quang/dev-a", "abc1234")]))).await;
     colony.stays_waiting(&asking).await;
 }
 
@@ -405,15 +431,19 @@ async fn a_pull_request_that_begins_to_conflict_wakes_the_wait_once_whatever_the
     announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
     let (task, fence) = colony.task("Keep it mergeable").await;
     let url = pull_url(9);
-    put(&js, "pull.ants.9", &pull_at(9, "abc1234", &[], json!([]))).await;
+    put(&js, "pull.quang.ants.9", &pull_at(9, "abc1234", &[], json!([]))).await;
     colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
     assert_eq!(colony.fired(&task).await.1, "quang/ants#9 is ready to merge");
     colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
     colony.stays_waiting(&task).await;
 
     // The base moved on and the pull request conflicts with it.
-    put(&js, "pull.ants.9", &pull_at(9, "abc1234", &[("conflict", true, "conflicts with main: a.rs")], json!([])))
-        .await;
+    put(
+        &js,
+        "pull.quang.ants.9",
+        &pull_at(9, "abc1234", &[("conflict", true, "conflicts with main: a.rs")], json!([])),
+    )
+    .await;
     let output = colony.fired(&task).await.1;
     assert_eq!(
         output,
@@ -425,19 +455,23 @@ async fn a_pull_request_that_begins_to_conflict_wakes_the_wait_once_whatever_the
     colony.stays_waiting(&task).await;
     put(
         &js,
-        "pull.ants.9",
+        "pull.quang.ants.9",
         &pull_at(9, "abc1234", &[("conflict", true, "conflicts with main: a.rs, b.rs")], json!([])),
     )
     .await;
     colony.stays_waiting(&task).await;
 
     // Rebased, it is ready, and a new conflict is a new change.
-    put(&js, "pull.ants.9", &pull_at(9, "def5678", &[], json!([]))).await;
+    put(&js, "pull.quang.ants.9", &pull_at(9, "def5678", &[], json!([]))).await;
     assert_eq!(colony.fired(&task).await.1, "quang/ants#9 is ready to merge");
     colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
     colony.stays_waiting(&task).await;
-    put(&js, "pull.ants.9", &pull_at(9, "def5678", &[("conflict", true, "conflicts with main: c.rs")], json!([])))
-        .await;
+    put(
+        &js,
+        "pull.quang.ants.9",
+        &pull_at(9, "def5678", &[("conflict", true, "conflicts with main: c.rs")], json!([])),
+    )
+    .await;
     assert!(colony.fired(&task).await.1.starts_with("The pull request conflicts with its base"));
 }
 
@@ -457,7 +491,7 @@ async fn one_pull_request_the_result_of_several_tasks_closes_each_as_it_lands_an
         colony.park(&task, fence, WaitKind::PullRequest, None).await;
         tasks.push(task);
     }
-    put(&js, "pull.ants.9", &pull_value("s1", 9, "landed", &[], json!([]))).await;
+    put(&js, "pull.quang.ants.9", &pull_value("s1", 9, "landed", &[], json!([]))).await;
     for task in &tasks {
         let closed = colony.until(task, "the task to close", |t| t.state.is_closed()).await;
         assert_eq!(closed.state, TaskState::Done, "{task}");
@@ -466,7 +500,7 @@ async fn one_pull_request_the_result_of_several_tasks_closes_each_as_it_lands_an
     let (task, fence) = colony.task("Abandoned").await;
     colony.link(&task, fence, &pull_url(10)).await;
     colony.park(&task, fence, WaitKind::PullRequest, None).await;
-    put(&js, "pull.ants.10", &pull_value("s1", 10, "closed", &[], json!([]))).await;
+    put(&js, "pull.quang.ants.10", &pull_value("s1", 10, "closed", &[], json!([]))).await;
     assert_eq!(colony.fired(&task).await, (WaitOutcome::Fired, "quang/ants#10 is closed".to_owned()));
     assert_eq!(colony.task_now(&task).await.state, TaskState::Active);
 }
@@ -481,27 +515,85 @@ async fn a_blocker_the_forge_passes_through_wakes_nothing_coming_or_going_and_th
     let url = pull_url(10);
     let waiting = ("review", false, "0 of 1 approvals");
     let checking = ("mergeability", false, "checking mergeability");
-    put(&js, "pull.ants.10", &pull_at(10, "abc1234", &[waiting], json!([]))).await;
+    put(&js, "pull.quang.ants.10", &pull_at(10, "abc1234", &[waiting], json!([]))).await;
     colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
     colony.stays_waiting(&task).await;
 
     // The forge works out mergeability and settles on what it was: nothing came of it.
     for blockers in [vec![waiting, checking], vec![waiting], vec![checking, waiting], vec![waiting]] {
-        put(&js, "pull.ants.10", &pull_at(10, "abc1234", &blockers, json!([]))).await;
+        put(&js, "pull.quang.ants.10", &pull_at(10, "abc1234", &blockers, json!([]))).await;
         colony.stays_waiting(&task).await;
     }
 
     // Settling on a pull request ready to merge is a change.
-    put(&js, "pull.ants.10", &pull_at(10, "abc1234", &[checking], json!([]))).await;
+    put(&js, "pull.quang.ants.10", &pull_at(10, "abc1234", &[checking], json!([]))).await;
     colony.stays_waiting(&task).await;
-    put(&js, "pull.ants.10", &pull_at(10, "abc1234", &[], json!([]))).await;
+    put(&js, "pull.quang.ants.10", &pull_at(10, "abc1234", &[], json!([]))).await;
     assert_eq!(colony.fired(&task).await.1, "quang/ants#10 is ready to merge");
 
     // A wait made while the forge is working it out is judged once it settles.
-    put(&js, "pull.ants.10", &pull_at(10, "def5678", &[checking, waiting], json!([]))).await;
+    put(&js, "pull.quang.ants.10", &pull_at(10, "def5678", &[checking, waiting], json!([]))).await;
     colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
     colony.stays_waiting(&task).await;
-    put(&js, "pull.ants.10", &pull_at(10, "def5678", &[("conflict", true, "conflicts with main: a.rs")], json!([])))
-        .await;
+    put(
+        &js,
+        "pull.quang.ants.10",
+        &pull_at(10, "def5678", &[("conflict", true, "conflicts with main: a.rs")], json!([])),
+    )
+    .await;
     assert!(colony.fired(&task).await.1.starts_with("The pull request conflicts with its base"));
+}
+
+#[tokio::test]
+async fn two_accounts_pull_requests_of_one_repository_name_are_judged_apart() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let blocked = pull_value("s1", 7, "open", &[("CI check test failed", true)], json!([]));
+    put(&js, "pull.quang.ants.7", &blocked).await;
+    put(&js, "pull.other.ants.7", &of_account(pull_value("s1", 7, "landed", &[], json!([])), "other")).await;
+    let (own, fence) = colony.task("Wait for our own").await;
+    colony.park(&own, fence, WaitKind::PullRequest, Some(&pull_url(7))).await;
+    assert_eq!(colony.fired(&own).await.1, "quang/ants#7 is blocked:\n- CI check test failed");
+    let (foreign, fence) = colony.task("Wait for another account's").await;
+    colony.park(&foreign, fence, WaitKind::PullRequest, Some(&format!("{BASE}/other/ants#7"))).await;
+    let (outcome, output) = colony.fired(&foreign).await;
+    assert_eq!((outcome, output.as_str()), (WaitOutcome::Fired, "other/ants#7 is landed as commit 9a8b7c6d"));
+}
+
+#[tokio::test]
+async fn a_pull_request_of_another_account_is_gone_only_as_the_boards_are_covered_too() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    let hour_ago = Utc::now() - chrono::TimeDelta::hours(1);
+    announce_boards(&js, "s1", hour_ago, hour_ago).await;
+    let foreign = format!("{BASE}/other/ants#7");
+    let (foreign_task, foreign_fence) = colony.task("Wait for another account's").await;
+    colony.park(&foreign_task, foreign_fence, WaitKind::PullRequest, Some(&foreign)).await;
+    let (own_task, own_fence) = colony.task("Wait for our own").await;
+    colony.park(&own_task, own_fence, WaitKind::PullRequest, Some(&pull_url(7))).await;
+
+    // The forge's database covers the waits, its boards of other accounts do not: ours is gone, the other's may be
+    // coming.
+    sleep(Duration::from_millis(100)).await;
+    announce_boards(&js, "s1", Utc::now(), hour_ago).await;
+    let (outcome, output) = colony.fired(&own_task).await;
+    assert_eq!(outcome, WaitOutcome::CannotFire);
+    assert!(output.contains("no longer on the forge"), "{output}");
+    colony.stays_waiting(&foreign_task).await;
+
+    // Once the boards are covered too, it is gone.
+    announce_boards(&js, "s1", Utc::now(), Utc::now()).await;
+    let (outcome, output) = colony.fired(&foreign_task).await;
+    assert_eq!(outcome, WaitOutcome::CannotFire);
+    assert!(output.contains("no longer on the forge"), "{output}");
+
+    // A forge that says nothing of the boards it covers is believed.
+    let (task, fence) = colony.task("Wait for a third account's").await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&format!("{BASE}/third/ants#7"))).await;
+    sleep(Duration::from_millis(100)).await;
+    announce(&js, "s1", Utc::now()).await;
+    assert_eq!(colony.fired(&task).await.0, WaitOutcome::CannotFire);
 }

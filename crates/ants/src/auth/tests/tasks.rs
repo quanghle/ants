@@ -92,6 +92,17 @@ pub(super) async fn signer_keeper(server: &Server) -> tokio::task::JoinHandle<an
     tokio::spawn(async move { keeper::serve(approver.client.clone(), approver.hub().clone(), None).await })
 }
 
+/// [`signer_keeper`], reading the forge events of a source that announced no account after `grace`.
+async fn signer_keeper_graced(server: &Server, grace: Duration) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    let approver =
+        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        keeper::serve_awaiting_announcements(approver.client.clone(), approver.hub().clone(), None, grace).await
+    })
+}
+
 /// The channel manager serving on its own credentials (`ants auth channel-manager`), the grants of `human` checked.
 async fn channel_manager(server: &Server, human: &UserId) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     let creds = server.dir().join("channel-manager.creds");
@@ -184,6 +195,9 @@ pub(super) async fn next_in_inbox(inbox: &mut bus::Pull) -> Envelope {
 
 const FORGE_TEST_WINDOW: Duration = Duration::from_millis(200);
 
+/// The source of the forge events of `forge-events.json`.
+pub(super) const FORGE_SOURCE: &str = "01a25db3-28bb-7399-9962-b857604e0461";
+
 pub(super) async fn forge_publisher(server: &Server, h_js: &jetstream::Context) -> jetstream::Context {
     use ants_daemon::hub::{Finding, Object, Problem, apply};
     use ants_proto::{FORGE_EVENTS, FORGE_INBOX, FORGE_STREAM};
@@ -198,6 +212,7 @@ pub(super) async fn forge_publisher(server: &Server, h_js: &jetstream::Context) 
     .await
     .unwrap();
     apply(h_js, &Finding { object: Object::ForgeCursors, problem: Problem::Missing }).await.unwrap();
+    apply(h_js, &Finding { object: Object::ForgeState, problem: Problem::Missing }).await.unwrap();
 
     let team = server.dir().join("auth");
     let creds = team.join("forge.creds");
@@ -209,12 +224,19 @@ pub(super) async fn forge_publisher(server: &Server, h_js: &jetstream::Context) 
         .connect(&server.url)
         .await
         .unwrap();
-    jetstream::new(client)
+    let js = jetstream::new(client);
+    // The forge announces itself, as it does before its first event: the events are of the bus of the account `quang`.
+    let meta = serde_json::json!({
+        "base_url": "https://anthub.quangle.net", "covered": "2026-12-10T08:00:00Z", "account": "quang",
+    });
+    let subject = format!("$KV.ants_forge_state.meta.{FORGE_SOURCE}");
+    js.publish(subject, serde_json::to_vec(&meta).unwrap().into()).await.unwrap().await.unwrap();
+    js
 }
 
 async fn store_forge(js: &jetstream::Context, event: &serde_json::Value) -> bool {
     let scope = event["pull"].as_u64().map_or_else(|| "main".into(), |n| format!("pull.{n}"));
-    let subject = format!("ants.forge.ants.{scope}");
+    let subject = format!("ants.forge.quang.ants.{scope}");
     let message = jetstream::message::PublishMessage::build()
         .message_id(event["id"].as_str().unwrap())
         .payload(serde_json::to_vec(event).unwrap().into());
@@ -286,8 +308,8 @@ async fn forge_facts_wake_the_task_thread_once_after_the_keeper_restarts() {
             event
         });
     push["branch"] = json!(format!("ants/{ant}/{thread}"));
-    push["author"] = json!(ant);
-    push["actor"] = json!(ant);
+    push["author"] = json!(format!("quang/{ant}"));
+    push["actor"] = json!(format!("quang/{ant}"));
     let mut ready = push.clone();
     ready.as_object_mut().unwrap().retain(|key, _| !matches!(key.as_str(), "head" | "branch" | "author" | "actor"));
     for event in [&push, &failure, &review, &left] {
@@ -342,6 +364,172 @@ async fn forge_facts_wake_the_task_thread_once_after_the_keeper_restarts() {
     let merged = Some(MergedPull { head: told("head"), merge: told("merge_sha") });
     let landed = Link::PullRequest { url, number: Some(12), merged };
     assert_eq!(links_of(&a_js, &task).await, [landed], "the landing is recorded on the pull request's link");
+    serving.abort();
+}
+
+/// How far the keeper has read the events of `source`, as its cursor says.
+async fn forge_cursor(js: &jetstream::Context, source: &str) -> u64 {
+    let cursors = ants_daemon::records::direct_kv::DirectKv::new(js, None, ants_proto::FORGE_CURSORS_BUCKET);
+    let cursors = cursors.await.unwrap();
+    cursors.get(source).await.unwrap().map_or(0, |value| serde_json::from_slice(&value).unwrap())
+}
+
+/// A task of `ant` with a live attempt on a new thread: the task and the thread.
+async fn task_in_attempt(
+    h_client: &async_nats::Client,
+    a_client: &async_nats::Client,
+    ant: &UserId,
+) -> (TaskId, ants_proto::ThreadId) {
+    let mut draft = TaskDraft::new("Fix checks", 2);
+    draft.assignee = Some(Assignee::Ant { ant: ant.clone() });
+    let create = TaskRequest::new(
+        &Requester::Human(ants_test_support::human()),
+        TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft },
+    );
+    let (task, _) = applied(h_client, &create).await;
+    let thread = ants_proto::ThreadId::generate();
+    let start = TaskChange::AttemptStarted {
+        ant: ant.clone(),
+        thread: thread.clone(),
+        machine: "m1".parse().unwrap(),
+        trails: Default::default(),
+        channel: None,
+    };
+    let request = TaskRequest::new(&Requester::Ant(ant.clone()), TaskOp::Change { task: task.clone(), change: start });
+    applied(a_client, &request).await;
+    (task, thread)
+}
+
+#[tokio::test]
+async fn forge_events_link_tasks_only_for_the_buss_own_members_and_only_once_their_source_announced_an_account() {
+    use serde_json::{Value, json};
+
+    let Some(server) = Server::start() else { return };
+    let (human, ant) = (ants_test_support::human(), p("dev-a"));
+    let (h_client, h_js) = server.connect(&human).await;
+    let (a_client, a_js) = server.connect(&ant).await;
+    with_board(&h_js, &human, (&a_js, &ant), Team::new(p("backend"), ant.clone(), human.clone())).await;
+    bus::ensure_stream(&h_js).await.unwrap();
+    let js = forge_publisher(&server, &h_js).await;
+    let serving = signer_keeper(&server).await;
+    // The cursors are the signer's to read.
+    let signer =
+        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
+            .await
+            .unwrap();
+    let signer_js = signer.hub().clone();
+    let (announced, silent) = (FORGE_SOURCE, "src-without-announcement");
+
+    let event = |source: &str, sequence: u64, task: &TaskId, thread: &ants_proto::ThreadId, who: &str| -> Value {
+        json!({
+            "id": format!("opaque-{source}-{sequence}"), "kind": "pushed", "source": source, "sequence": sequence,
+            "base_url": "https://anthub.quangle.net", "repo": "quang/ants", "pull": 12,
+            "url": "https://anthub.quangle.net/quang/ants#12", "task": task, "thread": thread,
+            "branch": format!("ants/{ant}/{thread}"), "author": who, "actor": who,
+        })
+    };
+    let read = |source: &'static str, sequence: u64| {
+        let signer_js = signer_js.clone();
+        async move {
+            timeout(Duration::from_secs(20), async {
+                while forge_cursor(&signer_js, source).await < sequence {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the keeper to read the event");
+        }
+    };
+
+    // An author of another account with the name of the task's ant is no one the board knows: the event is read
+    // and acked, and links nothing.
+    let (task, thread) = task_in_attempt(&h_client, &a_client, &ant).await;
+    publish_forge(&js, &event(announced, 1, &task, &thread, &format!("other/{ant}"))).await;
+    read(announced, 1).await;
+    assert_eq!(links_of(&a_js, &task).await, [], "another account's member of the same name links no task");
+    let landed = |sequence: u64| -> Value {
+        let mut land = event(announced, sequence, &task, &thread, "other/hudson");
+        let kinds = [("kind", json!("landed")), ("merge_sha", json!("9a8b7c6d5e4f"))];
+        land.as_object_mut().unwrap().extend(kinds.into_iter().map(|(key, value)| (key.to_owned(), value)));
+        land.as_object_mut().unwrap().retain(|key, _| !matches!(key.as_str(), "branch" | "author"));
+        land
+    };
+    publish_forge(&js, &landed(2)).await;
+    read(announced, 2).await;
+    assert_eq!(links_of(&a_js, &task).await, [], "a landing of another account's member records on no link");
+
+    // The bus's own member links it, and a later landing of another account's member only records on that link.
+    publish_forge(&js, &event(announced, 3, &task, &thread, &format!("quang/{ant}"))).await;
+    read(announced, 3).await;
+    let url = "https://anthub.quangle.net/quang/ants#12";
+    let link = |merged| ants_proto::Link::PullRequest { url: url.to_owned(), number: Some(12), merged };
+    assert_eq!(links_of(&a_js, &task).await, [link(None)]);
+    publish_forge(&js, &landed(4)).await;
+    read(announced, 4).await;
+    let recorded = links_of(&a_js, &task).await;
+    let [ants_proto::Link::PullRequest { merged: Some(merged), .. }] = &recorded[..] else { panic!("{recorded:?}") };
+    assert_eq!(merged.merge.as_deref(), Some("9a8b7c6d5e4f"));
+
+    // An event of a source that announced no account is not read, nor acked, nor linked, until it does.
+    let (task, thread) = task_in_attempt(&h_client, &a_client, &ant).await;
+    publish_forge(&js, &event(silent, 1, &task, &thread, &format!("quang/{ant}"))).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(forge_cursor(&signer_js, silent).await, 0, "the event is not read");
+    assert_eq!(links_of(&a_js, &task).await, [], "nor does it link the task");
+    let meta = json!({"base_url": "https://anthub.quangle.net", "covered": "2026-12-10T08:00:00Z", "account": "quang"});
+    let announce = format!("$KV.ants_forge_state.meta.{silent}");
+    js.publish(announce, serde_json::to_vec(&meta).unwrap().into()).await.unwrap().await.unwrap();
+    read(silent, 1).await;
+    assert_eq!(links_of(&a_js, &task).await, [link(None)], "the event is read once its source announced");
+    serving.abort();
+}
+
+#[tokio::test]
+async fn an_event_of_a_source_that_never_announces_is_acked_unlinked_after_its_grace_and_holds_no_other_source() {
+    use serde_json::{Value, json};
+
+    let Some(server) = Server::start() else { return };
+    let (human, ant) = (ants_test_support::human(), p("dev-a"));
+    let (h_client, h_js) = server.connect(&human).await;
+    let (a_client, a_js) = server.connect(&ant).await;
+    with_board(&h_js, &human, (&a_js, &ant), Team::new(p("backend"), ant.clone(), human.clone())).await;
+    bus::ensure_stream(&h_js).await.unwrap();
+    let js = forge_publisher(&server, &h_js).await;
+    let serving = signer_keeper_graced(&server, Duration::from_secs(2)).await;
+    let signer =
+        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
+            .await
+            .unwrap();
+    let signer_js = signer.hub().clone();
+
+    let push = |source: &str, task: &TaskId, thread: &ants_proto::ThreadId| -> Value {
+        json!({
+            "id": format!("opaque-{source}"), "kind": "pushed", "source": source, "sequence": 1,
+            "base_url": "https://anthub.quangle.net", "repo": "quang/ants", "pull": 12,
+            "url": "https://anthub.quangle.net/quang/ants#12", "task": task, "thread": thread,
+            "branch": format!("ants/{ant}/{thread}"), "author": format!("quang/{ant}"), "actor": format!("quang/{ant}"),
+        })
+    };
+    let (silent_task, silent_thread) = task_in_attempt(&h_client, &a_client, &ant).await;
+    let (task, thread) = task_in_attempt(&h_client, &a_client, &ant).await;
+    let silent = "src-that-never-announces";
+    publish_forge(&js, &push(silent, &silent_task, &silent_thread)).await;
+    publish_forge(&js, &push(FORGE_SOURCE, &task, &thread)).await;
+
+    // The announced source's event comes after the silent one's, which holds it until its grace has passed.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(forge_cursor(&signer_js, FORGE_SOURCE).await, 0, "the silent source's event holds the other's back");
+    assert_eq!(forge_cursor(&signer_js, silent).await, 0, "as it waits for its announcement");
+    timeout(Duration::from_secs(30), async {
+        while forge_cursor(&signer_js, FORGE_SOURCE).await < 1 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the event of the announced source to be read");
+    assert_eq!(forge_cursor(&signer_js, silent).await, 1, "the silent source's event was acked");
+    assert_eq!(links_of(&a_js, &silent_task).await, [], "with no link and no notice");
+    assert_eq!(links_of(&a_js, &task).await.len(), 1, "the announced source's event links its task");
     serving.abort();
 }
 

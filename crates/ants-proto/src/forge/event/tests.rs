@@ -11,7 +11,7 @@ fn event(repo: &str, url: &str) -> ForgeEvent {
     serde_json::from_value(json!({
         "id": "01JF0000000000000000000001", "kind": "pushed", "source": "src", "sequence": 1,
         "base_url": "https://anthub.quangle.net", "repo": repo, "pull": 12, "url": url,
-        "branch": "b", "author": "hudson",
+        "branch": "b", "author": "quang/hudson",
     }))
     .unwrap()
 }
@@ -31,23 +31,31 @@ fn the_wire_names_of_the_stream_and_its_subjects_are_those_of_the_permissions() 
 }
 
 #[test]
-fn full_name_is_read_with_the_plain_repo_in_the_subject() {
+fn the_subject_carries_the_account_and_the_repository() {
     let e = event("quang/ants", "https://anthub.quangle.net/quang/ants#12");
-    e.check("ants.forge.ants.pull.12", ID).unwrap();
+    e.check("ants.forge.quang.ants.pull.12", ID).unwrap();
+    assert!(e.check("ants.forge.ants.pull.12", ID).is_err(), "the plain repository is no subject");
     assert!(e.check("ants.forge.quang/ants.pull.12", ID).is_err());
-    assert!(e.check("ants.forge.other.pull.12", ID).is_err());
-    assert_eq!(e.subject().unwrap().to_string(), "ants.forge.ants.pull.12");
+    assert!(e.check("ants.forge.other.ants.pull.12", ID).is_err(), "the same repository of another account");
+    assert!(e.check("ants.forge.quang.other.pull.12", ID).is_err());
+    assert_eq!(e.subject().unwrap().to_string(), "ants.forge.quang.ants.pull.12");
+    assert_eq!(e.account_repo().unwrap(), ("quang", "ants"));
 }
 
 #[test]
-fn plain_repo_is_still_read() {
-    event("ants", "https://anthub.quangle.net/ants#12").check("ants.forge.ants.pull.12", ID).unwrap();
+fn a_plain_repo_is_refused() {
+    let e = event("ants", "https://anthub.quangle.net/ants#12");
+    assert!(e.check("ants.forge.ants.pull.12", ID).is_err());
+    assert!(e.check("ants.forge.quang.ants.pull.12", ID).is_err());
+    assert!(e.account_repo().is_err());
 }
 
 #[test]
 fn url_must_carry_the_name_the_event_gives() {
     let e = event("quang/ants", "https://anthub.quangle.net/ants#12");
-    assert!(e.check("ants.forge.ants.pull.12", ID).is_err());
+    assert!(e.check("ants.forge.quang.ants.pull.12", ID).is_err());
+    let e = event("quang/ants", "https://anthub.quangle.net/other/ants#12");
+    assert!(e.check("ants.forge.quang.ants.pull.12", ID).is_err());
 }
 
 #[test]
@@ -55,7 +63,7 @@ fn invalid_names_are_refused() {
     for repo in ["quang/", "/ants", "a/b/c", "Quang/ants", "quang/an ts", ""] {
         let e = event(repo, &format!("https://anthub.quangle.net/{repo}#12"));
         let last = repo.rsplit('/').next().unwrap();
-        assert!(e.check(&format!("ants.forge.{last}.pull.12"), ID).is_err(), "{repo:?}");
+        assert!(e.check(&format!("ants.forge.quang.{last}.pull.12"), ID).is_err(), "{repo:?}");
     }
 }
 
@@ -69,15 +77,15 @@ fn an_event_of_the_main_branch_has_no_pull_request_and_no_thread() {
         json.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         serde_json::from_value::<ForgeEvent>(json).unwrap()
     };
-    main(json!({})).check("ants.forge.ants.main", ID).unwrap();
-    assert!(main(json!({})).check("ants.forge.ants.pull.1", ID).is_err());
+    main(json!({})).check("ants.forge.quang.ants.main", ID).unwrap();
+    assert!(main(json!({})).check("ants.forge.quang.ants.pull.1", ID).is_err());
     let threaded = main(json!({"thread": ThreadId::generate()}));
-    assert!(threaded.check("ants.forge.ants.main", ID).is_err(), "a main event names a task thread");
+    assert!(threaded.check("ants.forge.quang.ants.main", ID).is_err(), "a main event names a task thread");
 }
 
 #[test]
 fn the_message_id_the_source_the_sequence_and_the_url_are_checked() {
-    let subject = "ants.forge.ants.pull.12";
+    let subject = "ants.forge.quang.ants.pull.12";
     with(json!({})).check(subject, ID).unwrap();
     assert!(with(json!({})).check(subject, None).is_err());
     assert!(with(json!({})).check(subject, Some("other")).is_err());
@@ -89,7 +97,7 @@ fn the_message_id_the_source_the_sequence_and_the_url_are_checked() {
         assert!(with(json!({"source": source})).check(subject, ID).is_err(), "{source:?}");
     }
     assert!(with(json!({"sequence": 0})).check(subject, ID).is_err());
-    assert!(with(json!({"pull": 0})).check("ants.forge.ants.pull.0", ID).is_err());
+    assert!(with(json!({"pull": 0})).check("ants.forge.quang.ants.pull.0", ID).is_err());
     for base in ["hub.example", "https://hub.example/", "https://github.com", "https://u@hub.example", "ftp://x"] {
         let url = format!("{base}/quang/ants#12");
         assert!(with(json!({"base_url": base, "url": url})).check(subject, ID).is_err(), "{base:?}");
@@ -101,11 +109,15 @@ fn the_message_id_the_source_the_sequence_and_the_url_are_checked() {
 #[test]
 fn the_thread_must_be_the_one_of_the_pull_branch() {
     let thread = ThreadId::generate();
-    let subject = "ants.forge.ants.pull.12";
+    let subject = "ants.forge.quang.ants.pull.12";
     let pushed =
-        |branch: String| with(json!({"kind": "pushed", "branch": branch, "author": "dev-a", "thread": thread}));
+        |branch: String| with(json!({"kind": "pushed", "branch": branch, "author": "quang/dev-a", "thread": thread}));
     pushed(format!("ants/dev-a/{thread}")).check(subject, ID).unwrap();
     assert!(pushed(format!("ants/dev-b/{thread}")).check(subject, ID).is_err());
+    assert!(
+        pushed(format!("ants/quang/dev-a/{thread}")).check(subject, ID).is_err(),
+        "the branch names the member alone"
+    );
     assert!(pushed("main".to_owned()).check(subject, ID).is_err());
     with(json!({"kind": "ready", "thread": thread})).check(subject, ID).unwrap();
 }
@@ -113,9 +125,9 @@ fn the_thread_must_be_the_one_of_the_pull_branch() {
 #[test]
 fn a_subject_is_built_and_parsed_back() {
     for (subject, text) in [
-        (ForgeSubject::main("ants").unwrap(), "ants.forge.ants.main"),
-        (ForgeSubject::pull("ants", 7).unwrap(), "ants.forge.ants.pull.7"),
-        (ForgeSubject::pull("a-b_c", 1).unwrap(), "ants.forge.a-b_c.pull.1"),
+        (ForgeSubject::main("quang", "ants").unwrap(), "ants.forge.quang.ants.main"),
+        (ForgeSubject::pull("quang", "ants", 7).unwrap(), "ants.forge.quang.ants.pull.7"),
+        (ForgeSubject::pull("a_b", "a-b_c", 1).unwrap(), "ants.forge.a_b.a-b_c.pull.1"),
     ] {
         assert_eq!(subject.to_string(), text);
         assert_eq!(ForgeSubject::parse(text).unwrap(), subject);
@@ -124,43 +136,66 @@ fn a_subject_is_built_and_parsed_back() {
 }
 
 #[test]
+fn an_account_or_a_repository_named_as_a_keyword_of_the_subject_is_read_by_position() {
+    for (text, subject) in [
+        ("ants.forge.quang.pull.pull.3", ForgeSubject::pull("quang", "pull", 3).unwrap()),
+        ("ants.forge.quang.main.main", ForgeSubject::main("quang", "main").unwrap()),
+        ("ants.forge.quang.main.pull.3", ForgeSubject::pull("quang", "main", 3).unwrap()),
+        ("ants.forge.pull.pull.pull.3", ForgeSubject::pull("pull", "pull", 3).unwrap()),
+        ("ants.forge.main.main.main", ForgeSubject::main("main", "main").unwrap()),
+    ] {
+        assert_eq!(subject.to_string(), text);
+        assert_eq!(ForgeSubject::parse(text).unwrap(), subject);
+    }
+    assert!(ForgeSubject::parse("ants.forge.quang.pull.3").is_err(), "a repository named pull with no number or main");
+    assert!(ForgeSubject::parse("ants.forge.quang.main").is_err());
+}
+
+#[test]
 fn a_subject_of_another_form_is_refused() {
     for subject in [
         "",
         "ants.forge.",
         "ants.forge.ants",
-        "ants.forge.ants.main.x",
-        "ants.forge.ants.pull",
-        "ants.forge.ants.pull.0",
-        "ants.forge.ants.pull.07",
-        "ants.forge.ants.pull.+7",
-        "ants.forge.ants.pull.7.8",
-        "ants.forge.Ants.main",
+        "ants.forge.ants.main",
+        "ants.forge.ants.pull.7",
+        "ants.forge.quang.ants",
+        "ants.forge.quang.ants.main.x",
+        "ants.forge.quang.ants.pull",
+        "ants.forge.quang.ants.pull.0",
+        "ants.forge.quang.ants.pull.07",
+        "ants.forge.quang.ants.pull.+7",
+        "ants.forge.quang.ants.pull.7.8",
+        "ants.forge.quang.Ants.main",
+        "ants.forge.Quang.ants.main",
         "ants.forge.quang/ants.main",
-        "ants.forge..main",
-        "ants.forge.ants.branch.main",
-        "ants.inbox.ants.main",
+        "ants.forge..ants.main",
+        "ants.forge.quang..main",
+        "ants.forge.quang.ants.branch.main",
+        "ants.inbox.quang.ants.main",
     ] {
         assert!(ForgeSubject::parse(subject).is_err(), "{subject:?}");
     }
-    assert!(ForgeSubject::main("").is_err());
-    assert!(ForgeSubject::main("a.b").is_err());
-    assert!(ForgeSubject::pull("ants", 0).is_err());
+    assert!(ForgeSubject::main("quang", "").is_err());
+    assert!(ForgeSubject::main("", "ants").is_err());
+    assert!(ForgeSubject::main("quang", "a.b").is_err());
+    assert!(ForgeSubject::main("a.b", "ants").is_err());
+    assert!(ForgeSubject::pull("quang", "ants", 0).is_err());
 }
 
 #[test]
 fn an_event_is_read_from_its_payload() {
     let payload = serde_json::to_vec(&with(json!({}))).unwrap();
-    assert!(ForgeEvent::read(&payload, "ants.forge.ants.pull.12", ID).is_ok());
-    assert!(matches!(ForgeEvent::read(b"{", "ants.forge.ants.pull.12", ID), Err(ForgeError::Unreadable(_))));
-    assert!(matches!(ForgeEvent::read(&payload, "ants.forge.ants.main", ID), Err(ForgeError::Event(_))));
+    assert!(ForgeEvent::read(&payload, "ants.forge.quang.ants.pull.12", ID).is_ok());
+    assert!(matches!(ForgeEvent::read(b"{", "ants.forge.quang.ants.pull.12", ID), Err(ForgeError::Unreadable(_))));
+    assert!(matches!(ForgeEvent::read(&payload, "ants.forge.quang.ants.main", ID), Err(ForgeError::Event(_))));
 }
 
 #[test]
 fn an_unknown_kind_and_an_unknown_field_are_ignored() {
     let other = with(json!({"kind": "merged_twice", "extra": 1}));
     assert_eq!(other.change, ForgeChange::Other);
-    let review = with(json!({"kind": "reviewed", "reviewer": "rauru", "verdict": "comment"}));
+    let review = with(json!({"kind": "reviewed", "reviewer": "quang/rauru", "verdict": "comment"}));
     assert!(matches!(review.change, ForgeChange::Reviewed { verdict: ForgeReviewVerdict::Other, .. }));
 }
 
@@ -183,7 +218,37 @@ fn a_landing_tells_the_commits_it_names_when_they_are_hex() {
 
 #[test]
 fn only_a_change_of_the_pull_branch_has_an_author() {
-    let pushed = with(json!({"kind": "pushed", "branch": "b", "author": "dev-a"}));
-    assert_eq!(pushed.pull_author().map(|(branch, author)| (branch, author.to_string())), Some(("b", "dev-a".into())));
-    assert!(with(json!({"kind": "commented", "author": "dev-a", "body": "x"})).pull_author().is_none());
+    let pushed = with(json!({"kind": "pushed", "branch": "b", "author": "quang/dev-a"}));
+    assert_eq!(
+        pushed.pull_author().map(|(branch, author)| (branch, author.to_string())),
+        Some(("b", "quang/dev-a".into()))
+    );
+    assert!(with(json!({"kind": "commented", "author": "quang/dev-a", "body": "x"})).pull_author().is_none());
+}
+
+#[test]
+fn a_member_is_always_named_with_its_account() {
+    let actor = with(json!({"actor": "quang/rauru"})).actor.unwrap();
+    assert_eq!((actor.account(), actor.member().as_str()), ("quang", "rauru"));
+    assert!(with(json!({})).actor.is_none(), "a server's action names no actor");
+    for bad in [json!({"actor": "rauru"}), json!({"actor": "Quang/rauru"}), json!({"actor": "quang/"})] {
+        let mut event = json!({
+            "id": "01JF0000000000000000000001", "kind": "ready", "source": "src", "sequence": 1,
+            "base_url": "https://hub.example", "repo": "quang/ants", "url": "https://hub.example/quang/ants",
+        });
+        event.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(serde_json::from_value::<ForgeEvent>(event).is_err(), "{bad}");
+    }
+    for kind in [
+        json!({"kind": "pushed", "branch": "b", "author": "dev-a"}),
+        json!({"kind": "reviewed", "reviewer": "rauru", "verdict": "approve"}),
+        json!({"kind": "commented", "author": "riju", "body": "x"}),
+    ] {
+        let mut event = json!({
+            "id": "01JF0000000000000000000001", "source": "src", "sequence": 1,
+            "base_url": "https://hub.example", "repo": "quang/ants", "url": "https://hub.example/quang/ants",
+        });
+        event.as_object_mut().unwrap().extend(kind.as_object().unwrap().clone());
+        assert!(serde_json::from_value::<ForgeEvent>(event).is_err(), "{kind}");
+    }
 }

@@ -28,7 +28,7 @@ expression: value
   ],
   "reviews": [
     {
-      "reviewer": "rauru",
+      "reviewer": "quang/rauru",
       "verdict": "changes",
       "sha": "0123456789abcdef0123456789abcdef01234567",
       "at": "2025-01-01T12:05:00Z",
@@ -36,7 +36,7 @@ expression: value
       "truncated": true
     },
     {
-      "reviewer": "riju",
+      "reviewer": "quang/riju",
       "verdict": "approve",
       "sha": "0123456789abcdef0123456789abcdef01234567"
     }

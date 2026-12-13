@@ -1,8 +1,8 @@
 //! What the forge holds of pull requests and check runs in [`FORGE_STATE_BUCKET`], as the keeper reads it
-//! ([`State`]): the forge's announcements `meta.<source>` (its origin and what its database covers), each pull request
-//! `pull.<repo>.<n>` with its blockers and reviews, and each check run `run.<repo>.<run_id>`, the repository alone in a
-//! key as the bucket is the account's own. A value whose key or URL does not fit, or whose source is not the active
-//! one, is as good as absent.
+//! ([`State`]): the forge's announcements `meta.<source>` (its origin, its account and what its database covers), each
+//! pull request `pull.<account>.<repo>.<n>` with its blockers and reviews, and each check run
+//! `run.<account>.<repo>.<run_id>`, the bucket being the bus's, shared by the accounts of the forge. A value whose key
+//! or URL does not fit, or whose source is not the active one, is as good as absent.
 //!
 //! Every time here is the NATS server's: when a key was put is the stamp its message got, and the clock the freshness
 //! of an announcement is judged against is the server's too ([`server_now`]).
@@ -28,6 +28,11 @@ pub(super) struct Meta {
     pub base_url: String,
     /// What the state holds of its database: every change committed before this time has its keys put.
     pub covered: DateTime<Utc>,
+    /// The account of the bus it serves: the members of it are the colony's own.
+    pub account: String,
+    /// What the state holds of the boards of other accounts, when the forge says: every change committed before this
+    /// time has its keys put.
+    pub boards_covered: Option<DateTime<Utc>>,
     /// When the server stored the announcement.
     pub put_at: DateTime<Utc>,
 }
@@ -37,8 +42,8 @@ pub(super) struct Meta {
 pub(super) struct State {
     upto: u64,
     metas: BTreeMap<String, Meta>,
-    pulls: BTreeMap<(String, u64), ForgePull>,
-    runs: BTreeMap<(String, String), ForgeRun>,
+    pulls: BTreeMap<(String, String, u64), ForgePull>,
+    runs: BTreeMap<(String, String, String), ForgeRun>,
 }
 
 impl State {
@@ -79,24 +84,30 @@ impl State {
         match (parsed, value) {
             (ForgeKey::Meta { source }, value) => {
                 let meta = match value {
-                    Some(ForgeValue::Meta(m)) => Some(Meta { base_url: m.base_url, covered: m.covered, put_at: at }),
+                    Some(ForgeValue::Meta(m)) => Some(Meta {
+                        base_url: m.base_url,
+                        covered: m.covered,
+                        account: m.account,
+                        boards_covered: m.boards_covered,
+                        put_at: at,
+                    }),
                     _ => None,
                 };
                 replace(&mut self.metas, source, meta)
             }
-            (ForgeKey::Pull { repo, number }, value) => {
+            (ForgeKey::Pull { account, repo, number }, value) => {
                 let pull = match value {
                     Some(ForgeValue::Pull(pull)) => Some(*pull),
                     _ => None,
                 };
-                replace(&mut self.pulls, (repo, number), pull)
+                replace(&mut self.pulls, (account, repo, number), pull)
             }
-            (ForgeKey::Run { repo, run_id }, value) => {
+            (ForgeKey::Run { account, repo, run_id }, value) => {
                 let run = match value {
                     Some(ForgeValue::Run(run)) => Some(*run),
                     _ => None,
                 };
-                replace(&mut self.runs, (repo, run_id), run)
+                replace(&mut self.runs, (account, repo, run_id), run)
             }
             (ForgeKey::Clock { .. }, _) => false,
         }
@@ -108,20 +119,31 @@ impl State {
         self.metas.iter().max_by_key(|(_, meta)| meta.put_at).map(|(source, meta)| (source.as_str(), meta))
     }
 
-    /// Pull request `number` of `ACCOUNT/REPO`, if the active source has it: the key names the repository alone, the
-    /// bucket being the account's own, so a pull request of another account is none.
+    /// Pull request `number` of `ACCOUNT/REPO`, if the active source has it.
     pub fn pull(&self, account: &str, repo: &str, number: u64) -> Option<&ForgePull> {
         let (source, _) = self.active()?;
-        let pull = self.pulls.get(&(repo.to_owned(), number))?;
-        (pull.source == source && pull.account() == account).then_some(pull)
+        let pull = self.pulls.get(&(account.to_owned(), repo.to_owned(), number))?;
+        (pull.source == source).then_some(pull)
     }
 
     /// Check run `run_id` of `ACCOUNT/REPO`, if the active source has it.
     pub fn run(&self, account: &str, repo: &str, run_id: &str) -> Option<&ForgeRun> {
         let (source, _) = self.active()?;
-        let run = self.runs.get(&(repo.to_owned(), run_id.to_owned()))?;
-        (run.source == source && run.account() == account).then_some(run)
+        let run = self.runs.get(&(account.to_owned(), repo.to_owned(), run_id.to_owned()))?;
+        (run.source == source).then_some(run)
     }
+}
+
+/// The account of the bus that the forge `source` serves, as its announcement `meta.<source>` says: none while the
+/// source has announced none that fits (missing, purged, of the form before accounts, or invalid). An error is a read
+/// that failed.
+pub(super) async fn bus_account(kv: &DirectKv, source: &str) -> Result<Option<String>> {
+    let Ok(key) = ForgeKey::meta(source) else { return Ok(None) };
+    let Some(bytes) = kv.get(key.to_string()).await? else { return Ok(None) };
+    Ok(match key.read(&bytes) {
+        Ok(ForgeValue::Meta(meta)) => Some(meta.account),
+        _ => None,
+    })
 }
 
 /// Put `value` under `key`, or remove the key without one; whether that changed `map`.
@@ -153,8 +175,8 @@ pub(super) async fn server_now(js: &jetstream::Context) -> Result<DateTime<Utc>>
 
 #[cfg(test)]
 mod tests {
-    //! The forge's keys name the repository alone, its values the account too: which values a key takes and which pull
-    //! requests and check runs of an account the state finds.
+    //! The forge's keys and values name the account and the repository: which values a key takes and which pull
+    //! requests and check runs of an account the state finds, the same repository name of two accounts being two.
 
     use super::*;
 
@@ -162,44 +184,76 @@ mod tests {
 
     fn state() -> State {
         let mut state = State::default();
-        let meta = serde_json::json!({ "base_url": BASE, "covered": "2026-12-10T09:00:00Z" });
+        let meta = serde_json::json!({
+            "base_url": BASE, "covered": "2026-12-10T09:00:00Z", "account": "quang",
+            "boards_covered": "2026-12-10T08:00:00Z",
+        });
         assert!(state.take("meta.s1", Some(&serde_json::to_vec(&meta).unwrap()), Utc::now()));
         state
     }
 
-    fn pull(repo: &str, url: &str) -> Vec<u8> {
+    fn pull(repo: &str, url: &str, head: &str) -> Vec<u8> {
         let value = serde_json::json!({
             "source": "s1", "at": "2026-12-10T09:00:00Z", "base_url": BASE, "repo": repo, "pull": 7, "url": url,
-            "head": "abc1234", "state": "open", "blockers": [], "reviews": [],
+            "head": head, "state": "open", "blockers": [], "reviews": [],
         });
         serde_json::to_vec(&value).unwrap()
     }
 
-    fn run(repo: &str, url: &str) -> Vec<u8> {
+    fn run(repo: &str, url: &str, sha: &str) -> Vec<u8> {
         let value = serde_json::json!({
             "source": "s1", "at": "2026-12-10T09:00:00Z", "base_url": BASE, "repo": repo, "run_id": "R-1",
-            "url": url, "name": "test", "sha": "abc1234", "state": "running",
+            "url": url, "name": "test", "sha": sha, "state": "running",
         });
         serde_json::to_vec(&value).unwrap()
     }
 
     #[test]
-    fn a_pull_request_is_found_by_account_and_repository_under_the_plain_key() {
+    fn the_announcement_tells_the_account_and_what_it_covers_of_the_boards() {
+        let state = state();
+        let (source, meta) = state.active().unwrap();
+        assert_eq!((source, meta.account.as_str()), ("s1", "quang"));
+        assert_eq!(meta.boards_covered, Some("2026-12-10T08:00:00Z".parse().unwrap()));
+        let mut bare = State::default();
+        let value = serde_json::json!({ "base_url": BASE, "covered": "2026-12-10T09:00:00Z", "account": "quang" });
+        assert!(bare.take("meta.s1", Some(&serde_json::to_vec(&value).unwrap()), Utc::now()));
+        assert_eq!(bare.active().unwrap().1.boards_covered, None);
+        let no_account = serde_json::json!({ "base_url": BASE, "covered": "2026-12-10T09:00:00Z" });
+        assert!(!State::default().take("meta.s2", Some(&serde_json::to_vec(&no_account).unwrap()), Utc::now()));
+    }
+
+    #[test]
+    fn a_pull_request_is_found_by_account_and_repository() {
         let mut state = state();
         let at = Utc::now();
-        assert!(state.take("pull.ants.7", Some(&pull("quang/ants", "https://hub.example/quang/ants#7")), at));
+        let key = "pull.quang.ants.7";
+        assert!(state.take(key, Some(&pull("quang/ants", "https://hub.example/quang/ants#7", "aaa")), at));
         let found = state.pull("quang", "ants", 7).unwrap();
         assert_eq!((found.name(), found.account()), ("quang/ants", "quang"));
-        assert!(state.pull("other", "ants", 7).is_none(), "the bucket is the account's own");
+        assert!(state.pull("other", "ants", 7).is_none());
         assert!(state.pull("quang", "ants", 8).is_none());
         assert!(state.pull("quang", "tools", 7).is_none());
     }
 
     #[test]
-    fn the_plain_repo_of_a_value_is_read_as_the_full_name() {
+    fn two_accounts_repositories_of_one_name_are_two_pull_requests() {
         let mut state = state();
-        assert!(state.take("pull.ants.7", Some(&pull("ants", "https://hub.example/quang/ants#7")), Utc::now()));
-        assert!(state.pull("quang", "ants", 7).is_some());
+        let at = Utc::now();
+        assert!(state.take(
+            "pull.quang.ants.7",
+            Some(&pull("quang/ants", "https://hub.example/quang/ants#7", "aaa")),
+            at
+        ));
+        assert!(state.take(
+            "pull.other.ants.7",
+            Some(&pull("other/ants", "https://hub.example/other/ants#7", "bbb")),
+            at
+        ));
+        assert_eq!(state.pull("quang", "ants", 7).unwrap().head, "aaa");
+        assert_eq!(state.pull("other", "ants", 7).unwrap().head, "bbb");
+        assert!(state.take("pull.other.ants.7", None, at), "a key purged");
+        assert!(state.pull("other", "ants", 7).is_none());
+        assert_eq!(state.pull("quang", "ants", 7).unwrap().head, "aaa", "the other account's key stays");
     }
 
     #[test]
@@ -207,39 +261,51 @@ mod tests {
         let mut state = state();
         let at = Utc::now();
         for (key, repo, url) in [
-            ("pull.ants.7", "quang/ants", "https://hub.example/ants#7"),
-            ("pull.ants.7", "quang/ants", "https://hub.example/quang/tools#7"),
-            ("pull.ants.7", "quang/ants", "https://hub.example/quang/ants#8"),
-            ("pull.ants.7", "quang/tools", "https://hub.example/quang/ants#7"),
-            ("pull.ants.7", "quang/ants", "https://other.example/quang/ants#7"),
+            ("pull.quang.ants.7", "ants", "https://hub.example/quang/ants#7"),
+            ("pull.quang.ants.7", "quang/ants", "https://hub.example/ants#7"),
+            ("pull.quang.ants.7", "quang/ants", "https://hub.example/quang/tools#7"),
+            ("pull.quang.ants.7", "quang/ants", "https://hub.example/quang/ants#8"),
+            ("pull.quang.ants.7", "quang/tools", "https://hub.example/quang/ants#7"),
+            ("pull.quang.ants.7", "quang/ants", "https://other.example/quang/ants#7"),
+            ("pull.other.ants.7", "quang/ants", "https://hub.example/quang/ants#7"),
+            ("pull.quang.ants.7", "other/ants", "https://hub.example/other/ants#7"),
+            ("pull.ants.7", "quang/ants", "https://hub.example/quang/ants#7"),
             ("pull.quang/ants.7", "quang/ants", "https://hub.example/quang/ants#7"),
         ] {
-            assert!(!state.take(key, Some(&pull(repo, url)), at), "{key} {repo} {url}");
+            assert!(!state.take(key, Some(&pull(repo, url, "aaa")), at), "{key} {repo} {url}");
         }
         assert!(state.pulls.is_empty());
     }
 
     #[test]
-    fn a_check_run_is_found_by_account_and_repository_under_the_plain_key() {
+    fn a_check_run_is_found_by_account_and_repository() {
         let mut state = state();
         let at = Utc::now();
-        assert!(state.take("run.ants.R-1", Some(&run("quang/ants", "https://hub.example/quang/ants/runs/R-1")), at));
+        let value = run("quang/ants", "https://hub.example/quang/ants/runs/R-1", "aaa");
+        assert!(state.take("run.quang.ants.R-1", Some(&value), at));
         let found = state.run("quang", "ants", "R-1").unwrap();
         assert_eq!((found.name(), found.account()), ("quang/ants", "quang"));
         assert!(state.run("other", "ants", "R-1").is_none());
         assert!(state.run("quang", "ants", "R-2").is_none());
+        let other = run("other/ants", "https://hub.example/other/ants/runs/R-1", "bbb");
+        assert!(state.take("run.other.ants.R-1", Some(&other), at));
+        assert_eq!(state.run("quang", "ants", "R-1").unwrap().sha, "aaa");
+        assert_eq!(state.run("other", "ants", "R-1").unwrap().sha, "bbb");
     }
 
     #[test]
     fn a_check_run_whose_value_does_not_fit_its_key_is_ignored() {
         let mut state = state();
         let at = Utc::now();
-        for (repo, url) in [
-            ("quang/ants", "https://hub.example/ants/runs/R-1"),
-            ("quang/ants", "https://hub.example/quang/tools/runs/R-1"),
-            ("quang/ants", "https://hub.example/quang/ants/runs/R-2"),
+        for (key, repo, url) in [
+            ("run.quang.ants.R-1", "ants", "https://hub.example/quang/ants/runs/R-1"),
+            ("run.quang.ants.R-1", "quang/ants", "https://hub.example/ants/runs/R-1"),
+            ("run.quang.ants.R-1", "quang/ants", "https://hub.example/quang/tools/runs/R-1"),
+            ("run.quang.ants.R-1", "quang/ants", "https://hub.example/quang/ants/runs/R-2"),
+            ("run.other.ants.R-1", "quang/ants", "https://hub.example/quang/ants/runs/R-1"),
+            ("run.ants.R-1", "quang/ants", "https://hub.example/quang/ants/runs/R-1"),
         ] {
-            assert!(!state.take("run.ants.R-1", Some(&run(repo, url)), at), "{repo} {url}");
+            assert!(!state.take(key, Some(&run(repo, url, "aaa")), at), "{key} {repo} {url}");
         }
         assert!(state.runs.is_empty());
     }

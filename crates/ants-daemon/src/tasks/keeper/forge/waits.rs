@@ -16,7 +16,10 @@
 //! - A key **missing** from the state means the item is gone only when the forge's announcement covers what the wait
 //!   followed (`covered` after the wait's record was stored) and was put in the last [`FRESH`], by the server's clock;
 //!   until then the wait pends. A URL of another origin than the announced one cannot fire, once the announcement is fresh.
-//! - A **review** posted on a pull request closes the open review task of the reviewer for that head with its verdict.
+//!   Of a pull request or check run of another account than the announcement's own, the forge's announcement must
+//!   cover the boards it serves besides its own as well (`boards_covered`, when it says).
+//! - A **review** posted on a pull request closes the open review task of the reviewer for that head with its verdict,
+//!   the reviewer being a member of the announcement's own account.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -61,6 +64,13 @@ impl Target {
         match self {
             Self::Pull(url) => &url.origin,
             Self::Run(url) => &url.origin,
+        }
+    }
+
+    fn account(&self) -> &str {
+        match self {
+            Self::Pull(url) => &url.account,
+            Self::Run(url) => &url.account,
         }
     }
 
@@ -288,14 +298,14 @@ impl Engine {
                     }
                     None => {
                         let why = format!("pull request {url} is no longer on the forge");
-                        Self::gone(keeper, &task, &meta, clock, why).await?
+                        Self::gone(keeper, &task, &meta, clock, &target, why).await?
                     }
                 },
                 Target::Run(run) => match self.state.run(&run.account, &run.repo, &run.run_id).cloned() {
                     Some(run) => self.on_run(&run),
                     None => {
                         let why = format!("check run {url} is no longer on the forge (pruned or unknown)");
-                        Self::gone(keeper, &task, &meta, clock, why).await?
+                        Self::gone(keeper, &task, &meta, clock, &target, why).await?
                     }
                 },
             }
@@ -304,18 +314,21 @@ impl Engine {
         Ok(keeper.sign(view, id, Some(fence), change).await? == Signed::Raced)
     }
 
-    /// The firing of a wait on an item missing from the state, if the forge's announcement `meta` says it is gone: it
-    /// covers the changes made before the wait's record was stored, and it is fresh.
+    /// The firing of a wait on the item `target` missing from the state, if the forge's announcement `meta` says it is
+    /// gone: it covers the changes made before the wait's record was stored, and it is fresh. An item of another
+    /// account than the announcement's own is gone only as the boards the forge serves besides its own are covered
+    /// too, when it says what of them it covers.
     async fn gone(
         keeper: &Keeper,
         task: &Task,
         meta: &Meta,
         clock: &mut Clock<'_>,
+        target: &Target,
         why: String,
     ) -> Result<Option<TaskChange>> {
         let (.., stored) = keeper.stores.tasks.lookup_stored(task.id.key()).await?;
         let Some(stored) = stored.map(DateTime::<Utc>::from) else { return Ok(None) };
-        if meta.covered > stored && clock.fresh(meta).await? {
+        if covers(meta, target.account(), stored) && clock.fresh(meta).await? {
             return Ok(Some(TaskChange::WaitFired { outcome: WaitOutcome::CannotFire, output: Some(why) }));
         }
         Ok(None)
@@ -434,7 +447,9 @@ impl Engine {
                 continue;
             }
             let Some(pull) = self.state.pull(&account, &repo, number) else { continue };
-            let Some((verdict, reason)) = self.verdict(&task, of.head.as_deref(), url, pull) else { continue };
+            let Some((verdict, reason)) = self.verdict(&task, of.head.as_deref(), url, pull, &meta.account) else {
+                continue;
+            };
             let change = TaskChange::Closed { resolution: Resolution::Done, reason, verdict: Some(verdict) };
             again |= keeper.sign(view, &task.id, None, change).await? == Signed::Raced;
         }
@@ -443,7 +458,14 @@ impl Engine {
 
     /// The verdict `pull` holds of the reviewer `task` is assigned to for the head `head` under review, with the reason
     /// to close the task with: the reviewer's last review of it.
-    fn verdict(&self, task: &Task, head: Option<&str>, url: &str, pull: &ForgePull) -> Option<(ReviewVerdict, String)> {
+    fn verdict(
+        &self,
+        task: &Task,
+        head: Option<&str>,
+        url: &str,
+        pull: &ForgePull,
+        bus: &str,
+    ) -> Option<(ReviewVerdict, String)> {
         let reviewer = match task.assignee.as_ref()? {
             Assignee::Ant { ant } => ant,
             Assignee::Human { human } => human,
@@ -453,7 +475,7 @@ impl Engine {
             let sha = r.sha.to_ascii_lowercase();
             let of_head =
                 head.map(str::to_ascii_lowercase).is_none_or(|h| sha == h || (h.len() >= 7 && sha.starts_with(&h)));
-            r.reviewer == *reviewer && of_head && r.verdict != ForgeReviewVerdict::Other
+            r.reviewer.local_if(bus) == Some(reviewer) && of_head && r.verdict != ForgeReviewVerdict::Other
         })?;
         let sha = fit(&review.sha, &self.redactor);
         let (verdict, reason) = if review.verdict == ForgeReviewVerdict::Approve {
@@ -464,6 +486,13 @@ impl Engine {
         };
         Some((verdict, fit(&reason, &self.redactor)))
     }
+}
+
+/// Whether the announcement `meta` covers what the item of `account` that was missing at `stored` could have changed
+/// since: the forge's database, and for an account other than its own the boards it serves besides, when it says what
+/// of them it covers.
+fn covers(meta: &Meta, account: &str, stored: DateTime<Utc>) -> bool {
+    meta.covered > stored && (account == meta.account || meta.boards_covered.is_none_or(|covered| covered > stored))
 }
 
 /// The link of `task` to the landed pull request `pull` with its commits recorded, in the link's own form, as

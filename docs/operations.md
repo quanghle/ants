@@ -6,6 +6,13 @@
 - **Windows:** build with MSVC or cross-build `--target x86_64-pc-windows-gnu` (mingw-w64 on `PATH`). Stdio MCP uses a current-user named pipe (`\\.\pipe\ants-mcp-<random>`); bare harness names resolve `.exe`/`.cmd`/`.bat` on `PATH`; `ants daemon` handles Ctrl-C/Ctrl-Break/close/shutdown as `SIGTERM` and auto-reloads edited config files (`webhooks.toml` included). `scripts/install-units.sh` and automatic service reloads in `ants setup`, `ants add`, `ants webhook add`, `ants renew`, `ants leaf config`, `request_ant`, and `ants tools approve --rule` cover launchd and systemd only (printing manual commands on Windows; pass `--upgrade-check 0` under Task Scheduler). Secret files inherit `%USERPROFILE%` ACLs instead of Unix `0600`.
 - **Binary upgrades:** `ants daemon`, `ants channel serve`, `ants webhook serve`, `ants signer`, `ants bridge serve`, and `ants bridge connect` check every `30s` (`--upgrade-check DURATION` / `ANTS_UPGRADE_CHECK`, `0` disables) whether their executable on disk was replaced by a settled, non-empty executable file, then exit with status `75` (`ants daemon` drains prompts in flight first and `ants webhook serve` finishes in-flight requests, as on `SIGTERM`). Installed launchd and systemd units restart automatically on status `75`.
 
+- **Forge cutover (accounts in the forge's keys, subjects and members):** upgrade `ants signer` and the bus forge
+  together, and have the forge announce `meta.<source>` with its `account` before it publishes events. The signer reads
+  an event of a source with no such announcement only after 2 minutes from when the server stored it, as an event of a
+  forge none of whose members is the colony's own: it links no task and silences no notice, and nothing replays it. Until
+  then each such event holds the events of every other source. Waits on pull requests and check runs are judged from the
+  state again once the forge has put its keys in the form `pull.<account>.<repo>.<n>`, `run.<account>.<repo>.<id>`.
+
 ### Updating from a release
 
 `ants update` replaces the running `ants` executable with a [GitHub release](https://github.com/quanghle/ants/releases):

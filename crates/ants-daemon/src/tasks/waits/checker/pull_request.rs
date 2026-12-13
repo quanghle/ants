@@ -97,7 +97,7 @@ pub struct PullRef {
     origin: String,
     /// The bus forge's `ACCOUNT`; none for GitHub and Forgejo.
     account: Option<String>,
-    /// `OWNER/REPO` for GitHub and Forgejo, the bus forge's plain `REPO`.
+    /// `OWNER/REPO` for GitHub and Forgejo, the bus forge's `REPO` (of the repositories of `account`).
     repo: String,
     number: u64,
 }
@@ -142,10 +142,11 @@ impl PullRef {
         self.number
     }
 
-    /// Where the bus forge holds it, as `(origin, repo, number)` with the plain `REPO` that its state key `pull.REPO.N`
-    /// names, the account's own bus holding no other account's: none for a GitHub or Forgejo pull request.
-    pub fn bus(&self) -> Option<(&str, &str, u64)> {
-        (self.forge == Forge::Bus).then_some((self.origin.as_str(), self.repo.as_str(), self.number))
+    /// Where the bus forge holds it, as `(origin, account, repo, number)`, which its state key
+    /// `pull.ACCOUNT.REPO.N` names: none for a GitHub or Forgejo pull request.
+    pub fn bus(&self) -> Option<(&str, &str, &str, u64)> {
+        let account = self.account.as_deref()?;
+        (self.forge == Forge::Bus).then_some((self.origin.as_str(), account, self.repo.as_str(), self.number))
     }
 
     /// The trail's args for it, naming [`TOKEN_ENV`] for a Forgejo one when `token`; none for a bus forge's, which no

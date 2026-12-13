@@ -340,14 +340,14 @@ impl Client {
         Ok(InboxFeed { messages })
     }
 
-    /// The events of the forge on the pull request `number` of the repository `repo` as they are published, from now
-    /// on: the page's live hints of a pull request, which a client takes as the sign to read the forge on. Fails
+    /// The events of the forge on the pull request `number` of the repository `repo` of the account `account` as they
+    /// are published, from now on: the page's live hints of a pull request, which a client takes as the sign to read the forge on. Fails
     /// for a name or number no forge subject has. Credentials that may not hear the forge
     /// ([`Capabilities::forge_read`]) get no error, as the server refuses a subscription after it was made: the feed
     /// yields nothing, so a client asks `forge_read` first.
-    pub async fn forge_pull(&self, repo: &str, number: u64) -> Result<ForgePullFeed, Error> {
+    pub async fn forge_pull(&self, account: &str, repo: &str, number: u64) -> Result<ForgePullFeed, Error> {
         const WHAT: &str = "following the pull request";
-        let subject = ForgeSubject::pull(repo, number).map_err(|e| Error::invalid(WHAT, e))?.to_string();
+        let subject = ForgeSubject::pull(account, repo, number).map_err(|e| Error::invalid(WHAT, e))?.to_string();
         let events = self.subscribe(WHAT, subject.clone()).await?;
         Ok(ForgePullFeed { subject, events })
     }

@@ -4,5 +4,7 @@ expression: value
 ---
 {
   "base_url": "https://hub.example",
-  "covered": "2025-01-01T12:08:00Z"
+  "covered": "2025-01-01T12:08:00Z",
+  "account": "quang",
+  "boards_covered": "2025-01-01T12:06:00Z"
 }

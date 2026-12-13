@@ -355,12 +355,19 @@ each append to the task log, at its start and every minute. The ant's own daemon
   posting on the board.
 - **A key that is missing** means the item is gone (`cannot_fire`) only when the forge's `meta.<source>` says it covers
   the time the wait was set and was put less than 5 minutes ago, both by the clock of the NATS server; until then the wait
-  pends, so a forge not yet synced, down or restored from a backup moves no wait. A value put by a source other than the
-  newest announced counts as missing.
+  pends, so a forge not yet synced, down or restored from a backup moves no wait. For a URL of another account than the
+  `account` the announcement names, the announcement's `boards_covered` must also be later than the time the wait was set
+  (an announcement that tells none counts as covering). A value put by a source other than the newest announced counts
+  as missing.
 - **Notices:** the forge's events on a task's thread ([auth.md](auth.md#issuing-and-revoking-credentials)) deliver no second
   wake for what such a wait delivers: while a `pull_request` wait on the pull request is armed only `commented` notices
   reach the thread, a failing `checks` event of a run an armed `ci_run` wait names and a `reviewed` event of a reviewer under
   an armed `review` wait are left out, and a closed task is told nothing. Acks of events follow what they store.
+  Only a member of the announcement's `account` is one of the colony's own: another account's member of the same name
+  is not the wait's ant, nor a review task's reviewer. A forge announces its `account` before its events are read: an
+  event of a source with none (missing, expired, or of the form before accounts) is retried for 2 minutes from when it
+  was stored, then read as an event of a forge none of whose members is the colony's own, so it links no task and
+  silences no notice.
 - **Colonies with no such forge** run none of it: without the bucket the keeper retries quietly every minute.
 
 The design, with the bucket's keys and its guarantees, is [design/forge-waits.md](design/forge-waits.md).

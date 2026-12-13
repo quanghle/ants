@@ -620,10 +620,21 @@ fn allot(view: &View, board: &BoardPrefix, request: &Uuid) -> Result<TaskId, Tas
 ///
 /// [`Permissions::for_task_keeper`]: ants_proto::Permissions::for_task_keeper
 pub async fn serve(client: async_nats::Client, js: jetstream::Context, js_domain: Option<JsDomain>) -> Result<()> {
+    serve_awaiting_announcements(client, js, js_domain, forge::ANNOUNCEMENT_GRACE).await
+}
+
+/// [`serve`], with the forge events of a source that announced no account of its bus read after `grace` rather than the
+/// two minutes: for a test not to wait them out.
+pub async fn serve_awaiting_announcements(
+    client: async_nats::Client,
+    js: jetstream::Context,
+    js_domain: Option<JsDomain>,
+    grace: std::time::Duration,
+) -> Result<()> {
     let keeper = Keeper::open(&js, js_domain.as_ref()).await?;
     tokio::select! {
         result = serve_requests(&client, &keeper) => result,
-        () = Box::pin(forge::serve(&keeper, &js, js_domain.as_ref())) => {
+        () = Box::pin(forge::serve(&keeper, &js, js_domain.as_ref(), grace)) => {
             unreachable!("forge notices run until the keeper stops")
         },
     }

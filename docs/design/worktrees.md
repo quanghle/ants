@@ -270,8 +270,8 @@ one merged `Link::PullRequest` of that task.
    ```
    Two writers populate `Link::PullRequest.merged` in `TASKS_BUCKET`:
    - **Anthub (`crates/ants-daemon/src/tasks/keeper/forge.rs`):** When `ants signer`'s task keeper consumes
-     `kind: "landed"` on `ANTS_FORGE` (`ants.forge.<repo>.pull.<n>`), it updates the matching `Link::PullRequest` on the
-     linked task with `MergedPull { head: event.head, merge: Some(event.merge_sha) }`.
+     `kind: "landed"` on `ANTS_FORGE` (`ants.forge.<account>.<repo>.pull.<n>`), it updates the matching
+     `Link::PullRequest` on the linked task with `MergedPull { head: event.head, merge: Some(event.merge_sha) }`.
      - *Cross-team additive contract (`hub-q8w`):* Anthub's `landed` event (`anthub` PR #49 / `ants` PR #6) currently
        carries `merge_sha` and not `head`. Because Anthub deletes a PR's head branch on merge and `ants` merges with
        `--squash`, task `hub-q8w` on board `hub` asks `team anthub` to add optional `"head": "<sha>"` (the PR head
@@ -596,7 +596,7 @@ One task per seam, sized for independent PRs with unit/integration tests:
      `State::Merged` in `tasks/waits/checker/pull_request.rs`; parse optional `"head"` in `pull_request::Seen`; update
      `pr-blocked` snippet in `contrib/skills/ants-pr-watch/SKILL.md`.
    - *Cross-team companion (`hub-q8w`, filed on board `hub`):* Asks `team anthub` to emit additive `"head": "<sha>"` on
-     `kind: "landed"` events in `ants.forge.<repo>.pull.<n>`. Does not block building Tasks 1–6 (which parse
+     `kind: "landed"` events in `ants.forge.<account>.<repo>.pull.<n>`. Does not block building Tasks 1–6 (which parse
      `head: Option<String>` and fail closed when absent), and gates Task 7's end-to-end acceptance because Anthub
      deletes merged branches and `ants` squash-merges.
    - *Depends on:* none (parallel with Task 1; `forge.rs` wiring builds on anthub PR #6 once merged).
