@@ -298,6 +298,7 @@ Each topic has a file of its own; a change documents itself in the file of its t
 - [Moving an ant to another machine](config/moving.md)
 - [Human registration](config/humans.md)
 - [Harnesses](config/harnesses.md)
+  - [Trail-gated attempts, including native Codex on Unix](config/harnesses.md#trail-gated-attempts)
 - [Avatars](config/avatars.md)
 - [Exporting and importing an ant](config/export-import.md)
 - [Catch-up summaries](config/summaries.md)

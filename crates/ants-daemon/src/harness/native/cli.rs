@@ -57,6 +57,10 @@ impl Cli {
         Self { reports, runs, ..self }
     }
 
+    pub(super) fn set_gate_url(&mut self, url: String) {
+        self.env.insert("ANTS_CODEX_GATE".into(), url);
+    }
+
     /// The CLI with `value` for environment variable `name`, unless the definition or the ant set it.
     pub(crate) fn with_env_default(mut self, name: &str, value: &str) -> Self {
         self.env.entry(name.to_owned()).or_insert_with(|| value.to_owned());

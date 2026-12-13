@@ -18,6 +18,7 @@
 //! completes in an `item/completed` the server sends after it: codex starts no turn of its own then, so it is reported
 //! as one of the thread's own turns ([`Background`]) whose prompt is the message as it is, telling the model.
 
+mod gate;
 mod items;
 
 use std::collections::{HashMap, HashSet};
@@ -78,6 +79,7 @@ const UNREAD: [&str; 7] = [
 ];
 
 pub(crate) struct Codex {
+    gate: Option<gate::Listener>,
     shared: Arc<Shared>,
     info: Info,
     /// The server's `CODEX_HOME`, where it keeps its credentials (`auth.json`) unless in the OS keyring.
@@ -409,7 +411,8 @@ impl Native for Codex {
         Ok(())
     }
 
-    async fn start(cli: Cli) -> Result<Self, Error> {
+    async fn start(mut cli: Cli) -> Result<Self, Error> {
+        let gate = gate::install(&mut cli).await?;
         let (process, stdin, stdout) = cli.spawn(["app-server"], None).await?;
         let (rpc, incoming) = Rpc::new(stdout, stdin, false);
         let shared = Arc::new(Shared {
@@ -431,7 +434,7 @@ impl Native for Codex {
             http_mcp: false,
             steer: true,
         };
-        let mut codex = Self { shared, info, home: None, router };
+        let mut codex = Self { shared, info, home: None, router, gate };
         (codex.info.version, codex.home) = codex.handshake().await?;
         Ok(codex)
     }
@@ -455,14 +458,14 @@ impl Native for Codex {
     async fn new_session(&self, open: Open) -> Result<CodexSession, Error> {
         self.offer_skills(&open).await?;
         let started = self.shared.request("thread/start", self.thread(&open, None)).await?;
-        self.session(&started, &open)
+        self.session(&started, &open).await
     }
 
     async fn load_session(&self, id: &str, open: Open) -> Result<CodexSession, Error> {
         let (id, base) = cost_base(id);
         self.offer_skills(&open).await?;
         let resumed = self.shared.request("thread/resume", self.thread(&open, Some(id))).await?;
-        let session = self.session(&resumed, &open)?;
+        let session = self.session(&resumed, &open).await?;
         *session.spent.locked() = Spent::from(base);
         Ok(session)
     }
@@ -470,7 +473,7 @@ impl Native for Codex {
     async fn fork_session(&self, id: &str, open: Open) -> Result<CodexSession, Error> {
         self.offer_skills(&open).await?;
         let forked = self.shared.request("thread/fork", self.thread(&open, Some(cost_base(id).0))).await?;
-        let session = self.session(&forked, &open)?;
+        let session = self.session(&forked, &open).await?;
         // Should codex's estimate of the fork start at its parent's, the parent's thread already counted that.
         if let Some(base) = self.shared.thread_cost(&session.id).await {
             *session.spent.locked() = Spent::from(base);
@@ -490,6 +493,9 @@ impl Codex {
         let Some(version) = version(user_agent) else {
             return Err(failed(format!("codex app-server named no version in its user agent {user_agent:?}")));
         };
+        if self.gate.is_some() && older(&version, [0, 177, 4]) {
+            return Err(failed("the trail gate requires Codex 0.177.4 or later".to_owned()));
+        }
         if older(&version, MIN_VERSION) {
             let [major, minor, patch] = MIN_VERSION;
             return Err(failed(format!(
@@ -567,10 +573,20 @@ impl Codex {
         params
     }
 
-    fn session(&self, opened: &Value, open: &Open) -> Result<CodexSession, Error> {
+    async fn session(&self, opened: &Value, open: &Open) -> Result<CodexSession, Error> {
         let Some(id) = opened["thread"]["id"].as_str() else {
             return Err(failed(format!("codex opened a thread without an id: {opened}")));
         };
+        if self.gate.is_some() {
+            let config = self.shared.request("config/read", json!({"cwd":open.cwd})).await?;
+            if !gate::restricted(&config) {
+                return Err(failed("Codex did not apply the trail gate feature restrictions".to_owned()));
+            }
+            let hooks = self.shared.request("hooks/list", json!({"threadId": id})).await?;
+            if !gate::registered(&hooks) {
+                return Err(failed("Codex did not register the trusted synchronous trail gate".to_owned()));
+            }
+        }
         if let Some(report) = open.own_turns.clone() {
             let background = Background { report, running: HashMap::new(), outlived: HashSet::new() };
             self.shared.background.locked().insert(id.to_owned(), background);

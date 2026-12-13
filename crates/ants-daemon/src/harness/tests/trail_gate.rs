@@ -27,9 +27,9 @@ fn copilot_sdk_claude_and_antigravity_gate_themselves_and_acp_runs_its_gate_vari
     }
     let agy = native("antigravity");
     assert_eq!(agy.gating().as_ref(), cfg!(unix).then_some(&*agy), "its pre-tool hook checks each call");
-    assert_eq!(native("codex").gating(), None);
+    assert_eq!(native("codex").gating().is_some(), cfg!(unix));
     for protocol in ["codex", "antigravity"] {
-        let fix = "use a harness of protocol copilot-sdk, claude or antigravity (on Unix)";
+        let fix = "use a harness of protocol copilot-sdk, claude, codex or antigravity (on Unix)";
         assert!(native(protocol).gate_fix().starts_with(fix));
     }
     let acp = custom("command = \"x\"\nargs = [\"--yolo\"]\nbypass_permissions = true\ngate = { args = [\"--ask\"] }");

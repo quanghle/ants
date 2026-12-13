@@ -149,7 +149,7 @@ and creation, and task-control calls remain available while blocked. Attachments
 wait; inline attachment reads remain available.
 
 Required attempts need a harness that enforces the gate even for auto-approved tools: protocol `copilot-sdk` or
-`claude`, or an ACP harness with a `gate` variant such as the built-in `claude`
+`claude`, native `codex` on Unix, or an ACP harness with a `gate` variant such as the built-in `claude`
 ([config.md](config/harnesses.md#trail-gated-attempts)). If the selected harness or fallback cannot enforce it, the daemon marks
 the attempt stalled with the reason and what to change rather than prompting it. Use a supported harness or reassign
 the task, then take up the stalled task again.
