@@ -219,13 +219,18 @@ struct Fx {
     sweeper: Sweeper,
 }
 
-/// A repository ignoring `target/`, whose worktrees get a megabyte of it with `weigh`.
+/// A repository ignoring `target/`, whose worktrees get a megabyte of it with `weigh`, and a sweeper on a disk with
+/// half of it free, not the host's: a host short of its floor would else evict every worktree of the tests.
 fn fixture(name: &str) -> Option<Fx> {
     let repo = repo(name)?;
     std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
     run(&repo, &["add", ".gitignore"]);
     commit(&repo, "ignore target");
-    Some(Fx { repo, sweeper: Sweeper::default() })
+    Some(Fx { repo, sweeper: roomy_disk() })
+}
+
+fn roomy_disk() -> Sweeper {
+    Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 50 }))
 }
 
 fn weigh(worktree: &Path) {
