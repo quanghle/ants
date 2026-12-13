@@ -148,3 +148,63 @@ fn credentials_that_may_not_read_the_task_log_resolve_no_task_and_ask_nothing() 
     let branch = PullLink { task: None, thread: Some(thread("t9")) };
     assert_eq!(block_on(client.pull_threads(&branch)).unwrap().threads.len(), 1, "the branch's thread needs no log");
 }
+
+#[test]
+fn timeline_reads_one_thread_and_spend_counts_each_assigned_run() {
+    use crate::client::threads::{TaskSpend, task_spend};
+    let (server, client) = alice();
+    let other = "legacy";
+    let put = |id: &str, author: &str, claimed: &str| {
+        let record = serde_json::json!({
+            "ant": claimed, "thread_id": id, "message": THREAD, "at": "2026-11-20T10:00:00Z",
+            "entries": [{"type":"ended","how":"failed","duration_ms":10,"tokens":12,"cost":0.25}]
+        });
+        let msg = Message::new(format!("ants.timeline.{id}.{author}"), record.to_string());
+        server.put_with(msg.clone());
+        server
+            .put_with(msg.header("Nats-Stream", "KV_x").header("Nats-Subject", "$KV.x.y").header("Nats-Sequence", "1"));
+    };
+    put(other, "dev-a", "dev-a");
+    put(THREAD, "dev-a", "dev-a");
+    put(THREAD, "dev-b", "dev-a");
+    put(THREAD, "dev-b", "dev-b");
+    server.put(&format!("ants.timeline.{THREAD}.dev-a"), "invalid");
+    put(THREAD, "dev-a", "dev-a");
+    let timeline = block_on(client.timeline(&thread(THREAD), ThreadBounds::default())).unwrap();
+    assert_eq!(server.0.borrow().served.get(), 9);
+    assert_eq!(timeline.ends().len(), 3);
+    assert_eq!(timeline.ends()[0].at, time("2026-11-20T10:00:00Z"));
+    put_task(&server, &[("dev-b", other)]);
+    let mut history = block_on(client.task(&"ants-u2g".parse().unwrap())).unwrap().unwrap();
+    let mut start = history.events[0].1.clone();
+    start.change = ants_proto::TaskChange::AttemptStarted {
+        ant: p("dev-a"),
+        thread: thread(THREAD),
+        machine: "m1".parse().unwrap(),
+        trails: Default::default(),
+        channel: None,
+    };
+    history.events.extend([(2, start.clone()), (3, start)]);
+    assert_eq!(task_spend(&history, &timeline), TaskSpend { prompts: 2, tokens: 24, cost: 0.5 });
+    put(other, "dev-b", "dev-b");
+    let total = block_on(client.task_spend(&history)).unwrap();
+    assert_eq!(server.asked("DIRECT.GET.ANTS"), 3);
+    assert_eq!(total, TaskSpend { prompts: 3, tokens: 36, cost: 0.75 });
+}
+
+#[test]
+fn timeline_continues_after_a_page_without_prompt_ends() {
+    let (server, client) = alice();
+    let subject = "ants.timeline.legacy.dev-a";
+    for _ in 0..crate::requests::DIRECT_BATCH {
+        server.put(subject, "invalid");
+    }
+    let record = serde_json::json!({
+        "ant":"dev-a", "thread_id":"legacy", "message": THREAD, "at":"2026-11-20T10:00:00Z",
+        "entries":[{"type":"ended","how":"replied","duration_ms":10,"tokens":7}]
+    });
+    server.put(subject, record.to_string());
+    let result = block_on(client.timeline(&thread("legacy"), ThreadBounds::default())).unwrap();
+    assert_eq!(result.ends()[0].end.tokens, 7);
+    assert_eq!(server.asked("DIRECT.GET.ANTS"), 2);
+}
