@@ -12,4 +12,5 @@ How ants is built, one file per area. A change documents itself in the file of i
 - [Messenger, channels, thread notes and questions](architecture/messaging.md)
 - [Tasks, dispatch and waits](architecture/tasks.md)
 - [Trails](architecture/trails.md)
+- [The identity check](architecture/identity-check.md)
 - [Escalations, dead letters and storage](architecture/storage.md)

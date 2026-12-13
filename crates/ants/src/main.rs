@@ -43,6 +43,7 @@ mod webhook;
 // Setting up and checking a team.
 mod auth;
 mod doctor;
+mod oidc;
 
 mod admin;
 mod ants;
