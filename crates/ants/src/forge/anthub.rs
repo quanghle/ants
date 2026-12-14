@@ -16,6 +16,9 @@ use serde::de::DeserializeOwned;
 
 use super::{Forge, Found, PullDetails, PullRef, QueueEntry, RepoRef};
 
+/// Anthub API version implemented by the two views.
+const API_VERSION: &str = "0.5.0";
+
 /// Most bytes of an answer read.
 const MAX_ANSWER: usize = 8 << 20;
 
@@ -35,7 +38,7 @@ struct Session {
 impl Anthub {
     /// Anthub at `origin` (`scheme://host`), which must be https unless it is a loopback address.
     pub fn new(origin: &str, creds: &Path) -> Result<Self> {
-        let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
+        let loopback = ["http://127.0.0.1", "http://localhost"]
             .iter()
             .any(|local| origin.strip_prefix(local).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')));
         if !origin.starts_with("https://") && !loopback {
@@ -61,8 +64,10 @@ impl Anthub {
         body: Option<Vec<u8>>,
     ) -> Result<T> {
         let method = if body.is_some() { Method::POST } else { Method::GET };
-        let headers: Vec<(&str, String)> =
-            session.map(|s| ("authorization", format!("Bearer {}", s.token))).into_iter().collect();
+        let mut headers = vec![("anthub-version", API_VERSION.to_owned())];
+        if let Some(session) = session {
+            headers.push(("authorization", format!("Bearer {}", session.token)));
+        }
         let body = body.map(|body| ("application/json", body));
         let url = format!("{}{path}", self.origin);
         let (status, answer) = crate::http::fetch(method, &url, &headers, body, MAX_ANSWER)
@@ -138,6 +143,7 @@ mod tests {
                             .map(|_| l[name.len() + 2..].to_owned())
                     })
                 };
+                assert_eq!(header("anthub-version").as_deref(), Some("0.5.0"));
                 let length: usize = header("content-length").map_or(0, |l| l.parse().unwrap());
                 let mut sent = vec![0; length];
                 stream.read_exact(&mut sent).await.unwrap();
@@ -237,7 +243,7 @@ mod tests {
     fn only_https_or_a_loopback_address_is_signed_in_to() {
         let at = |origin| Anthub::new(origin, Path::new("/x.creds")).is_ok();
         assert!(at("https://anthub.example") && at("https://anthub.example:8443"));
-        assert!(at("http://127.0.0.1:3000") && at("http://localhost") && at("http://[::1]:1"));
+        assert!(at("http://127.0.0.1:3000") && at("http://localhost") && !at("http://[::1]:1"));
         assert!(!at("http://anthub.example") && !at("http://localhost.evil.example") && !at("http://127.0.0.1.evil"));
     }
 }

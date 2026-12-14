@@ -754,8 +754,21 @@ async fn pull_of(ctx: &Ctx, text: &str) -> Result<Done> {
     use crate::forge::Forge as _;
     let (origin, forge) = forge_of(ctx)?;
     let found = forge.pull(&crate::forge::PullRef::parse(text, &origin)?).await?;
-    let line = format!("{}/{}#{}: the pager shows it", found.account, found.repo, found.value.number);
+    let line = pull_line(&found);
     Ok(Done { line, page: Some(crate::forge::text::pull(&found)), ..Done::default() })
+}
+
+fn pull_line(found: &crate::forge::Found<crate::forge::PullDetails>) -> String {
+    let account = crate::forge::text::clean(&found.account);
+    format!("{account}/{}#{}: the pager shows it", found.repo, found.value.number)
+}
+
+fn queue_line(found: &crate::forge::Found<Vec<crate::forge::QueueEntry>>) -> String {
+    let account = crate::forge::text::clean(&found.account);
+    match found.value.len() {
+        0 => format!("the merge queue of {account}/{} is empty", found.repo),
+        n => format!("{n} in the merge queue of {account}/{}: the pager lists them", found.repo),
+    }
 }
 
 /// The merge queue of the repository `text` names, of the colony's forge, as text for the pager.
@@ -763,10 +776,7 @@ async fn queue_of(ctx: &Ctx, text: &str) -> Result<Done> {
     use crate::forge::Forge as _;
     let (_, forge) = forge_of(ctx)?;
     let found = forge.queue(&crate::forge::RepoRef::parse(text)?).await?;
-    let line = match found.value.len() {
-        0 => format!("the merge queue of {}/{} is empty", found.account, found.repo),
-        n => format!("{n} in the merge queue of {}/{}: the pager lists them", found.account, found.repo),
-    };
+    let line = queue_line(&found);
     let page = (!found.value.is_empty()).then(|| crate::forge::text::queue(&found));
     Ok(Done { line, page, ..Done::default() })
 }
@@ -781,6 +791,22 @@ mod tests {
     use crate::connection::Nats;
     use crate::messages::attachments;
     use crate::test_support::live::user;
+
+    #[test]
+    fn the_status_line_of_a_forge_view_shows_the_account_cleaned() {
+        use crate::forge::{Found, PullDetails};
+        let account = "ac\u{1b}[31mme\u{202e}".to_owned();
+        let pull = Found {
+            account: account.clone(),
+            repo: "ants".to_owned(),
+            value: PullDetails { number: 7, ..PullDetails::default() },
+        };
+        assert_eq!(pull_line(&pull), "ac[31mme/ants#7: the pager shows it");
+        let mut queue = Found { account, repo: "ants".to_owned(), value: Vec::new() };
+        assert_eq!(queue_line(&queue), "the merge queue of ac[31mme/ants is empty");
+        queue.value.push(Default::default());
+        assert_eq!(queue_line(&queue), "1 in the merge queue of ac[31mme/ants: the pager lists them");
+    }
 
     #[tokio::test]
     async fn a_send_reports_storage_before_its_recipient_warning() {

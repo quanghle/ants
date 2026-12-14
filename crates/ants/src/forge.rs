@@ -60,12 +60,12 @@ pub struct PullRef {
 }
 
 impl PullRef {
-    /// A pull request URL, `https://HOST/ACCOUNT/REPO#N`, of the forge at `origin` alone, or `ACCOUNT/REPO#N` or
+    /// A pull request URL, `ORIGIN/ACCOUNT/REPO#N`, of the forge at `origin` alone, or `ACCOUNT/REPO#N` or
     /// `REPO#N`. The URL of any other host, GitHub's among them, is refused: the credentials go to `origin` only.
     pub fn parse(text: &str, origin: &str) -> Result<Self> {
         if text.contains("://") {
             let Some(url) = ants_proto::forge::ForgePullUrl::parse(text) else {
-                bail!("{text:?} is no pull request URL of a forge: https://HOST/ACCOUNT/REPO#N");
+                bail!("{text:?} is no pull request URL of a forge: {origin}/ACCOUNT/REPO#N");
             };
             if url.origin != origin.to_ascii_lowercase() {
                 bail!("{text:?} is not a pull request of the forge {origin}");
@@ -196,6 +196,15 @@ mod tests {
 
     fn pull(text: &str) -> Result<PullRef> {
         PullRef::parse(text, ORIGIN)
+    }
+
+    #[test]
+    fn a_loopback_pull_url_must_match_the_configured_origin() {
+        let parse = |text| PullRef::parse(text, "http://localhost:3000");
+        assert_eq!(parse("http://localhost:3000/quang/ants#7").unwrap(), parse("quang/ants#7").unwrap());
+        assert_eq!(parse("ants#7").unwrap().repo.account, None);
+        assert!(parse("https://localhost:3000/quang/ants#7").is_err());
+        assert!(parse("http://localhost:3001/quang/ants#7").is_err());
     }
 
     #[test]
