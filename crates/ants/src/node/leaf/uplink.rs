@@ -96,7 +96,7 @@ fn replace_and_apply(
     let said = super::reconnect_uplink(conf, apply).unwrap_or_else(|e| {
         format!(
             "{e:#}; a human restarts the leaf node to use them ({})",
-            crate::service::manual(Service::Nats, Action::Restart)
+            crate::service::manual_active(Service::Nats, Action::Restart)
         )
     });
     Ok(Some(said))

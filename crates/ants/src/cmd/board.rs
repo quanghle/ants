@@ -285,7 +285,8 @@ async fn view(
     let (_, read) = tasks::read_all(stores).await?;
     let view = BoardView::of(&board, &read.set, &directory(stores).await?, now);
     let asked = crate::messages::questions::open_for_humans(nats, js).await?.unwrap_or_default();
-    Ok(view.with_questions(&read.set, &asked))
+    let colony = crate::ants::colony::read(js).await.unwrap_or_default();
+    Ok(view.with_questions(&read.set, &asked).with_caps(&colony, now))
 }
 
 /// Follow board `prefix` until interrupted, read every [`FOLLOW_EVERY`]: on a terminal, drawn again in place as it

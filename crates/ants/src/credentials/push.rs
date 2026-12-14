@@ -58,7 +58,7 @@ pub async fn push(url: &str, dir: &Path) -> Result<Pushed> {
 
 /// Send `jwt`, that of `account`, through `client`, connected to `server`; the other servers that answered, each with
 /// the error it gave, if any. Fails unless `server` applies it.
-async fn update(
+pub(crate) async fn update(
     client: &async_nats::Client,
     server: &str,
     account: &str,
@@ -90,9 +90,13 @@ async fn update(
 /// A connection to the server at `url` as a short-lived user of the bus's system account, signed with its key in
 /// `dir`. A refusal leaves an [`async_nats::ConnectError`] in the error's chain.
 pub async fn connect_system(url: &str, dir: &Path) -> Result<async_nats::Client> {
+    connect_with(url, &auth::system_creds(dir)?).await
+}
+
+/// A connection to the server at `url` with `creds`, those of a user of its system account.
+pub(crate) async fn connect_with(url: &str, creds: &str) -> Result<async_nats::Client> {
     ants_daemon::bus::check_url(url)?;
-    let creds = auth::system_creds(dir)?;
-    let connect = async_nats::ConnectOptions::with_credentials(&creds)?
+    let connect = async_nats::ConnectOptions::with_credentials(creds)?
         .name("ants-auth")
         .custom_inbox_prefix(PUSH_INBOX)
         .connection_timeout(PUSH_TIMEOUT)

@@ -328,6 +328,66 @@ fn the_turn_budget_is_the_ant_s_else_its_template_s_else_the_top_level_one() {
 }
 
 #[test]
+fn max_held_is_the_ant_s_else_its_template_s_else_the_top_level_one_else_no_cap() {
+    let text = |top: &str, template: &str, ant: &str| {
+        format!(
+            "{top}\nsage = \"system-sage\"\n[[ant_template]]\nname = \"worker\"\nmanagers = [\"lead\"]\nmax_ants = 2\n\
+             workdirs = [\".\"]\nharnesses = [\"copilot\"]\n{template}\n\
+             [[ant]]\nname = \"lead\"\nworkdir = \".\"\n\
+             [[ant]]\nname = \"dev-a\"\nworkdir = \".\"\n{ant}\n\
+             [[ant]]\nname = \"lead-a\"\ntemplate = \"worker\"\nadded_by = \"lead\"\n"
+        )
+    };
+    let caps = |text: &str| {
+        let ants = parse_all(text).unwrap().ants;
+        let held = |name: &str| {
+            let ant = ants.iter().find(|a| a.name.as_str() == name).unwrap();
+            let settings = config(ant.clone()).unwrap().dispatching();
+            assert_eq!(settings.max_held, ant.max_held.map(|n| n as usize));
+            settings.max_held
+        };
+        (held("lead"), held("dev-a"), held("lead-a"))
+    };
+    assert_eq!(caps(&text("", "", "")), (None, None, None), "unset everywhere: no cap");
+    assert_eq!(caps(&text("max_held = 4", "", "")), (Some(4), Some(4), Some(4)), "the top-level one");
+    assert_eq!(caps(&text("max_held = 4", "max_held = 3", "max_held = 2")), (Some(4), Some(2), Some(3)));
+    let added =
+        text("max_held = 4", "max_held = 3", "").replace("added_by = \"lead\"", "added_by = \"lead\"\nmax_held = 1");
+    assert_eq!(caps(&added).2, Some(1), "an added ant's own key over its template's");
+
+    for (top, template, ant) in [("max_held = 0", "", ""), ("", "max_held = 0", ""), ("", "", "max_held = 0")] {
+        let e = format!("{:#}", parse_all(&text(top, template, ant)).unwrap_err());
+        assert!(e.contains("max_held must be at least 1"), "{e}");
+    }
+}
+
+#[test]
+fn max_building_and_max_parked_on_review_are_an_added_ant_s_else_its_template_s_else_the_default() {
+    let text = |template: &str, ant: &str| {
+        format!(
+            "sage = \"system-sage\"\n[[ant_template]]\nname = \"worker\"\nmanagers = [\"lead\"]\nmax_ants = 2\n\
+             workdirs = [\".\"]\nharnesses = [\"copilot\"]\n{template}\n\
+             [[ant]]\nname = \"lead\"\nworkdir = \".\"\n\
+             [[ant]]\nname = \"lead-a\"\ntemplate = \"worker\"\nadded_by = \"lead\"\n{ant}\n"
+        )
+    };
+    let slots = |text: &str| {
+        let ants = parse_all(text).unwrap().ants;
+        let ant = ants.iter().find(|a| a.name.as_str() == "lead-a").unwrap();
+        let settings = config(ant.clone()).unwrap().dispatching();
+        (settings.max_building, settings.max_parked_on_review)
+    };
+    let default = (crate::tasks::dispatch::DEFAULT_MAX_BUILDING, crate::tasks::dispatch::DEFAULT_MAX_PARKED_ON_REVIEW);
+    assert_eq!(slots(&text("", "")), default);
+    assert_eq!(slots(&text("max_building = 2\nmax_parked_on_review = 1", "")), (2, 1), "the template's");
+    assert_eq!(
+        slots(&text("max_building = 2\nmax_parked_on_review = 1", "max_building = 3\nmax_parked_on_review = 5")),
+        (3, 5),
+        "an added ant's own keys over its template's"
+    );
+}
+
+#[test]
 fn an_added_ant_dispatches_as_it_says_else_as_its_template_says() {
     let text = |template: &str, ant: &str| {
         format!(

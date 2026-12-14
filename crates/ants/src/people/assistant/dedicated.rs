@@ -26,7 +26,7 @@ use crate::auth;
 use crate::connection::Nats;
 use crate::credentials::{issued, keys, revoke};
 use crate::people::humans;
-use crate::service::{Action, Outcome, Service, Services, failure, manual};
+use crate::service::{Action, Outcome, Service, Services, failure};
 use crate::signing::retire;
 use crate::text::Say;
 
@@ -235,8 +235,13 @@ pub async fn enable(nats: &Nats<'_>, args: EnableArgs, say: &mut Say) -> Result<
 }
 
 /// Have the daemon of this machine serve `name`, listed in the config file at `path`, reloading it, and say with `say`
-/// how that went, and when the ant reaches the hub through a leaf node of this machine, that it should not.
+/// how that went, and when the ant reaches the hub through a leaf node of this machine, that it should not. The daemon
+/// is the active colony's, where it names a config of its own ([`Services::active`]).
 fn serve(name: &UserId, path: &Path, say: &mut Say) {
+    serve_through(&mut Services::active(), name, path, say);
+}
+
+fn serve_through(services: &mut Services, name: &UserId, path: &Path, say: &mut Say) {
     if let Ok(Some((_, leaf))) = crate::node::leaf::uplink::leaf_node(None) {
         say.line(format!(
             "this machine runs the leaf node of {}: a leaf node's uplink carries only an ant's rights, so the `nats` \
@@ -244,13 +249,13 @@ fn serve(name: &UserId, path: &Path, say: &mut Say) {
             leaf.machine
         ));
     }
-    match Services::local().apply(Service::Daemon, Action::Reload, path) {
+    match services.apply(Service::Daemon, Action::Reload, path) {
         Outcome::Done(command) => say.line(format!("daemon reloaded to serve {name} ({command})")),
         Outcome::NotRunning => say.line(format!("the daemon service is not running; it serves {name} once started")),
         outcome => say.line(format!(
             "{}serve {name}: reload `ants daemon` with SIGHUP, or its service ({}); the ants it serves carry on",
             failure(outcome),
-            manual(Service::Daemon, Action::Reload)
+            services.manual(Service::Daemon, Action::Reload)
         )),
     }
 }
@@ -805,5 +810,30 @@ mod tests {
         assert!(!config::load(&path).unwrap().ants.iter().any(|a| a.name == bobs));
         drop(ants);
         tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_daemon_reloaded_to_serve_an_assistant_is_the_active_colonys() {
+        let home = ants_test_support::scratch_dir("assistant-serve").canonicalize().unwrap();
+        let (work, machine) = (home.join("work.toml"), home.join("config.toml"));
+        Services::install_for_test(&home, Some("work"), Service::Daemon, "/bin/ants", &work);
+        Services::install_for_test(&home, None, Service::Daemon, "/bin/ants", &machine);
+        let serving = |colony: Option<&str>, config: &Path| {
+            let mut say = Say::Gather(Vec::new());
+            serve_through(&mut Services::running_under(&home, colony), &p("pa"), config, &mut say);
+            say.into_lines().join("\n")
+        };
+        let reloaded = serving(Some("work"), &work);
+        assert!(
+            reloaded.contains("daemon reloaded to serve pa (")
+                && (reloaded.contains("daemon.work") || reloaded.contains("daemon@work")),
+            "{reloaded}"
+        );
+        let reloaded = serving(None, &machine);
+        assert!(reloaded.contains("daemon reloaded to serve pa (") && !reloaded.contains("work"), "{reloaded}");
+        let by_hand = serving(Some("other"), &work);
+        assert!(by_hand.contains("ants.daemon.other") && by_hand.contains("ants-daemon@other"), "{by_hand}");
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

@@ -43,10 +43,13 @@ mod webhook;
 // Setting up and checking a team.
 mod auth;
 mod doctor;
+mod oidc;
 
 mod admin;
 mod ants;
 mod credentials;
+#[cfg(all(unix, feature = "host"))]
+mod host;
 mod messages;
 mod node;
 mod people;

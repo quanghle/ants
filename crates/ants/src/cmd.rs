@@ -40,6 +40,8 @@ pub(crate) mod doctor;
 pub(crate) mod enroll;
 pub(crate) mod harness;
 pub(crate) mod hook;
+#[cfg(all(unix, feature = "host"))]
+pub(crate) mod host;
 pub(crate) mod inbox;
 pub(crate) mod init;
 pub(crate) mod keys;
@@ -144,5 +146,7 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
         Command::Bridge(command) => bridge::run(command).await,
         Command::Hook(command) => hook::run(&nats()?, command).await,
         Command::Webhook(command) => webhook::run(&conn, command).await,
+        #[cfg(all(unix, feature = "host"))]
+        Command::Host(command) => host::run(command).await,
     }
 }

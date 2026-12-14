@@ -464,3 +464,22 @@ fn the_colony_s_navigator_warns_when_a_human_or_no_daemon_of_the_colony_serves_i
         [(Status::Warn, human.to_owned(), fixes(None))]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn the_trail_worker_is_the_one_the_active_colonys_daemon_service_runs() {
+    use super::super::trails::trail_worker;
+
+    let home = ants_test_support::scratch_dir("doctor-worker-colony").canonicalize().unwrap();
+    let config = home.join("config.toml");
+    Services::install_for_test(&home, Some("work"), Service::Daemon, "/work/bin/ants", &config);
+    Services::install_for_test(&home, None, Service::Daemon, "/machine/bin/ants", &config);
+    assert_eq!(trail_worker(Some(home.clone()), Some("work")), Some(PathBuf::from("/work/bin/ants")));
+    assert_eq!(trail_worker(Some(home.clone()), None), Some(PathBuf::from("/machine/bin/ants")));
+    assert_eq!(
+        trail_worker(Some(home.clone()), Some("other")),
+        std::env::current_exe().ok(),
+        "no unit of that colony: this binary"
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}

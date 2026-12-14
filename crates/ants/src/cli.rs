@@ -440,6 +440,10 @@ pub(crate) enum Command {
     /// The machine's local NATS leaf node, which every ants process on it connects to.
     #[command(subcommand)]
     Leaf(LeafCommand),
+    /// The services of a shared host (a build with the `host` feature, on Linux and macOS).
+    #[cfg(all(unix, feature = "host"))]
+    #[command(subcommand)]
+    Host(crate::cmd::host::HostCommand),
     /// Carry a leaf node's uplink over plain HTTPS requests, for networks whose proxies block WebSocket.
     #[command(subcommand)]
     Bridge(BridgeCommand),

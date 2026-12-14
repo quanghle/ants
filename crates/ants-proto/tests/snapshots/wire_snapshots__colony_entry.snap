@@ -59,6 +59,7 @@ expression: value
     "available": 805306368,
     "max_harnesses": 1
   },
+  "max_held": 2,
   "model": {
     "model": "gpt-5",
     "reasoning_effort": "high",

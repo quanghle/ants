@@ -471,6 +471,7 @@ impl Steers {
 /// A running agy, and the events it prints.
 struct Running {
     process: Process,
+    in_turn: bool,
     /// The denied actions its results listed so far: each lists those of the process's earlier turns too.
     denied: usize,
     writer: JsonWriter<ChildStdin>,
@@ -480,6 +481,10 @@ struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
+        // On forced teardown stdin closing can let agy exit before its children can be walked.
+        if self.in_turn {
+            self.process.abort();
+        }
         self.reader.abort();
     }
 }
@@ -595,7 +600,10 @@ async fn run(cli: &Cli, launch: &[String], cwd: &Path, resume: Option<&str>) -> 
                         super::io::forward(&tx, event);
                     }
                 });
-                return Ok((Running { process, denied: 0, writer: JsonWriter::new(stdin), events, reader }, id));
+                return Ok((
+                    Running { process, in_turn: false, denied: 0, writer: JsonWriter::new(stdin), events, reader },
+                    id,
+                ));
             }
             // A failure to start: not signed in, an unknown model or agent.
             Some("result") => {
@@ -831,7 +839,9 @@ impl AgySession {
             *slot = Some(running);
         }
         let Some(running) = slot.as_mut() else { return Err(failed("agy is not running")) };
+        running.in_turn = true;
         let (done, keep) = self.turn(running, text, updates, cancelled).await;
+        running.in_turn = false;
         if !keep {
             // Ended or ending: started again on the conversation for the next prompt.
             slot.take();

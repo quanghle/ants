@@ -15,6 +15,12 @@ use ants_test_support::{NatsServer, user as p};
 use super::*;
 use crate::bus::{self, relayed};
 
+/// Share the local keeper with MCP after the forge has announced its origin.
+pub(crate) fn announced(asker: &Asker, origin: &str) -> Keeping {
+    asker.local.as_ref().unwrap().set_forge(Some(origin.to_owned()));
+    Keeping(Way::Signer(asker.clone()))
+}
+
 /// eng (lead `boss`) holding backend (lead `dev-a`, with dev-b).
 pub(crate) fn forest() -> TeamDirectory {
     let mut directory = TeamDirectory::default();

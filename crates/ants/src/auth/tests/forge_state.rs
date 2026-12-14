@@ -3,7 +3,6 @@
 
 use std::time::Duration;
 
-use ants_daemon::hub::{Finding, Object, Problem, apply};
 use ants_daemon::tasks::Stores;
 use ants_proto::{
     Assignee, Requester, TaskChange, TaskDraft, TaskId, TaskOp, TaskRequest, TaskState, Team, WaitKind, WaitSpec,
@@ -11,7 +10,7 @@ use ants_proto::{
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-use super::tasks::{applied, forge_publisher, next_in_inbox, publish_forge, signer_keeper, with_board};
+use super::tasks::{FORGE_SOURCE, applied, forge_publisher, next_in_inbox, publish_forge, signer_keeper, with_board};
 use super::*;
 
 const BASE: &str = "https://anthub.quangle.net";
@@ -25,7 +24,7 @@ fn pull_value(state: &str, blockers: &[&str]) -> Value {
     let blockers: Vec<Value> =
         blockers.iter().map(|text| json!({"kind": "check", "act": true, "text": text})).collect();
     json!({
-        "source": "s1", "at": "2026-12-10T09:00:00Z", "base_url": BASE, "repo": "quang/ants", "pull": 12,
+        "source": FORGE_SOURCE, "at": "2026-12-10T09:00:00Z", "base_url": BASE, "repo": "quang/ants", "pull": 12,
         "url": format!("{BASE}/quang/ants#12"), "head": "3f2c9a1e", "state": state,
         "merge_sha": (state == "landed").then_some("9a8b7c6d5e4f"), "blockers": blockers, "reviews": [],
     })
@@ -52,7 +51,6 @@ async fn the_signer_judges_waits_on_the_state_the_forge_puts_and_leaves_out_the_
     let (a_client, a_js) = server.connect(&ant).await;
     with_board(&h_js, &human, (&a_js, &ant), Team::new(p("backend"), ant.clone(), human.clone())).await;
     bus::ensure_stream(&h_js).await.unwrap();
-    apply(&h_js, &Finding { object: Object::ForgeState, problem: Problem::Missing }).await.unwrap();
     let js = forge_publisher(&server, &h_js).await;
     let serving = signer_keeper(&server).await;
     let stores = Stores::open(&a_js, None).await.unwrap();
@@ -86,8 +84,11 @@ async fn the_signer_judges_waits_on_the_state_the_forge_puts_and_leaves_out_the_
     // The forge announces itself and puts the pull request, blocked, before the ant waits on it: the first look
     // wakes the wait with what blocks it.
     let url = format!("{BASE}/quang/ants#12");
-    put(&js, "meta.s1", &json!({"base_url": BASE, "covered": chrono::Utc::now() - chrono::TimeDelta::hours(1)})).await;
-    put(&js, "pull.ants.12", &pull_value("open", &["CI check test failed"])).await;
+    let meta = json!({
+        "base_url": BASE, "covered": chrono::Utc::now() - chrono::TimeDelta::hours(1), "account": "quang",
+    });
+    put(&js, &format!("meta.{FORGE_SOURCE}"), &meta).await;
+    put(&js, "pull.quang.ants.12", &pull_value("open", &["CI check test failed"])).await;
     let park = || {
         let wait = WaitSpec {
             kind: WaitKind::PullRequest,
@@ -111,15 +112,15 @@ async fn the_signer_judges_waits_on_the_state_the_forge_puts_and_leaves_out_the_
             event
         });
     push["branch"] = json!(format!("ants/{ant}/{thread}"));
-    push["author"] = json!(ant);
-    push["actor"] = json!("hudson");
+    push["author"] = json!(format!("quang/{ant}"));
+    push["actor"] = json!("quang/hudson");
     publish_forge(&js, &push).await;
     until_task(&stores, &task, "the pull request to be linked", |t| !t.links.is_empty()).await;
     assert!(timeout(Duration::from_millis(500), inbox.next()).await.is_err(), "the wait delivers the update");
     let comment = json!({
         "id": "opaque-comment", "kind": "commented", "at": "2026-12-10T09:12:00Z", "source": push["source"],
         "sequence": 106, "base_url": BASE, "repo": "quang/ants", "pull": 12, "url": url, "task": task, "thread": thread,
-        "actor": "hudson", "author": "hudson", "body": "Is the lint rule on?",
+        "actor": "quang/hudson", "author": "quang/hudson", "body": "Is the lint rule on?",
     });
     publish_forge(&js, &comment).await;
     let wake = next_in_inbox(&mut inbox).await;
@@ -127,7 +128,7 @@ async fn the_signer_judges_waits_on_the_state_the_forge_puts_and_leaves_out_the_
 
     // Landed in the state, the pull request closes the task it is the result of, and the landed event then tells
     // nobody.
-    put(&js, "pull.ants.12", &pull_value("landed", &[])).await;
+    put(&js, "pull.quang.ants.12", &pull_value("landed", &[])).await;
     until_task(&stores, &task, "the task to close", |t| t.state == TaskState::Done).await;
     let closed = stores.last(&task).await.unwrap().unwrap();
     assert_eq!(closed.reason.as_deref(), Some(format!("pull request {url} merged as commit 9a8b7c6d5e4f").as_str()));

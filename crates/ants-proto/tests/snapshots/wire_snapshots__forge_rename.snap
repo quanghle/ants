@@ -1,0 +1,9 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "source": "S-01",
+  "old": "previous",
+  "new": "quang"
+}

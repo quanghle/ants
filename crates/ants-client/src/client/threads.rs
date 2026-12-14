@@ -1,7 +1,10 @@
 //! One thread read alone, and the threads a pull request is linked to: what a page of a pull request shows beside it
 //! with the rights of a web device (direct gets naming no subject on the stream and on the task log).
 
-use ants_proto::ThreadId;
+use std::collections::BTreeSet;
+
+use crate::tasks::TaskHistory;
+use ants_proto::{Assignee, TaskChange, ThreadId, Timeline, Timelines, UserId};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -68,5 +71,87 @@ impl Client {
             }
         };
         Ok(pulls::resolve(link, task.as_ref()))
+    }
+}
+
+/// Harness usage reported by prompt ends on a task's assigned threads.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TaskSpend {
+    pub prompts: u64,
+    pub tokens: u64,
+    /// US dollars.
+    pub cost: f64,
+}
+
+// The task retains only a bounded set of threads. Recover older ones from starts, and keep the
+// snapshot links too in case an earlier event could not be read.
+fn attempts(history: &TaskHistory) -> BTreeSet<(&ThreadId, &UserId)> {
+    let mut keys = BTreeSet::new();
+    for (_, event) in &history.events {
+        if let TaskChange::AttemptStarted { ant, thread, .. } = &event.change {
+            keys.insert((thread, ant));
+        }
+    }
+    for link in &history.task.threads {
+        if let Assignee::Ant { ant } = &link.assignee {
+            keys.insert((&link.thread, ant));
+        }
+    }
+    if let Some(attempt) = &history.task.attempt {
+        keys.insert((&attempt.thread, &attempt.ant));
+    }
+    keys
+}
+
+/// Count each reported run on an attempt's thread once, including retries of the same message.
+pub fn task_spend(history: &TaskHistory, timelines: &Timelines) -> TaskSpend {
+    let mut spend = TaskSpend::default();
+    spend.add(&attempts(history), timelines);
+    spend
+}
+
+impl TaskSpend {
+    fn add(&mut self, keys: &BTreeSet<(&ThreadId, &UserId)>, timelines: &Timelines) {
+        for run in timelines.ends() {
+            if keys.contains(&(&run.thread_id, &run.ant)) {
+                self.prompts += 1;
+                self.tokens = self.tokens.saturating_add(run.end.tokens);
+                self.cost += run.end.cost;
+            }
+        }
+    }
+}
+
+impl Client {
+    /// Read only this thread's timeline subjects. Empty bounds cover every retained record, even
+    /// for thread ids without a timestamp. Each prompt end keeps its original reporting time.
+    pub async fn timeline(&self, thread: &ThreadId, bounds: ThreadBounds) -> Result<Timelines, Error> {
+        let mut reader = self.reader(Window { since: bounds.since, until: bounds.until, ..Window::default() });
+        let filter = format!("ants.timeline.{thread}.>");
+        let mut timeline = Timelines::default();
+        while !reader.done {
+            reader
+                .read(&filter, |_, stored| {
+                    if let Ok(record) = serde_json::from_slice::<Timeline>(&stored.payload)
+                        && record.thread_id == *thread
+                    {
+                        timeline.add(&stored.subject, record);
+                    }
+                })
+                .await?;
+        }
+        Ok(timeline)
+    }
+
+    /// Sum lifetime usage across all known attempts, reading each distinct thread once.
+    pub async fn task_spend(&self, history: &TaskHistory) -> Result<TaskSpend, Error> {
+        let mut total = TaskSpend::default();
+        let keys = attempts(history);
+        let threads: BTreeSet<_> = keys.iter().map(|&(thread, _)| thread).collect();
+        for thread in threads {
+            let timeline = self.timeline(thread, ThreadBounds::default()).await?;
+            total.add(&keys, &timeline);
+        }
+        Ok(total)
     }
 }

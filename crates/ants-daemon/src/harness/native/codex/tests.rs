@@ -898,3 +898,58 @@ async fn a_command_codex_completes_after_its_turn_is_reported_as_a_turn_of_its_o
     session.close().await;
     assert!(reported.try_recv().is_err(), "the command completing in its turn is not reported");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_gated_server_requires_the_new_version_and_checks_every_opened_thread() {
+    use crate::tasks::{attempts::tests::Fixture as Tasks, gate::AttemptGate};
+    let Some(tasks) = Tasks::start().await else { return };
+    let (_, _, thread) = tasks.started("Inspect", "m1").await;
+    let ant: ants_proto::UserId = "dev-b".parse().unwrap();
+    let envelope = ants_proto::Envelope::on_thread(thread.clone(), ants_test_support::human(), ant.clone(), "go");
+    let gate = AttemptGate::of(Some(&tasks.stores), &ant, &envelope).await.unwrap().unwrap();
+    let config = json!({"config":{"features":{"unified_exec":false,"multi_agent":false,"multi_agent_v2":false,"code_mode":false,"code_mode_only":false,"non_prefixed_mcp_tool_names":false}}});
+    for method in ["old", "conflict", "thread/start", "thread/resume", "thread/fork"] {
+        let codex = Fixture::new("codex-gated", "");
+        let version = if method == "old" { "0.177.3" } else { "0.177.4" };
+        let mut blocks = handshake_of(version, json!({"type":"apiKey"}));
+        let mut resolved = config.clone();
+        if method == "conflict" {
+            resolved["config"]["features"]["multi_agent"] = json!(true);
+        }
+        blocks.extend([vec![opened(3, THREAD)], vec![ok(4, resolved)], vec![ok(5, json!({"data":[]}))]]);
+        if method == "thread/resume" {
+            blocks.extend([vec![opened(6, "fresh")], vec![ok(7, config.clone())], vec![ok(8, json!({"data":[]}))]]);
+        }
+        codex.script(None, &blocks);
+        let launch = codex.launch(ModelSettings::default()).for_thread(&thread).with_trail_gate(Some(gate.clone()));
+        let err = if method == "thread/fork" {
+            fork(&launch, &SessionId::new(THREAD)).await.unwrap_err()
+        } else {
+            Session::start(&launch, (method == "thread/resume").then(|| SessionId::new(THREAD)))
+                .await
+                .err()
+                .expect("gate rejected")
+        };
+        let message = format!("{err:#}");
+        let expected = match method {
+            "old" => "0.177.4",
+            "conflict" => "feature restrictions",
+            _ => {
+                let calls = codex.received(1);
+                if method == "thread/resume" {
+                    assert_eq!(calls[6]["method"], "thread/start");
+                    assert_eq!(calls[7]["method"], "config/read");
+                    assert_eq!(calls[8]["method"], "hooks/list");
+                    assert_eq!(calls[8]["params"]["threadId"], "fresh");
+                }
+                assert_eq!(calls[3]["method"], method);
+                assert_eq!(calls[4]["method"], "config/read");
+                assert_eq!(calls[5]["method"], "hooks/list");
+                assert_eq!(calls[5]["params"]["threadId"], THREAD);
+                "trusted synchronous trail gate"
+            }
+        };
+        assert!(message.contains(expected), "{method}: {message}");
+    }
+}

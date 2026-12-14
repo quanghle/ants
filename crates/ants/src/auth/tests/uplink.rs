@@ -5,6 +5,21 @@ use ants_test_support::{NatsServer, free_port};
 
 use super::*;
 
+/// What `attempt` answers once it does, for up to a minute: the failure names the last error it gave, which a fault
+/// that never ends shows as itself and not as a bare timeout.
+async fn answered<T>(what: &str, mut attempt: impl AsyncFnMut() -> Result<T, String>) -> T {
+    let start = tokio::time::Instant::now();
+    loop {
+        match attempt().await {
+            Ok(value) => return value,
+            Err(error) => {
+                assert!(start.elapsed() < Duration::from_secs(60), "{what}: gave up after 60s, last: {error}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn the_forge_watches_only_revocations_and_publishes_events_through_its_leaf() {
     use ants_daemon::hub::{Finding, Object, Problem, apply};
@@ -58,24 +73,23 @@ async fn the_forge_watches_only_revocations_and_publishes_events_through_its_lea
         .unwrap();
     let mut js = async_nats::jetstream::with_domain(client, domain.as_str());
     js.set_timeout(Duration::from_secs(2));
-    let mut stream_acked = None;
-    ants_test_support::eventually(
-        "the leaf's uplink to the hub is up and the forge stream acks through it",
-        async || {
-            let published = js.publish("ants.forge.app.pull.1", b"{}".as_slice().into()).await;
-            stream_acked = match published {
-                Ok(ack) => ack.await.ok().map(|ack| ack.stream),
-                Err(_) => None,
-            };
-            stream_acked.is_some()
-        },
-    )
+    // The leaf node learns the hub's JetStream API through the uplink: it answers StreamNotFound until it has.
+    let ack = answered("the leaf node's publish to the forge stream is acked", async || {
+        let ack = js.publish("ants.forge.app.pull.1", b"{}".as_slice().into()).await.map_err(|e| e.to_string())?;
+        ack.await.map_err(|e| e.to_string())
+    })
     .await;
-    assert_eq!(stream_acked.as_deref(), Some(FORGE_STREAM));
-    let queue = js.get_stream_no_info(subject::kv_stream(TASK_QUEUE_BUCKET)).await.unwrap();
+    assert_eq!(ack.stream, FORGE_STREAM);
+    let stream_on_leaf = async |bucket: &str| {
+        answered(&format!("the leaf node reaches the stream of {bucket}"), async || {
+            js.get_stream_no_info(subject::kv_stream(bucket)).await.map_err(|e| e.to_string())
+        })
+        .await
+    };
+    let queue = stream_on_leaf(TASK_QUEUE_BUCKET).await;
     assert!(queue.info_with_subjects(subject::tasks_due(&ant)).await.unwrap().next().await.is_none());
 
-    let stream = js.get_stream_no_info(subject::kv_stream(DEVICES_BUCKET)).await.unwrap();
+    let stream = stream_on_leaf(DEVICES_BUCKET).await;
     let config = pull::Config {
         name: Some(FORGE_REVOCATIONS.to_owned()),
         filter_subject: subject::revoked_devices(),

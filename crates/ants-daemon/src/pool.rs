@@ -681,6 +681,14 @@ impl Pool {
         Restarting { stopped: idle.len(), working }
     }
 
+    pub(crate) fn abort_restarting(&self, thread: &ThreadId) {
+        if let Some(Slot::Ready(live)) = self.slots().get(thread)
+            && live.restarts != self.restarts.load(Ordering::Relaxed)
+        {
+            live.session.abort();
+        }
+    }
+
     /// Stop every harness and wait for them to exit. Prompts still in flight end with an error.
     pub async fn shutdown(self) {
         let slots = self.slots.into_inner().unwrap_or_else(PoisonError::into_inner);

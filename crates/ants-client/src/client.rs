@@ -340,14 +340,14 @@ impl Client {
         Ok(InboxFeed { messages })
     }
 
-    /// The events of the forge on the pull request `number` of the repository `repo` as they are published, from now
-    /// on: the page's live hints of a pull request, which a client takes as the sign to read the forge on. Fails
+    /// The events of the forge on the pull request `number` of the repository `repo` of the account `account` as they
+    /// are published, from now on: the page's live hints of a pull request, which a client takes as the sign to read the forge on. Fails
     /// for a name or number no forge subject has. Credentials that may not hear the forge
     /// ([`Capabilities::forge_read`]) get no error, as the server refuses a subscription after it was made: the feed
     /// yields nothing, so a client asks `forge_read` first.
-    pub async fn forge_pull(&self, repo: &str, number: u64) -> Result<ForgePullFeed, Error> {
+    pub async fn forge_pull(&self, account: &str, repo: &str, number: u64) -> Result<ForgePullFeed, Error> {
         const WHAT: &str = "following the pull request";
-        let subject = ForgeSubject::pull(repo, number).map_err(|e| Error::invalid(WHAT, e))?.to_string();
+        let subject = ForgeSubject::pull(account, repo, number).map_err(|e| Error::invalid(WHAT, e))?.to_string();
         let events = self.subscribe(WHAT, subject.clone()).await?;
         Ok(ForgePullFeed { subject, events })
     }
@@ -415,17 +415,25 @@ impl Reader {
         if self.done {
             return Ok(page);
         }
-        let read = self.read(&mut page).await;
+        let read = self
+            .read(self.filter, |reader, stored| {
+                match reader.parser.entry(stored.seq, stored.stored_at, &stored.subject, &stored.payload) {
+                    Some(entry) if reader.thread.as_ref().is_some_and(|thread| entry.thread_id != *thread) => {}
+                    Some(entry) => page.entries.push(entry),
+                    None => page.skipped += 1,
+                }
+            })
+            .await;
         if read.is_err() || self.done {
             // Answers still on their way belong to no later get.
             self.replies = None;
         }
-        read?;
+        page.relayed = read?;
         (page.next_seq, page.done) = (self.at.seq, self.done);
         Ok(page)
     }
 
-    async fn read(&mut self, page: &mut Page) -> Result<(), Error> {
+    async fn read(&mut self, filter: &str, mut accept: impl FnMut(&mut Self, requests::Stored)) -> Result<u64, Error> {
         const WHAT: &str = "reading the stream";
         if self.replies.is_none() {
             let prefix = ants_proto::inbox_prefix(&self.client.session.human);
@@ -433,14 +441,16 @@ impl Reader {
             let replies = self.client.subscribe(WHAT, reply.clone()).await?;
             self.replies = Some((reply, replies));
         }
-        let Some((reply, replies)) = &mut self.replies else { return Ok(()) };
-        let get = requests::batch_get(self.client.session.domain.as_ref(), self.filter, &self.at, reply.clone());
+        let Some((reply, _)) = &self.replies else { return Ok(0) };
+        let get = requests::batch_get(self.client.session.domain.as_ref(), filter, &self.at, reply.clone());
         self.client.transport.publish(get).await.map_err(|e| Error::transport(WHAT, e))?;
         let (until, until_at) = (self.until, self.until_at);
         let past = |seq: u64| until.is_some_and(|until| seq > until);
         let late = |at: DateTime<Utc>| until_at.is_some_and(|until| at > until);
         let mut got = 0;
+        let mut relayed = 0;
         loop {
+            let Some((_, replies)) = &mut self.replies else { return Ok(relayed) };
             let answer = replies.next(Some(REQUEST_WAIT)).await.map_err(|e| Error::transport(WHAT, e))?;
             match requests::batch_answer(answer)? {
                 Got::Nothing => self.done = true,
@@ -448,7 +458,7 @@ impl Reader {
                 Got::Relayed(seq) if past(seq) => self.done = true,
                 Got::Relayed(seq) => {
                     got += 1;
-                    page.relayed += 1;
+                    relayed += 1;
                     self.at.after(seq);
                     continue;
                 }
@@ -456,15 +466,11 @@ impl Reader {
                 Got::Stored(stored) => {
                     got += 1;
                     self.at.after(stored.seq);
-                    match self.parser.entry(stored.seq, stored.stored_at, &stored.subject, &stored.payload) {
-                        Some(entry) if self.thread.as_ref().is_some_and(|thread| entry.thread_id != *thread) => {}
-                        Some(entry) => page.entries.push(entry),
-                        None => page.skipped += 1,
-                    }
+                    accept(self, stored);
                     continue;
                 }
             }
-            return Ok(());
+            return Ok(relayed);
         }
     }
 }

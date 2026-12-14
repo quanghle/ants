@@ -129,7 +129,7 @@ impl Capabilities {
             memories_read: rights.publishes("ants.memories.x") && rights.hears("ants.memoried.x"),
             hub_version_read: rights.publishes(&holder),
             tasks_read: whole(TASKS_BUCKET),
-            forge_read: rights.hears(&ForgeSubject::pull("x", 1).expect("a pull subject").to_string()),
+            forge_read: rights.hears(&ForgeSubject::pull("x", "x", 1).expect("a pull subject").to_string()),
             permissions_version: version,
         }
     }

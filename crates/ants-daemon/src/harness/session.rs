@@ -168,9 +168,24 @@ pub struct Session {
     id: Arc<Mutex<SessionId>>,
     turns: mpsc::Sender<Turn>,
     task: tokio::task::JoinHandle<()>,
+    cleanup: mpsc::Receiver<()>,
     agent: Option<HarnessAgent>,
     /// What runs in the background.
     background: Work,
+}
+
+tokio::task_local! {
+    static CLEANUP: mpsc::Sender<()>;
+}
+
+/// A process dropped as the connection ends still needs the runtime to reap it and release its descendants.
+/// Keep the session's channel open until the cleanup (including any nested cleanup) finishes.
+pub(super) fn reap(runtime: &tokio::runtime::Handle, work: impl Future<Output = ()> + Send + 'static) {
+    if let Ok(guard) = CLEANUP.try_with(Clone::clone) {
+        runtime.spawn(CLEANUP.scope(guard, work));
+    } else {
+        runtime.spawn(work);
+    }
 }
 
 impl Session {
@@ -194,7 +209,9 @@ impl Session {
         }
         let background = Work::of(launch.runs.clone());
         let shared = (id.clone(), background.clone());
-        let task = tokio::spawn(serve(launch.clone(), resume, rebuild, shared, opened_tx, turns_rx));
+        let (guard, cleanup) = mpsc::channel(1);
+        let connection = serve(launch.clone(), resume, rebuild, shared, opened_tx, turns_rx);
+        let task = tokio::spawn(CLEANUP.scope(guard, connection));
         // Given up on before the session opens (a timed-out probe), the harness stops.
         let mut abort = AbortOnDrop(Some(task.abort_handle()));
         let opened =
@@ -206,7 +223,7 @@ impl Session {
             }
             StartFailed { harness: launch.harness.name.clone(), detail: format!("{e:#}") }.into()
         })?;
-        Ok(Self { id, turns, task, agent, background })
+        Ok(Self { id, turns, task, cleanup, agent, background })
     }
 
     /// The agent the harness runs, as it named itself in `initialize`; None when it did not.
@@ -247,6 +264,10 @@ impl Session {
         answer.await.map_err(|_| anyhow!("harness exited mid-prompt"))?
     }
 
+    pub(crate) fn abort(&self) {
+        self.task.abort();
+    }
+
     /// Stop the harness and wait for it to exit, killing it after `CLOSE_GRACE`: a prompt abandoned mid-way, as on
     /// a second stop, does not keep the daemon running.
     pub async fn close(mut self) {
@@ -257,8 +278,10 @@ impl Session {
             Err(_) => {
                 tracing::warn!("the harness did not exit; killing it");
                 self.task.abort();
+                let _ = self.task.await;
             }
         }
+        let _ = self.cleanup.recv().await;
     }
 }
 

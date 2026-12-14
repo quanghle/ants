@@ -212,18 +212,10 @@ pub(crate) fn reload(path: &Path, config: Option<&Path>, leaf_config: Option<&Pa
     let ants: Vec<&UserId> =
         summary.ants.iter().filter(|(_, c)| c.as_deref().is_some_and(|c| same_file(c, path))).map(|(a, _)| a).collect();
     let uplink = leaf_uplink(leaf_config).filter(|(_, uplink)| same_file(uplink, path));
-    let mut services = Services::local();
+    let mut services = Services::active();
     if !ants.is_empty() {
         let ants = ants.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
-        match services.apply(Service::Daemon, Action::Reload, &config) {
-            Outcome::Done(command) => println!("daemon reloaded to serve {ants} with them ({command})"),
-            Outcome::NotRunning => println!("the daemon service is not running; it uses them once started"),
-            outcome => println!(
-                "{}serve {ants} with them: reload `ants daemon` with SIGHUP, or its service ({})",
-                failure(outcome),
-                crate::service::manual(Service::Daemon, Action::Reload)
-            ),
-        }
+        println!("{}", daemon_reloaded(&mut services, &ants, &config));
     }
     if let Some((conf, _)) = &uplink {
         println!("{}", leaf::use_renewed_uplink(conf, |action| natsd::apply(conf, action)));
@@ -235,6 +227,19 @@ pub(crate) fn reload(path: &Path, config: Option<&Path>, leaf_config: Option<&Pa
         );
     }
     Ok(())
+}
+
+/// What came of reloading the daemon serving `ants` from `config` ([`Services::apply`]), or how to do it by hand.
+fn daemon_reloaded(services: &mut Services, ants: &str, config: &Path) -> String {
+    match services.apply(Service::Daemon, Action::Reload, config) {
+        Outcome::Done(command) => format!("daemon reloaded to serve {ants} with them ({command})"),
+        Outcome::NotRunning => "the daemon service is not running; it uses them once started".to_owned(),
+        outcome => format!(
+            "{}serve {ants} with them: reload `ants daemon` with SIGHUP, or its service ({})",
+            failure(outcome),
+            services.manual(Service::Daemon, Action::Reload)
+        ),
+    }
 }
 
 #[cfg(test)]

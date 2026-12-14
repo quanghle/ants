@@ -2,16 +2,20 @@
 //! stream [`FORGE_STREAM`]: the contract of docs/design/forge-waits.md, which anthub or any other bus forge implements
 //! at a pinned `ants-proto` release and the keeper of `ants signer` reads.
 //!
-//! - The keys ([`ForgeKey`]): `meta.<source>`, the forge's announcement of itself, `clock.<source>`, put only to read
-//!   the NATS server's time off its entry, `pull.<repo>.<n>` and `run.<repo>.<run_id>`. A key names the plain
-//!   repository: the bucket is the account's own, as the subjects `ants.forge.REPO.*` are.
-//! - The values ([`ForgeMeta`], [`ForgePull`], [`ForgeRun`]), JSON objects. A reader ignores a field it does not know.
+//! - The keys ([`ForgeKey`]): `rename.<old>`, an account rename, `meta.<source>`, the forge's announcement of itself,
+//!   `clock.<source>`, put only to read
+//!   the NATS server's time off its entry, `pull.<account>.<repo>.<n>` and `run.<account>.<repo>.<run_id>`. A key names
+//!   the account and the repository, as the subjects `ants.forge.<account>.<repo>.*` do: the bucket is the bus's,
+//!   shared by the accounts of the forge.
+//! - The values ([`ForgeRename`], [`ForgeMeta`], [`ForgePull`], [`ForgeRun`]), JSON objects. A reader ignores a field it does not know.
 //! - The URLs a wait names a pull request or a check run by ([`ForgePullUrl`], [`ForgeRunUrl`]):
 //!   `https://HOST/ACCOUNT/REPO#N` and `https://HOST/ACCOUNT/REPO/runs/ID`, which no GitHub or Forgejo URL is.
 //! - What makes a value fit its key ([`ForgeKey::read`], [`ForgeValue::check`]): a value that does not is as good as
 //!   absent to a reader, and a writer checks what it puts.
 //! - The events a forge publishes on the stream [`FORGE_STREAM`] ([`ForgeEvent`], [`ForgeChange`], [`ForgeCheck`]),
 //!   their subjects ([`ForgeSubject`]) and what makes an event fit its message ([`ForgeEvent::check`]).
+//! - Who made a change ([`ForgeMember`]): `<account>/<member>`, the account of the bus the member belongs to and the
+//!   member's user id there.
 //!
 //! Every free-form text of a value (`text`, `body`, `summary`, `log_tail`, `name`, `runner`) is untrusted data to a
 //! reader.
@@ -22,7 +26,7 @@ use std::str::FromStr;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{TaskId, ThreadId, UserId};
+use crate::{Error, TaskId, ThreadId, UserId};
 
 mod event;
 
@@ -90,20 +94,87 @@ fn segment(what: &'static str, text: &str, ok: fn(&str) -> bool) -> Result<Strin
     if ok(text) { Ok(text.to_owned()) } else { Err(ForgeError::Segment { what, value: text.to_owned() }) }
 }
 
+/// A member of an account of the bus, as a forge names who made a change: `<account>/<member>`, the account a name as
+/// [`is_name`] has it and the member a [`UserId`]. There is no bare form: a forge leaves out the actor of what a server
+/// did, rather than name one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ForgeMember {
+    account: String,
+    member: UserId,
+}
+
+impl ForgeMember {
+    pub fn new(account: &str, member: UserId) -> Result<Self, ForgeError> {
+        Ok(Self { account: segment("account", account, is_name)?, member })
+    }
+
+    /// The account of the bus the member belongs to.
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    /// The member's user id in its account.
+    pub fn member(&self) -> &UserId {
+        &self.member
+    }
+
+    /// The member's user id, if the member belongs to `account`: a reader of the account's bus knows no other member
+    /// than its own, whatever name another account's has.
+    pub fn local_if(&self, account: &str) -> Option<&UserId> {
+        (self.account == account).then_some(&self.member)
+    }
+}
+
+impl FromStr for ForgeMember {
+    type Err = ForgeError;
+    fn from_str(s: &str) -> Result<Self, ForgeError> {
+        let bad = || ForgeError::Segment { what: "forge member", value: s.to_owned() };
+        let (account, member) = s.split_once('/').ok_or_else(bad)?;
+        let member = member.parse::<UserId>().map_err(|_: Error| bad())?;
+        Self::new(account, member).map_err(|_| bad())
+    }
+}
+
+impl TryFrom<String> for ForgeMember {
+    type Error = ForgeError;
+    fn try_from(s: String) -> Result<Self, ForgeError> {
+        s.parse()
+    }
+}
+
+impl From<ForgeMember> for String {
+    fn from(member: ForgeMember) -> String {
+        member.to_string()
+    }
+}
+
+impl fmt::Display for ForgeMember {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.account, self.member)
+    }
+}
+
 /// A key of the forge's state.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ForgeKey {
     /// `meta.<source>`.
     Meta { source: String },
+    /// `rename.<old>`.
+    Rename { old: String },
     /// `clock.<source>`.
     Clock { source: String },
-    /// `pull.<repo>.<number>`.
-    Pull { repo: String, number: u64 },
-    /// `run.<repo>.<run_id>`.
-    Run { repo: String, run_id: String },
+    /// `pull.<account>.<repo>.<number>`.
+    Pull { account: String, repo: String, number: u64 },
+    /// `run.<account>.<repo>.<run_id>`.
+    Run { account: String, repo: String, run_id: String },
 }
 
 impl ForgeKey {
+    pub fn rename(old: &str) -> Result<Self, ForgeError> {
+        Ok(Self::Rename { old: segment("old", old, is_name)? })
+    }
+
     pub fn meta(source: &str) -> Result<Self, ForgeError> {
         Ok(Self::Meta { source: segment("source", source, is_source)? })
     }
@@ -112,18 +183,20 @@ impl ForgeKey {
         Ok(Self::Clock { source: segment("source", source, is_source)? })
     }
 
-    /// The key of pull request `number` of the repository `repo`, which is plain: no account.
-    pub fn pull(repo: &str, number: u64) -> Result<Self, ForgeError> {
+    /// The key of pull request `number` of the repository `account`/`repo`.
+    pub fn pull(account: &str, repo: &str, number: u64) -> Result<Self, ForgeError> {
+        let account = segment("account", account, is_name)?;
         let repo = segment("repository name", repo, is_name)?;
         if number == 0 {
             return Err(ForgeError::Segment { what: "pull request number", value: number.to_string() });
         }
-        Ok(Self::Pull { repo, number })
+        Ok(Self::Pull { account, repo, number })
     }
 
-    /// The key of check run `run_id` of the repository `repo`, which is plain: no account.
-    pub fn run(repo: &str, run_id: &str) -> Result<Self, ForgeError> {
+    /// The key of check run `run_id` of the repository `account`/`repo`.
+    pub fn run(account: &str, repo: &str, run_id: &str) -> Result<Self, ForgeError> {
         Ok(Self::Run {
+            account: segment("account", account, is_name)?,
             repo: segment("repository name", repo, is_name)?,
             run_id: segment("run id", run_id, is_run_id)?,
         })
@@ -132,20 +205,17 @@ impl ForgeKey {
     /// The key `key` of the bucket names.
     pub fn parse(key: &str) -> Result<Self, ForgeError> {
         let bad = || ForgeError::Key(key.to_owned());
-        let mut parts = key.split('.');
-        let (kind, first, rest) = (parts.next(), parts.next().ok_or_else(bad)?, parts.next());
-        if parts.next().is_some() {
-            return Err(bad());
-        }
-        match (kind, rest) {
-            (Some("meta"), None) => Self::meta(first),
-            (Some("clock"), None) => Self::clock(first),
-            (Some("pull"), Some(number)) => {
+        let parts: Vec<&str> = key.split('.').collect();
+        match parts[..] {
+            ["rename", old] => Self::rename(old),
+            ["meta", source] => Self::meta(source),
+            ["clock", source] => Self::clock(source),
+            ["pull", account, repo, number] => {
                 let canonical = !number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit());
                 let number = number.parse::<u64>().ok().filter(|_| canonical).ok_or_else(bad)?;
-                Self::pull(first, number)
+                Self::pull(account, repo, number)
             }
-            (Some("run"), Some(run_id)) => Self::run(first, run_id),
+            ["run", account, repo, run_id] => Self::run(account, repo, run_id),
             _ => Err(bad()),
         }
     }
@@ -157,6 +227,7 @@ impl ForgeKey {
             serde_json::from_slice(bytes).map_err(|e| ForgeError::Unreadable(e.to_string()))
         }
         let value = match self {
+            Self::Rename { .. } => ForgeValue::Rename(json(bytes)?),
             Self::Meta { .. } => ForgeValue::Meta(json(bytes)?),
             Self::Clock { .. } => return Ok(ForgeValue::Clock),
             Self::Pull { .. } => ForgeValue::Pull(Box::new(json(bytes)?)),
@@ -170,10 +241,11 @@ impl ForgeKey {
 impl fmt::Display for ForgeKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Rename { old } => write!(f, "rename.{old}"),
             Self::Meta { source } => write!(f, "meta.{source}"),
             Self::Clock { source } => write!(f, "clock.{source}"),
-            Self::Pull { repo, number } => write!(f, "pull.{repo}.{number}"),
-            Self::Run { repo, run_id } => write!(f, "run.{repo}.{run_id}"),
+            Self::Pull { account, repo, number } => write!(f, "pull.{account}.{repo}.{number}"),
+            Self::Run { account, repo, run_id } => write!(f, "run.{account}.{repo}.{run_id}"),
         }
     }
 }
@@ -188,6 +260,7 @@ impl FromStr for ForgeKey {
 /// What a key of the forge's state holds, as [`ForgeKey::read`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgeValue {
+    Rename(ForgeRename),
     Meta(ForgeMeta),
     /// A `clock` key's value, which is not read.
     Clock,
@@ -196,16 +269,40 @@ pub enum ForgeValue {
 }
 
 impl ForgeValue {
-    /// Whether the value fits `key`: of its kind, and what [`ForgeMeta::check`], [`ForgePull::check`] and
-    /// [`ForgeRun::check`] say.
+    /// Whether the value fits `key`: of its kind, and what [`ForgeMeta::check`], [`ForgeRename::check`],
+    /// [`ForgePull::check`] and [`ForgeRun::check`] say.
     pub fn check(&self, key: &ForgeKey) -> Result<(), ForgeError> {
         match (key, self) {
+            (ForgeKey::Rename { old }, Self::Rename(rename)) => rename.check(old),
             (ForgeKey::Meta { source }, Self::Meta(meta)) => meta.check(source),
             (ForgeKey::Clock { .. }, Self::Clock) => Ok(()),
-            (ForgeKey::Pull { repo, number }, Self::Pull(pull)) => pull.check(repo, *number),
-            (ForgeKey::Run { repo, run_id }, Self::Run(run)) => run.check(repo, run_id),
+            (ForgeKey::Pull { account, repo, number }, Self::Pull(pull)) => pull.check(account, repo, *number),
+            (ForgeKey::Run { account, repo, run_id }, Self::Run(run)) => run.check(account, repo, run_id),
             _ => Err(ForgeError::Misfit(format!("{key} holds a value of another kind"))),
         }
+    }
+}
+
+/// A change of account handle under `rename.<old>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeRename {
+    pub source: String,
+    pub old: String,
+    pub new: String,
+}
+
+impl ForgeRename {
+    pub fn check(&self, old: &str) -> Result<(), ForgeError> {
+        segment("source", &self.source, is_source)?;
+        segment("old", &self.old, is_name)?;
+        segment("new", &self.new, is_name)?;
+        if self.old != old || self.old == self.new {
+            return Err(ForgeError::Misfit(format!(
+                "invalid rename from {} to {} under rename.{old}",
+                self.old, self.new
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -218,12 +315,19 @@ pub struct ForgeMeta {
     /// What the state holds of the forge's database: every change committed before this time, by the NATS clock, has
     /// its keys put.
     pub covered: DateTime<Utc>,
+    /// The account of the bus the forge serves: a [`ForgeMember`] of it is a user of the bus's own.
+    pub account: String,
+    /// What the state holds of the boards of the accounts the forge serves besides its own, when the forge says: every
+    /// change of theirs committed before this time has its keys put.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boards_covered: Option<DateTime<Utc>>,
 }
 
 impl ForgeMeta {
     /// Whether the announcement is one of source `source`: a source and an origin as the contract has them.
     pub fn check(&self, source: &str) -> Result<(), ForgeError> {
         segment("source", source, is_source)?;
+        segment("account", &self.account, is_name)?;
         if !origin_ok(&self.base_url) {
             return Err(ForgeError::Origin(self.base_url.clone()));
         }
@@ -291,7 +395,7 @@ pub enum ForgeReviewVerdict {
 /// One review posted on a pull request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgeReview {
-    pub reviewer: UserId,
+    pub reviewer: ForgeMember,
     pub verdict: ForgeReviewVerdict,
     /// The commit reviewed.
     pub sha: String,
@@ -304,7 +408,7 @@ pub struct ForgeReview {
     pub truncated: bool,
 }
 
-/// A pull request, under `pull.<repo>.<n>`.
+/// A pull request, under `pull.<account>.<repo>.<n>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgePull {
     /// The forge's database that wrote it: the `source` of the `meta` it was written under.
@@ -312,7 +416,7 @@ pub struct ForgePull {
     /// When the forge put it, by its own clock: no wait goes by it.
     pub at: DateTime<Utc>,
     pub base_url: String,
-    /// The repository: `REPO`, or `ACCOUNT/REPO`.
+    /// The repository: `ACCOUNT/REPO`.
     pub repo: String,
     pub pull: u64,
     /// `BASE_URL/ACCOUNT/REPO#N`.
@@ -345,11 +449,11 @@ impl ForgePull {
         self.name().split_once('/').map_or("", |(account, _)| account)
     }
 
-    /// Whether the value is of the pull request `number` of the repository `repo`, which is its key
-    /// `pull.REPO.NUMBER`: `pull` is the number, `repo` is `REPO` or `ACCOUNT/REPO` and the URL is
+    /// Whether the value is of the pull request `number` of the repository `account`/`repo`, which is its key
+    /// `pull.ACCOUNT.REPO.NUMBER`: `pull` is the number, `repo` is `ACCOUNT/REPO` and the URL is
     /// `BASE_URL/ACCOUNT/REPO#NUMBER`, a URL of a bus forge, over a source and an origin as the contract has them.
-    pub fn check(&self, repo: &str, number: u64) -> Result<(), ForgeError> {
-        ForgeKey::pull(repo, number)?;
+    pub fn check(&self, account: &str, repo: &str, number: u64) -> Result<(), ForgeError> {
+        ForgeKey::pull(account, repo, number)?;
         segment("source", &self.source, is_source)?;
         if !origin_ok(&self.base_url) {
             return Err(ForgeError::Origin(self.base_url.clone()));
@@ -358,8 +462,8 @@ impl ForgePull {
             return Err(ForgeError::Misfit(format!("its number is {}, not {number}", self.pull)));
         }
         let tail = format!("#{number}");
-        let name = named(&self.url, &self.base_url, &tail, repo).ok_or_else(|| ForgeError::Url(self.url.clone()))?;
-        misfit_repo(&self.repo, repo, name)
+        named(&self.url, &self.base_url, &tail, account, repo).ok_or_else(|| ForgeError::Url(self.url.clone()))?;
+        misfit_repo(&self.repo, account, repo)
     }
 }
 
@@ -393,7 +497,7 @@ impl ForgeRunState {
     }
 }
 
-/// A check run, under `run.<repo>.<run_id>`.
+/// A check run, under `run.<account>.<repo>.<run_id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgeRun {
     /// The forge's database that wrote it: the `source` of the `meta` it was written under.
@@ -401,7 +505,7 @@ pub struct ForgeRun {
     /// When the forge put it, by its own clock: no wait goes by it.
     pub at: DateTime<Utc>,
     pub base_url: String,
-    /// The repository: `REPO`, or `ACCOUNT/REPO`.
+    /// The repository: `ACCOUNT/REPO`.
     pub repo: String,
     pub run_id: String,
     /// `BASE_URL/ACCOUNT/REPO/runs/RUN_ID`.
@@ -433,11 +537,11 @@ impl ForgeRun {
         self.name().split_once('/').map_or("", |(account, _)| account)
     }
 
-    /// Whether the value is of the check run `run_id` of the repository `repo`, which is its key
-    /// `run.REPO.RUN_ID`: `run_id` is the id, `repo` is `REPO` or `ACCOUNT/REPO` and the URL is
+    /// Whether the value is of the check run `run_id` of the repository `account`/`repo`, which is its key
+    /// `run.ACCOUNT.REPO.RUN_ID`: `run_id` is the id, `repo` is `ACCOUNT/REPO` and the URL is
     /// `BASE_URL/ACCOUNT/REPO/runs/RUN_ID`, over a source and an origin as the contract has them.
-    pub fn check(&self, repo: &str, run_id: &str) -> Result<(), ForgeError> {
-        ForgeKey::run(repo, run_id)?;
+    pub fn check(&self, account: &str, repo: &str, run_id: &str) -> Result<(), ForgeError> {
+        ForgeKey::run(account, repo, run_id)?;
         segment("source", &self.source, is_source)?;
         if !origin_ok(&self.base_url) {
             return Err(ForgeError::Origin(self.base_url.clone()));
@@ -446,25 +550,20 @@ impl ForgeRun {
             return Err(ForgeError::Misfit(format!("its run id is {:?}, not {run_id:?}", self.run_id)));
         }
         let tail = format!("/runs/{run_id}");
-        let name = named(&self.url, &self.base_url, &tail, repo).ok_or_else(|| ForgeError::Url(self.url.clone()))?;
-        misfit_repo(&self.repo, repo, name)
+        named(&self.url, &self.base_url, &tail, account, repo).ok_or_else(|| ForgeError::Url(self.url.clone()))?;
+        misfit_repo(&self.repo, account, repo)
     }
 }
 
-/// `ACCOUNT/REPO` as `url` names it after `base_url` and before `tail`, if the account is a name and the repository is
-/// `repo`.
-fn named<'a>(url: &'a str, base_url: &str, tail: &str, repo: &str) -> Option<&'a str> {
+/// Whether `url` is `base_url`, `/ACCOUNT/REPO` and `tail`: the account and the repository the key names.
+fn named(url: &str, base_url: &str, tail: &str, account: &str, repo: &str) -> Option<()> {
     let name = url.strip_prefix(base_url)?.strip_prefix('/')?.strip_suffix(tail)?;
-    let (account, last) = name.split_once('/')?;
-    (is_name(account) && last == repo).then_some(name)
+    (name.split_once('/') == Some((account, repo))).then_some(())
 }
 
-fn misfit_repo(value: &str, repo: &str, name: &str) -> Result<(), ForgeError> {
-    if value == repo || value == name {
-        Ok(())
-    } else {
-        Err(ForgeError::Misfit(format!("its repository is {value:?}, not {repo:?} or {name:?}")))
-    }
+fn misfit_repo(value: &str, account: &str, repo: &str) -> Result<(), ForgeError> {
+    let name = format!("{account}/{repo}");
+    if value == name { Ok(()) } else { Err(ForgeError::Misfit(format!("its repository is {value:?}, not {name:?}"))) }
 }
 
 /// The origin of `url`, its scheme and host lowercased, and what follows the host's slash.
@@ -498,9 +597,9 @@ impl ForgePullUrl {
         ok.then(|| Self { origin, account: account.to_owned(), repo: repo.to_owned(), number })
     }
 
-    /// Its key in the forge's state: `pull.REPO.N`, the account left out as the bucket is the account's own.
+    /// Its key in the forge's state: `pull.ACCOUNT.REPO.N`.
     pub fn key(&self) -> ForgeKey {
-        ForgeKey::Pull { repo: self.repo.clone(), number: self.number }
+        ForgeKey::Pull { account: self.account.clone(), repo: self.repo.clone(), number: self.number }
     }
 }
 
@@ -531,9 +630,9 @@ impl ForgeRunUrl {
         ok.then(|| Self { origin, account: account.to_owned(), repo: repo.to_owned(), run_id: run_id.to_owned() })
     }
 
-    /// Its key in the forge's state: `run.REPO.ID`, the account left out as the bucket is the account's own.
+    /// Its key in the forge's state: `run.ACCOUNT.REPO.ID`.
     pub fn key(&self) -> ForgeKey {
-        ForgeKey::Run { repo: self.repo.clone(), run_id: self.run_id.clone() }
+        ForgeKey::Run { account: self.account.clone(), repo: self.repo.clone(), run_id: self.run_id.clone() }
     }
 }
 
@@ -545,8 +644,8 @@ impl fmt::Display for ForgeRunUrl {
 
 #[cfg(test)]
 mod tests {
-    //! The forge's keys and URLs name the repository and the account as the contract has them, and a value is read
-    //! only under a key it fits.
+    //! The forge's keys, subjects and URLs name the account and the repository as the contract has them, a member is
+    //! named by its account, and a value is read only under a key it fits.
 
     use super::*;
 
@@ -593,17 +692,50 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_must_fit_its_key_and_change_the_handle() {
+        let key = ForgeKey::parse("rename.old").unwrap();
+        assert!(ForgeKey::parse("rename.Bad").is_err());
+        let read = |source, old, new| {
+            let value = serde_json::json!({"source":source,"old":old,"new":new});
+            key.read(&serde_json::to_vec(&value).unwrap())
+        };
+        assert!(matches!(read("s1","old","new"), Ok(ForgeValue::Rename(r)) if r.new == "new"));
+        assert!(read("", "old", "new").is_err());
+        assert!(read("s1", "other", "new").is_err());
+        assert!(read("s1", "old", "Bad").is_err());
+        assert!(read("s1", "old", "old").is_err());
+    }
+
+    #[test]
     fn keys_are_built_and_parsed_back() {
         for (key, text) in [
+            (ForgeKey::rename("old").unwrap(), "rename.old"),
             (ForgeKey::meta("S-1").unwrap(), "meta.S-1"),
             (ForgeKey::clock("s_2").unwrap(), "clock.s_2"),
-            (ForgeKey::pull("ants", 7).unwrap(), "pull.ants.7"),
-            (ForgeKey::run("ants", "R-1").unwrap(), "run.ants.R-1"),
+            (ForgeKey::pull("quang", "ants", 7).unwrap(), "pull.quang.ants.7"),
+            (ForgeKey::run("quang", "ants", "R-1").unwrap(), "run.quang.ants.R-1"),
         ] {
             assert_eq!(key.to_string(), text);
             assert_eq!(ForgeKey::parse(text).unwrap(), key);
             assert_eq!(text.parse::<ForgeKey>().unwrap(), key);
         }
+    }
+
+    #[test]
+    fn an_account_or_a_repository_named_as_a_keyword_of_the_key_is_read_by_position() {
+        for (text, key) in [
+            ("pull.pull.pull.3", ForgeKey::pull("pull", "pull", 3).unwrap()),
+            ("pull.quang.pull.3", ForgeKey::pull("quang", "pull", 3).unwrap()),
+            ("pull.meta.run.3", ForgeKey::pull("meta", "run", 3).unwrap()),
+            ("run.pull.run.R-1", ForgeKey::run("pull", "run", "R-1").unwrap()),
+            ("run.quang.meta.R-1", ForgeKey::run("quang", "meta", "R-1").unwrap()),
+        ] {
+            assert_eq!(key.to_string(), text);
+            assert_eq!(ForgeKey::parse(text).unwrap(), key);
+        }
+        assert_eq!(ForgeKey::parse("meta.pull").unwrap(), ForgeKey::meta("pull").unwrap());
+        assert!(ForgeKey::parse("pull.quang.pull").is_err(), "no number");
+        assert!(ForgeKey::parse("meta.quang.pull").is_err());
     }
 
     #[test]
@@ -614,22 +746,43 @@ mod tests {
             "meta.",
             "meta.a.b",
             "clock.a b",
-            "pull.ants",
-            "pull.ants.0",
-            "pull.ants.07",
-            "pull.ants.+7",
-            "pull.ants.7.8",
-            "pull.Ants.7",
+            "pull.ants.7",
+            "pull.quang.ants",
+            "pull.quang.ants.0",
+            "pull.quang.ants.07",
+            "pull.quang.ants.+7",
+            "pull.quang.ants.7.8",
+            "pull.Quang.ants.7",
+            "pull.quang.Ants.7",
+            "pull..ants.7",
             "pull.quang/ants.7",
             "run.ants",
-            "run.ants.R.1",
-            "run.Ants.R-1",
-            "other.ants.7",
+            "run.ants.R-1",
+            "run.quang.ants",
+            "run.quang.ants.R.1",
+            "run.quang.Ants.R-1",
+            "other.quang.ants.7",
         ] {
             assert!(ForgeKey::parse(key).is_err(), "{key:?}");
         }
-        assert!(ForgeKey::pull("ants", 0).is_err());
-        assert!(ForgeKey::run("ants", "").is_err());
+        assert!(ForgeKey::pull("quang", "ants", 0).is_err());
+        assert!(ForgeKey::pull("", "ants", 1).is_err());
+        assert!(ForgeKey::run("quang", "ants", "").is_err());
+    }
+
+    #[test]
+    fn a_member_is_named_by_its_account() {
+        let member: ForgeMember = "quang/rauru".parse().unwrap();
+        assert_eq!((member.account(), member.member().as_str()), ("quang", "rauru"));
+        assert_eq!(member.to_string(), "quang/rauru");
+        assert_eq!(serde_json::to_string(&member).unwrap(), r#""quang/rauru""#);
+        assert_eq!(serde_json::from_str::<ForgeMember>(r#""quang/rauru""#).unwrap(), member);
+        assert_eq!(member.local_if("quang"), Some(&"rauru".parse().unwrap()));
+        assert_eq!(member.local_if("other"), None, "a member of another account is not the bus's own");
+        for bad in ["", "rauru", "/rauru", "quang/", "Quang/rauru", "quang/a/b", "quang/a b", "quang//rauru"] {
+            assert!(bad.parse::<ForgeMember>().is_err(), "{bad:?}");
+            assert!(serde_json::from_value::<ForgeMember>(serde_json::json!(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -640,7 +793,7 @@ mod tests {
             ForgePullUrl { origin: BASE.to_owned(), account: "quang".to_owned(), repo: "ants".to_owned(), number: 7 }
         );
         assert_eq!(url.to_string(), "https://hub.example/quang/ants#7");
-        assert_eq!(url.key().to_string(), "pull.ants.7");
+        assert_eq!(url.key().to_string(), "pull.quang.ants.7");
         assert!(ForgePullUrl::parse("http://localhost:3000/a/b#1").is_some());
         for url in [
             "https://hub.example/ants#7",
@@ -670,7 +823,7 @@ mod tests {
     fn a_check_run_url_is_account_qualified() {
         let url = ForgeRunUrl::parse("https://hub.example/quang/ants/runs/R-1").unwrap();
         assert_eq!(url.to_string(), "https://hub.example/quang/ants/runs/R-1");
-        assert_eq!(url.key().to_string(), "run.ants.R-1");
+        assert_eq!(url.key().to_string(), "run.quang.ants.R-1");
         for url in [
             "https://hub.example/ants/runs/R-1",
             "https://hub.example/quang/ants/runs/",
@@ -686,61 +839,72 @@ mod tests {
 
     #[test]
     fn a_pull_request_is_read_under_the_key_it_fits() {
-        let key = ForgeKey::pull("ants", 7).unwrap();
-        for repo in ["ants", "quang/ants"] {
-            let value = pull(repo, "https://hub.example/quang/ants#7");
-            let read = key.read(&serde_json::to_vec(&value).unwrap()).unwrap();
-            let ForgeValue::Pull(read) = read else { panic!("not a pull request") };
-            assert_eq!((read.name(), read.account()), ("quang/ants", "quang"));
-        }
+        let key = ForgeKey::pull("quang", "ants", 7).unwrap();
+        let value = pull("quang/ants", "https://hub.example/quang/ants#7");
+        let read = key.read(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let ForgeValue::Pull(read) = read else { panic!("not a pull request") };
+        assert_eq!((read.name(), read.account()), ("quang/ants", "quang"));
         for (repo, url) in [
+            ("ants", "https://hub.example/quang/ants#7"),
             ("quang/ants", "https://hub.example/ants#7"),
             ("quang/ants", "https://hub.example/quang/tools#7"),
+            ("quang/ants", "https://hub.example/other/ants#7"),
             ("quang/ants", "https://hub.example/quang/ants#8"),
             ("quang/tools", "https://hub.example/quang/ants#7"),
+            ("other/ants", "https://hub.example/quang/ants#7"),
             ("quang/ants", "https://other.example/quang/ants#7"),
         ] {
-            assert!(pull(repo, url).check("ants", 7).is_err(), "{repo} {url}");
+            assert!(pull(repo, url).check("quang", "ants", 7).is_err(), "{repo} {url}");
         }
-        assert!(pull("ants", "https://hub.example/quang/ants#7").check("ants", 8).is_err());
-        assert!(pull("ants", "https://hub.example/quang/ants#7").check("tools", 7).is_err());
-        let mut bad = pull("ants", "https://hub.example/quang/ants#7");
+        let ok = pull("quang/ants", "https://hub.example/quang/ants#7");
+        assert!(ok.check("quang", "ants", 8).is_err());
+        assert!(ok.check("quang", "tools", 7).is_err());
+        assert!(ok.check("other", "ants", 7).is_err(), "the same repository name of another account");
+        let mut bad = ok.clone();
         bad.source = "a.b".to_owned();
-        assert!(bad.check("ants", 7).is_err());
-        bad = pull("ants", "https://hub.example/quang/ants#7");
+        assert!(bad.check("quang", "ants", 7).is_err());
+        bad = ok;
         bad.base_url = "https://hub.example/".to_owned();
         bad.url = "https://hub.example//quang/ants#7".to_owned();
-        assert!(bad.check("ants", 7).is_err(), "a base URL has no trailing slash");
+        assert!(bad.check("quang", "ants", 7).is_err(), "a base URL has no trailing slash");
     }
 
     #[test]
     fn a_check_run_is_read_under_the_key_it_fits() {
-        let key = ForgeKey::run("ants", "R-1").unwrap();
+        let key = ForgeKey::run("quang", "ants", "R-1").unwrap();
         let value = run("quang/ants", "https://hub.example/quang/ants/runs/R-1");
         let ForgeValue::Run(read) = key.read(&serde_json::to_vec(&value).unwrap()).unwrap() else { panic!() };
         assert_eq!((read.name(), read.account()), ("quang/ants", "quang"));
         for (repo, url) in [
+            ("ants", "https://hub.example/quang/ants/runs/R-1"),
             ("quang/ants", "https://hub.example/ants/runs/R-1"),
             ("quang/ants", "https://hub.example/quang/tools/runs/R-1"),
+            ("quang/ants", "https://hub.example/other/ants/runs/R-1"),
             ("quang/ants", "https://hub.example/quang/ants/runs/R-2"),
         ] {
-            assert!(run(repo, url).check("ants", "R-1").is_err(), "{repo} {url}");
+            assert!(run(repo, url).check("quang", "ants", "R-1").is_err(), "{repo} {url}");
         }
+        assert!(value.check("other", "ants", "R-1").is_err(), "the same repository name of another account");
     }
 
     #[test]
     fn a_value_of_another_kind_than_its_key_is_refused() {
-        let meta = serde_json::json!({ "base_url": BASE, "covered": "2026-12-10T09:00:00Z" });
+        let meta = serde_json::json!({ "base_url": BASE, "covered": "2026-12-10T09:00:00Z", "account": "quang" });
         let bytes = serde_json::to_vec(&meta).unwrap();
         assert!(matches!(ForgeKey::meta("S-1").unwrap().read(&bytes), Ok(ForgeValue::Meta(_))));
-        assert!(matches!(ForgeKey::pull("ants", 7).unwrap().read(&bytes), Err(ForgeError::Unreadable(_))));
+        assert!(matches!(ForgeKey::pull("quang", "ants", 7).unwrap().read(&bytes), Err(ForgeError::Unreadable(_))));
         assert!(matches!(ForgeKey::clock("S-1").unwrap().read(b"anything"), Ok(ForgeValue::Clock)));
         assert!(ForgeValue::Clock.check(&ForgeKey::meta("S-1").unwrap()).is_err());
     }
 
     #[test]
-    fn an_announcement_names_an_origin_of_a_bus_forge() {
-        let meta = |base_url: &str| ForgeMeta { base_url: base_url.to_owned(), covered: at() };
+    fn an_announcement_names_an_origin_and_an_account() {
+        let meta = |base_url: &str| ForgeMeta {
+            base_url: base_url.to_owned(),
+            covered: at(),
+            account: "quang".to_owned(),
+            boards_covered: None,
+        };
         assert!(meta(BASE).check("S-1").is_ok());
         assert!(meta("http://localhost:3000").check("S-1").is_ok());
         for origin in [
@@ -757,13 +921,35 @@ mod tests {
             assert!(meta(origin).check("S-1").is_err(), "{origin:?}");
         }
         assert!(meta(BASE).check("a.b").is_err());
+        for account in ["", "Quang", "qu/ang", "a.b"] {
+            assert!(ForgeMeta { account: account.to_owned(), ..meta(BASE) }.check("S-1").is_err(), "{account:?}");
+        }
+    }
+
+    #[test]
+    fn an_announcement_needs_an_account_and_may_say_what_it_covers_of_the_boards() {
+        let bare = r#"{"base_url":"https://hub.example","covered":"2026-12-10T09:00:00Z"}"#;
+        assert!(serde_json::from_str::<ForgeMeta>(bare).is_err(), "the account is required");
+        let key = ForgeKey::meta("S-1").unwrap();
+        let without = br#"{"base_url":"https://hub.example","covered":"2026-12-10T09:00:00Z","account":"quang"}"#;
+        let Ok(ForgeValue::Meta(meta)) = key.read(without) else { panic!("unreadable") };
+        assert_eq!((meta.account.as_str(), meta.boards_covered), ("quang", None));
+        let with = br#"{"base_url":"https://hub.example","covered":"2026-12-10T09:00:00Z","account":"quang",
+            "boards_covered":"2026-12-10T08:00:00Z"}"#;
+        let Ok(ForgeValue::Meta(meta)) = key.read(with) else { panic!("unreadable") };
+        assert_eq!(meta.boards_covered, Some("2026-12-10T08:00:00Z".parse().unwrap()));
+        let unsaid = ForgeMeta { boards_covered: None, ..meta };
+        assert!(!serde_json::to_string(&unsaid).unwrap().contains("boards_covered"));
     }
 
     #[test]
     fn an_unknown_field_is_ignored_and_an_unknown_verdict_is_other() {
-        let json = r#"{"reviewer":"rauru","verdict":"comment","sha":"abc","at":"2026-12-10T09:00:00Z","extra":1}"#;
+        let json =
+            r#"{"reviewer":"quang/rauru","verdict":"comment","sha":"abc","at":"2026-12-10T09:00:00Z","extra":1}"#;
         let review: ForgeReview = serde_json::from_str(json).unwrap();
         assert_eq!(review.verdict, ForgeReviewVerdict::Other);
         assert!(!review.truncated);
+        let bare = r#"{"reviewer":"rauru","verdict":"approve","sha":"abc"}"#;
+        assert!(serde_json::from_str::<ForgeReview>(bare).is_err(), "a reviewer has no bare form");
     }
 }

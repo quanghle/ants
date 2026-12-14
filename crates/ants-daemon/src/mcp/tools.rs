@@ -152,18 +152,36 @@ impl ServerHandler for Tools {
         if let Some(refused) = self.refused_in_review(&request.name, &context) {
             return Ok(refused.into());
         }
-        let action = request.arguments.as_ref().and_then(|args| args.get("action")).and_then(serde_json::Value::as_str);
-        if !crate::tasks::gate::before_trail(&request.name, action)
-            && let Some(why) = self.hub.development_refusal(&self.thread(&context)?).await
-        {
-            return Ok(text(Err(why)).into());
+        let thread = self.thread(&context)?;
+        let mut restarting = self.hub.sessions.locked().turns.get(&thread).map(|turn| turn.restarting.subscribe());
+        let tool = request.name.clone();
+        let call = async {
+            let action =
+                request.arguments.as_ref().and_then(|args| args.get("action")).and_then(serde_json::Value::as_str);
+            if !crate::tasks::gate::before_trail(&request.name, action)
+                && let Some(why) = self.hub.development_refusal(&thread).await
+            {
+                return Ok(text(Err(why)).into());
+            }
+            if let Some((provider, tool)) = self.provider_of(&request.name) {
+                let arguments = request.arguments.unwrap_or_default();
+                return Ok(self.call_provider(provider, &request.name, tool, arguments, &thread).await.into());
+            }
+            self.tool_router.call(ToolCallContext::new(self, request, context)).await
+        };
+        let Some(ref mut signal) = restarting else { return call.await };
+        tokio::select! {
+            biased;
+            () = async {
+                if signal.wait_for(|stop| *stop).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                tracing::warn!(%thread, %tool, "restart interrupted an MCP call");
+                Ok(text(Err("Harness restarting. Check for effects before repeating the call.".into())).into())
+            }
+            result = call => result,
         }
-        if let Some((provider, tool)) = self.provider_of(&request.name) {
-            let thread = self.thread(&context)?;
-            let arguments = request.arguments.unwrap_or_default();
-            return Ok(self.call_provider(provider, &request.name, tool, arguments, &thread).await.into());
-        }
-        self.tool_router.call(ToolCallContext::new(self, request, context)).await
     }
 
     async fn list_tools(

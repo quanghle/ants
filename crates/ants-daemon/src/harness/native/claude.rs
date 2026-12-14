@@ -461,7 +461,7 @@ impl Drop for ClaudeSession {
         let running = self.running.borrow().is_some();
         let cancel_queued = self.cancel_queued.load(Ordering::Relaxed);
         // Claude Code writes its cost totals to the transcript as it exits, which resuming restores: let it.
-        runtime.spawn(async move {
+        crate::harness::session::reap(&runtime, async move {
             // Writing fails only once the CLI is gone.
             if running {
                 let interrupt = control_request("ants-close", &interrupt(cancel_queued));

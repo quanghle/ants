@@ -8,6 +8,7 @@ use std::time::Duration;
 
 pub use uuid::Uuid;
 
+pub mod accounts;
 mod acp;
 mod admin;
 mod ant_request;

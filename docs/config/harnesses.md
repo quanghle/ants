@@ -86,7 +86,8 @@ with the gate's reason; reads, searches and ants' own tools (which check their c
 | protocol `acp` with `gate` | the session starts with the `args` and/or `mode` of `gate` instead of its own, which ask ants before every tool call that edits or runs; the daemon rejects each one the gate refuses, and decides the others as the ant's `tools` says: approved when its harness runs its tools unasked, else by its `allow` rules and approvers |
 | built-in `claude` | `gate = { mode = "default" }`: Claude Code's default mode asks before edits and commands; the ones its own rules deem read-only, such as `git status`, run unasked |
 | protocol `antigravity` (not on Windows) | a `PreToolUse` command hook in the session's `.agents/hooks.json`, called by agy before every tool call, its subagents' too, edits and commands agy would apply unasked included: it asks ants' MCP server, which refuses each tool but file reads and searches (`read_file`, `view_file`, `list_dir`, `find_by_name`, `grep_search`), `list_resources`, `read_resource`, `exit_plan_mode` and the tools of the ants MCP server called through `call_mcp_tool`; see [Antigravity](#antigravity-protocol--antigravity) |
-| built-in `copilot`, `codex` and `antigravity`; protocol `codex` | none: a required attempt on them stalls |
+| protocol `codex` on Unix | a synchronous `PreToolUse` command hook checks each development call against the live attempt, even with approval policy `never` |
+| built-in `copilot`, `codex` and `antigravity`; protocol `codex` outside Unix | none: a required attempt on them stalls |
 
 Built-in `copilot` sets no `gate`: Copilot CLI's ACP adapter names an MCP tool in its permission request by the tool
 alone, so ants' own tools cannot be told from others, and it ends the turn on a rejection; use protocol `copilot-sdk`
@@ -276,7 +277,11 @@ env = { CODEX_HOME = "/srv/ants/codex" }        # optional: config, credentials 
     | `full-access` | `never` | `danger-full-access`: no sandbox |
 
   Both are sent on every thread start, resume and fork, so `approval_policy` and `sandbox_mode` from `config.toml` or `args` do not apply; `sandbox_workspace_write.*` settings do. What codex still asks (a command or file change approval, more permissions, an MCP elicitation, user input) is declined at once, logged. Under `tools = "ask"`, the approval policy is `on-request` with the mode's sandbox, and a command or file change approval goes to ants as an `execute` or `edit` tool request; the rest is still declined.
-- **Trail gate:** none yet: a task attempt that needs a trail stalls on a codex harness
+- **Trail gate:** On Unix, required attempts need Codex 0.177.4 or later and curl. The daemon checks the
+  resolved feature settings and trusted hook on every opened, resumed or forked thread. Missing or conflicting settings prevent startup. A failed
+  check blocks the call. File inspection, resource discovery and ants tools remain available under the usual
+  MCP checks. Shell commands, patches and other MCP calls wait for evidence. Gated servers disable unified exec,
+  code mode and subagents, and require server-prefixed MCP tool names. Approval policy and sandbox settings stay in effect
   ([Trail-gated attempts](#trail-gated-attempts)).
 - **Model and effort:** the ant's `model` and `reasoning_effort` (as `model_reasoning_effort`) go with each thread start, resume and fork.
 - **MCP:** the ants MCP server goes in the thread's own configuration (`mcp_servers.ants`: command, arguments, its token in `env`, `default_tools_approval_mode = "approve"` so its tools run unasked in the sandbox), sent in the request on stdin and again on resume and fork, as codex keeps none of it with a thread.

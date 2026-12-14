@@ -11,4 +11,7 @@ export PATH="$PWD/target/ci-bin:$PATH"
 export ANTS_REQUIRE_TOOLS=1 CARGO_BUILD_JOBS=3 CARGO_BUILD_WARNINGS=deny
 export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=4
 scripts/test-shard.sh "${ANTHUB_SHARD:-1/1}"
+case "${ANTHUB_SHARD:-1/1}" in
+    1/*) cargo test --locked -p ants --features host -- host:: cli::tests:: ;;
+esac
 date -u "+Linux test check ${ANTHUB_SHARD:-1/1} finished at %Y-%m-%dT%H:%M:%SZ"

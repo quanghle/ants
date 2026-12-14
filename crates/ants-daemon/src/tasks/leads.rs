@@ -283,10 +283,20 @@ pub fn hold_of(ant: &UserId, entries: &[ColonyEntry], now: DateTime<Utc>) -> Opt
     }
 }
 
+/// Whether `ant` starts no new task as it holds as many as its `max_held` allows, as the colony's `entries` name the
+/// cap and the queue's `queue` count what it holds at `now`: what it is held by, as a digest says it.
+fn at_cap(ant: &UserId, colony: &[ColonyEntry], queue: &[TaskDue], now: DateTime<Utc>) -> Option<String> {
+    let live = colony.iter().filter(|e| e.ant == *ant && ants_client::teams::is_live(e, now));
+    let max = live.max_by_key(|e| e.heartbeat_at)?.max_held?;
+    let own: Vec<TaskDue> = queue.iter().filter(|d| d.holder.is_ant(ant)).cloned().collect();
+    let held = super::dispatch::held_tasks(&own);
+    (held >= max as usize).then(|| format!("at its cap, holding {held} of {max} tasks"))
+}
+
 /// Whether `ant` is idle as the colony's `entries` and the queue's `entries` show it at `now`: served, held by
-/// nothing, handling no message and building no task.
+/// nothing, below its `max_held`, handling no message and building no task.
 fn is_idle(ant: &UserId, colony: &[ColonyEntry], entries: &[TaskDue], now: DateTime<Utc>) -> bool {
-    if hold_of(ant, colony, now).is_some() {
+    if hold_of(ant, colony, now).is_some() || at_cap(ant, colony, entries, now).is_some() {
         return false;
     }
     let busy = colony.iter().any(|e| {
@@ -358,7 +368,12 @@ fn look_at(look: &Look<'_>, watched: &Watched, chain: &[UserId], mine: usize, pl
         if stored.task.state == TaskState::Stalled {
             continue;
         }
-        if let Some(hold) = hold_of(ant, look.colony, now) {
+        let hold = hold_of(ant, look.colony, now).map(str::to_owned).or_else(|| {
+            (due.reason == DueReason::Ready && !due.is_review())
+                .then(|| at_cap(ant, look.colony, look.entries, now))
+                .flatten()
+        });
+        if let Some(hold) = hold {
             let line = format!("{}: {} is {hold} (its task is {})", heading(&stored.task), ant, due.reason.as_str());
             plan.digest.items.push(item(Concern::Held, &stored.task, line));
         }

@@ -39,7 +39,7 @@ use data_encoding::BASE64URL_NOPAD;
 use serde_json::Value;
 
 use crate::node::conf::{quote, value};
-use crate::service::{Action, Outcome, Service, failure, manual};
+use crate::service::{Action, Outcome, Service, failure, manual_active};
 
 pub(crate) mod uplink;
 
@@ -193,13 +193,13 @@ pub fn take(out: &Path, old: Option<&str>, new: &str, apply: impl FnOnce(Action)
             "{}switch the uplink: send the running leaf node SIGHUP (`nats-server --signal reload`), or reload its \
              service ({})",
             failure(outcome),
-            manual(Service::Nats, Action::Reload)
+            manual_active(Service::Nats, Action::Reload)
         ),
         (outcome, _) => format!(
             "{}restart the running leaf node, as a reload takes uplink changes only (stop it and run \
              `nats-server -c {out}`), or restart its service ({})",
             failure(outcome),
-            manual(Service::Nats, Action::Restart)
+            manual_active(Service::Nats, Action::Restart)
         ),
     }
 }
@@ -242,7 +242,7 @@ pub fn reconnect_uplink(path: &Path, apply: impl FnOnce(Action) -> Outcome) -> R
              connect its uplink again with the renewed credentials ({} names them anew for that); local connections \
              stay up",
             failure(outcome),
-            manual(Service::Nats, Action::Reload),
+            manual_active(Service::Nats, Action::Reload),
             path.display()
         ),
     })
@@ -254,7 +254,7 @@ pub fn use_renewed_uplink(path: &Path, apply: impl FnOnce(Action) -> Outcome) ->
     reconnect_uplink(path, apply).unwrap_or_else(|e| {
         format!(
             "{e:#}; restart the leaf node to use the renewed uplink credentials ({})",
-            manual(Service::Nats, Action::Restart)
+            manual_active(Service::Nats, Action::Restart)
         )
     })
 }

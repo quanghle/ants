@@ -40,6 +40,7 @@ use crate::records::direct_kv::DirectKv;
 use crate::records::direct_kv::Lookup;
 
 mod forge;
+pub(crate) use forge::canonical::forge_page;
 pub use forge::{Announcement, announcement, parked_on_forge};
 
 /// Queue group of the processes answering task changes: one of them takes each request.
@@ -64,6 +65,8 @@ pub struct Keeper {
     state: Mutex<State>,
     /// Signalled as a change is stored, for the judgment of the waits on the forge to look at the log again.
     forge_wake: Notify,
+    /// The origin the colony's forge announced, once the keeper read it.
+    forge_origin: std::sync::Mutex<Option<String>>,
 }
 
 #[derive(Default)]
@@ -86,6 +89,8 @@ enum Signed {
 struct Context {
     board: Board,
     directory: TeamDirectory,
+    /// The origin of the colony's forge, once announced: the pull requests of it are stored in its one form.
+    forge: Option<String>,
 }
 
 /// A record to append, under `key` expecting its last message at `key_last`.
@@ -97,7 +102,7 @@ struct Write {
 
 impl Keeper {
     pub fn new(stores: Stores) -> Self {
-        Self { stores, state: Mutex::default(), forge_wake: Notify::new() }
+        Self { stores, state: Mutex::default(), forge_wake: Notify::new(), forge_origin: std::sync::Mutex::default() }
     }
 
     /// The keeper of the stores of `js` ([`Stores::open`]).
@@ -105,16 +110,30 @@ impl Keeper {
         Ok(Self::new(Stores::open(js, js_domain).await?))
     }
 
+    fn set_forge(&self, origin: Option<String>) {
+        *self.forge_origin.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = origin;
+    }
+
+    fn forge(&self) -> Option<String> {
+        self.forge_origin.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
     pub fn stores(&self) -> &Stores {
         &self.stores
     }
 
-    async fn link_forge(&self, id: &TaskId, author: Option<&UserId>, link: Link) -> Result<Option<Task>> {
+    async fn link_forge(
+        &self,
+        id: &TaskId,
+        author: Option<&UserId>,
+        link_for: impl Fn(&Task) -> Link,
+    ) -> Result<Option<Task>> {
         let mut state = self.state.lock().await;
         let view = &mut state.view;
         for _ in 0..TRIES {
             self.catch_up(view).await?.map_err(anyhow::Error::from)?;
             let Some(task) = view.set.get(id) else { return Ok(None) };
+            let link = link_for(task);
             if task.links.iter().any(|linked| linked.covers(&link)) {
                 return Ok(Some(task.clone()));
             }
@@ -464,7 +483,7 @@ impl Keeper {
         if let Some(why) = unknown {
             return Ok(Err(TaskRefusal::Invalid { why }));
         }
-        Ok(Ok(Context { board, directory }))
+        Ok(Ok(Context { board, directory, forge: self.forge() }))
     }
 }
 
@@ -514,6 +533,16 @@ fn decide(view: &View, context: &Context, request: &TaskRequest, now: DateTime<U
                 return Err(TaskOutcome::Changed { task: id.clone() });
             }
             rights.may_change(&by, task, change).map_err(refused)?;
+            let stored = forge::canonical::change(change, context.forge.as_deref())
+                .map_err(|why| refused(TaskRefusal::Invalid { why }))?;
+            if request.fence.is_some()
+                && forge::canonical::already_linked(task, change, stored.as_ref())
+                    .map_err(|why| refused(TaskRefusal::Invalid { why }))?
+            {
+                task.check_fence(request.fence).map_err(refused)?;
+                return Err(TaskOutcome::Applied { task: id.clone(), last });
+            }
+            let change = stored.as_ref().unwrap_or(change);
             if matches!(change, TaskChange::AttemptNoTrail { .. } | TaskChange::AttemptTrailRun { .. })
                 && let Some(attempt) = task.live_attempt().filter(|a| Some(a.fence) == request.fence)
                 && request.thread_id.as_ref() != Some(&attempt.thread)
@@ -620,10 +649,21 @@ fn allot(view: &View, board: &BoardPrefix, request: &Uuid) -> Result<TaskId, Tas
 ///
 /// [`Permissions::for_task_keeper`]: ants_proto::Permissions::for_task_keeper
 pub async fn serve(client: async_nats::Client, js: jetstream::Context, js_domain: Option<JsDomain>) -> Result<()> {
+    serve_awaiting_announcements(client, js, js_domain, forge::ANNOUNCEMENT_GRACE).await
+}
+
+/// [`serve`], with the forge events of a source that announced no account of its bus read after `grace` rather than the
+/// two minutes: for a test not to wait them out.
+pub async fn serve_awaiting_announcements(
+    client: async_nats::Client,
+    js: jetstream::Context,
+    js_domain: Option<JsDomain>,
+    grace: std::time::Duration,
+) -> Result<()> {
     let keeper = Keeper::open(&js, js_domain.as_ref()).await?;
     tokio::select! {
         result = serve_requests(&client, &keeper) => result,
-        () = Box::pin(forge::serve(&keeper, &js, js_domain.as_ref())) => {
+        () = Box::pin(forge::serve(&keeper, &js, js_domain.as_ref(), grace)) => {
             unreachable!("forge notices run until the keeper stops")
         },
     }

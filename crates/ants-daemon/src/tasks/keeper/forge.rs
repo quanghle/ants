@@ -1,11 +1,12 @@
 use std::time::Duration;
 
 use ants_proto::forge::{
-    ForgeChange as Change, ForgeCheck as Check, ForgeEvent as Event, ForgePullUrl, ForgeReviewVerdict, ForgeRunUrl,
+    ForgeChange as Change, ForgeCheck as Check, ForgeEvent as Event, ForgeMember, ForgePullUrl, ForgeReviewVerdict,
+    ForgeRunUrl,
 };
 use ants_proto::{
-    Assignee, Envelope, FORGE_CONSUMER, FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_STREAM, JsDomain, Link, STREAM, Task,
-    ThreadId, UserId, Uuid, WaitKind,
+    Assignee, Envelope, FORGE_CONSUMER, FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_STATE_BUCKET, FORGE_STREAM, JsDomain,
+    Link, STREAM, Task, ThreadId, UserId, Uuid, WaitKind,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use async_nats::header::NATS_MESSAGE_ID;
@@ -15,6 +16,7 @@ use async_nats::jetstream::{
     message::PublishMessage,
     stream::DirectGetErrorKind,
 };
+use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt as _;
 
 use super::Keeper;
@@ -22,6 +24,7 @@ use crate::bus::{self, relayed};
 use crate::records::direct_kv::{DirectKv, Lookup};
 use crate::tasks::waits::checker::pull_request::waited_on;
 
+pub(super) mod canonical;
 mod state;
 mod waits;
 
@@ -71,6 +74,11 @@ pub fn parked_on_forge(task: &Task) -> bool {
 }
 
 const RETRY: Duration = Duration::from_secs(3);
+/// How long an event of a source with no announcement waits for one, from when its message was stored (by the NATS
+/// server's clock), before it is read as an event of a forge none of whose members is the colony's own: it links no
+/// task and silences no notice. Until then it is retried and holds the later events, as `max_ack_pending` of the
+/// consumer is 1.
+pub(super) const ANNOUNCEMENT_GRACE: Duration = Duration::from_secs(120);
 
 /// What the armed wait of a task already delivers of an event, as the notice leaves out.
 #[derive(Default)]
@@ -89,10 +97,17 @@ fn quoted(text: &str) -> String {
 
 /// What a keeper tells of a forge event, and what of it a task's waits leave out.
 trait Notices {
-    fn notice(&self, ant: &UserId, quiet: &Quiet) -> Option<String>;
+    fn notice(&self, ant: &UserId, aliases: &state::State, quiet: &Quiet) -> Option<String>;
     fn thread(&self, task: &Task) -> Option<(UserId, ThreadId)>;
-    fn quiet(&self, task: &Task, thread: &ThreadId, reviewing: &[UserId]) -> Quiet;
+    fn quiet(&self, state: &state::State, task: &Task, thread: &ThreadId, reviewing: &[UserId]) -> Quiet;
+    fn matches_pull(&self, state: &state::State, url: &str) -> bool;
     fn notice_id(&self) -> Uuid;
+}
+
+/// The user id of `member` if it is one of the bus's own account `bus`, when the forge announced it: another account's
+/// member of the same name is no one of the colony's.
+fn local<'a>(member: &'a ForgeMember, aliases: &state::State, source: &str) -> Option<&'a UserId> {
+    (aliases.resolve_account(member.account()) == aliases.bus_account(source)?).then_some(member.member())
 }
 
 fn read(msg: &jetstream::Message) -> Result<Event> {
@@ -105,15 +120,19 @@ fn read(msg: &jetstream::Message) -> Result<Event> {
 }
 
 impl Notices for Event {
-    fn notice(&self, ant: &UserId, quiet: &Quiet) -> Option<String> {
-        if self.actor.as_ref() == Some(ant) && !matches!(self.change, Change::Landed { .. }) {
+    fn notice(&self, ant: &UserId, aliases: &state::State, quiet: &Quiet) -> Option<String> {
+        // Only a member of the bus's own account is one of the colony's: another account's member of the same name
+        // is not.
+        if self.actor.as_ref().and_then(|actor| local(actor, aliases, &self.source)) == Some(ant)
+            && !matches!(self.change, Change::Landed { .. })
+        {
             return None;
         }
         if quiet.pull && !matches!(self.change, Change::Commented { .. }) {
             return None;
         }
         if let Change::Reviewed { reviewer, .. } = &self.change
-            && quiet.reviewers.contains(reviewer)
+            && local(reviewer, aliases, &self.source).is_some_and(|reviewer| quiet.reviewers.contains(reviewer))
         {
             return None;
         }
@@ -165,14 +184,13 @@ impl Notices for Event {
 
     /// What the waits of `task` on the thread `thread` deliver of this event already, so its notice does not wake the
     /// ant a second time ([`Quiet`]).
-    fn quiet(&self, task: &Task, thread: &ThreadId, reviewing: &[UserId]) -> Quiet {
+    fn quiet(&self, state: &state::State, task: &Task, thread: &ThreadId, reviewing: &[UserId]) -> Quiet {
         let mut quiet = Quiet::default();
         let Some(wait) = task.wait.as_ref().filter(|w| w.is_armed()) else { return quiet };
         if !task.live_attempt().is_some_and(|a| a.thread == *thread) {
             return quiet;
         }
-        let ours =
-            |url: &str| ForgePullUrl::parse(url).is_some_and(|pull| Some(pull) == ForgePullUrl::parse(&self.url));
+        let ours = |url: &str| self.matches_pull(state, url);
         match wait.kind {
             WaitKind::PullRequest => {
                 quiet.pull = waited_on(task, wait.on.as_deref()).is_some_and(|url| ours(&url));
@@ -181,7 +199,9 @@ impl Notices for Event {
                 if let Some(ForgeRunUrl { origin, account, repo, run_id }) =
                     wait.on.as_deref().and_then(ForgeRunUrl::parse)
                     && origin.eq_ignore_ascii_case(&self.base_url)
-                    && self.repo == format!("{account}/{repo}")
+                    && self.repo.split_once('/').is_some_and(|(owner, name)| {
+                        name == repo && state.resolve_account(owner) == state.resolve_account(&account)
+                    })
                 {
                     quiet.runs.push(run_id);
                 }
@@ -200,6 +220,17 @@ impl Notices for Event {
         quiet
     }
 
+    fn matches_pull(&self, state: &state::State, url: &str) -> bool {
+        ForgePullUrl::parse(url).is_some_and(|pull| {
+            ForgePullUrl::parse(&self.url).is_some_and(|event| {
+                pull.origin == event.origin
+                    && pull.repo == event.repo
+                    && pull.number == event.number
+                    && state.resolve_account(&pull.account) == state.resolve_account(&event.account)
+            })
+        })
+    }
+
     fn notice_id(&self) -> Uuid {
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
         digest.update(b"ants.forge.notice\0");
@@ -212,21 +243,22 @@ impl Notices for Event {
 
 /// Follow the forge for `keeper`, until it stops: the events of [`FORGE_STREAM`], which tell the threads of tasks of
 /// pull requests, and the state of [`ants_proto::FORGE_STATE_BUCKET`], from which waits are judged.
-pub(super) async fn serve(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDomain>) {
-    tokio::join!(notices(keeper, js, domain), waits::serve(keeper, js, domain));
+pub(super) async fn serve(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDomain>, grace: Duration) {
+    tokio::join!(notices(keeper, js, domain, grace), waits::serve(keeper, js, domain));
 }
 
-async fn notices(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDomain>) {
+async fn notices(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDomain>, grace: Duration) {
     loop {
-        if let Err(e) = follow(keeper, js, domain).await {
+        if let Err(e) = follow(keeper, js, domain, grace).await {
             tracing::debug!(error = format!("{e:#}"), "following forge events");
         }
         tokio::time::sleep(RETRY).await;
     }
 }
 
-async fn follow(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDomain>) -> Result<()> {
+async fn follow(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDomain>, grace: Duration) -> Result<()> {
     let cursors = DirectKv::new(js, domain, FORGE_CURSORS_BUCKET).await?;
+    let state = DirectKv::whole(js, domain, FORGE_STATE_BUCKET).await?;
     let stream = js.get_stream_no_info(FORGE_STREAM).await?;
     let consumer = stream
         .get_or_create_consumer(
@@ -245,7 +277,8 @@ async fn follow(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDoma
         let message = message?;
         match read(&message) {
             Ok(event) => {
-                if let Err(e) = handle(keeper, js, &cursors, event).await {
+                let stored = message.info().ok().and_then(|info| stored_at(info.published));
+                if let Err(e) = handle(keeper, js, &cursors, &state, event, (stored, grace)).await {
                     // Else the event waits out the consumer's ack wait, and `max_ack_pending` holds the later ones.
                     bus::nak(&message, None).await;
                     return Err(e);
@@ -258,20 +291,73 @@ async fn follow(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDoma
     bail!("the forge event consumer ended")
 }
 
-async fn handle(keeper: &Keeper, js: &jetstream::Context, cursors: &DirectKv, event: Event) -> Result<()> {
+/// Whether an event stored `age` ago of a source with no announcement is read without waiting for one any longer: it
+/// has waited `grace`, or its age cannot be told, which no event may wait on for good.
+fn announcement_overdue(age: Option<TimeDelta>, grace: Duration) -> bool {
+    age.is_none_or(|age| age >= TimeDelta::from_std(grace).unwrap_or(TimeDelta::MAX))
+}
+
+fn stored_at(published: async_nats::datetime::DateTime) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(published.unix_timestamp(), published.nanosecond())
+}
+
+async fn handle(
+    keeper: &Keeper,
+    js: &jetstream::Context,
+    cursors: &DirectKv,
+    state: &DirectKv,
+    event: Event,
+    (stored, grace): (Option<DateTime<Utc>>, Duration),
+) -> Result<()> {
     let (cursor, revision) = cursors.lookup_last(&event.source).await?;
     match cursor {
         Lookup::Value(value) if serde_json::from_slice::<u64>(&value)? >= event.sequence => return Ok(()),
         Lookup::NoBucket => bail!("the forge cursor bucket is missing: run ants init"),
         _ => {}
     }
+    // The account of the bus the event's forge serves: only its members are the colony's own. A source that announced
+    // none is waited for a while, then its events are read as of a forge with no member of the colony's.
+    let aliases =
+        state::State::for_notice(state, &event.source).await.context("reading forge announcements and renames")?;
+    if aliases.bus_account(&event.source).is_none() {
+        // By the server's clock as the message was stored by it. A failed read of the clock is an error retried at
+        // once, as one of the announcement is; only a message whose stored time cannot be told is overdue.
+        let now = state::server_now(js).await.context("asking the server for the time")?;
+        let age = stored.map(|stored| now - stored);
+        if !announcement_overdue(age, grace) {
+            if age.is_some_and(|age| age < TimeDelta::from_std(RETRY * 2).unwrap_or_default()) {
+                tracing::warn!(
+                    source = %event.source,
+                    "a forge source has announced no account: its events wait for the announcement for {} s",
+                    grace.as_secs()
+                );
+            }
+            bail!("the forge source {} has announced no account", event.source);
+        }
+        tracing::warn!(
+            source = %event.source,
+            age_secs = age.map(|age| age.num_seconds()),
+            "a forge source announced no account: its event names no member of this colony"
+        );
+    }
     if let Some(number) = event.pull
         && let Some(id) = &event.task
         && let Some(task) = keeper
             .link_forge(
                 id,
-                event.pull_author().map(|(_, author)| author),
-                Link::PullRequest { url: event.url.clone(), number: Some(number), merged: event.merged() },
+                event.pull_author().and_then(|(_, author)| local(author, &aliases, &event.source)),
+                |task| {
+                    // Match against the current task on every retry, keeping the URL that Task::link updates in place.
+                    let saved = task.links.iter().find_map(|link| match link {
+                        Link::PullRequest { url, .. } if event.matches_pull(&aliases, url) => Some(url),
+                        _ => None,
+                    });
+                    Link::PullRequest {
+                        url: saved.unwrap_or(&event.url).clone(),
+                        number: Some(number),
+                        merged: event.merged(),
+                    }
+                },
             )
             .await?
         && !task.state.is_closed()
@@ -281,8 +367,8 @@ async fn handle(keeper: &Keeper, js: &jetstream::Context, cursors: &DirectKv, ev
             Change::Reviewed { .. } => keeper.reviewers(&task.id).await,
             _ => Vec::new(),
         };
-        let quiet = event.quiet(&task, &thread, &reviewing);
-        if let Some(text) = event.notice(&ant, &quiet) {
+        let quiet = event.quiet(&aliases, &task, &thread, &reviewing);
+        if let Some(text) = event.notice(&ant, &aliases, &quiet) {
             let notice = Envelope { id: event.notice_id(), ..Envelope::on_thread(thread, UserId::signer(), ant, text) };
             send_notice(js, &notice).await?;
         }

@@ -61,9 +61,13 @@ footprint_unmeasurable() {
 
 run cargo fmt --all --check
 run cargo clippy --all-targets
+run cargo clippy --all-targets -p ants --features host
 run cargo check -p ants-client --target wasm32-unknown-unknown
 run env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
+run env RUSTDOCFLAGS="-D warnings" cargo doc -p ants --features host --no-deps --document-private-items
 run env ANTS_REQUIRE_TOOLS=$require_tools cargo test
+# The host services (`ants host`) are built only with the `host` feature: their tests run apart.
+run env ANTS_REQUIRE_TOOLS=$require_tools cargo test -p ants --features host -- host:: cli::tests::
 
 if [ $footprint -eq 0 ]; then
     skip "the release build and footprint check (pass --footprint)"

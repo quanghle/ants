@@ -21,6 +21,7 @@ async-nats = { workspace = true, features = ["ring", "jetstream", "nkeys", "webs
 data-encoding.workspace = true
 nkeys = { workspace = true, features = ["xkeys"] }
 ring.workspace = true
+rusqlite = { workspace = true, optional = true }
 futures.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http1"] }
@@ -42,6 +43,13 @@ unicode-width = "0.2.3"
 ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
+url = { workspace = true, optional = true }
+
+[features]
+# The services of a shared host (`ants host`), off in the release archives of users' machines: the host builds with
+# `--features host`.
+host = ["dep:rusqlite", "dep:url"]
+
 [dev-dependencies]
 agent-client-protocol = { workspace = true, features = ["stdio"] }
 ants-test-support.workspace = true
@@ -56,6 +64,10 @@ workspace = true
 [[test]]
 name = "e2e"
 harness = false
+
+[[test]]
+name = "host_cli"
+required-features = ["host"]
 
 [target."cfg(unix)".dependencies]
 libc.workspace = true

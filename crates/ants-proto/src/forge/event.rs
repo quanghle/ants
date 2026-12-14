@@ -2,8 +2,7 @@
 //! a pull request or of a repository's main branch, from which the keeper of `ants signer` links a task's pull request
 //! and tells the task's thread.
 //!
-//! - The subject ([`ForgeSubject`]): `ants.forge.REPO.main` or `ants.forge.REPO.pull.N`, `REPO` the plain repository
-//!   name, which carries no account.
+//! - The subject ([`ForgeSubject`]): `ants.forge.ACCOUNT.REPO.main` or `ants.forge.ACCOUNT.REPO.pull.N`.
 //! - The payload ([`ForgeEvent`]), a JSON object: the envelope, then what changed ([`ForgeChange`]), tagged by `kind`,
 //!   and for a `checks` change the check runs ([`ForgeCheck`]). A reader ignores a field it does not know and a kind
 //!   it does not know.
@@ -17,37 +16,41 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::{ForgeError, ForgeReviewVerdict, is_name, is_source, origin_ok};
-use crate::{MergedPull, TaskId, ThreadId, UserId, is_commit_sha};
+use super::{ForgeError, ForgeMember, ForgeReviewVerdict, is_name, is_source, origin_ok};
+use crate::{MergedPull, TaskId, ThreadId, is_commit_sha};
 
-/// The subject of an event: `ants.forge.REPO.main` for one of the main branch, `ants.forge.REPO.pull.N` for one of the
-/// pull request `N`. `REPO` is the plain repository name, as the bucket of the forge's state is the account's own.
+/// The subject of an event: `ants.forge.ACCOUNT.REPO.main` for one of the main branch, `ants.forge.ACCOUNT.REPO.pull.N`
+/// for one of the pull request `N`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ForgeSubject {
+    pub account: String,
     pub repo: String,
     /// The pull request the event is of; none for an event of the main branch.
     pub pull: Option<u64>,
 }
 
 impl ForgeSubject {
-    /// The subject of an event of the main branch of the repository `repo`.
-    pub fn main(repo: &str) -> Result<Self, ForgeError> {
-        Self::new(repo, None)
+    /// The subject of an event of the main branch of the repository `account`/`repo`.
+    pub fn main(account: &str, repo: &str) -> Result<Self, ForgeError> {
+        Self::new(account, repo, None)
     }
 
-    /// The subject of an event of the pull request `number` of the repository `repo`.
-    pub fn pull(repo: &str, number: u64) -> Result<Self, ForgeError> {
-        Self::new(repo, Some(number))
+    /// The subject of an event of the pull request `number` of the repository `account`/`repo`.
+    pub fn pull(account: &str, repo: &str, number: u64) -> Result<Self, ForgeError> {
+        Self::new(account, repo, Some(number))
     }
 
-    fn new(repo: &str, pull: Option<u64>) -> Result<Self, ForgeError> {
+    fn new(account: &str, repo: &str, pull: Option<u64>) -> Result<Self, ForgeError> {
+        if !is_name(account) {
+            return Err(ForgeError::Segment { what: "account", value: account.to_owned() });
+        }
         if !is_name(repo) {
             return Err(ForgeError::Segment { what: "repository name", value: repo.to_owned() });
         }
         if pull == Some(0) {
             return Err(ForgeError::Segment { what: "pull request number", value: "0".to_owned() });
         }
-        Ok(Self { repo: repo.to_owned(), pull })
+        Ok(Self { account: account.to_owned(), repo: repo.to_owned(), pull })
     }
 
     /// The subject `subject` names.
@@ -56,10 +59,10 @@ impl ForgeSubject {
         let rest = subject.strip_prefix(PREFIX).ok_or_else(bad)?;
         let parts: Vec<&str> = rest.split('.').collect();
         let parsed = match parts[..] {
-            [repo, "main"] => Self::main(repo),
-            [repo, "pull", number] => {
+            [account, repo, "main"] => Self::main(account, repo),
+            [account, repo, "pull", number] => {
                 let canonical = !number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit());
-                Self::pull(repo, number.parse().ok().filter(|_| canonical).ok_or_else(bad)?)
+                Self::pull(account, repo, number.parse().ok().filter(|_| canonical).ok_or_else(bad)?)
             }
             _ => return Err(bad()),
         };
@@ -73,8 +76,8 @@ const PREFIX: &str = "ants.forge.";
 impl fmt::Display for ForgeSubject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.pull {
-            Some(number) => write!(f, "{PREFIX}{}.pull.{number}", self.repo),
-            None => write!(f, "{PREFIX}{}.main", self.repo),
+            Some(number) => write!(f, "{PREFIX}{}.{}.pull.{number}", self.account, self.repo),
+            None => write!(f, "{PREFIX}{}.{}.main", self.account, self.repo),
         }
     }
 }
@@ -99,7 +102,7 @@ pub struct ForgeEvent {
     pub base_url: String,
     /// `BASE_URL/REPO#N` for an event of a pull request, `BASE_URL/REPO` for one of the main branch, `REPO` as below.
     pub url: String,
-    /// The repository: `ACCOUNT/REPO`, or a plain `REPO` as a forge sent it before accounts.
+    /// The repository: `ACCOUNT/REPO`.
     pub repo: String,
     /// The pull request the event is of; none for an event of the main branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,9 +113,9 @@ pub struct ForgeEvent {
     /// The thread of the ant that owns the pull request, if the forge knows one: of a pull request only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<ThreadId>,
-    /// Who made the change.
+    /// Who made the change: none for what a server did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor: Option<UserId>,
+    pub actor: Option<ForgeMember>,
     #[serde(flatten)]
     pub change: ForgeChange,
 }
@@ -123,24 +126,24 @@ pub struct ForgeEvent {
 pub enum ForgeChange {
     Opened {
         branch: String,
-        author: UserId,
+        author: ForgeMember,
     },
     Pushed {
         branch: String,
-        author: UserId,
+        author: ForgeMember,
     },
     Closed {
         branch: String,
-        author: UserId,
+        author: ForgeMember,
     },
     Reviewed {
-        reviewer: UserId,
+        reviewer: ForgeMember,
         verdict: ForgeReviewVerdict,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<String>,
     },
     Commented {
-        author: UserId,
+        author: ForgeMember,
         body: String,
     },
     Checks {
@@ -192,7 +195,7 @@ impl ForgeCheck {
 
 impl ForgeChange {
     /// The branch and the author of a change of a pull request's branch: opened, pushed or closed.
-    pub fn pull_author(&self) -> Option<(&str, &UserId)> {
+    pub fn pull_author(&self) -> Option<(&str, &ForgeMember)> {
         match self {
             Self::Opened { branch, author } | Self::Pushed { branch, author } | Self::Closed { branch, author } => {
                 Some((branch, author))
@@ -211,26 +214,24 @@ impl ForgeEvent {
         Ok(event)
     }
 
-    /// The plain name of the repository: `REPO` of `ACCOUNT/REPO` or of a plain `REPO`.
-    pub fn plain_repo(&self) -> Result<&str, ForgeError> {
+    /// The account and the name of the repository: `ACCOUNT` and `REPO` of `ACCOUNT/REPO`.
+    pub fn account_repo(&self) -> Result<(&str, &str), ForgeError> {
         let bad = || ForgeError::Event("it has an invalid repository".to_owned());
-        match self.repo.split_once('/') {
-            Some((account, repo)) => (is_name(account) && is_name(repo)).then_some(repo).ok_or_else(bad),
-            None => is_name(&self.repo).then_some(self.repo.as_str()).ok_or_else(bad),
-        }
+        let (account, repo) = self.repo.split_once('/').ok_or_else(bad)?;
+        (is_name(account) && is_name(repo)).then_some((account, repo)).ok_or_else(bad)
     }
 
     /// The subject the event is published on.
     pub fn subject(&self) -> Result<ForgeSubject, ForgeError> {
-        let repo = self.plain_repo()?;
+        let (account, repo) = self.account_repo()?;
         match self.pull {
-            Some(number) => ForgeSubject::pull(repo, number),
-            None => ForgeSubject::main(repo),
+            Some(number) => ForgeSubject::pull(account, repo, number),
+            None => ForgeSubject::main(account, repo),
         }
     }
 
     /// The branch and the author of the event, if the change is one of a pull request's branch.
-    pub fn pull_author(&self) -> Option<(&str, &UserId)> {
+    pub fn pull_author(&self) -> Option<(&str, &ForgeMember)> {
         self.change.pull_author()
     }
 
@@ -243,9 +244,9 @@ impl ForgeEvent {
     }
 
     /// Whether an event read from `subject` with the `Nats-Msg-Id` `id` is as the contract has it: an id that is the
-    /// message's, a source, a sequence, a repository and a subject that agree, a URL that is `BASE_URL/REPO` and
-    /// `#N` for a pull request, an origin of a bus forge, a thread only on a pull request's event, and on a change of
-    /// its branch, a branch that is the thread's: `ants/AUTHOR/THREAD`.
+    /// message's, a source, a sequence, a repository `ACCOUNT/REPO` and a subject that agree, a URL that is
+    /// `BASE_URL/ACCOUNT/REPO` and `#N` for a pull request, an origin of a bus forge, a thread only on a pull
+    /// request's event, and on a change of its branch, a branch that is the thread's: `ants/AUTHOR/THREAD`.
     pub fn check(&self, subject: &str, id: Option<&str>) -> Result<(), ForgeError> {
         let misfit = |what: &str| Err(ForgeError::Event(what.to_owned()));
         if self.id.is_empty() || self.id.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -272,7 +273,7 @@ impl ForgeEvent {
         }
         if let Some(thread) = &self.thread
             && let Some((branch, author)) = self.pull_author()
-            && branch != format!("ants/{author}/{thread}")
+            && branch != format!("ants/{}/{thread}", author.member())
         {
             return misfit("the thread does not match the pull branch");
         }

@@ -78,6 +78,9 @@ skipped checks.
 
 - `cargo fmt --all --check`, `cargo clippy --all-targets`, `cargo test`, all with `CARGO_BUILD_WARNINGS=deny` as in
   CI, so any lint warning fails.
+- The `ants` crate's `host` feature (`ants host`, off by default: the host services of a shared host) builds and tests
+  apart: `cargo clippy --all-targets -p ants --features host`, `cargo doc -p ants --features host`, and `cargo test -p ants
+  --features host host::`, which `scripts/check.sh` and CI run besides.
 - `cargo check -p ants-client --target wasm32-unknown-unknown` (needs `rustup target add wasm32-unknown-unknown`):
   the crate names neither async-nats, tokio, ratatui, wasm-bindgen nor js-sys.
 - `cargo doc --workspace --no-deps --document-private-items` with `RUSTDOCFLAGS=-D warnings`, so a broken or

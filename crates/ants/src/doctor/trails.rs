@@ -26,10 +26,10 @@ pub(super) const MAX_LISTED: usize = 10;
 /// How long past its wall time a run its conductor drives fails at most: a pass computing may hold it.
 const OVERDUE_GRACE: Duration = Duration::from_mins(5);
 
-/// The `ants` a daemon here starts as its trail worker: the one the daemon service installed under `home` runs, else
-/// this one.
-pub fn trail_worker(home: Option<PathBuf>) -> Option<PathBuf> {
-    let unit = Services::under(home).unit(Service::Daemon);
+/// The `ants` a daemon here starts as its trail worker: the one the daemon service installed under `home` runs, that of
+/// the `colony` named where the machine serves several ([`Services::colony`]), else this one.
+pub fn trail_worker(home: Option<PathBuf>, colony: Option<&str>) -> Option<PathBuf> {
+    let unit = Services::under(home).colony(colony).unit(Service::Daemon);
     unit.and_then(|unit| unit.args.into_iter().next()).map(PathBuf::from).or_else(|| std::env::current_exe().ok())
 }
 

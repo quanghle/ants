@@ -50,7 +50,7 @@ pub struct Config {
 }
 
 /// How the daemon starts the ant's tasks by itself ([`crate::tasks::dispatch`]): the ant's `dispatch`, `trails`,
-/// `max_building` and `max_parked_on_review` keys; and how long their waits last naming no deadline, the file's `[waits]`; and the clocks of the tasks of the boards the ant leads, the file's
+/// `max_building`, `max_parked_on_review` and `max_held` keys; and how long their waits last naming no deadline, the file's `[waits]`; and the clocks of the tasks of the boards the ant leads, the file's
 /// `[clocks]` ([`crate::tasks::leads`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dispatch {
@@ -60,6 +60,7 @@ pub struct Dispatch {
     pub trails: ants_proto::TrailRule,
     pub max_building: usize,
     pub max_parked_on_review: usize,
+    pub max_held: Option<u32>,
     pub deadlines: crate::tasks::waits::Deadlines,
     pub clocks: crate::tasks::leads::Clocks,
 }
@@ -72,6 +73,7 @@ impl Config {
             max_harnesses: self.pooling.max_harnesses,
             max_building: self.dispatch.max_building,
             max_parked_on_review: self.dispatch.max_parked_on_review,
+            max_held: self.dispatch.max_held.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
             capabilities: self.presence.capabilities.clone(),
         }
     }

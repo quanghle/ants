@@ -117,9 +117,11 @@ change reads them again. It starts an attempt when a slot is free and something 
 3. **A new task**, while fewer than `max_building` attempts (default 1) are `running` and fewer than
    `max_parked_on_review` (default 3) are parked on reviews: the entry due first, `ready` for the ant, or `pool` of one
    of its teams whose area one of its `capabilities` names (trimmed, ASCII case ignored). A pool task with no area is
-   pulled by no one; the lead's digest names it while members are idle.
+   pulled by no one; the lead's digest names it while members are idle. With `max_held` set, a new task also needs the
+   ant to hold fewer tasks than it: every task of its not closed, running or parked on any wait (a pull request
+   included, until it merges), but reviews; the pool tasks stay to the other ants at the cap.
 
-A parked task frees its slot. Of two daemons pulling one pool task, the keeper takes the first `attempt_started` and
+A parked task frees its slot of `max_building`, not its place under `max_held`. Of two daemons pulling one pool task, the keeper takes the first `attempt_started` and
 refuses the other, whose daemon takes its next entry. Nothing starts for an ant that is paused, signed out, waiting
 out a provider limit, failing to start its harness, or set `dispatch = false`, nor on a paused board; its pool tasks
 stay open to the other ants, and what is due to it starts once the hold ends (the daemon looks again every minute
@@ -129,6 +131,8 @@ The start is a wake from `ants` ([wake requests](architecture/providers.md#wake-
 new thread on its first attempt, with a fresh turn budget, counted in the ant's hourly wake cap. It says why the task
 is due, gives its id, priority and title, the branch an earlier attempt left and whether that branch holds commits its
 remote lacks, the attempt's trail rule and the turn-end rule. The `task` tool's `show` gives the body and acceptance.
+After loading the task, MCP `show` allows three seconds in total for cross-board dependents and open questions.
+A failed or timed-out read appears as `not read` alongside the available details.
 The first prompt of every session of an ant with something in its queue also carries the work note: the task in hand
 on the thread with its attempt's trail rule, up to 8 more of what the ant holds or has due, and the turn-end rule.
 
@@ -149,7 +153,7 @@ and creation, and task-control calls remain available while blocked. Attachments
 wait; inline attachment reads remain available.
 
 Required attempts need a harness that enforces the gate even for auto-approved tools: protocol `copilot-sdk` or
-`claude`, or an ACP harness with a `gate` variant such as the built-in `claude`
+`claude`, native `codex` on Unix, or an ACP harness with a `gate` variant such as the built-in `claude`
 ([config.md](config/harnesses.md#trail-gated-attempts)). If the selected harness or fallback cannot enforce it, the daemon marks
 the attempt stalled with the reason and what to change rather than prompting it. Use a supported harness or reassign
 the task, then take up the stalled task again.
@@ -353,13 +357,32 @@ each append to the task log, at its start and every minute. The ant's own daemon
   posting on the board.
 - **A key that is missing** means the item is gone (`cannot_fire`) only when the forge's `meta.<source>` says it covers
   the time the wait was set and was put less than 5 minutes ago, both by the clock of the NATS server; until then the wait
-  pends, so a forge not yet synced, down or restored from a backup moves no wait. A value put by a source other than the
-  newest announced counts as missing.
+  pends, so a forge not yet synced, down or restored from a backup moves no wait. For a URL of another account than the
+  `account` the announcement names, the announcement's `boards_covered` must also be later than the time the wait was set
+  (an announcement that tells none counts as covering). A value put by a source other than the newest announced counts
+  as missing.
 - **Notices:** the forge's events on a task's thread ([auth.md](auth.md#issuing-and-revoking-credentials)) deliver no second
   wake for what such a wait delivers: while a `pull_request` wait on the pull request is armed only `commented` notices
   reach the thread, a failing `checks` event of a run an armed `ci_run` wait names and a `reviewed` event of a reviewer under
   an armed `review` wait are left out, and a closed task is told nothing. Acks of events follow what they store.
+  Only a member of the announcement's `account` is one of the colony's own: another account's member of the same name
+  is not the wait's ant, nor a review task's reviewer. A forge announces its `account` before its events are read: an
+  event of a source with none (missing, expired, or of the form before accounts) is retried for 2 minutes from when it
+  was stored, then read as an event of a forge none of whose members is the colony's own, so it links no task and
+  silences no notice.
 - **Colonies with no such forge** run none of it: without the bucket the keeper retries quietly every minute.
+
+- **One form.** A task stores a pull request of the forge as `https://HOST/ACCOUNT/REPO#N` only. A `pull_request` wait
+  or a pull request link naming one on the forge's origin (the `base_url` its announcement gives) in the form of a page
+  (`https://HOST/ACCOUNT/REPO/pulls/N`, `/pull/N`, a path after the number, a query or a fragment ignored) is stored in that form
+  (the wait's `on` and the link's `url` and `number`), and `task_wait` with `result: true` or on `review` takes the two
+  forms for one pull request. A URL of that origin naming no pull request the forge can hold (no account, as
+  `https://HOST/REPO#N`; `ACCOUNT` or `REPO` not of lowercase letters, digits, `-` and `_`; a number of 0; another kind
+  of page) is refused with the form to name. Only the syntax is checked: the forge is not asked at arming, so a
+  repository the forge lacks is stored as named and its wait ends as `cannot_fire` once the forge's announcement covers
+  the wait. Until the keeper has read an announcement, and on a colony with no forge, every URL stays as named, a
+  `/pulls/N` one a Forgejo page. Linking a non-GitHub `/pull/N` page as a result or for review requires an
+  announcement naming that origin. URLs of another host, and GitHub's, are never rewritten.
 
 The design, with the bucket's keys and its guarantees, is [design/forge-waits.md](design/forge-waits.md).
 
@@ -482,7 +505,7 @@ one running.
   turn a cap cuts stalls the task.
 - **Misses:** three attempts ending lost or stalled stall the task; only the board's lead or a human assigns or reopens
   it, which counts again from none.
-- **Slots:** `max_building`, `max_parked_on_review` and `max_harnesses` per ant, and the hourly cap of wakes
+- **Slots:** `max_building`, `max_parked_on_review`, `max_held` and `max_harnesses` per ant, and the hourly cap of wakes
   ([config.md](config/tasks.md#starting-tasks)).
 - **Pause:** `ants board pause PREFIX` stops new attempts on a board within a minute; attempts under way, their waits
   and fired waits go on. `ants board resume PREFIX` makes its ready tasks due again within a minute.

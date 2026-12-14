@@ -146,12 +146,13 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -n "$colony" ]; then
+    # Shell ranges follow the locale and can include uppercase or accented letters on macOS.
     case "$colony" in
-    [a-z0-9]*) ;;
+    [abcdefghijklmnopqrstuvwxyz0123456789]*) ;;
     *) die "--colony $colony: a colony's name starts with a letter or digit" ;;
     esac
     case "$colony" in
-    *[!a-z0-9_-]*) die "--colony $colony: a colony's name takes only a-z, 0-9, - and _" ;;
+    *[!abcdefghijklmnopqrstuvwxyz0123456789_-]*) die "--colony $colony: a colony's name takes only a-z, 0-9, - and _" ;;
     esac
     [ ${#colony} -le 63 ] || die "--colony: a colony's name takes at most 63 characters"
     [ -z "$channel_creds$webhook$tunnel$host_tunnel$bridge_url$bridge_serve" ] ||

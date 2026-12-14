@@ -51,6 +51,8 @@ mod many;
 mod moves;
 #[path = "e2e/restart.rs"]
 mod restart;
+#[path = "e2e/shared_hub.rs"]
+mod shared_hub;
 #[path = "e2e/soak.rs"]
 mod soak;
 #[path = "e2e/storm.rs"]
@@ -111,6 +113,10 @@ fn main() {
         (
             "credentials_of_another_colony_or_half_written_are_refused_and_the_ants_stay",
             colonies::credentials_of_another_colony_or_half_written_are_refused_and_the_ants_stay,
+        ),
+        (
+            "two_colonies_on_a_shared_hub_each_served_by_its_own_daemon",
+            shared_hub::two_colonies_on_a_shared_hub_each_served_by_its_own_daemon,
         ),
         ("a_flapping_uplink_loses_no_message", leaf::a_flapping_uplink_loses_no_message),
         ("a_restarted_server_is_asked_for_nothing_denied", restart::a_restarted_server_is_asked_for_nothing_denied),
@@ -683,17 +689,16 @@ fn a_daemon_gives_up_draining_for_an_upgrade_after_the_drain_limit() {
         .env("ANTS_TEST_PROMPT_GATE", &gate)
         .env("PATH", bin)
         .env("RUST_LOG", "info");
-    let daemon = fixture.spawn_daemon(&mut daemon, "daemon.log");
+    let mut command = daemon;
+    let daemon = fixture.spawn_daemon(&mut command, "daemon.log");
     daemon.wait_log("serving inbox", 1);
-    let asked = run(fixture.ants(&["ask", "@dev-a", "never", "finishes"]));
-    assert!(
-        asked.status.success(),
-        "ants ask: {}\ndaemon log:\n{}",
-        String::from_utf8_lossy(&asked.stderr),
-        daemon.log()
-    );
-    wait_until(WAIT, POLL, || {
-        if gate.is_file() { Ok(()) } else { Err(format!("no prompt in flight\ndaemon log:\n{}", daemon.log())) }
+    let ask = fixture.ants(&["ask", "--wait", "@dev-a", "never", "finishes"]);
+    let reply = std::thread::spawn(move || run(ask));
+    let pid = wait_until(WAIT, POLL, || {
+        std::fs::read_to_string(&gate)
+            .ok()
+            .and_then(|pid| pid.parse::<u32>().ok())
+            .ok_or_else(|| format!("no prompt in flight\ndaemon log:\n{}", daemon.log()))
     });
 
     let staged = bin.join(".ants-new");
@@ -706,6 +711,19 @@ fn a_daemon_gives_up_draining_for_an_upgrade_after_the_drain_limit() {
     assert!(log.contains("finishing prompts in flight"), "{log}");
     assert!(log.contains("outlasted the upgrade drain"), "{log}");
     assert!(replaced.elapsed() < Duration::from_secs(30), "{log}");
+    #[cfg(unix)]
+    assert!(
+        !Command::new("kill").args(["-0", &pid.to_string()]).output().unwrap().status.success(),
+        "harness {pid} survived exit"
+    );
+    #[cfg(not(unix))]
+    let _ = pid;
+    command.env_remove("ANTS_TEST_PROMPT_GATE");
+    let replacement = fixture.spawn_daemon(&mut command, "replacement.log");
+    let reply = reply.join().unwrap();
+    let stdout = String::from_utf8_lossy(&reply.stdout);
+    assert!(reply.status.success() && stdout.contains("never finishes"), "{stdout}\n{}", replacement.log());
+    drop(replacement);
     drop(server);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1416,7 +1434,7 @@ fn stub_harness() {
                 async move |prompt: PromptRequest, responder, cx| {
                     if let Some(gate) = std::env::var_os("ANTS_TEST_PROMPT_GATE") {
                         let gate = Path::new(&gate);
-                        std::fs::write(gate, "").unwrap();
+                        std::fs::write(gate, std::process::id().to_string()).unwrap();
                         let release = gate.with_extension("release");
                         let start = Instant::now();
                         let mut pause = Duration::from_millis(2);

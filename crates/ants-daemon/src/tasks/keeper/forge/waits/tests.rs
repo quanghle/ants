@@ -10,7 +10,7 @@ fn pull(blockers: &[(&str, bool)]) -> ForgePull {
         source: "s1".to_owned(),
         at: Utc::now(),
         base_url: "https://hub.example".to_owned(),
-        repo: "ants".to_owned(),
+        repo: "quang/ants".to_owned(),
         pull: 7,
         url: "https://hub.example/quang/ants#7".to_owned(),
         head: "abc1234".to_owned(),
@@ -23,6 +23,17 @@ fn pull(blockers: &[(&str, bool)]) -> ForgePull {
             .map(|(text, act)| ForgeBlocker { kind: "check".to_owned(), act: *act, text: (*text).to_owned() })
             .collect(),
         reviews: Vec::new(),
+    }
+}
+
+fn meta(boards_covered: Option<DateTime<Utc>>) -> Meta {
+    let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+    Meta {
+        base_url: "https://hub.example".to_owned(),
+        covered: at("2026-12-10T10:00:00Z"),
+        account: "quang".to_owned(),
+        boards_covered,
+        put_at: at("2026-12-10T10:00:00Z"),
     }
 }
 
@@ -65,7 +76,7 @@ fn with_kinds(mut pull: ForgePull, kinds: &[&str]) -> ForgePull {
 
 fn approved(sha: &str) -> ForgeReview {
     ForgeReview {
-        reviewer: "dev-a".parse().unwrap(),
+        reviewer: "quang/dev-a".parse().unwrap(),
         verdict: ForgeReviewVerdict::Approve,
         sha: sha.to_owned(),
         at: None,
@@ -118,4 +129,28 @@ fn a_commit_is_the_head_when_either_is_the_other_shortened_and_none_is_the_head_
     assert!(!is_head("abc1234", "def5678"));
     assert!(!is_head("abc1234", ""), "a pull request the forge tells no head of");
     assert!(!is_head("", "abc1234"));
+}
+
+#[test]
+fn a_missing_item_of_another_account_is_gone_only_as_the_boards_are_covered_too() {
+    let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+    let stored = at("2026-12-10T09:00:00Z");
+    let (before, after) = (at("2026-12-10T08:00:00Z"), at("2026-12-10T09:30:00Z"));
+    for (boards, own, foreign) in
+        [(None, true, true), (Some(after), true, true), (Some(before), true, false), (Some(stored), true, false)]
+    {
+        let meta = meta(boards);
+        assert_eq!(covers(&meta, "quang", stored), own, "its own account, boards covered {boards:?}");
+        assert_eq!(covers(&meta, "other", stored), foreign, "another account, boards covered {boards:?}");
+    }
+    let mut stale = meta(Some(after));
+    stale.covered = before;
+    assert!(!covers(&stale, "quang", stored), "the forge's database is not covered past the record");
+    assert!(!covers(&stale, "other", stored));
+}
+
+#[test]
+fn a_target_names_its_account() {
+    assert_eq!(Target::pull("https://hub.example/other/ants#7").unwrap().account(), "other");
+    assert_eq!(Target::run("https://hub.example/other/ants/runs/R-1").unwrap().account(), "other");
 }

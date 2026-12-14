@@ -428,6 +428,8 @@ struct Opened {
 
 /// The turn of a thread's session, from [`Mcp::begin`] until its guard drops.
 struct TurnState {
+    /// Wake outstanding tool calls when an immediate restart interrupts this turn.
+    restarting: tokio::sync::watch::Sender<bool>,
     /// The message the thread is handling.
     current: Envelope,
     /// The task attempt this turn started under, unchanged when another message joins.
@@ -451,6 +453,7 @@ impl TurnState {
     fn of(current: Envelope) -> Self {
         Self {
             current,
+            restarting: tokio::sync::watch::Sender::new(false),
             attempt: None,
             title: None,
             completed: None,

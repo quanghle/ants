@@ -387,3 +387,32 @@ async fn a_server_left_running_is_stopped_first() {
     managed.stop().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A reload or restart of a leaf node's configuration the daemon does not run reaches the service of the colony the
+/// services are of, never the machine's own.
+#[cfg(unix)]
+#[test]
+fn a_leaf_reload_reaches_the_service_of_the_colony() {
+    let dir = scratch_dir("natsd-colony").canonicalize().unwrap();
+    let (work, machine) = (dir.join("work.conf"), dir.join("leaf.conf"));
+    Services::install_for_test(&dir, Some("work"), Service::Nats, "/bin/ants", &work);
+    Services::install_for_test(&dir, None, Service::Nats, "/bin/ants", &machine);
+    let reached = |colony: Option<&str>, conf: &Path, action| {
+        let Outcome::Done(command) = apply_through(&mut Services::running_under(&dir, colony), conf, action) else {
+            panic!("done on {}", conf.display())
+        };
+        command
+    };
+    for (action, verb) in [(Action::Reload, "SIGHUP"), (Action::Restart, "kickstart")] {
+        let command = reached(Some("work"), &work, action);
+        assert!(command.contains("nats.work") || command.contains("ants-nats@work"), "{verb}: {command}");
+        let command = reached(None, &machine, action);
+        assert!(!command.contains("work") && command.contains("nats"), "{verb}: {command}");
+    }
+    assert_eq!(
+        apply_through(&mut Services::running_under(&dir, None), &work, Action::Reload),
+        Outcome::Unmanaged,
+        "the colony's file is not the machine's service's"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

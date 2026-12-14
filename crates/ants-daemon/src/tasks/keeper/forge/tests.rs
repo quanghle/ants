@@ -39,7 +39,7 @@ fn wait(kind: &str, on: Option<&str>) -> Value {
 fn event(pull: u64, change: Value) -> Event {
     let mut event = json!({
         "id": "e1", "source": "s1", "sequence": 1, "base_url": BASE, "url": format!("{BASE}/quang/ants#{pull}"),
-        "repo": "quang/ants", "pull": pull, "actor": "hudson",
+        "repo": "quang/ants", "pull": pull, "actor": "quang/hudson",
     });
     event.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
     serde_json::from_value(event).unwrap()
@@ -49,16 +49,26 @@ fn failing(run: &str) -> Value {
     json!({"kind": "checks", "checks": [{"name": format!("test {run}"), "state": "failure", "run_id": run}]})
 }
 
+fn announced(bus: Option<&str>) -> state::State {
+    let mut state = state::State::default();
+    if let Some(account) = bus {
+        let now = Utc::now();
+        let meta = json!({"base_url":BASE,"account":account,"covered":now});
+        assert!(state.take("meta.s1", Some(&serde_json::to_vec(&meta).unwrap()), now));
+    }
+    state
+}
+
 fn notice(event: &Event, task: &Task, thread: &ThreadId, reviewing: &[UserId]) -> Option<String> {
-    event.notice(&ant(), &event.quiet(task, thread, reviewing))
+    event.notice(&ant(), &announced(Some("quang")), &event.quiet(&state::State::default(), task, thread, reviewing))
 }
 
 fn every_kind() -> Vec<Value> {
     vec![
-        json!({"kind": "pushed", "branch": "b", "author": "dev-a"}),
-        json!({"kind": "closed", "branch": "b", "author": "dev-a"}),
-        json!({"kind": "reviewed", "reviewer": "rauru", "verdict": "approve"}),
-        json!({"kind": "commented", "author": "hudson", "body": "Is the lint rule on?"}),
+        json!({"kind": "pushed", "branch": "b", "author": "quang/dev-a"}),
+        json!({"kind": "closed", "branch": "b", "author": "quang/dev-a"}),
+        json!({"kind": "reviewed", "reviewer": "quang/rauru", "verdict": "approve"}),
+        json!({"kind": "commented", "author": "quang/hudson", "body": "Is the lint rule on?"}),
         json!({"kind": "left_queue", "reason": "a check failed"}),
         json!({"kind": "landed"}),
         json!({"kind": "conflict"}),
@@ -141,10 +151,96 @@ fn a_wait_on_reviews_leaves_out_only_the_reviews_of_its_review_tasks() {
     let parked = task(&thread, Some(wait("review", None)), "waiting");
     let reviewing = ["rauru".parse::<UserId>().unwrap()];
     let reviewed = |who: &str| event(7, json!({"kind": "reviewed", "reviewer": who, "verdict": "changes"}));
-    assert_eq!(notice(&reviewed("rauru"), &parked, &thread, &reviewing), None, "a reviewer of its tasks");
-    assert!(notice(&reviewed("daruk"), &parked, &thread, &reviewing).is_some(), "another reviewer");
-    let comment = json!({"kind": "commented", "author": "rauru", "body": "Looks right."});
+    assert_eq!(notice(&reviewed("quang/rauru"), &parked, &thread, &reviewing), None, "a reviewer of its tasks");
+    assert!(notice(&reviewed("quang/daruk"), &parked, &thread, &reviewing).is_some(), "another reviewer");
+    let comment = json!({"kind": "commented", "author": "quang/rauru", "body": "Looks right."});
     assert!(notice(&event(7, comment), &parked, &thread, &reviewing).is_some(), "a comment of a reviewer");
-    let on_another = event(8, json!({"kind": "reviewed", "reviewer": "rauru", "verdict": "approve"}));
+    let on_another = event(8, json!({"kind": "reviewed", "reviewer": "quang/rauru", "verdict": "approve"}));
     assert!(notice(&on_another, &parked, &thread, &reviewing).is_some(), "a review of another pull request");
+}
+
+#[test]
+fn only_a_member_of_the_buss_own_account_is_one_of_the_colonys() {
+    let thread = ThreadId::generate();
+    let by = |actor: &str| {
+        let mut event = event(7, json!({"kind": "ready"}));
+        event.actor = Some(actor.parse().unwrap());
+        event
+    };
+    let active = task(&thread, None, "active");
+    let told = |event: &Event, bus: Option<&str>| {
+        event.notice(&ant(), &announced(bus), &event.quiet(&state::State::default(), &active, &thread, &[]))
+    };
+    assert_eq!(told(&by("quang/dev-a"), Some("quang")), None, "the ant's own action is not told back");
+    assert!(told(&by("other/dev-a"), Some("quang")).is_some(), "another account's member of the same name");
+    assert!(told(&by("quang/dev-a"), Some("other")).is_some(), "a bus of another account");
+    assert!(told(&by("quang/dev-a"), None).is_some(), "a forge that announced no account has no local member");
+    let landed = event(7, json!({"kind": "landed"}));
+    assert!(told(&landed, Some("quang")).is_some(), "a landing is told even when it is the ant's own");
+
+    let parked = task(&thread, Some(wait("review", None)), "waiting");
+    let reviewing = ["rauru".parse::<UserId>().unwrap()];
+    let reviewed = |who: &str| event(7, json!({"kind": "reviewed", "reviewer": who, "verdict": "approve"}));
+    let quiet = |event: &Event, bus: Option<&str>| {
+        event
+            .notice(&ant(), &announced(bus), &event.quiet(&state::State::default(), &parked, &thread, &reviewing))
+            .is_none()
+    };
+    assert!(quiet(&reviewed("quang/rauru"), Some("quang")), "the review task's reviewer");
+    assert!(!quiet(&reviewed("other/rauru"), Some("quang")), "a reviewer of another account with the same name");
+    assert!(!quiet(&reviewed("quang/rauru"), None));
+}
+
+#[test]
+fn announcement_grace_keeps_the_fractional_publication_time() {
+    let published = async_nats::datetime::parse_rfc3339("2026-12-13T00:00:00.900Z").unwrap();
+    let stored = stored_at(published).unwrap();
+    let deadline = "2026-12-13T00:02:00.900Z".parse::<DateTime<Utc>>().unwrap();
+    let overdue = |now: DateTime<Utc>| announcement_overdue(Some(now - stored), ANNOUNCEMENT_GRACE);
+    assert!(!overdue(deadline - TimeDelta::nanoseconds(1)));
+    assert!(overdue(deadline));
+}
+
+#[test]
+fn an_event_of_a_source_with_no_announcement_waits_for_one_only_a_while() {
+    let ago = |seconds: i64| Some(TimeDelta::seconds(seconds));
+    let (grace, seconds) = (ANNOUNCEMENT_GRACE, ANNOUNCEMENT_GRACE.as_secs() as i64);
+    assert!(!announcement_overdue(ago(0), grace));
+    assert!(!announcement_overdue(ago(-30), grace), "a message stored ahead of the clock waits the longer");
+    assert!(!announcement_overdue(ago(seconds - 1), grace));
+    assert!(announcement_overdue(ago(seconds), grace), "a forge that never announces cannot hold the rest for good");
+    assert!(announcement_overdue(None, grace), "an age that cannot be told is no reason to wait for good");
+}
+
+#[test]
+fn the_keeper_serves_with_a_grace_of_two_minutes() {
+    assert_eq!(ANNOUNCEMENT_GRACE, Duration::from_secs(120), "the default `keeper::serve` goes by");
+}
+
+#[test]
+fn renamed_events_are_quiet_for_waits_on_the_original_handle() {
+    let mut state = announced(Some("new"));
+    let now = Utc::now();
+    assert!(state.take("rename.quang", Some(br#"{"source":"s1","old":"quang","new":"new"}"#), now));
+    let thread = ThreadId::generate();
+    let mut event = event(7, failing("r1"));
+    event.repo = "new/ants".into();
+    event.url = format!("{BASE}/new/ants#7");
+    let quiet = |kind, on| event.quiet(&state, &task(&thread, Some(wait(kind, on)), "waiting"), &thread, &[ant()]);
+    assert!(quiet("pull_request", None).pull);
+    assert_eq!(quiet("review", None).reviewers, vec![ant()]);
+    assert_eq!(quiet("ci_run", Some(&format!("{BASE}/quang/ants/runs/r1"))).runs, vec!["r1"]);
+}
+
+#[test]
+fn in_flight_members_follow_the_colony_rename() {
+    let mut state = announced(Some("new"));
+    assert!(state.take("rename.quang", Some(br#"{"source":"s1","old":"quang","new":"new"}"#), Utc::now()));
+    let push = event(7, json!({"kind":"pushed", "branch":"b", "author":"quang/dev-a", "actor":"quang/dev-a"}));
+    let (_, author) = push.pull_author().unwrap();
+    assert_eq!(local(author, &state, &push.source), Some(&ant()));
+    assert!(push.notice(&ant(), &state, &Quiet::default()).is_none());
+    let review = event(7, json!({"kind":"reviewed", "reviewer":"quang/dev-a", "verdict":"approve"}));
+    let quiet = Quiet { reviewers: vec![ant()], ..Quiet::default() };
+    assert!(review.notice(&ant(), &state, &quiet).is_none());
 }

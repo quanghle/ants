@@ -223,3 +223,38 @@ async fn an_assistant_withdraws_and_cancels_for_its_human_and_no_other_ant_does(
     assert_eq!(done(&log.locked()), (1, 1), "b never reached the harness");
     assert_eq!(bus.unacked().await, 0);
 }
+
+#[tokio::test]
+async fn restart_now_recovers_a_prompt_ignoring_cancel_during_reload() {
+    let Some((bus, _)) = Bus::start().await else { return };
+    let mut replies = bus.replies().await;
+    let (launch, log, _gate) = fake::launch();
+    log.locked().knobs.steers = true;
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let thread = ThreadId::generate();
+    bus.send(&thread, "hold forever").await;
+
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the held prompt", || log.locked().prompted == 1).await;
+        bus.send(&thread, "unanswered steer").await;
+        until("the steer to reach the harness", || log.locked().steer_pending).await;
+        stop.add_permits(1);
+        until("reload to start draining", || stop.available_permits() == 0).await;
+        assert_eq!(restart(&bus, true).await.cancelled, 1);
+        assert!(next_envelope(&mut replies).await.text.contains("restart dev-a"));
+    };
+    timeout(WAIT, async {
+        tokio::join!(bus.serve(&pool, &stop), check);
+    })
+    .await
+    .unwrap();
+    assert_eq!(pool.live(), 0);
+    let check = async {
+        assert_eq!(next_reply(&mut replies).await, (thread, "unanswered steer".to_owned()));
+        stop.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &stop), check);
+    assert_eq!(log.locked().prompted, 2);
+    assert_eq!(bus.unacked().await, 0);
+}

@@ -657,14 +657,30 @@ fn queue_request(msg: &async_nats::Message) -> Option<QueueRequest> {
 /// Finish the prompts in flight, `running`, unless `stop` resolves first.
 async fn finish<P, F>(mut running: FuturesUnordered<P>, mut stop: impl FnMut() -> F)
 where
-    P: Future,
+    P: Future<Output = (ThreadId, Handled, Option<Uuid>)>,
     F: Future<Output = ()>,
 {
     if running.is_empty() {
         return;
     }
     tracing::info!(prompts = running.len(), "finishing prompts in flight; Ctrl-C again stops now");
-    let drain = async { while running.next().await.is_some() {} };
+    let drain = async {
+        while let Some((thread, handled, _)) = running.next().await {
+            // The queue is gone. A steer refused during the drain cannot wait there for its own prompt.
+            match handled {
+                Handled::Done | Handled::Retry(_) => {}
+                Handled::Requeued(held)
+                | Handled::SignedOut(held)
+                | Handled::Limited(held)
+                | Handled::Broken(held)
+                | Handled::Failover(held)
+                | Handled::Stalled(held) => {
+                    tracing::info!(%thread, "returning a held message during inbox drain");
+                    bus::nak(&held.1, None).await;
+                }
+            }
+        }
+    };
     tokio::select! {
         () = drain => {}
         () = stop() => tracing::warn!("stopping mid-prompt; those messages are redelivered"),

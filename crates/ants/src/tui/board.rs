@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 
 use ants_client::questions::Open;
 use ants_proto::{
-    Assignee, Board, BoardPrefix, Task, TaskId, TaskSet, TaskState, TeamDirectory, UserId, Wait, WaitKind,
+    Assignee, Board, BoardPrefix, ColonyEntry, Task, TaskId, TaskSet, TaskState, TeamDirectory, UserId, Wait, WaitKind,
 };
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
@@ -56,15 +56,18 @@ impl Boards {
     }
 
     /// The view of the board `prefix` at `now`, its members those of `directory`, a task in hand marked that has one
-    /// of the questions `asked` open on its threads, as `ants board show` marks it.
+    /// of the questions `asked` open on its threads, and each member's cap from the `colony`'s entries, as
+    /// `ants board show` marks them.
     pub fn view(
         &self,
         prefix: &BoardPrefix,
         directory: &TeamDirectory,
         asked: &[Open],
+        colony: &[ColonyEntry],
         now: DateTime<Utc>,
     ) -> Option<BoardView> {
-        Some(BoardView::of(self.board(prefix)?, &self.set, directory, now).with_questions(&self.set, asked))
+        let view = BoardView::of(self.board(prefix)?, &self.set, directory, now);
+        Some(view.with_questions(&self.set, asked).with_caps(colony, now))
     }
 
     /// How many tasks of the board `prefix` are open, and how many stalled.
@@ -92,7 +95,7 @@ impl Page {
     fn view(&self, data: &Data, now: DateTime<Utc>) -> Option<BoardView> {
         let none = TeamDirectory::default();
         let asked = ants_client::home::open_questions(data);
-        data.boards.as_ref()?.view(&self.prefix, data.teams.as_ref().unwrap_or(&none), &asked, now)
+        data.boards.as_ref()?.view(&self.prefix, data.teams.as_ref().unwrap_or(&none), &asked, &data.live.colony, now)
     }
 
     /// The tasks of the view's lines, in order, each once.
@@ -251,7 +254,7 @@ pub fn nav_line(data: &Data, prefix: &BoardPrefix, now: DateTime<Utc>) -> Line<'
         spans.push(Span::styled(format!(" {stalled} stalled"), Style::new().fg(style::ERROR)));
     }
     let none = TeamDirectory::default();
-    let triage = boards.view(prefix, data.teams.as_ref().unwrap_or(&none), &[], now).map_or(0, |v| v.triage.len());
+    let triage = boards.view(prefix, data.teams.as_ref().unwrap_or(&none), &[], &[], now).map_or(0, |v| v.triage.len());
     if triage > 0 {
         spans.push(Span::styled(format!(" {triage} triage"), Style::new().fg(style::WARNING)));
     }
@@ -276,7 +279,7 @@ pub fn home_line(data: &Data, now: DateTime<Utc>) -> Option<Line<'static>> {
     let none = TeamDirectory::default();
     let directory = data.teams.as_ref().unwrap_or(&none);
     for board in boards.boards.iter().filter(|b| b.owner == *me) {
-        let view = BoardView::of(board, &boards.set, directory, now);
+        let view = BoardView::of(board, &boards.set, directory, now).with_caps(&data.live.colony, now);
         let mut wrong = Vec::new();
         if !view.stalled.is_empty() {
             let ids: Vec<&str> = view.stalled.iter().map(|b| b.task.as_str()).collect();

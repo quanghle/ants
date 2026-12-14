@@ -10,6 +10,8 @@
 //! human = "alice"                   # default human, for escalations of threads with no owner; required here or per ant
 //! turn_budget = 8                   # turns a thread gets from a human's message, for ant-to-ant replies (the
 //!                                   # default); also per ant and per template
+//! max_held = 2                      # tasks an ant holds, on whatever wait, at which it starts no new one; also per ant
+//!                                   # and per template; no cap without it
 //! metrics = "127.0.0.1:9464"        # serve /healthz and /metrics there (crate::monitoring::metrics); off without it
 //! timezone = "America/New_York"     # zone of the schedules' cron and of the ants' sense times of day, else UTC
 //! redact = true                     # redact secrets from what the ants publish (the default; crate::secrets::redact)
@@ -240,6 +242,9 @@ struct File {
     human: Option<UserId>,
     /// Turns a thread gets from a human's message to an ant naming none ([`crate::escalation::Chain::turn_budget`]).
     turn_budget: Option<u32>,
+    /// Tasks an ant holds at which it starts no new one, for the ants and templates naming none
+    /// ([`crate::tasks::dispatch::held_tasks`]); no cap when absent.
+    max_held: Option<u32>,
     /// Where to serve health and metrics ([`crate::monitoring::metrics`]).
     metrics: Option<SocketAddr>,
     /// Default time zone of the schedules' cron timetables, and the zone the times of day of the ants' sense reminders

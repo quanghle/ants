@@ -12,8 +12,8 @@ expression: value
   "pull": 7,
   "task": "ants-yfz",
   "thread": "019a7d2c-0000-7000-8000-000000000001",
-  "actor": "hudson",
+  "actor": "quang/hudson",
   "kind": "closed",
   "branch": "ants/dev-a/019a7d2c-0000-7000-8000-000000000001",
-  "author": "dev-a"
+  "author": "quang/dev-a"
 }

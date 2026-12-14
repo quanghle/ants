@@ -279,6 +279,8 @@ fn unanswered(heard: Result<()>) -> Result<()> {
         if !bus::passing(&e) {
             return Err(e);
         }
+        #[cfg(test)]
+        let _ = tests::UNANSWERED.try_with(|signal| signal.notify_one());
         tracing::warn!(error = format!("{e:#}"), "leaving a request unanswered until it is sent again");
         Ok(())
     })
@@ -1230,6 +1232,10 @@ mod tests {
         assert!(!issued::issued(&team).unwrap().iter().any(|i| i.name == "lead-b"), "a rejected ant is not signed");
     }
 
+    tokio::task_local! {
+        pub(super) static UNANSWERED: Arc<tokio::sync::Notify>;
+    }
+
     /// A hub not taking the approval request, as while it starts, neither refuses the manager nor stops the signer.
     /// The manager waits long enough for a loaded machine to take its time before the hub has its stream: the signer
     /// refuses a request with less than [`LEAST_ASKING`] left once [`ENROLL_REPEAT`] is deducted.
@@ -1249,13 +1255,10 @@ mod tests {
         .unwrap();
         let (_, js) = server.connect_as(&p("alice"), Role::Human).await;
         let lead = Manager::new(&server).await;
-        let (logged, _logging) = crate::test_support::Logged::capture();
+        let unanswered = Arc::new(tokio::sync::Notify::new());
         let asked = async {
-            // The hub has no stream yet: the signer's attempt to store the approval request is refused.
-            ants_test_support::eventually("the signer leaves the request unanswered", async || {
-                !logged.lines("WARN", "leaving a request unanswered").is_empty()
-            })
-            .await;
+            // Wait for the signer to handle the failed publish before bringing the hub up.
+            unanswered.notified().await;
             let stream = bus::ensure_stream(&js).await.unwrap();
             crate::test_support::undecided_request(&stream).await;
         };
@@ -1266,7 +1269,7 @@ mod tests {
                 () = asked => {}
             }
         };
-        let ((), events) = signing(&server, &config, Box::pin(asking)).await;
+        let ((), events) = UNANSWERED.scope(unanswered.clone(), signing(&server, &config, Box::pin(asking))).await;
         assert!(matches!(&events[..], [(_, Event::Asked { .. })]), "{events:?}");
     }
 

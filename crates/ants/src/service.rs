@@ -196,6 +196,31 @@ impl Services {
         Services { manager: Some(manager), home: home.to_owned(), run: Box::new(run), colony: None }
     }
 
+    /// The services under `home` of this platform's manager, every one running, for the colony `colony` ([`Self::colony`]):
+    /// those the units installed by [`Self::install_for_test`] define.
+    #[cfg(all(test, unix))]
+    pub(crate) fn running_under(home: &Path, colony: Option<&str>) -> Self {
+        Self::answering(home, |command| Ran {
+            ok: true,
+            stdout: match command {
+                "id -u" => "501\n".to_owned(),
+                c if c.starts_with("launchctl print") => "\tstate = running\n\tpid = 7\n".to_owned(),
+                _ => String::new(),
+            },
+            stderr: String::new(),
+        })
+        .colony(colony)
+    }
+
+    /// Install the unit of `service` under `home`, for the colony `colony` or the machine's own, running `ants` with
+    /// the config `file`, with no manager command run for real.
+    #[cfg(all(test, unix))]
+    pub(crate) fn install_for_test(home: &Path, colony: Option<&str>, service: Service, ants: &str, file: &Path) {
+        let values = Values { ants: ants.into(), nats_server: "/bin/nats-server".into(), path: "/bin:/usr/bin".into() };
+        let installed = Self::running_under(home, colony).install(service, file, &values, false);
+        assert!(matches!(installed, Installed::New(..)), "{installed:?}");
+    }
+
     /// These services for the daemon and nats-server of the colony `colony` ([`Services::colony`]), the machine's one
     /// colony for None.
     #[must_use]
@@ -240,6 +265,11 @@ impl Services {
             Manager::Launchd => plist_unit(&text),
             Manager::Systemd => systemd_unit(&text),
         })
+    }
+
+    /// The commands doing `action` on `service` by hand, on macOS and on Linux, for the colony these services are of.
+    pub fn manual(&self, service: Service, action: Action) -> String {
+        manual_for(service, action, self.instance())
     }
 
     /// The command doing `action` on the installed `service` by hand, on this machine.
@@ -545,6 +575,11 @@ pub fn active_colony() -> Option<&'static str> {
 /// The commands doing `action` on `service` by hand, on macOS and on Linux.
 pub fn manual(service: Service, action: Action) -> String {
     manual_for(service, action, None)
+}
+
+/// [`manual`] for the service of the active colony ([`active_colony`]), as [`Services::active`] acts on it.
+pub fn manual_active(service: Service, action: Action) -> String {
+    manual_for(service, action, active_colony())
 }
 
 /// [`manual`] for the service of the colony named, where the machine serves several ([`Services::colony`]).

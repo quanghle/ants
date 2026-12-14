@@ -9,7 +9,10 @@ use std::fmt::Write as _;
 
 use ants_client::questions::{Open, on_task};
 use ants_client::tasks::{TrailMark, trail_mark};
-use ants_proto::{Assignee, Board, Branch, Task, TaskId, TaskSet, TaskState, TeamDirectory, UserId, Uuid, WaitKind};
+use ants_proto::{
+    Assignee, Board, Branch, ColonyEntry, Task, TaskId, TaskKind, TaskSet, TaskState, TeamDirectory, UserId, Uuid,
+    WaitKind,
+};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -47,6 +50,19 @@ pub struct MemberView {
     pub in_hand: Vec<InHand>,
     /// The ready tasks assigned to it, not started, in the ready order.
     pub ready: Vec<TaskId>,
+    /// How many of the tasks in hand count against its `max_held`: those other than reviews.
+    pub held: usize,
+    /// The tasks it may hold before its daemon starts no new one ([`BoardView::with_caps`]); None while it has no cap
+    /// or the colony's entry is unread.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_held: Option<u32>,
+}
+
+impl MemberView {
+    /// Whether the member holds as many tasks as its `max_held` allows, so that it starts no new one.
+    pub fn at_cap(&self) -> bool {
+        self.max_held.is_some_and(|max| self.held >= max as usize)
+    }
 }
 
 /// A task a live attempt works on.
@@ -172,7 +188,19 @@ impl BoardView {
                     .filter(|t| t.assignee.as_ref().is_some_and(|a| a.is_ant(&ant)))
                     .map(|t| t.id.clone())
                     .collect();
-                MemberView { lead: lead.as_ref() == Some(&ant), on_team: at < team_size, ant, in_hand, ready }
+                let held = set
+                    .tasks()
+                    .filter(|t| t.kind != TaskKind::Review && t.live_attempt().is_some_and(|a| a.ant == ant))
+                    .count();
+                MemberView {
+                    lead: lead.as_ref() == Some(&ant),
+                    on_team: at < team_size,
+                    ant,
+                    in_hand,
+                    ready,
+                    held,
+                    max_held: None,
+                }
             })
             .collect();
         let mut triage: Vec<TriageBrief> =
@@ -198,6 +226,19 @@ impl BoardView {
                 hand.asking = on_task(asked, task).into_iter().map(|q| q.id).collect();
             }
         }
+        self
+    }
+
+    /// The view with each member's `max_held` from the colony `entries` of its ant, as its daemon reads it: the live
+    /// entry with the newest heartbeat at `now`. A member at its cap is no longer idle.
+    #[must_use]
+    pub fn with_caps(mut self, entries: &[ColonyEntry], now: DateTime<Utc>) -> Self {
+        for member in &mut self.members {
+            let live = entries.iter().filter(|e| e.ant == member.ant && ants_client::teams::is_live(e, now));
+            member.max_held = live.max_by_key(|e| e.heartbeat_at).and_then(|e| e.max_held);
+        }
+        let capped: Vec<&UserId> = self.members.iter().filter(|m| m.at_cap()).map(|m| &m.ant).collect();
+        self.idle.retain(|ant| !capped.contains(&ant));
         self
     }
 
@@ -242,6 +283,10 @@ impl BoardView {
             }
             if !member.on_team {
                 let _ = write!(name, " (not on team {})", board.team);
+            }
+            if let Some(max) = member.max_held {
+                let _ =
+                    write!(name, " (held {}/{max}{})", member.held, if member.at_cap() { ", at its cap" } else { "" });
             }
             let ready = match member.ready.as_slice() {
                 [] => String::new(),

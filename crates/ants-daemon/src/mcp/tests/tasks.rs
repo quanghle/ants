@@ -463,6 +463,58 @@ async fn a_pull_request_named_as_the_result_is_linked_and_one_named_by_none_is_t
 }
 
 #[tokio::test]
+async fn result_and_review_waits_link_an_announced_forge_page_once() {
+    let Some(server) = NatsServer::start() else { return };
+    let home = home("tasks-forge-result");
+    let (nats, js) = bus_with_board(&server).await;
+    let stores = Stores::open(&js, None).await.unwrap();
+    let asker = Asker::local(nats, &js, None).await.unwrap();
+    let keeping = crate::tasks::keeper::tests::announced(&asker, "https://hub.example");
+    let mut board = stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.reviews =
+        vec![ants_proto::ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: user("dev-b") } }];
+    stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    let (mcp, _sent) = start(&home).await;
+    mcp.with_tasks(TaskAccess::new(stores.clone(), keeping));
+    for review in [false, true] {
+        let current = from_human();
+        let _turn = mcp.begin(&current);
+        let (url, token) = http_server(&mcp, &current.thread_id);
+        let client = http_client(&url, &token).await;
+        let args = serde_json::json!({"action":"create","board":"sq","title":"Forge page","assignee":"me"});
+        let (_, text) = call(&client, "task", args).await;
+        let task: TaskId = text["Created task ".len()..text.find(',').unwrap()].parse().unwrap();
+        start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+        let wait = |page: &str| {
+            if review {
+                serde_json::json!({"kind":"review","pull_request":page,"on":"aaa1111"})
+            } else {
+                serde_json::json!({"kind":"pull_request","on":page,"result":true})
+            }
+        };
+        let (ok, text) = call(&client, "task_wait", wait("https://elsewhere.example/quang/ants/pull/80")).await;
+        assert!(!ok, "{text}");
+        let stored = "https://hub.example/quang/ants#80";
+        for page in ["https://hub.example/quang/ants/pull/80", "https://hub.example/quang/ants/pull/80#comment", stored]
+        {
+            let (ok, text) = call(&client, "task_wait", wait(page)).await;
+            assert!(ok, "{text}");
+            let saved = stores.task(&task).await.unwrap().unwrap().task;
+            assert_eq!(
+                saved.links,
+                [ants_proto::Link::PullRequest { url: stored.into(), number: Some(80), merged: None }]
+            );
+            if review {
+                let children = stores.descendants(&task).await.unwrap();
+                assert_eq!(children[0].review.as_ref().unwrap().pull_request.as_deref(), Some(stored));
+            } else {
+                assert_eq!(saved.wait.unwrap().on.as_deref(), Some(stored));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_wait_on_review_links_the_pull_request_it_names_and_its_reviews_name_it() {
     let Some(server) = NatsServer::start() else { return };
     let home = home("tasks-review");
@@ -1325,4 +1377,34 @@ async fn task_done_without_the_trail_an_attempt_needs_is_refused_before_it_could
     assert!(!ok && text.contains("find_trails and run_trail") && text.contains("no_trail"), "{text}");
     let held = entry(&stores, "dev-b", &task).await.unwrap();
     assert_eq!(held.reason, DueReason::Running, "no wait was set");
+}
+
+#[tokio::test]
+async fn restart_interrupts_a_stuck_tool_and_the_next_turn_can_read_tasks() {
+    let Some(server) = NatsServer::start() else { return };
+    let (bus, js) = bus_with_board(&server).await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    let outbox: Outbox = Arc::new(move |_| {
+        signal.notify_one();
+        Box::pin(std::future::pending())
+    });
+    let home = home("restart");
+    let mcp = task_tools(&home, "dev-a", &bus, &js, outbox).await;
+    let current = from_human();
+    let turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let stuck = call(&client, "send_message", serde_json::json!({"to":"dev-b","text":"hi"}));
+    let restart = async {
+        started.notified().await;
+        mcp.interrupt_tools(&current.thread_id);
+    };
+    let ((ok, text), ()) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(stuck, restart) }).await.unwrap();
+    assert!(!ok && text.contains("restarting"), "{text}");
+    drop(turn);
+    let _next = mcp.begin(&current);
+    let (ok, text) = call(&client, "task", serde_json::json!({"action":"list","board":"sq"})).await;
+    assert!(ok, "{text}");
 }

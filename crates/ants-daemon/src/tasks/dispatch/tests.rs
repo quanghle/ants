@@ -137,6 +137,32 @@ fn enough_tasks_parked_on_review_start_no_new_one() {
 }
 
 #[test]
+fn max_held_stops_new_starts_whatever_the_held_tasks_wait_on() {
+    let capped = Settings { max_held: Some(2), ..settings() };
+    let mut own = vec![parked("pr", WaitKind::PullRequest), entry("next", DueReason::Ready, 1)];
+    assert_eq!(held_tasks(&own), 1, "a ready task assigned to the ant is due, not held");
+    assert_eq!(started(decide(&capped, &own, &[])), id("next"), "below the cap");
+    own.push(parked("poll", WaitKind::Time));
+    assert_eq!(held_tasks(&own), 2);
+    assert_eq!(decide(&capped, &own, &[]), Next::Nothing(Idle::Holding), "two parked, on a pull request and a time");
+    assert_eq!(
+        decide(&capped, &own, &[pooled("pool", Some("rust"), 0)]),
+        Next::Nothing(Idle::Holding),
+        "a pool task stays to the other ants"
+    );
+    assert!(matches!(decide(&settings(), &own, &[]), Next::Start(_)), "unset, today's behaviour");
+
+    own.push(TaskDue { kind: TaskKind::Review, ..entry("review", DueReason::Ready, 3) });
+    assert_eq!(started(decide(&capped, &own, &[])), id("review"), "a review starts at the cap");
+    own.push(TaskDue { kind: TaskKind::Review, ..entry("reviewing", DueReason::Running, 3) });
+    own.push(TaskDue { kind: TaskKind::Review, ..parked("reviewed", WaitKind::Task) });
+    assert_eq!(held_tasks(&own), 2, "a review in hand is not held");
+    own.push(entry("fired", DueReason::WaitFired, 2));
+    assert_eq!(held_tasks(&own), 3, "a task whose wait fired is still held");
+    assert!(matches!(decide(&capped, &own, &[]), Next::Resume(d) if d.task == id("fired")), "a fired wait is taken up");
+}
+
+#[test]
 fn reviews_run_beside_the_task_built_within_max_harnesses() {
     let review = |base: &str, reason| TaskDue { kind: TaskKind::Review, ..entry(base, reason, 1) };
     let mut own =

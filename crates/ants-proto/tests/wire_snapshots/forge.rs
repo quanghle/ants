@@ -5,6 +5,10 @@ use ants_proto::forge::*;
 
 use super::*;
 
+fn member(account: &str, name: &str) -> ForgeMember {
+    ForgeMember::new(account, user(name)).unwrap()
+}
+
 fn blockers() -> Vec<ForgeBlocker> {
     vec![
         ForgeBlocker { kind: "review".to_owned(), act: false, text: "waiting for a review of rauru".to_owned() },
@@ -15,7 +19,7 @@ fn blockers() -> Vec<ForgeBlocker> {
 fn reviews() -> Vec<ForgeReview> {
     vec![
         ForgeReview {
-            reviewer: user("rauru"),
+            reviewer: member("quang", "rauru"),
             verdict: ForgeReviewVerdict::Changes,
             sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             at: Some(at(5)),
@@ -23,7 +27,7 @@ fn reviews() -> Vec<ForgeReview> {
             truncated: true,
         },
         ForgeReview {
-            reviewer: user("riju"),
+            reviewer: member("quang", "riju"),
             verdict: ForgeReviewVerdict::Approve,
             sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             at: None,
@@ -53,7 +57,15 @@ fn pull(state: ForgePullState) -> ForgePull {
 
 #[test]
 fn forge_state() {
-    snap("forge_meta", &ForgeMeta { base_url: "https://hub.example".to_owned(), covered: at(8) });
+    snap("forge_rename", &ForgeRename { source: "S-01".into(), old: "previous".into(), new: "quang".into() });
+    let meta = ForgeMeta {
+        base_url: "https://hub.example".to_owned(),
+        covered: at(8),
+        account: "quang".to_owned(),
+        boards_covered: None,
+    };
+    snap("forge_meta", &ForgeMeta { boards_covered: Some(at(6)), ..meta.clone() });
+    snap("forge_meta_bare", &meta);
     snap("forge_pull_state_variants", &[ForgePullState::Open, ForgePullState::Closed, ForgePullState::Landed]);
     snap("forge_pull", &pull(ForgePullState::Landed));
     snap(
@@ -106,9 +118,10 @@ fn forge_state() {
 fn forge_keys() {
     let keys = [
         ForgeKey::meta("S-01").unwrap(),
+        ForgeKey::rename("previous").unwrap(),
         ForgeKey::clock("S-01").unwrap(),
-        ForgeKey::pull("ants", 7).unwrap(),
-        ForgeKey::run("ants", "R-1").unwrap(),
+        ForgeKey::pull("quang", "ants", 7).unwrap(),
+        ForgeKey::run("quang", "ants", "R-1").unwrap(),
     ];
     snap_line("forge_keys", &keys.map(|key| key.to_string()).join("\n"));
     let urls = [
@@ -130,7 +143,7 @@ fn event(change: ForgeChange) -> ForgeEvent {
         pull: Some(7),
         task: Some("ants-yfz".parse().unwrap()),
         thread: Some(thread()),
-        actor: Some(user("hudson")),
+        actor: Some(member("quang", "hudson")),
         change,
     }
 }
@@ -140,18 +153,21 @@ fn forge_events() {
     let branch = format!("ants/dev-a/{}", thread());
     let sha = "0123456789abcdef0123456789abcdef01234567".to_owned();
     let changes = [
-        ("opened", ForgeChange::Opened { branch: branch.clone(), author: user("dev-a") }),
-        ("pushed", ForgeChange::Pushed { branch: branch.clone(), author: user("dev-a") }),
-        ("closed", ForgeChange::Closed { branch, author: user("dev-a") }),
+        ("opened", ForgeChange::Opened { branch: branch.clone(), author: member("quang", "dev-a") }),
+        ("pushed", ForgeChange::Pushed { branch: branch.clone(), author: member("quang", "dev-a") }),
+        ("closed", ForgeChange::Closed { branch, author: member("quang", "dev-a") }),
         (
             "reviewed",
             ForgeChange::Reviewed {
-                reviewer: user("rauru"),
+                reviewer: member("quang", "rauru"),
                 verdict: ForgeReviewVerdict::Changes,
                 body: Some("The key names the account.".to_owned()),
             },
         ),
-        ("commented", ForgeChange::Commented { author: user("riju"), body: "Is the lint rule on?".to_owned() }),
+        (
+            "commented",
+            ForgeChange::Commented { author: member("quang", "riju"), body: "Is the lint rule on?".to_owned() },
+        ),
         (
             "checks",
             ForgeChange::Checks {
@@ -203,6 +219,6 @@ fn forge_event_of_the_main_branch_and_with_fields_left_out() {
 
 #[test]
 fn forge_subjects() {
-    let subjects = [ForgeSubject::main("ants").unwrap(), ForgeSubject::pull("ants", 7).unwrap()];
+    let subjects = [ForgeSubject::main("quang", "ants").unwrap(), ForgeSubject::pull("quang", "ants", 7).unwrap()];
     snap_line("forge_subjects", &subjects.map(|subject| subject.to_string()).join("\n"));
 }

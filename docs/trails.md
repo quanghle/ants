@@ -684,8 +684,8 @@ trail of the colony has, or an outcome the place does not
 declare, is refused, naming those it has; `outcome` without `from` is refused. After the edges come the live tips
 left at that fork: tips of the place's trail under the tip key `fork:PLACE` (`fork:triage@classify`), the 3 best, as
 hints to verify. Without `from`, after the trails it ranks the places to start the task at: the places of the
-colony's saved trails whose waypoint or trail description matches `query` as trails match, ranked
-by the same fit, then by a draw from the credits of the start edge into each, pinned first, banned last, retired places left out.
+colony's saved trails whose waypoint or trail description matches `query` as trails match, ranked by the same fit,
+then by a draw from the credits of the start edge into each, pinned first, banned last, retired places left out.
 
 `ants trail map [PLACE] [--outcome OUTCOME] [--json]` lists the edges with their runs, credits, last
 use and marks, grouped by the place they leave and the outcome, pinned first, banned last, the rest by the mean of
@@ -1098,14 +1098,15 @@ half. The trails are ranked by their fit first: a trail whose name and descripti
 all of a shorter query) first, then one sharing two, then one found only through its ratings' tasks, whose generic words
 (`test`, `pull`, `request`) match nearly any task body. Within a fit they are ranked by a draw from each one's
 Beta(1 + worked, 1 + failed): proven trails mostly win, and those with few ratings get tried. A description that names
-what the trail is for, and the repository when it serves one only, fits the tasks it serves. The draws are seeded by the thread and the query, so a search repeated on a thread
-ranks alike. It lists `limit` trails (5 by default, at most 20), each with its description, saver, the share that
-worked over its matching ratings with the counts, how many of them are untrusted runs', or `worth exploring` without
-any, and its 3 latest matching ratings with their outcome, `an untrusted run's` where it applies, age, task and reason;
-a rating dated more than a minute ahead counts for nothing, here and in every listing, until then; the description, task and reason show quoted, their line breaks and control
-characters escaped, so each stays on its line. Then it lists the places of the map to start such a task at
-([Searching and listing](#searching-and-listing)). On a trusted thread it ends noting that a script of the ant's own runs
-with `run_trail(script: …)` and `save_trail` saves it once it works.
+what the trail is for, and the repository when it serves one only, fits the tasks it serves. The draws are seeded by
+the thread and the query, so a search repeated on a thread ranks alike.
+It lists `limit` trails (5 by default, at most 20), each with its description, saver, the share that worked over its
+matching ratings with the counts, how many of them are untrusted runs', or `worth exploring` without any, and its 3
+latest matching ratings with their outcome, `an untrusted run's` where it applies, age, task and reason; a rating dated
+more than a minute ahead counts for nothing, here and in every listing, until then; the description, task and reason
+show quoted, their line breaks and control characters escaped, so each stays on its line. Then it lists the places of
+the map to start such a task at ([Searching and listing](#searching-and-listing)). On a trusted thread it ends noting
+that a script of the ant's own runs with `run_trail(script: …)` and `save_trail` saves it once it works.
 
 `ants trail list` adds the columns `RATINGS` (worked/partly/failed) and `LATEST` (the latest reason) when any trail has
 ratings, `ants trail show NAME` the counts and the 3 latest ratings, each with its run, conductor, age, task and

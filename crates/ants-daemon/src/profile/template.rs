@@ -157,6 +157,14 @@ pub struct AntTemplate {
     /// The `trails` of its ants that set none: `optional` exempts their task attempts from the trail rule. Unset:
     /// required.
     pub trails: Option<ants_proto::TrailRule>,
+    /// The `max_held` of its ants that set none: the tasks an ant holds, on whatever wait, at which it starts no new
+    /// one. Unset: the file's top-level `max_held`, else no cap.
+    pub max_held: Option<u32>,
+    /// The `max_building` of its ants that set none: tasks built at once. Unset: the default.
+    pub max_building: Option<usize>,
+    /// The `max_parked_on_review` of its ants that set none: tasks parked on review at which they start no new one.
+    /// Unset: the default.
+    pub max_parked_on_review: Option<usize>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub worktrees: Option<bool>,
@@ -349,6 +357,9 @@ impl AntTemplate {
         }
         if self.spend_warn_percent >= 100 {
             bail!("{}: spend_warn_percent must be below 100 (0 for no warning)", at());
+        }
+        if self.max_held == Some(0) {
+            bail!("{}: max_held must be at least 1", at());
         }
         if self.turn_budget == Some(0) {
             bail!("{}: turn_budget must be at least 1", at());

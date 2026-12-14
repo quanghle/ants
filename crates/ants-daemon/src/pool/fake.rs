@@ -73,6 +73,7 @@ pub struct Log {
     pub forked: Vec<(String, PathBuf)>,
     /// The texts running prompts took as steers, in order.
     pub steered: Vec<String>,
+    pub steer_pending: bool,
 }
 
 /// In-process fake harnesses that answer each prompt with `<session>: <text>`. A prompt starting with `hold`, or
@@ -145,7 +146,13 @@ pub fn launch_with(sessions: Sessions) -> (Launch, Arc<Mutex<Log>>, Arc<Semaphor
                     agent_client_protocol::on_receive_request!(),
                 )
                 .on_receive_request(
-                    async move |steer: SteerRequest, responder, _cx| on_steer.steer(steer, responder),
+                    async move |steer: SteerRequest, responder, _cx| {
+                        if matches!(steer.prompt.first(), Some(ContentBlock::Text(t)) if t.text.ends_with("unanswered steer")) {
+                            on_steer.log.locked().steer_pending = true;
+                            return std::future::pending().await;
+                        }
+                        on_steer.steer(steer, responder)
+                    },
                     agent_client_protocol::on_receive_request!(),
                 )
                 .on_receive_request(

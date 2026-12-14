@@ -352,8 +352,9 @@ fn install_units_names_a_colonys_units_after_it() {
     let dir = ants_test_support::scratch_dir("service-units").canonicalize().unwrap();
     let units = dir.join("units");
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/install-units.sh");
-    let run = |args: &[&str]| {
+    let run_in = |locale: &str, args: &[&str]| {
         let out = std::process::Command::new("sh")
+            .env("LC_ALL", locale)
             .arg(script)
             .args(["--out", units.to_str().unwrap(), "--ants", "/bin/sh", "--nats-server", "/bin/sh"])
             .args(["--config", "/c/work/config.toml", "--nats-conf", "/c/work/leaf.conf"])
@@ -366,6 +367,7 @@ fn install_units_names_a_colonys_units_after_it() {
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
+    let run = |args: &[&str]| run_in("C", args);
     let launchd = std::env::consts::OS == "macos";
     let written = |ok: (bool, String, String)| {
         assert!(ok.0, "{}", ok.2);
@@ -416,11 +418,16 @@ fn install_units_names_a_colonys_units_after_it() {
     assert!(!machines_signer.contains("--colony") && !machines_signer.contains("@COLONY@"), "{machines_signer}");
     let machine = written(run(&[]));
     assert!(machine.iter().all(|name| !name.contains("work") && !name.contains('@')), "the machine's own: {machine:?}");
-    for args in [&["--colony", "Work"][..], &["--colony", "a/b"], &["--colony", "-x"], &["--colony", "w", "--webhook"]]
-    {
-        let (ok, _, err) = run(args);
-        assert!(!ok && err.contains("--colony"), "{args:?}: {err}");
+    let locales: &[&str] = if launchd { &["C", "en_US.UTF-8"] } else { &["C"] };
+    for &locale in locales {
+        written(run_in(locale, &["--colony", "9-work_2"]));
+        for name in ["Work", "wOrk", "é", "wü", "a/b", "-x"] {
+            let (ok, _, err) = run_in(locale, &["--colony", name]);
+            assert!(!ok && err.contains("--colony"), "{locale} {name}: {err}");
+        }
     }
+    let (ok, _, err) = run(&["--colony", "w", "--webhook"]);
+    assert!(!ok && err.contains("--colony"), "--colony with --webhook: {err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

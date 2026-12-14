@@ -209,9 +209,8 @@ pub async fn run(
     let mut tasks: FuturesUnordered<_> = reconcile(&mut running, served.configs).into_iter().map(serve).collect();
     let mut schedules = Schedules::default();
     schedules.reconcile(served.schedules, run_schedule);
-    let drained = tokio::time::sleep(Duration::MAX);
-    tokio::pin!(shutdown, replaced, drained);
-    let mut draining = false;
+    tokio::pin!(shutdown, replaced);
+    let mut deadline = None;
     let (mut stopping, mut served, mut errors, mut ended) = (false, 0, Vec::new(), Ended::Stopped);
     let mut idle_told = false;
     while !tasks.is_empty() || ((idle == Idle::Wait || restarts.any_left()) && !stopping) {
@@ -256,13 +255,10 @@ pub async fn run(
                     r.next = None;
                     r.ask_to_stop();
                 }
-                if let Some(drain) = drain {
-                    drained.as_mut().reset(tokio::time::Instant::now() + drain);
-                    draining = true;
-                }
+                deadline = drain_deadline(drain);
             }
-            () = &mut drained, if draining => {
-                draining = false;
+            () = drain_expired(deadline) => {
+                deadline = None;
                 stop_now(&mut running);
             }
             trigger = triggers.next(), if !stopping => match reload() {
@@ -287,6 +283,17 @@ pub async fn run(
         }
     }
     outcome(ended, served, errors)
+}
+
+fn drain_deadline(limit: Option<Duration>) -> Option<tokio::time::Instant> {
+    tokio::time::Instant::now().checked_add(limit?)
+}
+
+async fn drain_expired(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Stop the ants of `running` that are stopping, mid-prompt: their prompts in flight outlasted the upgrade drain.

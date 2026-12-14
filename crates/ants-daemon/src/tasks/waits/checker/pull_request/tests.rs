@@ -442,8 +442,8 @@ fn a_pull_request_of_the_bus_forge_is_read_from_its_host_account_repository_and_
     let bus = PullRef::parse(" https://Hub.Example.net/quang/ants#42 ").unwrap();
     assert_eq!(
         bus.bus(),
-        Some(("https://hub.example.net", "ants", 42)),
-        "the state key pull.ants.42 drops the account"
+        Some(("https://hub.example.net", "quang", "ants", 42)),
+        "the state key pull.quang.ants.42 names the account"
     );
     assert_eq!(bus.args(true), None, "no trail checks it");
     assert!(!same("https://hub.example.net/quang/ants#42", "https://hub.example.net/rauru/ants#42"), "accounts differ");
@@ -457,6 +457,12 @@ fn a_pull_request_of_the_bus_forge_is_read_from_its_host_account_repository_and_
         "the scheme counts"
     );
     assert!(!same("https://hub.example.net/quang/ants#42", "https://hub.example.net/quang/ants#43"));
+    assert!(
+        same("https://hub.example.net/quang/ants/pulls/42", "https://hub.example.net/quang/ants#42"),
+        "the keeper stores the page's pull request in the bus form"
+    );
+    assert!(!same("https://hub.example.net/rauru/ants/pulls/42", "https://hub.example.net/quang/ants#42"));
+    assert!(!same("https://hub.example.net/quang/ants/pulls/42", "https://hub.example.net/quang/ants#43"));
     // The forms of GitHub and Forgejo stay theirs, a fragment after the number included.
     assert_eq!(PullRef::parse("https://github.com/o/r/pull/7#5").unwrap().bus(), None);
     assert_eq!(PullRef::parse("https://dev.example.net/o/r/pulls/7#issuecomment-1").unwrap().bus(), None);

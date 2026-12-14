@@ -110,7 +110,7 @@ pub(super) fn jwt(issuer: &KeyPair, subject: &str, name: &str, nats: Value, exp:
 }
 
 /// A NATS v2 JWT for `subject`, signed by `issuer`, issued at `iat` and expiring at `exp` if given.
-fn signed(
+pub(crate) fn signed(
     issuer: &KeyPair,
     subject: &str,
     name: &str,

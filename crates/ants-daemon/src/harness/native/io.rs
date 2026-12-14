@@ -203,6 +203,15 @@ impl Process {
         }
     }
 
+    /// Kill a still-running CLI and its group before dropping its stdin. Drop reaps it.
+    pub(super) fn abort(&mut self) {
+        if let Some(child) = self.child.as_mut()
+            && matches!(child.try_wait(), Ok(None))
+        {
+            kill(self.pid, child);
+        }
+    }
+
     /// Wait up to `grace` for it to exit, as one does whose stdin closed, then kill it and what it started. Its exit
     /// status, if it exited on its own.
     pub(crate) async fn stop(&mut self, grace: Duration) -> Option<ExitStatus> {
@@ -262,7 +271,7 @@ impl Drop for Process {
             Ok(runtime) => {
                 // Dropped unpolled, as on the runtime's shutdown, the leftovers go first, walked while the CLI runs.
                 let held = (leftovers, child);
-                runtime.spawn(async move {
+                crate::harness::session::reap(&runtime, async move {
                     let (mut leftovers, mut child) = held;
                     if !exited {
                         if let Some(leftovers) = leftovers.as_mut() {

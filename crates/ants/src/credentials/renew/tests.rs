@@ -356,3 +356,23 @@ fn expired_and_enrollment_credentials_name_their_renewal_on_the_team_key_machine
     assert!(renewable(&ant, &jwt).is_ok());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn renewed_credentials_reload_the_daemon_of_the_colony() {
+    let home = ants_test_support::scratch_dir("renew-colony").canonicalize().unwrap();
+    let (work, machine) = (home.join("work.toml"), home.join("config.toml"));
+    Services::install_for_test(&home, Some("work"), Service::Daemon, "/bin/ants", &work);
+    Services::install_for_test(&home, None, Service::Daemon, "/bin/ants", &machine);
+    let said = daemon_reloaded(&mut Services::running_under(&home, Some("work")), "dev-a", &work);
+    assert!(
+        said.starts_with("daemon reloaded to serve dev-a with them (")
+            && (said.contains("daemon.work") || said.contains("daemon@work")),
+        "{said}"
+    );
+    let said = daemon_reloaded(&mut Services::running_under(&home, None), "dev-a", &machine);
+    assert!(said.starts_with("daemon reloaded to serve dev-a with them (") && !said.contains("work"), "{said}");
+    let said = daemon_reloaded(&mut Services::running_under(&home, Some("other")), "dev-a", &work);
+    assert!(said.contains("ants.daemon.other") && said.contains("ants-daemon@other"), "{said}");
+    std::fs::remove_dir_all(home).unwrap();
+}

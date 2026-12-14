@@ -493,7 +493,7 @@ impl Steps<'_> {
             harnesses: false,
             team: auth::default_dir()?,
             webhooks: paths.config.with_file_name("webhooks.toml"),
-            worker: doctor::trail_worker(Some(paths.home.clone())),
+            worker: doctor::trail_worker(Some(paths.home.clone()), None),
             home: Some(paths.home.clone()),
         };
         let mut checks = Box::pin(doctor::run(&setup)).await;

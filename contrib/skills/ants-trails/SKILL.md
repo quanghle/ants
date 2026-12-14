@@ -426,10 +426,10 @@ draw on those ratings.
 - **Find before writing.** Before writing a trail-shaped script, call `find_trails` with the task in a few words
   (`find_trails(query: "review a pull request")`). It lists the saved trails whose name, description or rated tasks
   match, each with its saver, its success on matching tasks and its latest ratings, ranked by how close their name and
-  description are to the query, then by a draw from those ratings: well-rated trails come first more often, and `worth exploring` ones, not yet rated for such tasks, still
-  get tried. Run a fitting one with `run_trail(name: …)`; write a script only when none fits. After the trails it
-  lists the places of the trail map to start such a task at (`trail@waypoint` or `trail`), ranked by the credits of
-  the runs that started there.
+  description are to the query, then by a draw from those ratings: well-rated trails come first more often, and
+  `worth exploring` ones, not yet rated for such tasks, still get tried. Run a fitting one with
+  `run_trail(name: …)`; write a script only when none fits. After the trails it lists the places of the trail map to
+  start such a task at (`trail@waypoint` or `trail`), ranked by the credits of the runs that started there.
 - **Ask the map where to go from a place.** `find_trails(from: "triage@classify", outcome: "bug")` lists the edges
   runs took leaving that place after that outcome (`from: "start"` for where runs start), ranked by a draw from their
   credits, pinned edges first and banned ones last, each with the place it enters, its runs, credits and latest

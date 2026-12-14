@@ -103,6 +103,10 @@ pub struct ColonyEntry {
     /// and runs fewer of them. Missing otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_low: Option<MemoryLow>,
+    /// The tasks the ant holds, not closed and on whatever wait, at which its daemon starts no new one: its config's
+    /// `max_held`. Missing when it sets none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_held: Option<u32>,
     /// The model, reasoning effort and context the ant's config sets for its harness. Missing when the config sets
     /// none, so the harness's defaults hold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -355,6 +359,7 @@ mod tests {
             unserved: None,
             fallback: None,
             memory_low: None,
+            max_held: None,
             model: None,
             paused: None,
             drift: Vec::new(),
@@ -451,6 +456,7 @@ mod tests {
             ..entry.clone()
         };
         round_trips(&low, r#""memory_low":{"since":"2026-01-01T00:00:00Z","available":536870912,"max_harnesses":1}"#);
+        round_trips(&ColonyEntry { max_held: Some(2), ..entry.clone() }, r#""max_held":2"#);
         let paused = ColonyEntry { paused: Some(Paused { since, by: Some(p("alice")) }), ..entry.clone() };
         round_trips(&paused, r#""paused":{"since":"2026-01-01T00:00:00Z","by":"alice"}"#);
         let by_hand = ColonyEntry { paused: Some(Paused { since, by: None }), ..entry };

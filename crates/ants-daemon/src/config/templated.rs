@@ -15,8 +15,20 @@ use crate::limits::caps::{Members, Pool};
 use crate::profile::template::{AntTemplate, REQUEST_KEYS, Request};
 
 /// The keys of an `[[ant]]` entry added from a template besides those of a [`Request`].
-const TEMPLATED_KEYS: [&str; 9] =
-    ["name", "template", "added_by", "creds", "nats", "js_domain", "paused", "dispatch", "trails"];
+const TEMPLATED_KEYS: [&str; 12] = [
+    "name",
+    "template",
+    "added_by",
+    "creds",
+    "nats",
+    "js_domain",
+    "paused",
+    "dispatch",
+    "trails",
+    "max_building",
+    "max_parked_on_review",
+    "max_held",
+];
 
 impl Loaded {
     /// Check that `manager` may add an ant named `name` from `template` as `request` asks: the template exists and
@@ -139,6 +151,17 @@ pub(super) fn from_template(
         paused: ant.paused,
         dispatch: if table.contains_key("dispatch") { ant.dispatch } else { t.dispatch.unwrap_or(true) },
         trails: if table.contains_key("trails") { ant.trails } else { t.trails.unwrap_or_default() },
+        max_building: if table.contains_key("max_building") {
+            ant.max_building
+        } else {
+            t.max_building.unwrap_or(crate::tasks::dispatch::DEFAULT_MAX_BUILDING)
+        },
+        max_parked_on_review: if table.contains_key("max_parked_on_review") {
+            ant.max_parked_on_review
+        } else {
+            t.max_parked_on_review.unwrap_or(crate::tasks::dispatch::DEFAULT_MAX_PARKED_ON_REVIEW)
+        },
+        max_held: if table.contains_key("max_held") { ant.max_held } else { t.max_held },
         ..resolved
     })
 }
