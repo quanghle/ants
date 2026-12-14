@@ -211,7 +211,7 @@ impl Keeper {
         let changed = match Task::apply(Some(task), &event) {
             Ok(changed) => changed,
             Err(refusal) => {
-                tracing::info!(task = %id, %refusal, change = name, "a change the forge's state asks is refused");
+                tracing::info!(task = %id, %refusal, change = name, "a keeper change is refused");
                 return Ok(Signed::Refused);
             }
         };
@@ -220,7 +220,7 @@ impl Keeper {
             self.catch_up(view).await?.map_err(anyhow::Error::from)?;
             return Ok(Signed::Raced);
         }
-        tracing::info!(task = %id, change = name, "changed a task as the forge's state asks");
+        tracing::info!(task = %id, change = name, "stored a keeper change");
         if let Ok(moved) = self.catch_up(view).await? {
             self.write_queue(view, moved).await;
         }
@@ -253,7 +253,47 @@ impl Keeper {
         let mut state = self.state.lock().await;
         self.catch_up(&mut state.view).await?.map_err(anyhow::Error::from)?;
         self.review_all(&mut state.view).await?;
+        state.view.set.set_forge(self.forge().as_deref());
+        if let Err(error) = self.report_cycles(&mut state.view).await {
+            tracing::warn!(%error, "reporting circular waits");
+        }
         queue::rebuild(&self.stores, &state.view.set, Utc::now()).await
+    }
+
+    /// One keeper note on the first task by id. The log survives changes of keeper, and the
+    /// stream precondition on sign prevents concurrent repairs from recording the same alert twice.
+    async fn report_cycles(&self, view: &mut View) -> Result<()> {
+        let now = Utc::now();
+        let mut alerts = Vec::new();
+        for path in view.set.wait_cycles(now) {
+            let root = path[0].clone();
+            let since = path
+                .iter()
+                .filter_map(|id| view.set.get(id)?.wait.as_ref())
+                .filter(|w| w.is_armed())
+                .map(|w| w.set_at)
+                .max();
+            let Some(since) = since else { continue };
+            let refusal = TaskRefusal::Cycle { path };
+            let note = format!(
+                "Circular wait since {since}. Ask the lead to reorder work or replace a circular wait with a timed wait. Keep required reviews. {refusal}"
+            );
+            alerts.push((root, note.chars().take(ants_proto::MAX_TASK_REASON).collect::<String>()));
+        }
+        for (id, note) in alerts {
+            let Some(history) = self.stores.task(&id).await? else { continue };
+            if history.events.iter().any(|(_, event)| {
+                event.by == UserId::keeper() && matches!(&event.change, TaskChange::Noted { note: old } if old == &note)
+            }) {
+                continue;
+            }
+            match self.sign(view, &id, None, TaskChange::Noted { note: note.clone() }).await? {
+                Signed::Stored => tracing::warn!(task = %id, %note, "circular wait"),
+                Signed::Raced => break,
+                Signed::Refused => {}
+            }
+        }
+        Ok(())
     }
 
     /// The next time, after now, a task deferred to a time becomes ready, as the view last read the log: the queue is
@@ -300,12 +340,18 @@ impl Keeper {
             Ok(context) => context,
             Err(refusal) => return refused(refusal),
         };
+        view.set.set_forge(context.forge.as_deref());
         let mut busy = request.task().cloned();
         for _ in 0..TRIES {
             let write = match decide(view, &context, request, Utc::now()) {
                 Ok(write) => write,
                 Err(outcome) => return Ok(outcome),
             };
+            if matches!(write.record.event.change, TaskChange::WaitSet { .. })
+                && let Err(reason) = reviews::check_round(&view.set, &context.board, &write.record.task)
+            {
+                return refused(reason);
+            }
             let task = write.record.task.id.clone();
             let upto = view.upto;
             let payload = serde_json::to_vec(&write.record)?;
@@ -366,7 +412,7 @@ impl Keeper {
             };
             let prev = view.set.get(&next.task);
             let checked = Task::apply(prev, &event).and_then(|task| {
-                if prev.is_none() {
+                if prev.is_none() || matches!(event.change, TaskChange::ReviewAsked { .. }) {
                     view.set.check_write(&task)?;
                 }
                 Ok(task)
@@ -579,7 +625,11 @@ fn decide(view: &View, context: &Context, request: &TaskRequest, now: DateTime<U
                 check_channel(&context.board, task, &change).map_err(refused)?;
                 check_ready(&view.set, task, now).map_err(refused)?;
             }
-            if changed.deps != task.deps {
+            if changed.deps != task.deps
+                || matches!(change, TaskChange::WaitSet { .. })
+                || changed.unlanded_result() != task.unlanded_result()
+                || (task.state.is_closed() && !changed.state.is_closed())
+            {
                 view.set.check_write(&changed).map_err(refused)?;
             }
             Ok(Write { key: id.key(), key_last: last, record: TaskRecord { event: stored, task: changed } })

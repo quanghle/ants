@@ -1370,7 +1370,9 @@ fn refused(refusal: &TaskRefusal, declared: bool) -> String {
              lead with send_message or ask_ant"
         ),
         TaskRefusal::WrongState { task, .. } => format!("{refusal}; `task show {task}` shows where it stands"),
-        TaskRefusal::Cycle { .. } => format!("{refusal}: leave out a dependency that closes it"),
+        TaskRefusal::Cycle { .. } => format!(
+            "{refusal}: leave out the closing dependency or replace the circular wait with a timed wait and ask the lead to resolve the order. Keep required reviews"
+        ),
         TaskRefusal::LiveAttempt { task, .. } => format!("{refusal}: `task show {task}` shows whose"),
         TaskRefusal::NoLiveAttempt { task } | TaskRefusal::Stale { task, .. } => {
             format!("{refusal}: `task show {task}` shows where it stands")

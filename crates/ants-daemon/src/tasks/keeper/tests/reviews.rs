@@ -106,3 +106,62 @@ async fn a_repair_makes_the_reviews_a_stopped_keeper_left_undone() {
     assert_eq!(reviews.len(), 2);
     assert_eq!(due_of(&stores, "boss", &reviews[1].id).await, Some(DueReason::Ready));
 }
+
+#[tokio::test]
+async fn mixed_cycle_renewing_review_is_refused_before_either_wait_changes() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let asker = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let (parent, fence) = started_on(&asker, &stores, "Build").await;
+    set_reviews(&stores, vec![ReviewRule { aspect: "code".into(), by: Assignee::Ant { ant: p("dev-a") } }]).await;
+    applied(asker.ask(&on_review(&parent, fence, "aaa1111")).await.unwrap());
+    let review = stores.descendants(&parent).await.unwrap().pop().unwrap().id;
+    let park = |who: &str, id: &TaskId, fence, kind, on| {
+        let wait = WaitSpec { kind, on, deadline: Utc::now() + chrono::TimeDelta::hours(1) };
+        let mut ask = change(&ant(who), id, TaskChange::WaitSet { wait });
+        ask.fence = Some(fence);
+        ask
+    };
+    applied(asker.ask(&park("dev-b", &parent, fence, WaitKind::Time, None)).await.unwrap());
+    let (_, rf) = applied(asker.ask(&change(&ant("dev-a"), &review, started("dev-a"))).await.unwrap());
+    applied(asker.ask(&park("dev-a", &review, rf, WaitKind::Task, Some(parent.to_string()))).await.unwrap());
+    let before = stores.task(&parent).await.unwrap().unwrap();
+    let child = stores.task(&review).await.unwrap().unwrap();
+    let answer = asker.ask(&on_review(&parent, fence, "bbb2222")).await.unwrap();
+    assert_eq!(refusal(answer), TaskRefusal::Cycle { path: vec![parent.clone(), review.clone(), parent.clone()] });
+    assert_eq!(stores.task(&parent).await.unwrap().unwrap(), before);
+    assert_eq!(stores.task(&review).await.unwrap().unwrap(), child);
+}
+
+#[tokio::test]
+async fn mixed_cycle_reopening_a_review_checks_the_child_before_storing_the_parent() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let asker = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let (parent, fence) = started_on(&asker, &stores, "Build").await;
+    let (b, bf) = started_on(&asker, &stores, "Block review").await;
+    set_reviews(&stores, vec![ReviewRule { aspect: "code".into(), by: Assignee::Ant { ant: p("dev-a") } }]).await;
+    applied(asker.ask(&on_review(&parent, fence, "aaa1111")).await.unwrap());
+    let review = stores.descendants(&parent).await.unwrap().pop().unwrap().id;
+    let blocks = |on: &TaskId| Dependency { kind: DepKind::Blocks, on: on.clone() };
+    let block = TaskChange::DependencyAdded { dep: blocks(&b) };
+    applied(asker.ask(&change(&human(), &review, block)).await.unwrap());
+    let close = TaskChange::Closed { resolution: Resolution::Failed, reason: "blocked".into(), verdict: None };
+    applied(asker.ask(&change(&ant("dev-a"), &review, close)).await.unwrap());
+    let after = create(&human(), "After review", |d| d.deps.push(blocks(&review)));
+    let (c, _) = applied(asker.ask(&after).await.unwrap());
+    let wait =
+        WaitSpec { kind: WaitKind::Task, on: Some(c.to_string()), deadline: Utc::now() + chrono::TimeDelta::hours(1) };
+    let mut park = change(&ant("dev-b"), &b, TaskChange::WaitSet { wait });
+    park.fence = Some(bf);
+    applied(asker.ask(&park).await.unwrap());
+
+    let before = stores.task(&parent).await.unwrap().unwrap();
+    let child = stores.task(&review).await.unwrap().unwrap();
+    let answer = asker.ask(&on_review(&parent, fence, "bbb2222")).await.unwrap();
+    assert_eq!(refusal(answer), TaskRefusal::Cycle { path: vec![review.clone(), b, c, review.clone()] });
+    assert_eq!(stores.task(&parent).await.unwrap().unwrap(), before);
+    assert_eq!(stores.task(&review).await.unwrap().unwrap(), child);
+}

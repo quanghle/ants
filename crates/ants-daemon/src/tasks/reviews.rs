@@ -15,7 +15,7 @@
 
 use ants_proto::{
     Assignee, Board, MAX_TASK_DEPTH, MAX_TASK_TITLE, Resolution, ReviewOf, ReviewRule, ReviewVerdict, Task, TaskChange,
-    TaskDraft, TaskId, TaskKind, TaskRefusal, TaskSet, TaskState, TeamDirectory, UserId, WaitKind,
+    TaskDraft, TaskEvent, TaskId, TaskKind, TaskRefusal, TaskSet, TaskState, TeamDirectory, UserId, WaitKind,
 };
 use chrono::{DateTime, Utc};
 
@@ -59,6 +59,39 @@ fn reviews_of<'a>(set: &'a TaskSet, task: &'a TaskId) -> impl Iterator<Item = &'
         .filter(move |t| t.id.parent().as_ref() == Some(task) && t.kind == TaskKind::Review && t.review.is_some())
 }
 
+fn review_for<'a>(set: &'a TaskSet, id: &'a TaskId, rule: &ReviewRule) -> Option<&'a Task> {
+    reviews_of(set, id).find(|r| r.review.as_ref().is_some_and(|o| o.aspect == rule.aspect))
+}
+
+/// Project the policy's renewals before appending the parent wait. New reviews have no outgoing
+/// dependencies, but an existing review can keep a live wait across rounds.
+pub fn check_round(set: &TaskSet, board: &Board, task: &Task) -> Result<(), TaskRefusal> {
+    let Some(wait) = task.wait.as_ref().filter(|w| w.kind == WaitKind::Review && w.is_armed()) else {
+        return Ok(());
+    };
+    let mut renewed = Vec::new();
+    for rule in &board.reviews {
+        let Some(review) = review_for(set, &task.id, rule) else { continue };
+        if review.review.as_ref().is_some_and(|of| of.round == wait.set_at) {
+            continue;
+        }
+        let event = TaskEvent {
+            task: review.id.clone(),
+            by: author(task).clone(),
+            at: wait.set_at,
+            fence: None,
+            request: None,
+            change: TaskChange::ReviewAsked {
+                head: wait.on.clone(),
+                pull_request: waited_on(task, None),
+                round: wait.set_at,
+            },
+        };
+        renewed.push(Task::apply(Some(review), &event)?);
+    }
+    set.check_review_round(task, &renewed)
+}
+
 /// The next change the reviews of `task` need, with the tasks of `set`, its board `board` and the teams of
 /// `directory`, its highest child number being `last_child`: None when they need none.
 pub fn follow_up(
@@ -99,9 +132,7 @@ fn asked(
     let (round, head) = (wait.set_at, wait.on.clone());
     let pull_request = pull_request.cloned();
     for rule in &board.reviews {
-        let Some(review) =
-            reviews_of(set, &task.id).find(|r| r.review.as_ref().is_some_and(|o| o.aspect == rule.aspect))
-        else {
+        let Some(review) = review_for(set, &task.id, rule) else {
             let id = task.id.child(last_child + 1).ok()?;
             let of = ReviewOf { aspect: rule.aspect.clone(), head, pull_request, round };
             return Some((id, TaskChange::Created { draft: draft(set, directory, task, rule, of) }));

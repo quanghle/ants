@@ -465,3 +465,161 @@ fn fields_stay_in_bounds() {
     assert!(set(WaitSpec { kind: WaitKind::Task, on: Some("sq-b".into()), ..wait }).is_ok());
     assert!(matches!(set(WaitSpec { deadline: at(3), on: None, ..wait }), Err(TaskRefusal::Invalid { .. })));
 }
+
+fn parked_result(id: &str, owner: &str, number: u64, kind: WaitKind, on: &str) -> Task {
+    let mut start = started(owner, 2);
+    start.task = tid(id);
+    let link =
+        Link::PullRequest { url: format!("https://example.org/o/repo#{number}"), number: Some(number), merged: None };
+    let wait = WaitSpec { kind, on: Some(on.into()), deadline: at(55) };
+    let fence = number * 10;
+    let events = [
+        created(id, owner, None),
+        start,
+        event(id, owner, 3, TaskChange::Linked { link }),
+        fenced(event(id, owner, 4, TaskChange::WaitSet { wait }), fence),
+    ];
+    let task = Task::fold((fence - 1..).zip(&events)).unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Waiting);
+    assert!(task.wait.as_ref().unwrap().is_armed());
+    task
+}
+
+#[test]
+fn mixed_cycle_survives_replay_but_parallel_watches_do_not_block() {
+    let pr = "https://example.org/o/repo#231";
+    let a = parked_result("sq-n70.1", "dev-a", 231, WaitKind::Task, "sq-s0t");
+    let b = parked_result("sq-s0t", "dev-b", 236, WaitKind::PullRequest, pr);
+    let parent = task("sq-n70", "alice", 0, 1, None);
+    assert_eq!(a.unlanded_result(), b.wait.as_ref().unwrap().on.as_deref());
+    let set = TaskSet::new([a.clone(), b.clone(), parent.clone()]);
+    assert_eq!(set.check_write(&b), Err(TaskRefusal::Cycle { path: vec![b.id.clone(), a.id.clone(), b.id.clone()] }));
+    assert_eq!(set.cycle_through(&a), Some(vec![a.id.clone(), b.id.clone(), a.id.clone()]));
+    let watch = parked_result("sq-n70.1", "dev-a", 231, WaitKind::PullRequest, pr);
+    let control = TaskSet::new([watch, b.clone(), parent]);
+    assert_eq!(control.check_write(&b), Ok(()));
+    let mut x = a;
+    let mut y = b;
+    x.deps.push(Dependency { kind: DepKind::Blocks, on: y.id.clone() });
+    y.deps.push(Dependency { kind: DepKind::Blocks, on: x.id.clone() });
+    let hard = TaskSet::new([x, y.clone()]);
+    assert!(matches!(hard.check_write(&y), Err(TaskRefusal::Cycle { .. })));
+}
+
+#[test]
+fn mixed_cycle_needs_a_current_result_and_live_fence_across_boards() {
+    let mut a = parked_result("sq-a", "dev-a", 231, WaitKind::Task, "ot-b");
+    let mut b = task("ot-b", "alice", 1, 1, None);
+    b.deps.push(Dependency { kind: DepKind::Blocks, on: tid("sq-c") });
+    let c = parked_result("sq-c", "dev-c", 236, WaitKind::PullRequest, "https://example.org/o/repo#231");
+    let mut set = TaskSet::new([b, c.clone()]);
+    assert_eq!(set.cycle_through(&a), Some(vec![tid("sq-a"), tid("ot-b"), tid("sq-c"), tid("sq-a")]));
+    set.insert(a.clone());
+    for url in ["https://example.org/other/repo#231", "https://example.org/o/repo#232"] {
+        let mut unrelated = c.clone();
+        unrelated.wait.as_mut().unwrap().on = Some(url.into());
+        assert_eq!(set.cycle_through(&unrelated), None);
+    }
+    let mut stale = a.clone();
+    stale.wait.as_mut().unwrap().fence += 1;
+    assert_eq!(set.cycle_through(&stale), None);
+    stale = a.clone();
+    stale.state = TaskState::Done;
+    set.insert(stale);
+    assert_eq!(set.cycle_through(&c), None);
+    set.insert(a.clone());
+    a.links.push(Link::PullRequest { url: "https://example.org/o/repo#237".into(), number: Some(237), merged: None });
+    set.insert(a.clone());
+    assert_eq!(set.cycle_through(&c), None);
+    a.links.pop();
+    let Link::PullRequest { merged, .. } = &mut a.links[0] else { panic!() };
+    *merged = Some(MergedPull { head: Some("abc1234".into()), merge: None });
+    set.insert(a);
+    assert_eq!(set.cycle_through(&c), None);
+}
+
+#[test]
+fn mixed_cycle_on_review_uses_only_the_current_round() {
+    let a = parked_result("sq-a", "dev-a", 231, WaitKind::Review, "abc1234");
+    let mut r = parked_result("sq-a.1", "dev-b", 236, WaitKind::PullRequest, "https://example.org/o/repo#231");
+    r.kind = TaskKind::Review;
+    r.review = Some(ReviewOf {
+        aspect: "code".into(),
+        head: Some("abc1234".into()),
+        round: at(4),
+        pull_request: Some("https://example.org/o/repo#231".into()),
+    });
+    let set = TaskSet::new([a]);
+    assert!(matches!(set.check_write(&r), Err(TaskRefusal::Cycle { .. })));
+    r.review.as_mut().unwrap().round = at(3);
+    assert_eq!(set.check_write(&r), Ok(()));
+}
+
+#[test]
+fn mixed_cycle_recognizes_only_pages_of_the_announced_forge() {
+    let mut a = parked_result("sq-a", "dev-a", 231, WaitKind::Task, "ot-b");
+    let Link::PullRequest { url, .. } = &mut a.links[0] else { panic!() };
+    *url = "https://example.org/o/repo/pulls/231".into();
+    let b = parked_result("ot-b", "dev-b", 236, WaitKind::PullRequest, "https://example.org/o/repo#231");
+    let mut set = TaskSet::new([a.clone(), b.clone()]);
+    assert_eq!(set.check_write(&b), Ok(()));
+    set.set_forge(Some("https://other.org"));
+    assert!(set.wait_cycles(at(5)).is_empty());
+    set.set_forge(Some("https://example.org"));
+    let path = vec![b.id.clone(), a.id.clone(), b.id.clone()];
+    assert_eq!(set.check_write(&b), Err(TaskRefusal::Cycle { path: path.clone() }));
+    assert_eq!(set.wait_cycles(at(5)), vec![path]);
+    assert!(set.wait_cycles(at(55)).is_empty());
+    set.set_forge(None);
+    assert!(set.wait_cycles(at(5)).is_empty());
+    set.set_forge(Some("https://example.org"));
+    a.links.clear();
+    set.insert(a);
+    assert!(set.wait_cycles(at(5)).is_empty());
+}
+
+#[test]
+fn mixed_cycle_after_release_keeps_the_review_child_that_blocks_readiness() {
+    let a = parked_result("sq-a", "dev-a", 231, WaitKind::Review, "abc1234");
+    let release = TaskChange::Released { reason: "hand over".into(), to: None };
+    let open = Task::apply(Some(&a), &fenced(event("sq-a", "dev-a", 5, release), 2310)).unwrap();
+    let mut r = parked_result("sq-a.1", "dev-b", 236, WaitKind::Task, "sq-a");
+    r.kind = TaskKind::Review;
+    r.review = Some(ReviewOf { aspect: "code".into(), head: Some("abc1234".into()), round: at(4), pull_request: None });
+    let set = TaskSet::new([open.clone(), r.clone()]);
+    assert!(set.why(&open, at(6)).contains(&NotReady::OpenChild { task: r.id.clone(), state: TaskState::Waiting }));
+    assert_eq!(
+        set.check_write(&r),
+        Err(TaskRefusal::Cycle { path: vec![r.id.clone(), open.id.clone(), r.id.clone()] })
+    );
+    assert_eq!(set.wait_cycles(at(6)), vec![vec![open.id.clone(), r.id, open.id]]);
+}
+
+#[test]
+fn mixed_cycle_uses_pull_identity_for_github_and_forgejo_pages() {
+    for (result, page) in [
+        ("https://github.com/o/r/pull/231", "https://www.GitHub.com/o/r/pull/231"),
+        ("https://forge.example/o/r/pulls/231", "https://FORGE.example/o/r/pulls/231"),
+    ] {
+        let mut a = parked_result("sq-a", "dev-a", 231, WaitKind::Task, "ot-b");
+        let Link::PullRequest { url, .. } = &mut a.links[0] else { panic!() };
+        *url = result.into();
+        let mut set = TaskSet::new([a]);
+        for suffix in ["/files", "#discussion", "?w=1"] {
+            let b = parked_result("ot-b", "dev-b", 236, WaitKind::PullRequest, &format!("{page}{suffix}"));
+            assert!(matches!(set.check_write(&b), Err(TaskRefusal::Cycle { .. })));
+            set.insert(b);
+            assert_eq!(set.wait_cycles(at(5)), vec![vec![tid("ot-b"), tid("sq-a"), tid("ot-b")]]);
+        }
+        for other in [
+            page.replace("/o/r/", "/o/other/"),
+            page.replace("https:", "http:"),
+            "https://another.example/o/r/pulls/231".into(),
+        ] {
+            let b = parked_result("ot-b", "dev-b", 236, WaitKind::PullRequest, &other);
+            assert_eq!(set.check_write(&b), Ok(()));
+            set.insert(b);
+            assert!(set.wait_cycles(at(5)).is_empty());
+        }
+    }
+}

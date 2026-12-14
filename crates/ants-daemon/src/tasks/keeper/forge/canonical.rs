@@ -4,7 +4,7 @@
 //! syntax alone decides: the forge is not asked, so a repository that is well-formed but not on the forge is stored as
 //! named, and its wait ends as `cannot_fire` once the forge's announcement covers it ([`super::waits`]).
 
-use ants_proto::forge::{ForgePullUrl, is_name, origin_ok};
+use ants_proto::forge::{ForgePullUrl, canonical_pull as pull, origin_ok};
 use ants_proto::{Link, Task, TaskChange, WaitKind};
 
 use crate::tasks::waits::checker::pull_request::{PullRef, is_result};
@@ -69,42 +69,6 @@ pub(crate) fn forge_page(url: &str) -> bool {
 /// A result linked before the announcement may still name the page on the forge's origin.
 pub(super) fn linked_pull(url: &str, origin: &str) -> Option<ForgePullUrl> {
     ForgePullUrl::parse(url).or_else(|| ForgePullUrl::parse(&pull(url, origin).ok()??))
-}
-
-/// The stored form of the pull request at `url` if it is on `forge`'s origin and in another form; none if it is on
-/// another origin or stored already; an error if it is on the origin but names no pull request the forge can hold.
-fn pull(url: &str, forge: &str) -> Result<Option<String>, String> {
-    let Some((origin, path)) = split(url) else { return Ok(None) };
-    if !origin.eq_ignore_ascii_case(forge) {
-        return Ok(None);
-    }
-    let refused = || {
-        format!(
-            "{} is no pull request the colony's forge holds: name it {origin}/ACCOUNT/REPO#N (or \
-             {origin}/ACCOUNT/REPO/pulls/N), ACCOUNT and REPO each of lowercase letters, digits, - and _",
-            url.trim()
-        )
-    };
-    let stored = match ForgePullUrl::parse(url) {
-        Some(bus) => bus.to_string(),
-        None => {
-            let path = path.split(['?', '#']).next().unwrap_or_default();
-            let mut parts = path.split('/');
-            let (Some(account), Some(repo), Some("pull" | "pulls"), Some(number)) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
-                return Err(refused());
-            };
-            let number = (!number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| number.parse::<u64>().ok())
-                .flatten();
-            match number {
-                Some(number) if is_name(account) && is_name(repo) => format!("{origin}/{account}/{repo}#{number}"),
-                _ => return Err(refused()),
-            }
-        }
-    };
-    Ok((stored != url.trim()).then_some(stored))
 }
 
 #[cfg(test)]

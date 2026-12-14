@@ -8,7 +8,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{DepKind, Task, TaskId, TaskRefusal, TaskState};
+use super::{DepKind, Task, TaskId, TaskRefusal, TaskState, WaitKind};
 
 /// One reason a task is not ready.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +71,8 @@ pub fn ready_order(a: &Task, b: &Task) -> Ordering {
 #[derive(Debug, Clone, Default)]
 pub struct TaskSet {
     tasks: BTreeMap<TaskId, Task>,
+    forge: Option<String>,
+    results: BTreeMap<String, BTreeSet<TaskId>>,
     children: BTreeMap<TaskId, BTreeSet<TaskId>>,
 }
 
@@ -100,15 +102,57 @@ impl TaskSet {
         self.tasks.is_empty()
     }
 
+    /// Reindex links from before an announcement without rewriting any task in the log.
+    pub fn set_forge(&mut self, origin: Option<&str>) {
+        if self.forge.as_deref() == origin {
+            return;
+        }
+        self.forge = origin.map(str::to_owned);
+        self.results.clear();
+        for task in self.tasks.values().filter(|t| !t.state.is_closed()) {
+            if let Some(url) = task.unlanded_result() {
+                self.results.entry(self.pull_key(url)).or_default().insert(task.id.clone());
+            }
+        }
+    }
+
+    fn pull_key(&self, url: &str) -> String {
+        let url = url.trim();
+        self.forge
+            .as_deref()
+            .and_then(|origin| crate::forge::canonical_pull(url, origin).ok().flatten())
+            .or_else(|| {
+                crate::forge::PullPage::parse(url).map(|page| {
+                    let kind = if page.github { "pull" } else { "pulls" };
+                    format!("{}/{}/{kind}/{}", page.origin, page.repo, page.number)
+                })
+            })
+            .or_else(|| crate::forge::ForgePullUrl::parse(url).map(|pull| pull.to_string()))
+            .unwrap_or_else(|| url.to_owned())
+    }
+
     /// Hold `task` in place of the task of its id, which is returned.
     pub fn insert(&mut self, task: Task) -> Option<Task> {
         let old = self.tasks.remove(&task.id);
         if let Some(old) = &old {
+            if let Some(key) = old.unlanded_result().map(|url| self.pull_key(url))
+                && let Some(ids) = self.results.get_mut(&key)
+            {
+                ids.remove(&old.id);
+                if ids.is_empty() {
+                    self.results.remove(&key);
+                }
+            }
             for parent in old.parents() {
                 if let Some(children) = self.children.get_mut(&parent) {
                     children.remove(&old.id);
                 }
             }
+        }
+        if !task.state.is_closed()
+            && let Some(url) = task.unlanded_result()
+        {
+            self.results.entry(self.pull_key(url)).or_default().insert(task.id.clone());
         }
         for parent in task.parents() {
             self.children.entry(parent).or_default().insert(task.id.clone());
@@ -174,7 +218,7 @@ impl TaskSet {
     }
 
     /// Check `task`, a task as a change would leave it, against the others: every task it depends on exists, a dotted
-    /// id's parent too, and no cycle of blocks and parent-child dependencies runs through it.
+    /// id's parent too, and no dependency or wait cycle runs through it.
     pub fn check_write(&self, task: &Task) -> Result<(), TaskRefusal> {
         if let Some(parent) = task.id.parent()
             && !self.tasks.contains_key(&parent)
@@ -192,16 +236,114 @@ impl TaskSet {
         }
     }
 
-    /// A cycle of waits running through `task`, in place of the task of its id, if any: `[task, …, task]`. A task
-    /// waits for the tasks it is blocked by and for its children; nothing could ever be ready on such a cycle.
+    /// Keep the structural prohibition even across closed tasks. A mixed cycle needs live edges throughout.
     pub fn cycle_through(&self, task: &Task) -> Option<Vec<TaskId>> {
+        self.path_back(task, None, &[]).or_else(|| self.live_cycle_through(task, task.updated_at))
+    }
+
+    /// Representative live cycles in task order, each starting and ending at its smallest id.
+    pub fn wait_cycles(&self, now: DateTime<Utc>) -> Vec<Vec<TaskId>> {
+        let mut seen = BTreeSet::new();
+        let mut cycles = Vec::new();
+        for task in self.tasks().filter(|t| t.state == TaskState::Waiting) {
+            if seen.contains(&task.id) {
+                continue;
+            }
+            let Some(mut path) = self.live_cycle_through(task, now) else { continue };
+            path.pop();
+            seen.extend(path.iter().cloned());
+            let first = path.iter().enumerate().min_by_key(|(_, id)| *id).unwrap().0;
+            path.rotate_left(first);
+            path.push(path[0].clone());
+            cycles.push(path);
+        }
+        cycles
+    }
+
+    /// A live cycle through a task at a given log or repair time, excluding expired waits.
+    pub fn live_cycle_through(&self, task: &Task, now: DateTime<Utc>) -> Option<Vec<TaskId>> {
+        self.path_back(task, Some(now), &[])
+    }
+
+    /// Check a parent's proposed wait with the existing reviews as the policy will renew them.
+    pub fn check_review_round(&self, task: &Task, renewed: &[Task]) -> Result<(), TaskRefusal> {
+        if renewed.is_empty() {
+            return Ok(());
+        }
+        // Reopening a review can restore a path through its blockers that never visits the parent.
+        let projected: Vec<_> = std::iter::once(task).chain(renewed).collect();
+        for start in &projected {
+            if let Some(path) = self.path_back(start, Some(task.updated_at), &projected) {
+                return Err(TaskRefusal::Cycle { path });
+            }
+        }
+        Ok(())
+    }
+
+    fn path_back(&self, task: &Task, live: Option<DateTime<Utc>>, projected: &[&Task]) -> Option<Vec<TaskId>> {
+        let get = |id: &TaskId| {
+            if *id == task.id {
+                Some(task)
+            } else {
+                projected.iter().copied().find(|r| &r.id == id).or_else(|| self.tasks.get(id))
+            }
+        };
         let parents = task.parents();
         let waits_for = |id: &TaskId| -> Vec<TaskId> {
-            let node = if *id == task.id { Some(task) } else { self.tasks.get(id) };
-            let mut next: Vec<TaskId> = node.into_iter().flat_map(|t| t.blockers().cloned()).collect();
+            let Some(node) = get(id) else { return Vec::new() };
+            let mut next: Vec<TaskId> = node.blockers().cloned().collect();
             next.extend(self.children(id).filter(|child| **child != task.id).cloned());
             if parents.contains(id) {
                 next.push(task.id.clone());
+            }
+            let Some(now) = live else { return next };
+            if node.state.is_closed() {
+                return Vec::new();
+            }
+            let wait = node.wait.as_ref().filter(|w| {
+                node.state == TaskState::Waiting
+                    && w.is_armed()
+                    && w.deadline > now
+                    && node.live_attempt().is_some_and(|a| a.fence == w.fence)
+            });
+            next.retain(|target| {
+                get(target).is_some_and(|t| {
+                    if t.state.is_closed() {
+                        return false;
+                    }
+                    let Some(review) = &t.review else { return true };
+                    // Without an attempt, readiness requires every open child to close.
+                    if node.live_attempt().is_none()
+                        || target.parent().as_ref() != Some(id)
+                        || node.blockers().any(|b| b == target)
+                    {
+                        return true;
+                    }
+                    wait.is_some_and(|w| w.kind == WaitKind::Review && w.set_at == review.round && w.on == review.head)
+                })
+            });
+            let Some(w) = wait else { return next };
+            match (w.kind, w.on.as_deref()) {
+                (WaitKind::Task, Some(on)) => {
+                    // The checker fires a self-watch as cannot_fire.
+                    if let Ok(target) = on.parse::<TaskId>()
+                        && target != *id
+                    {
+                        next.push(target);
+                    }
+                }
+                (WaitKind::PullRequest, Some(url)) => {
+                    let key = self.pull_key(url);
+                    if node.unlanded_result().is_some_and(|own| self.pull_key(own) == key) {
+                        return next;
+                    }
+                    // Watching one's own result is a wait on the forge, even when several tasks share it.
+                    next.extend(self.results.get(&key).into_iter().flatten().filter(|t| **t != task.id).cloned());
+                    if !task.state.is_closed() && task.unlanded_result().is_some_and(|own| self.pull_key(own) == key) {
+                        next.push(task.id.clone());
+                    }
+                }
+                _ => {}
             }
             next
         };

@@ -121,7 +121,9 @@ pub fn refusal(refusal: &TaskRefusal) -> String {
             format!("{refusal}: a human, or the lead of the board's team or of a team above it, makes that change")
         }
         TaskRefusal::WrongState { task, .. } => format!("{refusal} (`ants task show {task}` shows it)"),
-        TaskRefusal::Cycle { .. } => format!("{refusal}: leave out a dependency that closes it"),
+        TaskRefusal::Cycle { .. } => format!(
+            "{refusal}: leave out the closing dependency or replace the circular wait with a timed wait and ask the lead to resolve the order. Keep required reviews"
+        ),
         TaskRefusal::LiveAttempt { task, .. } | TaskRefusal::NoLiveAttempt { task } => {
             format!("{refusal}: `ants task show {task}` shows its attempt")
         }

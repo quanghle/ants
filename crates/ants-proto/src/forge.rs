@@ -574,6 +574,89 @@ fn split(url: &str) -> Option<(String, &str)> {
     origin_ok(&origin).then_some((origin, path))
 }
 
+/// A GitHub or Forgejo pull request page, independent of tabs, queries and fragments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullPage {
+    pub github: bool,
+    pub origin: String,
+    pub repo: String,
+    pub number: u64,
+}
+
+impl PullPage {
+    pub fn parse(url: &str) -> Option<Self> {
+        let (scheme, rest) = url.trim().split_once("://")?;
+        if !matches!(scheme, "https" | "http") {
+            return None;
+        }
+        let path = rest.split(['?', '#']).next()?;
+        let mut parts = path.split('/');
+        let host = parts.next()?.to_ascii_lowercase();
+        let host_ok = !host.is_empty()
+            && !host.starts_with(['-', '.', ':'])
+            && host.chars().all(|c| c.is_ascii_alphanumeric() || "-.:".contains(c));
+        let (Some(owner), Some(repo), Some(kind), Some(number)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        let github = match (host.as_str(), kind) {
+            ("github.com" | "www.github.com", "pull") => true,
+            ("github.com" | "www.github.com", _) | (_, "pull") => return None,
+            (_, "pulls") => false,
+            _ => return None,
+        };
+        let number = number.parse::<u64>().ok().filter(|n| *n > 0)?;
+        (host_ok && name(owner) && name(repo)).then(|| {
+            let host = if github { "github.com".to_owned() } else { host };
+            Self { github, origin: format!("{scheme}://{host}"), repo: format!("{owner}/{repo}"), number }
+        })
+    }
+}
+
+/// Whether `part` names an owner or repository as a command may carry it: no shell, no option.
+fn name(part: &str) -> bool {
+    !part.is_empty()
+        && !part.starts_with(['-', '.'])
+        && part.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// The stored form of the pull request at `url` if it is on `forge`'s origin and in another form; none if it is on
+/// another origin or stored already; an error if it is on the origin but names no pull request the forge can hold.
+pub fn canonical_pull(url: &str, forge: &str) -> Result<Option<String>, String> {
+    let Some((origin, path)) = split(url) else { return Ok(None) };
+    if !origin.eq_ignore_ascii_case(forge) {
+        return Ok(None);
+    }
+    let refused = || {
+        format!(
+            "{} is no pull request the colony's forge holds: name it {origin}/ACCOUNT/REPO#N (or \
+             {origin}/ACCOUNT/REPO/pulls/N), ACCOUNT and REPO each of lowercase letters, digits, - and _",
+            url.trim()
+        )
+    };
+    let stored = match ForgePullUrl::parse(url) {
+        Some(bus) => bus.to_string(),
+        None => {
+            let path = path.split(['?', '#']).next().unwrap_or_default();
+            let mut parts = path.split('/');
+            let (Some(account), Some(repo), Some("pull" | "pulls"), Some(number)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err(refused());
+            };
+            let number = (!number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| number.parse::<u64>().ok())
+                .flatten();
+            match number {
+                Some(number) if is_name(account) && is_name(repo) => format!("{origin}/{account}/{repo}#{number}"),
+                _ => return Err(refused()),
+            }
+        }
+    };
+    Ok((stored != url.trim()).then_some(stored))
+}
+
 /// The pull request of a bus forge a wait names by its URL, `https://HOST/ACCOUNT/REPO#N`: `http` or `https`, an
 /// account and a repository that are names, a number above zero with no leading zero. The URL of a pull request of GitHub or Forgejo is
 /// none, nor is one with the account left out, `https://HOST/REPO#N`.

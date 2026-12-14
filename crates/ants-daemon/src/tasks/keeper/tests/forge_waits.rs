@@ -753,3 +753,89 @@ async fn renamed_waits_keep_the_original_urls_and_stop_following_purged_aliases(
     put(js, "rename.old", &alias).await;
     assert_eq!(colony.fired(&expired).await.0, WaitOutcome::Fired);
 }
+
+#[tokio::test]
+async fn mixed_cycle_refused_at_registration_and_reported_once_on_replay() {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    let (a, fa) = colony.task("Produce the draft").await;
+    let (b, fb) = colony.task("Build on the draft").await;
+    let pr = pull_url(231);
+    colony.link(&a, fa, &pr).await;
+    colony.link(&b, fb, &pull_url(236)).await;
+    colony.park(&a, fa, WaitKind::Task, Some(b.as_str())).await;
+    let wait = WaitSpec {
+        kind: WaitKind::PullRequest,
+        on: Some(pr.clone()),
+        deadline: Utc::now() + chrono::TimeDelta::hours(1),
+    };
+    let mut ask = change(&ant("dev-b"), &b, TaskChange::WaitSet { wait: wait.clone() });
+    ask.fence = Some(fb);
+    let registration = std::time::Instant::now();
+    let refused = refusal(Some(colony.keeper.answer(&ask).await.unwrap()));
+    eprintln!("closing registration to refusal {:?}", registration.elapsed());
+    assert_eq!(refused, TaskRefusal::Cycle { path: vec![b.clone(), a.clone(), b.clone()] });
+    assert_eq!(colony.task_now(&b).await.state, TaskState::Active);
+
+    // Seed the log as an earlier keeper could, bypassing request validation.
+    let mut view = View::default();
+    view.catch_up(&colony.stores.tasks).await.unwrap();
+    assert_eq!(
+        colony.keeper.sign(&mut view, &b, Some(fb), TaskChange::WaitSet { wait }).await.unwrap(),
+        Signed::Stored
+    );
+    let blocked = std::time::Instant::now();
+    assert!(view.set.live_cycle_through(view.set.get(&a).unwrap(), Utc::now()).is_some());
+    eprintln!("legacy block to first explicit detection {:?}", blocked.elapsed());
+    let root = std::cmp::min(&a, &b);
+    let alerts = async || {
+        colony.stores.task(root).await.unwrap().unwrap().events.iter().filter(|(_,e)|
+            matches!(&e.change,TaskChange::Noted{note} if note.contains("Circular wait") && note.contains(a.as_str()) && note.contains(b.as_str()))).count()
+    };
+    colony.keeper.repair().await.unwrap();
+    assert_eq!(alerts().await, 1);
+    eprintln!("legacy block to observed alert {:?}", blocked.elapsed());
+    colony.keeper.repair().await.unwrap();
+    assert_eq!(alerts().await, 1);
+    colony.restart().await;
+    colony.keeper.repair().await.unwrap();
+    assert_eq!(colony.task_now(&a).await.attempts, 1);
+    assert_eq!(colony.task_now(&b).await.attempts, 1);
+    colony.park(&a, fa, WaitKind::PullRequest, Some(&pr)).await;
+    let cleared = std::time::Instant::now();
+    colony.keeper.repair().await.unwrap();
+    let history = colony.stores.task(root).await.unwrap().unwrap();
+    assert_eq!(history.events.iter().filter(|(_, e)| matches!(&e.change, TaskChange::Noted { .. })).count(), 1);
+    for id in [&a, &b] {
+        let task = colony.task_now(id).await;
+        assert_eq!(task.state, TaskState::Waiting);
+        assert_eq!(task.wait.unwrap().on.as_deref(), Some(pr.as_str()));
+    }
+
+    announce(&colony.js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    put(&colony.js, "pull.quang.ants.231", &pull_value("s1", 231, "closed", &[], json!([]))).await;
+    for id in [&a, &b] {
+        assert_eq!(colony.fired(id).await.0, WaitOutcome::Fired);
+        assert_eq!(colony.task_now(id).await.attempts, 1);
+    }
+    eprintln!("both waits fired after block {:?}, after clearance {:?}", blocked.elapsed(), cleared.elapsed());
+}
+
+#[tokio::test]
+async fn a_draft_blocker_naming_another_task_is_not_a_wait_edge() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let (a, fa) = colony.task("Draft").await;
+    let (b, fb) = colony.task("Build on draft").await;
+    colony.link(&a, fa, &pull_url(231)).await;
+    colony.link(&b, fb, &pull_url(236)).await;
+    announce(&colony.js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let text = format!("draft: waiting for {b} in src/tasks.rs");
+    put(&colony.js, "pull.quang.ants.231", &pull_value("s1", 231, "open", &[(&text, false)], json!([]))).await;
+    colony.park(&b, fb, WaitKind::PullRequest, Some(&pull_url(231))).await;
+    colony.keeper.repair().await.unwrap();
+    for id in [&a, &b] {
+        let history = colony.stores.task(id).await.unwrap().unwrap();
+        assert!(!history.events.iter().any(|(_, e)| matches!(e.change, TaskChange::Noted { .. })));
+    }
+}

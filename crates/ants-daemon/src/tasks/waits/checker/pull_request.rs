@@ -39,7 +39,7 @@
 //! GitHub or Forgejo pull request.
 
 use ants_client::tasks::TaskHistory;
-use ants_proto::forge::ForgePullUrl;
+use ants_proto::forge::{ForgePullUrl, PullPage};
 use ants_proto::{Link, MergedPull, Resolution, Task, TaskChange, WaitKind, WaitOutcome, is_commit_sha};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
@@ -106,7 +106,7 @@ pub struct PullRef {
 impl PullRef {
     pub fn parse(url: &str) -> Option<Self> {
         let url = url.trim();
-        let (scheme, rest) = url.split_once("://")?;
+        let (scheme, _) = url.split_once("://")?;
         if !matches!(scheme, "https" | "http") {
             return None;
         }
@@ -114,28 +114,9 @@ impl PullRef {
             let ForgePullUrl { origin, account, repo, number } = pull;
             return Some(Self { forge: Forge::Bus, origin, account: Some(account), repo, number });
         }
-        let path = rest.split(['?', '#']).next()?;
-        let mut parts = path.split('/');
-        let host = parts.next()?.to_ascii_lowercase();
-        let host_ok = !host.is_empty()
-            && !host.starts_with(['-', '.', ':'])
-            && host.chars().all(|c| c.is_ascii_alphanumeric() || "-.:".contains(c));
-        let (Some(owner), Some(repo), Some(kind), Some(number)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return None;
-        };
-        let forge = match (host.as_str(), kind) {
-            ("github.com" | "www.github.com", "pull") => Forge::GitHub,
-            ("github.com" | "www.github.com", _) | (_, "pull") => return None,
-            (_, "pulls") => Forge::Forgejo,
-            _ => return None,
-        };
-        let number = number.parse::<u64>().ok().filter(|n| *n > 0)?;
-        (host_ok && name(owner) && name(repo)).then(|| {
-            let host = if forge == Forge::GitHub { "github.com".to_owned() } else { host };
-            Self { forge, origin: format!("{scheme}://{host}"), account: None, repo: format!("{owner}/{repo}"), number }
-        })
+        let PullPage { github, origin, repo, number } = PullPage::parse(url)?;
+        let forge = if github { Forge::GitHub } else { Forge::Forgejo };
+        Some(Self { forge, origin, account: None, repo, number })
     }
 
     /// The pull request's number.
@@ -178,13 +159,6 @@ impl PullRef {
             Forge::Bus => return None,
         })
     }
-}
-
-/// Whether `part` names an owner or repository as a command may carry it: no shell, no option.
-fn name(part: &str) -> bool {
-    !part.is_empty()
-        && !part.starts_with(['-', '.'])
-        && part.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
 /// How a pull request stands, as the trail tells.

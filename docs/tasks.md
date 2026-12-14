@@ -263,6 +263,17 @@ meanwhile; nothing to retry").
 
 ## Waits
 
+The keeper refuses a circular wait and lists the task ids in order, including across boards. The check follows
+blockers, children, live task waits, current review rounds and explicit waits on another task's latest unlanded
+result pull request. GitHub and Forgejo tabs, queries and fragments refer to the same pull request.
+An open review child blocks a released parent from starting again. Before renewing reviews, the keeper checks
+the parent and each reopened review against existing waits and blockers. A cycle through a review alone also
+stops the request before either history changes. A refusal preserves the previous waits and reviews.
+A shared watch on a pull request, a draft label or matching filenames alone establish no cycle.
+Leave out the closing dependency or replace the circular wait with a timed wait and ask the lead to order the work.
+Keep required reviews in place. On repair after replay, check the first task in the cycle by id for a keeper note with
+the chain. The note leaves attempts, waits and verdicts intact.
+
 `task_wait` names a `kind`, what it waits `on` and a `deadline` (a duration from now or an RFC 3339 time, else the
 default of the `[waits]` table, [config.md](config/tasks.md#waits)). The ant's daemon watches every wait with its condition
 checker, the one sense's reminders use, in one loop per ant with no model. Each wait ends one way:
