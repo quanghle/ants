@@ -104,6 +104,21 @@ fn approvals_are_short_for_an_approval_of_an_earlier_commit_with_no_review_asked
 }
 
 #[test]
+fn a_review_task_with_no_head_closes_only_from_a_verdict_of_the_pulls_head() {
+    let by = |_: &ForgeReview| true;
+    let mut pull = pull(&[]);
+    pull.reviews = vec![approved("0000000")];
+    assert!(last_review(&pull, None, by).is_none(), "a verdict of an earlier commit");
+    assert!(last_review(&pull, Some("0000000"), by).is_some(), "the head under review is that commit");
+    pull.reviews.push(approved("ABC1234FFFF"));
+    assert_eq!(last_review(&pull, None, by).map(|r| r.sha.as_str()), Some("ABC1234FFFF"));
+    assert!(last_review(&pull, Some("abc1234"), by).is_some());
+    pull.head = String::new();
+    pull.reviews = vec![approved("")];
+    assert!(last_review(&pull, None, by).is_none(), "no commit is known");
+}
+
+#[test]
 fn what_began_to_hold_is_told_once() {
     let held = Standing { short: true, conflict: true };
     assert_eq!(held.news(Standing::default()), [SHORT, CONFLICT]);

@@ -25,8 +25,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ants_proto::forge::{
-    BLOCKER_CONFLICT, BLOCKER_REVIEW, ForgeBlocker, ForgePull, ForgePullState, ForgePullUrl, ForgeReviewVerdict,
-    ForgeRun, ForgeRunState, ForgeRunUrl,
+    BLOCKER_CONFLICT, BLOCKER_REVIEW, ForgeBlocker, ForgePull, ForgePullState, ForgePullUrl, ForgeReview,
+    ForgeReviewVerdict, ForgeRun, ForgeRunState, ForgeRunUrl,
 };
 use ants_proto::{
     Assignee, FORGE_STATE_BUCKET, JsDomain, Link, MergedPull, Resolution, ReviewVerdict, Task, TaskChange, TaskId,
@@ -491,14 +491,7 @@ impl Engine {
             Assignee::Human { human } => human,
             Assignee::Team { .. } => return None,
         };
-        let review = pull.reviews.iter().rev().find(|r| {
-            let sha = r.sha.to_ascii_lowercase();
-            let of_head =
-                head.map(str::to_ascii_lowercase).is_none_or(|h| sha == h || (h.len() >= 7 && sha.starts_with(&h)));
-            super::local(&r.reviewer, &self.state, source) == Some(reviewer)
-                && of_head
-                && r.verdict != ForgeReviewVerdict::Other
-        })?;
+        let review = last_review(pull, head, |r| super::local(&r.reviewer, &self.state, source) == Some(reviewer))?;
         let sha = fit(&review.sha, &self.redactor);
         let (verdict, reason) = if review.verdict == ForgeReviewVerdict::Approve {
             (ReviewVerdict::Approve, format!("approved on {url} at {sha}"))
@@ -508,6 +501,24 @@ impl Engine {
         };
         Some((verdict, fit(&reason, &self.redactor)))
     }
+}
+
+/// The last review of `pull` that holds a verdict and is `by` the reviewer, of the head `head` under review: with none,
+/// of the pull's current head, so a verdict of an earlier commit does not close a reopened review.
+fn last_review<'a>(
+    pull: &'a ForgePull,
+    head: Option<&str>,
+    by: impl Fn(&ForgeReview) -> bool,
+) -> Option<&'a ForgeReview> {
+    let head = head.unwrap_or(&pull.head).to_ascii_lowercase();
+    if head.is_empty() {
+        return None;
+    }
+    pull.reviews.iter().rev().find(|r| {
+        let sha = r.sha.to_ascii_lowercase();
+        let of_head = sha == head || (head.len() >= 7 && sha.starts_with(&head));
+        by(r) && of_head && r.verdict != ForgeReviewVerdict::Other
+    })
 }
 
 /// Whether the announcement `meta` covers what the item of `account` that was missing at `stored` could have changed
