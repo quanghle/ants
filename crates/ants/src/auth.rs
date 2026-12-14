@@ -31,6 +31,8 @@ use crate::credentials::issued::{self, Issued, Kind};
 use crate::credentials::revoke;
 
 pub(crate) use self::claims::now;
+#[cfg(all(unix, feature = "host"))]
+pub(crate) use self::claims::signed;
 pub(crate) use self::claims::verified_body;
 pub use self::claims::{Claims, allows_all, check_signature, check_user_key, sign, verified};
 pub use self::files::{creds_jwt, read_creds, read_seed, replace_creds, write_creds, write_seed};
@@ -282,11 +284,15 @@ pub fn account_key(dir: &Path) -> Result<String> {
 /// The text of short-lived credentials of the bus's system account, for `ants auth push` to update the account on a
 /// server.
 pub fn system_creds(dir: &Path) -> Result<String> {
-    let system = load(&dir.join(SYSTEM_SEED))?;
+    system_creds_of(&load(&dir.join(SYSTEM_SEED))?)
+}
+
+/// [`system_creds`] of the system account `system`.
+pub(crate) fn system_creds_of(system: &KeyPair) -> Result<String> {
     let user = KeyPair::new_user();
     let exp = now()? + APPROVER_TTL.as_secs();
     let all = Permissions { publish: vec![">".to_owned()], subscribe: vec![">".to_owned()] };
-    let jwt = user_jwt(&system, &user.public_key(), "ants-auth", all, json!({}), Some(exp))?;
+    let jwt = user_jwt(system, &user.public_key(), "ants-auth", all, json!({}), Some(exp))?;
     Ok(creds(&jwt, &seed(&user)?))
 }
 

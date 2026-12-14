@@ -1,0 +1,21 @@
+//! `ants host`: the services of a shared host.
+
+use anyhow::Result;
+use clap::Subcommand;
+
+use crate::host::operator;
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HostCommand {
+    /// The operator-key service: the one holder of the key that signs the NATS accounts of the colonies on the host.
+    /// Serves the other services of the host over a Unix socket (the accounts of a colony's creation, update,
+    /// revocations and deletion, pushed to the hub's full resolver) until stopped; SIGHUP reads the tiers' limits and
+    /// the peers again. Its subcommands make the operator offline and sign the accounts again after a rotation.
+    Operator(operator::OperatorArgs),
+}
+
+pub(crate) async fn run(command: HostCommand) -> Result<()> {
+    match command {
+        HostCommand::Operator(args) => operator::run(args).await,
+    }
+}

@@ -183,6 +183,76 @@ Content-Type: application/json
 
 The signature, by `account.nk` for `kind` `bus` and by `store.nk` for `store`, covers `ants-host-revoke-v1`, a newline, and the compact JSON of the same object without `signature`, its keys in lexicographic order. `expires_at` is `issued_at` plus 300 s. The host answers `200` with `{"applied":true,"server":"...","revoked_count":N}` once it re-signed the account JWT and pushed it; any other answer is a failure, a `503` safe to retry with `ants auth push`. A failure leaves the revocations recorded in `ants_devices` and `revoked.json`, and `ants signer` reports it in its retirement's `push_error`.
 
+### The host's operator
+
+On the host of a shared cluster the operator's root key stays offline, and one service, `ants host operator`, signs the accounts of the colonies with a delegated signing key. A build with the `host` feature (`cargo build --release --features host`; Linux and macOS) has it; the release archives of users' machines do not.
+
+`ants host operator init-offline --out DIR`, run where the root key can stay (an air-gapped machine or the operator's workstation), writes:
+
+- `operator-root.nk` (`SO...`): the operator's root key. Keep it offline; nothing online needs it again except rotating the signing key and deleting the claims of [accounts kept dead](#deleting-a-colony).
+- `operator-signing.nk` (`SO...`) and `system.nk` (`SA...`, the system account): deploy to the service alone, mode `0600`.
+- `operator.jwt`: signed by the root key once, listing the signing key in `signing_keys` and setting `strict_signing_key_usage`, so `nats-server` takes no account JWT signed by the root key itself.
+- `system.jwt`: the system account, signed by the signing key.
+- `hub-base.conf`: for the hub to include: `max_control_line`, JetStream, the feature flags `js_ack_fc_v2` and `js_api_reply_v2`, the operator JWT and system account, and `resolver: full` with `allow_delete: true`, which `nats-server` needs to delete an account (off by default), and with `--origin https://ants.example.com` a plain WebSocket listener (`--websocket-port`, 8080) accepting that origin only. `--resolver-dir` and `--store-dir` name where the hub keeps pushed accounts and JetStream. `nats-server` reloads no change of `operator`: restart it after a new operator JWT.
+- `operator.toml` contains a commented peer example. Configure at least one `[[peers]]` entry before starting the service.
+
+The directory is refused when it holds any of these files. Two keys never meet in one file: the seeds are written `0600`, and none is in a configuration or JWT.
+
+`ants host operator --config operator.toml` serves until stopped (SIGTERM, Ctrl-C):
+
+```toml
+socket = "/run/ants-operator/rpc.sock"   # mode 0660
+nats = "nats://127.0.0.1:4222"           # pushes as a short-lived user of the system account
+signing_key = "operator-signing.nk"      # relative paths: this file's directory's
+system_key = "system.nk"
+db = "operator.db"                       # SQLite, WAL
+
+[[peers]]                                # the services served, by the user each runs as
+uid = 1001
+role = "accounts"                        # may do everything
+[[peers]]
+uid = 1002
+role = "signer"                          # may show a colony and revoke users in it
+
+[tiers.personal]                         # limits per tier; each key left out keeps the default
+disk_storage = 1073741824
+mem_storage = 67108864
+streams = 64                             # at least 50
+consumer = 256
+conn = 64
+leaf = 0                                 # leaf node connections of both accounts; 0: the host permits no uplinks
+```
+
+`SIGHUP` reads the tiers and peers again. The kernel tells each connection's user (`SO_PEERCRED` on Linux, `getpeereid` on macOS); no token is shared on disk, and a user no `[[peers]]` entry names is refused. The requests are HTTP/1.1 and JSON over the socket:
+
+| Request | Does |
+| --- | --- |
+| `POST /internal/v1/accounts` `{"host_spec": …, "tier": "personal"\|"team"}` | Creates a colony's accounts from the [host spec](#shared-cluster) and pushes the store account, then the bus account, whose imports bind to the store's exports. Idempotent on the bus account's key: the same spec and tier answer `created: false` and push again; another one is `409` (update it). The spec is checked: every export private, every import from the colony's own store account with an activation JWT its store key signed for the bus account. |
+| `PUT /internal/v1/accounts/{bus}` `{"host_spec"?, "tier"?}` | Changes limits and exports and imports (the keys stay) and pushes the bus account, then the store account, so no connection meets a store account asking for activation tokens the bus account lacks. |
+| `POST /internal/v1/accounts/{bus}/revocations` `{"bus": [{"key", "revoked_at", "expires_at"?}], "store": […]}` | Adds revocations (the later time of a key winning), drops those whose credentials all expired, and pushes the accounts changed, so `nats-server` closes revoked users' connections at once. At most 8,000 per account and 900 KiB per signed JWT: over either, `400` and nothing kept. A key is a user's public key, or `*` for every user. |
+| `DELETE /internal/v1/accounts/{bus}` | [Deletes](#deleting-a-colony) the accounts. |
+| `GET /internal/v1/accounts/{bus}` | The colony's tier, state and revocation counts. |
+| `GET /internal/v1/pending-root-deletes` | The deleted colonies whose claims wait for the root key. |
+
+Errors are `{"error", "kind"}` with `400` (invalid), `403` (the peer's role), `404`, `409`, and `502` when the server did not apply a push: the colony's record holds the change, so repeating the request finishes it. Each JWT of an account is issued later than the last (the server keeps only the newest), and every push is awaited: the server's answer is a stored JWT.
+
+Each account JWT lists its own identity key in `signing_keys` (and so does the system account's): under `strict_signing_key_usage`, `nats-server` takes a user's JWT only from a signing key of the account, which would refuse every user an account key signs (`ants auth user`, `ants signer`) and the service's own system user. The server refuses a limit above the free space of its disk, so a tier's `disk_storage` is checked against the hub's volume.
+
+The limits of a tier: the store account holds all JetStream (`disk_storage`, `mem_storage`, `streams`, `consumer`, `max_bytes_required: false`) and no connection of its own (`conn: 0`), exports without limit; the bus account holds `conn`, `subs`, a 1 MiB payload and imports, and none of JetStream. `leaf` is the leaf node connections of both.
+
+#### Deleting a colony
+
+A delete revokes every user of both accounts (`*`) and pushes them, has JetStream purge the store account (`$JS.API.ACCOUNT.PURGE.<store>`, awaited), and deletes both claims from the server's full resolver (`$SYS.REQ.CLAIMS.DELETE`, signed by the signing key). It is idempotent: a colony not there answers `200` with `deleted: false`, so a delete saga interrupted at any step repeats safely, and a colony whose deletion started takes no other change.
+
+If the server refuses the signed deletion, the accounts stay on it, dead (no connection, leaf node, storage, stream or consumer, every user revoked), the answer says `pending_root_delete: true`, and the colony is listed by `GET /internal/v1/pending-root-deletes` for a deletion with the root key.
+
+#### Rotating the signing key
+
+1. Offline, sign `operator.jwt` again with the root key, adding the new signing key's public key to `signing_keys` beside the old one. Replace the embedded `operator` JWT in `hub-base.conf` and restart the hub's `nats-server`.
+2. Stop `ants host operator`, deploy the new `signing_key` and place the current `system.jwt` beside `system_key` in a writable directory. Run `ants host operator resign-all --config operator.toml`. The command replaces and pushes `system.jwt`, then pushes each active colony's accounts, bus first. Resolve any errors and repeat before proceeding.
+3. Replace the system account entry in `hub-base.conf` under `resolver_preload` with the new `system.jwt`. Restart `ants host operator` with the new signing key.
+4. Offline, sign `operator.jwt` again without the old key. Replace the embedded `operator` JWT in `hub-base.conf` and restart the hub.
+
 ### Leaf nodes on a shared cluster
 
 A leaf node reaches a shared cluster only where the host allows leaf connections (`leaf` limit above 0) on the colony's two accounts, and never reaches the cluster's system account. `ants auth leaf MACHINE ...` in a shared directory issues the same uplink as in a self-hosted one, bus account and store account credentials (`leaf-<machine>.creds`, `leaf-<machine>.store.creds`, recorded in `issued.jsonl` and revoked by name), and no `leaf-<machine>.system.creds`. Instead it writes `leaf-server.conf`, the trust file of the leaf node, which `ants leaf config` includes in place of the hub's `server.conf`:

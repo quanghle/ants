@@ -32,7 +32,9 @@ pub fn parse() -> Result<Cli> {
         let message = "--compact goes with bare `ants`, or after `ants chat`";
         Cli::command().error(clap::error::ErrorKind::ArgumentConflict, message).exit();
     }
-    if let Some(active) = apply(&mut cli, &matches, &path()?)? {
+    if !is_local(&cli.command)
+        && let Some(active) = apply(&mut cli, &matches, &path()?)?
+    {
         let _ = ACTIVE.set(active);
     }
     Ok(cli)
@@ -120,6 +122,8 @@ fn is_local(command: &Option<Command>) -> bool {
     match command {
         Some(Command::Colony { command: Some(command), .. }) => command.is_local(),
         Some(Command::Login(_)) => true,
+        #[cfg(all(unix, feature = "host"))]
+        Some(Command::Host(_)) => true,
         _ => false,
     }
 }

@@ -180,6 +180,7 @@ dependencies = [
  "ratatui-image",
  "ring",
  "rmcp",
+ "rusqlite",
  "rustls-native-certs",
  "scrypt",
  "serde",
@@ -190,6 +191,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-width",
+ "url",
  "windows-sys 0.101.0",
 ]
 
