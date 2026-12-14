@@ -11,7 +11,7 @@ use sdk::rpc::PermissionDecisionRequest;
 use sdk::types::{PermissionRequestKind, RequestId};
 use sdk::{PermissionRequestData, SessionId};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::harness::native::{Cli, Updates, approve, deny_approval};
 use crate::sync::MutexExt as _;
@@ -22,9 +22,21 @@ pub(super) type Asking = Arc<Prompting>;
 
 #[derive(Default)]
 pub(super) struct Prompting {
+    pub(super) closing: watch::Sender<bool>,
     pub(super) updates: Mutex<Option<Updates>>,
     /// The refusals of the prompt running, which cancel it.
     pub(super) undelivered: Mutex<Option<mpsc::UnboundedSender<String>>>,
+}
+
+impl Prompting {
+    async fn while_open<T>(&self, delivery: impl Future<Output = T>) -> Option<T> {
+        let mut closing = self.closing.subscribe();
+        tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => None,
+            result = delivery => Some(result),
+        }
+    }
 }
 
 /// The CLI's method taking the decision on a permission request.
@@ -57,8 +69,10 @@ impl sdk::handler::PermissionHandler for Permissions {
         Self: 'b,
     {
         Box::pin(async move {
+            // A late refusal belongs only to this prompt. Once it ends, the warning is enough.
+            let prompt = self.asking.undelivered.locked().clone();
             let result = self.decide(&data).await;
-            self.deliver(&session, &request, result).await;
+            self.deliver(&session, &request, result, prompt).await;
             PermissionResult::NoResult
         })
     }
@@ -67,52 +81,54 @@ impl sdk::handler::PermissionHandler for Permissions {
 impl Permissions {
     /// What to answer a permission request.
     async fn decide(&self, data: &PermissionRequestData) -> PermissionResult {
+        let described = data.extra.get("permissionRequest").unwrap_or(&data.extra).to_string();
+        if data.managed_approval_required == Some(true) {
+            deny_approval(&self.cli, &described);
+            return PermissionResult::reject(None);
+        }
+        let ants_tool = self.ants_tool(data);
+        if !ants_tool
+            && data.kind != Some(PermissionRequestKind::Read)
+            && let Some(gate) = self.cli.trail_gate()
+            && let Some(why) = gate.refusal(true).await
         {
-            let described = data.extra.get("permissionRequest").unwrap_or(&data.extra).to_string();
-            if data.managed_approval_required == Some(true) {
-                deny_approval(&self.cli, &described);
-                return PermissionResult::reject(None);
-            }
-            let ants_tool = self.ants_tool(data);
-            if !ants_tool
-                && data.kind != Some(PermissionRequestKind::Read)
-                && let Some(gate) = self.cli.trail_gate()
-                && let Some(why) = gate.refusal(true).await
-            {
-                return PermissionResult::reject(Some(why));
-            }
-            if !self.cli.asks() || ants_tool {
-                tracing::debug!(
-                    harness = self.cli.name(),
-                    request = described,
-                    "approved a tool request of the harness"
-                );
-                return PermissionResult::approve_once();
-            }
-            let updates = self.asking.updates.locked().clone();
-            if approve(&self.cli, updates, asked_call(data), &described).await {
-                PermissionResult::approve_once()
-            } else {
-                PermissionResult::reject(Some("The ant's tool permissions did not allow it.".to_owned()))
-            }
+            return PermissionResult::reject(Some(why));
+        }
+        if !self.cli.asks() || ants_tool {
+            tracing::debug!(harness = self.cli.name(), request = described, "approved a tool request of the harness");
+            return PermissionResult::approve_once();
+        }
+        let updates = self.asking.updates.locked().clone();
+        if approve(&self.cli, updates, asked_call(data), &described).await {
+            PermissionResult::approve_once()
+        } else {
+            PermissionResult::reject(Some("The ant's tool permissions did not allow it.".to_owned()))
         }
     }
 
     /// Send `result`, the decision on request `request` of `session`, to the CLI; a refusal cancels the prompt running.
-    async fn deliver(&self, session: &SessionId, request: &RequestId, result: PermissionResult) {
+    async fn deliver(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+        result: PermissionResult,
+        prompt: Option<mpsc::UnboundedSender<String>>,
+    ) {
         let PermissionResult::Decision { decision, context } = result else { return };
         let decision =
             PermissionDecisionRequest { decision_context: context, request_id: request.clone(), result: decision };
         let sent = match serde_json::to_value(decision) {
             Ok(mut params) => {
                 params["sessionId"] = json!(session);
-                self.client.call(PENDING_PERMISSION, Some(params)).await.map(drop)
+                let call = self.client.call(PENDING_PERMISSION, Some(params));
+                let Some(reply) = self.asking.while_open(call).await else { return };
+                reply.map(drop)
             }
             Err(e) => Err(sdk::Error::from(e)),
         };
         let Err(e) = sent else { return };
         tracing::warn!(harness = self.cli.name(), %session, %request, error = %e, "delivering a permission decision");
-        if let Some(prompt) = self.asking.undelivered.locked().as_ref() {
+        if let Some(prompt) = prompt {
             let _ = prompt.send(format!("{} refused a permission decision: {e}", self.cli.name()));
         }
     }
@@ -148,4 +164,25 @@ fn asked_call(data: &PermissionRequestData) -> ToolCallUpdate {
         .raw_input(request.clone())
         .locations(path.filter(|path| !path.is_empty()).map(|path| vec![ToolCallLocation::new(path)]));
     ToolCallUpdate::new(id.unwrap_or_else(|| "permission".to_owned()), fields)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Session shutdown cuts short pending and late permission deliveries.
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_stops_permission_delivery() {
+        let asking = Prompting::default();
+        let delivery = asking.while_open(std::future::pending::<()>());
+        tokio::pin!(delivery);
+        tokio::select! {
+            biased;
+            _ = &mut delivery => panic!("delivery ended before shutdown"),
+            _ = std::future::ready(()) => {}
+        }
+        asking.closing.send_replace(true);
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(1), delivery).await.unwrap(), None);
+        assert_eq!(asking.while_open(std::future::ready(())).await, None);
+    }
 }
