@@ -735,7 +735,7 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
         assert_eq!(joined.members, vec![dev_a.clone()]);
     };
     tokio::select! {
-        () = dispatcher.run(|| None) => unreachable!("the dispatcher runs until dropped"),
+        () = dispatcher.run(Default::default) => unreachable!("the dispatcher runs until dropped"),
         () = steps => {}
     }
     serving.abort();

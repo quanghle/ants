@@ -22,7 +22,7 @@ use anyhow::{Context as _, Result};
 use async_nats::jetstream::{self, kv};
 use futures::{FutureExt as _, StreamExt as _};
 
-use super::{Held, Idle, Next, Settings, next, same, start_wake_id, wake_text};
+use super::{Held, Hold, Idle, Next, Settings, next, same, start_wake_id, wake_text};
 use crate::provider::wake::OwnWakes;
 use crate::tasks::Stores;
 use crate::tasks::keeper::Keeping;
@@ -73,6 +73,9 @@ struct Memory {
     unsent: Vec<Unsent>,
     /// The boards the keeper refused an attempt on as paused, whose tasks start nothing until read unpaused.
     paused: Vec<BoardPrefix>,
+    /// The entries the fallbacks up cannot take, none enforcing the trail gate their attempt needs while the ant's own
+    /// harness is held: forgotten at each read of the queue, as the fallbacks up change.
+    ungated: Vec<TaskDue>,
 }
 
 struct Unsent {
@@ -96,6 +99,9 @@ struct Opening {
 enum Step {
     /// It took something up: read the queue again.
     Again,
+    /// The fallbacks up cannot take what is due, remembered in [`Memory::ungated`] until the queue is read for the next
+    /// take-up: read the queue again, the step not counted, as each such entry is skipped once.
+    Skipped,
     /// Nothing more to take up until the queue changes.
     Done,
     /// Something due waits on a hold or a failure: try again after [`Dispatcher::retry`].
@@ -105,7 +111,7 @@ enum Step {
 impl Dispatcher<'_> {
     /// Follow the queue, taking up what is due as it comes, until dropped; `held` tells what holds the ant's harness
     /// besides a pause, if anything. A queue that cannot be watched is tried again after [`Dispatcher::retry`].
-    pub async fn run(&self, held: impl Fn() -> Option<Held>) {
+    pub async fn run(&self, held: impl Fn() -> Hold) {
         let mut memory = Memory::default();
         let mut pause = self.pause.subscribe();
         loop {
@@ -123,7 +129,7 @@ impl Dispatcher<'_> {
     /// at least every [`Dispatcher::retry`], or the watch fails.
     async fn follow(
         &self,
-        held: &impl Fn() -> Option<Held>,
+        held: &impl Fn() -> Hold,
         memory: &mut Memory,
         pause: &mut tokio::sync::watch::Receiver<Option<ants_proto::Paused>>,
     ) -> Result<()> {
@@ -177,11 +183,14 @@ impl Dispatcher<'_> {
     }
 
     /// Take up what is due, step by step: whether to try again after [`Dispatcher::retry`].
-    async fn take_up(&self, teams: &[UserId], held: &impl Fn() -> Option<Held>, memory: &mut Memory) -> Result<bool> {
+    async fn take_up(&self, teams: &[UserId], held: &impl Fn() -> Hold, memory: &mut Memory) -> Result<bool> {
         let stores = &self.stores;
+        memory.ungated.clear();
         let later = !self.send_unsent(memory).await;
         self.forget_resumed(memory).await;
-        for _ in 0..STEPS {
+        let mut steps = 0;
+        while steps < STEPS {
+            steps += 1;
             let mut own = stores.due(self.ant).await?;
             if let Some(entries) = &self.entries {
                 entries.send_if_modified(|told| (*told != own).then(|| told.clone_from(&own)).is_some());
@@ -193,11 +202,15 @@ impl Dispatcher<'_> {
             memory.forget_gone(&own, &pool);
             memory.skip_paused(&mut own);
             memory.skip_paused(&mut pool);
-            let later = later || !memory.paused.is_empty();
-            let held = if self.pause.get().is_some() { Some(Held::Paused) } else { held() };
+            let later = later || !memory.paused.is_empty() || !memory.ungated.is_empty();
+            let mut hold = held();
+            if self.pause.get().is_some() {
+                hold.held = Some(Held::Paused);
+            }
+            let held = hold.any();
             // A fired wait on background commands is the ant's prompt already, or woken by the attempts' events.
             let woken = |d: &TaskDue| memory.woken.iter().any(|w| same(w, d)) || waits::is_watched_here(d);
-            let passed = |d: &TaskDue| memory.passed.iter().any(|p| same(p, d));
+            let passed = |d: &TaskDue| memory.passed.iter().chain(&memory.ungated).any(|p| same(p, d));
             let step = match next(&self.settings, held, &own, &pool, woken, passed) {
                 Next::Nothing(Idle::Held(why)) => {
                     let due = own.iter().chain(&pool).any(TaskDue::is_due);
@@ -208,11 +221,12 @@ impl Dispatcher<'_> {
                     tracing::trace!(?why, "nothing to take up");
                     Step::Done
                 }
-                Next::Resume(due) => self.resume(due, memory).await?,
-                Next::Start(due) => self.start(due, memory).await?,
+                Next::Resume(due) => self.resume(due, hold, memory).await?,
+                Next::Start(due) => self.start(due, hold, memory).await?,
             };
             match step {
                 Step::Again => {}
+                Step::Skipped => steps -= 1,
                 Step::Done => return Ok(later),
                 Step::Later => return Ok(true),
             }
@@ -223,7 +237,7 @@ impl Dispatcher<'_> {
     /// Wake the ant on the thread of the live attempt of `due`, whose wait fired, the wake replacing the one of the
     /// attempt's wait before while it still waits in the ant's queue; none for a wait the person answered, whose
     /// answer is the ant's prompt.
-    async fn resume(&self, due: &TaskDue, memory: &mut Memory) -> Result<Step> {
+    async fn resume(&self, due: &TaskDue, hold: Hold, memory: &mut Memory) -> Result<Step> {
         let Some(history) = self.stores.task(&due.task).await? else {
             memory.passed.push(due.clone());
             return Ok(Step::Again);
@@ -245,8 +259,14 @@ impl Dispatcher<'_> {
             memory.passed.push(due.clone());
             return Ok(Step::Again);
         };
+        let trails = history.task.live_attempt().map_or_default(|a| a.trails);
+        if let Some(why) = hold.for_attempt(trails) {
+            tracing::debug!(task = %due.task, ?why, "no fallback up enforces the trail gate of the attempt; waking it later");
+            memory.ungated.push(due.clone());
+            return Ok(Step::Skipped);
+        }
         let id = waits::wake_id(&due.task, fence, wait);
-        let text = wake_text(due, &history.task, history.task.live_attempt().map_or_default(|a| a.trails));
+        let text = wake_text(due, &history.task, trails);
         let replaces = waits::replaced_wake(&history, fence);
         match self.wakes.wake_replacing(&id, thread, &text, replaces.as_deref()).await {
             Ok(thread) => {
@@ -263,7 +283,7 @@ impl Dispatcher<'_> {
 
     /// Ask the keeper to start an attempt on `due` as the ant, on the task's thread for it or a new one, then wake
     /// the ant there: a refusal passes it over for the next, no answer tries again later.
-    async fn start(&self, due: &TaskDue, memory: &mut Memory) -> Result<Step> {
+    async fn start(&self, due: &TaskDue, hold: Hold, memory: &mut Memory) -> Result<Step> {
         if !self.wakes.has_room() {
             tracing::info!(task = %due.task, "the ant was woken as often as an hour allows; starting the task later");
             return Ok(Step::Later);
@@ -272,12 +292,17 @@ impl Dispatcher<'_> {
             memory.passed.push(due.clone());
             return Ok(Step::Again);
         };
+        let colony = self.trails.colony().await;
+        let trails = super::trail_rule(&history.task, colony, self.trails.ant);
+        if let Some(why) = hold.for_attempt(trails) {
+            tracing::debug!(task = %due.task, ?why, "no fallback up enforces the trail gate the attempt needs; starting it later");
+            memory.ungated.push(due.clone());
+            return Ok(Step::Skipped);
+        }
         let Opening { thread, root, outside } = match self.thread_of(&history.task) {
             Some(thread) => Opening { thread, root: None, outside: None },
             None => self.open(&due.task, &history.task).await?,
         };
-        let colony = self.trails.colony().await;
-        let trails = super::trail_rule(&history.task, colony, self.trails.ant);
         let change = TaskChange::AttemptStarted {
             ant: self.ant.clone(),
             thread: thread.clone(),

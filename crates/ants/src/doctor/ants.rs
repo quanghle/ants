@@ -615,17 +615,20 @@ pub(super) fn check_caps(loaded: &config::Loaded) -> Vec<Check> {
     checks
 }
 
-/// A warning for each effective harness that would stall a trail-required attempt.
+/// A warning for each effective harness that cannot enforce the trail gate: a trail-required attempt stalls on the ant's
+/// own, and is not started on a fallback, nor its turns prompted there (it waits for the own harness or a fallback that
+/// does).
 pub(super) fn check_trail_gates(loaded: &config::Loaded) -> Vec<Check> {
     let mut checks = Vec::new();
     for ant in &loaded.ants {
         if ant.trails != ants_proto::TrailRule::Required {
             continue;
         }
-        for harness in ant.without_trail_gate(&loaded.harnesses) {
+        for (harness, own) in ant.without_trail_gate(&loaded.harnesses) {
+            let outcome = if own { "required attempts stall on it" } else { "required attempts skip it as a fallback" };
             checks.push(Check::warn(
                 format!("ant {} trail gate", ant.name),
-                format!("harness {} cannot enforce the trail gate; required attempts stall on it", harness.name()),
+                format!("harness {} cannot enforce the trail gate; {outcome}", harness.name()),
                 vec![format!("{}, or assign trail-required tasks to an ant on such a harness", harness.gate_fix())],
             ));
         }

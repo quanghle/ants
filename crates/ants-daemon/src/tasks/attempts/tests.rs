@@ -347,7 +347,7 @@ async fn an_attempt_whose_daemon_is_gone_ends_lost_and_starts_again_on_its_threa
         channels: crate::chanadm::nats_admin(fx.client.clone(), fx.js.clone()),
     };
     tokio::select! {
-        () = dispatcher.run(|| None) => unreachable!(),
+        () = dispatcher.run(Default::default) => unreachable!(),
         _ = fx.sent.until(1) => {}
     }
     let wake = &fx.sent()[0];

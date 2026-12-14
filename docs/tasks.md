@@ -122,9 +122,11 @@ change reads them again. It starts an attempt when a slot is free and something 
    included, until it merges), but reviews; the pool tasks stay to the other ants at the cap.
 
 A parked task frees its slot of `max_building`, not its place under `max_held`. Of two daemons pulling one pool task, the keeper takes the first `attempt_started` and
-refuses the other, whose daemon takes its next entry. Nothing starts for an ant that is paused, signed out, waiting
-out a provider limit, failing to start its harness, or set `dispatch = false`, nor on a paused board; its pool tasks
-stay open to the other ants, and what is due to it starts once the hold ends (the daemon looks again every minute
+refuses the other, whose daemon takes its next entry. Nothing starts for an ant that is paused or set `dispatch = false`, nor on a paused board. A rate limit also blocks dispatch.
+During an outage, dispatch follows the [fallback rules for messages](config/harnesses.md#fallbacks). A fallback up, not passed over, takes
+a task as the own harness would: the attempt starts and its turns run on the fallback, one that enforces the trail gate
+taking any task, one that does not only an attempt needing no trail (the task waits for the own harness or a fallback
+that does). Its pool tasks stay open to the other ants, and what is due to it starts once the hold ends (the daemon looks again every minute
 while something waits on a hold).
 
 The start is a wake from `ants` ([wake requests](architecture/providers.md#wake-requests)) on the task's thread for the ant, a
@@ -491,7 +493,7 @@ again.
 The lead's notice is one digest, an own wake from `ants` on thread `digest-<lead>`, replacing the last one while it
 still waits in the lead's queue, sent only when it holds something new: the stalled tasks that reached the lead, the
 tasks whose assignee is held (served by no daemon, paused, signed out, held by a provider limit or failing to start
-its harness, with no fallback), and the pool tasks no member pulled within 5 min while ants under the pool's team are
+its harness, with no fallback answering), and the pool tasks no member pulled within 5 min while ants under the pool's team are
 idle. A board whose team has no lead, its own or above, gets no clocks, stalls, digest or notices; `ants doctor` warns
 of it.
 

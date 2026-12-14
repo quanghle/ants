@@ -744,11 +744,15 @@ impl Inbox<'_> {
         let (cancellable, mut cancel) = self.running.cancels.register(thread);
         let (mut cancelled_by, mut cut_by_cancel, mut reached) = (None, false, None);
         let prompting = self.metrics.prompting();
-        let fallback = self.fallback(tokio::time::Instant::now());
+        let attempt = self.mcp.and_then(|mcp| mcp.task_attempt(thread));
+        let gated = attempt.as_ref().is_some_and(|attempt| attempt.required);
+        let now = tokio::time::Instant::now();
+        // With none up that enforces the gate, the own harness is tried, as with every fallback passed over: a plain
+        // fallback would turn the attempt's prompt away as unsupported and stall the task.
+        let fallback = self.fallback_for(now, gated);
         if let Some(i) = fallback {
             tracing::info!(%thread, fallback = self.pool.fallbacks().get(i).map(String::as_str), "prompting a fallback");
         }
-        let attempt = self.mcp.and_then(|mcp| mcp.task_attempt(thread));
         let prompt = self.telling_mcp_sign_ins(incoming, self.pool.run_for(thread, prompt, fallback, attempt));
         let mut prompt = Box::pin(prompt);
         let mut restart_deadline = None;

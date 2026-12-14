@@ -185,6 +185,54 @@ async fn an_unsupported_harness_stalls_a_required_attempt_and_acks_its_wake_with
 }
 
 #[tokio::test]
+async fn a_required_attempt_waits_unprompted_while_only_a_fallback_without_the_gate_answers() {
+    let Some((mut bus, _replies)) = Bus::start().await else { return };
+    let (attempted, _events) = Attempted::on(&mut bus).await;
+    attempted.start(&bus.dev).await;
+    let fence = attempted.task().await.live_attempt().unwrap().fence;
+    let home = bus._server.dir().join("trail-gate-held");
+    std::fs::create_dir_all(&home).unwrap();
+    let outbox = crate::mcp::jetstream_outbox(bus.js.clone());
+    let colony = crate::mcp::jetstream_colony(bus.js.clone());
+    let notes = Arc::new(crate::stream::notes::JetStreamNotes::new(bus.js.clone(), bus.dev.clone()));
+    let mcp = Mcp::start(bus.dev.clone(), &home, outbox, colony, notes, bus.humans.clone(), None).await.unwrap();
+    mcp.with_tasks(crate::mcp::TaskAccess::new(attempted.stores.clone(), attempted.keeping.clone()));
+    bus.mcp = Some(mcp);
+    let wake = Envelope::on_thread(attempted.thread.clone(), bus.dev.clone(), bus.dev.clone(), "Start the task.")
+        .woken_by(crate::provider::ANTS)
+        .waking(crate::tasks::dispatch::start_wake_id(&attempted.task, fence));
+    let (launch, log, _) = fake::launch();
+    let (spare, spare_log, _) = fake::launch();
+    log.locked().knobs.signed_out = true;
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE)
+        .with_fallbacks(vec![("spare".to_owned(), spare.named("spare"))]);
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        // A message of another thread shows the outage: the fallback answers it.
+        bus.send(&ThreadId::generate(), "a").await;
+        until("the fallback answered", || !spare_log.locked().answered.is_empty()).await;
+        let seq = bus::publish_json(&bus.js, wake.subject(), &wake, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let history = attempted.stores.task(&attempted.task).await.unwrap().unwrap();
+        assert_eq!(
+            history.task.state,
+            TaskState::Active,
+            "the plain fallback does not stall the attempt: {:?}",
+            history.events.last()
+        );
+        assert!(history.task.live_attempt().is_some());
+        assert_eq!(
+            spare_log.locked().answered.len(),
+            1,
+            "the fallback that cannot enforce the gate answered only the message of the other thread"
+        );
+        assert_eq!(bus.unacked().await, 1, "the wake waits in hand, as {seq} unacked");
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+}
+
+#[tokio::test]
 async fn the_wake_of_an_attempt_notes_the_task_its_thread_works_on_for_the_worktrees() {
     let Some(repo) = crate::test_support::repo("attempt-worktree-task") else { return };
     let Some((mut bus, _)) = Bus::start().await else { return };

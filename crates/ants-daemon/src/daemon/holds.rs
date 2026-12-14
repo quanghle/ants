@@ -15,6 +15,7 @@ use crate::limits::ratelimit::{self, Limited, Throttle};
 use crate::limits::signin::{self, SignIn};
 use crate::monitoring::status;
 use crate::sync::MutexExt as _;
+use crate::tasks::dispatch::{Fallbacks, Held, Hold};
 
 use super::{Inbox, Incoming, mcp_sign_in, own_turn};
 
@@ -237,19 +238,34 @@ impl Inbox<'_> {
         }
     }
 
-    /// What holds the ant's harness from a task now, besides a pause, so that the dispatcher starts none
-    /// ([`crate::tasks::dispatch`]): signed out, a provider limit not yet over, or failing to start.
-    pub(super) fn task_hold(&self) -> Option<crate::tasks::dispatch::Held> {
-        use crate::tasks::dispatch::Held;
-        if self.holds.sign_in.is_out() {
+    /// What holds the ant's harness from a task now, besides a pause, and which fallbacks answer meanwhile, so that the
+    /// dispatcher starts none, or only those a fallback can take ([`crate::tasks::dispatch::Hold`]): signed out, a
+    /// provider limit not yet over, or failing to start. A rate limit is waited out by every prompt, none going to a
+    /// fallback.
+    pub(super) fn task_hold(&self) -> Hold {
+        let held = if self.holds.sign_in.is_out() {
             Some(Held::SignedOut)
-        } else if self.holds.throttle.until().is_some_and(|at| at > tokio::time::Instant::now()) {
+        } else if self.holds.throttle.is_held() {
             Some(Held::Limited)
         } else if self.holds.breaker.is_open() {
             Some(Held::Failing)
         } else {
             None
-        }
+        };
+        let now = tokio::time::Instant::now();
+        let fallbacks = if held.is_none() || self.limit_blocks_fallbacks() || self.fallback(now).is_none() {
+            Fallbacks::Down
+        } else if self.fallback_for(now, true).is_some() {
+            Fallbacks::Gating
+        } else {
+            Fallbacks::Plain
+        };
+        Hold { held, fallbacks }
+    }
+
+    /// Keep the dispatcher and inbox on the same provider-limit rule.
+    pub(super) fn limit_blocks_fallbacks(&self) -> bool {
+        self.holds.throttle.is_held() && !self.holds.throttle.is_quota_held()
     }
 
     /// Why the ant's own harness cannot answer now, if it cannot: messages go to a fallback meanwhile, if one is up.
@@ -267,8 +283,32 @@ impl Inbox<'_> {
 
     /// The fallback messages go to at `now`: the first not passed over, while the ant's own harness cannot answer.
     pub(super) fn fallback(&self, now: tokio::time::Instant) -> Option<usize> {
+        self.fallback_for(now, false)
+    }
+
+    /// The fallback a message goes to at `now`, as [`Self::fallback`], that enforces the trail gate when `gated`, the
+    /// message being a turn of a task attempt that needs a trail.
+    pub(super) fn fallback_for(&self, now: tokio::time::Instant, gated: bool) -> Option<usize> {
         self.outage()?;
-        self.holds.failover.pick(self.pool.fallback_count(), now)
+        let suits = |i| !gated || self.pool.fallback_enforces_gate(i);
+        self.holds.failover.pick(self.pool.fallback_count(), now, suits)
+    }
+
+    /// Whether the messages of `thread` wait in hand: the ant's own harness cannot answer, a fallback is up but none
+    /// that enforces the trail gate, and `thread` is a task attempt needing a trail, which a fallback without the
+    /// gate would turn away as unsupported and stall the task. With no fallback up the messages are held already
+    /// ([`Inbox::holds_messages`]), and the own harness is tried with every fallback passed over.
+    pub(super) async fn gate_held(&self, thread: &ants_proto::ThreadId) -> bool {
+        let now = tokio::time::Instant::now();
+        if self.fallback(now).is_none() || self.fallback_for(now, true).is_some() {
+            return false;
+        }
+        let Some(mcp) = self.mcp else { return false };
+        let held = mcp.requires_trail(thread).await;
+        if held {
+            tracing::info!(%thread, "the attempt needs a trail and no fallback up enforces its gate; its messages wait");
+        }
+        held
     }
 
     /// How long the fallback `e` came from is passed over, when it turned the prompt away: signed out, limited or

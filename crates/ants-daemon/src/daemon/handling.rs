@@ -48,6 +48,10 @@ pub(super) enum Handled {
     Broken(Box<InHand>),
     /// A fallback turned the message away: it goes, as it arrived, to the next one, or waits like the others.
     Failover(Box<InHand>),
+    /// The thread is a task attempt needing a trail while the ant's own harness cannot answer and no fallback up
+    /// enforces the gate: the message, as it arrived, waits in hand, spending no attempt, for the own harness or such
+    /// a fallback.
+    Gated(Box<InHand>),
     /// The message steered its thread's prompt, which did not take it or failed: it waits, as it arrived, for a
     /// prompt of its own, ahead of the others.
     Requeued(Box<InHand>),
@@ -120,9 +124,11 @@ impl Inbox<'_> {
             TaskWake::Passed => return (thread, Handled::Done),
             TaskWake::Current(channel) => incoming.task_channel = channel,
         }
+        if self.gate_held(&thread).await {
+            return (thread, Handled::Gated(Box::new((arrived, msg))));
+        }
         // Deliveries made while a copy was in hand are no attempt, but the server gives none past MAX_DELIVER.
-        let (counted, delivered) = self.holds.uncounted.standing(seq, delivered);
-        let attempt = Attempt::of(counted.max(delivered - (MAX_DELIVER - MAX_ATTEMPTS)), MAX_ATTEMPTS);
+        let (attempt, delivered) = self.attempt_of(seq, delivered);
         // Taken up before anything is done for it, unless a human withdrew it first (`ants withdraw`).
         let result = match crate::sync::boxed(|| self.take_up(&incoming.envelope, stored)).await {
             Ok(Taken::Withdrawn(by)) => self.withdrawn(Handling { incoming: &incoming, msg: &msg, seq }, &by).await,
@@ -131,9 +137,7 @@ impl Inbox<'_> {
             Err(e) => Err(e),
         };
         let Err(e) = result else {
-            self.holds.sign_in.settled();
-            self.holds.throttle.settled();
-            self.holds.breaker.settled();
+            self.settled_holds();
             return (thread, Handled::Done);
         };
         if e.is::<Requeue>() {
@@ -204,6 +208,19 @@ impl Inbox<'_> {
             queued: queued_message(&arrived, &msg, Place::Retry),
         });
         (thread, retry.map_or(Handled::Done, Handled::Retry))
+    }
+
+    /// The harness answered: the holds that wait for it to are over.
+    fn settled_holds(&self) {
+        self.holds.sign_in.settled();
+        self.holds.throttle.settled();
+        self.holds.breaker.settled();
+    }
+
+    /// The attempt delivery `delivered` of the message at stream sequence `seq` is, and the deliveries the server counted.
+    fn attempt_of(&self, seq: u64, delivered: i64) -> (Attempt, i64) {
+        let (counted, delivered) = self.holds.uncounted.standing(seq, delivered);
+        (Attempt::of(counted.max(delivered - (MAX_DELIVER - MAX_ATTEMPTS)), MAX_ATTEMPTS), delivered)
     }
 
     /// Hold `arrived`, whose handling failed with `e` only for the hub ([`Inbox::stalled_by`]), in hand.

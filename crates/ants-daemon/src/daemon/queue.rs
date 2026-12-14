@@ -42,6 +42,9 @@ pub(super) struct Thread {
     retry: Option<Retry>,
     /// The messages told they wait behind others ([`StatusUpdate::Queued`]), to tell when their turn comes.
     queued: HashSet<Uuid>,
+    /// The thread is a task attempt needing a trail while only fallbacks that cannot enforce the gate answer for the
+    /// ant's own harness ([`Handled::Gated`]): its messages wait in hand until the next [`Ready::All`].
+    gated: bool,
 }
 
 /// A message joining the prompt in flight on its thread.
@@ -195,10 +198,9 @@ impl Inbox<'_> {
         loop {
             let junk_waits = !self.holds.junk.is_empty() && waits.stalling.is_terminated();
             let retry_deadline = threads.values().filter_map(|t| t.retry.as_ref().map(|r| r.until)).min();
-            // Every fallback was turned away lately: the first to be tried again lets the messages on.
+            // A fallback was turned away lately: the first to be tried again lets on the messages held for want of one.
             let now = tokio::time::Instant::now();
-            let fallback_up =
-                self.holds.failover.next_up(now).filter(|_| self.outage().is_some() && self.fallback(now).is_none());
+            let fallback_up = self.holds.failover.next_up(now).filter(|_| self.outage().is_some());
             let mut ready = Ready::None;
             tokio::select! {
                 () = &mut shutdown => break,
@@ -279,6 +281,9 @@ impl Inbox<'_> {
         let pause = paused.borrow_and_update().clone();
         let held = self.holds_messages(pause.is_some());
         self.workload.set_paused(pause);
+        if matches!(ready, Ready::All) {
+            threads.values_mut().for_each(|t| t.gated = false);
+        }
         let ready = match ready {
             Ready::Thread(thread) if !held => vec![thread],
             Ready::All if !held => threads.keys().cloned().collect(),
@@ -310,7 +315,7 @@ impl Inbox<'_> {
     /// from.
     fn holds_messages(&self, paused: bool) -> bool {
         paused
-            || self.holds.throttle.is_held() && !self.holds.throttle.is_quota_held()
+            || self.limit_blocks_fallbacks()
             || self.holds.stall.is_on()
             || self.outage().is_some() && self.fallback(tokio::time::Instant::now()).is_none()
     }
@@ -537,6 +542,11 @@ fn handed_back(
             t.waiting.push_front(*held);
             None
         }
+        Handled::Gated(held) => {
+            t.waiting.push_front(*held);
+            t.gated = true;
+            None
+        }
         Handled::Stalled(held) => {
             t.waiting.push_front(*held);
             Some(Wait::Hub)
@@ -549,7 +559,7 @@ fn handed_back(
 fn next_turn(threads: &mut HashMap<ThreadId, Thread>, thread: ThreadId) -> Option<InHand> {
     let Entry::Occupied(mut entry) = threads.entry(thread) else { return None };
     let t = entry.get_mut();
-    if t.retry.is_some() {
+    if t.retry.is_some() || t.gated {
         return None;
     }
     let joins = t.waiting.front().is_some_and(|(waiting, _)| waiting.steered == Steered::Joining);
@@ -674,6 +684,7 @@ where
                 | Handled::Limited(held)
                 | Handled::Broken(held)
                 | Handled::Failover(held)
+                | Handled::Gated(held)
                 | Handled::Stalled(held) => {
                     tracing::info!(%thread, "returning a held message during inbox drain");
                     bus::nak(&held.1, None).await;

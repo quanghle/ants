@@ -179,10 +179,10 @@ struct State {
 }
 
 impl Failover {
-    /// The first of `count` fallbacks not passed over at `now`.
-    pub fn pick(&self, count: usize, now: Instant) -> Option<usize> {
+    /// The first of `count` fallbacks not passed over at `now` that `suits` accepts.
+    pub fn pick(&self, count: usize, now: Instant, suits: impl Fn(usize) -> bool) -> Option<usize> {
         let state = self.0.locked();
-        (0..count).find(|i| state.down.get(i).is_none_or(|until| *until <= now))
+        (0..count).find(|i| state.down.get(i).is_none_or(|until| *until <= now) && suits(*i))
     }
 
     /// Pass fallback `index` over until `until`.
@@ -369,13 +369,15 @@ mod tests {
     fn a_fallback_turned_away_is_passed_over_until_its_time() {
         let failover = Failover::default();
         let now = Instant::now();
-        assert_eq!(failover.pick(2, now), Some(0));
+        assert_eq!(failover.pick(2, now, |_| true), Some(0));
         failover.down(0, now + Duration::from_secs(60));
         failover.down(1, now + Duration::from_secs(30));
-        assert_eq!(failover.pick(2, now), None);
+        assert_eq!(failover.pick(2, now, |_| true), None);
         assert_eq!(failover.next_up(now), Some(now + Duration::from_secs(30)));
         let later = now + Duration::from_secs(30);
-        assert_eq!(failover.pick(2, later), Some(1));
+        assert_eq!(failover.pick(2, later, |_| true), Some(1));
+        assert_eq!(failover.pick(2, later, |i| i == 0), None, "the one that suits is passed over");
+        assert_eq!(failover.pick(2, later, |i| i != 0), Some(1), "one that suits is taken past the first");
         assert_eq!(failover.next_up(later), Some(now + Duration::from_secs(60)));
 
         assert!(failover.exhausted());
@@ -389,7 +391,11 @@ mod tests {
         assert!(failover.clear());
         assert!(failover.exhausted(), "a new outage");
         assert!(!failover.clear());
-        assert_eq!((failover.pick(2, now), failover.next_up(now)), (Some(0), None), "a new outage tries all again");
+        assert_eq!(
+            (failover.pick(2, now, |_| true), failover.next_up(now)),
+            (Some(0), None),
+            "a new outage tries all again"
+        );
     }
 
     #[test]

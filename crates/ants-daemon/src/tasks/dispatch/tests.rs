@@ -6,7 +6,8 @@
 //! and the turn-end rule; and which attempts use a trail.
 
 use ants_proto::{
-    Assignee, DueReason, Task, TaskDraft, TaskDue, TaskId, TaskState, Wait, WaitFiring, WaitKind, WaitOutcome, WaitSpec,
+    Assignee, AttemptTrails, DueReason, Task, TaskDraft, TaskDue, TaskId, TaskState, TrailExemption, Wait, WaitFiring,
+    WaitKind, WaitOutcome, WaitSpec,
 };
 use ants_test_support::user as p;
 use chrono::{DateTime, Duration, TimeZone, Utc};
@@ -181,6 +182,27 @@ fn a_held_ant_starts_nothing() {
     for held in [Held::Paused, Held::SignedOut, Held::Limited, Held::Failing] {
         assert_eq!(next(&settings(), Some(held), &own, &[], none, none), Next::Nothing(Idle::Held(held)));
     }
+}
+
+#[test]
+fn a_fallback_up_answers_for_a_held_harness_by_the_trail_gate_it_enforces() {
+    let required = AttemptTrails::Required;
+    let exempt = AttemptTrails::Exempt { by: TrailExemption::Task };
+    let hold = |held, fallbacks| Hold { held: Some(held), fallbacks };
+    for held in [Held::SignedOut, Held::Limited, Held::Failing] {
+        let down = hold(held, Fallbacks::Down);
+        assert_eq!(
+            (down.any(), down.for_attempt(required), down.for_attempt(exempt)),
+            (Some(held), Some(held), Some(held))
+        );
+        let plain = hold(held, Fallbacks::Plain);
+        assert_eq!((plain.any(), plain.for_attempt(required), plain.for_attempt(exempt)), (None, Some(held), None));
+        let gating = hold(held, Fallbacks::Gating);
+        assert_eq!((gating.any(), gating.for_attempt(required), gating.for_attempt(exempt)), (None, None, None));
+    }
+    let paused = hold(Held::Paused, Fallbacks::Gating);
+    assert_eq!((paused.any(), paused.for_attempt(exempt)), (Some(Held::Paused), Some(Held::Paused)));
+    assert_eq!(Hold { held: None, fallbacks: Fallbacks::Down }.for_attempt(required), None);
 }
 
 #[test]

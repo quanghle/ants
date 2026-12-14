@@ -7,7 +7,10 @@
 //! unchanged; an attempt started while the colony's settings or the ant's own key say trails optional is exempt,
 //! closed done with neither a trail run nor a reason; and a new thread starts in the channel its board names, the ant
 //! joined by the channel manager and its top-level post stored before the wake, or, the channel missing, is an
-//! ordinary one, the wake and the task's log saying why.
+//! ordinary one, the wake and the task's log saying why; an ant whose own harness is held, signed out, limited or
+//! failing, starts attempts when a fallback is up that takes them, one enforcing the trail gate any, one not only an
+//! attempt needing no trail, and none otherwise, the tasks needing a trail behind it passed over without using up the steps
+//! of a take-up.
 
 use ants_proto::{
     Assignee, AttemptTrails, DueReason, Envelope, Requester, Resolution, TaskChange, TaskId, TaskOp, TaskRequest,
@@ -15,6 +18,7 @@ use ants_proto::{
 };
 use ants_test_support::{NatsServer, user as p};
 
+use super::super::Fallbacks;
 use super::*;
 use crate::bus;
 use crate::pool::SessionStore;
@@ -37,6 +41,8 @@ struct Daemon {
     trails: crate::colony::settings::TrailSwitches,
     wakes: OwnWakes,
     sent: Sent,
+    /// What holds its harness, and the fallbacks answering meanwhile, as the dispatcher reads it.
+    hold: std::cell::Cell<Hold>,
 }
 
 impl Daemon {
@@ -51,7 +57,18 @@ impl Daemon {
         let keeping = Keeping::local(client.clone(), js.clone(), None);
         let settings = Settings { capabilities, ..Settings::default() };
         let trails = crate::colony::settings::TrailSwitches::default();
-        Self { ant: p(ant), client, js, stores, keeping, settings, trails, wakes, sent }
+        Self {
+            ant: p(ant),
+            client,
+            js,
+            stores,
+            keeping,
+            settings,
+            trails,
+            wakes,
+            sent,
+            hold: std::cell::Cell::default(),
+        }
     }
 
     /// Run its dispatcher, paused or not as `pause` says, while `body` runs.
@@ -80,7 +97,7 @@ impl Daemon {
             channels: crate::chanadm::nats_admin(self.client.clone(), self.js.clone()),
         };
         tokio::select! {
-            () = dispatcher.run(|| None) => unreachable!("the dispatcher runs until dropped"),
+            () = dispatcher.run(|| self.hold.get()) => unreachable!("the dispatcher runs until dropped"),
             out = body => out,
         }
     }
@@ -524,4 +541,71 @@ async fn an_ant_joining_a_team_pulls_from_its_pool_within_a_retry() {
             dev_c.until_sent(1).await;
         })
         .await;
+}
+
+#[tokio::test]
+async fn an_ant_whose_harness_is_held_starts_what_a_fallback_up_takes() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let mut dev_b = Daemon::of(&server, "dev-b", &[]).await;
+    dev_b.settings.max_building = 2;
+    let task = make(&keeper, assigned_to("dev-b", "Held work")).await;
+    let attempts = || async { stores.task(&task).await.unwrap().unwrap().task.attempts };
+
+    for held in [Held::Limited, Held::SignedOut, Held::Failing] {
+        dev_b.hold.set(Hold { held: Some(held), fallbacks: Fallbacks::Down });
+        dev_b.running(&running(), quiet()).await;
+        assert!(dev_b.sent().is_empty(), "{held:?}, no fallback up: nothing sent");
+        dev_b.hold.set(Hold { held: Some(held), fallbacks: Fallbacks::Plain });
+        dev_b.running(&running(), quiet()).await;
+        assert!(dev_b.sent().is_empty(), "{held:?}, no fallback enforcing the gate: a task needing a trail waits");
+        assert_eq!(attempts().await, 0, "and no attempt was started for it");
+    }
+
+    dev_b.hold.set(Hold { held: Some(Held::Paused), fallbacks: Fallbacks::Gating });
+    dev_b.running(&running(), quiet()).await;
+    assert!(dev_b.sent().is_empty(), "a pause is not answered by a fallback");
+
+    dev_b.hold.set(Hold { held: Some(Held::Limited), fallbacks: Fallbacks::Gating });
+    let sent = dev_b.running(&running(), dev_b.until_sent(1)).await;
+    assert!(sent[0].text.contains(task.as_str()), "{}", sent[0].text);
+    assert_eq!(attempts().await, 1, "started on the fallback enforcing the gate");
+
+    dev_b.trails.ant = TrailRule::Optional;
+    let exempt = make(&keeper, assigned_to("dev-b", "Needs no trail")).await;
+    dev_b.hold.set(Hold { held: Some(Held::Limited), fallbacks: Fallbacks::Down });
+    dev_b.running(&running(), quiet()).await;
+    assert_eq!(stores.task(&exempt).await.unwrap().unwrap().task.attempts, 0, "no fallback up, nothing starts");
+    dev_b.hold.set(Hold { held: Some(Held::Limited), fallbacks: Fallbacks::Plain });
+    let sent = dev_b.running(&running(), dev_b.until_sent(2)).await;
+    assert!(sent[1].text.contains(exempt.as_str()), "a fallback not enforcing the gate takes an attempt needing none");
+}
+
+#[tokio::test]
+async fn a_task_needing_no_trail_starts_behind_more_tasks_needing_one_than_a_take_up_has_steps() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &[]).await;
+    let mut gated = Vec::new();
+    for n in 0..STEPS + 2 {
+        gated.push(make(&keeper, assigned_to("dev-b", &format!("Needs a trail {n}"))).await);
+    }
+    let decision = make(
+        &keeper,
+        create(&human(), "Needs no trail", |d| {
+            d.kind = ants_proto::TaskKind::Decision;
+            d.assignee = Some(Assignee::Ant { ant: p("dev-b") });
+        }),
+    )
+    .await;
+    dev_b.hold.set(Hold { held: Some(Held::Limited), fallbacks: Fallbacks::Plain });
+    let sent = dev_b.running(&running(), dev_b.until_sent(1)).await;
+    assert!(sent[0].text.contains(decision.as_str()), "{}", sent[0].text);
+    for task in gated {
+        assert_eq!(stores.task(&task).await.unwrap().unwrap().task.attempts, 0, "{task} waits for a gating fallback");
+    }
 }

@@ -565,6 +565,8 @@ fn trail_gate_warnings_name_unsupported_primary_and_fallback_harnesses_of_requir
     assert_eq!(warned, [("ant dev-a trail gate", Status::Warn), ("ant dev-b trail gate", Status::Warn)]);
     assert!(checks[0].detail.contains("harness codex"), "{}", checks[0]);
     assert!(checks[1].detail.contains("harness copilot"), "{}", checks[1]);
+    assert!(checks[0].detail.ends_with("required attempts skip it as a fallback"), "{}", checks[0]);
+    assert!(checks[1].detail.ends_with("required attempts stall on it"), "{}", checks[1]);
     assert!(checks[0].fix[0].starts_with("set gate in [harnesses.codex]"), "{}", checks[0]);
     assert!(checks[0].fix[0].ends_with("or assign trail-required tasks to an ant on such a harness"), "{}", checks[0]);
     assert!(checks[1].fix[0].starts_with("set gate in [harnesses.copilot]"), "{}", checks[1]);

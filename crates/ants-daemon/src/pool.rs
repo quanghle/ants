@@ -315,6 +315,11 @@ impl Pool {
         self.fallbacks.len()
     }
 
+    /// Whether fallback `index` enforces the trail gate of a task attempt (`Harness::enforces_trail_gate`).
+    pub fn fallback_enforces_gate(&self, index: usize) -> bool {
+        self.launch_on(Some(index)).is_ok_and(Launch::enforces_trail_gate)
+    }
+
     /// The names of the fallbacks, in order.
     pub fn fallbacks(&self) -> Vec<String> {
         self.fallbacks.iter().map(|(name, _)| name.clone()).collect()

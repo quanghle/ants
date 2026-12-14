@@ -7,9 +7,11 @@
 //! The slots ([`Settings`]): at most [`Settings::max_building`] tasks being built (running), fired waits and review
 //! tasks beside them within `max_harnesses`, a parked task holding none; and no new attempt but a review while
 //! [`Settings::max_parked_on_review`] tasks are parked on review, nor while [`Settings::max_held`] tasks, parked on
-//! any wait or running, are held. Nothing starts for an ant paused, signed out, held by
-//! a provider limit or a harness failing to start ([`Held`]), nor with `dispatch = false`; its pool tasks stay open to
-//! the other ants. An ant with nothing due is sent nothing.
+//! any wait or running, are held. A pause, a provider rate limit or
+//! `dispatch = false` blocks dispatch. During a harness outage ([`Held`]),
+//! a fallback can take any task if it enforces the trail gate, otherwise only tasks needing no trail
+//! ([`Hold`]). Pool tasks stay open to other ants.
+//! An ant with nothing due is sent nothing.
 
 use ants_client::tasks::TaskHistory;
 use ants_proto::{
@@ -60,7 +62,8 @@ impl Default for Settings {
     }
 }
 
-/// What holds an ant, so that the dispatcher starts nothing for it.
+/// What holds an ant, so that the dispatcher starts nothing for it, unless a fallback answers for its own harness
+/// ([`Hold`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Held {
     Paused,
@@ -70,6 +73,45 @@ pub enum Held {
     Limited,
     /// Its harness keeps failing to start.
     Failing,
+}
+
+/// The fallbacks that answer while an ant's own harness is signed out, out of quota or failing to start
+/// (`crate::limits::fallback`), and so take its tasks: those not passed over for now.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Fallbacks {
+    /// None is up, or the hold is a rate limit, which messages wait out: nothing answers.
+    #[default]
+    Down,
+    /// One is up, but none enforces the trail gate: it takes a task whose attempt needs no trail.
+    Plain,
+    /// One is up that enforces the trail gate: it takes any task.
+    Gating,
+}
+
+/// What holds an ant's harness and what answers meanwhile.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Hold {
+    pub held: Option<Held>,
+    pub fallbacks: Fallbacks,
+}
+
+impl Hold {
+    /// What keeps the ant from any task: a pause, or its own harness held with no fallback up.
+    pub fn any(self) -> Option<Held> {
+        let answered = self.fallbacks != Fallbacks::Down;
+        self.held.filter(|held| *held == Held::Paused || !answered)
+    }
+
+    /// What keeps the ant from a task whose attempt has `trails`: [`Hold::any`], or its own harness held with no
+    /// fallback up that enforces the gate the attempt needs.
+    pub fn for_attempt(self, trails: AttemptTrails) -> Option<Held> {
+        match self.held {
+            Some(held) if self.any().is_none() && trails.is_required() && self.fallbacks != Fallbacks::Gating => {
+                Some(held)
+            }
+            _ => self.any(),
+        }
+    }
 }
 
 /// What the dispatcher takes up next for its ant.

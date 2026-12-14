@@ -118,6 +118,16 @@ impl Mcp {
         self.hub.task_attempt(thread)
     }
 
+    /// Whether `thread` is a live task attempt needing a trail before development, read from the turn the thread
+    /// has, else from the task's log.
+    pub(crate) async fn requires_trail(&self, thread: &ThreadId) -> bool {
+        if let Some(attempt) = self.hub.task_attempt(thread) {
+            return attempt.required;
+        }
+        let Some(access) = self.hub.tasks.get() else { return false };
+        matches!(AttemptGate::on_thread(access.stores(), &self.hub.ant, thread).await, Ok(Some(attempt)) if attempt.required)
+    }
+
     /// Make `envelope`, a message that joined the prompt running on its thread, the message the thread handles, as
     /// [`Mcp::begin`] does, while the turn of the message the prompt started with lasts, made of `post` when a channel
     /// post ([`Turn::answering`]); the session may read the files attached to either, which the hub stored at `stored`.
