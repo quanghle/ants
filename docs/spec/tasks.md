@@ -166,6 +166,21 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
 - **A pull request as the result.** When a task waits on its pull request as its result, the merge closes the task as
   done with no turn; a task whose work continues after the merge says so in its acceptance (quang, 2026-12-01,
   ants-h38qy, C4).
+- **No close as done before the result lands.** A task whose result is a pull request that has not landed is not
+  closed by `task_done` done: the call becomes a wait on that pull request as the result, the reply says so, and the
+  task closes as done when it lands (quang, 2026-12-10, ants-tcs; built in ants #74). Landed means merged, with its
+  commits, the head or the merge commit, recorded on its link (ants-vd4.3); a pull request closed because another
+  carried its commits lands with the carrying one, once that one is linked to the task too (quang, 2026-12-10,
+  ants-tcs; ants #74).
+  - A pull request that is the result of several tasks closes each of them as it lands (quang, 2026-12-10, ants-tcs;
+    ants #74).
+  - A result pull request closed without landing wakes the ant of each task waiting on it, whether it is the task's
+    only pull request or one of several, to link a new one or close the task as failed (quang, 2026-12-10, ants-tcs;
+    ants #74).
+  - A board lead's `task_done` done or a human's close may still close the task as done with a reason, recorded as an
+    override that names the pull request not landed (quang, 2026-12-10, ants-tcs; ants #74).
+  - Tasks with no pull request as their result, such as decisions and reviews, and closes as failed are unaffected
+    (quang, 2026-12-10, ants-tcs; ants #74).
 - **No forge in the board's waits.** Pull request and CI waits on GitHub and Forgejo are checked by the colony's saved
   trails `pr-blocked` and `ci-run`, so supporting another host means changing a trail, not ants (docs/tasks.md#waits).
   Waits on anthub's pull requests, check runs and reviews fire on anthub's events instead, with no trail and no polling
@@ -254,16 +269,18 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
 - **CLI.** `ants task`, `ants board` and `ants colony set --trails`, with a human's credentials
   (docs/tasks.md#where-it-shows); `ants reply TASK TEXT` answers a person wait on the CLI's human (quang, 2026-12-10,
   ants-gt0; docs/cli.md). For the board's owner or an admin, `ants reply` and `ants task supply-input` answer a wait on
-  anyone of the board (planned; quang, 2026-12-10, ants-gt0, ants-niz).
+  anyone of the board (planned; quang, 2026-12-10, ants-gt0, ants-niz). `ants task close` as done of a task whose
+  result pull request has not landed is an override, its reason marked so (quang, 2026-12-10, ants-tcs; ants #74).
 - **`ants chat`.** Boards under Work, `/task`, `/board`, `/colony`, and Home (docs/tasks.md#where-it-shows). Under
   Work, the board's owner and an admin get **Reply on task** and **Supply input** on any person or input wait of the
   board, as on their own, and a message they post on the attempt's thread answers its person wait (planned; quang,
   2026-12-10, ants-gt0, ants-niz).
 - **Web client.** No board yet; a board view with the trail gate, references and supplied input comes with parity with
   `ants chat` (planned, ants-rix).
-- **MCP tools of an ant.** `task`, `task_wait`, `task_done` and `task_release` (docs/tasks.md#where-it-shows). An
-  answer for another gives ants no new tool: the board's owner and an admin are humans, and an ant's `supply_input`
-  stays the named ant's and a lead's; the wake names who answered.
+- **MCP tools of an ant.** `task`, `task_wait`, `task_done` and `task_release` (docs/tasks.md#where-it-shows);
+  `task_done` done on a task whose result pull request has not landed turns into a wait on it ([above](#waits);
+  quang, 2026-12-10, ants-tcs; ants #74). An answer for another gives ants no new tool: the board's owner and
+  an admin are humans, and an ant's `supply_input` stays the named ant's and a lead's; the wake names who answered.
 - **Admin orders.** None: task rights cover the board (ants-r0ilb.48), and an admin answers a wait with the admin
   device's own credentials, not by an order to a machine.
 - **`ants doctor`.** Warns of boards without a lead or channel, unserved ants' tasks, stalls, harnesses unable to
@@ -271,7 +288,9 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
   answer for another: it is a person's choice, recorded in the task's log, not a fault of the colony.
 - **Docs and skills.** docs/tasks.md and `contrib/skills/ants-tasks`, which say who may answer each wait: the skill
   tells an ant that the board's owner or an admin may answer for the person it waits on, named in the wake (planned;
-  ants-niz).
+  ants-niz), and that `task_done` done waits on a result pull request not landed yet (quang, 2026-12-10, ants-tcs;
+  ants #74). `ants chat`, admin orders and `ants doctor` need nothing new for it: the close goes through the keeper's
+  rules wherever it is asked, and a waiting task is no fault of the colony.
 
 ## Out of scope, and why
 
