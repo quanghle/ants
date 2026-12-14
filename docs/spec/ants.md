@@ -65,14 +65,17 @@ reports of spend (quang, 2026-11-24, ants-bce.94).
 - **Model, reasoning effort and context.** `model`, `reasoning_effort` and `context` pick these for the ant's sessions
   wherever the harness offers a choice ([docs/config.md](../config.md)).
 - **Fallbacks.** `fallback` lists other harnesses, harness-model pairs, or models of the ant's own harness. They are
-  tried in order while its own harness is signed out, out of quota or failing (quang, 2026-11-16, ants-bce.47). When
-  every fallback is turned away too, the thread's owner gets one notice (quang, 2026-11-16, ants-bce.49).
+  tried in order while its own harness is signed out, out of quota or failing (quang, 2026-11-16, ants-bce.47), and
+  while its model is not available (planned; quang, 2026-12-13, ants-6q9, ants-g15). When every fallback is turned
+  away too, the thread's owner gets one notice (quang, 2026-11-16, ants-bce.49).
 - **Provider limits.** A rate limit or an exhausted quota holds the message without spending an attempt, retrying
   with a growing backoff (quang, 2026-12-06, ants-0mi.238). So does an error saying the ant's model is not available,
   as when the provider is down for it (copilot-sdk: `Model "claude-opus-5.5" is not available.`): the ant's messages
   wait without spending an attempt or a delivery, retried from 1 minute up to every 10; the thread's owner is told
   once and `ants colony` shows the ant held for its model; and a hold lasting an hour escalates once. A model that
-  does not exist stays an immediate failure, told once (quang, 2026-12-10, ants-tqp).
+  does not exist stays an immediate failure, told once (quang, 2026-12-10, ants-tqp). While the model is not
+  available, the ant's fallbacks take over; its messages wait as above only while no fallback can answer (planned;
+  quang, 2026-12-13, ants-6q9, ants-g15).
 
 ## Tools: auto-approve or ask
 

@@ -20,7 +20,8 @@ ants-gt0, ants-niz), a signing key of its own for every ant whose commits are si
 and a prompt showing no progress reported, then cancelled (quang, 2026-12-10, ants-c4u); and signing up on the host
 with Google, Apple or GitHub into a personal colony, team colonies and what the host publishes for repositories shared
 on anthub, with the accounts service, the hosted signer and ants-web's pages for them (quang, 2026-12-11, ants-7yv;
-anthub's hub-k53). Their order is quang's to set, and the ants board lead turns them into tasks on board ants.
+anthub's hub-k53); and an ant's fallbacks taking over while its model is not available (quang, 2026-12-13, ants-6q9,
+ants-g15). Their order is quang's to set, and the ants board lead turns them into tasks on board ants.
 
 ## Limits today
 
