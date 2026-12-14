@@ -83,7 +83,10 @@ are [tasks.md](tasks.md).
   service manager keeps one stopped (docs/operations.md, Services).
 - **Config changes apply live.** The daemon picks up an edited config file within seconds: added ants start, removed
   ones finish what they are doing, changed ones restart, unchanged ones carry on, and an invalid file is refused while
-  the previous one keeps running (docs/config.md, Precedence and reload).
+  the previous one keeps running (docs/config.md, Precedence and reload). A changed ant drains for a bounded time
+  only: past the bound, the work it still runs stops and is redelivered, never lost and never run twice at once; an ant
+  that cannot take work is never reported healthy, an operator can recover it, and the other ants keep working (quang,
+  2026-12-14, ants-mr9; planned, ants-mr9).
 - **Container demo.** A three-node colony in containers shows a hub, two leaf machines, an admin and a personal
   assistant working together (docs/container-demo.md).
 
