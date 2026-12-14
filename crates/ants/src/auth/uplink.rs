@@ -199,7 +199,7 @@ pub(super) fn merge_services(permissions: &mut Permissions, enroll_approver: boo
 }
 
 /// Add `more` to `permissions`, keeping each subject once, in the order first seen.
-pub(super) fn merge(permissions: &mut Permissions, more: Permissions) {
+pub(crate) fn merge(permissions: &mut Permissions, more: Permissions) {
     permissions.publish.extend(more.publish);
     permissions.subscribe.extend(more.subscribe);
     dedup(permissions);

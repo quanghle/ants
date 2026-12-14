@@ -17,7 +17,7 @@ pub(crate) mod accounts;
 pub(crate) mod config;
 pub(crate) mod db;
 pub(crate) mod init;
-mod mtls;
+pub(super) mod mtls;
 pub(crate) mod rpc;
 pub(crate) mod service;
 pub(crate) mod sys;

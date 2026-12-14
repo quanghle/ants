@@ -130,7 +130,7 @@ pub struct Recorded {
 }
 
 /// How many device entries one set of short-lived credentials deletes, keeping its user JWT short.
-const ENTRIES_A_REMOVER: usize = 16;
+pub(crate) const ENTRIES_A_REMOVER: usize = 16;
 
 /// Put in the devices bucket on the hub at `url`, with credentials signed by the account key in `dir`
 /// ([`auth::revoker_creds`]), a record of each revoked key of a human's or an ant's credentials it lacks, so senders

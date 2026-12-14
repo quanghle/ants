@@ -788,7 +788,7 @@ fn live_with(dir: &Path, ant: &UserId, at: u64) -> Result<Vec<issued::Issued>> {
 
 /// Whether `request`, asking for `asked`, keeps within the policy of `templates`: its template lists the manager, has
 /// room under its `max_ants` among the live keys `issued`, and bounds what is asked; else why not.
-fn policy(
+pub(crate) fn policy(
     templates: &[AntTemplate],
     issued: &[issued::Issued],
     request: &AntRequest,
@@ -816,7 +816,7 @@ fn policy(
 
 /// The approval request asking the humans about `request`, outside the policy for `why`, for `timeout`: one of its
 /// manager's, on the manager's thread, offering to allow once or reject.
-fn approval_request(request: &AntRequest, why: &str, timeout: Duration) -> ApprovalRequest {
+pub(crate) fn approval_request(request: &AntRequest, why: &str, timeout: Duration) -> ApprovalRequest {
     let title = format!("request_ant: add ant {} from template {} ({why})", request.name, request.template);
     let input = serde_json::json!({
         "name": request.name,

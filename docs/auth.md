@@ -282,6 +282,58 @@ If the server refuses the signed deletion, the accounts stay on it, dead (no con
 3. Replace the system account entry in `hub-base.conf` under `resolver_preload` with the new `system.jwt`. Restart `ants host operator` with the new signing key.
 4. Offline, sign `operator.jwt` again without the old key. Replace the embedded `operator` JWT in `hub-base.conf` and restart the hub.
 
+### Hosted colony signer
+
+Build with `--features host`. Run the signer under a dedicated Unix user with a separate state directory. The signer
+keeps both account keys for each hosted colony in `signer.db`, a SQLite database in WAL mode with full syncs.
+The database stores each seed encrypted with a colony-specific data key. The seed and data key are loaded only
+for the operation that needs them. The separate `signer.kek` file holds the initial wrapping key.
+
+```toml
+socket = "/run/ants-hosted-signer/rpc.sock"
+accounts_uids = [1001]
+operator_socket = "/run/ants-operator/rpc.sock"
+nats = "tls://hub.internal:4222"
+directory_nats = "tls://directory.internal:4222"
+directory_credentials = "/run/credentials/ants-hosted-signer.service/directory.creds"
+directory_service = "signer-1"
+directory_pins = ["U…"] # public record-signing keys of the accounts service
+db = "/var/lib/ants-hosted-signer/signer.db"
+kek = "/var/lib/ants-hosted-signer/signer.kek"
+# templates_dir = "/etc/ants/hosted-templates" # <colony-id>.toml with [[ant_template]] settings
+```
+
+Relative file paths resolve beside the configuration. Use a distinct read-only directory service ID and credential
+for each signer shard. The signer consumes the signed directory feed and refreshes its per-colony cache from KV.
+A hosted human's renewal checks the current signed JWT, local revocation status and membership in the last
+verified directory snapshot. An accounts service or directory outage leaves that snapshot available for renewals.
+
+The kernel supplies each Unix peer's UID. For accounts peers on separate hosts, add the same `[mtls]` and
+`[[mtls.peers]]` settings as for the operator, with each accounts peer assigned the `accounts` role. For an operator
+on a separate host, replace `operator_socket` with `[operator_mtls]` containing `address` (a private IP and port),
+`server_name` (the server certificate name), `ca`, `cert` and `key`. The operator assigns that client certificate
+the `signer` role. No public listener serves the signer's RPCs.
+
+All colony requests use HTTP/1.1 `POST /internal/v1/colonies/{id}/<operation>`. IDs are case-sensitive and take
+letters, digits, hyphens and underscores, up to 128 characters.
+
+| Operation | Request and result |
+| --- | --- |
+| `create` | Returns `bus_pub`, `store_pub` and `host_spec`. Repeating the colony ID returns the same keys and spec. Give the spec to the operator to create the NATS accounts before bootstrapping. |
+| `bootstrap` | Takes `owner` (a browser `sign-human` request) and `services` (a list of `sign-service` requests including one keeper and one channel manager). Sets up the hub objects, records the creator and returns the owner and service JWTs. Repeat the same request if interrupted. |
+| `sign-human` | Takes `name`, `person_id`, a fresh `public_key`, `device_id`, `web`, and optional `admin`, `xkey` and `label`. Returns `jwt` and `expires_at` as Unix seconds. Terminal credentials last 30 days and browser credentials last 7 days. Only terminal credentials can carry admin rights or an encryption key. |
+| `sign-service` | Takes `role` (`forge`, `keeper`, `channel_manager` or `host`), `public_key`, a UUID `request_id`, optional `ttl_seconds` (default 30 days), and `machine` for `host`. Returns `jwt` and `expires_at`. Use a new request ID to sign again with the same service key. |
+| `revoke` | Takes `keys`, or `person_id` with a UUID `request_id`. Revokes every key issued for a listed human device, stops renewals locally, pushes the live revocations through the operator, and clears stale device entries on the hub. A person revocation also removes the person's human entry. Retry an interrupted request. |
+| `drain` | Freezes signing and disconnects the colony's signing connection. Succeeds if the colony is already drained or missing. |
+| `export` | A drained colony takes `recipient_xkey`. Returns `sender_xkey`, `sealed_bundle` (base64url without padding of an NKey sealed box) and `confirm_challenge`. The decrypted JSON contains `account.nk`, `store.nk`, `issued.jsonl`, `revoked.json` and the challenge. The accounts service verifies possession before tearing down the colony. |
+| `delete` | Removes the drained colony's local rows, and succeeds if already missing. The accounts service coordinates deletion of the hub accounts and stored content. |
+
+The per-colony NATS connection serves direct enrollments, manager requests and renewals. A live admin terminal may
+authorize a distinct terminal key for the same person using a signed `EnrollRequest` with `order` absent and its admin
+JWT as `enrollment`. Ordered ant adds, clones, moves and retirements use the machine's registered host credentials.
+Templates are read from the colony's settings file. Requests beyond template policy can use the existing human
+approval subjects.
+
 ### Leaf nodes on a shared cluster
 
 A leaf node reaches a shared cluster only where the host allows leaf connections (`leaf` limit above 0) on the colony's two accounts, and never reaches the cluster's system account. `ants auth leaf MACHINE ...` in a shared directory issues the same uplink as in a self-hosted one, bus account and store account credentials (`leaf-<machine>.creds`, `leaf-<machine>.store.creds`, recorded in `issued.jsonl` and revoked by name), and no `leaf-<machine>.system.creds`. Instead it writes `leaf-server.conf`, the trust file of the leaf node, which `ants leaf config` includes in place of the hub's `server.conf`:

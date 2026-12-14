@@ -24,7 +24,8 @@ use anyhow::{Context as _, Result, bail};
 use nkeys::KeyPair;
 use serde_json::json;
 
-use self::claims::{jwt, user_jwt};
+use self::claims::jwt;
+pub(crate) use self::claims::user_jwt;
 use self::files::{creds, load};
 use self::short_lived::APPROVER_TTL;
 use crate::credentials::issued::{self, Issued, Kind};
@@ -47,9 +48,13 @@ pub use self::short_lived::{approver_creds, issue_bootstrap, issue_enrollment, r
 pub(crate) use self::short_lived::{
     device_entry_remover_creds, human_offboarder_creds, retired_consumer_creds, team_keeper_creds,
 };
+#[cfg(all(unix, feature = "host"))]
+pub(crate) use self::spec::host_spec_for;
 pub use self::spec::{host_spec, public_keys};
 #[cfg(test)]
 pub use self::uplink::issue_leaf;
+#[cfg(all(unix, feature = "host"))]
+pub(crate) use self::uplink::merge as merge_permissions;
 pub use self::uplink::{
     check_leaf, extend_leaf, issue_leaf_for, leaf_store_creds, leaf_system_creds, leaf_user, shrink_leaf,
 };

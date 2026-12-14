@@ -247,13 +247,20 @@ impl Object {
     /// it is created ([`mark_incarnation`]), and an answer without an error does not tell whether it was. One already
     /// there gets its marker when `seen`, the credentials getting its stream info.
     async fn create(self, js: &jetstream::Context, seen: bool) -> Result<()> {
+        self.create_limited(js, seen, MAX_CONSUMERS).await
+    }
+
+    async fn create_limited(self, js: &jetstream::Context, seen: bool, max_consumers: i32) -> Result<()> {
         let store = match self.spec() {
-            Spec::Stream(config) => {
+            Spec::Stream(mut config) => {
+                config.max_consumers = config.max_consumers.min(max_consumers);
                 return js.create_stream(*config).await.map(drop).with_context(|| format!("creating {self}"));
             }
             Spec::Bucket(config) => {
                 if self != Self::Identities {
-                    match js.create_stream(self.settled(&config)).await {
+                    let mut settled = self.settled(&config);
+                    settled.max_consumers = settled.max_consumers.min(max_consumers);
+                    match js.create_stream(settled).await {
                         Ok(_) => return Ok(()),
                         Err(e) if name_taken(&e) => {}
                         Err(e) => return Err(e).with_context(|| format!("creating {self}")),
@@ -275,7 +282,7 @@ impl Object {
         if self == Self::Identities {
             mark_incarnation(&store).await?;
         }
-        self.settle(js, &store).await
+        self.settle_limited(js, &store, max_consumers).await
     }
 
     /// The stream of the object's bucket `config` as [`Object::create`] leaves it: its rollups denied and, for a watched
@@ -288,10 +295,14 @@ impl Object {
     /// Deny the rollups of bucket `store`, just created as this object, and give a watched one room for
     /// [`MAX_CONSUMERS`], which its KV configuration cannot say.
     async fn settle(self, js: &jetstream::Context, store: &kv::Store) -> Result<()> {
+        self.settle_limited(js, store, MAX_CONSUMERS).await
+    }
+
+    async fn settle_limited(self, js: &jetstream::Context, store: &kv::Store, max_consumers: i32) -> Result<()> {
         let mut config = store.stream.cached_info().config.clone();
         config.allow_rollup = false;
         if self.watched() {
-            config.max_consumers = MAX_CONSUMERS;
+            config.max_consumers = max_consumers;
         }
         js.update_stream(&config).await.with_context(|| format!("updating {self}"))?;
         Ok(())
@@ -423,12 +434,24 @@ pub async fn apply(js: &jetstream::Context, finding: &Finding) -> Result<()> {
 /// object whose stream info they do not get is created all the same, which changes nothing if it is there as this
 /// version makes it. Returns what it fixed among the objects checked.
 pub async fn init(js: &jetstream::Context, may: impl Fn(&str) -> bool) -> Result<Vec<Finding>> {
+    init_limited(js, may, MAX_CONSUMERS).await
+}
+
+/// Initialize a hosted colony with stream consumer limits capped by the store account's JetStream quota.
+pub async fn init_hosted(js: &jetstream::Context, may: impl Fn(&str) -> bool) -> Result<Vec<Finding>> {
+    let account = js.query_account().await.context("reading the hosted JetStream limits")?;
+    let limit = account.limits.max_consumers.filter(|limit| *limit > 0).unwrap_or(i64::from(MAX_CONSUMERS));
+    let max_consumers = i32::try_from(limit.min(i64::from(MAX_CONSUMERS)))?;
+    init_limited(js, may, max_consumers).await
+}
+
+async fn init_limited(js: &jetstream::Context, may: impl Fn(&str) -> bool, max_consumers: i32) -> Result<Vec<Finding>> {
     for object in Object::ALL.into_iter().filter(|object| !may(&object.info_subject())) {
         let unseen = Finding { object, problem: Problem::Missing };
         if let Some(denied) = unseen.rights().into_iter().find(|subject| !may(subject)) {
             bail!("the credentials may neither look up nor create {object} ({denied})");
         }
-        object.create(js, false).await?;
+        object.create_limited(js, false, max_consumers).await?;
     }
     let findings = check(js, &may).await;
     for finding in &findings {
@@ -436,7 +459,11 @@ pub async fn init(js: &jetstream::Context, may: impl Fn(&str) -> bool) -> Result
             let fix = if finding.problem == Problem::AllowsRollups { "update" } else { "create" };
             bail!("{finding}, and the credentials may not {fix} it ({denied})");
         }
-        apply(js, finding).await?;
+        if finding.problem == Problem::Missing {
+            Box::pin(finding.object.create_limited(js, true, max_consumers)).await?;
+        } else {
+            apply(js, finding).await?;
+        }
     }
     Ok(findings)
 }

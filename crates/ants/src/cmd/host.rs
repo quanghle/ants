@@ -3,7 +3,7 @@
 use anyhow::Result;
 use clap::Subcommand;
 
-use crate::host::operator;
+use crate::host::{operator, signer};
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum HostCommand {
@@ -12,10 +12,13 @@ pub(crate) enum HostCommand {
     /// revocations and deletion, pushed to the hub's full resolver) until stopped; SIGHUP reads the tiers' limits and
     /// the peers again. Its subcommands make the operator offline and sign the accounts again after a rotation.
     Operator(operator::OperatorArgs),
+    /// Serve the hosted colonies' signing and credential lifecycle RPCs.
+    Signer(signer::SignerArgs),
 }
 
 pub(crate) async fn run(command: HostCommand) -> Result<()> {
     match command {
         HostCommand::Operator(args) => operator::run(args).await,
+        HostCommand::Signer(args) => Box::pin(signer::run(args)).await,
     }
 }

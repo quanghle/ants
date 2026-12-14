@@ -173,6 +173,39 @@ A host sharing one hub among colonies builds `ants` with `--features host` and r
 
 For callers on separate hosts, add [operator mTLS settings](auth.md#the-hosts-operator) alongside the Unix socket. Bind only to loopback or a private VLAN address. Permit inbound TCP only from the caller hosts. Use a dedicated client CA with separate URI SANs for accounts and signer. Configure callers to verify the operator server certificate and hostname. Keep the CA signing key offline. Limit the server key to the operator user (mode `0600`). Restart the operator after changing the server chain, key, trust bundle or URI assignments. To withdraw access, remove the URI assignment and restart. Issuing another certificate for the same URI leaves the original valid until expiry or removal of trust.
 
+### Hosted colony signer
+
+Use the [signer configuration](auth.md#hosted-colony-signer) and a state directory with mode `0700`. Run these
+commands as the signer's dedicated Unix user.
+
+```sh
+ants host signer --config signer.toml init
+ants host signer --config signer.toml
+```
+
+Back up the SQLite database using a consistent SQLite backup or a stopped service. Keep the wrapping key backup
+separate from the database backup. Keep every wrapping key still needed by a retained database backup.
+
+To rotate the wrapping key online, generate the next file and request rotation on the running signer's local Unix
+socket. For key ID 2, `init` creates `signer.kek.2` with mode `0400`.
+
+```sh
+ants host signer --config signer.toml init --id 2
+ants host signer --config signer.toml rotate-kek --id 2
+```
+
+Rotation rewraps the stored data keys in one transaction. Keep the staged file in place through the rotation and
+afterward. Restart reads the active ID from SQLite and loads the corresponding file. If the rotation response is
+lost, repeat `rotate-kek` with the same ID. After success, back up the new database state and key before retiring the
+old online key.
+
+Run the 200-colony load benchmark with the bundled `nats-server` on PATH. The test reports the signer's RSS before
+and after connecting all colonies, plus SQLite and signing latency under 16 concurrent requests.
+
+```sh
+ANTS_REQUIRE_TOOLS=1 cargo test -p ants --features host --bin ants hosted_signer_200_colony_rss_and_latency -- --ignored --nocapture
+```
+
 ### Managed nats-server
 
 With a [`[nats_server]`](config.md#managed-nats-server) table in its config file, `ants daemon` (serving the whole file, not `--ant`) runs the machine's `nats-server` itself instead of the `ants.nats` / `ants-nats` service. Exactly one owner runs a configuration: `ants setup --managed-nats` and `scripts/install-units.sh --managed-nats` install the daemon unit alone, and both refuse while an `ants.nats` / `ants-nats` unit is installed for it, printing the commands that remove it (`launchctl bootout gui/$(id -u)/ants.nats && rm …`, `systemctl --user disable --now ants-nats.service && rm …`). Supported on macOS and Linux (WSL included); on Windows `ants daemon` refuses to start with the table (`[nats_server] is supported on macOS and Linux only`).

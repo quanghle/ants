@@ -69,6 +69,10 @@ pub(crate) struct Db(Arc<Mutex<Connection>>);
 
 impl Db {
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        Self::open_with_schema(path, SCHEMA)
+    }
+
+    pub(crate) fn open_with_schema(path: &Path, schema: &str) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         #[cfg(unix)]
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
@@ -76,7 +80,7 @@ impl Db {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(schema)?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 

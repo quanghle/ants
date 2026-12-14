@@ -56,7 +56,7 @@ pub(super) async fn serve_stream(
         .context("serving the connection")
 }
 
-fn reply(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
+pub(in crate::host) fn reply(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
     *response.status_mut() = status;
     response
@@ -65,7 +65,7 @@ fn reply(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
     response
 }
 
-fn error(status: StatusCode, kind: &str, message: &str) -> Response<Full<Bytes>> {
+pub(in crate::host) fn error(status: StatusCode, kind: &str, message: &str) -> Response<Full<Bytes>> {
     reply(status, &json!({ "error": message, "kind": kind }))
 }
 
@@ -89,7 +89,9 @@ fn done(outcome: &impl serde::Serialize) -> Response<Full<Bytes>> {
     reply(StatusCode::OK, &serde_json::to_value(outcome).unwrap_or(Value::Null))
 }
 
-async fn json_body<T: for<'de> Deserialize<'de>>(request: Request<Incoming>) -> Result<T, Response<Full<Bytes>>> {
+pub(in crate::host) async fn json_body<T: for<'de> Deserialize<'de>>(
+    request: Request<Incoming>,
+) -> Result<T, Response<Full<Bytes>>> {
     let bytes = Limited::new(request.into_body(), MAX_BODY)
         .collect()
         .await

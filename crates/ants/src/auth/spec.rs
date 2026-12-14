@@ -70,13 +70,18 @@ pub fn public_keys(dir: &Path) -> Result<PublicKeys> {
 pub fn host_spec(dir: &Path) -> Result<Value> {
     check_colony(dir)?;
     let (bus, store_key) = (load(&dir.join(ACCOUNT_SEED))?.public_key(), load(&dir.join(STORE_SEED))?);
+    host_spec_for(&bus, &store_key)
+}
+
+/// The host spec when the keys are already in memory.
+pub(crate) fn host_spec_for(bus: &str, store_key: &nkeys::KeyPair) -> Result<Value> {
     Ok(json!({
         "ants_host_spec": HOST_SPEC_VERSION,
         "ants_version": env!("CARGO_PKG_VERSION"),
         "bus_account": bus,
         "store_account": store_key.public_key(),
         "store_exports": store::exports(),
-        "bus_imports": store::imports(&store_key, &bus)?,
+        "bus_imports": store::imports(store_key, bus)?,
         "required_server_settings": {
             "max_control_line": MAX_CONTROL_LINE,
             "jetstream": true,

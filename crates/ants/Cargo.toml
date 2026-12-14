@@ -21,6 +21,7 @@ async-nats = { workspace = true, features = ["ring", "jetstream", "nkeys", "webs
 data-encoding.workspace = true
 nkeys = { workspace = true, features = ["xkeys"] }
 ring.workspace = true
+zeroize = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 futures.workspace = true
 http-body-util.workspace = true
@@ -49,7 +50,7 @@ url = { workspace = true, optional = true }
 [features]
 # The services of a shared host (`ants host`), off in the release archives of users' machines: the host builds with
 # `--features host`.
-host = ["dep:rusqlite", "dep:rustls-webpki", "dep:url"]
+host = ["dep:rusqlite", "dep:rustls-webpki", "dep:url", "dep:zeroize"]
 
 [dev-dependencies]
 agent-client-protocol = { workspace = true, features = ["stdio"] }

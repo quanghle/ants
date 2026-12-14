@@ -70,7 +70,7 @@ pub(crate) fn now() -> Result<u64> {
 
 /// A user JWT for the public key `user` with `permissions`, plus the `extra` claims, expiring at `exp` (seconds since
 /// the epoch) if given. Its tags carry [`PERMISSIONS_VERSION`].
-pub(super) fn user_jwt(
+pub(crate) fn user_jwt(
     account: &KeyPair,
     user: &str,
     name: &str,

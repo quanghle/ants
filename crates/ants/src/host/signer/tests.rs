@@ -1,0 +1,732 @@
+//! Encryption and retry invariants of the hosted signer, and the lifecycle through a real shared hub.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ants_proto::accounts::{
+    ColonyEntry, ColonyKind, ColonyMember, ColonyMembership, ColonyRole, ColonyState, PersonId, SignedRecord,
+};
+use ants_proto::{DeviceId, RenewRequest, Uuid};
+use ants_test_support::{NatsServer, remove_scratch, scratch_dir};
+use data_encoding::BASE64URL_NOPAD;
+use nkeys::{KeyPair, XKey};
+use serde_json::{Value, json};
+
+use super::{Config, db, directory, envelope, issuing, lifecycle, rpc, service::Signer};
+use crate::{
+    auth,
+    host::operator::{config::Config as OperatorConfig, init, service as operator},
+};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        Self(scratch_dir("hosted-signer"))
+    }
+
+    async fn db(&self) -> db::Store {
+        envelope::init(&self.0.join("signer.kek"), 1).unwrap();
+        db::Store::open(&self.0.join("signer.db"), self.0.join("signer.kek")).await.unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        remove_scratch(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn envelope_rewrap_survives_restart_but_colony_and_kind_substitution_fail() {
+    let dir = Scratch::new();
+    let db = dir.db().await;
+    let db_path = dir.0.join("signer.db");
+    let key_path = dir.0.join("signer.kek");
+    envelope::init(&key_path, 2).unwrap();
+    let before = db
+        .run(|conn, key| {
+            let a = db::create(conn, key, "a")?;
+            let b = db::create(conn, key, "b")?;
+            let again = db::create(conn, key, "a")?;
+            assert_eq!(a.host_spec, again.host_spec);
+            assert_ne!(a.bus_pub, b.bus_pub);
+            let secret = db::colony(conn, "a")?.key(key, envelope::Kind::Bus)?;
+            let seed = auth::seed(&secret)?;
+            let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+            assert_eq!(journal, "wal");
+            let sync: u32 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+            assert_eq!(sync, 2);
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE colonies SET (bus_nonce,enc_bus_seed)=(store_nonce,enc_store_seed) WHERE colony_id='a'",
+                [],
+            )?;
+            assert!(db::colony(&tx, "a")?.key(key, envelope::Kind::Bus).is_err());
+            tx.rollback()?;
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE colonies SET (wrap_salt,wrap_nonce,wrapped_dek)=
+                    (SELECT wrap_salt,wrap_nonce,wrapped_dek FROM colonies WHERE colony_id='b')
+                    WHERE colony_id='a'",
+                [],
+            )?;
+            assert!(db::colony(&tx, "a")?.key(key, envelope::Kind::Bus).is_err());
+            tx.rollback()?;
+            let encrypted: Vec<u8> =
+                conn.query_row("SELECT enc_bus_seed FROM colonies WHERE colony_id='a'", [], |r| r.get(0))?;
+            Ok((seed, encrypted))
+        })
+        .await
+        .unwrap();
+    for file in ["signer.db", "signer.db-wal"] {
+        let bytes = std::fs::read(dir.0.join(file)).unwrap();
+        assert!(!bytes.windows(before.0.len()).any(|bytes| bytes == before.0.as_bytes()));
+    }
+
+    db.rotate(2).await.unwrap();
+    db.rotate(2).await.unwrap();
+    drop(db);
+    std::fs::remove_file(&key_path).unwrap();
+    let reopened = db::Store::open(&db_path, key_path).await.unwrap();
+    reopened
+        .run(move |conn, key| {
+            assert_eq!(key.id, 2);
+            let encrypted: Vec<u8> =
+                conn.query_row("SELECT enc_bus_seed FROM colonies WHERE colony_id='a'", [], |r| r.get(0))?;
+            assert_eq!(encrypted, before.1);
+            let actual = db::colony(conn, "a")?.key(key, envelope::Kind::Bus)?;
+            assert_eq!(auth::seed(&actual)?, before.0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+fn human(user: &KeyPair, web: bool) -> issuing::Human {
+    issuing::Human {
+        name: "alice".parse().unwrap(),
+        person_id: PersonId::generate(),
+        public_key: user.public_key(),
+        device_id: DeviceId::generate(),
+        web,
+        admin: !web,
+        xkey: None,
+        label: None,
+    }
+}
+
+fn renewal(user: &KeyPair, current: String) -> RenewRequest {
+    let mut request = RenewRequest::new("alice", KeyPair::new_user().public_key(), "host");
+    request.current = current;
+    request.signature = auth::sign(user, &request.signed()).unwrap();
+    request
+}
+
+fn signed_renewal(renewal: issuing::Renewal) -> issuing::Signed {
+    match renewal {
+        issuing::Renewal::Signed(signed) => signed,
+        issuing::Renewal::Refused(reason) => panic!("renewal refused: {reason}"),
+    }
+}
+
+#[tokio::test]
+async fn revoking_either_key_of_a_renewed_device_revokes_both_keys() {
+    let dir = Scratch::new();
+    let db = dir.db().await;
+    db.run(|conn, kek| {
+        for (id, revoke_earlier) in [("earlier-key", true), ("newer-key", false)] {
+            let colony = db::create(conn, kek, id)?;
+            db::activate(conn, id)?;
+            let original = KeyPair::new_user();
+            let rotated = KeyPair::new_user();
+            let mut device = human(&original, false);
+            let xkey = XKey::new().public_key().parse().unwrap();
+            device.xkey = Some(xkey);
+            let original_jwt = issuing::human(conn, kek, id, &device, None)?.jwt;
+            let members = serde_json::to_string(&[ColonyMember {
+                person_id: device.person_id,
+                name: device.name.clone(),
+                role: ColonyRole::Owner,
+            }])?;
+            conn.execute(
+                "INSERT INTO directory_cache VALUES (?1,'active',1,?2,2,0)",
+                rusqlite::params![colony.bus_pub, members],
+            )?;
+
+            let mut attempt = RenewRequest::new("alice", rotated.public_key(), "host");
+            attempt.current = original_jwt.clone();
+            attempt.xkey = Some(XKey::new().public_key().parse().unwrap());
+            attempt.signature = auth::sign(&original, &attempt.signed())?;
+            assert!(matches!(
+                issuing::renew(conn, kek, id, &attempt, None)?,
+                issuing::Renewal::Refused(reason) if reason.contains("already has an encryption key")
+            ));
+            attempt.xkey = None;
+            attempt.signature = auth::sign(&original, &attempt.signed())?;
+            let rotated_jwt = signed_renewal(issuing::renew(conn, kek, id, &attempt, None)?).jwt;
+            let (_, payload) = auth::verified_body(&rotated_jwt)?;
+            let tags = payload["nats"]["tags"].as_array().unwrap();
+            assert_eq!(ants_proto::DeviceKey::from_tags(tags.iter().filter_map(|tag| tag.as_str())), device.xkey);
+
+            let revoked_key = if revoke_earlier { original.public_key() } else { rotated.public_key() };
+            let revoked = lifecycle::revoke(conn, id, revoke_request_for(&revoked_key))?;
+            let entry = ants_proto::device_entry_key(&device.name, &device.device_id);
+            assert_eq!(revoked.revoked.len(), 2);
+            assert_eq!(revoked.device_entries[&entry].len(), 2);
+            for (key, jwt) in [(original, original_jwt), (rotated, rotated_jwt)] {
+                assert!(issuing::revoked(conn, id, &key.public_key())?);
+                assert!(issuing::renew(conn, kek, id, &renewal(&key, jwt), None).is_err());
+            }
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+fn revoke_request_for(key: &str) -> lifecycle::Revoke {
+    lifecycle::Revoke { keys: vec![key.into()], person_id: None, request_id: None }
+}
+
+#[tokio::test]
+async fn verified_cached_membership_authorizes_renewal_across_restarts_until_revocation() {
+    let dir = Scratch::new();
+    let db = dir.db().await;
+    let user = KeyPair::new_user();
+    let human = human(&user, false);
+    let key = human.public_key.clone();
+    let (bus, signed) = db
+        .run(move |conn, kek| {
+            let a = db::create(conn, kek, "a")?;
+            db::create(conn, kek, "b")?;
+            db::activate(conn, "a")?;
+            db::activate(conn, "b")?;
+            let signed = issuing::human(conn, kek, "a", &human, None)?;
+            let directory_key = KeyPair::new_user();
+            let pinned = directory_key.public_key();
+            let entry = ColonyEntry {
+                colony: a.bus_pub.clone(),
+                name: "a".into(),
+                kind: ColonyKind::Personal,
+                state: ColonyState::Active,
+            };
+            let membership = ColonyMembership {
+                colony: a.bus_pub.clone(),
+                name: "a".into(),
+                kind: ColonyKind::Personal,
+                members: vec![ColonyMember { person_id: human.person_id, name: human.name, role: ColonyRole::Owner }],
+            };
+            let state = serde_json::to_vec(&SignedRecord::sign(&directory_key, 1, chrono::Utc::now(), entry)?)?;
+            let members = serde_json::to_vec(&SignedRecord::sign(&directory_key, 2, chrono::Utc::now(), membership)?)?;
+            directory::snapshot_records(conn, &a.bus_pub, Some(&state), Some(&members), &[&pinned])?;
+            let stale = serde_json::to_vec(&SignedRecord::sign(
+                &directory_key,
+                1,
+                chrono::Utc::now(),
+                ColonyMembership {
+                    colony: a.bus_pub.clone(),
+                    name: "a".into(),
+                    kind: ColonyKind::Personal,
+                    members: vec![],
+                },
+            )?)?;
+            directory::snapshot_records(conn, &a.bus_pub, None, Some(&stale), &[&pinned])?;
+            Ok((a.bus_pub, signed.jwt))
+        })
+        .await
+        .unwrap();
+    drop(db);
+    let db = db::Store::open(&dir.0.join("signer.db"), dir.0.join("signer.kek")).await.unwrap();
+    let request = renewal(&user, signed);
+    db.run(move |conn, kek| {
+        assert!(issuing::renew(conn, kek, "b", &request, None).is_err());
+        let signed = signed_renewal(issuing::renew(conn, kek, "a", &request, None)?);
+        let duplicate = signed_renewal(issuing::renew(conn, kek, "a", &request, None)?);
+        assert_eq!(signed.jwt, duplicate.jwt);
+        let (claims, body) = auth::verified_body(&signed.jwt)?;
+        assert_eq!(claims.iss, bus);
+        assert!(body["nats"]["tags"].as_array().unwrap().iter().any(|tag| tag == ants_proto::ADMIN_TAG));
+        lifecycle::revoke(conn, "a", serde_json::from_value(json!({ "keys": [key] }))?)?;
+        assert!(issuing::renew(conn, kek, "a", &request, None).is_err());
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+fn socket_path(tag: &str) -> PathBuf {
+    let suffix = envelope::random::<4>().unwrap();
+    PathBuf::from(format!(
+        "/tmp/ants-hosted-{tag}-{}-{}.sock",
+        std::process::id(),
+        data_encoding::HEXLOWER.encode(&suffix)
+    ))
+}
+
+fn config(path: &Path, nats: &str, operator_socket: PathBuf) -> Config {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    Config {
+        socket: socket_path("signer"),
+        mtls: None,
+        accounts_uids: vec![uid],
+        operator_socket: Some(operator_socket),
+        operator_mtls: None,
+        nats: nats.into(),
+        directory_nats: nats.into(),
+        directory_credentials: path.join("directory.creds"),
+        directory_service: "signer-test".into(),
+        directory_pins: vec![KeyPair::new_user().public_key()],
+        templates_dir: None,
+        db: path.join("signer.db"),
+        kek: path.join("signer.kek"),
+    }
+}
+
+fn hub(dir: &Path) -> Option<NatsServer> {
+    NatsServer::spawn_with(|state| {
+        init::offline(&init::Args::for_test(dir, &state.join("resolver"), &state.join("js"))).unwrap();
+        std::fs::read_to_string(dir.join(init::HUB_CONF)).unwrap()
+    })
+}
+
+fn operator(dir: &Path, nats: &str, socket: &Path) -> Arc<operator::Operator> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let config = dir.join("operator.toml");
+    std::fs::write(
+        &config,
+        format!("socket = {socket:?}\nnats = {nats:?}\n[[peers]]\nuid = {uid}\nrole = 'signer'\n[tiers.personal]\ndisk_storage = 67108864\n"),
+    ).unwrap();
+    operator::Operator::open(&OperatorConfig::load(&config).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn lifecycle_retries_over_a_private_socket_and_bootstraps_the_shared_hub() {
+    let dir = Scratch::new();
+    let Some(server) = hub(&dir.0.join("operator")) else { return };
+    let operator_path = socket_path("operator");
+    let operator = operator(&dir.0.join("operator"), &server.url, &operator_path);
+    let op = tokio::spawn(operator::serve_on(
+        operator.clone(),
+        operator::bind(&operator_path).unwrap(),
+        std::future::pending(),
+    ));
+    let config = config(&dir.0, &server.url, operator_path.clone());
+    let socket = config.socket.clone();
+    envelope::init(&config.kek, 1).unwrap();
+    let signer = Signer::open(config).await.unwrap();
+    let listener = operator::bind(&socket).unwrap();
+    let owner = signer.config.accounts_uids[0];
+    let server = tokio::spawn(rpc::serve_unix(listener, signer.clone(), owner));
+    let connections = tokio::spawn(signer.clone().connections());
+
+    let call = |operation: &'static str, body| {
+        let socket = &socket;
+        async move { rpc::post(socket, &format!("/internal/v1/colonies/a/{operation}"), &body).await }
+    };
+    let create = call("create", json!({})).await.unwrap();
+    let a = create["bus_pub"].as_str().unwrap();
+    let b = call("create", json!({})).await.unwrap();
+    assert_eq!(create, b);
+    operator.create(&create["host_spec"], "personal").await.unwrap();
+
+    let browser = human(&KeyPair::new_user(), true);
+    let bootstrap = json!({
+        "owner": browser,
+        "services": [
+            { "role": "keeper", "public_key": KeyPair::new_user().public_key(), "request_id": Uuid::now_v7() },
+            { "role": "channel_manager", "public_key": KeyPair::new_user().public_key(), "request_id": Uuid::now_v7() },
+            { "role": "forge", "public_key": KeyPair::new_user().public_key(), "request_id": Uuid::now_v7() }
+        ],
+    });
+    let issuances = call("bootstrap", bootstrap.clone()).await.unwrap();
+    assert_eq!(issuances, call("bootstrap", bootstrap).await.unwrap());
+    let forge = auth::verified_body(issuances["services"][2]["jwt"].as_str().unwrap()).unwrap();
+    assert_eq!(forge.0.iss, a);
+    assert_eq!(forge.0.exp.unwrap() - forge.1["iat"].as_u64().unwrap(), 30 * 86_400);
+    let admin_key = KeyPair::new_user();
+    let mut terminal = human(&admin_key, false);
+    terminal.person_id = browser.person_id;
+    terminal.xkey = Some(XKey::new().public_key().parse().unwrap());
+    let signed = call("sign-human", serde_json::to_value(&terminal).unwrap()).await.unwrap();
+    assert_eq!(signed, call("sign-human", serde_json::to_value(&terminal).unwrap()).await.unwrap());
+    let other_terminal = verify_admin_wire(&signer, a, &terminal, &admin_key, signed["jwt"].as_str().unwrap()).await;
+    let machine: ants_proto::Machine = "test-host".parse().unwrap();
+    let host_key = KeyPair::new_user();
+    let host = call(
+        "sign-service",
+        json!({
+            "role": "host", "public_key": host_key.public_key(), "request_id": Uuid::now_v7(), "machine": machine,
+        }),
+    )
+    .await
+    .unwrap();
+    verify_order_refusal(
+        &signer,
+        &machine,
+        &admin_key,
+        signed["jwt"].as_str().unwrap(),
+        &host_key,
+        host["jwt"].as_str().unwrap(),
+    )
+    .await;
+
+    let revoked = call("revoke", json!({ "keys": [terminal.public_key] })).await.unwrap();
+    assert_eq!(revoked["revoked_count"]["bus"], 2);
+    let js = async_nats::jetstream::new(other_terminal);
+    let devices = ants_daemon::records::direct_kv::DirectKv::new(&js, None, ants_proto::DEVICES_BUCKET).await.unwrap();
+    assert!(devices.get(ants_proto::device_entry_key(&terminal.name, &terminal.device_id)).await.unwrap().is_none());
+    assert!(call("sign-human", serde_json::to_value(&terminal).unwrap()).await.is_err());
+    call("drain", json!({})).await.unwrap();
+    call("drain", json!({})).await.unwrap();
+    let recipient = XKey::new();
+    let export_request = json!({"recipient_xkey": recipient.public_key()});
+    let sealed = call("export", export_request.clone()).await.unwrap();
+    assert_eq!(sealed, call("export", export_request).await.unwrap());
+    let sender = XKey::from_public_key(sealed["sender_xkey"].as_str().unwrap()).unwrap();
+    let ciphertext = BASE64URL_NOPAD.decode(sealed["sealed_bundle"].as_str().unwrap().as_bytes()).unwrap();
+    let bytes = recipient.open(&ciphertext, &sender).unwrap();
+    let bundle: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(KeyPair::from_seed(bundle["account.nk"].as_str().unwrap()).unwrap().public_key(), a);
+    assert_eq!(bundle["confirm_challenge"], sealed["confirm_challenge"]);
+    call("delete", json!({})).await.unwrap();
+    call("delete", json!({})).await.unwrap();
+
+    server.abort();
+    connections.abort();
+    op.abort();
+    std::fs::remove_file(socket).unwrap();
+    std::fs::remove_file(operator_path).unwrap();
+}
+
+async fn verify_admin_wire(
+    signer: &Signer,
+    bus: &str,
+    terminal: &issuing::Human,
+    admin_key: &KeyPair,
+    current: &str,
+) -> async_nats::Client {
+    let key = KeyPair::new_user();
+    let client = crate::credentials::push::connect_with(
+        &signer.config.nats,
+        &ants_daemon::secrets::creds::text(current, &auth::seed(admin_key).unwrap()),
+    )
+    .await
+    .unwrap();
+    let account = bus.to_owned();
+    let member = serde_json::to_string(&[ColonyMember {
+        person_id: terminal.person_id,
+        name: terminal.name.clone(),
+        role: ColonyRole::Owner,
+    }])
+    .unwrap();
+    signer
+        .db
+        .run(move |conn, _| {
+            conn.execute(
+                "INSERT INTO directory_cache VALUES (?1, 'active', 1, ?2, 2, 0)",
+                rusqlite::params![account, member],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let mut enroll = ants_proto::EnrollRequest::new(terminal.name.clone(), key.public_key(), "test");
+    enroll.enrollment = current.to_owned();
+    enroll.signature = auth::sign(admin_key, &enroll.signed()).unwrap();
+    let reply = wire_reply(&client, enroll.subject(), ants_proto::subject::enroll_reply(&terminal.name), &enroll).await;
+    let reply: ants_proto::EnrollReply = serde_json::from_slice(&reply.payload).unwrap();
+    let ants_proto::EnrollReply::Approved { jwt, .. } = reply else {
+        panic!("hosted admin enrollment was not approved: {reply:?}");
+    };
+    let (claims, body) = auth::verified_body(&jwt).unwrap();
+    assert_eq!(claims.sub, key.public_key());
+    assert_eq!(claims.iss, bus);
+    let tags = body["nats"]["tags"].as_array().unwrap();
+    assert!(ants_proto::is_admin(tags.iter().filter_map(|tag| tag.as_str())));
+    assert_ne!(DeviceId::from_tags(tags.iter().filter_map(|tag| tag.as_str())), Some(terminal.device_id));
+    let public = key.public_key();
+    signer
+        .db
+        .run(move |conn, _| {
+            let (issued, _, _) = issuing::previous(conn, "a", &public)?.unwrap();
+            assert!(issued.renewed_from.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let wanted = renewal(admin_key, current.to_owned());
+    let reply = wire_reply(&client, wanted.subject(), ants_proto::subject::renew_reply(&wanted.name), &wanted).await;
+    let renewed: ants_proto::RenewReply = serde_json::from_slice(&reply.payload).unwrap();
+    assert_eq!(auth::verified(&renewed.jwt).unwrap().sub, wanted.public_key);
+    let mut invalid = renewal(admin_key, current.to_owned());
+    invalid.xkey = Some(XKey::new().public_key().parse().unwrap());
+    invalid.signature = auth::sign(admin_key, &invalid.signed()).unwrap();
+    let reply = wire_reply(&client, invalid.subject(), ants_proto::subject::renew_reply(&invalid.name), &invalid).await;
+    let refused: ants_proto::RenewReply = serde_json::from_slice(&reply.payload).unwrap();
+    assert_eq!(refused.public_key, invalid.public_key);
+    assert!(refused.refused.is_some_and(|reason| reason.contains("already has an encryption key")));
+
+    async_nats::ConnectOptions::with_credentials(&ants_daemon::secrets::creds::text(&jwt, &auth::seed(&key).unwrap()))
+        .unwrap()
+        .custom_inbox_prefix(ants_proto::inbox_prefix(&terminal.name))
+        .connect(&signer.config.nats)
+        .await
+        .unwrap()
+}
+
+async fn verify_order_refusal(
+    signer: &Signer,
+    machine: &ants_proto::Machine,
+    admin_key: &KeyPair,
+    admin_jwt: &str,
+    host_key: &KeyPair,
+    host_jwt: &str,
+) {
+    let client = async_nats::ConnectOptions::with_credentials(&ants_daemon::secrets::creds::text(
+        host_jwt,
+        &auth::seed(host_key).unwrap(),
+    ))
+    .unwrap()
+    .connect(&signer.config.nats)
+    .await
+    .unwrap();
+    let mut order = ants_proto::AdminOrder::new(
+        "alice".parse().unwrap(),
+        machine.clone(),
+        "the-other-ant".parse().unwrap(),
+        ants_proto::AdminOp::Add { settings: serde_json::Map::new(), assistant_of: None },
+        admin_jwt,
+    );
+    order.signature = auth::sign(admin_key, &order.signed()).unwrap();
+    let mut request =
+        ants_proto::EnrollRequest::new("new-ant".parse().unwrap(), KeyPair::new_user().public_key(), "test-host");
+    request.order = Some(Box::new(order));
+    request.enrollment = host_jwt.to_owned();
+    request.signature = auth::sign(host_key, &request.signed()).unwrap();
+    let reply = wire_reply(&client, request.subject(), ants_proto::subject::enroll_reply(&request.ant), &request).await;
+    let reply: ants_proto::EnrollReply = serde_json::from_slice(&reply.payload).unwrap();
+    assert!(
+        matches!(reply, ants_proto::EnrollReply::Rejected { reason: Some(reason), .. } if reason.contains("order names another ant"))
+    );
+}
+
+async fn wire_reply(
+    client: &async_nats::Client,
+    request_subject: String,
+    reply_subject: String,
+    request: &impl serde::Serialize,
+) -> async_nats::Message {
+    use futures::StreamExt as _;
+    let mut replies = client.subscribe(reply_subject).await.unwrap();
+    client.flush().await.unwrap();
+    let mut repeat = tokio::time::interval(Duration::from_millis(100));
+    let value = serde_json::to_value(request).unwrap();
+    let key = &value["public_key"];
+    let bytes = serde_json::to_vec(&value).unwrap();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            tokio::select! {
+                _ = repeat.tick() => client.publish(request_subject.clone(), bytes.clone().into()).await.unwrap(),
+                reply = replies.next() => {
+                    let reply = reply.expect("NATS subscription closed");
+                    let value: Value = serde_json::from_slice(&reply.payload).unwrap();
+                    if &value["public_key"] == key {
+                        return reply;
+                    }
+                },
+            }
+        }
+    })
+    .await
+    .expect("no reply from hosted signer")
+}
+
+fn rss_kib() -> u64 {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .expect("ps is required for the RSS benchmark");
+    String::from_utf8(output.stdout).unwrap().trim().parse().unwrap()
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "load benchmark with 200 real NATS signing connections"]
+async fn hosted_signer_200_colony_rss_and_latency() {
+    const N: usize = 200;
+    let dir = Scratch::new();
+    let db = dir.db().await;
+    let colonies = db
+        .run(|conn, kek| {
+            let mut colonies = Vec::with_capacity(N);
+            for index in 0..N {
+                let id = format!("colony-{index}");
+                colonies.push(db::create(conn, kek, &id)?);
+                db::activate(conn, &id)?;
+            }
+            Ok(colonies)
+        })
+        .await
+        .unwrap();
+    drop(db);
+    let Some(server) = NatsServer::spawn_with(|state| {
+        use crate::host::operator::{
+            accounts,
+            config::{TierName, Tiers},
+        };
+        let offline = dir.0.join("operator");
+        init::offline(&init::Args::for_test(&offline, &state.join("resolver"), &state.join("js"))).unwrap();
+        let signing = auth::read_seed(&offline.join("operator-signing.nk")).unwrap();
+        let mut tier = Tiers::default().get(TierName::Personal);
+        tier.disk_storage = 1 << 20;
+        tier.mem_storage = 1 << 20;
+        let limits = accounts::Limits::of(tier);
+        let mut preloaded = String::from("resolver_preload: {");
+        let now = auth::now().unwrap();
+        for public in colonies {
+            let claims = accounts::sign(
+                &signing,
+                &accounts::Spec::parse(&public.host_spec).unwrap(),
+                &limits,
+                &accounts::Revocations::default(),
+                now,
+            )
+            .unwrap();
+            use std::fmt::Write as _;
+            write!(preloaded, "\n  {}: {}\n  {}: {}", public.bus_pub, claims.bus, public.store_pub, claims.store)
+                .unwrap();
+        }
+        std::fs::read_to_string(offline.join(init::HUB_CONF)).unwrap().replacen("resolver_preload: {", &preloaded, 1)
+    }) else {
+        return;
+    };
+    let config = config(&dir.0, &server.url, dir.0.join("operator.sock"));
+    let signer = Signer::open(config).await.unwrap();
+    let baseline = rss_kib();
+    let mut sessions = Vec::with_capacity(N);
+    for index in 0..N {
+        sessions.push(signer.measure_connection(&format!("colony-{index}")).await.unwrap());
+    }
+    let loaded = rss_kib();
+    let mut latencies = Vec::new();
+    let start = Instant::now();
+    let futures = (0..N).map(|i| {
+        let store = signer.db.clone();
+        async move {
+            let start = Instant::now();
+            let service = issuing::Service {
+                role: issuing::ServiceRole::Forge,
+                public_key: KeyPair::new_user().public_key(),
+                ttl_seconds: None,
+                machine: None,
+                request_id: Uuid::now_v7(),
+            };
+            store
+                .run(move |conn, kek| {
+                    let tx = conn.transaction()?;
+                    issuing::service(&tx, kek, &format!("colony-{i}"), &service)?;
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            start.elapsed()
+        }
+    });
+    use futures::StreamExt as _;
+    let mut pending = futures::stream::iter(futures).buffer_unordered(16);
+    while let Some(latency) = pending.next().await {
+        latencies.push(latency);
+    }
+    latencies.sort_unstable();
+    assert_eq!(sessions.len(), N);
+    assert_eq!(latencies.len(), N);
+    println!(
+        "{N} colonies: RSS {} -> {} KiB ({:.2} KiB/colony); SQLite and signing under 16 concurrent requests: p50 {:?}, p95 {:?}, p99 {:?}, wall {:?}",
+        baseline,
+        loaded,
+        loaded.saturating_sub(baseline) as f64 / N as f64,
+        latencies[N / 2 - 1],
+        latencies[N * 95 / 100 - 1],
+        latencies[N * 99 / 100 - 1],
+        start.elapsed(),
+    );
+    assert!(latencies[N * 99 / 100 - 1] < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn directory_reader_commits_only_pinned_records_and_keeps_the_last_membership() {
+    use ants_proto::accounts::ColonyEvent;
+    use async_nats::jetstream::{self, kv, stream};
+
+    let Some(server) = NatsServer::start() else { return };
+    let dir = Scratch::new();
+    let db = dir.db().await;
+    let public = db.run(|conn, kek| db::create(conn, kek, "a")).await.unwrap();
+    let bus = public.bus_pub;
+    let owner = human(&KeyPair::new_user(), false);
+    let key = KeyPair::new_user();
+    let mut config = config(&dir.0, &server.url, dir.0.join("operator.sock"));
+    config.directory_pins = vec![key.public_key()];
+    let client = async_nats::connect(&server.url).await.unwrap();
+    let js = jetstream::new(client);
+    let stream = js
+        .create_stream(stream::Config {
+            name: "ANTS_ACCOUNTS".into(),
+            subjects: vec!["ants.accounts.>".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let states = js
+        .create_key_value(kv::Config { bucket: "ants_directory_colonies".into(), ..Default::default() })
+        .await
+        .unwrap();
+    js.create_key_value(kv::Config { bucket: "ants_directory_members".into(), ..Default::default() }).await.unwrap();
+    let state =
+        ColonyEntry { colony: bus.clone(), name: "a".into(), kind: ColonyKind::Personal, state: ColonyState::Active };
+    let record = SignedRecord::sign(&key, 1, chrono::Utc::now(), state).unwrap();
+    states.put(&bus, serde_json::to_vec(&record).unwrap().into()).await.unwrap();
+    let event = ColonyEvent::MembershipChanged {
+        colony: bus.clone(),
+        name: "a".into(),
+        members: vec![ColonyMember { person_id: owner.person_id, name: owner.name.clone(), role: ColonyRole::Owner }],
+    };
+    let event = SignedRecord::sign(&key, 2, chrono::Utc::now(), event).unwrap();
+    let forged = SignedRecord::sign(
+        &KeyPair::new_user(),
+        3,
+        chrono::Utc::now(),
+        ColonyEvent::MembershipChanged { colony: bus.clone(), name: "a".into(), members: Vec::new() },
+    )
+    .unwrap();
+    let subject = format!("ants.accounts.colony.{bus}");
+    for record in [event, forged] {
+        js.publish(subject.clone(), serde_json::to_vec(&record).unwrap().into()).await.unwrap().await.unwrap();
+    }
+
+    let reader_db = db.clone();
+    let reader = tokio::spawn(async move { directory::read_on(&config, &reader_db, js).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(mut reader) = stream.get_consumer::<jetstream::consumer::pull::Config>("dir-signer-test").await
+                && reader.info().await.unwrap().ack_floor.stream_sequence == 2
+            {
+                let (name, bus) = (owner.name.clone(), bus.clone());
+                if db.run(move |conn, _| issuing::require_member(conn, &bus, &name, owner.person_id)).await.is_ok() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+    reader.abort();
+    db.run(move |conn, _| issuing::require_member(conn, &bus, &owner.name, owner.person_id)).await.unwrap();
+}

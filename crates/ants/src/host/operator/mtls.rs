@@ -17,7 +17,7 @@ use super::{config::Role, rpc, service::Operator};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Config {
+pub(in crate::host) struct Config {
     listen: SocketAddr,
     cert: PathBuf,
     key: PathBuf,
@@ -32,7 +32,7 @@ struct Peer {
     role: Role,
 }
 
-pub(super) struct Listener {
+pub(in crate::host) struct Listener {
     socket: TcpListener,
     auth: Auth,
 }
@@ -43,7 +43,7 @@ struct Auth {
     roles: Arc<HashMap<String, Role>>,
 }
 
-fn private(ip: IpAddr) -> bool {
+pub(in crate::host) fn private(ip: IpAddr) -> bool {
     ip.is_loopback()
         || match ip {
             IpAddr::V4(v4) => v4.is_private(),
@@ -51,16 +51,16 @@ fn private(ip: IpAddr) -> bool {
         }
 }
 
-fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
+pub(in crate::host) fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let certs = CertificateDer::pem_file_iter(path)?.collect::<Result<Vec<_>, _>>()?;
     ensure!(!certs.is_empty(), "no certificates in {}", path.display());
     Ok(certs)
 }
 
 impl Config {
-    pub(super) fn bind(&self, file: &Path) -> Result<Listener> {
+    pub(in crate::host) fn bind(&self, file: &Path) -> Result<Listener> {
         let auth = self.auth(file)?;
-        let socket = std::net::TcpListener::bind(self.listen).context("binding operator mTLS listener")?;
+        let socket = std::net::TcpListener::bind(self.listen).context("binding private mTLS listener")?;
         socket.set_nonblocking(true)?;
         Ok(Listener { socket: TcpListener::from_std(socket)?, auth })
     }
@@ -115,20 +115,29 @@ impl Auth {
 }
 
 pub(super) async fn serve(listener: Option<Listener>, operator: Arc<Operator>) -> Result<()> {
+    serve_with(listener, move |stream, role| rpc::serve_stream(operator.clone(), stream, rpc::Peer::Tls(role))).await
+}
+
+/// Authenticate each peer before handing its connection to a service.
+pub(in crate::host) async fn serve_with<F, Fut>(listener: Option<Listener>, serve: F) -> Result<()>
+where
+    F: Fn(tokio_rustls::server::TlsStream<tokio::net::TcpStream>, Role) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
     let Some(listener) = listener else { return std::future::pending().await };
-    tracing::info!(address = %listener.socket.local_addr()?, "operator mTLS listening");
+    tracing::info!(address = %listener.socket.local_addr()?, "private mTLS listening");
     loop {
         let (stream, address) = listener.socket.accept().await?;
         let auth = listener.auth.clone();
-        let operator = operator.clone();
+        let serve = serve.clone();
         tokio::spawn(async move {
             let result: Result<()> = async {
                 let (stream, role) = auth.authenticate(stream).await?;
-                rpc::serve_stream(operator, stream, rpc::Peer::Tls(role)).await
+                serve(stream, role).await
             }
             .await;
             if let Err(error) = result {
-                tracing::warn!(%address, %error, "operator mTLS connection failed");
+                tracing::warn!(%address, %error, "private mTLS connection failed");
             }
         });
     }
