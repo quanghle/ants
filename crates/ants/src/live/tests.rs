@@ -269,3 +269,56 @@ async fn the_feed_opens_a_sealed_message_from_a_device_added_since_its_keyring_w
     let [entry] = entries.as_slice() else { panic!("not one message: {entries:?}") };
     assert_eq!((entry.text.as_str(), entry.sealed), ("lunch at noon?", Some(ants_client::sealed::State::Opened)));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_colony_snapshot_has_a_deadline() {
+    let start = tokio::time::Instant::now();
+    let error = colony_snapshot(std::future::pending()).await.unwrap_err();
+    assert!(error.to_string().contains("timed out"));
+    assert_eq!(start.elapsed(), COLONY_EVERY * 2);
+}
+
+#[tokio::test]
+async fn a_stalled_colony_snapshot_ready_late_is_discarded_and_retried_during_traffic() {
+    let Some(server) = Server::start() else { return };
+    let (client, js) = server.connect(&ants_test_support::human()).await;
+    bus::ensure_stream(&js).await.unwrap();
+    let (_, ant_js) = server.connect(&user("dev-a")).await;
+    let thread = ThreadId::generate();
+    let mut feed = Feed::new(client, js, Duration::from_hours(1)).await.unwrap().with_timelines();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let mut read = colony_snapshot(async { Ok(receive.await?) }).boxed_local();
+    assert!(futures::poll!(&mut read).is_pending());
+    feed.colony = Some(read);
+    tell(&ant_js, &thread, "during").await;
+    until(&mut feed, |event| match event {
+        Event::Stored(Ok(entries)) if texts(&entries, &thread).contains(&"during") => Some(()),
+        Event::Colony(_) => panic!("snapshot ended before the message"),
+        _ => None,
+    })
+    .await;
+
+    tokio::time::pause();
+    let now = Utc::now();
+    send.send((0..52).map(|i| crate::test_support::colony::entry(&format!("dev-{i}"), 60, 8, now)).collect()).unwrap();
+    tokio::time::advance(Duration::from_secs(13)).await;
+    tokio::time::resume();
+    let error = until(&mut feed, |event| match event {
+        Event::Colony(result) => Some(result.unwrap_err()),
+        _ => None,
+    })
+    .await;
+    assert!(error.to_string().contains("timed out"));
+
+    tell(&ant_js, &thread, "after").await;
+    let (mut recovered, mut heard) = (false, false);
+    until(&mut feed, |event| {
+        match event {
+            Event::Colony(result) => recovered = result.is_ok(),
+            Event::Stored(Ok(entries)) => heard |= texts(&entries, &thread).contains(&"after"),
+            _ => {}
+        }
+        (recovered && heard).then_some(())
+    })
+    .await;
+}

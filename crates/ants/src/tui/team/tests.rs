@@ -206,3 +206,23 @@ fn d_deletes_the_team_once_y_confirms() {
     let delete = Job::TeamDelete { team: user("backend") };
     assert_eq!(keys(&mut m, [Key::Char('D'), Key::Char('y')]), Some(Action::Run(delete, String::new())));
 }
+
+#[test]
+fn a_stalled_colony_snapshot_keeps_team_and_ant_diagnostics_consistent() {
+    let mut m = backend();
+    let dev = entry("dev-a", 60, 8, at(0));
+    m.data.live.colony(vec![dev.clone()], at(0));
+    m.take(crate::live::Event::Colony(Err(anyhow::anyhow!("timeout"))), at(10));
+    let team = screen(&m, 180, 40, at(13));
+    assert!(team.contains("awaiting refresh") && !team.contains("stale, idle"), "{team}");
+    m.select(nav::Item::Ant(user("dev-a")));
+    let ant = screen(&m, 180, 40, at(13));
+    assert!(ant.contains("dev-a · awaiting refresh") && !ant.contains("is stale in the colony"), "{ant}");
+    m.data.live.colony(vec![dev], at(14));
+    let stale = screen(&m, 180, 40, at(14));
+    assert!(stale.contains("dev-a · stale, idle") && stale.contains("is stale in the colony"), "{stale}");
+    m.data.live.colony(Vec::new(), at(15));
+    assert!(screen(&m, 180, 40, at(15)).contains("no daemon serves it now"));
+    let expired = screen(&m, 180, 40, at(36));
+    assert!(expired.contains("awaiting refresh") && !expired.contains("no daemon serves it now"), "{expired}");
+}

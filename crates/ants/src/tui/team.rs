@@ -4,7 +4,7 @@
 //! writes to the team (its lead) in the command bar, `M` opens the team's editor ([`editor`]), `n` the form creating
 //! a team ([`create`]), which the nav's `+ new team` shows alone, and `D` deletes the team once `y` confirms.
 
-use ants_proto::{ColonyEntry, Team, TeamDirectory, UserId};
+use ants_proto::{Team, TeamDirectory, UserId};
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -307,6 +307,7 @@ fn tree_line(row: &Row, data: &Data, now: DateTime<Utc>) -> Line<'static> {
             if *lead {
                 spans.push(Span::styled(format!(" {LEAD}"), Style::new().fg(style::WARNING)));
             }
+            let state = if nav::awaiting(data, name, now) { nav::AWAITING } else { state.as_str() };
             spans.push(Span::styled(format!("  {state}"), style::dim()));
         }
         Member::Team { name, lead, lead_from, .. } => {
@@ -324,8 +325,7 @@ fn tree_line(row: &Row, data: &Data, now: DateTime<Utc>) -> Line<'static> {
 
 /// An ant as the nav shows it: its state's mark, its face and its name.
 fn ant(name: &UserId, data: &Data, now: DateTime<Utc>) -> Vec<Span<'static>> {
-    let entries: Vec<&ColonyEntry> = data.live.colony.iter().filter(|e| e.ant == *name).collect();
-    let (mark, color) = nav::marker(&entries, now);
+    let (mark, color) = nav::ant_marker(data, name, now);
     vec![
         Span::styled(mark, Style::new().fg(color)),
         Span::raw(" "),

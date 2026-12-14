@@ -307,7 +307,7 @@ impl Page {
     pub fn draw(&self, frame: &mut Frame, area: Rect, model: &Model, now: DateTime<Utc>, focused: bool) {
         let (data, mouse) = (&model.data, &model.ui.mouse);
         let entry = data.live.colony.iter().find(|e| e.ant == self.ant);
-        let (mark, color) = super::nav::marker(&entry.into_iter().collect::<Vec<_>>(), now);
+        let (mark, color) = super::nav::ant_marker(data, &self.ant, now);
         let head = data.looks.head(&self.ant);
         let head_width = head.iter().flatten().map(Line::width).max().map_or(0, |w| w + 2);
         let head_width = u16::try_from(head_width).unwrap_or(u16::MAX);
@@ -322,22 +322,23 @@ impl Page {
                 .areas(area);
         let [face, left, right] = columns.areas(top);
         let moved = data.looks.identity(&self.ant).and_then(|i| i.moved.as_ref());
+        let awaiting = super::nav::awaiting(data, &self.ant, now);
+        let state = if awaiting && moved.is_none() {
+            super::nav::AWAITING.to_owned()
+        } else {
+            crate::ants::ant::state(entry, moved, now)
+        };
         let title = match head {
             Some(head) => {
                 frame.render_widget(Paragraph::new(head).block(style::block(String::new(), false)), face);
-                format!(" {mark} {} · {} ", self.ant, crate::ants::ant::state(entry, moved, now))
+                format!(" {mark} {} · {} ", self.ant, state)
             }
-            None => format!(
-                " {mark} {} {} · {} ",
-                data.looks.face(&self.ant).content,
-                self.ant,
-                crate::ants::ant::state(entry, moved, now)
-            ),
+            None => format!(" {mark} {} {} · {} ", data.looks.face(&self.ant).content, self.ant, state),
         };
 
         let (width, height) = inner(left);
         let block = style::block(title, focused && self.column == Column::About).title_style(Style::new().fg(color));
-        frame.render_widget(self.scroll(Column::About, about(entry, now, width), height, block), left);
+        frame.render_widget(self.scroll(Column::About, about(entry, now, width, awaiting), height, block), left);
         mouse.add(left, super::mouse::Target::AntColumn(0));
         let block = style::block(" now ".to_owned(), focused && self.column == Column::Now);
         frame.render_widget(self.scroll(Column::Now, status, height, block), right);
@@ -472,9 +473,10 @@ impl Page {
 
 /// Where and how the ant runs, its labels lined up, in lines of at most `width` characters: the whoami and profile
 /// wrapped, under their labels, the other values cut.
-fn about(entry: Option<&ColonyEntry>, now: DateTime<Utc>, width: usize) -> Vec<Line<'static>> {
+fn about(entry: Option<&ColonyEntry>, now: DateTime<Utc>, width: usize, awaiting: bool) -> Vec<Line<'static>> {
     let Some(entry) = entry else {
-        return style::wrapped(vec![Line::styled("not in the colony: no daemon serves it now", style::dim())], width);
+        let text = if awaiting { super::nav::AWAITING } else { "not in the colony: no daemon serves it now" };
+        return style::wrapped(vec![Line::styled(text, style::dim())], width);
     };
     let rows = crate::ants::ant::about(entry, now);
     let label = rows.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
@@ -507,7 +509,11 @@ fn status(
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let moved = data.looks.identity(ant).and_then(|i| i.moved.as_ref());
-    let holds = crate::ants::ant::holds(ant, entry, moved, now);
+    let holds = if moved.is_none() && super::nav::awaiting(data, ant, now) {
+        vec![super::nav::AWAITING.to_owned()]
+    } else {
+        crate::ants::ant::holds(ant, entry, moved, now)
+    };
     if holds.is_empty() {
         lines.push(Line::styled(format!("nothing holds {ant} back"), style::dim()));
     }

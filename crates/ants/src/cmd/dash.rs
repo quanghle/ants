@@ -149,7 +149,7 @@ impl Dash {
             live::Event::Approval(update) => model.approval(update),
             live::Event::FollowEnded(Ok(())) => {}
             live::Event::FollowEnded(Err(e)) => model.failed("following the tool requests", &e, now),
-            live::Event::Colony(Ok(entries)) => model.live.colony(entries, now),
+            live::Event::Colony(Ok(snapshot)) => model.live.colony(snapshot.entries, snapshot.started),
             live::Event::Colony(Err(e)) => model.failed("reading the colony", &e, now),
             live::Event::History(thread, read) => model.history_loaded(&thread, read, now),
             live::Event::Decided(outcome) => model.decided(outcome, now),

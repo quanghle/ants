@@ -191,3 +191,40 @@ fn a_late_send_warning_does_not_replace_a_new_command_status() {
     assert_eq!(m.ui.bar.status, Some(Status { text: "sending…".into(), tone: Tone::Busy }));
     assert!(m.notice_at(at(2)).is_some_and(|notice| notice.text.contains(warning)));
 }
+
+#[test]
+fn a_stalled_colony_snapshot_during_a_conversation() {
+    use crate::test_support::colony::entry;
+
+    let mut m = model();
+    let thread = ThreadId::generate();
+    m.pages.push(Page::Thread(thread::Page::new(thread.clone())));
+    let snapshot = |now| {
+        live::Event::Colony(Ok(live::Snapshot {
+            started: now,
+            entries: (0..52).map(|i| entry(&format!("dev-{i}"), 120, if i == 0 { 60 } else { 8 }, now)).collect(),
+        }))
+    };
+    let mark = |m: &crate::tui::model::Model, i, t| nav::ant_marker(&m.data, &user(&format!("dev-{i}")), at(t)).0;
+    m.take(snapshot(at(0)), at(0));
+    assert_eq!(mark(&m, 0, 0), "○");
+    assert_eq!(mark(&m, 1, 0), "●");
+    m.take(live::Event::Colony(Err(anyhow::anyhow!("timeout"))), at(10));
+    assert_eq!(mark(&m, 1, 13), "?");
+    assert_eq!(mark(&m, 0, 13), "○");
+    for t in 11_i64..=25 {
+        m.take(live::Event::Stored(Ok(vec![message(t.cast_unsigned(), &thread, "dev-1", "alice", "reply")])), at(t));
+    }
+    m.paste("draft", at(25));
+    assert!(m.data.live.summary(&thread).is_some());
+    assert_eq!(m.ui.bar.text(), "draft");
+    for i in 0..52 {
+        assert_eq!(mark(&m, i, 25), "?");
+    }
+    m.take(snapshot(at(17)), at(26));
+    assert_eq!(mark(&m, 1, 30), "?");
+    m.take(snapshot(at(31)), at(31));
+    assert_eq!(mark(&m, 0, 31), "○");
+    assert_eq!(mark(&m, 1, 31), "●");
+    assert!(matches!(m.page(), Page::Thread(_)));
+}

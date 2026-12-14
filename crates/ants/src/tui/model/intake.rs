@@ -37,7 +37,7 @@ impl Model {
             live::Event::Decided(outcome) => return self.answered(outcome, now).into_iter().collect(),
             live::Event::FollowEnded(Ok(())) => {}
             live::Event::FollowEnded(Err(e)) => self.failed("following the tool requests", &e, now),
-            live::Event::Colony(Ok(entries)) => self.data.live.colony(entries, now),
+            live::Event::Colony(Ok(snapshot)) => self.data.live.colony(snapshot.entries, snapshot.started),
             live::Event::Colony(Err(e)) => self.failed("reading the colony", &e, now),
             live::Event::History(thread, read) => {
                 let read = read.map(|entries| self.tools(entries));

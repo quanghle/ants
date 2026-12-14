@@ -79,8 +79,33 @@ pub fn items(data: &Data, selected: &Item, _now: DateTime<Utc>) -> Vec<Item> {
     items
 }
 
-/// The ant's state at a glance: whether its daemon beats, else what holds it back, else whether it is busy.
-pub fn marker(entries: &[&ColonyEntry], now: DateTime<Utc>) -> (&'static str, Color) {
+pub const AWAITING: &str = "awaiting refresh";
+
+/// A heartbeat that expired during or after the read needs another observation.
+pub fn awaiting(data: &Data, ant: &UserId, now: DateTime<Utc>) -> bool {
+    let Some(at) = data.live.colony_at else { return true };
+    if (now - at).to_std().unwrap_or_default() > ants_client::teams::STALE_AFTER {
+        return true;
+    }
+    let mut expired = false;
+    for entry in data.live.colony.iter().filter(|e| e.ant == *ant) {
+        if colony::State::of(entry, now) == colony::State::Live {
+            return false;
+        }
+        expired |= colony::State::of(entry, at) == colony::State::Live;
+    }
+    expired
+}
+
+pub fn ant_marker(data: &Data, ant: &UserId, now: DateTime<Utc>) -> (&'static str, Color) {
+    if awaiting(data, ant, now) {
+        return ("?", style::WARNING);
+    }
+    let entries: Vec<_> = data.live.colony.iter().filter(|e| e.ant == *ant).collect();
+    marker(&entries, now)
+}
+
+fn marker(entries: &[&ColonyEntry], now: DateTime<Utc>) -> (&'static str, Color) {
     let live: Vec<&&ColonyEntry> =
         entries.iter().filter(|e| colony::State::of(e, now) == colony::State::Live).collect();
     let Some(entry) = live.first() else { return ("○", Color::DarkGray) };
@@ -166,8 +191,7 @@ fn line(
         }
         Item::NewTeam => Line::styled("+ new team", style::dim()),
         Item::Ant(ant) => {
-            let entries: Vec<&ColonyEntry> = data.live.colony.iter().filter(|e| e.ant == *ant).collect();
-            let (mark, color) = marker(&entries, now);
+            let (mark, color) = ant_marker(data, ant, now);
             Line::from(vec![
                 Span::styled(mark, Style::new().fg(color)),
                 Span::raw(" "),

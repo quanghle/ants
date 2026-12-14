@@ -11,6 +11,7 @@ use ants_proto::{CHAINS_BUCKET, COLONY_BUCKET, COLONY_TTL, ColonyEntry, LimitKin
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 
 use crate::ants::avatars::{self, Faces};
 use crate::text::{ago, short, since};
@@ -410,13 +411,39 @@ pub async fn list(js: &jetstream::Context) -> Result<Vec<ColonyEntry>> {
 
 /// [`list`] by one batched direct get, for a view reading the colony every while.
 pub async fn read(js: &jetstream::Context) -> Result<Vec<ColonyEntry>> {
-    let Ok(found) = crate::buckets::latest_in(js, COLONY_BUCKET, &subject::kv_all(COLONY_BUCKET)).await else {
-        // A restart of nats-server drops the bucket, held in memory: listing creates it again.
-        return list(js).await;
+    let started = std::time::Instant::now();
+    let filter = subject::kv_all(COLONY_BUCKET);
+    let batch = crate::buckets::latest_in(js, COLONY_BUCKET, &filter);
+    let Ok(Ok(found)) = tokio::time::timeout(Duration::from_secs(3), batch).await else {
+        tracing::debug!(elapsed = ?started.elapsed(), "colony batch unavailable, listing keys");
+        let entries = read_keys(js).await?;
+        tracing::debug!(elapsed = ?started.elapsed(), count = entries.len(), "colony snapshot by key");
+        return Ok(entries);
     };
     let mut entries: Vec<ColonyEntry> = found.iter().filter_map(|(key, value)| colony::entry_in(key, value)).collect();
     entries.sort_unstable_by(|a, b| a.ant.cmp(&b.ant));
+    tracing::debug!(elapsed = ?started.elapsed(), count = entries.len(), "colony snapshot by batch");
     Ok(entries)
+}
+
+/// Recreate the in-memory bucket after a server restart. Overlap a bounded number of gets
+/// so a remote read does not pay one round trip per ant in sequence.
+async fn read_keys(js: &jetstream::Context) -> Result<Vec<ColonyEntry>> {
+    let kv = bus::ensure_colony(js, COLONY_TTL).await?;
+    let mut keys: Vec<String> = kv.keys().await?.try_collect().await?;
+    keys.sort();
+    let entries: Vec<Option<ColonyEntry>> = stream::iter(keys)
+        .map(|key| {
+            let kv = &kv;
+            async move {
+                let value = kv.guarded_get(&key).await.with_context(|| format!("reading {key} in the colony"))?;
+                Ok::<_, anyhow::Error>(value.and_then(|v| colony::entry_in(&key, &v)))
+            }
+        })
+        .buffered(8)
+        .try_collect()
+        .await?;
+    Ok(entries.into_iter().flatten().collect())
 }
 
 /// Print the colony: its settings, then a table, or with `json` the settings and then one entry per line.
@@ -879,6 +906,8 @@ mod tests {
         let ants: Vec<&str> = listed.iter().map(|e| e.ant.as_str()).collect();
         assert_eq!(ants, ["dev-a", "dev-b"]);
         assert_eq!(listed[0], entry("dev-a", 60, 0, now));
+        assert_eq!(read_keys(&human).await.unwrap(), listed);
+        assert_eq!(read(&human).await.unwrap(), listed);
 
         registrations.remove(0).deregister().await;
         let listed = list(&human).await.unwrap();

@@ -36,7 +36,24 @@ use crate::tools::{self, Update};
 /// following the tool requests starts again after it ended.
 const REREAD: Duration = Duration::from_secs(5);
 /// How often the colony is read.
-const COLONY_EVERY: Duration = Duration::from_secs(10);
+const COLONY_EVERY: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+pub struct Snapshot {
+    pub entries: Vec<ColonyEntry>,
+    /// A heartbeat expiring after the read began may already have been renewed.
+    pub started: chrono::DateTime<Utc>,
+}
+
+/// Bound the whole snapshot, including fallback, even when individual requests keep making progress.
+async fn colony_snapshot(read: impl Future<Output = Result<Vec<ColonyEntry>>>) -> Result<Snapshot> {
+    let started = Utc::now();
+    let deadline = tokio::time::Instant::now() + COLONY_EVERY * 2;
+    let entries = tokio::time::timeout_at(deadline, read).await.context("colony snapshot timed out")??;
+    // Timeout polls a ready read first, even when the runtime resumed past the deadline.
+    anyhow::ensure!(tokio::time::Instant::now() < deadline, "colony snapshot timed out");
+    Ok(Snapshot { entries, started })
+}
 
 /// Connect as `name` for a live view of what `nats`'s human reads in the window `since`: the feed, and the state to
 /// take its events into, with the threads the human archived or left idle to be left out.
@@ -94,7 +111,7 @@ pub enum Event {
     /// Following the tool requests ended, and why if it failed; it starts again after a while.
     FollowEnded(Result<()>),
     /// The colony read, or why reading it failed.
-    Colony(Result<Vec<ColonyEntry>>),
+    Colony(Result<Snapshot>),
     /// The history of a thread, as [`Feed::load_history`] asked.
     History(ThreadId, Result<Vec<Entry>>),
     /// The outcome of [`Feed::decide`] or [`Feed::allow_all`]: the line saying so, or why the decision was not stored.
@@ -310,7 +327,7 @@ pub struct Feed {
     follow: Option<LocalBoxFuture<'static, Result<()>>>,
     /// When following the tool requests may start again.
     follow_at: Instant,
-    colony: Option<LocalBoxFuture<'static, Result<Vec<ColonyEntry>>>>,
+    colony: Option<LocalBoxFuture<'static, Result<Snapshot>>>,
 }
 
 impl Feed {
@@ -487,7 +504,7 @@ impl Feed {
     fn read_colony(&mut self) {
         if self.colony.is_none() {
             let js = self.js.clone();
-            self.colony = Some(async move { colony::read(&js).await }.boxed_local());
+            self.colony = Some(async move { colony_snapshot(colony::read(&js)).await }.boxed_local());
         }
     }
 

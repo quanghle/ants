@@ -3,7 +3,7 @@
 //! owner and the messenger marked) and of its latest activity ([`super::activity`]); on a small screen, one line
 //! summing them up.
 
-use ants_proto::{ChannelEntry, ChannelId, ColonyEntry, UserId};
+use ants_proto::{ChannelEntry, ChannelId, UserId};
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -116,8 +116,7 @@ fn about(entry: Option<&ChannelEntry>, width: usize, rows: usize) -> Vec<Line<'s
 pub fn member(user: &UserId, entry: &ChannelEntry, data: &Data, now: DateTime<Utc>) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     if !data.is_human(user) {
-        let entries: Vec<&ColonyEntry> = data.live.colony.iter().filter(|e| e.ant == *user).collect();
-        let (mark, color) = nav::marker(&entries, now);
+        let (mark, color) = nav::ant_marker(data, user, now);
         spans.extend([Span::styled(mark, Style::new().fg(color)), Span::raw(" "), data.looks.face(user)]);
         spans.push(Span::raw(" "));
     }
