@@ -693,7 +693,8 @@ fn a_daemon_gives_up_draining_for_an_upgrade_after_the_drain_limit() {
     let daemon = fixture.spawn_daemon(&mut command, "daemon.log");
     daemon.wait_log("serving inbox", 1);
     let ask = fixture.ants(&["ask", "--wait", "@dev-a", "never", "finishes"]);
-    let reply = std::thread::spawn(move || run(ask));
+    // JetStream can take a full 60s after the last progress ack to redeliver. Allow time for the reply too.
+    let reply = std::thread::spawn(move || run_with_timeout(ask, Duration::from_secs(120)));
     let pid = wait_until(WAIT, POLL, || {
         std::fs::read_to_string(&gate)
             .ok()
@@ -722,7 +723,13 @@ fn a_daemon_gives_up_draining_for_an_upgrade_after_the_drain_limit() {
     let replacement = fixture.spawn_daemon(&mut command, "replacement.log");
     let reply = reply.join().unwrap();
     let stdout = String::from_utf8_lossy(&reply.stdout);
-    assert!(reply.status.success() && stdout.contains("never finishes"), "{stdout}\n{}", replacement.log());
+    assert!(
+        reply.status.success() && stdout.contains("never finishes"),
+        "ask exited with {}\nstdout:\n{stdout}\nstderr:\n{}\nreplacement log:\n{}",
+        reply.status,
+        String::from_utf8_lossy(&reply.stderr),
+        replacement.log()
+    );
     drop(replacement);
     drop(server);
     let _ = std::fs::remove_dir_all(dir);
@@ -1339,9 +1346,13 @@ fn unbriefed(text: &str) -> String {
 }
 
 /// Run `command` to completion, killing it after [`WAIT`].
-fn run(mut command: Command) -> Output {
+fn run(command: Command) -> Output {
+    run_with_timeout(command, WAIT)
+}
+
+fn run_with_timeout(mut command: Command, timeout: Duration) -> Output {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    if !ants_test_support::holds_within(WAIT, || child.try_wait().unwrap().is_some()) {
+    if !ants_test_support::holds_within(timeout, || child.try_wait().unwrap().is_some()) {
         let _ = child.kill();
     }
     child.wait_with_output().unwrap()
