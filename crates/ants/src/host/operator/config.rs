@@ -170,6 +170,7 @@ struct TiersFile {
 #[serde(deny_unknown_fields)]
 struct File {
     socket: PathBuf,
+    mtls: Option<super::mtls::Config>,
     nats: String,
     #[serde(default = "default_signing_key")]
     signing_key: PathBuf,
@@ -200,6 +201,7 @@ fn default_db() -> PathBuf {
 pub(crate) struct Config {
     /// The Unix socket the service listens on.
     pub(crate) socket: PathBuf,
+    pub(super) mtls: Option<super::mtls::Config>,
     /// The NATS server the accounts are pushed to, as a user of its system account.
     pub(crate) nats: String,
     /// The seed of the operator's signing key (`O…`): what signs every account JWT.
@@ -226,6 +228,7 @@ impl Config {
         let team = file.tiers.team.unwrap_or_default().over("team", defaults.team)?;
         Ok(Self {
             socket: resolve(file.socket),
+            mtls: file.mtls,
             nats: file.nats,
             signing_key: resolve(file.signing_key),
             system_key: resolve(file.system_key),

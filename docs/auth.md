@@ -223,7 +223,27 @@ conn = 64
 leaf = 0                                 # leaf node connections of both accounts; 0: the host permits no uplinks
 ```
 
-`SIGHUP` reads the tiers and peers again. The kernel tells each connection's user (`SO_PEERCRED` on Linux, `getpeereid` on macOS); no token is shared on disk, and a user no `[[peers]]` entry names is refused. The requests are HTTP/1.1 and JSON over the socket:
+To serve services on another host, add an optional listener alongside the required Unix socket and Unix peers.
+
+```toml
+[mtls]
+listen = "10.0.1.5:8443"
+cert = "operator-chain.pem"
+key = "operator-key.pem"
+client_ca = "internal-ca.pem"
+
+[[mtls.peers]]
+uri = "urn:ants:accounts"
+role = "accounts"
+
+[[mtls.peers]]
+uri = "urn:ants:signer"
+role = "signer"
+```
+
+Use a literal loopback, RFC 1918 or IPv6 unique local address. Restrict access to the private VLAN. Keep the server key readable only by the operator. Paths resolve relative to the configuration file. Issue a distinct client certificate to each caller from the configured internal CA. Include exactly one URI subject alternative name (SAN), matching a listed `uri` byte for byte. A common name or DNS SAN grants no role. The same URI can remain on a replacement certificate. Restart after changing TLS configuration or rotating certificates. Without `[mtls]`, no TCP port opens.
+
+`SIGHUP` reads the tiers and Unix peers again. The kernel tells each connection's user (`SO_PEERCRED` on Linux, `getpeereid` on macOS); no token is shared on disk, and a user no `[[peers]]` entry names is refused. The requests are HTTP/1.1 and JSON over either transport:
 
 | Request | Does |
 | --- | --- |

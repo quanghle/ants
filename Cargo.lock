@@ -182,6 +182,7 @@ dependencies = [
  "rmcp",
  "rusqlite",
  "rustls-native-certs",
+ "rustls-webpki",
  "scrypt",
  "serde",
  "serde_json",

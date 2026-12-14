@@ -1,6 +1,5 @@
-//! The operator's internal RPC: HTTP/1.1 and JSON over a Unix socket. The user a connection's peer runs as, which the
-//! kernel tells (`SO_PEERCRED` on Linux, `getpeereid` elsewhere), decides what it may ask ([`Role`]); no token or
-//! other secret is shared on disk.
+//! HTTP/1.1 and JSON over a Unix socket or mutual TLS. The kernel supplies the Unix peer UID. The private
+//! client CA authenticates the TLS peer's URI SAN. Both transports use the same role checks.
 //!
 //! - `POST /internal/v1/accounts` `{"host_spec": …, "tier": "personal"|"team"}`: create a colony's accounts.
 //! - `PUT /internal/v1/accounts/{bus_pub}` `{"host_spec"?: …, "tier"?: …}`: change them.
@@ -33,9 +32,23 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 /// Serve the requests of one connection, as the peer's user allows.
 pub(crate) async fn serve_connection(operator: Arc<Operator>, stream: UnixStream) -> Result<()> {
     let uid = stream.peer_cred().context("reading the peer's credentials")?.uid();
+    serve_stream(operator, stream, Peer::Unix(uid)).await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Peer {
+    Unix(u32),
+    Tls(Role),
+}
+
+pub(super) async fn serve_stream(
+    operator: Arc<Operator>,
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    peer: Peer,
+) -> Result<()> {
     let service = service_fn(move |request| {
         let operator = operator.clone();
-        async move { Ok::<_, std::convert::Infallible>(handle(&operator, uid, request).await) }
+        async move { Ok::<_, std::convert::Infallible>(handle(&operator, peer, request).await) }
     });
     hyper::server::conn::http1::Builder::new()
         .serve_connection(TokioIo::new(stream), service)
@@ -151,8 +164,12 @@ fn route<'a>(method: &Method, parts: &[&'a str]) -> Result<Route<'a>, Response<F
     }
 }
 
-async fn handle(operator: &Arc<Operator>, uid: u32, request: Request<Incoming>) -> Response<Full<Bytes>> {
-    let Some(role) = operator.role(uid) else {
+async fn handle(operator: &Arc<Operator>, peer: Peer, request: Request<Incoming>) -> Response<Full<Bytes>> {
+    let (uid, role) = match peer {
+        Peer::Unix(uid) => (Some(uid), operator.role(uid)),
+        Peer::Tls(role) => (None, Some(role)),
+    };
+    let Some(role) = role else {
         tracing::warn!(uid, "refused a peer that no [[peers]] entry names");
         return error(StatusCode::FORBIDDEN, "forbidden", "this user is not served");
     };

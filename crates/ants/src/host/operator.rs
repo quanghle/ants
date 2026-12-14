@@ -6,7 +6,7 @@
 //! key (`strict_signing_key_usage`). The service ([`service::serve`]) signs and pushes the two NATS accounts of each colony of
 //! the host ([`accounts`]), to the full resolver of the host's NATS server through its system account ([`sys`]),
 //! recording each colony in a database of its own ([`db`]), for requests of the other services of the host over a
-//! Unix socket whose peers it tells by their credentials ([`rpc`]).
+//! Unix socket or optional mutual TLS listener ([`rpc`]).
 
 use std::path::PathBuf;
 
@@ -17,6 +17,7 @@ pub(crate) mod accounts;
 pub(crate) mod config;
 pub(crate) mod db;
 pub(crate) mod init;
+mod mtls;
 pub(crate) mod rpc;
 pub(crate) mod service;
 pub(crate) mod sys;

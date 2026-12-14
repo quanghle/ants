@@ -497,12 +497,15 @@ pub(crate) async fn serve(path: std::path::PathBuf) -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let config = Config::load(&path)?;
     let operator = Operator::open(&config)?;
+    let tls = config.mtls.as_ref().map(|settings| settings.bind(&path)).transpose()?;
+    let mut secure = std::pin::pin!(super::mtls::serve(tls, operator.clone()));
     let listener = bind(&config.socket)?;
     tracing::info!(socket = %config.socket.display(), "ants host operator serving");
     let (mut hup, mut term) = (signal(SignalKind::hangup())?, signal(SignalKind::terminate())?);
     let mut serving = std::pin::pin!(serve_on(operator.clone(), listener, std::future::pending()));
     loop {
         tokio::select! {
+            served = &mut secure => return served,
             served = &mut serving => return served,
             _ = hup.recv() => match Config::load(&path) {
                 Ok(config) => {

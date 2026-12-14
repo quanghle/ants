@@ -27,6 +27,7 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 jiff.workspace = true
+rustls-webpki = { version = "0.103.17", optional = true, default-features = false }
 rustls-native-certs = "0.8.3"
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
 tracing.workspace = true
@@ -48,7 +49,7 @@ url = { workspace = true, optional = true }
 [features]
 # The services of a shared host (`ants host`), off in the release archives of users' machines: the host builds with
 # `--features host`.
-host = ["dep:rusqlite", "dep:url"]
+host = ["dep:rusqlite", "dep:rustls-webpki", "dep:url"]
 
 [dev-dependencies]
 agent-client-protocol = { workspace = true, features = ["stdio"] }
