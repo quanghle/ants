@@ -77,8 +77,11 @@ review, then a new task. An ant builds one task at a time (`max_building`, defau
 beside it and at most three tasks parked on review (`max_parked_on_review`); a parked task frees its slot (quang,
 2026-12-01, ants-h38qy, C6).
 
-Nothing starts for an ant that is paused, signed out, waiting out a provider limit, unable to start its harness, or set
-to `dispatch = false` (messages only), nor on a paused board. While an ant is held, its pool tasks stay open to the
+Nothing starts for an ant that is paused, set to `dispatch = false` (messages only) or waiting out a rate limit, nor on
+a paused board, whatever its fallbacks. An ant whose own harness is signed out, out of quota or failing to start is held
+only while no fallback can take the task: a fallback that is up, not passed over, and able to enforce the attempt's
+trail gate when the task requires one starts the attempt instead (quang, 2026-12-11, ants-ygv). So is an ant whose model
+is not available (planned; quang, 2026-12-14, ants-p0n, ants-g15). While an ant is held, its pool tasks stay open to the
 others, and what is due to it starts once the hold ends (ants-r0ilb.22). A restart, a lost wake or a dead letter loses
 no task (ants-r0ilb.22; docs/tasks.md#the-model).
 
