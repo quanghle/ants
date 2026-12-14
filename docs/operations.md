@@ -104,7 +104,7 @@ scripts/install-units.sh --colony work --signer     # ants-daemon@work, ants-nat
 scripts/install-units.sh --colony work --managed-nats --config ~/.ants/colonies/work/config.toml
 ```
 
-`--config` defaults to `~/.ants/colonies/NAME/config.toml` and `--nats-conf` to `~/.config/ants/colonies/NAME/leaf.conf` with `--colony`. NAME is lowercase letters, digits, `-` and `_`, starting with a letter or digit, at most 63 bytes, as for `[colonies.NAME]`. The channel manager, webhook ingress, tunnels and bridge are the machine's services and take no colony.
+`--config` defaults to `~/.ants/colonies/NAME/config.toml` and `--nats-conf` to `~/.config/ants/colonies/NAME/leaf.conf` with `--colony`. NAME uses lowercase ASCII letters, ASCII digits, `-` and `_`, starting with a letter or digit, at most 63 bytes, as for `[colonies.NAME]`. The channel manager, webhook ingress, tunnels and bridge are the machine's services and take no colony.
 
 | Service | macOS (`~/Library/Logs/ants/NAME/`) | Linux & WSL |
 |---|---|---|
