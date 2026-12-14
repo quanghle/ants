@@ -102,8 +102,18 @@ mod tests {
     #[test]
     fn what_a_leaf_node_stores_and_acks_crosses_its_uplink_after_an_update_of_the_bus_s_account() {
         let (m1, dev): (Machine, UserId) = ("m1".parse().unwrap(), "dev-a".parse().unwrap());
-        for role in [LeafRole::Ant, LeafRole::Human] {
-            let leaf = Permissions::for_leaf(&m1, [(&dev, role)]).publish;
+        let services_only = |approver, keeper| {
+            let mut leaf = Permissions::for_leaf(&m1, std::iter::empty::<(&UserId, LeafRole)>());
+            crate::auth::uplink::merge_services(&mut leaf, approver, false, keeper);
+            leaf
+        };
+        for (role, permissions) in [
+            ("ant", Permissions::for_leaf(&m1, [(&dev, LeafRole::Ant)])),
+            ("human", Permissions::for_leaf(&m1, [(&dev, LeafRole::Human)])),
+            ("keeper", services_only(false, true)),
+            ("approver", services_only(true, false)),
+        ] {
+            let leaf = permissions.publish;
             for (service, _) in services() {
                 let used: Vec<_> = leaf.iter().filter_map(|allowed| under(service, allowed)).collect();
                 let found = |rest: &Vec<&str>| rest.split_last().is_some_and(|(_, before)| !before.contains(&"*"));

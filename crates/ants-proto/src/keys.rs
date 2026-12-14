@@ -44,6 +44,10 @@ pub fn inbox_prefix(user: &UserId) -> String {
     format!("_INBOX.{user}")
 }
 
+/// Reply prefix of the connections of `ants keeper`: [`inbox_prefix`] of [`UserId::keeper`], a reserved name, so no
+/// ant's own reply inboxes cover it.
+pub const KEEPER_INBOX: &str = "_INBOX.keeper";
+
 /// The one key of [`crate::COLONY_SETTINGS_BUCKET`], holding the colony's [`crate::ColonySettings`].
 pub const COLONY_SETTINGS_KEY: &str = "colony";
 
@@ -385,6 +389,12 @@ pub fn channel_manager_serving_key() -> String {
     format!("{}.serve", UserId::channel_manager())
 }
 
+/// Key of the [`Serving`] of `ants keeper` in [`crate::WEBHOOKS_BUCKET`], put on connecting and every
+/// [`SERVING_EVERY`] while it runs. `keeper` is a reserved name, so no webhook writes it.
+pub fn keeper_serving_key() -> String {
+    format!("{}.serve", UserId::keeper())
+}
+
 /// The version of ants, the same for every crate of the workspace.
 pub const ANTS_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -393,7 +403,7 @@ pub const SERVING_EVERY: Duration = Duration::from_hours(1);
 
 /// What a process that is no daemon, yet uses credentials `ants auth` issues, publishes of the ants it runs: `ants
 /// webhook serve` and each schedule as the value of their marker ([`webhook_marker_key`]), `ants channel serve` under
-/// [`channel_manager_serving_key`]. Daemons publish the same in their [`ColonyEntry`]. Readers should treat unknown
+/// [`channel_manager_serving_key`] and `ants keeper` under [`keeper_serving_key`]. Daemons publish the same in their [`ColonyEntry`]. Readers should treat unknown
 /// fields as additions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Serving {

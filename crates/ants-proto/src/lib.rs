@@ -109,17 +109,17 @@ pub use ids::{BuiltinAnt, ChannelId, JsDomain, Machine, Reaction, Role, RunId, T
 pub use inbox::{ChannelNotify, ChannelReadMarkers, HeldNotices, NotifyPrefs, ReadMarker};
 pub(crate) use keys::STORAGE_WARNING_PREFIX;
 pub use keys::{
-    ANTS_VERSION, COLONY_SETTINGS_KEY, Feed, SERVING_EVERY, SPARE_READERS, Serving, TRAIL_ANSWERING, TRAIL_RUNS_INDEX,
-    TRAIL_STEPS, assisted_marks_key, assisted_owner_key, assisted_reminders_key, assisted_withdrawal_key, attempt_key,
-    chan_consumer, chan_reader, channel_manager_serving_key, channel_reads_key, channel_seen_key, daily_spend_key,
-    dead_reader, done_key, done_mark_key, done_reader, escalation_deadlines_key, held_key, inbox_consumer,
-    inbox_prefix, link_key, link_outbox, links_to, marks_key, mention_key, message_mark_key, notes_consumer,
-    notify_consumer, owner_key, owner_outbox, owner_record_id, parse_daily_spend_key, parse_link_key,
-    parse_reaction_key, parse_thread_spend_key, parse_trail_run_key, parse_webhook_marker_key, reaction_key,
-    reactions_to, reminders_key, sent_reader, session_key, spare_readers, storage_warning_key, summary_key,
-    thread_origin_key, thread_spend_key, title_key, trail_answering_key, trail_call_key, trail_run_key,
-    trail_runs_index_key, trail_runs_reader, trail_session_key, trail_step_key, unserved_key, webhook_marker_key,
-    webhook_seen_key,
+    ANTS_VERSION, COLONY_SETTINGS_KEY, Feed, KEEPER_INBOX, SERVING_EVERY, SPARE_READERS, Serving, TRAIL_ANSWERING,
+    TRAIL_RUNS_INDEX, TRAIL_STEPS, assisted_marks_key, assisted_owner_key, assisted_reminders_key,
+    assisted_withdrawal_key, attempt_key, chan_consumer, chan_reader, channel_manager_serving_key, channel_reads_key,
+    channel_seen_key, daily_spend_key, dead_reader, done_key, done_mark_key, done_reader, escalation_deadlines_key,
+    held_key, inbox_consumer, inbox_prefix, keeper_serving_key, link_key, link_outbox, links_to, marks_key,
+    mention_key, message_mark_key, notes_consumer, notify_consumer, owner_key, owner_outbox, owner_record_id,
+    parse_daily_spend_key, parse_link_key, parse_reaction_key, parse_thread_spend_key, parse_trail_run_key,
+    parse_webhook_marker_key, reaction_key, reactions_to, reminders_key, sent_reader, session_key, spare_readers,
+    storage_warning_key, summary_key, thread_origin_key, thread_spend_key, title_key, trail_answering_key,
+    trail_call_key, trail_run_key, trail_runs_index_key, trail_runs_reader, trail_session_key, trail_step_key,
+    unserved_key, webhook_marker_key, webhook_seen_key,
 };
 pub use keys::{
     MAP_CREDIT, MAP_DREAM, MAP_HUMAN_CREDIT, MAP_MARK, MAP_RETIRED, trail_map_credit_key, trail_map_human_credit_key,

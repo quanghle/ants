@@ -165,8 +165,8 @@ fn kv_entries() {
     let reacted = Reacted::new("eyes".parse().unwrap(), vec![user("alice"), user("dev-b")]);
     for (kind, outcome, responder) in [
         ("listed", ReactionsOutcome::Listed { reactions: vec![reacted] }, ReactionsResponder::Webhook),
-        ("applied", ReactionsOutcome::Applied { changed: true }, ReactionsResponder::Signer),
-        ("unknown", ReactionsOutcome::Unknown, ReactionsResponder::Signer),
+        ("applied", ReactionsOutcome::Applied { changed: true }, ReactionsResponder::Keeper),
+        ("unknown", ReactionsOutcome::Unknown, ReactionsResponder::Keeper),
     ] {
         let reply = ReactionsReply { request_id: id(1), ant: user("dev-a"), message: id(2), outcome, responder };
         snap(&format!("reactions_reply_{kind}"), &reply);

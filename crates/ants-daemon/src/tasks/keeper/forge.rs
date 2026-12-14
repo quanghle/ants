@@ -369,7 +369,7 @@ async fn handle(
         };
         let quiet = event.quiet(&aliases, &task, &thread, &reviewing);
         if let Some(text) = event.notice(&ant, &aliases, &quiet) {
-            let notice = Envelope { id: event.notice_id(), ..Envelope::on_thread(thread, UserId::signer(), ant, text) };
+            let notice = Envelope { id: event.notice_id(), ..Envelope::on_thread(thread, UserId::keeper(), ant, text) };
             send_notice(js, &notice).await?;
         }
     }

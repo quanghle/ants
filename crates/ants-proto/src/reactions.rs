@@ -160,8 +160,8 @@ pub struct ReactionsReply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReactionsResponder {
-    /// `ants signer`, which answers changes as well.
-    Signer,
+    /// `ants keeper`, which answers changes as well.
+    Keeper,
     /// A `[[human]]` connection of `ants webhook serve`, which answers only requests for the reactions.
     Webhook,
 }
@@ -211,7 +211,7 @@ mod tests {
             ant: request.ant.clone(),
             message: request.message,
             outcome: ReactionsOutcome::Unknown,
-            responder: ReactionsResponder::Signer,
+            responder: ReactionsResponder::Keeper,
         };
         assert_eq!(reply.check_subject(&request.reply_subject()), Ok(()));
         assert!(reply.check_subject("_INBOX.dev-b.reactions").is_err());

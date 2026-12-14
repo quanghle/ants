@@ -3,9 +3,9 @@
 //! uplink allow: the hub's sourcing of the leaf's outbox ([`Permissions::for_leaf_store`]).
 
 use super::{Permissions, flow_control_subject};
+use crate::{AdminPayload, Machine, OUTBOX_CONSUMER, OUTBOX_STREAM, Role, UserId, subject};
 #[cfg(doc)]
 use crate::{AssistantOf, EnrollRequest, RenewRequest};
-use crate::{Machine, OUTBOX_CONSUMER, OUTBOX_STREAM, Role, UserId, subject};
 
 /// The reply subjects nats-server gives a request that crosses a service import, in the exporting account.
 const SERVICE_REPLIES: &str = "_R_.>";
@@ -91,6 +91,8 @@ impl Permissions {
         }
         // The machine's host connection, which its daemon makes through the leaf node.
         let host = Self::for_host(machine);
+        // Keep the $O.> import for admin payloads even on a leaf with no ants or humans.
+        leaf.publish.push(AdminPayload::chunks_of(machine).replace('*', "_"));
         leaf.publish.extend(host.publish);
         leaf.subscribe.extend(host.subscribe);
         for (all, new) in [

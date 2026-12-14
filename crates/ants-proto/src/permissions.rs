@@ -90,13 +90,14 @@ impl Permissions {
 }
 
 /// The version of the permissions `ants auth` gives credentials of every kind (ants, humans, webhooks, leaf node
-/// uplinks, the channel manager, enrollment), stamped into each user JWT it issues as the tag
+/// uplinks, the channel manager, the keeper, enrollment), stamped into each user JWT it issues as the tag
 /// [`PermissionsVersion::tag`]. A connection for normal operation requires this version; older
 /// credentials must be manually renewed or reissued.
 ///
 /// Bump it whenever the permissions of any role change: [`Permissions::for_user`], [`Permissions::for_web`],
 /// [`Permissions::for_assistant`], [`Permissions::for_leaf`],
-/// [`Permissions::for_webhook`], [`Permissions::for_channel_manager`], [`Permissions::for_host`],
+/// [`Permissions::for_webhook`], [`Permissions::for_channel_manager`], [`Permissions::for_keeper`],
+/// [`Permissions::for_host`],
 /// [`Permissions::for_enrollment`],
 /// [`Permissions::for_enroll_approver`], [`Permissions::for_reactions_responder`], [`Permissions::for_trail_keeper`],
 /// [`Permissions::for_team_keeper`], [`Permissions::for_task_keeper`], [`Permissions::for_forge`],
@@ -105,7 +106,7 @@ impl Permissions {
 /// or [`Permissions::with_js_domain`], or
 /// the other claims `ants auth` puts in a
 /// user JWT.
-pub const PERMISSIONS_VERSION: PermissionsVersion = PermissionsVersion(3);
+pub const PERMISSIONS_VERSION: PermissionsVersion = PermissionsVersion(4);
 
 /// A version of the permissions `ants auth` gives ([`PERMISSIONS_VERSION`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

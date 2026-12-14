@@ -264,6 +264,26 @@ pub fn sign_channel_manager(dir: &Path, js_domain: Option<&JsDomain>, public_key
     Ok(jwt)
 }
 
+/// Issue the credentials of the keeper, `ants keeper`, for the hub's JetStream domain if it has one, and write its
+/// `.creds` file to `out`: it hears the requests of tasks, teams, trails and reactions, answers each, and keeps the
+/// buckets held in memory ([`Permissions::for_keeper`]).
+pub fn issue_keeper(dir: &Path, js_domain: Option<&JsDomain>, out: &Path) -> Result<()> {
+    let key = KeyPair::new_user();
+    let jwt = sign_keeper(dir, js_domain, &key.public_key())?;
+    write_secret(out, &creds(&jwt, &seed(&key)?))
+}
+
+/// Sign the user JWT of the keeper for `public_key`, with the permissions [`issue_keeper`] gives, and record its key.
+pub fn sign_keeper(dir: &Path, js_domain: Option<&JsDomain>, public_key: &str) -> Result<String> {
+    check_user_key(public_key)?;
+    let account = load(&dir.join(ACCOUNT_SEED))?;
+    let permissions = Permissions::for_keeper(true).with_js_domain(js_domain);
+    let name = UserId::keeper();
+    let jwt = user_jwt(&account, public_key, name.as_str(), permissions, json!({}), None)?;
+    issued::record(dir, &Issued::new(public_key, name.as_str(), Kind::Keeper, None)?)?;
+    Ok(jwt)
+}
+
 /// Issue the host credentials of `machine`, for the hub's JetStream domain if it has one, and write their `.creds`
 /// file to `out`: with them the daemon serving the machine's ants records them in [`ants_proto::MACHINES_BUCKET`] and
 /// takes their admin orders ([`Permissions::for_host`]). They never expire.

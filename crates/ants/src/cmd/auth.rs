@@ -111,6 +111,19 @@ pub(crate) enum AuthCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Issue the credentials of the keeper, `ants keeper`: it hears the requests of tasks, teams, trails and
+    /// reactions and answers each, and keeps the buckets held in memory.
+    Keeper {
+        /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
+        #[arg(long, env = "ANTS_AUTH_DIR")]
+        dir: Option<PathBuf>,
+        /// Where to write the credentials (default: <dir>/keeper.creds).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Keep the NKey seed in the OS credential store, never in a file, as `ants auth user --store-key` does.
+        #[arg(long)]
+        store_key: bool,
+    },
     /// Issue the credentials of the channel manager, `ants channel serve`: it hears channel management requests and
     /// answers each once, reads the colony and the humans, writes the channels and posts in them.
     ChannelManager {
@@ -443,6 +456,19 @@ pub(crate) async fn run(conn: &Connection<'_>, command: AuthCommand) -> Result<(
                 auth::issue_channel_manager(&dir, domain, &out)?;
             }
             println!("{}\nrun: ants --creds {} channel serve", out.display(), out.display());
+            Ok(())
+        }
+        AuthCommand::Keeper { dir, out, store_key } => {
+            let dir = team_dir(dir)?;
+            let out = out.unwrap_or_else(|| dir.join(format!("{}.creds", UserId::keeper())));
+            if store_key {
+                let key = nkeys::KeyPair::new_user();
+                let jwt = auth::sign_keeper(&dir, domain, &key.public_key())?;
+                keys::issue_stored(&out, &jwt, &key, None, conn.nats).await?;
+            } else {
+                auth::issue_keeper(&dir, domain, &out)?;
+            }
+            println!("{}", out.display());
             Ok(())
         }
         AuthCommand::Host { machine, dir, out } => host_creds(&machine, dir, out, domain),
@@ -831,7 +857,10 @@ fn leaf_creds(
         println!("{ant} left the members of {machine} already: the uplink is issued without it");
     }
     let set = change.apply(&machine, kept, || {
-        anyhow::anyhow!("{} keeps no members of {machine}: add --ant, --human, --webhook or --forge", dir.display())
+        anyhow::anyhow!(
+            "{} keeps no members of {machine}: add --ant, --human, --webhook, --forge or --keeper",
+            dir.display()
+        )
     })?;
     auth::issue_leaf_for(&dir, &machine, &set, domain, &out)?;
     let third =

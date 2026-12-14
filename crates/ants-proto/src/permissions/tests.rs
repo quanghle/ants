@@ -17,6 +17,7 @@ mod channels;
 mod credentials;
 mod domains;
 mod humans;
+mod keeper;
 mod leaves;
 mod settings;
 mod stores;

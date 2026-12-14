@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use ants_daemon::records::direct_kv::{DirectKv, Lookup};
 use ants_daemon::{bus, teams};
-use ants_proto::{ENROLL_INBOX, Humans, IDENTITIES_BUCKET, JsDomain, Team, TeamDirectory, UserId};
+use ants_proto::{Humans, IDENTITIES_BUCKET, JsDomain, KEEPER_INBOX, Team, TeamDirectory, UserId};
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
 
@@ -112,7 +112,7 @@ pub async fn keeper(
     let creds = crate::auth::team_keeper_creds(dir, js_domain)?;
     let connect = async_nats::ConnectOptions::with_credentials(&creds)?
         .name("ants-teams")
-        .custom_inbox_prefix(ENROLL_INBOX)
+        .custom_inbox_prefix(KEEPER_INBOX)
         .connection_timeout(wait)
         .connect(url);
     let client = tokio::time::timeout(wait, connect).await.context("no answer from the server")??;

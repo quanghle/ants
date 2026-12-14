@@ -27,7 +27,7 @@ fn no_user_device_or_enrollment_takes_a_reserved_name() {
     init(&team).unwrap();
     issue_bootstrap(&team, Duration::ZERO, &dir.join("bootstrap.creds")).unwrap();
     let key = KeyPair::new_user().public_key();
-    for name in ["bootstrap", "signer", "channel-manager", "revoked", "system-messenger", "system-sage"] {
+    for name in ["bootstrap", "signer", "keeper", "channel-manager", "revoked", "system-messenger", "system-sage"] {
         let (user, out) = (p(name), dir.join(format!("{name}.creds")));
         for role in [Role::Human, Role::Ant] {
             let err = issue(&team, &user, role, None, &out).unwrap_err().to_string();
@@ -113,6 +113,14 @@ fn renewed_credentials_keep_what_they_are_for_a_new_key() {
     assert_eq!(issued::issued(&team).unwrap().pop().unwrap().kind, Kind::Observer);
     issue_channel_manager(&team, None, &out("channel-manager")).unwrap();
     renewed("channel-manager");
+    issue_keeper(&team, Some(&hub), &out("keeper")).unwrap();
+    let keeper = renewed("keeper");
+    assert_eq!((&keeper.finding.kind, keeper.finding.js_domain.as_ref()), (&creds::Kind::Keeper, Some(&hub)));
+    assert_eq!(keeper.finding.renew(), ["ants auth keeper --js-domain hub"]);
+    assert_eq!(issued::issued(&team).unwrap().pop().unwrap().kind, Kind::Keeper);
+    let carried = allowed(&verified_body(&keeper.jwt).unwrap().1);
+    let rights = Permissions::for_keeper(true).with_js_domain(Some(&hub));
+    assert_eq!((carried.publish, carried.subscribe), (rights.publish, rights.subscribe), "a hub keeper's rights");
     let m1: Machine = "m1".parse().unwrap();
     let members = members(&[p("dev-a"), p("dev-b")], &[p("alice")]);
     issue_leaf(&team, &m1, &members, &[p("hook")], EnrollApprover::With, Some(&hub), &out("leaf-m1")).unwrap();
@@ -135,6 +143,64 @@ fn renewed_credentials_keep_what_they_are_for_a_new_key() {
     let expiring = user_jwt(&account, &key, "dev-c", ant, json!({}), Some(now().unwrap() + 3600)).unwrap();
     let exp = verified(&renew(&team, &expiring, &KeyPair::new_user().public_key(), None).unwrap().jwt).unwrap().exp;
     assert!(exp.is_some_and(|exp| exp.abs_diff(now().unwrap() + 3600) <= 2), "{exp:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_leaf_uplink_carries_the_keepers_rights_without_its_buckets_and_renewal_keeps_them() {
+    use crate::node::members::Members;
+    use ants_daemon::secrets::creds;
+    let dir = ants_test_support::scratch_dir("leaf-keeper");
+    let team = dir.join("auth");
+    init(&team).unwrap();
+    let (m1, out): (Machine, _) = ("m1".parse().unwrap(), team.join("leaf-m1.creds"));
+    let carried = |jwt: &str| allowed(&verified_body(jwt).unwrap().1);
+
+    let members = Members { ants: vec![p("dev-a")], keeper: true, ..Default::default() };
+    issue_leaf_for(&team, &m1, &members, None, &out).unwrap();
+    let finding = creds::check(&out).unwrap();
+    let creds::Kind::Leaf { keeper, enroll_approver, forge, .. } = finding.kind else { panic!("{:?}", finding.kind) };
+    assert_eq!((keeper, enroll_approver, forge), (true, false, false));
+    assert_eq!(finding.renew()[0], "ants auth leaf m1 --ant dev-a --keeper");
+    let (jwt, _) = read_creds(&out).unwrap();
+    let uplink = carried(&jwt);
+    let rights = Permissions::for_keeper(false);
+    assert!(
+        rights
+            .publish
+            .iter()
+            .chain(&rights.subscribe)
+            .all(|s| uplink.publish.contains(s) || uplink.subscribe.contains(s))
+    );
+    for s in ["$JS.API.STREAM.UPDATE.KV_ants_colony", "$JS.API.STREAM.CREATE.KV_ants_presence"] {
+        assert!(!uplink.publish.iter().any(|have| have == s), "a leaf keeps no bucket in memory: {s}");
+    }
+    assert!(!uplink.subscribe.contains(&ants_proto::subject::ALL_ENROLL_REQUESTS.to_owned()), "no approver");
+    assert_eq!(crate::node::members::issued(&team, &m1).unwrap(), Some(members.clone()));
+
+    let renewed = renew(&team, &jwt, &KeyPair::new_user().public_key(), None).unwrap();
+    assert!(finding.same_credentials(&renewed.finding));
+    assert_eq!(carried(&renewed.jwt), uplink, "renewing carries the same rights");
+    assert_eq!(crate::node::members::issued(&team, &m1).unwrap(), Some(members));
+
+    // A leaf without the keeper carries none of its rights.
+    let without = Members { ants: vec![p("dev-a")], ..Default::default() };
+    issue_leaf_for(&team, &m1, &without, None, &out).unwrap();
+    let (jwt, _) = read_creds(&out).unwrap();
+    let bare = carried(&jwt);
+    assert!(!bare.subscribe.iter().any(|s| s == &format!("{}.>", ants_proto::KEEPER_INBOX)));
+    assert!(!bare.publish.contains(&ants_proto::subject::keeper_serving()));
+    // A keeper alone is a member enough.
+    let alone = Members { keeper: true, ..Default::default() };
+    let hub = "hub".parse().unwrap();
+    let out = team.join("leaf-m2.creds");
+    issue_leaf_for(&team, &"m2".parse().unwrap(), &alone, Some(&hub), &out).unwrap();
+    let finding = creds::check(&out).unwrap();
+    assert_eq!(finding.renew()[0], "ants auth leaf m2 --keeper --js-domain hub");
+    let (jwt, _) = read_creds(&out).unwrap();
+    let renewed = renew(&team, &jwt, &KeyPair::new_user().public_key(), None).unwrap();
+    assert!(finding.same_credentials(&renewed.finding));
+    assert_eq!(carried(&renewed.jwt), carried(&jwt));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

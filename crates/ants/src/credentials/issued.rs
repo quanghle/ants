@@ -34,6 +34,8 @@ pub enum Kind {
     /// it, in the system account.
     LeafSystem,
     ChannelManager,
+    /// The keeper's credentials, `keeper`.
+    Keeper,
     /// A machine's host credentials, `host-<machine>`.
     Host,
     Enrollment,
@@ -59,7 +61,7 @@ impl From<ants_proto::Role> for Kind {
 pub struct Issued {
     /// The user's public NKey, `U...`.
     pub key: String,
-    /// The name its JWT carries: the ant, human, webhook or observer, `leaf-<machine>`, `channel-manager` or
+    /// The name its JWT carries: the ant, human, webhook or observer, `leaf-<machine>`, `channel-manager`, `keeper` or
     /// `enroll-<ant>`.
     pub name: String,
     pub kind: Kind,

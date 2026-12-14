@@ -51,6 +51,8 @@ fn leaf_permissions_cover_each_user_once() {
             "ants.chan.dev-a.dev-a",
             "ants.chanadm.dev-a.dev-a",
             "ants.timeline.dev-a.dev-a",
+            // Already allowed by the host's admin payload subject.
+            "$O.ants_files.C._admin._.m1.>",
             // The machine's host connection.
             "$KV.ants_machines.m1",
             "$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines.m1.>",

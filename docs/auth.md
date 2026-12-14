@@ -19,6 +19,7 @@ ants auth user github --webhook --to dev-a --js-domain hub
 ants auth user nightly --webhook --to dev-a --js-domain hub  # schedules use webhook credentials
 ants auth user ci --webhook --board sq --js-domain hub  # creates tasks of untrusted origin on board sq
 ants auth channel-manager --js-domain hub               # channel-manager.creds
+ants auth keeper --js-domain hub                        # keeper.creds (tasks, teams, trails, reactions)
 ants auth host worker-1 --js-domain hub                 # host-worker-1.creds (the machine's daemon)
 ants auth user audit --observer --js-domain hub         # audit.creds (read-only, for hooks)
 ants auth user anthub --forge --js-domain hub            # anthub.creds (the forge service)
@@ -38,11 +39,19 @@ creates `ANTS_FORGE` (file storage, seven days) and the `ants_forge_cursors` and
 `--forge` leaf uplink before starting the new forge; the additional task-queue rights allow branch-to-task resolution.
 The signer delivers notices without changing the linked task thread's tool permissions. Quoted forge content is
 untrusted data. A notice takes no reply: the ant's answer to it goes to the thread's owner, or stays on the thread (a
-`no_reply` timeline entry, `unowned`) when no human owns it, and never to the signer, whose inbox no daemon serves.
-`send_message` and `ask_ant` refuse `signer` as a recipient, a prompt a later message steered gets no notice to
-the signer, and messages already addressed to it raise no unserved-ant notice.
-Renew or reissue other credentials before updating their clients to permissions version 3, as described under
+`no_reply` timeline entry, `unowned`) when no human owns it, and never to the keeper, whose inbox no daemon serves.
+`send_message` and `ask_ant` refuse `signer` and `keeper` as recipients, a prompt a later message steered gets no notice to
+them, and messages already addressed to either raise no unserved-ant notice.
+Renew or reissue other credentials before updating their clients to permissions version 4, as described under
 [Credentials across upgrades](#credentials-across-upgrades).
+
+## Keeper credentials
+
+`ants auth keeper [--dir DIR] [--out FILE] [--store-key]` issues the credentials of the keeper (`keeper.creds` by default, named `keeper`, a reserved name; kind `keeper`, renewed over NATS like the channel manager's): the rights of the four services that keep the colony's records for ants and humans, none of the account key's. They hear the requests of tasks, teams, trails and reactions and answer each on the asker's own reply subject, with the replies of their JetStream requests under `_INBOX.keeper`, which no enrollment credentials share; they renew themselves (`ants.renew.keeper`), put the version they run (`$KV.ants_webhooks.keeper.serve`, which humans read for `ants doctor`), and, on the hub, keep the buckets held in memory (`ants_colony`, `ants_presence`: `$JS.API.INFO`, `STREAM.CREATE` and `STREAM.UPDATE` of their streams). They hold no right over `ants_devices`, none to enroll, register or add ants, none to update the `ANTS`, links or files streams, and not the account holder's. The task keeper's changes of tasks and the forge's wake notices carry the author `keeper`, no longer `signer`, whose name stays that of the approval requests of `ants signer`.
+
+For a keeper behind a leaf node, `ants auth leaf MACHINE --keeper` adds the same rights, without the buckets held in memory, to the uplink; later runs keep them until `--no-keeper`. Until `ants keeper` serves them apart from `ants signer`, the signer still runs the four services with its own credentials, which carry the same rights beside the signer's.
+
+Permissions version 4 adds these credentials, moves the replies of the four services' JetStream requests from `_INBOX._enroll` to `_INBOX.keeper`, makes `keeper` a reserved name, and makes the task keeper's wake notices come from `keeper`: renew or reissue every credential with `ants renew` or `ants auth`, the signer's and any `--enroll-approver` leaf uplink included, before starting the new release's clients ([Credentials across upgrades](#credentials-across-upgrades)).
 
 Permissions version 3 adds the `ants_forge_state` bucket, which `ants init` creates (history 1, rollups and message
 TTLs allowed, deletes denied). Forge credentials put its keys (`$KV.ants_forge_state.>`, a purge of one key being a put
@@ -51,7 +60,7 @@ signer's keeper reads it by direct gets and ordered consumers and puts nothing; 
 `ants auth push` and `ants init`, then reissue the forge user, any `--forge` leaf uplink and the signer's credentials
 before starting an Anthub that publishes state.
 
-Every key issued or signed (`user`, `builtin`, `enroll`, `bootstrap`, `channel-manager`, `host`, `leaf`, `enroll approve`, `enroll renew`, `signer`) is recorded in `issued.jsonl` (public key, name, kind, issue time, expiry, permissions version, plus device ID/label, GitHub binding and grant, `admin`, `web`, `assistant_of`, or leaf members). `ants auth leaf` records its store account uplink (`leaf-<machine>.store.creds`) and system account uplink (`leaf-<machine>.system.creds`) beside the uplink, under the same name `leaf-<machine>`, as kinds `leaf-store` and `leaf-system`, with the uplink's lifetime (no expiry). Built-in credentials have the normal rights of an ant under the reserved service ID; `ants auth user` cannot issue them. Credentials stay valid until expiry unless revoked:
+Every key issued or signed (`user`, `builtin`, `enroll`, `bootstrap`, `channel-manager`, `keeper`, `host`, `leaf`, `enroll approve`, `enroll renew`, `signer`) is recorded in `issued.jsonl` (public key, name, kind, issue time, expiry, permissions version, plus device ID/label, GitHub binding and grant, `admin`, `web`, `assistant_of`, or leaf members). `ants auth leaf` records its store account uplink (`leaf-<machine>.store.creds`) and system account uplink (`leaf-<machine>.system.creds`) beside the uplink, under the same name `leaf-<machine>`, as kinds `leaf-store` and `leaf-system`, with the uplink's lifetime (no expiry). Built-in credentials have the normal rights of an ant under the reserved service ID; `ants auth user` cannot issue them. Credentials stay valid until expiry unless revoked:
 
 ```sh
 ants auth revoke alice --nats wss://hub.example/nats        # every key issued to alice, all devices
@@ -743,7 +752,7 @@ An approval stands for that GitHub user and name: the user's later devices of th
 A name registered with a GitHub sign-in belongs to that GitHub user's numeric ID for good, so a renamed GitHub account keeps its name:
 
 - The first registration signed for a free name binds it. The same GitHub user registering the name again adds a device; another GitHub user asking for it is refused, and so is a GitHub user already bound to another name.
-- The reserved names `bootstrap`, `channel-manager`, `revoked`, `signer`, `system-messenger` and `system-sage`, and names any key other than a human's was issued to (an ant, webhook, leaf node, enrollment, ...) are refused.
+- The reserved names `bootstrap`, `channel-manager`, `keeper`, `revoked`, `signer`, `system-messenger` and `system-sage`, and names any key other than a human's was issued to (an ant, webhook, leaf node, enrollment, ...) are refused.
 - A name holding human credentials but no binding (issued with `ants auth user --human`) is refused until the operator binds it:
 
 ```sh
@@ -795,7 +804,7 @@ Credentials of an ant added before templates had a `ttl` never expire, and its d
 
 ## Renewing over NATS
 
-Valid, unrevoked credentials (ants, humans, webhooks, observers, `channel-manager`, and `leaf-<machine>` uplinks) can renew over NATS without copying files from the auth machine:
+Valid, unrevoked credentials (ants, humans, webhooks, observers, `channel-manager`, `keeper`, and `leaf-<machine>` uplinks) can renew over NATS without copying files from the auth machine:
 
 ```sh
 ants renew ~/.ants/dev-a.creds                                                             # target machine
@@ -810,7 +819,7 @@ Credentials a registration granted (a device registered with `ants login`, whose
 
 ## Credentials across upgrades
 
-Each user JWT carries `ants-perms:<n>` (current: `3`), and live daemons, webhooks, schedules and `ants channel serve` publish their running `ants` and `perms` versions. Normal CLI and daemon connections require the current permissions version; the web page does not ([Web devices](#web-devices)). Use `ants doctor` to diagnose incompatible files, and explicitly run `ants renew` for eligible older credentials or reissue them with `ants auth`. Leaf uplinks whose members' rights changed also need `ants leaf outbox`. A newer permissions version requires the corresponding Ants release. Credentials expiring within 7 days still log a renewal warning.
+Each user JWT carries `ants-perms:<n>` (current: `4`), and live daemons, webhooks, schedules and `ants channel serve` publish their running `ants` and `perms` versions. Normal CLI and daemon connections require the current permissions version; the web page does not ([Web devices](#web-devices)). Use `ants doctor` to diagnose incompatible files, and explicitly run `ants renew` for eligible older credentials or reissue them with `ants auth`. Leaf uplinks whose members' rights changed also need `ants leaf outbox`. A newer permissions version requires the corresponding Ants release. Credentials expiring within 7 days still log a renewal warning.
 
 ## Private keys in the OS credential store
 

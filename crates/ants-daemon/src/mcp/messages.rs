@@ -150,9 +150,12 @@ impl Hub {
                 "{to} is this ant; message another one, or call handoff to start work on another thread"
             ));
         }
-        if to == UserId::signer() {
+        if let Some(service) = [(UserId::signer(), "signer"), (UserId::keeper(), "keeper")]
+            .into_iter()
+            .find_map(|(user, what)| (to == user).then_some(what))
+        {
             return Err(format!(
-                "{to} is the signer, no ant: nothing reads its inbox. A notice from it, such as a forge notice, is \
+                "{to} is the {service}, no ant: nothing reads its inbox. A notice from it, such as a forge notice, is \
                  answered by the turn's final answer, which goes to the thread's owner, or stays on the thread when \
                  it has none"
             ));

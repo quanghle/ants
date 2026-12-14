@@ -34,6 +34,10 @@ pub struct Members {
     pub enroll_approver: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forge: bool,
+    /// The uplink also carries what the keeper (`ants keeper`) needs on the machine, which connects through the leaf
+    /// node ([`ants_proto::Permissions::for_keeper`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeper: bool,
 }
 
 /// Whether a leaf node's uplink also carries what `ants enroll` on the machine needs.
@@ -55,6 +59,7 @@ impl Members {
             webhooks: webhooks.to_vec(),
             enroll_approver: approver == EnrollApprover::With,
             forge: false,
+            keeper: false,
         }
     }
 
@@ -66,8 +71,10 @@ impl Members {
     /// The members leaf uplink credentials of `machine` carry, as `finding` tells; none for other credentials.
     fn carried(finding: Finding, machine: &Machine) -> Option<Self> {
         match finding.kind {
-            creds::Kind::Leaf { machine: m, ants, humans, webhooks, enroll_approver, forge } if m == *machine => {
-                Some(Self { ants, humans, webhooks, enroll_approver, forge })
+            creds::Kind::Leaf { machine: m, ants, humans, webhooks, enroll_approver, forge, keeper }
+                if m == *machine =>
+            {
+                Some(Self { ants, humans, webhooks, enroll_approver, forge, keeper })
             }
             _ => None,
         }
@@ -92,6 +99,9 @@ impl fmt::Display for Members {
         if self.forge {
             parts.push("forge".to_owned());
         }
+        if self.keeper {
+            parts.push("keeper".to_owned());
+        }
         if parts.is_empty() { f.write_str("no members") } else { f.write_str(&parts.join("; ")) }
     }
 }
@@ -106,6 +116,8 @@ pub struct Change {
     /// Make the uplink the enrollment approver's or not; none keeps what it was.
     pub enroll_approver: Option<bool>,
     pub forge: Option<bool>,
+    /// Make the uplink the keeper's or not; none keeps what it was.
+    pub keeper: Option<bool>,
 }
 
 impl Change {
@@ -125,10 +137,11 @@ impl Change {
         let lists = self.lists();
         let approver = kept.as_ref().is_some_and(|k| k.enroll_approver);
         let forge = kept.as_ref().is_some_and(|k| k.forge);
+        let keeper = kept.as_ref().is_some_and(|k| k.keeper);
         let mut members = match (lists, kept) {
-            (true, _) => Members { enroll_approver: approver, forge, ..self.set },
+            (true, _) => Members { enroll_approver: approver, forge, keeper, ..self.set },
             (false, Some(kept)) => kept,
-            (false, None) if self.forge == Some(true) => Members::default(),
+            (false, None) if self.forge == Some(true) || self.keeper == Some(true) => Members::default(),
             (false, None) => return Err(unknown()),
         };
         let add = [(self.add.ants, "ant"), (self.add.humans, "human"), (self.add.webhooks, "webhook")];
@@ -161,6 +174,9 @@ impl Change {
         }
         if let Some(forge) = self.forge {
             members.forge = forge;
+        }
+        if let Some(keeper) = self.keeper {
+            members.keeper = keeper;
         }
         Ok(members)
     }
@@ -227,6 +243,13 @@ pub struct UplinkArgs {
     /// Stop carrying the forge's hub rights on this leaf.
     #[arg(long)]
     no_forge: bool,
+    /// Carry the keeper's rights on this leaf, for `ants keeper` on the machine, which keeps no bucket of the hub's
+    /// in memory. Later runs keep the setting until --no-keeper.
+    #[arg(long, conflicts_with = "no_keeper")]
+    keeper: bool,
+    /// Stop carrying the keeper's rights on this leaf.
+    #[arg(long)]
+    no_keeper: bool,
 }
 
 const UPLINK_LISTS: [&str; 3] = ["ants", "humans", "webhooks"];
@@ -240,6 +263,7 @@ impl From<UplinkArgs> for Change {
             remove: members(args.remove_ants, args.remove_humans, args.remove_webhooks),
             enroll_approver: (args.enroll_approver || args.no_enroll_approver).then_some(args.enroll_approver),
             forge: (args.forge || args.no_forge).then_some(args.forge),
+            keeper: (args.keeper || args.no_keeper).then_some(args.keeper),
         }
     }
 }
@@ -281,6 +305,7 @@ impl From<OutboxArgs> for Change {
             remove: members(args.remove_ants, args.remove_humans),
             enroll_approver: None,
             forge: None,
+            keeper: None,
         }
     }
 }
@@ -387,6 +412,7 @@ mod tests {
             webhooks: users(&["github"]),
             enroll_approver: true,
             forge: true,
+            keeper: true,
         };
         let unknown = || anyhow::anyhow!("unknown");
         let keep = Change::default().apply(&m1(), Some(kept.clone()), unknown).unwrap();
@@ -395,7 +421,7 @@ mod tests {
 
         let set = Members { ants: users(&["dev-c"]), ..Members::default() };
         let replaced = Change { set: set.clone(), ..Change::default() }.apply(&m1(), Some(kept.clone()), unknown);
-        assert_eq!(replaced.unwrap(), Members { enroll_approver: true, forge: true, ..set.clone() });
+        assert_eq!(replaced.unwrap(), Members { enroll_approver: true, forge: true, keeper: true, ..set.clone() });
         let fresh = Change { set: set.clone(), ..Change::default() }.apply(&m1(), None, unknown).unwrap();
         assert_eq!(fresh, set);
 
@@ -404,6 +430,7 @@ mod tests {
             remove: Members { ants: users(&["dev-b"]), webhooks: users(&["github"]), ..Members::default() },
             enroll_approver: Some(false),
             forge: Some(false),
+            keeper: Some(false),
             ..Change::default()
         };
         let edited = edit.apply(&m1(), Some(kept.clone()), unknown).unwrap();
@@ -434,6 +461,7 @@ mod tests {
             webhooks: Vec::new(),
             enroll_approver: true,
             forge: false,
+            keeper: false,
         };
         assert_eq!(issued(&team, &m1).unwrap(), Some(kept.clone()));
         assert_eq!(issued(&team, &"m2".parse().unwrap()).unwrap(), None);

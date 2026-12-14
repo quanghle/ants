@@ -338,16 +338,16 @@ pub async fn answer(
 pub enum Answering {
     /// Only those for the reactions to a message, as a human's connection may.
     Lists,
-    /// Those to change an ant's own reactions as well, as `ants signer`'s connection may.
+    /// Those to change an ant's own reactions as well, as the keeper's connection may.
     ListsAndChanges,
 }
 
 impl Answering {
-    /// The kind of process answering so: `ants webhook serve` lists, `ants signer` changes as well.
+    /// The kind of process answering so: `ants webhook serve` lists, the keeper changes as well.
     pub fn responder(self) -> ReactionsResponder {
         match self {
             Self::Lists => ReactionsResponder::Webhook,
-            Self::ListsAndChanges => ReactionsResponder::Signer,
+            Self::ListsAndChanges => ReactionsResponder::Keeper,
         }
     }
 }

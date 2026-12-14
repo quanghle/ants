@@ -40,7 +40,8 @@ pub fn issue_leaf(
 /// `members`, ants and humans each in its role ([`members`]), an ant the registry makes a human's assistant as one
 /// ([`assistants`]), may do and the sourcing of the machine's outbox
 /// ([`Permissions::for_leaf`]), plus what the credentials of `webhooks` allow, for an `ants webhook serve` on the
-/// machine ([`webhook_permissions`]), what a forge on that leaf needs, and what `ants enroll` and `ants signer` on the machine
+/// machine ([`webhook_permissions`]), what a forge on that leaf needs, what a keeper on it needs ([`Permissions::for_keeper`], without the buckets held in
+/// memory), and what `ants enroll` and `ants signer` on the machine
 /// need ([`Permissions::for_enroll_approver`], [`Permissions::for_reactions_responder`],
 /// [`Permissions::for_trail_keeper`], [`Permissions::for_team_keeper`], [`Permissions::for_task_keeper`]), and connect
 /// only as a leaf node, not as a client. Also writes the store account credentials of the leaf's second uplink beside them
@@ -63,8 +64,8 @@ pub fn issue_leaf_for(
 ) -> Result<()> {
     super::spec::check_colony(dir)?;
     let roles = members.roles();
-    if roles.is_empty() && members.webhooks.is_empty() && !members.forge {
-        bail!("a leaf node needs at least one ant, human, webhook or forge");
+    if roles.is_empty() && members.webhooks.is_empty() && !members.forge && !members.keeper {
+        bail!("a leaf node needs at least one ant, human, webhook, forge or keeper");
     }
     roles.iter().map(|(member, _)| member).chain(&members.webhooks).try_for_each(check_not_reserved)?;
     if js_domain.is_some_and(|domain| domain.as_str() == machine.as_str()) {
@@ -78,12 +79,7 @@ pub fn issue_leaf_for(
     for webhook in &members.webhooks {
         merge(&mut permissions, webhook_permissions(dir, webhook)?);
     }
-    if members.enroll_approver {
-        merge(&mut permissions, signer_permissions());
-    }
-    if members.forge {
-        merge(&mut permissions, Permissions::for_forge());
-    }
+    merge_services(&mut permissions, members.enroll_approver, members.forge, members.keeper);
     let mut permissions = permissions.with_uplink_js_domain(js_domain);
     dedup(&mut permissions);
     let only_leaf = json!({ "allowed_connection_types": LEAF_CONNECTIONS });
@@ -185,6 +181,23 @@ pub(super) fn check_uplink_size(jwt: &str, machine: &Machine) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn merge_services(permissions: &mut Permissions, enroll_approver: bool, forge: bool, keeper: bool) {
+    if enroll_approver {
+        merge(permissions, signer_permissions());
+    }
+    if forge {
+        merge(permissions, Permissions::for_forge());
+    }
+    if keeper {
+        merge(permissions, Permissions::for_keeper(false));
+    }
+    if enroll_approver || keeper {
+        // Keep the inbox import across bus account updates even without an ant or human.
+        // This literal is already covered by ants.inbox.*.keeper.
+        permissions.publish.push(ants_proto::subject::inbox(&UserId::keeper(), &UserId::keeper()));
+    }
+}
+
 /// Add `more` to `permissions`, keeping each subject once, in the order first seen.
 pub(super) fn merge(permissions: &mut Permissions, more: Permissions) {
     permissions.publish.extend(more.publish);
@@ -270,7 +283,7 @@ pub fn shrink_leaf(dir: &Path, jwt: &str, machine: &Machine, ant: &UserId, role:
     }
     let finding = Finding::from_claims(&body)?;
     let domain = finding.js_domain.as_ref();
-    let CredsKind::Leaf { ants, humans, webhooks, enroll_approver, forge, .. } = finding.kind else {
+    let CredsKind::Leaf { ants, humans, webhooks, enroll_approver, forge, keeper, .. } = finding.kind else {
         bail!("the uplink credentials of {machine} carry no members");
     };
     let others: Vec<(UserId, Role)> = members(&ants, &humans).into_iter().filter(|(member, _)| member != ant).collect();
@@ -282,12 +295,7 @@ pub fn shrink_leaf(dir: &Path, jwt: &str, machine: &Machine, ant: &UserId, role:
             merge(&mut kept, permissions);
         }
     }
-    if enroll_approver {
-        merge(&mut kept, signer_permissions());
-    }
-    if forge {
-        merge(&mut kept, Permissions::for_forge());
-    }
+    merge_services(&mut kept, enroll_approver, forge, keeper);
     let kept = kept.with_uplink_js_domain(domain);
     let only = Permissions::for_leaf(machine, [(ant, role)]).with_uplink_js_domain(domain);
     let mut permissions = allowed(&body);

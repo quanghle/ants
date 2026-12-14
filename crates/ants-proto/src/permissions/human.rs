@@ -282,7 +282,7 @@ pub(super) fn human_notify_rights(human: &UserId) -> Vec<String> {
 }
 
 /// The streams and buckets a human sets up, and what of them it reads and writes that an ant may not.
-pub(super) fn human_store_rights(human: &UserId) -> [String; 57] {
+pub(super) fn human_store_rights(human: &UserId) -> [String; 58] {
     let colony_stream = kv_stream(COLONY_BUCKET);
     let channels = kv_stream(CHANNELS_BUCKET);
     let humans = kv_stream(HUMANS_BUCKET);
@@ -332,6 +332,8 @@ pub(super) fn human_store_rights(human: &UserId) -> [String; 57] {
         format!("$JS.API.STREAM.CREATE.{webhooks}"),
         // The version the channel manager runs, for `ants doctor`.
         format!("$JS.API.DIRECT.GET.{webhooks}.{}", subject::channel_manager_serving()),
+        // The version the keeper runs, for the same.
+        format!("$JS.API.DIRECT.GET.{webhooks}.{}", subject::keeper_serving()),
         // And the version each webhook runs, its marker, for the same.
         subject::kv_get(WEBHOOKS_BUCKET, "*.webhook"),
         // Put and delete of every channel's and every human's entry, and of the keys under its own name, such

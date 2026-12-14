@@ -6,13 +6,13 @@ use super::{Permissions, ack_subject, kv_stream, ordered_consumer_subjects};
 #[cfg(doc)]
 use crate::{
     AntRequest, MACHINES_BUCKET, ReactionsRequest, SaveTrailRequest, TaskRequest, TeamAdminRequest,
-    channel_manager_serving_key,
+    channel_manager_serving_key, keeper_serving_key,
 };
 use crate::{
     BOARDS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, DEVICES_BUCKET, ENROLL_INBOX, FILES_STREAM, HUMANS_BUCKET,
-    IDENTITIES_BUCKET, INTAKE_STREAM, LINKS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET, STREAM, TASK_QUEUE_BUCKET,
-    TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RUNS_BUCKET, TRAILS_BUCKET, UserId,
-    chan_consumer, done_reader, inbox_consumer, inbox_prefix, subject,
+    IDENTITIES_BUCKET, INTAKE_STREAM, KEEPER_INBOX, LINKS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET, STREAM,
+    TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RUNS_BUCKET,
+    TRAILS_BUCKET, UserId, chan_consumer, done_reader, inbox_consumer, inbox_prefix, subject,
 };
 
 pub const FORGE_EVENTS: &str = "ants.forge.>";
@@ -137,14 +137,52 @@ impl Permissions {
         }
     }
 
-    /// What `ants signer` also allows itself, on the machine holding the account key, to answer ants' reactions
+    /// What the credentials of the keeper (`ants keeper`, [`UserId::keeper`]) allow: renewing themselves
+    /// ([`subject::renew`]), putting the version it runs ([`keeper_serving_key`]), finding JetStream on connecting, as an
+    /// ant does, without the stream's info, and everything the four services it runs need
+    /// ([`Permissions::for_reactions_responder`], [`Permissions::for_trail_keeper`], [`Permissions::for_team_keeper`],
+    /// [`Permissions::for_task_keeper`]) with the replies of its JetStream requests under [`KEEPER_INBOX`]. With
+    /// `hub_buckets` it also keeps the buckets held in memory ([`Permissions::for_bucket_keeper`]), which only a keeper
+    /// connected to the hub does: a keeper behind a leaf node's uplink asks for none. It holds no right over the devices
+    /// bucket, no enrollment, registration or ant request right, no update of the ants, links and files streams and
+    /// not the account holder's.
+    pub fn for_keeper(hub_buckets: bool) -> Self {
+        let user = UserId::keeper();
+        let mut permissions = Self {
+            publish: vec![
+                subject::renew(user.as_str()),
+                subject::keeper_serving(),
+                format!("$JS.API.CONSUMER.INFO.{STREAM}.{}", inbox_consumer(&user)),
+            ],
+            subscribe: vec![subject::renew_reply(user.as_str())],
+        };
+        let mut services = vec![
+            Self::for_reactions_responder(),
+            Self::for_trail_keeper(),
+            Self::for_team_keeper(),
+            Self::for_task_keeper(),
+        ];
+        if hub_buckets {
+            services.push(Self::for_bucket_keeper());
+        }
+        for more in services {
+            permissions.publish.extend(more.publish);
+            permissions.subscribe.extend(more.subscribe);
+        }
+        for all in [&mut permissions.publish, &mut permissions.subscribe] {
+            let mut seen = std::collections::HashSet::new();
+            all.retain(|s| seen.insert(s.clone()));
+        }
+        permissions
+    }
+
+    /// What the keeper, which `ants signer` runs, allows itself, to answer ants' reactions
     /// requests ([`ReactionsRequest`]): hearing every request for the reactions to a message
     /// ([`subject::ALL_REACTIONS_REQUESTS`]) and to change an ant's own ([`subject::ALL_REACT_REQUESTS`]); reading the
     /// stream back by batched direct gets, from its info, to find whether the asking ant reads the message; reading
     /// every reaction, singly and through ordered consumers; putting and deleting any user's reaction, which only it
     /// does for an ant, once it found the ant reads the message; and answering on the ant's own
-    /// [`subject::reactions_reply`]. The replies of its JetStream requests come under [`ENROLL_INBOX`], as those of
-    /// [`Permissions::for_enroll_approver`], with which it is issued.
+    /// [`subject::reactions_reply`]. The replies of its JetStream requests come under [`KEEPER_INBOX`].
     pub fn for_reactions_responder() -> Self {
         let reactions = kv_stream(REACTIONS_BUCKET);
         let mut publish = vec![
@@ -160,18 +198,17 @@ impl Permissions {
             subscribe: vec![
                 subject::ALL_REACTIONS_REQUESTS.to_owned(),
                 subject::ALL_REACT_REQUESTS.to_owned(),
-                format!("{ENROLL_INBOX}.>"),
+                format!("{KEEPER_INBOX}.>"),
             ],
         }
     }
 
-    /// What `ants signer` also allows itself, on the machine holding the account key, to save and remove trails for
+    /// What the keeper, which `ants signer` runs, allows itself, to save and remove trails for
     /// ants ([`SaveTrailRequest`]): hearing every such request ([`subject::ALL_SAVE_TRAIL_REQUESTS`]); reading the saved
     /// trails by direct gets naming no subject, as every user does; reading the trail runs the same way, as humans do,
     /// to check that a run an ant names as a trail's source is its own; putting and deleting any saved trail, which only
     /// it does for an ant, once it found the trail absent or saved by the ant; and answering on the ant's own
-    /// [`subject::save_trail_reply`]. The replies of its JetStream requests come under [`ENROLL_INBOX`], as those of
-    /// [`Permissions::for_enroll_approver`], with which it is issued.
+    /// [`subject::save_trail_reply`]. The replies of its JetStream requests come under [`KEEPER_INBOX`].
     pub fn for_trail_keeper() -> Self {
         Self {
             publish: vec![
@@ -180,17 +217,17 @@ impl Permissions {
                 subject::kv(TRAILS_BUCKET, "*"),
                 subject::ALL_SAVE_TRAIL_REPLIES.to_owned(),
             ],
-            subscribe: vec![subject::ALL_SAVE_TRAIL_REQUESTS.to_owned(), format!("{ENROLL_INBOX}.>")],
+            subscribe: vec![subject::ALL_SAVE_TRAIL_REQUESTS.to_owned(), format!("{KEEPER_INBOX}.>")],
         }
     }
 
-    /// What `ants signer` also allows itself, on the machine holding the account key, to change teams for the ants that
+    /// What the keeper, which `ants signer` runs, allows itself, to change teams for the ants that
     /// manage them ([`TeamAdminRequest`]): hearing every such request ([`subject::ALL_TEAMADM_REQUESTS`]); reading the
     /// team directory and the ants' identity records by direct gets naming no subject, as every ant does, to check
     /// that an ant added is one, and the humans' entries ([`HUMANS_BUCKET`]) by direct gets naming their key, to check
     /// that a team created takes the name of neither an ant nor a human; putting the directory, which only it does for an ant, once it found the ant manages the team and the
     /// change keeps the forest; and answering on the ant's own [`subject::teamadm_reply`]. The replies of its JetStream
-    /// requests come under [`ENROLL_INBOX`], as those of [`Permissions::for_enroll_approver`], with which it is issued.
+    /// requests come under [`KEEPER_INBOX`].
     pub fn for_team_keeper() -> Self {
         Self {
             publish: vec![
@@ -200,11 +237,11 @@ impl Permissions {
                 subject::kv(TEAMS_BUCKET, TEAM_DIRECTORY_KEY),
                 subject::ALL_TEAMADM_REPLIES.to_owned(),
             ],
-            subscribe: vec![subject::ALL_TEAMADM_REQUESTS.to_owned(), format!("{ENROLL_INBOX}.>")],
+            subscribe: vec![subject::ALL_TEAMADM_REQUESTS.to_owned(), format!("{KEEPER_INBOX}.>")],
         }
     }
 
-    /// What `ants signer` also allows itself, on the machine holding the account key, to keep the task log for ants and
+    /// What the keeper, which `ants signer` runs, allows itself, to keep the task log for ants and
     /// humans ([`TaskRequest`]): hearing every such request, an ant's ([`subject::ALL_TASKADM_REQUESTS`]), a
     /// human's ([`subject::ALL_HUMAN_TASKADM_REQUESTS`]) and a webhook's creating a task
     /// ([`subject::ALL_WEBHOOK_TASKADM_REQUESTS`]); reading the task log, the boards, the queue, the team
@@ -214,11 +251,11 @@ impl Permissions {
     /// or a human; putting the records of the task log and the queue's entries, which only it does, once it checked
     /// the change; reading [`FORGE_STATE_BUCKET`] by direct gets (batched ones naming no subject too), looking its stream up and watching it through
     /// ordered consumers, writing none of it; and answering on the asker's own [`subject::taskadm_reply`]. The replies of its JetStream requests
-    /// come under [`ENROLL_INBOX`], as those of [`Permissions::for_enroll_approver`], with which it is issued.
+    /// come under [`KEEPER_INBOX`].
     pub fn for_task_keeper() -> Self {
         let cursors = kv_stream(FORGE_CURSORS_BUCKET);
         let state = kv_stream(FORGE_STATE_BUCKET);
-        let notices = subject::inbox_from(&UserId::signer());
+        let notices = subject::inbox_from(&UserId::keeper());
         let mut permissions = Self {
             publish: vec![
                 format!("$JS.API.DIRECT.GET.{}", kv_stream(TASKS_BUCKET)),
@@ -247,7 +284,7 @@ impl Permissions {
                 subject::ALL_TASKADM_REQUESTS.to_owned(),
                 subject::ALL_HUMAN_TASKADM_REQUESTS.to_owned(),
                 subject::ALL_WEBHOOK_TASKADM_REQUESTS.to_owned(),
-                format!("{ENROLL_INBOX}.>"),
+                format!("{KEEPER_INBOX}.>"),
             ],
         };
         permissions.publish.extend(ordered_consumer_subjects(&state));
@@ -335,7 +372,7 @@ impl Permissions {
         Self { publish: vec![subject::account_holder()], subscribe: vec![format!("{ENROLL_INBOX}.>")] }
     }
 
-    /// What `ants signer` also allows itself on the hub, to keep the buckets held in memory ([`COLONY_BUCKET`],
+    /// What the keeper, which `ants signer` runs, allows itself on the hub, to keep the buckets held in memory ([`COLONY_BUCKET`],
     /// [`PRESENCE_BUCKET`]), which a restart of nats-server drops and whose writers, ants and web pages, may create no
     /// stream: creating them as `ants init` does, which denies the rollups of one a KV client created, after looking up
     /// the account's JetStream limits, by an update. The signer issues these credentials itself from the account key, which may

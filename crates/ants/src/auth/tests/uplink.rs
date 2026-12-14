@@ -297,7 +297,7 @@ fn each_ant_added_grows_the_uplink_by_the_same_measure() {
 
 /// Each assistant added behind a leaf node grows its uplink JWT by the same amount, about 3.8 KB for six-character
 /// names of it and its human, 4.2 KB with the hub's JetStream domain: less than an ant, as it holds none of an ant's
-/// reader consumers. The first one adds about 2.8 KB more (3.1 KB), the human reads every assistant shares, the
+/// reader consumers. The first one adds about 2.9 KB more (3.2 KB), the human reads every assistant shares, the
 /// tasks' among them.
 #[test]
 fn each_assistant_added_grows_the_uplink_by_the_same_measure() {
@@ -305,7 +305,7 @@ fn each_assistant_added_grows_the_uplink_by_the_same_measure() {
     let (team, out, m1) = (dir.join("auth"), dir.join("leaf-m1.creds"), "m1".parse::<Machine>().unwrap());
     init(&team).unwrap();
     let hub: JsDomain = "hub".parse().unwrap();
-    for (domain, each, shared) in [(None, 3_600..=4_000, 2_500..=2_900), (Some(&hub), 4_000..=4_400, 2_700..=3_200)] {
+    for (domain, each, shared) in [(None, 3_600..=4_000, 2_500..=3_000), (Some(&hub), 4_000..=4_400, 2_700..=3_300)] {
         issue_leaf(&team, &m1, &members(&[p("dev-00")], &[]), &[], EnrollApprover::Without, domain, &out).unwrap();
         let (mut jwt, _) = read_creds(&out).unwrap();
         let mut growth = Vec::new();

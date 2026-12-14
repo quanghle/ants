@@ -174,7 +174,7 @@ leafnodes {
 With `jetstream { domain: hub }` on the hub, every `ants` process sets `--js-domain hub` (`ANTS_JS_DOMAIN=hub` or `js_domain = "hub"` in `~/.ants/config.toml`), sending JetStream API and KV requests to `$JS.hub.API.>`. Domain credentials list the domain form of each JetStream API and KV right they allow (`$JS.hub.API.STREAM.INFO.ANTS` beside `$JS.API.STREAM.INFO.ANTS`), never a wildcard over several domains' forms.
 
 - Each leaf runs local JetStream in domain `<machine>` (never `hub`) solely for `ANTS_OUT`. Plain `$JS.API.>` resolves to the leaf, so local clients reach the hub stream and KV buckets only via `$JS.hub.API.>`. The leaf blocks local `$JS.<machine>.API.>` traffic from crossing up while allowing the hub to query `$JS.<machine>.API.>` for outbox sourcing, through the store account uplink only.
-- Issue all user, leaf, and channel-manager credentials with `--js-domain hub`. Because the hub checks publish permissions before and after mapping `$JS.hub.API.>` to `$JS.API.>` (and `$JS.hub.API.$KV.>` to `$KV.>`), domain credentials allow both forms and work on the hub and on leaves. Leaf uplink credentials allow the domain form only: between a hub and a leaf of different domains, `nats-server` denies `$JS.API.>`, `$KV.>` and `$OBJ.>` on the leaf connection both ways and checks what the leaf sends before mapping, so the plain forms never cross the uplink.
+- Issue all user, leaf, keeper, and channel-manager credentials with `--js-domain hub`. Because the hub checks publish permissions before and after mapping `$JS.hub.API.>` to `$JS.API.>` (and `$JS.hub.API.$KV.>` to `$KV.>`), domain credentials allow both forms and work on the hub and on leaves. Leaf uplink credentials allow the domain form only: between a hub and a leaf of different domains, `nats-server` denies `$JS.API.>`, `$KV.>` and `$OBJ.>` on the leaf connection both ways and checks what the leaf sends before mapping, so the plain forms never cross the uplink.
 
 ### Leaf nodes on a shared cluster
 
@@ -208,6 +208,9 @@ ants auth leaf forge-host --forge --js-domain hub
 `--forge` adds the forge's hub rights to the uplink independently of its member list. Reissuing the uplink keeps those
 rights unless `--no-forge` is given. The forge connects to the leaf using its own `ants auth user anthub --forge`
 credentials. Forge traffic does not use the leaf outbox.
+
+`--keeper` likewise adds the keeper's rights ([auth.md](auth.md#keeper-credentials)), without the buckets held in memory, which
+only a keeper connected to the hub keeps; `--no-keeper` takes them off again.
 
 `ants auth leaf` writes `leaf-<machine>.creds` (`leafnodes.remotes[].credentials`) and `leaf-<machine>.store.creds`, the store account's outbox sourcing credentials, recorded in `issued.jsonl` with the uplink's name and lifetime (kind `leaf-store`) and revoked with it (`ants auth revoke leaf-<machine>`) (`$JS.<machine>.API.*.ANTS_OUT`, the durable consumer's lookups and resets `$JS.<machine>.API.CONSUMER.INFO.ANTS_OUT.ANTS_IN` and `$JS.<machine>.API.CONSUMER.RESET.ANTS_OUT.ANTS_IN` and its flow control down; `$JS.S.<machine>.>`, `$JSC.R.<machine>.*.ANTS_OUT.>` and `_R_.>` up). Those of the uplink:
 

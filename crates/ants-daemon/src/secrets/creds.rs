@@ -49,6 +49,8 @@ pub enum Kind {
         boards: Vec<BoardPrefix>,
     },
     ChannelManager,
+    /// The keeper's credentials ([`ants_proto::Permissions::for_keeper`]).
+    Keeper,
     /// Read-only credentials of a hook observing the bus's events ([`ants_proto::Permissions::for_observer`]).
     Observer,
     /// The forge's service credentials ([`ants_proto::Permissions::for_forge`]).
@@ -61,6 +63,7 @@ pub enum Kind {
         webhooks: Vec<UserId>,
         enroll_approver: bool,
         forge: bool,
+        keeper: bool,
     },
     /// The system account uplink of `machine`'s leaf node, which `ants auth leaf` writes beside its uplink's
     /// credentials and through which `ants auth push` reaches the leaf.
@@ -247,6 +250,7 @@ impl Finding {
             Kind::Assistant { of } => format!("ant {}, assistant of {of}", self.name),
             Kind::Webhook { .. } => format!("webhook {}", self.name),
             Kind::ChannelManager => "the channel manager".to_owned(),
+            Kind::Keeper => "the keeper".to_owned(),
             Kind::Observer => format!("observer {}", self.name),
             Kind::Forge => format!("forge {}", self.name),
             Kind::Leaf { machine, .. } => format!("the leaf node uplink of {machine}"),
@@ -281,14 +285,16 @@ impl Finding {
                 vec![format!("ants auth user {} --webhook{}{channels}{boards}{domain}", self.name, flags("to", to))]
             }
             Kind::ChannelManager => vec![format!("ants auth channel-manager{domain}")],
+            Kind::Keeper => vec![format!("ants auth keeper{domain}")],
             Kind::Observer => vec![format!("ants auth user {} --observer{domain}", self.name)],
             Kind::Forge => vec![format!("ants auth user {} --forge{domain}", self.name)],
-            Kind::Leaf { machine, ants, humans, webhooks, enroll_approver, forge } => {
+            Kind::Leaf { machine, ants, humans, webhooks, enroll_approver, forge, keeper } => {
                 let members = format!("{}{}", flags("ant", ants), flags("human", humans));
                 let approver = if *enroll_approver { " --enroll-approver" } else { "" };
                 let forge = if *forge { " --forge" } else { "" };
+                let keeper = if *keeper { " --keeper" } else { "" };
                 let mut renew = vec![format!(
-                    "ants auth leaf {machine}{members}{}{approver}{forge}{domain}",
+                    "ants auth leaf {machine}{members}{}{approver}{forge}{keeper}{domain}",
                     flags("webhook", webhooks)
                 )];
                 if !members.is_empty() {
@@ -570,7 +576,11 @@ fn kind(name: &str, publish: &[String], subscribe: &[String], leaf_only: bool) -
         if has(publish, &format!("{}.>", machine.deliver_prefix())) {
             return Ok(Kind::LeafStore { machine });
         }
-        let users = subscribe.iter().filter_map(|s| s.strip_prefix("_INBOX.")?.strip_suffix(".>")?.parse().ok());
+        // The keeper's inbox is no member's: `keeper` is a reserved name.
+        let users = subscribe
+            .iter()
+            .filter_map(|s| s.strip_prefix("_INBOX.")?.strip_suffix(".>")?.parse::<UserId>().ok())
+            .filter(|user| *user != UserId::keeper());
         // With a JetStream domain, an uplink allows KV writes in their domain form only.
         let domain = js_domain(publish);
         let has_kv = |kv: &str| {
@@ -589,7 +599,8 @@ fn kind(name: &str, publish: &[String], subscribe: &[String], leaf_only: bool) -
         }
         let enroll_approver = has(subscribe, &format!("{ENROLL_INBOX}.>"));
         let forge = has(subscribe, &format!("{}.>", ants_proto::FORGE_INBOX));
-        return Ok(Kind::Leaf { machine, ants, humans, webhooks, enroll_approver, forge });
+        let keeper = has_kv(&subject::keeper_serving());
+        return Ok(Kind::Leaf { machine, ants, humans, webhooks, enroll_approver, forge, keeper });
     }
     if let Some(machine) = name.strip_prefix("host-").and_then(|machine| machine.parse::<Machine>().ok())
         && has(publish, &subject::machine_record(&machine))
@@ -599,6 +610,9 @@ fn kind(name: &str, publish: &[String], subscribe: &[String], leaf_only: bool) -
     let user: UserId = name.parse().map_err(|e| anyhow!("credentials named {name:?}: {e}"))?;
     if user == UserId::channel_manager() {
         return Ok(Kind::ChannelManager);
+    }
+    if user == UserId::keeper() {
+        return Ok(Kind::Keeper);
     }
     if name == ants_proto::BOOTSTRAP_USER && publish == [subject::ALL_LOGIN_REQUESTS] {
         return Ok(Kind::Bootstrap);

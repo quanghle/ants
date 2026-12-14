@@ -48,12 +48,12 @@ pub(super) enum Steered {
 }
 
 impl Incoming {
-    /// Forge notices come on the reserved signer's normal inbox subject, not from an external webhook.
+    /// Forge notices come on the reserved keeper's normal inbox subject, not from an external webhook.
     pub(super) fn forge_notice(&self) -> bool {
         self.post.is_none()
             && !self.envelope.webhook
             && self.envelope.approval.is_none()
-            && self.envelope.from == UserId::signer()
+            && self.envelope.from == UserId::keeper()
     }
 
     /// The channel of the thread the message came on, as its origin names it: a post's, the channel of a thread it

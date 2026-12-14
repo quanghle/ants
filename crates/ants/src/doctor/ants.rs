@@ -598,7 +598,7 @@ async fn check_ant_trail_saves(ant: &Ant, setup: &Setup, wait: Duration) -> Chec
 /// The kind of process that answered a reactions request, as a user-facing name.
 pub(super) fn responder(responder: ReactionsResponder) -> &'static str {
     match responder {
-        ReactionsResponder::Signer => "ants signer",
+        ReactionsResponder::Keeper => "ants signer",
         ReactionsResponder::Webhook => "ants webhook serve",
     }
 }

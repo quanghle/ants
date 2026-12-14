@@ -397,6 +397,7 @@ fn sent(
         || envelope.approval.is_some()
         || &envelope.to == sender
         || envelope.to == UserId::signer()
+        || envelope.to == UserId::keeper()
         || is_human(&envelope.to)
     {
         return None;
@@ -474,8 +475,10 @@ mod tests {
         assert_eq!(take(&to_human, &to_human.subject(), Role::Ant), None);
         let to_itself = Envelope::new(dev_a.clone(), dev_a.clone(), "note");
         assert_eq!(take(&to_itself, &to_itself.subject(), Role::Ant), None);
-        let to_signer = Envelope::new(dev_a.clone(), UserId::signer(), "done");
-        assert_eq!(take(&to_signer, &to_signer.subject(), Role::Ant), None, "no daemon serves the signer");
+        for service in [UserId::signer(), UserId::keeper()] {
+            let message = Envelope::new(dev_a.clone(), service, "done");
+            assert_eq!(take(&message, &message.subject(), Role::Ant), None, "no daemon serves a service");
+        }
     }
 
     #[test]

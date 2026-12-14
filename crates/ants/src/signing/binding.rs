@@ -63,6 +63,7 @@ fn kind(kind: Kind) -> &'static str {
         Kind::Webhook => "a webhook's",
         Kind::Leaf | Kind::LeafStore | Kind::LeafSystem => "a leaf node's",
         Kind::ChannelManager => "the channel manager's",
+        Kind::Keeper => "the keeper's",
         Kind::Host => "a machine's host",
         Kind::Enrollment => "enrollment",
         Kind::Observer => "an observer's",

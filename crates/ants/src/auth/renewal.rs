@@ -16,8 +16,7 @@ use serde_json::{Value, json};
 use super::claims::{check_user_key, now, user_jwt, verified_body};
 use super::files::load;
 use super::issuing::{human_tags, in_domain};
-use super::short_lived::signer_permissions;
-use super::uplink::{LEAF_CONNECTIONS, allowed, check_uplink_size, dedup, merge};
+use super::uplink::{LEAF_CONNECTIONS, allowed, check_uplink_size, dedup, merge, merge_services};
 use super::{ACCOUNT_SEED, assistants, leaf_role, members};
 use crate::credentials::issued::{self, Issued, Kind};
 use crate::credentials::revoke;
@@ -151,7 +150,7 @@ fn renew_as(
     if let Some(device) = finding.device {
         record = record.for_device(device, previous.and_then(|p| p.label.clone()), xkey);
     }
-    if let CredsKind::Leaf { ants, humans, webhooks, enroll_approver, forge, .. } = &renewed.kind {
+    if let CredsKind::Leaf { ants, humans, webhooks, enroll_approver, forge, keeper, .. } = &renewed.kind {
         let (ants, humans, webhooks) = (ants.clone(), humans.clone(), webhooks.clone());
         record.members = Some(crate::node::members::Members {
             ants,
@@ -159,6 +158,7 @@ fn renew_as(
             webhooks,
             enroll_approver: *enroll_approver,
             forge: *forge,
+            keeper: *keeper,
         });
     }
     issued::record(dir, &record)?;
@@ -193,11 +193,12 @@ fn renewed_rights(
         CredsKind::Observer => (Permissions::for_observer(&user()?), json!({})),
         CredsKind::Forge => (Permissions::for_forge(), json!({})),
         CredsKind::Host { machine } => (Permissions::for_host(machine), json!({})),
+        CredsKind::Keeper => (Permissions::for_keeper(true), json!({})),
         CredsKind::ChannelManager => {
             let ttl = u64::try_from(ants_proto::CHANADM_TTL.as_nanos())?;
             (Permissions::for_channel_manager(), json!({ "resp": { "max": 1, "ttl": ttl } }))
         }
-        CredsKind::Leaf { machine, ants, humans, webhooks, enroll_approver, forge } => {
+        CredsKind::Leaf { machine, ants, humans, webhooks, enroll_approver, forge, keeper } => {
             let members = members(ants, humans);
             let roles = members.iter().map(|(m, r)| (m, leaf_role(assistants, m, *r)));
             let mut permissions = Permissions::for_leaf(machine, roles);
@@ -212,12 +213,7 @@ fn renewed_rights(
                 let destinations: Vec<Destination> = to.chain(channels).chain(boards).collect();
                 merge(&mut permissions, Permissions::for_webhook(webhook, &destinations));
             }
-            if *enroll_approver {
-                merge(&mut permissions, signer_permissions());
-            }
-            if *forge {
-                merge(&mut permissions, Permissions::for_forge());
-            }
+            merge_services(&mut permissions, *enroll_approver, *forge, *keeper);
             (permissions, json!({ "allowed_connection_types": LEAF_CONNECTIONS }))
         }
         CredsKind::LeafSystem { .. }
@@ -250,6 +246,7 @@ fn registry_kind(kind: &CredsKind) -> Option<Kind> {
         CredsKind::Assistant { .. } => Some(Kind::Assistant),
         CredsKind::Webhook { .. } => Some(Kind::Webhook),
         CredsKind::ChannelManager => Some(Kind::ChannelManager),
+        CredsKind::Keeper => Some(Kind::Keeper),
         CredsKind::Host { .. } => Some(Kind::Host),
         CredsKind::Observer => Some(Kind::Observer),
         CredsKind::Forge => Some(Kind::Forge),

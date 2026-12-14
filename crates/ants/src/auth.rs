@@ -39,8 +39,8 @@ pub use self::files::{creds_jwt, read_creds, read_seed, replace_creds, write_cre
 pub(crate) use self::files::{replace_secret, seed, write_secret, xseed};
 pub(crate) use self::issuing::device_key;
 pub use self::issuing::{
-    Issue, Registered, issue_builtin, issue_channel_manager, issue_host, sign_added, sign_builtin,
-    sign_channel_manager, sign_host, sign_ordered, sign_user, sign_with,
+    Issue, Registered, issue_builtin, issue_channel_manager, issue_host, issue_keeper, sign_added, sign_builtin,
+    sign_channel_manager, sign_host, sign_keeper, sign_ordered, sign_user, sign_with,
 };
 pub use self::renewal::{Renewed, renew, renew_registered, renew_templated};
 pub use self::short_lived::{approver_creds, issue_bootstrap, issue_enrollment, revoker_creds, signer_creds};
@@ -374,7 +374,7 @@ fn leaf_role<'a>(assistants: &'a BTreeMap<UserId, UserId>, member: &UserId, role
 }
 
 /// Fail when `user` is a name the bus reserves: [`UserId::channel_manager`], which no ant or human may take,
-/// [`REVOKED_DEVICES`], under which the devices bucket keeps its revocation records, [`UserId::signer`], and
+/// [`REVOKED_DEVICES`], under which the devices bucket keeps its revocation records, [`UserId::signer`], [`UserId::keeper`] and
 /// [`ants_proto::BOOTSTRAP_USER`], the name of the public bootstrap credentials, which `ants auth revoke bootstrap`
 /// revokes: those [`UserId::is_reserved`] holds.
 pub fn check_not_reserved(user: &UserId) -> Result<()> {
@@ -386,6 +386,9 @@ pub fn check_not_reserved(user: &UserId) -> Result<()> {
     }
     if *user == UserId::channel_manager() {
         bail!("{user} is reserved for the channel manager (`ants auth channel-manager`); choose another name");
+    }
+    if *user == UserId::keeper() {
+        bail!("{user} is reserved for the keeper (`ants auth keeper`); choose another name");
     }
     if user.as_str() == REVOKED_DEVICES {
         bail!("{user} is reserved for the revocation records of {DEVICES_BUCKET}; choose another name");

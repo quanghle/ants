@@ -157,7 +157,7 @@ impl Keeper {
             let change = TaskChange::Linked { link: link.clone() };
             let event = TaskEvent {
                 task: id.clone(),
-                by: UserId::signer(),
+                by: UserId::keeper(),
                 at: Utc::now(),
                 fence: None,
                 request: None,
@@ -207,7 +207,7 @@ impl Keeper {
     async fn sign(&self, view: &mut View, id: &TaskId, fence: Option<u64>, change: TaskChange) -> Result<Signed> {
         let Some(task) = view.set.get(id) else { return Ok(Signed::Refused) };
         let name = change.name();
-        let event = TaskEvent { task: id.clone(), by: UserId::signer(), at: Utc::now(), fence, request: None, change };
+        let event = TaskEvent { task: id.clone(), by: UserId::keeper(), at: Utc::now(), fence, request: None, change };
         let changed = match Task::apply(Some(task), &event) {
             Ok(changed) => changed,
             Err(refusal) => {

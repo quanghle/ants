@@ -127,13 +127,20 @@ impl UserId {
         Self("signer".to_owned())
     }
 
+    /// `ants keeper`, which keeps the tasks, teams, trails and reactions of the colony and sends the forge's wake
+    /// notices and the changes of tasks it makes itself. A reserved name: no ant or human may take it.
+    pub fn keeper() -> Self {
+        Self("keeper".to_owned())
+    }
+
     /// Whether the name is one no ant, human or team may take: a [`BuiltinAnt`]'s, [`UserId::channel_manager`],
-    /// [`UserId::signer`], [`crate::REVOKED_DEVICES`] (the revocation records of the devices bucket) or
+    /// [`UserId::signer`], [`UserId::keeper`], [`crate::REVOKED_DEVICES`] (the revocation records of the devices bucket) or
     /// [`crate::BOOTSTRAP_USER`] (the public bootstrap credentials).
     pub fn is_reserved(&self) -> bool {
         BuiltinAnt::from_id(&self.0).is_some()
             || *self == Self::channel_manager()
             || *self == Self::signer()
+            || *self == Self::keeper()
             || self.0 == crate::REVOKED_DEVICES
             || self.0 == crate::BOOTSTRAP_USER
     }

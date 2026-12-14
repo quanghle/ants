@@ -832,6 +832,12 @@ pub fn channel_manager_serving() -> String {
     kv(super::WEBHOOKS_BUCKET, super::channel_manager_serving_key())
 }
 
+/// The subject of the [`super::Serving`] of `ants keeper` ([`super::keeper_serving_key`]) in the stream of
+/// [`super::WEBHOOKS_BUCKET`].
+pub fn keeper_serving() -> String {
+    kv(super::WEBHOOKS_BUCKET, super::keeper_serving_key())
+}
+
 /// The subject of the marker of `webhook` ([`super::webhook_marker_key`]) in the stream of
 /// [`super::WEBHOOKS_BUCKET`].
 pub fn webhook_marker(webhook: &UserId) -> String {
