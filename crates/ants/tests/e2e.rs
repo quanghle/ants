@@ -74,7 +74,7 @@ fn main() {
         [mode, log] if mode == "lifecycle-probe-provider" => return lifecycle_burst::provider(Path::new(log)),
         _ => {}
     }
-    let tests: [(&str, fn()); 26] = [
+    let tests: [(&str, fn()); _] = [
         ("ask_gets_the_reply_of_a_daemon_harness", ask_gets_the_reply_of_a_daemon_harness),
         ("a_daemon_exits_once_its_executable_was_replaced", a_daemon_exits_once_its_executable_was_replaced),
         (
