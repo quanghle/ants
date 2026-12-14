@@ -66,7 +66,8 @@ The version the bus runs is the one `ants signer` records running in `ants_machi
 
 Run the GitHub mirror’s Release workflow manually on the candidate branch and verify the run SHA against the
 approved commit. Set the expected previous final tag and full commit SHA. For v0.16.0 the defaults pin v0.15.1.
-For a local rehearsal in a full mirror clone with up-to-date tags, set `candidate` to the exact mirrored commit SHA and run
+For a local rehearsal, use a full mirror clone with current tags and authenticate `gh` with read access to
+the GitHub mirror. Set `candidate` to the exact mirrored commit SHA and run
 
 ```sh
 scripts/release-notes.sh --check v0.15.1 19af6da076de5c542af81078f0f2648eb4265d85 "$candidate"
@@ -76,8 +77,11 @@ The check requires the expected baseline, a higher untagged final workspace vers
 notes from two runs. Each Changes entry must include an ants task ID or PR number. Crate names such as
 `ants-daemon` and `ants-sense` do not count. Use a reference such as `(ants-abc.2)` or `(#123)` in the commit
 subject. Spec-only entries are exempt.
-The baseline comes from Git tags regardless of GitHub publication status. Manual runs show the checked notes
-in the summary and save the release-notes artifact without tagging or publishing.
+The rehearsal and the tagged release both query GitHub for the most recently published eligible release in the
+candidate’s history. Final releases skip prereleases. The next published release includes changes from any
+intervening unpublished tags. A lookup failure stops the run. To render a known range offline, use
+`scripts/release-notes.sh --since BASE_TAG REV`. Manual runs show the checked notes in the summary and save
+the release-notes artifact without tagging or publishing.
 
 ## Services
 

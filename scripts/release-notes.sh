@@ -2,15 +2,14 @@
 # Release notes from git: the commits landed between two revisions (each pull request is one squashed commit, titled
 # with what it did and the board task it closes), and apart, folded, the commits that changed the spec (docs/spec).
 #
-#   scripts/release-notes.sh v0.2.0                 # since the previous release tag
-#   scripts/release-notes.sh --since v0.1.0 HEAD    # between two revisions
-#
+#   scripts/release-notes.sh v0.2.0                 # preview a tag from the previous published release
+#   scripts/release-notes.sh --since v0.1.0 HEAD    # between two revisions, offline
 #   scripts/release-notes.sh --check BASE_TAG BASE_SHA REV  # rehearse an untagged final release
-# The previous release is the latest v* tag before REV; for a final release (no -suffix) pre-release tags are skipped,
-# so v0.2.0 covers everything since v0.1.0, its release candidates included. Without one, the notes say it is the first
-# release. A commit changing docs/spec alone is listed under Spec, one changing it and other files under Changes. A
-# breaking change to what hooks read names it in its title, as that title is what the notes show. A full changelog link
-# to the repository in Cargo.toml ends the notes. Needs git.
+#
+# The baseline is the most recently published GitHub release on the candidate's history, excluding the candidate
+# itself. For a final release, prereleases are skipped. Unpublished tags do not end a range. Needs git and, for
+# automatic baseline selection, gh with read access to the mirror and a full clone with current tags.
+# A commit changing docs/spec alone goes under Spec. A full changelog link follows the notes.
 set -eu
 
 die() {
@@ -42,11 +41,41 @@ if $check; then
 fi
 git rev-parse --verify --quiet "$rev^{commit}" >/dev/null || die "no commit $rev"
 
+repo=$(git show "$rev:Cargo.toml" | sed -n 's/^repository = "\(.*\)"$/\1/p' | head -n 1)
+
 if [ -z "$since" ]; then
-    case "$rev" in
-    v*-*) since=$(git describe --tags --abbrev=0 --match 'v*' "$rev^" 2>/dev/null) || since= ;;
-    *) since=$(git describe --tags --abbrev=0 --match 'v*' --exclude 'v*-*' "$rev^" 2>/dev/null) || since= ;;
+    case "$repo" in
+    https://github.com/*/*) mirror=${repo#https://github.com/} ;;
+    *) die "expected a GitHub repository in Cargo.toml at $rev" ;;
     esac
+    command -v gh >/dev/null 2>&1 || die "gh is required to find published releases"
+    [ "$(git rev-parse --is-shallow-repository)" = false ] || die "published baseline requires full Git history"
+    target=$(git rev-parse "$rev^{commit}")
+    releases=$(gh api --hostname github.com --paginate "repos/$mirror/releases?per_page=100" --jq '
+        .[] | select(.draft == false and .published_at != null)
+        | [.published_at, .prerelease, .tag_name] | @tsv
+    ') || die "could not list published GitHub releases for $mirror"
+    releases=$(printf '%s\n' "$releases" | LC_ALL=C sort -r)
+    while IFS="$(printf '\t')" read -r published prerelease tag; do
+        [ -n "$published" ] || continue
+        case "$tag" in v*) ;; *) continue ;; esac
+        case "$rev:$prerelease:$tag" in
+        v*-*:*) ;;
+        *:true:* | *:*:v*-*) continue ;;
+        esac
+        commit=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}") ||
+            die "published tag $tag is missing locally; fetch mirror tags"
+        [ "$commit" != "$target" ] || continue
+        if git merge-base --is-ancestor "$commit" "$target"; then
+            since=$tag
+            break
+        else
+            status=$?
+            [ "$status" -eq 1 ] || die "could not check ancestry of $tag"
+        fi
+    done <<EOF
+$releases
+EOF
 fi
 
 if $check; then
@@ -84,8 +113,8 @@ if $check; then
 
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    "$0" "$rev" > "$tmp/first"
-    "$0" "$rev" > "$tmp/second"
+    "$0" --since "$since" "$rev" > "$tmp/first"
+    "$0" --since "$since" "$rev" > "$tmp/second"
     cmp -s "$tmp/first" "$tmp/second" || die "release notes differ between runs"
     grep -Eq '^## (Changes|Spec)$' "$tmp/first" || die "empty release range"
     awk '
@@ -103,8 +132,6 @@ if $check; then
     cat "$tmp/first"
     exit 0
 fi
-
-repo=$(git show "$rev:Cargo.toml" | sed -n 's/^repository = "\(.*\)"$/\1/p' | head -n 1)
 
 if [ -z "$since" ]; then
     echo "First release."

@@ -79,6 +79,7 @@ jobs:
 
       - name: Release notes
         env:
+          GH_TOKEN: ${{ github.token }}
           BASE_TAG: ${{ inputs.baseline }}
           BASE_SHA: ${{ inputs.baseline_sha }}
           REV: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
