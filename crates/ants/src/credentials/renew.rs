@@ -15,7 +15,7 @@
 //! (`ants renew LEAF.creds --creds HUMAN.creds`).
 
 use ants_daemon::bus::relayed;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use ants_daemon::config::Summary;
@@ -182,17 +182,6 @@ fn check_renewed(
     Ok(())
 }
 
-/// The configuration of the machine's leaf node, at `path` or the default one when it exists, and the path of its
-/// uplink credentials.
-fn leaf_uplink(path: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
-    let path = match path {
-        Some(path) => path.to_owned(),
-        None => crate::node::leaf::default_path().ok()?,
-    };
-    let (_, creds) = leaf::read_uplink(&path).ok()?;
-    Some((path, creds))
-}
-
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -204,23 +193,26 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 /// config file at `config` (or the default one) when one of its ants does, the leaf node of `leaf_config` (or the
 /// default one) when they are its uplink's, connecting the uplink again ([`leaf::use_renewed_uplink`]).
 pub(crate) fn reload(path: &Path, config: Option<&Path>, leaf_config: Option<&Path>) -> Result<()> {
+    let named_config = config.is_some() || crate::defaults::active().is_some_and(|active| active.config.is_some());
     let config = match config {
         Some(config) => config.to_owned(),
         None => crate::defaults::config_file()?,
     };
-    let summary = Summary::load(&config)?;
+    let summary =
+        if named_config && leaf_config.is_none() { Summary::load_required(&config)? } else { Summary::load(&config)? };
     let ants: Vec<&UserId> =
         summary.ants.iter().filter(|(_, c)| c.as_deref().is_some_and(|c| same_file(c, path))).map(|(a, _)| a).collect();
-    let uplink = leaf_uplink(leaf_config).filter(|(_, uplink)| same_file(uplink, path));
+    let conf = leaf_config.unwrap_or(&summary.leaf_config);
+    let renewed = leaf::read_uplink(conf).is_ok_and(|(_, uplink)| same_file(&uplink, path));
     let mut services = Services::active();
     if !ants.is_empty() {
         let ants = ants.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
         println!("{}", daemon_reloaded(&mut services, &ants, &config));
     }
-    if let Some((conf, _)) = &uplink {
+    if renewed {
         println!("{}", leaf::use_renewed_uplink(conf, |action| natsd::apply(conf, action)));
     }
-    if ants.is_empty() && uplink.is_none() {
+    if ants.is_empty() && !renewed {
         println!(
             "restart what uses {} to use them: a NATS connection reads them only when it connects",
             path.display()

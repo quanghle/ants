@@ -30,7 +30,7 @@ pub(crate) enum LeafCommand {
         #[command(flatten)]
         members: members::OutboxArgs,
         /// Leaf node configuration whose uplink credentials name the members when --ant and --human do not
-        /// (default: ~/.config/ants/leaf.conf).
+        /// (default: active colony leaf config, else ~/.config/ants/leaf.conf).
         #[arg(long, value_name = "FILE")]
         leaf_config: Option<PathBuf>,
         /// Stop taking anything from the machine's outbox instead.
@@ -79,7 +79,7 @@ pub(crate) struct ConfigArgs {
     /// Address for the machine's ants processes; loopback only.
     #[arg(long, default_value = leaf::DEFAULT_LISTEN)]
     pub(crate) listen: String,
-    /// Where to write the configuration (default: ~/.config/ants/leaf.conf).
+    /// Where to write the configuration (default: active colony leaf config, else ~/.config/ants/leaf.conf).
     #[arg(long)]
     pub(crate) out: Option<PathBuf>,
 }
@@ -145,7 +145,7 @@ fn config(domain: Option<&JsDomain>, args: ConfigArgs) -> Result<()> {
     let default_out = out.is_none();
     let out = match out {
         Some(out) => out,
-        None => crate::node::leaf::default_path()?,
+        None => crate::node::leaf::active_path()?,
     };
     let config = leaf::Leaf {
         machine: &machine,
@@ -204,7 +204,7 @@ async fn outbox(
     } else {
         let conf = match leaf_config {
             Some(path) => path,
-            None => crate::node::leaf::default_path()?,
+            None => crate::node::leaf::active_path()?,
         };
         let members = members::uplink(&conf, &machine).with_context(|| {
             format!("no --ant or --human given: reading the members of {machine} from {}", conf.display())

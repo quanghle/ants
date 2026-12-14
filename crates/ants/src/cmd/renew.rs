@@ -19,11 +19,11 @@ pub(crate) struct RenewArgs {
     /// Credentials file to renew (default: --creds, the CLI's). Those of a leaf node's uplink need a human's in
     /// --creds to carry the request.
     pub(crate) file: Option<PathBuf>,
-    /// Config file of the daemon to reload when one of its ants uses the file (default: ~/.ants/config.toml).
+    /// Config file of the daemon to reload when one of its ants uses the file (default: active colony config, else ~/.ants/config.toml).
     #[arg(long, env = "ANTS_CONFIG")]
     pub(crate) config: Option<PathBuf>,
-    /// Configuration of the machine's leaf node, from `ants leaf config` (default: ~/.config/ants/leaf.conf, when it
-    /// exists): restarted when its uplink uses the file.
+    /// Leaf configuration (default: the leaf inspected by the selected daemon config). Reconnect the uplink when
+    /// the renewed file supplies its credentials.
     #[arg(long, value_name = "FILE")]
     pub(crate) leaf_config: Option<PathBuf>,
 }

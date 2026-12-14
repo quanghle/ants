@@ -35,6 +35,8 @@ pub struct Summary {
     pub homes: Option<PathBuf>,
     /// The leaf node's configuration the daemon of the file inspects ([`Dirs::leaf_config`]).
     pub leaf_config: PathBuf,
+    /// Whether the leaf path comes from `[nats_server].config`, which may run a server without an uplink.
+    pub leaf_config_from_managed: bool,
 }
 
 impl Summary {
@@ -50,6 +52,12 @@ impl Summary {
         }
     }
 
+    /// Read the summary of a config file that must exist.
+    pub fn load_required(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
+        Self::parse(&text, &std::path::absolute(path)?, &home_dir()?)
+    }
+
     pub(super) fn parse(text: &str, path: &Path, home: &Path) -> Result<Self> {
         let mut file: File = toml::from_str(text).with_context(|| format!("parsing config {}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
@@ -59,6 +67,7 @@ impl Summary {
         let homes = file.homes.is_some().then(|| dirs.homes.clone());
         let auth_dir = file.auth_dir.is_some().then(|| dirs.auth.clone());
         let managed = file.nats_server.take().map(|section| section.settle(base, home)).transpose()?;
+        let leaf_config_from_managed = file.leaf_config.is_none() && managed.is_some();
         let leaf_config = dirs.leaf_config(managed.as_ref().map(|server| server.config.as_path()));
         let harnesses = define(file.harnesses, path, home)?;
         let caps = file.ants.iter().map(|ant| (ant.name.clone(), summary_caps(ant, &file.ant_templates))).collect();
@@ -75,6 +84,7 @@ impl Summary {
             homes,
             auth_dir,
             leaf_config,
+            leaf_config_from_managed,
         })
     }
 

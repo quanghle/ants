@@ -47,7 +47,7 @@ pub struct EnableArgs {
     /// With --on: how long to wait for the daemon's outcome (a duration such as 90s, 10m or 1h).
     #[arg(long, value_name = "DURATION", default_value = "3m", value_parser = ants_proto::duration::parse)]
     pub wait: Duration,
-    /// Config file to list the ant in (default: ~/.ants/config.toml).
+    /// Config file to list the ant in (default: active colony config, else ~/.ants/config.toml).
     #[arg(long, env = "ANTS_CONFIG")]
     pub config: Option<PathBuf>,
     /// Auth directory holding the account key, which signs the ant's credentials (default: ~/.config/ants/auth).
@@ -109,7 +109,7 @@ pub struct DisableArgs {
     /// The dedicated assistant to retire (default: the one the grant names, else <human>-assistant).
     #[arg(long, value_name = "NAME")]
     pub name: Option<UserId>,
-    /// Config file listing the ant (default: ~/.ants/config.toml).
+    /// Config file listing the ant (default: active colony config, else ~/.ants/config.toml).
     #[arg(long, env = "ANTS_CONFIG")]
     pub config: Option<PathBuf>,
     /// Auth directory holding the account key, where the ant's credentials are revoked (default:
@@ -167,7 +167,7 @@ pub async fn enable(nats: &Nats<'_>, args: EnableArgs, say: &mut Say) -> Result<
     }
     let path = match &args.config {
         Some(path) => path.clone(),
-        None => crate::defaults::path()?,
+        None => crate::defaults::config_file()?,
     };
     let summary = Summary::load(&path)?;
     let local = Local::read(&name, &path, Some(&dir));
@@ -436,7 +436,7 @@ pub(crate) async fn disable_with(
     let human = &nats.me.id;
     let path = match &args.config {
         Some(path) => path.clone(),
-        None => crate::defaults::path()?,
+        None => crate::defaults::config_file()?,
     };
     let (_, js) = nats.connect("ants-assistant").await?;
     let named = read(&js, human).await?.and_then(|g| g.assistant);

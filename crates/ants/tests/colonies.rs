@@ -1,6 +1,7 @@
 //! The `ants` binary with several colonies in `~/.ants/config.toml`: `ants colony add`, `list`, `use` and `remove` edit
 //! the file and keep its comments, `--colony` and `ANTS_COLONY` pick a colony's auth directory and daemon config over
-//! the default colony's, and a colony the file does not define is refused naming those it does. Nothing here connects.
+//! the default colony's, and a colony the file does not define is refused naming those it does.
+//! The assistant grant test connects to a throwaway hub.
 
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -24,7 +25,7 @@ impl Home {
 
     fn run_with(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut command = ants_command(ANTS);
-        command.env("HOME", &self.dir).args(args).envs(env.iter().copied());
+        command.env("HOME", &self.dir).env("USERPROFILE", &self.dir).args(args).envs(env.iter().copied());
         command.output().unwrap()
     }
 
@@ -185,4 +186,114 @@ fn auth_and_doctor_take_the_auth_directory_and_config_of_the_colony_in_use() {
     let daemon = home.run(&["daemon", "--colony", "work"]);
     let err = String::from_utf8_lossy(&daemon.stderr);
     assert!(!daemon.status.success() && err.contains("give --config FILE, not --colony"), "{err}");
+}
+
+#[test]
+fn assistant_and_leaf_use_the_selected_daemon_config() {
+    let home = Home::new("colonies-writes");
+    let (auth, creds) = home.keys("work", "alice");
+    let machine = home.dir.join(".config/ants/leaf.conf");
+    let auth_dir = auth.to_str().unwrap();
+    home.ok(&["auth", "leaf", "m1", "--human", "alice", "--dir", auth_dir]);
+    home.ok(&["leaf", "config", "m1", "--uplink", "nats-leaf://localhost:7423", "--dir", auth_dir]);
+    let args = ["leaf", "config", "m1", "--uplink", "nats-leaf://localhost:7422"];
+    let original = text(&machine);
+    let config = home.dir.join("work/config.toml");
+    home.ok(&[
+        "colony",
+        "add",
+        "work",
+        "--nats",
+        "nats://127.0.0.1:1",
+        "--creds",
+        creds.to_str().unwrap(),
+        "--auth-dir",
+        auth.to_str().unwrap(),
+        "--config",
+        config.to_str().unwrap(),
+    ]);
+    let profiles = text(&home.config());
+    std::fs::write(&config, "leaf_config = 'selected.conf'\n").unwrap();
+    let selected = home.dir.join("work/selected.conf");
+    let out = home.run_with(&args, &[("ANTS_COLONY", "work")]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text(&selected).contains("localhost:7422"));
+    let other = home.dir.join("other.conf");
+    let mut explicit = vec!["--colony", "work"];
+    explicit.extend(args);
+    explicit.extend(["--out", other.to_str().unwrap()]);
+    home.ok(&explicit);
+    assert!(text(&other).contains("localhost:7422"));
+
+    std::fs::remove_file(&config).unwrap();
+    let missing = home.run_with(&args, &[("ANTS_COLONY", "work")]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains(&format!("reading config {}", config.display())));
+    home.ok(&explicit);
+    let outbox = home.run(&["--colony", "work", "leaf", "outbox", "m1", "--leaf-config", "missing-leaf.conf"]);
+    let err = String::from_utf8_lossy(&outbox.stderr);
+    assert!(!outbox.status.success() && err.contains("reading the members of m1 from missing-leaf.conf"), "{err}");
+    assert_eq!(text(&machine), original);
+
+    let hub = home.dir.join("work/nats.conf");
+    let hub_config = "listen: \"127.0.0.1:4222\"\njetstream { store_dir: \"jetstream\" }\n";
+    std::fs::write(&hub, hub_config).unwrap();
+    std::fs::write(&config, "[nats_server]\nconfig = 'nats.conf'\n").unwrap();
+    let plain = home.run_with(&args, &[("ANTS_COLONY", "work")]);
+    let err = String::from_utf8_lossy(&plain.stderr);
+    assert!(!plain.status.success() && err.contains("nats.conf") && err.contains("--out"), "{err}");
+    home.ok(&explicit);
+    assert_eq!(text(&hub), hub_config);
+
+    std::fs::write(&config, "[nats_server]\nconfig = 'selected.conf'\n").unwrap();
+    let mut switch = args;
+    switch[4] = "nats-leaf://localhost:7424";
+    let managed = home.run_with(&switch, &[("ANTS_COLONY", "work")]);
+    assert!(managed.status.success(), "{}", String::from_utf8_lossy(&managed.stderr));
+    assert!(text(&selected).contains("localhost:7424"));
+
+    std::fs::write(&config, "[").unwrap();
+    let assistant = ["--colony", "work", "assistant", "enable"];
+    let err = home.run(&assistant);
+    assert!(String::from_utf8_lossy(&err.stderr).contains(&format!("parsing config {}", config.display())), "{err:?}");
+    let mut override_args = assistant.to_vec();
+    override_args.extend(["--config", other.to_str().unwrap()]);
+    let err = home.run(&override_args);
+    assert!(String::from_utf8_lossy(&err.stderr).contains(&format!("parsing config {}", other.display())), "{err:?}");
+    assert!(!home.run_with(&args, &[("ANTS_COLONY", "work")]).status.success());
+    assert_eq!(text(&home.config()), profiles);
+    assert_eq!(text(&machine), original);
+}
+
+#[test]
+fn enabling_an_assistant_appends_only_to_the_colony_config() {
+    let home = Home::new("colonies-assistant");
+    let (auth, creds) = home.keys("work", "alice");
+    let Some(server) = ants_test_support::NatsServer::start_with(|dir| {
+        std::fs::copy(auth.join("server.conf"), dir.join("server.conf")).unwrap();
+        "include \"server.conf\"".to_owned()
+    }) else {
+        return;
+    };
+    let config = home.dir.join("work/config.toml");
+    std::fs::write(&config, "harness = 'copilot'\nhuman = 'alice'\n").unwrap();
+    home.ok(&["--nats", &server.url, "--creds", creds.to_str().unwrap(), "init"]);
+    home.ok(&[
+        "colony",
+        "add",
+        "work",
+        "--nats",
+        &server.url,
+        "--creds",
+        creds.to_str().unwrap(),
+        "--auth-dir",
+        auth.to_str().unwrap(),
+        "--config",
+        config.to_str().unwrap(),
+    ]);
+    let profiles = text(&home.config());
+    home.ok(&["--colony", "work", "assistant", "enable"]);
+    assert!(text(&config).contains("alice-assistant"));
+    assert!(auth.join("alice-assistant.creds").is_file());
+    assert_eq!(text(&home.config()), profiles);
 }

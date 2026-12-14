@@ -114,7 +114,7 @@ Clients connect to `wss://hub.example.com/nats` (`/nats`); leaves configured wit
 
 ## Leaf nodes
 
-`ants leaf config <machine> --uplink <url>` writes `~/.config/ants/leaf.conf` (override with `--out`):
+`ants leaf config <machine> --uplink <url>` writes the leaf file selected by the active colony’s daemon config (`leaf_config`, then `[nats_server].config`, then the auth directory default). Without a colony config, the default is `~/.config/ants/leaf.conf`. An unavailable named config or an existing managed server file without a recognized uplink requires an explicit path. Use `--out` when writing or `--leaf-config` for outbox membership lookup.
 
 ```sh
 ants leaf config worker-1 --uplink wss://hub.example.com/nats

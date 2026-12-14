@@ -265,14 +265,23 @@ pub async fn clean_worktrees(
 
 /// Drop `ant`, whose keys `ants retire` or `ants auth revoke` revoked in the auth directory `dir`, from the leaf nodes
 /// whose members the registry keeps it among ([`members::behind`]), as a retire order does. For this machine's leaf
-/// node (~/.config/ants/leaf.conf): renew its uplink credentials for the same key without what they allowed only for
+/// node (the active colony’s leaf config): renew its uplink credentials for the same key without what they allowed only for
 /// the ant ([`auth::shrink_leaf`]), have the node reconnect its uplink with them ([`crate::node::leaf::uplink::shrink_and_reconnect`]), and
 /// once they are written drop the ant from the leaf's members ([`members::retired`]) and from what the hub, `hub` when
 /// connected, takes from the machine's outbox ([`outbox::drop_ant`]). For a leaf node whose uplink credentials are on
 /// another machine, it names what to run. What came of it, a line each; none when the ant is behind no leaf node.
-pub async fn leave_leaves(dir: &Path, ant: &UserId, hub: Option<&Context>) -> Vec<String> {
-    let apply = |conf: &Path, action| natsd::apply(conf, action);
-    leave_leaves_with(dir, ant, hub, || crate::node::leaf::uplink::leaf_node(None), apply).await
+pub async fn leave_leaves(dir: &Path, ant: &UserId, hub: Option<&Context>, config: Option<&Path>) -> Vec<String> {
+    let local = || {
+        let config = config.or_else(|| crate::defaults::active().and_then(|active| active.config.as_deref()));
+        let Some(config) = config else { return crate::node::leaf::uplink::leaf_node(None) };
+        let summary = ants_daemon::config::Summary::load_required(config)?;
+        let Some(conf) = crate::node::leaf::implicit_path(summary)? else { return Ok(None) };
+        if !conf.exists() {
+            return Ok(None);
+        }
+        crate::node::leaf::uplink::leaf_node(Some(&conf))
+    };
+    leave_leaves_with(dir, ant, hub, local, natsd::apply).await
 }
 
 /// [`leave_leaves`], `local` reading this machine's leaf node configuration, and `apply` reloading the node.
@@ -488,7 +497,7 @@ pub async fn retire(
             if revoked.is_empty() {
                 println!("no live credentials of {name} to revoke");
             }
-            for line in leave_leaves(&dir, name, colony).await {
+            for line in leave_leaves(&dir, name, colony, Some(&path)).await {
                 println!("{line}");
             }
             Some(revoked)

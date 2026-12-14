@@ -33,12 +33,13 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
+use ants_daemon::config::Summary;
 use ants_proto::{JsDomain, Machine};
 use anyhow::{Context as _, Result, bail};
 use data_encoding::BASE64URL_NOPAD;
 use serde_json::Value;
 
-use crate::node::conf::{quote, value};
+use crate::node::conf::{entries, quote, uncommented, value};
 use crate::service::{Action, Outcome, Service, failure, manual_active};
 
 pub(crate) mod uplink;
@@ -65,7 +66,43 @@ pub fn is_shared(text: &str) -> bool {
     text.lines().any(|line| line == SHARED_MARKER)
 }
 
-/// Where `ants leaf config` writes the configuration by default, `~/.config/ants/leaf.conf`.
+/// The leaf inspected by the selected colony's daemon, or the machine default without a colony config.
+pub(crate) fn active_path() -> Result<PathBuf> {
+    match crate::defaults::active().and_then(|active| active.config.as_deref()) {
+        Some(config) => {
+            let summary = Summary::load_required(config)?;
+            let path = summary.leaf_config.clone();
+            implicit_path(summary)?.with_context(|| {
+                format!(
+                    "{} manages {}, which has no recognized leaf uplink: give --out or --leaf-config explicitly",
+                    config.display(),
+                    path.display()
+                )
+            })
+        }
+        None => default_path(),
+    }
+}
+
+/// A candidate from the daemon config. An existing managed server must have a recognized uplink to count as a leaf.
+pub(crate) fn implicit_path(summary: Summary) -> Result<Option<PathBuf>> {
+    let path = summary.leaf_config;
+    if summary.leaf_config_from_managed {
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                let text = uncommented(&text);
+                if !entries(&text).iter().any(|(key, _)| *key == "leafnodes") || parse_uplink(&text, &path).is_err() {
+                    return Ok(None);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+    Ok(Some(path))
+}
+
+/// The machine default, `~/.config/ants/leaf.conf`.
 pub fn default_path() -> Result<PathBuf> {
     Ok(crate::auth::default_dir()?.with_file_name("leaf.conf"))
 }
@@ -109,9 +146,13 @@ pub fn write(leaf: &Leaf, out: &Path) -> Result<()> {
 /// The machine name and uplink credentials of the leaf node configuration at `path`, as [`write()`] writes it.
 pub fn read_uplink(path: &Path) -> Result<(Machine, PathBuf)> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    parse_uplink(&text, path)
+}
+
+fn parse_uplink(text: &str, path: &Path) -> Result<(Machine, PathBuf)> {
     let machine =
-        value(&text, path, "server_name")?.parse().with_context(|| format!("{}: server_name", path.display()))?;
-    Ok((machine, PathBuf::from(value(&text, path, "credentials")?)))
+        value(text, path, "server_name")?.parse().with_context(|| format!("{}: server_name", path.display()))?;
+    Ok((machine, PathBuf::from(value(text, path, "credentials")?)))
 }
 
 /// The address the leaf node of the configuration at `path`, as [`write()`] writes it, listens on for local clients.

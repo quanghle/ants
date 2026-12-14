@@ -949,7 +949,7 @@ pub(crate) async fn revoke_credentials_to(
         None => None,
     };
     for ant in &retired {
-        for line in crate::signing::retire::leave_leaves(&dir, ant, hub.as_ref()).await {
+        for line in crate::signing::retire::leave_leaves(&dir, ant, hub.as_ref(), None).await {
             println!("{line}");
         }
     }

@@ -47,7 +47,7 @@ static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 impl Manager {
     pub fn new(config: PathBuf, nats: String, creds: Option<PathBuf>, js_domain: Option<JsDomain>) -> Result<Self> {
         let keys = auth::default_dir()?;
-        let leaf_config = Some(crate::node::leaf::default_path()?);
+        let leaf_config = crate::node::leaf::implicit_path(config::Summary::load_required(&config)?)?;
         let user_home = std::env::home_dir().context("no home directory")?;
         Ok(Self { config, nats, creds, js_domain, keys, leaf_config, user_home })
     }
@@ -308,6 +308,24 @@ mod tests {
         let (manager, thread, name) = (p("lead"), ThreadId::generate(), p(name));
         let (template, reason, wait) = (template.to_owned(), "more hands".to_owned(), Duration::from_secs(20));
         AntAsk { manager, thread, name, template, request, reason, wait }
+    }
+
+    #[test]
+    fn a_manager_uses_a_managed_leaf_but_ignores_a_plain_managed_server() {
+        let dir = ants_test_support::scratch_dir("manager-leaf");
+        let config = dir.join("config.toml");
+        let managed = dir.join("managed.conf");
+        std::fs::write(&config, "[nats_server]\nconfig = 'managed.conf'\n").unwrap();
+        let leaf = || Manager::new(config.clone(), "nats://127.0.0.1:4222".into(), None, None).unwrap().leaf_config;
+
+        std::fs::write(&managed, "listen: \"127.0.0.1:4222\"\njetstream { store_dir: \"jetstream\" }\n").unwrap();
+        assert_eq!(leaf(), None);
+        std::fs::write(
+            &managed,
+            "server_name: \"m1\"\nleafnodes {\n  remotes: [\n    {\n      credentials: \"/leaf-m1.creds\"\n    }\n  ]\n}\n",
+        )
+        .unwrap();
+        assert_eq!(leaf(), Some(managed));
     }
 
     /// A manager's daemon adds ants from its config file's templates, signed by `ants signer` within the policy of

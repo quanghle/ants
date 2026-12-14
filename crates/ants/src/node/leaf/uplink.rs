@@ -13,13 +13,13 @@ use crate::credentials::enroll;
 use crate::node::natsd;
 use crate::service::{Action, Outcome, Service};
 
-/// The configuration of the machine's leaf node, at `path`, or at ~/.config/ants/leaf.conf when it exists, and the
+/// The configuration of the machine's leaf node, at `path`, or at the active colony’s leaf path when it exists, and the
 /// node.
 pub(crate) fn leaf_node(path: Option<&Path>) -> Result<Option<(PathBuf, enroll::Leaf)>> {
     let path = match path {
         Some(path) => path.to_owned(),
         None => {
-            let default = super::default_path()?;
+            let default = super::active_path()?;
             if !default.exists() {
                 return Ok(None);
             }
