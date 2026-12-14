@@ -200,8 +200,10 @@ What reaches a human's attention is kept to what needs the human (quang, 2026-11
 - **Action apart from information.** "Waiting on me" holds only what a human must act on: questions, tool requests,
   task input and actionable escalations. Replies count as unread, not action; unchanged check-ins and routine progress
   stay on their thread or in a digest (quang, 2026-12-06, ants-uj3v1.12; quang, 2026-12-06, ants-0mi.240).
-- **Daemon notices.** A message the daemon sends of its own shows as a system line, makes no thread unread, and reaches
-  the inbox and push only when a human must act on it (quang, 2026-11-16, ants-uj3v1.2).
+- **Daemon notices.** A message the daemon sends of its own shows as a system line and makes no thread finished (quang,
+  2026-11-16, ants-uj3v1.2). One a human must act on (what holds the thread, an MCP server to sign in to, a task
+  notice) reaches the inbox and push, and makes its thread unread until a client of the human shows it, as any inbox
+  message does; an informational one reaches neither and makes no thread unread (ants-y8u; `ants inbox` planned, ants-v5o).
 - **Channels.** Ants' posts count apart from humans' and mentions; each human sets a notify level per channel (quang,
   2026-11-16, ants-uj3v1.8; quang, 2026-11-16, ants-2mfe.62).
 - **Push.** What needs a human (tool requests, escalations, questions, actionable notices, other humans' messages,
