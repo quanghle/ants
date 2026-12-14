@@ -72,7 +72,7 @@ jobs:
       - run: cargo test
         env:
           ANTS_REQUIRE_TOOLS: "1"
-      - run: cargo test -p ants --features host -- host:: cli::tests::
+      - run: 'cargo test -p ants --features host -- host:: cli::tests::'
         env:
           ANTS_REQUIRE_TOOLS: "1"
       - run: cargo build --release

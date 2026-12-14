@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "ants"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "agent-client-protocol",
  "ants-client",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "ants-client"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "ants-proto",
  "chrono",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "ants-daemon"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "agent-client-protocol",
  "ants-client",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "ants-process"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "rustix 1.1.6",
  "tokio",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "ants-proto"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "chrono",
  "data-encoding",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "ants-sense"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "ants-proto",
  "ants-test-support",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "ants-test-support"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "ants-client",
  "ants-proto",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "ants-trail"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "ants-process",
  "ants-proto",
