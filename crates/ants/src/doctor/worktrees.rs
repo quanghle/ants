@@ -1,0 +1,257 @@
+//! The worktrees of the machine's ants: how much disk each ant's take against its `worktree_cap`, the ones kept because
+//! removing them would lose work, those of retired ants, and the machine's free disk against the floor the daemon keeps.
+//!
+//! Only what the daemon's sweep wrote to `<home>/worktrees.json` and one directory listing and one system call per
+//! file system are read: no worktree is walked, no git run and nothing asked of the network.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use ants_daemon::config::Ant;
+use ants_daemon::monitoring::storage::{format_size, show_size};
+use ants_daemon::worktrees::disk::{self, Space};
+use ants_daemon::worktrees::state::{FILE, Kind, State};
+use ants_daemon::worktrees::sweep::MACHINE_DISK_FLOOR_PERCENT;
+use chrono::{DateTime, Utc};
+
+use super::Check;
+use super::ants::ant_home;
+use crate::text::{short, since};
+
+/// The checks of `ants`' worktrees: one per ant with worktrees (or a state file of them) in its home, one per retired ant
+/// whose home keeps worktrees with unsaved work, and one per file system holding them. Look for retired ants only in the configured colony.
+pub(super) fn check_worktrees(ants: &[Ant], agents: Option<&Path>, now: DateTime<Utc>) -> Vec<Check> {
+    let homes: Vec<Homed> = ants.iter().filter_map(Homed::of).collect();
+    let mut checks: Vec<Check> = homes.iter().map(|homed| homed.check(now)).collect();
+    checks.extend(check_retired(ants, agents));
+    checks.extend(check_floors(&homes));
+    checks
+}
+
+/// An ant's home with what is found of its worktrees.
+struct Homed {
+    name: String,
+    home: PathBuf,
+    cap: u64,
+    /// What the sweep wrote, else why it cannot be read.
+    state: Result<Option<State>, String>,
+    /// The threads with a directory in `<home>/worktrees`.
+    on_disk: BTreeSet<String>,
+}
+
+impl Homed {
+    /// None for an ant with no worktrees directory entry and no state file: nothing to say of it.
+    fn of(ant: &Ant) -> Option<Self> {
+        let home = ant_home(ant)?;
+        let on_disk = listed(&home);
+        let state = State::read(&home).map_err(|e| format!("{e:#}"));
+        if on_disk.is_empty() && matches!(state, Ok(None)) {
+            return None;
+        }
+        Some(Self { name: ant.name.to_string(), home, cap: ant.worktree_cap, state, on_disk })
+    }
+
+    fn worktrees(&self) -> PathBuf {
+        self.home.join("worktrees")
+    }
+
+    /// What the cached sizes of the worktrees on disk sum to, and how many on disk have none yet.
+    fn used(&self) -> (u64, usize) {
+        let Ok(Some(state)) = &self.state else { return (0, self.on_disk.len()) };
+        let sized = |thread: &String| state.worktrees.iter().find(|(id, _)| id.as_str() == thread)?.1.size_bytes;
+        self.on_disk.iter().fold((0, 0), |(bytes, unmeasured), thread| match sized(thread) {
+            Some(size) => (bytes.saturating_add(size), unmeasured),
+            None => (bytes, unmeasured + 1),
+        })
+    }
+
+    fn check(&self, now: DateTime<Utc>) -> Check {
+        let check = format!("ant {} worktrees", self.name);
+        let state = match &self.state {
+            Ok(Some(state)) => state,
+            Ok(None) => {
+                let detail =
+                    format!("{} worktrees, not swept yet: the daemon's first sweep measures them", self.on_disk.len());
+                return Check::ok(check, detail);
+            }
+            Err(why) => {
+                let fix =
+                    "the daemon's next sweep writes it again; remove the file to have it do so at once".to_owned();
+                return Check::warn(check, format!("the sweep's state is unread ({why})"), vec![fix]);
+            }
+        };
+        let (used, unmeasured) = self.used();
+        let kept = kept(&self.name, state, &self.worktrees(), &self.on_disk);
+        let over = state.over_cap && used > self.cap;
+        let swept =
+            state.swept_at.map_or("never swept".to_owned(), |at| format!("swept {} ago", short(since(at, now))));
+        let mut detail = format!("{} of {} cap ({swept})", show_size(used), show_size(self.cap));
+        if unmeasured > 0 {
+            let _ = write!(detail, "; {unmeasured} not measured yet");
+        }
+        let mut fix = Vec::new();
+        if over {
+            detail.push_str("; worktrees that are live or hold unsaved work alone take more than the cap");
+            fix.push(format!(
+                "finish or discard the unsaved worktrees, or raise the cap: ants ant set {} worktree_cap=SIZE (now {})",
+                self.name,
+                format_size(self.cap)
+            ));
+        }
+        if !kept.is_empty() {
+            let lines: Vec<String> = kept.iter().map(Kept::line).collect();
+            let _ = write!(detail, "; kept as removing them loses work: {}", lines.join("; "));
+            fix.extend(kept.iter().map(Kept::fix));
+        }
+        if fix.is_empty() { Check::ok(check, detail) } else { Check::warn(check, detail, fix) }
+    }
+}
+
+/// The names of the directories of `<home>/worktrees`, one listing, none read inside.
+fn listed(home: &Path) -> BTreeSet<String> {
+    let entries = std::fs::read_dir(home.join("worktrees")).into_iter().flatten().flatten();
+    entries.filter(|entry| entry.path().is_dir()).filter_map(|entry| entry.file_name().into_string().ok()).collect()
+}
+
+/// A worktree kept for the unsaved work in it.
+struct Kept {
+    ant: String,
+    thread: String,
+    task: Option<String>,
+    why: String,
+    size: Option<u64>,
+    path: PathBuf,
+}
+
+impl Kept {
+    fn line(&self) -> String {
+        let task = self.task.as_deref().unwrap_or("no task");
+        let size = self.size.map_or_else(|| "size unavailable".to_owned(), show_size);
+        format!("thread {} ({task}, {size}): {}", self.thread, self.why)
+    }
+
+    fn fix(&self) -> String {
+        format!(
+            "inspect {}, commit and push or discard what ant {} holds there; the next sweep removes it once nothing is lost",
+            self.path.display(),
+            self.ant
+        )
+    }
+}
+
+/// The worktrees `state` keeps for unsaved work that are still in `worktrees`, as listed by `on_disk`: one the user
+/// removed by hand is not reported.
+fn kept(ant: &str, state: &State, worktrees: &Path, on_disk: &BTreeSet<String>) -> Vec<Kept> {
+    state
+        .worktrees
+        .iter()
+        .filter(|(thread, worktree)| worktree.state == Some(Kind::KeptUnsaved) && on_disk.contains(thread.as_str()))
+        .map(|(thread, worktree)| Kept {
+            ant: ant.to_owned(),
+            thread: thread.to_string(),
+            task: worktree.task.as_ref().map(ToString::to_string),
+            why: worktree.why.clone().unwrap_or_else(|| "work not saved".to_owned()),
+            size: worktree.size_bytes,
+            path: worktrees.join(thread.as_str()),
+        })
+        .collect()
+}
+
+/// A warning for each home under `homes` that none of `ants` lives in whose state file keeps worktrees for
+/// their unsaved work, as a retirement leaves them.
+fn check_retired(ants: &[Ant], agents: Option<&Path>) -> Vec<Check> {
+    let Some(agents) = agents else {
+        return Vec::new();
+    };
+    let live: Vec<PathBuf> = ants.iter().filter_map(ant_home).collect();
+    let mut homes: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for entry in std::fs::read_dir(agents).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() && !live.iter().any(|live| super::same_file(live, &path)) {
+            homes.insert(name, path);
+        }
+    }
+    homes.into_iter().filter_map(|(name, path)| retired(&name, &path)).collect()
+}
+
+fn retired(name: &str, home: &Path) -> Option<Check> {
+    let check = format!("retired ant {name} worktrees");
+    let state = match State::read(home) {
+        Ok(Some(state)) => state,
+        Ok(None) => return None,
+        Err(e) => {
+            let file = home.join(FILE);
+            return Some(Check::warn(check, format!("{} is unread: {e:#}", file.display()), Vec::new()));
+        }
+    };
+    let worktrees = home.join("worktrees");
+    let kept = kept(name, &state, &worktrees, &listed(home));
+    if kept.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = kept.iter().map(Kept::line).collect();
+    let detail = format!("kept by its retirement as removing them loses work: {}", lines.join("; "));
+    let fixes = kept
+        .iter()
+        .map(|entry| {
+            format!(
+                "inspect {}, preserve any unsaved work, then remove the worktree manually with git worktree remove",
+                entry.path.display()
+            )
+        })
+        .collect();
+    Some(Check::warn(check, detail, fixes))
+}
+
+/// What the ants' worktrees take on one file system.
+struct Volume<'a> {
+    space: Space,
+    /// The first worktrees directory on it, naming it.
+    at: PathBuf,
+    ants: Vec<&'a Homed>,
+}
+
+/// One check per file system holding the worktrees of `homes`, read live.
+fn check_floors(homes: &[Homed]) -> Vec<Check> {
+    let mut volumes: Vec<Volume<'_>> = Vec::new();
+    for homed in homes {
+        let Ok(space) = disk::space(&homed.worktrees()) else { continue };
+        match volumes.iter_mut().find(|v| v.space.volume == space.volume) {
+            Some(volume) => volume.ants.push(homed),
+            None => volumes.push(Volume { space, at: homed.worktrees(), ants: vec![homed] }),
+        }
+    }
+    let many = volumes.len() > 1;
+    volumes.iter().map(|volume| floor(volume, many)).collect()
+}
+
+fn floor(volume: &Volume<'_>, named: bool) -> Check {
+    let check =
+        if named { format!("worktree disk floor ({})", volume.at.display()) } else { "worktree disk floor".to_owned() };
+    let taken: u64 = volume.ants.iter().map(|homed| homed.used().0).fold(0, u64::saturating_add);
+    let ants: Vec<&str> = volume.ants.iter().map(|homed| homed.name.as_str()).collect();
+    floor_status(check, &volume.space, &ants, taken)
+}
+
+/// The check of one file system's `space`, which the worktrees of `ants` take `taken` bytes of.
+pub(super) fn floor_status(check: String, space: &Space, ants: &[&str], taken: u64) -> Check {
+    let share = format!(
+        "{}% free ({} of {}); the worktrees of {} take {} by the last sweeps",
+        space.free_percent(),
+        show_size(space.free),
+        show_size(space.total),
+        ants.join(", "),
+        show_size(taken),
+    );
+    if !space.below(MACHINE_DISK_FLOOR_PERCENT) {
+        return Check::ok(check, share);
+    }
+    let detail = format!(
+        "{share}, under the {MACHINE_DISK_FLOOR_PERCENT}% the daemon keeps by removing worktrees with nothing to lose"
+    );
+    let fix = "free disk space: the sweep removes what loses nothing, idlest first, and stops at worktrees that are live \
+               or hold unsaved work, which the `worktrees` checks of the ants name";
+    Check::warn(check, detail, vec![fix.to_owned()])
+}

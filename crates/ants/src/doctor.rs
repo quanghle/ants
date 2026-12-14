@@ -38,6 +38,7 @@ use self::trails::{check_map, check_navigator, check_runs, check_worker};
 use self::transports::{check_transports, installed_transports, same_address};
 use self::updates::{check_update, latest_release};
 use self::web::check_web_listeners;
+use self::worktrees::check_worktrees;
 use crate::auth;
 use crate::people::humans::{Me, Rights};
 use crate::service::Services;
@@ -60,6 +61,7 @@ mod trails;
 mod transports;
 mod updates;
 mod web;
+mod worktrees;
 
 /// How long a network check may take.
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -235,6 +237,7 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
     checks.extend(check_mcp_sockets(ants, &setup.config));
     checks.extend(check_open_files(ants, ants_daemon::limits::files::reachable()));
     checks.extend(check_sense_logs(ants));
+    checks.extend(check_worktrees(ants, loaded.as_ref().map(|l| l.dirs.homes.as_path()), chrono::Utc::now()));
     checks.extend(check_conditions_and_watchers(ants));
     checks.extend(check_turn_budgets(ants));
     checks.extend(reactions);

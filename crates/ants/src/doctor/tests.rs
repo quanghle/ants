@@ -16,6 +16,7 @@ mod teams;
 mod trails;
 mod transports;
 mod updates;
+mod worktrees;
 
 use ants_daemon::config::Ant;
 use ants_daemon::monitoring::storage;

@@ -59,6 +59,8 @@ mod soak;
 mod storm;
 #[path = "e2e/tasks.rs"]
 mod tasks;
+#[path = "e2e/worktrees.rs"]
+mod worktrees;
 
 fn main() {
     let me = std::env::args().next().unwrap_or_default();
@@ -74,7 +76,7 @@ fn main() {
         [mode, log] if mode == "lifecycle-probe-provider" => return lifecycle_burst::provider(Path::new(log)),
         _ => {}
     }
-    let tests: [(&str, fn()); 26] = [
+    let tests: [(&str, fn()); _] = [
         ("ask_gets_the_reply_of_a_daemon_harness", ask_gets_the_reply_of_a_daemon_harness),
         ("a_daemon_exits_once_its_executable_was_replaced", a_daemon_exits_once_its_executable_was_replaced),
         ("custom_whoami_and_tools_reach_the_harness", custom_whoami_and_tools_reach_the_harness),
@@ -131,6 +133,10 @@ fn main() {
         ("ants_move_between_machines_and_back", moves::ants_move_between_machines_and_back),
         ("an_ant_moves_between_leaf_machines_and_back", moves::leaf::an_ant_moves_between_leaf_machines_and_back),
         ("a_loaded_task_board_closes_each_task_once", tasks::a_loaded_task_board_closes_each_task_once),
+        (
+            "worktrees_go_when_nothing_is_lost_and_doctor_names_the_rest",
+            worktrees::worktrees_go_when_nothing_is_lost_and_doctor_names_the_rest,
+        ),
     ];
     // As libtest takes them, for scripts/test-shard.sh: `--list` names every case, `--exact` matches whole names.
     let flag = |f: &str| std::env::args().any(|a| a == f);

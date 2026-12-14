@@ -368,7 +368,7 @@ pub(super) fn check_mcp_sockets(ants: &[Ant], config: &Path) -> Vec<Check> {
 }
 
 /// The home of `ant`: its `home`, else the default one; None without a home directory to find that in.
-fn ant_home(ant: &Ant) -> Option<PathBuf> {
+pub(super) fn ant_home(ant: &Ant) -> Option<PathBuf> {
     match &ant.home {
         Some(home) => Some(home.clone()),
         None => Some(ants_daemon::config::default_home(&std::env::home_dir()?, ant.name.as_str())),

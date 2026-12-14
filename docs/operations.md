@@ -126,6 +126,18 @@ ants ant moves                              # the moves in progress and what hol
 
 Before the other machine takes the ant, a failed move leaves it where it was. After that the move goes on by itself, across restarts of either daemon. Work in the ant's worktrees stays on the old machine, for 7 days where it is only there ([config.md](config/moving.md#moving-an-ant-to-another-machine)). `ants doctor` warns of a move stuck for 10 minutes. A daemon whose last ant moved away runs on until stopped, but does not start again with no ants in its config file: keep one there, such as the messenger, for moves to that machine.
 
+### Worktrees on disk
+
+An ant's thread worktrees, with their build outputs, are what fills a machine's disk fastest. The daemon's sweep removes them once nothing would be lost, keeps each ant's under `worktree_cap` (default `100GB`) and holds the machine's disk at 15% free ([config.md](config/worktrees.md#when-a-worktree-goes)); what it must keep, it reports in `ants doctor`, which reads the sweep's `<home>/worktrees.json`, lists each home's `worktrees` directory once and asks the disk for its free space, walking no worktree and running no git:
+
+| Check | Reports |
+| --- | --- |
+| `ant NAME worktrees` | The disk the ant's worktrees take against its `worktree_cap`, and when the sweep last ran. Warns for each worktree kept because removing it would lose work, naming the thread, its task (or `no task`), what would be lost (uncommitted or untracked files, commits on no remote or in no merged pull request), the disk it takes and the path to inspect; and when worktrees that are live or hold unsaved work alone take more than the cap. |
+| `retired ant NAME worktrees` | The same, for a home under `homes` (default `~/.ants/agents`) that no `[[ant]]` lives in, which a retirement left holding worktrees with unsaved work. Preserve unsaved work, then run `git worktree remove <path>` manually. |
+| `worktree disk floor` | The free space of the file system holding the worktrees, warning under 15%, with what the ants' worktrees take there. |
+
+For an active ant, the next sweep removes a warned worktree once eligible and all work has been pushed, merged or discarded. For a retired ant, preserve unsaved work and remove the worktree manually. A thread whose worktree was removed and has a message later gets one again on its earlier branch ([config.md](config/worktrees.md#when-a-worktree-goes)).
+
 ### Revocations on a shared cluster
 
 A colony on a NATS cluster whose operator someone else holds ([auth.md](auth.md#shared-cluster)) revokes credentials with its own keys: `ants auth revoke` and `ants retire` record them in `revoked.json` and `ants_devices` at once, and `ants auth push` records the ones still missing, which stops anthub, admin orders, assistant orders, sealing and renewals for those keys even while the host is out of reach. The host's own connections and permissions follow only when the host applies the revocations to the colony's account JWT: with a `revocation_url` in `<auth_dir>/host.toml` (or `ANTS_REVOCATION_URL`, `--revocation-url`) the commands post them to the host, signed with the colony's account keys; without one they print that bus permissions stay open until the host updates the account JWT or credentials expire, and the operator of the colony gives the host the revoked keys from `ants auth revoked`. After a failed post (the host out of reach, `503`), run `ants auth push --nats URL` again: it records what is missing and posts the whole snapshot anew. `ants signer` does the same for the retirements and moves it signs, with `push_error` set only when a configured endpoint failed.
