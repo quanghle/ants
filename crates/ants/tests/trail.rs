@@ -357,42 +357,32 @@ async fn each_answer_of_one_request_computes_within_the_limit_on_its_own() {
     let limits = Limits { compute_ms: 2000, concurrency: ANSWERS, ..Limits::default() };
     warm(&worker).await;
 
-    // How long a stretch takes here, the worker's start left out: the fastest of a few runs of each size, as load
-    // only slows a run down.
-    let mut fastest = [std::time::Duration::MAX; 2];
-    for _ in 0..3 {
-        for (fastest, count) in fastest.iter_mut().zip([50, 250]) {
-            let mut run = run(&stretches(BETWEEN[2], Some(count), false), json!(null), Limits::default());
-            let started = std::time::Instant::now();
-            run.start(&worker).await.unwrap();
-            *fastest = (*fastest).min(started.elapsed());
-            assert_eq!(done(&run), &json!("done"));
-        }
-    }
-    let stretch = fastest[1].saturating_sub(fastest[0]) / 200;
-    // A twelfth of the limit for each answer: sixteen of them take more than the limit in all, while a slowdown of the
-    // machine by up to twelve times, from the load of the rest of the suite, still leaves each within it.
-    let count = u32::try_from((compute / 12).as_micros() / stretch.as_micros().max(1)).unwrap().max(1);
-
     let item = |count: Option<u32>| {
         let body = stretches(BETWEEN[2], count, true).replace('\n', "\n    ").replace("'done'", "return n");
         format!("async def item(n):\n    {body}\nawait parallel(*[item(n) for n in range({ANSWERS})])\n")
     };
-    for (count, ends) in [(Some(count), true), (None, false)] {
+    // Calibrate on the batch itself. A fixed, large calibration feed can time out under load.
+    // Double the work until the answers together take more than one answer's budget.
+    let mut count = Some(1_u32);
+    loop {
         let mut run = run(&item(count), json!(null), limits);
         run.start(&worker).await.unwrap();
+        assert_eq!(run.outstanding().len(), ANSWERS as usize);
         for call in run.outstanding().to_vec() {
             run.answer(call.call, CallAnswer::Ok(json!("go"))).unwrap();
         }
         let started = std::time::Instant::now();
         run.resume(&worker).await.unwrap();
         let took = started.elapsed();
-        if ends {
+        if let Some(n) = count {
             assert_eq!(done(&run), &json!((0..ANSWERS).collect::<Vec<_>>()), "each answer has the limit to itself");
+            count = (took <= compute).then(|| n.checked_mul(2).unwrap());
         } else {
             // The first answer computing forever fails the request on the limit, not on all of them.
             assert_eq!(failed_on(&run).1, Some(RunLimit::Compute));
             assert!(took < compute + std::time::Duration::from_secs(3), "{took:?}");
+            assert!(matches!(run.resume(&worker).await, Err(RunError::Ended)));
+            break;
         }
     }
 }
