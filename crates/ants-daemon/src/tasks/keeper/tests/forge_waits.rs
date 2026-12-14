@@ -328,8 +328,10 @@ async fn a_review_on_the_forge_closes_the_review_task_of_its_reviewer_for_the_he
     board.reviews = vec![ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") } }];
     colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
     let (task, fence) = colony.task("Port the tabs").await;
-    colony.link(&task, fence, &pull_url(7)).await;
+    let original = pull_url(7).replace("/quang/", "/old/");
+    colony.link(&task, fence, &original).await;
     colony.park(&task, fence, WaitKind::Review, Some("abc1234")).await;
+    put(&js, "rename.old", &json!({"source":"s1","old":"old","new":"quang"})).await;
     let reviews = colony.stores.descendants(&task).await.unwrap();
     assert_eq!(reviews.len(), 1);
     let review = reviews[0].id.clone();
@@ -354,7 +356,7 @@ async fn a_review_on_the_forge_closes_the_review_task_of_its_reviewer_for_the_he
     let closed = colony.until(&review, "the review to close", |t| t.state.is_closed()).await;
     assert_eq!((closed.state, closed.verdict), (TaskState::Done, Some(ReviewVerdict::Changes)));
     let reason = closed.reason.unwrap();
-    assert!(reason.starts_with(&format!("changes requested on {} at abc1234ffff", pull_url(7))), "{reason}");
+    assert!(reason.starts_with(&format!("changes requested on {} at abc1234ffff", original)), "{reason}");
     assert!(reason.contains("> Handle an unknown kind."), "{reason}");
 }
 
@@ -663,4 +665,47 @@ async fn a_pull_request_of_another_account_is_gone_only_as_the_boards_are_covere
     sleep(Duration::from_millis(100)).await;
     announce(&js, "s1", Utc::now()).await;
     assert_eq!(colony.fired(&task).await.0, WaitOutcome::CannotFire);
+}
+
+#[tokio::test]
+async fn renamed_waits_keep_the_original_urls_and_stop_following_purged_aliases() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = &colony.js;
+    announce(js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    put(js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &[], json!([]))).await;
+    put(js, "run.quang.ants.r1", &run_value("s1", "r1", "failure")).await;
+    let pr = format!("{BASE}/old/ants#7");
+    let ci = format!("{BASE}/old/ants/runs/r1");
+    let (pull, fence) = colony.task("Wait for pull").await;
+    colony.park(&pull, fence, WaitKind::PullRequest, Some(&pr)).await;
+    let (run, fence) = colony.task("Wait for run").await;
+    colony.park(&run, fence, WaitKind::CiRun, Some(&ci)).await;
+    let alias = json!({"source":"s1","old":"old","new":"quang"});
+    put(js, "rename.old", &alias).await;
+    for (task, url) in [(&pull, pr), (&run, ci)] {
+        assert_eq!(colony.fired(task).await.0, WaitOutcome::Fired);
+        assert_eq!(colony.task_now(task).await.wait.unwrap().on, Some(url));
+    }
+    js.get_key_value(FORGE_STATE_BUCKET).await.unwrap().purge("rename.old").await.unwrap();
+    let (again, fence) = colony.task("Wait after purge").await;
+    colony.park(&again, fence, WaitKind::PullRequest, Some(&format!("{BASE}/old/ants#7"))).await;
+    colony.stays_waiting(&again).await;
+    let kv = crate::records::direct_kv::DirectKv::whole(js, None, FORGE_STATE_BUCKET).await.unwrap();
+    kv.put_for("rename.old", serde_json::to_vec(&alias).unwrap(), Duration::from_secs(3)).await.unwrap();
+    assert_eq!(colony.fired(&again).await.0, WaitOutcome::Fired);
+
+    // Expiry removes the key without advancing the bucket sequence.
+    timeout(Duration::from_secs(10), async {
+        while kv.get("rename.old").await.unwrap().is_some() {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (expired, fence) = colony.task("Wait after expiry").await;
+    colony.park(&expired, fence, WaitKind::CiRun, Some(&format!("{BASE}/old/ants/runs/r1"))).await;
+    colony.stays_waiting(&expired).await;
+    put(js, "rename.old", &alias).await;
+    assert_eq!(colony.fired(&expired).await.0, WaitOutcome::Fired);
 }

@@ -400,6 +400,89 @@ async fn task_in_attempt(
     (task, thread)
 }
 
+async fn read_forge(js: &jetstream::Context, source: &str, sequence: u64) {
+    timeout(Duration::from_secs(20), async {
+        while forge_cursor(js, source).await < sequence {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the keeper to read the event");
+}
+
+#[tokio::test]
+async fn forge_events_link_tasks_across_a_rename_without_duplicate_links_or_notices() {
+    use ants_proto::Link;
+    use serde_json::{Value, json};
+
+    let Some(server) = Server::start() else { return };
+    let (human, ant) = (ants_test_support::human(), p("dev-a"));
+    let (h_client, h_js) = server.connect(&human).await;
+    let (a_client, a_js) = server.connect(&ant).await;
+    with_board(&h_js, &human, (&a_js, &ant), Team::new(p("backend"), ant.clone(), human.clone())).await;
+    bus::ensure_stream(&h_js).await.unwrap();
+    let js = forge_publisher(&server, &h_js).await;
+    let serving = signer_keeper(&server).await;
+    let (task, thread) = task_in_attempt(&h_client, &a_client, &ant).await;
+    let stream = bus::open_stream(&a_js, &ant).await.unwrap();
+    let mut inbox = bus::inbox_consumer(&stream, &ant, WAIT, 5, 2).await.unwrap();
+    let stores = Stores::open(&a_js, None).await.unwrap();
+    let fence = stores.last(&task).await.unwrap().unwrap().live_attempt().unwrap().fence;
+    let change = |change| TaskRequest {
+        fence: Some(fence),
+        ..TaskRequest::new(&Requester::Ant(ant.clone()), TaskOp::Change { task: task.clone(), change })
+    };
+    let url = "https://anthub.quangle.net/old/ants#12".to_owned();
+    let link = Link::PullRequest { url: url.clone(), number: Some(12), merged: None };
+    applied(&a_client, &change(TaskChange::Linked { link: link.clone() })).await;
+    let alias = json!({"source": FORGE_SOURCE, "old": "old", "new": "quang"});
+    js.publish("$KV.ants_forge_state.rename.old", serde_json::to_vec(&alias).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+
+    let [mut push, checks, review, mut comment, land] =
+        serde_json::from_str::<[Value; 5]>(include_str!("forge-events.json")).unwrap().map(|mut event| {
+            event["thread"] = json!(thread);
+            event["task"] = json!(task);
+            event
+        });
+    push["branch"] = json!(format!("ants/{ant}/{thread}"));
+    push["author"] = json!(format!("quang/{ant}"));
+    push["actor"] = json!(format!("old/{ant}"));
+    publish_forge(&js, &push).await;
+    let signer =
+        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
+            .await
+            .unwrap();
+    read_forge(signer.hub(), FORGE_SOURCE, 101).await;
+    let pushed = links_of(&a_js, &task).await;
+    let wait = WaitSpec {
+        kind: WaitKind::PullRequest,
+        on: Some(url.clone()),
+        deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+    };
+    applied(&a_client, &change(TaskChange::WaitSet { wait })).await;
+    comment.as_object_mut().unwrap().remove("reason");
+    comment["kind"] = json!("commented");
+    comment["author"] = json!("quang/hudson");
+    comment["body"] = json!("Still open?");
+    for event in [&checks, &review, &comment, &land] {
+        publish_forge(&js, event).await;
+    }
+    read_forge(signer.hub(), FORGE_SOURCE, 112).await;
+    let recorded = links_of(&a_js, &task).await;
+    let [Link::PullRequest { url: saved, merged: Some(merged), .. }] = &recorded[..] else { panic!("{recorded:?}") };
+    assert_eq!(pushed, [link]);
+    assert_eq!(saved, &url);
+    assert_eq!(merged.merge.as_deref(), land["merge_sha"].as_str());
+    let notice = next_in_inbox(&mut inbox).await;
+    assert!(notice.text.contains("Still open?"), "{}", notice.text);
+    assert!(timeout(Duration::from_millis(300), inbox.next()).await.is_err());
+    serving.abort();
+}
+
 #[tokio::test]
 async fn forge_events_link_tasks_only_for_the_buss_own_members_and_only_once_their_source_announced_an_account() {
     use serde_json::{Value, json};
@@ -428,18 +511,7 @@ async fn forge_events_link_tasks_only_for_the_buss_own_members_and_only_once_the
             "branch": format!("ants/{ant}/{thread}"), "author": who, "actor": who,
         })
     };
-    let read = |source: &'static str, sequence: u64| {
-        let signer_js = signer_js.clone();
-        async move {
-            timeout(Duration::from_secs(20), async {
-                while forge_cursor(&signer_js, source).await < sequence {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .expect("the keeper to read the event");
-        }
-    };
+    let read = |source, sequence| read_forge(&signer_js, source, sequence);
 
     // An author of another account with the name of the task's ant is no one the board knows: the event is read
     // and acked, and links nothing.

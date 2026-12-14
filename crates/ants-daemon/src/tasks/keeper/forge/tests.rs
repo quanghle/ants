@@ -49,8 +49,18 @@ fn failing(run: &str) -> Value {
     json!({"kind": "checks", "checks": [{"name": format!("test {run}"), "state": "failure", "run_id": run}]})
 }
 
+fn announced(bus: Option<&str>) -> state::State {
+    let mut state = state::State::default();
+    if let Some(account) = bus {
+        let now = Utc::now();
+        let meta = json!({"base_url":BASE,"account":account,"covered":now});
+        assert!(state.take("meta.s1", Some(&serde_json::to_vec(&meta).unwrap()), now));
+    }
+    state
+}
+
 fn notice(event: &Event, task: &Task, thread: &ThreadId, reviewing: &[UserId]) -> Option<String> {
-    event.notice(&ant(), Some("quang"), &event.quiet(task, thread, reviewing))
+    event.notice(&ant(), &announced(Some("quang")), &event.quiet(&state::State::default(), task, thread, reviewing))
 }
 
 fn every_kind() -> Vec<Value> {
@@ -158,7 +168,9 @@ fn only_a_member_of_the_buss_own_account_is_one_of_the_colonys() {
         event
     };
     let active = task(&thread, None, "active");
-    let told = |event: &Event, bus: Option<&str>| event.notice(&ant(), bus, &event.quiet(&active, &thread, &[]));
+    let told = |event: &Event, bus: Option<&str>| {
+        event.notice(&ant(), &announced(bus), &event.quiet(&state::State::default(), &active, &thread, &[]))
+    };
     assert_eq!(told(&by("quang/dev-a"), Some("quang")), None, "the ant's own action is not told back");
     assert!(told(&by("other/dev-a"), Some("quang")).is_some(), "another account's member of the same name");
     assert!(told(&by("quang/dev-a"), Some("other")).is_some(), "a bus of another account");
@@ -170,7 +182,9 @@ fn only_a_member_of_the_buss_own_account_is_one_of_the_colonys() {
     let reviewing = ["rauru".parse::<UserId>().unwrap()];
     let reviewed = |who: &str| event(7, json!({"kind": "reviewed", "reviewer": who, "verdict": "approve"}));
     let quiet = |event: &Event, bus: Option<&str>| {
-        event.notice(&ant(), bus, &event.quiet(&parked, &thread, &reviewing)).is_none()
+        event
+            .notice(&ant(), &announced(bus), &event.quiet(&state::State::default(), &parked, &thread, &reviewing))
+            .is_none()
     };
     assert!(quiet(&reviewed("quang/rauru"), Some("quang")), "the review task's reviewer");
     assert!(!quiet(&reviewed("other/rauru"), Some("quang")), "a reviewer of another account with the same name");
@@ -201,4 +215,32 @@ fn an_event_of_a_source_with_no_announcement_waits_for_one_only_a_while() {
 #[test]
 fn the_keeper_serves_with_a_grace_of_two_minutes() {
     assert_eq!(ANNOUNCEMENT_GRACE, Duration::from_secs(120), "the default `keeper::serve` goes by");
+}
+
+#[test]
+fn renamed_events_are_quiet_for_waits_on_the_original_handle() {
+    let mut state = announced(Some("new"));
+    let now = Utc::now();
+    assert!(state.take("rename.quang", Some(br#"{"source":"s1","old":"quang","new":"new"}"#), now));
+    let thread = ThreadId::generate();
+    let mut event = event(7, failing("r1"));
+    event.repo = "new/ants".into();
+    event.url = format!("{BASE}/new/ants#7");
+    let quiet = |kind, on| event.quiet(&state, &task(&thread, Some(wait(kind, on)), "waiting"), &thread, &[ant()]);
+    assert!(quiet("pull_request", None).pull);
+    assert_eq!(quiet("review", None).reviewers, vec![ant()]);
+    assert_eq!(quiet("ci_run", Some(&format!("{BASE}/quang/ants/runs/r1"))).runs, vec!["r1"]);
+}
+
+#[test]
+fn in_flight_members_follow_the_colony_rename() {
+    let mut state = announced(Some("new"));
+    assert!(state.take("rename.quang", Some(br#"{"source":"s1","old":"quang","new":"new"}"#), Utc::now()));
+    let push = event(7, json!({"kind":"pushed", "branch":"b", "author":"quang/dev-a", "actor":"quang/dev-a"}));
+    let (_, author) = push.pull_author().unwrap();
+    assert_eq!(local(author, &state, &push.source), Some(&ant()));
+    assert!(push.notice(&ant(), &state, &Quiet::default()).is_none());
+    let review = event(7, json!({"kind":"reviewed", "reviewer":"quang/dev-a", "verdict":"approve"}));
+    let quiet = Quiet { reviewers: vec![ant()], ..Quiet::default() };
+    assert!(review.notice(&ant(), &state, &quiet).is_none());
 }

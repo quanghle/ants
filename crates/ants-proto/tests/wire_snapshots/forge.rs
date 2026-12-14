@@ -57,6 +57,7 @@ fn pull(state: ForgePullState) -> ForgePull {
 
 #[test]
 fn forge_state() {
+    snap("forge_rename", &ForgeRename { source: "S-01".into(), old: "previous".into(), new: "quang".into() });
     let meta = ForgeMeta {
         base_url: "https://hub.example".to_owned(),
         covered: at(8),
@@ -117,6 +118,7 @@ fn forge_state() {
 fn forge_keys() {
     let keys = [
         ForgeKey::meta("S-01").unwrap(),
+        ForgeKey::rename("previous").unwrap(),
         ForgeKey::clock("S-01").unwrap(),
         ForgeKey::pull("quang", "ants", 7).unwrap(),
         ForgeKey::run("quang", "ants", "R-1").unwrap(),

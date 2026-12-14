@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use ants_proto::forge::{ForgeKey, ForgePull, ForgeRun, ForgeValue};
+use ants_proto::forge::{ForgeKey, ForgePull, ForgeRename, ForgeRun, ForgeValue};
 use ants_proto::{FORGE_STATE_BUCKET, subject};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
@@ -42,6 +42,7 @@ pub(super) struct Meta {
 pub(super) struct State {
     upto: u64,
     metas: BTreeMap<String, Meta>,
+    renames: BTreeMap<String, ForgeRename>,
     pulls: BTreeMap<(String, String, u64), ForgePull>,
     runs: BTreeMap<(String, String, String), ForgeRun>,
 }
@@ -58,6 +59,10 @@ impl State {
                 changed |= self.take(&key, value.as_deref(), at.into());
             }
         }
+        // TTL expiry leaves no delete marker. Reconcile cached aliases with the live keys.
+        if !self.renames.is_empty() {
+            changed |= self.replace_renames(kv.entries_after("rename.*", 0).await?);
+        }
         Ok(changed)
     }
 
@@ -72,7 +77,7 @@ impl State {
     }
 
     /// Take the change of `key`; whether it changed what the state holds.
-    fn take(&mut self, key: &str, value: Option<&[u8]>, at: DateTime<Utc>) -> bool {
+    pub(super) fn take(&mut self, key: &str, value: Option<&[u8]>, at: DateTime<Utc>) -> bool {
         let Ok(parsed) = ForgeKey::parse(key) else { return false };
         let value = value.and_then(|v| match parsed.read(v) {
             Ok(value) => Some(value),
@@ -109,6 +114,13 @@ impl State {
                 };
                 replace(&mut self.runs, (account, repo, run_id), run)
             }
+            (ForgeKey::Rename { old }, value) => {
+                let rename = match value {
+                    Some(ForgeValue::Rename(rename)) => Some(rename),
+                    _ => None,
+                };
+                replace(&mut self.renames, old, rename)
+            }
             (ForgeKey::Clock { .. }, _) => false,
         }
     }
@@ -119,31 +131,54 @@ impl State {
         self.metas.iter().max_by_key(|(_, meta)| meta.put_at).map(|(source, meta)| (source.as_str(), meta))
     }
 
+    // Filter on read so announcement order and source switches cannot leave stale aliases active.
+    pub fn resolve_account<'a>(&'a self, account: &'a str) -> &'a str {
+        let Some((source, _)) = self.active() else { return account };
+        let mut current = account;
+        for _ in 0..=8 {
+            let Some(rename) = self.renames.get(current).filter(|r| r.source == source) else { return current };
+            current = &rename.new;
+        }
+        // A cycle or a chain longer than eight hops has no trusted destination.
+        account
+    }
+
+    fn replace_renames(&mut self, entries: Vec<Entry>) -> bool {
+        let previous = std::mem::take(&mut self.renames);
+        for entry in entries {
+            if let Entry::Put { key, value, at, .. } = entry {
+                self.take(&key, value.as_deref(), at.into());
+            }
+        }
+        previous != self.renames
+    }
+
+    pub fn bus_account(&self, source: &str) -> Option<&str> {
+        self.metas.get(source).map(|meta| meta.account.as_str())
+    }
+
+    pub async fn for_notice(kv: &DirectKv, source: &str) -> Result<Self> {
+        let mut state = Self::default();
+        state.refresh_metas(kv).await?;
+        if state.active().is_some_and(|(active, _)| active == source) {
+            state.replace_renames(kv.entries_after("rename.*", 0).await?);
+        }
+        Ok(state)
+    }
+
     /// Pull request `number` of `ACCOUNT/REPO`, if the active source has it.
     pub fn pull(&self, account: &str, repo: &str, number: u64) -> Option<&ForgePull> {
         let (source, _) = self.active()?;
-        let pull = self.pulls.get(&(account.to_owned(), repo.to_owned(), number))?;
+        let pull = self.pulls.get(&(self.resolve_account(account).to_owned(), repo.to_owned(), number))?;
         (pull.source == source).then_some(pull)
     }
 
     /// Check run `run_id` of `ACCOUNT/REPO`, if the active source has it.
     pub fn run(&self, account: &str, repo: &str, run_id: &str) -> Option<&ForgeRun> {
         let (source, _) = self.active()?;
-        let run = self.runs.get(&(account.to_owned(), repo.to_owned(), run_id.to_owned()))?;
+        let run = self.runs.get(&(self.resolve_account(account).to_owned(), repo.to_owned(), run_id.to_owned()))?;
         (run.source == source).then_some(run)
     }
-}
-
-/// The account of the bus that the forge `source` serves, as its announcement `meta.<source>` says: none while the
-/// source has announced none that fits (missing, purged, of the form before accounts, or invalid). An error is a read
-/// that failed.
-pub(super) async fn bus_account(kv: &DirectKv, source: &str) -> Result<Option<String>> {
-    let Ok(key) = ForgeKey::meta(source) else { return Ok(None) };
-    let Some(bytes) = kv.get(key.to_string()).await? else { return Ok(None) };
-    Ok(match key.read(&bytes) {
-        Ok(ForgeValue::Meta(meta)) => Some(meta.account),
-        _ => None,
-    })
 }
 
 /// Put `value` under `key`, or remove the key without one; whether that changed `map`.
@@ -220,6 +255,41 @@ mod tests {
         assert_eq!(bare.active().unwrap().1.boards_covered, None);
         let no_account = serde_json::json!({ "base_url": BASE, "covered": "2026-12-10T09:00:00Z" });
         assert!(!State::default().take("meta.s2", Some(&serde_json::to_vec(&no_account).unwrap()), Utc::now()));
+    }
+
+    #[test]
+    fn only_live_renames_of_the_active_source_lead_to_pulls_and_runs() {
+        let mut state = state();
+        let at = Utc::now();
+        let rename = |state: &mut State, source: &str, old: &str, new: &str| {
+            let value = serde_json::json!({"source":source,"old":old,"new":new});
+            assert!(state.take(&format!("rename.{old}"), Some(&serde_json::to_vec(&value).unwrap()), at));
+        };
+        rename(&mut state, "s1", "old", "mid");
+        rename(&mut state, "s2", "mid", "quang");
+        assert_eq!(state.resolve_account("old"), "mid");
+        rename(&mut state, "s1", "mid", "quang");
+        state.take("pull.quang.ants.7", Some(&pull("quang/ants", "https://hub.example/quang/ants#7", "aaa")), at);
+        state.take(
+            "run.quang.ants.R-1",
+            Some(&run("quang/ants", "https://hub.example/quang/ants/runs/R-1", "aaa")),
+            at,
+        );
+        assert!(state.pull("old", "ants", 7).is_some());
+        assert!(state.run("old", "ants", "R-1").is_some());
+        rename(&mut state, "s1", "quang", "mid");
+        assert_eq!(state.resolve_account("old"), "old");
+        assert!(state.take("rename.mid", None, at));
+        assert_eq!(state.resolve_account("old"), "mid");
+        assert!(state.take("rename.old", None, at));
+        assert_eq!(state.resolve_account("old"), "old");
+        for n in 0..9 {
+            rename(&mut state, "s1", &format!("a{n}"), &format!("a{}", n + 1));
+        }
+        assert_eq!(state.resolve_account("a0"), "a0");
+        assert_eq!(state.resolve_account("a1"), "a9");
+        assert!(state.replace_renames(Vec::new()));
+        assert_eq!(state.resolve_account("a1"), "a1", "expired without a delete marker");
     }
 
     #[test]

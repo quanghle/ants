@@ -2,11 +2,12 @@
 //! stream [`FORGE_STREAM`]: the contract of docs/design/forge-waits.md, which anthub or any other bus forge implements
 //! at a pinned `ants-proto` release and the keeper of `ants signer` reads.
 //!
-//! - The keys ([`ForgeKey`]): `meta.<source>`, the forge's announcement of itself, `clock.<source>`, put only to read
+//! - The keys ([`ForgeKey`]): `rename.<old>`, an account rename, `meta.<source>`, the forge's announcement of itself,
+//!   `clock.<source>`, put only to read
 //!   the NATS server's time off its entry, `pull.<account>.<repo>.<n>` and `run.<account>.<repo>.<run_id>`. A key names
 //!   the account and the repository, as the subjects `ants.forge.<account>.<repo>.*` do: the bucket is the bus's,
 //!   shared by the accounts of the forge.
-//! - The values ([`ForgeMeta`], [`ForgePull`], [`ForgeRun`]), JSON objects. A reader ignores a field it does not know.
+//! - The values ([`ForgeRename`], [`ForgeMeta`], [`ForgePull`], [`ForgeRun`]), JSON objects. A reader ignores a field it does not know.
 //! - The URLs a wait names a pull request or a check run by ([`ForgePullUrl`], [`ForgeRunUrl`]):
 //!   `https://HOST/ACCOUNT/REPO#N` and `https://HOST/ACCOUNT/REPO/runs/ID`, which no GitHub or Forgejo URL is.
 //! - What makes a value fit its key ([`ForgeKey::read`], [`ForgeValue::check`]): a value that does not is as good as
@@ -159,6 +160,8 @@ impl fmt::Display for ForgeMember {
 pub enum ForgeKey {
     /// `meta.<source>`.
     Meta { source: String },
+    /// `rename.<old>`.
+    Rename { old: String },
     /// `clock.<source>`.
     Clock { source: String },
     /// `pull.<account>.<repo>.<number>`.
@@ -168,6 +171,10 @@ pub enum ForgeKey {
 }
 
 impl ForgeKey {
+    pub fn rename(old: &str) -> Result<Self, ForgeError> {
+        Ok(Self::Rename { old: segment("old", old, is_name)? })
+    }
+
     pub fn meta(source: &str) -> Result<Self, ForgeError> {
         Ok(Self::Meta { source: segment("source", source, is_source)? })
     }
@@ -200,6 +207,7 @@ impl ForgeKey {
         let bad = || ForgeError::Key(key.to_owned());
         let parts: Vec<&str> = key.split('.').collect();
         match parts[..] {
+            ["rename", old] => Self::rename(old),
             ["meta", source] => Self::meta(source),
             ["clock", source] => Self::clock(source),
             ["pull", account, repo, number] => {
@@ -219,6 +227,7 @@ impl ForgeKey {
             serde_json::from_slice(bytes).map_err(|e| ForgeError::Unreadable(e.to_string()))
         }
         let value = match self {
+            Self::Rename { .. } => ForgeValue::Rename(json(bytes)?),
             Self::Meta { .. } => ForgeValue::Meta(json(bytes)?),
             Self::Clock { .. } => return Ok(ForgeValue::Clock),
             Self::Pull { .. } => ForgeValue::Pull(Box::new(json(bytes)?)),
@@ -232,6 +241,7 @@ impl ForgeKey {
 impl fmt::Display for ForgeKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Rename { old } => write!(f, "rename.{old}"),
             Self::Meta { source } => write!(f, "meta.{source}"),
             Self::Clock { source } => write!(f, "clock.{source}"),
             Self::Pull { account, repo, number } => write!(f, "pull.{account}.{repo}.{number}"),
@@ -250,6 +260,7 @@ impl FromStr for ForgeKey {
 /// What a key of the forge's state holds, as [`ForgeKey::read`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgeValue {
+    Rename(ForgeRename),
     Meta(ForgeMeta),
     /// A `clock` key's value, which is not read.
     Clock,
@@ -258,16 +269,40 @@ pub enum ForgeValue {
 }
 
 impl ForgeValue {
-    /// Whether the value fits `key`: of its kind, and what [`ForgeMeta::check`], [`ForgePull::check`] and
-    /// [`ForgeRun::check`] say.
+    /// Whether the value fits `key`: of its kind, and what [`ForgeMeta::check`], [`ForgeRename::check`],
+    /// [`ForgePull::check`] and [`ForgeRun::check`] say.
     pub fn check(&self, key: &ForgeKey) -> Result<(), ForgeError> {
         match (key, self) {
+            (ForgeKey::Rename { old }, Self::Rename(rename)) => rename.check(old),
             (ForgeKey::Meta { source }, Self::Meta(meta)) => meta.check(source),
             (ForgeKey::Clock { .. }, Self::Clock) => Ok(()),
             (ForgeKey::Pull { account, repo, number }, Self::Pull(pull)) => pull.check(account, repo, *number),
             (ForgeKey::Run { account, repo, run_id }, Self::Run(run)) => run.check(account, repo, run_id),
             _ => Err(ForgeError::Misfit(format!("{key} holds a value of another kind"))),
         }
+    }
+}
+
+/// A change of account handle under `rename.<old>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeRename {
+    pub source: String,
+    pub old: String,
+    pub new: String,
+}
+
+impl ForgeRename {
+    pub fn check(&self, old: &str) -> Result<(), ForgeError> {
+        segment("source", &self.source, is_source)?;
+        segment("old", &self.old, is_name)?;
+        segment("new", &self.new, is_name)?;
+        if self.old != old || self.old == self.new {
+            return Err(ForgeError::Misfit(format!(
+                "invalid rename from {} to {} under rename.{old}",
+                self.old, self.new
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -657,8 +692,24 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_must_fit_its_key_and_change_the_handle() {
+        let key = ForgeKey::parse("rename.old").unwrap();
+        assert!(ForgeKey::parse("rename.Bad").is_err());
+        let read = |source, old, new| {
+            let value = serde_json::json!({"source":source,"old":old,"new":new});
+            key.read(&serde_json::to_vec(&value).unwrap())
+        };
+        assert!(matches!(read("s1","old","new"), Ok(ForgeValue::Rename(r)) if r.new == "new"));
+        assert!(read("", "old", "new").is_err());
+        assert!(read("s1", "other", "new").is_err());
+        assert!(read("s1", "old", "Bad").is_err());
+        assert!(read("s1", "old", "old").is_err());
+    }
+
+    #[test]
     fn keys_are_built_and_parsed_back() {
         for (key, text) in [
+            (ForgeKey::rename("old").unwrap(), "rename.old"),
             (ForgeKey::meta("S-1").unwrap(), "meta.S-1"),
             (ForgeKey::clock("s_2").unwrap(), "clock.s_2"),
             (ForgeKey::pull("quang", "ants", 7).unwrap(), "pull.quang.ants.7"),

@@ -122,12 +122,18 @@ impl Keeper {
         &self.stores
     }
 
-    async fn link_forge(&self, id: &TaskId, author: Option<&UserId>, link: Link) -> Result<Option<Task>> {
+    async fn link_forge(
+        &self,
+        id: &TaskId,
+        author: Option<&UserId>,
+        link_for: impl Fn(&Task) -> Link,
+    ) -> Result<Option<Task>> {
         let mut state = self.state.lock().await;
         let view = &mut state.view;
         for _ in 0..TRIES {
             self.catch_up(view).await?.map_err(anyhow::Error::from)?;
             let Some(task) = view.set.get(id) else { return Ok(None) };
+            let link = link_for(task);
             if task.links.iter().any(|linked| linked.covers(&link)) {
                 return Ok(Some(task.clone()));
             }

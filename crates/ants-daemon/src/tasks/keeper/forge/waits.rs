@@ -60,6 +60,18 @@ pub(super) enum Target {
 }
 
 impl Target {
+    fn resolved(mut self, state: &State) -> Self {
+        let account = match &mut self {
+            Self::Pull(url) => &mut url.account,
+            Self::Run(url) => &mut url.account,
+        };
+        let resolved = state.resolve_account(account);
+        if resolved != account {
+            *account = resolved.to_owned();
+        }
+        self
+    }
+
     fn origin(&self) -> &str {
         match self {
             Self::Pull(url) => &url.origin,
@@ -134,10 +146,10 @@ fn is_head(sha: &str, head: &str) -> bool {
 }
 
 /// Whether a review task of the head of `pull` is open on the pull request `target`: someone is asked to review it.
-fn asked(view: &crate::tasks::view::View, target: &Target, pull: &ForgePull) -> bool {
+fn asked(state: &State, view: &crate::tasks::view::View, target: &Target, pull: &ForgePull) -> bool {
     view.set.tasks().filter(|t| t.kind == TaskKind::Review && !t.state.is_closed()).any(|t| {
         t.review.as_ref().is_some_and(|of| {
-            of.pull_request.as_deref().and_then(Target::pull).as_ref() == Some(target)
+            of.pull_request.as_deref().and_then(Target::pull).map(|t| t.resolved(state)).as_ref() == Some(target)
                 && of.head.as_deref().is_none_or(|head| is_head(head, &pull.head))
         })
     })
@@ -272,6 +284,7 @@ impl Engine {
             }
             _ => return Ok(false),
         };
+        let target = target.resolved(&self.state);
         let round: Round = (id.clone(), fence, wait.set_at, url.clone());
         armed.insert(round.clone());
         let Some((_, meta)) = self.state.active().map(|(s, m)| (s.to_owned(), m.clone())) else { return Ok(false) };
@@ -289,9 +302,9 @@ impl Engine {
             match &target {
                 Target::Pull(pull) => match self.state.pull(&pull.account, &pull.repo, pull.number).cloned() {
                     Some(pull) => {
-                        let requested = asked(view, &target, &pull);
+                        let requested = asked(&self.state, view, &target, &pull);
                         if pull.state == ForgePullState::Landed
-                            && let Some(link) = landing(&task, &target, &pull)
+                            && let Some(link) = landing(&self.state, &task, &target, &pull)
                         {
                             keeper.sign(view, id, None, TaskChange::Linked { link }).await?;
                         }
@@ -351,7 +364,7 @@ impl Engine {
             ForgePullState::Landed => {
                 let commit = pull.merge_sha.as_deref().filter(|c| !c.is_empty() && c.len() <= 64);
                 let commit = commit.filter(|c| c.bytes().all(|b| b.is_ascii_hexdigit()));
-                if linked(task, target) && !after_merge(&task.acceptance) && !lacks_trail(task) {
+                if linked(&self.state, task, target) && !after_merge(&task.acceptance) && !lacks_trail(task) {
                     let reason = match commit {
                         Some(commit) => format!("pull request {url} merged as commit {commit}"),
                         None => format!("pull request {url} merged"),
@@ -498,7 +511,7 @@ fn covers(meta: &Meta, account: &str, stored: DateTime<Utc>) -> bool {
 
 /// The link of `task` to the landed pull request `pull` with its commits recorded, in the link's own form, as
 /// [`Task::unlanded_result`] reads a landing; none when it links it not, or records them already.
-fn landing(task: &Task, target: &Target, pull: &ForgePull) -> Option<Link> {
+fn landing(state: &State, task: &Task, target: &Target, pull: &ForgePull) -> Option<Link> {
     let valid = |sha: &str| is_commit_sha(sha).then(|| sha.to_owned());
     let merged = MergedPull { head: valid(&pull.head), merge: pull.merge_sha.as_deref().and_then(valid) };
     if !merged.is_known() {
@@ -506,7 +519,8 @@ fn landing(task: &Task, target: &Target, pull: &ForgePull) -> Option<Link> {
     }
     task.links.iter().find_map(|link| match link {
         Link::PullRequest { url, number, merged: before }
-            if Target::pull(url).as_ref() == Some(target) && before.as_ref() != Some(&merged) =>
+            if Target::pull(url).map(|t| t.resolved(state)).as_ref() == Some(target)
+                && before.as_ref() != Some(&merged) =>
         {
             Some(Link::PullRequest { url: url.clone(), number: *number, merged: Some(merged.clone()) })
         }
@@ -515,10 +529,10 @@ fn landing(task: &Task, target: &Target, pull: &ForgePull) -> Option<Link> {
 }
 
 /// Whether `task` links the pull request `target` as its result, whatever the case of its scheme and host.
-fn linked(task: &Task, target: &Target) -> bool {
+fn linked(state: &State, task: &Task, target: &Target) -> bool {
     task.links
         .iter()
-        .any(|link| matches!(link, Link::PullRequest { url, .. } if Target::pull(url).as_ref() == Some(target)))
+        .any(|link| matches!(link, Link::PullRequest { url, .. } if Target::pull(url).map(|t| t.resolved(state)).as_ref() == Some(target)))
 }
 
 /// An open pull request as a wait tells it: what blocks it, or that it is ready.

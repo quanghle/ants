@@ -3,6 +3,7 @@ source: crates/ants-proto/tests/wire_snapshots.rs
 expression: line
 ---
 meta.S-01
+rename.previous
 clock.S-01
 pull.quang.ants.7
 run.quang.ants.R-1
