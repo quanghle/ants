@@ -49,6 +49,7 @@ fn pull(state: ForgePullState) -> ForgePull {
         task: Some("ants-snm.1".parse().unwrap()),
         thread: Some(thread()),
         state,
+        merge_readiness: None,
         merge_sha: Some("fedcba9876543210fedcba9876543210fedcba98".to_owned()),
         blockers: blockers(),
         reviews: reviews(),
@@ -223,4 +224,136 @@ fn forge_event_of_the_main_branch_and_with_fields_left_out() {
 fn forge_subjects() {
     let subjects = [ForgeSubject::main("quang", "ants").unwrap(), ForgeSubject::pull("quang", "ants", 7).unwrap()];
     snap_line("forge_subjects", &subjects.map(|subject| subject.to_string()).join("\n"));
+}
+
+fn read_pull(state: ForgePullState, readiness: serde_json::Value) -> ForgePull {
+    let mut original = pull(state);
+    original.merge_sha = None;
+    let mut value = serde_json::to_value(&original).unwrap();
+    value["merge_readiness"] = readiness;
+    let key = ForgeKey::pull("quang", "ants", 7).unwrap();
+    let ForgeValue::Pull(decoded) = key.read(&serde_json::to_vec(&value).unwrap()).unwrap() else { panic!() };
+    assert_eq!(decoded.reviews, original.reviews);
+    assert_eq!(decoded.blockers, original.blockers);
+    *decoded
+}
+
+#[test]
+fn readiness_round_trip() {
+    use serde_json::json;
+    let open = ForgePullState::Open;
+    let head = pull(open).head;
+    let mut value = json!({"eligibility":"eligible","arm":"unarmed"});
+    assert!(read_pull(open, value.clone()).readiness().unwrap().episode.is_none());
+    value["episode"] = json!({"id":"first","head":head});
+    let unanchored = read_pull(open, value.clone());
+    let first = unanchored.readiness().unwrap().episode.as_ref().unwrap();
+    assert!(first.since.is_none());
+    assert_eq!(serde_json::to_value(unanchored.readiness()).unwrap(), value);
+    value["episode"] = json!({"id":"second","head":head,"since":"2026-12-14T15:00:00.123456789Z"});
+    for reason in ["cancelled", "human_author", "auto_arm_off", "predates_auto_arm", "disarmed"] {
+        value["unarmed_reason"] = json!(reason);
+        let decoded = read_pull(open, value.clone());
+        let episode = decoded.readiness().unwrap().episode.as_ref().unwrap();
+        assert_ne!(episode.id, first.id);
+        assert_eq!(episode.since.unwrap().timestamp_subsec_nanos(), 123456789);
+        assert_eq!(serde_json::to_value(&decoded).unwrap()["merge_readiness"], value);
+    }
+    value["extra"] = json!(true);
+    assert!(read_pull(open, value).readiness().is_some());
+    for arm in ["armed", "queued"] {
+        assert!(read_pull(open, json!({"eligibility":"ineligible","arm":arm})).readiness().is_some());
+    }
+}
+
+#[test]
+fn unknown_readiness_fields_preserve_other_evidence() {
+    use serde_json::json;
+    let open = ForgePullState::Open;
+    for unknown in ["unknown", "future_variant"] {
+        let decoded = read_pull(
+            open,
+            json!({
+                "eligibility": "eligible",
+                "arm": "unarmed",
+                "unarmed_reason": unknown,
+                "episode": {"id": "a", "head": pull(open).head, "since": "2026-12-14T15:00:00.123456789Z"}
+            }),
+        );
+        let readiness = decoded.readiness().unwrap();
+        assert_eq!(readiness.unarmed_reason, Some(ForgeUnarmedReason::Unknown));
+        assert!(readiness.episode.as_ref().unwrap().since.is_some());
+
+        for (wire, arm) in [("armed", ForgeArm::Armed), ("queued", ForgeArm::Queued)] {
+            let decoded = read_pull(open, json!({"eligibility": unknown, "arm": wire}));
+            let readiness = decoded.readiness().unwrap();
+            assert_eq!(readiness.eligibility, ForgeEligibility::Unknown);
+            assert_eq!(readiness.arm, arm);
+        }
+        let decoded = read_pull(open, json!({"eligibility": "ineligible", "arm": unknown}));
+        let readiness = decoded.readiness().unwrap();
+        assert_eq!(readiness.eligibility, ForgeEligibility::Ineligible);
+        assert_eq!(readiness.arm, ForgeArm::Unknown);
+    }
+}
+
+#[test]
+fn unusable_readiness_is_local() {
+    use serde_json::json;
+    let open = ForgePullState::Open;
+    let valid = json!({"eligibility":"eligible","arm":"unarmed","episode":{"id":"a","head":pull(open).head}});
+    for state in [ForgePullState::Closed, ForgePullState::Landed] {
+        assert!(read_pull(state, valid.clone()).readiness().is_none());
+    }
+    for bad in [json!(null), json!([]), json!({}), json!({"arm":"armed"}), json!({"eligibility":"eligible"})] {
+        assert!(read_pull(open, bad).readiness().is_none());
+    }
+    for (key, bad) in [
+        ("eligibility", json!("ineligible")),
+        ("eligibility", json!("future")),
+        ("eligibility", json!("unknown")),
+        ("arm", json!("queued")),
+        ("arm", json!("armed")),
+        ("arm", json!("future")),
+        ("arm", json!("unknown")),
+        ("unarmed_reason", json!(false)),
+        ("episode", json!({})),
+        ("episode", json!(null)),
+        ("episode", json!(["a", pull(open).head])),
+    ] {
+        let mut value = valid.clone();
+        value[key] = bad;
+        assert!(read_pull(open, value).readiness().is_none(), "{key}");
+    }
+    for (key, bad) in [
+        ("head", json!("other")),
+        ("id", json!("")),
+        ("id", json!(5)),
+        ("id", json!("opaque\nvalue")),
+        ("since", json!("yesterday")),
+        ("since", json!("2026-12-14T15:00:00+04:00")),
+        ("since", json!(null)),
+    ] {
+        let mut value = valid.clone();
+        value["episode"][key] = bad;
+        assert!(read_pull(open, value).readiness().is_none(), "{key}");
+    }
+    assert!(
+        read_pull(open, json!({"eligibility":"eligible","arm":"armed","unarmed_reason":"cancelled"}))
+            .readiness()
+            .is_none()
+    );
+}
+
+#[test]
+fn out_of_range_readiness_number_is_local() {
+    let original = pull(ForgePullState::Open);
+    let original_json = serde_json::to_string(&original).unwrap();
+    let value = format!(
+        r#"{{{},"merge_readiness":{{"eligibility":1e400,"arm":"unarmed"}}}}"#,
+        original_json.trim_start_matches('{').trim_end_matches('}'),
+    );
+    let key = ForgeKey::pull("quang", "ants", 7).unwrap();
+    let ForgeValue::Pull(decoded) = key.read(value.as_bytes()).unwrap() else { panic!() };
+    assert_eq!(*decoded, original);
 }

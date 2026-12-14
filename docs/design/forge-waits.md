@@ -113,8 +113,31 @@ All state types implement `Serialize` and `Deserialize` with JSON wire-snapshot 
 | `meta.<source>` | `ForgeMeta` | `base_url: String` (no trailing slash), `covered: DateTime<Utc>` (RFC 3339 UTC, NATS-clock watermark from `clock.<source>`), `account: String` (required, `is_name`: the account of the bus this forge serves), `boards_covered: Option<DateTime<Utc>>` (optional, omitted when `None`: NATS-clock watermark covering boards of other accounts) |
 | `clock.<source>` | *(opaque marker)* | Written by the forge only to obtain a NATS server timestamp; ignored by ants wait evaluation |
 | `rename.<old>` | `ForgeRename` | `source`, `old`, `new` (strings). Both handles must be valid and distinct, and `old` must match the key. |
-| `pull.<account>.<repo>.<n>` | `ForgePull` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `pull: u64`, `url: String`, `head: String`, `task: Option<TaskId>`, `thread: Option<ThreadId>`, `state: ForgePullState` (`open` \| `closed` \| `landed`), `merge_sha: Option<String>`, `blockers: Vec<ForgeBlocker>` (`{kind, act, text}`), `reviews: Vec<ForgeReview>` (`{reviewer: ForgeMember, verdict: ForgeReviewVerdict, sha, at?, body?, truncated?}`) |
+| `pull.<account>.<repo>.<n>` | `ForgePull` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `pull: u64`, `url: String`, `head: String`, `task: Option<TaskId>`, `thread: Option<ThreadId>`, `state: ForgePullState` (`open` \| `closed` \| `landed`), `merge_sha: Option<String>`, `blockers: Vec<ForgeBlocker>` (`{kind, act, text}`), `merge_readiness: Option<ForgeMergeReadiness>`, `reviews: Vec<ForgeReview>` (`{reviewer: ForgeMember, verdict: ForgeReviewVerdict, sha, at?, body?, truncated?}`) |
 | `run.<account>.<repo>.<run_id>` | `ForgeRun` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `run_id: String`, `url: String`, `pull: Option<u64>`, `name: String`, `sha: String`, `state: ForgeRunState` (`queued` \| `running` \| `success` \| `failure` \| `cancelled` \| `skipped`), `runner: Option<String>`, `summary: Option<String>`, `log_tail: Option<String>` |
+
+The optional `merge_readiness` object records current merge evidence independently of blockers and reviews.
+
+- `eligibility` is `eligible`, `ineligible` or `unknown` under current merge gates. Eligibility grants no queue admission.
+- `arm` is `queued` (including parked), `armed`, `unarmed` or `unknown`.
+- Optional `unarmed_reason` applies only to `unarmed`. Values are `cancelled` (explicit member cancellation, no
+  actor inference), `human_author`, `auto_arm_off`, `predates_auto_arm`, `disarmed` (affirmatively proven) or `unknown`.
+- Only an eligible, unarmed pull can carry `episode`, an object with an opaque nonempty string `id` free of control
+  characters, exact `head` equal to the pull head and optional RFC3339 UTC NATS timestamp `since`. Absence of an episode makes
+  no continuity claim. Without an anchor, count only from a separately persisted keeper NATS observation
+  for the same identity. Anthub v1 emits anchored episodes only. Never backdate from pull `at` or events.
+
+Use `ForgePull::readiness()` after normal key and origin validation. Missing, malformed or contradictory
+readiness and terminal pulls yield no usable signal. A future enum value decodes to `unknown` in its own field.
+An unknown field supplies no evidence for that field and can neither alert nor clear on its own. For example,
+an unknown reason preserves an otherwise valid episode, and unknown eligibility preserves an affirmative arm state.
+Ordinary pull checks, reviews, waits and ANTS_FORGE events remain unchanged.
+
+Use only the latest authorized KV value under active meta with NATS age in `[0, 5m)`.
+Scope continuity to active source, validated origin, qualified repository, pull number, exact head, episode ID
+and bus visibility. Restart on identity change or a gap without proven continuity. Bound elapsed time by
+`covered` and, for foreign repositories tracked through boards, also by `boards_covered`. Missing applicable
+coverage or an anchor beyond coverage gives no elapsed evidence. No detector authority or policy changes.
 
 Supporting enums and helpers exported by `ants_proto::forge`:
 

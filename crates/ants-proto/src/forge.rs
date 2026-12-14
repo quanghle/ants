@@ -408,6 +408,81 @@ pub struct ForgeReview {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeEligibility {
+    Eligible,
+    Ineligible,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeArm {
+    Queued,
+    Armed,
+    Unarmed,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeUnarmedReason {
+    Cancelled,
+    HumanAuthor,
+    AutoArmOff,
+    PredatesAutoArm,
+    Disarmed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Current merge gates and queue status, independent of review and wait judgments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeMergeReadiness {
+    pub eligibility: ForgeEligibility,
+    pub arm: ForgeArm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unarmed_reason: Option<ForgeUnarmedReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode: Option<ForgeEpisode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeEpisode {
+    pub id: String,
+    pub head: String,
+    /// NATS clock anchor. Omission makes no claim about elapsed time.
+    #[serde(default, deserialize_with = "episode_since", skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateTime<Utc>>,
+}
+
+fn episode_since<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<DateTime<Utc>>, D::Error> {
+    use serde::de::Error;
+    let raw = String::deserialize(d)?;
+    let at = DateTime::parse_from_rfc3339(&raw).map_err(D::Error::custom)?;
+    if at.offset().local_minus_utc() != 0 || raw.ends_with("-00:00") {
+        return Err(D::Error::custom("expected UTC"));
+    }
+    Ok(Some(at.to_utc()))
+}
+
+// Consume the whole optional value before decoding so a bad field cannot poison the pull.
+fn decode_readiness<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<ForgeMergeReadiness>>, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw.get()) else { return Ok(None) };
+    if !value["eligibility"].is_string()
+        || !value["arm"].is_string()
+        || value.get("episode").is_some_and(|v| !v.is_object())
+        || value.get("unarmed_reason").is_some_and(|v| !v.is_string())
+    {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value(value).ok())
+}
+
 /// A pull request, under `pull.<account>.<repo>.<n>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgePull {
@@ -433,11 +508,34 @@ pub struct ForgePull {
     /// The commit it landed as.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_sha: Option<String>,
+    /// Raw projection. Use [Self::readiness] for evidence.
+    #[serde(default, deserialize_with = "decode_readiness", skip_serializing_if = "Option::is_none")]
+    pub merge_readiness: Option<Box<ForgeMergeReadiness>>,
     pub blockers: Vec<ForgeBlocker>,
     pub reviews: Vec<ForgeReview>,
 }
 
 impl ForgePull {
+    /// Structurally usable evidence for an open pull. Unknown values provide no evidence for their field.
+    /// Source, visibility, freshness and coverage remain caller checks.
+    pub fn readiness(&self) -> Option<&ForgeMergeReadiness> {
+        let r = self.merge_readiness.as_deref()?;
+        if self.state != ForgePullState::Open
+            || self.head.is_empty()
+            || (r.unarmed_reason.is_some() && r.arm != ForgeArm::Unarmed)
+            || r.episode.as_ref().is_some_and(|e| {
+                r.eligibility != ForgeEligibility::Eligible
+                    || r.arm != ForgeArm::Unarmed
+                    || e.id.is_empty()
+                    || e.id.chars().any(char::is_control)
+                    || e.head != self.head
+            })
+        {
+            return None;
+        }
+        Some(r)
+    }
+
     /// The pull request's `ACCOUNT/REPO`, as its URL gives it.
     pub fn name(&self) -> &str {
         let path = self.url.strip_prefix(&self.base_url).and_then(|path| path.strip_prefix('/')).unwrap_or_default();
@@ -750,6 +848,7 @@ mod tests {
             task: None,
             thread: None,
             state: ForgePullState::Open,
+            merge_readiness: None,
             merge_sha: None,
             blockers: Vec::new(),
             reviews: Vec::new(),
