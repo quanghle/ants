@@ -27,11 +27,20 @@ pub enum Recreated {
     /// The remote still had the branch: `branch` is at `remote_ref`, such as `origin/fix/custom-name`.
     FromRemote { branch: String, remote_ref: String },
     /// The remote did not have the branch (`remote_missing` names it, none when there is no remote): `branch` starts
-    /// at `start_ref`, where the ant's `worktree_base` says. `was_detached`: the earlier worktree had a detached
-    /// `HEAD`, so `branch` is the thread's own.
-    FromBase { branch: String, base: Base, start_ref: String, remote_missing: Option<String>, was_detached: bool },
-    /// The local branch holds commits the remote does not: it is checked out as it is.
-    FromLocal { branch: String },
+    /// at `start_ref`, where the ant's `worktree_base` says. `wanted` is the branch the remote lacked, which is not
+    /// `branch` when that was checked out elsewhere. `was_detached`: the earlier worktree had a detached `HEAD`, so
+    /// `branch` is the thread's own.
+    FromBase {
+        branch: String,
+        wanted: String,
+        base: Base,
+        start_ref: String,
+        remote_missing: Option<String>,
+        was_detached: bool,
+    },
+    /// The local branch holds commits `remote` does not, or `worktree_base` when there is no remote: it is checked
+    /// out as it is.
+    FromLocal { branch: String, remote: Option<String> },
 }
 
 impl Recreated {
@@ -48,19 +57,20 @@ impl Recreated {
                      ({start_ref})."
                 )
             }
-            Self::FromBase { branch, start_ref, remote_missing: Some(remote), .. } => {
+            Self::FromBase { branch, wanted, start_ref, remote_missing: Some(remote), .. } => {
                 format!(
                     "{EARLIER} was removed and recreated on branch {branch} from worktree_base ({start_ref}; \
-                     {remote} no longer had {branch})."
+                     {remote} no longer had {wanted})."
                 )
             }
             Self::FromBase { branch, start_ref, remote_missing: None, .. } => {
                 format!("{EARLIER} was removed and recreated on branch {branch} from worktree_base ({start_ref}).")
             }
-            Self::FromLocal { branch } => {
+            Self::FromLocal { branch, remote } => {
+                let lacking = remote.as_deref().unwrap_or("worktree_base");
                 format!(
-                    "{EARLIER} was removed and recreated on branch {branch}, which holds commits its remote lacks, \
-                     as it was."
+                    "{EARLIER} was removed and recreated on branch {branch}, which holds commits {lacking} lacks, as \
+                     it was."
                 )
             }
         }
@@ -88,7 +98,7 @@ impl Worktrees {
     /// Make the thread's worktree at `path` again, as `removed` says it was: on its branch from the remote while that
     /// has it, else from where `worktree_base` says. Held under [`Worktrees::changing`] by the caller.
     pub(super) async fn recreate(&self, thread: &ThreadId, path: &Path, removed: &Removed) -> Result<Recreated> {
-        let wanted = if removed.detached || !is_branch_name(&removed.branch).await {
+        let wanted = if removed.detached || !is_branch_name(&self.repo, &removed.branch).await {
             self.branch(thread)
         } else {
             removed.branch.clone()
@@ -110,9 +120,10 @@ impl Worktrees {
         let start = self.start(thread).await;
         let placed = self.place(thread, path, &wanted, &start, &[&start, "--remotes"]).await?;
         Ok(match placed {
-            Placed { local: true, branch } => Recreated::FromLocal { branch },
+            Placed { local: true, branch } => Recreated::FromLocal { branch, remote: remote_missing },
             Placed { branch, .. } => Recreated::FromBase {
                 branch,
+                wanted,
                 base: self.base,
                 start_ref: shorten(&start).to_owned(),
                 remote_missing,
@@ -131,7 +142,7 @@ impl Worktrees {
         let remote_ref = format!("refs/remotes/{remote}/{wanted}");
         let placed = self.place(thread, path, wanted, &remote_ref, &[&remote_ref]).await?;
         Ok(match placed {
-            Placed { local: true, branch } => Recreated::FromLocal { branch },
+            Placed { local: true, branch } => Recreated::FromLocal { branch, remote: Some(remote.to_owned()) },
             Placed { .. } => Recreated::FromRemote { branch: placed.branch, remote_ref: format!("{remote}/{wanted}") },
         })
     }
@@ -191,8 +202,8 @@ impl Worktrees {
 }
 
 /// Whether `name` is a branch name git takes, as written in a state file that may not have been.
-async fn is_branch_name(name: &str) -> bool {
-    !name.starts_with('-') && git(Path::new("."), ["check-ref-format", &format!("refs/heads/{name}")]).await.is_ok()
+async fn is_branch_name(repo: &Path, name: &str) -> bool {
+    !name.starts_with('-') && git(repo, ["check-ref-format", &format!("refs/heads/{name}")]).await.is_ok()
 }
 
 #[cfg(test)]

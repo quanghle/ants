@@ -482,7 +482,7 @@ When a message arrives for `thread` whose worktree was removed (indicated by eit
      - Create `<home>/worktrees/<thread>` on branch `B` starting at `start` (if custom local `refs/heads/<B>` still
        exists with 0 commits outside `fetched_remotes` / merged, reset `B` to `start`; if it holds local unpushed
        commits, do not overwrite — check it out as-is or fall back to `ants/<ant>/<thread>` from `start`).
-     - Record `Recreated::FromBase { branch, base: self.base, start_ref, remote_missing: Option<String>, was_detached: bool }`.
+     - Record `Recreated::FromBase { branch, wanted, base: self.base, start_ref, remote_missing: Option<String>, was_detached: bool }`, `wanted` the branch the remote lacked (not `branch` when `B` was checked out elsewhere).
 3. **Session resumption and `[ants]` line:**
    - `Worktrees::checkout` returns `Checkout { cwd: PathBuf, recreated: Option<Recreated> }`.
    - Because `cwd` is the exact same path `<home>/worktrees/<thread>`, `Pool::directory` sees `same_dir(&stored.cwd, &cwd)`

@@ -134,8 +134,11 @@ async fn a_custom_branch_with_commits_the_remote_lacks_is_checked_out_as_it_is()
     fx.worktrees.state().record_removed(&a, removed);
 
     let again = fx.checkout("a").await;
-    assert_eq!(again.recreated, Some(Recreated::FromLocal { branch: "fix/custom".to_owned() }));
-    assert!(again.recreated.unwrap().line().contains("on branch fix/custom, which holds commits its remote lacks"));
+    assert_eq!(
+        again.recreated,
+        Some(Recreated::FromLocal { branch: "fix/custom".to_owned(), remote: Some("origin".to_owned()) })
+    );
+    assert!(again.recreated.unwrap().line().contains("on branch fix/custom, which holds commits origin lacks"));
     assert_eq!(run(&again.cwd, &["log", "-1", "--format=%s"]).trim(), "local work", "no commit is lost");
     std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
 }
@@ -152,6 +155,7 @@ async fn a_branch_the_remote_dropped_starts_again_from_the_worktree_base() {
     let again = fx.checkout("a").await;
     let recreated = Recreated::FromBase {
         branch: "ants/dev-a/a".to_owned(),
+        wanted: "ants/dev-a/a".to_owned(),
         base: Base::Head,
         start_ref: "HEAD".to_owned(),
         remote_missing: Some("origin".to_owned()),
@@ -280,4 +284,45 @@ async fn a_branch_name_git_does_not_take_is_not_followed() {
         fx.remove("a").await;
     }
     std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_dropped_branch_checked_out_elsewhere_is_named_as_the_one_the_remote_lacked() {
+    let Some(fx) = fixture("recreate-wanted", Base::Head).await else { return };
+    run(&fx.repo, &["branch", "fix/custom"]);
+    let side = fx.repo.parent().unwrap().join("side");
+    run(&fx.repo, &["worktree", "add", "--quiet", side.to_str().unwrap(), "fix/custom"]);
+    let removed = Removed { branch: "fix/custom".to_owned(), detached: false, removed_at: Utc::now() };
+    fx.worktrees.state().record_removed(&thread("a"), removed);
+
+    let again = fx.checkout("a").await;
+    let recreated = again.recreated.unwrap();
+    let Recreated::FromBase { branch, wanted, .. } = &recreated else { panic!("{recreated:?}") };
+    assert_eq!((branch.as_str(), wanted.as_str()), ("ants/dev-a/a", "fix/custom"));
+    assert_eq!(
+        recreated.line(),
+        "[ants] This thread's earlier worktree was removed and recreated on branch ants/dev-a/a from worktree_base \
+         (HEAD; origin no longer had fix/custom)."
+    );
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn with_no_remote_a_branch_holding_commits_is_kept_as_worktree_base_lacks_them() {
+    let Some(repo) = repo("recreate-no-remote-local") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    run(&repo, &["branch", "fix/custom"]);
+    let side = repo.parent().unwrap().join("side");
+    run(&repo, &["worktree", "add", "--quiet", side.to_str().unwrap(), "fix/custom"]);
+    commit(&side, "local work");
+    run(&repo, &["worktree", "remove", "--force", side.to_str().unwrap()]);
+    let removed = Removed { branch: "fix/custom".to_owned(), detached: false, removed_at: Utc::now() };
+    worktrees.state().record_removed(&thread("a"), removed);
+
+    let again = worktrees.checkout(&thread("a")).await.unwrap();
+    let recreated = again.recreated.unwrap();
+    assert_eq!(recreated, Recreated::FromLocal { branch: "fix/custom".to_owned(), remote: None });
+    assert!(recreated.line().ends_with("on branch fix/custom, which holds commits worktree_base lacks, as it was."));
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
