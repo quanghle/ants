@@ -153,13 +153,13 @@ impl Manager {
         let creds = self.creds.as_deref().context("the manager has no credentials (`creds`) to sign a request")?;
         let left = self.keys.join(format!("{name}.creds"));
         let listed = config::load(&self.config)?.ants.iter().any(|a| a.name == name);
-        let (template, path, key, home) = match listed {
+        let (template, path, key, home, env) = match listed {
             true => {
                 let unlisted = retire::unlist(&self.config, &name, Some(&manager), &self.user_home)?;
                 let path = unlisted.creds.unwrap_or(left);
-                (Some(unlisted.template), path, unlisted.key, Some(unlisted.home))
+                (Some(unlisted.template), path, unlisted.key, Some(unlisted.home), Some(unlisted.env))
             }
-            false if left.exists() => (None, left.clone(), Some(retire::key_of(&left)?), None),
+            false if left.exists() => (None, left.clone(), Some(retire::key_of(&left)?), None, None),
             false => bail!("the config file lists no ant {name}"),
         };
         let key = key.with_context(|| {
@@ -216,7 +216,9 @@ impl Manager {
         });
         let mut tail = Vec::new();
         if let Some(home) = &home {
-            tail = retire::clean_worktrees(Some(&js), self.js_domain.as_ref(), &name, home, Some(stopped)).await;
+            tail =
+                retire::clean_worktrees(Some(&js), self.js_domain.as_ref(), &name, home, env.as_ref(), Some(stopped))
+                    .await;
         }
         if let (Some(template), Some(home)) = (&template, &home) {
             said.push(retire::home_note(&name, template, home));

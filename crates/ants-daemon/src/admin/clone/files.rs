@@ -35,7 +35,8 @@ pub(super) async fn copy_files(
     done: &mut Done,
 ) -> Result<(Vec<Tree>, Vec<String>)> {
     let (src_home, new_home) = (&plan.src_home, &plan.new_home);
-    let trees = worktrees(src_home, &snapshot.threads).await?;
+    done.git_env = plan.git_env.clone();
+    let trees = worktrees(src_home, &snapshot.threads, &done.git_env).await?;
     done.home = Some(new_home.clone());
     copy_home(src_home, new_home)?;
     write_histories(new_home, &snapshot.threads)?;

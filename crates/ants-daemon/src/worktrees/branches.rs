@@ -7,7 +7,7 @@ use ants_proto::{ThreadId, UserId};
 use anyhow::{Context as _, Result, bail};
 
 use super::{Base, FETCH_TIMEOUT, Worktrees};
-use crate::process::{git, remote_git};
+use crate::process::git;
 
 /// A thread's branch holding commits not in the repository's `HEAD`, nor in the remote's default branch with
 /// [`Base::Upstream`].
@@ -172,7 +172,7 @@ impl Worktrees {
         let remote = self.remote().await.context("the repository has no default remote")?;
         let _fetching = self.repository.fetching.lock().await;
         let fetch = ["fetch", "--quiet", "--no-tags", &remote];
-        remote_git(&self.repo, fetch, FETCH_TIMEOUT).await?;
+        self.git_env.git(&self.repo, fetch, FETCH_TIMEOUT).await?;
         self.upstream(&remote).await.with_context(|| {
             format!(
                 "remote {remote} has no HEAD (git remote set-head {remote} --auto) and the current branch no upstream"
@@ -190,7 +190,7 @@ impl Worktrees {
     /// Push `branch` to `remote` (`git push <remote> <branch>`), prompting for no credentials and failing after
     /// `timeout`.
     pub async fn push(&self, branch: &Branch, remote: &str, timeout: Duration) -> Result<()> {
-        remote_git(&self.repo, ["push", "--quiet", remote, &branch.name], timeout).await.map(drop)
+        self.git_env.git(&self.repo, ["push", "--quiet", remote, &branch.name], timeout).await.map(drop)
     }
 
     /// What the thread's branch was described with ([`Worktrees::describe`]), if anything.

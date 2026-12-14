@@ -412,6 +412,34 @@ async fn a_squash_merged_pull_request_includes_the_commits_made_before_its_head_
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_missing_promised_head_keeps_the_worktree_without_contacting_the_remote() {
+    let Some(fx) = fixture("verify-promisor", true).await else { return };
+    let w = fx.checkout("a").await;
+    commit(&w, "unpublished");
+    let fetched = fx.worktrees.fetch_remotes().await;
+    let missing = "0123456789abcdef0123456789abcdef01234567";
+    let task = task(vec![pull(PR, Some(merged(missing, &head(&fx.repo))))]);
+    let root = fx.repo.parent().unwrap();
+    run(&fx.repo, &["config", "remote.origin.promisor", "true"]);
+    for (key, marker, prefix) in [
+        ("remote.origin.uploadpack", "transport", ""),
+        ("credential.helper", "desktop", "!"),
+        ("core.askPass", "askpass", ""),
+    ] {
+        let stop = format!("{prefix}touch '{}' && exit 1", root.join(marker).display());
+        run(&fx.repo, &["config", key, &stop]);
+    }
+    let evidence = Evidence { fetched: &fetched, task: Some(&task), checks: None };
+    let verdict = fx.worktrees.verify(&thread("a"), &evidence).await;
+    assert!(matches!(&verdict, Verdict::Kept(why) if why.contains("head commit")), "{verdict:?}");
+    assert!(w.exists());
+    for marker in ["transport", "desktop", "askpass"] {
+        assert!(!root.join(marker).exists(), "unexpected {marker}");
+    }
+}
+
 #[tokio::test]
 async fn a_pull_request_of_another_repository_or_unknown_head_includes_nothing() {
     let Some(fx) = fixture("verify-foreign", true).await else { return };

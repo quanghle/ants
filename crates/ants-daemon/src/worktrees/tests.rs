@@ -365,6 +365,26 @@ fn with_remote(repo: &Path, head: bool) -> (PathBuf, PathBuf) {
 }
 
 #[tokio::test]
+async fn upstream_fetch_uses_the_owning_ants_git_configuration() {
+    let Some(repo) = repo("worktrees-owner-fetch") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let (remote, other) = with_remote(&repo, true);
+    commit(&other, "owner upstream");
+    run(&other, &["push", "--quiet", "origin", "main"]);
+    run(&repo, &["remote", "set-url", "origin", "owner-only"]);
+    let env = crate::process::GitEnv::new(&std::collections::BTreeMap::from([
+        ("GIT_CONFIG_COUNT".into(), "1".into()),
+        ("GIT_CONFIG_KEY_0".into(), format!("url.{}.insteadOf", remote.display())),
+        ("GIT_CONFIG_VALUE_0".into(), "owner-only".into()),
+    ]));
+    let trees = Worktrees::find(&ant(), &repo, &home).await.unwrap().with_base(Base::Upstream).with_git_env(env);
+    let path = trees.checkout(&thread("a")).await.unwrap().cwd;
+    assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "owner upstream");
+    assert_eq!(run(&repo, &["remote", "get-url", "origin"]).trim(), "owner-only");
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn an_upstream_base_starts_the_branch_from_the_fetched_remote_default_branch() {
     let Some(repo) = repo("worktrees-upstream") else { return };
     let home = repo.parent().unwrap().join("home");

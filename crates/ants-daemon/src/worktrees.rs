@@ -46,7 +46,7 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 
 use self::repository::{Repository, repository};
-use crate::process::{git, run};
+use crate::process::git;
 
 mod branches;
 pub mod disk;
@@ -114,6 +114,7 @@ impl std::fmt::Display for WorktreeFailed {
 impl std::error::Error for WorktreeFailed {}
 
 pub struct Worktrees {
+    pub(crate) git_env: crate::process::GitEnv,
     ant: UserId,
     /// Where git is run for the repository: the top level of its main worktree, or its git directory for worktrees left
     /// behind.
@@ -223,6 +224,7 @@ impl Worktrees {
     fn new(ant: &UserId, repo: PathBuf, within: PathBuf, dir: PathBuf, common: &Path) -> Self {
         let common = common.canonicalize().unwrap_or_else(|_| common.to_owned());
         Self {
+            git_env: Default::default(),
             ant: ant.clone(),
             repo,
             within,
@@ -237,6 +239,10 @@ impl Worktrees {
             state: Arc::new(state::Store::open(dir.parent().unwrap_or(Path::new("")))),
             dir,
         }
+    }
+
+    pub(crate) fn with_git_env(self, git_env: crate::process::GitEnv) -> Self {
+        Self { git_env, ..self }
     }
 
     /// What is kept of the worktrees on disk ([`state`]).
@@ -450,7 +456,7 @@ impl Worktrees {
                 args.into_iter().chain([path, OsStr::new(start)]).collect()
             }
         };
-        run("git", &self.repo, args, &[], Some(self.add_timeout)).await.map(drop)
+        self.git_env.git(&self.repo, args, self.add_timeout).await.map(drop)
     }
 }
 

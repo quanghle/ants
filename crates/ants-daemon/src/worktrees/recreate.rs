@@ -10,7 +10,7 @@ use chrono::Utc;
 use super::branches::shorten;
 use super::state::Removed;
 use super::{Base, FETCH_TIMEOUT, Worktrees};
-use crate::process::{git, remote_git};
+use crate::process::git;
 
 /// A thread's directory, and how its worktree was made if that was again.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,7 +151,7 @@ impl Worktrees {
     async fn fetch_branch(&self, remote: &str, branch: &str) -> Result<()> {
         let _fetching = self.repository.fetching.lock().await;
         let spec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-        remote_git(&self.repo, ["fetch", "--quiet", "--no-tags", remote, &spec], FETCH_TIMEOUT).await.map(drop)
+        self.git_env.git(&self.repo, ["fetch", "--quiet", "--no-tags", remote, &spec], FETCH_TIMEOUT).await.map(drop)
     }
 
     /// Make the worktree at `path` on `wanted`, started at `start` when the branch is not there. A branch there is

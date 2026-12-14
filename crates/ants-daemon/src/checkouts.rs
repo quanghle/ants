@@ -30,13 +30,18 @@ const STORE: &str = ".store";
 /// The reviews' checkouts under an ant's home.
 #[derive(Debug, Clone)]
 pub struct Checkouts {
+    git_env: process::GitEnv,
     dir: PathBuf,
 }
 
 impl Checkouts {
     /// The checkouts under `home`.
     pub fn new(home: &Path) -> Self {
-        Self { dir: home.join("reviews") }
+        Self { dir: home.join("reviews"), git_env: Default::default() }
+    }
+
+    pub(crate) fn with_git_env(self, git_env: process::GitEnv) -> Self {
+        Self { git_env, ..self }
     }
 
     /// Remove the checkouts left by an earlier run: a review still to answer checks them out again.
@@ -76,7 +81,7 @@ impl Checkouts {
                         None => Err("the review's git directory could not be set up"),
                         Some(_) if !is_commit_id(&commit.commit) => Err("not a full commit id"),
                         Some(_) if done.len() >= MAX_CHECKOUTS => Err("past the most commits a review checks out"),
-                        Some(store) => check_out(store, &dir, commit, deadline).await.map_err(|e| {
+                        Some(store) => check_out(store, &dir, commit, deadline, &self.git_env).await.map_err(|e| {
                             tracing::warn!(%thread, commit = commit.commit, error = format!("{e:#}"), "checking out");
                             "its repository could not be reached or does not hold it"
                         }),
@@ -153,23 +158,31 @@ async fn init(dir: &Path) -> Result<PathBuf> {
 }
 
 /// Check `commit` out in `dir`, fetching it into `store` first unless there, and return where.
-async fn check_out(store: &Path, dir: &Path, commit: &ReviewCommit, deadline: Instant) -> Result<PathBuf> {
+async fn check_out(
+    store: &Path,
+    dir: &Path,
+    commit: &ReviewCommit,
+    deadline: Instant,
+    env: &process::GitEnv,
+) -> Result<PathBuf> {
     let id = commit.commit.as_str();
     let path = dir.join(&id[..12]);
     if path.join(".git").is_file() {
         return Ok(path);
     }
     if !holds(store, id).await {
-        fetch(store, commit, deadline).await?;
+        fetch(store, commit, deadline, env).await?;
     }
     let args = [OsStr::new("worktree"), "add".as_ref(), "--quiet".as_ref(), "--detach".as_ref(), path.as_ref()];
     // Large files stay pointers: the review's git directory has no remote to fetch them from.
-    git(store, args.into_iter().chain([OsStr::new(id)]), &[("GIT_LFS_SKIP_SMUDGE", "1")], GIT_TIMEOUT).await?;
+    let mut checkout_env = env.remote();
+    checkout_env.push(("GIT_LFS_SKIP_SMUDGE", "1"));
+    git(store, args.into_iter().chain([OsStr::new(id)]), &checkout_env, GIT_TIMEOUT).await?;
     Ok(path)
 }
 
 /// Fetch `commit` into `store` from the first of its sources that has it, within `deadline`.
-async fn fetch(store: &Path, commit: &ReviewCommit, deadline: Instant) -> Result<()> {
+async fn fetch(store: &Path, commit: &ReviewCommit, deadline: Instant, env: &process::GitEnv) -> Result<()> {
     let mut failed = Vec::new();
     for source in sources(commit) {
         let left = deadline.saturating_duration_since(Instant::now()).min(FETCH_TIMEOUT);
@@ -178,7 +191,7 @@ async fn fetch(store: &Path, commit: &ReviewCommit, deadline: Instant) -> Result
             break;
         }
         let args = ["fetch", "--quiet", "--no-tags", "--depth", "1", &source, &commit.commit];
-        match git(store, args, &[("GIT_TERMINAL_PROMPT", "0")], left).await {
+        match git(store, args, &env.remote(), left).await {
             Ok(()) if holds(store, &commit.commit).await => return Ok(()),
             Ok(()) => failed.push(format!("{source}: the fetch brought no commit")),
             Err(e) => failed.push(format!("{e:#}")),

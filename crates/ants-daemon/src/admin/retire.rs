@@ -63,7 +63,7 @@ pub(super) async fn apply(
         _ => Tasks::new(),
     };
     let Some(key) = unlisted.key else {
-        let cleaned = turn.aside(Box::pin(clean(ant, &unlisted.home, stopped, &tasks))).await;
+        let cleaned = turn.aside(Box::pin(clean(ant, &unlisted.home, stopped, &tasks, unlisted.env.as_ref()))).await;
         let mut result = json!({ "stopped": stopped, "revoked": [], "home": home, "note": "no credentials to revoke" });
         add_worktrees(&mut result, &cleaned);
         return applied(order, Some(result));
@@ -98,7 +98,7 @@ pub(super) async fn apply(
         tracing::warn!(ant = %ant, error = format!("{e:#}"), "deleting the credentials of a retired ant");
     }
     let creds = unlisted.creds.map(|c| c.display().to_string());
-    let cleaned = turn.aside(Box::pin(clean(ant, &unlisted.home, stopped, &tasks))).await;
+    let cleaned = turn.aside(Box::pin(clean(ant, &unlisted.home, stopped, &tasks, unlisted.env.as_ref()))).await;
     let mut result = json!({
         "stopped": stopped,
         "revoked": revoked,
@@ -139,9 +139,15 @@ async fn read_tasks(orders: &Orders, creds: &Path, ant: &UserId, home: &Path) ->
 }
 
 /// Remove the worktrees of `ant` under `home` nothing would be lost by removing, once it `stopped`; without, keep all.
-async fn clean(ant: &UserId, home: &Path, stopped: bool, tasks: &Tasks) -> Cleaned {
+async fn clean(
+    ant: &UserId,
+    home: &Path,
+    stopped: bool,
+    tasks: &Tasks,
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> Cleaned {
     if stopped {
-        worktrees::clean_home(ant, home, tasks).await
+        worktrees::clean_home(ant, home, tasks, env).await
     } else {
         worktrees::keep_all(home, "ant had not finished stopping").await
     }
@@ -239,6 +245,7 @@ fn hint(key: &str) -> String {
 }
 
 struct Unlisted {
+    env: Option<std::collections::BTreeMap<String, String>>,
     /// Whether the config listed the ant, so the table went now.
     listed: bool,
     creds: Option<PathBuf>,
@@ -256,7 +263,7 @@ fn unlist(path: &Path, host_creds: &Path, ant: &UserId) -> Result<Unlisted> {
         let left = host_creds.parent().map(|dir| dir.join(format!("{ant}.creds"))).filter(|c| c.exists());
         let Some(creds) = left else { bail!("config {} lists no ant {ant}", path.display()) };
         let key = key_of(&creds, ant)?;
-        return Ok(Unlisted { listed: false, creds: Some(creds), key: Some(key), home: default_home()? });
+        return Ok(Unlisted { env: None, listed: false, creds: Some(creds), key: Some(key), home: default_home()? });
     };
     if entry.builtin.is_some() {
         bail!("{ant} is built in: it is turned off in the config, not retired");
@@ -272,7 +279,7 @@ fn unlist(path: &Path, host_creds: &Path, ant: &UserId) -> Result<Unlisted> {
         crate::provider::events::unmark_retired(&home);
         return Err(e);
     }
-    Ok(Unlisted { listed: true, creds: entry.creds, key, home })
+    Ok(Unlisted { env: Some(entry.env), listed: true, creds: entry.creds, key, home })
 }
 
 /// `text` without the comments of an add or clone order ([`super::add::is_mark`]) left above no table, as of the table cut

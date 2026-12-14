@@ -5,7 +5,6 @@
 //! request. The reply tells what happened, failures included; nothing is retried until the branch moves again.
 
 use std::ffi::OsString;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -174,9 +173,9 @@ impl Publisher {
 
     /// The open pull request of `branch`, else a draft one opened now.
     async fn pull_request(&self, worktrees: &Worktrees, branch: &Branch) -> Result<PullRequest> {
-        let (dir, name, thread) = (worktrees.repo(), branch.name.as_str(), &branch.thread);
+        let (name, thread) = (branch.name.as_str(), &branch.thread);
         let list = ["pr", "list", "--head", name, "--state", "open", "--json", "url", "--jq", ".[].url"];
-        if let Some(url) = first_line(&self.gh(dir, list).await?) {
+        if let Some(url) = first_line(&self.gh(worktrees, list).await?) {
             return Ok(PullRequest::Open(url));
         }
         let title = match self.thread_title(thread).await {
@@ -192,20 +191,16 @@ impl Publisher {
             self.redactor.redact(self.ant.as_str())
         );
         let create = ["pr", "create", "--draft", "--head", name, "--title", &title, "--body", &body];
-        let created = self.gh(dir, create).await?;
+        let created = self.gh(worktrees, create).await?;
         let url = created.lines().rev().find_map(first_line).context("gh pr create printed no URL")?;
         Ok(PullRequest::Opened(url))
     }
 
-    /// Run gh in `dir`, prompting for nothing.
-    async fn gh<const N: usize>(&self, dir: &Path, args: [&str; N]) -> Result<String> {
-        let env = [
-            ("GH_PROMPT_DISABLED", "1"),
-            ("GIT_TERMINAL_PROMPT", "0"),
-            ("GH_NO_UPDATE_NOTIFIER", "1"),
-            ("NO_COLOR", "1"),
-        ];
-        process::run(&self.gh, dir, args, &env, Some(self.gh_timeout)).await
+    /// Run gh in the owning ant’s repository, prompting for nothing.
+    async fn gh<const N: usize>(&self, worktrees: &Worktrees, args: [&str; N]) -> Result<String> {
+        let mut env = worktrees.git_env.remote();
+        env.extend([("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1"), ("NO_COLOR", "1")]);
+        process::run(&self.gh, worktrees.repo(), args, &env, Some(self.gh_timeout)).await
     }
 
     /// The title of `thread`, if it has one the ant's credentials may read, not sealed between humans.

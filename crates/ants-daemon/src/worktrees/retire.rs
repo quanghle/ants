@@ -102,7 +102,7 @@ pub async fn read_tasks(stores: &Stores, home: &Path) -> Tasks {
 /// Remove the worktrees under `home` of the retired `ant` that nothing would be lost by removing, as the checks
 /// (`Worktrees::verify`) find them, with `tasks`, the tasks of its threads ([`read_tasks`]), for the pull requests
 /// they record merged. The ant must have stopped. Every other worktree stays, and is noted in `<home>/worktrees.json`.
-pub async fn clean_home(ant: &UserId, home: &Path, tasks: &Tasks) -> Cleaned {
+pub async fn clean_home(ant: &UserId, home: &Path, tasks: &Tasks, env: Option<&BTreeMap<String, String>>) -> Cleaned {
     let dir = home.join("worktrees");
     let threads = threads_in(&dir);
     if threads.is_empty() {
@@ -111,7 +111,10 @@ pub async fn clean_home(ant: &UserId, home: &Path, tasks: &Tasks) -> Cleaned {
     let Some(worktrees) = Worktrees::left_behind(ant, home).await else {
         return keep_all(home, "not in a git repository").await;
     };
-    let fetched = worktrees.fetch_remotes().await;
+    let Some(env) = env else {
+        return keep_all(home, "retired ant's Git environment unavailable").await;
+    };
+    let fetched = worktrees.fetch_remotes_with(Some(env), &mut Default::default()).await;
     let state = worktrees.state();
     let known = state.snapshot();
     let mut cleaned = Cleaned::default();

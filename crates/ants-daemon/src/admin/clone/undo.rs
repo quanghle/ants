@@ -13,6 +13,7 @@ use crate::records::direct_kv::DirectKv;
 /// What a clone did so far, to undo on a failure.
 #[derive(Default)]
 pub(super) struct Done {
+    pub(super) git_env: crate::process::GitEnv,
     /// The ant cloned was paused by the clone, to resume.
     pub(super) paused: bool,
     pub(super) home: Option<PathBuf>,
@@ -67,10 +68,10 @@ impl Done {
         }
         for (repo, tree, branch) in self.worktrees.into_iter().rev() {
             let tree = tree.to_string_lossy().into_owned();
-            if let Err(e) = git(&repo, &["worktree", "remove", "--force", &tree]).await {
+            if let Err(e) = git(&self.git_env, &repo, &["worktree", "remove", "--force", &tree]).await {
                 warn("removing a worktree", e);
             }
-            if let Err(e) = git(&repo, &["branch", "-D", &branch]).await {
+            if let Err(e) = git(&self.git_env, &repo, &["branch", "-D", &branch]).await {
                 warn("deleting a branch", e);
             }
         }

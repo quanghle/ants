@@ -129,8 +129,8 @@ async fn end_runs(js: &Context, domain: Option<&JsDomain>, ant: &UserId) -> Resu
 }
 
 /// An ant whose entry left the config file.
-#[derive(Debug)]
 pub struct Unlisted {
+    pub env: std::collections::BTreeMap<String, String>,
     pub template: String,
     /// Its credentials file, as the entry named it.
     pub creds: Option<PathBuf>,
@@ -175,7 +175,7 @@ pub fn unlist(path: &Path, name: &UserId, manager: Option<&UserId>, user_home: &
         ants_daemon::provider::events::unmark_retired(&home);
         return Err(e);
     }
-    Ok(Unlisted { template, creds: ant.creds.clone(), key, home })
+    Ok(Unlisted { env: ant.env.clone(), template, creds: ant.creds.clone(), key, home })
 }
 
 /// The public key of the credentials at `path`.
@@ -240,6 +240,7 @@ pub async fn clean_worktrees(
     js_domain: Option<&JsDomain>,
     ant: &UserId,
     home: &Path,
+    env: Option<&std::collections::BTreeMap<String, String>>,
     stopped: Option<bool>,
 ) -> Vec<String> {
     let cleaned = match stopped {
@@ -254,7 +255,7 @@ pub async fn clean_worktrees(
                 },
                 None => Default::default(),
             };
-            ants_daemon::worktrees::retire::clean_home(ant, home, &tasks).await
+            ants_daemon::worktrees::retire::clean_home(ant, home, &tasks, env).await
         }
         Some(false) => ants_daemon::worktrees::retire::keep_all(home, "ant had not finished stopping").await,
         None => ants_daemon::worktrees::retire::keep_all(home, "ant not known to have stopped").await,
@@ -426,7 +427,7 @@ async fn home_lines(
     stopped: Option<bool>,
 ) -> Vec<String> {
     let home = unlisted.map_or_else(|| config::default_home(user_home, name.as_str()), |u| u.home.clone());
-    let mut lines = clean_worktrees(colony, js_domain, name, &home, stopped).await;
+    let mut lines = clean_worktrees(colony, js_domain, name, &home, unlisted.map(|u| &u.env), stopped).await;
     lines.extend(unlisted.map(|u| home_note(name, &u.template, &u.home)));
     lines
 }
@@ -565,15 +566,15 @@ mod tests {
             return;
         }
         std::fs::write(home.join("memory"), "kept").unwrap();
-        let kept = clean_worktrees(None, None, &ant, &home, None).await;
+        let kept = clean_worktrees(None, None, &ant, &home, Some(&Default::default()), None).await;
         assert_eq!(kept.len(), 5, "{kept:?}");
         assert_eq!(kept[0], "Removed no worktree.");
         assert!(kept[2..].iter().all(|line| line.contains("ant not known to have stopped")), "{kept:?}");
-        let running = clean_worktrees(None, None, &ant, &home, Some(false)).await;
+        let running = clean_worktrees(None, None, &ant, &home, Some(&Default::default()), Some(false)).await;
         assert!(running[2..].iter().all(|line| line.contains("ant had not finished stopping")), "{running:?}");
         assert!(home.join("worktrees/clean/.git").is_file(), "nothing removed yet");
 
-        let lines = clean_worktrees(None, None, &ant, &home, Some(true)).await;
+        let lines = clean_worktrees(None, None, &ant, &home, Some(&Default::default()), Some(true)).await;
         assert_eq!(lines[..2], ["Removed 1 worktree with nothing to lose.", "Kept 2 worktrees:"], "{lines:?}");
         assert_eq!(lines.len(), 4, "{lines:?}");
         assert!(lines[2].contains("ahead") && lines[2].contains("1 commit on branch ants/dev-w/ahead"), "{lines:?}");
@@ -582,7 +583,7 @@ mod tests {
         crate::test_support::worktrees::assert_only_unsaved_stay(&home);
         assert!(home.join("worktrees.json").is_file());
         assert_eq!(std::fs::read_to_string(home.join("memory")).unwrap(), "kept", "the rest of the home stays");
-        assert!(clean_worktrees(None, None, &ant, &dir.join("no-home"), Some(true)).await.is_empty());
+        assert!(clean_worktrees(None, None, &ant, &dir.join("no-home"), None, Some(true)).await.is_empty());
     }
 
     /// `ants retire` with no connection to the colony does not know the ant stopped: every worktree stays, named, and the
@@ -598,7 +599,13 @@ mod tests {
         for kept in ["memory", "tasks.db"] {
             std::fs::write(home.join(kept), kept).unwrap();
         }
-        let unlisted = Unlisted { template: "worker".to_owned(), creds: None, key: None, home: home.clone() };
+        let unlisted = Unlisted {
+            env: Default::default(),
+            template: "worker".to_owned(),
+            creds: None,
+            key: None,
+            home: home.clone(),
+        };
         let lines = home_lines(None, None, &ant, Some(&unlisted), &user_home, None).await;
         assert_eq!(lines.len(), 6, "{lines:?}");
         assert_eq!(lines[..2], ["Removed no worktree.", "Kept 3 worktrees:"], "{lines:?}");

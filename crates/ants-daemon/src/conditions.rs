@@ -189,10 +189,10 @@ pub(crate) fn shell(command: &str) -> (&'static str, Vec<&str>) {
 
 fn command(program: &str, args: &[&str], at: Run<'_>, capture: bool) -> Command {
     let mut command = Command::new(program);
+    crate::process::daemon_environment(&mut command, at.env);
     command
         .args(args)
         .current_dir(at.workdir)
-        .envs(at.env)
         .stdin(Stdio::null())
         .stdout(if capture { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::null())

@@ -163,6 +163,7 @@ impl Cli {
         S: AsRef<std::ffi::OsStr>,
     {
         let mut command = Command::new(&self.program);
+        crate::process::unattended(&mut command);
         command
             .args(protocol_args)
             .args(&self.args)
@@ -171,6 +172,7 @@ impl Cli {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::process::protect_origins(&mut command);
         #[cfg(unix)]
         command.process_group(0);
         #[cfg(windows)]

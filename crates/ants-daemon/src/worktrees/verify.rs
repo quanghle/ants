@@ -28,7 +28,7 @@ use chrono::Utc;
 
 use super::state::{MergedPr, Removed};
 use super::{FETCH_TIMEOUT, Worktrees};
-use crate::process::{exit_code, git, run, run_with_input};
+use crate::process::{LOCAL_GIT, exit_code, run, run_with_input};
 use crate::sense::TrailChecks;
 use crate::tasks::waits::checker::pull_request::{PullRef, Seen, State, TRAIL};
 use crate::tasks::waits::checker::{has_token, run_trail};
@@ -279,14 +279,17 @@ impl Worktrees {
             return Err(format!("{what} in progress"));
         }
         let args = ["status", "--porcelain=v2", "-z", "--untracked-files=normal", "--ignored=no"];
-        let status = run("git", &path, args, &[("GIT_OPTIONAL_LOCKS", "0")], Some(STATUS_TIMEOUT)).await;
+        let status = run("git", &path, args, &LOCAL_GIT, Some(STATUS_TIMEOUT)).await;
         let status = status.map_err(|e| format!("could not read its status: {e:#}"))?;
         if let Some(changes) = Changes::of(&status) {
             return Err(changes.to_string());
         }
         let cant = |what: &str, e: anyhow::Error| format!("could not read {what}: {e:#}");
-        let full = git(&path, ["rev-parse", "--symbolic-full-name", "HEAD"]).await.map_err(|e| cant("its HEAD", e))?;
-        let head = git(&path, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]).await;
+        let full = run("git", &path, ["rev-parse", "--symbolic-full-name", "HEAD"], &LOCAL_GIT, None)
+            .await
+            .map_err(|e| cant("its HEAD", e))?;
+        let head =
+            run("git", &path, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], &LOCAL_GIT, None).await;
         let head = head.map_err(|e| cant("its HEAD commit", e))?.trim().to_owned();
         let branch = full.trim().strip_prefix("refs/heads/").map(str::to_owned);
         let label = match &branch {
@@ -306,7 +309,7 @@ impl Worktrees {
             return Ok(None);
         }
         let full = format!("refs/heads/{branch}^{{commit}}");
-        let sha = git(&self.repo, ["rev-parse", "--verify", "--end-of-options", &full]).await;
+        let sha = run("git", &self.repo, ["rev-parse", "--verify", "--end-of-options", &full], &LOCAL_GIT, None).await;
         let sha = sha.map_err(|e| format!("could not read {label}: {e:#}"))?;
         Ok(Some(Tip { label: label.to_owned(), sha: sha.trim().to_owned() }))
     }
@@ -391,7 +394,7 @@ impl Worktrees {
             input.push('\n');
         }
         let args = ["rev-list", "--count", commit, "--stdin"];
-        let count = run_with_input("git", &self.repo, args, &[], None, input.as_bytes()).await?;
+        let count = run_with_input("git", &self.repo, args, &LOCAL_GIT, None, input.as_bytes()).await?;
         Ok(count.trim().parse()?)
     }
 

@@ -658,7 +658,8 @@ pub(super) async fn harness_pool(
 ) -> Pool {
     let (pooling, home, base) = (&config.pooling, &config.storage.home, config.worktrees.base);
     let fallbacks = config.harness.fallbacks.iter().map(|f| (f.name(), launch.with_fallback(f))).collect();
-    let checkouts = crate::checkouts::Checkouts::new(home);
+    let git_env = crate::process::GitEnv::new(&config.harness.env);
+    let checkouts = crate::checkouts::Checkouts::new(home).with_git_env(git_env.clone());
     checkouts.clear();
     let mut pool = Pool::new(launch, sessions, pooling.max_harnesses, pooling.idle_timeout)
         .keeping_background_for(config.harness.limits.timeout)
@@ -674,9 +675,9 @@ pub(super) async fn harness_pool(
         None
     };
     if let Some(worktrees) = isolating {
-        pool = pool.with_worktrees(worktrees.with_base(base));
+        pool = pool.with_worktrees(worktrees.with_base(base).with_git_env(git_env));
     } else if let Some(worktrees) = Worktrees::left_behind(&config.ant, home).await {
-        pool = pool.with_worktrees_left_behind(worktrees.with_base(base));
+        pool = pool.with_worktrees_left_behind(worktrees.with_base(base).with_git_env(git_env));
     }
     pool
 }

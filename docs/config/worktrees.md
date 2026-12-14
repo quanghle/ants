@@ -11,6 +11,33 @@ A thread's worktree on a new branch is registered with the repository as `git wo
 - `worktree_base = "upstream"` starts each new branch from the fetched default branch of the default remote instead of `HEAD`, and `publish = "draft-pr"` pushes a branch with new commits and opens a draft pull request ([architecture.md](../architecture/delivery.md#pool-worktrees-and-at-least-once-retries)), linked as the result of the task the thread works on; both apply whenever worktrees are on, set or by default. A task's wait on a Forgejo pull request reads it with the token in `FORGEJO_TOKEN` of the ant's `env`, else of the daemon's environment ([architecture.md](../architecture/tasks.md#waits)).
 - `worktree_cap` (default `100GB`) is the disk the ant's worktrees may take, a machine's own setting (not one of the shared settings, as disk differs by machine; `ants ant set ANT worktree_cap=50GB` changes it in the machine's config; an ant added from a template takes the template's, a fixed key). It reads bytes or a size as `[storage] max_file_store` does (`K`, `M`, `G`, `T`, each optionally followed by `B`, 1024 times the one before) and must be above 0. Each ant keeps `<home>/worktrees.json`, a cache written atomically (a file beside it renamed over it): when each thread's prompt last started or ended, the task it works on, and the sizes measured, in allocated bytes with hard links counted once and symbolic links not followed. A missing or unreadable file is warned of and rebuilt; it never keeps the daemon from starting.
 
+## Unattended Git
+
+Review fetches, upstream fetches, worktree checkout and restoration, publishing and retirement checks use the owning ant's `env`. A repeated retirement without the original ant entry keeps the worktrees when the Git environment is unknown.
+
+Git and harness children start without inherited `ANTS_CREDS`, `ANTHUB_CREDS`, Git's internal `GIT_CONFIG_PARAMETERS` or numbered Git options from the daemon. Set owner credentials explicitly in the ant's `env` when needed. Harnesses and background commands default to `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `SSH_ASKPASS_REQUIRE=never` and empty `GIT_ASKPASS` and `SSH_ASKPASS`. Explicit harness settings can override these defaults. Daemon Git enforces the same settings after applying the owner's environment and passes `-c credential.interactive=false`.
+
+**Protected origins.** Set `ANTS_GIT_PROTECTED_ORIGINS="https://anthub.example https://git.example:8443"` in the daemon service environment before upgrading. Restart the service after changing the launch environment. Use the same space-separated list in the environment running local `ants retire`. An invalid launch entry stops Git commands until corrected. Valid `ANTHUB_URL` origins from the daemon and the owner add protection for that child only. No helper is selected automatically. The optional chat settings in `[cli]` and `[colonies]` have no effect on Git.
+
+Matching uses the scheme, exact hostname and effective port. Protecting HTTPS on port 443 leaves subdomains and port 8443 on that host unchanged. Without a protected origin or a scoped owner policy, cached desktop credentials may still be selected. Before rollout, check the service environment and explicit helper for every static ant and template, including the environment available during retirement.
+
+For protected origins, Ants inserts a helper reset before the owner's numbered options and a stop helper after them. An explicit owner helper alone suffices for those origins. The full three-entry chain also works outside the daemon. For example, add the following to an existing `[[ant]]` entry for `dev-a`. Replace the hostname and absolute paths with the forge origin, installed helper and credentials file for that ant. Use lowercase scheme and host, include a non-default port and omit paths and trailing slashes.
+
+```toml
+[ant.env]
+GIT_CONFIG_COUNT = "3"
+GIT_CONFIG_KEY_0 = "credential.https://anthub.example.helper"
+GIT_CONFIG_VALUE_0 = ""
+GIT_CONFIG_KEY_1 = "credential.https://anthub.example.helper"
+GIT_CONFIG_VALUE_1 = "!'/usr/local/bin/anthub' credential --url https://anthub.example --creds '/srv/ants/dev-a.creds'"
+GIT_CONFIG_KEY_2 = "credential.https://anthub.example.helper"
+GIT_CONFIG_VALUE_2 = '''!f() { if [ "$1" = get ]; then echo "Check the ant's credential file and Git helper installation" >&2; echo quit=true; fi; }; f'''
+```
+
+The empty entry clears earlier helpers for that origin, including GCM and repository settings. The next entry selects the ant's identity explicitly. The final entry stops Git if the helper is unavailable or returns incomplete credentials. Check the helper executable and the named credentials file on failure. Other origins keep their own helpers. No clone setup or shared Git configuration change is needed. Anthub is optional.
+
+Merge the entries into an existing `env` table. Append after existing Git options and increase `GIT_CONFIG_COUNT` accordingly. For example, after `user.name` and `user.email`, number the three pairs 2 through 4 and set the count to 5. For [templates](templates.md), use `[ant_template.env]` and replace `dev-a` in the file path with `<ant>`.
+
 ## When a worktree goes
 
 One sweep serves the whole daemon, starting 30 seconds after the daemon does and then every 15 minutes (one at a time, none overlapping another). It walks the worktrees of every ant the daemon serves, those left behind by `worktrees = false` included, and removes a worktree, with its branch `ants/<ant>/<thread>`, only when nothing would be lost by it: every check passes unambiguously, else the worktree is kept and `<home>/worktrees.json` says why. A worktree is never removed, and never evicted for the cap or the disk floor, while any of these holds:

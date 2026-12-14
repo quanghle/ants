@@ -43,6 +43,23 @@ fn task_with(links: Vec<Link>) -> Task {
 }
 
 #[tokio::test]
+async fn retirement_uses_the_saved_owner_environment_or_keeps_the_worktree() {
+    let Some((repo, home, _)) = fixture("retire-owner", &["a"]).await else { return };
+    let kept = clean_home(&ant(), &home, &Tasks::new(), None).await;
+    assert_eq!((kept.removed, kept.kept.len()), (0, 1));
+    let origin = run(&repo, &["remote", "get-url", "origin"]);
+    run(&repo, &["remote", "set-url", "origin", "owner-only"]);
+    let env = BTreeMap::from([
+        ("GIT_CONFIG_COUNT".into(), "1".into()),
+        ("GIT_CONFIG_KEY_0".into(), format!("url.{}.insteadOf", origin.trim())),
+        ("GIT_CONFIG_VALUE_0".into(), "owner-only".into()),
+    ]);
+    let cleaned = clean_home(&ant(), &home, &Tasks::new(), Some(&env)).await;
+    assert_eq!(cleaned.removed, 1, "{cleaned:?}");
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn clean_worktrees_go_and_those_with_work_to_lose_stay_named_with_why() {
     let Some((repo, home, _)) = fixture("worktrees-retire-clean", &["a", "b", "c", "d"]).await else { return };
     let tree = |name: &str| home.join("worktrees").join(name);
@@ -52,7 +69,7 @@ async fn clean_worktrees_go_and_those_with_work_to_lose_stay_named_with_why() {
     std::fs::create_dir_all(tree("d").join("target")).unwrap();
     std::fs::write(tree("d").join("target/out"), vec![0u8; 8192]).unwrap();
     let tasks = Tasks::from([(thread("c"), task_with(Vec::new()))]);
-    let cleaned = clean_home(&ant(), &home, &tasks).await;
+    let cleaned = clean_home(&ant(), &home, &tasks, Some(&Default::default())).await;
     assert_eq!(cleaned.removed, 2, "{cleaned:?}");
     let kept: Vec<(String, Option<String>, &str)> =
         cleaned.kept.iter().map(|k| (k.thread.to_string(), k.task.as_ref().map(ToString::to_string), "")).collect();
@@ -85,9 +102,11 @@ async fn the_commits_of_a_merged_pull_request_the_task_records_are_not_lost() {
     let url = "https://github.com/o/r/pull/7";
     let merged = MergedPull { head: Some(head), merge: None };
     let link = Link::PullRequest { url: url.to_owned(), number: Some(7), merged: Some(merged) };
-    let unproven = clean_home(&ant(), &home, &Tasks::new()).await;
+    let unproven = clean_home(&ant(), &home, &Tasks::new(), Some(&Default::default())).await;
     assert_eq!((unproven.removed, unproven.kept.len()), (0, 1), "no pull request, a commit on no remote");
-    let kept = clean_home(&ant(), &home, &Tasks::from([(thread("a"), task_with(vec![link]))])).await;
+    let kept =
+        clean_home(&ant(), &home, &Tasks::from([(thread("a"), task_with(vec![link]))]), Some(&Default::default()))
+            .await;
     assert_eq!((kept.removed, kept.kept.len()), (1, 0), "{kept:?}");
     assert!(!tree.exists());
     drop(worktrees);
@@ -108,9 +127,9 @@ async fn an_ant_not_known_to_have_stopped_loses_no_worktree() {
 #[tokio::test]
 async fn directories_in_no_repository_stay_and_an_ant_with_no_worktree_has_nothing_to_clean() {
     let home = ants_test_support::scratch_dir("worktrees-retire-bare").canonicalize().unwrap().join("home");
-    assert_eq!(clean_home(&ant(), &home, &Tasks::new()).await, Cleaned::default());
+    assert_eq!(clean_home(&ant(), &home, &Tasks::new(), Some(&Default::default())).await, Cleaned::default());
     std::fs::create_dir_all(home.join("worktrees/a")).unwrap();
-    let cleaned = clean_home(&ant(), &home, &Tasks::new()).await;
+    let cleaned = clean_home(&ant(), &home, &Tasks::new(), Some(&Default::default())).await;
     assert_eq!(cleaned.removed, 0);
     assert_eq!(cleaned.kept.len(), 1);
     assert_eq!(cleaned.kept[0].why, "not in a git repository");

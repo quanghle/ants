@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 
 use super::Worktrees;
-use crate::process::{git, run};
+use crate::process::git;
 
 /// What git reads as a worktree cut short while being made, as by a daemon killed: `git worktree prune` leaves it.
 const LOCKED: &str = "initializing";
@@ -45,7 +45,7 @@ impl Worktrees {
             let checkout = ["checkout", "--quiet", "--no-track", "-b", branch, commit.trim()];
             let dirs = [arg("--git-dir=", &admin), arg("--work-tree=", &path)];
             let args = dirs.into_iter().chain(checkout.map(Into::into));
-            run("git", &path, args, &[], Some(self.add_timeout)).await?;
+            self.git_env.git(&path, args, self.add_timeout).await?;
             std::fs::remove_file(admin.join("locked")).context("unlocking the worktree")?;
             std::fs::write(path.join(".git"), format!("gitdir: {}\n", admin.display()))
                 .with_context(|| format!("writing {}", path.join(".git").display()))

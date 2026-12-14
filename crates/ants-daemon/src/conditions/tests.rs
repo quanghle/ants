@@ -173,3 +173,25 @@ async fn git_checks_wait_until_the_commit_reaches_the_named_reference() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn watcher_commands_guard_the_owner_origin_and_disable_prompts() {
+    let env = BTreeMap::from([
+        ("ANTHUB_URL".to_owned(), "https://watch.example".to_owned()),
+        ("GIT_TERMINAL_PROMPT".to_owned(), "1".to_owned()),
+        ("ANTS_CREDS".to_owned(), "watcher".to_owned()),
+    ]);
+    let at = Run { workdir: std::path::Path::new("."), env: &env };
+    let child = command("git", &[], at, true);
+    let vars: BTreeMap<_, _> =
+        child.as_std().get_envs().filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?))).collect();
+    assert_eq!(vars["GIT_TERMINAL_PROMPT"], "0");
+    assert_eq!(vars["ANTS_CREDS"], "watcher");
+    let helpers: Vec<_> = (0..vars["GIT_CONFIG_COUNT"].parse::<usize>().unwrap())
+        .filter(|i| vars[format!("GIT_CONFIG_KEY_{i}").as_str()] == "credential.https://watch.example.helper")
+        .map(|i| vars[format!("GIT_CONFIG_VALUE_{i}").as_str()])
+        .collect();
+    assert_eq!(helpers.len(), 2);
+    assert_eq!(helpers[0], "");
+    assert!(helpers[1].contains("quit=true"));
+}

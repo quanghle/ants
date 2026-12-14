@@ -21,6 +21,7 @@ fn mark(order: &AdminOrder) -> String {
 
 /// A clone checked before anything changes.
 pub(super) struct Plan {
+    pub(super) git_env: crate::process::GitEnv,
     /// The `[[ant]]` table of the clone.
     pub(super) table: String,
     pub(super) workdir: PathBuf,
@@ -85,7 +86,13 @@ pub(super) fn plan(
     config::parse(&entry_text(&text, &probe), &std::path::absolute(path)?, &user_home)
         .context("the config with the clone added")?;
     let shared = src_shared.map(|_| shared);
-    Ok(Some(Plan { table, workdir, src_home, new_home, dir: dir.to_owned(), creds_path, shared }))
+    // Before the clone has its own credentials, carry the policy without the source's identity.
+    let mut env = std::collections::BTreeMap::new();
+    if let Some(url) = ant.env.get("ANTHUB_URL") {
+        env.insert("ANTHUB_URL".to_owned(), url.clone());
+    }
+    let git_env = crate::process::GitEnv::new(&env);
+    Ok(Some(Plan { git_env, table, workdir, src_home, new_home, dir: dir.to_owned(), creds_path, shared }))
 }
 
 /// The ant cloned, as the clone's table is made from it.
