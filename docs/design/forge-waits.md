@@ -387,8 +387,9 @@ For each review entry `{ reviewer, verdict, sha, at, body?, truncated? }`:
   `ReviewVerdict::Changes` (ignore `ForgeReviewVerdict::Other`).
 - Find every open (`!task.state.is_closed()`) `TaskKind::Review` task in `view.set` where:
   1. `task.assignee` matches `reviewer` **within the bus's own account**:
-     `reviewer.local_if(&active_meta.account) == Some(assignee_id)` (`Assignee::Ant { ant }` or
-     `Assignee::Human { human }`)—a reviewer of another account with the same local name closes nothing,
+     resolve the reviewer account through the active source’s live aliases and require a match with
+     `active_meta.account`. The member name must match the assigned ant or human. A matching name in an
+     unrelated account closes nothing,
   2. `task.review.pull_request` matches `pull.url` (canonicalized via `same`), and
   3. `task.review.head` matches `sha`: if `head` is `None`, any `sha` matches; if `head` is `Some(h)`, match exact
      case-insensitive equality or `sha.starts_with(h)` when `h.len() >= 7` (full SHAs recommended).
@@ -420,9 +421,9 @@ Because `keeper/forge.rs` handles both `ANTS_FORGE` notices (`ants#6`) and `KV_a
 4. **Account scoping and missing announcements (`ants-v0s`):**
    - The keeper reads `meta.<event.source>` from `ants_forge_state` to determine the bus's `account`.
    - Every local `UserId` comparison—self-action suppression (`event.actor`), review-wait quiet suppression
-     (`Reviewed.reviewer`), and `link_forge` board-rights checks (`pull_author`)—is gated through
-     `member.local_if(bus_account)`. A member of another account with the same local name never links a task and never
-     silences a notice; `landed` events still record merge commits on an already-linked pull request.
+     (`Reviewed.reviewer`), and `link_forge` board-rights checks (`pull_author`)—requires the same account resolution
+     as review verdicts. A member of another account with the same local name never links a task or silences a
+     notice. `landed` events still record merge commits on an already-linked pull request.
    - A forge announces `meta.<source>` (with `account`) before publishing its first event. If an event's source has no
      valid announcement (missing, purged, pre-account form, or invalid), the keeper logs a warning naming the source and
      retries for 2 minutes (`ANNOUNCEMENT_GRACE`) from when the message was stored; after 2 minutes it logs a warning

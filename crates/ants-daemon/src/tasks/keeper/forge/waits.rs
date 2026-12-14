@@ -444,7 +444,9 @@ impl Engine {
     /// Close the open review tasks whose reviewer reviewed the pull request on the forge: whether a change was lost to
     /// another keeper's.
     async fn reviews(&mut self, keeper: &Keeper, view: &mut crate::tasks::view::View) -> Result<bool> {
-        let Some((_, meta)) = self.state.active().map(|(s, m)| (s.to_owned(), m.clone())) else { return Ok(false) };
+        let Some((source, meta)) = self.state.active().map(|(s, m)| (s.to_owned(), m.clone())) else {
+            return Ok(false);
+        };
         let open: Vec<Task> = view
             .set
             .tasks()
@@ -461,7 +463,7 @@ impl Engine {
                 continue;
             }
             let Some(pull) = self.state.pull(&account, &repo, number) else { continue };
-            let Some((verdict, reason)) = self.verdict(&task, of.head.as_deref(), url, pull, &meta.account) else {
+            let Some((verdict, reason)) = self.verdict(&task, of.head.as_deref(), url, pull, &source) else {
                 continue;
             };
             let change = TaskChange::Closed { resolution: Resolution::Done, reason, verdict: Some(verdict) };
@@ -478,7 +480,7 @@ impl Engine {
         head: Option<&str>,
         url: &str,
         pull: &ForgePull,
-        bus: &str,
+        source: &str,
     ) -> Option<(ReviewVerdict, String)> {
         let reviewer = match task.assignee.as_ref()? {
             Assignee::Ant { ant } => ant,
@@ -489,7 +491,9 @@ impl Engine {
             let sha = r.sha.to_ascii_lowercase();
             let of_head =
                 head.map(str::to_ascii_lowercase).is_none_or(|h| sha == h || (h.len() >= 7 && sha.starts_with(&h)));
-            r.reviewer.local_if(bus) == Some(reviewer) && of_head && r.verdict != ForgeReviewVerdict::Other
+            super::local(&r.reviewer, &self.state, source) == Some(reviewer)
+                && of_head
+                && r.verdict != ForgeReviewVerdict::Other
         })?;
         let sha = fit(&review.sha, &self.redactor);
         let (verdict, reason) = if review.verdict == ForgeReviewVerdict::Approve {

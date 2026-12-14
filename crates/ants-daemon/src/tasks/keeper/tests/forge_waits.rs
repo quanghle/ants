@@ -350,7 +350,7 @@ async fn a_review_on_the_forge_closes_the_review_task_of_its_reviewer_for_the_he
 
     let mine = json!([
         by("other/dev-a", "approve", "abc1234ffff", ""),
-        by("quang/dev-a", "changes", "abc1234ffff", "Handle an unknown kind.")
+        by("old/dev-a", "changes", "abc1234ffff", "Handle an unknown kind.")
     ]);
     put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &[], mine)).await;
     let closed = colony.until(&review, "the review to close", |t| t.state.is_closed()).await;
