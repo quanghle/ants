@@ -195,6 +195,21 @@ Budgets keep an ant from looping or spending without bound.
   human, a webhook or a schedule gives the thread a fresh budget (quang, 2026-12-03, ants-0mi.230). A human's steer
   renews it; an ant's does not (quang, 2026-11-17, ants-0mi.159).
 - **Prompt limits.** `prompt_timeout` and `max_tool_calls` bound a single prompt ([docs/config.md](../config.md)).
+- **No progress.** A harness can hang mid-prompt, tool calls in progress, saying nothing for hours while nobody is
+  told; `prompt_timeout` bounds how long a prompt runs, not how long it goes silent (quang, 2026-12-10, ants-c4u). A
+  prompt that shows no progress (no tool call starting or changing status, no text, thought or plan) for
+  `stall_report` is reported and runs on; after `stall_cancel` without progress it is cancelled as at a prompt limit.
+  Both are `[[ant]]` settings, on by default at 10 and 20 minutes, `"0"` turning either off (planned; quang,
+  2026-12-10, ants-c4u):
+  - **Who is told.** On a message from an ant, the report goes up the ant's escalation chain and onto the thread. On a
+    human's message it is an `[ants]` notice on the thread to that human, with no escalation, as at a cap.
+  - **What pauses the clock.** Time the daemon itself holds the prompt, a tool approval waiting on a human or any
+    ants tool that blocks (`ask_ant`, `run_trail` waiting for its run, `request_ant`), is not silence. A harness's own
+    tool that runs silent, a long build, is.
+  - **Recovery.** A reported prompt that makes progress again before `stall_cancel` says so with an `[ants]` line to
+    whoever got the report, its escalation is closed, and a later silence in the same prompt is reported again.
+  - **Where it is set.** An `[[ant_template]]` sets both as ceiling and default, as it does `prompt_timeout`, and
+    `ants ant clone` copies them with the other `[[ant]]` settings (docs/config.md).
 - **Spending caps.** `max_thread_cost` and `max_thread_tokens` cap a thread; `max_daily_cost` and `max_daily_tokens`
   cap the ant per UTC day. A template's pool caps are shared by the ants added from it (quang, 2026-11-14,
   ants-0mi.90).

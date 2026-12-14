@@ -16,11 +16,11 @@ the host of a shared hub (ants-wju); and, decided on 2026-12-10 (quang, 2026-12-
 (ants-oki), `sense_task` (ants-qyj) and an ant's own skip of the trail rule (ants-v7k), compacting an ant's sense data
 on an operator's request (ants-ija) and delivering an ant's answer to another ant's reply (ants-8sq); and, decided the
 same day, the board's owner and an admin answering a person or input wait for anyone of the board (quang, 2026-12-10,
-ants-gt0, ants-niz), and a signing key of its own for every ant whose commits are signed (quang, 2026-12-10,
-ants-5xv); and signing up on the host with Google, Apple or GitHub into a personal colony, team colonies and what the
-host publishes for repositories shared on anthub, with the accounts service, the hosted signer and ants-web's pages
-for them (quang, 2026-12-11, ants-7yv; anthub's hub-k53). Their order is quang's to set, and the ants board lead turns
-them into tasks on board ants.
+ants-gt0, ants-niz), a signing key of its own for every ant whose commits are signed (quang, 2026-12-10, ants-5xv),
+and a prompt showing no progress reported, then cancelled (quang, 2026-12-10, ants-c4u); and signing up on the host
+with Google, Apple or GitHub into a personal colony, team colonies and what the host publishes for repositories shared
+on anthub, with the accounts service, the hosted signer and ants-web's pages for them (quang, 2026-12-11, ants-7yv;
+anthub's hub-k53). Their order is quang's to set, and the ants board lead turns them into tasks on board ants.
 
 ## Limits today
 
@@ -47,6 +47,8 @@ What the current build does not yet do, so no area promises it:
   version of an entry (ants-htr).
 - **Answering for someone else.** Only the person named answers a `person` wait, and only that person or a lead of the
   board supplies input: the board's owner and an admin cannot answer for them (ants-niz).
+- **A silent prompt.** A prompt whose harness hangs without progress runs until `prompt_timeout`, and nobody is told
+  (ants-c4u).
 - **Turn budgets under concurrent posts.** A channel thread's turn budget bounds a conversation, but concurrent posts
   can overspend it slightly (ants-wu8).
 
