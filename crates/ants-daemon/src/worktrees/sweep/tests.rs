@@ -660,3 +660,79 @@ async fn the_sweeper_asks_a_real_pool_through_its_channel_and_stops_idle_harness
     assert!(home.join("worktrees/t1").is_dir() && !home.join("worktrees/t2").exists());
     std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
 }
+
+#[tokio::test]
+async fn shared_repository_fetches_with_each_owners_environment() {
+    let Some(fx) = fixture("sweep-owner-env") else { return };
+    let mut a = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, 0).await;
+    let b = Rig::new(&fx.sweeper, &fx.repo, "dev-b", None, 0).await;
+    a.worktree("first", 30).await;
+    b.worktree("second", 30).await;
+    run(&fx.repo, &["clone", "--bare", ".", "../upstream.git"]);
+    run(&fx.repo, &["remote", "add", "origin", "../missing.git"]);
+    let env = [
+        ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
+        ("GIT_CONFIG_KEY_0".to_owned(), "url.../upstream.git.insteadOf".to_owned()),
+        ("GIT_CONFIG_VALUE_0".to_owned(), "../missing.git".to_owned()),
+    ]
+    .into();
+    a.registration = Some(fx.sweeper.register(Ant {
+        ant: a.ant.clone(),
+        worktrees: a.worktrees.clone(),
+        threads: a.pool.clone(),
+        board: None,
+        checks: Some(PrChecks { env, ..Default::default() }),
+        cap: 0,
+    }));
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/first"]);
+    assert!(b.exists("second"));
+    assert_eq!(b.kept("second").1.as_deref(), Some("could not fetch remote"));
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn the_first_sweep_counts_a_fast_forward_even_when_another_remote_fails() {
+    let Some(fx) = fixture("sweep-fast-forward") else { return };
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    let path = rig.worktree("pushed", 10).await;
+    run(&fx.repo, &["clone", "--bare", ".", "../origin.git"]);
+    run(&fx.repo, &["remote", "add", "origin", "../origin.git"]);
+    run(&fx.repo, &["remote", "add", "forgejo", "../missing.git"]);
+    run(&fx.repo, &["fetch", "--quiet", "origin"]);
+    commit(&path, "advance main upstream");
+    // Push by path so origin/main advances only on the sweep's fetch.
+    run(&fx.repo, &["push", "--quiet", "../origin.git", "ants/dev-a/pushed:main"]);
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/pushed"]);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_remote_does_not_block_sweeping_pushed_worktrees() {
+    let Some(fx) = fixture("sweep-partial-fetch") else { return };
+    let a = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    let b = Rig::new(&fx.sweeper, &fx.repo, "dev-b", None, DEFAULT_CAP).await;
+    let path = a.worktree("pushed", 10).await;
+    b.worktree("idle", 10).await;
+    run(&fx.repo, &["clone", "--bare", ".", "../origin.git"]);
+    run(&fx.repo, &["remote", "add", "origin", "../origin.git"]);
+    run(&fx.repo, &["remote", "add", "forgejo", "../missing.git"]);
+    commit(&path, "pushed work");
+    run(&fx.repo, &["push", "--quiet", "origin", "ants/dev-a/pushed"]);
+
+    let log = fx.repo.parent().unwrap().join("sweep.log");
+    let subscriber =
+        tracing_subscriber::fmt().with_writer(Arc::new(std::fs::File::create(&log).unwrap())).without_time().finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let warnings = || std::fs::read_to_string(&log).unwrap().matches("fetching a remote to check worktrees").count();
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/pushed", "dev-b/idle"]);
+    assert_eq!(warnings(), 1);
+
+    a.worktree("first", 10).await;
+    b.worktree("second", 10).await;
+    std::fs::remove_dir_all(fx.repo.parent().unwrap().join("origin.git")).unwrap();
+    assert!(removed(&fx.sweeper.sweep_once().await).is_empty());
+    assert!(a.exists("first") && b.exists("second"));
+    assert_eq!(warnings(), 3, "one new warning for each failed remote");
+    drop(guard);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}

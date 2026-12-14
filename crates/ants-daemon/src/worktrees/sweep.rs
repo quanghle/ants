@@ -204,8 +204,10 @@ struct Sweep<'a> {
     rows: Vec<Row>,
     /// The queue of each connection, read once: or why it could not be.
     queues: HashMap<String, Result<Queue, String>>,
-    /// The remotes of each repository, fetched once, when a worktree of it needs them.
-    fetched: HashMap<PathBuf, Fetched>,
+    /// Fetch once per registration. Ants sharing a repository can have different Git credentials.
+    fetched: HashMap<usize, Fetched>,
+    /// Owners can fetch separately but share one warning per repository and remote.
+    warned: HashMap<PathBuf, HashSet<String>>,
     /// The pull requests the tasks of each ant link, or none when a task could not be read.
     linked: Vec<Option<HashSet<String>>>,
     floors: Vec<Option<DiskFloor>>,
@@ -222,6 +224,7 @@ impl<'a> Sweep<'a> {
             rows: Vec::new(),
             queues: HashMap::new(),
             fetched: HashMap::new(),
+            warned: HashMap::new(),
             linked: vec![Some(HashSet::new()); ants.len()],
             floors: vec![None; ants.len()],
             removed: Vec::new(),
@@ -399,11 +402,14 @@ impl<'a> Sweep<'a> {
     async fn remove(&mut self, i: usize) -> bool {
         let ant = self.ants[self.rows[i].ant].clone();
         let thread = self.rows[i].thread.clone();
-        let fetched = match self.fetched.get(ant.worktrees.common()) {
+        let owner = self.rows[i].ant;
+        let fetched = match self.fetched.get(&owner) {
             Some(fetched) => fetched.clone(),
             None => {
-                let fetched = ant.worktrees.fetch_remotes().await;
-                self.fetched.insert(ant.worktrees.common().to_owned(), fetched.clone());
+                let env = ant.checks.as_ref().map(|checks| &checks.env);
+                let warned = self.warned.entry(ant.worktrees.common().to_owned()).or_default();
+                let fetched = ant.worktrees.fetch_remotes_with(env, warned).await;
+                self.fetched.insert(owner, fetched.clone());
                 fetched
             }
         };

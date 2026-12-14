@@ -5,6 +5,7 @@
 //! merged (no trail, none saved, no head commit reported) is kept, saying why. Then the removal: it checks again, drops
 //! the worktree and the thread's own branch only, and notes the branch the worktree was on.
 
+use std::fmt::Write as _;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -288,11 +289,71 @@ async fn a_remote_that_cannot_be_fetched_proves_nothing() {
     let gone = fx.repo.parent().unwrap().join("gone.git");
     run(&fx.repo, &["remote", "set-url", "origin", gone.to_str().unwrap()]);
     let why = fx.kept("a").await;
-    assert!(why.starts_with("could not fetch remote: origin: "), "{why}");
+    assert_eq!(why, "could not fetch remote");
     assert!(
         run(&fx.repo, &["branch", "--remotes", "--list", "origin/ants/*"]).contains("origin/ants/dev-a/a"),
         "the stale ref is still there: the fetch failing is what keeps the worktree"
     );
+}
+
+#[tokio::test]
+async fn remote_tips_beyond_the_windows_command_line_limit_still_count() {
+    let Some(fx) = fixture("verify-many-tips", false).await else { return };
+    let mut commits = String::new();
+    for n in 1..=900 {
+        writeln!(commits, "commit refs/heads/history\ncommitter T <t@t> {n} +0000\ndata 1\nx\n").unwrap();
+    }
+    run_with_input("git", &fx.repo, ["fast-import", "--quiet"], &[], None, commits.as_bytes()).await.unwrap();
+    let mut tips: Vec<_> = run(&fx.repo, &["rev-list", "history"]).lines().map(str::to_owned).collect();
+    assert_eq!(tips.len(), 900);
+    let commit = head(&fx.repo);
+    assert!(fx.worktrees.count_not(&commit, &tips).await.unwrap() > 0);
+    tips.push(commit.clone());
+    assert_eq!(fx.worktrees.count_not(&commit, &tips).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_ref_excluded_from_a_successful_fetch_cannot_prove_a_push_or_merge() {
+    let Some(fx) = fixture("verify-excluded", true).await else { return };
+    let w = fx.checkout("a").await;
+    commit(&w, "work");
+    let sha = head(&w);
+    run(&w, &["push", "--quiet", "origin", "HEAD:work"]);
+    run(&fx.repo.parent().unwrap().join("origin.git"), &["branch", "-D", "work"]);
+    let env = BTreeMap::from([
+        ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
+        ("GIT_CONFIG_KEY_0".to_owned(), "remote.origin.fetch".to_owned()),
+        ("GIT_CONFIG_VALUE_0".to_owned(), "^refs/heads/work".to_owned()),
+    ]);
+    let fetched = fx.worktrees.fetch_remotes_with(Some(&env), &mut HashSet::new()).await;
+    assert_eq!(fetched.remotes(), ["origin"]);
+    assert_eq!(run(&w, &["rev-parse", "origin/work"]).trim(), sha);
+    let recorded = task(vec![pull(PR, Some(merged(&sha, &sha)))]);
+    let evidence = Evidence { fetched: &fetched, task: Some(&recorded), checks: None };
+    let Verdict::Kept(why) = fx.worktrees.verify(&thread("a"), &evidence).await else { panic!("stale proof") };
+    assert!(why.contains("the merge commit of PR #7 is on no fetched remote"), "{why}");
+}
+
+#[tokio::test]
+async fn a_later_owners_fetch_cannot_replace_the_first_owners_proof() {
+    let Some(fx) = fixture("verify-interleaved", true).await else { return };
+    let w = fx.checkout("a").await;
+    commit(&w, "only on the second origin");
+    let dir = fx.repo.parent().unwrap();
+    let other = dir.join("other.git");
+    run(&fx.repo, &["clone", "--bare", ".", other.to_str().unwrap()]);
+    let first = fx.worktrees.fetch_remotes().await;
+    let env = BTreeMap::from([
+        ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
+        ("GIT_CONFIG_KEY_0".to_owned(), format!("url.{}.insteadOf", other.display())),
+        ("GIT_CONFIG_VALUE_0".to_owned(), dir.join("origin.git").display().to_string()),
+    ]);
+    let second = fx.worktrees.fetch_remotes_with(Some(&env), &mut HashSet::new()).await;
+    assert_eq!(run(&w, &["rev-parse", "origin/ants/dev-a/a"]).trim(), head(&w));
+    let evidence = Evidence { fetched: &first, task: None, checks: None };
+    assert!(matches!(fx.worktrees.verify(&thread("a"), &evidence).await, Verdict::Kept(_)));
+    let evidence = Evidence { fetched: &second, task: None, checks: None };
+    assert!(matches!(fx.worktrees.verify(&thread("a"), &evidence).await, Verdict::Safe(_)));
 }
 
 #[tokio::test]
@@ -310,8 +371,22 @@ async fn only_the_remotes_fetched_count_when_another_fails() {
 }
 
 #[tokio::test]
+async fn a_remote_that_cannot_be_fetched_does_not_keep_what_another_remote_holds() {
+    let Some(fx) = fixture("verify-one-unreachable", true).await else { return };
+    let backup = add_remote(&fx.repo, "backup");
+    let w = fx.checkout("a").await;
+    commit(&w, "work");
+    run(&w, &["push", "--quiet", "origin", "ants/dev-a/a"]);
+    fx.checkout("b").await;
+    std::fs::remove_dir_all(&backup).unwrap();
+    fx.safe("a").await;
+    fx.safe("b").await;
+}
+
+#[tokio::test]
 async fn a_squash_merged_pull_request_includes_the_commits_made_before_its_head_but_not_after() {
     let Some(fx) = fixture("verify-squash", true).await else { return };
+    std::fs::remove_dir_all(add_remote(&fx.repo, "backup")).unwrap();
     let w = fx.checkout("a").await;
     commit(&w, "work");
     let pr_head = head(&w);

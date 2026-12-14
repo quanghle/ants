@@ -248,6 +248,7 @@ dependencies = [
  "toml_edit",
  "tower-service",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "windows-sys 0.101.0",
 ]

@@ -18,7 +18,7 @@
 //! come since, and refuses when any tip is not one verified. It removes the worktree and the thread's own branch,
 //! never another branch the worktree was on, and notes in the state file what makes the worktree again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +28,7 @@ use chrono::Utc;
 
 use super::state::{MergedPr, Removed};
 use super::{FETCH_TIMEOUT, Worktrees};
-use crate::process::{exit_code, git, remote_git, run};
+use crate::process::{exit_code, git, run, run_with_input};
 use crate::sense::TrailChecks;
 use crate::tasks::waits::checker::pull_request::{PullRef, Seen, State, TRAIL};
 use crate::tasks::waits::checker::{has_token, run_trail};
@@ -39,7 +39,7 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(300);
 /// What a registration's `locked` file holds while a worktree is being made.
 const INITIALIZING: &str = "initializing";
 
-/// What fetching the remotes of a repository found: the remotes whose branches are now as the remote has them.
+/// The remote names and immutable tips reported by successful fetches for one owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fetched(Remotes);
 
@@ -49,18 +49,32 @@ enum Remotes {
     Unknown(String),
     /// The repository has no remote.
     None,
-    /// The repository has remotes: those fetched, and why the others were not.
-    Some { fetched: Vec<String>, failed: Vec<String> },
+    /// Tracking refs can be stale or replaced by a later fetch for a different owner.
+    Some { names: Vec<String>, tips: Arc<[String]> },
 }
 
 impl Fetched {
     /// The remotes fetched, none when there are none to fetch from or none could be.
     pub fn remotes(&self) -> &[String] {
         match &self.0 {
-            Remotes::Some { fetched, .. } => fetched,
+            Remotes::Some { names, .. } => names,
             _ => &[],
         }
     }
+}
+
+/// Porcelain prints flag, old ID, new ID and destination. A fast-forward flag is a space.
+/// Only take branch updates, including unchanged branches reported by --verbose.
+fn fetched_tip(line: &str) -> Option<&str> {
+    let (flag, fields) = line.split_at_checked(1)?;
+    let (_, fields) = fields.strip_prefix(' ')?.split_once(' ')?;
+    let (new, destination) = fields.split_once(' ')?;
+    (matches!(flag, " " | "*" | "+" | "=")
+        && destination.starts_with("refs/remotes/")
+        && matches!(new.len(), 40 | 64)
+        && new.bytes().all(|b| b.is_ascii_hexdigit())
+        && new.bytes().any(|b| b != b'0'))
+    .then_some(new)
 }
 
 /// What checking a pull request through the saved trail `pr-blocked` takes of the daemon: what the wait on a pull
@@ -140,7 +154,17 @@ impl Worktrees {
     /// repository goes on. A remote whose fetch fails is no source of proof, its branches possibly as the remote no
     /// longer has them.
     pub async fn fetch_remotes(&self) -> Fetched {
-        let remotes = match git(&self.repo, ["remote"]).await {
+        self.fetch_remotes_with(None, &mut HashSet::new()).await
+    }
+
+    pub(super) async fn fetch_remotes_with(
+        &self,
+        env: Option<&BTreeMap<String, String>>,
+        warned: &mut HashSet<String>,
+    ) -> Fetched {
+        let mut env: Vec<_> = env.into_iter().flatten().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        env.push(("GIT_TERMINAL_PROMPT", "0"));
+        let remotes = match run("git", &self.repo, ["remote"], &env, None).await {
             Ok(out) => out.lines().map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned).collect::<Vec<_>>(),
             Err(e) => return Fetched(Remotes::Unknown(format!("{e:#}"))),
         };
@@ -148,21 +172,29 @@ impl Worktrees {
             return Fetched(Remotes::None);
         }
         let _fetching = self.repository.fetching.lock().await;
-        let (mut fetched, mut failed) = (Vec::new(), Vec::new());
+        let mut names = Vec::new();
+        let mut tips = Vec::new();
         for remote in remotes {
-            if remote.starts_with('-') {
-                failed.push(format!("{remote}: not a name git fetches"));
-                continue;
-            }
-            match remote_git(&self.repo, ["fetch", "--prune", "--quiet", "--no-tags", &remote], FETCH_TIMEOUT).await {
-                Ok(_) => fetched.push(remote),
-                Err(e) => {
-                    tracing::warn!(remote, error = format!("{e:#}"), "fetching a remote to check worktrees");
-                    failed.push(format!("{remote}: {e:#}"));
+            let error = if remote.starts_with('-') {
+                "not a name git fetches".to_owned()
+            } else {
+                let args = ["fetch", "--prune", "--porcelain", "--verbose", "--no-tags", &remote];
+                match run("git", &self.repo, args, &env, Some(FETCH_TIMEOUT)).await {
+                    Ok(output) => {
+                        tips.extend(output.lines().filter_map(fetched_tip).map(str::to_owned));
+                        names.push(remote);
+                        continue;
+                    }
+                    Err(e) => format!("{e:#}"),
                 }
+            };
+            if warned.insert(remote.clone()) {
+                tracing::warn!(repo = %self.common().display(), remote, error, "fetching a remote to check worktrees");
             }
         }
-        Fetched(Remotes::Some { fetched, failed })
+        tips.sort_unstable();
+        tips.dedup();
+        Fetched(Remotes::Some { names, tips: tips.into() })
     }
 
     /// Whether nothing would be lost by removing the thread's worktree, as its repository, `evidence` and, for a pull
@@ -340,27 +372,34 @@ impl Worktrees {
 
     /// How many commits of `tip` no fetched remote holds, or with no remote at all, the repository's `HEAD` does not.
     async fn unpushed(&self, fetched: &Fetched, tip: &Tip) -> Result<usize, String> {
-        let not: Vec<String> = match &fetched.0 {
+        let not: &[String] = match &fetched.0 {
             Remotes::Unknown(e) => return Err(format!("could not list the repository's remotes: {e}")),
-            Remotes::None => vec!["HEAD".to_owned()],
-            Remotes::Some { fetched, failed } if fetched.is_empty() => {
-                return Err(format!("could not fetch remote: {}", failed.join(", ")));
+            Remotes::None => &["HEAD".to_owned()],
+            Remotes::Some { names, .. } if names.is_empty() => {
+                return Err("could not fetch remote".to_owned());
             }
-            Remotes::Some { fetched, .. } => fetched.iter().map(|remote| format!("--remotes={remote}")).collect(),
+            Remotes::Some { tips, .. } => tips,
         };
-        self.count_not(&tip.sha, &not).await.map_err(|e| format!("could not count the commits of {}: {e:#}", tip.label))
+        self.count_not(&tip.sha, not).await.map_err(|e| format!("could not count the commits of {}: {e:#}", tip.label))
     }
 
     async fn count_not(&self, commit: &str, not: &[String]) -> anyhow::Result<usize> {
-        let args = ["rev-list", "--count", commit, "--not"].into_iter().chain(not.iter().map(String::as_str));
-        Ok(git(&self.repo, args).await?.trim().parse()?)
+        let mut input = String::new();
+        for tip in not {
+            input.push('^');
+            input.push_str(tip);
+            input.push('\n');
+        }
+        let args = ["rev-list", "--count", commit, "--stdin"];
+        let count = run_with_input("git", &self.repo, args, &[], None, input.as_bytes()).await?;
+        Ok(count.trim().parse()?)
     }
 
     /// Whether the `n` commits of `tip` no remote holds are in a pull request of the thread's task that merged. Err:
     /// what the thread loses, as said of the tip.
     async fn accounted(&self, evidence: &Evidence<'_>, tip: &Tip, n: usize, proofs: &mut Proofs) -> Result<(), String> {
         let commits = plural(n, "commit");
-        let Remotes::Some { fetched, .. } = &evidence.fetched.0 else {
+        let Remotes::Some { tips, .. } = &evidence.fetched.0 else {
             return Err(format!("{commits} on {} (repository has no remote)", tip.label));
         };
         let lost = format!("{commits} on {} not on a remote", tip.label);
@@ -385,7 +424,7 @@ impl Worktrees {
                     continue;
                 }
             };
-            match self.included(tip, url, &merged, fetched).await {
+            match self.included(tip, url, &merged, tips).await {
                 Ok(()) => return Ok(()),
                 Err(e) => why.push(e),
             }
@@ -395,18 +434,17 @@ impl Worktrees {
 
     /// Whether `tip` is in the pull request at `url`, as `merged` says it merged: its head is here, its merge commit is
     /// on a fetched remote, and every commit of `tip` is at or before its head.
-    async fn included(&self, tip: &Tip, url: &str, merged: &MergedPull, fetched: &[String]) -> Result<(), String> {
+    async fn included(&self, tip: &Tip, url: &str, merged: &MergedPull, tips: &[String]) -> Result<(), String> {
         let label = pull_label(url);
         let Some(head) = &merged.head else { return Err(format!("{label} merged, but its head commit is not known")) };
         let known = format!("{head}^{{commit}}");
         if exit_code("git", &self.repo, ["cat-file", "-e", known.as_str()]).await != Some(0) {
             return Err(format!("the head commit of {label} is not in this repository"));
         }
-        if let Some(merge) = &merged.merge {
-            let not: Vec<String> = fetched.iter().map(|remote| format!("--remotes={remote}")).collect();
-            if !matches!(self.count_not(merge, &not).await, Ok(0)) {
-                return Err(format!("the merge commit of {label} is on no fetched remote"));
-            }
+        if let Some(merge) = &merged.merge
+            && !matches!(self.count_not(merge, tips).await, Ok(0))
+        {
+            return Err(format!("the merge commit of {label} is on no fetched remote"));
         }
         let ancestor = ["merge-base", "--is-ancestor", tip.sha.as_str(), head.as_str()];
         match exit_code("git", &self.repo, ancestor).await {

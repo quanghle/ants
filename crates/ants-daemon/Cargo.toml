@@ -59,6 +59,7 @@ security-framework = { version = "3.7.0", default-features = false }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
 ants-sense = { workspace = true, features = ["test-support"] }
 ants-test-support.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }

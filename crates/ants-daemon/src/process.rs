@@ -9,7 +9,7 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 
 /// Run git in `dir` and return what it printed, or fail with what it printed on stderr.
@@ -44,6 +44,23 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_with_input(program, dir, args, env, timeout, &[]).await
+}
+
+/// Like [`run`], feeding stdin while draining both output pipes.
+pub(crate) async fn run_with_input<P, I, S>(
+    program: P,
+    dir: &Path,
+    args: I,
+    env: &[(&str, &str)],
+    timeout: Option<Duration>,
+    input: &[u8],
+) -> Result<String>
+where
+    P: AsRef<OsStr>,
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let program = program.as_ref();
     let args: Vec<S> = args.into_iter().collect();
     let shown = || {
@@ -55,11 +72,11 @@ where
         .args(&args)
         .envs(env.iter().copied())
         .current_dir(dir)
-        .stdin(Stdio::null())
+        .stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let output = output_of(command);
+    let output = output_of(command, input);
     let output = match timeout {
         Some(timeout) => tokio::time::timeout(timeout, output)
             .await
@@ -93,11 +110,11 @@ where
 /// does and waited for as [`wait`] does.
 pub(crate) async fn output(mut command: Command) -> io::Result<Output> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    output_of(command).await
+    output_of(command, &[]).await
 }
 
 /// [`output`], the stdio of `command` as it set it.
-async fn output_of(command: Command) -> io::Result<Output> {
+async fn output_of(command: Command, input: &[u8]) -> io::Result<Output> {
     async fn read(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
         let mut read = Vec::new();
         if let Some(mut pipe) = pipe {
@@ -107,7 +124,14 @@ async fn output_of(command: Command) -> io::Result<Output> {
     }
     let mut child = spawn(command).await?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let (status, stdout, stderr) = tokio::try_join!(wait(&mut child), read(stdout), read(stderr))?;
+    let stdin = child.stdin.take();
+    let write = async move {
+        if let Some(mut pipe) = stdin {
+            pipe.write_all(input).await?;
+        }
+        Ok::<_, io::Error>(())
+    };
+    let (status, stdout, stderr, ()) = tokio::try_join!(wait(&mut child), read(stdout), read(stderr), write)?;
     Ok(Output { status, stdout, stderr })
 }
 
