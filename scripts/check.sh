@@ -59,6 +59,7 @@ footprint_unmeasurable() {
     command -v nats-server >/dev/null 2>&1 || echo "nats-server not on PATH"
 }
 
+run scripts/test-release-notes.sh
 run cargo fmt --all --check
 run cargo clippy --all-targets
 run cargo clippy --all-targets -p ants --features host

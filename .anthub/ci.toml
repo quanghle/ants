@@ -4,6 +4,7 @@ runner = "anthub-linux-amd64"
 run = '''
 set -eu
 export CARGO_BUILD_JOBS=2 CARGO_BUILD_WARNINGS=deny CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+scripts/test-release-notes.sh
 cargo fmt --all --check
 cargo clippy --locked --all-targets
 cargo clippy --locked --all-targets -p ants --features host

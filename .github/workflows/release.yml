@@ -12,6 +12,15 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      baseline:
+        description: Expected previous final tag
+        required: true
+        default: v0.15.1
+      baseline_sha:
+        description: Full commit SHA of the expected tag
+        required: true
+        default: '19af6da076de5c542af81078f0f2648eb4265d85'
 
 permissions:
   contents: read
@@ -70,10 +79,16 @@ jobs:
 
       - name: Release notes
         env:
+          BASE_TAG: ${{ inputs.baseline }}
+          BASE_SHA: ${{ inputs.baseline_sha }}
           REV: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
         run: |
           mkdir notes
-          scripts/release-notes.sh "$REV" > notes/body.md
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            scripts/release-notes.sh --check "$BASE_TAG" "$BASE_SHA" "$GITHUB_SHA" > notes/body.md
+          else
+            scripts/release-notes.sh "$REV" > notes/body.md
+          fi
           cat notes/body.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

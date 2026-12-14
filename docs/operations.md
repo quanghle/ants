@@ -62,6 +62,23 @@ The first poll comes within 10 minutes of the start, then about every 24 hours (
 
 The version the bus runs is the one `ants signer` records running in `ants_machines` (`_account`, with the machine holding the account key), each time it connects. The daemon's host connection ([host credentials](auth.md), `ants auth host`) reads it on connecting and every hour. Until 1.0 a release may change the wire, so a bus moves by its operator updating the hub and the signer's machine first, the other machines following: on a bus whose signer runs 0.4.0, `"install"` does not take 0.5.0, and takes it at the first poll after the signer runs it. A machine behind the bus catches up to the bus's version, even with a newer release out. Without host credentials, or before `ants signer` recorded a version, `"install"` installs nothing and says why in its warning. Both `"check"` and `"install"` log a warning at each poll while the machine runs behind or ahead of the bus.
 
+## Rehearsing a final release
+
+Run the GitHub mirror’s Release workflow manually on the candidate branch and verify the run SHA against the
+approved commit. Set the expected previous final tag and full commit SHA. For v0.16.0 the defaults pin v0.15.1.
+For a local rehearsal in a full mirror clone with up-to-date tags, set `candidate` to the exact mirrored commit SHA and run
+
+```sh
+scripts/release-notes.sh --check v0.15.1 19af6da076de5c542af81078f0f2648eb4265d85 "$candidate"
+```
+
+The check requires the expected baseline, a higher untagged final workspace version (no prerelease suffix), a nonempty range and identical
+notes from two runs. Each Changes entry must include an ants task ID or PR number. Crate names such as
+`ants-daemon` and `ants-sense` do not count. Use a reference such as `(ants-abc.2)` or `(#123)` in the commit
+subject. Spec-only entries are exempt.
+The baseline comes from Git tags regardless of GitHub publication status. Manual runs show the checked notes
+in the summary and save the release-notes artifact without tagging or publishing.
+
 ## Services
 
 `ants setup` installs single-machine `nats` and `daemon` units (the `daemon` unit alone with `--managed-nats`). For multi-machine hubs, workers, and tunnels, `scripts/install-units.sh` renders and starts `contrib/launchd/` (`~/Library/LaunchAgents`) or `contrib/systemd/` (`~/.config/systemd/user`) units:
