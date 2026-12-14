@@ -69,7 +69,7 @@ async fn ask_with(
     host: Option<(&str, &KeyPair)>,
     wait: Duration,
 ) -> Option<EnrollReply> {
-    ask_full(client, creds, ant, key, order, Alongside { leaf: None, host }, wait).await
+    ask_full(client, creds, ant, key, order, Alongside { host, ..Default::default() }, wait).await
 }
 
 /// [`ask`], the request carrying the uplink credentials `leaf` of the leaf node of the machine they name, signed with
@@ -83,13 +83,14 @@ async fn ask_through(
     order: &AdminOrder,
     wait: Duration,
 ) -> Option<EnrollReply> {
-    ask_full(client, creds, ant, key, order, Alongside { leaf, host: None }, wait).await
+    ask_full(client, creds, ant, key, order, Alongside { leaf, ..Default::default() }, wait).await
 }
 
 /// What an ask goes along with: through the leaf node `leaf`, a machine and its uplink credentials, and asking for
 /// the host credentials `host`, a machine and its key, either as given.
 #[derive(Clone, Copy, Default)]
 struct Alongside<'a> {
+    once: bool,
     leaf: Option<(&'a str, &'a Path)>,
     host: Option<(&'a str, &'a KeyPair)>,
 }
@@ -101,7 +102,7 @@ async fn ask_full(
     ant: &str,
     key: &KeyPair,
     order: &AdminOrder,
-    Alongside { leaf, host }: Alongside<'_>,
+    Alongside { leaf, host, once }: Alongside<'_>,
     wait: Duration,
 ) -> Option<EnrollReply> {
     let (jwt, signer) = auth::read_creds(creds).unwrap();
@@ -127,11 +128,14 @@ async fn ask_full(
                 request.leaf.as_mut().unwrap().signature = signature;
             }
             client.publish(request.subject(), serde_json::to_vec(&request).unwrap().into()).await.unwrap();
-            let reply = tokio::time::timeout(Duration::from_millis(200), replies.next()).await;
-            if let Ok(Some(msg)) = reply {
+            let retry = if once { wait } else { Duration::from_millis(200) };
+            while let Ok(Some(msg)) = tokio::time::timeout(retry, replies.next()).await {
                 let reply: EnrollReply = serde_json::from_slice(&msg.payload).unwrap();
                 if reply.answers(&key.public_key()) {
                     return reply;
+                }
+                if !once {
+                    break;
                 }
             }
         }
@@ -322,7 +326,7 @@ impl Host {
 fn refusal(reply: Option<EnrollReply>) -> String {
     match reply {
         Some(EnrollReply::Rejected { reason: Some(reason), .. }) => reason,
-        other => panic!("not refused: {other:?}"),
+        _ => panic!("expected a rejection with a reason"),
     }
 }
 
@@ -465,20 +469,25 @@ async fn on_a_leaf_node_s_machine_the_signer_renews_the_uplink_to_carry_the_ant_
     let serving = serve(&server.url, &team, None, &options, |_, _| {}, std::future::pending());
 
     let checks = async {
-        let key = KeyPair::new_user();
         let bare = order("alice", &admin_creds, "m1", "dev-c", add());
-        let refused = refusal(ask(&client, &host_creds, "dev-c", &key, &bare, WAIT).await);
+        let refused = refusal(ask(&client, &host_creds, "dev-c", &KeyPair::new_user(), &bare, WAIT).await);
         assert!(refused.contains("m1 runs a leaf node"), "{refused}");
         let other = order("alice", &admin_creds, "m1", "dev-c", add());
         let through_m2 = Some(("m2", m2_uplink.as_path()));
-        let refused = refusal(ask_through(&client, &host_creds, through_m2, "dev-c", &key, &other, WAIT).await);
+        let refused =
+            refusal(ask_through(&client, &host_creds, through_m2, "dev-c", &KeyPair::new_user(), &other, WAIT).await);
         assert!(refused.contains("of m2, not of m1"), "{refused}");
 
+        // The refusals establish that the signer is listening. Add and retire share the issued key,
+        // so send each once to keep a late retry reply from answering the next order.
+        let key = KeyPair::new_user();
+        let once = Alongside { once: true, ..Default::default() };
         let ok = order("alice", &admin_creds, "m1", "dev-c", add());
         let through_m1 = Some(("m1", m1_uplink.as_path()));
-        let reply = ask_through(&client, &host_creds, through_m1, "dev-c", &key, &ok, WAIT).await;
+        let through_leaf = Alongside { leaf: through_m1, ..once };
+        let reply = ask_full(&client, &host_creds, "dev-c", &key, &ok, through_leaf, WAIT).await;
         let Some(EnrollReply::Approved { jwt, leaf_jwt: Some(renewed), .. }) = reply else {
-            panic!("signed with the uplink renewed: {reply:?}")
+            panic!("signed with the uplink renewed")
         };
         let (claims, _) = ants_proto::verified_jwt(&jwt).unwrap();
         assert_eq!((claims.sub, claims.name.as_str()), (key.public_key(), "dev-c"));
@@ -492,25 +501,18 @@ async fn on_a_leaf_node_s_machine_the_signer_renews_the_uplink_to_carry_the_ant_
         let seed = uplink_key.seed().unwrap();
         std::fs::write(&m1_uplink, ants_daemon::secrets::creds::text(&renewed, &seed)).unwrap();
         let bare = order("alice", &admin_creds, "m1", "dev-c", AdminOp::Retire);
-        let reply = ask(&client, &host_creds, "dev-c", &key, &bare, WAIT).await;
+        let reply = ask_full(&client, &host_creds, "dev-c", &key, &bare, once, WAIT).await;
         let Some(EnrollReply::Retired { revoked, leaf_jwt: None, leaf_error: Some(why), .. }) = reply else {
-            panic!("retired, the uplink left as it is: {reply:?}")
+            panic!("retired, the uplink left as it is")
         };
         assert_eq!(revoked, [key.public_key()]);
         assert!(why.contains("m1 runs a leaf node"), "{why}");
         assert_eq!(members::issued(&team, &m1).unwrap().unwrap().ants, [p("dev-a"), p("dev-c")]);
 
         let retire = order("alice", &admin_creds, "m1", "dev-c", AdminOp::Retire);
-        // Skips late answers to the repeated requests before.
-        let mut reply = None;
-        for _ in 0..10 {
-            reply = ask_through(&client, &host_creds, through_m1, "dev-c", &key, &retire, WAIT).await;
-            if !matches!(reply, Some(EnrollReply::Retired { leaf_jwt: None, .. })) {
-                break;
-            }
-        }
+        let reply = ask_full(&client, &host_creds, "dev-c", &key, &retire, through_leaf, WAIT).await;
         let Some(EnrollReply::Retired { revoked, leaf_jwt: Some(shrunk), leaf_error: None, .. }) = reply else {
-            panic!("retired again, the uplink renewed without dev-c: {reply:?}")
+            panic!("retired again, the uplink renewed without dev-c")
         };
         assert!(revoked.is_empty(), "the key was already revoked");
         assert_eq!(ants_proto::verified_jwt(&shrunk).unwrap().0.sub, uplink_key.public_key());
