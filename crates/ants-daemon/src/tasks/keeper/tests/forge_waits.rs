@@ -545,6 +545,39 @@ async fn a_pull_request_of_the_forge_is_stored_as_account_repo_and_number_whatev
 }
 
 #[tokio::test]
+async fn result_linked_before_announcement_records_a_landing_but_only_wakes_on_close() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let mut results = Vec::new();
+    for number in [7, 8] {
+        let (task, fence) = colony.task("Linked before announcement").await;
+        let mut run = change(&ant("dev-b"), &task, TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() });
+        (run.fence, run.thread_id) = (Some(fence), Some(thread()));
+        applied(Some(colony.keeper.answer(&run).await.unwrap()));
+        let page = format!("{BASE}/quang/ants/pulls/{number}");
+        colony.link(&task, fence, &page).await;
+        results.push((task, fence, number, page));
+    }
+    announce(&colony.js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    for (task, fence, number, page) in results {
+        let state = if number == 7 { "landed" } else { "closed" };
+        put(&colony.js, &format!("pull.quang.ants.{number}"), &pull_value("s1", number, state, &[], json!([]))).await;
+        colony.park(&task, fence, WaitKind::PullRequest, Some(&pull_url(number))).await;
+        if state == "landed" {
+            let done = colony.until(&task, "the result to close the task", |t| t.state.is_closed()).await;
+            assert_eq!(done.state, TaskState::Done);
+            assert!(matches!(done.links.as_slice(), [Link::PullRequest { url, merged: Some(m), .. }]
+                if url == &page && m.merge.as_deref() == Some("9a8b7c6d")));
+        } else {
+            assert_eq!(colony.fired(&task).await, (WaitOutcome::Fired, "quang/ants#8 is closed".to_owned()));
+            let active = colony.task_now(&task).await;
+            assert_eq!(active.state, TaskState::Active);
+            assert_eq!(active.unlanded_result(), Some(page.as_str()));
+        }
+    }
+}
+
+#[tokio::test]
 async fn one_pull_request_the_result_of_several_tasks_closes_each_as_it_lands_and_wakes_each_as_it_closes_unlanded() {
     let Some(server) = NatsServer::start() else { return };
     let colony = Colony::start(&server).await;

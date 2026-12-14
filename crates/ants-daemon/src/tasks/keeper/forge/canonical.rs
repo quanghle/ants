@@ -66,6 +66,11 @@ pub(crate) fn forge_page(url: &str) -> bool {
     })
 }
 
+/// A result linked before the announcement may still name the page on the forge's origin.
+pub(super) fn linked_pull(url: &str, origin: &str) -> Option<ForgePullUrl> {
+    ForgePullUrl::parse(url).or_else(|| ForgePullUrl::parse(&pull(url, origin).ok()??))
+}
+
 /// The stored form of the pull request at `url` if it is on `forge`'s origin and in another form; none if it is on
 /// another origin or stored already; an error if it is on the origin but names no pull request the forge can hold.
 fn pull(url: &str, forge: &str) -> Result<Option<String>, String> {

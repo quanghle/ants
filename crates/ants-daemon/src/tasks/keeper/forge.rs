@@ -229,8 +229,8 @@ impl Notices for Event {
     }
 
     fn matches_pull(&self, state: &state::State, url: &str) -> bool {
-        ForgePullUrl::parse(url).is_some_and(|pull| {
-            ForgePullUrl::parse(&self.url).is_some_and(|event| {
+        ForgePullUrl::parse(&self.url).is_some_and(|event| {
+            canonical::linked_pull(url, &event.origin).is_some_and(|pull| {
                 pull.origin == event.origin
                     && pull.repo == event.repo
                     && pull.number == event.number

@@ -244,6 +244,8 @@ fn renamed_events_are_quiet_for_waits_on_the_original_handle() {
     let mut event = event(7, failing("r1"));
     event.repo = "new/ants".into();
     event.url = format!("{BASE}/new/ants#7");
+    assert!(event.matches_pull(&state, &format!("{BASE}/quang/ants/pulls/7")));
+    assert!(!event.matches_pull(&state, "https://elsewhere.example/quang/ants/pulls/7"));
     let quiet = |kind, on| event.quiet(&state, &task(&thread, Some(wait(kind, on)), "waiting"), &thread, &[ant()]);
     assert!(quiet("pull_request", None).pull);
     assert_eq!(quiet("review", None).reviewers, vec![ant()]);

@@ -40,6 +40,7 @@ struct Forge {
     /// How many checks it was asked for, told as each comes.
     checks: watch::Sender<usize>,
     unsaved: bool,
+    command: Option<&'static str>,
 }
 
 impl Forge {
@@ -60,8 +61,14 @@ impl TrailChecks for Forge {
                 return Err(format!("no trail is saved as {name}"));
             }
             assert_eq!(name, TRAIL);
-            let read = reads.read(TrailFunction::Command, json!({"command": "echo read"})).await;
-            assert!(matches!(&read, ants_proto::CallAnswer::Ok(v) if v["status"] == 0), "{read:?}");
+            let command = self.command.unwrap_or("echo read");
+            let read = reads.read(TrailFunction::Command, json!({"command": command})).await;
+            if let ants_proto::CallAnswer::Ok(v) = &read
+                && v["status"] != 0
+            {
+                return Err(format!("{command} failed"));
+            }
+            assert!(matches!(&read, ants_proto::CallAnswer::Ok(_)), "{read:?}");
             self.asked.locked().push(args.clone());
             self.checks.send_modify(|checks| *checks += 1);
             let key = format!("{}#{}", args["repo"].as_str().unwrap_or_default(), args["pr"]);
@@ -228,6 +235,39 @@ async fn a_url_of_no_forge_a_daemon_running_no_trails_or_no_trail_saved_can_neve
     let why = history.task.wait.as_ref().and_then(|w| w.fired.clone()).and_then(|f| f.output);
     assert_eq!(fired(&history), Some(WaitOutcome::CannotFire));
     assert!(why.as_deref().is_some_and(|why| why.starts_with("no trail pr-blocked is saved")), "{why:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_missing_checker_command_fails_the_wait_at_once() {
+    let Some(fx) = Fixture::start().await else { return };
+    let forge = Arc::new(Forge { command: Some("ants-missing-checker-tool"), ..Forge::default() });
+    let (task, fence, _) = fx.started("Missing tool", "m1").await;
+    let forgejo = host("200 OK", r#"{"version":"11.0.0"}"#).await;
+    let url = format!("{forgejo}/o/r/pulls/7");
+    park(&fx, &task, fence, wait(WaitKind::PullRequest, Some(&url), TimeDelta::days(3))).await;
+    let history = checked_with(&fx, &task, &BTreeMap::new(), through(&forge), |h| fired(h).is_some()).await.unwrap();
+    assert_eq!(fired(&history), Some(WaitOutcome::CannotFire));
+    let why = history.task.wait.unwrap().fired.unwrap().output.unwrap();
+    assert!(why.contains("command not found") && why.contains("ants-missing-checker-tool"), "{why}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_shell_status_distinguishes_a_missing_tool_from_a_transient_failure() {
+    for (command, missing) in [("ants-missing-checker-tool", true), ("exit 127", true), ("exit 1", false)] {
+        let forge = Forge { command: Some(command), ..Forge::default() };
+        let context = crate::conditions::Context {
+            workdir: std::path::Path::new("."),
+            env: &BTreeMap::new(),
+            allow: &[],
+            unasked: true,
+            items: None,
+            now: Utc::now(),
+        };
+        let error = super::super::run_trail(&forge, TRAIL, json!({}), context).await.unwrap_err();
+        assert_eq!(error.is::<super::super::MissingCommand>(), missing, "{error:#}");
+    }
 }
 
 /// A host serving each request `status` with `body`, its origin `http://127.0.0.1:PORT`.

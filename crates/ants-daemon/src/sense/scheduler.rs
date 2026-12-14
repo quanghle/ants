@@ -365,7 +365,7 @@ async fn watch(sense: &Sense, items: &dyn Items, settings: &Settings, check: &Wa
         items: Some(items),
         now: check.at,
     };
-    let reads = watchers::Reads { context, thread: check.source.as_ref().map(|source| source.thread.clone()) };
+    let reads = watchers::Reads::new(context, check.source.as_ref().map(|source| source.thread.clone()));
     let started = tokio::time::Instant::now();
     let seen = watchers::run(check, &reads, settings.trails.as_deref()).await;
     if let remind::Checked::Failed(error) = &seen.checked {

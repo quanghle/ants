@@ -28,8 +28,9 @@
 //! its wait from the forge's state in the bus store, so the daemon's checker looks at its deadline alone, runs no trail
 //! and polls nothing.
 //!
-//! A check that fails (`gh` signed out, the server unreachable, a result of another shape) fires nothing, as a
-//! watcher's, and is logged as a warning; the deadline still does. But a first check of a Forgejo pull request that
+//! A failed check whose shell reported a missing command ends the wait as cannot fire.
+//! Other failures (`gh` signed out, the server unreachable, a result of another shape) fire nothing, as a
+//! watcher's, and are logged as warnings; the deadline still does. But a first check of a Forgejo pull request that
 //! fails while its host answers `/api/v1/version` with no Forgejo version ends the wait as cannot fire, saying why; a
 //! host that does not answer, or a read the allow rules refuse, keeps it. And [`FAILED_CHECKS`] failing in a row, with
 //! no check between that did not, wake the ant on its thread once with the last error ([`Failing`]), the wait staying
@@ -328,6 +329,10 @@ impl Checker<'_> {
         }
         let checked = match self.trail(trails, TRAIL, args, task.untrusted, now).await {
             Ok(result) => Seen::read(&result),
+            Err(e) if e.is::<super::MissingCommand>() => {
+                let why = format!("pr-blocked cannot check {url}: {e:#}");
+                return Ok(Look::Tell(WaitOutcome::CannotFire, fit(&why, &self.remote.redactor)));
+            }
             Err(e) => {
                 if trails.saved(TRAIL).await == Ok(false) {
                     let why = "no trail pr-blocked is saved in the colony, and a pull request is checked by it: see \
@@ -388,7 +393,7 @@ impl Checker<'_> {
             items: None,
             now,
         };
-        let reads = crate::sense::Reads { context, thread: None };
+        let reads = crate::sense::Reads::new(context, None);
         let command = format!("curl -sS --max-time 10 -w \"\\n%{{http_code}}\" {api}");
         let answer = reads.read(ants_proto::TrailFunction::Command, json!({ "command": command })).await;
         let ants_proto::CallAnswer::Ok(read) = answer else { return None };

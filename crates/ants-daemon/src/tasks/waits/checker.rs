@@ -384,6 +384,16 @@ impl Checker<'_> {
     }
 }
 
+/// A failed check whose shell could not find a command. A trail can recover from such a read.
+#[derive(Debug)]
+struct MissingCommand;
+
+impl std::fmt::Display for MissingCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("checker command not found")
+    }
+}
+
 /// Run the saved trail `name` with `args` through `trails` as a watcher, within [`TRAIL_LIMIT`], its reads in `context`.
 pub(crate) async fn run_trail(
     trails: &dyn TrailChecks,
@@ -391,8 +401,9 @@ pub(crate) async fn run_trail(
     args: serde_json::Value,
     context: conditions::Context<'_>,
 ) -> Result<serde_json::Value> {
-    let reads = crate::sense::Reads { context, thread: None };
-    crate::sense::check_trail(trails, name, args, TRAIL_LIMIT, &reads).await
+    let reads = crate::sense::Reads::new(context, None);
+    let result = crate::sense::check_trail(trails, name, args, TRAIL_LIMIT, &reads).await;
+    if reads.missing_command() { result.context(MissingCommand) } else { result }
 }
 
 /// Whether [`TOKEN_ENV`] is set for a trail's reads: in the ant's `env` or the daemon's environment.

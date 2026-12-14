@@ -90,6 +90,10 @@ impl Target {
         ForgePullUrl::parse(url).map(Self::Pull)
     }
 
+    fn matches_link(&self, state: &State, url: &str) -> bool {
+        super::canonical::linked_pull(url, self.origin()).is_some_and(|pull| Self::Pull(pull).resolved(state) == *self)
+    }
+
     pub(super) fn run(url: &str) -> Option<Self> {
         ForgeRunUrl::parse(url).map(Self::Run)
     }
@@ -523,8 +527,7 @@ fn landing(state: &State, task: &Task, target: &Target, pull: &ForgePull) -> Opt
     }
     task.links.iter().find_map(|link| match link {
         Link::PullRequest { url, number, merged: before }
-            if Target::pull(url).map(|t| t.resolved(state)).as_ref() == Some(target)
-                && before.as_ref() != Some(&merged) =>
+            if target.matches_link(state, url) && before.as_ref() != Some(&merged) =>
         {
             Some(Link::PullRequest { url: url.clone(), number: *number, merged: Some(merged.clone()) })
         }
@@ -534,9 +537,7 @@ fn landing(state: &State, task: &Task, target: &Target, pull: &ForgePull) -> Opt
 
 /// Whether `task` links the pull request `target` as its result, whatever the case of its scheme and host.
 fn linked(state: &State, task: &Task, target: &Target) -> bool {
-    task.links
-        .iter()
-        .any(|link| matches!(link, Link::PullRequest { url, .. } if Target::pull(url).map(|t| t.resolved(state)).as_ref() == Some(target)))
+    task.links.iter().any(|link| matches!(link, Link::PullRequest { url, .. } if target.matches_link(state, url)))
 }
 
 /// An open pull request as a wait tells it: what blocks it, or that it is ready.

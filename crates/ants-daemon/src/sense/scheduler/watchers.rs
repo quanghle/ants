@@ -4,6 +4,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Component, Path};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ants_proto::{CallAnswer, ThreadId, TrailFunction};
 use ants_sense::remind::watch::{self, DONE_STATUS, MAX_OUTPUT_BYTES};
@@ -44,9 +45,19 @@ pub(crate) struct Reads<'a> {
     pub(crate) context: Context<'a>,
     /// The watcher's thread, which thread() reads without an id.
     pub(crate) thread: Option<ThreadId>,
+    /// The shell reported a missing command during this check.
+    missing: AtomicBool,
 }
 
-impl Reads<'_> {
+impl<'a> Reads<'a> {
+    pub(crate) fn new(context: Context<'a>, thread: Option<ThreadId>) -> Self {
+        Self { context, thread, missing: AtomicBool::new(false) }
+    }
+
+    pub(crate) fn missing_command(&self) -> bool {
+        self.missing.load(Ordering::Relaxed)
+    }
+
     /// The answer to the script's call of `function` with `args`.
     pub(crate) async fn read(&self, function: TrailFunction, args: Value) -> CallAnswer {
         let answer = match function {
@@ -62,6 +73,9 @@ impl Reads<'_> {
     async fn command(&self, args: &Value) -> Result<Value> {
         let command = text(args, "command")?;
         let (status, stdout) = command_check(command, &self.context).await?;
+        if status == Some(127) || (cfg!(windows) && status == Some(9009)) {
+            self.missing.store(true, Ordering::Relaxed);
+        }
         Ok(json!({"status": status, "stdout": String::from_utf8_lossy(&stdout)}))
     }
 

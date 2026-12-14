@@ -316,7 +316,8 @@ closed unlanded wakes the ant, which links a new one (`task_wait` on it with `re
 with the reason. A task with no pull request linked, a review, a decision and any close as failed are unaffected.
 
 A daemon that runs no trails, or a colony with no trail `pr-blocked` saved, fails every GitHub or Forgejo `pull_request` wait at once
-(`cannot_fire`, saying why). So does a `/pulls/N` link to a host that is not Forgejo: a check failing before one has
+(`cannot_fire`, saying why). A failed check with a missing command (shell exit 127) also ends the wait immediately.
+For a `/pulls/N` link to a host outside the colony forge, a check failing before one has
 succeeded asks the host's `/api/v1/version` with `curl`, and a definite answer of no Forgejo (a 4xx but 401, 403, 408
 and 429, or a 2xx without a version) ends the wait. A check failing otherwise (`gh` signed out, the forge out of
 reach, a sign-in refused, a rate limit, a server error) is logged as a warning and tried again later, until the
@@ -384,7 +385,8 @@ each append to the task log, at its start and every minute. The ant's own daemon
   of page) is refused with the form to name. Only the syntax is checked: the forge is not asked at arming, so a
   repository the forge lacks is stored as named and its wait ends as `cannot_fire` once the forge's announcement covers
   the wait. Until the keeper has read an announcement, and on a colony with no forge, every URL stays as named, a
-  `/pulls/N` one a Forgejo page. Linking a non-GitHub `/pull/N` page as a result or for review requires an
+  `/pulls/N` one a Forgejo page. After the announcement, a result wait on the same forge matches an earlier
+  `/pulls/N` link and records a merge on the original link. Linking a non-GitHub `/pull/N` page as a result or for review requires an
   announcement naming that origin. URLs of another host, and GitHub's, are never rewritten.
 
 The design, with the bucket's keys and its guarantees, is [design/forge-waits.md](design/forge-waits.md).

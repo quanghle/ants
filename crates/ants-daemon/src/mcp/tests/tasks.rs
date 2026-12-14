@@ -47,10 +47,15 @@ async fn task_tools(
     js: &async_nats::jetstream::Context,
     outbox: Outbox,
 ) -> Mcp {
+    let tasks = TaskAccess::local(Stores::open(js, None).await.unwrap(), client.clone(), js.clone(), None);
+    task_tools_with_access(home, ant, tasks, outbox).await
+}
+
+async fn task_tools_with_access(home: &Path, ant: &str, tasks: TaskAccess, outbox: Outbox) -> Mcp {
     let colony: Colony = Arc::new(|| Box::pin(async { Ok(Vec::new()) }));
     let humans = Registry::new(ants_test_support::human());
     let mcp = Mcp::start(user(ant), home, outbox, colony, Arc::<MemoryNotes>::default(), humans, None).await.unwrap();
-    mcp.with_tasks(TaskAccess::local(Stores::open(js, None).await.unwrap(), client.clone(), js.clone(), None));
+    mcp.with_tasks(tasks);
     mcp
 }
 
@@ -1280,6 +1285,31 @@ async fn task_with_result(
     };
     applied(asker.ask(&request).await.unwrap());
     task
+}
+
+#[tokio::test]
+async fn task_done_waits_on_the_bus_for_a_result_linked_before_announcement() {
+    let Some(server) = NatsServer::start() else { return };
+    let (nats, js) = bus_with_board(&server).await;
+    let stores = Stores::open(&js, None).await.unwrap();
+    let asker = Asker::local(nats.clone(), &js, None).await.unwrap();
+    let keeping = crate::tasks::keeper::tests::announced(&asker, "https://hub.example");
+    let tasks = TaskAccess::new(stores.clone(), keeping);
+    let outbox: Outbox = Arc::new(|_| Box::pin(async { Ok(()) }));
+    let mcp = task_tools_with_access(&home("tasks-before-announcement"), "dev-b", tasks, outbox).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let page = "https://hub.example/quang/ants/pulls/7";
+    let earlier = Asker::local(nats, &js, None).await.unwrap();
+    let task = task_with_result(&earlier, &stores, &client, "dev-b", &current, page).await;
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason":"ready"})).await;
+    assert!(ok, "{text}");
+    let now = stores.task(&task).await.unwrap().unwrap().task;
+    assert_eq!(now.unlanded_result(), Some(page));
+    assert_eq!(now.links.len(), 1);
+    assert_eq!(now.wait.unwrap().on.as_deref(), Some("https://hub.example/quang/ants#7"));
 }
 
 #[tokio::test]
