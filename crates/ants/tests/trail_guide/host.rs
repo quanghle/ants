@@ -1,5 +1,5 @@
-//! What the tests running the trail examples of contrib/skills/ants-trails/SKILL.md and docs/trails.md share: the
-//! examples, a fake host's answers to their steps, and a fake navigator choosing where a run goes from a fork or a
+//! What the tests running the trail examples of contrib/skills/ants-trails/SKILL.md, docs/trails.md and the saved
+//! trails of contrib/skills/ants-common-trails/SKILL.md share: the examples, a fake host's answers to their steps, and a fake navigator choosing where a run goes from a fork or a
 //! freehand place.
 
 use std::collections::HashMap;
@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 
 pub const GUIDE: &str = include_str!("../../../../contrib/skills/ants-trails/SKILL.md");
 pub const DOCS: &str = include_str!("../../../../docs/trails.md");
+pub const COMMON: &str = include_str!("../../../../contrib/skills/ants-common-trails/SKILL.md");
 
 /// A fenced block of the guide: its language and its text.
 pub fn blocks(markdown: &str) -> Vec<(&str, String)> {
@@ -114,8 +115,33 @@ fn fake(schema: &Value, name: &str, seed: u64) -> Value {
     }
 }
 
-/// The fake host's answer to a step, after checking the step is one the real host takes.
-pub fn answer(example: &str, call: &Call) -> CallAnswer {
+/// A value of the shape `schema` describes as a step that went well would answer it: flags true (a claim refuted
+/// false), counts of failures zero, the lists a trail reads one item long, the others empty, a choice its first.
+fn cheerful(schema: &Value, name: &str) -> Value {
+    if let Some(choices) = schema["enum"].as_array() {
+        return choices[0].clone();
+    }
+    match schema["type"].as_str().unwrap_or("string") {
+        "object" => {
+            let properties = schema["properties"].as_object().cloned().unwrap_or_default();
+            Value::Object(properties.iter().map(|(key, property)| (key.clone(), cheerful(property, key))).collect())
+        }
+        "array" if name == "requested" => json!(["reviewers 1"]),
+        "array" if name == "replied" => json!(["id 1"]),
+        "array" if ["items", "reviewers", "ran", "files"].contains(&name) => {
+            vec![cheerful(&schema["items"], name)].into()
+        }
+        "array" => json!([]),
+        "integer" => json!(if name == "failures" { 0 } else { 100 }),
+        "number" => json!(1.5),
+        "boolean" => json!(name != "real"),
+        _ => json!(format!("{name} 1")),
+    }
+}
+
+/// The fake host's answer to a step, after checking the step is one the real host takes; a step with a schema is
+/// answered as a step that went well would when `well`.
+pub fn answer(example: &str, call: &Call, well: bool) -> CallAnswer {
     let args = call.args.as_object().unwrap_or_else(|| panic!("{example}: step args {}", call.args));
     match call.function {
         TrailFunction::Agent => {
@@ -137,7 +163,7 @@ pub fn answer(example: &str, call: &Call) -> CallAnswer {
             CallAnswer::Ok(match args.get("schema") {
                 Some(schema) => {
                     assert!(schema.is_object(), "{example}: schema {schema}");
-                    fake(schema, label, hash(0, prompt))
+                    if well { cheerful(schema, label) } else { fake(schema, label, hash(0, prompt)) }
                 }
                 None => json!(format!("reply to {label}")),
             })

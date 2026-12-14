@@ -1,5 +1,5 @@
-//! The examples of the trail authoring guide, contrib/skills/ants-trails/SKILL.md, and of docs/trails.md, each run to
-//! its end with the real worker and a fake host answering its steps, its gotos and trail() steps leading to the same
+//! The examples of the trail authoring guide, contrib/skills/ants-trails/SKILL.md, of docs/trails.md and the saved
+//! trails of contrib/skills/ants-common-trails/SKILL.md, each run to its end with the real worker and a fake host answering its steps, its gotos and trail() steps leading to the same
 //! document's other examples, and a fake navigator taking its forks and working its freehand places, going on to the
 //! place an outcome's meaning names. The fake refuses gotos, forks and trail() calls as the conductor does; the
 //! trail_daemon tests run the same examples through a conductor, which refuses them itself. The watcher trail of
@@ -10,9 +10,9 @@ use std::collections::{HashMap, VecDeque};
 
 use ants_proto::{CallAnswer, TrailFunction};
 use ants_trail::{Call, Event, Limits, Meta, Progress, Run, Status, Worker};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use host::{DOCS, GUIDE, answer, examples, finished, freehand_outcome, hash};
+use host::{COMMON, DOCS, GUIDE, answer, examples, finished, freehand_outcome, hash};
 
 #[path = "trail_guide/ci_run.rs"]
 mod ci_run;
@@ -32,6 +32,8 @@ enum Next {
     End(Status),
 }
 
+type ReplyOverride<'a> = &'a dyn Fn(&Call, &mut Value);
+
 /// Runs examples to their ends, each `goto()` and `trail()` leading to the example of the trail it names as a
 /// conductor's daemon leads to a saved trail, and each `fork()` and freehand place to where the fake navigator chooses
 /// ([`host::navigate`]); with `faults`, a seed, about one step in three fails.
@@ -40,6 +42,9 @@ struct Drive<'a> {
     /// The script of each example, by its meta's name.
     trails: &'a HashMap<String, String>,
     faults: Option<u64>,
+    /// Whether every step is answered as one that went well.
+    well: bool,
+    override_reply: Option<ReplyOverride<'a>>,
     /// The `agent()` and `human()` steps answered.
     steps: usize,
     /// The gotos refused for a waypoint entered before.
@@ -61,6 +66,8 @@ impl<'a> Drive<'a> {
             worker,
             trails,
             faults,
+            well: false,
+            override_reply: None,
             steps: 0,
             refused: 0,
             forks: 0,
@@ -162,7 +169,11 @@ impl<'a> Drive<'a> {
                     if self.faults.is_some_and(|seed| hash(seed, &call.args.to_string()).is_multiple_of(3)) {
                         CallAnswer::Error(FAILED.to_owned())
                     } else {
-                        answer(trail, &call)
+                        let mut reply = answer(trail, &call, self.well);
+                        if let (Some(overwrite), CallAnswer::Ok(value)) = (self.override_reply, &mut reply) {
+                            overwrite(&call, value);
+                        }
+                        reply
                     }
                 }
                 TrailFunction::Command | TrailFunction::ReadFile | TrailFunction::Bd | TrailFunction::Thread => {
@@ -339,4 +350,104 @@ async fn every_example_of_the_guide_runs_to_its_end() {
 async fn every_example_of_the_trails_docs_runs_to_its_end() {
     let Ran { forks, freehand, routes, .. } = run_examples(DOCS, 2).await;
     assert!(forks + freehand > 0, "no example of the docs forks or enters a freehand place: {routes:#?}");
+}
+
+#[tokio::test]
+async fn every_common_trail_runs_to_its_end() {
+    run_examples(COMMON, 7).await;
+}
+
+/// Each common trail ends with its good outcome (a review its verdict approve) when every step goes well.
+#[tokio::test]
+async fn every_common_trail_ends_done_when_its_steps_go_well() {
+    let worker = Worker::new(env!("CARGO_BIN_EXE_ants"));
+    let mut trails = HashMap::new();
+    let mut checked = Vec::new();
+    for (script, args) in examples(COMMON) {
+        let meta = ants_trail::check(&script).unwrap_or_else(|e| panic!("{script}\n{e}"));
+        trails.insert(meta.name.clone(), script);
+        checked.push((meta.name, args));
+    }
+    for (name, args) in checked {
+        let mut drive = Drive::new(&worker, &trails, None);
+        drive.well = true;
+        let Status::Done { result } = drive.run(&name, args, &[]).await else { panic!("{name} did not end done") };
+        let want = if name == "review-pr" { "approve" } else { "done" };
+        assert_eq!(result["outcome"], want, "{name}: {result}");
+    }
+}
+
+/// A trail must surface drift or unfinished work before a conductor can treat its result as complete.
+#[tokio::test]
+async fn common_trails_report_drift_and_partial_completion() {
+    let worker = Worker::new(env!("CARGO_BIN_EXE_ants"));
+    let mut trails = HashMap::new();
+    let mut inputs = HashMap::new();
+    for (script, args) in examples(COMMON) {
+        let name = ants_trail::check(&script).unwrap().name;
+        trails.insert(name.clone(), script);
+        inputs.insert(name, args);
+    }
+
+    for (name, label, change, forbidden, want) in [
+        ("review-pr", "checks", json!({"head": "different"}), "post", "retry"),
+        ("review-pr", "diff", json!({"head": "different"}), "post", "retry"),
+        ("review-pr", "post", json!({"head": "different"}), "", "retry"),
+        ("review-pr", "checks", json!({"failures": ["test failed"]}), "", "changes"),
+        ("docs-change", "publish", json!({"head": "different"}), "", "head-moved"),
+        ("ci-config-change", "measure", json!({"head": "different"}), "publish", "head-moved"),
+        ("ci-config-change", "publish", json!({"head": "different"}), "", "head-moved"),
+        ("ci-config-change", "publish", json!({"pr": 101}), "", "head-moved"),
+        ("rebase-pr", "push", json!({"armed": false, "requested": []}), "", "partial"),
+        ("rebase-pr", "push", json!({"requested": ["someone else"]}), "", "partial"),
+        ("code-change", "publish", json!({"armed": false}), "", "partial"),
+        ("answer-review", "push", json!({"replied": []}), "request-review", "partial"),
+        (
+            "answer-review",
+            "collect",
+            json!({"items": (1..=13).map(|n| json!({
+            "id": format!("id {n}"), "by": "reviewer", "kind": "question", "ask": "why?", "where": "file.rs"
+        })).collect::<Vec<_>>()}),
+            "request-review",
+            "partial",
+        ),
+    ] {
+        let overwrite = |call: &Call, value: &mut Value| {
+            let step = call.args["label"].as_str().unwrap();
+            assert_ne!(step, forbidden, "{name}: must stop before {step}");
+            if step == label {
+                value.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            }
+            if name == "answer-review" && label == "collect" && step == "push" {
+                value["replied"] = json!((1..=12).map(|n| format!("id {n}")).collect::<Vec<_>>());
+            }
+            if name == "ci-config-change" && step == "measure" {
+                assert!(call.args["prompt"].as_str().unwrap().contains("anthub ci rerun 100"));
+            }
+            if name == "ci-config-change" && step == "publish" {
+                let prompt = call.args["prompt"].as_str().unwrap();
+                for snippet in ["anthub pr edit 100", "Before: {", "After: {", "'median': 1.5"] {
+                    assert!(prompt.contains(snippet), "{prompt}");
+                }
+            }
+            if name == "review-pr" && step == "post" {
+                let command = if want == "changes" {
+                    "anthub pr reject N BODY --commit head 1"
+                } else {
+                    "anthub pr approve N --commit head 1"
+                };
+                assert!(call.args["prompt"].as_str().unwrap().contains(command));
+            }
+        };
+        let mut drive = Drive::new(&worker, &trails, None);
+        drive.well = true;
+        drive.override_reply = Some(&overwrite);
+        let Status::Done { result } = drive.run(name, inputs[name].clone(), &[]).await else {
+            panic!("{name} did not end");
+        };
+        assert_eq!(result["outcome"], want, "{name} at {label}: {result}");
+        if name == "answer-review" {
+            assert_eq!(result["remaining"], if label == "collect" { json!(["id 13"]) } else { json!(["id 1"]) });
+        }
+    }
 }

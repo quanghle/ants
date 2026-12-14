@@ -1121,6 +1121,18 @@ those of an earlier script, of a trail of the name removed before and older than
 Each ant writes only its own ratings, under keys naming it; humans read them all and purge a trail's when removing the
 trail ([auth.md](auth.md#wire-acls-and-verification-invariants)).
 
+### The colony's saved trails for common work
+
+The colony keeps saved trails for the shapes of work it repeats, general across repositories, so that a task-bound
+attempt finds a trail that serves it: `fix-flaky-test`, `rebase-pr`, `docs-change`, `review-pr`, `code-change`,
+`answer-review` and `ci-config-change`. Each names its args and the outcomes it ends with in its description, which
+`find_trails` matches against the task, and its steps carry the colony's discipline: a verifier other than the author,
+the repository's check on the exact head before any push, what was not run said plainly. Their scripts, args and what
+the conductor does with each outcome are in
+[contrib/skills/ants-common-trails/SKILL.md](../contrib/skills/ants-common-trails/SKILL.md); the repository's tests run
+each to its end like the examples above (`crates/ants/tests/trail_guide.rs`, `crates/ants/tests/trail_daemon/guide.rs`).
+They are saved by an ant (`save_trail`), so only that ant or a human replaces them.
+
 ## Storage
 
 | Store | Kept | Holds |

@@ -1,4 +1,5 @@
-//! The examples of the trail authoring guide and of docs/trails.md, saved on the conductor's machine and each run by
+//! The examples of the trail authoring guide, of docs/trails.md and the saved trails of
+//! contrib/skills/ants-common-trails/SKILL.md, saved on the conductor's machine and each run by
 //! name to its end, the conductor following their gotos and trail() calls and refusing those it cannot follow, the
 //! fake host of `trail_guide` answering their steps and its fake navigator their forks and freehand places, with the
 //! navigate the conductor takes from a run's navigator.
@@ -10,7 +11,7 @@ use ants_proto::{
 };
 use ants_trail::Call;
 
-use super::guide_host::{DOCS, GUIDE, answer, examples, finished, freehand_outcome};
+use super::guide_host::{COMMON, DOCS, GUIDE, answer, examples, finished, freehand_outcome};
 use super::*;
 
 /// What running every example of a document through a conductor showed.
@@ -41,7 +42,7 @@ impl Conductor {
     /// The step's answer from the fake host: its recipient's reply, or the human's.
     async fn answer_step(&self, example: &str, step: &Envelope) {
         let call = self.step_call(step).await;
-        let CallAnswer::Ok(value) = answer(example, &call) else { unreachable!("the fake host fails no step") };
+        let CallAnswer::Ok(value) = answer(example, &call, false) else { unreachable!("the fake host fails no step") };
         let taken = if call.function == TrailFunction::Human {
             let asked = step.asks().expect("a human step asks questions");
             let picks = asked.questions.iter().map(|_| Pick::option(1)).collect();
@@ -194,4 +195,9 @@ async fn every_example_of_the_guide_runs_to_its_end_in_a_conductor() {
 async fn every_example_of_the_trails_docs_runs_to_its_end_in_a_conductor() {
     let Ran { legs, forks, freehand, .. } = Box::pin(run_examples(DOCS, "trail-docs-examples")).await;
     assert!(legs.is_empty() || forks + freehand > 0, "no example of the docs waited on its navigator");
+}
+
+#[tokio::test]
+async fn every_common_trail_runs_to_its_end_in_a_conductor() {
+    Box::pin(run_examples(COMMON, "trail-common-examples")).await;
 }
