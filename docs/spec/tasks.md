@@ -147,9 +147,11 @@ reviews are included (quang, 2026-12-03, ants-ck040, C5).
   2026-12-10, ants-lxj).
 - **Harnesses that cannot block tools.** An attempt needing a trail on a harness that can block no tool before it runs
   stalls with the reason, rather than working unchecked (ants-r0ilb.50). Only a harness of protocol `copilot-sdk` or
-  `claude`, or an ACP harness with a `gate` variant such as the built-in `claude`, holds tools back; any other, Codex,
-  Antigravity and Copilot over ACP included, does not, Codex's gate being planned (ants-d76; docs/tasks.md). The rule
-  stays closed on them until they can enforce it (quang, 2026-12-10, ants-lxj).
+  `claude`, of protocol `codex` on Unix (Codex 0.177.4 or later, with curl; ants-d76), of protocol `antigravity` outside
+  Windows (agy 1.5.27 or later; ants-mzw), or an ACP harness with a `gate` variant such as the built-in `claude`, holds
+  tools back; any other, the built-in `codex` (codex-acp), `antigravity` and `copilot` over ACP included, does not
+  ([docs/config.md](../config/harnesses.md#trail-gated-attempts)). The rule stays closed on them until they can enforce
+  it (quang, 2026-12-10, ants-lxj).
 - **Overuse.** `ants doctor` warns when the rule is off or an ant mostly skips it (ants-ved.359); once the ant's skip is
   gone, only untrusted attempts record one (planned; quang, 2026-12-10, ants-lxj; ants-v7k).
 
