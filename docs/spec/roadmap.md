@@ -10,9 +10,8 @@ and hosted by ants-web on its own (web-c8k's follow-ups); the board's pilot and 
 (ants-w76); the trail map's refinements (ants-npk); sense's depth (ants-bim); the stores' account of their own
 (ants-t49); a keeper, without the account key, taking tasks, teams, trails and reactions from `ants signer`
 (ants-qg9.9); a bound on the trail buckets' history (ants-htr); what ants
-gains for anthub (hub-p95.4 to hub-p95.7); many colonies on one hub, with an install holding credentials for several, a
-daemon per colony and a host's optional way to take a colony's revocations (ants-y8j), and after it, tools in ants for
-the host of a shared hub (ants-wju); and, decided on 2026-12-10 (quang, 2026-12-10, ants-lxj), removing `ants dash`
+gains for anthub (hub-p95.4 to hub-p95.7); tools in ants for the host of a shared hub (ants-wju); and, decided on
+2026-12-10 (quang, 2026-12-10, ants-lxj), removing `ants dash`
 (ants-oki), `sense_task` (ants-qyj) and an ant's own skip of the trail rule (ants-v7k), compacting an ant's sense data
 on an operator's request (ants-ija) and delivering an ant's answer to another ant's reply (ants-8sq); and, decided the
 same day, the board's owner and an admin answering a person or input wait for anyone of the board (quang, 2026-12-10,
@@ -31,8 +30,6 @@ What the current build does not yet do, so no area promises it:
   running a leaf node keep what their ants send until it is back (docs/transport.md).
 - **No sign-up.** There is no host to sign up on yet: no accounts service, hosted signer or sign-in with Google or
   Apple, and a colony is set up by its operator (ants-7yv).
-- **One colony.** ants does not yet run a colony as one account of a shared cluster, an install holds the credentials
-  of one colony, and a machine runs one daemon (ants-y8j).
 - **An offline machine.** A machine cut off from the hub keeps what its ants send in its own store and forwards it once
   back, and sense keeps working on the machine's own data (docs/transport.md). Tasks, trails, channels, teams, admin
   orders and revocations wait for the hub.
