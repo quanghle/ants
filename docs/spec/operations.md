@@ -146,8 +146,10 @@ are [tasks.md](tasks.md).
   ants-lxj). Each release publishes archives for every supported platform with
   digests and build provenance, the NATS server inside, and release notes listing the commits landed since the
   previous release, those that changed this spec under a heading of their own, as requirements live only in
-  `docs/spec` (quang, 2026-12-10, ants-lxj; ants-cfn). Release binaries carry no page of the web client: ants-web
-  releases and hosts it on its own (quang, 2026-12-10, web-c8k; quang, 2026-12-10, ants-vxe).
+  `docs/spec` (quang, 2026-12-10, ants-lxj; ants-cfn). The previous release is the latest one published: the commits
+  of a tag whose release was never published are listed once, in the notes of the next release published (planned;
+  quang, 2026-12-14, ants-u0i.2, ants-1h1). Release binaries carry no page of the web client: ants-web releases and
+  hosts it on its own (quang, 2026-12-10, web-c8k; quang, 2026-12-10, ants-vxe).
 
 ## Webhooks and notifications
 
