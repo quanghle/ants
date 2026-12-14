@@ -178,10 +178,23 @@ tokio::task_local! {
     static CLEANUP: mpsc::Sender<()>;
 }
 
+pub(super) fn cleanup_guard() -> Option<mpsc::Sender<()>> {
+    CLEANUP.try_with(Clone::clone).ok()
+}
+
+/// Carry the session through the blocking pool where the process starts.
+pub(super) fn with_cleanup<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let guard = cleanup_guard();
+    move || match guard {
+        Some(guard) => CLEANUP.sync_scope(guard, work),
+        None => work(),
+    }
+}
+
 /// A process dropped as the connection ends still needs the runtime to reap it and release its descendants.
 /// Keep the session's channel open until the cleanup (including any nested cleanup) finishes.
 pub(super) fn reap(runtime: &tokio::runtime::Handle, work: impl Future<Output = ()> + Send + 'static) {
-    if let Ok(guard) = CLEANUP.try_with(Clone::clone) {
+    if let Some(guard) = cleanup_guard() {
         runtime.spawn(CLEANUP.scope(guard, work));
     } else {
         runtime.spawn(work);
@@ -281,7 +294,10 @@ impl Session {
                 let _ = self.task.await;
             }
         }
-        let _ = self.cleanup.recv().await;
+        // Allow Claude's transcript flush and the subsequent descendant cleanup, even after an abort.
+        if tokio::time::timeout(Duration::from_secs(15), self.cleanup.recv()).await.is_err() {
+            tracing::warn!("timed out waiting for harness process cleanup");
+        }
     }
 }
 

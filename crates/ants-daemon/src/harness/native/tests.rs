@@ -191,6 +191,18 @@ fn script(native: &Fixture, run: Option<usize>, blocks: &[Vec<String>]) {
 }
 
 #[tokio::test]
+async fn closing_a_session_waits_for_the_detached_router_to_release_the_cli() {
+    let native = Fixture::new("native-router-close", "");
+    let pid = format!("!sh echo $PPID > '{}'", native.dir.join("cli.pid").display());
+    script(&native, None, &[vec![pid], vec![hello()], vec![opened("n1"), "!sleep 60".to_owned()]]);
+    let session = Session::start(&native.launch(ModelSettings::default()), None).await.unwrap();
+    let cli = Killed(written_pid(&native.dir, "cli.pid").await);
+    assert!(rustix::process::test_kill_process(cli.0).is_ok());
+    session.close().await;
+    assert_eq!(rustix::process::test_kill_process(cli.0), Err(rustix::io::Errno::SRCH));
+}
+
+#[tokio::test]
 async fn a_native_cli_answers_prompts_through_the_translator() {
     let native = Fixture::new("native-prompt", "args = [\"--def\"]\nenv = { DEF = \"def\", SHARED = \"def\" }");
     let usage = vec![
