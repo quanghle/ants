@@ -20,7 +20,9 @@ and a prompt showing no progress reported, then cancelled (quang, 2026-12-10, an
 with Google, Apple or GitHub into a personal colony, team colonies and what the host publishes for repositories shared
 on anthub, with the accounts service, the hosted signer and ants-web's pages for them (quang, 2026-12-11, ants-7yv;
 anthub's hub-k53); and an ant's fallbacks taking over while its model is not available (quang, 2026-12-13, ants-6q9,
-ants-g15). Their order is quang's to set, and the ants board lead turns them into tasks on board ants.
+ants-g15); and milestones that focus a board's dispatch on one goal, shared across boards with per-board release
+targets (quang, 2026-12-14, ants-nu3). Their order is quang's to set, and the ants board lead turns them into tasks on
+board ants.
 
 ## Limits today
 

@@ -85,6 +85,9 @@ is not available (planned; quang, 2026-12-14, ants-p0n, ants-g15). While an ant 
 others, and what is due to it starts once the hold ends (ants-r0ilb.22). A restart, a lost wake or a dead letter loses
 no task (ants-r0ilb.22; docs/tasks.md#the-model).
 
+While a board focuses on a milestone, the new task a slot takes is the first by the milestone's order, and a task the
+focus holds back says why ([Milestones](#milestones); planned, ants-nu3).
+
 ### A board's channel
 
 A human may set a board's channel. A task's thread then starts there, with a post that wakes no one (quang, 2026-12-08,
@@ -97,6 +100,204 @@ ants-9usie).
 - **Unaddressed posts reach the worker**, not the messenger's triage (quang, 2026-12-08, ants-9usie, C3).
 - **Fallback.** When the channel is missing or the ant cannot be added, the thread is an ordinary one and the task says
   why (quang, 2026-12-08, ants-9usie).
+
+## Milestones
+
+A milestone is a planning goal that directs what ants pick up: a versioned release, a migration or an initiative.
+Boards plan several and focus on one at a time, and the daemons start the focused milestone's work first, so ants
+build toward one goal without a human ordering each task (quang, 2026-12-14, ants-nu3). Milestones are planned
+(ants-nu3); a board with no active milestone keeps every rule above unchanged (quang, 2026-12-14, ants-nu3).
+
+### Goals, epics, tasks and releases
+
+- **A milestone** is the goal: a name, a scope of tasks, a lifecycle and the boards taking part. It is not a task, and
+  no ant works it as one (quang, 2026-12-14, ants-nu3).
+- **An epic** groups related tasks and can span milestones through its tasks: each of its tasks is scoped on its own
+  (quang, 2026-12-14, ants-nu3).
+- **A task** stays on its home board whatever milestone it is in, and is in the scope of one milestone at most, so a
+  shared view counts it once and carrying it forward moves it (quang, 2026-12-14, ants-nu3).
+- **A release** is a deliverable a project publishes on its own, such as ants, anthub or ants-web at a version. A
+  milestone has a human-readable name and, optionally, a release version for each participating board, distinct from
+  the others' (`--release-version`, as `--version` stays the CLI's own version). A milestone naming a release version
+  takes the release path of [its lifecycle](#lifecycle); one naming none, such as a migration or an initiative, takes
+  the shorter one. Setting a release version, a candidate or a sign-off never tags, publishes or deploys anything
+  (quang, 2026-12-14, ants-nu3).
+
+### One milestone across boards
+
+- **One identity.** A milestone has one stable identity, scope and lifecycle, whether one board holds it or several
+  share it. A shared one names its participating boards, the local owner of each, each board's release version if
+  any, and the dependencies between their tasks, recorded on the boards as any other blocker
+  ([Dependencies](#dependencies)) (quang, 2026-12-14, ants-nu3). Boards of one colony share milestones; nothing
+  crosses colonies ([product.md](product.md#out-of-scope-and-why)).
+- **Who acts for a board.** The board's lead, a lead above it, or a human plans, scopes, activates, freezes, grants
+  exceptions to, records and signs off candidates for, and completes a milestone on that board, and accepts, declines or
+  leaves a shared one for it; a shared milestone's owner, a lead or human of the board that created it, drives its
+  lifecycle (quang, 2026-12-14, ants-nu3, ants-nu3.1). Scoping a task in or out of a milestone, or marking it a blocker,
+  is an act for the task's own board, so an ant does not scope its own tasks and a lead of another board scopes none; no
+  one scopes, starts or assigns a board's tasks through a milestone that the board did not accept, and an act by anyone
+  else is refused, naming the rule (quang, 2026-12-14, ants-nu3, ants-nu3.1).
+- **Declining and leaving.** A board may decline, or leave once it accepted. Leaving removes its tasks from the scope
+  by the [removal rules](#removing-work-from-a-milestone), touching no attempt under way (quang, 2026-12-14,
+  ants-nu3).
+- **One focus per board.** A board has several planned milestones and at most one active (quang, 2026-12-14, ants-nu3).
+  A shared milestone activated while a participating board focuses on another activates on the other boards; that board
+  keeps its focus, which alone orders its dispatch, and shows the milestone pending until it switches or declines.
+  Switching leaves the old focus unfocused on that board alone, its work under way untouched; a shared old focus stays
+  active on the other boards. A board's focus never changes silently (quang, 2026-12-14, ants-nu3, ants-nu3.1).
+- **Focus is local, the lifecycle shared.** A board's focus says only which milestone orders its dispatch. The
+  milestone's state, from activation to complete, is the milestone's own, and switching focus away and back changes
+  none of it: the original commitment of the first activation, freeze approvals and exceptions, and candidates with
+  their decisions all stay, and a board's tasks in a frozen milestone leave its scope only by the
+  [removal rules](#removing-work-from-a-milestone), with their approval, whichever milestone the board focuses on.
+- **No cycles.** A dependency that would close a cycle across boards is refused, naming the path, as within one board
+  ([Who may change what](#who-may-change-what); quang, 2026-12-14, ants-nu3); a task of the path the asker cannot read
+  is shown by its board alone, as below.
+- **Tasks a viewer cannot read.** Every member of a colony reads every board today; a viewer whose credentials cannot
+  read a task's board, such as a web device, sees that task counted by its board and state, and as blocking the tasks it
+  can read, never its id, title, body or assignee, so readiness still adds up and nothing private shows (quang,
+  2026-12-14, ants-nu3, ants-nu3.1).
+
+### Lifecycle
+
+A release milestone goes from planning to active, feature freeze, release candidate and complete; a milestone that is
+no release goes from planning to active and complete (quang, 2026-12-14, ants-nu3, ants-nu3.1).
+
+- **Planning.** Scope is set and changed freely; nothing is held or ordered by it.
+- **Active.** The board's focus: its dispatch follows [the order below](#starting-work-with-a-focus). The scope at the
+  first activation is the milestone's original commitment, never reset. Activation cancels no attempt and starts nothing
+  twice (quang, 2026-12-14, ants-nu3).
+- **Feature freeze.** New starts narrow to the milestone's bugs (its scoped tasks of kind `bug`), reviews of its tasks
+  and tasks a freeze exception names; P0 work, reviews of P0 work, fired waits and attempts under way go on. An
+  exception is explicit, recorded with who granted it and why. Everything else is held, whatever the board's spillover
+  and backlog say, and on every board, focused on it or not: a board's spillover never starts what its milestone's
+  freeze holds (quang, 2026-12-14, ants-nu3, ants-nu3.1).
+- **Release candidate.** Each board with a release version records its candidate, a version and a commit; the
+  freeze's rules hold on, a fix found on the candidate being a bug of the milestone (quang, 2026-12-14, ants-nu3,
+  ants-nu3.1). Verification and sign-off name the candidate they are of, its version and commit: recording another
+  candidate voids both, as one candidate's sign-off never vouches for another (quang, 2026-12-14, ants-nu3).
+- **Complete.** A milestone completes once no task open in its scope is left, each carried over or removed, and then
+  every participating board is [ready](#readiness), pending ones included, readiness being checked after the last
+  carryover. Carryover and removal are changes of scope: on a board with a release version they come before the final
+  verification and sign-off of its candidate, since made after them they void its readiness. Unfinished work moves
+  forward by an explicit carryover, each task to a named planned milestone or to the backlog, in bulk or one by one; no
+  task is marked done by it, and its history stays whole. Tasks closed failed are listed as not delivered (quang,
+  2026-12-14, ants-nu3, ants-nu3.1).
+- **Auditable.** Every change of scope, consent, focus, state, exception, candidate and carryover is kept in the log
+  without expiry, with who made it, when and why (quang, 2026-12-14, ants-nu3).
+
+### Starting work with a focus
+
+A slot is filled as [above](#starting-work-without-a-model), with the focus ordering what is due. Fired waits, attempts
+under way, review independence, the trail rule and every slot and capacity limit hold unchanged; within each rank,
+tasks come by priority, then age, then id (quang, 2026-12-14, ants-nu3).
+
+| Due to the ant | Active focus | Frozen, or candidate | `ants task why` when held |
+| -------------- | ------------ | -------------------- | ------------------------- |
+| A fired wait | Starts first, whatever its milestone | The same | never held by a focus |
+| An attempt under way | Goes on: activation, switching focus, freeze, removal, carryover and completion cancel none and start none twice | The same | — |
+| A review | After fired waits, ahead of new tasks, in its review slots, in or out of the milestone ([Reviews](#reviews-and-rulings)) | Reviews of the milestone's tasks, of P0 work, of tasks an exception names and of attempts started before the freeze, at the same place | `frozen`, naming the milestone |
+| A P0 task | First among new tasks, in any milestone or none | The same | — |
+| 1. A milestone blocker, or an open prerequisite of one, on any board | Next. A prerequisite on a participating board that has switched to the milestone ranks so on its home board; on a pending board, or one not taking part, it keeps that board's own order, and its dependent names what it waits on | Only a bug of the milestone, or an exception | names the open prerequisite it waits on and its board; `frozen` |
+| 2. Another task in the milestone's scope | Next | Only a bug of the milestone, or an exception | `frozen`, naming the milestone |
+| 3. A task of another milestone this board does not focus on, planned or pending (spillover) | Only with the board's spillover on, and only what that milestone's own state lets start: of a frozen milestone or one in candidate, its bugs, reviews and exceptions alone | Held | `spillover off`, or `frozen`, naming the milestone that holds it |
+| 4. A task in no milestone (backlog) | Only with the board's backlog on | Held | `backlog off`, or `frozen` |
+| Anything, with no active milestone | Today's order, unchanged | — | as today |
+
+- **Blockers.** A milestone's blockers are the scoped tasks marked as its must-haves; they and their open
+  prerequisites, transitively and on any board, rank first after P0. A task's prerequisites are what keeps it from
+  being [ready](#tasks): its open blockers and its open children. Other scoped tasks may carry over (quang,
+  2026-12-14, ants-nu3, ants-nu3.1).
+- **Reviews follow their task.** A review is in its task's milestone: frozen or not with it, and never counted apart
+  in the milestone's progress. An attempt started before the freeze goes on, its reviews included (quang, 2026-12-14,
+  ants-nu3, ants-nu3.1).
+- **Spillover and backlog** are two settings of each board, both off until the board opts in to either, separately
+  (quang, 2026-12-14, ants-nu3, ants-nu3.1).
+- **Idle capacity explained.** An ant a focus leaves idle beside held work is not a fault: `why` on each held task
+  names the focus and what holds it (spillover off, backlog off, frozen), so the idle capacity is explained where the
+  work is (quang, 2026-12-14, ants-nu3, ants-nu3.1).
+- **A hold is no stall.** A task the focus holds is not yet due: its assigned or pool clock does not run, it neither
+  stalls nor climbs to a lead, and the digest does not name it as a pool task no idle member pulled. Once the hold
+  lifts, by the board's setting, the focus or the milestone's state, its clock starts afresh, after a restart too, and
+  it starts as any ready task (quang, 2026-12-14, ants-nu3, ants-nu3.1). The deadlines of waits are untouched.
+
+### Removing work from a milestone
+
+Removing work changes the plan, nothing else: it never deletes commits, closes a task or proves code is left out of a
+release (quang, 2026-12-14, ants-nu3). Before a removal applies, it shows the tasks, dependencies and linked pull
+requests it affects and, for each board, the evidence on its target branch or pinned candidate, telling code merged
+from code verified in the candidate; evidence missing, or on a board the viewer cannot read, shows as unknown (quang,
+2026-12-14, ants-nu3). ants reads no repository and calls no forge ([principle 7](README.md#principles)): what it
+knows of code is what its task log and links record, what is attested on the candidate, and the state a forge keeps
+on the bus; anything else, a candidate's contents included, shows as unknown, never guessed from times.
+
+| The work removed | What removal does | Choices |
+| ---------------- | ----------------- | ------- |
+| Not started | Moves to the backlog or another milestone | — |
+| Under way | Its attempt finishes or parks safely, its branch and progress kept, and it leaves the scope | as not started |
+| With an open pull request | The pull request stays open. When exclusion is asked for, the removal shows that its automatic merge is to be disarmed on the forge, by those allowed there; ants checks from its links and the forge's bus state that it did not merge meanwhile, and shows what it cannot observe, such as whether a merge is armed, as left to do on the forge | as not started |
+| Merged, or in a candidate | Warns the code may still ship | remove from the scope only; create revert tasks; create a task disabling the feature; cancel. Nothing reverts by itself, and disabling a feature is never said to remove its code |
+
+- **After freeze.** Any reduction of scope needs an explicit approval by one who acts for the board; on a board with
+  a pinned candidate it needs a recorded decision, and a removal or change recorded on that board after its
+  candidate voids the candidate's readiness until it is rebuilt, recorded and verified again (quang, 2026-12-14,
+  ants-nu3).
+- **A blocker removed** stops being a must-have by that removal, under the same approval.
+- **The record.** Each removal keeps who, when, why, the decision and the approval, and readiness and dependencies are
+  counted again on every board (quang, 2026-12-14, ants-nu3).
+- **The original commitment stays.** Views show the work originally committed, added, completed, removed and carried
+  over apart, and removing unfinished work never raises completion against the original commitment (quang,
+  2026-12-14, ants-nu3).
+
+### Readiness
+
+A board is ready for a milestone when every blocker it holds is done and none of them waits on reviews or on a result
+pull request not landed, and, on a board with a release version, when its current candidate is verified and signed off;
+the milestone is ready when every participating board is, pending ones included. Recording a new candidate, or a
+removal, carryover or other change recorded on the board after its candidate, makes its board, and so the milestone, not
+ready until the current candidate is verified and signed off. Progress counts each task once, on its home board, and the
+overall count is the boards' counts added, so the local and the overall readiness agree (quang, 2026-12-14, ants-nu3).
+
+- **Failed.** A scoped task closed failed is not delivered: its dependents become ready as today, as a closed blocker
+  blocks nothing, but a blocker closed failed keeps its board not ready until it is reopened, replaced in the scope, or
+  [removed](#removing-work-from-a-milestone).
+- **Moved.** A task moved to another milestone leaves this one's count and enters the other's, recorded on both; it
+  never changes board.
+- **Duplicated.** A task closed as a duplicate names the original; its dependents and its milestone follow the original,
+  counted once, on the original's home board (quang, 2026-12-14, ants-nu3.1). When the original is in another milestone,
+  or on a board not taking part, it stays where it is, and the duplicate leaves this milestone by the [removal
+  rules](#removing-work-from-a-milestone), with their approval after freeze, a blocker's mark with it; an original in no
+  milestone, on a participating board, joins the scope in the duplicate's place, as a blocker if the duplicate was one;
+  an original already in this milestone is counted once and takes the duplicate's blocker mark, so a must-have is never
+  lost to a duplicate. What moves to the original, its scope or a mark, is an act for the original's board: when the one
+  closing does not act for it, the close is refused, naming the rule, until one who does acts, or the blocker is
+  [removed](#removing-work-from-a-milestone) instead. A close as duplicate is refused when its original is itself, or a
+  duplicate of it, or when moving its dependents to the original would close a cycle, naming the path.
+- **Unreadable to the viewer.** Counted as [above](#one-milestone-across-boards), with no detail.
+
+### Example: one milestone across ants, anthub and ants-web
+
+Milestone "Sign-up on the host" is created on board ants by its lead, with boards hub and web invited, release
+versions ants 0.9, anthub 1.4 and ants-web 0.6; each board's lead accepts. Board web already focuses on "Messages
+first": the new milestone activates on ants and hub and shows pending on web, whose ants keep working "Messages first",
+until web's lead switches, leaving "Messages first" unfocused on web, its state kept and its attempt under way
+continuing.
+
+hub's blocker "pair a terminal over HTTPS" is blocked by ants's task "publish the accounts records in ants-proto". On
+ants, that prerequisite ranks first after P0; once it closes, hub's task is ready and hub's ants take it. The shared
+view shows each task once, on its board: ants 7 of 9 done, hub 4 of 6, web 2 of 5, and 13 of 20 overall.
+
+At feature freeze only the milestone's bugs, its reviews, P0 and two recorded exceptions start. web's lead removes a
+task whose pull request already merged: warned that it may ship, the lead removes it from the scope only, approved and
+recorded, and the view shows it as removed, the original commitment unchanged. Each board records its candidate and, its
+scope settled, verifies and signs it off: web first carries its two unfinished tasks to the planned "Sign-up, part two",
+their history kept, none marked done, then verifies and signs off its candidate, and the milestone completes. Publishing
+each release stays its project's own act.
+
+### Rollout
+
+Nothing changes for a board until a milestone is active on it. The existing release coordination and reliability epics
+are examples a milestone can hold, not prerequisites of milestones (quang, 2026-12-14, ants-nu3).
 
 ## The turn-end rule
 
@@ -234,7 +435,8 @@ reason. A question needing no record is a message (docs/tasks.md#reviews-and-rul
 ## Stalls and the lead's digest
 
 A task not started, not pulled, or parked past its wait's deadline stalls after its clock; a running attempt has no
-clock, as the turn-end rule covers it, and neither has a human's task (ants-r0ilb.20;
+clock, as the turn-end rule covers it, and neither has a human's task, nor a task a milestone's focus holds
+([Milestones](#starting-work-with-a-focus); planned, ants-nu3) (ants-r0ilb.20;
 docs/tasks.md#clocks-stalls-and-the-leads-digest). A stall reaches the board's lead, then climbs the leads above, and
 past the top lead reaches the board's owner. A lead hears of stalls in one digest, replaced while unread, naming stalled
 tasks, tasks whose assignee is held, and pool tasks no idle member pulled (ants-r0ilb.21).
@@ -295,6 +497,30 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
   ants #74). `ants chat`, admin orders and `ants doctor` need nothing new for it: the close goes through the keeper's
   rules wherever it is asked, and a waiting task is no fault of the colony.
 
+Milestones reach every surface, all reading the one log, so after a restart each agrees with the others on a
+milestone's scope, owners, progress, remaining blockers and why each held task is held (planned; quang, 2026-12-14,
+ants-nu3):
+
+- **CLI.** Commands to create a milestone with its name and, per board, its `--release-version` (`--version` stays
+  the CLI's own), scope it and mark its blockers, invite and accept, decline and leave, activate and switch focus,
+  freeze and grant exceptions, record and sign off candidates, remove work after showing what the removal affects,
+  carry over and complete, to set a board's spillover and backlog, and to list and show milestones; `ants task`
+  assigns a task to a milestone and `ants task why` names a hold by the focus (quang, 2026-12-14, ants-nu3).
+- **MCP tools of an ant.** The same acts under the same rights, through the task tools, and `why` explaining a hold,
+  so an ant knows why it was given one task over another (quang, 2026-12-14, ants-nu3).
+- **`ants chat`.** A milestone view under Work: progress, blocked work, pending reviews, dependencies and readiness, by
+  board and overall, the work originally committed, added, completed, removed and carried over apart, each hold's
+  reason and each removal's evidence, and the acts of the CLI under `/milestone` (quang, 2026-12-14, ants-nu3;
+  [clients.md](clients.md#ants-chat)).
+- **Web client.** The same status view, read-only, as the web device reads tasks read-only, with tasks it cannot read
+  counted without detail (quang, 2026-12-14, ants-nu3; [clients.md](clients.md#the-web-client)).
+- **Admin orders.** None: a milestone is the boards' and their tasks', under their rights, and acts on no machine.
+- **`ants doctor`.** Nothing new: a pending board, a frozen task or an idle ant under a strict focus is a planning
+  choice, which `why` and the views explain, not a fault of the machine.
+- **Docs and skills.** docs/tasks.md says the rules, the order and the rollout, with an example across boards;
+  `contrib/skills/ants-tasks` tells an ant how a focus orders its work and how to read a hold (quang, 2026-12-14,
+  ants-nu3).
+
 ## Out of scope, and why
 
 - **Importing a tracker.** A board's first tasks are entered by hand: "Let not make import bd a feature, we should
@@ -308,3 +534,6 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
 - **A per-board trail switch** (quang, 2026-12-03, ants-ck040, C7).
 - **Trails for every turn.** Only task attempts need them (quang, 2026-12-03, ants-ck040, C1).
 - **Blocking untrusted tasks until a human saves a trail.** A marked skip instead (quang, 2026-12-03, ants-ck040, C4).
+- **Releasing from a milestone.** No milestone act tags, publishes or deploys; each project releases on its own
+  (quang, 2026-12-14, ants-nu3).
+- **Moving tasks between boards for a milestone.** Tasks remain on their home boards (quang, 2026-12-14, ants-nu3).

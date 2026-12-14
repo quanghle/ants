@@ -72,8 +72,9 @@ terminal's mouse, notifications and clipboard (quang, 2026-11-18, ants-yyiru).
   or a slash command, with a palette of every place and command. A message to a busy thread steers it unless marked to
   wait (quang, 2026-11-18, ants-yyiru; docs/cli.md#ants-chat-command-bar).
 - **Work and channels.** Work shows what each ant is doing, its delegations and its tasks, with task boards beneath
-  (tasks.md). A channel's view shows its description, members and threads by state, and lets those allowed edit its
-  members (quang, 2026-11-17, ants-h06gr).
+  (tasks.md), and each board's milestones with their progress, blockers and readiness by board and overall (planned;
+  quang, 2026-12-14, ants-nu3; [tasks.md](tasks.md#milestones)). A channel's view shows its description, members and
+  threads by state, and lets those allowed edit its members (quang, 2026-11-17, ants-h06gr).
 - **Trails.** A side panel lists the trail runs reporting on a thread, and a step's thread names its run (quang,
   2026-12-05, ants-1e69f).
 - **Ants across machines.** An ant's view shows its settings, memories and schedules and sends admin orders to the
@@ -135,7 +136,9 @@ ants-e6n5e).
   reader of signed claims does ([colony.md](colony.md#revocation)), from the two reads every ant already has: an ant's
   record as an assistant and whether a key is revoked, each read by name; never a listing of them, a human device's
   keys, or a write. With no verified assistant it leaves the assistant's marks out and its count stands; while it cannot
-  verify, it shows the count as unavailable, never one that may differ from home's (planned, ants-vlz).
+  verify, it shows the count as unavailable, never one that may differ from home's (planned, ants-vlz). A milestone's
+  status view, read-only, agrees with `ants chat`'s, counting tasks the device cannot read without their detail
+  (planned; quang, 2026-12-14, ants-nu3; [tasks.md](tasks.md#milestones)).
 - **Its own repo.** The page is built in the repo ants-web (quang, 2026-11-23, ants-a7pr0: "we should separate web app
   into another repo"), against ants-client at an ants release tag, never a checkout of ants beside it; its checks run
   the page against the downloaded, verified ants release of that tag (ants-9tty7.27, .29; web-c8k). ants-web is the web
