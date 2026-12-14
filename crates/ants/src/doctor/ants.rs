@@ -242,11 +242,11 @@ pub(super) fn check_sense_kept(
     }
     let mut fix = vec![match &host.creds {
         Some(path) => {
-            use crate::service::{Action, Service, manual};
+            use crate::service::{Action, Service, manual_active};
             format!(
                 "reload `ants daemon` with SIGHUP, or its service ({}), for sense to link with the host credentials \
                  at {}",
-                manual(Service::Daemon, Action::Reload),
+                manual_active(Service::Daemon, Action::Reload),
                 path.display()
             )
         }

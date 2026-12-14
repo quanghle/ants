@@ -78,13 +78,18 @@ pub async fn run_serving<T>(managed: Managed, _serving: impl Future<Output = any
 
 /// `action` on the leaf node or hub running the configuration `conf`: on the nats-server an `ants daemon` runs from it
 /// ([`start`]) when it holds that configuration's lock, the server running; on the service running it otherwise
-/// ([`Services::apply`]). A reload is SIGHUP; a restart is SIGTERM, after which the daemon starts the server again.
+/// ([`Services::apply`]), the active colony's where it names a config of its own ([`Services::active`]). A reload is
+/// SIGHUP; a restart is SIGTERM, after which the daemon starts the server again.
 pub fn apply(conf: &Path, action: Action) -> Outcome {
+    apply_through(&mut Services::active(), conf, action)
+}
+
+fn apply_through(services: &mut Services, conf: &Path, action: Action) -> Outcome {
     #[cfg(unix)]
     if let Some(pid) = managed::server_of(conf) {
         return managed::signal_server(pid, action);
     }
-    Services::local().apply(Service::Nats, action, conf)
+    services.apply(Service::Nats, action, conf)
 }
 
 #[cfg(all(test, unix))]
