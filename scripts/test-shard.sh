@@ -50,7 +50,7 @@ BEGIN {
     for (c = 32; c < 127; c++) chars = chars sprintf("%c", c)
 }'
 
-cargo test --locked --no-run --message-format=json "$@" >"$tmp/build.json"
+cargo test --locked --no-run --message-format=json-render-diagnostics "$@" >"$tmp/build.json"
 
 # One line per test binary: package directory, target kind, target name, executable. A line of cargo's JSON the
 # pattern does not fit (a target with several kinds, reordered fields) is not dropped silently: the parsed lines are
