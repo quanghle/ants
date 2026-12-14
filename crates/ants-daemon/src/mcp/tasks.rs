@@ -603,8 +603,13 @@ impl Hub {
             "show" => {
                 let id = needed()?;
                 let history = read_task(access, &id).await?;
-                let asked = open_questions(access, &history.task).await;
-                Ok(show(&history, &dependents(access, &id).await?, &asked))
+                Ok(show_with_details(
+                    &history,
+                    dependents(access, &id),
+                    Box::pin(open_questions(access, &history.task)),
+                    std::time::Duration::from_secs(3),
+                )
+                .await)
             }
             "why" => {
                 let id = needed()?;
@@ -1157,11 +1162,42 @@ fn asked_lines(text: &mut String, asked: &Result<Vec<ants_client::questions::Ope
     }
 }
 
+fn dependent_lines(text: &mut String, dependents: &Result<Dependents, String>) {
+    match dependents {
+        Ok(dependents) => {
+            if !dependents.blocks.is_empty() {
+                let _ = writeln!(text, "blocks: {}", dependents.blocks.join(", "));
+            }
+            if !dependents.related.is_empty() {
+                let _ = writeln!(text, "related by: {}", dependents.related.join(", "));
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(text, "dependents: not read ({e})");
+        }
+    }
+}
+
+/// Neither a scan of every board nor a month of messages should hold up an already loaded task.
+async fn show_with_details(
+    history: &TaskHistory,
+    dependencies: impl Future<Output = Result<Dependents, String>>,
+    questions: impl Future<Output = Result<Vec<ants_client::questions::Open>, String>>,
+    budget: std::time::Duration,
+) -> String {
+    let deadline = tokio::time::Instant::now() + budget;
+    let (deps, asked) =
+        tokio::join!(tokio::time::timeout_at(deadline, dependencies), tokio::time::timeout_at(deadline, questions));
+    let deps = deps.unwrap_or_else(|_| Err("timed out".into()));
+    let asked = asked.unwrap_or_else(|_| Err("timed out".into()));
+    show(history, &deps, &asked)
+}
+
 /// A task with its latest events, as `task show` shows it, what depends on it (`dependents`) and the questions to
 /// humans open on its threads (`asked`).
 fn show(
     history: &TaskHistory,
-    dependents: &Dependents,
+    dependents: &Result<Dependents, String>,
     asked: &Result<Vec<ants_client::questions::Open>, String>,
 ) -> String {
     let task = &history.task;
@@ -1207,12 +1243,7 @@ fn show(
     for dep in &task.deps {
         let _ = writeln!(text, "{}: {}", dep.kind.shown(), dep.on);
     }
-    if !dependents.blocks.is_empty() {
-        let _ = writeln!(text, "blocks: {}", dependents.blocks.join(", "));
-    }
-    if !dependents.related.is_empty() {
-        let _ = writeln!(text, "related by: {}", dependents.related.join(", "));
-    }
+    dependent_lines(&mut text, dependents);
     for link in &task.links {
         if let Link::Reference { label, url } = link {
             let _ = writeln!(text, "reference: {label}: {url}");
@@ -1454,7 +1485,36 @@ impl Tools {
 
 #[cfg(test)]
 mod tests {
+    //! Task detail availability and refusal messages.
     use super::*;
+
+    #[tokio::test]
+    async fn show_keeps_task_when_optional_reads_stall() {
+        use std::future::{pending, ready};
+        use std::time::Duration;
+        let mut draft = TaskDraft::new("Ship it", 2);
+        draft.body = "Read the report".into();
+        draft.acceptance = "Verified".into();
+        let task = draft.task(id(), &"dev-b".parse().unwrap(), Utc::now()).unwrap();
+        let history = TaskHistory { task, last: 1, events: vec![] };
+        let budget = Duration::ZERO;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let text = show_with_details(&history, pending(), pending(), budget).await;
+            for line in [
+                "Read the report",
+                "Acceptance: Verified",
+                "dependents: not read (timed out)",
+                "open questions: not read (timed out)",
+            ] {
+                assert!(text.contains(line), "{text}");
+            }
+            let deps = Dependents { blocks: vec!["sq-b2 (active)".into()], related: vec![] };
+            let text = show_with_details(&history, ready(Ok(deps)), pending(), budget).await;
+            assert!(text.contains("blocks: sq-b2 (active)"), "{text}");
+        })
+        .await
+        .unwrap();
+    }
 
     fn id() -> TaskId {
         "sq-a1".parse().unwrap()

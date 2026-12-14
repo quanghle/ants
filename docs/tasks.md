@@ -131,6 +131,8 @@ The start is a wake from `ants` ([wake requests](architecture/providers.md#wake-
 new thread on its first attempt, with a fresh turn budget, counted in the ant's hourly wake cap. It says why the task
 is due, gives its id, priority and title, the branch an earlier attempt left and whether that branch holds commits its
 remote lacks, the attempt's trail rule and the turn-end rule. The `task` tool's `show` gives the body and acceptance.
+After loading the task, MCP `show` allows three seconds in total for cross-board dependents and open questions.
+A failed or timed-out read appears as `not read` alongside the available details.
 The first prompt of every session of an ant with something in its queue also carries the work note: the task in hand
 on the thread with its attempt's trail rule, up to 8 more of what the ant holds or has due, and the turn-end rule.
 
