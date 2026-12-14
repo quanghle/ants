@@ -200,6 +200,15 @@ fn an_unknown_kind_and_an_unknown_field_are_ignored() {
 }
 
 #[test]
+fn an_urgent_mark_is_read_with_its_actor() {
+    for on in [true, false] {
+        let urgent = with(json!({"kind": "urgent", "on": on, "actor": "quang/hudson"}));
+        assert_eq!(urgent.change, ForgeChange::Urgent { on });
+        assert_eq!(urgent.actor.as_ref().map(ToString::to_string).as_deref(), Some("quang/hudson"));
+    }
+}
+
+#[test]
 fn a_landing_tells_the_commits_it_names_when_they_are_hex() {
     let merged = |extra: Value| {
         let mut value = extra;

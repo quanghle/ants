@@ -187,6 +187,8 @@ fn forge_events() {
         ("landed", ForgeChange::Landed { head: Some(sha.clone()), merge_sha: Some(sha) }),
         ("conflict", ForgeChange::Conflict),
         ("ready", ForgeChange::Ready),
+        ("urgent_on", ForgeChange::Urgent { on: true }),
+        ("urgent_off", ForgeChange::Urgent { on: false }),
     ];
     for (kind, change) in changes {
         snap(&format!("forge_event_{kind}"), &event(change));

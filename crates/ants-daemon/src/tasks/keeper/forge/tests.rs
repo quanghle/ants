@@ -73,21 +73,39 @@ fn every_kind() -> Vec<Value> {
         json!({"kind": "landed"}),
         json!({"kind": "conflict"}),
         json!({"kind": "ready"}),
+        json!({"kind": "urgent", "on": true}),
+        json!({"kind": "urgent", "on": false}),
         failing("r1"),
     ]
 }
 
 #[test]
-fn a_wait_on_the_pull_request_leaves_out_every_notice_but_a_comment() {
+fn a_wait_on_the_pull_request_leaves_out_every_notice_but_a_comment_and_an_urgent_mark() {
     let thread = ThreadId::generate();
     for on in [Some(format!("{BASE}/quang/ants#7")), None] {
         let parked = task(&thread, Some(wait("pull_request", on.as_deref())), "waiting");
         for change in every_kind() {
-            let commented = change["kind"] == "commented";
+            let delivered = change["kind"] == "commented" || change["kind"] == "urgent";
             let event = event(7, change.clone());
             let told = notice(&event, &parked, &thread, &[]);
-            assert_eq!(told.is_some(), commented, "{change} on a wait on {on:?}: {told:?}");
+            assert_eq!(told.is_some(), delivered, "{change} on a wait on {on:?}: {told:?}");
         }
+    }
+}
+
+#[test]
+fn the_urgent_mark_is_told_with_who_set_or_took_it_off() {
+    let thread = ThreadId::generate();
+    let active = task(&thread, None, "active");
+    for (on, message) in
+        [(true, "The pull request was marked urgent"), (false, "The urgent mark of the pull request was taken off")]
+    {
+        let mut urgent = event(7, json!({"kind": "urgent", "on": on}));
+        let named = notice(&urgent, &active, &thread, &[]).unwrap();
+        assert!(named.contains(&format!("{message} by quang/hudson.")), "{named}");
+        urgent.actor = None;
+        let unnamed = notice(&urgent, &active, &thread, &[]).unwrap();
+        assert!(unnamed.contains(&format!("{message}.")), "{unnamed}");
     }
 }
 

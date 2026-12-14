@@ -128,7 +128,7 @@ impl Notices for Event {
         {
             return None;
         }
-        if quiet.pull && !matches!(self.change, Change::Commented { .. }) {
+        if quiet.pull && !matches!(self.change, Change::Commented { .. } | Change::Urgent { .. }) {
             return None;
         }
         if let Change::Reviewed { reviewer, .. } = &self.change
@@ -148,6 +148,14 @@ impl Notices for Event {
             Change::Landed { .. } => "The pull request was merged.".into(),
             Change::Conflict => "The pull request conflicts with its base.".into(),
             Change::Ready => "The pull request is ready to merge.".into(),
+            Change::Urgent { on } => {
+                let by = self.actor.as_ref().map_or_else(String::new, |actor| format!(" by {actor}"));
+                if *on {
+                    format!("The pull request was marked urgent{by}.")
+                } else {
+                    format!("The urgent mark of the pull request was taken off{by}.")
+                }
+            }
             Change::Checks { checks } => {
                 let mut text = Vec::new();
                 let awaited = |check: &Check| check.run_id.as_ref().is_some_and(|id| quiet.runs.contains(id));

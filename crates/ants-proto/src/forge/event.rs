@@ -164,6 +164,11 @@ pub enum ForgeChange {
     },
     Conflict,
     Ready,
+    /// The owner of the repository marked the pull request urgent in the merge queue (`on`), or took the mark off; the
+    /// event's `actor` is the owner.
+    Urgent {
+        on: bool,
+    },
     /// Any other kind, which a reader ignores.
     #[serde(other)]
     Other,

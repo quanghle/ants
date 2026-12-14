@@ -168,8 +168,9 @@ The `ANTS_FORGE` edge event payloads from `ants#6` are ants' contract under Prin
 - **`ForgeChange`**, tagged by `kind`: `opened`, `pushed`, `closed` (`branch`, `author: ForgeMember`), `reviewed`
   (`reviewer: ForgeMember`, `verdict` as `ForgeReviewVerdict`, optional `body`), `commented` (`author: ForgeMember`,
   `body`), `checks` (`checks`: `ForgeCheck` with `name`, `state`, optional `runner`, `summary`, `log_tail`, `run_id`),
-  `armed`, `queued`, `left_queue` (`reason`), `landed` (optional `head`, `merge_sha`), `conflict`, `ready`. A reader
-  ignores a kind and a field it does not know.
+  `armed`, `queued`, `left_queue` (`reason`), `landed` (optional `head`, `merge_sha`), `conflict`, `ready`, `urgent`
+  (`on`: the repository's owner, the event's `actor`, marked the pull request urgent in the merge queue, or took the
+  mark off). A reader ignores a kind and a field it does not know.
 - **Validation (`ForgeEvent::check`, `ForgeEvent::read`):** the id is the message's `Nats-Msg-Id` and has no whitespace
   or control character; the source is a state-contract source; the sequence is above zero; the subject is
   `ants.forge.<account>.<repo>.main` or `ants.forge.<account>.<repo>.pull.<n>` matching `repo` (`ACCOUNT/REPO`) and
@@ -411,7 +412,7 @@ Because `keeper/forge.rs` handles both `ANTS_FORGE` notices (`ants#6`) and `KV_a
    - If the task has an armed `WaitKind::PullRequest` resolving to `event.url`: suppress `ANTS_FORGE` notices for
      `landed`, `closed`, `checks`, `ready`, `conflict`, `left_queue`, `pushed`, and `reviewed` (the wait firing or
      result-PR auto-close delivers the wake!). Keep delivering `commented` notices so plain discussion comments still
-     reach the thread.
+     reach the thread, and `urgent` notices, which no wait delivers.
    - If the task has an armed `WaitKind::CiRun` whose `run_id` appears in a `checks` event for the same `ACCOUNT/REPO`:
      suppress that `checks` notice (the `ci_run` wait firing delivers the conclusion and log tail).
    - If the task has an armed `WaitKind::Review` for `event.url`: suppress `reviewed` notices for reviewers whose
