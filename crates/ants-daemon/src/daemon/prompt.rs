@@ -750,7 +750,8 @@ impl Inbox<'_> {
         }
         let attempt = self.mcp.and_then(|mcp| mcp.task_attempt(thread));
         let prompt = self.telling_mcp_sign_ins(incoming, self.pool.run_for(thread, prompt, fallback, attempt));
-        tokio::pin!(prompt);
+        let mut prompt = Box::pin(prompt);
+        let mut restart_deadline = None;
         let mut progress = self.progress();
         let reply = loop {
             tokio::select! {
@@ -765,7 +766,19 @@ impl Inbox<'_> {
                 Ok(()) = &mut ready => joins = Some(self.running.steers.register(thread)),
                 Some(join) = next_join(&mut joins) => taking.extend(steer(&steer_tx, join, envelope)),
                 Some((took, join)) = futures::StreamExt::next(&mut taking) => self.took(took, join, &mut joined),
-                Some(by) = cancel.recv(), if cancelled_by.is_none() => {
+                () = super::sleep_until(restart_deadline) => {
+                    tracing::warn!(%thread, "restart timed out waiting for the prompt; aborting the harness");
+                    self.pool.abort_restarting(thread);
+                    break Err(anyhow::anyhow!("harness unresponsive during restart"));
+                }
+                Ok(()) = cancel.changed() => {
+                    let state = cancel.borrow_and_update().clone();
+                    restart_deadline = state.restart_deadline;
+                    if restart_deadline.is_some() && let Some(mcp) = self.mcp {
+                        mcp.interrupt_tools(thread);
+                    }
+                    if cancelled_by.is_some() { continue; }
+                    let Some(by) = state.first else { continue };
                     tracing::info!(%thread, by = %by.by, why = ?by.why, "cancelling the prompt");
                     if let Some(stop) = stop_tx.take() {
                         let _ = stop.send(format!("Cancelled by {}", by.by));
@@ -784,6 +797,7 @@ impl Inbox<'_> {
                 _ = progress.tick() => bus::progress(msg).await,
             }
         };
+        drop(prompt);
         while let Ok(update) = updates.try_recv() {
             streamed.take(update);
         }
@@ -945,6 +959,35 @@ fn limit_of(cut: Option<String>, reached: Option<Limit>) -> Option<Limit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn restart_bounds_teardown_without_replacing_an_unread_interruption() {
+        use crate::daemon::control::Cancels;
+        use crate::tasks::attempts::TurnEnd;
+
+        for (first, second, expected) in [
+            (Why::Cancel, Why::Restart, TurnEnd::Cancelled),
+            (Why::Steer, Why::Restart, TurnEnd::Steered),
+            (Why::Restart, Why::Steer, TurnEnd::Ended),
+            (Why::Restart, Why::Cancel, TurnEnd::Ended),
+        ] {
+            let cancels = Cancels::default();
+            let thread = ThreadId::generate();
+            let (_guard, mut rx) = cancels.register(&thread);
+            let send = |why| cancels.cancel(&thread, Cancel { by: "alice".parse().unwrap(), why });
+            let before = tokio::time::Instant::now();
+            assert!(send(first));
+            assert!(send(second));
+            rx.changed().await.unwrap();
+            let state = rx.borrow_and_update().clone();
+            assert_eq!(turn_end(state.first.as_ref(), None), expected);
+            let deadline = state.restart_deadline.expect("restart armed the deadline");
+            assert!(deadline <= tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+            assert!(deadline > before);
+            assert!(send(Why::Restart));
+            assert_eq!(rx.borrow().restart_deadline, Some(deadline));
+        }
+    }
 
     #[test]
     fn only_a_normal_unlimited_harness_end_counts_as_success() {

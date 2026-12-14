@@ -1378,3 +1378,33 @@ async fn task_done_without_the_trail_an_attempt_needs_is_refused_before_it_could
     let held = entry(&stores, "dev-b", &task).await.unwrap();
     assert_eq!(held.reason, DueReason::Running, "no wait was set");
 }
+
+#[tokio::test]
+async fn restart_interrupts_a_stuck_tool_and_the_next_turn_can_read_tasks() {
+    let Some(server) = NatsServer::start() else { return };
+    let (bus, js) = bus_with_board(&server).await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    let outbox: Outbox = Arc::new(move |_| {
+        signal.notify_one();
+        Box::pin(std::future::pending())
+    });
+    let home = home("restart");
+    let mcp = task_tools(&home, "dev-a", &bus, &js, outbox).await;
+    let current = from_human();
+    let turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let stuck = call(&client, "send_message", serde_json::json!({"to":"dev-b","text":"hi"}));
+    let restart = async {
+        started.notified().await;
+        mcp.interrupt_tools(&current.thread_id);
+    };
+    let ((ok, text), ()) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(stuck, restart) }).await.unwrap();
+    assert!(!ok && text.contains("restarting"), "{text}");
+    drop(turn);
+    let _next = mcp.begin(&current);
+    let (ok, text) = call(&client, "task", serde_json::json!({"action":"list","board":"sq"})).await;
+    assert!(ok, "{text}");
+}

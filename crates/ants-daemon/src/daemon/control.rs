@@ -17,7 +17,14 @@ use super::{IDLE_CHECK, Inbox};
 
 /// The prompt running on each thread, and where to send the human who cancels it.
 #[derive(Default)]
-pub(super) struct Cancels(std::sync::Mutex<HashMap<ThreadId, tokio::sync::mpsc::Sender<Cancel>>>);
+pub(super) struct Cancels(std::sync::Mutex<HashMap<ThreadId, tokio::sync::watch::Sender<Cancellation>>>);
+
+/// The first interruption determines the attempt outcome. A restart independently bounds teardown.
+#[derive(Clone, Default)]
+pub(super) struct Cancellation {
+    pub(super) first: Option<Cancel>,
+    pub(super) restart_deadline: Option<tokio::time::Instant>,
+}
 
 /// A cancel of a running prompt: a human's, or a steering message's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,17 +65,31 @@ impl Cancel {
 
 impl Cancels {
     /// Make the prompt about to run on `thread` cancellable until the guard drops; the cancels arrive on the receiver.
-    pub(super) fn register<'a>(&'a self, thread: &ThreadId) -> (Cancellable<'a>, tokio::sync::mpsc::Receiver<Cancel>) {
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
+    pub(super) fn register<'a>(
+        &'a self,
+        thread: &ThreadId,
+    ) -> (Cancellable<'a>, tokio::sync::watch::Receiver<Cancellation>) {
+        let (tx, rx) = tokio::sync::watch::channel(Cancellation::default());
         self.0.locked().insert(thread.clone(), tx);
         (Cancellable { cancels: self, thread: thread.clone() }, rx)
     }
 
     /// Cancel the prompt running on `thread`, if one is; one cancelled already stays so.
     pub(super) fn cancel(&self, thread: &ThreadId, cancel: Cancel) -> bool {
-        use tokio::sync::mpsc::error::TrySendError;
         let cancels = self.0.locked();
-        cancels.get(thread).is_some_and(|tx| !matches!(tx.try_send(cancel), Err(TrySendError::Closed(_))))
+        let Some(tx) = cancels.get(thread) else { return false };
+        tx.send_if_modified(|state| {
+            let restart = cancel.why == Why::Restart && state.restart_deadline.is_none();
+            if restart {
+                // Allow the connection its 30 s to return partial output before forcing teardown.
+                let grace = if cfg!(test) { 2 } else { 35 };
+                state.restart_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(grace));
+            }
+            let first = state.first.is_none();
+            state.first.get_or_insert(cancel);
+            first || restart
+        });
+        !tx.is_closed()
     }
 }
 

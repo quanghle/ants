@@ -590,3 +590,28 @@ fn agy_definitions_are_checked_as_they_load() {
     assert!(refused("args = [\"--settings\"]").contains("--settings takes a value"));
     define("args = [\"--settings\", \"agy-settings.json\", \"--mode\", \"plan\"]").unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_aborts_a_stuck_agy_and_reaps_its_child() {
+    use crate::harness::native::tests::{Killed, gone, written_pid};
+    let agy = Agy::new("agy-restart", "");
+    agy.version(1, "1.5.28");
+    let launch = agy.launch(ModelSettings::default());
+    let child = format!(
+        "!sh echo $PPID > '{}'; sleep 60 >/dev/null 2>&1 & echo $! > '{}'",
+        agy.dir.join("agy.pid").display(),
+        agy.dir.join("child.pid").display()
+    );
+    agy.session(2, &[vec![init("c1")], vec![child]]);
+    let session = Session::start(&launch, None).await.unwrap();
+    let abort = async {
+        let cli = Killed(written_pid(&agy.dir, "agy.pid").await);
+        let child = Killed(written_pid(&agy.dir, "child.pid").await);
+        session.abort();
+        gone(cli.0, "agy").await;
+        gone(child.0, "agy child").await;
+    };
+    let (reply, ()) = tokio::join!(session.prompt("go"), abort);
+    assert!(reply.is_err());
+}

@@ -244,6 +244,10 @@ impl Session {
         answer.await.map_err(|_| anyhow!("harness exited mid-prompt"))?
     }
 
+    pub(crate) fn abort(&self) {
+        self.task.abort();
+    }
+
     /// Stop the harness and wait for it to exit.
     pub async fn close(self) {
         drop(self.turns);
