@@ -235,6 +235,8 @@ async fn connect_until_reachable(
             Err(e) if worth_retrying(&e) => {
                 reporter.down();
                 tracing::warn!(url = %shown, error = %e, retry_in = ?delay, "NATS server not reachable yet");
+                #[cfg(test)]
+                let _ = super::tests::SERVER_RETRY.try_with(|retry| retry.notify_one());
                 tokio::time::sleep(delay).await;
                 delay = backoff.next(delay);
             }
@@ -264,6 +266,8 @@ async fn reach_jetstream_retrying(
             Ok(()) => return Ok(()),
             Err(e) if matches!(e.kind(), ConsumerInfoErrorKind::TimedOut | ConsumerInfoErrorKind::NoResponders) => {
                 tracing::warn!(url = %shown, error = %e, retry_in = ?delay, "JetStream not reachable yet");
+                #[cfg(test)]
+                let _ = super::tests::JETSTREAM_RETRY.try_with(|retry| retry.notify_one());
                 tokio::time::sleep(delay).await;
                 delay = backoff.next(delay);
             }

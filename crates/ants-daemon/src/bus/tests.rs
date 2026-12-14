@@ -3,11 +3,13 @@
 //! credentials in URLs, and live inbox readers.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use ants_proto::{CHANNELS_BUCKET, COLONY_BUCKET, Envelope, JsDomain, STREAM, UserId, inbox_prefix, subject};
 use ants_test_support::{NatsServer, eventually, eventually_within, free_port, have};
 use async_nats::jetstream::{consumer, stream};
 use futures::StreamExt as _;
+use tokio::sync::Notify;
 
 use super::connect::{Backoff, connect_retrying_backoff, redacted};
 use super::live::{Seen, as_published};
@@ -47,6 +49,11 @@ fn mismatched_credentials_are_for_diagnosis_or_manual_renewal_only() {
     ants_test_support::remove_scratch(&dir);
 }
 
+tokio::task_local! {
+    pub(super) static SERVER_RETRY: Arc<Notify>;
+    pub(super) static JETSTREAM_RETRY: Arc<Notify>;
+}
+
 /// The delays of the retrying tests: short, not the seconds a daemon waits.
 const FAST: Backoff = Backoff { first: Duration::from_millis(100), max: Duration::from_millis(400) };
 
@@ -72,14 +79,14 @@ async fn waits_for_a_server_that_starts_later() {
     }
     let port = free_port();
     let url = format!("nats://127.0.0.1:{port}");
+    let retry = Arc::new(Notify::new());
     let later = async {
-        // A real wait for the first attempt to fail, which a refused loopback connection does in a moment, well within
-        // half the delay before the second.
-        tokio::time::sleep(FAST.first / 2).await;
+        tokio::time::timeout(Duration::from_secs(10), retry.notified()).await.expect("no server retry");
         tokio::task::spawn_blocking(move || NatsServer::start_on(port).unwrap()).await.unwrap()
     };
     let dev = dev();
     let connecting = connect_fast(&url, None, None, &dev, std::future::pending());
+    let connecting = SERVER_RETRY.scope(retry.clone(), connecting);
     let (connected, _server) = tokio::join!(tokio::time::timeout(Duration::from_secs(20), connecting), later);
     let (_client, js) = connected.expect("still waiting for the server").unwrap().unwrap();
     ensure_stream(&js).await.unwrap();
@@ -94,10 +101,9 @@ async fn waits_for_jetstream_behind_a_leaf_whose_uplink_joins_later() {
     }) else {
         return;
     };
+    let retry = Arc::new(Notify::new());
     let later = async {
-        // After the first JetStream request has gone unanswered, which the no responders of a leaf node without
-        // JetStream says in a moment, well within half the delay before the second.
-        tokio::time::sleep(FAST.first / 2).await;
+        tokio::time::timeout(Duration::from_secs(10), retry.notified()).await.expect("no JetStream retry");
         tokio::task::spawn_blocking(move || {
             NatsServer::spawn_with(|dir| {
                 format!(
@@ -112,6 +118,7 @@ async fn waits_for_jetstream_behind_a_leaf_whose_uplink_joins_later() {
     };
     let (dev, hub) = (dev(), "hub".parse().unwrap());
     let connecting = connect_fast(&leaf.url, None, Some(&hub), &dev, std::future::pending());
+    let connecting = JETSTREAM_RETRY.scope(retry.clone(), connecting);
     let (connected, _hub) = tokio::join!(tokio::time::timeout(Duration::from_secs(20), connecting), later);
     let (_client, js) = connected.expect("still waiting for JetStream").unwrap().unwrap();
     ensure_stream(&js).await.unwrap();
@@ -137,9 +144,10 @@ async fn fails_at_once_on_a_denied_jetstream_request() {
 #[tokio::test]
 async fn stops_waiting_on_the_stop_signal() {
     let url = format!("nats://127.0.0.1:{}", free_port());
-    // The signal comes while the first attempt's refusal is being waited out, half a delay in.
-    let stop = tokio::time::sleep(FAST.first / 2);
-    let stopped = tokio::time::timeout(AT_ONCE, connect_fast(&url, None, None, &dev(), stop)).await;
+    let retry = Arc::new(Notify::new());
+    let dev = dev();
+    let connecting = connect_fast(&url, None, None, &dev, retry.notified());
+    let stopped = tokio::time::timeout(AT_ONCE, SERVER_RETRY.scope(retry.clone(), connecting)).await;
     assert!(stopped.expect("ignored the stop signal").unwrap().is_none());
 }
 
