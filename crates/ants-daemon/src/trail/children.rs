@@ -278,11 +278,32 @@ impl Trails {
             }
             let orphaned =
                 header.parent.as_ref().is_some_and(|link| !self.unrestored(&link.run)) && !self.awaited(&header);
-            if !orphaned || matches!(header.state, RunState::Stopped { .. }) {
+            if !orphaned || matches!(header.state, RunState::Stopped { .. }) || self.answered_parent(&header).await {
                 continue;
             }
             if let Err(e) = self.stop(&header.run, &self.inner.ant).await {
                 tracing::info!(run = %header.run, error = e, "a child run whose parent ended not stopped");
+            }
+        }
+    }
+
+    /// Whether the parent of the run of `header` took its end as its answer already, as a stop between storing that
+    /// answer and the end of the run left it: a journal entry of the call, or the result on the record of the detour.
+    /// Such a run is no orphan: it ends again, its answer to the parent dropped as it is the second.
+    async fn answered_parent(&self, header: &TrailRun) -> bool {
+        let Some(link) = &header.parent else { return false };
+        let slot = locked(&self.inner.runs).get(&link.run).cloned();
+        let detoured = slot.is_some_and(|slot| {
+            slot.book().header.detours.iter().any(|detour| detour.run == header.run && detour.result.is_some())
+        });
+        if detoured {
+            return true;
+        }
+        match self.inner.store.entry(&link.run, link.call).await {
+            Ok(entry) => entry.is_some(),
+            Err(e) => {
+                tracing::warn!(run = %header.run, error = format!("{e:#}"), "reading the answer a parent took of a child");
+                true
             }
         }
     }
