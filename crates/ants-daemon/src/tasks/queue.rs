@@ -29,6 +29,14 @@ pub(super) struct OfBoard {
 /// The entry `task` should have in the queue at `now`, with the tasks of `set`, and its board as `board` says: None
 /// when it is due to no one and held by none. Its `since` is `now`.
 pub(super) fn due(set: &TaskSet, task: &Task, board: &OfBoard, now: DateTime<Utc>) -> Option<TaskDue> {
+    if task.live_attempt().is_none() && !set.is_ready(task, now) {
+        return None;
+    }
+    candidate(task, board, now)
+}
+
+/// The shape of a row that can represent this task. Dependencies are checked by the keeper before publishing it.
+pub(super) fn candidate(task: &Task, board: &OfBoard, now: DateTime<Utc>) -> Option<TaskDue> {
     let entry = |holder: Assignee, reason: DueReason| TaskDue {
         task: task.id.clone(),
         thread: task.thread_for(&holder).cloned(),
@@ -53,7 +61,9 @@ pub(super) fn due(set: &TaskSet, task: &Task, board: &OfBoard, now: DateTime<Utc
         let held = entry(Assignee::Ant { ant: attempt.ant.clone() }, reason);
         return Some(TaskDue { thread: Some(attempt.thread.clone()), fence: Some(attempt.fence), wait: spec, ..held });
     }
-    if board.paused || !set.is_ready(task, now) {
+    let open = task.state == ants_proto::TaskState::Open
+        || (task.state == ants_proto::TaskState::Deferred && task.defer_until.is_none_or(|until| until <= now));
+    if board.paused || !open || task.in_triage() {
         return None;
     }
     Some(match &task.assignee {

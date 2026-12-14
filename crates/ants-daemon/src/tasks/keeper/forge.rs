@@ -53,7 +53,9 @@ pub async fn announcement(js: &jetstream::Context, domain: Option<&JsDomain>) ->
     let mut state = state::State::default();
     state.refresh_metas(&kv).await?;
     let Some((source, meta)) = state.active() else { return Ok(None) };
-    let age = (state::server_now(js).await? - meta.put_at).to_std().unwrap_or_default();
+    let age = (bus::server_now(js, &ants_proto::subject::kv_stream(FORGE_STATE_BUCKET)).await? - meta.put_at)
+        .to_std()
+        .unwrap_or_default();
     Ok(Some(Announcement { source: source.to_owned(), base_url: meta.base_url.clone(), age }))
 }
 
@@ -330,7 +332,9 @@ async fn handle(
     if aliases.bus_account(&event.source).is_none() {
         // By the server's clock as the message was stored by it. A failed read of the clock is an error retried at
         // once, as one of the announcement is; only a message whose stored time cannot be told is overdue.
-        let now = state::server_now(js).await.context("asking the server for the time")?;
+        let now = bus::server_now(js, &ants_proto::subject::kv_stream(FORGE_STATE_BUCKET))
+            .await
+            .context("asking the server for the time")?;
         let age = stored.map(|stored| now - stored);
         if !announcement_overdue(age, grace) {
             if age.is_some_and(|age| age < TimeDelta::from_std(RETRY * 2).unwrap_or_default()) {

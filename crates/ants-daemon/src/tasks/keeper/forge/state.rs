@@ -5,16 +5,15 @@
 //! or URL does not fit, or whose source is not the active one, is as good as absent.
 //!
 //! Every time here is the NATS server's: when a key was put is the stamp its message got, and the clock the freshness
-//! of an announcement is judged against is the server's too ([`server_now`]).
+//! of an announcement is judged against is the server's too ([`crate::bus::server_now`]).
 
 use std::collections::BTreeMap;
 
+#[cfg(doc)]
+use ants_proto::FORGE_STATE_BUCKET;
 use ants_proto::forge::{ForgeKey, ForgePull, ForgeRename, ForgeRun, ForgeValue};
-use ants_proto::{FORGE_STATE_BUCKET, subject};
-use anyhow::{Context as _, Result};
-use async_nats::jetstream;
+use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
-use serde::Deserialize;
 
 use crate::records::direct_kv::{DirectKv, Entry};
 
@@ -191,21 +190,6 @@ fn replace<K: Ord, V: PartialEq>(map: &mut BTreeMap<K, V>, key: K, value: Option
         }
         None => map.remove(&key).is_some(),
     }
-}
-
-/// The server's clock now, as it stamps the answer to a stream info request of the bucket.
-pub(super) async fn server_now(js: &jetstream::Context) -> Result<DateTime<Utc>> {
-    #[derive(Deserialize)]
-    struct Info {
-        ts: Option<DateTime<Utc>>,
-        error: Option<serde_json::Value>,
-    }
-    let info = format!("STREAM.INFO.{}", subject::kv_stream(FORGE_STATE_BUCKET));
-    let answer: Info = js.request(info, &serde_json::json!({})).await.context("asking the server for the time")?;
-    if let Some(error) = answer.error {
-        anyhow::bail!("the server answered {error} to a stream info request");
-    }
-    answer.ts.context("the server's stream info carries no time")
 }
 
 #[cfg(test)]

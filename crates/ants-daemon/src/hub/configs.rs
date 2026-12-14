@@ -240,6 +240,7 @@ pub fn teams_config() -> stream::Config {
 pub fn tasks_config() -> stream::Config {
     stream::Config {
         deny_purge: true,
+        max_consumers: MAX_CONSUMERS,
         ..trails_bucket_config(TASKS_BUCKET, "The task log: each task's events, written by ants signer", Duration::ZERO)
     }
 }

@@ -23,7 +23,7 @@
 //!   ([`NoticeKind::TaskAssigned`]), each a daemon's notice in the human's inbox under an id made of what it tells, so
 //!   that whichever leads' daemons send it, the stream keeps it once; one older than [`TELL_WITHIN`] is not sent.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ants_client::tasks::StoredTask;
@@ -127,10 +127,13 @@ pub struct Look<'a> {
     pub directory: &'a TeamDirectory,
     /// The boards whose chain holds the lead ([`chain`]).
     pub boards: &'a [Watched],
+    /// Boards in scope whose task snapshot could not be read completely.
+    pub unreadable_boards: &'a BTreeSet<BoardPrefix>,
     /// The queue's entries of the holders of those boards' tasks: their teams, assignees and attempts' ants.
     pub entries: &'a [TaskDue],
+    pub failed_holders: &'a BTreeSet<UserId>,
     /// The colony's entries.
-    pub colony: &'a [ColonyEntry],
+    pub colony: Option<&'a [ColonyEntry]>,
     pub clocks: &'a Clocks,
     /// The lead's `escalate_after`: how long a stall waits on one lead before it reaches the next; None waits for
     /// good.
@@ -147,6 +150,9 @@ pub struct Plan {
     pub digest: Digest,
     /// The notices to humans.
     pub tells: Vec<Tell>,
+    /// A failed observation leaves any earlier digest item of this board or task unconfirmed.
+    pub(super) unreadable_boards: BTreeSet<BoardPrefix>,
+    pub(super) unconfirmed: BTreeSet<(Concern, TaskId)>,
 }
 
 /// A task to stall, asked of the keeper naming its last record.
@@ -310,14 +316,84 @@ fn is_idle(ant: &UserId, colony: &[ColonyEntry], entries: &[TaskDue], now: DateT
 
 /// What `look` finds to do.
 pub fn plan(look: &Look<'_>) -> Plan {
-    let mut plan = Plan::default();
+    let mut plan = Plan { unreadable_boards: look.unreadable_boards.clone(), ..Plan::default() };
+    let mut failed_holders = look.failed_holders.clone();
+    let uncertain = uncertain_queue_tasks(look, &mut failed_holders);
+    let entries = (!uncertain.is_empty()).then(|| {
+        look.entries
+            .iter()
+            .filter_map(|entry| {
+                if uncertain.contains(&entry.task) {
+                    failed_holders.insert(entry.holder.user().clone());
+                    None
+                } else {
+                    Some(entry.clone())
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    for id in uncertain {
+        for concern in [Concern::Held, Concern::Unrouted] {
+            plan.unconfirmed.insert((concern, id.clone()));
+        }
+    }
+    let look = Look { entries: entries.as_deref().unwrap_or(look.entries), failed_holders: &failed_holders, ..*look };
     for watched in look.boards {
         let chain = chain(look.directory, &watched.board.team);
         let Some(mine) = chain.iter().position(|lead| lead == look.me) else { continue };
-        look_at(look, watched, &chain, mine, &mut plan);
+        look_at(&look, watched, &chain, mine, &mut plan);
     }
     plan.digest.items.sort_by(|a, b| (a.concern, a.priority, &a.task).cmp(&(b.concern, b.priority, &b.task)));
     plan
+}
+
+fn uncertain_queue_tasks(look: &Look<'_>, failed_holders: &mut BTreeSet<UserId>) -> BTreeSet<TaskId> {
+    let boards: BTreeMap<_, _> = look
+        .boards
+        .iter()
+        .map(|watched| {
+            let board = super::queue::OfBoard {
+                team: Some(watched.board.team.clone()),
+                paused: watched.board.paused.is_some(),
+            };
+            let tasks: BTreeMap<_, _> = watched.tasks.iter().map(|stored| (&stored.task.id, &stored.task)).collect();
+            (&watched.board.prefix, (board, tasks))
+        })
+        .collect();
+    let mut uncertain = BTreeSet::new();
+    let mut covered = BTreeSet::new();
+    for entry in look.entries {
+        let Some((board, tasks)) = boards.get(&entry.task.board()) else { continue };
+        let matches = tasks
+            .get(&entry.task)
+            .and_then(|task| super::queue::candidate(task, board, look.now))
+            .is_some_and(|current| {
+                current.holder == entry.holder
+                    && current.reason == entry.reason
+                    && current.fence == entry.fence
+                    && current.wait == entry.wait
+                    && current.priority == entry.priority
+                    && current.kind == entry.kind
+            });
+        if !matches {
+            uncertain.insert(entry.task.clone());
+        } else if entry.fence.is_some() {
+            covered.insert(&entry.task);
+        }
+    }
+    // The task log can advance before the keeper puts the corresponding queue row.
+    for watched in look.boards {
+        for stored in &watched.tasks {
+            let task = &stored.task;
+            if let Some(attempt) = task.live_attempt()
+                && (!covered.contains(&task.id) || uncertain.contains(&task.id))
+            {
+                uncertain.insert(task.id.clone());
+                failed_holders.insert(attempt.ant.clone());
+            }
+        }
+    }
+    uncertain
 }
 
 /// What `look` finds on the board of `watched`, which the lead `chain[mine]` leads.
@@ -360,17 +436,40 @@ fn look_at(look: &Look<'_>, watched: &Watched, chain: &[UserId], mine: usize, pl
             plan.tells.push(assigned_tell(human, &stored.task, due.since));
         }
     }
-    if mine != 0 {
-        return;
+    if mine == 0 {
+        look_at_workers(look, watched, &entries, plan);
     }
-    for due in &entries {
+}
+
+/// Worker and pool concerns go to the board's primary lead.
+fn look_at_workers(look: &Look<'_>, watched: &Watched, entries: &[&TaskDue], plan: &mut Plan) {
+    let board = &watched.board;
+    let now = look.now;
+    let task = |id: &TaskId| watched.tasks.iter().find(|s| s.task.id == *id);
+    let Some(colony) = look.colony else {
+        for stored in watched.tasks.iter().filter(|s| !s.task.state.is_closed()) {
+            for concern in [Concern::Held, Concern::Unrouted] {
+                plan.unconfirmed.insert((concern, stored.task.id.clone()));
+            }
+        }
+        return;
+    };
+    let failed = |holder: &UserId| look.failed_holders.contains(holder);
+    for stored in watched.tasks.iter().filter(|s| !s.task.state.is_closed()) {
+        if stored.task.live_attempt().is_some_and(|a| failed(&a.ant))
+            || stored.task.assignee.as_ref().is_some_and(|a| matches!(a, Assignee::Ant { .. }) && failed(a.user()))
+        {
+            plan.unconfirmed.insert((Concern::Held, stored.task.id.clone()));
+        }
+    }
+    for due in entries {
         let (Assignee::Ant { ant }, Some(stored)) = (&due.holder, task(&due.task)) else { continue };
-        if stored.task.state == TaskState::Stalled {
+        if stored.task.state.is_closed() || stored.task.state == TaskState::Stalled || failed(ant) {
             continue;
         }
-        let hold = hold_of(ant, look.colony, now).map(str::to_owned).or_else(|| {
+        let hold = hold_of(ant, colony, now).map(str::to_owned).or_else(|| {
             (due.reason == DueReason::Ready && !due.is_review())
-                .then(|| at_cap(ant, look.colony, look.entries, now))
+                .then(|| at_cap(ant, colony, look.entries, now))
                 .flatten()
         });
         if let Some(hold) = hold {
@@ -378,14 +477,29 @@ fn look_at(look: &Look<'_>, watched: &Watched, chain: &[UserId], mine: usize, pl
             plan.digest.items.push(item(Concern::Held, &stored.task, line));
         }
     }
-    let idle_under = |team: &UserId| -> Vec<UserId> {
-        let ants = look.directory.ants_under(team);
-        ants.into_iter().filter(|a| is_idle(a, look.colony, look.entries, now)).collect()
+    let idle_under = |team: &UserId| -> (Vec<UserId>, bool) {
+        let mut ants = look.directory.ants_under(team);
+        let complete = ants.iter().all(|ant| !failed(ant));
+        ants.retain(|ant| !failed(ant) && is_idle(ant, colony, look.entries, now));
+        (ants, complete)
     };
+    for stored in watched.tasks.iter().filter(|s| !s.task.state.is_closed()) {
+        let team = match &stored.task.assignee {
+            Some(Assignee::Team { team }) => team,
+            None => &board.team,
+            _ => continue,
+        };
+        if failed(team) {
+            plan.unconfirmed.insert((Concern::Unrouted, stored.task.id.clone()));
+        }
+    }
     for due in entries.iter().filter(|d| d.reason == DueReason::Pool && now - d.since >= ROUTE_AFTER) {
         let Some(stored) = task(&due.task) else { continue };
-        let idle = idle_under(due.holder.user());
+        let (idle, complete) = idle_under(due.holder.user());
         if idle.is_empty() {
+            if !complete {
+                plan.unconfirmed.insert((Concern::Unrouted, stored.task.id.clone()));
+            }
             continue;
         }
         let area = stored.task.area.as_deref().map_or_else(|| "no area".to_owned(), |a| format!("area {a}"));
@@ -400,9 +514,16 @@ fn look_at(look: &Look<'_>, watched: &Watched, chain: &[UserId], mine: usize, pl
         plan.digest.items.push(item(Concern::Unrouted, &stored.task, line));
     }
     let ready = entries.iter().filter(|d| matches!(d.reason, DueReason::Ready | DueReason::Pool)).count();
-    let idle = idle_under(&board.team).len();
-    if idle > ready {
-        plan.tells.push(empty_tell(board, ready, idle, now));
+    let (idle, _) = idle_under(&board.team);
+    // Omitted holders can hide ready work and falsely make the board look empty.
+    let complete = !failed(&board.team)
+        && watched.tasks.iter().filter(|s| !s.task.state.is_closed()).all(|s| {
+            s.task.assignee.as_ref().is_none_or(|a| !failed(a.user()))
+                && s.task.live_attempt().is_none_or(|a| !failed(&a.ant))
+        });
+    let uncertain = plan.unconfirmed.iter().any(|(_, task)| task.board() == board.prefix);
+    if complete && !uncertain && idle.len() > ready {
+        plan.tells.push(empty_tell(board, ready, idle.len(), now));
     }
 }
 

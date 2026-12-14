@@ -37,8 +37,9 @@ use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use futures::{FutureExt as _, StreamExt as _};
 
-use super::state::{FRESH, Meta, State, server_now};
+use super::state::{FRESH, Meta, State};
 use super::{Keeper, quoted};
+use crate::bus::server_now;
 use crate::records::direct_kv::DirectKv;
 use crate::secrets::redact::Redactor;
 use crate::tasks::keeper::Signed;
@@ -179,7 +180,7 @@ impl Clock<'_> {
         if let Some(now) = self.now {
             return Ok(now);
         }
-        let now = server_now(self.js).await?;
+        let now = server_now(self.js, &ants_proto::subject::kv_stream(FORGE_STATE_BUCKET)).await?;
         self.now = Some(now);
         Ok(now)
     }

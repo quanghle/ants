@@ -1,35 +1,41 @@
-//! The leads' loop for one ant: every [`super::TICK`] it reads the team directory, and while its ant leads a board's
-//! team or a team above one, the boards it leads, their tasks, the queue's entries of their holders and the colony, so
-//! it keeps nothing the stores cannot give again but what it told; it plans ([`super::plan`]), asks the keeper for
-//! the stalls, wakes its ant with the digest, and sends the notices to humans. An ant that leads no team reads only the
-//! directory.
+//! The leads' loop for one ant. While its ant leads a team, changes to the task log, queue and colony prompt a
+//! fresh read alongside periodic reconciliation. The loop plans ([`super::plan`]), asks the keeper for stalls, wakes
+//! its ant with the digest and sends the notices to humans. An ant that leads no team reads only the directory.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use ants_proto::{Envelope, Requester, TaskChange, TaskDue, TaskId, TaskOp, TaskOutcome, TaskRequest, UserId, Uuid};
-use async_nats::jetstream;
+use ants_proto::{
+    Board, BoardPrefix, COLONY_BUCKET, ColonyEntry, Envelope, JsDomain, Requester, TASK_QUEUE_BUCKET, TASKS_BUCKET,
+    TaskChange, TaskDue, TaskId, TaskOp, TaskOutcome, TaskRequest, TeamDirectory, UserId, Uuid, subject,
+};
+use anyhow::Context as _;
+use async_nats::jetstream::{self, kv};
+use futures::StreamExt as _;
+use tokio::time::Instant;
 
 use super::{Clocks, Concern, Look, Plan, Watched, chain, digest_thread, plan};
-use crate::mcp::Colony;
 use crate::provider::wake::OwnWakes;
+use crate::records::direct_kv::DirectKv;
 use crate::tasks::Stores;
 use crate::tasks::keeper::Keeping;
 
 /// The most notice ids remembered as sent, past which the memory starts again: the stream's duplicate window then
 /// keeps a notice sent again once.
 const SENT_KEPT: usize = 512;
+const DEBOUNCE: Duration = Duration::from_secs(2);
+const QUEUE_READS_AT_ONCE: usize = 8;
 
 /// The leads' loop of one ant, as its daemon serves it.
 pub struct Leads<'a> {
     pub me: &'a UserId,
     /// The connection the notices to humans are published on.
     pub js: &'a jetstream::Context,
+    pub domain: Option<&'a JsDomain>,
     pub stores: Stores,
     /// How stalls are asked of the keeper, shared with the task tools.
     pub keeping: Keeping,
     pub wakes: OwnWakes,
-    pub colony: Colony,
     pub clocks: Clocks,
     /// The ant's `escalate_after`.
     pub escalate_after: Option<Duration>,
@@ -43,86 +49,263 @@ struct Memory {
     /// What the last digest sent held, less what has since gone.
     told: BTreeSet<(Concern, TaskId)>,
     /// The wake id of the last digest sent, which the next replaces while unread.
-    digest: Option<String>,
+    digest: Option<(String, BTreeSet<(Concern, TaskId)>)>,
     /// The notices to humans sent.
     sent: BTreeSet<Uuid>,
 }
 
+#[derive(Default)]
+struct QueueSnapshot {
+    entries: Vec<TaskDue>,
+    failed_holders: BTreeSet<UserId>,
+}
+
+struct WorkSnapshot {
+    boards: Vec<Watched>,
+    unreadable: BTreeSet<BoardPrefix>,
+    queue: QueueSnapshot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Change {
+    Colony,
+    Work,
+    Disconnected,
+}
+
+struct Watches {
+    tasks: kv::Watch,
+    queue: kv::Watch,
+    colony: kv::Watch,
+}
+
+impl Watches {
+    async fn open(js: &jetstream::Context) -> anyhow::Result<Self> {
+        let (tasks, queue, colony) =
+            tokio::try_join!(watch(js, TASKS_BUCKET), watch(js, TASK_QUEUE_BUCKET), watch(js, COLONY_BUCKET))?;
+        Ok(Self { tasks, queue, colony })
+    }
+
+    async fn next(&mut self) -> Change {
+        let (kind, change) = tokio::select! {
+            change = self.tasks.next() => (Change::Work, change),
+            change = self.queue.next() => (Change::Work, change),
+            change = self.colony.next() => (Change::Colony, change),
+        };
+        if matches!(change, Some(Ok(_))) { kind } else { Change::Disconnected }
+    }
+
+    /// Coalesce updates into one pass, even if updates keep arriving.
+    async fn wait(&mut self, reconcile: Instant, debounce: Duration) -> Change {
+        let mut pending = tokio::select! {
+            () = tokio::time::sleep_until(reconcile) => return Change::Work,
+            change = self.next() => change,
+        };
+        let deadline = (Instant::now() + debounce).min(reconcile);
+        while pending != Change::Disconnected {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => break,
+                change = self.next() => pending = pending.max(change),
+            }
+        }
+        if pending != Change::Disconnected && Instant::now() >= reconcile { Change::Work } else { pending }
+    }
+}
+
+#[expect(clippy::disallowed_methods, reason = "a wake signal only, with values read separately by direct gets")]
+async fn watch(js: &jetstream::Context, bucket: &str) -> anyhow::Result<kv::Watch> {
+    let store = js.get_key_value(bucket).await.with_context(|| format!("opening {bucket}"))?;
+    store.watch(">").await.with_context(|| format!("watching {bucket}"))
+}
+
 impl Leads<'_> {
-    /// Look every tick, for good.
+    /// Look on watch signals and once per tick even when the stores are quiet.
     pub async fn run(&self) {
         let mut memory = Memory::default();
+        let mut watches = None;
+        let mut cached = None;
+        let mut refresh = Change::Work;
+        let mut reconcile = Instant::now();
         loop {
-            tokio::time::sleep(self.tick).await;
-            if let Some(plan) = self.look().await {
-                self.act(plan, &mut memory).await;
+            let Some(directory) = crate::teams::read_quickly(&self.stores.teams).await else {
+                watches = None;
+                cached = None;
+                tokio::time::sleep(self.tick).await;
+                continue;
+            };
+            if !directory.teams.iter().any(|t| t.lead.as_ref() == Some(self.me)) {
+                watches = None;
+                cached = None;
+                tokio::time::sleep(self.tick).await;
+                continue;
+            }
+            if watches.is_none() {
+                watches = Box::pin(Watches::open(self.js))
+                    .await
+                    .inspect_err(|e| {
+                        tracing::debug!(error = format!("{e:#}"), "opening the leads' watches");
+                    })
+                    .ok();
+            }
+            let boards = Self::boards(&self.stores, self.me, &directory).await;
+            let periodic = Instant::now() >= reconcile;
+            if let Some(boards) = boards {
+                let refresh_work = refresh != Change::Colony
+                    || periodic
+                    || cached.as_ref().is_none_or(|(previous, seen, _)| *previous != directory || *seen != boards);
+                if refresh_work {
+                    let snapshot = self.read_work(&directory, &boards).await;
+                    cached = Some((directory.clone(), boards, snapshot));
+                }
+                if let Some((_, _, snapshot)) = &cached
+                    && !snapshot.boards.is_empty()
+                    && let Some(mut plan) = self.look(&directory, snapshot).await
+                {
+                    if !refresh_work {
+                        plan.stalls.clear();
+                    }
+                    self.act(plan, &mut memory).await;
+                }
+            } else {
+                cached = None;
+            }
+            if periodic {
+                reconcile = Instant::now() + self.tick;
+            }
+            if let Some(following) = &mut watches {
+                refresh = following.wait(reconcile, DEBOUNCE).await;
+                if refresh == Change::Disconnected {
+                    watches = None;
+                }
+            } else {
+                tokio::time::sleep(self.tick).await;
+                refresh = Change::Work;
             }
         }
     }
 
-    /// What the stores say now, planned; None while the ant leads no board, or the directory cannot be read.
-    async fn look(&self) -> Option<Plan> {
-        let directory = crate::teams::read_quickly(&self.stores.teams).await?;
-        if !directory.teams.iter().any(|t| t.lead.as_ref() == Some(self.me)) {
-            return None;
-        }
-        let boards = match self.stores.boards().await {
-            Ok(boards) => boards,
+    /// Board ownership can change independently of the task and queue streams.
+    async fn boards(stores: &Stores, me: &UserId, directory: &TeamDirectory) -> Option<Vec<Board>> {
+        match stores.boards().await {
+            Ok(boards) => Some(boards.into_iter().filter(|b| chain(directory, &b.team).contains(me)).collect()),
             Err(e) => {
                 tracing::debug!(error = format!("{e:#}"), "reading the boards for the leads' clocks");
+                None
+            }
+        }
+    }
+
+    async fn read_work(&self, directory: &TeamDirectory, boards: &[Board]) -> WorkSnapshot {
+        let mut watched = Vec::new();
+        let mut unreadable_boards = BTreeSet::new();
+        for board in boards {
+            match self.stores.board_tasks(&board.prefix).await {
+                Ok(tasks) if tasks.unreadable.is_empty() => {
+                    watched.push(Watched { board: board.clone(), tasks: tasks.tasks });
+                }
+                result => {
+                    let error = match result {
+                        Ok(tasks) => format!("{} unreadable task records", tasks.unreadable.len()),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    tracing::debug!(board = %board.prefix, error, "reading a board's tasks");
+                    unreadable_boards.insert(board.prefix.clone());
+                }
+            }
+        }
+        let queue = self.entries(directory, &watched).await;
+        WorkSnapshot { boards: watched, unreadable: unreadable_boards, queue }
+    }
+
+    /// Read colony evidence after the queue to keep it adjacent to the server clock.
+    async fn look(&self, directory: &TeamDirectory, snapshot: &WorkSnapshot) -> Option<Plan> {
+        let sampled = Instant::now();
+        let colony = self.colony().await;
+        let now = match crate::bus::server_now(self.js, &subject::kv_stream(TASKS_BUCKET)).await {
+            Ok(now) => now,
+            Err(e) => {
+                tracing::debug!(error = format!("{e:#}"), "reading the server clock for the leads");
                 return None;
             }
         };
-        let mut watched = Vec::new();
-        for board in boards.into_iter().filter(|b| chain(&directory, &b.team).contains(self.me)) {
-            match self.stores.board_tasks(&board.prefix).await {
-                Ok(tasks) => watched.push(Watched { board, tasks: tasks.tasks }),
-                Err(e) => tracing::debug!(board = %board.prefix, error = format!("{e:#}"), "reading a board's tasks"),
-            }
-        }
-        if watched.is_empty() {
-            return None;
-        }
-        let entries = self.entries(&watched).await;
-        let colony = (self.colony)().await.unwrap_or_else(|e| {
-            tracing::debug!(error = format!("{e:#}"), "reading the colony for the leads' clocks");
-            Vec::new()
-        });
+        let colony = colony
+            .inspect_err(|e| {
+                tracing::debug!(error = format!("{e:#}"), "reading the colony for the leads' clocks");
+            })
+            .ok()
+            .filter(|_| sampled.elapsed() < ants_client::teams::STALE_AFTER);
         let look = Look {
             me: self.me,
-            directory: &directory,
-            boards: &watched,
-            entries: &entries,
-            colony: &colony,
+            directory,
+            boards: &snapshot.boards,
+            unreadable_boards: &snapshot.unreadable,
+            entries: &snapshot.queue.entries,
+            failed_holders: &snapshot.queue.failed_holders,
+            colony: colony.as_deref(),
             clocks: &self.clocks,
             escalate_after: self.escalate_after,
-            now: chrono::Utc::now(),
+            now,
         };
         Some(plan(&look))
     }
 
-    /// The queue's entries of the holders of the tasks of `watched`: their boards' teams, the assignees of their open
-    /// tasks and the ants of their live attempts.
-    async fn entries(&self, watched: &[Watched]) -> Vec<TaskDue> {
+    /// Read the colony as one snapshot. A malformed entry cannot be used to declare its ant offline.
+    async fn colony(&self) -> anyhow::Result<Vec<ColonyEntry>> {
+        let kv = DirectKv::whole(self.js, self.domain, COLONY_BUCKET).await?;
+        kv.lasts(">")
+            .await?
+            .messages
+            .into_iter()
+            .filter_map(|msg| msg.value.map(|value| (msg.key, value)))
+            .map(|(key, value)| {
+                crate::colony::entry_in(&key, &value).with_context(|| format!("unreadable colony entry {key}"))
+            })
+            .collect()
+    }
+
+    /// Read each holder once. Capacity and idleness use the holder's entries across all boards.
+    async fn entries(&self, directory: &TeamDirectory, watched: &[Watched]) -> QueueSnapshot {
         let mut holders = BTreeSet::new();
+        let mut teams = BTreeSet::new();
         for w in watched {
-            holders.insert(w.board.team.clone());
+            teams.insert(w.board.team.clone());
             for stored in w.tasks.iter().filter(|s| !s.task.state.is_closed()) {
-                holders.extend(stored.task.assignee.as_ref().map(|a| a.user().clone()));
+                match &stored.task.assignee {
+                    Some(ants_proto::Assignee::Team { team }) => {
+                        teams.insert(team.clone());
+                    }
+                    Some(holder) => {
+                        holders.insert(holder.user().clone());
+                    }
+                    None => {}
+                }
                 holders.extend(stored.task.live_attempt().map(|a| a.ant.clone()));
             }
         }
-        let prefixes: Vec<_> = watched.iter().map(|w| &w.board.prefix).collect();
-        let mut entries: Vec<TaskDue> = Vec::new();
-        for holder in holders {
-            match self.stores.due(&holder).await {
-                Ok(due) => entries.extend(due.into_iter().filter(|d| prefixes.contains(&&d.task.board()))),
-                Err(e) => tracing::debug!(%holder, error = format!("{e:#}"), "reading the queue for the leads' clocks"),
+        for team in teams {
+            holders.extend(directory.ants_under(&team));
+            holders.insert(team);
+        }
+        let mut snapshot = QueueSnapshot::default();
+        let mut reads = futures::stream::iter(holders)
+            .map(|holder| async move {
+                let due = self.stores.due_checked(&holder).await;
+                (holder, due)
+            })
+            .buffer_unordered(QUEUE_READS_AT_ONCE);
+        while let Some((holder, due)) = reads.next().await {
+            match due {
+                Ok(due) => snapshot.entries.extend(due),
+                Err(e) => {
+                    tracing::debug!(%holder, error = format!("{e:#}"), "reading the queue for the leads' clocks");
+                    snapshot.failed_holders.insert(holder);
+                }
             }
         }
-        entries.sort_by_key(TaskDue::key);
-        entries.dedup_by(|a, b| a.key() == b.key());
-        entries
+        snapshot.entries.sort_by_key(TaskDue::key);
+        snapshot.entries.dedup_by(|a, b| a.key() == b.key());
+        snapshot
     }
 
     async fn act(&self, plan: Plan, memory: &mut Memory) {
@@ -142,16 +325,25 @@ impl Leads<'_> {
                 }
             }
         }
-        let keys = plan.digest.keys();
-        if keys.is_subset(&memory.told) {
-            memory.told = keys;
-        } else if self.wakes.has_room() {
+        let unconfirmed =
+            |key: &(Concern, TaskId)| plan.unreadable_boards.contains(&key.1.board()) || plan.unconfirmed.contains(key);
+        let listed = plan.digest.keys();
+        memory.told.retain(|key| listed.contains(key) || unconfirmed(key));
+        let has_new = !listed.is_subset(&memory.told);
+        if has_new
+            && self.wakes.has_room()
+            && memory
+                .digest
+                .as_ref()
+                .is_none_or(|(_, previous)| previous.iter().all(|key| !memory.told.contains(key) || !unconfirmed(key)))
+        {
             let id = plan.digest.wake_id(self.me);
             let text = plan.digest.text();
-            match self.wakes.wake_replacing(&id, digest_thread(self.me), &text, memory.digest.as_deref()).await {
+            let replacing = memory.digest.as_ref().map(|(id, _)| id.as_str());
+            match self.wakes.wake_replacing(&id, digest_thread(self.me), &text, replacing).await {
                 Ok(_) => {
-                    memory.told = keys;
-                    memory.digest = Some(id);
+                    memory.told.extend(listed.iter().cloned());
+                    memory.digest = Some((id, listed));
                 }
                 Err(e) => tracing::warn!(error = %e, "waking a lead with the task boards' digest"),
             }
@@ -176,5 +368,298 @@ impl Leads<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use ants_test_support::NatsServer;
+    use ants_test_support::user as p;
+
+    use super::*;
+    use crate::sync::MutexExt as _;
+
+    struct Fixture {
+        _server: NatsServer,
+        js: jetstream::Context,
+        client: async_nats::Client,
+        stores: Stores,
+        me: UserId,
+        wakes: OwnWakes,
+        marks: DirectKv,
+        sent: Arc<Mutex<Vec<Envelope>>>,
+    }
+
+    impl Fixture {
+        async fn start() -> Option<Self> {
+            let server = NatsServer::start()?;
+            let (client, js) = crate::tasks::tests::connect(&server).await;
+            crate::tasks::tests::with_log(&js).await;
+            js.create_key_value(crate::hub::colony_config(Duration::from_mins(2))).await.unwrap();
+            crate::bus::ensure_stream(&js).await.unwrap();
+            let stores = Stores::open(&js, None).await.unwrap();
+            let me = p("zelda");
+            let marks = crate::bus::ensure_attempts(&js, None, &me).await.unwrap();
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let outbox: crate::mcp::Outbox = {
+                let sent = sent.clone();
+                let js = js.clone();
+                Arc::new(move |envelope| {
+                    let (sent, js) = (sent.clone(), js.clone());
+                    Box::pin(async move {
+                        crate::bus::publish(&js, &envelope).await?;
+                        sent.locked().push(envelope);
+                        Ok(())
+                    })
+                })
+            };
+            let wakes = OwnWakes::of(&me, &js, outbox, crate::pool::SessionStore::memory(), marks.clone());
+            Some(Self { _server: server, js, client, stores, me, wakes, marks, sent })
+        }
+
+        fn lead(&self) -> Leads<'_> {
+            Leads {
+                me: &self.me,
+                js: &self.js,
+                domain: None,
+                stores: self.stores.clone(),
+                keeping: Keeping::local(self.client.clone(), self.js.clone(), None),
+                wakes: self.wakes.clone(),
+                clocks: Clocks::default(),
+                escalate_after: None,
+                tick: Duration::from_mins(1),
+            }
+        }
+
+        async fn heartbeat(&self) {
+            let entry = ants_test_support::colony_entry(self.me.as_str(), "mac");
+            let key = subject::kv(COLONY_BUCKET, entry.key());
+            self.js.publish(key, serde_json::to_vec(&entry).unwrap().into()).await.unwrap().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_item_defers_replacement_until_the_prior_digest_can_be_replaced() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let id = |name: &str| format!("sq-{name}").parse::<TaskId>().unwrap();
+        let digest = |names: &[&str]| super::super::Digest {
+            items: names
+                .iter()
+                .map(|name| super::super::Item {
+                    concern: Concern::Held,
+                    task: id(name),
+                    priority: 2,
+                    line: format!("held task {name}"),
+                })
+                .collect(),
+        };
+        let mut memory = Memory::default();
+        lead.act(Plan { digest: digest(&["a", "b"]), ..Plan::default() }, &mut memory).await;
+        lead.act(
+            Plan {
+                digest: digest(&["b", "c"]),
+                unconfirmed: BTreeSet::from([(Concern::Held, id("a"))]),
+                ..Plan::default()
+            },
+            &mut memory,
+        )
+        .await;
+        assert_eq!(fixture.sent.locked().len(), 1, "the partial read leaves the original wake in place");
+        lead.act(Plan { digest: digest(&["a", "b", "c"]), ..Plan::default() }, &mut memory).await;
+        lead.act(Plan { digest: digest(&["b", "c", "d"]), ..Plan::default() }, &mut memory).await;
+        let sent = fixture.sent.locked().clone();
+        assert_eq!(sent.len(), 3);
+        for wake in &sent[..2] {
+            let mark = crate::delivery::attempts::withdraw(&fixture.marks, &fixture.me, &wake.id, &p("alice"), None)
+                .await
+                .unwrap();
+            assert!(matches!(mark, Some(ants_proto::MessageMark::Withdrawn { by, .. }) if by == fixture.me));
+        }
+        assert!(sent[2].text.contains("held task d"));
+        assert_eq!(
+            crate::delivery::attempts::withdraw(&fixture.marks, &fixture.me, &sent[2].id, &p("alice"), None)
+                .await
+                .unwrap(),
+            None,
+            "only the last digest is still unread"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cleared_item_does_not_block_a_new_digest_when_its_holder_later_fails() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let a: TaskId = "sq-a".parse().unwrap();
+        let digest = |concern, task: TaskId| super::super::Digest {
+            items: vec![super::super::Item { concern, line: task.to_string(), task, priority: 2 }],
+        };
+        let mut memory = Memory::default();
+        lead.act(Plan { digest: digest(Concern::Held, a.clone()), ..Plan::default() }, &mut memory).await;
+        lead.act(Plan::default(), &mut memory).await;
+        for _ in 0..2 {
+            lead.act(
+                Plan {
+                    digest: digest(Concern::Stalled, "sq-b".parse().unwrap()),
+                    unconfirmed: BTreeSet::from([(Concern::Held, a.clone())]),
+                    ..Plan::default()
+                },
+                &mut memory,
+            )
+            .await;
+        }
+        let sent = fixture.sent.locked().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].text.contains("sq-b"));
+        let replaced = crate::delivery::attempts::withdraw(&fixture.marks, &fixture.me, &sent[0].id, &p("alice"), None)
+            .await
+            .unwrap();
+        assert!(matches!(replaced, Some(ants_proto::MessageMark::Withdrawn { by, .. }) if by == fixture.me));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "observe which direct-get requests the lead sends")]
+    async fn a_heartbeat_burst_reuses_work_on_a_populated_board() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let mut directory = TeamDirectory::default();
+        directory.create(ants_proto::Team::new(p("squid"), fixture.me.clone(), p("alice")), None).unwrap();
+        assert!(crate::teams::write(&fixture.stores.teams, &directory, 0).await.unwrap());
+        let board: ants_proto::Board = serde_json::from_value(serde_json::json!({
+            "prefix": "sq", "title": "Squid", "team": "squid", "owner": "alice",
+            "created_by": "alice", "created_at": chrono::Utc::now(),
+        }))
+        .unwrap();
+        fixture.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+        let ids = crate::tasks::tests::fill(&fixture.js, "sq", 32, 3, 1024).await;
+        for id in ids {
+            let task = fixture.stores.last(&id).await.unwrap().unwrap();
+            let board = super::super::super::queue::OfBoard { team: Some(p("squid")), paused: false };
+            let row = super::super::super::queue::candidate(&task, &board, chrono::Utc::now()).unwrap();
+            fixture.stores.queue.put(&row.key(), serde_json::to_vec(&row).unwrap()).await.unwrap();
+        }
+        fixture.heartbeat().await;
+        let mut reads = fixture.client.subscribe("$JS.API.DIRECT.GET.>").await.unwrap();
+        fixture.client.flush().await.unwrap();
+        let count = async {
+            let task = subject::kv_stream(TASKS_BUCKET);
+            let queue = subject::kv_stream(TASK_QUEUE_BUCKET);
+            let colony = subject::kv_stream(COLONY_BUCKET);
+            let (mut saw_tasks, mut saw_queue) = (false, false);
+            while let Some(request) = reads.next().await {
+                let subject = request.subject.as_str();
+                if subject.ends_with(&colony) {
+                    break;
+                }
+                saw_tasks |= subject.ends_with(&task);
+                saw_queue |= subject.ends_with(&queue);
+            }
+            assert!(saw_tasks && saw_queue, "startup read both populated work streams before sampling colony");
+            let (_, bytes_before) = crate::tasks::tests::received(&fixture.client);
+            for _ in 0..12 {
+                fixture.heartbeat().await;
+            }
+            let mut colony_reads = 0;
+            let mut work_reads = 0;
+            let deadline = Instant::now() + DEBOUNCE + Duration::from_secs(1);
+            while let Ok(Some(request)) = tokio::time::timeout_at(deadline, reads.next()).await {
+                let subject = request.subject.as_str();
+                colony_reads += usize::from(subject.ends_with(&colony));
+                work_reads += usize::from(subject.ends_with(&task) || subject.ends_with(&queue));
+            }
+            let (_, bytes_after) = crate::tasks::tests::received(&fixture.client);
+            eprintln!(
+                "12 heartbeats: {work_reads} task/queue reads, {colony_reads} colony reads, {} received bytes",
+                bytes_after - bytes_before
+            );
+            assert_eq!((work_reads, colony_reads), (0, 1));
+        };
+        tokio::select! {
+            () = Box::pin(lead.run()) => panic!("lead loop stopped"),
+            result = tokio::time::timeout(Duration::from_secs(20), count) => result.unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn task_queue_and_colony_changes_signal_the_lead() {
+        let ant = p("zelda");
+        let rights = ants_proto::Permissions::for_user(&ant, ants_proto::Role::Ant);
+        let Some(server) = NatsServer::start_with(|_| {
+            format!(
+                r#"authorization {{ users: [
+                {{ user: "setup", password: "setup" }},
+                {{ user: "lead", password: "lead", permissions: {{ publish: {:?}, subscribe: {:?} }} }}
+            ] }}"#,
+                rights.publish, rights.subscribe
+            )
+        }) else {
+            return;
+        };
+        let connect = |user: &str| async_nats::ConnectOptions::with_user_and_password(user.to_owned(), user.to_owned());
+        let js = jetstream::new(connect("setup").connect(&server.url).await.unwrap());
+        crate::tasks::tests::with_log(&js).await;
+        js.create_key_value(crate::hub::colony_config(Duration::from_mins(2))).await.unwrap();
+        let lead = jetstream::new(
+            connect("lead")
+                .custom_inbox_prefix(ants_proto::inbox_prefix(&ant))
+                .request_timeout(Some(Duration::from_secs(5)))
+                .connect(&server.url)
+                .await
+                .unwrap(),
+        );
+        let mut watches = Box::pin(Watches::open(&lead)).await.unwrap();
+        let stream = subject::kv_stream(TASKS_BUCKET);
+        let before = crate::bus::server_now(&lead, &stream).await.unwrap();
+        for (bucket, key, expected) in [
+            (TASKS_BUCKET, "sq.task", Change::Work),
+            (TASK_QUEUE_BUCKET, "zelda.sq.task", Change::Work),
+            (COLONY_BUCKET, "zelda", Change::Colony),
+        ] {
+            js.publish(subject::kv(bucket, key), "{}".into()).await.unwrap().await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), watches.next()).await.unwrap(),
+                expected,
+                "{bucket}"
+            );
+        }
+        let after = crate::bus::server_now(&lead, &stream).await.unwrap();
+        assert!(after >= before);
+        assert!(crate::bus::server_now(&js, "missing").await.is_err());
+
+        let mut directory = TeamDirectory::default();
+        let team = p("squid");
+        let owner = p("alice");
+        directory.create(ants_proto::Team::new(team.clone(), ant.clone(), owner.clone()), None).unwrap();
+        let mut acknowledgements = Vec::new();
+        for n in 0..=ants_client::lasts::MULTI_LAST_MAX {
+            let board = Board {
+                prefix: format!("b{n:04}").parse().unwrap(),
+                title: "Squid".to_owned(),
+                description: None,
+                team: team.clone(),
+                owner: owner.clone(),
+                created_by: owner.clone(),
+                created_at: chrono::Utc::now(),
+                paused: None,
+                reviews: Vec::new(),
+                channel: None,
+            };
+            acknowledgements.push(
+                js.publish(
+                    subject::kv(ants_proto::BOARDS_BUCKET, &board.prefix),
+                    serde_json::to_vec(&board).unwrap().into(),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        for ack in acknowledgements {
+            ack.await.unwrap();
+        }
+        let stores = Stores::open(&lead, None).await.unwrap();
+        let boards = Leads::boards(&stores, &ant, &directory).await.unwrap();
+        assert_eq!(boards.len(), ants_client::lasts::MULTI_LAST_MAX + 1);
     }
 }

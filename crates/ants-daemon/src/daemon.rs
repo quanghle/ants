@@ -531,10 +531,10 @@ fn leads<'a>(
     crate::tasks::leads::follow::Leads {
         me: &config.ant,
         js: inbox.js,
+        domain: config.connection.js_domain.as_ref(),
         stores: tasks.stores.clone(),
         keeping: tasks.keeping.clone(),
         wakes: wakes.clone(),
-        colony: inbox.colony.clone(),
         clocks: config.dispatch.clocks,
         escalate_after: config.policy.escalation.after,
         tick: crate::tasks::leads::TICK,

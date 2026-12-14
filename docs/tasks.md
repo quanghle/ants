@@ -486,8 +486,10 @@ and waits on it with kind `task`; the lead may assign it to a human. A question 
 
 ## Clocks, stalls and the lead's digest
 
-The daemon of each ant that leads a board's team, or a team above it, looks at the board's clocks every minute
-([config.md](config/tasks.md#clocks)), measured from when the task came under its queue entry:
+The daemon of each ant that leads a board's team, or a team above it, refreshes the board and queue after changes to
+the task log or queue and at least once a minute. Colony updates reuse that task and queue snapshot while refreshing
+worker health. It uses the NATS server clock to measure time from when the task came under its queue entry
+([config.md](config/tasks.md#clocks)):
 
 | Entry | Clock (default) |
 |---|---|
@@ -505,8 +507,11 @@ The lead's notice is one digest, an own wake from `ants` on thread `digest-<lead
 still waits in the lead's queue, sent only when it holds something new: the stalled tasks that reached the lead, the
 tasks whose assignee is held (served by no daemon, paused, signed out, held by a provider limit or failing to start
 its harness, with no fallback answering), and the pool tasks no member pulled within 5 min while ants under the pool's team are
-idle. A board whose team has no lead, its own or above, gets no clocks, stalls, digest or notices; `ants doctor` warns
-of it.
+idle. A failed colony read supplies no evidence of an offline or idle ant. A failed queue read supplies no evidence
+that the holder has spare capacity. A contradictory queue entry pauses queue-based judgments for that task. An
+incomplete task snapshot pauses judgments for that board, and an unavailable server clock pauses timed judgments.
+An unread digest stays queued if an incomplete read prevents a safe replacement. A board whose team has no lead, its
+own or above, gets no clocks, stalls, digest or notices. `ants doctor` warns of it.
 
 ## Tasks for a person
 

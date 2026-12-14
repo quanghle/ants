@@ -125,6 +125,14 @@ impl Stores {
         Ok(reading::due_of(messages))
     }
 
+    /// Queue entries for decisions that require complete coverage of the holder.
+    async fn due_checked(&self, holder: &UserId) -> Result<Vec<TaskDue>> {
+        let latest = self.queue.lasts(&format!("{holder}.>")).await.context("reading what is due")?;
+        let (entries, unreadable) = reading::due_snapshot(latest.messages);
+        anyhow::ensure!(unreadable.is_empty(), "{} unreadable queue records", unreadable.len());
+        Ok(entries)
+    }
+
     /// Whether `ant` is an ant of the bus: it has an identity record.
     pub async fn is_ant(&self, ant: &UserId) -> Result<bool> {
         Ok(matches!(self.identities.lookup(ant.as_str()).await?, Lookup::Value(_)))

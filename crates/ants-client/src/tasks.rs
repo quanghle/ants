@@ -112,19 +112,26 @@ pub fn board_of(key: &str, value: Option<&[u8]>) -> Option<Board> {
 /// the order a daemon takes it up ([`due_order`]): what is due first, what is held ([`TaskDue::is_due`] false) after;
 /// an entry deleted, or not of its own key, left out.
 pub fn due_of(messages: impl IntoIterator<Item = KeyMessage>) -> Vec<TaskDue> {
+    due_snapshot(messages).0
+}
+
+/// The queue's entries and the keys whose latest live values could not be read.
+pub fn due_snapshot(messages: impl IntoIterator<Item = KeyMessage>) -> (Vec<TaskDue>, Vec<String>) {
     let mut last = std::collections::BTreeMap::new();
     for message in messages {
         last.insert(message.key.clone(), message.value);
     }
-    let mut due: Vec<TaskDue> = last
-        .into_iter()
-        .filter_map(|(key, value)| {
-            let entry = serde_json::from_slice::<TaskDue>(&value?).ok()?;
-            entry.check_key(&key).is_ok().then_some(entry)
-        })
-        .collect();
+    let mut due = Vec::new();
+    let mut unreadable = Vec::new();
+    for (key, value) in last {
+        let Some(value) = value else { continue };
+        match serde_json::from_slice::<TaskDue>(&value) {
+            Ok(entry) if entry.check_key(&key).is_ok() => due.push(entry),
+            _ => unreadable.push(key),
+        }
+    }
     due.sort_by(due_order);
-    due
+    (due, unreadable)
 }
 
 /// How `attempt` stands with the trail rule, as `task show` says it: `trail required; trail runs: RUN, …`, `trail

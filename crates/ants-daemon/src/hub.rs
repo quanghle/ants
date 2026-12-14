@@ -219,7 +219,7 @@ impl Object {
     /// every ant's durable consumer of the done states ([`ants_proto::done_reader`]); or the task queue, which every
     /// daemon follows for what is due to its ants. Such a bucket needs room for [`MAX_CONSUMERS`] too.
     pub fn watched(self) -> bool {
-        matches!(self, Self::Colony | Self::Channels | Self::Humans | Self::Threads | Self::TaskQueue)
+        matches!(self, Self::Colony | Self::Channels | Self::Humans | Self::Threads | Self::TaskQueue | Self::Tasks)
     }
 
     /// Whether the object must allow rollups: the forge's state, whose keys the forge purges one by one with a rollup

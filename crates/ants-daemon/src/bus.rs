@@ -44,6 +44,21 @@ pub const RETENTION: Duration = Duration::from_hours(30 * 24);
 /// directly by the length of an outage plus that: a day covers outages overnight.
 pub const DUPLICATE_WINDOW: Duration = Duration::from_hours(24);
 
+/// The server's clock now, as it stamps the answer to a stream info request for `stream`.
+pub(crate) async fn server_now(js: &jetstream::Context, stream: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    #[derive(serde::Deserialize)]
+    struct Info {
+        ts: Option<chrono::DateTime<chrono::Utc>>,
+        error: Option<serde_json::Value>,
+    }
+    let info = format!("STREAM.INFO.{stream}");
+    let answer: Info = js.request(info, &serde_json::json!({})).await.context("asking the server for the time")?;
+    if let Some(error) = answer.error {
+        anyhow::bail!("the server answered {error} to a stream info request");
+    }
+    answer.ts.context("the server's stream info carries no time")
+}
+
 /// Whether `e` or one of its causes is JetStream refusing a write for want of room in its store: "insufficient
 /// resources", err_code 10023.
 pub fn is_store_full(e: &(dyn std::error::Error + 'static)) -> bool {

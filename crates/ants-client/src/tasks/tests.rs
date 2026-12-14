@@ -102,7 +102,9 @@ fn boards_and_what_is_due_leave_out_entries_not_of_their_own_key() {
     let running = TaskDue { fence: Some(3), ..due("sq-r", DueReason::Running, 0) };
     let messages =
         vec![entry(&running), entry(&ready), entry(&fired), entry(&gone), message(5, &gone.key(), None), foreign];
-    let read = due_of(messages);
+    let (read, unreadable) = due_snapshot(messages.clone());
+    assert_eq!(unreadable, ["dev-b.sq.a"]);
+    assert_eq!(due_of(messages), read);
     assert_eq!(read, [fired, ready, running], "fired waits first, then priority, what is held last");
     assert_eq!(read.iter().filter(|d| d.is_due()).count(), 2);
 }
