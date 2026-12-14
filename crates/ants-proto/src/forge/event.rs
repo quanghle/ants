@@ -30,6 +30,14 @@ pub struct ForgeSubject {
 }
 
 impl ForgeSubject {
+    /// The subscription subject for live events of all repositories in one account.
+    pub fn account_events(account: &str) -> Result<String, ForgeError> {
+        if !is_name(account) {
+            return Err(ForgeError::Segment { what: "account", value: account.to_owned() });
+        }
+        Ok(format!("{PREFIX}{account}.>"))
+    }
+
     /// The subject of an event of the main branch of the repository `account`/`repo`.
     pub fn main(account: &str, repo: &str) -> Result<Self, ForgeError> {
         Self::new(account, repo, None)

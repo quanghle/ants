@@ -192,6 +192,23 @@ fn what_current_credentials_let_a_page_do_is_what_their_rights_allow() {
     assert!(listing_none.forge_read);
 }
 
+#[test]
+fn forge_read_requires_the_broad_forge_grant() {
+    for (grant, expected) in [
+        ("ants.forge.>", true),
+        ("ants.>", true),
+        ("ants.status.>", false),
+        ("ants.forge.*.*.pull.*", false),
+        ("ants.forge.x.x.pull.1", false),
+        ("ants.forge.x.x.>", false),
+        ("ants.forge.x.>", false),
+        ("ants.forge.*.>", false),
+    ] {
+        let rights = Permissions { subscribe: vec![grant.to_owned()], publish: Vec::new() };
+        assert_eq!(Capabilities::of(&rights, None, None).forge_read, expected, "{grant}");
+    }
+}
+
 /// The session of web credentials of `device` for `key` with `rights`.
 fn credentials_session(team: &Team, key: &KeyPair, device: DeviceId, rights: &Permissions) -> Session {
     let nats = json!({

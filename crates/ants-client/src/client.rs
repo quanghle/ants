@@ -340,13 +340,25 @@ impl Client {
         Ok(InboxFeed { messages })
     }
 
-    /// The events of the forge on the pull request `number` of the repository `repo` of the account `account` as they
-    /// are published, from now on: the page's live hints of a pull request, which a client takes as the sign to read the forge on. Fails
-    /// for a name or number no forge subject has. Credentials that may not hear the forge
-    /// ([`Capabilities::forge_read`]) get no error, as the server refuses a subscription after it was made: the feed
-    /// yields nothing, so a client asks `forge_read` first.
+    /// Live forge hints for the repositories of `account`, including main-branch events and new pull requests.
+    /// Fails for an invalid account name or without [`Capabilities::forge_read`].
+    pub async fn forge_account(&self, account: &str) -> Result<ForgeAccountFeed, Error> {
+        const WHAT: &str = "following the forge account";
+        if !self.session.capabilities.forge_read {
+            return Err(Error::invalid(WHAT, "the credentials do not allow reading forge events"));
+        }
+        let subject = ForgeSubject::account_events(account).map_err(|e| Error::invalid(WHAT, e))?;
+        let events = self.subscribe(WHAT, subject).await?;
+        Ok(ForgeAccountFeed { account: account.to_owned(), events })
+    }
+
+    /// Live forge events for pull request `number` in `account`/`repo`.
+    /// Fails for an invalid name or number or without [`Capabilities::forge_read`].
     pub async fn forge_pull(&self, account: &str, repo: &str, number: u64) -> Result<ForgePullFeed, Error> {
         const WHAT: &str = "following the pull request";
+        if !self.session.capabilities.forge_read {
+            return Err(Error::invalid(WHAT, "the credentials do not allow reading forge events"));
+        }
         let subject = ForgeSubject::pull(account, repo, number).map_err(|e| Error::invalid(WHAT, e))?.to_string();
         let events = self.subscribe(WHAT, subject.clone()).await?;
         Ok(ForgePullFeed { subject, events })
@@ -507,6 +519,41 @@ impl InboxFeed {
             let message = self.messages.next(None).await.map_err(|e| Error::transport("following the inbox", e))?;
             if let Some(envelope) = requests::heard(&message) {
                 return Ok(envelope);
+            }
+        }
+    }
+}
+
+/// A live hint to refresh forge state for a repository or a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeHint {
+    /// The forge account name.
+    pub account: String,
+    /// The repository name within the account.
+    pub repo: String,
+    /// The pull request number, absent for main-branch events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<u64>,
+}
+
+/// Live forge hints for one account ([`Client::forge_account`]). Dropping the feed ends the subscription.
+pub struct ForgeAccountFeed {
+    account: String,
+    events: Box<dyn Subscription>,
+}
+
+impl ForgeAccountFeed {
+    /// Wait for the next hint. Skip events from other accounts, stream relays and events that fail wire validation.
+    /// A valid event yields a hint regardless of its change kind. A closed subscription returns a transport error.
+    pub async fn next(&mut self) -> Result<ForgeHint, Error> {
+        loop {
+            let message =
+                self.events.next(None).await.map_err(|e| Error::transport("following the forge account", e))?;
+            if let Ok(ForgeSubject { account, repo, pull }) = ForgeSubject::parse(&message.subject)
+                && account == self.account
+                && requests::forge_event(&message).is_some()
+            {
+                return Ok(ForgeHint { account, repo, pull });
             }
         }
     }

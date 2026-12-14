@@ -330,7 +330,14 @@ ants auth user alice --human --web --public-key U... [--label "phone browser"] [
 | `ants.renew.<human>` | asking for the renewal of its own credentials |
 | `ants.memories.*` | reading an ant's core and provider memories ([a human's memories read](#a-humans-memories-read)) |
 
-With `--js-domain`, each JetStream and KV subject is allowed in its domain form too (`$JS.<domain>.API.…`), as for other credentials. They subscribe to `_INBOX.<human>.>` (the reply inboxes; the page connects under that prefix), `ants.inbox.<human>.>`, `ants.inbox.*.<human>` (what the human's other devices send), `ants.status.*.*`, `ants.memoried.*`, `ants.renew.<human>.reply` and `ants.forge.>` (the forge's events, live: ants-client's `Client::forge_pull` follows one pull request's subject and takes only what the forge published, never a message a stream relayed, and none that does not fit its subject and `Nats-Msg-Id`), which a human's `ants.>` covers as well.
+With `--js-domain`, each JetStream and KV subject is allowed in its domain form too (`$JS.<domain>.API.…`), as for other credentials. They subscribe to `_INBOX.<human>.>` (the reply inboxes; the page connects under that prefix), `ants.inbox.<human>.>`, `ants.inbox.*.<human>` (what the human's other devices send), `ants.status.*.*`, `ants.memoried.*`, `ants.renew.<human>.reply` and `ants.forge.>` for live forge events, which a human's `ants.>` covers as well.
+
+Ants-client sets `Capabilities::forge_read` when the subscription rights cover `ants.forge.>`. Narrower grants
+leave the capability disabled. Under the existing web grant, `Client::forge_account` subscribes to
+`ants.forge.<account>.>` for the selected Anthub account, and `Client::forge_pull` subscribes to a single known pull
+request. Both calls reject credentials without the capability before subscribing. Both skip stream-relayed events and
+events that fail validation against their subject and `Nats-Msg-Id`. The account feed also requires the subject to name
+the selected account. A wire-valid event can yield a hint regardless of change kind.
 
 Everything else is refused, among it all else a human's credentials allow: stream info, creating, updating or purging a stream or bucket (`ants_teams` among them), reading the boards and the task queue, stream info of the task log, or asking for a change of the tasks (`ants_boards`, `ants_task_queue`, `ants.taskadm.>`), reading or writing the colony's settings (`ants_colony_settings`), deleting a message, any consumer, setting up a leaf outbox or publishing in one (`ants.out.>`), writing a channel's, another human's or a machine's record or the assistant grant, sending an admin order, deciding a tool request, posting to a channel or to notes, sending under another sender, another human's read marker or presence, the channel read markers, and subscribing to `ants.>`.
 

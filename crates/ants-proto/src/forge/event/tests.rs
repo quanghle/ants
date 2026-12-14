@@ -261,3 +261,11 @@ fn a_member_is_always_named_with_its_account() {
         assert!(serde_json::from_value::<ForgeEvent>(event).is_err(), "{kind}");
     }
 }
+
+#[test]
+fn forge_account_events_validates_the_account_and_limits_the_wildcard_to_it() {
+    assert_eq!(ForgeSubject::account_events("my-account_1").unwrap(), "ants.forge.my-account_1.>");
+    for account in ["", "quang.ants", "*", ">", "quang.*", "quang.>", "a/b", "a b"] {
+        assert!(ForgeSubject::account_events(account).is_err(), "{account:?}");
+    }
+}

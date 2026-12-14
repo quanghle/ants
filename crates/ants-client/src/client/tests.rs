@@ -597,4 +597,80 @@ fn a_pull_request_s_forge_events_are_taken_only_as_the_forge_published_them() {
     assert!(matches!(block_on(client.forge_pull("quang", "ants", 0)), Err(Error { kind: ErrorKind::Invalid(_), .. })));
 }
 
+#[test]
+fn forge_account_yields_only_valid_hints_for_the_selected_account() {
+    let (server, client) = alice();
+    let mut feed = block_on(client.forge_account("quang")).unwrap();
+    let inner = server.0.borrow();
+    let [(filter, queue)] = inner.subscribed.as_slice() else { panic!("expected one subscription") };
+    assert_eq!(filter, "ants.forge.quang.>");
+    let queue = queue.clone();
+    drop(inner);
+
+    let event = |account: &str, repo: &str, pull: Option<u64>, kind: &str| {
+        let repository = format!("{account}/{repo}");
+        let (subject, link) = match pull {
+            Some(number) => (format!("ants.forge.{account}.{repo}.pull.{number}"), format!("#{number}")),
+            None => (format!("ants.forge.{account}.{repo}.main"), String::new()),
+        };
+        let mut payload = serde_json::json!({
+            "id": "event-1", "kind": kind, "source": "src", "sequence": 1, "base_url": "https://hub.example",
+            "repo": repository, "url": format!("https://hub.example/{repository}{link}"),
+        });
+        if let Some(number) = pull {
+            payload["pull"] = number.into();
+        }
+        if kind == "checks" {
+            payload["checks"] = serde_json::json!([{ "name": "build", "state": "failure" }]);
+        }
+        Message::new(subject, serde_json::to_vec(&payload).unwrap()).header("Nats-Msg-Id", "event-1")
+    };
+
+    // Model a transport that delivers messages outside the requested filter.
+    queue.borrow_mut().extend([
+        event("other", "ants", Some(12), "ready"),
+        event("quang-test", "ants", Some(12), "ready"),
+        Message { subject: "ants.status.dev-a.t1".into(), ..event("quang", "ants", Some(12), "ready") },
+    ]);
+    let ready = event("quang", "ants", Some(12), "ready");
+    server.say(ready.clone().header("Nats-Stream", "ANTS_FORGE"));
+    server.say(Message { reply: Some("$JS.ACK.x".into()), ..ready.clone() });
+    server.say(Message::new(ready.subject.as_str(), ready.payload.clone()).header("Nats-Msg-Id", "other"));
+    server.say(Message::new(ready.subject.as_str(), "not json").header("Nats-Msg-Id", "event-1"));
+    server.say(Message { subject: "ants.forge.quang.ants.pull.13".into(), ..ready.clone() });
+
+    server.say(event("quang", "ants", None, "checks"));
+    server.say(ready);
+    server.say(event("quang", "web", Some(42), "queued"));
+    server.say(event("quang", "other", Some(73), "future_kind"));
+
+    for expected in [
+        serde_json::json!({ "account": "quang", "repo": "ants" }),
+        serde_json::json!({ "account": "quang", "repo": "ants", "pull": 12 }),
+        serde_json::json!({ "account": "quang", "repo": "web", "pull": 42 }),
+        serde_json::json!({ "account": "quang", "repo": "other", "pull": 73 }),
+    ] {
+        let hint = block_on(feed.next()).unwrap();
+        assert_eq!(serde_json::to_value(&hint).unwrap(), expected);
+        assert_eq!(serde_json::from_value::<ForgeHint>(expected).unwrap(), hint);
+    }
+    assert!(matches!(block_on(feed.next()).unwrap_err().kind, ErrorKind::Transport(_)));
+
+    assert_eq!(Rc::strong_count(&queue), 3, "the feed owns the transport's subscription");
+    drop(feed);
+    assert_eq!(Rc::strong_count(&queue), 2, "dropping the feed drops the transport's subscription");
+}
+
+#[test]
+fn forge_feeds_reject_unsupported_credentials_and_invalid_accounts_without_subscribing() {
+    let (server, client) = alice();
+    let mut session = client.session().clone();
+    session.capabilities.forge_read = false;
+    let blind = Client::new(Rc::new(server.clone()), session);
+    assert!(matches!(block_on(blind.forge_account("quang")), Err(Error { kind: ErrorKind::Invalid(_), .. })));
+    assert!(matches!(block_on(blind.forge_pull("quang", "ants", 1)), Err(Error { kind: ErrorKind::Invalid(_), .. })));
+    assert!(matches!(block_on(client.forge_account("quang.*")), Err(Error { kind: ErrorKind::Invalid(_), .. })));
+    assert!(server.0.borrow().subscribed.is_empty());
+}
+
 mod threads;

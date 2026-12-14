@@ -9,11 +9,10 @@
 pub mod registration;
 pub mod renewal;
 
-use ants_proto::forge::ForgeSubject;
 use ants_proto::{
-    DeviceId, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, JwtError, MACHINES_BUCKET, Permissions, PermissionsVersion,
-    TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, UserId, is_web, js_domain_of, subject, verified_jwt,
-    verify_user_jwt,
+    DeviceId, FORGE_EVENTS, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, JwtError, MACHINES_BUCKET, Permissions,
+    PermissionsVersion, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, UserId, is_web, js_domain_of, subject,
+    verified_jwt, verify_user_jwt,
 };
 use chrono::{DateTime, Utc};
 use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD};
@@ -89,7 +88,8 @@ pub struct Capabilities {
     /// Read the task log ([`crate::client::Client::task`]), which a pull request's linked threads are resolved from
     /// ([`crate::client::Client::pull_threads`]): direct gets of the log's bucket.
     pub tasks_read: bool,
-    /// Hear the forge's events of a pull request ([`crate::client::Client::forge_pull`]).
+    /// Hear live forge events ([`crate::client::Client::forge_account`] and [`crate::client::Client::forge_pull`]).
+    /// Requires subscription rights covering `ants.forge.>`.
     pub forge_read: bool,
     /// The permissions version the credentials carry, none on a server without authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,7 +129,7 @@ impl Capabilities {
             memories_read: rights.publishes("ants.memories.x") && rights.hears("ants.memoried.x"),
             hub_version_read: rights.publishes(&holder),
             tasks_read: whole(TASKS_BUCKET),
-            forge_read: rights.hears(&ForgeSubject::pull("x", "x", 1).expect("a pull subject").to_string()),
+            forge_read: rights.hears(FORGE_EVENTS),
             permissions_version: version,
         }
     }
