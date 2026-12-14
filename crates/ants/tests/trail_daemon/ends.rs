@@ -45,9 +45,9 @@ impl Conductor {
         }
     }
 
-    /// The messages telling the end of `run`, and those inviting a rating of it, sent within `wait`.
-    async fn ends_sent(&mut self, run: &RunId, wait: Duration) -> (usize, usize) {
-        assert!(self.sends_no_step(wait).await);
+    /// The messages telling the end of `run`, and those inviting a rating of it, sent once its runs are settled.
+    async fn ends_sent(&mut self, run: &RunId) -> (usize, usize) {
+        assert!(self.sends_no_step().await);
         let of = |message: &Envelope, prefix: &str| message.text.starts_with(&format!("{prefix}Run {run} "));
         let told = self.told.iter().filter(|told| of(told, "")).count();
         let invited = self.invited.iter().filter(|invited| of(invited, "[ants] ")).count();
@@ -134,7 +134,8 @@ async fn a_run_whose_end_is_not_stored_at_first_stores_it_on_a_retry_and_tells_i
     limit_runs(&lead.js, 200_000).await;
     assert!(lead.reply(&step, "ab").await);
     eventually("the run ends in memory", async || lead.trails.status(&run).await.unwrap().header.finished()).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The pass storing the end failed and backs off: settled, its end not stored.
+    lead.trails.settled().await;
     assert_eq!(lead.header(&run).await.state, RunState::Running, "its end is not stored");
     limit_runs(&lead.js, -1).await;
 
@@ -143,7 +144,7 @@ async fn a_run_whose_end_is_not_stored_at_first_stores_it_on_a_retry_and_tells_i
     let told = lead.end_message(&run).await;
     assert!(told.text.contains(" is done ("), "{}", told.text);
     lead.invitation().await;
-    assert_eq!(lead.ends_sent(&run, Duration::from_secs(3)).await, (0, 0), "each is sent once");
+    assert_eq!(lead.ends_sent(&run).await, (0, 0), "each is sent once");
     eventually("the run is unlisted and forgotten", async || {
         !listed(&lead.js).await.contains(&run) && lead.trails.unfinished().is_empty()
     })
@@ -215,7 +216,7 @@ async fn a_run_s_end_message_is_sent_again_until_stored_and_once_more_on_a_resta
     assert_eq!(told.id.get_version_num(), 7);
     let invited = lead.invitation().await;
     assert_ne!(told.id, invited.id);
-    assert_eq!(lead.ends_sent(&run, Duration::from_millis(500)).await, (0, 0));
+    assert_eq!(lead.ends_sent(&run).await, (0, 0));
     eventually("the run is unlisted", async || !listed(&lead.js).await.contains(&run)).await;
 
     // A daemon stopped after storing the end and before telling it.
@@ -226,7 +227,7 @@ async fn a_run_s_end_message_is_sent_again_until_stored_and_once_more_on_a_resta
     let resent = again.end_message(&run).await;
     assert_eq!((resent.id, &resent.text), (told.id, &told.text), "the same message, which the bus keeps once");
     assert_eq!(again.invitation().await.id, invited.id);
-    assert_eq!(again.ends_sent(&run, Duration::from_millis(500)).await, (0, 0), "each sent once");
+    assert_eq!(again.ends_sent(&run).await, (0, 0), "each sent once");
     eventually("the run is unlisted again", async || !listed(&again.js).await.contains(&run)).await;
 }
 

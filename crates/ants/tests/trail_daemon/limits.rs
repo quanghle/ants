@@ -38,13 +38,13 @@ async fn a_run_past_its_compute_limit_fails_naming_it_and_a_resume_computes_agai
     let (error, limit) = failed(&lead, &run).await;
     assert_eq!(limit, Some(RunLimit::Compute), "{error}");
     assert!(error.contains("TimeoutError"), "{error}");
-    assert!(lead.sends_no_step(Duration::from_millis(200)).await);
+    assert!(lead.sends_no_step().await);
 
     // The resume computes again from the answer its journal holds, and fails the same way.
     lead.trails.resume(&run, &ants_test_support::human(), None).await.unwrap();
     let (again, limit) = failed(&lead, &run).await;
     assert_eq!(limit, Some(RunLimit::Compute), "{again}");
-    assert!(lead.sends_no_step(Duration::from_millis(200)).await, "the answered step is not asked again");
+    assert!(lead.sends_no_step().await, "the answered step is not asked again");
 }
 
 #[tokio::test]
@@ -106,7 +106,7 @@ b = await agent("b", ant="ops")
     let (error, limit) = failed(&lead, &run).await;
     assert_eq!(limit, Some(RunLimit::Session), "{error}");
     assert!(error.contains("passes the limit of 50000 bytes"), "{error}");
-    assert!(lead.sends_no_step(Duration::from_millis(200)).await);
+    assert!(lead.sends_no_step().await);
 
     lead.trails.resume(&run, &ants_test_support::human(), Some(TrailLimits::default())).await.unwrap();
     let b = lead.step().await;
@@ -141,7 +141,7 @@ len(x)
     let refused = lead.trails.resume(&run, &ants_test_support::human(), Some(TrailLimits::MAX)).await.unwrap_err();
     assert!(refused.contains("failed on its memory limit, which no resume raises"), "{refused}");
     assert!(matches!(lead.header(&run).await.state, RunState::Failed { .. }), "the run stays failed");
-    assert!(lead.sends_no_step(Duration::from_millis(200)).await, "the answered step is not asked again");
+    assert!(lead.sends_no_step().await, "the answered step is not asked again");
 }
 
 #[tokio::test]
@@ -192,6 +192,8 @@ async fn a_stop_while_the_script_computes_takes_effect_once_it_ends_listing_the_
         let human = ants_test_support::human();
         let stopping = lead.trails.stop(&run, &human);
         tokio::pin!(stopping);
+        // A stop that did not wait would answer on a round trip to the bus; no event tells it still waits, so the
+        // wait is real, kept short.
         let early = tokio::time::timeout(Duration::from_millis(300), &mut stopping).await;
         assert!(early.is_err(), "the stop waits for the computation to end: {early:?}");
         std::fs::write(&go, "").unwrap();
@@ -203,7 +205,7 @@ async fn a_stop_while_the_script_computes_takes_effect_once_it_ends_listing_the_
     assert_eq!(waiting, [(ant("ops"), b.id)], "the step sent as the computation ended is for the human to withdraw");
     assert_eq!(lead.header(&run).await.state, RunState::Stopped { by: ants_test_support::human() });
     assert!(lead.reply(&b, "late").await, "the stopped step's reply is not prompted");
-    assert!(lead.sends_no_step(Duration::from_millis(500)).await);
+    assert!(lead.sends_no_step().await);
 
     lead.trails.resume(&run, &ants_test_support::human(), None).await.unwrap();
     let again = lead.step().await;
@@ -225,7 +227,7 @@ async fn a_run_stopped_before_its_daemon_restarted_resumes_from_its_record() {
     drop(lead);
 
     let mut again = conductor(&server, &ants_binary(), Vec::new()).await;
-    assert!(again.sends_no_step(Duration::from_secs(1)).await, "a stopped run stays stopped");
+    assert!(again.sends_no_step().await, "a stopped run stays stopped");
     assert!(again.reply(&b, "late").await, "the stopped step's reply is not prompted after the restart");
     assert_eq!(again.header(&run).await.state, RunState::Stopped { by: ants_test_support::human() });
     again.trails.resume(&run, &ants_test_support::human(), None).await.unwrap();
@@ -280,7 +282,7 @@ await parallel(*[agent(prompt + f"f{i}", ant="dev", label=f"f{i}") for i in rang
     assert_eq!(limit, Some(RunLimit::Session), "{error}");
     let max = ants_daemon::trail::MAX_RECORD;
     assert!(error.contains(&format!(" bytes, past the {max} it holds")), "{error}");
-    assert!(lead.sends_no_step(Duration::from_millis(200)).await, "a step went out");
+    assert!(lead.sends_no_step().await, "a step went out");
     assert_eq!(lead.header(&run).await.steps, 0, "the steps of the failed pass never went out");
 
     // A record of the largest size the check lets through fits NATS's payload.

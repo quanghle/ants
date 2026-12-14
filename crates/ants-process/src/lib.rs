@@ -87,7 +87,9 @@ mod tests {
             })
             .await
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        while polls.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
         for _ in 0..20 {
             let mut other = Command::new("true").spawn().unwrap();
             assert!(wait(&mut other).await.unwrap().success());

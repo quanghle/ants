@@ -35,11 +35,11 @@ async fn a_fork_wakes_its_navigator_once_across_restarts() {
         second.header(&run).await.navigation.is_some_and(|navigation| navigation.woken)
     })
     .await;
-    assert!(second.wakes_no_one(Duration::from_millis(300)).await);
+    assert!(second.wakes_no_one().await);
     drop(second);
 
     let mut third = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
-    assert!(third.wakes_no_one(Duration::from_millis(800)).await, "a navigator woken is not woken again");
+    assert!(third.wakes_no_one().await, "a navigator woken is not woken again");
     let finish = navigate(&run, NavigateAction::Finish, "nothing to fix after all");
     answer_now(&third.trails, &ant("lead"), finish).await.unwrap();
     assert_eq!(third.result(&run).await, Value::Null);
@@ -65,7 +65,7 @@ async fn a_route_change_under_ask_waits_for_its_navigator_to_take_or_refuse_it()
     assert_eq!(woken.navigates.as_deref().unwrap().kind, NavigationKind::Request);
     assert!(woken.text.contains("to decide a route change asked at navigated"), "{}", woken.text);
     assert!(woken.text.contains("dev asks a detour to lint once step 0 is answered: style first"), "{}", woken.text);
-    assert!(lead.sends_no_step(Duration::from_millis(300)).await, "the run waits on its navigator");
+    assert!(lead.sends_no_step().await, "the run waits on its navigator");
     let mcp = lead_mcp(&dir, &lead.js, &lead.trails).await;
     let asked =
         Envelope::new(ants_test_support::human(), ant("lead"), "status").with_owner(Some(ants_test_support::human()));

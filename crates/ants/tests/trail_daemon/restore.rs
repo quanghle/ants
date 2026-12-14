@@ -116,7 +116,7 @@ async fn a_restarted_daemon_finishes_a_run_without_sending_a_step_again() {
     drop(lead);
 
     let mut again = conductor(&server, &ants_binary(), Vec::new()).await;
-    assert!(again.sends_no_step(Duration::from_secs(2)).await, "no step is sent twice");
+    assert!(again.sends_no_step().await, "no step is sent twice");
     assert!(again.reply(&a, "A again").await, "the answered step's later reply is not prompted");
     assert!(again.reply(&b, "B").await, "the restored run takes the reply of a step sent before the restart");
     assert_eq!(again.ended(&run).await, RunState::Done { result: json!(["A", "B"]) });
@@ -194,7 +194,7 @@ async fn a_missing_snapshot_is_replayed_but_an_incompatible_snapshot_is_preserve
             assert!(error.contains("migrate the run's records manually"), "{error}");
             assert_eq!(again.session(&run).await.1["snapshot"], snapshot);
         }
-        assert!(again.sends_no_step(Duration::from_millis(200)).await, "no step is sent again");
+        assert!(again.sends_no_step().await, "no step is sent again");
     }
 }
 
@@ -252,7 +252,7 @@ async fn a_fired_run_stored_but_not_listed_is_continued_by_its_firing_delivered_
     assert!(again.trails.unfinished().is_empty(), "the index lists no run");
     assert_eq!(again.trails.start_fired(&firing, &start).await.unwrap(), run, "delivered again");
     assert_eq!(again.trails.unfinished().len(), 1, "the stored run is continued");
-    assert!(again.sends_no_step(Duration::from_secs(2)).await, "its step is not sent again");
+    assert!(again.sends_no_step().await, "its step is not sent again");
     let listed = runs.get(trail_runs_index_key(&ant("lead"))).await.unwrap().unwrap();
     assert_eq!(serde_json::from_slice::<TrailRunIndex>(&listed).unwrap().runs, vec![run.clone()]);
     assert!(again.reply(&step, "A").await);

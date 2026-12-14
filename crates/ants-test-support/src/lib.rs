@@ -171,6 +171,39 @@ pub async fn eventually_every(every: Duration, limit: Duration, what: &str, mut 
     }
 }
 
+/// A named pipe a test's child tells it a line through, awaited as it arrives instead of polled for in a file: `path`
+/// is for the child's `echo ... > path`, which does not block, as the test holds the pipe open.
+#[cfg(unix)]
+pub struct Told {
+    path: PathBuf,
+    lines: tokio::io::BufReader<tokio::net::unix::pipe::Receiver>,
+}
+
+#[cfg(unix)]
+impl Told {
+    /// Make the named pipe at `path`, which must not exist; needs a Tokio runtime.
+    pub fn at(path: &Path) -> Self {
+        let status = Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(status.success(), "mkfifo {}: {status}", path.display());
+        // Opened for reading and writing, the open does not wait for the child, and the pipe never reads as ended.
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+        let receiver = tokio::net::unix::pipe::Receiver::from_file(file).unwrap();
+        Self { path: path.to_owned(), lines: tokio::io::BufReader::new(receiver) }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The next line the child wrote, without its end of line.
+    pub async fn line(&mut self) -> String {
+        use tokio::io::AsyncBufReadExt as _;
+        let mut line = String::new();
+        self.lines.read_line(&mut line).await.unwrap();
+        line.trim_end().to_owned()
+    }
+}
+
 /// Wait until `check` gives a value, polling at pauses growing from 2 ms up to `every` for up to `limit`, without an
 /// async runtime; panics with the state `check` last described otherwise.
 pub fn wait_until<T>(limit: Duration, every: Duration, mut check: impl FnMut() -> Result<T, String>) -> T {

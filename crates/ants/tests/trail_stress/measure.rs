@@ -71,6 +71,7 @@ impl Memory {
                     if let Some(kb) = private_kb() {
                         peak.fetch_max(kb, Ordering::Relaxed);
                     }
+                    // The sampling period of a thread of its own, not a wait for anything.
                     std::thread::sleep(Duration::from_millis(100));
                 }
             })

@@ -345,16 +345,10 @@ async fn a_nested_run_s_trail_call_on_the_route_of_its_step_s_run_is_refused_and
     let client = mcp_client(&dev, &step.thread_id).await;
     let script =
         format!("{META}try:\n    await trail(\"deploy\")\nexcept RuntimeError as e:\n    result = str(e)\nresult\n");
-    let (ok, text) = call(&client, "run_trail", json!({"reason": "a test", "script": script})).await;
+    let (ok, text) = call(&client, "run_trail", json!({"reason": "a test", "script": script, "wait": true})).await;
     assert!(ok, "{text}");
-    let nested = started(&text);
-    let ended = loop {
-        let header = dev_trails.run(&nested).await.unwrap().unwrap();
-        if header.finished() {
-            break header;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    let nested: RunId = text.strip_prefix("Run ").unwrap().split_once(' ').unwrap().0.parse().unwrap();
+    let ended = dev_trails.run(&nested).await.unwrap().unwrap();
     let RunState::Done { result } = &ended.state else { panic!("not done: {:?}", ended.state) };
     let refused = format!("trail deploy is on the route of run {root}, whose step run {nested} spends from");
     assert!(result.as_str().unwrap().contains(&refused), "{result}");

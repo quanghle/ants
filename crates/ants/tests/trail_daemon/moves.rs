@@ -239,7 +239,7 @@ async fn a_switch_and_return_comes_back_at_its_return_point_with_the_route_s_res
     assert_eq!(moves(&header), expected, "{:?}", header.route);
     assert_eq!(header.route.last().unwrap().at.as_deref(), Some("report"));
     assert!(header.returns.is_empty(), "the return point is used");
-    assert!(lead.sends_no_step(Duration::from_millis(300)).await);
+    assert!(lead.sends_no_step().await);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

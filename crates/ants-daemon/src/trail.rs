@@ -212,6 +212,9 @@ struct Inner {
     unrestored: Mutex<load::Unrestored>,
     wake: mpsc::UnboundedSender<RunId>,
     woken: tokio::sync::Mutex<mpsc::UnboundedReceiver<RunId>>,
+    /// The runs woken and not yet taken up, plus the passes driving: nothing is left to send while it is zero
+    /// ([`Trails::settled`]).
+    busy: tokio::sync::watch::Sender<usize>,
     /// The run_trail calls waiting on the end of the runs they started ([`EndWait`]).
     waiters: Mutex<HashMap<RunId, tokio::sync::oneshot::Sender<TrailRun>>>,
     /// Held while a run answering a step is started or resumed within the step's grant.
@@ -355,6 +358,7 @@ impl Trails {
             unrestored: Mutex::default(),
             wake,
             woken: tokio::sync::Mutex::new(woken),
+            busy: tokio::sync::watch::Sender::new(0),
             waiters: Mutex::default(),
             answering: tokio::sync::Mutex::new(()),
             changing: Mutex::default(),
@@ -481,8 +485,19 @@ impl Trails {
     }
 
     fn wake(&self, run: &RunId) {
+        self.inner.busy.send_modify(|busy| *busy += 1);
         // The receiver lives as long as the trails.
         let _ = self.inner.wake.send(run.clone());
+    }
+
+    /// Resolve once no run is woken or being driven: every step, end and wake of a navigator the runs known so far
+    /// call for has been sent, and none follows unless something new reaches the conductor. A run held while paused
+    /// or waiting on its answers does not keep it from resolving, nor does a wall time not yet passed. A test's
+    /// stand-in for waiting out a silence.
+    pub async fn settled(&self) {
+        let mut busy = self.inner.busy.subscribe();
+        // The sender lives as long as the trails.
+        let _ = busy.wait_for(|busy| *busy == 0).await;
     }
 
     /// Ignore further replies on `call`'s thread; a trail() call's is its child run's own.

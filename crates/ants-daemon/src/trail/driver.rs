@@ -55,10 +55,13 @@ impl Trails {
                             tracing::info!("paused: holding the passes and steps of its trail runs");
                         }
                         held.insert(run);
+                        self.unbusy();
                     } else if driving.insert(run.clone()) {
+                        // The wake becomes the pass: still busy.
                         drivers.push(self.drive(run));
                     } else {
                         again.insert(run);
+                        self.unbusy();
                     }
                 }
                 Some(run) = drivers.next() => {
@@ -66,6 +69,7 @@ impl Trails {
                     if again.remove(&run) {
                         self.wake(&run);
                     }
+                    self.unbusy();
                 }
                 Ok(()) = paused.changed() => {
                     if paused.borrow_and_update().is_none() {
@@ -75,6 +79,10 @@ impl Trails {
                 () = sleep => self.wake_overdue(),
             }
         }
+    }
+
+    fn unbusy(&self) {
+        self.inner.busy.send_modify(|busy| *busy -= 1);
     }
 
     /// When the first run not woken for its wall time yet is due to fail.
@@ -105,7 +113,10 @@ impl Trails {
             let mut delay = RETRY_FIRST;
             while let Err(e) = self.pass(&slot).await {
                 tracing::warn!(run = %run, error = format!("{e:#}"), retry_in = ?delay, "driving a trail run");
+                // Backing off, the run has nothing in hand: settled, its next pass woken by none.
+                self.unbusy();
                 tokio::time::sleep(delay).await;
+                self.inner.busy.send_modify(|busy| *busy += 1);
                 delay = (delay * 2).min(RETRY_MAX);
             }
             run

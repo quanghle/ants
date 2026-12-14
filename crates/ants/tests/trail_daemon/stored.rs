@@ -32,7 +32,7 @@ async fn a_reply_whose_journal_entry_is_not_stored_is_not_taken_and_is_taken_whe
         lead.trails.take(&reply).await.is_err(),
         "a reply whose entry is not stored is left for the inbox to redeliver"
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    lead.trails.settled().await;
     assert!(!lead.trails.status(&run).await.unwrap().header.finished(), "the run did not take the answer");
     let runs = DirectKv::new(&lead.js, None, TRAIL_RUNS_BUCKET).await.unwrap();
     assert!(runs.get(trail_call_key(&ant("lead"), &run, call)).await.unwrap().is_none());
@@ -61,7 +61,7 @@ async fn a_step_stored_unsent_goes_out_after_a_restart_under_its_message_id() {
     let resent = again.step().await;
     assert_eq!((resent.id, &resent.thread_id), (b.id, &b.thread_id), "the same message, which the bus keeps once");
     assert_eq!((&resent.to, &resent.text), (&b.to, &b.text));
-    assert!(again.sends_no_step(Duration::from_millis(500)).await, "sent once");
+    assert!(again.sends_no_step().await, "sent once");
     eventually("the step is stored sent", async || again.session(&run).await.0.pending.iter().all(|call| call.sent))
         .await;
     assert!(again.reply(&b, "B").await);

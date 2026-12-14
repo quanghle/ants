@@ -231,14 +231,14 @@ pub(crate) mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        std::fs::create_dir_all(dir()).unwrap();
         let pid_file = dir().join("waiting.pid");
         let _ = std::fs::remove_file(&pid_file);
+        let mut told = ants_test_support::Told::at(&pid_file);
+        // Its stdout and stderr closed before it tells its pid, so both ends are in before the test goes on.
         let waiting = fake(
             "waiting",
-            &format!(
-                "cat >/dev/null; echo $$ > '{}.new'; mv '{0}.new' '{0}'; exec sleep 30 >&- 2>&-",
-                pid_file.display()
-            ),
+            &format!("cat >/dev/null; exec >&- 2>&-; echo $$ > '{}'; exec sleep 30", pid_file.display()),
         );
         let polls = Arc::new(AtomicUsize::new(0));
         let polled = polls.clone();
@@ -250,14 +250,11 @@ pub(crate) mod tests {
             })
             .await
         });
-        let pid = loop {
-            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
-                break pid.trim().to_owned();
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        // Its stdout and stderr closed, the worker's wait is all the call waits for.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let pid = told.line().await;
+        // Its stdout and stderr closed, the worker's wait is all the call waits for: let the call take in their ends.
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
         let before = polls.load(Ordering::Relaxed);
         for _ in 0..20 {
             let mut other = Command::new("true").spawn().unwrap();

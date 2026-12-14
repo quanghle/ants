@@ -77,7 +77,7 @@ async fn fan_out_steps(lead: &mut Conductor) -> (Envelope, Envelope) {
     let mut to = [first.to.as_str(), second.to.as_str()];
     to.sort_unstable();
     assert_eq!(to, ["dev", "ops"], "each call goes out once");
-    assert!(lead.sends_no_step(Duration::from_secs(1)).await, "a call went out twice");
+    assert!(lead.sends_no_step().await, "a call went out twice");
     (first, second)
 }
 
@@ -117,7 +117,7 @@ async fn resumes_of_one_run_asked_at_once_resume_it_once_and_a_stop_beside_one_s
     assert_eq!(outcomes[0], TrailOutcome::Resumed { run: run.clone() });
     assert!(matches!(&outcomes[1], TrailOutcome::Stopped { run: stopped, .. } if *stopped == run), "{outcomes:?}");
     assert_eq!(lead.header(&run).await.state, RunState::Stopped { by: human.clone() });
-    while !lead.sends_no_step(Duration::from_millis(500)).await {}
+    while !lead.sends_no_step().await {}
     assert!(lead.trails.status(&run).await.unwrap().header.state == RunState::Stopped { by: human.clone() });
 
     lead.trails.resume(&run, &human, None).await.unwrap();
@@ -178,7 +178,7 @@ r = await parallel(human([{"question": "ok?", "options": ["yes", "no"]}]), agent
     assert!(lead.reply(&x, "X").await);
     let RunState::Failed { error, limit } = lead.ended(&run).await else { panic!("not failed") };
     assert_eq!(limit, Some(RunLimit::Turns), "{error}");
-    assert!(lead.sends_no_step(Duration::from_millis(200)).await, "a step of the failed pass went out");
+    assert!(lead.sends_no_step().await, "a step of the failed pass went out");
     assert_eq!(lead.header(&run).await.steps, 1, "the step sent alone counts");
 
     let limits = TrailLimits { steps: 3, turns: 10, ..TrailLimits::default() };
@@ -289,7 +289,7 @@ async fn a_run_its_firing_continues_beside_a_resume_or_a_stop_of_it_is_continued
         Ok(_) => {
             assert_eq!(state, RunState::Stopped { by: human.clone() });
             assert_eq!(third.header(&run).await.state, state, "stored stopped");
-            assert!(third.sends_no_step(Duration::from_secs(1)).await, "a stopped run sends no step");
+            assert!(third.sends_no_step().await, "a stopped run sends no step");
         }
         Err(error) => {
             assert_eq!(error, format!("lead conducts no run {run}"));
@@ -399,7 +399,7 @@ await parallel(agent("build it", ant="dev", tips="build"), agent("review it", ca
     assert_eq!(lead.ended(&run).await, RunState::Done { result: json!(["built", "looks good"]) });
     let header = lead.header(&run).await;
     assert_eq!((header.steps, header.turns), (2, 2), "each reply spent a turn of the run");
-    assert!(lead.sends_no_step(Duration::from_millis(200)).await, "no step went twice");
+    assert!(lead.sends_no_step().await, "no step went twice");
 }
 
 #[tokio::test]
@@ -456,7 +456,7 @@ await human([{"question": "Ship it?", "options": ["yes", "no"]}])
     let waiting = Runs { waiting: 1, questions: 1, ..Runs::default() };
     assert_eq!(lead.trails.measured(), waiting, "the metrics count the run waiting and its question");
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    lead.trails.settled().await;
     let answer = Envelope::answering(&asked, ants_test_support::human(), vec![Pick::option(1)]).unwrap();
     assert!(lead.trails.take(&answer).await.unwrap());
     assert_eq!(lead.ended(&run).await, RunState::Done { result: json!("yes") });
@@ -485,7 +485,7 @@ async fn a_stopped_run_gives_up_its_steps_and_resumes_with_fresh_ones() {
     assert_eq!((&told.to, &told.thread_id), (&human, &lead.header(&run).await.thread), "{told:?}");
     assert!(told.text.contains("was stopped by human") && told.text.contains("ants trail resume"), "{}", told.text);
     assert!(lead.reply(&first, "late").await, "a stopped step's reply is not prompted");
-    assert!(lead.sends_no_step(Duration::from_secs(1)).await);
+    assert!(lead.sends_no_step().await);
     assert!(lead.trails.stop(&run, &human).await.is_err(), "a run stops once");
 
     lead.trails.resume(&run, &human, None).await.unwrap();
@@ -744,7 +744,8 @@ async fn admin_orders_stop_and_resume_a_run_once_the_conductor_s_daemon_is_back(
         moves: ants_daemon::admin::moves::Kept::default(),
     };
     let taking = tokio::spawn(ants_daemon::admin::serve(js.clone(), None, orders));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The order held for lead's runs has nothing to observe, being held inside the serving task: the wait is real.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(lead.header(&run).await.state, RunState::Running, "not stopped before lead conducts its runs");
     let conducted = restarts.conduct(&ant("lead"), &lead.trails);
     let stopped = order_outcome(&js, &stop).await;
@@ -796,7 +797,7 @@ async fn a_paused_conductor_starts_no_run_and_holds_its_runs_steps_until_resumed
     let first = lead.step().await;
     lead.pause.replace(&ants_daemon::pause::Pause::new(true));
     assert!(lead.reply(&first, "1").await, "a reply waiting is taken");
-    assert!(lead.sends_no_step(Duration::from_millis(500)).await, "no step goes out while paused");
+    assert!(lead.sends_no_step().await, "no step goes out while paused");
     let human = ants_test_support::human();
     let start = StartRun {
         trail: TrailSource::Script(format!("{META}{script}")),

@@ -71,7 +71,12 @@ async fn the_keeper_writes_an_ant_s_own_trails_only() {
     let mut replies = b.subscribe(subject::save_trail_reply(&p("dev-a"))).await.unwrap();
     let forged = remove("dev-a", "deploy", seq);
     b.publish(subject::save_trail(&p("dev-b")), serde_json::to_vec(&forged).unwrap().into()).await.unwrap();
-    assert!(tokio::time::timeout(Duration::from_millis(500), replies.next()).await.is_err());
+    b.flush().await.unwrap();
+    // The keeper takes requests as they come: once it answers a later one, the forged request was dropped, and the
+    // first answer on dev-a's subject is that later one's.
+    assert_eq!(request(&a, &saving).await.unwrap(), Some(SaveTrailOutcome::Done));
+    let first: SaveTrailReply = serde_json::from_slice(&replies.next().await.unwrap().payload).unwrap();
+    assert_eq!(first.request_id, saving.id, "no answer to the forged request");
     assert_eq!(last("deploy").await, seq, "unchanged");
 
     let replaced = SavedTrail { script: "agent('ship')".to_owned(), ..trail("deploy", "dev-a") };

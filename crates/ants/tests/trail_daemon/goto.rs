@@ -77,7 +77,7 @@ async fn a_run_goes_from_trail_to_trail_and_back_to_a_later_waypoint_of_the_firs
     assert!(first_calls.windows(2).all(|pair| pair[0] < pair[1]), "{first_calls:?}");
     assert_eq!(header.route[3].args, json!({"bug": "crash", "version": "v2"}), "the goto's state is the leg's input");
     assert_eq!((&header.thread, header.steps, header.limits), (&thread, 3, TrailLimits::default()));
-    assert!(lead.sends_no_step(Duration::from_millis(300)).await);
+    assert!(lead.sends_no_step().await);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -165,7 +165,7 @@ async fn a_goto_inside_parallel_drops_its_sibling_steps() {
     assert!(lead.reply(&a, "late").await, "a dropped step's reply is not prompted");
     assert!(lead.reply(&after, "done").await);
     assert_eq!(lead.result(&run).await, json!("done"));
-    assert!(lead.sends_no_step(Duration::from_millis(300)).await, "{:?}", lead.told);
+    assert!(lead.sends_no_step().await, "{:?}", lead.told);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -206,7 +206,7 @@ async fn a_leg_goes_on_from_its_pinned_script_after_a_restart_or_a_replay() {
         drop(lead);
 
         let mut again = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
-        assert!(again.sends_no_step(Duration::from_secs(2)).await, "no step is sent twice, replayed: {replayed}");
+        assert!(again.sends_no_step().await, "no step is sent twice, replayed: {replayed}");
         assert!(again.reply(&c, "C").await);
         assert_eq!(again.result(&run).await, json!("ABC"), "replayed: {replayed}");
         let header = again.header(&run).await;
@@ -289,7 +289,7 @@ async fn a_restart_after_a_goto_stored_its_next_leg_gives_up_the_steps_of_the_le
     assert!(again.reply(&yours, "late").await, "a reply to a step given up is not prompted");
     assert!(again.reply(&next, "done").await);
     assert_eq!(again.result(&run).await, json!("done"));
-    assert!(again.sends_no_step(Duration::from_millis(300)).await);
+    assert!(again.sends_no_step().await);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -301,6 +301,7 @@ async fn a_stop_before_the_restarted_run_s_first_pass_lists_the_steps_of_the_leg
     let mut again = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
     // Not polled yet: the run gets no pass before the stop.
     again.serving.abort();
+    let _ = (&mut again.serving).await;
 
     let human = ants_test_support::human();
     let waiting = again.trails.stop(&run, &human).await.unwrap();
@@ -311,7 +312,7 @@ async fn a_stop_before_the_restarted_run_s_first_pass_lists_the_steps_of_the_leg
     let mark: MessageMark = serde_json::from_slice(&mark).unwrap();
     assert!(matches!(&mark, MessageMark::Withdrawn { by, .. } if *by == human), "withdrawn: {mark:?}");
     assert!(again.reply(&yours, "late").await, "a reply to a step given up is not prompted");
-    assert!(again.sends_no_step(Duration::from_millis(300)).await);
+    assert!(again.sends_no_step().await);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

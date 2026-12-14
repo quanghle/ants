@@ -67,7 +67,7 @@ async fn goes_on_once(lead: &mut Conductor, run: &RunId, child: &RunId, result: 
     assert_eq!((&taken.run, taken.result.as_deref()), (child, Some(result)));
     let ends = lead.detour_ends(run).await;
     assert_eq!(ends, [format!("The detour to lint that dev took answering step 0 ended: {result}")]);
-    assert!(lead.sends_no_step(Duration::from_millis(300)).await, "the run goes on once");
+    assert!(lead.sends_no_step().await, "the run goes on once");
 }
 
 #[tokio::test]
@@ -97,7 +97,7 @@ async fn a_run_stopped_while_its_detour_runs_stops_it_and_resumed_hands_the_step
     let ended = lead.notes(&lead.header(&child).await.thread, 2).await.pop().unwrap();
     assert!(ended.ends_with(&format!("; `ants trail resume {run}` continues it.")), "the parent's resume: {ended}");
     assert!(lead.reply(&linting, "late").await, "the stopped detour's step's reply is not prompted");
-    assert!(lead.sends_no_step(Duration::from_secs(1)).await);
+    assert!(lead.sends_no_step().await);
     assert!(lead.detour_ends(&run).await.is_empty());
 
     lead.trails.resume(&run, &human, None).await.unwrap();
@@ -121,7 +121,7 @@ async fn a_conductor_restarted_while_a_detour_runs_takes_its_end_and_hands_the_s
     drop(lead);
 
     let mut lead = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
-    assert!(lead.sends_no_step(Duration::from_secs(2)).await, "neither the detour nor the run sends a step again");
+    assert!(lead.sends_no_step().await, "neither the detour nor the run sends a step again");
     assert!(lead.reply(&linting, "clean").await, "the restored detour takes the reply of its step");
     Box::pin(goes_on_once(&mut lead, &run, &child, "done: clean")).await;
     assert_eq!(lead.header(&run).await.steps, 4);
@@ -185,7 +185,7 @@ async fn woken_after_the_detour(lead: &mut Conductor, run: &RunId, thread: &Thre
         lead.header(run).await.navigation.is_some_and(|navigation| navigation.woken && navigation.detour.is_none())
     })
     .await;
-    assert!(lead.wakes_no_one(Duration::from_millis(300)).await, "woken once");
+    assert!(lead.wakes_no_one().await, "woken once");
 }
 
 #[tokio::test]
@@ -231,7 +231,7 @@ async fn the_navigator_s_detour_runs_on_across_a_restart_and_its_end_wakes_the_n
     drop(lead);
 
     let mut lead = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
-    assert!(lead.wakes_no_one(Duration::from_secs(2)).await, "no step again, and no wake while the detour runs");
+    assert!(lead.wakes_no_one().await, "no step again, and no wake while the detour runs");
     let navigation = lead.header(&run).await.navigation.expect("the run waits on its navigator");
     assert_eq!(navigation.detour.as_ref(), Some(&child));
     let go = Navigate { trail: Some("fix".parse().unwrap()), ..navigate(&run, NavigateAction::Go, "too soon") };
@@ -242,7 +242,7 @@ async fn the_navigator_s_detour_runs_on_across_a_restart_and_its_end_wakes_the_n
     drop(lead);
 
     let mut lead = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
-    assert!(lead.wakes_no_one(Duration::from_millis(800)).await, "a navigator woken is not woken again");
+    assert!(lead.wakes_no_one().await, "a navigator woken is not woken again");
     answer_now(&lead.trails, &ant("lead"), go).await.unwrap();
     let fixing = lead.step().await;
     let carried = "fix ants-1\n\nDetours taken on this run, by the ants answering its steps:\n- trail probe by lead, \
@@ -255,7 +255,7 @@ async fn the_navigator_s_detour_runs_on_across_a_restart_and_its_end_wakes_the_n
     assert_eq!((&taken.run, taken.result.as_deref()), (&child, Some("done: a null pointer")));
     assert_eq!(header.route.len(), 2);
     assert_eq!(lead.ended(&child).await, RunState::Done { result: json!("a null pointer") });
-    assert!(lead.sends_no_step(Duration::from_millis(300)).await);
+    assert!(lead.sends_no_step().await);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -287,7 +287,7 @@ async fn an_answer_to_the_navigation_before_a_detour_is_refused_once_the_navigat
         .as_notice(NoticeKind::Navigate);
     let notice = Envelope { navigate: Some(Box::new(detour)), ..notice };
     assert!(lead.trails.take(&notice).await.unwrap(), "a late notice is taken");
-    assert!(lead.wakes_no_one(Duration::from_millis(300)).await, "and told no refusal");
+    assert!(lead.wakes_no_one().await, "and told no refusal");
     let header = lead.header(&run).await;
     assert_eq!(header.detours.len(), 1, "no second detour");
     assert_eq!(header.navigation.map(|navigation| navigation.since), Some(again));

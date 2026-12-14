@@ -15,7 +15,7 @@ async-nats = { workspace = true, features = ["ring", "nkeys", "nuid"] }
 chrono = { workspace = true, features = ["clock"] }
 futures.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "net", "io-util"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

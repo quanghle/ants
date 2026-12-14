@@ -49,9 +49,9 @@ impl Conductor {
         }
     }
 
-    /// Whether, after `wait`, no invitation to rate `run` came.
-    async fn invites_not(&mut self, run: &RunId, wait: Duration) -> bool {
-        assert!(self.sends_no_step(wait).await);
+    /// Whether, once its runs are settled, no invitation to rate `run` came.
+    async fn invites_not(&mut self, run: &RunId) -> bool {
+        assert!(self.sends_no_step().await);
         !self.invited.iter().any(|invited| invited.text.starts_with(&format!("[ants] Run {run} ")))
     }
 }
@@ -98,7 +98,7 @@ async fn a_run_s_end_invites_its_conductor_to_rate_it_once_unless_a_waited_answe
     lead.step().await;
     lead.trails.stop(&stopped, &ant("lead")).await.unwrap();
     while !lead.told().await.text.contains("was stopped by lead") {}
-    assert!(lead.invites_not(&stopped, Duration::from_millis(500)).await, "a stopped run is resumed, not rated");
+    assert!(lead.invites_not(&stopped).await, "a stopped run is resumed, not rated");
 
     let mcp = lead_mcp(&dir, &lead.js, &lead.trails).await;
     let asked = Envelope::new(human.clone(), ant("lead"), "deploy").with_owner(Some(human.clone()));
@@ -106,7 +106,7 @@ async fn a_run_s_end_invites_its_conductor_to_rate_it_once_unless_a_waited_answe
     let (ok, text) = run_trail(&client, json!({"name": "deploy", "args": {"n": 4}, "wait": true})).await;
     assert!(ok && text.contains("is done. Result:\n5\nrate_trail(run: "), "the answer invites the rating: {text}");
     let waited = ended_run(&text);
-    assert!(lead.invites_not(&waited, Duration::from_millis(500)).await, "the waited answer told the end");
+    assert!(lead.invites_not(&waited).await, "the waited answer told the end");
     eventually("the waited run is unlisted", async || !listed(&lead.js).await.contains(&waited)).await;
 
     let js = lead.js.clone();

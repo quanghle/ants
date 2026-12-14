@@ -216,7 +216,7 @@ async fn a_human_s_request_starts_a_run_for_a_goal_that_waits_on_its_navigator_a
     drop(lead);
 
     let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
-    assert!(lead.wakes_no_one(Duration::from_millis(500)).await, "a navigator woken is not woken again");
+    assert!(lead.wakes_no_one().await, "a navigator woken is not woken again");
     let first = go(&run, "triage", Some("classify"), "triage sorts an issue first");
     answer_now(&lead.trails, &ant("lead"), first).await.unwrap();
     let step = lead.step().await;
@@ -284,7 +284,7 @@ async fn autopilot_follows_a_pinned_or_strong_edge_and_leaves_a_weak_one_to_the_
     let (run, thread) = start_triage(&mut lead, "bug").await;
     let step = lead.step().await;
     assert_eq!(step.text, "fix ants-1", "autopilot took the pinned edge with the fork's state");
-    assert!(lead.wakes_no_one(Duration::from_millis(200)).await, "no navigator's turn");
+    assert!(lead.wakes_no_one().await, "no navigator's turn");
     let header = lead.header(&run).await;
     let pinned = LegVia {
         kind: MoveKind::Fork,

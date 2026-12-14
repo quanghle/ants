@@ -89,9 +89,9 @@ impl Conductor {
         }
     }
 
-    /// Whether the conductor sends no message waking a navigator for `wait`.
-    pub(super) async fn wakes_no_one(&mut self, wait: Duration) -> bool {
-        let quiet = self.sends_no_step(wait).await;
+    /// Whether the conductor sends no message waking a navigator once its runs are settled.
+    pub(super) async fn wakes_no_one(&mut self) -> bool {
+        let quiet = self.sends_no_step().await;
         quiet && !self.told.iter().any(|sent| sent.navigates.is_some())
     }
 }
@@ -144,7 +144,7 @@ async fn a_fork_at_an_undeclared_outcome_raises_and_one_at_a_declared_outcome_wa
     assert!(text.contains("- bug: a bug to fix") && text.contains("forked there with outcome bug"), "{text}");
     assert!(text.contains("No edge of the trail map leaves triage@classify after outcome \"bug\""), "{text}");
     assert!(text.contains("action \"go\"") && text.contains("tip key \"fork:triage@classify\""), "{text}");
-    assert!(lead.wakes_no_one(Duration::from_millis(300)).await, "the navigator is woken once");
+    assert!(lead.wakes_no_one().await, "the navigator is woken once");
 
     let header = lead.header(&run).await;
     assert_eq!(header.route.len(), 1, "no leg follows the fork yet");

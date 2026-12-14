@@ -101,7 +101,7 @@ async fn trail_status_and_stop_trail_reach_only_the_runs_the_ant_conducts() {
     let (ok, text) = call(&client, "stop_trail", json!({"run": run.as_str()})).await;
     assert!(!ok && text.contains("already stopped"), "{text}");
     assert!(lead.reply(&step, "late").await, "a stopped step's reply is not prompted");
-    assert!(lead.sends_no_step(Duration::from_millis(500)).await);
+    assert!(lead.sends_no_step().await);
 
     lead.trails.resume(&run, &ants_test_support::human(), None).await.unwrap();
     let step = lead.step().await;

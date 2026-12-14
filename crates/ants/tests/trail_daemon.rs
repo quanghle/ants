@@ -336,11 +336,13 @@ impl Conductor {
         }
     }
 
-    /// Whether the conductor sends no step for `wait`.
-    async fn sends_no_step(&mut self, wait: Duration) -> bool {
-        let until = tokio::time::Instant::now() + wait;
-        while let Ok(sent) = tokio::time::timeout_at(until, self.sent.recv()).await {
-            let sent = sent.unwrap();
+    /// Whether the conductor sends no step once its runs are settled: none is woken or driven, so none is left to
+    /// send one. A conductor no longer serving has no pass to wait for.
+    async fn sends_no_step(&mut self) -> bool {
+        if !self.serving.is_finished() {
+            self.trails.settled().await;
+        }
+        while let Ok(sent) = self.sent.try_recv() {
             if sent.trail_step.is_some() {
                 return false;
             }

@@ -61,7 +61,7 @@ async fn asked_first(lead: &mut Conductor, sent: &mut mpsc::UnboundedReceiver<En
     assert_eq!((&carried.leader, &carried.assistant_of), (&ant("pa"), &Some(ants_test_support::human())));
     assert!(asked.text.contains("Ship it?"), "{}", asked.text);
     assert!(asked.trail_step.is_none(), "the assistant gets no step");
-    assert!(lead.sends_no_step(Duration::from_millis(200)).await, "the question went to the human directly");
+    assert!(lead.sends_no_step().await, "the question went to the human directly");
     (run, asked)
 }
 

@@ -98,7 +98,7 @@ except RuntimeError as e:
     assert_eq!((header.steps, header.turns), (3, 1), "the children's steps and turns count as the parent's");
     let told = lead.told().await;
     assert_eq!(told.thread_id, thread, "only the parent tells its owner its end: {told:?}");
-    assert!(lead.sends_no_step(Duration::from_millis(300)).await && lead.told.is_empty(), "{:?}", lead.told);
+    assert!(lead.sends_no_step().await && lead.told.is_empty(), "{:?}", lead.told);
     let notes = lead.notes(&step_thread, 2).await;
     let start = format!("Run {child} of trail echo (meta name t) started, answering call 0 of run {run}: a test");
     assert_eq!(notes[0], start, "the child's start is noted on its thread");
@@ -280,7 +280,7 @@ async fn stopping_a_run_stops_its_child_and_resuming_it_resumes_the_child() {
     let ended = lead.notes(&lead.header(&child).await.thread, 2).await.pop().unwrap();
     assert!(ended.ends_with(&format!("; `ants trail resume {run}` continues it.")), "the parent's resume: {ended}");
     assert!(lead.reply(&step, "late").await, "the stopped child's step's reply is not prompted");
-    assert!(lead.sends_no_step(Duration::from_secs(1)).await);
+    assert!(lead.sends_no_step().await);
 
     lead.trails.resume(&run, &human, None).await.unwrap();
     let again = lead.step().await;
@@ -395,13 +395,13 @@ second = await trail("echo", args={"say": "b"})
     drop(lead);
 
     let mut again = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.clone())).await;
-    assert!(again.sends_no_step(Duration::from_secs(2)).await, "no step is sent twice");
+    assert!(again.sends_no_step().await, "no step is sent twice");
     assert!(again.reply(&a, "A").await, "the restored child takes the reply of its step sent before the restart");
     let b = again.step().await;
     assert_eq!(b.text, "b");
     assert!(again.reply(&b, "B").await);
     assert_eq!(again.result(&run).await, json!(["A", "B"]));
-    assert!(again.sends_no_step(Duration::from_millis(300)).await, "no child runs twice");
+    assert!(again.sends_no_step().await, "no child runs twice");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -446,7 +446,7 @@ await parallel(trail("echo", args={"say": "a"}), fail())
     assert_eq!(limit, None);
     assert_eq!(lead.header(&child).await.state, RunState::Stopped { by: ant("lead") }, "stopped by its conductor");
     assert!(lead.reply(&child_step, "late").await, "the stopped child's step's reply is not prompted");
-    assert!(lead.sends_no_step(Duration::from_millis(500)).await);
+    assert!(lead.sends_no_step().await);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

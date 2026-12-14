@@ -2,6 +2,10 @@
 //! restarted; what they send, routed to the fake ants answering steps and to the navigators; and what the test
 //! delivers back, kept until a conductor takes it, as a stream keeps a message until the daemon acks it once its
 //! effects are stored.
+//!
+//! The sleeps left here are the case's own load, not waits for something to happen: the ants' think time and the
+//! navigator's turn, the pace the scout asks and runs start at, the kills and revivals of the conductors, and the
+//! pause before a message a conductor failed to take is delivered again. What the case waits for, it awaits.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -356,6 +360,8 @@ pub struct World {
     state: Mutex<State>,
     queue: mpsc::UnboundedSender<Queued>,
     queued: AtomicUsize,
+    /// Told when a run is recorded started or a message is taken: what [`World::started`] and [`World::settled`] wait for.
+    moved: tokio::sync::Notify,
 }
 
 fn navigator() -> UserId {
@@ -576,6 +582,7 @@ impl World {
     fn taken(&self, seat: usize, life: u64, key: u64, delivered: Delivered) {
         let mut state = self.state();
         let Some(pending) = state.pending[seat].remove(&key) else { return };
+        self.moved.notify_waiters();
         let records = &mut state.records;
         match (pending.item, delivered) {
             (Item::Reply { step, issue, verb, .. }, Delivered::Taken(taken)) => {
@@ -709,17 +716,27 @@ impl World {
         let started = self.seats[seat].runtime.spawn(async move { trails.start(start).await }).await.unwrap();
         let run = started.unwrap_or_else(|e| panic!("starting the run of {}: {e}", plan.issue));
         self.state().records.runs.insert(run, index);
+        self.moved.notify_waiters();
+    }
+
+    /// The index of the plan `run` was started for, once recorded.
+    async fn started(&self, run: &RunId) -> usize {
+        loop {
+            let moved = self.moved.notified();
+            tokio::pin!(moved);
+            // Enabled before the look, so a run recorded in between wakes it.
+            moved.as_mut().enable();
+            if let Some(index) = self.state().records.runs.get(run) {
+                return *index;
+            }
+            moved.await;
+        }
     }
 
     /// Race the credits of `run`, ended on conductor `seat`: its own ratings and its task's outcome, from two
     /// connections at once. The task's should stand.
     async fn race_credits(self: Arc<Self>, seat: usize, run: RunId) {
-        let index = loop {
-            if let Some(index) = self.state().records.runs.get(&run) {
-                break *index;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        let index = self.started(&run).await;
         let plan = &self.plans[index];
         let conductor = &self.seats[seat].ant;
         let credit = |outcome: RatingOutcome, source: CreditSource| MapCredit {
@@ -759,10 +776,29 @@ impl World {
             && state.records.runs.keys().all(|run| state.records.ends.contains_key(run))
     }
 
-    /// Whether nothing is left to deliver, nor any credit racing.
-    fn settled(&self) -> bool {
-        let state = self.state();
-        state.pending.iter().all(BTreeMap::is_empty) && state.records.races.iter().all(JoinHandle::is_finished)
+    /// Wait until nothing is left to deliver and no credit is racing, for up to `limit`; false when it passed.
+    async fn settled(&self, limit: Duration) -> bool {
+        let until = tokio::time::Instant::now() + limit;
+        loop {
+            let moved = self.moved.notified();
+            tokio::pin!(moved);
+            moved.as_mut().enable();
+            if self.state().pending.iter().all(BTreeMap::is_empty) {
+                break;
+            }
+            if tokio::time::timeout_at(until, moved).await.is_err() {
+                return false;
+            }
+        }
+        // Every run ended, so every race started.
+        let races = std::mem::take(&mut self.state().records.races);
+        for race in races {
+            match tokio::time::timeout_at(until, race).await {
+                Ok(raced) => raced.expect("a credit race ended without panicking"),
+                Err(_) => return false,
+            }
+        }
+        true
     }
 
     /// What is left: the runs not ended, and what each conductor has not taken.
@@ -979,6 +1015,7 @@ pub async fn run(server: &NatsServer, scale: Scale, navigation: Navigation) -> R
         }),
         queue,
         queued: AtomicUsize::new(0),
+        moved: tokio::sync::Notify::new(),
     });
     let navigating = tokio::spawn(world.clone().navigate_colony(queued));
     for seat in 0..scale.seats {
@@ -1045,11 +1082,7 @@ pub async fn run(server: &NatsServer, scale: Scale, navigation: Navigation) -> R
     starting.await.unwrap();
     let ran = running.elapsed();
     memory.phase("once the runs ended");
-    let settling = Instant::now();
-    while !world.settled() {
-        assert!(settling.elapsed() < Duration::from_secs(60), "nothing settles: {}", world.left());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    assert!(world.settled(Duration::from_secs(60)).await, "nothing settles: {}", world.left());
     scouting.store(false, Ordering::SeqCst);
     scout.await.unwrap();
     drop(scout_runtime);
