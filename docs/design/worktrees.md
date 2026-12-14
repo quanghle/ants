@@ -495,13 +495,25 @@ When a message arrives for `thread` whose worktree was removed (indicated by eit
        ```text
        [ants] This thread's earlier worktree was removed and recreated on branch <branch> from <remote>/<branch>.
        ```
-     - From `worktree_base`:
+     - From `worktree_base` (when `<remote>` no longer had `<wanted>`):
        ```text
-       [ants] This thread's earlier worktree was removed and recreated on branch <branch> from worktree_base (<start_ref>; <remote> no longer had <branch>).
+       [ants] This thread's earlier worktree was removed and recreated on branch <branch> from worktree_base (<start_ref>; <remote> no longer had <wanted>).
+       ```
+     - From `worktree_base` (when no remote exists):
+       ```text
+       [ants] This thread's earlier worktree was removed and recreated on branch <branch> from worktree_base (<start_ref>).
        ```
      - Detached-HEAD fallback:
        ```text
        [ants] This thread's earlier worktree (detached HEAD) was removed and recreated on branch <branch> from worktree_base (<start_ref>).
+       ```
+     - From local branch (`Recreated::FromLocal { branch, remote: Some(remote) }`, keeping commits `<remote>` lacks):
+       ```text
+       [ants] This thread's earlier worktree was removed and recreated on branch <branch>, which holds commits <remote> lacks, as it was.
+       ```
+     - From local branch (`Recreated::FromLocal { branch, remote: None }`, when no remote exists):
+       ```text
+       [ants] This thread's earlier worktree was removed and recreated on branch <branch>, which holds commits worktree_base lacks, as it was.
        ```
    - If `worktrees = false` was turned off before the later message arrives, `Pool::worktrees()` is `None` and the
      existing `Rebuild::Relocated` path runs unchanged.
@@ -567,7 +579,7 @@ Kept 1 worktree:
 | **CLI (`ants retire`, `ants ant retire`)** | Removes clean worktrees on retirement and prints removed count plus every kept worktree (thread, task, size, reason, path). No new subcommand or flag; routine removal is automatic. |
 | **`ants doctor`** | `ant <name> worktrees` (disk use vs `worktree_cap`; warns with ant, thread, task, what would be lost, and disk taken for kept unsaved/unsure worktrees, and warns when live/unsaved work alone passes the cap), `retired ant <name> worktrees` (kept worktrees in retired homes), and `worktree disk floor` (live free space vs 15% floor). Uses cached sweep sizes; no recursive disk walk. |
 | **Admin orders** | `AdminOp::Retire` removes clean worktrees and reports `worktrees_removed` and `worktrees_kept` in `AdminOutcome.result`. `worktree_cap` is a local machine key in `config/edit.rs` (not a shared setting). |
-| **Docs (`docs/config.md#worktrees`, `docs/architecture.md`, `docs/operations.md`)** | Documents `worktree_cap` (default `100GB`), when a worktree goes and when it is kept, live and lost/stalled guards, 7-day idle no-task rule, 15% machine floor, recreation on the earlier branch with its `[ants]` line, retirement cleanup, and `ants doctor` reporting. |
+| **Docs (`docs/config/worktrees.md`, `docs/architecture.md`, `docs/operations.md`)** | Documents `worktree_cap` (default `100GB`), when a worktree goes and when it is kept, live and lost/stalled guards, 7-day idle no-task rule, 15% machine floor, recreation on the earlier branch with its `[ants]` line, retirement cleanup, and `ants doctor` reporting. |
 | **`ants chat`** | Nothing: removal requires no user action; `ants doctor` and retirement outcomes surface kept worktrees. |
 | **Web client (`ants-web`)** | Nothing: same reason as `ants chat`. |
 | **MCP tools** | No new tool; existing `retire_ant` includes the shared retirement worktree outcome lines. |
@@ -649,7 +661,7 @@ One task per seam, sized for independent PRs with unit/integration tests:
 
 7. **`ants doctor` checks, docs, and end-to-end acceptance**
    - *Scope:* `crates/ants/src/doctor/worktrees.rs` (`ant <name> worktrees`, `retired ant <name> worktrees`,
-     `worktree disk floor` using cached sizes and live `statvfs`); update `docs/config.md#worktrees`,
+     `worktree disk floor` using cached sizes and live `statvfs`); update `docs/config/worktrees.md`,
      `docs/architecture.md`, and `docs/operations.md`; end-to-end test covering the full `ants-vd4` acceptance criteria.
    - *Depends on:* Tasks 4, 5, 6, and `hub-q8w` (so end-to-end acceptance covers squash-merged Anthub PRs whose remote
      branches are deleted on merge).
