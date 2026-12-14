@@ -14,13 +14,14 @@
 //!   ([`transport`]), and why one failed ([`error`]).
 //!
 //! Beside them, what the server of a page tells it of where to connect ([`site`]), and a device's credentials, their
-//! registration and their renewal ([`device`]).
+//! registration and their renewal ([`device`]), and hosted accounts over HTTP ([`accounts`]).
 //!
 //! The crate builds natively and for `wasm32-unknown-unknown`. A binding, for a browser or another platform, wraps
 //! [`client::Client`] and implements [`transport::Transport`]; nothing here names the binding's types.
 //!
 //! Each item has one path, through its module: the crate's root re-exports none.
 
+pub mod accounts;
 pub mod attachments;
 pub mod client;
 pub mod device;

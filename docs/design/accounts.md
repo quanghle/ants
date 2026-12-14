@@ -986,7 +986,7 @@ implementation:
 
   | Request | Helper | Bytes signed by `U_new` |
   | --- | --- | --- |
-  | `POST /v1/auth/redeem` (`signin`, `invite:<token>`) | `redeem_signing_bytes` | the redeem PoP |
+  | `POST /v1/auth/redeem` (`signin`, `invite:<token>`) | `redeem_signing_bytes` | `"ants-redeem-v1\n{redeem_code}\n{device_key}"` |
   | `POST /v1/auth/signup` | `signup_signing_bytes` | `"ants-signup-v1\n{signup_token}\n{handle}\n{U_new}"` (the token is single-use and bound to `U_new` at redeem, so no headers are needed) |
   | `POST /v1/colonies` | `colony_create_signing_bytes` | `"ants-colony-create-v1\n{name}\n{U_new}\n{timestamp}\n{nonce}"` |
   | `POST /v1/colonies/{colony}/devices/web` | `web_enroll_signing_bytes` | `"ants-web-enroll-v1\n{colony}\n{U_new}\n{timestamp}\n{nonce}"` |
@@ -994,6 +994,18 @@ implementation:
 
   `{timestamp}` and `{nonce}` are the request's `X-Ants-Timestamp` and `X-Ants-Nonce`, so the device-signed headers'
   replay window covers the proof too.
+
+  All proofs use UTF-8, LF separators and no added final newline. The JSON field `proof_signature` holds
+  base64url without padding. Redeem and signup carry `device_key`. Signup uses the same key as redeem.
+  The terminal signs `ants-pair-v1\n{terminal_pub}\n{xkey}\n{label}\n{requested_admin}\n{colony_hint}`
+  (lowercase boolean, empty last field for an omitted hint), then `ants-pair-poll-v1\n{pair_id}\n{terminal_pub}`
+  for polling. Keep LF out of all fields. Export confirmation uses the account key as described below.
+
+  The client returns origin-relative URLs. Resolve against the configured accounts origin without rewriting
+  the path or body. For device calls, sign `HttpRequest::signing_bytes`, call `authorize` with the same timestamp
+  and nonce and the raw signature, then pass status and response bytes to `parse`. For provider callbacks,
+  pass the redirect status, trusted shared origin and Location to `parse_location`. The browser navigates to
+  `start_url` directly. The transport handles retry timing, storage, key generation and signature creation.
 - **Callback errors (`AuthCallbackError`):** `ExpiredState`, `InvalidState`, `Cancelled`, `ProviderError`,
   `RateLimited`, `Unknown(String)`, parsed from `/auth/error#reason=` (see settled decision 2).
 - **Typed error enum (`AccountsErrorKind`):** `Reserved`, `Taken`, `InvalidName`, `Expired`, `Replayed`, `WrongKey`,
