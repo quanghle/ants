@@ -612,7 +612,9 @@ one running.
   process. An idle harness is kept for its background commands up to the ant's `prompt_timeout` after its last prompt,
   when set: a wait on them given a later deadline fails (`cannot_fire`) once the harness stops then. Until then the
   messages of the ant's other threads wait for a free harness rather than stop it, a human's excepted, so as many such
-  waits as `max_harnesses` hold up the ant's other work.
+  waits as `max_harnesses` hold up the ant's other work. A timer wait gives no such protection. When the cap stops
+  a harness with background work, the next prompt on that thread lists the PIDs and shortened commands seen at
+  shutdown. The daemon keeps this notice in memory until a prompt succeeds. Check for incomplete results.
 - A person's answer is heard only by the [keys](#what-ends-a-person-wait); whether the person waited on exists is not
   checked, so only the deadline ends a wait on a misspelt name.
 - What the daemon keeps of waits (baselines of pull requests, the next checks, the firings asked) and the lead's last

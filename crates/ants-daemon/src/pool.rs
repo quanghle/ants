@@ -29,6 +29,7 @@
 //! next prompt starts a new harness, which resumes its session.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -229,6 +230,8 @@ pub struct Pool {
     /// The `[ants]` line telling a thread its worktree was made again ([`crate::worktrees::Recreated::line`]), kept until the thread's
     /// first prompt after that reaches a harness.
     recreated: Mutex<HashMap<ThreadId, String>>,
+    /// Background work interrupted by the cap, until the thread's next successful prompt.
+    interrupted: Mutex<HashMap<ThreadId, String>>,
     /// Told the agent each harness starts with, and whether memory is low, for the colony.
     workload: Option<Arc<Workload>>,
     /// Watches for low memory, with the cap while it is low.
@@ -284,6 +287,7 @@ impl Pool {
             isolate: false,
             checkouts: None,
             recreated: Mutex::default(),
+            interrupted: Mutex::default(),
             workload: None,
             pressure: None,
             memory_low: AtomicBool::new(false),
@@ -503,6 +507,9 @@ impl Pool {
         let review = self.launch.policy().reviewing(thread);
         let (began, human) = (prompt.began.take(), prompt.from_human);
         let lease = self.checkout(thread, fallback, (review, human), began, gate).await.map_err(on)?;
+        if let Some(line) = self.interrupted.locked().get(thread) {
+            prompt.text = format!("{line}\n\n{}", prompt.text);
+        }
         if let Some(line) = self.recreated.locked().remove(thread) {
             prompt.text = format!("{line}\n\n{}", prompt.text);
         }
@@ -513,6 +520,7 @@ impl Pool {
         let mut reply = lease.session.run(prompt).await.map_err(on);
         let after = lease.session.id();
         if let Ok(reply) = &mut reply {
+            self.interrupted.locked().remove(thread);
             reply.rebuilt = lease.rebuilt || after != before;
             reply.harness = lease.harness;
         }
@@ -863,7 +871,13 @@ impl Pool {
             return Err(kept_until.into_iter().chain(parked_until).min());
         };
         let oldest = oldest.clone();
-        if working {
+        if working && let Some(Slot::Ready(live)) = slots.get(&oldest) {
+            let mut notices = self.interrupted.locked();
+            let notice = notices.entry(oldest.clone()).or_default();
+            notice.push_str("[ants] The daemon stopped this thread's harness to stay within the cap. Background commands running at shutdown may have been killed. Verify results before relying on them.\n");
+            for job in live.session.background() {
+                let _ = writeln!(notice, "PID {} {:?}", job.pid, job.command);
+            }
             tracing::info!(thread = %oldest, "stopping harness to stay within the cap, with its background work");
         } else {
             tracing::info!(thread = %oldest, "stopping harness to stay within the cap");

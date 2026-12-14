@@ -227,3 +227,34 @@ async fn a_wake_waits_for_a_parked_attempt_s_command_no_longer_than_its_idle_har
     assert!(ended.elapsed() >= limit - Duration::from_millis(100), "it waited: {:?}", ended.elapsed());
     gone(check.0, "the check, past the limit").await;
 }
+
+#[tokio::test]
+async fn cap_eviction_reports_unwatched_commands_on_their_own_thread() {
+    if !ants_test_support::have("perl") {
+        return;
+    }
+    let native = Fixture::new("native-cap-notice", "");
+    let file = native.dir.join("check.pid");
+    script(&native, Some(1), &[vec![], vec![hello()], vec![opened("n1")], in_the_background(&file, "sleep 60")]);
+    script(&native, None, &[vec![], vec![hello()], vec![opened("n1")], vec![end_turn(3, 1)], vec![end_turn(4, 1)]]);
+    let pool = pool(&native, 1);
+    let [first, other] = ["t1", "t2"].map(|thread| thread.parse::<ThreadId>().unwrap());
+    pool.prompt(&first, "check").await.unwrap();
+    let check = Killed(written_pid(&native.dir, "check.pid").await);
+    pool.prompt(&other, "other").await.unwrap();
+    gone(check.0, "the evicted check").await;
+    assert_eq!(native.received(2)[2]["params"]["text"], "other");
+
+    pool.prompt(&first, "results").await.unwrap();
+    let received = native.received(3);
+    let text = received[2]["params"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("within the cap")
+            && text.contains(&format!("PID {}", check.0.as_raw_nonzero()))
+            && text.contains("sleep")
+            && text.ends_with("results"),
+        "{text}"
+    );
+    pool.prompt(&first, "again").await.unwrap();
+    assert_eq!(native.received(3)[3]["params"]["text"], "again");
+}
