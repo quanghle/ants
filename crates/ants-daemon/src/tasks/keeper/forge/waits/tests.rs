@@ -154,3 +154,18 @@ fn a_target_names_its_account() {
     assert_eq!(Target::pull("https://hub.example/other/ants#7").unwrap().account(), "other");
     assert_eq!(Target::run("https://hub.example/other/ants/runs/R-1").unwrap().account(), "other");
 }
+
+#[test]
+fn queued_checks_ignore_progress_but_wake_on_a_new_blocker_or_readiness() {
+    let hash = |items: &[(&str, bool)]| render(&pull(items), &Redactor::off()).hash;
+    let specs = ("specs queued", false);
+    let test = ("test queued", false);
+    let queued = hash(&[specs, test]);
+    assert_eq!(queued, hash(&[test, ("queue position 3", false), specs, ("1 commit behind main", false)]));
+    assert_eq!(queued, hash(&[specs, ("trail position 2", false), ("7 commits behind main", false), test]));
+    for reason in ["test failed", "changes requested", "conflicts with main"] {
+        assert_ne!(queued, hash(&[specs, test, (reason, true)]));
+    }
+    assert_ne!(queued, hash(&[]));
+    assert_ne!(hash(&[("queue position 1", false)]), hash(&[]));
+}

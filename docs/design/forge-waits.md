@@ -320,8 +320,8 @@ URL (`waited_on(task, wait.on.as_deref())`) is a `PullRef::Bus` (`(origin, accou
      - Else:
        - `rendered = "{account}/{repo}#{number} is blocked:\n" + blockers.iter().map(|b| format!("- {}", scrub(&b.text))).join("\n")`
        - `actionable = blockers.iter().filter(|b| b.act).map(|b| scrub(&b.text)).collect()`
-   - Compute content hash `H = SHA-256(state || "\0" || rendered)` (note: intentionally excludes volatile fields such
-     as `at` or KV revision!).
+   - Hash the state, readiness and sorted set of blocker kinds, action flags and scrubbed messages with SHA-256.
+     Omit passive queue and trail positions and behind-base counts from the set. Keep the full report in forge order.
    - Compare against keeper's in-memory baseline `seen_hash` for `(task_id, attempt.fence, wait_set_seq)`:
      - **First evaluation for this wait (no `seen_hash` yet, e.g., wait just set or after keeper restart):**
        - Check `last_told = told(history, attempt.fence, url)` (the output of the last `PullRequest` wait firing on `url`

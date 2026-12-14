@@ -594,6 +594,17 @@ async fn a_blocker_the_forge_passes_through_wakes_nothing_coming_or_going_and_th
         colony.stays_waiting(&task).await;
     }
 
+    let queued = ("check", false, "test queued");
+    put(&js, "pull.quang.ants.10", &pull_at(10, "abc1234", &[queued], json!([]))).await;
+    assert!(colony.fired(&task).await.1.contains("test queued"));
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
+    for position in ["queue position 3", "queue position 2"] {
+        let moving = [queued, ("queue", false, position), ("behind", false, "2 commits behind main")];
+        put(&js, "pull.quang.ants.10", &pull_at(10, "abc1234", &moving, json!([]))).await;
+        colony.stays_waiting(&task).await;
+    }
+
     // Settling on a pull request ready to merge is a change.
     put(&js, "pull.quang.ants.10", &pull_at(10, "abc1234", &[checking], json!([]))).await;
     colony.stays_waiting(&task).await;

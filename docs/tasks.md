@@ -344,6 +344,9 @@ each append to the task log, at its start and every minute. The ant's own daemon
   - **It conflicts with its base:** the forge has a `conflict` blocker. The base moving on while it conflicts, or other
     files coming to conflict, wake nothing: only whether it conflicts is a change.
 
+  Reordering blockers, moving in the merge queue and changes in the number of commits behind the base leave the
+  wait parked. A pull request becoming ready to merge still wakes the wait.
+
   While the forge works out whether the pull request merges, it shows the blocker `checking mergeability`: a state it
   passes through, so the wait is not judged while it shows (nothing wakes as it comes, and the pull request is judged
   once it goes, against the last judgment: the same blockers wake nothing, a changed state does). A pull request that

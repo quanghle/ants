@@ -544,6 +544,20 @@ struct Rendered {
     hash: Vec<u8>,
 }
 
+/// Position and distance can change on every push to the base while the same checks are queued.
+fn progress(blocker: &ForgeBlocker) -> bool {
+    if blocker.act {
+        return false;
+    }
+    let text = blocker.text.trim().to_ascii_lowercase();
+    matches!(blocker.kind.as_str(), "queue" | "trail" | "behind")
+        || text.starts_with("queue position")
+        || text.starts_with("trail position")
+        || text.split_once(' ').is_some_and(|(count, rest)| {
+            count.parse::<u64>().is_ok() && (rest.starts_with("commit behind ") || rest.starts_with("commits behind "))
+        })
+}
+
 fn render(pull: &ForgePull, redactor: &Redactor) -> Rendered {
     let line = |text: &str| fit(&text.replace('\n', " "), redactor);
     let (text, actionable) = if pull.blockers.is_empty() {
@@ -556,10 +570,17 @@ fn render(pull: &ForgePull, redactor: &Redactor) -> Rendered {
     let text = fit(&text, redactor);
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     digest.update(pull.state.as_str().as_bytes());
-    digest.update(b"\0");
-    for blocker in &pull.blockers {
+    // Even a pull blocked only on progress must wake when ready.
+    digest.update(&[u8::from(pull.blockers.is_empty())]);
+    let mut reasons = BTreeSet::new();
+    for blocker in pull.blockers.iter().filter(|b| !progress(b)) {
         // Which files conflict moves with the base: only whether it conflicts is a change of mergeability.
         let said = if blocker.kind == BLOCKER_CONFLICT { BLOCKER_CONFLICT.to_owned() } else { line(&blocker.text) };
+        reasons.insert((&blocker.kind, blocker.act, said));
+    }
+    for (kind, act, said) in reasons {
+        digest.update(kind.as_bytes());
+        digest.update(&[0, u8::from(act)]);
         digest.update(said.as_bytes());
         digest.update(b"\0");
     }
