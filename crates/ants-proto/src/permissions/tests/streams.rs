@@ -51,6 +51,7 @@ fn only_hosts_reach_sense_event_logs() {
         ("keeper", Permissions::for_keeper(true)),
         ("leaf keeper", Permissions::for_keeper(false)),
         ("forge", Permissions::for_forge()),
+        ("directory reader", Permissions::for_directory_reader("anthub").unwrap()),
         ("device revoker", Permissions::for_device_revoker()),
         ("bootstrap", Permissions::for_bootstrap()),
         ("registrar", Permissions::for_registrar()),

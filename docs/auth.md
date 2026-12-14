@@ -390,6 +390,12 @@ On a thread holding a sealed message between two humans, `ants thread title` (an
 
 A role comes only with a user JWT signed by the bus's account: no config file, message or KV entry grants one. Tags are matched case-insensitively. `ants_proto::verify_user_jwt` checks a user JWT against the public keys of the bus's account (issuer, user type, a `U...` subject, a valid name, expiry) and reads its roles; `verify_admin` also checks a signature by the JWT's key over a payload, and `verify_assistant_of` the human the JWT names. A reader also checks that the key is not revoked: `ants auth revoke`, `ants auth admin drop` and `ants auth push` put `revoked.<U...>` in `ants_devices` for every revoked key of a human's or an assistant's credentials ([directory of device keys](#directory-of-device-keys)).
 
+### Accounts directory readers
+
+On the separate accounts bus, `Permissions::for_directory_reader(service_id)` grants read access to handles, members and colonies. Use a single lowercase service token and the reply prefix `_INBOX.dir.<service_id>`. Direct reads and filtered consumer creation on `ants_directory_creds` are limited to keys under `<service_id>.`. Use `AckPolicy::None` and `DeliverPolicy::LastPerSubject` on `dir-<service_id>-creds` to read the latest credentials per key. Only the accounts feed grants acknowledgements. No data writes or stream administration are granted.
+
+Use the durable pull consumer `dir-<service_id>` on `ANTS_ACCOUNTS` for colony, person and service events in stream order. The [accounts design](design/accounts.md) describes the three filters. NATS checks the consumer name but does not enforce the JSON filter list as an access boundary. Keep secrets and personal details out of events.
+
 ### Admins
 
 `ants auth user NAME --human --admin` (or `ants auth user human --admin`) issues a device of the human whose user JWT carries the tag `ants-admin`; only a human's credentials take it. An admin may order any ant's daemon to change the ant. The role belongs to the device's credentials: other devices of the human have it only if issued with `--admin`, and `ants auth devices` and `ants auth issued` mark the ones that do (`admin`, `human (admin)`). Renewal (`ants renew`, `ants enroll renew`, the signer's) keeps it, so a renewed key carries it too.

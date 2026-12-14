@@ -64,6 +64,7 @@ fn every_domain_form_is_that_of_a_plain_right() {
         ("keeper", Permissions::for_keeper(true)),
         ("leaf keeper", Permissions::for_keeper(false)),
         ("forge", Permissions::for_forge()),
+        ("directory reader", Permissions::for_directory_reader("anthub").unwrap()),
         ("device revoker", Permissions::for_device_revoker()),
         ("bootstrap", Permissions::for_bootstrap()),
         ("registrar", Permissions::for_registrar()),
@@ -93,6 +94,7 @@ fn ordered_consumers_of_a_bucket_can_be_recreated_under_a_name() {
         ("channel manager", Permissions::for_channel_manager()),
         ("observer", Permissions::for_observer(&p("watch"))),
         ("reactions responder", Permissions::for_reactions_responder()),
+        ("directory reader", Permissions::for_directory_reader("anthub").unwrap()),
     ] {
         let streams: Vec<&str> =
             rights.publish.iter().filter_map(|s| s.strip_prefix("$JS.API.CONSUMER.CREATE.KV_")).collect();

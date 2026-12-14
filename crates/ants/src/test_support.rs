@@ -150,11 +150,16 @@ impl Server {
 
     /// A connection with `creds` that reports the server errors it gets.
     pub(crate) async fn watched_with(&self, user: &UserId, creds: &Path) -> (Client, mpsc::UnboundedReceiver<String>) {
+        self.watched_prefix(&inbox_prefix(user), creds).await
+    }
+
+    /// Watch a connection using a role-specific reply prefix.
+    pub(crate) async fn watched_prefix(&self, prefix: &str, creds: &Path) -> (Client, mpsc::UnboundedReceiver<String>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let client = async_nats::ConnectOptions::with_credentials_file(creds)
             .await
             .unwrap()
-            .custom_inbox_prefix(inbox_prefix(user))
+            .custom_inbox_prefix(prefix)
             .event_callback(move |event| {
                 let tx = tx.clone();
                 async move {

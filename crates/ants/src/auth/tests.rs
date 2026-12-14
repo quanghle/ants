@@ -38,6 +38,7 @@ use crate::test_support::{Server, issue, issue_with};
 mod channels;
 mod credentials;
 mod dead_letters;
+mod directory;
 mod forge;
 mod forge_state;
 mod machines;

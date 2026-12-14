@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Whether `s` is safe as one NATS subject token and as a JetStream consumer name.
-fn valid_token(s: &str) -> bool {
+pub(crate) fn valid_token(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !s.starts_with('-')

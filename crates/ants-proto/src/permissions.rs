@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::subject::kv_stream;
 
 mod assistant;
+mod directory;
 mod domain;
 mod enrollment;
 mod hooks;
@@ -101,7 +102,7 @@ impl Permissions {
 /// [`Permissions::for_enrollment`],
 /// [`Permissions::for_enroll_approver`], [`Permissions::for_reactions_responder`], [`Permissions::for_trail_keeper`],
 /// [`Permissions::for_team_keeper`], [`Permissions::for_task_keeper`], [`Permissions::for_forge`],
-/// [`Permissions::for_account_holder`],
+/// [`Permissions::for_directory_reader`], [`Permissions::for_account_holder`],
 /// [`Permissions::for_device_revoker`]
 /// or [`Permissions::with_js_domain`], or
 /// the other claims `ants auth` puts in a
