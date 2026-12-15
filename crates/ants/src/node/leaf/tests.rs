@@ -1,5 +1,5 @@
 //! Tests of `ants leaf config`: uplinks, rejected configurations, reloads and restarts, includes and paths, reaching
-//! the hub, renewed uplink credentials, and revocations reaching the leaf.
+//! the hub, renewed and reissued uplink credentials, and revocations reaching the leaf.
 
 use std::process::Command;
 use std::time::Duration;
@@ -589,4 +589,87 @@ async fn a_leaf_offline_during_a_push_catches_up_from_a_hub_with_a_full_resolver
     assert!(watched(&leaf_node.url, &team.a).await.is_err(), "the leaf still takes dev-a's credentials");
     b_client.flush().await.unwrap();
     assert!(b_closed.try_recv().is_err(), "dev-b's connection was closed");
+}
+
+/// A leaf.conf with the three uplinks' credentials, as `write` writes them, in a scratch directory.
+fn three_uplinks(name: &str) -> (PathBuf, PathBuf, [String; 3]) {
+    let dir = scratch_dir(name);
+    let conf = dir.join("leaf.conf");
+    let creds = ["/auth/leaf-m1.creds", "/auth/leaf-m1.store.creds", "/auth/leaf-m1.system.creds"].map(str::to_owned);
+    let remotes: String = creds
+        .iter()
+        .map(|c| format!("    {{\n      urls: [\"nats-leaf://hub:7422\"]\n      credentials: {}\n    }}\n", quote(c)))
+        .collect();
+    let text = format!("server_name: \"m1\"\nleafnodes {{\n  remotes: [\n{remotes}  ]\n}}\n");
+    fs::write(&conf, text).unwrap();
+    (dir, conf, creds)
+}
+
+/// `ants auth leaf` reissues the credentials of all three uplinks in place: each remote using one of them is respelled,
+/// so a reload connects it again, and the others are left as they are.
+#[test]
+fn reissued_uplink_credentials_respell_every_remote_using_them() {
+    let (dir, conf, creds) = three_uplinks("reissued-uplinks");
+    let before = fs::read_to_string(&conf).unwrap();
+    let reissued = creds.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let said = reconnect_reissued(&conf, &reissued, |action| {
+        assert_eq!(action, Action::Reload);
+        Outcome::Done("reload".to_owned())
+    })
+    .unwrap();
+    assert_eq!(said, "the leaf node reloaded to connect its 3 uplinks again with the reissued credentials (reload)");
+    let after = fs::read_to_string(&conf).unwrap();
+    assert_eq!(switch(Some(&before), &after), Action::Reload);
+    for c in &creds {
+        let respelled = c.replace("leaf-m1", "./leaf-m1");
+        assert!(after.contains(&quote(&respelled)), "{c} not respelled: {after}");
+        assert!(uses_credentials(&after, Path::new(c)), "{c}");
+    }
+
+    let store = [PathBuf::from(&creds[1])];
+    let by_hand = reconnect_reissued(&conf, &store, |_| Outcome::Unmanaged).unwrap();
+    assert!(
+        by_hand.starts_with("restart the leaf node's nats-server for the reissued uplink credentials"),
+        "{by_hand}"
+    );
+    assert!(by_hand.contains("or send it SIGHUP (`nats-server --signal reload`)"), "{by_hand}");
+    let only_store = fs::read_to_string(&conf).unwrap();
+    assert!(only_store.contains(&quote("/auth/././leaf-m1.store.creds")), "{only_store}");
+    assert!(only_store.contains(&quote("/auth/./leaf-m1.creds")), "{only_store}");
+    let stopped = reconnect_reissued(&conf, &store, |_| Outcome::NotRunning).unwrap();
+    assert!(stopped.starts_with("the leaf node service is not running"), "{stopped}");
+
+    let elsewhere = [PathBuf::from("/elsewhere/leaf-m1.creds")];
+    let unused = reconnect_reissued(&conf, &elsewhere, |_| unreachable!("nothing to reload")).unwrap_err();
+    assert!(format!("{unused:#}").contains("no uplink uses the reissued credentials"), "{unused:#}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// `ants leaf config` run again over an unchanged configuration, as after `ants auth leaf` reissued the uplinks'
+/// credentials in place: a reload alone would keep the uplinks on their old users, so every kept remote is respelled.
+#[test]
+fn taking_an_unchanged_configuration_connects_its_uplinks_again() {
+    let (dir, conf, creds) = three_uplinks("unchanged-leaf");
+    let text = fs::read_to_string(&conf).unwrap();
+    let said = take(&conf, Some(&text), &text, |action| {
+        assert_eq!(action, Action::Reload);
+        Outcome::Done("reload".to_owned())
+    });
+    assert!(said.contains("each connecting again with the credentials its file holds now (reload)"), "{said}");
+    let after = fs::read_to_string(&conf).unwrap();
+    assert_eq!(switch(Some(&text), &after), Action::Reload);
+    assert_ne!(after, text, "nothing respelled");
+    for c in &creds {
+        assert!(!text.contains(&quote(&c.replace("leaf-m1", "./leaf-m1"))));
+        assert!(after.contains(&quote(&c.replace("leaf-m1", "./leaf-m1"))), "{c}: {after}");
+    }
+
+    // A remote whose credentials changed spelling connects again anyway, so it keeps the spelling it was given.
+    let old = text.replace(&quote(&creds[0]), &quote("/auth/./leaf-m1.creds"));
+    fs::write(&conf, &text).unwrap();
+    take(&conf, Some(&old), &text, |_| Outcome::Done("reload".to_owned()));
+    let after = fs::read_to_string(&conf).unwrap();
+    assert!(after.contains(&quote(&creds[0])), "{after}");
+    assert!(after.contains(&quote("/auth/./leaf-m1.store.creds")), "{after}");
+    let _ = fs::remove_dir_all(dir);
 }

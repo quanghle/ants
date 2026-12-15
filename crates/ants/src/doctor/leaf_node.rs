@@ -15,6 +15,12 @@ use crate::auth;
 use crate::node::{leaf, outbox};
 use crate::people::humans::Me;
 
+mod keys;
+
+pub(super) use self::keys::check_uplink_keys;
+#[cfg(test)]
+pub(super) use self::keys::{Reported, UplinkFile, compare, leaf_users, uplink_files};
+
 /// The machine's leaf node, as `ants leaf config` wrote its configuration.
 pub(super) struct Leaf {
     pub(super) path: PathBuf,

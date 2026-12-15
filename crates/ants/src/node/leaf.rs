@@ -161,14 +161,19 @@ pub fn read_listen(path: &Path) -> Result<String> {
     value(&text, path, "listen")
 }
 
+/// The credentials paths of the remotes of the leaf node configuration `text`, as written.
+fn credentials_paths(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("credentials")?.trim_start().strip_prefix(':'))
+        .filter_map(|value| serde_json::from_str::<String>(value.trim()).ok())
+        .collect()
+}
+
 /// Whether a remote of the leaf node configuration `text`, as [`write()`] writes it, connects with the credentials
 /// file `creds`, however either spells its path ([`normalize`]): [`reconnect_uplink`] respells the uplink's.
 pub fn uses_credentials(text: &str, creds: &Path) -> bool {
     let Ok(creds) = normalize(creds) else { return false };
-    text.lines()
-        .filter_map(|line| line.trim().strip_prefix("credentials")?.trim_start().strip_prefix(':'))
-        .filter_map(|value| serde_json::from_str::<String>(value.trim()).ok())
-        .any(|named| normalize(Path::new(&named)).is_ok_and(|named| named == creds))
+    credentials_paths(text).into_iter().any(|named| normalize(Path::new(&named)).is_ok_and(|named| named == creds))
 }
 
 /// How a running leaf node takes the configuration `new` in place of `old`, both as [`write()`] writes them. A reload
@@ -212,13 +217,30 @@ pub fn switch(old: Option<&str>, new: &str) -> Action {
 /// Has the leaf node of `out` take the configuration `new` just written there in place of `old` ([`switch`]), with
 /// `apply` doing it on its service ([`crate::service::Services::apply`]), and says what came of it or how to do it by
 /// hand.
+///
+/// A reload keeps the connection of a remote left as it was, on the user it connected as, though `ants auth leaf` may
+/// have reissued its credentials in place since: so each remote whose credentials path `old` names as it is takes
+/// another spelling of it first ([`reconnect_reissued`]), and connects again with the credentials its file holds now.
 pub fn take(out: &Path, old: Option<&str>, new: &str, apply: impl FnOnce(Action) -> Outcome) -> String {
     let action = switch(old, new);
+    let kept: Vec<String> = old.map_or_default(credentials_paths);
+    let respelled = match action {
+        Action::Reload if !kept.is_empty() => respell_credentials(out, |_, named| kept.iter().any(|k| k == named)),
+        _ => Ok(0),
+    };
     let out = out.display();
     match (apply(action), action) {
-        (Outcome::Done(command), Action::Reload) => {
-            format!("leaf node reloaded to take the uplinks of {out} ({command})")
-        }
+        (Outcome::Done(command), Action::Reload) => match respelled {
+            Ok(0) => format!("leaf node reloaded to take the uplinks of {out} ({command})"),
+            Ok(_) => format!(
+                "leaf node reloaded to take the uplinks of {out}, each connecting again with the credentials its file \
+                 holds now ({command})"
+            ),
+            Err(e) => format!(
+                "leaf node reloaded to take the uplinks of {out} ({command}); {e:#}: {}",
+                restart_for_reissued("")
+            ),
+        },
         (Outcome::Done(command), _) if old.is_none() => format!("leaf node restarted to read {out} ({command})"),
         (Outcome::Done(command), _) => {
             format!("leaf node restarted, as a reload takes uplink changes only ({command})")
@@ -253,23 +275,9 @@ pub fn take(out: &Path, old: Option<&str>, new: &str, apply: impl FnOnce(Action)
 /// `apply` reloads the leaf node's service ([`crate::service::Services::apply`]);
 /// returns what came of it, or how to do it by hand.
 pub fn reconnect_uplink(path: &Path, apply: impl FnOnce(Action) -> Outcome) -> Result<String> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let creds = value(&text, path, "credentials")?;
-    let mut respelled = false;
-    let mut new = String::with_capacity(text.len() + 2);
-    for line in text.split_inclusive('\n') {
-        let key = line.trim_start();
-        if !respelled && key.starts_with("credentials") {
-            let indent = &line[..line.len() - key.len()];
-            let end = if line.ends_with('\n') { "\n" } else { "" };
-            let _ = write!(new, "{indent}credentials: {}{end}", quote(&respell(&creds)));
-            respelled = true;
-        } else {
-            new.push_str(line);
-        }
+    if respell_credentials(path, |at, _| at == 0)? == 0 {
+        bail!("{}: no credentials (written by `ants leaf config`?)", path.display());
     }
-    // At once, as nats-server may be reading it for an earlier reload.
-    ants_daemon::config::write(path, &new)?;
     Ok(match apply(Action::Reload) {
         Outcome::Done(command) => {
             format!("the leaf node reloaded to connect its uplink again with the renewed credentials ({command})")
@@ -287,6 +295,87 @@ pub fn reconnect_uplink(path: &Path, apply: impl FnOnce(Action) -> Outcome) -> R
             path.display()
         ),
     })
+}
+
+/// Have the leaf node of the configuration at `path`, as [`write()`] writes it, connect again each uplink whose
+/// credentials file is one of `reissued`, to send the credentials `ants auth leaf` just reissued in place: a reload of
+/// an unchanged configuration keeps the uplinks on the users they connected as, so each such remote's credentials
+/// path takes another spelling of the same file, as in [`reconnect_uplink`]. Errs when the configuration does not read
+/// or no remote uses any of `reissued`. `apply` reloads the leaf node's service; returns what came of it, or how to do
+/// it by hand.
+pub fn reconnect_reissued(path: &Path, reissued: &[PathBuf], apply: impl FnOnce(Action) -> Outcome) -> Result<String> {
+    let reissued: Vec<PathBuf> = reissued.iter().filter_map(|creds| normalize(creds).ok()).collect();
+    let count =
+        respell_credentials(path, |_, named| normalize(Path::new(named)).is_ok_and(|named| reissued.contains(&named)))?;
+    if count == 0 {
+        bail!("{}: no uplink uses the reissued credentials", path.display());
+    }
+    let uplinks = if count == 1 { "uplink" } else { "uplinks" };
+    Ok(match apply(Action::Reload) {
+        Outcome::Done(command) => {
+            format!(
+                "the leaf node reloaded to connect its {count} {uplinks} again with the reissued credentials ({command})"
+            )
+        }
+        Outcome::NotRunning => {
+            "the leaf node service is not running; it connects with the reissued uplink credentials once started"
+                .to_owned()
+        }
+        outcome => format!(
+            "{}{}",
+            failure(outcome),
+            restart_for_reissued(&format!(
+                "or send it SIGHUP (`nats-server --signal reload`), as {} names them anew for that",
+                path.display()
+            ))
+        ),
+    })
+}
+
+/// What to do by hand for a leaf node to take uplink credentials reissued in place, `or` adding another way.
+pub fn restart_for_reissued(or: &str) -> String {
+    let or = if or.is_empty() { String::new() } else { format!(", {or}") };
+    format!(
+        "restart the leaf node's nats-server for the reissued uplink credentials to take effect ({}){or}: a plain \
+         reload keeps its uplinks connected as the users of the credentials before",
+        manual_active(Service::Nats, Action::Restart)
+    )
+}
+
+/// Respell, in the configuration at `path`, the credentials path of each remote for which `respelled` holds, given
+/// its place among the remotes and its path as written ([`respell`]); writes the file, unless none, and returns how
+/// many it respelled.
+fn respell_credentials(path: &Path, respelled: impl Fn(usize, &str) -> bool) -> Result<usize> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let (mut at, mut count) = (0, 0);
+    let mut new = String::with_capacity(text.len() + 8);
+    for line in text.split_inclusive('\n') {
+        let key = line.trim_start();
+        let named = key
+            .strip_prefix("credentials")
+            .and_then(|rest| rest.trim_start().strip_prefix(':'))
+            .and_then(|value| serde_json::from_str::<String>(value.trim()).ok());
+        match named {
+            Some(named) => {
+                if respelled(at, &named) {
+                    let indent = &line[..line.len() - key.len()];
+                    let end = if line.ends_with('\n') { "\n" } else { "" };
+                    let _ = write!(new, "{indent}credentials: {}{end}", quote(&respell(&named)));
+                    count += 1;
+                } else {
+                    new.push_str(line);
+                }
+                at += 1;
+            }
+            None => new.push_str(line),
+        }
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+    // At once, as nats-server may be reading it for an earlier reload.
+    ants_daemon::config::write(path, &new)?;
+    Ok(count)
 }
 
 /// [`reconnect_uplink`], saying instead how to restart the leaf node by hand when the configuration at `path` cannot

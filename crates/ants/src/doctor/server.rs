@@ -508,7 +508,11 @@ pub(super) async fn check_resolver(setup: &Setup, through_leaf: bool) -> Check {
 
 /// A connection to the hub as a user of the bus's system account, which only the machine holding the account keys can
 /// sign; else the `check` named `check` saying why there is none.
-async fn connect_hub_system(setup: &Setup, through_leaf: bool, check: &str) -> Result<async_nats::Client, Check> {
+pub(super) async fn connect_hub_system(
+    setup: &Setup,
+    through_leaf: bool,
+    check: &str,
+) -> Result<async_nats::Client, Check> {
     let conf = setup.team.join(auth::SERVER_CONF);
     if auth::holds_colony(&setup.team) && !auth::holds_operator(&setup.team) {
         let detail = "shared-cluster colony (no operator/system account keys): the hub host manages the resolver and \

@@ -871,7 +871,28 @@ fn leaf_creds(
         auth::leaf_store_creds(&out).display(),
         third.display()
     );
+    let reissued = [out.clone(), auth::leaf_store_creds(&out), auth::leaf_system_creds(&out)];
+    let conf = crate::node::leaf::active_path().ok();
+    println!("{}", reissued_uplinks(&machine, conf.as_deref(), &reissued));
     Ok(())
+}
+
+/// What came of having the leaf node of `conf`, this machine's, connect its uplinks again with the `reissued`
+/// credentials when it uses them ([`crate::node::leaf::reconnect_reissued`]), or how to have the leaf node of `machine` take them.
+fn reissued_uplinks(machine: &Machine, conf: Option<&Path>, reissued: &[PathBuf]) -> String {
+    use crate::node::{leaf, natsd};
+    let used = conf.filter(|conf| {
+        std::fs::read_to_string(conf)
+            .is_ok_and(|text| reissued.iter().any(|creds| leaf::uses_credentials(&text, creds)))
+    });
+    match used {
+        Some(conf) => leaf::reconnect_reissued(conf, reissued, |action| natsd::apply(conf, action))
+            .unwrap_or_else(|e| format!("{e:#}; {}", leaf::restart_for_reissued(""))),
+        None => format!(
+            "on {machine}, once the files are in place: {}",
+            leaf::restart_for_reissued("or run `ants leaf config` there again, which connects them again")
+        ),
+    }
 }
 
 /// `ants auth revoke`.

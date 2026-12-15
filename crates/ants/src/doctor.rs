@@ -25,7 +25,7 @@ use self::ants::{
 use self::channels::check_channels;
 use self::credentials::{check_backup, check_cli_creds, check_revocations};
 use self::humans::check_config_humans;
-use self::leaf_node::{Leaf, check_leaf};
+use self::leaf_node::{Leaf, check_leaf, check_uplink_keys};
 use self::moves::check_moves;
 use self::schedules::check_schedules;
 use self::server::{check_resolver, check_storage, check_store_account, reach};
@@ -270,6 +270,7 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
     checks.push(check_store_account(setup, through_leaf).await);
     checks.extend(check_backup(&setup.team));
     checks.extend(check_revocations(&setup.team, now));
+    checks.push(check_uplink_keys(setup, leaf.as_ref().and_then(|l| l.as_ref().ok()), through_leaf).await);
     checks.extend(check_leaf(setup, leaf, ants, human, connected.as_ref(), managed, now).await);
     let (services, transports) = {
         let mut services = Services::under(setup.home.clone()).colony(crate::service::active_colony());

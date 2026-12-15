@@ -1,5 +1,6 @@
 //! Tests of `ants doctor`: the hub, versions, harnesses, shared settings, sense, leaf, keys, tunnels, bridges, webhook,
-//! services, channels, config, config humans, teams, tasks and update checks, and how a check renders.
+//! leaf uplink keys, services, channels, config, config humans, teams, tasks and update checks, and how a check
+//! renders.
 
 mod ants;
 mod channels;
@@ -7,6 +8,7 @@ mod config_file;
 mod credentials;
 mod humans;
 mod leaf_node;
+mod leaf_uplink_keys;
 mod moves;
 mod server;
 mod services;

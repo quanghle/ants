@@ -281,6 +281,11 @@ pub fn store_key(dir: &Path) -> Result<String> {
     Ok(load(&dir.join(STORE_SEED))?.public_key())
 }
 
+/// The public key of the bus's system account in `dir`, which only a colony holding the operator keeps.
+pub fn system_key(dir: &Path) -> Result<String> {
+    Ok(load(&dir.join(SYSTEM_SEED))?.public_key())
+}
+
 /// The public key of the bus's account in `dir`.
 pub fn account_key(dir: &Path) -> Result<String> {
     Ok(load(&dir.join(ACCOUNT_SEED))?.public_key())
