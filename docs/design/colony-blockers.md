@@ -457,15 +457,18 @@ pub wake_telemetry: Option<WakeTelemetry>,
     `Engine.kv`, `Engine.state`, `Clock`, `Redactor`, `FORGE_STATE_BUCKET` watch, `keeper.forge_wake`, and `TICK`.
   - **Fail-closed gates (any failure → `Unknown`, never alert, never clear):**
     1. Active source match (`state.active()` → `pull.source == source`, `pull.check(...)` valid).
-    2. Fresh `meta.<source>` by NATS server clock (`server_now - meta.put_at < FRESH`, 5m) and
-       `covers(meta, account, stored)`.
+    2. Fresh `meta.<source>` with age in `[0, 5m)` by the NATS server clock, and applicable coverage as specified in
+       [forge-waits.md](forge-waits.md).
     3. Exact head binding: typed `eligible_since` / unarmed episode binds to `pull.head`; head change resets the episode.
-    4. Continuous eligible and unarmed duration `>= 10m` measured against NATS server clock (never forge-local
-       `pull.at`).
-    5. Authorized board/task routing: map PR to a visible task in keeper's `View` (`pull.task` or `Link::PullRequest`
-       via `Target::matches_link`) → `Board` → `leads::chain(&directory, &board.team)`. If no visible board task maps
-       to the PR, keep attribution `Unknown` (zero cross-account leakage, no guessing). If the matched board has no lead
-       (`chain.is_empty()`), emit no alert or notice ([docs/spec/tasks.md](../spec/tasks.md#boards)).
+    4. Continuous eligible and unarmed duration strictly over ten minutes of covered NATS time. At exactly 600
+       seconds, do not alert. Bound elapsed time by `meta.covered` and, for a foreign repository, also by
+       `meta.boards_covered` ([forge-waits.md](forge-waits.md)). Never count time past coverage or use forge-local
+       `pull.at`.
+    5. Route through a visible, non-closed task outside triage in the keeper's `View`. Its current
+       `Task::unlanded_result()` must link the pull request through `Link::PullRequest` on the active forge origin.
+       The forge's `pull.task` field alone supplies no board attribution. Use the linked task's `Board` and
+       `leads::chain(&directory, &board.team)`. With no such task, attribution stays `Unknown`. If the matched board
+       has no lead (`chain.is_empty()`), emit no alert or notice ([docs/spec/tasks.md](../spec/tasks.md#boards)).
   - **Persistence & delivery.** Persisted in `FORGE_CURSORS_BUCKET` under key `blockers.<board>` (disjoint from
     `event.source` keys because `forge::is_source` at `ants-proto/src/forge.rs:58-78` forbids `.`; zero new ACLs).
     Delivered to the responsible board lead via `subject::inbox_from(&UserId::keeper())`

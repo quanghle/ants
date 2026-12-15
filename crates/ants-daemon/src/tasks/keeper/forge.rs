@@ -25,6 +25,7 @@ use crate::records::direct_kv::{DirectKv, Lookup};
 use crate::tasks::reviews::ReviewHead;
 use crate::tasks::waits::checker::pull_request::waited_on;
 
+mod blockers;
 pub(super) mod canonical;
 mod state;
 mod waits;

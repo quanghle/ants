@@ -38,7 +38,7 @@ use chrono::{DateTime, Utc};
 use futures::{FutureExt as _, StreamExt as _};
 
 use super::state::{FRESH, Meta, State};
-use super::{Keeper, quoted};
+use super::{Keeper, blockers, quoted};
 use crate::bus::server_now;
 use crate::records::direct_kv::DirectKv;
 use crate::secrets::redact::Redactor;
@@ -258,6 +258,18 @@ impl Engine {
         }
         self.seen.retain(|round, _| armed.contains(round));
         again |= self.reviews(keeper, view).await?;
+        // Evidence tracing is opt-in until the keeper can route it through durable receipts.
+        let linked = if tracing::enabled!(target: "ants::blockers", tracing::Level::TRACE) {
+            blockers::linked_pulls(&self.state, view.set.tasks())
+        } else {
+            Vec::new()
+        };
+        drop(guard);
+        if !linked.is_empty()
+            && let Ok(now) = clock.now().await
+        {
+            blockers::observe_idle_pulls(&keeper.stores, &self.state, &linked, now).await;
+        }
         Ok(again)
     }
 
