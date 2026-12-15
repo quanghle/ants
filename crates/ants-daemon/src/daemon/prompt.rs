@@ -212,6 +212,23 @@ impl Inbox<'_> {
         }
     }
 
+    /// Tell the task attempts of the thread that the message, published when its stream says, was prompted for the
+    /// person who wrote it: the human an honoured assistant sent it for (admission cleared a forged claim), else its
+    /// sender.
+    fn note_prompted(&self, envelope: &Envelope, msg: &jetstream::Message) {
+        match msg.info() {
+            Ok(info) => {
+                let by = envelope.on_behalf_of.as_ref().unwrap_or(&envelope.from);
+                self.attempts.send(Event::prompted(&envelope.thread_id, by, info.published.into()));
+            }
+            Err(error) => tracing::warn!(
+                thread = %envelope.thread_id,
+                %error,
+                "no stream time for the prompted message: a person wait it would answer stays armed"
+            ),
+        }
+    }
+
     /// Answer the message at stream sequence `seq`, given what an earlier attempt at it left. Every attempt after one
     /// that started, whether it failed or was cut off, is told that tools may already have run; one whose reply was
     /// recorded is not prompted again. Another ant's reply to the ant's own message, and a turn ended by `complete`,
@@ -263,9 +280,7 @@ impl Inbox<'_> {
         }
 
         tracing::info!(%thread, from = %envelope.from, cut_off, own, "prompting");
-        // The person who wrote it: the human an honoured assistant sent it for (admission cleared a forged claim), else
-        // its sender.
-        self.attempts.send(Event::prompted(thread, envelope.on_behalf_of.as_ref().unwrap_or(&envelope.from)));
+        self.note_prompted(envelope, msg);
         status::state(self.client, self.ant, thread, State::Working);
 
         // A message joining a running prompt takes over the turn of the message it started with.

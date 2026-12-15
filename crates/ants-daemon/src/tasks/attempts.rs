@@ -72,8 +72,8 @@ pub enum Event {
     Gone { thread: ThreadId },
     /// The thread's harness started a turn of its own at `at`, as when a background command ended.
     OwnTurn { thread: ThreadId, at: SystemTime },
-    /// A message by the person `from` prompts the ant on the thread at `at`: a wait on that person set there before is answered.
-    Prompted { thread: ThreadId, from: UserId, at: SystemTime },
+    /// A message by `from`, stored at `published`, prompts the ant on the thread at `at`.
+    Prompted { thread: ThreadId, from: UserId, at: SystemTime, published: SystemTime },
     /// The background work an attempt waits on, watched under `token` (the stream sequence of its wait's record),
     /// ended as `end` says.
     Background { thread: ThreadId, token: u64, end: BackgroundEnd },
@@ -90,8 +90,8 @@ impl Event {
 
     /// A message by the person `from` prompts the ant on `thread` now: the human an honoured assistant sent it for, else
     /// its sender.
-    pub fn prompted(thread: &ThreadId, from: &UserId) -> Self {
-        Self::Prompted { thread: thread.clone(), from: from.clone(), at: SystemTime::now() }
+    pub fn prompted(thread: &ThreadId, from: &UserId, published: SystemTime) -> Self {
+        Self::Prompted { thread: thread.clone(), from: from.clone(), at: SystemTime::now(), published }
     }
 }
 
@@ -192,7 +192,9 @@ impl Attempts<'_> {
                 }
             }
             Event::OwnTurn { thread, at } => super::waits::own_turn(self, &thread, at).await,
-            Event::Prompted { thread, from, at } => super::waits::prompted(self, &thread, &from, at).await,
+            Event::Prompted { thread, from, at, published } => {
+                super::waits::prompted(self, &thread, &from, at, published).await;
+            }
             Event::Background { thread, token, end } => super::waits::background_ended(self, &thread, token, end).await,
             Event::Published { thread, url } => super::waits::published(self, &thread, &url).await,
         }

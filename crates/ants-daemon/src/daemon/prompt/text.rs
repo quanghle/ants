@@ -89,6 +89,13 @@ impl Inbox<'_> {
             }
             None => text,
         };
+        let text = match &self.tasks {
+            Some(stores) => match crate::tasks::note::recent_decisions(stores, self.ant, thread).await {
+                Some(decisions) => format!("{text}\n\n{decisions}"),
+                None => text,
+            },
+            None => text,
+        };
         let text = prompt_text(&text, cut_off, late);
         match incoming.steered {
             Steered::Interrupted => format!("{}\n\n{text}", steer_note(&envelope.from)),

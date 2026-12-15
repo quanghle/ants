@@ -356,8 +356,14 @@ async fn finish_command_wait(
 
 /// A message from `from` prompts the ant on `thread` at `at`: fire the attempt's wait on that person, if one was set
 /// there before, as answered, with no wake, the message being the ant's prompt. The board's owner answers a wait on
-/// anyone of the board so, the firing naming who answered.
-pub(super) async fn prompted(attempts: &Attempts<'_>, thread: &ThreadId, from: &UserId, at: SystemTime) {
+/// anyone of the board so, the firing naming who answered. A message published before the wait was set answers none.
+pub(super) async fn prompted(
+    attempts: &Attempts<'_>,
+    thread: &ThreadId,
+    from: &UserId,
+    at: SystemTime,
+    published: SystemTime,
+) {
     let Some(held) = attempts.held_on(thread).await else { return };
     let Some(on) = held
         .task()
@@ -375,8 +381,17 @@ pub(super) async fn prompted(attempts: &Attempts<'_>, thread: &ThreadId, from: &
     } else {
         return;
     };
-    if declared_since(&held, at) {
+    let Some((seq, set)) = last_wait_set(&held) else { return };
+    if asked_since(set, at) {
         return;
+    }
+    match attempts.stores.record_time(&held.task().id, *seq).await {
+        Ok(Some(set_at)) if published > set_at => {}
+        Ok(_) => return,
+        Err(error) => {
+            tracing::warn!(task = %held.task().id, %error, "reading when the person wait was set");
+            return;
+        }
     }
     let change = TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None, answered_by };
     if attempts.ask_of_wait(&held, change).await.is_some() {
@@ -430,8 +445,11 @@ async fn wake(attempts: &Attempts<'_>, held: &Held, token: u64, text: &str) {
 /// are handled in the order of the other events.
 fn declared_since(held: &Held, at: SystemTime) -> bool {
     let own = held.task().wait.as_ref().and_then(|w| w.on.as_deref()).is_some_and(|on| on.contains(PID));
-    let set = held.history.events.iter().rev().find(|(_, e)| matches!(e.change, TaskChange::WaitSet { .. }));
-    !own && set.is_some_and(|(_, event)| asked_since(event, at))
+    !own && last_wait_set(held).is_some_and(|(_, event)| asked_since(event, at))
+}
+
+fn last_wait_set(held: &Held) -> Option<&(u64, ants_proto::TaskEvent)> {
+    held.history.events.iter().rev().find(|(_, e)| matches!(e.change, TaskChange::WaitSet { .. }))
 }
 
 /// The stream sequence of the record of `held`'s wait on background commands, while it is armed.

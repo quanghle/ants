@@ -197,7 +197,8 @@ struct TaskWait {
     /// command of this session exiting), `person` (only the named person replying on the task thread, or answering its question there), `input`
     /// (missing input the named person or a board lead can explicitly supply), `time`, or `review` (the reviews the
     /// board's review policy names, which the keeper creates as children of the task and assigns). Use `person`
-    /// for personal decisions, not `input`; an approval of a pull request is a `review` wait, never a `person` one.
+    /// for personal decisions, not `input`. Check recorded decisions in `task show` and ask any still-open question on
+    /// the attempt's thread before setting the wait. An approval of a pull request is a `review` wait, never a `person` one.
     kind: String,
     /// What it waits on: a task's id, a pull request's URL (GitHub, Forgejo or the colony's forge, stored as
     /// `https://HOST/ACCOUNT/REPO#N`, a `/pulls/N` or `/pull/N` page of it rewritten so), a CI run's

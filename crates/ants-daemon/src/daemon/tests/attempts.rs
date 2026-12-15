@@ -6,6 +6,8 @@
 //! ended but before its end is handled is told as killing the check, never as nothing running, even once a new harness
 //! runs on the thread. A wait on a script started with `&` fires as that script ends, whatever else the turn left
 //! running ends before, and one naming no command seen running says so rather than that it ended.
+//! A person reply resumes the same session with decisions recorded from another thread. An old delivery and
+//! unrelated replies leave a later person wait armed.
 
 use std::sync::Mutex;
 
@@ -88,12 +90,16 @@ impl Attempted {
 
     /// Start the attempt, as the dispatcher does.
     async fn start(&self, ant: &UserId) {
+        self.start_with_trails(ant, Default::default()).await;
+    }
+
+    async fn start_with_trails(&self, ant: &UserId, trails: ants_proto::AttemptTrails) {
         let machine = "test-machine".parse().unwrap();
         let start = TaskChange::AttemptStarted {
             ant: ant.clone(),
             thread: self.thread.clone(),
             machine,
-            trails: Default::default(),
+            trails,
             channel: None,
         };
         let change = TaskOp::Change { task: self.task.clone(), change: start };
@@ -114,6 +120,14 @@ impl Attempted {
         let mut request = TaskRequest::new(&Requester::Ant(ant.clone()), change);
         request.fence = Some(fence);
         request.thread_id = Some(self.thread.clone());
+        applied(self.keeping.ask(&request).await.unwrap());
+    }
+
+    async fn note(&self, ant: &UserId, thread: ThreadId, note: &str) {
+        let change = TaskChange::Noted { note: note.to_owned() };
+        let mut request =
+            TaskRequest::new(&Requester::Ant(ant.clone()), TaskOp::Change { task: self.task.clone(), change });
+        request.thread_id = Some(thread);
         applied(self.keeping.ask(&request).await.unwrap());
     }
 
@@ -809,6 +823,113 @@ async fn a_human_s_channel_post_mentioning_another_member_on_the_attempt_s_threa
 #[tokio::test]
 async fn a_waited_ant_s_channel_post_mentioning_nobody_on_the_attempt_s_thread_ends_a_person_wait() {
     Box::pin(a_person_wait_ends_with_the_post(Waited::Ant, "done, go ahead")).await;
+}
+
+#[tokio::test]
+async fn a_person_reply_resumes_with_an_approval_recorded_from_another_thread() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let navi: UserId = "navi".parse().unwrap();
+    let impa: UserId = "impa".parse().unwrap();
+    let other = ThreadId::generate();
+    let send = async |thread: &ThreadId, from: &UserId, text: &str| {
+        let message = Envelope::on_thread(thread.clone(), from.clone(), bus.dev.clone(), text);
+        bus::publish_json(&bus.js, message.subject(), &message, None).await.unwrap()
+    };
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        assert!(attempted.before.settled().wait(WAIT).await);
+        let trails = ants_proto::AttemptTrails::Exempt { by: ants_proto::TrailExemption::Ant };
+        attempted.start_with_trails(&bus.dev, trails).await;
+        let start = send(&attempted.thread, &ants_test_support::human(), "hold: consider both rulings").await;
+        eventually_every(Duration::from_millis(20), WAIT, "first task prompt", async || log.locked().prompted == 1)
+            .await;
+        attempted.declare_wait(&bus.dev, WaitKind::Person, navi.as_str()).await;
+        gate.add_permits(1);
+        bus.until_acked(start).await;
+
+        let approval = "Architecture approved for text file previews";
+        let off_thread = send(&other, &impa, approval).await;
+        bus.until_acked(off_thread).await;
+        attempted.note(&bus.dev, other, approval).await;
+        assert_eq!(attempted.task().await.state, TaskState::Waiting);
+        let resumed = send(&attempted.thread, &navi, "hold: design approved").await;
+        let active = attempted.until(TaskState::Active).await;
+        assert_eq!(active.wait.as_ref().unwrap().fired.as_ref().unwrap().outcome, WaitOutcome::Answered);
+        eventually_every(Duration::from_millis(20), WAIT, "resumed task prompt", async || log.locked().prompted == 3)
+            .await;
+        {
+            let log = log.locked();
+            assert_eq!(log.new_sessions, 2, "both prompts of the task used its existing session");
+            let prompt = &log.prompts[2];
+            assert!(prompt.contains("Recent task notes") && prompt.contains(approval), "{prompt}");
+            assert!(prompt.contains("hold: design approved"), "{prompt}");
+            assert!(prompt.contains(&format!("task show {}", attempted.task)), "{prompt}");
+            assert!(!log.prompts[1].contains("Recent task notes"), "the approval thread has no task context");
+        }
+        let change =
+            TaskChange::Closed { resolution: ants_proto::Resolution::Done, reason: approval.to_owned(), verdict: None };
+        let mut request =
+            TaskRequest::new(&Requester::Ant(bus.dev.clone()), TaskOp::Change { task: attempted.task.clone(), change });
+        request.fence = Some(active.live_attempt().unwrap().fence);
+        request.thread_id = Some(attempted.thread.clone());
+        applied(attempted.keeping.ask(&request).await.unwrap());
+        gate.add_permits(1);
+        bus.until_acked(resumed).await;
+        assert_eq!(attempted.task().await.state, TaskState::Done);
+        assert!(attempted.sent.locked().is_empty());
+        ctrl_c.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
+}
+
+#[tokio::test]
+async fn a_new_person_wait_stays_armed_when_a_message_from_before_it_is_first_delivered() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let impa: UserId = "impa".parse().unwrap();
+    let send = async |thread: &ThreadId, from: &UserId, text: &str| {
+        let message = Envelope::on_thread(thread.clone(), from.clone(), bus.dev.clone(), text);
+        bus::publish_json(&bus.js, message.subject(), &message, None).await.unwrap()
+    };
+    attempted.start(&bus.dev).await;
+    let approval = "Impa approved the earlier design";
+    let old = send(&attempted.thread, &impa, approval).await;
+    attempted.declare_wait(&bus.dev, WaitKind::Person, impa.as_str()).await;
+    attempted.note(&bus.dev, ThreadId::generate(), approval).await;
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        bus.until_acked(old).await;
+        assert_eq!(log.locked().prompted, 1, "the old delivery reached the harness");
+        let unrelated = send(&ThreadId::generate(), &impa, "Reply on another thread").await;
+        bus.until_acked(unrelated).await;
+        // Neither the person waited on nor the board's owner (`ants_test_support::human()`).
+        let navi: UserId = "navi".parse().unwrap();
+        let wrong = send(&attempted.thread, &navi, "Reply from someone else").await;
+        bus.until_acked(wrong).await;
+        attempted.until_handled(&bus).await;
+        let parked = attempted.task().await;
+        assert!(parked.wait.unwrap().is_armed());
+
+        let fresh = send(&attempted.thread, &impa, "Answer to the new question").await;
+        bus.until_acked(fresh).await;
+        let active = attempted.until(TaskState::Active).await;
+        assert_eq!(active.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Answered);
+        ctrl_c.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
 }
 
 /// An assistant's post for the human, mentioning nobody, is a key while the grant stands; one of an ant the grant does

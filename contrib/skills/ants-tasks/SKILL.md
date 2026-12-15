@@ -111,6 +111,10 @@ it): nothing to retry, stop working on it.
 Park the task whenever the next step belongs to someone or something else. The slot frees for other work; the wake
 on this thread says how the wait ended, and the turn it starts ends with a declaration again.
 
+Before a `person` wait, check the recent task notes and read `task` with `{"action": "show", "task": "sq-1rm.2"}` for
+the current task. Reuse a recorded decision that answers the question, including one recorded from another thread.
+Ask any still-open question on the attempt's thread before starting a new wait.
+
 | Waiting on | `task_wait` |
 |---|---|
 | The pull request this task produced | `{"kind": "pull_request", "on": "https://…/pull/7", "result": true}` (GitHub `…/pull/N`, Forgejo `…/pulls/N`, anthub `https://HOST/ACCOUNT/REPO#N`, the form it is stored in: its `…/ACCOUNT/REPO/pulls/N` page is rewritten to it, a URL with no account refused): wakes as what blocks it changes (checks, reviews, conflicts), at once when it is ready to merge or blocked by something no wake told yet, and closes the task as done once merged, with no turn. Work left after the merge? Say "after the merge" in the acceptance |

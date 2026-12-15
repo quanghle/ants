@@ -82,6 +82,15 @@ impl Stores {
         Ok(reading::history_of(id, messages)?)
     }
 
+    /// When the bus stored the given record of this task.
+    async fn record_time(&self, id: &TaskId, seq: u64) -> Result<Option<std::time::SystemTime>> {
+        let entries = self.tasks.entries_after(&id.key(), seq - 1).await?;
+        Ok(entries.into_iter().find_map(|entry| match entry {
+            Entry::Put { seq: found, at, .. } if found == seq => Some(at),
+            _ => None,
+        }))
+    }
+
     /// The full history for a task in a wait-cycle snapshot, or None when its revision or replay differs.
     pub async fn cycle_history(&self, snapshot: &StoredTask) -> Result<Option<TaskHistory>> {
         let messages = messages(&self.tasks, &snapshot.task.id.key()).await.context("reading cycle evidence")?;

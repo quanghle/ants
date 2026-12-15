@@ -466,6 +466,10 @@ answers their own wait, a lead its own included. Another human's message ends no
 
 A message with none of these keys, on a new thread, another thread, or a direct message naming no task, ends no wait:
 the ant gets it as any other message and may end its own wait. A message sent before the wait was set ends nothing.
+Task notes provide context for the ant's decision and leave the wait state alone. A prompt on the attempt's thread
+after a wait has been set includes up to three recent task notes, even when the session is already open. Check the
+notes and `task show` before waiting for a person. Reuse a recorded decision that answers the question and ask any
+still-open question on the attempt's thread.
 An approval of an anthub pull request is not a person's answer: an ant waiting on one waits on the review.
 
 ### Supplying missing input

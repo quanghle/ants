@@ -229,13 +229,13 @@ async fn the_person_answering_on_the_thread_fires_the_wait_as_answered_and_anoth
 
     let attempts = fx.attempts();
     let now = SystemTime::now() + Duration::from_millis(5);
-    prompted(&attempts, &thread, &p("dev-a"), now).await;
-    prompted(&attempts, &ThreadId::generate(), &person(), now).await;
+    prompted(&attempts, &thread, &p("dev-a"), now, now).await;
+    prompted(&attempts, &ThreadId::generate(), &person(), now, now).await;
     assert_eq!(fired(&fx.task(&task).await), None, "neither another user nor another thread");
     // A message before the question it would answer, its event held up.
-    prompted(&attempts, &thread, &person(), now - Duration::from_hours(1)).await;
+    prompted(&attempts, &thread, &person(), now - Duration::from_hours(1), now).await;
     assert_eq!(fired(&fx.task(&task).await), None, "nor a message from before the wait was set");
-    prompted(&attempts, &thread, &person(), now).await;
+    prompted(&attempts, &thread, &person(), now, now).await;
     let history = fx.task(&task).await;
     assert_eq!(fired(&history), Some(WaitOutcome::Answered));
     assert!(crate::tasks::waits::answered(&history.task), "no wake follows");
@@ -249,9 +249,9 @@ async fn the_board_s_owner_answering_on_the_thread_answers_a_wait_on_another_and
 
     let attempts = fx.attempts();
     let now = SystemTime::now() + Duration::from_millis(5);
-    prompted(&attempts, &thread, &p("carol"), now).await;
+    prompted(&attempts, &thread, &p("carol"), now, now).await;
     assert_eq!(fired(&fx.task(&task).await), None, "a human owning nothing answers for no one");
-    prompted(&attempts, &thread, &person(), now).await;
+    prompted(&attempts, &thread, &person(), now, now).await;
     let history = fx.task(&task).await;
     let firing = history.task.wait.as_ref().and_then(|w| w.fired.as_ref()).unwrap();
     assert_eq!((firing.outcome, firing.supplier.clone()), (WaitOutcome::Answered, Some(person())));
@@ -281,7 +281,8 @@ async fn even_the_named_person_s_ordinary_message_does_not_supply_input() {
     let Some(fx) = Fixture::start().await else { return };
     let (task, fence, thread) = fx.started("Needs an SVG", "m1").await;
     park(&fx, &task, fence, wait(WaitKind::Input, Some(person().as_str()), SOON)).await;
-    prompted(&fx.attempts(), &thread, &person(), SystemTime::now() + Duration::from_millis(5)).await;
+    let now = SystemTime::now() + Duration::from_millis(5);
+    prompted(&fx.attempts(), &thread, &person(), now, now).await;
     assert_eq!(fired(&fx.task(&task).await), None);
     assert_eq!(checked(&fx, &task, &BTreeMap::new()).await, Some(WaitOutcome::Deadline));
 }

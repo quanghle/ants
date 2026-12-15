@@ -1101,7 +1101,7 @@ async fn waits_fire(
     let thread = ants_proto::ThreadId::generate();
     let fence = started(&asking, &thread).await;
     park(&asking, fence, WaitSpec { kind: WaitKind::Person, on: Some(human.to_string()), deadline }).await;
-    events.send(ants_daemon::tasks::attempts::Event::prompted(&thread, human));
+    events.send(ants_daemon::tasks::attempts::Event::prompted(&thread, human, std::time::SystemTime::now()));
     until_task(&a_js, stores, &asking, "answered", |t| fired(t) == Some(WaitOutcome::Answered)).await;
 }
 
