@@ -138,7 +138,7 @@ pub enum BlockerStatus {
 
 pub struct BlockerEvidence {
     pub incident_id: String,               // Deterministic canonical correlation ID: "<kind>:<canonical_key>"
-    pub episode_id: String,                // Shared source-derived Hash(incident_id, causal_anchor, event_at_us) — never local first_detected_at; identical across leads observing at different times; new on reopen
+    pub episode_id: String,                // Shared hash of the incident and its causal source, stable across observation times
     pub kind: BlockerKind,
     pub status: BlockerStatus,
     pub task: Option<TaskId>,              // Primary affected task on recipient's board
@@ -196,19 +196,33 @@ pub struct BlockerEvidence {
     previously discarded at `leads/follow.rs:79`). If any board fails to read or reports unreadable task records, do not
     infer missing edges and do not clear active cycle incidents touching that board; record
     `Unknown { SourceReadFailed }`.
-- **Predicate & canonicalization.** Every cycle returned by `TaskSet::wait_cycles()` whose edges are all present and
-  readable. Rotate each cycle so the lexicographically smallest `TaskId` comes first for cross-board correlation:
-  `incident_id = "wait_cycle:<t0>-><t1>->...->t0"`. Derive `episode_id` solely from authoritative source state —
-  `sha256_hex_16` over `(incident_id, sorted [(src, dst, edge_kind, edge_at_us)])` (never local detection time) — so
-  every lead observing the same cycle at different times computes the exact same `episode_id`. Never infer cycles from
-  filenames, branch names, or partial records.
+- **Predicate & canonicalization.** The evidence slice uses the same traversal as `TaskSet::wait_cycles()`, retaining
+  the exact edges that closed the path. If a dependency and a wait name the same target, attribute the selected edge.
+  For evidence, rotate the path and its edges together so the lexicographically smallest task ID string comes first
+  (`sq-a.10` precedes `sq-a.2`). `TaskSet::wait_cycles()` retains `TaskId` order for the keeper's repair notes
+  (`sq-a.2` precedes `sq-a.10`), so repair recognizes the previously stored root and note text.
+  The incident ID has the form `wait_cycle:<t0>-><t1>->...->t0`. Derive `episode_id` from the
+  first 16 hex digits of SHA-256 over the JSON encoding of
+  `(incident_id, sorted [(src, dst, edge_kind, edge_at_us, src_revision, dst_revision)])`.
+  Sort by the task ID strings and then the remaining tuple fields. Use the revisions of the source records that
+  established each side of the edge. Those revisions distinguish a restored edge even when both episodes share a
+  timestamp, and stay stable across unrelated edits and observation times.
+- **Source coverage.** Read the participating histories against their task snapshot revisions. The history reader
+  for evidence reports the first unreadable record even if an earlier record failed replay. If either endpoint
+  lacks a matching replay from creation, keep the canonical path with unknown evidence and assign no episode ID.
+  A visible path with unknown evidence does not clear an earlier episode or qualify for delivery.
 - **Evidence.**
   - `task`: first task in canonical cycle order belonging to the recipient lead's board.
   - The full ordered cycle chain `[t0, ..., t0]` remains in the evidence. Digest display includes up to ten related
     tasks in canonical order and at most 240 characters of cause text. Each rendered line stays within 1,024 UTF-8 bytes.
   - `pull_request` / `head`: populated when a result-PR or review wait edge participates in the cycle.
   - `fence`: live attempt fence of `task`, if active/waiting.
-  - `timestamps.event_at`: latest edge-creation timestamp (`TaskEvent.at` or `Wait.set_at`) that closed the cycle.
+  - Each edge carries its kind and the source revision on each endpoint. Attribute dependencies to the task that
+    declares them, parent-child edges to the child, and waits to their live fence and matching target. For a result
+    PR the target must still name that unlanded result. A review wait uses the child’s current review round.
+  - Each edge starts at the later event that made either endpoint satisfy the current edge, including a reopen that
+    restored the edge. A wait is anchored by its registration (`Wait.set_at`), and changes to the result or review
+    can establish its other endpoint later. `timestamps.event_at` is the latest participating edge timestamp.
   - `next_safe_action`: `ants-9l7`'s concrete break instruction on the recipient's board (e.g., removing a redundant
     dependency or breaking a circular task wait); never clearing review gates.
 - **Cross-board routing & delivery scoping (including leadless boards).** Keep the evidence `incident_id` canonical for correlation
@@ -227,8 +241,9 @@ pub struct BlockerEvidence {
     or an admin, while the alerted lead can break any edge on its own board).
   - If **every** board in a cycle has no lead, no daemon emits an alert; `ants doctor` and `ants board blockers` report
     both the cycle and the missing board leads on demand.
-- **Resolution & reopen.** Resolves only when a fresh complete snapshot confirms `TaskSet::wait_cycles()` no longer
-  contains the cycle. A new edge recreating a cycle opens a new `episode_id`. Strictly read-only.
+- **Resolution & reopen.** Resolves only when a fresh complete snapshot no longer contains the canonical evidence
+  path. Reopening a task or removing and re-adding an edge opens a new `episode_id` if the same path is
+  restored. The evidence slice is read-only. Digest and notice delivery require the keeper batch protocol below.
 
 ### Case 2 (v1 active, Plane A): Unserved workers reporting health (`UnservedWorker`)
 
@@ -665,7 +680,7 @@ an actual stored delivery receipt (`None` until delivery is committed).
 - **Shared source-derived, stage-invariant `episode_id` anchors.** Every lead daemon — primary or shared ancestor,
   observing at different times — computes the exact same `episode_id` purely from authoritative source records (never
   local `first_detected_at`), and stage progression without affirmative clearance never changes `episode_id`:
-  - Case 1 (`WaitCycle`): `sha256_hex_16(incident_id, sorted [(src, dst, edge_kind, edge_at_us)])`.
+  - Case 1 (`WaitCycle`): `sha256_hex_16(incident_id, sorted [(src, dst, edge_kind, edge_at_us, src_revision, dst_revision)])`.
   - Case 2 (`UnservedWorker`): `sha256_hex_16(incident_id, ant, outage_anchor_us)` — **omits `sub_cause`** (`outage_anchor_us`
     is `unserved.since` / `drain_since`, or earliest blocked `TaskDue.since` when already offline); if a live draining
     worker transitions to offline/held (`healthy_heartbeat_not_accepting -> worker_held_or_offline`) without fresh
@@ -942,7 +957,12 @@ All verification runs against isolated test fixtures (no live colony or producti
 
 1. **Per-case detection & schema completeness.** Verify `task`, `PR`, `owner`, `fence`, `head`, `cause`, `timestamps`,
    NATS-clock `elapsed_secs`, `visibility`, bounded/redacted `evidence_links`, and `next_safe_action` for:
-   - Cross-board wait cycles (`#231`/`#236` shape and 3-hop cross-board loop via `ants-9l7`).
+   - Cross-board wait cycles (`#231`/`#236` shape and 3-hop cross-board loop via `ants-9l7`). Check edge attribution
+     with parallel dependency and wait edges, stable identity after title, priority and note edits, and a fresh episode
+     after reopen or edge removal and re-addition, including a restoration in the same microsecond. Check the
+     canonical path with dotted IDs whose textual and numeric order differ. Expired or fired waits, stale fences or
+     review rounds, missing or closed endpoints, and landed or replaced results cannot supply a live edge.
+     Check that a later unreadable record takes precedence over an earlier replay mismatch.
    - Fresh-heartbeat worker unable to accept work / overdue drain (`ants-mr9`/`ants-mdu` shape) vs offline worker.
    - Overdue wakes across all active sub-causes (`wake_not_queued`, `wake_queued_undelivered`, `wake_waiting_capacity`,
      `wake_admitted_not_started`) with affirmative `WakeRecord` + `reconcile_attempts >= 1` evidence, plus `ants-ps0`
@@ -979,6 +999,8 @@ All verification runs against isolated test fixtures (no live colony or producti
      touching one leadless board and one led board, the led board alerts with cross-board note while the leadless board
      gets no alert/notice, and `ants doctor` / `ants board blockers` report both on demand.
 4. **Deduplication, atomic keeper batches/receipts, replacement, overflow, stage progression, cross-board routing, resolution, and reopen.**
+   - Replay a circular-wait note on `sq-a.2` for a cycle through `sq-a.10`. Repair preserves the single note,
+     and the evidence path starts at `sq-a.10`.
    - Repeated watch bursts + ticks + full lead daemon restart → `repeated_alerts_per_incident == 0`, preserved
      `episode_id`, `first_detected_at`, and `first_alerted_at`.
    - **Durable batch interruption & recoverable receiver handoff (asserting actual lead-visible prompts AND receipts):**

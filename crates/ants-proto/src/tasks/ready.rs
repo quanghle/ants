@@ -8,7 +8,11 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{DepKind, Task, TaskId, TaskRefusal, TaskState, WaitKind};
+use super::{DepKind, ReviewOf, Task, TaskId, TaskRefusal, TaskState, Wait, WaitKind};
+
+mod evidence;
+
+pub use evidence::{WaitCycle, WaitCycleEvidence, WaitEdgeEvidence, WaitEdgeKind};
 
 /// One reason a task is not ready.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +68,19 @@ impl fmt::Display for NotReady {
 /// The ready order: priority (0 first), then age (the oldest first), then id.
 pub fn ready_order(a: &Task, b: &Task) -> Ordering {
     (a.priority, a.created_at, &a.id).cmp(&(b.priority, b.created_at, &b.id))
+}
+
+struct Edge {
+    from: TaskId,
+    to: TaskId,
+    kind: WaitEdgeKind,
+}
+
+impl Edge {
+    fn path(edges: Vec<Self>) -> Vec<TaskId> {
+        let start = edges[0].from.clone();
+        std::iter::once(start).chain(edges.into_iter().map(|edge| edge.to)).collect()
+    }
 }
 
 /// The tasks a reader holds, by id, with each task's children: the tasks naming it as their parent, by a dotted id or
@@ -238,31 +255,39 @@ impl TaskSet {
 
     /// Keep the structural prohibition even across closed tasks. A mixed cycle needs live edges throughout.
     pub fn cycle_through(&self, task: &Task) -> Option<Vec<TaskId>> {
-        self.path_back(task, None, &[]).or_else(|| self.live_cycle_through(task, task.updated_at))
+        self.path_back(task, None, &[]).map(Edge::path).or_else(|| self.live_cycle_through(task, task.updated_at))
     }
 
-    /// Representative live cycles in task order, each starting and ending at its smallest id.
+    /// Representative live cycles in task order, each starting and ending at its smallest [`TaskId`].
     pub fn wait_cycles(&self, now: DateTime<Utc>) -> Vec<Vec<TaskId>> {
+        self.wait_cycle_edges(now)
+            .into_iter()
+            .map(|mut edges| {
+                // Keeper notes use this root and path to recognize a previously reported cycle.
+                let first = edges.iter().enumerate().min_by_key(|(_, edge)| &edge.from).unwrap().0;
+                edges.rotate_left(first);
+                Edge::path(edges)
+            })
+            .collect()
+    }
+
+    fn wait_cycle_edges(&self, now: DateTime<Utc>) -> Vec<Vec<Edge>> {
         let mut seen = BTreeSet::new();
         let mut cycles = Vec::new();
         for task in self.tasks().filter(|t| t.state == TaskState::Waiting) {
             if seen.contains(&task.id) {
                 continue;
             }
-            let Some(mut path) = self.live_cycle_through(task, now) else { continue };
-            path.pop();
-            seen.extend(path.iter().cloned());
-            let first = path.iter().enumerate().min_by_key(|(_, id)| *id).unwrap().0;
-            path.rotate_left(first);
-            path.push(path[0].clone());
-            cycles.push(path);
+            let Some(edges) = self.path_back(task, Some(now), &[]) else { continue };
+            seen.extend(edges.iter().map(|edge| edge.from.clone()));
+            cycles.push(edges);
         }
         cycles
     }
 
     /// A live cycle through a task at a given log or repair time, excluding expired waits.
     pub fn live_cycle_through(&self, task: &Task, now: DateTime<Utc>) -> Option<Vec<TaskId>> {
-        self.path_back(task, Some(now), &[])
+        self.path_back(task, Some(now), &[]).map(Edge::path)
     }
 
     /// Check a parent's proposed wait with the existing reviews as the policy will renew them.
@@ -273,14 +298,14 @@ impl TaskSet {
         // Reopening a review can restore a path through its blockers that never visits the parent.
         let projected: Vec<_> = std::iter::once(task).chain(renewed).collect();
         for start in &projected {
-            if let Some(path) = self.path_back(start, Some(task.updated_at), &projected) {
+            if let Some(path) = self.path_back(start, Some(task.updated_at), &projected).map(Edge::path) {
                 return Err(TaskRefusal::Cycle { path });
             }
         }
         Ok(())
     }
 
-    fn path_back(&self, task: &Task, live: Option<DateTime<Utc>>, projected: &[&Task]) -> Option<Vec<TaskId>> {
+    fn path_back(&self, task: &Task, live: Option<DateTime<Utc>>, projected: &[&Task]) -> Option<Vec<Edge>> {
         let get = |id: &TaskId| {
             if *id == task.id {
                 Some(task)
@@ -289,38 +314,34 @@ impl TaskSet {
             }
         };
         let parents = task.parents();
-        let waits_for = |id: &TaskId| -> Vec<TaskId> {
+        let waits_for = |id: &TaskId| -> Vec<(TaskId, WaitEdgeKind)> {
             let Some(node) = get(id) else { return Vec::new() };
-            let mut next: Vec<TaskId> = node.blockers().cloned().collect();
-            next.extend(self.children(id).filter(|child| **child != task.id).cloned());
+            let mut next: Vec<_> = node.blockers().cloned().map(|id| (id, WaitEdgeKind::Blocks)).collect();
+            next.extend(
+                self.children(id).filter(|child| **child != task.id).cloned().map(|id| (id, WaitEdgeKind::Child)),
+            );
             if parents.contains(id) {
-                next.push(task.id.clone());
+                next.push((task.id.clone(), WaitEdgeKind::Child));
             }
             let Some(now) = live else { return next };
             if node.state.is_closed() {
                 return Vec::new();
             }
-            let wait = node.wait.as_ref().filter(|w| {
-                node.state == TaskState::Waiting
-                    && w.is_armed()
-                    && w.deadline > now
-                    && node.live_attempt().is_some_and(|a| a.fence == w.fence)
-            });
-            next.retain(|target| {
-                get(target).is_some_and(|t| {
-                    if t.state.is_closed() {
-                        return false;
-                    }
-                    let Some(review) = &t.review else { return true };
-                    // Without an attempt, readiness requires every open child to close.
-                    if node.live_attempt().is_none()
-                        || target.parent().as_ref() != Some(id)
-                        || node.blockers().any(|b| b == target)
-                    {
-                        return true;
-                    }
-                    wait.is_some_and(|w| w.kind == WaitKind::Review && w.set_at == review.round && w.on == review.head)
-                })
+            let wait = live_wait(node, now);
+            next.retain_mut(|(target, kind)| {
+                let Some(other) = get(target).filter(|t| !t.state.is_closed()) else { return false };
+                if *kind == WaitEdgeKind::Blocks {
+                    return true;
+                }
+                if let Some(review) = other
+                    .review
+                    .as_ref()
+                    .filter(|_| needs_review_wait(node, other) && !node.blockers().any(|b| b == target))
+                {
+                    *kind = WaitEdgeKind::ReviewWait;
+                    return review_wait_matches(wait, review);
+                }
+                true
             });
             let Some(w) = wait else { return next };
             match (w.kind, w.on.as_deref()) {
@@ -329,7 +350,7 @@ impl TaskSet {
                     if let Ok(target) = on.parse::<TaskId>()
                         && target != *id
                     {
-                        next.push(target);
+                        next.push((target, WaitEdgeKind::TaskWait));
                     }
                 }
                 (WaitKind::PullRequest, Some(url)) => {
@@ -338,9 +359,17 @@ impl TaskSet {
                         return next;
                     }
                     // Watching one's own result is a wait on the forge, even when several tasks share it.
-                    next.extend(self.results.get(&key).into_iter().flatten().filter(|t| **t != task.id).cloned());
+                    next.extend(
+                        self.results
+                            .get(&key)
+                            .into_iter()
+                            .flatten()
+                            .filter(|t| **t != task.id)
+                            .cloned()
+                            .map(|id| (id, WaitEdgeKind::ResultPull)),
+                    );
                     if !task.state.is_closed() && task.unlanded_result().is_some_and(|own| self.pull_key(own) == key) {
-                        next.push(task.id.clone());
+                        next.push((task.id.clone(), WaitEdgeKind::ResultPull));
                     }
                 }
                 _ => {}
@@ -348,27 +377,45 @@ impl TaskSet {
             next
         };
         // Depth first from the task, back to it, each task visited once, keeping the way taken.
-        let mut came_from: BTreeMap<TaskId, TaskId> = BTreeMap::new();
+        let mut came_from = BTreeMap::<TaskId, (TaskId, WaitEdgeKind)>::new();
         let mut seen = BTreeSet::from([task.id.clone()]);
         let mut stack = vec![task.id.clone()];
         while let Some(at) = stack.pop() {
-            for next in waits_for(&at) {
+            for (next, kind) in waits_for(&at) {
                 if next == task.id {
-                    let mut path = vec![task.id.clone(), at.clone()];
+                    let mut edges = vec![Edge { from: at.clone(), to: next, kind }];
                     let mut back = &at;
-                    while let Some(prev) = came_from.get(back) {
-                        path.push(prev.clone());
+                    while let Some((prev, kind)) = came_from.get(back) {
+                        edges.push(Edge { from: prev.clone(), to: back.clone(), kind: *kind });
                         back = prev;
                     }
-                    path.reverse();
-                    return Some(path);
+                    edges.reverse();
+                    return Some(edges);
                 }
                 if seen.insert(next.clone()) {
-                    came_from.insert(next.clone(), at.clone());
+                    came_from.insert(next.clone(), (at.clone(), kind));
                     stack.push(next);
                 }
             }
         }
         None
     }
+}
+
+fn live_wait(task: &Task, now: DateTime<Utc>) -> Option<&Wait> {
+    task.wait.as_ref().filter(|w| {
+        task.state == TaskState::Waiting
+            && w.is_armed()
+            && w.deadline > now
+            && task.live_attempt().is_some_and(|a| a.fence == w.fence)
+    })
+}
+
+// Without a live attempt, a parent's readiness requires every open child to close.
+fn needs_review_wait(parent: &Task, child: &Task) -> bool {
+    parent.live_attempt().is_some() && child.id.parent().as_ref() == Some(&parent.id)
+}
+
+fn review_wait_matches(wait: Option<&Wait>, review: &ReviewOf) -> bool {
+    wait.is_some_and(|w| w.kind == WaitKind::Review && w.set_at == review.round && w.on == review.head)
 }

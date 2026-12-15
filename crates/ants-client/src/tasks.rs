@@ -53,15 +53,48 @@ pub fn history_of(
     id: &TaskId,
     messages: impl IntoIterator<Item = KeyMessage>,
 ) -> Result<Option<TaskHistory>, TaskRefusal> {
+    read_history(id, messages, false)
+}
+
+/// Read an evidence source from all records of the key, oldest first. Return None if the source moved past the
+/// snapshot, is missing, or cannot be replayed to it. The first unreadable record takes precedence over any
+/// replay or snapshot mismatch.
+pub fn cycle_history_of(
+    snapshot: &StoredTask,
+    messages: impl IntoIterator<Item = KeyMessage>,
+) -> Result<Option<TaskHistory>, TaskRefusal> {
+    Ok(read_history(&snapshot.task.id, messages, true)?
+        .filter(|history| history.last == snapshot.last && history.task == snapshot.task))
+}
+
+fn read_history(
+    id: &TaskId,
+    messages: impl IntoIterator<Item = KeyMessage>,
+    require_all: bool,
+) -> Result<Option<TaskHistory>, TaskRefusal> {
     let key = id.key();
     let mut events = Vec::new();
     let mut last: Option<Result<StoredTask, TaskRefusal>> = None;
+    let mut replay_matches = true;
     for message in messages.into_iter().filter(|m| m.key == key) {
-        let read = read_record(&message);
-        if let Ok(record) = &read {
-            events.push((message.seq, record.event.clone()));
-        }
-        last = Some(read.map(|record| StoredTask { task: record.task, last: message.seq }));
+        last = Some(match read_record(&message) {
+            Ok(record) => {
+                if require_all && replay_matches {
+                    let prev = last.as_ref().and_then(|read| read.as_ref().ok());
+                    replay_matches = prev.is_none_or(|prev| prev.last < message.seq)
+                        && record.matches_replay(message.seq, prev.map(|prev| &prev.task));
+                }
+                if replay_matches {
+                    events.push((message.seq, record.event));
+                }
+                Ok(StoredTask { task: record.task, last: message.seq })
+            }
+            Err(refusal) if require_all => return Err(refusal),
+            Err(refusal) => Err(refusal),
+        });
+    }
+    if !replay_matches {
+        return Ok(None);
     }
     let Some(last) = last else { return Ok(None) };
     let StoredTask { task, last } = last?;

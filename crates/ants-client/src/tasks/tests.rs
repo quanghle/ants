@@ -166,3 +166,63 @@ fn a_board_marks_a_blocked_gate_a_skip_and_a_trail_exemption() {
     let none = TaskDraft::new("A", 2).task(tid("sq-b"), &p("alice"), at(1)).unwrap();
     assert_eq!((trail_mark(&none), TrailMark::Skipped.as_str()), (None, "[trail skipped]"));
 }
+
+#[test]
+fn a_cycle_history_requires_the_snapshot_revision_and_every_readable_record() {
+    let created = record(None, "sq-a", 1, TaskChange::Created { draft: TaskDraft::new("A", 2) });
+    let noted = record(Some(&created.task), "sq-a", 2, TaskChange::Noted { note: "progress".into() });
+    let raised = record(Some(&noted.task), "sq-a", 3, TaskChange::Prioritized { priority: 0 });
+    let snapshot = StoredTask { task: raised.task.clone(), last: 90 };
+    let messages = [stored(10, &created), stored(40, &noted), stored(90, &raised)];
+    assert_eq!(
+        cycle_history_of(&snapshot, messages.clone()).unwrap(),
+        history_of(&tid("sq-a"), messages.clone()).unwrap()
+    );
+
+    let mismatched = StoredTask { last: 91, ..snapshot.clone() };
+    assert!(cycle_history_of(&mismatched, messages.clone()).unwrap().is_none());
+    assert!(cycle_history_of(&snapshot, messages[1..].to_vec()).unwrap().is_none());
+
+    let mut broken = messages.clone();
+    broken[1].value = Some(b"{".to_vec());
+    assert!(history_of(&tid("sq-a"), broken.clone()).unwrap().is_some());
+    assert!(matches!(cycle_history_of(&snapshot, broken), Err(TaskRefusal::Unreadable { .. })));
+
+    let mut wrong_time = messages.clone();
+    let mut wrong_note = noted;
+    wrong_note.event.at = at(1);
+    wrong_time[1] = stored(40, &wrong_note);
+    assert!(cycle_history_of(&snapshot, wrong_time).unwrap().is_none());
+
+    let mut different = messages;
+    different[1] = stored(
+        40,
+        &record(
+            Some(&created.task),
+            "sq-a",
+            2,
+            TaskChange::Edited {
+                title: Some("different title".into()),
+                body: None,
+                acceptance: None,
+                kind: None,
+                no_trail: None,
+            },
+        ),
+    );
+    assert!(cycle_history_of(&snapshot, different).unwrap().is_none());
+}
+
+#[test]
+fn a_cycle_history_reports_an_unreadable_record_after_a_replay_mismatch() {
+    let created = record(None, "sq-a", 1, TaskChange::Created { draft: TaskDraft::new("A", 2) });
+    let noted = record(Some(&created.task), "sq-a", 2, TaskChange::Noted { note: "progress".into() });
+    let raised = record(Some(&noted.task), "sq-a", 3, TaskChange::Prioritized { priority: 0 });
+    let snapshot = StoredTask { task: raised.task, last: 90 };
+    let mismatch = stored(40, &noted);
+    assert_eq!(cycle_history_of(&snapshot, [mismatch.clone()]), Ok(None));
+
+    let unreadable = message(90, &snapshot.task.id.key(), Some(b"{".to_vec()));
+    let refusal = read_record(&unreadable).unwrap_err();
+    assert_eq!(cycle_history_of(&snapshot, [mismatch, unreadable]), Err(refusal));
+}

@@ -466,7 +466,7 @@ fn fields_stay_in_bounds() {
     assert!(matches!(set(WaitSpec { deadline: at(3), on: None, ..wait }), Err(TaskRefusal::Invalid { .. })));
 }
 
-fn parked_result(id: &str, owner: &str, number: u64, kind: WaitKind, on: &str) -> Task {
+fn parked_history(id: &str, owner: &str, number: u64, kind: WaitKind, on: &str) -> Vec<(u64, TaskEvent)> {
     let mut start = started(owner, 2);
     start.task = tid(id);
     let link =
@@ -479,10 +479,15 @@ fn parked_result(id: &str, owner: &str, number: u64, kind: WaitKind, on: &str) -
         event(id, owner, 3, TaskChange::Linked { link }),
         fenced(event(id, owner, 4, TaskChange::WaitSet { wait }), fence),
     ];
-    let task = Task::fold((fence - 1..).zip(&events)).unwrap().unwrap();
-    assert_eq!(task.state, TaskState::Waiting);
-    assert!(task.wait.as_ref().unwrap().is_armed());
-    task
+    (fence - 1..).zip(events).collect()
+}
+
+fn parked_result(id: &str, owner: &str, number: u64, kind: WaitKind, on: &str) -> Task {
+    replay(&parked_history(id, owner, number, kind, on))
+}
+
+fn replay(history: &[(u64, TaskEvent)]) -> Task {
+    Task::fold(history.iter().map(|(seq, event)| (*seq, event))).unwrap().unwrap()
 }
 
 #[test]
@@ -669,4 +674,242 @@ fn mixed_cycle_uses_pull_identity_for_github_and_forgejo_pages() {
             assert!(set.wait_cycles(at(5)).is_empty());
         }
     }
+}
+
+fn cycle_histories() -> [Vec<(u64, TaskEvent)>; 3] {
+    let dep = Dependency { on: tid("sq-c"), kind: DepKind::Blocks };
+    [
+        parked_history("sq-a", "dev-a", 231, WaitKind::Task, "ot-b"),
+        vec![(1, created("ot-b", "alice", None)), (10, event("ot-b", "alice", 2, TaskChange::DependencyAdded { dep }))],
+        parked_history("sq-c", "dev-c", 236, WaitKind::PullRequest, "https://example.org/o/repo#231"),
+    ]
+}
+
+fn evidence(set: &TaskSet, now: u32, histories: &[Vec<(u64, TaskEvent)>]) -> Vec<WaitCycle> {
+    set.wait_cycle_evidence(at(now), |id| {
+        histories.iter().find(|history| history.first().is_some_and(|(_, e)| &e.task == id)).map(Vec::as_slice)
+    })
+}
+
+#[test]
+fn wait_cycle_evidence_attributes_the_selected_cross_board_edges() {
+    let mut histories = cycle_histories();
+    let dep = Dependency { on: tid("ot-b"), kind: DepKind::Blocks };
+    histories[0].push((3000, event("sq-a", "alice", 5, TaskChange::DependencyAdded { dep })));
+    let set = TaskSet::new(histories.iter().map(|history| replay(history)));
+    let cycles = evidence(&set, 6, &histories);
+    let [cycle] = cycles.as_slice() else { panic!("expected one attributed cycle, got {cycles:?}") };
+    assert_eq!(cycle.path, [tid("ot-b"), tid("sq-c"), tid("sq-a"), tid("ot-b")]);
+    assert_eq!(set.wait_cycles(at(6)), vec![cycle.path.clone()]);
+    let proof = cycle.evidence.as_ref().unwrap();
+    assert_eq!(proof.incident_id, "wait_cycle:ot-b->sq-c->sq-a->ot-b");
+    assert_eq!(proof.episode_id, "259c338c6c4a2dff");
+    assert_eq!(proof.event_at, at(5));
+    assert_eq!(
+        proof.edges.iter().map(|edge| (&edge.from, &edge.to, edge.kind, edge.at)).collect::<Vec<_>>(),
+        [
+            (&tid("ot-b"), &tid("sq-c"), WaitEdgeKind::Blocks, at(2)),
+            (&tid("sq-c"), &tid("sq-a"), WaitEdgeKind::ResultPull, at(4)),
+            (&tid("sq-a"), &tid("ot-b"), WaitEdgeKind::Blocks, at(5)),
+        ]
+    );
+    assert_eq!(proof.edges[1].pull_request.as_deref(), Some("https://example.org/o/repo#231"));
+    assert_eq!(proof.edges[1].fence, Some(2360));
+    assert_eq!((proof.edges[1].from_revision, proof.edges[1].to_revision), (2362, 2311));
+    assert_eq!(proof.edges[2].fence, None, "the parallel task wait was not the chosen edge");
+
+    histories[0].pop();
+    let set = TaskSet::new(histories.iter().rev().map(|history| replay(history)));
+    let proof = evidence(&set, 6, &histories).remove(0).evidence.unwrap();
+    assert_eq!(proof.edges[2].kind, WaitEdgeKind::TaskWait);
+    assert_eq!(proof.edges[2].fence, Some(2310));
+}
+
+#[test]
+fn wait_cycle_evidence_uses_lexical_order_and_path_only_cycles_use_task_id_order() {
+    let histories = [
+        parked_history("sq-a.2", "dev-a", 231, WaitKind::Task, "sq-a.10"),
+        parked_history("sq-a.10", "dev-b", 236, WaitKind::Task, "sq-a.2"),
+    ];
+    let set = TaskSet::new(histories.iter().map(|history| replay(history)));
+    let second = tid("sq-a.2");
+    let tenth = tid("sq-a.10");
+    let cycle = evidence(&set, 5, &histories).remove(0);
+    assert_eq!(cycle.path, [tenth.clone(), second.clone(), tenth.clone()]);
+    let proof = cycle.evidence.unwrap();
+    assert_eq!(proof.incident_id, "wait_cycle:sq-a.10->sq-a.2->sq-a.10");
+    assert_eq!((&proof.edges[0].from, &proof.edges[0].to), (&tenth, &second));
+    assert_eq!(set.wait_cycles(at(5)), [vec![second.clone(), tenth, second]]);
+}
+
+#[test]
+fn restoring_a_cycle_edge_at_the_same_timestamp_starts_a_new_episode() {
+    let mut histories = cycle_histories();
+    let read = |histories: &[Vec<(u64, TaskEvent)>]| {
+        evidence(&TaskSet::new(histories.iter().map(|history| replay(history))), 5, histories)
+    };
+    let original = read(&histories).remove(0).evidence.unwrap();
+    let dep = Dependency { on: tid("sq-c"), kind: DepKind::Blocks };
+    histories[1].push((3000, event("ot-b", "alice", 2, TaskChange::DependencyRemoved { dep: dep.clone() })));
+    assert!(read(&histories).is_empty());
+    histories[1].push((3010, event("ot-b", "alice", 2, TaskChange::DependencyAdded { dep })));
+    let restored = read(&histories).remove(0).evidence.unwrap();
+    assert_eq!(restored.incident_id, original.incident_id);
+    assert_eq!(restored.event_at, original.event_at);
+    assert_eq!(restored.edges[0].at, original.edges[0].at);
+    assert_eq!((original.edges[0].from_revision, restored.edges[0].from_revision), (10, 3010));
+    assert_ne!(restored.episode_id, original.episode_id);
+}
+
+#[test]
+fn wait_cycle_evidence_keeps_its_identity_until_an_edge_is_restored() {
+    let mut histories = cycle_histories();
+    let read = |now, histories: &[Vec<(u64, TaskEvent)>]| {
+        evidence(&TaskSet::new(histories.iter().map(|history| replay(history))), now, histories)
+    };
+    let original = read(5, &histories).remove(0).evidence.unwrap();
+    histories[0].push((
+        3010,
+        event(
+            "sq-a",
+            "alice",
+            6,
+            TaskChange::Edited {
+                title: Some("Renamed".into()),
+                body: None,
+                acceptance: None,
+                kind: None,
+                no_trail: None,
+            },
+        ),
+    ));
+    histories[1].push((3020, event("ot-b", "alice", 7, TaskChange::Prioritized { priority: 2 })));
+    histories[2].push((3030, event("sq-c", "alice", 8, TaskChange::Noted { note: "still waiting".into() })));
+    histories.reverse();
+    assert_eq!(read(9, &histories).remove(0).evidence.unwrap(), original);
+
+    histories[1].push((
+        3040,
+        event(
+            "ot-b",
+            "alice",
+            10,
+            TaskChange::Closed { resolution: Resolution::Done, reason: "resolved".into(), verdict: None },
+        ),
+    ));
+    assert!(read(10, &histories).is_empty());
+    histories[1].push((3050, event("ot-b", "alice", 11, TaskChange::Reopened { reason: None })));
+    let reopened = read(12, &histories).remove(0).evidence.unwrap();
+    assert_eq!(reopened.incident_id, original.incident_id);
+    assert_ne!(reopened.episode_id, original.episode_id);
+    assert_eq!(reopened.event_at, at(11));
+
+    let dep = Dependency { on: tid("sq-c"), kind: DepKind::Blocks };
+    histories[1].push((3060, event("ot-b", "alice", 13, TaskChange::DependencyRemoved { dep: dep.clone() })));
+    assert!(read(13, &histories).is_empty());
+    histories[1].push((3070, event("ot-b", "alice", 14, TaskChange::DependencyAdded { dep })));
+    let restored = read(15, &histories).remove(0).evidence.unwrap();
+    assert_eq!(restored.incident_id, original.incident_id);
+    assert_ne!(restored.episode_id, reopened.episode_id);
+    assert_eq!(restored.event_at, at(14));
+
+    let link = Link::PullRequest { url: "https://example.org/o/repo#232".into(), number: Some(232), merged: None };
+    histories[2].push((3080, event("sq-a", "alice", 16, TaskChange::Linked { link: link.clone() })));
+    assert!(read(16, &histories).is_empty());
+    histories[2].push((3090, event("sq-a", "alice", 17, TaskChange::Unlinked { link })));
+    let result_restored = read(18, &histories).remove(0).evidence.unwrap();
+    assert_eq!(result_restored.incident_id, original.incident_id);
+    assert_ne!(result_restored.episode_id, restored.episode_id);
+    assert_eq!(result_restored.event_at, at(17));
+    assert_eq!(result_restored.edges[1].to_revision, 3090);
+}
+
+#[test]
+fn wait_cycle_evidence_rejects_stale_edges_and_marks_incomplete_sources_unknown() {
+    let mut histories = cycle_histories();
+    let set = TaskSet::new(histories.iter().map(|history| replay(history)));
+    assert!(evidence(&set, 55, &histories).is_empty());
+    assert!(evidence(&TaskSet::new([replay(&histories[0]), replay(&histories[2])]), 5, &histories).is_empty());
+    let cycle = evidence(&set, 5, &histories[1..]).remove(0);
+    assert_eq!(cycle.path, set.wait_cycles(at(5))[0]);
+    assert!(cycle.evidence.is_none());
+    histories[1].remove(0);
+    assert!(evidence(&set, 5, &histories).remove(0).evidence.is_none());
+
+    let mut histories = cycle_histories();
+    let mut stale = replay(&histories[0]);
+    stale.wait.as_mut().unwrap().fence += 1;
+    let set = TaskSet::new([stale, replay(&histories[1]), replay(&histories[2])]);
+    assert!(evidence(&set, 5, &histories).is_empty());
+    for change in [
+        TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None },
+        TaskChange::WaitSet {
+            wait: WaitSpec {
+                kind: WaitKind::PullRequest,
+                on: Some("https://example.org/o/repo#231".into()),
+                deadline: at(55),
+            },
+        },
+        TaskChange::Linked {
+            link: Link::PullRequest { url: "https://example.org/o/repo#232".into(), number: Some(232), merged: None },
+        },
+        TaskChange::Linked {
+            link: Link::PullRequest {
+                url: "https://example.org/o/repo#231".into(),
+                number: Some(231),
+                merged: Some(MergedPull { head: Some("abc1234".into()), merge: None }),
+            },
+        },
+    ] {
+        histories[0].push((3000, fenced(event("sq-a", "dev-a", 6, change), 2310)));
+        let set = TaskSet::new(histories.iter().map(|history| replay(history)));
+        assert!(evidence(&set, 7, &histories).is_empty());
+        histories[0].pop();
+    }
+}
+
+#[test]
+fn wait_cycle_evidence_identifies_the_current_review_round() {
+    let pr = "https://example.org/o/repo#231";
+    let parent = parked_history("sq-a", "dev-a", 231, WaitKind::Review, "abc1234");
+    let mut review = parked_history("sq-a.1", "dev-b", 236, WaitKind::PullRequest, pr);
+    let TaskChange::Created { draft } = &mut review[0].1.change else { panic!() };
+    draft.kind = TaskKind::Review;
+    draft.review = Some(Box::new(ReviewOf {
+        aspect: "code".into(),
+        head: Some("abc1234".into()),
+        round: at(4),
+        pull_request: Some(pr.into()),
+    }));
+    let mut parent = parent;
+    parent[2].1.at = at(3);
+    review[0].1.at = at(4);
+    review[1].1.at = at(5);
+    review[2].1.at = at(6);
+    review[3].1.at = at(7);
+    let mut histories = [parent, review];
+    let set = TaskSet::new(histories.iter().map(|history| replay(history)));
+    let proof = evidence(&set, 8, &histories).remove(0).evidence.unwrap();
+    let edge = &proof.edges[0];
+    assert_eq!(edge.kind, WaitEdgeKind::ReviewWait);
+    assert_eq!(edge.head.as_deref(), Some("abc1234"));
+    assert_eq!(edge.pull_request.as_deref(), Some(pr));
+    assert_eq!(edge.fence, Some(2310));
+    assert_eq!(edge.at, at(4));
+    histories[1].push((
+        3000,
+        event(
+            "sq-a.1",
+            "alice",
+            9,
+            TaskChange::ReviewAsked {
+                head: Some("def5678".into()),
+                pull_request: Some(pr.into()),
+                reviewer: None,
+                round: at(9),
+            },
+        ),
+    ));
+    let set = TaskSet::new(histories.iter().map(|history| replay(history)));
+    assert!(evidence(&set, 10, &histories).is_empty());
 }

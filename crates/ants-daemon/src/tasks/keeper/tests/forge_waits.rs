@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use ants_client::tasks::StoredTask;
 use ants_proto::{
     FORGE_STATE_BUCKET, Link, ReviewRule, ReviewVerdict, Task, TaskKind, WaitKind, WaitOutcome, WaitSpec,
 };
@@ -893,12 +894,25 @@ async fn mixed_cycle_refused_at_registration_and_reported_once_on_replay() {
     assert!(view.set.live_cycle_through(view.set.get(&a).unwrap(), Utc::now()).is_some());
     eprintln!("legacy block to first explicit detection {:?}", blocked.elapsed());
     let root = std::cmp::min(&a, &b);
+    let snapshots = [&a, &b].map(|id| StoredTask { task: view.set.get(id).unwrap().clone(), last: view.last(id) });
+    let mut sources = Vec::new();
+    for snapshot in &snapshots {
+        sources.push(colony.stores.cycle_history(snapshot).await.unwrap().unwrap());
+    }
+    let evidence = view.set.wait_cycle_evidence(Utc::now(), |id| {
+        sources.iter().find(|source| &source.task.id == id).map(|source| source.events.as_slice())
+    });
+    assert_eq!(evidence[0].path, view.set.wait_cycles(Utc::now())[0]);
+    assert_eq!(evidence[0].evidence.as_ref().unwrap().edges.len(), 2);
+
     let alerts = async || {
         colony.stores.task(root).await.unwrap().unwrap().events.iter().filter(|(_,e)|
             matches!(&e.change,TaskChange::Noted{note} if note.contains("Circular wait") && note.contains(a.as_str()) && note.contains(b.as_str()))).count()
     };
     colony.keeper.repair().await.unwrap();
     assert_eq!(alerts().await, 1);
+    let old_root = snapshots.iter().find(|snapshot| &snapshot.task.id == root).unwrap();
+    assert!(colony.stores.cycle_history(old_root).await.unwrap().is_none());
     eprintln!("legacy block to observed alert {:?}", blocked.elapsed());
     colony.keeper.repair().await.unwrap();
     assert_eq!(alerts().await, 1);
@@ -924,6 +938,58 @@ async fn mixed_cycle_refused_at_registration_and_reported_once_on_replay() {
         assert_eq!(colony.task_now(id).await.attempts, 1);
     }
     eprintln!("both waits fired after block {:?}, after clearance {:?}", blocked.elapsed(), cleared.elapsed());
+}
+
+#[tokio::test]
+async fn repair_preserves_the_note_on_the_numeric_cycle_root() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let (parent, _) = colony.task("Parent of the circular waits").await;
+    let mut children = Vec::new();
+    for number in 1..=10 {
+        let mut ask = create(&human(), &format!("Child {number}"), |draft| {
+            draft.assignee = Some(Assignee::Ant { ant: p("dev-b") });
+        });
+        let TaskOp::Create { parent: child_parent, .. } = &mut ask.op else { unreachable!() };
+        *child_parent = Some(parent.clone());
+        children.push(applied(Some(colony.keeper.answer(&ask).await.unwrap())).0);
+    }
+    let (second, tenth) = (&children[1], &children[9]);
+    let (_, second_fence) =
+        applied(Some(colony.keeper.answer(&change(&ant("dev-b"), second, started("dev-b"))).await.unwrap()));
+    let (_, tenth_fence) =
+        applied(Some(colony.keeper.answer(&change(&ant("dev-b"), tenth, started("dev-b"))).await.unwrap()));
+    colony.park(second, second_fence, WaitKind::Task, Some(tenth.as_str())).await;
+
+    // Replay a cycle and its note as stored by a keeper that used numeric child order.
+    let mut view = View::default();
+    view.catch_up(&colony.stores.tasks).await.unwrap();
+    let wait = WaitSpec {
+        kind: WaitKind::Task,
+        on: Some(second.to_string()),
+        deadline: Utc::now() + chrono::TimeDelta::hours(1),
+    };
+    assert_eq!(
+        colony.keeper.sign(&mut view, tenth, Some(tenth_fence), TaskChange::WaitSet { wait }).await.unwrap(),
+        Signed::Stored
+    );
+    let since = [second, tenth].map(|id| view.set.get(id).unwrap().wait.as_ref().unwrap().set_at);
+    let since = since.into_iter().max().unwrap();
+    let refusal = TaskRefusal::Cycle { path: vec![second.clone(), tenth.clone(), second.clone()] };
+    let note = format!(
+        "Circular wait since {since}. Ask the lead to reorder work or replace a circular wait with a timed wait. Keep required reviews. {refusal}"
+    );
+    assert_eq!(colony.keeper.sign(&mut view, second, None, TaskChange::Noted { note }).await.unwrap(), Signed::Stored);
+
+    colony.keeper.repair().await.unwrap();
+    for (id, expected) in [(second, 1), (tenth, 0)] {
+        let history = colony.stores.task(id).await.unwrap().unwrap();
+        let notes = history.events.iter().filter(|(_, event)| {
+            event.by == UserId::keeper()
+                && matches!(&event.change, TaskChange::Noted { note } if note.starts_with("Circular wait since "))
+        });
+        assert_eq!(notes.count(), expected, "circular wait notes on {id}");
+    }
 }
 
 #[tokio::test]

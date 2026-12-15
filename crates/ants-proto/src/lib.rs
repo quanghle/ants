@@ -193,9 +193,9 @@ pub use tasks::{
     MAX_TASK_LINKS, MAX_TASK_REASON, MAX_TASK_THREADS, MAX_TASK_TITLE, MAX_TRAIL_RUNS, MergedPull, NoTrail, NotReady,
     PendingBlockerBatch, Requester, Resolution, ReviewOf, ReviewRule, ReviewVerdict, Rights, Task, TaskChange,
     TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRecord, TaskRefusal, TaskReply,
-    TaskRequest, TaskSet, TaskState, TaskThread, TrailExemption, UNTRUSTED_CREATE, Wait, WaitFiring, WaitKind,
-    WaitOutcome, WaitSpec, check_area, check_reviews, due_order, is_commit_sha, override_reason, ready_order,
-    task_due_key,
+    TaskRequest, TaskSet, TaskState, TaskThread, TrailExemption, UNTRUSTED_CREATE, Wait, WaitCycle, WaitCycleEvidence,
+    WaitEdgeEvidence, WaitEdgeKind, WaitFiring, WaitKind, WaitOutcome, WaitSpec, check_area, check_reviews, due_order,
+    is_commit_sha, override_reason, ready_order, task_due_key,
 };
 pub use teams::{
     TEAM_DIRECTORY_KEY, Team, TeamAdminOutcome, TeamAdminReply, TeamAdminRequest, TeamDirectory, TeamOp, TeamRefusal,

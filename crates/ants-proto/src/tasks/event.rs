@@ -415,6 +415,11 @@ impl TaskRecord {
         Ok(())
     }
 
+    /// Whether applying this stored event to the preceding state reproduces this settled record's task.
+    pub fn matches_replay(&self, seq: u64, prev: Option<&Task>) -> bool {
+        Task::apply_stored(prev, seq, &self.event).is_ok_and(|task| task == self.task)
+    }
+
     /// Settle the attempt fence or input wait revision from the record's stream sequence, which it cannot hold itself.
     pub fn settle(&mut self, seq: u64) {
         match &self.event.change {
@@ -529,11 +534,40 @@ impl Task {
     pub fn fold<'a>(events: impl IntoIterator<Item = (u64, &'a TaskEvent)>) -> Result<Option<Task>, TaskRefusal> {
         let mut task: Option<Task> = None;
         for (seq, event) in events {
-            let mut record = TaskRecord { event: event.clone(), task: Task::apply(task.as_ref(), event)? };
-            record.settle(seq);
-            task = Some(record.task);
+            task = Some(Self::apply_stored(task.as_ref(), seq, event)?);
         }
         Ok(task)
+    }
+
+    fn apply_stored(prev: Option<&Task>, seq: u64, event: &TaskEvent) -> Result<Task, TaskRefusal> {
+        let mut record = TaskRecord { event: event.clone(), task: Self::apply(prev, event)? };
+        record.settle(seq);
+        Ok(record.task)
+    }
+
+    /// Locate the record making a source fact continuously true through this snapshot.
+    pub(super) fn source_since(
+        &self,
+        history: &[(u64, TaskEvent)],
+        matches: impl Fn(&Task) -> bool,
+    ) -> Option<(u64, DateTime<Utc>)> {
+        let mut prev = None;
+        let mut last = 0;
+        let mut since = None;
+        for (seq, event) in history {
+            if *seq <= last {
+                return None;
+            }
+            let task = Self::apply_stored(prev.as_ref(), *seq, event).ok()?;
+            if matches(&task) {
+                since.get_or_insert((*seq, event.at));
+            } else {
+                since = None;
+            }
+            prev = Some(task);
+            last = *seq;
+        }
+        if prev.as_ref() == Some(self) { since } else { None }
     }
 
     pub(super) fn wrong_state(&self, why: &str) -> TaskRefusal {

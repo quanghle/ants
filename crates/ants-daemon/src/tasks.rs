@@ -9,7 +9,7 @@
 //! tasks as they become due ([`dispatch`]), and keeps their attempts alive and ends them ([`attempts`]), watching their
 //! waits ([`waits`]).
 
-use ants_client::tasks::{self as reading, BoardTasks, KeyMessage, TaskHistory};
+use ants_client::tasks::{self as reading, BoardTasks, KeyMessage, StoredTask, TaskHistory};
 use ants_proto::{
     BOARDS_BUCKET, Board, BoardPrefix, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, TASK_QUEUE_BUCKET, TASKS_BUCKET,
     TaskDue, TaskId, UserId,
@@ -79,6 +79,12 @@ impl Stores {
     pub async fn task(&self, id: &TaskId) -> Result<Option<TaskHistory>> {
         let messages = messages(&self.tasks, &id.key()).await.context("reading the task")?;
         Ok(reading::history_of(id, messages)?)
+    }
+
+    /// The full history for a task in a wait-cycle snapshot, or None when its revision or replay differs.
+    pub async fn cycle_history(&self, snapshot: &StoredTask) -> Result<Option<TaskHistory>> {
+        let messages = messages(&self.tasks, &snapshot.task.id.key()).await.context("reading cycle evidence")?;
+        Ok(reading::cycle_history_of(snapshot, messages)?)
     }
 
     /// Task `id` as its last record holds it, None when the log holds no such task.

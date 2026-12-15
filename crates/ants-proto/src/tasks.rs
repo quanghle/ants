@@ -37,7 +37,7 @@ pub use blocker::{
     MAX_BLOCKER_BATCH_ITEMS, PendingBlockerBatch,
 };
 pub use event::{Resolution, TaskChange, TaskDraft, TaskEvent, TaskRecord, UNTRUSTED_CREATE};
-pub use ready::{NotReady, TaskSet, ready_order};
+pub use ready::{NotReady, TaskSet, WaitCycle, WaitCycleEvidence, WaitEdgeEvidence, WaitEdgeKind, ready_order};
 pub use request::{DueReason, TaskDue, TaskOp, TaskOutcome, TaskReply, TaskRequest, due_order, task_due_key};
 pub use rights::{Requester, Rights};
 
