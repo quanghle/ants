@@ -1,8 +1,10 @@
-//! What the tests running the trail examples of contrib/skills/ants-trails/SKILL.md, docs/trails.md and the saved
-//! trails of contrib/skills/ants-common-trails/SKILL.md share: the examples, a fake host's answers to their steps, and a fake navigator choosing where a run goes from a fork or a
-//! freehand place.
+//! What the tests running the trail examples of the authoring guide (contrib/skills/ants-trails/SKILL.md and the files
+//! of its `examples/`), of docs/trails.md and the saved trails of contrib/skills/ants-common-trails (the scripts of its
+//! `trails/`, each with the args its section of SKILL.md gives) share: the examples, a fake host's answers to their
+//! steps, and a fake navigator choosing where a run goes from a fork or a freehand place.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use ants_proto::{CallAnswer, TrailFunction};
 use ants_trail::{Call, Meta};
@@ -11,6 +13,57 @@ use serde_json::{Map, Value, json};
 pub const GUIDE: &str = include_str!("../../../../contrib/skills/ants-trails/SKILL.md");
 pub const DOCS: &str = include_str!("../../../../docs/trails.md");
 pub const COMMON: &str = include_str!("../../../../contrib/skills/ants-common-trails/SKILL.md");
+
+/// The files of the directory `dir` of the skill `skill` with the extension `extension`, each with its text, by name.
+fn skill_files(skill: &str, dir: &str, extension: &str) -> Vec<(PathBuf, String)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/skills").join(skill).join(dir);
+    let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    let mut paths: Vec<PathBuf> = entries.map(|entry| entry.unwrap().path()).collect();
+    paths.sort();
+    for path in &paths {
+        assert!(path.extension().is_some_and(|ext| ext == extension), "{} is no .{extension} file", path.display());
+    }
+    paths.into_iter().map(|path| (path.clone(), std::fs::read_to_string(&path).unwrap())).collect()
+}
+
+/// The examples of the authoring guide: those of SKILL.md, then those of each file of its `examples/`, which its
+/// section Examples links.
+pub fn guide_examples() -> Vec<(String, Value)> {
+    let mut all = examples(GUIDE);
+    for (path, text) in skill_files("ants-trails", "examples", "md") {
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(GUIDE.contains(&format!("(examples/{file})")), "the guide's Examples link no {file}");
+        let found = examples(&text);
+        assert!(!found.is_empty(), "{file} holds no example");
+        all.extend(found);
+    }
+    all
+}
+
+/// The saved trails of ants-common-trails: the script of each file of its `trails/`, named as its trail, with the args
+/// of the section of SKILL.md named as the trail, which quotes the trail's description and links the file.
+pub fn common_trails() -> Vec<(String, Value)> {
+    let scripts = skill_files("ants-common-trails", "trails", "py");
+    let sections: Vec<&str> = COMMON.split("\n## ").skip(1).collect();
+    let mut trails = Vec::new();
+    for (path, script) in scripts {
+        let meta = ants_trail::check(&script).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let name = &meta.name;
+        assert_eq!(path.file_stem().unwrap().to_string_lossy(), name.as_str(), "a trail's file is named as the trail");
+        let section = sections.iter().find(|section| section.lines().next() == Some(name.as_str()));
+        let section = section.unwrap_or_else(|| panic!("SKILL.md has no section {name}"));
+        assert!(section.contains(&format!("(trails/{name}.py)")), "the section {name} links no trails/{name}.py");
+        assert!(
+            section.contains(&format!("> {}\n", meta.description)),
+            "the section {name} quotes another description"
+        );
+        let args = blocks(section).into_iter().find(|(lang, _)| *lang == "json");
+        let (_, args) = args.unwrap_or_else(|| panic!("the section {name} gives no args"));
+        let args = serde_json::from_str(&args).unwrap_or_else(|e| panic!("args of {name}: {e}"));
+        trails.push((script, args));
+    }
+    trails
+}
 
 /// A fenced block of the guide: its language and its text.
 pub fn blocks(markdown: &str) -> Vec<(&str, String)> {

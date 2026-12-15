@@ -1,0 +1,228 @@
+//! The actions of the `task` tool: the reads of the boards and the changes asked of the keeper outside a declaration.
+
+use std::fmt::Write as _;
+
+use ants_proto::{
+    BoardPrefix, DepKind, Dependency, Link, Requester, TaskChange, TaskDraft, TaskKind, TaskOp, TaskRefusal,
+    TaskRequest, ThreadId,
+};
+
+use super::show::{dependents, list_board, open_questions, queued, read_task, refused, show_with_details, why};
+use super::{TaskAccess, TaskArgs, named, task_id};
+use crate::mcp::Hub;
+
+impl Hub {
+    /// What `task` does: `action` read or changed.
+    pub(super) async fn task(&self, thread: &ThreadId, args: TaskArgs) -> Result<String, String> {
+        let access = self.task_access()?;
+        let action = args.action.trim().to_owned();
+        let needed = || args.task.as_deref().ok_or(format!("{action} names the task (`task`)")).and_then(task_id);
+        match action.as_str() {
+            "list" => match args.board.as_deref() {
+                None => self.held_and_due(access).await,
+                Some(board) => {
+                    let board: BoardPrefix = board.trim().parse().map_err(|e| format!("{e}"))?;
+                    list_board(access, &board, args.all).await
+                }
+            },
+            "show" => {
+                let id = needed()?;
+                let history = read_task(access, &id).await?;
+                Ok(show_with_details(
+                    &history,
+                    dependents(access, &id),
+                    Box::pin(open_questions(access, &history.task)),
+                    std::time::Duration::from_secs(3),
+                )
+                .await)
+            }
+            "why" => {
+                let id = needed()?;
+                why(access, &id).await
+            }
+            "create" => {
+                let untrusted = self.may_create(thread).await?;
+                self.create(thread, args, untrusted.as_deref()).await
+            }
+            "assign" => {
+                let id = needed()?;
+                self.may_write(thread).await?;
+                let to = match args.assignee.as_deref() {
+                    Some(name) => Some(self.assignee(name).await?),
+                    None => None,
+                };
+                let change = TaskChange::Assigned { to: to.clone() };
+                let task = self.ask_task(thread, TaskOp::Change { task: id, change }, None).await?;
+                Ok(match to {
+                    Some(to) => format!("Task {task} is assigned to {to}."),
+                    None => format!("Task {task} is assigned to none: it is back in its board's pool."),
+                })
+            }
+            "note" => {
+                let id = needed()?;
+                let note = args.note.filter(|n| !n.trim().is_empty()).ok_or("note takes the note (`note`)")?;
+                self.may_write(thread).await?;
+                let task = self.ask_task(thread, TaskOp::Change { task: id, change: TaskChange::Noted { note } }, None);
+                Ok(format!("Noted on task {}.", task.await?))
+            }
+            "add_reference" | "remove_reference" => {
+                let id = needed()?;
+                self.may_write(thread).await?;
+                let url = args.url.ok_or_else(|| format!("{action} takes `url`"))?;
+                let (change, verb) = if action == "add_reference" {
+                    let label = args.label.ok_or("add_reference takes `label`")?;
+                    (TaskChange::Linked { link: Link::Reference { label, url } }, "added to")
+                } else {
+                    (TaskChange::ReferenceRemoved { url }, "removed from")
+                };
+                let task = self.ask_task(thread, TaskOp::Change { task: id, change }, None).await?;
+                Ok(format!("Reference {verb} task {task}."))
+            }
+            "add_dependency" | "remove_dependency" => self.task_dependency(thread, &action, args).await,
+            "supply_input" => {
+                let id = needed()?;
+                let input = args.input.filter(|text| !text.trim().is_empty()).ok_or("supply_input takes `input`")?;
+                self.may_write(thread).await?;
+                let task = access
+                    .stores
+                    .last(&id)
+                    .await
+                    .map_err(|e| format!("cannot read task {id}: {e:#}"))?
+                    .ok_or_else(|| refused(&TaskRefusal::NoSuchTask { task: id }, false))?;
+                let mut request =
+                    TaskRequest::supply_input(&Requester::Ant(self.ant.clone()), &task, args.wait_revision, input)
+                        .map_err(|why| refused(&why, false))?;
+                request.thread_id = Some(thread.clone());
+                let (task, _) = self.ask_task_request(&request, false).await?;
+                Ok(format!("Input supplied to task {task}. Its attempt resumes on the task thread."))
+            }
+            "no_trail" => self.task_no_trail(thread, args).await,
+            other => Err(format!(
+                "{other}: the action is list, show, create, assign, note, add_reference, remove_reference, \
+                 add_dependency, remove_dependency, supply_input, why or no_trail"
+            )),
+        }
+    }
+
+    /// `task add_dependency` or `remove_dependency`: `args.task` made to depend on `args.on`, or no more.
+    async fn task_dependency(&self, thread: &ThreadId, action: &str, args: TaskArgs) -> Result<String, String> {
+        let id = args.task.as_deref().ok_or_else(|| format!("{action} names the task (`task`)")).and_then(task_id)?;
+        let on = args
+            .on
+            .as_deref()
+            .ok_or_else(|| format!("{action} names the task depended on (`on`)"))
+            .and_then(task_id)?;
+        let kind = match args.dependency.as_deref() {
+            None => DepKind::Blocks,
+            Some(name) => {
+                DepKind::named_for_change(name).ok_or_else(|| format!("{name}: a dependency is blocks or related"))?
+            }
+        };
+        self.may_write(thread).await?;
+        let dep = Dependency { kind, on: on.clone() };
+        let (change, verb) = if action == "add_dependency" {
+            (TaskChange::DependencyAdded { dep }, "now depends on")
+        } else {
+            (TaskChange::DependencyRemoved { dep }, "no longer depends on")
+        };
+        let task = self.ask_task(thread, TaskOp::Change { task: id, change }, None).await?;
+        let kind = if kind == DepKind::Blocks { "blocked by it" } else { "related to it" };
+        Ok(format!("Task {task} {verb} {on} ({kind})."))
+    }
+
+    async fn task_no_trail(&self, thread: &ThreadId, args: TaskArgs) -> Result<String, String> {
+        if args.task.is_some() {
+            return Err("no_trail applies only to the attempt on this thread; leave out `task`".to_owned());
+        }
+        self.may_write_thread(thread).await?;
+        let attempt = self.task_attempt(thread).ok_or("no live task attempt was taken up by this turn")?;
+        let held = read_task(self.task_access()?, &attempt.task).await?;
+        if !held.task.untrusted {
+            return Err(crate::tasks::note::no_trail_refused(&attempt.task));
+        }
+        let reason = args.reason.ok_or("no_trail takes the reason no trail serves (`reason`)")?;
+        let op = TaskOp::Change {
+            task: attempt.task.clone(),
+            change: TaskChange::AttemptNoTrail { reason: reason.trim().to_owned() },
+        };
+        let task = self.ask_task(thread, op, Some(attempt.fence)).await?;
+        Ok(format!("Recorded no_trail for the live attempt at task {task}. Development tools are now eligible."))
+    }
+
+    /// `task create`, of untrusted origin when `untrusted` says why: it then names no assignee and no parent, and goes
+    /// to the board lead's triage ([`ants_proto::UNTRUSTED_CREATE`]).
+    async fn create(&self, thread: &ThreadId, args: TaskArgs, untrusted: Option<&str>) -> Result<String, String> {
+        if let Some(why) = untrusted
+            && (args.assignee.is_some() || args.parent.is_some())
+        {
+            return Err(format!(
+                "{why}, so a task created from it goes to the board lead's triage: leave out `assignee` and \
+                 `parent`, the lead assigns it from there"
+            ));
+        }
+        let untrusted = untrusted.is_some();
+        let title = args.title.filter(|t| !t.trim().is_empty()).ok_or("create takes a title (`title`)")?;
+        let parent = args.parent.as_deref().map(task_id).transpose()?;
+        let board: BoardPrefix = match (args.board.as_deref(), &parent) {
+            (Some(board), Some(parent)) if board.trim() != parent.board().as_str() => {
+                return Err(format!("the parent {parent} is on board {}, not {}", parent.board(), board.trim()));
+            }
+            (_, Some(parent)) => parent.board(),
+            (Some(board), None) => board.trim().parse().map_err(|e| format!("{e}"))?,
+            (None, None) => return Err("create names the board (`board`) or the parent (`parent`)".to_owned()),
+        };
+        let mut draft = TaskDraft::new(title, args.priority.unwrap_or(2));
+        draft.body = args.body.unwrap_or_default();
+        draft.acceptance = args.acceptance.unwrap_or_default();
+        if let Some(kind) = &args.kind {
+            draft.kind = named::<TaskKind>("kind", kind, "task, bug, review, decision or epic")?;
+        }
+        draft.area = args.area.filter(|a| !a.trim().is_empty());
+        if let Some(name) = &args.assignee {
+            draft.assignee = Some(self.assignee(name).await?);
+        }
+        for blocker in &args.blocked_by {
+            draft.deps.push(Dependency { kind: DepKind::Blocks, on: task_id(blocker)? });
+        }
+        if let Some(from) = &args.discovered_from {
+            draft.deps.push(Dependency { kind: DepKind::DiscoveredFrom, on: task_id(from)? });
+        }
+        draft.origin = Some(thread.clone());
+        draft.untrusted = untrusted;
+        let assignee = draft.assignee.clone();
+        let op = TaskOp::Create { board: board.clone(), parent, draft };
+        let task = self.ask_task(thread, op, None).await?;
+        Ok(match assignee {
+            _ if untrusted => format!(
+                "Created task {task} of untrusted origin: it waits in the triage of board {board}'s lead, due to no \
+                 one until the lead or a human accepts it."
+            ),
+            Some(to) => format!("Created task {task}, assigned to {to}."),
+            None => format!("Created task {task}, unassigned: in the pool of board {board}'s team."),
+        })
+    }
+
+    /// `task list` without a board: what the ant holds and what is due to it, then the boards.
+    async fn held_and_due(&self, access: &TaskAccess) -> Result<String, String> {
+        let due = access.stores.due(&self.ant).await.map_err(|e| format!("cannot read this ant's tasks: {e:#}"))?;
+        let boards = access.stores.boards().await.map_err(|e| format!("cannot read the boards: {e:#}"))?;
+        let mut text = if due.is_empty() {
+            format!("{} holds no task, and none is due to it.", self.ant)
+        } else {
+            let mut text = format!("{} holds, or has due:", self.ant);
+            for entry in &due {
+                let _ = write!(text, "\n- {}", queued(entry));
+            }
+            text
+        };
+        if boards.is_empty() {
+            text.push_str("\nNo board is on the bus; a human makes one with `ants board create`.");
+        } else {
+            text.push_str("\nBoards (`task list` with `board` lists one's tasks):");
+            for board in &boards {
+                let _ = write!(text, "\n- {}: {} (team {})", board.prefix, board.title, board.team);
+            }
+        }
+        Ok(text)
+    }
+}

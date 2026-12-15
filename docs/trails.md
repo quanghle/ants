@@ -1127,9 +1127,10 @@ The colony keeps saved trails for the shapes of work it repeats, general across 
 attempt finds a trail that serves it: `fix-flaky-test`, `rebase-pr`, `docs-change`, `review-pr`, `code-change`,
 `answer-review` and `ci-config-change`. Each names its args and the outcomes it ends with in its description, which
 `find_trails` matches against the task, and its steps carry the colony's discipline: a verifier other than the author,
-the repository's check on the exact head before any push, what was not run said plainly. Their scripts, args and what
+the repository's check on the exact head before any push, what was not run said plainly. Their args and what
 the conductor does with each outcome are in
-[contrib/skills/ants-common-trails/SKILL.md](../contrib/skills/ants-common-trails/SKILL.md); the repository's tests run
+[contrib/skills/ants-common-trails/SKILL.md](../contrib/skills/ants-common-trails/SKILL.md), their scripts in the files
+of `trails/` beside it; the repository's tests run
 each to its end like the examples above (`crates/ants/tests/trail_guide.rs`, `crates/ants/tests/trail_daemon/guide.rs`).
 They are saved by an ant (`save_trail`), so only that ant or a human replaces them.
 

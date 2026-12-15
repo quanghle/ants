@@ -16,7 +16,7 @@
 | [docs/operations.md](operations.md) | Platform specifics, upgrades, service units, managed `nats-server`, Prometheus monitoring for ants and services, daemon footprint |
 | [docs/container-demo.md](container-demo.md) | Isolated three-node local demo in Apple container, Docker, Podman or wslc |
 | [contrib/skills/ants/SKILL.md](../contrib/skills/ants/SKILL.md) | Agent skill teaching external coding agents to use the `ants` CLI |
-| [contrib/skills/ants-trails/SKILL.md](../contrib/skills/ants-trails/SKILL.md) | Trail authoring guide for ants and humans: the API, places and outcomes, routes, navigating a run at a fork or a freehand place, the sandbox, limits, patterns and complete example trails |
+| [contrib/skills/ants-trails/SKILL.md](../contrib/skills/ants-trails/SKILL.md) | Trail authoring guide for ants and humans: the API, places and outcomes, routes, navigating a run at a fork or a freehand place, the sandbox, limits, patterns, and complete example trails in `examples/` beside it |
 | [contrib/skills/ants-tasks/SKILL.md](../contrib/skills/ants-tasks/SKILL.md) | Agent skill teaching an ant to work board tasks (`task_done`, `task_wait`, `task_release`, reviews, rulings) and a lead to triage, in place of tracker claim, heartbeat and pull request watching rules |
 | [contrib/skills/ants-pr-watch/SKILL.md](../contrib/skills/ants-pr-watch/SKILL.md) | Agent skill teaching an ant to follow a pull request to its merge with a `pr-blocked` trail watcher (gh or Forgejo) |
 | [spec/README.md](spec/README.md) | The product spec: requirements by area |

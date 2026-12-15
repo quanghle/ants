@@ -1,6 +1,7 @@
-//! The examples of the trail authoring guide, contrib/skills/ants-trails/SKILL.md, of docs/trails.md and the saved
-//! trails of contrib/skills/ants-common-trails/SKILL.md, each run to its end with the real worker and a fake host answering its steps, its gotos and trail() steps leading to the same
-//! document's other examples, and a fake navigator taking its forks and working its freehand places, going on to the
+//! The examples of the trail authoring guide, contrib/skills/ants-trails (SKILL.md and its `examples/`), of
+//! docs/trails.md and the saved trails of contrib/skills/ants-common-trails (its `trails/`), each run to its end with
+//! the real worker and a fake host answering its steps, its gotos and trail() steps leading to the same document's
+//! other examples, and a fake navigator taking its forks and working its freehand places, going on to the
 //! place an outcome's meaning names. The fake refuses gotos, forks and trail() calls as the conductor does; the
 //! trail_daemon tests run the same examples through a conductor, which refuses them itself. The watcher trail of
 //! contrib/skills/ants-pr-watch/SKILL.md runs as a watcher's check ([`pr_watch`]), and so does its trail ci-run, as a
@@ -12,7 +13,7 @@ use ants_proto::{CallAnswer, TrailFunction};
 use ants_trail::{Call, Event, Limits, Meta, Progress, Run, Status, Worker};
 use serde_json::{Value, json};
 
-use host::{COMMON, DOCS, GUIDE, answer, examples, finished, freehand_outcome, hash};
+use host::{DOCS, answer, common_trails, examples, finished, freehand_outcome, guide_examples, hash};
 
 #[path = "trail_guide/ci_run.rs"]
 mod ci_run;
@@ -297,10 +298,9 @@ struct Ran {
     children: usize,
 }
 
-/// Runs every example of `markdown` to its end, once with every step answered, then with failing steps.
-async fn run_examples(markdown: &str, at_least: usize) -> Ran {
+/// Runs each of `examples`, a document's, to its end, once with every step answered, then with failing steps.
+async fn run_examples(examples: Vec<(String, Value)>, at_least: usize) -> Ran {
     let worker = Worker::new(env!("CARGO_BIN_EXE_ants"));
-    let examples = examples(markdown);
     assert!(examples.len() >= at_least, "the document has {} examples", examples.len());
     let mut trails = HashMap::new();
     let mut checked = Vec::new();
@@ -338,7 +338,7 @@ async fn run_examples(markdown: &str, at_least: usize) -> Ran {
 
 #[tokio::test]
 async fn every_example_of_the_guide_runs_to_its_end() {
-    let Ran { refused, forks, freehand, routes, children } = run_examples(GUIDE, 5).await;
+    let Ran { refused, forks, freehand, routes, children } = run_examples(guide_examples(), 5).await;
     assert!(refused > 0, "no example has a goto refused: {routes:#?}");
     assert!(forks > 0, "no example forks: {routes:#?}");
     assert!(freehand > 0, "no example enters a freehand place: {routes:#?}");
@@ -348,13 +348,13 @@ async fn every_example_of_the_guide_runs_to_its_end() {
 
 #[tokio::test]
 async fn every_example_of_the_trails_docs_runs_to_its_end() {
-    let Ran { forks, freehand, routes, .. } = run_examples(DOCS, 2).await;
+    let Ran { forks, freehand, routes, .. } = run_examples(examples(DOCS), 2).await;
     assert!(forks + freehand > 0, "no example of the docs forks or enters a freehand place: {routes:#?}");
 }
 
 #[tokio::test]
 async fn every_common_trail_runs_to_its_end() {
-    run_examples(COMMON, 7).await;
+    run_examples(common_trails(), 7).await;
 }
 
 /// Each common trail ends with its good outcome (a review its verdict approve) when every step goes well.
@@ -363,7 +363,7 @@ async fn every_common_trail_ends_done_when_its_steps_go_well() {
     let worker = Worker::new(env!("CARGO_BIN_EXE_ants"));
     let mut trails = HashMap::new();
     let mut checked = Vec::new();
-    for (script, args) in examples(COMMON) {
+    for (script, args) in common_trails() {
         let meta = ants_trail::check(&script).unwrap_or_else(|e| panic!("{script}\n{e}"));
         trails.insert(meta.name.clone(), script);
         checked.push((meta.name, args));
@@ -383,7 +383,7 @@ async fn common_trails_report_drift_and_partial_completion() {
     let worker = Worker::new(env!("CARGO_BIN_EXE_ants"));
     let mut trails = HashMap::new();
     let mut inputs = HashMap::new();
-    for (script, args) in examples(COMMON) {
+    for (script, args) in common_trails() {
         let name = ants_trail::check(&script).unwrap().name;
         trails.insert(name.clone(), script);
         inputs.insert(name, args);

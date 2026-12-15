@@ -1,5 +1,5 @@
 //! The examples of the trail authoring guide, of docs/trails.md and the saved trails of
-//! contrib/skills/ants-common-trails/SKILL.md, saved on the conductor's machine and each run by
+//! contrib/skills/ants-common-trails, saved on the conductor's machine and each run by
 //! name to its end, the conductor following their gotos and trail() calls and refusing those it cannot follow, the
 //! fake host of `trail_guide` answering their steps and its fake navigator their forks and freehand places, with the
 //! navigate the conductor takes from a run's navigator.
@@ -11,7 +11,7 @@ use ants_proto::{
 };
 use ants_trail::Call;
 
-use super::guide_host::{COMMON, DOCS, GUIDE, answer, examples, finished, freehand_outcome};
+use super::guide_host::{DOCS, answer, common_trails, examples, finished, freehand_outcome, guide_examples};
 use super::*;
 
 /// What running every example of a document through a conductor showed.
@@ -118,12 +118,11 @@ impl Conductor {
     }
 }
 
-/// Runs every example of `markdown`, saved in `dir`, to its end through a conductor.
-async fn run_examples(markdown: &str, dir: &str) -> Ran {
+/// Runs each of `examples`, a document's, saved in `dir`, to its end through a conductor.
+async fn run_examples(examples: Vec<(String, Value)>, dir: &str) -> Ran {
     let Some(server) = NatsServer::start() else { return Ran::default() };
     init(&server).await;
     let dir = scratch_dir(dir);
-    let examples = examples(markdown);
     let mut scripts = HashMap::new();
     for (script, _) in &examples {
         let meta = ants_trail::check(script).unwrap();
@@ -181,7 +180,8 @@ async fn run_examples(markdown: &str, dir: &str) -> Ran {
 
 #[tokio::test]
 async fn every_example_of_the_guide_runs_to_its_end_in_a_conductor() {
-    let Ran { refused, legs, children, forks, freehand } = Box::pin(run_examples(GUIDE, "trail-guide-examples")).await;
+    let Ran { refused, legs, children, forks, freehand } =
+        Box::pin(run_examples(guide_examples(), "trail-guide-examples")).await;
     if legs.is_empty() {
         return;
     }
@@ -193,11 +193,11 @@ async fn every_example_of_the_guide_runs_to_its_end_in_a_conductor() {
 
 #[tokio::test]
 async fn every_example_of_the_trails_docs_runs_to_its_end_in_a_conductor() {
-    let Ran { legs, forks, freehand, .. } = Box::pin(run_examples(DOCS, "trail-docs-examples")).await;
+    let Ran { legs, forks, freehand, .. } = Box::pin(run_examples(examples(DOCS), "trail-docs-examples")).await;
     assert!(legs.is_empty() || forks + freehand > 0, "no example of the docs waited on its navigator");
 }
 
 #[tokio::test]
 async fn every_common_trail_runs_to_its_end_in_a_conductor() {
-    Box::pin(run_examples(COMMON, "trail-common-examples")).await;
+    Box::pin(run_examples(common_trails(), "trail-common-examples")).await;
 }

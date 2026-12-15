@@ -56,4 +56,5 @@ on another ant than its author; repeat discovery until a round finds nothing new
 skipped or capped; schema= for every reply whose fields are read; self-contained prompts; try/except RuntimeError
 around a step the run can do without; small saved trails composed with goto(), fork() and trail() over one large
 script; describe each place and outcome for a reader who never saw the script.
-The full guide, with complete examples: contrib/skills/ants-trails/SKILL.md in the ants repository.
+The full guide: contrib/skills/ants-trails/SKILL.md in the ants repository, with complete examples in `examples/`
+beside it.
