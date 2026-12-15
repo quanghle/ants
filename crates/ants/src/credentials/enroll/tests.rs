@@ -463,6 +463,28 @@ async fn a_rejection_or_the_expiry_ends_the_request() {
     assert!(format!("{err:#}").to_lowercase().contains("expire"), "{err:#}");
 }
 
+tokio::task_local! {
+    static BLOCKED_FLUSHES: mpsc::UnboundedSender<UserId>;
+}
+
+/// Report a flush that is pending while the client is disconnected.
+pub(super) async fn observe_flush(
+    client: &async_nats::Client,
+    ant: &UserId,
+    flush: impl Future<Output = Result<(), async_nats::client::FlushError>>,
+) -> Result<(), async_nats::client::FlushError> {
+    let Ok(blocked) = BLOCKED_FLUSHES.try_with(Clone::clone) else { return flush.await };
+    tokio::pin!(flush);
+    tokio::select! {
+        biased;
+        result = &mut flush => return result,
+        () = ants_test_support::eventually("the enrollment client to disconnect", async || {
+            client.connection_state() == async_nats::connection::State::Disconnected
+        }) => blocked.send(ant.clone()).unwrap(),
+    }
+    flush.await
+}
+
 /// With the server gone, a flush waits forever for a reconnect: the expiry and `stop` still end a request.
 #[tokio::test]
 async fn the_expiry_or_a_stop_ends_a_request_whose_server_is_gone() {
@@ -474,6 +496,7 @@ async fn the_expiry_or_a_stop_ends_a_request_whose_server_is_gone() {
     let approver = Approver::connect(&url, &team, None, LISTEN).await.unwrap();
     let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (blocked_tx, mut blocked_rx) = mpsc::unbounded_channel();
 
     let first = request(&url, Enrollment::new(&expiring, &dev_a, &a), REPEAT, pending());
     let second = request(&url, Enrollment::new(&lasting, &dev_b, &b), REPEAT, async {
@@ -482,12 +505,17 @@ async fn the_expiry_or_a_stop_ends_a_request_whose_server_is_gone() {
     let stopping = async {
         while approver.pending(None).await.unwrap().len() < 2 {}
         drop(server);
-        // A real wait: nothing shows a request blocked in a flush; three repeats put both there.
-        tokio::time::sleep(REPEAT * 3).await;
+        let mut blocked = std::collections::BTreeSet::new();
+        while blocked.len() < 2 {
+            blocked.insert(blocked_rx.recv().await.expect("a pending flush"));
+        }
+        assert_eq!(blocked, [dev_a.clone(), dev_b.clone()].into());
         stop_tx.send(()).unwrap();
     };
-    let (first, second, ()) =
-        Box::pin(timeout(WAIT, async { tokio::join!(first, second, stopping) })).await.expect("a request hangs");
+    let requests = BLOCKED_FLUSHES.scope(blocked_tx, async { tokio::join!(first, second) });
+    let ((first, second), ()) = Box::pin(timeout(WAIT, async { tokio::join!(requests, stopping) }))
+        .await
+        .expect("both enrollment retries should reach a pending flush after the server stops");
     let (first, second) = (format!("{:#}", first.unwrap_err()), format!("{:#}", second.unwrap_err()));
     assert!(first.contains("expired without an answer"), "{first}");
     assert!(second.contains("stopped before an answer came"), "{second}");

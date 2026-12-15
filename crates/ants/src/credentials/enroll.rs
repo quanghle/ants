@@ -185,7 +185,10 @@ impl Asking<'_> {
                 _ = repeats.tick() => {
                     uplink = sign_request(&mut request, self.enrollment_key, self.leaf, self.host)?;
                     self.client.publish(request.subject(), serde_json::to_vec(&request)?.into()).await?;
-                    self.client.flush().await?;
+                    let flush = self.client.flush();
+                    #[cfg(test)]
+                    let flush = tests::observe_flush(self.client, self.ant, flush);
+                    flush.await?;
                 }
                 msg = replies.next() => {
                     let msg = msg.context("the NATS connection closed")?;

@@ -290,12 +290,15 @@ impl Host {
     async fn ask(&self, key: &KeyPair, order: &AdminOrder) -> EnrollReply {
         let leaf = Some((self.machine.as_str(), self.uplink.as_path()));
         let reply = ask_through(&self.client, &self.creds, leaf, "dev-a", key, order, WAIT).await.expect("an answer");
-        // A real wait: the signer answers each repeat of the request, and the last of those answers must have passed
-        // before the uplink credentials change under it.
-        tokio::time::sleep(Duration::from_millis(500)).await;
         if let EnrollReply::Approved { leaf_jwt: Some(jwt), .. } | EnrollReply::Retired { leaf_jwt: Some(jwt), .. } =
             &reply
         {
+            // The signer handles requests from this connection in order. This separate reply subject and key let
+            // the refusal confirm that all repeats have been handled before replacing the uplink credentials.
+            let probe = KeyPair::new_user();
+            let host = Some((self.machine.as_str(), &probe));
+            let why = refusal(ask_with(&self.client, &self.creds, "dev-sync", &probe, order, host, WAIT).await);
+            assert!(why.contains("an order grants no host credentials"), "{why}");
             let seed = auth::read_creds(&self.uplink).unwrap().1.seed().unwrap();
             std::fs::write(&self.uplink, creds::text(jwt, &seed)).unwrap();
         }

@@ -9,7 +9,7 @@ use ants_daemon::stream::notes;
 use ants_daemon::stream::reading::Reading;
 use ants_daemon::{bus, files};
 use ants_proto::{ATTACHMENT_CHUNK, ChannelId, ChannelPost, DeadLetter, Envelope, JsDomain, NotesPost, ThreadId};
-use ants_test_support::{NatsServer, free_port, quiet_for};
+use ants_test_support::{NatsServer, eventually_within, free_port, quiet_for};
 use async_nats::jetstream::message::{PublishMessage, StreamMessage};
 use futures::StreamExt as _;
 
@@ -668,12 +668,9 @@ async fn an_outbox_goes_on_after_a_restart_at_once_through_its_durable_consumer(
     leaf_node.stop();
     hub.stop();
     hub.start_again();
-    // The hub asks for the outbox as it starts, before the leaf node is back.
+    wait_for_unanswered_source(&hub, &team, &m1).await;
     let (_h, h_js) = connect(&hub.url, &human, &human_creds).await;
     eventually("the hub's stream is up", async || h_js.get_stream(STREAM).await.is_ok()).await;
-    // A real wait: nothing shows the hub's first look for the outbox, which finds the leaf node gone, and the leaf
-    // node must not be back before it.
-    tokio::time::sleep(Duration::from_millis(300)).await;
     leaf_node.start_again();
     let (_a, a_js) = connect(&leaf_node.url, &dev_a, &a_creds).await;
     eventually("the leaf reaches the hub", async || bus::open_stream(&a_js, &dev_a).await.is_ok()).await;
@@ -683,6 +680,45 @@ async fn an_outbox_goes_on_after_a_restart_at_once_through_its_durable_consumer(
     eventually("and so does the hub's stream", async || messages(&h_js, STREAM).await == 2).await;
     quiet_for(Duration::from_millis(500), "the intake takes what it took again").await;
     assert_eq!(messages(&h_js, INTAKE_STREAM).await, 2, "nothing taken twice");
+}
+
+/// Watch the hub open and close its transient reply subscription while the leaf is stopped. NATS does not report
+/// this timeout in stream info: it unsubscribes from the reply and reschedules the request in `trySetupSourceConsumer`.
+async fn wait_for_unanswered_source(hub: &NatsServer, team: &Path, machine: &Machine) {
+    let system = crate::credentials::push::connect_system(&hub.url, team).await.unwrap();
+    let subject = format!("$SYS.REQ.SERVER.{}.SUBSZ", system.server_info().server_id);
+    let options = serde_json::json!({"subscriptions": true, "account": auth::store_key(team).unwrap()});
+    let payload = serde_json::to_vec(&options).unwrap();
+    let prefix = format!("$JSC.R.{machine}.");
+    let reply_subjects = async || {
+        let response = system.request(subject.clone(), payload.clone().into()).await.expect("hub subscription info");
+        let info: serde_json::Value = serde_json::from_slice(&response.payload).unwrap();
+        assert!(info["data"].is_object(), "{info}");
+        info["data"]["subscriptions_list"]
+            .as_array()
+            .map_or_default(Vec::as_slice)
+            .iter()
+            .filter_map(|sub| sub["subject"].as_str())
+            .filter(|subject| {
+                subject
+                    .strip_prefix(&prefix)
+                    .and_then(|suffix| suffix.split('.').nth(1))
+                    .is_some_and(|stream| stream == OUTBOX_STREAM)
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let mut reply = None;
+    eventually_within(SOURCE_WAIT, "the hub to ask for the stopped leaf's outbox", async || {
+        reply = reply_subjects().await.into_iter().next();
+        reply.is_some()
+    })
+    .await;
+    let reply = reply.unwrap();
+    eventually_within(SOURCE_WAIT, "the hub's outbox request to time out with the leaf stopped", async || {
+        !reply_subjects().await.contains(&reply)
+    })
+    .await;
 }
 
 /// A real hub and a leaf node with the three uplinks `ants leaf config` writes, the team account's, the store

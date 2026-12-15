@@ -626,18 +626,14 @@ async fn junk_whose_dead_letter_is_kept_in_the_outbox_is_terminated_once_the_upl
     let (progress_every, ack_wait) = (Duration::from_millis(200), NO_REDELIVERY);
     let stream = uplinked.hub_js.get_stream(ants_proto::STREAM).await.unwrap();
 
+    let (_tracing, held) = observe_retry(
+        "ants_daemon::daemon::holds",
+        "the hub's JetStream store is full; messages wait in hand, spending no attempt, until it takes them",
+        Some("waiting for JetStream to store the message:"),
+    );
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
-        let name = ants_proto::inbox_consumer(&bus.dev);
-        eventually_every(Duration::from_millis(5), WAIT, "the junk to be delivered", async || {
-            match stream.get_consumer::<jetstream::consumer::pull::Config>(&name).await {
-                Ok(mut consumer) => consumer.info().await.unwrap().delivered.stream_sequence >= seq,
-                Err(_) => false,
-            }
-        })
-        .await;
-        // A real wait: nothing tells the store refusing the dead letter, which it must have done at least once.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::timeout(WAIT, held.notified()).await.expect("the full hub should refuse the dead letter");
         uplinked.switch(Link::Down).await;
         eventually_every(Duration::from_millis(5), WAIT, "the dead letter to be kept in the outbox", async || {
             uplinked.kept().await != 0
