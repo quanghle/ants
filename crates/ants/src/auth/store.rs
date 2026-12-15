@@ -7,7 +7,8 @@
 //!   outbox. Their answers come back through the service import, so a reply subject always names one of the bus's
 //!   account, never a stored one.
 //! - As streams: the reply inboxes push consumers deliver to and the ants stream republishes stored inbox messages
-//!   on, and the advisories dead letters come from.
+//!   on, the changes the streams of the boards, the tasks, the task queue and the trail runs republish
+//!   ([`subject::ALL_KV_REPUBLISHED`]), and the advisories dead letters come from.
 //!
 //! Every export is private (`token_req`): the bus account imports each with an activation JWT the store account's key
 //! signed for it, so no other account on the server, a second colony's for one, imports them.
@@ -42,9 +43,10 @@ fn services() -> Vec<(&'static str, bool)> {
 }
 
 /// What the store account exports as streams: the reply inboxes of users and of hosts
-/// ([`ants_proto::host_inbox_prefix`]), and the advisories of messages JetStream stops delivering
-/// ([`subject::max_deliveries_advisories`]).
-const STREAMS: [&str; 3] = ["_INBOX.>", "_INBOX_HOST.>", "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>"];
+/// ([`ants_proto::host_inbox_prefix`]), the buckets' republished changes ([`subject::ALL_KV_REPUBLISHED`]), and the
+/// advisories of messages JetStream stops delivering ([`subject::max_deliveries_advisories`]).
+const STREAMS: [&str; 4] =
+    ["_INBOX.>", "_INBOX_HOST.>", subject::ALL_KV_REPUBLISHED, "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>"];
 
 /// What the store account exports, each with its subject and kind (`service` or `stream`) as NATS names them.
 fn all() -> impl Iterator<Item = (&'static str, &'static str, bool)> {

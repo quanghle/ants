@@ -1,6 +1,7 @@
 //! The JetStream objects `ants init` sets up on the hub, the `ANTS` stream, the KV buckets and the attachments' store.
-//! [`check`] finds those missing or allowing rollups and [`apply`] creates one with this version's configuration
-//! (`configs`), or denies its rollups; an object already there is otherwise left as it is.
+//! [`check`] finds those missing, allowing rollups or not republishing as this version configures them
+//! ([`Object::republish`]), and [`apply`] creates one with this version's configuration (`configs`), or denies its
+//! rollups and sets its republish; an object already there is otherwise left as it is.
 //!
 //! Every object but the forge's state bucket ([`Object::needs_rollups`]) denies rollups: a message with a `Nats-Rollup` header removes every other message of its subject or of
 //! the whole stream, so a writer allowed one key of a bucket could otherwise remove the entries of every other writer.
@@ -40,8 +41,8 @@ use crate::records::direct_kv::DirectKv;
 pub use configs::{
     MAX_CONSUMERS, TASK_QUEUE_HISTORY, boards_config, chains_config, channels_config, colony_config,
     colony_settings_config, devices_config, files_config, humans_config, identities_config, kept_config,
-    machines_config, notify_config, owners_config, presence_config, reactions_config, read_config, stored_inbox,
-    stream_config, task_queue_config, tasks_config, teams_config, threads_config, trail_map_config,
+    machines_config, notify_config, owners_config, presence_config, reactions_config, read_config, republished,
+    stored_inbox, stream_config, task_queue_config, tasks_config, teams_config, threads_config, trail_map_config,
     trail_ratings_config, trail_runs_config, trail_tips_config, trails_config, webhooks_config,
 };
 
@@ -228,10 +229,22 @@ impl Object {
         self == Self::ForgeState
     }
 
+    /// Where the object's stream republishes the messages it stores, as this version configures it: the `ANTS` stream's
+    /// stored inbox messages ([`stored_inbox`]) and the changes of the buckets in [`ants_proto::REPUBLISHED_BUCKETS`].
+    pub fn republish(self) -> Option<stream::Republish> {
+        match self.spec() {
+            Spec::Stream(config) => config.republish,
+            Spec::Bucket(_) => None,
+        }
+    }
+
     async fn check(self, js: &jetstream::Context) -> Option<Problem> {
         match js.get_stream(self.stream_name()).await {
             Ok(stream) if stream.cached_info().config.allow_rollup && !self.needs_rollups() => {
                 Some(Problem::AllowsRollups)
+            }
+            Ok(stream) if self.republish().is_some_and(|r| stream.cached_info().config.republish != Some(r)) => {
+                Some(Problem::NotRepublishing)
             }
             Ok(_) => None,
             Err(e) if not_found(&e) => Some(Problem::Missing),
@@ -308,12 +321,16 @@ impl Object {
         Ok(())
     }
 
-    /// Deny the rollups of the object, its other settings left as they are.
-    async fn deny_rollups(self, js: &jetstream::Context) -> Result<()> {
+    /// Deny the rollups of the object, but the forge's state's, and give its stream the republish this version
+    /// configures ([`Object::republish`]), its other settings left as they are.
+    async fn update(self, js: &jetstream::Context) -> Result<()> {
         let stream = js.get_stream(self.stream_name()).await.with_context(|| format!("looking up {self}"))?;
         let mut config = stream.cached_info().config.clone();
-        config.allow_rollup = false;
-        js.update_stream(&config).await.with_context(|| format!("denying the rollups of {self}"))?;
+        config.allow_rollup &= self.needs_rollups();
+        if let Some(republish) = self.republish() {
+            config.republish = Some(republish);
+        }
+        js.update_stream(&config).await.with_context(|| format!("updating {self}"))?;
         Ok(())
     }
 }
@@ -354,6 +371,9 @@ pub enum Problem {
     Missing,
     /// Its stream allows rollups: one message with a `Nats-Rollup` header removes the others of its subject or stream.
     AllowsRollups,
+    /// Its stream does not republish what it stores as this version configures it ([`Object::republish`]): readers
+    /// creating no consumer, as web devices, do not hear its changes.
+    NotRepublishing,
     /// Its stream info could not be had, for this reason.
     Unchecked(String),
 }
@@ -377,7 +397,7 @@ impl Finding {
                 format!("$JS.API.STREAM.CREATE.{name}"),
                 format!("$JS.API.STREAM.UPDATE.{name}"),
             ],
-            (Problem::AllowsRollups, _) => {
+            (Problem::AllowsRollups | Problem::NotRepublishing, _) => {
                 vec![format!("$JS.API.STREAM.INFO.{name}"), format!("$JS.API.STREAM.UPDATE.{name}")]
             }
             (Problem::Unchecked(_), _) => Vec::new(),
@@ -388,6 +408,7 @@ impl Finding {
     pub fn fixed(&self) -> String {
         match self.problem {
             Problem::AllowsRollups => format!("denied the rollups of {}", self.object),
+            Problem::NotRepublishing => format!("set the republish of {}", self.object),
             _ => format!("created {}", self.object),
         }
     }
@@ -402,6 +423,11 @@ impl fmt::Display for Finding {
                 f,
                 "{object} allows rollups: one message with a Nats-Rollup header removes the entries of every other \
                  writer"
+            ),
+            Problem::NotRepublishing => write!(
+                f,
+                "{object} does not republish what it stores: web devices, which create no consumer, do not hear its \
+                 changes"
             ),
             Problem::Unchecked(e) => write!(f, "{object} could not be checked: {e}"),
         }
@@ -419,17 +445,18 @@ pub async fn check(js: &jetstream::Context, may: impl Fn(&str) -> bool) -> Vec<F
     futures::future::join_all(checks).await.into_iter().flatten().collect()
 }
 
-/// Fix what `finding` found: create the missing object, or deny its rollups.
+/// Fix what `finding` found: create the missing object, or deny its rollups and set its republish.
 pub async fn apply(js: &jetstream::Context, finding: &Finding) -> Result<()> {
     let object = finding.object;
     match &finding.problem {
         Problem::Missing => Box::pin(object.create(js, true)).await,
-        Problem::AllowsRollups => Box::pin(object.deny_rollups(js)).await,
+        Problem::AllowsRollups | Problem::NotRepublishing => Box::pin(object.update(js)).await,
         Problem::Unchecked(e) => bail!("{object} could not be checked: {e}"),
     }
 }
 
-/// `ants init`: check every object, create each one found missing and deny the rollups of each allowing them, failing at
+/// `ants init`: check every object, create each one found missing, deny the rollups of each allowing them and set the
+/// republish of each lacking it ([`Object::republish`]), failing at
 /// once when `may` says the credentials may not (by JetStream API subject), as denied requests would only time out. An
 /// object whose stream info they do not get is created all the same, which changes nothing if it is there as this
 /// version makes it. Returns what it fixed among the objects checked.
@@ -456,7 +483,7 @@ async fn init_limited(js: &jetstream::Context, may: impl Fn(&str) -> bool, max_c
     let findings = check(js, &may).await;
     for finding in &findings {
         if let Some(denied) = finding.rights().into_iter().find(|subject| !may(subject)) {
-            let fix = if finding.problem == Problem::AllowsRollups { "update" } else { "create" };
+            let fix = if finding.problem == Problem::Missing { "create" } else { "update" };
             bail!("{finding}, and the credentials may not {fix} it ({denied})");
         }
         if finding.problem == Problem::Missing {
@@ -565,7 +592,7 @@ mod tests {
     fn problems(findings: &[Finding]) -> Vec<Object> {
         let missing = |f: &Finding| match &f.problem {
             Problem::Missing => f.object,
-            Problem::AllowsRollups => panic!("{f}"),
+            Problem::AllowsRollups | Problem::NotRepublishing => panic!("{f}"),
             Problem::Unchecked(e) => panic!("{e}"),
         };
         findings.iter().map(missing).collect()
@@ -740,6 +767,49 @@ mod tests {
         }
         let humans = js.get_stream(Object::Humans.stream_name()).await.unwrap().cached_info().config.clone();
         assert_ne!(humans.max_consumers, MAX_CONSUMERS, "other settings stay");
+    }
+
+    #[tokio::test]
+    async fn init_sets_the_republish_of_buckets_an_earlier_version_made_without_it() {
+        let Some(server) = NatsServer::start() else { return };
+        let (client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+        let republishing = [Object::TrailRuns, Object::Tasks, Object::Boards, Object::TaskQueue];
+        for object in republishing {
+            let Spec::Stream(config) = object.spec() else { panic!("{object} is made as a stream") };
+            assert_eq!(config.republish, Some(republished(object.bucket().unwrap())));
+            js.create_stream(stream::Config { republish: None, max_messages: 1000, ..*config }).await.unwrap();
+        }
+        let found = check(&js, |_| true).await;
+        let lacking: Vec<_> =
+            found.iter().filter(|f| f.problem == Problem::NotRepublishing).map(|f| f.object).collect();
+        assert_eq!(lacking, republishing);
+        let tasks = found.iter().find(|f| f.object == Object::Tasks).unwrap();
+        assert_eq!(
+            tasks.to_string(),
+            "bucket ants_tasks does not republish what it stores: web devices, which create no consumer, do not hear \
+             its changes"
+        );
+        assert_eq!(tasks.fixed(), "set the republish of bucket ants_tasks");
+        assert_eq!(tasks.rights(), ["$JS.API.STREAM.INFO.KV_ants_tasks", "$JS.API.STREAM.UPDATE.KV_ants_tasks"]);
+
+        let denied = init(&js, |s| s != "$JS.API.STREAM.UPDATE.KV_ants_tasks").await.unwrap_err();
+        assert!(denied.to_string().ends_with("may not update it ($JS.API.STREAM.UPDATE.KV_ants_tasks)"), "{denied}");
+        init(&js, |_| true).await.unwrap();
+        assert!(check(&js, |_| true).await.is_empty());
+        for object in republishing {
+            let config = js.get_stream(object.stream_name()).await.unwrap().cached_info().config.clone();
+            assert_eq!((config.max_messages, config.allow_rollup), (1000, false), "{object}'s other settings stay");
+        }
+
+        let mut heard = client.subscribe(subject::kv_republished(TASKS_BUCKET)).await.unwrap();
+        client.flush().await.unwrap();
+        let tasks = js.get_key_value(TASKS_BUCKET).await.unwrap();
+        let seq = tasks.put("sq.1rm", "{}".into()).await.unwrap();
+        let msg =
+            tokio::time::timeout(Duration::from_secs(5), futures::StreamExt::next(&mut heard)).await.unwrap().unwrap();
+        assert_eq!(msg.subject.as_str(), "ants.kv.ants_tasks.sq.1rm");
+        let sequence = msg.headers.unwrap().get("Nats-Sequence").unwrap().as_str().parse::<u64>().unwrap();
+        assert_eq!(sequence, seq);
     }
 
     /// `ants signer` creates the buckets held in memory every few seconds: those already there answer no error, and one

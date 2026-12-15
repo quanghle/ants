@@ -21,7 +21,7 @@ fn the_keeper_is_a_reserved_name_with_an_inbox_and_a_version_key_of_its_own() {
     assert_eq!(keeper_serving_key(), "keeper.serve");
     assert_eq!(subject::keeper_serving(), "$KV.ants_webhooks.keeper.serve");
     assert_ne!(subject::keeper_serving(), subject::channel_manager_serving());
-    assert_eq!(PERMISSIONS_VERSION, PermissionsVersion(4));
+    assert!(PERMISSIONS_VERSION >= PermissionsVersion(4), "the keeper came with version 4");
 }
 
 #[test]

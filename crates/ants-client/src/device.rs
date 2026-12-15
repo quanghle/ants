@@ -10,9 +10,9 @@ pub mod registration;
 pub mod renewal;
 
 use ants_proto::{
-    DeviceId, FORGE_EVENTS, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, JwtError, MACHINES_BUCKET, Permissions,
-    PermissionsVersion, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, UserId, is_web, js_domain_of, subject,
-    verified_jwt, verify_user_jwt,
+    BOARDS_BUCKET, DeviceId, FORGE_EVENTS, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, JwtError, MACHINES_BUCKET,
+    Permissions, PermissionsVersion, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET,
+    TRAIL_RUNS_BUCKET, UserId, is_web, js_domain_of, subject, verified_jwt, verify_user_jwt,
 };
 use chrono::{DateTime, Utc};
 use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD};
@@ -85,9 +85,14 @@ pub struct Capabilities {
     /// Read the hub's ants version ([`crate::client::Client::hub_version`]): get the one record of the machine holding
     /// the account key.
     pub hub_version_read: bool,
-    /// Read the task log ([`crate::client::Client::task`]), which a pull request's linked threads are resolved from
-    /// ([`crate::client::Client::pull_threads`]): direct gets of the log's bucket.
+    /// Read the tasks: the task log ([`crate::client::Client::task`]), which a pull request's linked threads are
+    /// resolved from ([`crate::client::Client::pull_threads`]), the boards and the task queue, each by direct gets of
+    /// its bucket, the log's stream info, and hearing the changes the three buckets' streams republish
+    /// ([`subject::kv_republished`]).
     pub tasks_read: bool,
+    /// Read the trail runs: direct gets of their bucket, its stream info, and hearing the changes its stream
+    /// republishes ([`subject::kv_republished`]).
+    pub trails_read: bool,
     /// Hear live forge events ([`crate::client::Client::forge_account`] and [`crate::client::Client::forge_pull`]).
     /// Requires subscription rights covering `ants.forge.>`.
     pub forge_read: bool,
@@ -105,6 +110,7 @@ impl Capabilities {
             memories_read: true,
             hub_version_read: true,
             tasks_read: true,
+            trails_read: true,
             forge_read: true,
             permissions_version: None,
         }
@@ -122,13 +128,20 @@ impl Capabilities {
         let humans =
             format!("{api}DIRECT.GET.{}.{}", subject::kv_stream(HUMANS_BUCKET), subject::kv(HUMANS_BUCKET, "x"));
         let holder = format!("{api}DIRECT.GET.{}.{}", subject::kv_stream(MACHINES_BUCKET), subject::account_holder());
+        let info = |bucket: &str| rights.publishes(&format!("{api}STREAM.INFO.{}", subject::kv_stream(bucket)));
+        let heard = |bucket: &str| rights.hears(&subject::kv_republished(bucket));
+        let watched = |bucket: &str| whole(bucket) && heard(bucket);
         let teams_read = whole(TEAMS_BUCKET);
         Self {
             teams_read,
             teams_write: teams_read && rights.publishes(&put) && whole(IDENTITIES_BUCKET) && rights.publishes(&humans),
             memories_read: rights.publishes("ants.memories.x") && rights.hears("ants.memoried.x"),
             hub_version_read: rights.publishes(&holder),
-            tasks_read: whole(TASKS_BUCKET),
+            tasks_read: watched(TASKS_BUCKET)
+                && info(TASKS_BUCKET)
+                && watched(BOARDS_BUCKET)
+                && watched(TASK_QUEUE_BUCKET),
+            trails_read: watched(TRAIL_RUNS_BUCKET) && info(TRAIL_RUNS_BUCKET),
             forge_read: rights.hears(FORGE_EVENTS),
             permissions_version: version,
         }

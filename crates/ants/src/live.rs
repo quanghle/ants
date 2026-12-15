@@ -22,6 +22,7 @@ use async_nats::connection::State as Connection;
 use async_nats::jetstream::{self, consumer};
 use chrono::Utc;
 use futures::future::LocalBoxFuture;
+use futures::stream::SelectAll;
 use futures::{FutureExt as _, StreamExt as _};
 use tokio::sync::mpsc;
 
@@ -292,6 +293,21 @@ pub(crate) async fn maybe<T>(work: &mut Option<LocalBoxFuture<'static, T>>) -> T
     }
 }
 
+/// What the live view hears: the status events, every subject the stream stores, and the leaf outboxes it sources from.
+/// Not all of `ants.>`: the buckets' republished changes ([`subject::ALL_KV_REPUBLISHED`]) are no traffic of its, and
+/// hearing each would read the stream's tail again.
+const TRAFFIC: [&str; 9] = [
+    "ants.status.>",
+    subject::ALL_INBOXES,
+    subject::ALL_NOTES,
+    subject::ALL_APPROVALS,
+    subject::DEAD_ALL,
+    subject::ALL_CHANNELS,
+    subject::ALL_TIMELINE,
+    subject::ALL_ADMIN_ORDERS,
+    ants_proto::OUTBOX_SUBJECTS,
+];
+
 /// The live view's connection and its reads in flight, at most one of each kind: the ants traffic heard, the stream
 /// read for what was stored, the tool requests followed, the colony read every while, and the thread history and
 /// decision asked for.
@@ -299,7 +315,7 @@ pub struct Feed {
     client: async_nats::Client,
     js: jetstream::Context,
     since: Duration,
-    traffic: relayed::Heard,
+    traffic: SelectAll<relayed::Heard>,
     updates: mpsc::UnboundedSender<Update>,
     updated: mpsc::UnboundedReceiver<Update>,
     rereads: tokio::time::Interval,
@@ -331,9 +347,10 @@ pub struct Feed {
 }
 
 impl Feed {
-    /// Follow the ants traffic on `client`, to read the stream from the window `since` on.
+    /// Follow the ants traffic on `client`, to read the stream from the window `since` on: the status events, and what
+    /// the stream stores or sources from a leaf's outbox ([`TRAFFIC`]).
     pub async fn new(client: async_nats::Client, js: jetstream::Context, since: Duration) -> Result<Self> {
-        let traffic = relayed::subscribe(&client, subject::ALL).await.context("following ants traffic")?;
+        let traffic = relayed::subscribe_all(&client, TRAFFIC).await.context("following ants traffic")?;
         let (updates, updated) = mpsc::unbounded_channel();
         Ok(Self {
             client,

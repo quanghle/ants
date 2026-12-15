@@ -82,6 +82,17 @@ pub fn stored_inbox() -> stream::Republish {
     }
 }
 
+/// How the stream of `bucket`, one of [`ants_proto::REPUBLISHED_BUCKETS`], republishes each message it stores, under
+/// its key on [`subject::kv_republished`], so that readers creating no consumer hear the bucket's changes, each with the
+/// stream's `Nats-Sequence` header.
+pub fn republished(bucket: &str) -> stream::Republish {
+    stream::Republish {
+        source: subject::kv_all(bucket),
+        destination: subject::kv_republished(bucket),
+        headers_only: false,
+    }
+}
+
 /// The stream of KV bucket `config` as async-nats creates it, but denying rollups.
 pub(super) fn bucket_stream(config: &kv::Config) -> stream::Config {
     stream::Config {
@@ -199,11 +210,14 @@ pub fn trails_config() -> stream::Config {
 /// finished run last [`TRAIL_RUN_RETENTION`] at least after its end, and none of a running one expires. A stream max
 /// age needs no write to refresh old entries, as per-message TTLs would.
 pub fn trail_runs_config() -> stream::Config {
-    trails_bucket_config(
-        TRAIL_RUNS_BUCKET,
-        "Trail runs: each run's header, session and answered calls, written by its conductor",
-        TRAIL_RUN_RETENTION + TrailLimits::MAX.wall_time(),
-    )
+    stream::Config {
+        republish: Some(republished(TRAIL_RUNS_BUCKET)),
+        ..trails_bucket_config(
+            TRAIL_RUNS_BUCKET,
+            "Trail runs: each run's header, session and answered calls, written by its conductor",
+            TRAIL_RUN_RETENTION + TrailLimits::MAX.wall_time(),
+        )
+    }
 }
 
 /// The trails' tips and their votes ([`TRAIL_TIPS_BUCKET`]): a tip lasts until a human purges its trail's.
@@ -241,13 +255,17 @@ pub fn tasks_config() -> stream::Config {
     stream::Config {
         deny_purge: true,
         max_consumers: MAX_CONSUMERS,
+        republish: Some(republished(TASKS_BUCKET)),
         ..trails_bucket_config(TASKS_BUCKET, "The task log: each task's events, written by ants signer", Duration::ZERO)
     }
 }
 
 /// The boards ([`BOARDS_BUCKET`]): each board under its prefix, lasting until a human changes it.
 pub fn boards_config() -> stream::Config {
-    trails_bucket_config(BOARDS_BUCKET, "Task boards, each under its prefix, written by humans", Duration::ZERO)
+    stream::Config {
+        republish: Some(republished(BOARDS_BUCKET)),
+        ..trails_bucket_config(BOARDS_BUCKET, "Task boards, each under its prefix, written by humans", Duration::ZERO)
+    }
 }
 
 /// The colony's settings ([`COLONY_SETTINGS_BUCKET`]): one key, lasting until a human changes it.
@@ -264,6 +282,7 @@ pub fn task_queue_config() -> stream::Config {
     stream::Config {
         max_consumers: MAX_CONSUMERS,
         max_messages_per_subject: TASK_QUEUE_HISTORY,
+        republish: Some(republished(TASK_QUEUE_BUCKET)),
         ..trails_bucket_config(
             TASK_QUEUE_BUCKET,
             "What is due to each ant and pool and what each ant holds, written by ants signer from the task log",

@@ -322,3 +322,38 @@ async fn a_stalled_colony_snapshot_ready_late_is_discarded_and_retried_during_tr
     })
     .await;
 }
+
+#[test]
+fn the_feed_hears_what_the_stream_stores_and_no_bucket_s_republished_changes() {
+    for stored in ants_proto::STREAM_SUBJECTS {
+        assert!(TRAFFIC.contains(&stored), "{stored} unheard");
+    }
+    let heard = ants_proto::Permissions { publish: Vec::new(), subscribe: TRAFFIC.map(str::to_owned).to_vec() };
+    let covers = |subject: &str| heard.hears(subject);
+    assert!(covers("ants.status.dev-a.t1") && covers("ants.out.inbox.dev-a.alice"));
+    for bucket in ants_proto::REPUBLISHED_BUCKETS {
+        assert!(!covers(&format!("ants.kv.{bucket}.sq.1rm")), "{bucket}'s changes are heard");
+    }
+}
+
+#[tokio::test]
+async fn a_republished_bucket_change_wakes_no_read_of_the_stream() {
+    use ants_daemon::hub::{Finding, Object, Problem, apply};
+
+    let Some(server) = Server::start() else { return };
+    let human = ants_test_support::human();
+    let (client, js) = server.connect(&human).await;
+    apply(&js, &Finding { object: Object::Boards, problem: Problem::Missing }).await.unwrap();
+    let mut heard = client.subscribe(subject::kv_republished(ants_proto::BOARDS_BUCKET)).await.unwrap();
+    let mut feed = Feed::new(client.clone(), js.clone(), Duration::from_hours(1)).await.unwrap();
+    client.flush().await.unwrap();
+
+    js.publish("$KV.ants_boards.sq", "{}".into()).await.unwrap().await.unwrap();
+    let wait = Duration::from_secs(5);
+    let republished = tokio::time::timeout(wait, heard.next()).await.unwrap().unwrap();
+    assert_eq!(republished.subject.as_str(), "ants.kv.ants_boards.sq", "the board's change is republished");
+    let status = subject::status(&human, &ThreadId::generate());
+    client.publish(status.clone(), "working".into()).await.unwrap();
+    let first = tokio::time::timeout(wait, feed.traffic.next()).await.unwrap().unwrap();
+    assert_eq!(first.subject.as_str(), status, "the feed hears the status, not the board's change");
+}

@@ -5,8 +5,9 @@ use super::{Permissions, kv_stream};
 #[cfg(doc)]
 use crate::{ACCOUNT_HOLDER_KEY, PRESENCE_BUCKET, ReadMarker};
 use crate::{
-    COLONY_BUCKET, FORGE_EVENTS, HUMANS_BUCKET, IDENTITIES_BUCKET, MACHINES_BUCKET, OWNERS_BUCKET, READ_BUCKET, Role,
-    STREAM, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, UserId, inbox_prefix, subject,
+    BOARDS_BUCKET, COLONY_BUCKET, FORGE_EVENTS, HUMANS_BUCKET, IDENTITIES_BUCKET, MACHINES_BUCKET, OWNERS_BUCKET,
+    READ_BUCKET, REPUBLISHED_BUCKETS, Role, STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET,
+    TRAIL_RUNS_BUCKET, UserId, inbox_prefix, subject,
 };
 
 /// The user JWT tag of web credentials: a human's device that is a page of the web client, with the rights of
@@ -33,15 +34,20 @@ impl Permissions {
     /// them; reads the team directory ([`TEAMS_BUCKET`]) by direct gets naming no subject and puts it by
     /// compare-and-set under its one key, [`TEAM_DIRECTORY_KEY`], reading the ants' identity records
     /// ([`IDENTITIES_BUCKET`]) by direct gets naming no subject to check a team's members and name; asks for its
-    /// own renewal; reads the task log ([`TASKS_BUCKET`]) by direct gets naming no subject, which a pull request's
-    /// linked threads are resolved from; and asks the daemon serving an ant for its core and provider memories ([`subject::memories`]), as
+    /// own renewal; reads the boards ([`BOARDS_BUCKET`]), the task log ([`TASKS_BUCKET`]), the task queue
+    /// ([`TASK_QUEUE_BUCKET`]) and the trail runs ([`TRAIL_RUNS_BUCKET`]) by direct gets naming no subject, as every
+    /// human reads them, a pull request's linked threads resolved from the log, and gets the stream info of the log
+    /// and of the runs, which a read of the last message of each key needs past the keys one direct get may name; and
+    /// asks the daemon serving an ant for its core and provider memories ([`subject::memories`]), as
     /// any human may, which is no admin order; and reads the hub's ants version, the one record
     /// [`ACCOUNT_HOLDER_KEY`] of [`MACHINES_BUCKET`] by a direct get naming its subject, never the bucket's other
     /// records. It hears its reply inboxes, the messages to it and those sent under its
-    /// name, every ant's status, the answers to its renewal, those to memories requests ([`subject::memoried`]) and
-    /// the events of the forge ([`FORGE_EVENTS`]), which a reader takes only as the forge published them.
+    /// name, every ant's status, the answers to its renewal, those to memories requests ([`subject::memoried`]), the
+    /// events of the forge ([`FORGE_EVENTS`]), which a reader takes only as the forge published them, and the messages
+    /// the streams of the boards, the log, the queue and the runs republish ([`subject::kv_republished`]), by which it
+    /// hears their changes without a consumer.
     ///
-    /// It gets no stream info, creates, updates and purges no stream or bucket, deletes no message, creates no
+    /// It gets no other stream info, creates, updates and purges no stream or bucket, deletes no message, creates no
     /// consumer, sets up no leaf outbox and publishes in none, writes no channel's, other human's or machine's
     /// record, and sends no admin order. A view added to the page adds the rights it needs here, under a new
     /// [`super::PERMISSIONS_VERSION`].
@@ -63,11 +69,16 @@ impl Permissions {
             subject::kv(TEAMS_BUCKET, TEAM_DIRECTORY_KEY),
             format!("$JS.API.DIRECT.GET.{}", kv_stream(IDENTITIES_BUCKET)),
             format!("$JS.API.DIRECT.GET.{}", kv_stream(TASKS_BUCKET)),
+            format!("$JS.API.DIRECT.GET.{}", kv_stream(BOARDS_BUCKET)),
+            format!("$JS.API.DIRECT.GET.{}", kv_stream(TASK_QUEUE_BUCKET)),
+            format!("$JS.API.DIRECT.GET.{}", kv_stream(TRAIL_RUNS_BUCKET)),
+            format!("$JS.API.STREAM.INFO.{}", kv_stream(TASKS_BUCKET)),
+            format!("$JS.API.STREAM.INFO.{}", kv_stream(TRAIL_RUNS_BUCKET)),
             format!("$JS.API.DIRECT.GET.{}.{}", kv_stream(MACHINES_BUCKET), subject::account_holder()),
             subject::renew(human.as_str()),
             subject::ALL_MEMORIES_REQUESTS.to_owned(),
         ];
-        let subscribe = vec![
+        let mut subscribe = vec![
             format!("{}.>", inbox_prefix(human)),
             subject::inbox_of(human),
             subject::inbox_from(human),
@@ -76,6 +87,7 @@ impl Permissions {
             subject::ALL_MEMORIES_REPLIES.to_owned(),
             FORGE_EVENTS.to_owned(),
         ];
+        subscribe.extend(REPUBLISHED_BUCKETS.map(subject::kv_republished));
         Self { publish, subscribe }
     }
 
@@ -131,6 +143,11 @@ mod tests {
                 "$KV.ants_teams.directory",
                 "$JS.API.DIRECT.GET.KV_ants_identities",
                 "$JS.API.DIRECT.GET.KV_ants_tasks",
+                "$JS.API.DIRECT.GET.KV_ants_boards",
+                "$JS.API.DIRECT.GET.KV_ants_task_queue",
+                "$JS.API.DIRECT.GET.KV_ants_trail_runs",
+                "$JS.API.STREAM.INFO.KV_ants_tasks",
+                "$JS.API.STREAM.INFO.KV_ants_trail_runs",
                 "$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account",
                 "ants.renew.alice",
                 "ants.memories.*",
@@ -146,6 +163,10 @@ mod tests {
                 "ants.renew.alice.reply",
                 "ants.memoried.*",
                 "ants.forge.>",
+                "ants.kv.ants_boards.>",
+                "ants.kv.ants_tasks.>",
+                "ants.kv.ants_task_queue.>",
+                "ants.kv.ants_trail_runs.>",
             ]
         );
         let (m1, thread): (Machine, ThreadId) = ("m1".parse().unwrap(), "t1".parse().unwrap());
@@ -218,21 +239,48 @@ mod tests {
     }
 
     #[test]
-    fn web_credentials_read_the_task_log_by_direct_gets_and_nothing_else_of_the_tasks() {
+    fn web_credentials_read_the_tasks_and_the_trail_runs_and_write_none_of_them() {
         let alice = p("alice");
         let web = Permissions::for_web(&alice);
-        let allowed = |subject: &str| web.publish.iter().any(|have| covers(have, subject));
-        assert!(allowed("$JS.API.DIRECT.GET.KV_ants_tasks"));
-        for refused in [
-            "$JS.API.STREAM.INFO.KV_ants_tasks",
-            "$JS.API.CONSUMER.CREATE.KV_ants_tasks",
+        for allowed in [
+            "$JS.API.DIRECT.GET.KV_ants_tasks",
             "$JS.API.DIRECT.GET.KV_ants_boards",
             "$JS.API.DIRECT.GET.KV_ants_task_queue",
-            "$KV.ants_tasks.sq.1rm",
+            "$JS.API.DIRECT.GET.KV_ants_trail_runs",
+            "$JS.API.STREAM.INFO.KV_ants_tasks",
+            "$JS.API.STREAM.INFO.KV_ants_trail_runs",
         ] {
-            assert!(!allowed(refused), "{refused} is allowed");
+            assert!(web.publishes(allowed), "{allowed} is refused");
         }
-        assert!(!allowed(&subject::taskadm_human(&alice)));
+        for refused in [
+            "$JS.API.STREAM.INFO.KV_ants_boards",
+            "$JS.API.STREAM.INFO.KV_ants_task_queue",
+            "$JS.API.STREAM.UPDATE.KV_ants_tasks",
+            "$JS.API.STREAM.UPDATE.KV_ants_trail_runs",
+            "$JS.API.STREAM.PURGE.KV_ants_trail_runs",
+            "$JS.API.STREAM.MSG.GET.KV_ants_tasks",
+            "$JS.API.CONSUMER.CREATE.KV_ants_tasks",
+            "$JS.API.CONSUMER.CREATE.KV_ants_boards",
+            "$JS.API.CONSUMER.CREATE.KV_ants_task_queue",
+            "$JS.API.CONSUMER.CREATE.KV_ants_trail_runs",
+            "$JS.API.CONSUMER.CREATE.KV_ants_trail_runs.x.$KV.ants_trail_runs.>",
+            "$KV.ants_tasks.sq.1rm",
+            "$KV.ants_boards.sq",
+            "$KV.ants_task_queue.dev-a.sq.1rm",
+            "$KV.ants_trail_runs.dev-a.r1",
+            "ants.kv.ants_tasks.sq.1rm",
+            "ants.kv.ants_trail_runs.dev-a.r1",
+        ] {
+            assert!(!web.publishes(refused), "{refused} is allowed");
+        }
+        assert!(!web.publishes(&subject::taskadm_human(&alice)));
+        for bucket in REPUBLISHED_BUCKETS {
+            assert!(web.hears(&format!("ants.kv.{bucket}.some.key")), "hears no change of {bucket}");
+            assert!(!web.hears(&subject::kv(bucket, "some.key")), "hears {bucket}'s own subjects");
+        }
+        for unheard in ["ants.kv.ants_trails.x", "ants.kv.ants_humans.alice", "ants.kv.>", "$KV.>"] {
+            assert!(!web.hears(unheard), "hears {unheard}");
+        }
     }
 
     #[test]
@@ -277,6 +325,11 @@ mod tests {
                 "$JS.hub.API.$KV.ants_teams.directory",
                 "$JS.hub.API.DIRECT.GET.KV_ants_identities",
                 "$JS.hub.API.DIRECT.GET.KV_ants_tasks",
+                "$JS.hub.API.DIRECT.GET.KV_ants_boards",
+                "$JS.hub.API.DIRECT.GET.KV_ants_task_queue",
+                "$JS.hub.API.DIRECT.GET.KV_ants_trail_runs",
+                "$JS.hub.API.STREAM.INFO.KV_ants_tasks",
+                "$JS.hub.API.STREAM.INFO.KV_ants_trail_runs",
                 "$JS.hub.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account",
             ]
         );

@@ -383,7 +383,8 @@ pub(super) fn human_store_rights(human: &UserId) -> [String; 58] {
 }
 
 /// Updating the streams of the KV buckets a human creates, as `ants init` does to deny their rollups (a KV bucket is
-/// created allowing them), but those [`human_store_rights`] updates already.
+/// created allowing them) and to set the republish of those in [`crate::REPUBLISHED_BUCKETS`], but those
+/// [`human_store_rights`] updates already.
 pub(super) fn rollup_denial_rights() -> Vec<String> {
     [
         SESSIONS_BUCKET,
@@ -402,6 +403,9 @@ pub(super) fn rollup_denial_rights() -> Vec<String> {
         TRAIL_TIPS_BUCKET,
         TRAIL_RATINGS_BUCKET,
         TRAIL_MAP_BUCKET,
+        TASKS_BUCKET,
+        BOARDS_BUCKET,
+        TASK_QUEUE_BUCKET,
     ]
     .into_iter()
     .map(|bucket| format!("$JS.API.STREAM.UPDATE.{}", kv_stream(bucket)))

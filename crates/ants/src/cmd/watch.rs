@@ -60,7 +60,9 @@ pub(crate) async fn run(nats: &Nats<'_>, target: String, thread: Option<thread::
             }
         };
         let forged = |ok: bool| if ok { String::new() } else { format!(" (forged: sent on {})", msg.subject) };
-        let out = if let Ok(event) = serde_json::from_slice::<StatusEvent>(&msg.payload) {
+        let out = if let Some(line) = republished_line(&msg) {
+            printer.line(&line)
+        } else if let Ok(event) = serde_json::from_slice::<StatusEvent>(&msg.payload) {
             printer.status(&event, &forged(event.check_subject(&msg.subject).is_ok()))
         } else if let Ok(mut e) = serde_json::from_slice::<Envelope>(&msg.payload) {
             let genuine = e.check_subject(&msg.subject).is_ok();
@@ -136,6 +138,14 @@ async fn watched_reactions(
             none()
         }
     }
+}
+
+/// A bucket's change its stream republished ([`subject::kv_republished`]), as `ants watch` prints it: one line naming
+/// the bucket, the key and the stream sequence, never the record, which may be a trail run's whole session.
+fn republished_line(msg: &async_nats::Message) -> Option<String> {
+    let (bucket, key) = msg.subject.as_str().strip_prefix("ants.kv.")?.split_once('.')?;
+    let seq = msg.headers.as_ref().and_then(|h| h.get("Nats-Sequence")).map_or("?", |s| s.as_str());
+    Some(format!("bucket {bucket}: {key} changed (#{seq})"))
 }
 
 /// An envelope as `ants watch` prints it: an escalation it carries with its level, reason, stuck ant and thread,
@@ -323,6 +333,30 @@ mod tests {
     use ants_proto::Escalation;
 
     use super::*;
+
+    #[test]
+    fn a_republished_bucket_change_is_one_line_without_its_record() {
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("Nats-Sequence", "42");
+        let msg = |subject: &str, headers: Option<async_nats::HeaderMap>| async_nats::Message {
+            subject: subject.into(),
+            reply: None,
+            payload: br#"{"session":"a long one"}"#.to_vec().into(),
+            headers,
+            status: None,
+            description: None,
+            length: 0,
+        };
+        assert_eq!(
+            republished_line(&msg("ants.kv.ants_trail_runs.dev-a.r1.session", Some(headers))).as_deref(),
+            Some("bucket ants_trail_runs: dev-a.r1.session changed (#42)")
+        );
+        assert_eq!(
+            republished_line(&msg("ants.kv.ants_tasks.sq.1rm", None)).as_deref(),
+            Some("bucket ants_tasks: sq.1rm changed (#?)")
+        );
+        assert_eq!(republished_line(&msg("ants.status.dev-a.t1", None)), None);
+    }
 
     #[test]
     fn watch_follows_an_ant_or_a_subject_filter() {

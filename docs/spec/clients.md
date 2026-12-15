@@ -126,8 +126,9 @@ ants-e6n5e).
 - **Rights from its credentials.** Web credentials carry a device id, and the page's views follow the rights their
   allow lists grant; neither web nor bootstrap credentials are refused for another permissions version (ants-9tty7.34;
   web-c8k; planned, ants-bwb). A view its credentials lack a right for is hidden, with an offer to renew them. Besides
-  messages, a web device reads tasks, trail runs and anthub's events on the bus, read-only (web-c8k; planned,
-  ants-iun). It also reads its own human's thread states, read-only, so that it counts what waits on the human as home
+  messages, a web device reads tasks, trail runs and anthub's events on the bus, read-only: boards, tasks, the task
+  queue and trail runs by direct gets, their changes from the republish of their streams on `ants.kv.<bucket>.>`,
+  creating no consumer, from permissions version 5 (web-c8k; quang, 2026-12-15, ants-iun). It also reads its own human's thread states, read-only, so that it counts what waits on the human as home
   does: the human's reminders, snoozes, pinned and archived threads, the snoozes, pins and archives its assistant keeps
   for it included, and which threads are done; never another human's, and never a write (quang, 2026-12-09,
   hub-p95.7; planned, ants-vlz). It takes the assistant's only from an ant both the human's standing grant designates

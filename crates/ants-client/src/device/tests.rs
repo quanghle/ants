@@ -174,9 +174,31 @@ fn what_current_credentials_let_a_page_do_is_what_their_rights_allow() {
     let no_tasks = read(tagged(rights(&without(&["KV_ants_tasks"])), PERMISSIONS_VERSION));
     assert_eq!((no_tasks.tasks_read, no_tasks.teams_read), (false, true), "the task log alone");
     assert!(all.tasks_read && no_machines.tasks_read);
+    for dropped in ["KV_ants_boards", "KV_ants_task_queue", "STREAM.INFO.KV_ants_tasks"] {
+        let partial = read(tagged(rights(&without(&[dropped])), PERMISSIONS_VERSION));
+        assert_eq!((partial.tasks_read, partial.trails_read), (false, true), "without {dropped}");
+    }
+    for dropped in ["DIRECT.GET.KV_ants_trail_runs", "STREAM.INFO.KV_ants_trail_runs"] {
+        let partial = read(tagged(rights(&without(&[dropped])), PERMISSIONS_VERSION));
+        assert_eq!((partial.trails_read, partial.tasks_read), (false, true), "without {dropped}");
+    }
+    let unheard = |bucket: &str| Permissions {
+        publish: web.publish.clone(),
+        subscribe: web.subscribe.iter().filter(|s| !s.starts_with(&format!("ants.kv.{bucket}."))).cloned().collect(),
+    };
+    for (bucket, tasks, trails) in [
+        ("ants_tasks", false, true),
+        ("ants_boards", false, true),
+        ("ants_task_queue", false, true),
+        ("ants_trail_runs", true, false),
+    ] {
+        let deaf = read(tagged(rights(&unheard(bucket)), PERMISSIONS_VERSION));
+        assert_eq!((deaf.tasks_read, deaf.trails_read), (tasks, trails), "hearing no change of {bucket}");
+    }
     let human = Permissions::for_user(&p("alice"), ants_proto::Role::Human);
     let batched = read(tagged(rights(&human), PERMISSIONS_VERSION));
     assert!(!batched.hub_version_read, "a human's batched gets name no key");
+    assert!(batched.tasks_read && batched.trails_read, "a human reads the tasks and the runs");
 
     let no_forge = Permissions {
         publish: web.publish.clone(),
@@ -188,7 +210,7 @@ fn what_current_credentials_let_a_page_do_is_what_their_rights_allow() {
 
     let listing_none = read(tagged(json!({}), PERMISSIONS_VERSION));
     assert!(listing_none.teams_write && listing_none.memories_read && listing_none.hub_version_read);
-    assert!(listing_none.tasks_read);
+    assert!(listing_none.tasks_read && listing_none.trails_read);
     assert!(listing_none.forge_read);
 }
 

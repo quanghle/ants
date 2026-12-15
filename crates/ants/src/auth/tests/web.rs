@@ -235,6 +235,62 @@ async fn a_web_device_does_what_the_page_s_views_do_and_nothing_else() {
     assert_eq!(serde_json::from_slice::<Envelope>(&kept.payload).unwrap(), ask);
 }
 
+#[tokio::test]
+async fn a_web_device_hears_the_tasks_and_the_trail_runs_change_and_follows_them_with_no_consumer() {
+    let Some(server) = Server::start() else { return };
+    let team = server.dir().join("auth");
+    let (alice, dev_a) = (p("alice"), p("dev-a"));
+    let laptop = server.creds_as(&alice, Role::Human);
+    let (h_client, h_js) = bus::connect(&server.url, Some(&laptop), None, &alice, "test").await.unwrap();
+    let rights = crate::people::humans::Rights::from_creds(Some(&laptop)).unwrap();
+    ants_daemon::hub::init(&h_js, |s| rights.may_publish(s)).await.unwrap();
+    let (d_client, _) = server.connect(&dev_a).await;
+
+    let out = server.dir().join("alice-web.creds");
+    issue_web(&team, &alice, &out);
+    let (client, mut errors) = server.watched_with(&alice, &out).await;
+    let mut boards = client.subscribe(subject::kv_republished(ants_proto::BOARDS_BUCKET)).await.unwrap();
+    let mut runs = client.subscribe(subject::kv_republished(ants_proto::TRAIL_RUNS_BUCKET)).await.unwrap();
+    client.flush().await.unwrap();
+    // A round trip: the server registered both subscriptions before the writes below.
+    let info = client.request("$JS.API.STREAM.INFO.KV_ants_tasks", "".into());
+    let info: serde_json::Value = serde_json::from_slice(&timeout(WAIT, info).await.unwrap().unwrap().payload).unwrap();
+    assert_eq!(info["config"]["name"], "KV_ants_tasks", "the log's stream info: {info}");
+
+    // A human puts a board and an ant a record of its run: the page hears each under its key, with its sequence.
+    for (writer, subject, heard) in
+        [(&h_client, "$KV.ants_boards.sq", &mut boards), (&d_client, "$KV.ants_trail_runs.dev-a.r1", &mut runs)]
+    {
+        let ack = stored(writer, subject.to_owned(), HeaderMap::new(), b"{}").await;
+        let seq = ack["seq"].as_u64().unwrap_or_else(|| panic!("{subject}: {ack}"));
+        let msg = timeout(WAIT, heard.next()).await.expect("no republished change").unwrap();
+        assert_eq!(msg.subject.as_str(), subject.replacen("$KV.", "ants.kv.", 1));
+        let headers = msg.headers.unwrap();
+        assert_eq!(headers.get("Nats-Sequence").map(|s| s.as_str().parse().unwrap()), Some(seq));
+        assert_eq!(&msg.payload[..], b"{}");
+    }
+    assert_eq!(errors.try_recv().ok(), None, "a right the page uses was refused");
+
+    for denied in [
+        "$JS.API.CONSUMER.CREATE.KV_ants_tasks",
+        "$JS.API.CONSUMER.CREATE.KV_ants_trail_runs",
+        "$JS.API.STREAM.INFO.KV_ants_boards",
+        "$JS.API.STREAM.UPDATE.KV_ants_tasks",
+        "$KV.ants_boards.sq",
+        "$KV.ants_trail_runs.alice.r1",
+        "ants.kv.ants_boards.sq",
+    ] {
+        client.publish(denied, "{}".into()).await.unwrap();
+        let v = next_violation(&client, &mut errors).await;
+        assert!(v.contains(&format!("Publish to \"{denied}\"")), "{denied}: {v}");
+    }
+    for denied in ["$KV.ants_tasks.>", "$KV.>", "ants.kv.>", "ants.kv.ants_trails.>"] {
+        let _sub = client.subscribe(denied).await.unwrap();
+        let v = next_violation(&client, &mut errors).await;
+        assert!(v.contains(&format!("Subscription to \"{denied}\"")), "{denied}: {v}");
+    }
+}
+
 /// The client of the web device of `alice` on `server`, connected as its credentials tell, with its transport and
 /// device: the hub set up by another device of hers, whose JetStream context comes last.
 async fn page(

@@ -353,6 +353,10 @@ pub const BOARDS_BUCKET: &str = "ants_boards";
 /// daemon watches; every ant, assistant and human reads it, by direct gets naming no subject. Each key keeps its last
 /// few messages, and entries never expire.
 pub const TASK_QUEUE_BUCKET: &str = "ants_task_queue";
+/// The KV buckets whose streams republish every message they store on [`subject::kv_republished`], so that readers
+/// creating no consumer, as web devices ([`Permissions::for_web`]), hear their changes: the boards, the task log, the
+/// task queue and the trail runs.
+pub const REPUBLISHED_BUCKETS: [&str; 4] = [BOARDS_BUCKET, TASKS_BUCKET, TASK_QUEUE_BUCKET, TRAIL_RUNS_BUCKET];
 /// How long a [`TaskRequest`] stays valid after it is made.
 pub const TASKADM_TTL: Duration = Duration::from_secs(60);
 /// How often a requester repeats a [`TaskRequest`] while no answer arrives, and for how long in all. Requests are

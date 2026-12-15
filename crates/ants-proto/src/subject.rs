@@ -642,6 +642,17 @@ pub fn is_kv(subject: &str) -> bool {
     subject.starts_with("$KV.")
 }
 
+/// Every subject the streams of the buckets in [`super::REPUBLISHED_BUCKETS`] republish their messages on
+/// ([`kv_republished`]).
+pub const ALL_KV_REPUBLISHED: &str = "ants.kv.>";
+
+/// Where the stream of the KV bucket `bucket`, one of [`super::REPUBLISHED_BUCKETS`], republishes each message it
+/// stores, under the message's key: `ants.kv.<bucket>.>`, with the stream's `Nats-Sequence` header. Readers that may
+/// create no consumer, as web devices, hear a bucket's changes there; no credentials publish on it.
+pub fn kv_republished(bucket: &str) -> String {
+    format!("ants.kv.{bucket}.>")
+}
+
 /// JetStream stream backing the KV bucket `bucket`.
 pub fn kv_stream(bucket: &str) -> String {
     format!("KV_{bucket}")
