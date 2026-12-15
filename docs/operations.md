@@ -147,6 +147,59 @@ ants ant moves                              # the moves in progress and what hol
 
 Before the other machine takes the ant, a failed move leaves it where it was. After that the move goes on by itself, across restarts of either daemon. Work in the ant's worktrees stays on the old machine, for 7 days where it is only there ([config.md](config/moving.md#moving-an-ant-to-another-machine)). `ants doctor` warns of a move stuck for 10 minutes. A daemon whose last ant moved away runs on until stopped, but does not start again with no ants in its config file: keep one there, such as the messenger, for moves to that machine.
 
+### Restoring a snapshot and rolling back
+
+A snapshot of a colony is taken with its services stopped: the hub's and leaf nodes' JetStream stores, resolver JWTs
+and configurations, the credentials and the ants' homes, all at once. Restoring the hub's stores, among them stream
+`ANTS_FORGE` and buckets `ants_tasks`, `ants_forge_state` and `ants_forge_cursors`, rewinds tasks, waits and forge
+cursors to the snapshot: every change stored after it is undone. A wait that fired after the snapshot is armed again in
+the restored `ants_tasks` and fires again on its own condition:
+
+- a wait on a pull request or a CI run of the colony's own forge at the keeper's first pass over the restored
+  `ants_forge_state` when its value already satisfies the wait (the keeper judges such waits at its start, at each
+  change and every minute: [tasks.md](tasks.md#waits-on-the-forges-own-pull-requests-and-runs)), else on the next
+  forge change that does;
+- a wait on reviews, a task, a person or a command as before the snapshot, and a wait on a time at that time;
+- a wait on input only when the input is supplied again, the supply having been rewound with `ants_tasks`;
+- any wait at its deadline.
+
+Its wake has the same id as the first time (`task:<id>:<attempt>:wait:<micros>`, from the task, the attempt and the
+time the wait was set, or `task:<id>:<attempt>:input:<revision>` for supplied input), and the ant is prompted again:
+whatever recorded the first firing was either in memory or in the stores the restore rewound, so a second firing looks
+like a first one. Within the restored stores nothing is lost or duplicated. An external effect of a turn after the
+snapshot, such as a push, a comment on a forge outside the snapshot or a message to a human's device, is made again
+when the wait that started the turn fires again.
+
+To roll back to the previous release with a snapshot taken at a cutoff time:
+
+1. Before the cutoff, pause every board (`ants board pause PREFIX`) and let the prompts in flight drain, then stop the
+   services and take the snapshot. A board paused at the cutoff is paused in the snapshot too: `ants board resume
+   PREFIX` once the restored colony runs.
+2. Before stopping the new release to restore, list the waits that fired after the cutoff and the inputs supplied
+   after it, while the task histories still hold them, with the cutoff's UTC time in `cutoff` (events within its
+   second are listed too). `ants task list` prints a `warning:` line for each task record it cannot read, which the
+   filter skips:
+
+   ```sh
+   cutoff=2026-12-15T11:40:00Z
+   ants task list --all --json | jq -rR 'fromjson? | .task.id' | while read -r id; do
+     ants task history "$id" --json | jq -r --arg id "$id" --arg cutoff "$cutoff" \
+       'select((.event.change.op == "wait_fired" and .event.change.outcome != "answered")
+           or .event.change.op == "input_supplied")
+         | select(.event.at[:19] >= $cutoff[:19])
+         | "\($id) \(.event.at) \(.event.change.outcome // "supplied")"'
+   done
+   ```
+
+   An `answered` firing is left out: the person's answer was the prompt, and no wake follows it. A `supplied` line is
+   an input the restore rewinds: its wait stays parked until the input is supplied again, or fires at its deadline,
+   so keep the input to supply it again once the restored colony runs. For each task listed, `ants task history ID`
+   names the wait and the attempt's thread, and `ants thread show THREAD` what the turns after
+   the firing did. Note the external effects of those turns: the restored colony wakes the same ants again and the new
+   turns redo that work.
+3. Stop the services, restore the snapshot's stores, credentials and executables together, and start the previous
+   release.
+
 ### Worktrees on disk
 
 An ant's thread worktrees, with their build outputs, are what fills a machine's disk fastest. The daemon's sweep removes them once nothing would be lost, keeps each ant's under `worktree_cap` (default `100GB`) and holds the machine's disk at 15% free ([config.md](config/worktrees.md#when-a-worktree-goes)); what it must keep, it reports in `ants doctor`, which reads the sweep's `<home>/worktrees.json`, lists each home's `worktrees` directory once and asks the disk for its free space, walking no worktree and running no git:
