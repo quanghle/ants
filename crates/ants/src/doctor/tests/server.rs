@@ -279,7 +279,8 @@ async fn the_versions_check_waits_for_every_component_to_allow_renewal() {
     assert!(check.detail.starts_with(&format!("older than permissions version {PERMISSIONS_VERSION}: {old}")));
     assert!(check.detail.contains("mixed: "), "{check}");
     assert!(!check.detail.contains("the channel manager on") && !check.detail.contains("webhook github on"));
-    assert!(check.fix[0].starts_with("upgrade ants where they run"), "{check}");
+    assert!(check.fix[0].starts_with("renew or reissue their credentials into staged files"), "{check}");
+    assert!(check.fix[0].contains("together and restart it"), "{check}");
 
     entry["version"] = ants_proto::ANTS_VERSION.into();
     entry["perms"] = PERMISSIONS_VERSION.0.into();

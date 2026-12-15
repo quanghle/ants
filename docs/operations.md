@@ -36,6 +36,13 @@ manually migrate the run's records or start a new run. Do not remove a whole sto
 - **Refusals:** an executable under `$CARGO_HOME/bin` (`~/.cargo/bin`) is left to `cargo install --locked --git https://github.com/quanghle/ants ants`; a directory not writable makes it print the command to rerun with `sudo` (an administrator's prompt on Windows).
 - **Services:** running services pick the new executable up through their upgrade check (above); `ants update` prints the restart command of an installed unit whose check is off, and of the `ants.nats` / `ants-nats` unit running a nats-server it replaced. A [managed nats-server](#managed-nats-server) restarts on the new one with its daemon.
 
+A release raising the permissions version refuses the credentials of the old one, and the old release refuses the
+renewed ones. With the new release, push the accounts, renew or reissue every credential into staged files, restart
+the leaf nodes' nats-servers on reissued uplinks and restart `ants signer`; then replace each daemon's or service's
+executable and credentials in one step before it restarts. `ants update` and `auto_update` replace only the
+executable: stop a service, or turn its upgrade check off, until its staged credentials are ready to install with the
+new one ([Credentials across upgrades](auth.md#credentials-across-upgrades)).
+
 ### Bundled nats-server
 
 ants runs with the nats-server release pinned, with the SHA-256 digest of each platform's archive, in [`crates/ants/nats-server.sha256`](../crates/ants/nats-server.sha256), the release CI tests with.

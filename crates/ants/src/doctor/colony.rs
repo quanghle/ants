@@ -38,7 +38,11 @@ pub(super) async fn check_versions(js: &jetstream::Context, identity: &Identity)
         versions::Renewal::Behind(behind) => Check::warn(
             check,
             format!("older than permissions version {PERMISSIONS_VERSION}: {}{notes}", behind.join(", ")),
-            vec![format!("upgrade ants where they run and restart them before {renewing}")],
+            vec![
+                "renew or reissue their credentials into staged files with this ants, then replace each one's ants \
+                 and install its staged credentials together and restart it (docs/auth.md#credentials-across-upgrades)"
+                    .to_owned(),
+            ],
         ),
         versions::Renewal::Ahead(ahead) => Check::warn(
             check,

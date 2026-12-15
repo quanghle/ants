@@ -42,8 +42,8 @@ untrusted data. A notice takes no reply: the ant's answer to it goes to the thre
 `no_reply` timeline entry, `unowned`) when no human owns it, and never to the keeper, whose inbox no daemon serves.
 `send_message` and `ask_ant` refuse `signer` and `keeper` as recipients, a prompt a later message steered gets no notice to
 them, and messages already addressed to either raise no unserved-ant notice.
-Renew or reissue other credentials before updating their clients to permissions version 4, as described under
-[Credentials across upgrades](#credentials-across-upgrades).
+Renew or reissue other credentials into staged files and install them with the permissions version 4 release, as
+described under [Credentials across upgrades](#credentials-across-upgrades).
 
 ## Keeper credentials
 
@@ -51,7 +51,7 @@ Renew or reissue other credentials before updating their clients to permissions 
 
 For a keeper behind a leaf node, `ants auth leaf MACHINE --keeper` adds the same rights, without the buckets held in memory, to the uplink; later runs keep them until `--no-keeper`. Until `ants keeper` serves them apart from `ants signer`, the signer still runs the four services with its own credentials, which carry the same rights beside the signer's.
 
-Permissions version 4 adds these credentials, moves the replies of the four services' JetStream requests from `_INBOX._enroll` to `_INBOX.keeper`, makes `keeper` a reserved name, and makes the task keeper's wake notices come from `keeper`: renew or reissue every credential with `ants renew` or `ants auth`, the signer's and any `--enroll-approver` leaf uplink included, before starting the new release's clients ([Credentials across upgrades](#credentials-across-upgrades)).
+Permissions version 4 adds these credentials, moves the replies of the four services' JetStream requests from `_INBOX._enroll` to `_INBOX.keeper`, makes `keeper` a reserved name, and makes the task keeper's wake notices come from `keeper`: renew or reissue every credential with `ants renew` or `ants auth`, the signer's and any `--enroll-approver` leaf uplink included, into staged files installed together with the new release's clients ([Credentials across upgrades](#credentials-across-upgrades)).
 
 Permissions version 3 adds the `ants_forge_state` bucket, which `ants init` creates (history 1, rollups and message
 TTLs allowed, deletes denied). Forge credentials put its keys (`$KV.ants_forge_state.>`, a purge of one key being a put
@@ -888,6 +888,14 @@ Credentials a registration granted (a device registered with `ants login`, whose
 ## Credentials across upgrades
 
 Each user JWT carries `ants-perms:<n>` (current: `4`), and live daemons, webhooks, schedules and `ants channel serve` publish their running `ants` and `perms` versions. Normal CLI and daemon connections require the current permissions version; the web page does not ([Web devices](#web-devices)). Use `ants doctor` to diagnose incompatible files, and explicitly run `ants renew` for eligible older credentials or reissue them with `ants auth`. Leaf uplinks whose members' rights changed also need `ants leaf outbox`. A newer permissions version requires the corresponding Ants release. Credentials expiring within 7 days still log a renewal warning.
+
+A release and the credentials of the other permissions version refuse each other: the old release refuses renewed credentials, the new one the old credentials. Credentials renewed in place under a running old daemon are refused when it reloads them (`ants renew FILE` reloads the daemon using `FILE`), and a new daemon started on the old credentials serves nothing until renewed ones are installed: it tries each ant again after 1 second, doubling up to 60 seconds, and its host connection after 1 second, doubling up to 5 minutes, logging the file to renew each time. A reload (`SIGHUP`, or the one `ants renew FILE` makes) restarts at once an ant whose credentials changed and tries the host connection again at once. So each daemon's or service's binary and credentials change together, in this order:
+
+1. **Accounts:** on the machine holding the account keys, with the new release, `ants auth push`. Clients of the old release keep working.
+2. **Staged credentials:** with the new release, copy each credentials file to a staging path and renew the copy (`ants renew STAGED`, approved with `ants enroll renew NAME` or `ants enroll renew --auto` on the machine holding the account keys), or reissue into the staging path (`ants auth host MACHINE --out STAGED`, `ants auth keeper --out STAGED`). Every client keeps running on its old file meanwhile.
+3. **Leaf uplinks:** reissue each leaf node's uplinks with `ants auth leaf MACHINE` (its `--enroll-approver` and `--keeper` uplinks included), run `ants leaf outbox`, and restart that leaf's nats-server: a reload (`SIGHUP`) keeps the uplinks connected with the old keys. Old daemons and the old signer keep working through the new uplinks.
+4. **Signer:** stop the old `ants signer` and start the new release's, with the signer's and keeper's staged credentials installed, and upgrade the bus forge with it ([forge cutover](operations.md#platforms-and-upgrades)).
+5. **Daemons and services:** for each `ants daemon`, `ants webhook serve` and `ants channel serve`, replace the `ants` executable and install its staged credentials in one step, then let it restart: the [upgrade check](operations.md#platforms-and-upgrades) drains it and exits with status `75` for its unit to start the new release, or restart it by hand. Install a human's staged credentials with the new `ants` on that human's machine.
 
 ## Private keys in the OS credential store
 
