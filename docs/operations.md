@@ -376,3 +376,24 @@ The daemon's own storage warning to the default human covers the file and memory
 With `ants` 0.2.0 on macOS arm64, the idle daemon with the ant's sense data open holds 4.8 MB of private memory (18.8 MB resident), against 4.3 MB (15.8 MB resident) with `--bare`.
 
 External ACP harness child processes run outside the daemon's own memory budget. Below `[memory_pressure]` `min_available` (default `1GB`), each ant stops idle harnesses immediately and runs at most `[memory_pressure]` `max_harnesses` (default `1`) until available memory recovers ([config.md](config/harnesses.md#memory-pressure)).
+
+## Check slots on a shared machine
+
+`scripts/check.sh` builds only while holding one of the machine's check slots, so that several checkouts on one host
+(the worktrees of several ants, a reserved run) do not all build at once. Before its first build, it waits for one of
+`ANTS_CHECK_SLOTS` slots (default `3`; `0` skips the wait). Runs are served first-come, first-served, and a waiting run
+prints the slots' holders: their PID, how long they have held the slot and what they run.
+
+```sh
+scripts/check-slot.sh --status                 # the slots' holders and the queue
+scripts/check-slot.sh cargo test -p ants-sense  # any command, run holding a slot; exits with its status
+ANTS_CHECK_SLOTS=0 scripts/check.sh            # no wait
+```
+
+A slot is a file under `ANTS_CHECK_SLOT_DIR` (default `/tmp/ants-check-slots`) naming its process; every run using the
+same directory shares the slots. It is released when its run exits, on a signal too, and a waiting run reclaims the
+slot of a process that died without releasing it (`SIGKILL`), telling a dead holder by its PID and start time as `ps`
+reads them in UTC. Where `ps` cannot run (a sandbox refusing it), the gate stops with an error rather than reclaim
+slots it cannot check; `ANTS_CHECK_SLOTS=0` runs without it. A command run holding a slot (`ANTS_CHECK_SLOT_HELD`
+set), such as `scripts/check-slot.sh scripts/check.sh`, takes no second one. Waiters check the slots every
+`ANTS_CHECK_SLOT_POLL` seconds (default `2`). `scripts/test-check-slot.sh` tests the gate in a throwaway directory.

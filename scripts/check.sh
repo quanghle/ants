@@ -2,7 +2,9 @@
 # Run the checks of CI's check and deny jobs (.github/workflows/ci.yml) locally: formatting, lints, the build of
 # ants-client for a browser (wasm32-unknown-unknown; `rustup target add wasm32-unknown-unknown` installs the target),
 # rustdoc, the test suite with JetStream v2 ack and flow control, cargo-deny and,
-# with --footprint, the release build and the idle footprint check, all with lint and rustdoc warnings fatal.
+# with --footprint, the release build and the idle footprint check, all with lint and rustdoc warnings fatal. The builds
+# first wait for one of the machine's check slots (scripts/check-slot.sh): at most ANTS_CHECK_SLOTS (default 3) checks
+# build at once, ANTS_CHECK_SLOTS=0 skipping the wait.
 #
 #   scripts/check.sh               # every check but the release build and footprint; stops at the first failure
 #   scripts/check.sh --footprint   # also `cargo build --release` and scripts/footprint.sh
@@ -29,11 +31,12 @@ run() {
     "$@"
 }
 
+args="$*"
 footprint=0
 while [ $# -gt 0 ]; do
     case "$1" in
     --footprint) footprint=1; shift ;;
-    -h | --help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
     esac
 done
@@ -60,7 +63,13 @@ footprint_unmeasurable() {
 }
 
 run scripts/test-release-notes.sh
+run scripts/test-check-slot.sh
 run cargo fmt --all --check
+
+# The builds wait for one of the machine's check slots (scripts/check-slot.sh, ANTS_CHECK_SLOTS=0 to skip).
+# shellcheck source=check-slot.sh
+. scripts/check-slot.sh
+slot_acquire "$PWD: scripts/check.sh${args:+ $args}"
 run cargo clippy --all-targets
 run cargo clippy --all-targets -p ants --features host
 run cargo check -p ants-client --target wasm32-unknown-unknown

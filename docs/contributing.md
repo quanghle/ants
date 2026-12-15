@@ -10,6 +10,7 @@ Run the full CI check suite locally before submitting changes (`rust-toolchain.t
 ```sh
 scripts/check.sh               # fmt, clippy, the wasm32 check of ants-client, test, and cargo-deny with warnings denied
 scripts/check.sh --footprint   # also the release build and the idle footprint check
+ANTS_CHECK_SLOTS=0 scripts/check.sh  # without waiting for one of the machine's check slots (default 3)
 ```
 
 Anthub pull requests run the Linux lint, test, and dependency checks and a Windows lint check in
