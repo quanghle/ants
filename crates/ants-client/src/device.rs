@@ -11,8 +11,8 @@ pub mod renewal;
 
 use ants_proto::{
     BOARDS_BUCKET, DeviceId, FORGE_EVENTS, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, JwtError, MACHINES_BUCKET,
-    Permissions, PermissionsVersion, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET,
-    THREADS_BUCKET, TRAIL_RUNS_BUCKET, UserId, is_web, js_domain_of, subject, verified_jwt, verify_user_jwt,
+    Permissions, PermissionsVersion, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, THREADS_BUCKET,
+    TRAIL_RUNS_BUCKET, UserId, is_web, js_domain_of, subject, verified_jwt, verify_user_jwt,
 };
 use chrono::{DateTime, Utc};
 use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD};
