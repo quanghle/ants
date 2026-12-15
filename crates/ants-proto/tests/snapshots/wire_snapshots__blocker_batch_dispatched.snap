@@ -1,0 +1,9 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "stage": "dispatched",
+  "message_id": "019a7d2e-0000-7000-8000-000000000006",
+  "dispatched_at": "2025-01-01T12:05:00Z"
+}

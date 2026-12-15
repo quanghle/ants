@@ -323,3 +323,59 @@ fn what_is_due() {
         ],
     );
 }
+
+#[test]
+fn blocker_ledger_operations_and_replies() {
+    let batch_id = format!("blocker-batch:dev-a:{}", id(5));
+    let key = BlockerReceiptKey {
+        board: "sq".parse().unwrap(),
+        recipient: user("dev-a"),
+        tier: 0,
+        incident_id: "wait_cycle:sq-a".to_owned(),
+        episode_id: "3afe".to_owned(),
+    };
+    let item = BlockerBatchItem { key: key.clone(), line: "sq-a is in a wait cycle".to_owned() };
+    let draft = BlockerBatchDraft { items: vec![item.clone()], overflow_count: 0 };
+    let pending = PendingBlockerBatch {
+        batch_id: batch_id.clone(),
+        created_at: at(4),
+        state: BlockerBatchState::Prepared,
+        items: draft.items.clone(),
+        overflow_count: 0,
+        replaces: Some(format!("blocker-batch:dev-a:{}", id(4))),
+    };
+    let ops = [
+        TaskOp::ReadBlockerLedger { boards: vec![key.board.clone()] },
+        TaskOp::PrepareBlockerBatch { expected_generation: 2, expected_active: pending.replaces.clone(), batch: draft },
+        TaskOp::MarkBatchDispatched { batch_id: batch_id.clone(), message_id: id(6) },
+        TaskOp::TakeBlockerBatch { batch_id: batch_id.clone(), message_id: id(6) },
+        TaskOp::SettleBlockerBatch { batch_id: batch_id.clone(), message_id: id(6) },
+        TaskOp::AbandonBlockerBatch { batch_id, message_id: id(6) },
+        TaskOp::ResolveBlockerReceipt { key: key.clone() },
+    ];
+    snap("blocker_ledger_ops", &ops);
+    let outcomes = [
+        TaskOutcome::BlockerLedger {
+            ledger: Box::new(BlockerLedger {
+                generation: 3,
+                receipts: vec![BlockerReceipt {
+                    key,
+                    first_alerted_at: at(3),
+                    batch_id: format!("blocker-batch:dev-a:{}", id(4)),
+                    resolved_at: Some(at(4)),
+                }],
+                active_batch: Some(PendingBlockerBatch {
+                    state: BlockerBatchState::Accepted { owner_message_id: id(6), accepted_at: at(6) },
+                    ..pending.clone()
+                }),
+            }),
+        },
+        TaskOutcome::BatchPrepared { batch: Box::new(pending) },
+        TaskOutcome::LedgerChanged,
+        TaskOutcome::BatchAccepted { items: vec![item], prompt_text: "- sq-a is in a wait cycle\n".to_owned() },
+        TaskOutcome::BatchSuperseded,
+        TaskOutcome::LedgerUpdated,
+    ];
+    snap("blocker_ledger_outcomes", &outcomes);
+    snap("blocker_batch_dispatched", &BlockerBatchState::Dispatched { message_id: id(6), dispatched_at: at(5) });
+}

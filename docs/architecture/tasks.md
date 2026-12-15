@@ -28,6 +28,15 @@ A task is work on a board (KV `ants_boards`; how tasks start, wait, stall and re
 - **Reads:** a task with its history, a board's tasks, the boards and a holder's due entries, by batched direct gets naming no subject past messages a stream relayed: `ants_daemon::tasks::Stores` for ants, daemons and the CLI, `ants_client::client::Client` for a human's client, both folding through `ants_client::tasks`. The log keeps every record, so a board's tasks are read from the last message of each key alone, every one as of one stream sequence (batched direct gets with `multi_last` and `up_to_seq`, `ants_client::lasts`): `nats-server` answers such a get only while it matches at most 1,024 keys, so for more the keys are listed first from the log's stream info (`subjects_filter`), with the stream's last sequence the gets are then taken as of, 1,024 keys a get. A key whose last message a stream relayed reads as the last its writer put, from that key's earlier messages alone. When the server refuses the gets or the listing, the read logs why and reads every message of the board instead. A task's history reads every record of its key.
 - **Keeper's start:** the keeper's view starts the same way, from the last record of every key of the log as of one sequence (a key whose last record cannot be read reported so, its task as its last readable record holds it), with the records stored in the last 3 minutes (twice a request's 60 s life, and 60 s for clocks apart), read from that time, for the requests a repeat may name; then it catches up from that sequence before each decision. `ants signer` starts it anew on each reconnect, and a CLI command or daemon keeping the log itself when it opens its keeper.
 
+### Blocker digest ledger
+
+The ant task-admin route also serves [blocker digests](../design/colony-blockers.md#keeper-rpc-implementation). Only the
+keeper reads or writes the per-recipient key in `ants_forge_cursors`. Preparation freezes membership at the observed
+ledger generation. Take binds the first accepted envelope ID by compare-and-set against replacement and rechecks each
+route's current lead and tier whenever the owning envelope retries. Abandonment clears the batch without receipts.
+Settlement writes all represented receipts at once after the receiving daemon reports success. The daemon integration
+must retain the inbox delivery until settlement succeeds.
+
 ## Dispatcher
 
 Each ant's daemon starts the ant's tasks by itself, with no model and no message from anyone (`ants_daemon::tasks::dispatch`), on a bus keeping the task queue (`Stores::served`; on one without, no dispatcher runs), asking the keeper the way the daemon's task tools do (`keeper::Keeping`):

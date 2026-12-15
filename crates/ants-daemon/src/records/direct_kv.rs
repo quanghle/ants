@@ -129,6 +129,16 @@ impl DirectKv {
         Ok(Self { whole: true, ..Self::new(js, js_domain, bucket).await? })
     }
 
+    /// Name another bucket on the same server and domain, with direct gets naming the key in the subject.
+    pub(crate) async fn exact_bucket(&self, bucket: &str) -> Result<Self> {
+        Ok(Self { whole: false, ..self.whole_bucket(bucket).await? })
+    }
+
+    /// The server clock from the stream's info, if these credentials can ask for it.
+    pub(crate) async fn server_now(&self) -> Result<chrono::DateTime<chrono::Utc>> {
+        crate::bus::server_now(&self.js, &subject::kv_stream(&self.bucket)).await
+    }
+
     /// Name another bucket on the same server and domain, with whole-bucket direct gets.
     pub(crate) async fn whole_bucket(&self, bucket: &str) -> Result<Self> {
         let stream =

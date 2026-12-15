@@ -26,11 +26,16 @@ use crate::text::{shown_in_line, shown_in_lines};
 use crate::{BOARDS_BUCKET, TASK_QUEUE_BUCKET, TASKS_BUCKET};
 use crate::{ChannelId, Error, Machine, RunId, ThreadId, UserId};
 
+mod blocker;
 mod event;
 mod ready;
 mod request;
 mod rights;
 
+pub use blocker::{
+    BlockerBatchDraft, BlockerBatchItem, BlockerBatchState, BlockerLedger, BlockerReceipt, BlockerReceiptKey,
+    MAX_BLOCKER_BATCH_ITEMS, PendingBlockerBatch,
+};
 pub use event::{Resolution, TaskChange, TaskDraft, TaskEvent, TaskRecord, UNTRUSTED_CREATE};
 pub use ready::{NotReady, TaskSet, ready_order};
 pub use request::{DueReason, TaskDue, TaskOp, TaskOutcome, TaskReply, TaskRequest, due_order, task_due_key};

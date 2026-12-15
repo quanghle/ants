@@ -329,6 +329,10 @@ impl Dispatcher<'_> {
                 return Ok(Step::Later);
             }
             Ok(Some(TaskOutcome::Changed { .. })) => return Ok(Step::Again),
+            Ok(Some(_)) => {
+                tracing::warn!(task = %due.task, "unexpected blocker ledger answer to an attempt start");
+                return Ok(Step::Later);
+            }
             Ok(None) => {
                 tracing::warn!(task = %due.task, "no keeper answered starting an attempt; trying again later");
                 return Ok(Step::Later);
@@ -459,6 +463,7 @@ impl Dispatcher<'_> {
         let failed = match self.keeping.ask(&request).await {
             Ok(Some(TaskOutcome::Applied { .. } | TaskOutcome::Changed { .. })) => return,
             Ok(Some(TaskOutcome::Refused { refusal })) => refusal.to_string(),
+            Ok(Some(_)) => "unexpected blocker ledger answer to a task note".to_owned(),
             Ok(None) => "no keeper answered".to_owned(),
             Err(e) => format!("{e:#}"),
         };

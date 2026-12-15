@@ -7,7 +7,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Assignee, BoardPrefix, Requester, TaskChange, TaskDraft, TaskId, TaskKind, TaskRefusal, WaitSpec};
+use super::{
+    Assignee, BlockerBatchDraft, BlockerBatchItem, BlockerLedger, BlockerReceiptKey, BoardPrefix, PendingBlockerBatch,
+    Requester, TaskChange, TaskDraft, TaskId, TaskKind, TaskRefusal, WaitSpec,
+};
 use crate::{Error, TASKADM_TTL, ThreadId, UserId, subject};
 #[cfg(doc)]
 use crate::{TASK_QUEUE_BUCKET, TASKADM_REPEAT, TASKS_BUCKET};
@@ -24,7 +27,50 @@ pub enum TaskOp {
         draft: TaskDraft,
     },
     /// Make `change` of task `task`; never [`TaskChange::Created`].
-    Change { task: TaskId, change: TaskChange },
+    Change {
+        task: TaskId,
+        change: TaskChange,
+    },
+    /// Read the caller's ledger, scoped to boards on whose lead chain the caller currently sits.
+    ReadBlockerLedger {
+        boards: Vec<BoardPrefix>,
+    },
+    /// Freeze a new digest or replace an unread digest at the observed generation and active ID.
+    PrepareBlockerBatch {
+        expected_generation: u64,
+        expected_active: Option<String>,
+        batch: BlockerBatchDraft,
+    },
+    /// Record the envelope published for this batch by the sending daemon.
+    MarkBatchDispatched {
+        batch_id: String,
+        message_id: Uuid,
+    },
+    /// Accept this digest on the receiving daemon's envelope ID.
+    TakeBlockerBatch {
+        batch_id: String,
+        message_id: Uuid,
+    },
+    /// Record successful handling on the owning envelope.
+    SettleBlockerBatch {
+        batch_id: String,
+        message_id: Uuid,
+    },
+    /// Clear a withdrawn or terminally failed delivery. An accepted batch requires its owning envelope.
+    AbandonBlockerBatch {
+        batch_id: String,
+        message_id: Uuid,
+    },
+    ResolveBlockerReceipt {
+        key: BlockerReceiptKey,
+    },
+}
+
+impl TaskOp {
+    /// Whether this is a blocker digest request, independent of the task log.
+    pub fn is_blocker_ledger(&self) -> bool {
+        !matches!(self, Self::Create { .. } | Self::Change { .. })
+    }
 }
 
 /// An ant's or a human's request to change the tasks, on [`subject::taskadm`] (an ant's, an assistant's too) or
@@ -102,26 +148,29 @@ impl TaskRequest {
         }
     }
 
-    /// The board the request creates on or changes a task of.
-    pub fn board(&self) -> BoardPrefix {
+    /// The board of a task creation or change.
+    fn board(&self) -> Option<BoardPrefix> {
         match &self.op {
-            TaskOp::Create { board, .. } => board.clone(),
-            TaskOp::Change { task, .. } => task.board(),
+            TaskOp::Create { board, .. } => Some(board.clone()),
+            TaskOp::Change { task, .. } => Some(task.board()),
+            _ => None,
         }
     }
 
-    /// The task the request changes, None for a creation.
+    /// The task the request changes, if any.
     pub fn task(&self) -> Option<&TaskId> {
         match &self.op {
-            TaskOp::Create { .. } => None,
             TaskOp::Change { task, .. } => Some(task),
+            _ => None,
         }
     }
 
     pub fn subject(&self) -> String {
         match (self.human, self.webhook) {
             (true, _) => subject::taskadm_human(&self.by),
-            (false, true) => subject::taskadm_webhook(&self.by, &self.board()),
+            (false, true) => self
+                .board()
+                .map_or_else(|| subject::taskadm(&self.by), |board| subject::taskadm_webhook(&self.by, &board)),
             (false, false) => subject::taskadm(&self.by),
         }
     }
@@ -135,7 +184,7 @@ impl TaskRequest {
     /// creates on, while the body is whatever the publisher wrote, so a request naming another user, a human asked for
     /// on an ant's subject, or a board other than the subject's, is forged.
     pub fn check_subject(&self, subject: &str) -> Result<(), Error> {
-        if subject == self.subject() {
+        if !(self.op.is_blocker_ledger() && (self.human || self.webhook)) && subject == self.subject() {
             return Ok(());
         }
         Err(Error::ForeignUser { kind: "task request", user: self.by.clone(), at: subject.to_owned() })
@@ -150,6 +199,12 @@ impl TaskRequest {
     pub fn check_op(&self) -> Result<(), TaskRefusal> {
         let invalid = |why: &str| Err(TaskRefusal::Invalid { why: why.to_owned() });
         match &self.op {
+            op if op.is_blocker_ledger() && (self.webhook || self.human) => {
+                invalid("a blocker ledger request requires an ant")
+            }
+            op if op.is_blocker_ledger() && (self.fence.is_some() || self.last.is_some()) => {
+                invalid("a blocker ledger request names no attempt and no task revision")
+            }
             TaskOp::Create { .. } if self.fence.is_some() || self.last.is_some() => {
                 invalid("a creation names no attempt and no last record")
             }
@@ -200,6 +255,19 @@ pub enum TaskOutcome {
     Refused {
         refusal: TaskRefusal,
     },
+    BlockerLedger {
+        ledger: Box<BlockerLedger>,
+    },
+    BatchPrepared {
+        batch: Box<PendingBlockerBatch>,
+    },
+    LedgerChanged,
+    BatchAccepted {
+        items: Vec<BlockerBatchItem>,
+        prompt_text: String,
+    },
+    BatchSuperseded,
+    LedgerUpdated,
 }
 
 /// Why a task is under its holder in [`TASK_QUEUE_BUCKET`]: due to it ([`DueReason::is_due`]: ready, in a pool, its

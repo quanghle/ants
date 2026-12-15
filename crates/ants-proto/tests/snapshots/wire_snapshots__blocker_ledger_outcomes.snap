@@ -1,0 +1,98 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+[
+  {
+    "outcome": "blocker_ledger",
+    "ledger": {
+      "generation": 3,
+      "receipts": [
+        {
+          "key": {
+            "board": "sq",
+            "recipient": "dev-a",
+            "tier": 0,
+            "incident_id": "wait_cycle:sq-a",
+            "episode_id": "3afe"
+          },
+          "first_alerted_at": "2025-01-01T12:03:00Z",
+          "batch_id": "blocker-batch:dev-a:019a7d2e-0000-7000-8000-000000000004",
+          "resolved_at": "2025-01-01T12:04:00Z"
+        }
+      ],
+      "active_batch": {
+        "batch_id": "blocker-batch:dev-a:019a7d2e-0000-7000-8000-000000000005",
+        "created_at": "2025-01-01T12:04:00Z",
+        "state": {
+          "stage": "accepted",
+          "owner_message_id": "019a7d2e-0000-7000-8000-000000000006",
+          "accepted_at": "2025-01-01T12:06:00Z"
+        },
+        "items": [
+          {
+            "key": {
+              "board": "sq",
+              "recipient": "dev-a",
+              "tier": 0,
+              "incident_id": "wait_cycle:sq-a",
+              "episode_id": "3afe"
+            },
+            "line": "sq-a is in a wait cycle"
+          }
+        ],
+        "overflow_count": 0,
+        "replaces": "blocker-batch:dev-a:019a7d2e-0000-7000-8000-000000000004"
+      }
+    }
+  },
+  {
+    "outcome": "batch_prepared",
+    "batch": {
+      "batch_id": "blocker-batch:dev-a:019a7d2e-0000-7000-8000-000000000005",
+      "created_at": "2025-01-01T12:04:00Z",
+      "state": {
+        "stage": "prepared"
+      },
+      "items": [
+        {
+          "key": {
+            "board": "sq",
+            "recipient": "dev-a",
+            "tier": 0,
+            "incident_id": "wait_cycle:sq-a",
+            "episode_id": "3afe"
+          },
+          "line": "sq-a is in a wait cycle"
+        }
+      ],
+      "overflow_count": 0,
+      "replaces": "blocker-batch:dev-a:019a7d2e-0000-7000-8000-000000000004"
+    }
+  },
+  {
+    "outcome": "ledger_changed"
+  },
+  {
+    "outcome": "batch_accepted",
+    "items": [
+      {
+        "key": {
+          "board": "sq",
+          "recipient": "dev-a",
+          "tier": 0,
+          "incident_id": "wait_cycle:sq-a",
+          "episode_id": "3afe"
+        },
+        "line": "sq-a is in a wait cycle"
+      }
+    ],
+    "prompt_text": "- sq-a is in a wait cycle\n"
+  },
+  {
+    "outcome": "batch_superseded"
+  },
+  {
+    "outcome": "ledger_updated"
+  }
+]

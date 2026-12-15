@@ -76,3 +76,34 @@ fn what_is_due_is_keyed_by_holder_then_task_and_fired_waits_come_first_and_what_
     let held: Vec<&str> = all.iter().filter(|d| !d.is_due()).map(|d| d.task.as_str()).collect();
     assert_eq!(held, ["sq-r", "sq-p"], "running and parked are held, not due");
 }
+
+#[test]
+fn blocker_intake_uses_only_the_ant_task_admin_subject_and_names_no_task_revision() {
+    let mut request = TaskRequest::new(
+        &Requester::Ant(p("dev-a")),
+        TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft: TaskDraft::new("x", 1) },
+    );
+    let op = serde_json::json!({
+        "kind": "take_blocker_batch",
+        "batch_id": "blocker-batch:dev-a:019a7d2c-0000-7000-8000-000000000001",
+        "message_id": "019a7d2c-0000-7000-8000-000000000002",
+    });
+    request.op = serde_json::from_value(op.clone()).expect("blocker intake is a task-admin operation");
+    assert_eq!(serde_json::to_value(&request.op).unwrap(), op);
+    assert_eq!(request.task(), None);
+    assert!(request.check_subject("ants.taskadm.dev-a").is_ok());
+    assert!(request.check_subject("ants.taskadm.dev-b").is_err());
+    assert!(request.check_op().is_ok());
+    request.last = Some(1);
+    assert!(request.check_op().is_err());
+    request.last = None;
+    request.fence = Some(1);
+    assert!(request.check_op().is_err());
+    request.fence = None;
+    request.webhook = true;
+    assert!(request.check_subject("ants.taskadm.dev-a").is_err());
+    assert!(request.check_op().is_err());
+    request.webhook = false;
+    request.human = true;
+    assert!(request.check_op().is_err());
+}

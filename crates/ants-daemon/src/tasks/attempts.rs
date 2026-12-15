@@ -316,6 +316,9 @@ impl Attempts<'_> {
                 tracing::debug!(%task, change = name, "the task changed meanwhile; the change was not made");
                 return Asked::Changed;
             }
+            Ok(Some(_)) => {
+                tracing::warn!(%task, change = name, "unexpected blocker ledger answer to an attempt change");
+            }
             Ok(None) => tracing::warn!(%task, change = name, "no keeper answered a change of the attempt"),
             Err(e) => tracing::warn!(%task, change = name, error = format!("{e:#}"), "asking a change of the attempt"),
         }

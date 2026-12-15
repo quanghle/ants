@@ -39,6 +39,7 @@ use crate::bus::relayed;
 use crate::records::direct_kv::DirectKv;
 use crate::records::direct_kv::Lookup;
 
+mod blocker_ledger;
 mod forge;
 pub(crate) use forge::canonical::forge_page;
 pub use forge::{Announcement, announcement, parked_on_forge};
@@ -318,6 +319,9 @@ impl Keeper {
     /// is a repeat; else the change stored, refused with why, or [`TaskOutcome::Changed`] when the task's last record
     /// is no longer the one the request names. Fails only when a store is unreachable, for the requester to ask again.
     pub async fn answer(&self, request: &TaskRequest) -> Result<TaskOutcome> {
+        if request.op.is_blocker_ledger() {
+            return self.answer_blocker_ledger(request).await;
+        }
         let mut state = self.state.lock().await;
         let first = state.answered.iter().find(|(id, by, _)| *id == request.id && *by == request.by);
         if let Some((.., outcome)) = first {
@@ -592,6 +596,7 @@ impl Keeper {
                 };
                 (task.board(), to)
             }
+            _ => unreachable!("ledger requests use the blocker ledger"),
         };
         let Some(board) = self.stores.board(&prefix).await? else {
             return Ok(Err(TaskRefusal::NoSuchBoard { board: prefix }));
@@ -722,6 +727,7 @@ fn decide(view: &View, context: &Context, request: &TaskRequest, now: DateTime<U
             }
             Ok(Write { key: id.key(), key_last: last, record: TaskRecord { event: stored, task: changed } })
         }
+        _ => unreachable!("ledger requests use the blocker ledger"),
     }
 }
 
@@ -878,7 +884,8 @@ async fn respond(client: &async_nats::Client, keeper: &Keeper, msg: async_nats::
     match &outcome {
         TaskOutcome::Applied { task, last } => tracing::info!(by = %request.by, %task, last, "changed a task"),
         TaskOutcome::Changed { task } => tracing::info!(by = %request.by, %task, "a task changed meanwhile"),
-        TaskOutcome::Refused { refusal } => tracing::info!(by = %request.by, %refusal, "refusing a task change"),
+        TaskOutcome::Refused { refusal } => tracing::info!(by = %request.by, %refusal, "refusing a task-admin request"),
+        _ => {}
     }
     let reply = TaskReply { request_id: request.id, by: request.by, outcome };
     let payload = serde_json::to_vec(&reply).expect("an answer");

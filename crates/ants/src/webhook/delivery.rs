@@ -195,6 +195,7 @@ impl Bus {
                 return Ok(Delivered { thread: None, duplicate: false, task: None, refused });
             }
             Some(TaskOutcome::Changed { task }) => anyhow::bail!("the keeper answered that task {task} changed"),
+            Some(_) => anyhow::bail!("unexpected blocker ledger answer to a webhook task creation"),
             None => anyhow::bail!("no keeper answered within {}s", ants_proto::TASKADM_WAIT.as_secs()),
         };
         let thread = Some(origin.clone());

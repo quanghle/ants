@@ -1,0 +1,62 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+[
+  {
+    "kind": "read_blocker_ledger",
+    "boards": [
+      "sq"
+    ]
+  },
+  {
+    "kind": "prepare_blocker_batch",
+    "expected_generation": 2,
+    "expected_active": "blocker-batch:dev-a:019a7d2e-0000-7000-8000-000000000004",
+    "batch": {
+      "items": [
+        {
+          "key": {
+            "board": "sq",
+            "recipient": "dev-a",
+            "tier": 0,
+            "incident_id": "wait_cycle:sq-a",
+            "episode_id": "3afe"
+          },
+          "line": "sq-a is in a wait cycle"
+        }
+      ],
+      "overflow_count": 0
+    }
+  },
+  {
+    "kind": "mark_batch_dispatched",
+    "batch_id": "blocker-batch:dev-a:019a7d2e-0000-7000-8000-000000000005",
+    "message_id": "019a7d2e-0000-7000-8000-000000000006"
+  },
+  {
+    "kind": "take_blocker_batch",
+    "batch_id": "blocker-batch:dev-a:019a7d2e-0000-7000-8000-000000000005",
+    "message_id": "019a7d2e-0000-7000-8000-000000000006"
+  },
+  {
+    "kind": "settle_blocker_batch",
+    "batch_id": "blocker-batch:dev-a:019a7d2e-0000-7000-8000-000000000005",
+    "message_id": "019a7d2e-0000-7000-8000-000000000006"
+  },
+  {
+    "kind": "abandon_blocker_batch",
+    "batch_id": "blocker-batch:dev-a:019a7d2e-0000-7000-8000-000000000005",
+    "message_id": "019a7d2e-0000-7000-8000-000000000006"
+  },
+  {
+    "kind": "resolve_blocker_receipt",
+    "key": {
+      "board": "sq",
+      "recipient": "dev-a",
+      "tier": 0,
+      "incident_id": "wait_cycle:sq-a",
+      "episode_id": "3afe"
+    }
+  }
+]

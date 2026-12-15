@@ -1100,3 +1100,55 @@ async fn waits_fire(
     events.send(ants_daemon::tasks::attempts::Event::prompted(&thread, human));
     until_task(&a_js, stores, &asking, "answered", |t| fired(t) == Some(WaitOutcome::Answered)).await;
 }
+
+#[tokio::test]
+async fn a_credentialed_lead_uses_the_keeper_for_the_blocker_ledger() {
+    use ants_daemon::hub::{Finding, Object, Problem, apply};
+    use ants_proto::{BlockerBatchDraft, BlockerBatchItem, BlockerReceiptKey, FORGE_CURSORS_BUCKET};
+
+    let Some(server) = Server::start() else { return };
+    let (human, lead) = (ants_test_support::human(), p("dev-a"));
+    let (_, h_js) = server.connect(&human).await;
+    let (a_client, mut a_js) = server.connect(&lead).await;
+    a_js.set_timeout(Duration::from_secs(1));
+    with_board(&h_js, &human, (&a_js, &lead), Team::new(p("backend"), lead.clone(), human.clone())).await;
+    apply(&h_js, &Finding { object: Object::ForgeCursors, problem: Problem::Missing }).await.unwrap();
+    let serving = signer_keeper(&server).await;
+    let requester = Requester::Ant(lead.clone());
+    let ask = async |op| keeper::request(&a_client, &TaskRequest::new(&requester, op)).await.unwrap().unwrap();
+    let board = "sq".parse::<ants_proto::BoardPrefix>().unwrap();
+    let item = BlockerBatchItem {
+        key: BlockerReceiptKey {
+            board: board.clone(),
+            recipient: lead.clone(),
+            tier: 0,
+            incident_id: "wait_cycle:sq-a".to_owned(),
+            episode_id: "first".to_owned(),
+        },
+        line: "A task is waiting on a cycle".to_owned(),
+    };
+    let batch = ask(TaskOp::PrepareBlockerBatch {
+        expected_generation: 0,
+        expected_active: None,
+        batch: BlockerBatchDraft { items: vec![item.clone()], overflow_count: 0 },
+    })
+    .await;
+    let TaskOutcome::BatchPrepared { batch } = batch else { panic!("keeper prepare failed: {batch:?}") };
+    let key = format!("blocker_ledger.{lead}");
+    let direct = DirectKv::new(&a_js, None, FORGE_CURSORS_BUCKET).await.unwrap();
+    assert!(direct.get(&key).await.is_err(), "ant credentials cannot read even its own ledger key");
+    assert!(direct.put(&key, "{}").await.is_err(), "ant credentials cannot write its own ledger key");
+
+    let message_id = ants_proto::Uuid::now_v7();
+    let batch_id = batch.batch_id;
+    assert!(matches!(
+        ask(TaskOp::TakeBlockerBatch { batch_id: batch_id.clone(), message_id }).await,
+        TaskOutcome::BatchAccepted { items, .. } if items.as_slice() == std::slice::from_ref(&item)
+    ));
+    assert_eq!(ask(TaskOp::SettleBlockerBatch { batch_id, message_id }).await, TaskOutcome::LedgerUpdated);
+    assert!(matches!(
+        ask(TaskOp::ReadBlockerLedger { boards: vec![board] }).await,
+        TaskOutcome::BlockerLedger { ledger } if ledger.receipts.len() == 1 && ledger.receipts[0].key == item.key
+    ));
+    serving.abort();
+}

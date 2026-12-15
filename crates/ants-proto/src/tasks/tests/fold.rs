@@ -486,6 +486,53 @@ fn parked_result(id: &str, owner: &str, number: u64, kind: WaitKind, on: &str) -
 }
 
 #[test]
+fn wait_cycle_delivery_keys_bound_the_canonical_path() {
+    let ids = |count| (0..count).map(|index| format!("sq-{index:05}")).collect::<Vec<_>>();
+    let cycle = |nodes: &[String]| {
+        let tasks = nodes.iter().enumerate().map(|(index, id)| {
+            let next = &nodes[(index + 1) % nodes.len()];
+            parked_result(id, "dev-a", 200 + index as u64, WaitKind::Task, next)
+        });
+        let paths = TaskSet::new(tasks).wait_cycles(at(5));
+        assert_eq!(paths.len(), 1);
+        let path = paths[0].iter().map(TaskId::as_str).collect::<Vec<_>>().join("->");
+        format!("wait_cycle:{path}")
+    };
+    let key = |canonical: &str| {
+        BlockerReceiptKey::for_wait_cycle("sq".parse().unwrap(), p("dev-a"), 0, canonical, "episode".into())
+    };
+
+    let mut short = ids(23);
+    let canonical = cycle(&short);
+    assert_eq!(canonical.len(), 249);
+    assert_eq!(key(&canonical).incident_id, canonical);
+    short[1].push_str("abcdefg");
+    let boundary = cycle(&short);
+    assert_eq!(boundary.len(), 256);
+    assert_eq!(key(&boundary).incident_id, boundary);
+    short[1].push('h');
+    let over = cycle(&short);
+    assert_eq!(over.len(), 257);
+    assert_eq!(key(&over).incident_id.len(), 82);
+    assert!(key(&over).incident_id.starts_with("wait_cycle_sha256:"));
+
+    let mut long = ids(24);
+    let canonical = cycle(&long);
+    assert_eq!(canonical.len(), 259);
+    let original = key(&canonical);
+    assert_eq!(
+        original.incident_id,
+        "wait_cycle_sha256:265acfabf348e012eabefc75de931a32500129d66ec4b9f206b907762e05cc62"
+    );
+    assert_eq!(original.episode_id, "episode");
+    long.rotate_left(7);
+    assert_eq!(cycle(&long), canonical);
+    assert_eq!(key(&cycle(&long)), original);
+    long.swap(5, 6);
+    assert_ne!(key(&cycle(&long)), original);
+}
+
+#[test]
 fn mixed_cycle_survives_replay_but_parallel_watches_do_not_block() {
     let pr = "https://example.org/o/repo#231";
     let a = parked_result("sq-n70.1", "dev-a", 231, WaitKind::Task, "sq-s0t");

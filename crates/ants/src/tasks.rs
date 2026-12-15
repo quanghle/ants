@@ -100,6 +100,7 @@ pub fn outcome(outcome: Option<TaskOutcome>) -> Result<(TaskId, u64)> {
             bail!("task {task} changed meanwhile: `ants task show {task}` reads it again; then ask again")
         }
         Some(TaskOutcome::Refused { refusal: r }) => bail!(refusal(&r)),
+        Some(_) => bail!("unexpected blocker ledger answer to a task change"),
         None => bail!(
             "nothing answered within {}: the keeper in `ants signer` changes the tasks, and `ants doctor` checks \
              whether it answers",

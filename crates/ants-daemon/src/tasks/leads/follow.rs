@@ -320,6 +320,7 @@ impl Leads<'_> {
                 Ok(Some(TaskOutcome::Refused { refusal })) => {
                     tracing::debug!(task = %stall.task, %refusal, "stalling a task past its clock");
                 }
+                Ok(Some(_)) => tracing::warn!(task = %stall.task, "unexpected blocker ledger answer to a stall"),
                 Err(e) => {
                     tracing::warn!(task = %stall.task, error = format!("{e:#}"), "stalling a task past its clock");
                 }

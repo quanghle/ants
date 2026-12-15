@@ -427,6 +427,7 @@ impl Hub {
                 Err(refusal.to_string())
             }
             Some(TaskOutcome::Refused { refusal }) => Err(refused(&refusal, declaring)),
+            Some(_) => Err("unexpected blocker ledger answer to a task change".to_owned()),
             None => Err(silent(request.task())),
         }
     }
