@@ -302,10 +302,49 @@ async fn carried_recently(
 mod tests {
     use std::time::Duration;
 
-    use ants_proto::{NotesPost, Role, UserId};
+    use ants_proto::{FILES_STREAM, NotesPost, Permissions, Role, UserId};
+    use futures::StreamExt as _;
 
     use super::*;
     use crate::test_support::Server;
+
+    async fn save_after_retry(
+        server: &Server,
+        writer: &jetstream::Context,
+        reader: &jetstream::Context,
+        me: &Me,
+        handle: &AttachmentHandle,
+        attachment: &Attachment,
+        out: &Path,
+    ) -> Result<(Attachment, u64, PathBuf)> {
+        let subject = format!("$JS.API.DIRECT.GET.{FILES_STREAM}.{}", handle.chunk_subject(0));
+        let observer = "observer".parse().unwrap();
+        let creds = server.dir().join("attachment-observer.creds");
+        let rights = Permissions { publish: vec![subject.clone()], subscribe: vec![subject.clone()] };
+        crate::test_support::issue_with(&server.dir().join("auth"), &observer, Role::Human.into(), rights, &creds)?;
+        let (saved, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            let options = async_nats::ConnectOptions::with_credentials_file(&creds).await?;
+            let client = options.connect(&server.url).await?;
+            let mut gets = ants_daemon::bus::relayed::subscribe(&client, subject.clone()).await?;
+            // Round-trip on this connection before starting a reader on a different connection.
+            client.publish(subject, "ready".into()).await?;
+            let ready = gets.next().await.context("attachment get subscription closed")?;
+            assert_eq!(ready.payload, "ready");
+
+            tokio::try_join!(save_handle(reader, me, None, handle, Some(out)), async {
+                // The first get misses before the carrier lookup. The second misses after it. The third
+                // proves that the reader is retrying the missing chunk before it has been published.
+                for _ in 0..3 {
+                    gets.next().await.context("attachment get subscription closed")?;
+                }
+                files::put(writer, handle, attachment, b"kept").await?;
+                Ok(())
+            })
+        })
+        .await
+        .with_context(|| format!("timed out observing the missing chunk retry and saving {handle}"))??;
+        Ok(saved)
+    }
 
     #[test]
     fn media_types_come_from_the_extension() {
@@ -417,20 +456,12 @@ mod tests {
         message.attachments = vec![kept.clone()];
         ants_daemon::bus::store(&js, message.subject(), &message, &message.id.to_string()).await.unwrap();
         let handle = message.attachment_handle(kept.id);
-        let getting = tokio::spawn({
-            let (js, handle, out) = (js.clone(), handle.clone(), out.clone());
-            let me = Me { id: alice.clone(), role: Role::Human, assistant_of: None };
-            async move { save_handle(&js, &me, None, &handle, Some(&out)).await }
-        });
-        // A real wait: nothing shows the read looked and found no chunks, and they must come after it did.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        files::put(&js, &handle, &kept, b"kept").await.unwrap();
-        let (saved, _, path) = getting.await.unwrap().unwrap();
+        let me = Me { id: alice, role: Role::Human, assistant_of: None };
+        let (saved, _, path) = save_after_retry(&server, &js, &js, &me, &handle, &kept, &out).await.unwrap();
         assert_eq!((saved, std::fs::read(path).unwrap()), (kept, b"kept".to_vec()));
 
         // One no recent message carries is not waited for.
         let started = std::time::Instant::now();
-        let me = Me { id: alice, role: Role::Human, assistant_of: None };
         let gone = save_handle(&js, &me, None, &message.attachment_handle(old(1)), Some(&out)).await.unwrap_err();
         assert!(files::missing(&gone), "{gone:#}");
         assert!(started.elapsed() < files::SETTLE / 2, "not waited for");
@@ -464,14 +495,8 @@ mod tests {
         for (handle, attachment) in
             [(message.attachment_handle(old(0)), kept(0)), (post.attachment_handle(old(1)), kept(1))]
         {
-            let getting = tokio::spawn({
-                let (js, me, handle, out) = (ant_js.clone(), me.clone(), handle.clone(), out.clone());
-                async move { save_handle(&js, &me, None, &handle, Some(&out)).await }
-            });
-            // A real wait, as above.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            files::put(&js, &handle, &attachment, b"kept").await.unwrap();
-            let (saved, _, path) = getting.await.unwrap().unwrap();
+            let (saved, _, path) =
+                save_after_retry(&server, &js, &ant_js, &me, &handle, &attachment, &out).await.unwrap();
             assert_eq!((saved, std::fs::read(path).unwrap()), (attachment, b"kept".to_vec()));
         }
 
