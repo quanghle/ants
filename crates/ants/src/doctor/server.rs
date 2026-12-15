@@ -7,8 +7,10 @@ use std::path::Path;
 use ants_daemon::monitoring::storage::{self, AccountCaps, Usage};
 use ants_daemon::secrets::keystore;
 use ants_daemon::{bus, hub};
-use ants_proto::{STREAM, UserId, inbox_consumer};
+use ants_proto::{COLONY_BUCKET, STREAM, UserId, inbox_consumer};
+use anyhow::{Context as _, bail};
 use async_nats::jetstream;
+use futures::StreamExt as _;
 
 use super::colony::{check_avatars, check_drift, check_harness_versions, check_versions, read_colony};
 use super::leaf_node::Leaf;
@@ -60,6 +62,7 @@ pub(super) async fn reach(
     }
     checks.extend(check_hub(&js, identity).await);
     checks.extend(check_consumers(&js, identity).await);
+    checks.push(check_acks(&js, identity).await);
     checks.push(check_versions(&js, identity).await);
     let colony = read_colony(&js).await;
     checks.push(check_harness_versions(&colony));
@@ -279,6 +282,66 @@ async fn check_consumers(js: &jetstream::Context, identity: &Identity) -> Vec<Ch
         });
     }
     checks
+}
+
+/// Whether the hub's nats-server runs with `js_ack_fc_v2`, as the subject acking a message of the colony shows: an
+/// ordered consumer of the colony's bucket takes one, never acking it. Credentials allow only the v2 ack subjects
+/// ([`ants_proto::Permissions`]), so without the flag every ack is refused and messages redeliver until they are dead
+/// letters, while all else works.
+async fn check_acks(js: &jetstream::Context, identity: &Identity) -> Check {
+    let check = "acks";
+    let stream = format!("KV_{COLONY_BUCKET}");
+    if !identity.rights.may_publish(&format!("$JS.API.CONSUMER.CREATE.{stream}")) {
+        return Check::skip(check, format!("the credentials may not read {COLONY_BUCKET}"));
+    }
+    let taken = async {
+        let kv = js.get_key_value(COLONY_BUCKET).await.context("opening the colony")?;
+        let consumer = kv
+            .stream
+            .create_consumer(jetstream::consumer::push::OrderedConfig {
+                deliver_subject: js.client().new_inbox(),
+                description: Some("ants doctor ack check".to_owned()),
+                filter_subject: format!("{}>", kv.prefix),
+                headers_only: true,
+                deliver_policy: jetstream::consumer::DeliverPolicy::LastPerSubject,
+                ..Default::default()
+            })
+            .await
+            .context("reading the colony")?;
+        if consumer.cached_info().num_pending == 0 {
+            return Ok(None);
+        }
+        let mut messages = consumer.messages().await.context("reading the colony")?;
+        match messages.next().await {
+            Some(message) => Ok(message.context("reading the colony")?.message.reply.map(|r| r.to_string())),
+            None => bail!("the colony's messages ended"),
+        }
+    };
+    let reply = match tokio::time::timeout(NETWORK_TIMEOUT * 2, taken).await {
+        Ok(Ok(Some(reply))) => reply,
+        Ok(Ok(None)) => return Check::skip(check, format!("{COLONY_BUCKET} holds no message to check an ack on")),
+        Ok(Err(e)) => return Check::skip(check, format!("{e:#}")),
+        Err(_) => return Check::skip(check, "no message of the colony within 10s"),
+    };
+    acks(&reply)
+}
+
+/// The check of `reply`, the subject acking a message the hub delivered: v1's `$JS.ACK.<stream>.<consumer>` and 5
+/// numbers, or v2's, with the domain and account hash after `$JS.ACK` and a random token at the end.
+pub(super) fn acks(reply: &str) -> Check {
+    let check = "acks";
+    match reply.strip_prefix("$JS.ACK.").map(|rest| rest.split('.').count()) {
+        Some(7) => Check::fail(
+            check,
+            format!(
+                "the hub acks with v1 subjects ({reply}): its nats-server runs without js_ack_fc_v2, so every ack \
+                 is refused and messages redeliver until they are dead letters"
+            ),
+            vec!["feature_flags { js_ack_fc_v2: true } in the hub's nats-server configuration, then restart it".into()],
+        ),
+        Some(9..) => Check::ok(check, "the hub acks with v2 subjects (js_ack_fc_v2)"),
+        _ => Check::warn(check, format!("unrecognised ack subject {reply}"), Vec::new()),
+    }
 }
 
 /// JetStream storage against its limits ([`storage::measure`]): the hub's, and the leaf node's when the CLI connects

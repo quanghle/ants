@@ -299,14 +299,24 @@ impl NatsServer {
         Self::spawn(&format!("127.0.0.1:{port}"), conf)
     }
 
+    /// Like [`spawn_with`](Self::spawn_with), without v2 ack and flow control, as a hand-written hub configuration
+    /// leaving out `js_ack_fc_v2` runs: it acks with v1 subjects, which no credentials of ants allow.
+    pub fn spawn_v1_acks(conf: impl FnOnce(&Path) -> String) -> Option<Self> {
+        Self::spawn_as("127.0.0.1:-1", conf, false)
+    }
+
     fn spawn(listen: &str, conf: impl FnOnce(&Path) -> String) -> Option<Self> {
+        Self::spawn_as(listen, conf, true)
+    }
+
+    fn spawn_as(listen: &str, conf: impl FnOnce(&Path) -> String, ack_fc_v2: bool) -> Option<Self> {
         if !have("nats-server") {
             return None;
         }
         let dir = scratch_dir("nats");
         let path = dir.join("nats.conf");
         let config = format!("listen: {listen}\nports_file_dir: {dir:?}\n{}", conf(&dir));
-        write_conf(&path, &with_ack_fc_v2(&config));
+        write_conf(&path, &if ack_fc_v2 { with_ack_fc_v2(&config) } else { config });
         let (child, url) = launch(&dir);
         Some(Self { child, dir, url })
     }

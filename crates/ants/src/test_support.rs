@@ -64,6 +64,11 @@ impl Server {
         NatsServer::spawn_with(|dir| team_conf(dir, jetstream, extra)).map(Self)
     }
 
+    /// A server trusting a fresh team, without `js_ack_fc_v2` ([`NatsServer::spawn_v1_acks`]).
+    pub(crate) fn start_v1_acks() -> Option<Self> {
+        NatsServer::spawn_v1_acks(|dir| team_conf(dir, "", "")).map(Self)
+    }
+
     /// A server trusting a fresh team and keeping the accounts pushed to it ([`NatsServer`] with a `full` resolver in
     /// its `jwt` directory), as a host of colonies does.
     pub(crate) fn start_full_resolver() -> Option<Self> {

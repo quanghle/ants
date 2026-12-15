@@ -1,5 +1,6 @@
 //! Tests of the doctor's hub checks: the stream and buckets `ants init` makes, the server's version, its
-//! consumers and storage, the versions allowing renewal, the resolver and the store account.
+//! consumers and storage, the versions allowing renewal, whether the hub acks with v2 subjects, the resolver and the
+//! store account.
 
 use super::*;
 
@@ -52,6 +53,52 @@ async fn a_bucket_allowing_rollups_fails_the_hub_check_until_init() {
     hub::init(&js, |s| rights.may_publish(s)).await.unwrap();
     let checks = Box::pin(run(&setup)).await;
     assert_eq!(named(&checks, "hub")[0].status, Status::Ok, "{checks:#?}");
+}
+
+/// A hub whose nats-server runs without `js_ack_fc_v2` acks with v1 subjects, which credentials never allow: the
+/// doctor fails it, naming the flag, and passes a hub with it.
+#[tokio::test]
+async fn a_hub_without_v2_acks_fails_the_ack_check() {
+    for (server, v2) in [(Server::start(), true), (Server::start_v1_acks(), false)] {
+        let Some(server) = server else { return };
+        let alice = "alice".parse::<UserId>().unwrap();
+        let setup = setup(&server, Some(server.creds_as(&alice, Role::Human)));
+        let (_, js) = server.connect_as(&alice, Role::Human).await;
+        let rights = Rights::from_creds(setup.creds.as_deref()).unwrap();
+        hub::init(&js, |s| rights.may_publish(s)).await.unwrap();
+        bus::ensure_colony(&js, ants_proto::COLONY_TTL).await.unwrap();
+        let checks = Box::pin(run(&setup)).await;
+        let acks = named(&checks, "acks");
+        assert_eq!((acks.len(), acks[0].status), (1, Status::Skip), "an empty colony: {checks:#?}");
+
+        let ant = "ant-a".parse::<UserId>().unwrap();
+        let (_, ant_js) = server.connect_as(&ant, Role::Ant).await;
+        let entry = ants_test_support::colony_entry(ant.as_str(), "m1");
+        let colony = ant_js.get_key_value(ants_proto::COLONY_BUCKET).await.unwrap();
+        colony.put(entry.key(), serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+        let checks = Box::pin(run(&setup)).await;
+        let acks = named(&checks, "acks");
+        assert_eq!(acks.len(), 1, "{checks:#?}");
+        if v2 {
+            assert_eq!(acks[0].status, Status::Ok, "{}", acks[0]);
+            continue;
+        }
+        assert_eq!(acks[0].status, Status::Fail, "{}", acks[0]);
+        assert!(acks[0].detail.contains("without js_ack_fc_v2, so every ack is refused"), "{}", acks[0]);
+        assert_eq!(
+            acks[0].fix,
+            ["feature_flags { js_ack_fc_v2: true } in the hub's nats-server configuration, then restart it"]
+        );
+    }
+}
+
+#[test]
+fn ack_subjects_tell_v1_from_v2() {
+    let v1 = "$JS.ACK.KV_ants_colony.abc.1.2.3.1765000000000000000.0";
+    assert_eq!(acks(v1).status, Status::Fail);
+    let v2 = "$JS.ACK.hub.Z4k1.KV_ants_colony.abc.1.2.3.1765000000000000000.0.Tg5h";
+    assert_eq!(acks(v2).status, Status::Ok);
+    assert_eq!(acks("_INBOX.x").status, Status::Warn);
 }
 
 #[test]
