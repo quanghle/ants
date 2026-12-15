@@ -184,8 +184,9 @@ pids+=($!)
 until_true test -f "$work/nested.ran" || fail "a nested run under one slot did not complete"
 until_true held 0 || fail "the nested run left its slot"
 
-# No log of a run under the gate shows a shell error, such as a redirect from an owner file that vanished.
-shell_errors() { grep -lE 'line [0-9]+:|No such file' "$@" 2>/dev/null; }
+# No log of a run under the gate shows a shell error, such as a redirect from an owner file that vanished. Bash's
+# warning for a locale the machine lacks (the other-TZ run's fr_FR.UTF-8 on a minimal Linux) is not one.
+shell_errors() { grep -v 'warning: setlocale:' "$@" 2>/dev/null | grep -qE 'line [0-9]+:|No such file'; }
 # Lets the runs $1 1 to $2, queued in any order, start and finish, failing past 60 s.
 drain() {
     local i n t=0
