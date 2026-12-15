@@ -462,10 +462,21 @@ its reads, and a new save under the same name; the daemon needs no change.
 ## Reviews and rulings
 
 **Reviews.** A board's review policy (`ants board create|set --review ASPECT=WHO`, up to 8 rules) names who reviews
-each aspect: `ant:NAME`, `human:NAME`, or `team:NAME`, the ant under the team with the fewest open reviews other than
-the author and the task's other reviewers. A `task_wait` of kind `review` has the keeper create one child of kind
-`review` per rule, at the task's priority, assigned by the rule; a later wait on review asks each again, opening a
-closed one unless it closed on the same named head (`on`). Each review names the head and the pull request under
+each aspect. Use `ant:NAME`, `human:NAME`, or `team:NAME`. A named rule may specify an alternate, for example
+`--review architecture=ant:impa,ant:zelda`. On the colony forge, the alternate applies only when the primary authored
+the pull request. For work outside the colony forge, the alternate applies when the primary is the task worker.
+Team rules choose from eligible team members with the fewest open reviews, ties by name. Each aspect needs
+a distinct reviewer. The task's worker and, on the colony forge, the pull request author and last pusher are
+ineligible, including after an account rename.
+
+A `task_wait` of kind `review` creates one child per rule at the parent task's priority. A new review wait checks
+the current head and selects a replacement for any reviewer who became ineligible. A closed review on the same
+head keeps its verdict if the assignee is still the same. A review wait with no eligible assignment is refused
+before parking. Ask the board lead to correct the review policy, then request review again. A named alternate can
+resolve an author conflict. A last-pusher conflict alone requires an eligible primary.
+On the colony forge, link the PR once its state includes both the author and last pusher. Use the current head for
+`on`, or omit `on` to review the published head. An armed wait on a superseded head wakes with a request to review again.
+Each review names the head and the pull request under
 review, the task's latest linked as its result: give it to the wait as `pull_request` (`{"kind": "review", "on":
 HEAD, "pull_request": URL}`), or link it with a `pull_request` wait's `result`. A pull request linked while a review is
 open reaches it, whatever the task waits on then; the reply to a wait on review says when the task links none. The
@@ -626,8 +637,8 @@ one running.
 - A merge is seen only while the task waits on its pull request; one merged while the task is active closes nothing.
   Only GitHub (github.com), Forgejo and anthub pull requests are read, and only GitHub Actions and anthub runs by
   default (the trail `ci-run` can read more).
-- A new head of a pull request asks reviews again only when the ant names it (`on`) in its wait on review; with no
-  head, every closed review is asked again.
+- Request a new review round after a push. The colony forge supplies the current head when the request omits `on`.
+  For review rounds without a forge head, omitting `on` asks every closed review again.
 - A background command's exit status is known only where the harness reports it (Claude Code, Codex); elsewhere the
   wake says the commands ended and their output tells how.
 - A wait of kind `command` waits on what the turn that declared it left running in the background as it ended, and on

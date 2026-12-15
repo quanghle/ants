@@ -1,17 +1,13 @@
 //! Review tasks, as a board's review policy names them ([`Board::reviews`]): what a task waiting on review needs of
-//! the log ([`follow_up`]), which the keeper appends after the wait is stored, one change at a time, and again when it
+//! the log (`follow_up`), which the keeper appends after the wait is stored, one change at a time, and again when it
 //! repairs, so a keeper stopped between two leaves nothing undone; and how the wait stands as its reviews close
 //! ([`verdict`]), which the waiting ant's daemon checks.
 //!
-//! A task waiting on review gets one child of kind review per rule of the policy, at the task's priority, assigned as
-//! the rule says: a named ant, other than the author, or human; or the ant under a team with the fewest open reviews,
-//! other than the author and the task's other reviewers, ties by name; with no one to assign, the review goes to the
-//! board's pool, which its lead triages. A review closes as done with its verdict, approve or changes, or as failed
-//! when it could not be made. A later wait asks each review again ([`TaskChange::ReviewAsked`]): one closed
-//! on another head, or with no head named, opens again. A review names the pull request under review, the task's latest
-//! linked as its result: an open review is asked again in its own round once the task links another, whatever the task
-//! waits on then, so a pull request linked after the wait reaches its reviewers. A task closed leaves its open reviews
-//! nothing to review, and they close as failed, not made.
+//! A round reserves named reviewers first, then assigns distinct team peers by open review count and name.
+//! The task worker and, for the colony's forge, the pull author and last pusher are excluded. A new round
+//! revisits eligibility before asking again. An impossible round is refused, or woken if already armed.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use ants_proto::{
     Assignee, Board, MAX_TASK_DEPTH, MAX_TASK_TITLE, Resolution, ReviewOf, ReviewRule, ReviewVerdict, Task, TaskChange,
@@ -63,43 +59,192 @@ fn review_for<'a>(set: &'a TaskSet, id: &'a TaskId, rule: &ReviewRule) -> Option
     reviews_of(set, id).find(|r| r.review.as_ref().is_some_and(|o| o.aspect == rule.aspect))
 }
 
-/// Project the policy's renewals before appending the parent wait. New reviews have no outgoing
-/// dependencies, but an existing review can keep a live wait across rounds.
-pub fn check_round(set: &TaskSet, board: &Board, task: &Task) -> Result<(), TaskRefusal> {
-    let Some(wait) = task.wait.as_ref().filter(|w| w.kind == WaitKind::Review && w.is_armed()) else {
-        return Ok(());
-    };
-    let mut renewed = Vec::new();
-    for rule in &board.reviews {
-        let Some(review) = review_for(set, &task.id, rule) else { continue };
-        if review.review.as_ref().is_some_and(|of| of.round == wait.set_at) {
-            continue;
+/// The verified colony-forge head and its local participants. A qualified foreign member has no local id.
+pub(super) struct ReviewHead {
+    pub head: String,
+    pub author: Option<UserId>,
+    pub last_pusher: Option<UserId>,
+}
+
+impl ReviewHead {
+    fn excludes(&self, member: &UserId) -> bool {
+        self.author.as_ref() == Some(member) || self.last_pusher.as_ref() == Some(member)
+    }
+}
+
+/// The eligible assignees in policy order, and the head to put on their review tasks.
+pub(super) struct Round {
+    pub head: Option<String>,
+    assignees: Vec<Assignee>,
+}
+
+impl Round {
+    pub fn plan(
+        set: &TaskSet,
+        board: &Board,
+        directory: &TeamDirectory,
+        task: &Task,
+        head: Option<String>,
+        forge: Option<&ReviewHead>,
+    ) -> Result<Self, TaskRefusal> {
+        let worker = author(task);
+        let alternate_for = forge.map_or(Some(worker), |pull| pull.author.as_ref());
+        let eligible = |member: &UserId| member != worker && !forge.is_some_and(|pull| pull.excludes(member));
+        let mut named = BTreeSet::new();
+        let mut assignees = vec![None; board.reviews.len()];
+        let mut candidates = vec![Vec::new(); board.reviews.len()];
+        let unavailable = |rule: &ReviewRule| TaskRefusal::Invalid {
+            why: format!(
+                "no distinct eligible reviewer for {} on {}. Ask the lead of {} to set a named alternate or add an eligible team peer, then request review again",
+                rule.aspect, task.id, board.prefix
+            ),
+        };
+        for (index, rule) in board.reviews.iter().enumerate() {
+            if let Some(member) = named_member(&rule.by) {
+                let chosen = if eligible(member) {
+                    Some(&rule.by)
+                } else if alternate_for == Some(member) {
+                    rule.alternate.as_ref().filter(|by| named_member(by).is_some_and(eligible))
+                } else {
+                    return Err(TaskRefusal::Invalid {
+                        why: format!(
+                            "no distinct eligible reviewer for {} on {}. The primary {member} is the last pusher or task worker. Ask the lead of {} to correct the primary reviewer under the forge policy, then request review again",
+                            rule.aspect, task.id, board.prefix
+                        ),
+                    });
+                }
+                .ok_or_else(|| unavailable(rule))?;
+                if !named.insert(named_member(chosen).expect("named reviewer").clone()) {
+                    return Err(unavailable(rule));
+                }
+                assignees[index] = Some(chosen.clone());
+            }
         }
+        let mut load = BTreeMap::new();
+        for review in set.tasks().filter(|t| t.kind == TaskKind::Review && !t.state.is_closed()) {
+            if let Some(Assignee::Ant { ant }) = &review.assignee {
+                *load.entry(ant).or_insert(0usize) += 1;
+            }
+        }
+        let mut team_slots = BTreeMap::new();
+        for (index, rule) in board.reviews.iter().enumerate() {
+            let Assignee::Team { team } = &rule.by else { continue };
+            let previous = review_for(set, &task.id, rule).and_then(|review| review.assignee.as_ref());
+            let mut peers: Vec<_> =
+                directory.ants_under(team).into_iter().filter(|ant| eligible(ant) && !named.contains(ant)).collect();
+            peers.sort_by(|a, b| {
+                let rank = |ant: &UserId| {
+                    let kept = matches!(previous, Some(Assignee::Ant { ant: old }) if old == ant);
+                    (!kept, load.get(ant).copied().unwrap_or(0))
+                };
+                rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+            });
+            candidates[index] = peers;
+            if !assign_team_peer(index, &candidates, &mut team_slots, &mut BTreeSet::new()) {
+                return Err(unavailable(rule));
+            }
+        }
+        for (ant, index) in team_slots {
+            assignees[index] = Some(Assignee::Ant { ant });
+        }
+        let assignees = assignees.into_iter().map(|assignee| assignee.expect("one reviewer per rule")).collect();
+        Ok(Self { head: forge.map(|pull| pull.head.clone()).or(head), assignees })
+    }
+}
+
+pub(super) fn named_member(by: &Assignee) -> Option<&UserId> {
+    match by {
+        Assignee::Ant { ant } => Some(ant),
+        Assignee::Human { human } => Some(human),
+        Assignee::Team { .. } => None,
+    }
+}
+
+/// Keep earlier choices if another peer is free. When teams overlap, move an earlier team choice if that is what
+/// makes a distinct assignment possible. Named reviewers have already been reserved.
+fn assign_team_peer(
+    index: usize,
+    candidates: &[Vec<UserId>],
+    slots: &mut BTreeMap<UserId, usize>,
+    visited: &mut BTreeSet<usize>,
+) -> bool {
+    if !visited.insert(index) {
+        return false;
+    }
+    if let Some(free) = candidates[index].iter().find(|ant| !slots.contains_key(*ant)) {
+        slots.insert(free.clone(), index);
+        return true;
+    }
+    for ant in &candidates[index] {
+        let other = slots[ant];
+        if assign_team_peer(other, candidates, slots, visited) {
+            slots.insert(ant.clone(), index);
+            return true;
+        }
+    }
+    false
+}
+
+/// Project renewals before appending the parent wait. Existing reviews can keep a live wait across rounds.
+pub(super) fn check_round(set: &TaskSet, board: &Board, task: &Task, plan: &Round) -> Result<(), TaskRefusal> {
+    let Some(wait) = review_wait(task) else { return Ok(()) };
+    let pull = waited_on(task, None);
+    let mut renewed = Vec::new();
+    for (rule, by) in board.reviews.iter().zip(&plan.assignees) {
+        let Some(review) = review_for(set, &task.id, rule) else { continue };
+        let Some(change) = renew(review, by, wait.set_at, plan.head.as_ref(), pull.as_ref()) else { continue };
         let event = TaskEvent {
             task: review.id.clone(),
             by: author(task).clone(),
             at: wait.set_at,
             fence: None,
             request: None,
-            change: TaskChange::ReviewAsked {
-                head: wait.on.clone(),
-                pull_request: waited_on(task, None),
-                round: wait.set_at,
-            },
+            change,
         };
         renewed.push(Task::apply(Some(review), &event)?);
     }
     set.check_review_round(task, &renewed)
 }
 
-/// The next change the reviews of `task` need, with the tasks of `set`, its board `board` and the teams of
-/// `directory`, its highest child number being `last_child`: None when they need none.
-pub fn follow_up(
+pub(super) fn review_wait(task: &Task) -> Option<&ants_proto::Wait> {
+    let attempt = task.live_attempt()?;
+    task.wait.as_ref().filter(|w| w.is_armed() && w.fence == attempt.fence && w.kind == WaitKind::Review)
+}
+
+/// A wait with no explicit head still pins the head once a child names it.
+pub(super) fn head_moved(set: &TaskSet, task: &Task, round: DateTime<Utc>, url: &str, head: &str) -> bool {
+    reviews_of(set, &task.id).filter_map(|review| review.review.as_ref()).any(|of| {
+        of.round == round
+            && of.pull_request.as_deref() == Some(url)
+            && of.head.as_deref().is_some_and(|old| !old.eq_ignore_ascii_case(head))
+    })
+}
+
+fn renew(
+    review: &Task,
+    by: &Assignee,
+    round: DateTime<Utc>,
+    head: Option<&String>,
+    pull_request: Option<&String>,
+) -> Option<TaskChange> {
+    let of = review.review.as_ref()?;
+    let reviewer = (review.assignee.as_ref() != Some(by)).then(|| by.clone());
+    let relinked = !review.state.is_closed() && of.pull_request.as_ref() != pull_request;
+    (of.round != round || of.head.as_ref() != head || relinked || reviewer.is_some()).then(|| TaskChange::ReviewAsked {
+        head: head.cloned(),
+        pull_request: pull_request.cloned(),
+        reviewer,
+        round,
+    })
+}
+
+/// The next change to append for the reviews of `task`, its highest child number being `last_child`.
+pub(super) fn follow_up(
     set: &TaskSet,
     board: &Board,
-    directory: &TeamDirectory,
     task: &Task,
     last_child: u32,
+    plan: Option<&Round>,
 ) -> Option<FollowUp> {
     let by = author(task).clone();
     if task.state.is_closed() {
@@ -109,39 +254,24 @@ pub fn follow_up(
         return Some(FollowUp { task: open.id.clone(), by, change });
     }
     let pull_request = waited_on(task, None);
-    if let Some((review, change)) = asked(set, board, directory, task, last_child, pull_request.as_ref()) {
-        return Some(FollowUp { task: review, by, change });
+    if let (Some(wait), Some(plan)) = (review_wait(task), plan) {
+        for (rule, assignee) in board.reviews.iter().zip(&plan.assignees) {
+            let Some(review) = review_for(set, &task.id, rule) else {
+                let id = task.id.child(last_child + 1).ok()?;
+                let of =
+                    ReviewOf { aspect: rule.aspect.clone(), head: plan.head.clone(), pull_request, round: wait.set_at };
+                let change = TaskChange::Created { draft: draft(task, rule, of, assignee.clone()) };
+                return Some(FollowUp { task: id, by, change });
+            };
+            if let Some(change) = renew(review, assignee, wait.set_at, plan.head.as_ref(), pull_request.as_ref()) {
+                return Some(FollowUp { task: review.id.clone(), by, change });
+            }
+        }
+        return None;
     }
     let (review, of) = stale_pull_request(set, task, pull_request.as_ref())?;
-    let change = TaskChange::ReviewAsked { head: of.head.clone(), pull_request, round: of.round };
+    let change = TaskChange::ReviewAsked { head: of.head.clone(), pull_request, reviewer: None, round: of.round };
     Some(FollowUp { task: review.id.clone(), by, change })
-}
-
-/// What the armed wait on review of `task` needs, `pull_request` under review: the next review to create, or one of an
-/// earlier wait to ask again; None when it needs neither, or `task` waits on no review.
-fn asked(
-    set: &TaskSet,
-    board: &Board,
-    directory: &TeamDirectory,
-    task: &Task,
-    last_child: u32,
-    pull_request: Option<&String>,
-) -> Option<(TaskId, TaskChange)> {
-    let attempt = task.live_attempt()?;
-    let wait = task.wait.as_ref().filter(|w| w.is_armed() && w.fence == attempt.fence && w.kind == WaitKind::Review)?;
-    let (round, head) = (wait.set_at, wait.on.clone());
-    let pull_request = pull_request.cloned();
-    for rule in &board.reviews {
-        let Some(review) = review_for(set, &task.id, rule) else {
-            let id = task.id.child(last_child + 1).ok()?;
-            let of = ReviewOf { aspect: rule.aspect.clone(), head, pull_request, round };
-            return Some((id, TaskChange::Created { draft: draft(set, directory, task, rule, of) }));
-        };
-        if review.review.as_ref().is_some_and(|o| o.round != round) {
-            return Some((review.id.clone(), TaskChange::ReviewAsked { head, pull_request, round }));
-        }
-    }
-    None
 }
 
 /// An open review of `task` in `set` naming another pull request than `pull_request`, the task's latest linked.
@@ -156,7 +286,7 @@ pub fn stale_pull_request<'a>(
 }
 
 /// The review task `rule` names of `task`, reviewing `of`.
-fn draft(set: &TaskSet, directory: &TeamDirectory, task: &Task, rule: &ReviewRule, of: ReviewOf) -> TaskDraft {
+fn draft(task: &Task, rule: &ReviewRule, of: ReviewOf, assignee: Assignee) -> TaskDraft {
     let mut title = format!("Review {} of {}: {}", rule.aspect, task.id, task.title);
     if let Some((cut, _)) = title.char_indices().nth(MAX_TASK_TITLE) {
         title.truncate(cut);
@@ -174,40 +304,40 @@ fn draft(set: &TaskSet, directory: &TeamDirectory, task: &Task, rule: &ReviewRul
                      reason saying what to change for changes; failed only when the review could not be made."
             .to_owned(),
         kind: TaskKind::Review,
-        assignee: reviewer(set, directory, task, &rule.by),
+        assignee: Some(assignee),
         review: Some(Box::new(of)),
         ..TaskDraft::new(title, task.priority)
     }
 }
 
-/// Who reviews `task` as `by` names: a named ant other than the author, or human; or, for a team, the ant under it with
-/// the fewest open reviews in `set`, other than the author and, while another is left, the task's other reviewers,
-/// ties by name. None, to the board's pool, when no one is left.
-fn reviewer(set: &TaskSet, directory: &TeamDirectory, task: &Task, by: &Assignee) -> Option<Assignee> {
-    let author = author(task);
-    let team = match by {
-        Assignee::Ant { ant } if ant == author => return None,
-        Assignee::Ant { .. } | Assignee::Human { .. } => return Some(by.clone()),
-        Assignee::Team { team } => team,
-    };
-    let others: Vec<&UserId> = reviews_of(set, &task.id)
-        .filter_map(|r| match &r.assignee {
-            Some(Assignee::Ant { ant }) => Some(ant),
-            _ => None,
+/// A manual verdict cannot count a conflicted reviewer or a peer already assigned another aspect.
+pub(super) fn check_result(
+    set: &TaskSet,
+    review: &Task,
+    by: &UserId,
+    forge: Option<&ReviewHead>,
+) -> Result<(), TaskRefusal> {
+    let Some(parent) = review.id.parent().and_then(|id| set.get(&id)) else { return Ok(()) };
+    let Some(of) = &review.review else { return Ok(()) };
+    let reviewer = review.assignee.as_ref().and_then(named_member);
+    let eligible = |member: &UserId| member != author(parent) && !forge.is_some_and(|pull| pull.excludes(member));
+    if eligible(by)
+        && reviewer.is_some_and(eligible)
+        && !reviews_of(set, &parent.id).any(|other| {
+            other.id != review.id
+                && other.review.as_ref().is_some_and(|o| o.round == of.round)
+                && other.assignee.as_ref().and_then(named_member) == reviewer
         })
-        .collect();
-    let candidates: Vec<UserId> = directory.ants_under(team).into_iter().filter(|a| a != author).collect();
-    let fresh: Vec<&UserId> = candidates.iter().filter(|a| !others.contains(a)).collect();
-    let pool = if fresh.is_empty() { candidates.iter().collect() } else { fresh };
-    let open = |ant: &UserId| {
-        set.tasks()
-            .filter(|t| {
-                t.kind == TaskKind::Review && !t.state.is_closed() && t.assignee.as_ref().is_some_and(|a| a.is_ant(ant))
-            })
-            .count()
-    };
-    let ant = pool.into_iter().min_by(|a, b| (open(a), *a).cmp(&(open(b), *b)))?;
-    Some(Assignee::Ant { ant: ant.clone() })
+    {
+        return Ok(());
+    }
+    Err(TaskRefusal::Invalid {
+        why: format!(
+            "review {} needs a distinct eligible peer. Ask the lead of {} to correct the review policy and request review again",
+            review.id,
+            parent.id.board()
+        ),
+    })
 }
 
 /// How a review asking for changes is named in the output of the wait on review it fires ([`verdict`]).
@@ -216,14 +346,20 @@ pub const CHANGES_ASKED: &str = "changes asked";
 /// How the wait on review of `task`, set at `round`, stands with its children `children` (its descendants will do):
 /// the output it fires with once each review answering it is closed, or one asks for changes or is closed as failed,
 /// not made; None while it waits. Each review's line names its verdict, or that it was not made, with the reason.
-pub fn verdict(task: &TaskId, children: &[Task], round: DateTime<Utc>) -> Option<String> {
+pub fn verdict(task: &TaskId, children: &[Task], round: DateTime<Utc>, policy: &[ReviewRule]) -> Option<String> {
     let reviews: Vec<&Task> = children
         .iter()
         .filter(|t| t.id.parent().as_ref() == Some(task) && t.kind == TaskKind::Review)
-        .filter(|t| t.review.as_ref().is_some_and(|o| o.round == round))
+        .filter(|t| t.review.as_ref().is_some_and(|o| o.round == round && policy.iter().any(|r| r.aspect == o.aspect)))
         .collect();
     let stops = |r: &Task| r.state == TaskState::Failed || r.verdict == Some(ReviewVerdict::Changes);
-    if reviews.is_empty() || !(reviews.iter().any(|r| stops(r)) || reviews.iter().all(|r| r.state.is_closed())) {
+    let complete = || {
+        reviews.len() == policy.len()
+            && reviews.iter().all(|r| r.state.is_closed())
+            && reviews.iter().filter_map(|r| r.assignee.as_ref().and_then(named_member)).collect::<BTreeSet<_>>().len()
+                == policy.len()
+    };
+    if reviews.is_empty() || !(reviews.iter().any(|r| stops(r)) || complete()) {
         return None;
     }
     let lines: Vec<String> = reviews

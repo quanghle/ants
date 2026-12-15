@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 #[cfg(doc)]
 use ants_proto::FORGE_STATE_BUCKET;
+use ants_proto::UserId;
 use ants_proto::forge::{ForgeKey, ForgePull, ForgeRename, ForgeRun, ForgeValue};
 use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -60,7 +61,7 @@ impl State {
         }
         // TTL expiry leaves no delete marker. Reconcile cached aliases with the live keys.
         if !self.renames.is_empty() {
-            changed |= self.replace_renames(kv.entries_after("rename.*", 0).await?);
+            changed |= self.refresh_renames(kv).await?;
         }
         Ok(changed)
     }
@@ -142,6 +143,10 @@ impl State {
         account
     }
 
+    pub(super) async fn refresh_renames(&mut self, kv: &DirectKv) -> Result<bool> {
+        Ok(self.replace_renames(kv.entries_after("rename.*", 0).await?))
+    }
+
     fn replace_renames(&mut self, entries: Vec<Entry>) -> bool {
         let previous = std::mem::take(&mut self.renames);
         for entry in entries {
@@ -160,7 +165,7 @@ impl State {
         let mut state = Self::default();
         state.refresh_metas(kv).await?;
         if state.active().is_some_and(|(active, _)| active == source) {
-            state.replace_renames(kv.entries_after("rename.*", 0).await?);
+            state.refresh_renames(kv).await?;
         }
         Ok(state)
     }
@@ -170,6 +175,28 @@ impl State {
         let (source, _) = self.active()?;
         let pull = self.pulls.get(&(self.resolve_account(account).to_owned(), repo.to_owned(), number))?;
         (pull.source == source).then_some(pull)
+    }
+
+    /// Missing provenance blocks review. A known foreign member excludes no local user.
+    pub(super) fn review_parties(
+        &self,
+        pull: &ForgePull,
+        head: Option<&str>,
+    ) -> Result<(Option<UserId>, Option<UserId>), &'static str> {
+        let (source, meta) = self.active().ok_or("restore the active forge announcement before requesting review")?;
+        if pull.source != source || !pull.base_url.eq_ignore_ascii_case(&meta.base_url) {
+            return Err("refresh the pull request from the active forge before requesting review");
+        }
+        if pull.state != ants_proto::forge::ForgePullState::Open {
+            return Err("link an open pull request before requesting review");
+        }
+        if !ants_proto::is_commit_sha(&pull.head) || head.is_some_and(|h| !pull.head.eq_ignore_ascii_case(h)) {
+            return Err("request review again with the exact current pull request head");
+        }
+        let (Some(author), Some(pusher)) = (&pull.author_member, &pull.last_pusher) else {
+            return Err("ask the forge to publish the pull request author and last pusher for this head");
+        };
+        Ok((super::local(author, self, source).cloned(), super::local(pusher, self, source).cloned()))
     }
 
     /// Check run `run_id` of `ACCOUNT/REPO`, if the active source has it.
@@ -217,6 +244,39 @@ mod tests {
             "head": head, "state": "open", "blockers": [], "reviews": [],
         });
         serde_json::to_vec(&value).unwrap()
+    }
+
+    #[test]
+    fn review_parties_follow_the_current_head_and_require_both_members() {
+        let mut state = state();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&pull("quang/ants", "https://hub.example/quang/ants#7", "abc1234")).unwrap();
+        let rename = serde_json::json!({"source":"s1","old":"acme","new":"quang"});
+        state.take("rename.acme", Some(&serde_json::to_vec(&rename).unwrap()), Utc::now());
+        value["author_member"] = "acme/dev-b".into();
+        for (head, pusher, expected) in [
+            ("abc1234", "acme/dev-a", Some("dev-a")),
+            ("def5678", "acme/alice", Some("alice")),
+            ("fed9876", "other/alice", None),
+        ] {
+            value["head"] = head.into();
+            value["last_pusher"] = pusher.into();
+            state.take("pull.quang.ants.7", Some(&serde_json::to_vec(&value).unwrap()), Utc::now());
+            let snapshot = state.pull("quang", "ants", 7).unwrap();
+            let (author, last) = state.review_parties(snapshot, Some(head)).unwrap();
+            assert_eq!(author.unwrap().as_str(), "dev-b");
+            assert_eq!(last.as_ref().map(UserId::as_str), expected);
+            assert!(state.review_parties(snapshot, Some(&head[..6])).is_err());
+            if head != "abc1234" {
+                assert!(state.review_parties(snapshot, Some("abc1234")).is_err());
+            }
+        }
+        for field in ["author_member", "last_pusher"] {
+            let mut unknown = value.clone();
+            unknown.as_object_mut().unwrap().remove(field);
+            state.take("pull.quang.ants.7", Some(&serde_json::to_vec(&unknown).unwrap()), Utc::now());
+            assert!(state.review_parties(state.pull("quang", "ants", 7).unwrap(), None).is_err());
+        }
     }
 
     fn run(repo: &str, url: &str, sha: &str) -> Vec<u8> {

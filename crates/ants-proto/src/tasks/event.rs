@@ -312,6 +312,9 @@ pub enum TaskChange {
         head: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pull_request: Option<String>,
+        /// The reviewer selected for the round, when it changes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewer: Option<Assignee>,
         round: DateTime<Utc>,
     },
 }
@@ -650,8 +653,8 @@ impl Task {
             }
             TaskChange::ReferenceRemoved { url } => self.remove_reference(url)?,
             TaskChange::Noted { note } => check_reason(note).map_err(invalid)?,
-            TaskChange::ReviewAsked { head, pull_request, round } => {
-                self.ask_review(head.as_ref(), pull_request.as_ref(), *round)?;
+            TaskChange::ReviewAsked { head, pull_request, reviewer, round } => {
+                self.ask_review(head.as_ref(), pull_request.as_ref(), reviewer.as_ref(), *round, at)?;
             }
         }
         Ok(())
@@ -691,7 +694,9 @@ impl Task {
         &mut self,
         head: Option<&String>,
         pull_request: Option<&String>,
+        reviewer: Option<&Assignee>,
         round: DateTime<Utc>,
+        at: DateTime<Utc>,
     ) -> Result<(), TaskRefusal> {
         let Some(review) = self.review.as_mut() else {
             return Err(TaskRefusal::Invalid { why: format!("task {} is no review of the board's policy", self.id) });
@@ -699,11 +704,22 @@ impl Task {
         for (what, text) in [("head under review", head), ("pull request url", pull_request)] {
             text.map_or(Ok(()), |text| check_field(what, text)).map_err(|why| TaskRefusal::Invalid { why })?;
         }
-        let same = head.is_some() && review.head.as_ref() == head;
+        if matches!(reviewer, Some(Assignee::Team { .. })) {
+            return Err(TaskRefusal::Invalid { why: "a review must name an ant or human reviewer".to_owned() });
+        }
+        let reassigned = reviewer.is_some() && self.assignee.as_ref() != reviewer;
+        let same = !reassigned
+            && review.pull_request.as_ref() == pull_request
+            && head.is_some()
+            && review.head.as_ref() == head;
         review.head = head.cloned();
         review.pull_request = pull_request.cloned();
         review.round = round;
-        if self.state.is_closed() && !same {
+        if reassigned {
+            self.end_attempt(AttemptEnd::Released, at);
+            self.assignee = reviewer.cloned();
+        }
+        if reassigned || (self.state.is_closed() && !same) {
             self.state = TaskState::Open;
             self.misses = 0;
             self.verdict = None;

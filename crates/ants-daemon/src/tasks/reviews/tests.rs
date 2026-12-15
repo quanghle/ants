@@ -38,7 +38,7 @@ fn board(reviews: Vec<ReviewRule>) -> Board {
 }
 
 fn rule(aspect: &str, by: Assignee) -> ReviewRule {
-    ReviewRule { aspect: aspect.to_owned(), by }
+    ReviewRule { aspect: aspect.to_owned(), by, alternate: None }
 }
 
 fn apply(task: Option<&Task>, id: &str, by: &str, minute: i64, fence: Option<u64>, change: TaskChange) -> Task {
@@ -70,7 +70,10 @@ fn settle(set: &mut TaskSet, board: &Board, task: &TaskId) -> Vec<FollowUp> {
     let mut made = Vec::new();
     while let Some(next) = {
         let last = set.tasks().filter(|t| t.id.parent().as_ref() == Some(task)).count();
-        follow_up(set, board, &directory(), set.get(task).unwrap(), u32::try_from(last).unwrap())
+        let task = set.get(task).unwrap();
+        let plan =
+            review_wait(task).map(|wait| Round::plan(set, board, &directory(), task, wait.on.clone(), None).unwrap());
+        follow_up(set, board, task, u32::try_from(last).unwrap(), plan.as_ref())
     } {
         let prev = set.get(&next.task).cloned();
         let changed = apply(prev.as_ref(), next.task.as_str(), next.by.as_str(), 30, None, next.change.clone());
@@ -101,30 +104,36 @@ fn a_wait_on_review_gets_a_review_per_rule_assigned_by_the_policy() {
     assert!(code.title.starts_with("Review code of sq-a: Port tabs"), "{}", code.title);
 
     let open: Vec<Task> = set.tasks().filter(|t| t.id.is_under(&a) && t.id != a).cloned().collect();
-    assert_eq!(verdict(&a, &open, at(2)), None, "both open");
+    assert_eq!(verdict(&a, &open, at(2), &board.reviews), None, "both open");
     let close = |task: &Task, by: &str, minute, resolution, reason: &str, verdict| {
         let change = TaskChange::Closed { resolution, reason: reason.to_owned(), verdict };
         apply(Some(task), task.id.as_str(), by, minute, None, change)
     };
     let approved = close(&open[0], "dev-a", 40, Resolution::Done, "fine", Some(ReviewVerdict::Approve));
-    assert_eq!(verdict(&a, &[approved.clone(), open[1].clone()], at(2)), None, "one still open");
+    assert_eq!(verdict(&a, &[approved.clone(), open[1].clone()], at(2), &board.reviews), None, "one still open");
     let changes = close(&open[1], "dev-c", 41, Resolution::Done, "rename it", Some(ReviewVerdict::Changes));
-    let told = verdict(&a, &[open[0].clone(), changes.clone()], at(2)).unwrap();
+    let told = verdict(&a, &[open[0].clone(), changes.clone()], at(2), &board.reviews).unwrap();
     assert!(told.contains("sq-a.1 architecture by dev-a: still open"), "changes asked fire the wait: {told}");
     assert!(told.contains("sq-a.2 code by dev-c: changes asked: rename it"), "{told}");
     let both = [approved.clone(), changes];
-    assert!(verdict(&a, &both, at(2)).unwrap().contains("sq-a.1 architecture by dev-a: approved: fine"));
-    assert_eq!(verdict(&a, &both, at(3)), None, "reviews of another wait answer none of this one");
+    assert!(
+        verdict(&a, &both, at(2), &board.reviews).unwrap().contains("sq-a.1 architecture by dev-a: approved: fine")
+    );
+    assert_eq!(verdict(&a, &both, at(3), &board.reviews), None, "reviews of another wait answer none of this one");
 
     let not_made = close(&open[1], "dev-c", 41, Resolution::Failed, "the pull request is gone", None);
-    let told = verdict(&a, &[open[0].clone(), not_made], at(2)).unwrap();
+    let told = verdict(&a, &[open[0].clone(), not_made], at(2), &board.reviews).unwrap();
     assert!(
         told.contains("sq-a.2 code by dev-c: not made: the pull request is gone"),
         "a review not made fires the wait: {told}"
     );
     let approvals = close(&open[1], "dev-c", 41, Resolution::Done, "good", Some(ReviewVerdict::Approve));
-    assert_eq!(verdict(&a, &[open[0].clone(), approvals.clone()], at(2)), None, "an approval waits for the others");
-    assert!(verdict(&a, &[approved, approvals], at(2)).is_some(), "all approved");
+    assert_eq!(
+        verdict(&a, &[open[0].clone(), approvals.clone()], at(2), &board.reviews),
+        None,
+        "an approval waits for the others"
+    );
+    assert!(verdict(&a, &[approved, approvals], at(2), &board.reviews).is_some(), "all approved");
 }
 
 #[test]
@@ -218,13 +227,13 @@ fn a_pull_request_linked_after_the_wait_reaches_the_open_reviews_in_their_round(
 }
 
 #[test]
-fn a_closed_task_closes_its_open_reviews_and_the_author_reviews_nothing() {
-    let board = board(vec![rule("code", Assignee::Ant { ant: p("dev-b") })]);
+fn a_closed_task_closes_its_open_reviews() {
+    let board = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
     let a: TaskId = "sq-a".parse().unwrap();
     let mut set = TaskSet::new([waiting(None, 2)]);
     settle(&mut set, &board, &a);
     let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
-    assert_eq!(review.assignee, None, "named, the author goes to the board's pool");
+    assert_eq!(review.assignee, Some(Assignee::Ant { ant: p("dev-a") }));
 
     let link = TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() };
     let linked = apply(set.get(&a), "sq-a", "dev-b", 59, Some(5), link);
@@ -245,4 +254,62 @@ fn a_wait_on_review_needs_a_policy_and_a_task_that_is_no_review() {
     assert!(check_wait(&policy, &task).is_ok());
     let review = Task { kind: TaskKind::Review, ..task };
     assert!(check_wait(&policy, &review).is_err());
+}
+
+#[test]
+fn named_alternate_is_reserved_before_team_selection() {
+    let mut dir = directory();
+    let mut team = Team::new(p("solid-squid"), p("zelda"), p("alice"));
+    team.members.extend([p("impa"), p("daruk"), p("other-peer")]);
+    dir.create(team, None).unwrap();
+    let policy = board(vec![
+        rule("code", Assignee::Team { team: p("solid-squid") }),
+        ReviewRule {
+            aspect: "architecture".into(),
+            by: Assignee::Ant { ant: p("impa") },
+            alternate: Some(Assignee::Ant { ant: p("zelda") }),
+        },
+    ]);
+    let task = waiting(None, 2);
+    let set = TaskSet::new([task.clone()]);
+    let selected = |author: Option<&str>, last_pusher| {
+        let pull = ReviewHead { head: "aaa1111".into(), author: author.map(p), last_pusher: Some(p(last_pusher)) };
+        Round::plan(&set, &policy, &dir, &task, None, Some(&pull))
+    };
+    let round = selected(Some("impa"), "daruk").unwrap();
+    assert_eq!(round.assignees, [Assignee::Ant { ant: p("other-peer") }, Assignee::Ant { ant: p("zelda") }]);
+    let round = selected(Some("zelda"), "daruk").unwrap();
+    assert_eq!(round.assignees, [Assignee::Ant { ant: p("other-peer") }, Assignee::Ant { ant: p("impa") }]);
+    let reason = selected(Some("impa"), "zelda").err().unwrap().to_string();
+    assert!(reason.contains("no distinct eligible reviewer for architecture"), "{reason}");
+    assert!(reason.contains("Ask the lead of sq to set a named alternate"), "{reason}");
+    for forge_author in [Some("other-peer"), None] {
+        let reason = selected(forge_author, "impa").err().unwrap().to_string();
+        assert!(reason.contains("no distinct eligible reviewer for architecture"), "{reason}");
+        assert!(reason.contains("last pusher") && reason.contains("correct the primary reviewer"), "{reason}");
+    }
+}
+
+#[test]
+fn a_named_self_review_or_duplicate_has_no_round() {
+    let task = waiting(None, 2);
+    let set = TaskSet::new([task.clone()]);
+    let named = |aspect, name| rule(aspect, Assignee::Ant { ant: p(name) });
+    for policy in [board(vec![named("code", "dev-b")]), board(vec![named("docs", "dev-a"), named("code", "dev-a")])] {
+        assert!(Round::plan(&set, &policy, &directory(), &task, None, None).is_err());
+    }
+}
+
+#[test]
+fn the_task_worker_triggers_an_alternate_only_without_forge_provenance() {
+    let task = waiting(None, 2);
+    let set = TaskSet::new([task.clone()]);
+    let mut code = rule("code", Assignee::Ant { ant: p("dev-b") });
+    code.alternate = Some(Assignee::Ant { ant: p("dev-a") });
+    let board = board(vec![code]);
+    let select = |forge| Round::plan(&set, &board, &directory(), &task, None, forge);
+    assert_eq!(select(None).unwrap().assignees, [Assignee::Ant { ant: p("dev-a") }]);
+    let pull = ReviewHead { head: "aaa1111".into(), author: Some(p("dev-c")), last_pusher: None };
+    let reason = select(Some(&pull)).err().unwrap().to_string();
+    assert!(reason.contains("task worker") && reason.contains("correct the primary reviewer"), "{reason}");
 }

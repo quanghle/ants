@@ -46,6 +46,8 @@ fn pull(state: ForgePullState) -> ForgePull {
         pull: 7,
         url: "https://hub.example/quang/ants#7".to_owned(),
         head: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        author_member: Some(member("quang", "impa")),
+        last_pusher: Some(member("other", "zelda")),
         task: Some("ants-snm.1".parse().unwrap()),
         thread: Some(thread()),
         state,
@@ -72,6 +74,8 @@ fn forge_state() {
     snap(
         "forge_pull_bare",
         &ForgePull {
+            author_member: None,
+            last_pusher: None,
             task: None,
             thread: None,
             merge_sha: None,
@@ -233,6 +237,8 @@ fn read_pull(state: ForgePullState, readiness: serde_json::Value) -> ForgePull {
     value["merge_readiness"] = readiness;
     let key = ForgeKey::pull("quang", "ants", 7).unwrap();
     let ForgeValue::Pull(decoded) = key.read(&serde_json::to_vec(&value).unwrap()).unwrap() else { panic!() };
+    assert_eq!(decoded.author_member, original.author_member);
+    assert_eq!(decoded.last_pusher, original.last_pusher);
     assert_eq!(decoded.reviews, original.reviews);
     assert_eq!(decoded.blockers, original.blockers);
     *decoded

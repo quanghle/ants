@@ -471,6 +471,12 @@ impl Engine {
             let Some((verdict, reason)) = self.verdict(&task, of.head.as_deref(), url, pull, &source) else {
                 continue;
             };
+            let Some(reviewer) = task.assignee.as_ref().and_then(crate::tasks::reviews::named_member) else {
+                continue;
+            };
+            if crate::tasks::reviews::check_result(&view.set, &task, reviewer, None).is_err() {
+                continue;
+            }
             let change = TaskChange::Closed { resolution: Resolution::Done, reason, verdict: Some(verdict) };
             again |= keeper.sign(view, &task.id, None, change).await? == Signed::Raced;
         }
@@ -492,6 +498,10 @@ impl Engine {
             Assignee::Human { human } => human,
             Assignee::Team { .. } => return None,
         };
+        let (author, pusher) = self.state.review_parties(pull, head).ok()?;
+        if author.as_ref() == Some(reviewer) || pusher.as_ref() == Some(reviewer) {
+            return None;
+        }
         let review = last_review(pull, head, |r| super::local(&r.reviewer, &self.state, source) == Some(reviewer))?;
         let sha = fit(&review.sha, &self.redactor);
         let (verdict, reason) = if review.verdict == ForgeReviewVerdict::Approve {
@@ -511,15 +521,13 @@ fn last_review<'a>(
     head: Option<&str>,
     by: impl Fn(&ForgeReview) -> bool,
 ) -> Option<&'a ForgeReview> {
-    let head = head.unwrap_or(&pull.head).to_ascii_lowercase();
-    if head.is_empty() {
+    if !ants_proto::is_commit_sha(&pull.head) || head.is_some_and(|h| !h.eq_ignore_ascii_case(&pull.head)) {
         return None;
     }
-    pull.reviews.iter().rev().find(|r| {
-        let sha = r.sha.to_ascii_lowercase();
-        let of_head = sha == head || (head.len() >= 7 && sha.starts_with(&head));
-        by(r) && of_head && r.verdict != ForgeReviewVerdict::Other
-    })
+    pull.reviews
+        .iter()
+        .rev()
+        .find(|r| by(r) && r.sha.eq_ignore_ascii_case(&pull.head) && r.verdict != ForgeReviewVerdict::Other)
 }
 
 /// Whether the announcement `meta` covers what the item of `account` that was missing at `stored` could have changed

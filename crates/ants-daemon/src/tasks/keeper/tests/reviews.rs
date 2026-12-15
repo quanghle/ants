@@ -41,8 +41,8 @@ async fn a_task_waiting_on_review_gets_the_reviews_its_board_names() {
     set_reviews(
         &stores,
         vec![
-            ReviewRule { aspect: "architecture".to_owned(), by: Assignee::Ant { ant: p("boss") } },
-            ReviewRule { aspect: "code".to_owned(), by: Assignee::Team { team: p("backend") } },
+            ReviewRule { aspect: "architecture".to_owned(), by: Assignee::Ant { ant: p("boss") }, alternate: None },
+            ReviewRule { aspect: "code".to_owned(), by: Assignee::Team { team: p("backend") }, alternate: None },
         ],
     )
     .await;
@@ -87,15 +87,19 @@ async fn a_repair_makes_the_reviews_a_stopped_keeper_left_undone() {
     let asker = Asker::local(client, &js, None).await.unwrap();
     let stores = Stores::open(&js, None).await.unwrap();
     let (task, fence) = started_on(&asker, &stores, "Port the tabs").await;
-    set_reviews(&stores, vec![ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") } }]).await;
+    set_reviews(
+        &stores,
+        vec![ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") }, alternate: None }],
+    )
+    .await;
     applied(asker.ask(&on_review(&task, fence, "aaa1111")).await.unwrap());
     // A keeper that stopped before its follow-ups: the review is not there yet for a fresh one, which a policy
     // added later still reaches by repairing.
     set_reviews(
         &stores,
         vec![
-            ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") } },
-            ReviewRule { aspect: "docs".to_owned(), by: Assignee::Ant { ant: p("boss") } },
+            ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") }, alternate: None },
+            ReviewRule { aspect: "docs".to_owned(), by: Assignee::Ant { ant: p("boss") }, alternate: None },
         ],
     )
     .await;
@@ -114,7 +118,11 @@ async fn mixed_cycle_renewing_review_is_refused_before_either_wait_changes() {
     let asker = Asker::local(client, &js, None).await.unwrap();
     let stores = Stores::open(&js, None).await.unwrap();
     let (parent, fence) = started_on(&asker, &stores, "Build").await;
-    set_reviews(&stores, vec![ReviewRule { aspect: "code".into(), by: Assignee::Ant { ant: p("dev-a") } }]).await;
+    set_reviews(
+        &stores,
+        vec![ReviewRule { aspect: "code".into(), by: Assignee::Ant { ant: p("dev-a") }, alternate: None }],
+    )
+    .await;
     applied(asker.ask(&on_review(&parent, fence, "aaa1111")).await.unwrap());
     let review = stores.descendants(&parent).await.unwrap().pop().unwrap().id;
     let park = |who: &str, id: &TaskId, fence, kind, on| {
@@ -142,7 +150,11 @@ async fn mixed_cycle_reopening_a_review_checks_the_child_before_storing_the_pare
     let stores = Stores::open(&js, None).await.unwrap();
     let (parent, fence) = started_on(&asker, &stores, "Build").await;
     let (b, bf) = started_on(&asker, &stores, "Block review").await;
-    set_reviews(&stores, vec![ReviewRule { aspect: "code".into(), by: Assignee::Ant { ant: p("dev-a") } }]).await;
+    set_reviews(
+        &stores,
+        vec![ReviewRule { aspect: "code".into(), by: Assignee::Ant { ant: p("dev-a") }, alternate: None }],
+    )
+    .await;
     applied(asker.ask(&on_review(&parent, fence, "aaa1111")).await.unwrap());
     let review = stores.descendants(&parent).await.unwrap().pop().unwrap().id;
     let blocks = |on: &TaskId| Dependency { kind: DepKind::Blocks, on: on.clone() };

@@ -17,6 +17,24 @@ use ants_client::tasks::TrailMark;
 use super::board::BoardView;
 use super::*;
 
+#[test]
+fn review_rules_parse_and_render_named_alternates() {
+    let design = parse_review("design=ant:impa,ant:zelda").unwrap();
+    let code = parse_review("code=team:solid-squid").unwrap();
+    assert_eq!(design.by, Assignee::Ant { ant: p("impa") });
+    assert_eq!(design.alternate, Some(Assignee::Ant { ant: p("zelda") }));
+    assert_eq!(code.alternate, None);
+    assert_eq!(reviews_text(&[design, code]), "design by impa (alternate zelda), code by team solid-squid");
+    for invalid in [
+        "design=team:solid-squid,ant:zelda",
+        "design=ant:impa,team:solid-squid",
+        "design=ant:impa,ant:impa",
+        "design=ant:impa,ant:zelda,ant:daruk",
+    ] {
+        assert!(parse_review(invalid).is_err(), "{invalid}");
+    }
+}
+
 fn p(id: &str) -> UserId {
     id.parse().unwrap()
 }

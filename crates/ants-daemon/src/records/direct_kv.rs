@@ -129,6 +129,20 @@ impl DirectKv {
         Ok(Self { whole: true, ..Self::new(js, js_domain, bucket).await? })
     }
 
+    /// Name another bucket on the same server and domain, with whole-bucket direct gets.
+    pub(crate) async fn whole_bucket(&self, bucket: &str) -> Result<Self> {
+        let stream =
+            self.js.get_stream_no_info(subject::kv_stream(bucket)).await.with_context(|| format!("naming {bucket}"))?;
+        Ok(Self {
+            js: self.js.clone(),
+            stream,
+            bucket: bucket.to_owned(),
+            api: self.api.clone(),
+            whole: true,
+            past: None,
+        })
+    }
+
     /// For a bucket keeping each key's earlier messages, read [`DirectKv::whole`]: a key whose last message a stream
     /// relayed reads as the last message its writer put, found by batched direct gets.
     #[must_use]

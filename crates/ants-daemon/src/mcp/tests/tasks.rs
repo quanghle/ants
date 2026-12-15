@@ -472,12 +472,28 @@ async fn result_and_review_waits_link_an_announced_forge_page_once() {
     let Some(server) = NatsServer::start() else { return };
     let home = home("tasks-forge-result");
     let (nats, js) = bus_with_board(&server).await;
+    use crate::hub::{Finding, Object, Problem};
+    crate::hub::apply(&js, &Finding { object: Object::ForgeState, problem: Problem::Missing }).await.unwrap();
+    let kv = js.get_key_value(ants_proto::FORGE_STATE_BUCKET).await.unwrap();
+    let now = chrono::Utc::now();
+    let meta = serde_json::json!({"base_url":"https://hub.example","covered":now,"account":"quang"});
+    let pull = serde_json::json!({
+        "source":"s1", "at":now, "base_url":"https://hub.example", "repo":"quang/ants", "pull":80,
+        "url":"https://hub.example/quang/ants#80", "head":"aaa1111", "state":"open", "blockers":[], "reviews":[],
+        "author_member":"quang/dev-a", "last_pusher":"quang/dev-a",
+    });
+    for (key, value) in [("meta.s1", meta), ("pull.quang.ants.80", pull)] {
+        kv.put(key, serde_json::to_vec(&value).unwrap().into()).await.unwrap();
+    }
     let stores = Stores::open(&js, None).await.unwrap();
     let asker = Asker::local(nats, &js, None).await.unwrap();
     let keeping = crate::tasks::keeper::tests::announced(&asker, "https://hub.example");
     let mut board = stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
-    board.reviews =
-        vec![ants_proto::ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: user("dev-b") } }];
+    board.reviews = vec![ants_proto::ReviewRule {
+        aspect: "code".to_owned(),
+        by: Assignee::Ant { ant: user("dev-b") },
+        alternate: None,
+    }];
     stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
     let (mcp, _sent) = start(&home).await;
     mcp.with_tasks(TaskAccess::new(stores.clone(), keeping));
@@ -525,8 +541,11 @@ async fn a_wait_on_review_links_the_pull_request_it_names_and_its_reviews_name_i
     let home = home("tasks-review");
     let (mcp, asker, stores) = serving(&home, "dev-a", &server).await;
     let mut board = stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
-    board.reviews =
-        vec![ants_proto::ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: user("dev-b") } }];
+    board.reviews = vec![ants_proto::ReviewRule {
+        aspect: "code".to_owned(),
+        by: Assignee::Ant { ant: user("dev-b") },
+        alternate: None,
+    }];
     stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
     let current = from_human();
     let _turn = mcp.begin(&current);

@@ -22,6 +22,7 @@ use futures::StreamExt as _;
 use super::Keeper;
 use crate::bus::{self, relayed};
 use crate::records::direct_kv::{DirectKv, Lookup};
+use crate::tasks::reviews::ReviewHead;
 use crate::tasks::waits::checker::pull_request::waited_on;
 
 pub(super) mod canonical;
@@ -57,6 +58,43 @@ pub async fn announcement(js: &jetstream::Context, domain: Option<&JsDomain>) ->
         .to_std()
         .unwrap_or_default();
     Ok(Some(Announcement { source: source.to_owned(), base_url: meta.base_url.clone(), age }))
+}
+
+/// Read the head and the local members excluded from reviewing it. External PRs have no colony forge provenance.
+pub(super) async fn review_head(
+    tasks: &DirectKv,
+    url: &str,
+    requested: Option<&str>,
+) -> Result<Result<Option<ReviewHead>, &'static str>> {
+    let canonical = ForgePullUrl::parse(url);
+    let kv = tasks.whole_bucket(FORGE_STATE_BUCKET).await?;
+    let mut state = state::State::default();
+    if !matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
+        state.refresh_metas(&kv).await?;
+    }
+    let Some((_, meta)) = state.active() else {
+        return Ok(if canonical.is_some() {
+            Err("restore the active forge announcement before requesting review")
+        } else {
+            Ok(None)
+        });
+    };
+    let Some(target) = canonical::linked_pull(url, &meta.base_url) else { return Ok(Ok(None)) };
+    if !target.origin.eq_ignore_ascii_case(&meta.base_url) {
+        return Ok(Err("link a pull request on the active forge before requesting review"));
+    }
+    state.refresh_renames(&kv).await?;
+    let account = state.resolve_account(&target.account);
+    let key = ants_proto::forge::ForgeKey::pull(account, &target.repo, target.number)?.to_string();
+    if let Some(bytes) = kv.get(&key).await? {
+        state.take(&key, Some(&bytes), Utc::now());
+    }
+    let Some(pull) = state.pull(&target.account, &target.repo, target.number) else {
+        return Ok(Err("wait for the active forge to publish this pull request, then request review again"));
+    };
+    Ok(state
+        .review_parties(pull, requested)
+        .map(|(author, last_pusher)| Some(ReviewHead { head: pull.head.clone(), author, last_pusher })))
 }
 
 /// Whether `task` is parked on a wait for a pull request or a check run of the form of the colony's forge's URLs

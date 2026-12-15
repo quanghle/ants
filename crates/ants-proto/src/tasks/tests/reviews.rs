@@ -23,7 +23,8 @@ fn closed(task: &Task, resolution: Resolution) -> Task {
 }
 
 fn asked(task: &Task, head: Option<&str>) -> Task {
-    let change = TaskChange::ReviewAsked { head: head.map(str::to_owned), pull_request: None, round: at(4) };
+    let change =
+        TaskChange::ReviewAsked { head: head.map(str::to_owned), pull_request: None, reviewer: None, round: at(4) };
     Task::apply(Some(task), &event("sq-a.1", "dev-a", 4, change)).unwrap()
 }
 
@@ -48,7 +49,7 @@ fn a_review_asked_again_opens_unless_it_reviewed_the_same_named_head() {
     assert_eq!(open.state, TaskState::Open, "an open review only learns the new head");
 
     let plain = task("sq-b", "dev-a", 1, 1, None);
-    let change = TaskChange::ReviewAsked { head: None, pull_request: None, round: at(4) };
+    let change = TaskChange::ReviewAsked { head: None, pull_request: None, reviewer: None, round: at(4) };
     assert!(matches!(Task::apply(Some(&plain), &event("sq-b", "dev-a", 4, change)), Err(TaskRefusal::Invalid { .. })));
     let wrong = TaskDraft { review: review_task(None).review.map(Box::new), ..TaskDraft::new("Not a review", 1) };
     assert!(wrong.task(tid("sq-c"), &p("dev-a"), at(1)).is_err(), "only a review task reviews");
@@ -91,15 +92,24 @@ fn a_review_closed_as_done_carries_its_verdict_and_one_failed_was_not_made() {
 fn an_open_review_asked_in_its_round_learns_the_pull_request_and_keeps_its_state() {
     let url = "https://dev.example/acme/nav/pulls/951";
     let review = review_task(Some("aaa1111"));
-    let change =
-        TaskChange::ReviewAsked { head: Some("aaa1111".to_owned()), pull_request: Some(url.to_owned()), round: at(2) };
+    let change = TaskChange::ReviewAsked {
+        head: Some("aaa1111".to_owned()),
+        pull_request: Some(url.to_owned()),
+        reviewer: None,
+        round: at(2),
+    };
     let asked = Task::apply(Some(&review), &event("sq-a.1", "dev-a", 4, change)).unwrap();
     assert_eq!(asked.state, TaskState::Open);
     assert_eq!(asked.reason, None);
     let of = asked.review.as_ref().unwrap();
     assert_eq!((of.pull_request.as_deref(), of.round), (Some(url), at(2)));
 
-    let change = TaskChange::ReviewAsked { head: None, pull_request: Some("two\nlines".to_owned()), round: at(4) };
+    let change = TaskChange::ReviewAsked {
+        head: None,
+        pull_request: Some("two\nlines".to_owned()),
+        reviewer: None,
+        round: at(4),
+    };
     assert!(matches!(
         Task::apply(Some(&review), &event("sq-a.1", "dev-a", 4, change)),
         Err(TaskRefusal::Invalid { .. })
@@ -108,7 +118,7 @@ fn an_open_review_asked_in_its_round_learns_the_pull_request_and_keeps_its_state
 
 #[test]
 fn a_board_s_review_policy_names_each_aspect_once_within_bounds() {
-    let rule = |aspect: &str| ReviewRule { aspect: aspect.to_owned(), by: ant("dev-a") };
+    let rule = |aspect: &str| ReviewRule { aspect: aspect.to_owned(), by: ant("dev-a"), alternate: None };
     let mut board = board();
     board.reviews = vec![rule("architecture"), rule("code")];
     assert!(board.check("sq").is_ok());
@@ -121,6 +131,63 @@ fn a_board_s_review_policy_names_each_aspect_once_within_bounds() {
 }
 
 #[test]
+fn review_policy_requires_distinct_named_primary_and_alternate() {
+    let team = Assignee::Team { team: p("backend") };
+    for (by, alternate, valid) in [
+        (ant("impa"), ant("zelda"), true),
+        (team.clone(), ant("zelda"), false),
+        (ant("impa"), team, false),
+        (ant("impa"), ant("impa"), false),
+    ] {
+        let rule = ReviewRule { aspect: "design".into(), by, alternate: Some(alternate) };
+        assert_eq!(check_reviews(std::slice::from_ref(&rule)).is_ok(), valid, "{rule:?}");
+    }
+}
+
+#[test]
+fn reassigning_a_review_releases_the_old_attempt_and_reopens_a_closed_verdict_on_the_same_head() {
+    let review = review_task(Some("aaa1111"));
+    let start = TaskChange::AttemptStarted {
+        ant: p("dev-b"),
+        thread: thread(),
+        machine: machine(),
+        trails: AttemptTrails::default(),
+        channel: None,
+    };
+    let mut active = Task::apply(Some(&review), &event("sq-a.1", "dev-b", 3, start)).unwrap();
+    active.attempt.as_mut().unwrap().fence = 8;
+    let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline: at(30) };
+    let mut parked = event("sq-a.1", "dev-b", 4, TaskChange::WaitSet { wait });
+    parked.fence = Some(8);
+    let waiting = Task::apply(Some(&active), &parked).unwrap();
+    assert!(waiting.wait.as_ref().is_some_and(Wait::is_armed));
+
+    let ask = |reviewer| {
+        event(
+            "sq-a.1",
+            "dev-a",
+            5,
+            TaskChange::ReviewAsked { head: Some("aaa1111".to_owned()), pull_request: None, reviewer, round: at(5) },
+        )
+    };
+    let renewed = Task::apply(Some(&waiting), &ask(Some(ant("dev-c")))).unwrap();
+    assert_eq!(renewed.assignee, Some(ant("dev-c")));
+    assert_eq!(renewed.state, TaskState::Open);
+    assert!(renewed.wait.is_none());
+    assert!(renewed.live_attempt().is_none());
+    assert_eq!(renewed.attempt.unwrap().ended.unwrap().end, AttemptEnd::Released);
+
+    let approved = closed(&review, Resolution::Done);
+    let renewed = Task::apply(Some(&approved), &ask(Some(ant("dev-c")))).unwrap();
+    assert_eq!(renewed.state, TaskState::Open);
+    assert_eq!(renewed.assignee, Some(ant("dev-c")));
+    assert_eq!(renewed.verdict, None);
+
+    let invalid = ask(Some(Assignee::Team { team: p("backend") }));
+    assert!(matches!(Task::apply(Some(&review), &invalid), Err(TaskRefusal::Invalid { .. })));
+}
+
+#[test]
 fn only_the_keeper_creates_and_asks_reviews() {
     let (board, directory) = (board(), forest());
     let rights = Rights { board: &board, directory: &directory };
@@ -129,7 +196,7 @@ fn only_the_keeper_creates_and_asks_reviews() {
         review: review_task(None).review.map(Box::new),
         ..TaskDraft::new("Review", 1)
     };
-    let ask = TaskChange::ReviewAsked { head: None, pull_request: None, round: at(4) };
+    let ask = TaskChange::ReviewAsked { head: None, pull_request: None, reviewer: None, round: at(4) };
     for who in [Requester::Human(p("alice")), Requester::Ant(p("dev-a")), Requester::Ant(p("dev-b"))] {
         assert!(matches!(rights.may_create(&who, &draft, None), Err(TaskRefusal::NotAllowed { .. })), "{who:?}");
         let refused = rights.may_change(&who, &review_task(None), &ask);

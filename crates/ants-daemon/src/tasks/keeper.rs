@@ -12,7 +12,7 @@
 //! request naming the task's last record. Each record names its request, so a repeat, to any keeper, is answered from
 //! the log with its first answer and stored once.
 //!
-//! After a change it appends what the board's review policy then needs ([`reviews::follow_up`]): the review tasks of a
+//! After a change it appends what the board's review policy then needs (`reviews::follow_up`): the review tasks of a
 //! task waiting on review, each asked again for a later wait, and the reviews a closed task leaves open closed; and so
 //! again when it repairs, for whatever a keeper stopped between two appends left undone.
 
@@ -348,7 +348,20 @@ impl Keeper {
                 Err(outcome) => return Ok(outcome),
             };
             if matches!(write.record.event.change, TaskChange::WaitSet { .. })
-                && let Err(reason) = reviews::check_round(&view.set, &context.board, &write.record.task)
+                && reviews::review_wait(&write.record.task).is_some()
+            {
+                let plan = match self.review_plan(view, &context.board, &context.directory, &write.record.task).await? {
+                    Ok(Some(plan)) => plan,
+                    Ok(None) => unreachable!("a review wait was just set"),
+                    Err(reason) => return refused(reason),
+                };
+                if let Err(reason) = reviews::check_round(&view.set, &context.board, &write.record.task, &plan) {
+                    return refused(reason);
+                }
+            }
+            if matches!(write.record.event.change, TaskChange::Closed { resolution: Resolution::Done, .. })
+                && write.record.task.review.is_some()
+                && let Err(reason) = self.check_review_result(view, &write.record.task, &request.by).await?
             {
                 return refused(reason);
             }
@@ -385,6 +398,53 @@ impl Keeper {
         refused(TaskRefusal::Busy { task })
     }
 
+    async fn check_review_result(&self, view: &View, review: &Task, by: &UserId) -> Result<Result<(), TaskRefusal>> {
+        let Some(of) = &review.review else { return Ok(Ok(())) };
+        let url = of.pull_request.clone().or_else(|| {
+            let parent = review.id.parent()?;
+            waited_on(view.set.get(&parent)?, None)
+        });
+        let forge = if let Some(url) = url {
+            match forge::review_head(&self.stores.tasks, &url, of.head.as_deref()).await? {
+                Ok(forge) => forge,
+                Err(why) => return Ok(Err(TaskRefusal::Invalid { why: why.to_owned() })),
+            }
+        } else {
+            None
+        };
+        Ok(reviews::check_result(&view.set, review, by, forge.as_ref()))
+    }
+
+    async fn review_plan(
+        &self,
+        view: &View,
+        board: &Board,
+        directory: &TeamDirectory,
+        task: &Task,
+    ) -> Result<Result<Option<reviews::Round>, TaskRefusal>> {
+        let Some(wait) = reviews::review_wait(task) else { return Ok(Ok(None)) };
+        if let Err(reason) = reviews::check_wait(board, task) {
+            return Ok(Err(reason));
+        }
+        let forge = if let Some(url) = waited_on(task, None) {
+            match forge::review_head(&self.stores.tasks, &url, wait.on.as_deref()).await? {
+                Ok(Some(pull)) => {
+                    if reviews::head_moved(&view.set, task, wait.set_at, &url, &pull.head) {
+                        return Ok(Err(TaskRefusal::Invalid {
+                            why: "the pull request head changed. Request review again for the current head".to_owned(),
+                        }));
+                    }
+                    Some(pull)
+                }
+                Ok(None) => None,
+                Err(why) => return Ok(Err(TaskRefusal::Invalid { why: why.to_owned() })),
+            }
+        } else {
+            None
+        };
+        Ok(reviews::Round::plan(&view.set, board, directory, task, wait.on.clone(), forge.as_ref()).map(Some))
+    }
+
     /// Append, one at a time, what the reviews of the tasks `ids` need ([`reviews::follow_up`]), with the boards
     /// `boards` and the teams of `directory`, each decided on the log as `view` holds it, and write the queue of what
     /// each moved. A change refused stops it, logged; the next repair tries again.
@@ -396,17 +456,36 @@ impl Keeper {
         ids: &[TaskId],
     ) -> Result<()> {
         for _ in 0..FOLLOW_UPS {
-            let next = ids.iter().find_map(|id| {
-                let task = view.set.get(id)?;
-                let board = boards.get(&id.board())?;
-                reviews::follow_up(&view.set, board, directory, task, view.last_child(id))
-            });
+            let mut next = None;
+            let mut fence = None;
+            for id in ids {
+                let (Some(task), Some(board)) = (view.set.get(id), boards.get(&id.board())) else { continue };
+                match self.review_plan(view, board, directory, task).await? {
+                    Ok(plan) => {
+                        next = reviews::follow_up(&view.set, board, task, view.last_child(id), plan.as_ref());
+                    }
+                    Err(reason) => {
+                        fence = reviews::review_wait(task).map(|wait| wait.fence);
+                        next = Some(reviews::FollowUp {
+                            task: id.clone(),
+                            by: UserId::keeper(),
+                            change: TaskChange::WaitFired {
+                                outcome: ants_proto::WaitOutcome::CannotFire,
+                                output: Some(reason.to_string()),
+                            },
+                        });
+                    }
+                }
+                if next.is_some() {
+                    break;
+                }
+            }
             let Some(next) = next else { return Ok(()) };
             let event = TaskEvent {
                 task: next.task.clone(),
                 by: next.by,
                 at: Utc::now(),
-                fence: None,
+                fence,
                 request: None,
                 change: next.change,
             };

@@ -57,7 +57,8 @@ fn pull_value(source: &str, number: u64, state: &str, blockers: &[(&str, bool)],
         blockers.iter().map(|(text, act)| json!({"kind": "k", "act": act, "text": text})).collect();
     json!({
         "source": source, "at": "2026-12-10T09:00:00Z", "base_url": BASE, "repo": "quang/ants", "pull": number,
-        "url": format!("{BASE}/quang/ants#{number}"), "head": "abc", "state": state,
+        "author_member": "quang/dev-b", "last_pusher": "quang/boss",
+        "url": format!("{BASE}/quang/ants#{number}"), "head": "abc1234ffff", "state": state,
         "merge_sha": (state == "landed").then_some("9a8b7c6d"), "blockers": blockers, "reviews": reviews,
     })
 }
@@ -325,13 +326,15 @@ async fn a_review_on_the_forge_closes_the_review_task_of_its_reviewer_for_the_he
     let js = colony.js.clone();
     announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
     let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
-    board.reviews = vec![ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") } }];
+    board.reviews =
+        vec![ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") }, alternate: None }];
     colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
     let (task, fence) = colony.task("Port the tabs").await;
     let original = pull_url(7).replace("/quang/", "/old/");
     colony.link(&task, fence, &original).await;
-    colony.park(&task, fence, WaitKind::Review, Some("abc1234")).await;
     put(&js, "rename.old", &json!({"source":"s1","old":"old","new":"quang"})).await;
+    put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &[], json!([]))).await;
+    colony.park(&task, fence, WaitKind::Review, Some("abc1234ffff")).await;
     let reviews = colony.stores.descendants(&task).await.unwrap();
     assert_eq!(reviews.len(), 1);
     let review = reviews[0].id.clone();
@@ -358,6 +361,78 @@ async fn a_review_on_the_forge_closes_the_review_task_of_its_reviewer_for_the_he
     let reason = closed.reason.unwrap();
     assert!(reason.starts_with(&format!("changes requested on {} at abc1234ffff", original)), "{reason}");
     assert!(reason.contains("> Handle an unknown kind."), "{reason}");
+}
+
+#[tokio::test]
+async fn review_wait_reroutes_after_a_push_and_refuses_an_impossible_round() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = &colony.js;
+    announce(js, "s1", Utc::now()).await;
+    put(js, "rename.old", &json!({"source":"s1","old":"old","new":"quang"})).await;
+    let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.reviews = vec![
+        ReviewRule {
+            aspect: "architecture".into(),
+            by: Assignee::Ant { ant: p("dev-c") },
+            alternate: Some(Assignee::Ant { ant: p("boss") }),
+        },
+        ReviewRule { aspect: "code".into(), by: Assignee::Team { team: p("backend") }, alternate: None },
+    ];
+    colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    let mut dir = forest();
+    dir.create(ants_proto::Team::new(p("extra"), p("dev-d"), p("human")), Some(&p("backend"))).unwrap();
+    let directory_seq = colony.stores.teams.lookup_last(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().1;
+    assert!(crate::teams::write(&colony.stores.teams, &dir, directory_seq).await.unwrap());
+    let identity = ants_proto::AntIdentity::new(p("dev-d"), "dev-d-id".to_owned(), Utc::now());
+    colony.stores.identities.put("dev-d", serde_json::to_vec(&identity).unwrap()).await.unwrap();
+
+    let (task, fence) = colony.task("Port the tabs").await;
+    colony.link(&task, fence, &pull_url(7)).await;
+    let mut pull = pull_value("s1", 7, "open", &[], json!([]));
+    pull["author_member"] = json!("old/dev-c");
+    pull["last_pusher"] = json!("other/dev-a");
+    put(js, "pull.quang.ants.7", &pull).await;
+    colony.park(&task, fence, WaitKind::Review, Some("abc1234ffff")).await;
+    let reviewers = || async {
+        colony.stores.descendants(&task).await.unwrap().into_iter().map(|r| (r.id, r.assignee)).collect::<Vec<_>>()
+    };
+    let original = reviewers().await;
+    assert_eq!(original[0].1, Some(Assignee::Ant { ant: p("boss") }));
+    assert_eq!(original[1].1, Some(Assignee::Ant { ant: p("dev-a") }));
+
+    pull["head"] = json!("def5678");
+    pull["last_pusher"] = json!("old/dev-a");
+    put(js, "pull.quang.ants.7", &pull).await;
+    colony.keeper.repair().await.unwrap();
+    let (outcome, why) = colony.fired(&task).await;
+    assert_eq!(outcome, WaitOutcome::CannotFire);
+    assert!(why.contains("exact current pull request head"), "{why}");
+    colony.park(&task, fence, WaitKind::Review, Some("def5678")).await;
+    let rerouted = reviewers().await;
+    assert_eq!(rerouted[0], original[0]);
+    assert_eq!(rerouted[1], (original[1].0.clone(), Some(Assignee::Ant { ant: p("dev-d") })));
+    colony.park(&task, fence, WaitKind::Time, None).await;
+
+    let before = colony.task_now(&task).await;
+    for (author, pusher) in [("old/dev-c", "quang/boss"), ("quang/dev-a", "old/dev-c")] {
+        pull["head"] = json!("0000001");
+        pull["author_member"] = json!(author);
+        pull["last_pusher"] = json!(pusher);
+        put(js, "pull.quang.ants.7", &pull).await;
+        let wait = WaitSpec {
+            kind: WaitKind::Review,
+            on: Some("0000001".to_owned()),
+            deadline: Utc::now() + chrono::TimeDelta::hours(1),
+        };
+        let mut request = change(&ant("dev-b"), &task, TaskChange::WaitSet { wait });
+        request.fence = Some(fence);
+        let outcome = colony.keeper.answer(&request).await.unwrap();
+        assert!(matches!(outcome, TaskOutcome::Refused { refusal: TaskRefusal::Invalid { why } }
+            if why.contains("no distinct eligible reviewer for architecture") && why.contains("Ask the lead of sq")));
+        assert_eq!(colony.task_now(&task).await, before);
+        assert_eq!(reviewers().await, rerouted);
+    }
 }
 
 /// An open pull request at `head` with blockers of the kinds given, and the reviews of its reviewers.
@@ -415,10 +490,14 @@ async fn approvals_fallen_short_after_a_push_wake_the_wait_once_unless_a_review_
 
     // With a review of the head asked, the wait is not told to ask for one.
     let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
-    board.reviews = vec![ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") } }];
+    board.reviews =
+        vec![ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") }, alternate: None }];
     colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
     let (asking, fence) = colony.task("Ask first").await;
     colony.link(&asking, fence, &pull_url(8)).await;
+    // Supply review provenance while mergeability is still pending, then publish the review blocker.
+    let checking = [("mergeability", false, "checking mergeability")];
+    put(&js, "pull.quang.ants.8", &pull_at(8, "89abcde", &checking, json!([]))).await;
     colony.park(&asking, fence, WaitKind::Review, Some("89abcde")).await;
     colony.park(&asking, fence, WaitKind::PullRequest, Some(&pull_url(8))).await;
     put(&js, "pull.quang.ants.8", &pull_at(8, "89abcde", &short, json!([approval("quang/dev-a", "abc1234")]))).await;

@@ -113,8 +113,26 @@ All state types implement `Serialize` and `Deserialize` with JSON wire-snapshot 
 | `meta.<source>` | `ForgeMeta` | `base_url: String` (no trailing slash), `covered: DateTime<Utc>` (RFC 3339 UTC, NATS-clock watermark from `clock.<source>`), `account: String` (required, `is_name`: the account of the bus this forge serves), `boards_covered: Option<DateTime<Utc>>` (optional, omitted when `None`: NATS-clock watermark covering boards of other accounts) |
 | `clock.<source>` | *(opaque marker)* | Written by the forge only to obtain a NATS server timestamp; ignored by ants wait evaluation |
 | `rename.<old>` | `ForgeRename` | `source`, `old`, `new` (strings). Both handles must be valid and distinct, and `old` must match the key. |
-| `pull.<account>.<repo>.<n>` | `ForgePull` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `pull: u64`, `url: String`, `head: String`, `task: Option<TaskId>`, `thread: Option<ThreadId>`, `state: ForgePullState` (`open` \| `closed` \| `landed`), `merge_sha: Option<String>`, `blockers: Vec<ForgeBlocker>` (`{kind, act, text}`), `merge_readiness: Option<ForgeMergeReadiness>`, `reviews: Vec<ForgeReview>` (`{reviewer: ForgeMember, verdict: ForgeReviewVerdict, sha, at?, body?, truncated?}`) |
+| `pull.<account>.<repo>.<n>` | `ForgePull` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `pull: u64`, `url: String`, `head: String`, `author_member: Option<ForgeMember>`, `last_pusher: Option<ForgeMember>`, `task: Option<TaskId>`, `thread: Option<ThreadId>`, `state: ForgePullState` (`open` \| `closed` \| `landed`), `merge_sha: Option<String>`, `blockers: Vec<ForgeBlocker>` (`{kind, act, text}`), `merge_readiness: Option<ForgeMergeReadiness>`, `reviews: Vec<ForgeReview>` (`{reviewer: ForgeMember, verdict: ForgeReviewVerdict, sha, at?, body?, truncated?}`) |
 | `run.<account>.<repo>.<run_id>` | `ForgeRun` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `run_id: String`, `url: String`, `pull: Option<u64>`, `name: String`, `sha: String`, `state: ForgeRunState` (`queued` \| `running` \| `success` \| `failure` \| `cancelled` \| `skipped`), `runner: Option<String>`, `summary: Option<String>`, `log_tail: Option<String>` |
+
+The review keeper uses the qualified `author_member` and `last_pusher` on the current open pull. For the initial
+head, publish the member who supplied that head as `last_pusher`. Publish both fields with the new head on each push.
+Resolve account aliases from the active source before comparing members. A known member of another account excludes
+no local user. If provenance for the colony forge is missing, the keeper refuses new review waits with a reason
+that identifies the missing evidence. The author, last pusher and task worker are all excluded from review.
+A named alternate can take the primary's place only when the primary matches `author_member`. A primary excluded
+solely as the last pusher or task worker requires a policy correction before the review wait can proceed.
+The keeper rechecks armed review waits during its 60-second repair cycle. Ordinary pull and check waits continue
+to read the same pull record.
+
+For an Anthub rollout, verify that the deployed forge publishes both members on existing open pulls and new pushes
+before upgrading the signer. Inventory named rules on each board with `ants board list --json` and `ants board show PREFIX --json`.
+For Solid Squid, apply `--review design=ant:impa,ant:zelda --review code=team:solid-squid` when the colony
+operator approves the policy. The board command replaces the full review policy. On authorized fixtures, verify
+the normal Impa route, the Zelda alternate for an Impa-authored PR, and a separate code reviewer.
+Verify refusal when Impa only pushed another member's PR and when Zelda pushed an Impa-authored PR. Coordinate the matching Anthub approval rule through the rollout task. The board routes work and the
+forge enforces its own merge rules.
 
 The optional `merge_readiness` object records current merge evidence independently of blockers and reviews.
 

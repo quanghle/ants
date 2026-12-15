@@ -14,6 +14,8 @@ fn pull(blockers: &[(&str, bool)]) -> ForgePull {
         pull: 7,
         url: "https://hub.example/quang/ants#7".to_owned(),
         head: "abc1234".to_owned(),
+        author_member: None,
+        last_pusher: None,
         task: None,
         thread: None,
         state: ForgePullState::Open,
@@ -110,10 +112,12 @@ fn a_review_task_with_no_head_closes_only_from_a_verdict_of_the_pulls_head() {
     let mut pull = pull(&[]);
     pull.reviews = vec![approved("0000000")];
     assert!(last_review(&pull, None, by).is_none(), "a verdict of an earlier commit");
-    assert!(last_review(&pull, Some("0000000"), by).is_some(), "the head under review is that commit");
+    assert!(last_review(&pull, Some("0000000"), by).is_none(), "the pull has advanced");
     pull.reviews.push(approved("ABC1234FFFF"));
+    assert!(last_review(&pull, None, by).is_none(), "a prefix is insufficient");
+    pull.head = "abc1234ffff".into();
     assert_eq!(last_review(&pull, None, by).map(|r| r.sha.as_str()), Some("ABC1234FFFF"));
-    assert!(last_review(&pull, Some("abc1234"), by).is_some());
+    assert!(last_review(&pull, Some("abc1234ffff"), by).is_some());
     pull.head = String::new();
     pull.reviews = vec![approved("")];
     assert!(last_review(&pull, None, by).is_none(), "no commit is known");

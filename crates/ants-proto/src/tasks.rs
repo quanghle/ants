@@ -936,6 +936,10 @@ pub struct ReviewRule {
     /// Who reviews it: a named ant or human; or, for a team, the ant under it with the fewest open reviews, other than
     /// the author and the task's other reviewers, ties by name.
     pub by: Assignee,
+    /// A named peer to use when the primary authored the colony-forge pull request. Without colony-forge
+    /// provenance, the alternate applies when the primary worked on the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate: Option<Assignee>,
 }
 
 /// Who took a task of untrusted origin out of triage, and when.
@@ -1123,6 +1127,14 @@ pub fn check_reviews(rules: &[ReviewRule]) -> Result<(), String> {
     for (i, rule) in rules.iter().enumerate() {
         check_area(&rule.aspect)
             .map_err(|_| format!("invalid review aspect {:?}: use 1-64 of a-z, 0-9 and '-'", rule.aspect))?;
+        if let Some(alternate) = &rule.alternate {
+            if matches!(rule.by, Assignee::Team { .. }) || matches!(alternate, Assignee::Team { .. }) {
+                return Err(format!("review alternate for {} requires two named reviewers", rule.aspect));
+            }
+            if alternate == &rule.by {
+                return Err(format!("review alternate for {} must differ from the primary reviewer", rule.aspect));
+            }
+        }
         if rules[..i].iter().any(|r| r.aspect == rule.aspect) {
             return Err(format!("the review aspect {} is named twice", rule.aspect));
         }

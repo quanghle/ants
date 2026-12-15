@@ -498,6 +498,12 @@ pub struct ForgePull {
     pub url: String,
     /// The commit at the head of the pull request.
     pub head: String,
+    /// The pull request author, when known, possibly from another account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_member: Option<ForgeMember>,
+    /// The member who pushed this head, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pusher: Option<ForgeMember>,
     /// The task whose result it is, if the forge knows one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskId>,
@@ -845,6 +851,8 @@ mod tests {
             pull: 7,
             url: url.to_owned(),
             head: "abc1234".to_owned(),
+            author_member: None,
+            last_pusher: None,
             task: None,
             thread: None,
             state: ForgePullState::Open,
@@ -853,6 +861,24 @@ mod tests {
             blockers: Vec::new(),
             reviews: Vec::new(),
         }
+    }
+
+    #[test]
+    fn pull_provenance_is_optional_and_account_qualified() {
+        let pull = pull("quang/ants", "https://hub.example/quang/ants#7");
+        let mut value = serde_json::to_value(&pull).unwrap();
+        for key in ["author_member", "last_pusher"] {
+            assert!(value.get(key).is_none());
+            let mut bare = value.clone();
+            bare[key] = "impa".into();
+            assert!(serde_json::from_value::<ForgePull>(bare).is_err());
+        }
+        assert_eq!(serde_json::from_value::<ForgePull>(value.clone()).unwrap(), pull);
+        value["author_member"] = "other/impa".into();
+        value["last_pusher"] = "third/zelda".into();
+        let foreign: ForgePull = serde_json::from_value(value.clone()).unwrap();
+        foreign.check("quang", "ants", 7).unwrap();
+        assert_eq!(serde_json::to_value(foreign).unwrap(), value);
     }
 
     fn run(repo: &str, url: &str) -> ForgeRun {

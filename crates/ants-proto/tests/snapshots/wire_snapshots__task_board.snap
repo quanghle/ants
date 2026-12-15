@@ -20,6 +20,10 @@ expression: value
       "by": {
         "kind": "ant",
         "ant": "impa"
+      },
+      "alternate": {
+        "kind": "ant",
+        "ant": "zelda"
       }
     },
     {

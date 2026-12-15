@@ -269,7 +269,9 @@ impl Checker<'_> {
             return Ok(Look::Waits);
         };
         let children = stores.descendants(&wait.task).await?;
-        if let Some(output) = crate::tasks::reviews::verdict(&wait.task, &children, round) {
+        if let Some(board) = stores.board(&wait.task.board()).await?
+            && let Some(output) = crate::tasks::reviews::verdict(&wait.task, &children, round, &board.reviews)
+        {
             return Ok(Look::Tell(WaitOutcome::Fired, output));
         }
         pass.follow.insert(format!("{}.>", wait.task.key()));

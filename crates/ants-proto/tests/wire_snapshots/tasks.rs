@@ -114,23 +114,6 @@ fn a_task_as_folded_from_its_log() {
         Assignee::Human { human: user("alice") },
     ];
     snap("task_assignees", &assignees.to_vec());
-    let board = Board {
-        prefix: "sq".parse().unwrap(),
-        title: "solid-squid".to_owned(),
-        description: Some("The Solid port of squid.".to_owned()),
-        team: user("backend"),
-        owner: user("alice"),
-        created_by: user("alice"),
-        created_at: at(0),
-        paused: Some(BoardPause { by: user("alice"), at: at(4) }),
-        reviews: vec![
-            ReviewRule { aspect: "architecture".to_owned(), by: Assignee::Ant { ant: user("impa") } },
-            ReviewRule { aspect: "code".to_owned(), by: Assignee::Team { team: user("backend") } },
-            ReviewRule { aspect: "design".to_owned(), by: Assignee::Human { human: user("alice") } },
-        ],
-        channel: Some(channel()),
-    };
-    snap("task_board", &board);
     let review = ReviewOf {
         aspect: "code".to_owned(),
         head: Some("4f2a9c1".to_owned()),
@@ -147,6 +130,31 @@ fn a_task_as_folded_from_its_log() {
         AttemptTrails::Exempt { by: TrailExemption::Colony },
     ];
     snap("task_trail_rules", &rules);
+}
+
+#[test]
+fn a_board_and_its_review_policy() {
+    let board = Board {
+        prefix: "sq".parse().unwrap(),
+        title: "solid-squid".to_owned(),
+        description: Some("The Solid port of squid.".to_owned()),
+        team: user("backend"),
+        owner: user("alice"),
+        created_by: user("alice"),
+        created_at: at(0),
+        paused: Some(BoardPause { by: user("alice"), at: at(4) }),
+        reviews: vec![
+            ReviewRule {
+                aspect: "architecture".to_owned(),
+                by: Assignee::Ant { ant: user("impa") },
+                alternate: Some(Assignee::Ant { ant: user("zelda") }),
+            },
+            ReviewRule { aspect: "code".to_owned(), by: Assignee::Team { team: user("backend") }, alternate: None },
+            ReviewRule { aspect: "design".to_owned(), by: Assignee::Human { human: user("alice") }, alternate: None },
+        ],
+        channel: Some(channel()),
+    };
+    snap("task_board", &board);
 }
 
 #[test]
@@ -199,6 +207,7 @@ fn task_events_and_every_change() {
         TaskChange::ReviewAsked {
             head: Some("4f2a9c1".to_owned()),
             pull_request: Some("https://github.com/acme/nav/pull/7".to_owned()),
+            reviewer: Some(Assignee::Ant { ant: user("zelda") }),
             round: at(5),
         },
     ];

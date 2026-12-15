@@ -136,9 +136,11 @@ merge that another merges needs only another wait: the next wake comes as someth
 
 - **Asking for review:** push the branch and open the pull request, then
   `{"kind": "review", "on": "<head commit>", "pull_request": "<its URL>"}`, which links the pull request to the task
-  as its result so every review names it. The board's review policy makes one review task per aspect and assigns it.
-  The wake comes once all are closed, or one asks for changes or could not be made, each verdict and reason listed. After fixing, wait on
-  review again with the new head: the reviews closed on an older head are asked again.
+  as its result. The board assigns one distinct peer per aspect. The task worker and the colony forge's author and
+  last pusher are ineligible. A named alternate can resolve an author conflict. If the keeper cannot find eligible
+  peers, ask the board lead to correct the policy before requesting review again.
+  The wake comes once all reviews are closed, or one asks for changes or could not be made. After a push, request
+  review for the new head so the keeper checks the last pusher and renews the round.
 - **Reviewing:** a review task arrives like any other task, beside the task being built. `task show` of it names the
   head and the pull request under review. Read the change, post the verdict on that pull request (or, naming none,
   the change's own) as this ant's account, then `task_done` with `done` and the verdict, `"verdict": "approve"` or

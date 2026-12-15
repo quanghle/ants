@@ -44,9 +44,9 @@ pub(crate) enum BoardCommand {
         /// What the board is for, up to 4000 characters.
         #[arg(long, value_name = "TEXT")]
         description: Option<String>,
-        /// A rule of its review policy, once per aspect: `ASPECT=ant:NAME`, `ASPECT=human:NAME`, or `ASPECT=team:NAME`
-        /// for the ant under the team with the fewest open reviews, other than the author. A task waiting on review
-        /// gets a review task of each rule.
+        /// One review rule per aspect. Use ASPECT=ant:NAME, ASPECT=human:NAME or ASPECT=team:NAME.
+        /// Append a named alternate for an author conflict with a comma, as in architecture=ant:impa,ant:zelda.
+        /// Team rules choose an eligible team member with the fewest open reviews.
         #[arg(long = "review", value_name = "ASPECT=WHO", value_parser = tasks::parse_review)]
         reviews: Vec<ReviewRule>,
         /// The channel where the threads of its tasks start, which has to exist; the ants under the team are added to
@@ -412,13 +412,15 @@ async fn check(nats: &Nats<'_>, js: &async_nats::jetstream::Context, stores: &St
     }
     let directory = directory(stores).await?;
     for rule in &board.reviews {
-        let known = match &rule.by {
-            Assignee::Ant { ant } => stores.is_ant(ant).await?,
-            Assignee::Team { team } => directory.is_team(team),
-            Assignee::Human { human } => humans.contains(human),
-        };
-        if !known {
-            bail!("the review of {} names {}, which the bus does not know", rule.aspect, rule.by);
+        for reviewer in std::iter::once(&rule.by).chain(&rule.alternate) {
+            let known = match reviewer {
+                Assignee::Ant { ant } => stores.is_ant(ant).await?,
+                Assignee::Team { team } => directory.is_team(team),
+                Assignee::Human { human } => humans.contains(human),
+            };
+            if !known {
+                bail!("the review of {} names {reviewer}, which the bus does not know", rule.aspect);
+            }
         }
     }
     Ok(())

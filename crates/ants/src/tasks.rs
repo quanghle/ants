@@ -198,27 +198,39 @@ pub fn parse_verdict(s: &str) -> Result<ants_proto::ReviewVerdict, String> {
         .map_err(|_| format!("{s}: a verdict is approve or changes"))
 }
 
-/// A rule of a board's review policy as the command line names it: `ASPECT=ant:NAME`, `ASPECT=team:NAME` (the ant
-/// under the team with the fewest open reviews) or `ASPECT=human:NAME`.
+/// A board review rule as the command line names it, with an optional named alternate after a comma.
 pub fn parse_review(s: &str) -> Result<ants_proto::ReviewRule, String> {
-    let usage = || format!("{s}: a review rule is ASPECT=ant:NAME, ASPECT=team:NAME or ASPECT=human:NAME");
+    let usage = || format!("{s}: use ASPECT=ant:NAME[,ant:PEER], ASPECT=human:NAME[,human:PEER] or ASPECT=team:NAME");
     let (aspect, who) = s.split_once('=').ok_or_else(usage)?;
-    let (kind, name) = who.split_once(':').ok_or_else(usage)?;
-    let name: UserId = name.trim().parse().map_err(|e| format!("{s}: {e}"))?;
-    let by = match kind.trim() {
-        "ant" => Assignee::Ant { ant: name },
-        "team" => Assignee::Team { team: name },
-        "human" => Assignee::Human { human: name },
-        _ => return Err(usage()),
+    let parse = |who: &str| {
+        let (kind, name) = who.split_once(':').ok_or_else(usage)?;
+        let name: UserId = name.trim().parse().map_err(|e| format!("{s}: {e}"))?;
+        match kind.trim() {
+            "ant" => Ok(Assignee::Ant { ant: name }),
+            "team" => Ok(Assignee::Team { team: name }),
+            "human" => Ok(Assignee::Human { human: name }),
+            _ => Err(usage()),
+        }
     };
-    let rule = ants_proto::ReviewRule { aspect: aspect.trim().to_owned(), by };
+    let (primary, alternate) = who.split_once(',').map_or((who, None), |(by, alternate)| (by, Some(alternate)));
+    let rule = ants_proto::ReviewRule {
+        aspect: aspect.trim().to_owned(),
+        by: parse(primary)?,
+        alternate: alternate.map(parse).transpose()?,
+    };
     ants_proto::check_reviews(std::slice::from_ref(&rule)).map_err(|e| format!("{s}: {e}"))?;
     Ok(rule)
 }
 
 /// A board's review policy in a line, as `ants board` prints it.
 pub fn reviews_text(rules: &[ants_proto::ReviewRule]) -> String {
-    let rules: Vec<String> = rules.iter().map(|r| format!("{} by {}", r.aspect, r.by)).collect();
+    let rules: Vec<String> = rules
+        .iter()
+        .map(|r| match &r.alternate {
+            Some(alternate) => format!("{} by {} (alternate {alternate})", r.aspect, r.by),
+            None => format!("{} by {}", r.aspect, r.by),
+        })
+        .collect();
     rules.join(", ")
 }
 
