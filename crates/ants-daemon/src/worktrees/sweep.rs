@@ -8,9 +8,9 @@
 //! A sweep goes through four steps:
 //!
 //! 1. **Classify** each worktree on disk. Work in flight on its thread (a message in hand, a harness starting, a prompt
-//!    running, background work watched), a live attempt of the thread or of a task another live wait waits on, and a
-//!    task lost or stalled that stays with the ant, all keep a worktree: never removed, nor evicted for the cap or the
-//!    disk floor. So does a board that could not be read: the sweep is closed on any doubt.
+//!    running, background work watched or still running), a live attempt of the thread or of a task another live wait
+//!    waits on, and a task lost or stalled that stays with the ant all keep a worktree: never removed, nor evicted for the
+//!    cap or the disk floor. So does a board that could not be read: the sweep is closed on any doubt.
 //!    A task's ended attempt (the task done or failed, or no longer the ant's), a thread with no task idle for
 //!    `NO_TASK_IDLE_AFTER` and a thread whose session expired are removed when nothing would be lost
 //!    (`Worktrees::verify`); another thread with no task stays while it is young.
@@ -116,7 +116,7 @@ pub struct Report {
 impl Sweeper {
     /// A sweeper reading the space of file systems with `space`, which a test controls.
     #[cfg(test)]
-    fn reading_space(space: impl Fn(&Path) -> std::io::Result<disk::Space> + Send + Sync + 'static) -> Self {
+    pub(crate) fn reading_space(space: impl Fn(&Path) -> std::io::Result<disk::Space> + Send + Sync + 'static) -> Self {
         Self(Arc::new(Shared { space: Some(Arc::new(space)), ..Shared::default() }))
     }
 
@@ -422,6 +422,7 @@ impl<'a> Sweep<'a> {
                 return false;
             }
         };
+        ant.threads.refresh_background(&thread).await;
         let release = async |thread: &ThreadId| ant.threads.release(thread).await;
         match ant.worktrees.remove_verified(&thread, &verified, release).await {
             Ok(Outcome::Removed) => {

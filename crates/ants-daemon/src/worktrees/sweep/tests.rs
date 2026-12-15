@@ -45,6 +45,10 @@ impl Threads for Pool {
         Box::pin(async move { (!deaf).then(|| self.working.locked().contains(thread)) })
     }
 
+    fn refresh_background<'a>(&'a self, _: &'a ThreadId) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
     fn release<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             self.released.locked().push(thread.clone());

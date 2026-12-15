@@ -42,7 +42,7 @@ Merge the entries into an existing `env` table. Append after existing Git option
 
 One sweep serves the whole daemon, starting 30 seconds after the daemon does and then every 15 minutes (one at a time, none overlapping another). It walks the worktrees of every ant the daemon serves, those left behind by `worktrees = false` included, and removes a worktree, with its branch `ants/<ant>/<thread>`, only when nothing would be lost by it: every check passes unambiguously, else the worktree is kept and `<home>/worktrees.json` says why. A worktree is never removed, and never evicted for the cap or the disk floor, while any of these holds:
 
-- Work is in flight on its thread: a message in hand, the harness starting, a prompt running (a reply after `task_done` included) or background work watched.
+- Work is in flight on its thread: a message in hand, the harness starting, a prompt running (a reply after `task_done` included), or background commands still running or watched. This includes commands on threads without a task. The harness pool applies its usual [background work retention rules](harnesses.md#harness-protocols).
 - A live attempt of the thread's task is the ant's, or the task is the one another live wait waits on (a wait on the task closing, or a parent's wait on the reviews of its review tasks).
 - The thread's task is lost, stalled, deferred or open and still the ant's: the worktree waits for the next attempt.
 - The task board, the queue, a task or the ant's harness pool could not be read: the sweep keeps what it cannot judge.

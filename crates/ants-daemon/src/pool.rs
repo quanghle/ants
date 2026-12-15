@@ -185,11 +185,11 @@ enum Slot {
 }
 
 impl Slot {
-    /// Whether work is in flight: the harness starting, a prompt running or background work watched.
+    /// Whether the harness is starting, has a prompt in flight, or has background work watched or still running.
     fn working(&self) -> bool {
         match self {
             Self::Starting => true,
-            Self::Ready(live) => live.busy > 0 || live.watch.is_some(),
+            Self::Ready(live) => live.busy > 0 || live.watch.is_some() || live.session.has_known_background(),
         }
     }
 }
@@ -382,15 +382,34 @@ impl Pool {
     }
 
     /// Whether work is in flight on the thread: a message of it in hand, its harness starting, a prompt running or
-    /// background work watched. Its worktree is never removed meanwhile ([`crate::worktrees::sweep`]).
+    /// background work watched or still running. Its worktree is never removed meanwhile ([`crate::worktrees::sweep`]).
     pub(crate) fn working(&self, thread: &ThreadId) -> bool {
+        if let Some(work) = self.idle_work(thread) {
+            drop(work.running());
+        }
         let slots = self.slots();
         let in_hand = self.in_hand.locked();
         in_hand.contains(thread) || slots.get(thread).is_some_and(Slot::working)
     }
 
+    /// Refresh what an idle session left running before the sweep takes the worktree lock.
+    pub(crate) async fn refresh_background(&self, thread: &ThreadId) {
+        if let Some(work) = self.idle_work(thread) {
+            work.reread().await;
+            drop(work.running());
+        }
+    }
+
+    fn idle_work(&self, thread: &ThreadId) -> Option<Work> {
+        match self.slots().get(thread) {
+            Some(Slot::Ready(live)) if live.busy == 0 && live.watch.is_none() => Some(live.session.work()),
+            _ => None,
+        }
+    }
+
     /// Stop the thread's idle harness, which a removal of its worktree would leave with a directory gone. False, with
-    /// the harness left alone, when work is in flight on the thread ([`Pool::working`]), checked as it is stopped.
+    /// the harness left alone, when work is in flight. Uses the recorded background work while the sweep holds the
+    /// worktree lock. The sweep refreshes it before taking that lock ([`Pool::refresh_background`]).
     pub(crate) fn release_idle(&self, thread: &ThreadId) -> bool {
         let mut slots = self.slots();
         let in_hand = self.in_hand.locked();

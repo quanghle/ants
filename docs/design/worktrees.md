@@ -44,7 +44,8 @@ Each served ant that has either active worktrees (`Worktrees::find`) or worktree
 (reload, stop, or retirement):
 
 - `ant: UserId`, `home: PathBuf`, `worktrees: Arc<Worktrees>`, `isolate: bool`
-- `pool: Weak<Pool>` (to inspect live/busy/`in_hand`/watched slots and evict idle harnesses)
+- A link to the harness pool to check for messages in hand, live prompts and watched or running background work, and
+  to release idle harnesses.
 - `tasks: Option<crate::tasks::Stores>` (None on buses without `TASK_QUEUE_BUCKET`)
 - `trails: Option<Arc<dyn TrailChecks>>`, `allow: Vec<String>`, `unasked: bool`, `workdir: PathBuf`,
   `env: BTreeMap<String, String>` (the same remote-check context `tasks::waits::checker` uses)
@@ -90,9 +91,10 @@ Each sweep executes four phases across all currently registered ants:
      non-protected worktrees first).
    - Clean up orphaned branches `refs/heads/ants/<ant>/<thread>` that have no worktree directory on disk and hold no
      unpushed commits once their attempt ended or session expired.
-   - Immediately before each removal: acquire `Worktrees::changing`, re-verify live/busy/`in_hand`/watched guards,
-     evict any idle harness on that thread, re-verify git cleanliness, record the branch in `<home>/worktrees.json`
-     (`removed`), and delete the worktree under `Repository::changes.alone()`.
+   - Immediately before each removal, refresh the harness's background work. Then acquire `Worktrees::changing`,
+     recheck for work in flight using the recorded background work, release any idle harness on that thread,
+     re-verify git cleanliness, record the branch in `<home>/worktrees.json` (`removed`), and delete the worktree
+     under `Repository::changes.alone()`.
 4. **Persist cache.**
    - Atomically write `<home>/worktrees.json` (write sibling temp file, `fsync`/rename) for each ant, carrying cached
      sizes, kept reasons, and the latest filesystem free-space snapshot for `ants doctor`.
@@ -109,8 +111,8 @@ any of the following holds:
 1. **Prompt or background work in flight:**
    - `thread` is in `Pool::in_hand` (an inbox message is queued or running on this thread), OR
    - `Pool::slots` holds `Slot::Starting` for `thread`, OR
-   - `Pool::slots` holds `Slot::Ready(live)` with `live.busy > 0` (prompt running, including a final reply after
-     `task_done`) or `live.watch.is_some()` (watched background command running).
+   - `Pool::slots` holds `Slot::Ready(live)` with a prompt running (including a final reply after `task_done`), a
+     background command watch, or a background command still running.
 2. **Live attempt on the thread:**
    - `TASK_QUEUE_BUCKET` has an entry for `Assignee::Ant { ant }` with `thread == Some(thread)` and
      `reason ∈ {Running, Parked, WaitFired}`, OR
@@ -131,16 +133,17 @@ any of the following holds:
 
 An ended attempt's ACP harness often remains idle in `Pool::slots` for `idle_timeout` (default 10 minutes) after its
 last reply. Leaving an idle harness running with its `cwd` pointing into a deleted worktree would fail its next turn.
-When removing a worktree that passes all guards above, the sweeper checks `Pool::slots` under lock: if `Slot::Ready(live)`
-exists with `live.busy == 0`, `live.watch.is_none()`, and `thread` not in `Pool::in_hand`, it removes and closes that
-idle harness before unlinking the worktree. If a prompt started concurrently (`busy > 0`, `Slot::Starting`, or
-`in_hand`), the removal aborts cleanly.
+During classification, the pool checks which recorded background commands still run. Before taking the worktree lock
+for removal, the pool reads background work again with the pool lock released. The final release check uses the
+recorded background work under the pool lock. The sweeper can unlink the worktree once release succeeds. The harness
+pool's usual retention limits apply, and a later sweep can reclaim an eligible worktree once its background work ends
+or the pool stops its harness.
 
 ### Decision table
 
 | Thread category | Condition | Normal sweep | Cap / Floor |
 | --- | --- | --- | --- |
-| Any | Prompt running, `in_hand`, `Slot::Starting`, or watched background work | Never touched | Never touched |
+| Any | Prompt running, `in_hand`, `Slot::Starting`, or background work watched or still running | Never touched | Never touched |
 | Task thread | Live attempt (`Running`, `Parked`, `WaitFired`) | Never touched | Never touched |
 | Task thread | Another live wait waits on `task.id` | Never touched | Never touched |
 | Task thread | Attempt lost/stalled, `task.state ∈ {Open, Stalled, Deferred}` and `assignee == ant` | Kept for next attempt | Never touched |

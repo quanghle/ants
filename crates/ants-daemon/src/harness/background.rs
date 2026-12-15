@@ -57,10 +57,15 @@ impl Work {
     }
 
     /// What still runs of what is known.
-    pub(super) fn running(&self) -> Vec<Background> {
+    pub(crate) fn running(&self) -> Vec<Background> {
         let mut left = self.left.locked();
         left.retain(Background::runs);
         left.clone()
+    }
+
+    /// Whether the last listing or refresh found background work, without checking the processes again.
+    pub(super) fn has_known(&self) -> bool {
+        !self.left.locked().is_empty()
     }
 
     /// Read what runs now, the harness between turns ([`Runs::reread`]).

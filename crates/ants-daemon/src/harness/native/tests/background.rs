@@ -23,6 +23,159 @@ fn in_the_background(file: &Path, program: &str) -> Vec<String> {
     ]
 }
 
+/// Initialize the repository under the harness fixture so it is removed with the fixture.
+fn init_sweep_repo(repo: &Path) {
+    use crate::test_support::run;
+
+    std::fs::create_dir(repo).unwrap();
+    run(repo, &["init", "--quiet", "--initial-branch=main"]);
+    run(
+        repo,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    );
+}
+
+async fn age_worktree(
+    worktrees: &crate::worktrees::Worktrees,
+    thread: &ThreadId,
+    turn_returned_at: chrono::DateTime<chrono::Utc>,
+) {
+    // The current-thread pool spawns its last activity update as the prompt returns.
+    let state = worktrees.state();
+    ants_test_support::eventually_within(Duration::from_secs(10), "the prompt's final activity update", async || {
+        state.snapshot().worktrees[thread].last_active_at.is_some_and(|at| at >= turn_returned_at)
+    })
+    .await;
+    state.change(|state| {
+        state.worktrees.get_mut(thread).unwrap().last_active_at = Some(chrono::Utc::now() - chrono::Duration::days(8));
+        ((), true)
+    });
+}
+
+fn gated_sweep_command(cwd: &Path, pid: &Path, finish: &Path) -> Vec<String> {
+    // The stub receives the session directory over RPC, so the command enters it before writing its PID.
+    let program = format!(
+        r#"perl -e 'chdir shift or die $!; open my $pid, ">", shift or die $!; print $pid "$$\n"; close $pid; until (-e $ARGV[0]) {{ select undef, undef, undef, 0.02 }}' '{}' '{}' '{}'"#,
+        cwd.display(),
+        pid.display(),
+        finish.display(),
+    );
+    vec![
+        format!("!bg exec {}", setsid(&program)),
+        format!("!sh while [ ! -s '{}' ]; do sleep 0.05; done", pid.display()),
+        end_turn(3, 1),
+    ]
+}
+
+#[tokio::test]
+async fn sweep_keeps_background_commands_until_they_end() {
+    use crate::worktrees::{Worktrees, disk::Space, sweep, sweep::Threads as _};
+
+    if !ants_test_support::have("perl") || !ants_test_support::have("git") {
+        return;
+    }
+    let native = Fixture::new("native-background-sweep", "");
+    let repo = native.dir.join("repo");
+    let home = native.dir.join("home");
+    init_sweep_repo(&repo);
+    let ant = ants_test_support::user("dev-a");
+    let pool = pool(&native, 3).with_worktrees(Worktrees::find(&ant, &repo, &home).await.unwrap());
+    let worktrees = pool.swept_worktrees().unwrap();
+    let path = |thread: &ThreadId| home.join("worktrees").join(thread.as_str());
+    let sweeper = sweep::Sweeper::reading_space(|_| Ok(Space { volume: "test".into(), total: 100, free: 50 }));
+    let (link, answers) = sweep::channel();
+    let link = Arc::new(link);
+    let _registration = sweeper.register(sweep::Ant {
+        ant: ant.clone(),
+        worktrees: worktrees.clone(),
+        threads: link.clone(),
+        board: None,
+        checks: None,
+        cap: u64::MAX,
+    });
+
+    let [running, ended, watched] = ["running", "ended", "watched"].map(|name| name.parse::<ThreadId>().unwrap());
+    let notifications = Arc::new(Mutex::new(Vec::new()));
+    let mut checks = Vec::new();
+    for (run, thread) in [&running, &ended, &watched].into_iter().enumerate() {
+        let cwd = path(thread);
+        let pid_file = format!("{thread}.pid");
+        let finish = native.dir.join(format!("{thread}.finish"));
+        let checking = gated_sweep_command(&cwd, &native.dir.join(&pid_file), &finish);
+        script(&native, Some(run + 1), &[vec![], vec![hello()], vec![opened("n1")], checking]);
+        let reply = pool.run(thread, Prompt::new("check")).await.unwrap();
+        let turn_returned_at = chrono::Utc::now();
+        assert_eq!(native.received(run + 1)[1]["params"]["cwd"].as_str(), cwd.to_str());
+        let check = Killed(written_pid(&native.dir, &pid_file).await);
+        assert!(reply.background.iter().any(|command| command.pid == check.0.as_raw_nonzero().get()));
+        if thread == &watched {
+            let notifications = notifications.clone();
+            let tell = Arc::new(move |end| notifications.locked().push(end));
+            assert!(!pool.watch_background(thread, reply.harness, |left| left, tell).unwrap().is_empty());
+        }
+        age_worktree(&worktrees, thread, turn_returned_at).await;
+        checks.push((check, finish));
+    }
+
+    let finish = async |index: usize| {
+        let (check, file) = &checks[index];
+        std::fs::write(file, "").unwrap();
+        gone(check.0, "the check ended").await;
+    };
+    let verify = async {
+        finish(1).await;
+        let report = sweeper.sweep_once().await;
+        if report.removed.iter().any(|(_, thread)| thread == &running) {
+            let (check, _) = &checks[0];
+            gone(check.0, "the taskless check stopped by sweep").await;
+            panic!("sweep removed the taskless worktree and stopped its running check");
+        }
+        assert_eq!(
+            report.removed,
+            [(ant.clone(), ended.clone())],
+            "sweep state for the ended command: {:?}",
+            worktrees.state().snapshot().worktrees.get(&ended)
+        );
+        assert!(!path(&ended).exists());
+        assert_eq!(pool.live(), 2);
+        for (thread, index) in [(&running, 0), (&watched, 2)] {
+            let (check, _) = &checks[index];
+            assert!(path(thread).is_dir());
+            assert!(rustix::process::test_kill_process(check.0).is_ok());
+        }
+        assert!(!link.release(&running).await, "the release check also protects unwatched commands");
+        assert!(notifications.locked().is_empty());
+
+        finish(0).await;
+        assert_eq!(sweeper.sweep_once().await.removed, [(ant.clone(), running.clone())]);
+        assert!(!path(&running).exists());
+        assert_eq!(pool.live(), 1);
+
+        finish(2).await;
+        pool.check_idle().await;
+        assert_eq!(*notifications.locked(), [BackgroundEnd::Ended]);
+        assert_eq!(sweeper.sweep_once().await.removed, [(ant, watched.clone())]);
+        assert!(!path(&watched).exists());
+        assert_eq!(pool.live(), 0);
+    };
+    tokio::select! {
+        () = verify => {}
+        () = answers.serve(&pool) => unreachable!("the channel stays open"),
+    }
+}
+
 #[tokio::test]
 async fn an_idle_harness_is_kept_while_its_last_turn_left_a_command_running_in_the_background() {
     if !ants_test_support::have("perl") {

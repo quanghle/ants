@@ -293,6 +293,11 @@ impl Session {
         self.background.running()
     }
 
+    /// Whether background work is still recorded, without querying the processes.
+    pub(crate) fn has_known_background(&self) -> bool {
+        self.background.has_known()
+    }
+
     /// What runs in the background, to read it again.
     pub(crate) fn work(&self) -> Work {
         self.background.clone()

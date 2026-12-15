@@ -22,8 +22,11 @@ pub enum SessionState {
 /// What the sweeper asks about the threads of one ant.
 pub trait Threads: Send + Sync {
     /// Whether work is in flight on the thread: a message of it in hand, its harness starting, a prompt running or
-    /// background work watched. None when that could not be asked, which keeps the worktree.
+    /// background work watched or still running. None when that could not be asked, which keeps the worktree.
     fn working<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, Option<bool>>;
+
+    /// Refresh the harness's background work before taking the worktree lock for removal.
+    fn refresh_background<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, ()>;
 
     /// Stop the thread's idle harness before its worktree goes, once no work is in flight; false, with the harness left
     /// alone, when some is.
@@ -38,6 +41,7 @@ pub trait Threads: Send + Sync {
 
 enum Asked {
     Working(ThreadId, oneshot::Sender<bool>),
+    RefreshBackground(ThreadId, oneshot::Sender<()>),
     Release(ThreadId, oneshot::Sender<bool>),
     Session(ThreadId, oneshot::Sender<SessionState>),
     Expired(ThreadId, oneshot::Sender<()>),
@@ -69,6 +73,12 @@ impl Threads for Link {
         Box::pin(self.ask(|tx| Asked::Working(thread.clone(), tx)))
     }
 
+    fn refresh_background<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, ()> {
+        Box::pin(async {
+            self.ask(|tx| Asked::RefreshBackground(thread.clone(), tx)).await;
+        })
+    }
+
     fn release<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, bool> {
         Box::pin(async { self.ask(|tx| Asked::Release(thread.clone(), tx)).await.unwrap_or(false) })
     }
@@ -90,6 +100,10 @@ impl Answers {
         while let Some(asked) = self.0.recv().await {
             match asked {
                 Asked::Working(thread, tx) => drop(tx.send(pool.working(&thread))),
+                Asked::RefreshBackground(thread, tx) => {
+                    pool.refresh_background(&thread).await;
+                    let _ = tx.send(());
+                }
                 Asked::Release(thread, tx) => drop(tx.send(pool.release_idle(&thread))),
                 Asked::Session(thread, tx) => drop(tx.send(pool.session_of(&thread).await)),
                 Asked::Expired(thread, tx) => {
