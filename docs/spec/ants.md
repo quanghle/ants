@@ -139,12 +139,7 @@ them, 255 GB with their build outputs, and its disk was 93% full (quang, 2026-12
   ants-app).
 - **A floor for the machine.** With less than 15% of its disk free, the daemon removes worktrees with nothing to lose
   across its ants, of the threads idle longest first, as many ants each under its cap can still fill a disk together
-  (quang, 2026-12-10, ants-app). The floor is set in the config file, as a share and, optionally, a size, whichever asks
-  more (ganondorf, 2026-12-15, ants-28a).
-- **Build outputs go before worktrees.** Below the floor, the daemon first deletes the ignored `target/` of worktrees
-  with no live work, attempt or task staying with the ant, idlest first, only when nothing in it was written for an hour
-  (a recent write being the only sign of a build in use) and never while the board cannot be read; source and branches
-  stay (ganondorf, 2026-12-15, ants-28a).
+  (quang, 2026-12-10, ants-app).
 - **Neither cap nor floor removes unsaved or live work**: when that alone passes them, the worktrees stay and
   `ants doctor` warns.
 - **A message after the worktree went** gets the thread a new worktree on the branch the removed one was on, from the
@@ -158,9 +153,7 @@ The rule offers, on each surface: in `ants doctor`, the kept worktrees above and
 the CLI, in admin orders and in the MCP tool `retire_ant`, the kept worktrees a retirement names; in `contrib/skills/`,
 the `pr-blocked` trail reporting the head commit a pull request merged, which tells what it included; in the docs,
 `docs/config/worktrees.md` saying when a worktree goes, when it is kept, the cap's setting and the floor (quang,
-2026-12-10, ants-app). `ants doctor` names the floor in effect against the disk's free space, and `scripts/check.sh`
-refuses to build below a floor of its own, listing the idle `target/` directories and deleting none (ganondorf,
-2026-12-15, ants-28a). `ants chat` and the web client offer nothing for it: removal needs no one's action, and the next
+2026-12-10, ants-app). `ants chat` and the web client offer nothing for it: removal needs no one's action, and the next
 attempt's wake already names a branch left unpushed ([tasks.md](tasks.md#attempts)).
 
 ## Threads and prompts
