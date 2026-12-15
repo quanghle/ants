@@ -110,7 +110,8 @@ kill -9 "$killed"
 kill -9 "$(cat "$work/orphan")"
 start after
 until_true started after || fail "the slot of a killed run was not reclaimed"
-grep -q 'reclaiming slots entry' "$work/after.log" || fail "the reclaim is not reported"
+grep -qE "reclaiming slots entry [0-9]+ of dead pid $killed\$" "$work/after.log" ||
+    fail "the reclaim is not reported, once with the dead pid: $(grep reclaiming "$work/after.log")"
 finish after
 until_true held 0 || fail "slot left behind after the reclaim"
 

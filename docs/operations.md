@@ -408,4 +408,5 @@ that holder, which cannot change meanwhile, so a lock taken since is never touch
 the lock is changing hands, never that its holder died. A lock directory left without an owner file for about 4
 seconds is removed with `rmdir`, which fails once an owner file is linked into it, and a run that made the lock
 directory but could not link its owner file into it removes the directory at once. Owner files (`lock-owner.PID`) and
-`lock.break.*` claims left by dead processes are removed by the next waiter. `scripts/test-check-slot.sh` tests the gate in a throwaway directory.
+`lock.break.*` claims left by dead processes are removed by the next waiter. `scripts/test-check-slot.sh` tests the
+gate in a throwaway directory.

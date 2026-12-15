@@ -214,13 +214,14 @@ slot_sweep() {
 
 # Under the lock: removes the entries slot_sweep found dead or incomplete that are still there unchanged.
 slot_reclaim() {
-    local i f pid
+    local i f pid why
     [ ${#slot_dead_files[@]} -gt 0 ] || return 0
     for i in "${!slot_dead_files[@]}"; do
         f=${slot_dead_files[$i]}
         [ -f "$f" ] && [ "$(cat "$f" 2>/dev/null)" = "${slot_dead_texts[$i]}" ] || continue
         pid=${slot_dead_texts[$i]%%$'\n'*}
-        slot_say "reclaiming $(basename "$(dirname "$f")") entry $(basename "$f") ${pid:+of dead pid $pid}${pid:-left incomplete}"
+        if [ -n "$pid" ]; then why="of dead pid $pid"; else why="left incomplete"; fi
+        slot_say "reclaiming $(basename "$(dirname "$f")") entry $(basename "$f") $why"
         rm -f "$f"
     done
     slot_dead_files=() slot_dead_texts=()
