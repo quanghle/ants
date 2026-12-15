@@ -19,6 +19,8 @@ slot_dir=${ANTS_CHECK_SLOT_DIR:-/tmp/ants-check-slots}
 slot_poll=${ANTS_CHECK_SLOT_POLL:-2}
 slot_ticket=
 slot_held=
+slot_locking=
+slot_pending=
 
 slot_say() {
     printf 'check-slot: %s\n' "$*" >&2
@@ -52,7 +54,17 @@ slot_lock() {
     local tries=0 owner="$slot_dir/lock-owner.$$"
     # The owner file is renamed into place whole, so that no one reads it half-written.
     printf '%s\n%s\n' "$$" "$(slot_lstart $$)" >"$owner"
-    until mkdir "$slot_dir/lock" 2>/dev/null && mv "$owner" "$slot_dir/lock/owner" 2>/dev/null; do
+    # A signal is deferred between the mkdir and the mv, as an exit there would leave a lock owned by no one, which
+    # the release on exit could not tell for its own.
+    while :; do
+        slot_locking=1
+        if mkdir "$slot_dir/lock" 2>/dev/null && mv "$owner" "$slot_dir/lock/owner" 2>/dev/null; then
+            slot_locking=
+            [ -z "$slot_pending" ] || exit "$slot_pending"
+            return 0
+        fi
+        slot_locking=
+        [ -z "$slot_pending" ] || { rm -f "$owner"; exit "$slot_pending"; }
         # A signal ending the shell while it held the lock releases the slot under that same lock.
         if [ "$(head -n 1 "$slot_dir/lock/owner" 2>/dev/null)" = "$$" ]; then
             rm -f "$owner"
@@ -114,10 +126,21 @@ slot_status() {
     slot_list queue
 }
 
+# Exits with status $1 on a signal, unless slot_lock is taking the lock: then once it has.
+slot_signal() {
+    if [ -n "$slot_locking" ]; then slot_pending=$1; else exit "$1"; fi
+}
+
+# Releases the slot or queue entry, and the lock if a signal ended the shell holding it. A further signal is ignored.
 slot_release() {
-    [ -n "$slot_ticket" ] || return 0
-    if slot_lock; then
-        rm -f "$slot_dir/slots/$slot_ticket" "$slot_dir/queue/$slot_ticket"
+    trap '' HUP INT TERM
+    slot_pending=
+    if [ -n "$slot_ticket" ]; then
+        if slot_lock; then
+            rm -f "$slot_dir/slots/$slot_ticket" "$slot_dir/queue/$slot_ticket"
+            slot_unlock
+        fi
+    elif [ "$(head -n 1 "$slot_dir/lock/owner" 2>/dev/null)" = "$$" ]; then
         slot_unlock
     fi
     slot_ticket=
@@ -141,9 +164,9 @@ slot_acquire() {
     mkdir -p "$slot_dir/slots" "$slot_dir/queue" || return 1
 
     trap slot_release EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    trap 'slot_signal 129' HUP
+    trap 'slot_signal 130' INT
+    trap 'slot_signal 143' TERM
 
     slot_lock || return 1
     next=$(cat "$slot_dir/next" 2>/dev/null || echo 0)

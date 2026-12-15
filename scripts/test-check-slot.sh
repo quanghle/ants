@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Tests of scripts/check-slot.sh, the machine-wide check slots: at most N runs hold a slot, the next waits and starts
 # when one frees, waiters are served in arrival order, a killed holder's slot is reclaimed, a signal releases a slot
-# and a queue entry, a waiter with another TZ and locale sees a live holder alive, the gate stops where ps cannot run,
-# a nested run takes no second slot, and ANTS_CHECK_SLOTS=0 skips the gate. Runs in seconds, in a
-# throwaway slot directory.
+# and a queue entry, also while it takes the lock, a waiter with another TZ and locale sees a live holder alive, the
+# gate stops where ps cannot run, a nested run takes no second slot, and ANTS_CHECK_SLOTS=0 skips the gate. Runs in
+# seconds, in a throwaway slot directory.
 set -euo pipefail
 
 gate=$(cd "$(dirname "$0")" && pwd)/check-slot.sh
@@ -36,9 +36,10 @@ until_true() {
     return 1
 }
 
-# Starts a run named $1 under the gate: it touches $1.started and holds its slot until $1.done exists.
+# Starts a run named $1 under the gate: it touches $1.started and holds its slot until $1.done exists, or the work
+# directory is gone, so that no run outlives the test.
 start() {
-    "$gate" sh -c "touch '$work/$1.started'; while [ ! -f '$work/$1.done' ]; do sleep 0.05; done" \
+    "$gate" sh -c "touch '$work/$1.started'; while [ ! -f '$work/$1.done' ] && [ -d '$work' ]; do sleep 0.05; done" \
         >"$work/$1.log" 2>&1 &
     pids+=($!)
     disown $!
@@ -66,8 +67,8 @@ start d
 until_true queued 1 || fail "the fourth run is not queued"
 sleep 0.5
 started d && fail "a fourth run started while three slots were held"
-grep -q 'waiting for a check slot (3 of 3 taken)' "$work/d.log" || fail "the waiting run does not say so"
-[ "$(grep -c '  pid ' "$work/d.log")" -ge 3 ] || fail "the waiting run does not list the three holders"
+until_true grep -q 'waiting for a check slot (3 of 3 taken)' "$work/d.log" || fail "the waiting run does not say so"
+until_true eval '[ "$(grep -c "  pid " "$work/d.log")" -ge 3 ]' || fail "the waiting run does not list the three holders"
 status_out=$("$gate" --status)
 grep -q 'slots: 3 of 3 taken' <<<"$status_out" || fail "--status does not show three slots taken"
 finish b
@@ -118,6 +119,34 @@ kill -TERM "${pids[${#pids[@]} - 2]}"
 until_true held 0 || fail "a holder's SIGTERM left its slot"
 until_true eval '! pgrep -f "$work/t.done" >/dev/null' || fail "SIGTERM did not stop the holder's command"
 started q && fail "the terminated waiter ran its command"
+
+# A SIGTERM between the lock's mkdir and the mv of its owner file, held open by a slow mkdir, still releases the queue
+# entry and the lock at once.
+mkdir "$work/slowmkdir"
+printf '#!/bin/sh\n/bin/mkdir "$@" || exit\ncase "$*" in */lock) sleep 1 ;; esac\n' >"$work/slowmkdir/mkdir"
+chmod +x "$work/slowmkdir/mkdir"
+start s
+until_true started s || fail "s did not start"
+(PATH="$work/slowmkdir:$PATH" exec "$gate" touch "$work/slow.ran" >"$work/slow.log" 2>&1) &
+slow=$!
+pids+=($slow)
+until_true queued 1 || fail "the slow waiter is not queued"
+ownerless() { [ -d "$ANTS_CHECK_SLOT_DIR/lock" ] && [ ! -f "$ANTS_CHECK_SLOT_DIR/lock/owner" ]; }
+until_true ownerless || fail "the slow waiter never took the lock's directory"
+kill -TERM "$slow"
+until_true queued 0 || fail "a SIGTERM while taking the lock left the waiter's queue entry"
+until_true eval '[ ! -d "$ANTS_CHECK_SLOT_DIR/lock" ]' || fail "a SIGTERM while taking the lock left the lock"
+# The same before the waiter's first lock wrote its queue entry: the lock is released.
+(PATH="$work/slowmkdir:$PATH" exec "$gate" touch "$work/slow.ran" >"$work/slow2.log" 2>&1) &
+slow=$!
+pids+=($slow)
+until_true ownerless || fail "the second slow waiter never took the lock's directory"
+kill -TERM "$slow"
+until_true eval '[ ! -d "$ANTS_CHECK_SLOT_DIR/lock" ]' || fail "a SIGTERM while first taking the lock left the lock"
+queued 0 || fail "a SIGTERM while first taking the lock left a queue entry"
+finish s
+until_true held 0 || fail "slots left behind after the SIGTERM while taking the lock"
+[ ! -f "$work/slow.ran" ] || fail "the waiter terminated while taking the lock ran its command"
 
 # A waiter whose TZ and locale differ from the holder's still sees the holder alive: it waits and reclaims nothing.
 start z
