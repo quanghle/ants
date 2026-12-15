@@ -1,5 +1,5 @@
 //! The task tools against a keeper of the daemon's own on a throwaway bus: `task` creates, lists and shows tasks and
-//! adds and removes labeled references,
+//! adds and removes labeled references, `task show` and `task why` name the unserved worker a ready task waits on,
 //! `task_wait` parks the task in hand on the session's thread and `task_done` closes it once its wait fired and a
 //! trail run is linked to its attempt, a thread holding no task has nothing to declare, a review's `task_done` done
 //! carries its verdict and waits for a trail or a reason for none, a pull request wait links the pull request named as
@@ -129,6 +129,36 @@ async fn an_ant_adds_and_removes_references_on_its_task_before_any_attempt() {
     assert!(ok && !text.contains("\nreference:") && text.contains("dev-b reference_removed:"), "{text}");
     let task = stores.last(&mine).await.unwrap().unwrap();
     assert!(task.attempt.is_none() && task.links.is_empty());
+}
+
+#[tokio::test]
+async fn show_and_why_name_the_unserved_worker_a_ready_task_waits_on() {
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, stores) = serving(&home("tasks-blockers"), "dev-b", &server).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let create = |assignee| {
+        let draft = TaskDraft { assignee, ..TaskDraft::new("Parse dates", 2) };
+        TaskRequest::new(
+            &Requester::Human(ants_test_support::human()),
+            TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft },
+        )
+    };
+    let (due, _) = applied(asker.ask(&create(Some(Assignee::Ant { ant: user("dev-a") }))).await.unwrap());
+    let (pooled, _) = applied(asker.ask(&create(None)).await.unwrap());
+    assert!(entry(&stores, "dev-a", &due).await.is_some(), "due to dev-a");
+    for action in ["show", "why"] {
+        let (ok, text) = call(&client, "task", serde_json::json!({"action": action, "task": due})).await;
+        assert!(ok, "{text}");
+        let line = text.lines().find(|l| l.starts_with("- unserved worker: task ")).unwrap_or_else(|| panic!("{text}"));
+        assert!(line.contains(&format!("task {due} (board sq, ")) && line.contains("assignee dev-a"), "{line}");
+        assert!(line.contains("dev-a is ") && line.contains("Next safe action: "), "{line}");
+        assert!(!line.contains("Parse dates"), "named by id alone: {line}");
+        let (ok, text) = call(&client, "task", serde_json::json!({"action": action, "task": pooled})).await;
+        assert!(ok && !text.contains("unserved worker"), "{text}");
+    }
 }
 
 #[tokio::test]

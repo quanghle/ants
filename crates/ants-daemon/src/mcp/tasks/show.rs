@@ -11,6 +11,7 @@ use ants_proto::{
 use chrono::Utc;
 use futures::StreamExt as _;
 
+use super::blocked;
 use super::{QuestionReads, TaskAccess};
 use crate::tasks::note::UNTRUSTED_TEXT;
 
@@ -69,8 +70,14 @@ pub(super) async fn list_board(
     Ok(text)
 }
 
-/// `task why`: every reason task `id` is not ready, its blockers read on whichever board they are.
-pub(super) async fn why(access: &TaskAccess, id: &TaskId) -> Result<String, String> {
+/// `task why`: every reason task `id` is not ready, its blockers read on whichever board they are, then the blocked
+/// work naming it, a ready task's too ([`blocked::naming`]), read within `budget`; the colony's entries are `colony`'s.
+pub(super) async fn why(
+    access: &TaskAccess,
+    id: &TaskId,
+    colony: impl Future<Output = Option<Vec<ColonyEntry>>>,
+    budget: std::time::Duration,
+) -> Result<String, String> {
     let history = read_task(access, id).await?;
     let board = access.stores.board_tasks(&id.board()).await.map_err(|e| format!("cannot read its board: {e:#}"))?;
     let mut set = TaskSet::new(board.tasks.into_iter().map(|s| s.task));
@@ -80,30 +87,51 @@ pub(super) async fn why(access: &TaskAccess, id: &TaskId) -> Result<String, Stri
         }
     }
     let reasons: Vec<NotReady> = set.why(&history.task, Utc::now());
-    if reasons.is_empty() {
-        return Ok(format!("Task {id} is ready."));
+    let mut text = if reasons.is_empty() {
+        format!("Task {id} is ready.")
+    } else {
+        let mut lines: Vec<String> = reasons.iter().map(|r| format!("- {r}")).collect();
+        lines.extend(ants_client::tasks::trail_gate(&history.task).map(|why| format!("- {why}")));
+        format!("Task {id} is not ready:\n{}", lines.join("\n"))
+    };
+    let blockers = async {
+        let read = blocked::read_boards(access).await?;
+        Ok::<_, String>(blocked::naming(access, &read, id, colony.await.as_deref()).await)
+    };
+    let blockers = match tokio::time::timeout(budget, blockers).await {
+        Ok(Ok(lines)) => lines,
+        Ok(Err(e)) => vec![format!("blockers: not read ({e})")],
+        Err(_) => vec!["blockers: not read (timed out)".to_owned()],
+    };
+    for line in blockers {
+        let _ = write!(text, "\n{line}");
     }
-    let mut lines: Vec<String> = reasons.iter().map(|r| format!("- {r}")).collect();
-    lines.extend(ants_client::tasks::trail_gate(&history.task).map(|why| format!("- {why}")));
-    Ok(format!("Task {id} is not ready:\n{}", lines.join("\n")))
+    Ok(text)
 }
 
-/// The tasks of every board whose dependency names `id`: what it blocks, and what is related to it.
-pub(super) async fn dependents(access: &TaskAccess, id: &TaskId) -> Result<Dependents, String> {
-    let boards = access.stores.boards().await.map_err(|e| format!("cannot read the boards: {e:#}"))?;
-    let mut set = TaskSet::default();
-    for board in boards {
-        let read = access
-            .stores
-            .board_tasks(&board.prefix)
-            .await
-            .map_err(|e| format!("cannot read board {}: {e:#}", board.prefix))?;
-        for stored in read.tasks {
-            set.insert(stored.task);
-        }
-    }
+/// The tasks of every board whose dependency names `id`, what it blocks and what is related to it, and the blocked work
+/// naming it ([`blocked::naming`]), read from every board by `deadline`; the colony's entries are `colony`'s.
+pub(super) async fn details(
+    access: &TaskAccess,
+    id: &TaskId,
+    colony: impl Future<Output = Option<Vec<ColonyEntry>>>,
+    deadline: tokio::time::Instant,
+) -> Result<Details, String> {
+    let read = blocked::read_boards(access).await?;
+    let set = &read.set;
     let of = |kind| set.dependents(id, kind).into_iter().map(|t| format!("{} ({})", t.id, t.state.as_str())).collect();
-    Ok(Dependents { blocks: of(DepKind::Blocks), related: of(DepKind::Related) })
+    let dependents = Dependents { blocks: of(DepKind::Blocks), related: of(DepKind::Related) };
+    let blockers = async { blocked::naming(access, &read, id, colony.await.as_deref()).await };
+    let blockers = tokio::time::timeout_at(deadline, blockers)
+        .await
+        .unwrap_or_else(|_| vec!["blockers: not read (timed out)".to_owned()]);
+    Ok(Details { dependents, blockers })
+}
+
+/// What `task show` reads of every board: what depends on the task, and the lines of the blocked work naming it.
+pub(super) struct Details {
+    pub(super) dependents: Dependents,
+    pub(super) blockers: Vec<String>,
 }
 
 /// What depends on a task, as `task show` lists it.
@@ -146,9 +174,9 @@ fn asked_lines(text: &mut String, asked: &Result<Vec<ants_client::questions::Ope
     }
 }
 
-fn dependent_lines(text: &mut String, dependents: &Result<Dependents, String>) {
-    match dependents {
-        Ok(dependents) => {
+fn dependent_lines(text: &mut String, details: &Result<Details, String>) {
+    match details {
+        Ok(Details { dependents, .. }) => {
             if !dependents.blocks.is_empty() {
                 let _ = writeln!(text, "blocks: {}", dependents.blocks.join(", "));
             }
@@ -162,31 +190,48 @@ fn dependent_lines(text: &mut String, dependents: &Result<Dependents, String>) {
     }
 }
 
-/// Neither a scan of every board nor a month of messages should hold up an already loaded task.
-pub(super) async fn show_with_details(
+fn blocker_lines(text: &mut String, details: &Result<Details, String>) {
+    match details {
+        Ok(Details { blockers, .. }) => {
+            for line in blockers {
+                let _ = writeln!(text, "{line}");
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(text, "blockers: not read ({e})");
+        }
+    }
+}
+
+/// Neither a scan of every board nor a month of messages should hold up an already loaded task: `details` gets
+/// the deadline `budget` sets, to cut its own reads short.
+pub(super) async fn show_with_details<D>(
     history: &TaskHistory,
-    dependencies: impl Future<Output = Result<Dependents, String>>,
+    details: impl FnOnce(tokio::time::Instant) -> D,
     questions: impl Future<Output = Result<Vec<ants_client::questions::Open>, String>>,
     colony: impl Future<Output = Vec<ColonyEntry>>,
     budget: std::time::Duration,
-) -> String {
+) -> String
+where
+    D: Future<Output = Result<Details, String>>,
+{
     let deadline = tokio::time::Instant::now() + budget;
     let colony = async { if Resume::needs_evidence(&history.task) { colony.await } else { Vec::new() } };
-    let (deps, asked, colony) = tokio::join!(
-        tokio::time::timeout_at(deadline, dependencies),
+    let (details, asked, colony) = tokio::join!(
+        tokio::time::timeout_at(deadline, details(deadline.checked_sub(budget / 4).unwrap_or(deadline))),
         tokio::time::timeout_at(deadline, questions),
         tokio::time::timeout_at(deadline, colony),
     );
-    let deps = deps.unwrap_or_else(|_| Err("timed out".into()));
+    let details = details.unwrap_or_else(|_| Err("timed out".into()));
     let asked = asked.unwrap_or_else(|_| Err("timed out".into()));
-    show(history, &deps, &asked, &colony.unwrap_or_default())
+    show(history, &details, &asked, &colony.unwrap_or_default())
 }
 
-/// A task with its latest events, as `task show` shows it, what depends on it (`dependents`) and the questions to
-/// humans open on its threads (`asked`).
+/// A task with its latest events, as `task show` shows it, what depends on it and the blocked work naming it
+/// (`details`) and the questions to humans open on its threads (`asked`).
 fn show(
     history: &TaskHistory,
-    dependents: &Result<Dependents, String>,
+    details: &Result<Details, String>,
     asked: &Result<Vec<ants_client::questions::Open>, String>,
     colony: &[ColonyEntry],
 ) -> String {
@@ -233,7 +278,7 @@ fn show(
     for dep in &task.deps {
         let _ = writeln!(text, "{}: {}", dep.kind.shown(), dep.on);
     }
-    dependent_lines(&mut text, dependents);
+    dependent_lines(&mut text, details);
     for link in &task.links {
         if let Link::Reference { label, url } = link {
             let _ = writeln!(text, "reference: {label}: {url}");
@@ -277,6 +322,7 @@ fn show(
     if let Some(resume) = Resume::of(task, colony, now) {
         let _ = writeln!(text, "execution: {}", resume.detail(now));
     }
+    blocker_lines(&mut text, details);
     if !task.body.is_empty() {
         let _ = writeln!(text, "\n{}", task.body);
     }
@@ -444,18 +490,22 @@ mod tests {
         let history = TaskHistory { task, last: 1, events: vec![] };
         let budget = Duration::ZERO;
         tokio::time::timeout(Duration::from_secs(1), async {
-            let text = show_with_details(&history, pending(), pending(), pending(), budget).await;
+            let text = show_with_details(&history, |_| pending(), pending(), pending(), budget).await;
             for line in [
                 "Read the report",
                 "Acceptance: Verified",
                 "dependents: not read (timed out)",
+                "blockers: not read (timed out)",
                 "open questions: not read (timed out)",
             ] {
                 assert!(text.contains(line), "{text}");
             }
-            let deps = Dependents { blocks: vec!["sq-b2 (active)".into()], related: vec![] };
-            let text = show_with_details(&history, ready(Ok(deps)), pending(), pending(), budget).await;
+            let dependents = Dependents { blocks: vec!["sq-b2 (active)".into()], related: vec![] };
+            let blockers = vec!["blockers:".to_owned(), "- wait cycle: task sq-a1".to_owned()];
+            let details = Details { dependents, blockers };
+            let text = show_with_details(&history, |_| ready(Ok(details)), pending(), pending(), budget).await;
             assert!(text.contains("blocks: sq-b2 (active)"), "{text}");
+            assert!(text.contains("blockers:\n- wait cycle: task sq-a1\n"), "{text}");
         })
         .await
         .unwrap();
