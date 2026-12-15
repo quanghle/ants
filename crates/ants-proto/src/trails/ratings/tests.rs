@@ -246,11 +246,51 @@ fn a_trail_whose_own_text_fits_outranks_one_found_through_ratings_whatever_their
 }
 
 #[test]
-fn a_trail_sharing_two_words_ranks_below_one_sharing_more() {
-    let search = finder(
-        "review rust changes",
-        &[("review-rust-changes", ""), ("rust-review", "Reviews a diff"), ("changes-only", "")],
-    );
-    let found = search.rank(&ThreadId::generate(), MAX_FIND_TRAILS);
-    assert_eq!(names(&found), ["review-rust-changes", "rust-review"]);
+fn rare_stems_outrank_common_stems_even_with_many_successful_ratings() {
+    let task = "fix a flaky test: race, run review";
+    for _ in 0..30 {
+        let mut finder = finder(task, &[("fix-flaky-test", "find the race"), ("gate", "fix test run review")]);
+        for i in 0..10 {
+            finder.trail(name(&format!("check-{i}")), "fix test run review", None, ());
+        }
+        for _ in 0..30 {
+            finder.rating(rating("gate", RatingOutcome::Worked, task, 9));
+        }
+        let found = finder.rank(&ThreadId::generate(), MAX_FIND_TRAILS);
+        assert_eq!(found[0].name.as_str(), "fix-flaky-test");
+        assert!(names(&found).contains(&"gate"));
+    }
+}
+
+fn owns(texts: &[&str]) -> Vec<BTreeSet<String>> {
+    texts.iter().map(|text| Query::own_words(&name("t"), text)).collect()
+}
+
+#[test]
+fn a_trail_covering_the_rare_words_of_a_search_is_closer_than_one_covering_generic_ones() {
+    let mut texts = vec!["Fixes a flaky test, finds the race", "Fix test run review diff"];
+    texts.extend(["fix test run review"; 10]);
+    let fits = Query::new("fix a flaky test: race, run review").fits(&owns(&texts));
+    assert_eq!(fits[0], Fit::Close, "flaky and race weigh much, and are covered");
+    assert_eq!(fits[1], Fit::Described, "fix test run review are in every text, and weigh little");
+}
+
+#[test]
+fn a_trail_covering_three_fifths_of_the_best_coverage_is_close_and_one_covering_less_is_not() {
+    let texts = ["alpha beta gamma delta kappa", "alpha beta gamma", "delta kappa", "sigma"];
+    let fits = Query::new("alpha beta gamma delta kappa sigma").fits(&owns(&texts));
+    assert_eq!(fits, [Fit::Close, Fit::Close, Fit::Described, Fit::Rated], "each word of the first three in two texts");
+}
+
+#[test]
+fn a_search_no_text_shares_two_words_with_has_no_close_fit() {
+    assert_eq!(Query::new("alpha beta").fits(&owns(&["alpha", "beta", "gamma"])), [Fit::Rated; 3]);
+    assert_eq!(Query::new("alpha beta").fits(&[]), Vec::<Fit>::new());
+    assert_eq!(Query::default().fits(&owns(&["alpha beta"])), [Fit::Rated]);
+}
+
+#[test]
+fn a_short_search_is_covered_by_a_text_sharing_all_of_it() {
+    let fits = Query::new("review").fits(&owns(&["Reviews a diff", "Deploys"]));
+    assert_eq!(fits, [Fit::Close, Fit::Rated]);
 }

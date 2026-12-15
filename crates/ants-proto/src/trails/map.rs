@@ -782,24 +782,25 @@ impl TrailMap {
     ) -> Vec<RankedEdge> {
         let mut known: BTreeMap<Place, EdgeSummary> =
             self.edges_from(None, None).into_iter().map(|summary| (summary.edge.to.clone(), summary)).collect();
-        let mut matching = BTreeMap::new();
-        let mut fits = BTreeMap::new();
-        for (place, description) in places {
-            let described = format!("{} {description}", place.at.as_deref().unwrap_or_default());
-            if self.retired.contains_key(place) || !self.is_saved(place) {
-                continue;
-            }
-            let fit = query.fit(&place.trail, &described);
+        let candidates: BTreeMap<&Place, BTreeSet<String>> = places
+            .into_iter()
+            .filter(|(place, _)| !self.retired.contains_key(*place) && self.is_saved(place))
+            .map(|(place, description)| {
+                let described = format!("{} {description}", place.at.as_deref().unwrap_or_default());
+                (place, Query::own_words(&place.trail, &described))
+            })
+            .collect();
+        let fits = query.fits(candidates.values());
+        let mut matching = Vec::new();
+        for ((place, _), fit) in candidates.into_iter().zip(fits) {
             if fit == Fit::Rated {
                 continue;
             }
-            fits.insert(place.clone(), fit);
             let start = MapEdge { from: None, outcome: None, to: place.clone() };
-            let summary = known.remove(place).unwrap_or_else(|| EdgeSummary::new(start));
-            matching.insert(place.clone(), summary);
+            matching.push((known.remove(place).unwrap_or_else(|| EdgeSummary::new(start)), fit));
         }
         let seed: [u8; 32] = Sha256::new().chain_update(query.seed(thread)).chain_update(b"start").finalize().into();
-        rank(&seed, matching.into_iter().map(|(place, summary)| (summary, fits[&place])))
+        rank(&seed, matching)
     }
 
     fn summaries(&self, wanted: impl Fn(&MapEdge) -> bool) -> Vec<EdgeSummary> {
