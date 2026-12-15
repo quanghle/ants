@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "generation": 7,
+  "source": "anthub-fixture",
+  "base_url": "https://forge.example",
+  "repo": "dev/solid-squid",
+  "at": "2026-12-14T14:41:00Z",
+  "window_start": "2026-12-14T14:30:00Z",
+  "window_end": "2026-12-14T14:40:00Z",
+  "completeness": "complete",
+  "groups_truncated": false,
+  "groups": [
+    {
+      "check": "test",
+      "test_id": "CodeBlock.windowing > 500 highlighted lines",
+      "variant": "chromium",
+      "shard": 2,
+      "signal": "budget_overrun",
+      "budget": {
+        "limit_us": 100000,
+        "comparison": "lt"
+      },
+      "executed_samples": 1,
+      "failed_samples": 0,
+      "exclusions": {
+        "infrastructure": 0,
+        "manual_retry": 0,
+        "automatic_retry": 0,
+        "reused": 0,
+        "unmeasured": 0,
+        "unknown": 0
+      },
+      "first_pass": {
+        "execution_order": 13,
+        "ended_at": "2026-12-14T14:32:00Z"
+      },
+      "last_pass": {
+        "execution_order": 13,
+        "ended_at": "2026-12-14T14:32:00Z"
+      },
+      "representatives": [
+        {
+          "run_id": "trial-2",
+          "attempt": 1,
+          "origin": "trial",
+          "pull": 40,
+          "lineage": "independent_exclusive",
+          "runner": "ci-12",
+          "head": "0000000000000000000000000000000000000028",
+          "tested_sha": "cccccccccccccccccccccccccccccccccccccccc",
+          "execution_order": 13,
+          "ended_at": "2026-12-14T14:32:00Z",
+          "outcome": "pass",
+          "measurement": {
+            "kind": "duration",
+            "elapsed_us": 99999
+          },
+          "run_url": "https://forge.example/dev/solid-squid/runs/trial-2"
+        }
+      ]
+    }
+  ]
+}

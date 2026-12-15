@@ -110,7 +110,8 @@ All state types implement `Serialize` and `Deserialize` with JSON wire-snapshot 
 
 | KV key in `ants_forge_state` | `ants-proto` type | Fields |
 |---|---|---|
-| `meta.<source>` | `ForgeMeta` | `base_url: String` (no trailing slash), `covered: DateTime<Utc>` (RFC 3339 UTC, NATS-clock watermark from `clock.<source>`), `account: String` (required, `is_name`: the account of the bus this forge serves), `boards_covered: Option<DateTime<Utc>>` (optional, omitted when `None`: NATS-clock watermark covering boards of other accounts) |
+| `meta.<source>` | `ForgeMeta` | `base_url: String` (no trailing slash), `covered: DateTime<Utc>` (RFC 3339 UTC, NATS-clock watermark from `clock.<source>`), `account: String` (required, `is_name`: the account of the bus this forge serves), `boards_covered: Option<DateTime<Utc>>` (optional, omitted when `None`: NATS-clock watermark covering boards of other accounts), `ci_recurrence: Option<ForgeCiCapability>` (optional, omitted when absent) |
+| `ci_recurrence.<account>.<repo>` | `ForgeCiRecurrence` | Versioned owner-account CI evidence for [Case 5](#ci-recurrence-snapshots-v1) |
 | `clock.<source>` | *(opaque marker)* | Written by the forge only to obtain a NATS server timestamp; ignored by ants wait evaluation |
 | `rename.<old>` | `ForgeRename` | `source`, `old`, `new` (strings). Both handles must be valid and distinct, and `old` must match the key. |
 | `pull.<account>.<repo>.<n>` | `ForgePull` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `pull: u64`, `url: String`, `head: String`, `author_member: Option<ForgeMember>`, `last_pusher: Option<ForgeMember>`, `task: Option<TaskId>`, `thread: Option<ThreadId>`, `state: ForgePullState` (`open` \| `closed` \| `landed`), `merge_sha: Option<String>`, `blockers: Vec<ForgeBlocker>` (`{kind, act, text}`), `merge_readiness: Option<ForgeMergeReadiness>`, `reviews: Vec<ForgeReview>` (`{reviewer: ForgeMember, verdict: ForgeReviewVerdict, sha, at?, body?, truncated?}`) |
@@ -167,12 +168,91 @@ Supporting enums and helpers exported by `ants_proto::forge`:
 - `ForgeReviewVerdict` (`Approve`, `Changes`, `#[serde(other)] Other`, `snake_case`; maps `Approve`/`Changes` to
   `ReviewVerdict`, ignoring unknown verdicts rather than failing deserialization of `ForgePull`)
 - `ForgeRunState` (`Queued`, `Running`, `Success`, `Failure`, `Cancelled`, `Skipped`, `snake_case`)
-- **Key constructors and parsers:** `ForgeKey::{meta(source), clock(source), rename(old), pull(account, repo, n), run(account, repo, run_id)}`,
+- **Key constructors and parsers:** `ForgeKey::{meta(source), clock(source), rename(old), pull(account, repo, n), run(account, repo, run_id), ci_recurrence(account, repo)}`,
   `ForgeKey::parse` (parsed by position so keyword-named accounts/repos round-trip) and `Display`;
   `ForgeKey::read(bytes)` reads and checks a value under its key, `ForgeValue::check(&key)` checks one in hand.
 - **Bus-forge URL parsers and formatters:** `ForgePullUrl` (`https://HOST/ACCOUNT/REPO#N`, `.key()` →
   `pull.<account>.<repo>.<n>`) and `ForgeRunUrl` (`https://HOST/ACCOUNT/REPO/runs/ID`, `.key()` →
   `run.<account>.<repo>.<run_id>`), shared by `ants-daemon` (`Checker` and `keeper/forge`) and bus forges (`anthub`).
+
+### CI recurrence snapshots v1
+
+[Case 5](colony-blockers.md#case-5-v1-notapplicable-without-forge--unknown-with-forge--plane-b-keeper-boundary-recurring-ci-failures-outside-a-change-recurringcifailure)
+uses the owner-account key `ci_recurrence.<account>.<repo>` in `ants_forge_state`. The active
+`ForgeMeta` can announce `ci_recurrence: {schema_version: 1, generation}`. A generation is a positive
+integer counter durable per source across restarts. A collector reset or live cutover advances it.
+Absent, malformed or unsupported capabilities leave existing meta, pull and run reads usable.
+
+- **Envelope.** The snapshot carries `schema_version`, `generation`, `source`, `base_url`, `repo`,
+  `at`, `window_start`, `window_end`, `completeness`, optional `reason`, `groups_truncated`, and
+  `groups`. The key and `repo` must agree. The capture window is `[window_start, window_end)` in UTC,
+  with `window_start < window_end <= at`. Capture starts at or after the explicit live cutover, with no
+  historical backfill. `completeness` is `complete`, `incomplete`, or `unknown`. Partial collection,
+  missing expected coverage and lost classification that could change the counts require incomplete or
+  unknown. An overflow that requires dropping groups sets `groups_truncated`.
+- **Bounds.** The entire encoded value is at most 128 KiB, including additive fields. It contains at most
+  128 distinct groups and four representatives per group. Check, variant, runner, source and run ID are
+  limited to 128 UTF-8 bytes, test ID and reason to 512, qualified repo to 257, base URL to 512 and run
+  URL to 1024. Text is untrusted, nonblank and free of control characters. Raw logs are excluded.
+  Unknown fields are ignored. An unsupported schema or unknown enum value invalidates this snapshot.
+- **Group identity and counts.** A group carries `check`, `test_id`, optional `variant`, numeric `shard`,
+  and `signal` (`test_failure` or `budget_overrun`). A budget group additionally carries
+  `budget: {limit_us, comparison}`, an exact positive integer in microseconds with `lt` or `le`.
+  The forge counts distinct canonical initial executions and matching failures as `executed_samples`
+  and `failed_samples`. A budget sample needs an actual comparable case measurement for that exact
+  budget. File duration and aggregate check status cannot supply it. Use accepted, scoped live finish
+  claims and durable expected coverage and group identities. Determine rerun intent at queue time.
+  Count excluded observations separately in `exclusions` under `infrastructure`, `manual_retry`,
+  `automatic_retry`, `reused`, `unmeasured`, and `unknown`. Representative sampling does not
+  change the counts.
+- **Occurrence and order.** `first_failure`, `last_failure`, `first_pass`, and `last_pass` describe
+  extrema by forge-assigned `execution_order`. Each position carries that positive integer and
+  `ended_at`. Sample counts must fit the distinct orders of both outcomes, including extrema and representatives.
+  End times must fall in the capture window. They can tie or arrive out of order.
+  A representative adds `run_id`, `attempt` (1 for an initial execution), `origin`
+  (`trial`, `merge_queue`, or `main`), optional `pull`, `lineage` (`independent_exclusive`, `other`,
+  or `unknown`), `runner`, `head`, `tested_sha`, and `outcome` (`pass` or `fail`). Revisions
+  are full lowercase Git SHAs. A budget representative carries `measurement: {kind: "duration",
+  elapsed_us}`, whose integer duration agrees with its outcome. Test-failure representatives omit
+  `measurement`. Any representative can carry a canonical
+  `run_url` for an attested live run with matching origin, repo, ID, tested SHA and pull association.
+  Verify the live run reference independently of cohort lineage. Omit expired or unverified references.
+  Anthub owns generation-checked log reads.
+- **Witnesses.** Optional `independent_failure_witnesses` is a pair of zero-based indices into the
+  representatives. Both rows must be distinct canonical failures from different known independent,
+  nonstacked pulls. Each tested SHA must belong exclusively to that pull across the full cohort.
+  The forge attests this with `independent_exclusive`. The decoder rejects conflicting representatives.
+  Main and speculative rows whose lineage is uncertain can contribute to counts when canonical
+  and comparable. They cannot witness independence.
+- **Coverage.** Match the snapshot to the active source's origin, owner account, capability and
+  generation. V1 requires the key account to equal `meta.account`. Evaluation requires an authorized
+  led-board mapping, meta stored less than five minutes ago by the NATS clock, and
+  `entry_put_at < meta.covered`. Reserve `foreign_board_watermark` and `meta.boards_covered` for
+  revisions that extend evaluation to foreign boards. Keep the scoped snapshot watermark across
+  restarts. Allow repeated evaluation of the same generation, put time and window end. Reject older
+  puts, conflicting equal-time watermarks, generation rollback and window regression within a generation.
+  Apply a cutover bound only when an explicit bound on the forge capture clock is available. Use
+  NATS put age when applying a keeper-side snapshot expiry. `at` and the window bounds remain on
+  the forge capture clock.
+- **Meaning.** A complete, covered, untruncated group with both witnesses can establish recurrence.
+  Affirmative clearance requires the tracked exact group with positive executed samples, zero failures,
+  and a comparable canonical passing representative later by execution order than the last confirmed
+  failure in the same generation. Missing, stale, invalid, quiet, omitted, expired, incomplete or
+  truncated evidence is Unknown and cannot open or clear an incident. A colony without a forge is
+  NotApplicable.
+
+Shared producer and keeper fixtures live in
+[`crates/ants-proto/tests/fixtures/forge-ci-recurrence/`](../../crates/ants-proto/tests/fixtures/forge-ci-recurrence).
+`two-witnesses.json` and `affirmative-clearance.json` are synthetic live evidence. `meta-v1.json`
+announces their capability. `pinned-incomplete.json` carries fixture-only provenance from Solid Squid
+#233 and #240 (hub-2f6). The #233 case overran at 118.6 ms against a strict 100 ms limit. Its exact end
+and accepted initial-execution claim are unavailable. The #240 Chromium file passed ten tests in
+795 ms, with no comparable case duration. Neither observation qualifies for the live denominator or
+for a witness.
+
+This wire change is consumed by the Anthub producer in hub-evx and the keeper in ants-w62. There is
+no direct CLI, chat, web, MCP, admin, doctor or agent-skill surface for the snapshot. The design here
+documents the contract for those implementations.
 
 ### Validation rules (`ants_proto::forge`, enforced on read)
 

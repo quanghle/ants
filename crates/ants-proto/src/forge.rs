@@ -6,8 +6,8 @@
 //!   `clock.<source>`, put only to read
 //!   the NATS server's time off its entry, `pull.<account>.<repo>.<n>` and `run.<account>.<repo>.<run_id>`. A key names
 //!   the account and the repository, as the subjects `ants.forge.<account>.<repo>.*` do: the bucket is the bus's,
-//!   shared by the accounts of the forge.
-//! - The values ([`ForgeRename`], [`ForgeMeta`], [`ForgePull`], [`ForgeRun`]), JSON objects. A reader ignores a field it does not know.
+//!   shared by the accounts of the forge. The owner account also has `ci_recurrence.<account>.<repo>`.
+//! - The values ([`ForgeRename`], [`ForgeMeta`], [`ForgePull`], [`ForgeRun`], [`ForgeCiRecurrence`]), JSON objects. A reader ignores a field it does not know.
 //! - The URLs a wait names a pull request or a check run by ([`ForgePullUrl`], [`ForgeRunUrl`]):
 //!   `https://HOST/ACCOUNT/REPO#N` and `https://HOST/ACCOUNT/REPO/runs/ID`, which no GitHub or Forgejo URL is.
 //! - What makes a value fit its key ([`ForgeKey::read`], [`ForgeValue::check`]): a value that does not is as good as
@@ -29,9 +29,11 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, TaskId, ThreadId, UserId};
 
 mod event;
+mod recurrence;
 
 pub use crate::{FORGE_CONSUMER, FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_STATE_BUCKET, FORGE_STREAM};
 pub use event::{ForgeChange, ForgeCheck, ForgeEvent, ForgeSubject};
+pub use recurrence::*;
 
 /// Why a key or a value of the forge's state, or a URL, is not as the contract has it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -168,6 +170,8 @@ pub enum ForgeKey {
     Pull { account: String, repo: String, number: u64 },
     /// `run.<account>.<repo>.<run_id>`.
     Run { account: String, repo: String, run_id: String },
+    /// `ci_recurrence.<account>.<repo>`.
+    CiRecurrence { account: String, repo: String },
 }
 
 impl ForgeKey {
@@ -202,6 +206,14 @@ impl ForgeKey {
         })
     }
 
+    /// The owner-account key of a repository's CI recurrence snapshot.
+    pub fn ci_recurrence(account: &str, repo: &str) -> Result<Self, ForgeError> {
+        Ok(Self::CiRecurrence {
+            account: segment("account", account, is_name)?,
+            repo: segment("repository name", repo, is_name)?,
+        })
+    }
+
     /// The key `key` of the bucket names.
     pub fn parse(key: &str) -> Result<Self, ForgeError> {
         let bad = || ForgeError::Key(key.to_owned());
@@ -215,6 +227,7 @@ impl ForgeKey {
                 let number = number.parse::<u64>().ok().filter(|_| canonical).ok_or_else(bad)?;
                 Self::pull(account, repo, number)
             }
+            ["ci_recurrence", account, repo] => Self::ci_recurrence(account, repo),
             ["run", account, repo, run_id] => Self::run(account, repo, run_id),
             _ => Err(bad()),
         }
@@ -232,6 +245,12 @@ impl ForgeKey {
             Self::Clock { .. } => return Ok(ForgeValue::Clock),
             Self::Pull { .. } => ForgeValue::Pull(Box::new(json(bytes)?)),
             Self::Run { .. } => ForgeValue::Run(Box::new(json(bytes)?)),
+            Self::CiRecurrence { .. } => {
+                if bytes.len() > CI_RECURRENCE_MAX_BYTES {
+                    return Err(ForgeError::Unreadable("CI recurrence snapshot exceeds 128 KiB".into()));
+                }
+                ForgeValue::CiRecurrence(Box::new(json(bytes)?))
+            }
         };
         value.check(self)?;
         Ok(value)
@@ -246,6 +265,7 @@ impl fmt::Display for ForgeKey {
             Self::Clock { source } => write!(f, "clock.{source}"),
             Self::Pull { account, repo, number } => write!(f, "pull.{account}.{repo}.{number}"),
             Self::Run { account, repo, run_id } => write!(f, "run.{account}.{repo}.{run_id}"),
+            Self::CiRecurrence { account, repo } => write!(f, "ci_recurrence.{account}.{repo}"),
         }
     }
 }
@@ -266,6 +286,7 @@ pub enum ForgeValue {
     Clock,
     Pull(Box<ForgePull>),
     Run(Box<ForgeRun>),
+    CiRecurrence(Box<ForgeCiRecurrence>),
 }
 
 impl ForgeValue {
@@ -278,6 +299,7 @@ impl ForgeValue {
             (ForgeKey::Clock { .. }, Self::Clock) => Ok(()),
             (ForgeKey::Pull { account, repo, number }, Self::Pull(pull)) => pull.check(account, repo, *number),
             (ForgeKey::Run { account, repo, run_id }, Self::Run(run)) => run.check(account, repo, run_id),
+            (ForgeKey::CiRecurrence { account, repo }, Self::CiRecurrence(snapshot)) => snapshot.check(account, repo),
             _ => Err(ForgeError::Misfit(format!("{key} holds a value of another kind"))),
         }
     }
@@ -321,6 +343,9 @@ pub struct ForgeMeta {
     /// change of theirs committed before this time has its keys put.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boards_covered: Option<DateTime<Utc>>,
+    /// The supported CI recurrence schema and its active collector generation.
+    #[serde(default, deserialize_with = "recurrence::capability", skip_serializing_if = "Option::is_none")]
+    pub ci_recurrence: Option<ForgeCiCapability>,
 }
 
 impl ForgeMeta {
@@ -1112,6 +1137,7 @@ mod tests {
             covered: at(),
             account: "quang".to_owned(),
             boards_covered: None,
+            ci_recurrence: None,
         };
         assert!(meta(BASE).check("S-1").is_ok());
         assert!(meta("http://localhost:3000").check("S-1").is_ok());

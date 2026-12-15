@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "generation": 7,
+  "source": "anthub-fixture",
+  "base_url": "https://forge.example",
+  "repo": "dev/solid-squid",
+  "at": "2026-12-14T14:31:00Z",
+  "window_start": "2026-12-14T13:00:00Z",
+  "window_end": "2026-12-14T14:30:00Z",
+  "completeness": "complete",
+  "groups_truncated": false,
+  "groups": [
+    {
+      "check": "test",
+      "test_id": "CodeBlock.windowing > 500 highlighted lines",
+      "variant": "chromium",
+      "shard": 2,
+      "signal": "budget_overrun",
+      "budget": {
+        "limit_us": 100000,
+        "comparison": "lt"
+      },
+      "executed_samples": 2,
+      "failed_samples": 2,
+      "exclusions": {
+        "infrastructure": 2,
+        "manual_retry": 1,
+        "automatic_retry": 3,
+        "reused": 1,
+        "unmeasured": 1,
+        "unknown": 0
+      },
+      "first_failure": {
+        "execution_order": 10,
+        "ended_at": "2026-12-14T14:02:00Z"
+      },
+      "last_failure": {
+        "execution_order": 12,
+        "ended_at": "2026-12-14T14:01:00Z"
+      },
+      "representatives": [
+        {
+          "run_id": "trial-1",
+          "attempt": 1,
+          "origin": "trial",
+          "pull": 20,
+          "lineage": "independent_exclusive",
+          "runner": "ci-12",
+          "head": "0000000000000000000000000000000000000014",
+          "tested_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "execution_order": 10,
+          "ended_at": "2026-12-14T14:02:00Z",
+          "outcome": "fail",
+          "measurement": {
+            "kind": "duration",
+            "elapsed_us": 100000
+          },
+          "run_url": "https://forge.example/dev/solid-squid/runs/trial-1"
+        },
+        {
+          "run_id": "queue-1",
+          "attempt": 1,
+          "origin": "merge_queue",
+          "pull": 30,
+          "lineage": "independent_exclusive",
+          "runner": "ci-12",
+          "head": "000000000000000000000000000000000000001e",
+          "tested_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "execution_order": 12,
+          "ended_at": "2026-12-14T14:01:00Z",
+          "outcome": "fail",
+          "measurement": {
+            "kind": "duration",
+            "elapsed_us": 110000
+          },
+          "run_url": "https://forge.example/dev/solid-squid/runs/queue-1"
+        }
+      ],
+      "independent_failure_witnesses": [
+        0,
+        1
+      ]
+    }
+  ]
+}

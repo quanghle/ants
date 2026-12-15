@@ -1,0 +1,10 @@
+{
+  "base_url": "https://forge.example",
+  "covered": "2026-12-14T14:31:03Z",
+  "account": "dev",
+  "boards_covered": "2026-12-14T14:31:03Z",
+  "ci_recurrence": {
+    "schema_version": 1,
+    "generation": 7
+  }
+}

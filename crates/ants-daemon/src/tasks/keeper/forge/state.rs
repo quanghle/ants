@@ -79,6 +79,9 @@ impl State {
     /// Take the change of `key`; whether it changed what the state holds.
     pub(super) fn take(&mut self, key: &str, value: Option<&[u8]>, at: DateTime<Utc>) -> bool {
         let Ok(parsed) = ForgeKey::parse(key) else { return false };
+        if matches!(parsed, ForgeKey::CiRecurrence { .. }) {
+            return false;
+        }
         let value = value.and_then(|v| match parsed.read(v) {
             Ok(value) => Some(value),
             Err(e) => {
@@ -121,7 +124,7 @@ impl State {
                 };
                 replace(&mut self.renames, old, rename)
             }
-            (ForgeKey::Clock { .. }, _) => false,
+            (ForgeKey::Clock { .. } | ForgeKey::CiRecurrence { .. }, _) => false,
         }
     }
 
@@ -299,6 +302,30 @@ mod tests {
         assert_eq!(bare.active().unwrap().1.boards_covered, None);
         let no_account = serde_json::json!({ "base_url": BASE, "covered": "2026-12-10T09:00:00Z" });
         assert!(!State::default().take("meta.s2", Some(&serde_json::to_vec(&no_account).unwrap()), Utc::now()));
+    }
+
+    #[test]
+    fn recurrence_keys_and_malformed_capabilities_leave_wait_state_available() {
+        let mut state = state();
+        let at = Utc::now();
+        let meta = br#"{"base_url":"https://hub.example","account":"quang","covered":"2026-12-10T09:00:00Z",
+                        "ci_recurrence":{"schema_version":1,"generation":"malformed"}}"#;
+        assert!(state.take("meta.s1", Some(meta), at));
+        assert!(state.take(
+            "pull.quang.ants.7",
+            Some(&pull("quang/ants", "https://hub.example/quang/ants#7", "aaa")),
+            at
+        ));
+        assert!(state.take(
+            "run.quang.ants.R-1",
+            Some(&run("quang/ants", "https://hub.example/quang/ants/runs/R-1", "aaa")),
+            at
+        ));
+        assert!(!state.take("ci_recurrence.quang.ants", Some(b"malformed"), at));
+        assert!(!state.take("ci_recurrence.quang.ants", None, at));
+        assert_eq!(state.active().unwrap().0, "s1");
+        assert!(state.pulls.contains_key(&("quang".into(), "ants".into(), 7)));
+        assert!(state.run("quang", "ants", "R-1").is_some());
     }
 
     #[test]

@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "generation": 7,
+  "source": "anthub",
+  "base_url": "https://anthub.quangle.net",
+  "repo": "quang/solid-squid",
+  "at": "2026-12-14T14:31:00Z",
+  "window_start": "2026-12-14T13:00:00Z",
+  "window_end": "2026-12-14T14:30:00Z",
+  "completeness": "incomplete",
+  "groups_truncated": false,
+  "groups": [
+    {
+      "check": "test",
+      "test_id": "CodeBlock.windowing > 500 highlighted lines",
+      "variant": "chromium",
+      "shard": 2,
+      "signal": "budget_overrun",
+      "budget": {
+        "limit_us": 100000,
+        "comparison": "lt"
+      },
+      "executed_samples": 0,
+      "failed_samples": 0,
+      "exclusions": {
+        "infrastructure": 0,
+        "manual_retry": 0,
+        "automatic_retry": 0,
+        "reused": 0,
+        "unmeasured": 1,
+        "unknown": 1
+      },
+      "representatives": []
+    }
+  ],
+  "reason": "Historical archive lacks canonical case execution evidence",
+  "fixture_provenance": [
+    {
+      "pull": 233,
+      "origin": "merge_queue",
+      "head": "d1824e3cd92d3a18bcd0320ae9be3e49ea591190",
+      "tested_sha": "c920f6c096cfe47f1306d22a2fa2314b13f9a65d",
+      "run_id": "01a274d9-e4cd-7705-81c2-ed170352d1e9-1",
+      "runner": "anthub-ci-12",
+      "case_us": 118600,
+      "budget": {
+        "limit_us": 100000,
+        "comparison": "lt"
+      }
+    },
+    {
+      "pull": 240,
+      "origin": "trial",
+      "head": "41ba2cb5806a8c3d5a986c141a23fff2e48cbc63",
+      "tested_sha": "46ce69f81b32ceb93cb71173ceeed93ae721fcd9",
+      "run_id": "01a274a0-3e96-7666-bfc5-a051b87f2298-1",
+      "runner": "anthub-ci-mm64",
+      "ended_at": "2026-12-14T13:21:48.097Z",
+      "passing_file": "CodeBlock.windowing",
+      "passed_tests": 10,
+      "file_ms": 795
+    }
+  ]
+}

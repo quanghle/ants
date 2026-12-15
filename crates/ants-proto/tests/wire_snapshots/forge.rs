@@ -66,6 +66,7 @@ fn forge_state() {
         covered: at(8),
         account: "quang".to_owned(),
         boards_covered: None,
+        ci_recurrence: None,
     };
     snap("forge_meta", &ForgeMeta { boards_covered: Some(at(6)), ..meta.clone() });
     snap("forge_meta_bare", &meta);
