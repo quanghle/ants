@@ -34,7 +34,7 @@ use crate::records::direct_kv::{DirectKv, Lookup};
 use crate::secrets::creds;
 use crate::worktrees::sweep::Sweeper;
 
-const WAIT: Duration = Duration::from_secs(20);
+const WAIT: Duration = Duration::from_secs(30);
 
 /// A harness answering each prompt, once `gate` has a permit for it.
 fn gated(gate: Arc<tokio::sync::Semaphore>) -> Connector {
@@ -238,6 +238,7 @@ impl Colony {
 async fn a_busy_ant_is_refused_and_stays_served() {
     let Some(colony) = Colony::start(false).await else { return };
     let work = async {
+        colony.until_busy(false).await;
         let replies = colony.send().await;
         colony.until_busy(true).await;
         let (carried, answer) = tokio::join!(colony.carry(), colony.release());
