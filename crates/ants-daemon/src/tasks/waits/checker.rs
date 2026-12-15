@@ -172,6 +172,11 @@ impl Checker<'_> {
                     }
                 }
             }
+            if let Some((keys, _)) = &followed {
+                for key in keys {
+                    tracing::trace!(target: "ants::task_log_watch", key = key.as_str(), ready = true, "waiting for a task log change");
+                }
+            }
             let delay = pass.next.map(|next| (next - Utc::now()).to_std().unwrap_or_default());
             let changed = async {
                 match followed.as_mut() {
@@ -188,7 +193,9 @@ impl Checker<'_> {
                 }
                 () = async { tokio::time::sleep(delay.unwrap_or_default()).await }, if delay.is_some() => {}
                 change = changed => {
-                    if !matches!(change, Some(Ok(_))) {
+                    if let Some(Ok(entry)) = change {
+                        tracing::trace!(target: "ants::task_log_watch", key = entry.key.as_str(), ready = false, "received a task log change");
+                    } else {
                         tracing::debug!("the watch of the tasks waited on ended; following them again");
                         followed = None;
                     }

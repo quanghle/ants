@@ -1074,17 +1074,22 @@ async fn waits_fire(
     let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
     let fired = |t: &ants_proto::Task| t.wait.as_ref().and_then(|w| w.fired.as_ref()).map(|f| f.outcome);
 
-    let (schema, _) = applied(h_client, &assigned("Write the schema")).await;
+    // Closing a human's task leaves the ant's due entries alone until the checker fires the wait.
+    let mut schema = TaskDraft::new("Write the schema", 2);
+    schema.assignee = Some(Assignee::Human { human: human.clone() });
+    let request =
+        TaskRequest::new(&by_human, TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft: schema });
+    let (schema, _) = applied(h_client, &request).await;
+    let task_watch = ants_test_support::TaskWatch::new(&schema);
+    let _observing = task_watch.capture();
     let (using, _) = applied(h_client, &assigned("Use the schema")).await;
     let fence = started(&using, &ants_proto::ThreadId::generate()).await;
     park(&using, fence, WaitSpec { kind: WaitKind::Task, on: Some(schema.to_string()), deadline }).await;
     until_task(&a_js, stores, &using, "parked", |t| t.state == TaskState::Waiting).await;
-    // The checker follows the log of the task waited on by now, so that its closing is heard from it: a closing it
-    // read in its first pass would fire the wait too, but not by the log, which this part is to test. Real time, as
-    // nothing tells of the consumer the checker opens.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    task_watch.ready().await;
     let closed = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
     applied(h_client, &TaskRequest::new(&by_human, TaskOp::Change { task: schema.clone(), change: closed })).await;
+    task_watch.received().await;
     until_task(&a_js, stores, &using, "fired", |t| fired(t).is_some()).await;
     assert_eq!(fired(&stores.task(&using).await.unwrap().unwrap().task), Some(WaitOutcome::Fired));
 

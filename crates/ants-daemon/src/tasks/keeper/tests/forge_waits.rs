@@ -157,9 +157,26 @@ impl Colony {
         (fired.outcome, fired.output.unwrap_or_default())
     }
 
-    /// Check that the task still waits a while later.
+    async fn covered_after(&self, task: &TaskId) -> chrono::DateTime<Utc> {
+        let (.., stored) = self.stores.tasks.lookup_stored(task.key()).await.unwrap();
+        chrono::DateTime::<Utc>::from(stored.unwrap()) + chrono::TimeDelta::seconds(1)
+    }
+
+    async fn judged(&self) {
+        // The first pass may already have read the old state. The next starts after the PUT and the wait.
+        timeout(Duration::from_secs(10), async {
+            for _ in 0..2 {
+                let finished = self.keeper.forge_judged.notified();
+                self.keeper.forge_wake.notify_one();
+                finished.await;
+            }
+        })
+        .await
+        .expect("keeper to judge the updated forge state");
+    }
+
     async fn stays_waiting(&self, task: &TaskId) {
-        sleep(Duration::from_millis(700)).await;
+        self.judged().await;
         let task = self.task_now(task).await;
         assert_eq!(task.state, TaskState::Waiting, "{:?}", task.wait);
     }
@@ -212,8 +229,7 @@ async fn a_wait_made_after_its_event_a_restart_and_a_restore_are_judged_from_the
     assert_eq!(colony.fired(&task).await.1, "quang/ants#7 is blocked:\n- CI check test failed\n- waiting for review");
     // The lost source's pull request 9 is gone for the restored forge only once it covers what the wait followed.
     colony.stays_waiting(&other.0).await;
-    sleep(Duration::from_millis(100)).await;
-    announce(&js, "s2", Utc::now()).await;
+    announce(&js, "s2", colony.covered_after(&other.0).await).await;
     let (outcome, output) = colony.fired(&other.0).await;
     assert_eq!(outcome, WaitOutcome::CannotFire);
     assert!(output.contains("no longer on the forge"), "{output}");
@@ -226,11 +242,20 @@ async fn the_newest_announcement_and_the_tasks_parked_on_the_forge_are_what_the_
     let js = colony.js.clone();
     assert_eq!(forge::announcement(&js, None).await.unwrap(), None);
 
-    announce(&js, "s1", Utc::now()).await;
-    sleep(Duration::from_millis(1100)).await;
-    announce(&js, "s2", Utc::now()).await;
+    let covered = Utc::now();
+    announce(&js, "s1", covered).await;
+    assert_eq!(forge::announcement(&js, None).await.unwrap().unwrap().source, "s1");
+    // The newest PUT wins even with older coverage and a lexically earlier source.
+    let kv = crate::records::direct_kv::DirectKv::whole(&js, None, FORGE_STATE_BUCKET).await.unwrap();
+    let stored = async |key: &str| kv.lookup_stored(key).await.unwrap().2.unwrap();
+    let first = stored("meta.s1").await;
+    ants_test_support::eventually_within(Duration::from_secs(10), "a strictly later server PUT", async || {
+        announce(&js, "s0", covered - chrono::TimeDelta::hours(1)).await;
+        stored("meta.s0").await > first
+    })
+    .await;
     let announced = forge::announcement(&js, None).await.unwrap().unwrap();
-    assert_eq!((announced.source.as_str(), announced.base_url.as_str()), ("s2", BASE));
+    assert_eq!((announced.source.as_str(), announced.base_url.as_str()), ("s0", BASE));
     assert!(!announced.is_stale(), "{announced:?}");
     let age = |secs| forge::Announcement { age: Duration::from_secs(secs), ..announced.clone() };
     assert!(!age(299).is_stale());
@@ -276,8 +301,7 @@ async fn a_check_run_still_in_the_forges_outbox_pends_until_it_is_put_and_ends()
     let (task, fence) = colony.task("Wait for a run never put").await;
     colony.park(&task, fence, WaitKind::CiRun, Some(&format!("{BASE}/quang/ants/runs/none"))).await;
     colony.stays_waiting(&task).await;
-    sleep(Duration::from_millis(100)).await;
-    announce(&js, "s1", Utc::now()).await;
+    announce(&js, "s1", colony.covered_after(&task).await).await;
     assert_eq!(colony.fired(&task).await.0, WaitOutcome::CannotFire);
     let (task, fence) = colony.task("Wait for a run elsewhere").await;
     colony.park(&task, fence, WaitKind::CiRun, Some("https://elsewhere.example/quang/ants/runs/R1-1")).await;
@@ -348,7 +372,7 @@ async fn a_review_on_the_forge_closes_the_review_task_of_its_reviewer_for_the_he
         by("other/dev-a", "approve", "abc1234ffff", "")
     ]);
     put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &[], others)).await;
-    sleep(Duration::from_millis(700)).await;
+    colony.judged().await;
     assert_eq!(colony.task_now(&review).await.state, TaskState::Open);
 
     let mine = json!([
@@ -769,24 +793,26 @@ async fn a_pull_request_of_another_account_is_gone_only_as_the_boards_are_covere
 
     // The forge's database covers the waits, its boards of other accounts do not: ours is gone, the other's may be
     // coming.
-    sleep(Duration::from_millis(100)).await;
-    announce_boards(&js, "s1", Utc::now(), hour_ago).await;
+    let covered = colony.covered_after(&own_task).await.max(colony.covered_after(&foreign_task).await);
+    announce_boards(&js, "s1", covered, hour_ago).await;
     let (outcome, output) = colony.fired(&own_task).await;
     assert_eq!(outcome, WaitOutcome::CannotFire);
     assert!(output.contains("no longer on the forge"), "{output}");
     colony.stays_waiting(&foreign_task).await;
 
     // Once the boards are covered too, it is gone.
-    announce_boards(&js, "s1", Utc::now(), Utc::now()).await;
+    announce_boards(&js, "s1", covered, covered).await;
     let (outcome, output) = colony.fired(&foreign_task).await;
     assert_eq!(outcome, WaitOutcome::CannotFire);
     assert!(output.contains("no longer on the forge"), "{output}");
 
+    announce_boards(&js, "s1", hour_ago, hour_ago).await;
+    colony.judged().await;
     // A forge that says nothing of the boards it covers is believed.
     let (task, fence) = colony.task("Wait for a third account's").await;
     colony.park(&task, fence, WaitKind::PullRequest, Some(&format!("{BASE}/third/ants#7"))).await;
-    sleep(Duration::from_millis(100)).await;
-    announce(&js, "s1", Utc::now()).await;
+    colony.stays_waiting(&task).await;
+    announce(&js, "s1", colony.covered_after(&task).await).await;
     assert_eq!(colony.fired(&task).await.0, WaitOutcome::CannotFire);
 }
 

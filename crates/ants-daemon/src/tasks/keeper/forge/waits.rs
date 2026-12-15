@@ -270,6 +270,8 @@ impl Engine {
         {
             blockers::observe_idle_pulls(&keeper.stores, &self.state, &linked, now).await;
         }
+        #[cfg(test)]
+        keeper.forge_judged.notify_waiters();
         Ok(again)
     }
 

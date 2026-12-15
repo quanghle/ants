@@ -9,6 +9,7 @@
 //! v2 JetStream ack and flow control subjects.
 
 mod colony;
+mod task_watch;
 mod trails;
 mod transport;
 
@@ -22,6 +23,8 @@ use std::time::Duration;
 pub use colony::{colony_entry, human, user};
 pub use trails::{trail_leg, trail_run};
 pub use transport::NatsTransport;
+
+pub use task_watch::TaskWatch;
 
 /// Environment variable that turns a missing tool into a test failure.
 pub const REQUIRE_TOOLS: &str = "ANTS_REQUIRE_TOOLS";

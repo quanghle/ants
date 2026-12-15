@@ -65,6 +65,8 @@ pub struct Keeper {
     state: Mutex<State>,
     /// Signalled as a change is stored, for the judgment of the waits on the forge to look at the log again.
     forge_wake: Notify,
+    #[cfg(test)]
+    forge_judged: Notify,
     /// The origin the colony's forge announced, once the keeper read it.
     forge_origin: std::sync::Mutex<Option<String>>,
 }
@@ -102,7 +104,14 @@ struct Write {
 
 impl Keeper {
     pub fn new(stores: Stores) -> Self {
-        Self { stores, state: Mutex::default(), forge_wake: Notify::new(), forge_origin: std::sync::Mutex::default() }
+        Self {
+            stores,
+            state: Mutex::default(),
+            forge_wake: Notify::new(),
+            #[cfg(test)]
+            forge_judged: Notify::new(),
+            forge_origin: std::sync::Mutex::default(),
+        }
     }
 
     /// The keeper of the stores of `js` ([`Stores::open`]).

@@ -16,6 +16,7 @@ chrono = { workspace = true, features = ["clock"] }
 futures.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["time", "net", "io-util"] }
+tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

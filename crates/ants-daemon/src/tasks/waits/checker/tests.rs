@@ -147,6 +147,33 @@ async fn an_unwatched_command_wait_wakes_the_attempt_once_at_its_deadline() {
     assert!(sent[0].text.contains("deadline") && sent[0].text.contains("scripts/check.sh"), "{sent:?}");
 }
 
+async fn fires_from_task_log(fx: &Fixture, waiting: &TaskId, blocker: &TaskId) {
+    let task_watch = ants_test_support::TaskWatch::new(blocker);
+    let _observing = task_watch.capture();
+    let attempts = fx.attempts();
+    let mut due = fx.stores.due(&p("dev-b")).await.unwrap();
+    due.retain(|entry| &entry.task == waiting);
+    // Keep the queue snapshot fixed so closing the blocker only wakes the checker through the log.
+    let (_entries, entries) = watch::channel(due);
+    let env = BTreeMap::new();
+    let workdir = std::env::temp_dir();
+    let checker =
+        Checker { attempts: &attempts, js: &fx.js, entries, workdir: &workdir, env: &env, remote: Remote::default() };
+    let closing = async {
+        task_watch.ready().await;
+        assert_eq!(fired(&fx.task(waiting).await), None, "waits while the blocker is open");
+        close(fx, blocker).await;
+        task_watch.received().await;
+        let history =
+            fx.until_within(BOUND, async || Some(fx.task(waiting).await).filter(|h| fired(h).is_some())).await;
+        assert_eq!(history.as_ref().and_then(fired), Some(WaitOutcome::Fired), "heard from the log");
+    };
+    tokio::select! {
+        () = Box::pin(checker.run()) => unreachable!("the checker runs until dropped"),
+        () = closing => {}
+    }
+}
+
 #[tokio::test]
 async fn a_wait_on_a_task_fires_as_it_closes_and_one_on_no_such_task_cannot_fire() {
     let Some(fx) = Fixture::start().await else { return };
@@ -155,13 +182,7 @@ async fn a_wait_on_a_task_fires_as_it_closes_and_one_on_no_such_task_cannot_fire
     let (waiting, fence, _) = fx.started("Use the schema", "m1").await;
     park(&fx, &waiting, fence, wait(WaitKind::Task, Some(other.as_str()), TimeDelta::days(1))).await;
 
-    let closing = async {
-        quiet().await;
-        assert_eq!(fired(&fx.task(&waiting).await), None, "waits while the task is open");
-        close(&fx, &other).await;
-    };
-    let (outcome, ()) = tokio::join!(checked(&fx, &waiting, &none), closing);
-    assert_eq!(outcome, Some(WaitOutcome::Fired), "heard from the log");
+    fires_from_task_log(&fx, &waiting, &other).await;
 
     let (missing, fence, _) = fx.started("Wait on nothing", "m1").await;
     park(&fx, &missing, fence, wait(WaitKind::Task, Some("sq-999"), TimeDelta::days(1))).await;
@@ -194,14 +215,7 @@ async fn a_blocker_closing_on_another_board_readies_its_dependent_and_fires_a_wa
 
     let (waiting, fence, _) = fx.started("Wait for the API", "m1").await;
     park(&fx, &waiting, fence, wait(WaitKind::Task, Some(blocker.as_str()), TimeDelta::days(1))).await;
-    let closing = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(fired(&fx.task(&waiting).await), None, "waits while the blocker is open");
-        close(&fx, &blocker).await;
-    };
-    let none = BTreeMap::new();
-    let (outcome, ()) = tokio::join!(checked(&fx, &waiting, &none), closing);
-    assert_eq!(outcome, Some(WaitOutcome::Fired), "heard from the log");
+    fires_from_task_log(&fx, &waiting, &blocker).await;
 
     assert_eq!(reason(&dependent).await, Some(DueReason::Ready), "due as soon as the blocker closed");
 }
