@@ -4,12 +4,14 @@
 # script runs any other command under one.
 #
 #   scripts/check-slot.sh [--] COMMAND [ARG]...   # run COMMAND holding a slot; exits with its status
-#   scripts/check-slot.sh --status                # list the slots' holders and the queue
+#   scripts/check-slot.sh --status                # list the slots' holders and the queue, marking dead ones
 #
 # ANTS_CHECK_SLOTS=0 disables the gate. The slots live under ANTS_CHECK_SLOT_DIR (default /tmp/ants-check-slots),
 # shared by every run on the machine using the same directory. A slot is released on exit, a signal included; one
 # whose process died without releasing it (SIGKILL) is reclaimed by the next waiter. A command run under a slot
-# (ANTS_CHECK_SLOT_HELD set) takes no second one, so scripts/check-slot.sh scripts/check.sh takes one slot.
+# (ANTS_CHECK_SLOT_HELD set) takes no second one, so scripts/check-slot.sh scripts/check.sh takes one slot. A waiter
+# never gives up on the directory's internal lock: a lock whose holder died is broken, and one left without an owner
+# for 3 to 4 seconds too.
 #
 # Sourced (as scripts/check.sh does), it defines slot_acquire DESCRIPTION, which waits for a slot and releases it when
 # the shell exits, and slot_status.
@@ -17,10 +19,18 @@
 slot_n=${ANTS_CHECK_SLOTS:-3}
 slot_dir=${ANTS_CHECK_SLOT_DIR:-/tmp/ants-check-slots}
 slot_poll=${ANTS_CHECK_SLOT_POLL:-2}
+# Seconds a lock directory may stay without an owner file before a waiter breaks it.
+slot_grace=3
+# A waiter sweeps the slots and the queue for dead processes' entries every this many polls.
+slot_sweep_every=5
 slot_ticket=
-slot_held=
 slot_locking=
 slot_pending=
+slot_me_lstart=
+slot_rpid=
+slot_rlstart=
+slot_dead_files=()
+slot_dead_texts=()
 
 slot_say() {
     printf 'check-slot: %s\n' "$*" >&2
@@ -35,68 +45,167 @@ slot_lstart() {
     echo $t
 }
 
-# Whether the owner recorded in file $1 (its PID, then its start time) still runs. Where ps cannot tell, it counts as
-# alive: a slot is never taken from a holder that may run.
-slot_alive() {
-    local pid lstart now status=0
-    { read -r pid && read -r lstart; } <"$1" 2>/dev/null || return 1
-    [ -n "$pid" ] || return 1
-    now=$(slot_lstart "$pid") || status=$?
+# Reads the owner recorded in file $1, its PID and start time, into slot_rpid and slot_rlstart. Fails, silently, where
+# the file is gone or incomplete.
+slot_read() {
+    slot_rpid= slot_rlstart=
+    { read -r slot_rpid && read -r slot_rlstart; } 2>/dev/null <"$1" && [ -n "$slot_rpid" ] && [ -n "$slot_rlstart" ]
+}
+
+# Whether process $1, started at $2, is known to have ended. Where ps cannot tell, it is not: nothing is taken from a
+# process that may run.
+slot_dead() {
+    local now status=0
+    now=$(slot_lstart "$1") || status=$?
     case $status in
-    0) [ "$now" = "$lstart" ] ;;
-    1) [ -n "$now" ] ;;
-    *) return 0 ;;
+    0) [ "$now" != "$2" ] ;;
+    1) [ -z "$now" ] ;;
+    *) return 1 ;;
     esac
 }
 
-# The state is changed only under this lock, held for milliseconds; a lock whose holder died is broken.
-slot_lock() {
-    local tries=0 owner="$slot_dir/lock-owner.$$"
-    # The owner file is renamed into place whole, so that no one reads it half-written.
-    printf '%s\n%s\n' "$$" "$(slot_lstart $$)" >"$owner"
-    # A signal is deferred between the mkdir and the mv, as an exit there would leave a lock owned by no one, which
-    # the release on exit could not tell for its own.
-    while :; do
-        slot_locking=1
-        if mkdir "$slot_dir/lock" 2>/dev/null && mv "$owner" "$slot_dir/lock/owner" 2>/dev/null; then
-            slot_locking=
-            [ -z "$slot_pending" ] || exit "$slot_pending"
+# Whether no process $1 runs, as ps says.
+slot_gone() {
+    local status=0
+    slot_lstart "$1" >/dev/null || status=$?
+    [ $status -eq 1 ]
+}
+
+# Whether the owner recorded in file $1 still runs: 0 alive, 1 dead, 2 unreadable (the file is gone or incomplete,
+# which is never taken for dead).
+slot_alive() {
+    slot_read "$1" || return 2
+    slot_dead "$slot_rpid" "$slot_rlstart" && return 1
+    return 0
+}
+
+# Breaks the lock, compare-and-break: it is renamed aside, then removed only if it is still the lock judged broken, the
+# one owned by $1 (PID and start time on two lines), or owner-less with $1 empty. A lock taken since is put back.
+slot_break() {
+    local aside="$slot_dir/lock.broken.$$"
+    rm -rf "$aside"
+    mv "$slot_dir/lock" "$aside" 2>/dev/null || return 0
+    if [ -z "$1" ]; then
+        if rmdir "$aside" 2>/dev/null; then
+            slot_say "broke a lock left without an owner"
             return 0
+        fi
+    elif slot_read "$aside/owner" && [ "$slot_rpid"$'\n'"$slot_rlstart" = "$1" ]; then
+        rm -rf "$aside"
+        slot_say "broke the lock of dead pid ${1%%$'\n'*}"
+        return 0
+    fi
+    [ -e "$slot_dir/lock" ] || mv "$aside" "$slot_dir/lock" 2>/dev/null || true
+}
+
+# The state is changed only under this lock, held for milliseconds. A waiter keeps trying until it has the lock: one
+# whose owner died is broken, and so is one left without an owner past slot_grace, but never one whose owner file has
+# just gone, as that is the lock changing hands.
+slot_lock() {
+    local owner="$slot_dir/lock-owner.$$" checked= checked_at=0 idle_ino= idle_since=0 ino
+    [ -n "$slot_me_lstart" ] || slot_me_lstart=$(slot_lstart $$) || true
+    while :; do
+        # The owner file is linked into place whole, so that no one reads it half-written; a link, unlike a rename,
+        # never replaces the owner file of a lock taken since.
+        [ -f "$owner" ] || printf '%s\n%s\n' "$$" "$slot_me_lstart" >"$owner"
+        # A signal is deferred between the mkdir and the link, as an exit there would leave a lock owned by no one,
+        # which the release on exit could not tell for its own.
+        slot_locking=1
+        if mkdir "$slot_dir/lock" 2>/dev/null; then
+            if ln "$owner" "$slot_dir/lock/owner" 2>/dev/null; then
+                rm -f "$owner"
+                slot_locking=
+                [ -z "$slot_pending" ] || exit "$slot_pending"
+                return 0
+            fi
+            # The directory is this taker's, and empty: removed at once, not left for others to break.
+            rmdir "$slot_dir/lock" 2>/dev/null || true
         fi
         slot_locking=
         [ -z "$slot_pending" ] || { rm -f "$owner"; exit "$slot_pending"; }
-        # A signal ending the shell while it held the lock releases the slot under that same lock.
-        if [ "$(head -n 1 "$slot_dir/lock/owner" 2>/dev/null)" = "$$" ]; then
-            rm -f "$owner"
-            return 0
-        elif [ -f "$slot_dir/lock/owner" ]; then
-            slot_alive "$slot_dir/lock/owner" || rm -rf "$slot_dir/lock"
-        elif [ -n "$(find "$slot_dir/lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
-            rm -rf "$slot_dir/lock"
+        if slot_read "$slot_dir/lock/owner"; then
+            idle_ino=
+            [ "$slot_rpid" != "$$" ] || { rm -f "$owner"; return 0; }
+            # The same owner is checked at most once a second, as each check runs ps.
+            if [ "$slot_rpid"$'\n'"$slot_rlstart" != "$checked" ] || [ $SECONDS -gt $checked_at ]; then
+                checked="$slot_rpid"$'\n'"$slot_rlstart" checked_at=$SECONDS
+                ! slot_dead "$slot_rpid" "$slot_rlstart" || slot_break "$checked"
+            fi
+        elif ino=$(ls -di "$slot_dir/lock" 2>/dev/null) && read -r ino _ <<<"$ino" && [ -n "$ino" ]; then
+            # Without an owner: the same directory, by its inode, past slot_grace is broken.
+            if [ "$ino" != "$idle_ino" ]; then
+                idle_ino=$ino idle_since=$SECONDS
+            elif [ $((SECONDS - idle_since)) -gt "$slot_grace" ] && ! [ -e "$slot_dir/lock/owner" ]; then
+                slot_break ""
+                idle_ino=
+            fi
+        else
+            idle_ino=
         fi
-        tries=$((tries + 1))
-        [ $tries -lt 600 ] || { rm -f "$owner"; slot_say "cannot take $slot_dir/lock"; return 1; }
-        sleep 0.1
+        sleep "$(printf '0.%02d' $((RANDOM % 16 + 5)))"
     done
 }
 
+# Releases the lock if this shell holds it. A signal is deferred between the removal of the owner file and of the
+# directory, as an exit there would leave a lock owned by no one.
 slot_unlock() {
-    rm -rf "$slot_dir/lock"
+    slot_read "$slot_dir/lock/owner" && [ "$slot_rpid" = "$$" ] || return 0
+    slot_locking=1
+    rm -f "$slot_dir/lock/owner"
+    rmdir "$slot_dir/lock" 2>/dev/null || true
+    slot_locking=
+    [ -z "$slot_pending" ] || exit "$slot_pending"
 }
 
-# Removes the slots and queue entries of processes that died without releasing them. Under the lock.
-slot_reclaim() {
-    local f
+# Without the lock: collects the slots and queue entries of dead processes, for slot_reclaim, and removes the owner
+# files and broken locks that dead processes left.
+slot_sweep() {
+    local f status pid
+    slot_dead_files=() slot_dead_texts=()
     for f in "$slot_dir"/slots/* "$slot_dir"/queue/*; do
         [ -f "$f" ] || continue
+        # An incomplete entry is collected too: as entries are written under the lock, one still the same there was
+        # left by a writer that died.
         slot_alive "$f" && continue
-        slot_say "reclaiming $(basename "$(dirname "$f")") entry $(basename "$f") of dead pid $(head -n 1 "$f")"
-        rm -f "$f"
+        slot_dead_files+=("$f")
+        slot_dead_texts+=("$(cat "$f" 2>/dev/null || true)")
     done
     for f in "$slot_dir"/lock-owner.*; do
-        [ -f "$f" ] && ! slot_alive "$f" && rm -f "$f"
+        pid=${f##*.}
+        [ -f "$f" ] && [ "$pid" != "$$" ] || continue
+        # An empty or half-written file is being written by a live process, told by its PID alone.
+        if slot_read "$f"; then
+            slot_dead "$slot_rpid" "$slot_rlstart" || continue
+        else
+            slot_gone "$pid" || continue
+        fi
+        rm -f "$f"
+    done
+    for f in "$slot_dir"/lock.broken.*; do
+        [ -d "$f" ] || continue
+        status=0
+        slot_alive "$f/owner" || status=$?
+        case $status in
+        0) continue ;;
+        2) slot_gone "${f##*.}" || continue ;;
+        esac
+        rm -rf "$f"
     done
     return 0
+}
+
+# Under the lock: removes the entries slot_sweep found dead or incomplete that are still there unchanged.
+slot_reclaim() {
+    local i f pid
+    [ ${#slot_dead_files[@]} -gt 0 ] || return 0
+    for i in "${!slot_dead_files[@]}"; do
+        f=${slot_dead_files[$i]}
+        [ -f "$f" ] && [ "$(cat "$f" 2>/dev/null)" = "${slot_dead_texts[$i]}" ] || continue
+        pid=${slot_dead_texts[$i]%%$'\n'*}
+        slot_say "reclaiming $(basename "$(dirname "$f")") entry $(basename "$f") ${pid:+of dead pid $pid}${pid:-left incomplete}"
+        rm -f "$f"
+    done
+    slot_dead_files=() slot_dead_texts=()
 }
 
 slot_count() {
@@ -107,53 +216,66 @@ slot_count() {
     echo $n
 }
 
-# One line per entry of slots/ or queue/ ($1): PID, since when, and what it runs.
+# One line per entry of slots/ or queue/ ($1): PID, since when, and what it runs; with $2 set, an entry whose process
+# is dead is marked so.
 slot_list() {
-    local f pid lstart since what now
+    local f pid lstart since what now mark
     now=$(date +%s)
     for f in "$slot_dir/$1"/*; do
         [ -f "$f" ] || continue
-        pid= since=$now what=
-        { read -r pid && read -r lstart && read -r since && read -r what; } <"$f" 2>/dev/null || true
-        printf '  pid %s, %s min: %s\n' "$pid" "$(((now - since) / 60))" "$what"
+        pid= since=$now what= mark=
+        { read -r pid && read -r lstart && read -r since && read -r what; } 2>/dev/null <"$f" || true
+        if [ -n "${2:-}" ] && [ -n "$pid" ] && slot_dead "$pid" "$lstart"; then mark=' (dead)'; fi
+        printf '  pid %s, %s min: %s%s\n' "$pid" "$(((now - since) / 60))" "$what" "$mark"
     done
 }
 
-slot_status() {
-    printf 'slots: %s of %s taken (%s)\n' "$(slot_count slots)" "$slot_n" "$slot_dir"
-    slot_list slots
-    printf 'queue: %s waiting\n' "$(slot_count queue)"
-    slot_list queue
+# The number of lines of slot_list output $1 not marked dead.
+slot_live() {
+    local n=0 l
+    while IFS= read -r l; do
+        case $l in '' | *' (dead)') ;; *) n=$((n + 1)) ;; esac
+    done <<<"$1"
+    echo $n
 }
 
-# Exits with status $1 on a signal, unless slot_lock is taking the lock: then once it has.
+# Lists the slots' holders and the queue; dead entries, left for the next waiter to reclaim, are marked and not counted.
+slot_status() {
+    local slots queue
+    slots=$(slot_list slots mark)
+    queue=$(slot_list queue mark)
+    printf 'slots: %s of %s taken (%s)\n' "$(slot_live "$slots")" "$slot_n" "$slot_dir"
+    [ -z "$slots" ] || printf '%s\n' "$slots"
+    printf 'queue: %s waiting\n' "$(slot_live "$queue")"
+    [ -z "$queue" ] || printf '%s\n' "$queue"
+}
+
+# Exits with status $1 on a signal, unless slot_lock is taking the lock or slot_unlock releasing it: then once it is
+# done.
 slot_signal() {
     if [ -n "$slot_locking" ]; then slot_pending=$1; else exit "$1"; fi
 }
 
 # Releases the slot or queue entry, and the lock if a signal ended the shell holding it. A further signal is ignored.
+# The entry is this shell's own, so it is removed without the lock: a waiter that saw it just waits one poll more.
 slot_release() {
     trap '' HUP INT TERM
     slot_pending=
-    if [ -n "$slot_ticket" ]; then
-        if slot_lock; then
-            rm -f "$slot_dir/slots/$slot_ticket" "$slot_dir/queue/$slot_ticket"
-            slot_unlock
-        fi
-    elif [ "$(head -n 1 "$slot_dir/lock/owner" 2>/dev/null)" = "$$" ]; then
-        slot_unlock
-    fi
+    [ -z "$slot_ticket" ] || rm -f "$slot_dir/slots/$slot_ticket" "$slot_dir/queue/$slot_ticket"
+    slot_unlock
+    rm -f "$slot_dir/lock-owner.$$"
     slot_ticket=
 }
 
 # Waits for a slot, first-come, first-served, and holds it until the shell exits. $1 says what runs, for the list.
 slot_acquire() {
-    local what=${1:-$PWD} next head taken shown= view
+    local what=${1:-$PWD} next head taken shown= view f polls=0
     case "$slot_n" in
     '' | *[!0-9]*) slot_say "ANTS_CHECK_SLOTS must be a number, not '$slot_n'"; return 1 ;;
     esac
     [ "$slot_n" -gt 0 ] || return 0
-    if [ -z "$(slot_lstart $$)" ]; then
+    slot_me_lstart=$(slot_lstart $$) || true
+    if [ -z "$slot_me_lstart" ]; then
         slot_say "ps cannot read process start times here, so the gate cannot tell a live slot holder from a dead one;"
         slot_say "ANTS_CHECK_SLOTS=0 runs without the gate"
         return 1
@@ -168,26 +290,31 @@ slot_acquire() {
     trap 'slot_signal 130' INT
     trap 'slot_signal 143' TERM
 
-    slot_lock || return 1
+    slot_lock
     next=$(cat "$slot_dir/next" 2>/dev/null || echo 0)
     next=$((10#${next:-0} + 1))
     echo "$next" >"$slot_dir/next"
     slot_ticket=$(printf '%012d' "$next")
-    printf '%s\n%s\n%s\n%s\n' "$$" "$(slot_lstart $$)" "$(date +%s)" "$what" >"$slot_dir/queue/$slot_ticket"
+    printf '%s\n%s\n%s\n%s\n' "$$" "$slot_me_lstart" "$(date +%s)" "$what" >"$slot_dir/queue/$slot_ticket"
     slot_unlock
 
     while :; do
-        slot_lock || return 1
+        [ $((polls % slot_sweep_every)) -ne 0 ] || slot_sweep
+        polls=$((polls + 1))
+        slot_lock
         slot_reclaim
-        head=$(ls "$slot_dir/queue" | head -n 1)
+        head=
+        for f in "$slot_dir"/queue/*; do
+            [ -f "$f" ] && { head=${f##*/}; break; }
+        done
         taken=$(slot_count slots)
         if [ "$head" = "$slot_ticket" ] && [ "$taken" -lt "$slot_n" ]; then
             mv "$slot_dir/queue/$slot_ticket" "$slot_dir/slots/$slot_ticket"
             slot_unlock
             break
         fi
-        view=$(slot_list slots; printf 'ahead in the queue: %s\n' "$(($(ls "$slot_dir/queue" | sed -n "/^$slot_ticket\$/q;p" | wc -l)))")
         slot_unlock
+        view=$(slot_list slots; printf 'ahead in the queue: %s\n' "$(($(ls "$slot_dir/queue" | sed -n "/^$slot_ticket\$/q;p" | wc -l)))")
         if [ "$view" != "$shown" ]; then
             slot_say "waiting for a check slot ($taken of $slot_n taken), held by:"
             printf '%s\n' "$view" >&2
@@ -208,7 +335,7 @@ case "${1:-}" in
     if [ -d "$slot_dir/slots" ]; then slot_status; else echo "slots: none taken ($slot_dir)"; fi
     exit 0
     ;;
--h | --help | '') sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+-h | --help | '') sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 --) shift ;;
 esac
 [ $# -gt 0 ] || { slot_say "no command given"; exit 2; }

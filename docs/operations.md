@@ -386,7 +386,7 @@ External ACP harness child processes run outside the daemon's own memory budget.
 prints the slots' holders: their PID, how long they have held the slot and what they run.
 
 ```sh
-scripts/check-slot.sh --status                 # the slots' holders and the queue
+scripts/check-slot.sh --status                 # the slots' holders and the queue, dead ones marked (dead)
 scripts/check-slot.sh cargo test -p ants-sense  # any command, run holding a slot; exits with its status
 ANTS_CHECK_SLOTS=0 scripts/check.sh            # no wait
 ```
@@ -397,4 +397,14 @@ slot of a process that died without releasing it (`SIGKILL`), telling a dead hol
 reads them in UTC. Where `ps` cannot run (a sandbox refusing it), the gate stops with an error rather than reclaim
 slots it cannot check; `ANTS_CHECK_SLOTS=0` runs without it. A command run holding a slot (`ANTS_CHECK_SLOT_HELD`
 set), such as `scripts/check-slot.sh scripts/check.sh`, takes no second one. Waiters check the slots every
-`ANTS_CHECK_SLOT_POLL` seconds (default `2`). `scripts/test-check-slot.sh` tests the gate in a throwaway directory.
+`ANTS_CHECK_SLOT_POLL` seconds (default `2`), and every fifth poll look for dead processes' slots and queue entries,
+which the next waiter reclaims and `--status` marks `(dead)` without counting them.
+
+The slot directory's internal lock (`lock/`, holding the file `owner` with its holder's PID and start time) is held
+for milliseconds at a time, and a waiter never gives up on it: it keeps trying until it has the lock or a signal ends
+it. A lock whose holder died is broken compare-and-break: renamed aside, then removed only if its owner is still the
+dead one read before, and put back otherwise, so that a lock taken since is never removed. An owner file that
+vanishes means the lock is changing hands, never that its holder died. A lock directory left without an owner file
+for 3 to 4 seconds is broken the same way, and a run that made the lock directory but could not link its owner file
+into it removes the directory at once. Owner files (`lock-owner.PID`) and broken locks left by dead processes are
+removed by the next waiter. `scripts/test-check-slot.sh` tests the gate in a throwaway directory.
