@@ -221,16 +221,19 @@ pub struct Limit {
     /// renews, nor a limit of the prompt's own, such as its timeout.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub daily: bool,
+    /// The open stall report a cancellation limit replaces, including when its reply is retried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) terminal_report: Option<String>,
 }
 
 impl Limit {
     /// A limit no day renews: the prompt's own, such as its timeout or tool calls, or a thread cap.
     pub fn of_prompt(why: String) -> Self {
-        Self { why, daily: false }
+        Self { why, daily: false, terminal_report: None }
     }
 
     fn daily(why: String) -> Self {
-        Self { why, daily: true }
+        Self { why, daily: true, terminal_report: None }
     }
 }
 

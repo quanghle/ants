@@ -100,6 +100,8 @@ pub(super) struct Ran {
     pub(super) cut_by_cancel: bool,
     /// Whether a tool call started, so tools may have run.
     pub(super) worked: bool,
+    /// The report to replace when the cancellation limit is escalated.
+    pub(super) terminal_report: Option<String>,
     /// The cap the prompt's spend reached.
     pub(super) reached: Option<Limit>,
     /// The spend still to record.
@@ -294,7 +296,7 @@ impl Inbox<'_> {
         let (text, _checkouts) = crate::sync::boxed(|| self.review_checkouts(incoming, msg, joining, text)).await;
         // The answer of a prompt a message joined is sent while the turn of the one it started with lasts.
         let mut _answering = None;
-        let (ran, mentions_notice) = if joining {
+        let run = if joining {
             let Some((ran, answering)) = self.joined(h, own, cut_off, text).await? else {
                 return Ok(());
             };
@@ -310,7 +312,33 @@ impl Inbox<'_> {
             }
             (ran, notice)
         };
-        let Ran { reply, cancelled_by, cut_by_cancel, worked, mut reached, spend, fallback, mut measured, .. } = ran;
+        crate::sync::boxed(|| self.answer_ran(h, read, run, started, cut_off, own)).await
+    }
+
+    /// Finish the turn with the result of its prompt, while the caller still holds the turn's guards.
+    async fn answer_ran(
+        &self,
+        h @ Handling { incoming, msg, .. }: Handling<'_>,
+        read: Option<Context>,
+        (ran, mentions_notice): (Ran, Option<String>),
+        started: std::time::SystemTime,
+        cut_off: bool,
+        own: bool,
+    ) -> Result<()> {
+        let envelope = &incoming.envelope;
+        let thread = &envelope.thread_id;
+        let Ran {
+            reply,
+            cancelled_by,
+            cut_by_cancel,
+            worked,
+            terminal_report,
+            mut reached,
+            spend,
+            fallback,
+            mut measured,
+            ..
+        } = ran;
         // While the turn lasts: it ends with `_turn`.
         let completed = self.completed(incoming);
         let asked = self.asked(incoming).await;
@@ -329,7 +357,10 @@ impl Inbox<'_> {
 
         // A human's cancel is no limit: the reply tells of it, and nothing is escalated for it.
         let cut = reply.cut.is_some() && !cut_by_cancel;
-        let limit = limit_of(reply.cut.filter(|_| !cut_by_cancel), reached);
+        let mut limit = limit_of(reply.cut.filter(|_| !cut_by_cancel), reached);
+        if let Some(limit) = &mut limit {
+            limit.terminal_report = terminal_report;
+        }
         let unanswered = unanswered(completed, asked, own, self.unowned_wake(incoming));
         self.note_end(thread, &measured, end_of(cancelled_by.as_ref(), &limit, &unanswered), reply.rebuilt).await;
         let (end, background, harness) =
@@ -457,9 +488,10 @@ impl Inbox<'_> {
             self.end_unanswered(h, unanswered, text, limit.as_ref()).await?;
             return Ok(None);
         }
-        let Some(mut reply) =
-            crate::sync::boxed(|| self.reply_for(h, read, (text, title), &mut given.files, limit.as_ref())).await?
-        else {
+        let reply =
+            crate::sync::boxed(|| self.reply_for(h, read, (text, title), &mut given.files, limit.as_ref())).await?;
+        let Some(mut reply) = reply else {
+            self.close_terminal_report(&envelope.thread_id, limit.as_ref()).await;
             return Ok(None);
         };
         if let Reply::Message(message) = &mut reply {
@@ -467,12 +499,20 @@ impl Inbox<'_> {
         }
         // Before the reply is recorded, so a redelivery that only resends the reply still escalates; its message id
         // keeps a second escalation out of the stream.
-        if let Some(limit) = limit
+        if let Some(limit) = limit.as_ref()
             && !self.humans.sender_role(envelope).is_human()
         {
-            self.escalate_cap(incoming, &limit, seq).await?;
+            self.escalate_cap(incoming, limit, seq).await?;
+        } else {
+            self.close_terminal_report(&envelope.thread_id, limit.as_ref()).await;
         }
         Ok(Some(reply))
+    }
+
+    async fn close_terminal_report(&self, thread: &ThreadId, limit: Option<&Limit>) {
+        if let Some(id) = limit.and_then(|limit| limit.terminal_report.as_ref()) {
+            self.recovered(thread, Reported { id: id.clone(), human: None }, None).await;
+        }
     }
 
     /// Record `reply` to `envelope`, the message at stream sequence `seq`, with its attempt marker, so a redelivery
@@ -783,6 +823,7 @@ impl Inbox<'_> {
 
     /// Run the prompt `text` for `incoming`, streaming its status, recording its spend, renewing the message's ack wait
     /// and cancelling it on request or at a cap.
+    #[expect(clippy::too_many_lines, reason = "keep the prompt select loop and the lifetime of its guards together")]
     async fn run_prompt(&self, handling: Handling<'_>, text: String, mut flush: tokio::time::Interval) -> Ran {
         let Handling { incoming, msg, seq } = handling;
         let envelope = &incoming.envelope;
@@ -860,15 +901,21 @@ impl Inbox<'_> {
         drop(prompt);
         let state = cancel.borrow_and_update().clone();
         let stall_cut = stall_cut.filter(|reason| !steered(&state) || ended_by_limit(&reply, reason));
-        let cut_by_cancel = state.cut_by_cancel && stall_cut.is_none();
+        let cancelled_for_stall = stall_cut.is_some();
+        let cut_by_cancel = state.cut_by_cancel && !cancelled_for_stall;
         let (reply, cancelled_by) = match stall_cut {
             Some(reason) => (Ok(crate::harness::Reply { cut: Some(reason), ..reply.unwrap_or_default() }), None),
             None => (reply, state.first),
         };
         let went_on = streamed.drain(&mut updates, &mut stall);
-        if let Some(report) = reported {
-            self.report_ended(thread, report, &stall, &reply, went_on).await;
-        }
+        let terminal_report = match reported {
+            Some(Reported { id, human: None }) if cancelled_for_stall && !went_on => Some(id),
+            Some(report) => {
+                self.report_ended(thread, report, &stall, &reply, went_on).await;
+                None
+            }
+            None => None,
+        };
         let cancelled = cancelled_by.as_ref().filter(|_| cut_by_cancel);
         let outcome = attempt_outcome(cancelled, reached.is_some(), &reply);
         wake.report_start(&mut measured, streamed.worked || matches!(outcome, PromptOutcome::Succeeded)).await;
@@ -878,7 +925,18 @@ impl Inbox<'_> {
         drop(steer_tx);
         self.joins_ended(joins, taking, &mut joined).await;
         drop((cancellable, prompting, held));
-        Ran { reply, cancelled_by, cut_by_cancel, worked: streamed.worked, reached, spend, fallback, measured, joined }
+        Ran {
+            reply,
+            cancelled_by,
+            cut_by_cancel,
+            terminal_report,
+            worked: streamed.worked,
+            reached,
+            spend,
+            fallback,
+            measured,
+            joined,
+        }
     }
 
     fn prompt_fallback(&self, thread: &ThreadId, attempt: Option<&crate::tasks::gate::AttemptGate>) -> Option<usize> {
@@ -1040,11 +1098,16 @@ impl Inbox<'_> {
     /// escalation whether 00:00 UTC renews it.
     pub(super) async fn escalate_cap(&self, incoming: &Incoming, cap: &Limit, seq: u64) -> Result<()> {
         let stuck = self.stuck(incoming, &cap.why, EscalationReason::Cap, self.escalation_id(seq), None);
-        self.escalate_stuck(incoming, &cap.why, Stuck { daily: cap.daily, ..stuck }).await
+        self.escalate_stuck(
+            incoming,
+            &cap.why,
+            Stuck { daily: cap.daily, replaces_report: cap.terminal_report.clone(), ..stuck },
+        )
+        .await
     }
 
     async fn escalate_stuck(&self, incoming: &Incoming, why: &str, stuck: Stuck) -> Result<()> {
-        let escalated = self.escalator.escalate(stuck).await?;
+        let escalated = crate::sync::boxed(|| self.escalator.escalate(stuck)).await?;
         tracing::info!(thread = %incoming.envelope.thread_id, why, %escalated, "escalated");
         Ok(())
     }
@@ -1318,7 +1381,7 @@ mod tests {
 
     #[test]
     fn a_prompt_cut_for_a_daily_cap_escalates_a_cap_midnight_renews() {
-        let daily = Limit { why: "Daily token cap of dev-a reached".to_owned(), daily: true };
+        let daily = Limit { why: "Daily token cap of dev-a reached".to_owned(), daily: true, terminal_report: None };
         assert_eq!(limit_of(Some(daily.why.clone()), Some(daily.clone())), Some(daily.clone()));
         assert_eq!(limit_of(None, Some(daily.clone())), Some(daily.clone()), "reached as the prompt ended");
         let timeout = "Prompt time limit reached (1800s)".to_owned();

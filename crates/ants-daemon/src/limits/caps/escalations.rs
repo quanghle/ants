@@ -60,6 +60,10 @@ pub struct StallReport {
 }
 
 impl Pending {
+    pub(crate) fn is_stall_report(&self, id: &str) -> bool {
+        self.stall_report.as_ref().is_some_and(|report| report.id == id)
+    }
+
     pub fn report_for_climb(&self) -> Option<Box<StallReport>> {
         let mut report = self.stall_report.clone()?;
         for to in &self.to {
@@ -167,10 +171,11 @@ impl Ledger {
     /// is another's, or none.
     pub async fn end_sent(&self, thread: &ThreadId, id: &str) -> Result<Ended> {
         self.update(thread, |spent| {
-            if !spent.escalation.as_ref().is_some_and(|p| {
-                p.stall_report.as_ref().is_some_and(|report| report.id == id)
-                    || p.sent.as_ref().is_some_and(|sent| sent.id == id)
-            }) {
+            if !spent
+                .escalation
+                .as_ref()
+                .is_some_and(|p| p.is_stall_report(id) || p.sent.as_ref().is_some_and(|sent| sent.id == id))
+            {
                 return (false, Ended::default());
             }
             let ended = Ended {
@@ -181,6 +186,12 @@ impl Ledger {
             (true, ended)
         })
         .await
+    }
+
+    /// The human the thread's escalation reached, with or without a reminder.
+    pub(crate) async fn escalation_recipient(&self, thread: &ThreadId) -> Result<Option<UserId>> {
+        let spent = self.thread(thread).await?;
+        Ok(spent.reminder.map(|reminder| reminder.to).or(spent.reached))
     }
 
     /// The reminder of the thread's escalation, if it has one.
