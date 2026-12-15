@@ -851,7 +851,7 @@ impl Inbox<'_> {
         let reply = loop {
             tokio::select! {
                 r = &mut prompt => break r,
-                observation = wake.event(&mut measured) => wake.report(observation).await,
+                event = wake.event(&mut measured) => wake.record(event, &mut measured, &mut stall).await,
                 Some(update) = updates.recv() => {
                     if stall.saw(&update)
                         && let Some(report) = reported.take()
@@ -896,7 +896,7 @@ impl Inbox<'_> {
                     }
                 },
             }
-            wake.report_start(&mut measured, streamed.worked).await;
+            wake.observe_start(&measured, streamed.worked);
         };
         drop(prompt);
         let state = cancel.borrow_and_update().clone();
@@ -918,7 +918,7 @@ impl Inbox<'_> {
         };
         let cancelled = cancelled_by.as_ref().filter(|_| cut_by_cancel);
         let outcome = attempt_outcome(cancelled, reached.is_some(), &reply);
-        wake.report_start(&mut measured, streamed.worked || matches!(outcome, PromptOutcome::Succeeded)).await;
+        wake.finish(&mut measured, streamed.worked || matches!(outcome, PromptOutcome::Succeeded)).await;
         measured.end(&streamed.calls);
         self.metrics.prompt_ended(outcome, measured.took, measured.time_to_first_output());
         self.finish_stream(thread, &mut streamed).await;
@@ -1008,7 +1008,7 @@ impl Inbox<'_> {
         (stall, held)
     }
 
-    /// Stop a silent prompt even if checkout or harness startup has yet to consume the stop.
+    /// Stop a silent prompt even if harness startup has yet to consume the stop.
     fn stop_stalled(
         &self,
         thread: &ThreadId,
@@ -1182,8 +1182,8 @@ fn steered(state: &super::control::Cancellation) -> bool {
     state.first.as_ref().is_some_and(|first| first.why == Why::Steer)
 }
 
-/// Whether the stop a limit sent for `reason` ended the prompt: checkout, startup or the check before dispatch return
-/// it as the cut, and an aborted harness fails. A steer that cut a running prompt first keeps its own end.
+/// Whether the stop a limit sent for `reason` ended the prompt. Startup and the check before dispatch return it
+/// as the cut, and an aborted harness fails. A steer that cut the prompt first keeps its own end.
 fn ended_by_limit(reply: &Result<crate::harness::Reply>, reason: &str) -> bool {
     reply.as_ref().map_or(true, |reply| reply.cut.as_deref() == Some(reason))
 }
@@ -1232,6 +1232,11 @@ struct WakePrompt<'a> {
     start_seen: bool,
 }
 
+enum WakeEvent {
+    Capacity(Option<ants_proto::WakeCapacityHold>),
+    Admitted(tokio::time::Instant),
+}
+
 impl<'a> WakePrompt<'a> {
     fn new(
         progress: Option<&'a crate::tasks::wake_progress::Progress>,
@@ -1242,12 +1247,8 @@ impl<'a> WakePrompt<'a> {
         (Self { wake, capacity, admission_seen: false, start_seen: false }, sender)
     }
 
-    async fn event(
-        &mut self,
-        measured: &mut Measured,
-    ) -> Option<(crate::tasks::wake_progress::Stage, chrono::DateTime<chrono::Utc>)> {
-        use crate::tasks::wake_progress::Stage;
-        if self.wake.is_none() || self.admission_seen {
+    async fn event(&mut self, measured: &mut Measured) -> Option<WakeEvent> {
+        if self.admission_seen {
             return std::future::pending().await;
         }
         let admission = loop {
@@ -1256,37 +1257,53 @@ impl<'a> WakePrompt<'a> {
                 result = &mut measured.harnessed => break result,
                 changed = capacity.changed() => {
                     if changed.is_ok() {
-                        return Some((Stage::Capacity(*capacity.borrow_and_update()), chrono::Utc::now()));
+                        return Some(WakeEvent::Capacity(*capacity.borrow_and_update()));
                     }
                     self.capacity = None;
                 }
             }
         };
         self.admission_seen = true;
-        let at = admission.ok()?;
-        measured.admitted(at);
-        Some((Stage::Admitted, wall_time_of(at)))
+        admission.ok().map(WakeEvent::Admitted)
     }
 
-    async fn report(&self, observation: Option<(crate::tasks::wake_progress::Stage, chrono::DateTime<chrono::Utc>)>) {
-        if let (Some((progress, id)), Some((stage, at))) = (self.wake, observation) {
-            progress.note(id, stage, at).await;
+    async fn record(&self, event: Option<WakeEvent>, measured: &mut Measured, stall: &mut Stall) {
+        use crate::tasks::wake_progress::Stage;
+        match event {
+            Some(WakeEvent::Capacity(hold)) => {
+                if let Some((progress, id)) = self.wake {
+                    progress.note(id, Stage::Capacity(hold), chrono::Utc::now()).await;
+                }
+            }
+            Some(WakeEvent::Admitted(at)) => {
+                stall.admit(at);
+                self.admitted(measured, at).await;
+            }
+            None => {}
         }
     }
 
-    async fn report_start(&mut self, measured: &mut Measured, worked: bool) {
-        use crate::tasks::wake_progress::Stage;
+    async fn admitted(&self, measured: &mut Measured, at: tokio::time::Instant) {
+        measured.admitted(at);
+        if let Some((progress, id)) = self.wake {
+            progress.note(id, crate::tasks::wake_progress::Stage::Admitted, wall_time_of(at)).await;
+        }
+    }
+
+    async fn finish(&mut self, measured: &mut Measured, worked: bool) {
+        self.observe_start(measured, worked);
+        if !self.admission_seen
+            && let Ok(at) = measured.harnessed.try_recv()
+        {
+            self.admitted(measured, at).await;
+        }
+    }
+
+    fn observe_start(&mut self, measured: &Measured, worked: bool) {
         let Some((progress, id)) = self.wake.filter(|_| !self.start_seen) else { return };
         if let Some(at) = measured.first_progress(worked) {
             self.start_seen = true;
             progress.observe_start(id, at);
-        }
-        if !self.admission_seen
-            && let Ok(at) = measured.harnessed.try_recv()
-        {
-            self.admission_seen = true;
-            measured.admitted(at);
-            progress.note(id, Stage::Admitted, wall_time_of(at)).await;
         }
     }
 }

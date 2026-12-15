@@ -69,9 +69,6 @@ impl Measured {
     /// Note that the prompt ended now, with the tool calls `calls` collected. A wait for a free harness is not the
     /// prompt's.
     pub(super) fn end(&mut self, calls: &crate::monitoring::timeline::Collector) {
-        if let Ok(at) = self.harnessed.try_recv() {
-            self.began = at;
-        }
         self.took = self.began.elapsed();
         (self.calls, self.sense_calls) = calls.counts();
     }

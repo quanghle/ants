@@ -264,7 +264,11 @@ impl Connected<'_> {
             let content = std::iter::once(ContentBlock::Text(TextContent::new(text))).chain(images.iter().cloned());
             let request =
                 PromptRequest::new(id.clone(), content.collect()).meta(own_turn.as_deref().map(super::own_turn::meta));
-            if let Some(cut) = stop.as_mut().and_then(|stop| stop.try_recv().ok()) {
+            if let Some(cut) = stop
+                .as_mut()
+                .and_then(|stop| stop.try_recv().ok())
+                .or_else(|| steer_stop.as_mut().and_then(|steer| steer.try_recv().ok()))
+            {
                 let _ = reply.send(Ok(Reply { cut: Some(cut), ..Reply::default() }));
                 return Ok(ControlFlow::Break(()));
             }

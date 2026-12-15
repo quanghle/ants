@@ -9,9 +9,10 @@ use std::fmt::Write as _;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use ants_test_support::NatsServer;
+use ants_proto::{Envelope, subject};
+use ants_test_support::{NatsServer, human};
 
-use super::{Fixture, count_tokens, run, wait_answered};
+use super::{Fixture, run, wait_answered};
 
 /// Sent at once, at most this many `ants ask` at a time.
 const BATCH: usize = 32;
@@ -68,6 +69,13 @@ pub fn a_flood_of_messages_is_answered_once_each() {
     let sent: Vec<_> = sent.into_iter().chain(send_all(&ants, on_one)).collect();
     let token_of: HashMap<&str, &str> =
         sent.iter().map(|(token, _, message)| (message.as_str(), token.as_str())).collect();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (stream, inbox) = runtime.block_on(async {
+        let (_, js) = ants_daemon::bus::connect(&server.url, None, None, &human(), "flood-test").await.unwrap();
+        let stream = js.get_stream_no_info(ants_proto::STREAM).await.unwrap();
+        (stream, subject::inbox(&human(), &"dev-a".parse().unwrap()))
+    });
+    let answers = || runtime.block_on(answers(&stream, &inbox, &token_of));
 
     // Withdraw some of those still waiting; only those the CLI says it withdrew must stay unanswered.
     let queue = run(ants(&["queue", "dev-a", "--json"]));
@@ -89,8 +97,8 @@ pub fn a_flood_of_messages_is_answered_once_each() {
         assert!(!withdrawn.is_empty(), "nothing withdrawn of {} waiting\n{}", waiting.len(), logs());
         for run in [2, 3] {
             // Kill the daemon with the backlog under way: once it answered one more message, if any are left.
-            let answered = answers(&ants).len();
-            ants_test_support::holds_within(Duration::from_secs(30), || answers(&ants).len() > answered);
+            let answered = answers().len();
+            ants_test_support::holds_within(Duration::from_secs(30), || answers().len() > answered);
             daemon.kill();
             daemon = start_daemon(run);
         }
@@ -100,12 +108,12 @@ pub fn a_flood_of_messages_is_answered_once_each() {
     let expected: Vec<&str> =
         sent.iter().map(|(token, ..)| token.as_str()).filter(|token| !withdrawn.contains(*token)).collect();
     let limit = Duration::from_secs(60 + 300 * stress as u64);
-    wait_answered(limit, Duration::from_secs(1), &expected, || answers(&ants), logs);
+    wait_answered(limit, Duration::from_secs(1), &expected, answers, logs);
     ants_test_support::quiet_for_blocking(
         Duration::from_secs(2),
         "a message answered twice, as a redelivery would, shows within it",
     );
-    let answered = answers(&ants);
+    let answered = answers();
     let twice: Vec<_> = answered.iter().filter(|(_, n)| **n > 1).collect();
     assert!(twice.is_empty(), "answered more than once: {twice:?}\n{}", logs());
     let despite: Vec<_> = withdrawn.iter().filter(|token| answered.contains_key(*token)).collect();
@@ -139,14 +147,31 @@ fn send_all(ants: &impl Fn(&[&str]) -> Command, asks: Vec<Vec<String>>) -> Vec<(
     sent
 }
 
-/// How many of dev-a's replies carry each token.
-fn answers(ants: &impl Fn(&[&str]) -> Command) -> HashMap<String, usize> {
-    let mut search = ants(&["thread", "search", "--from", "dev-a", "--since", "1h", "--limit", "100000", "--json"]);
-    count_tokens(&mut search, Some("dev-a"), |text| {
-        text.get(..10).filter(|token| {
-            token[4..5].chars().all(|c| c == 't' || c == 's') && token[5..].bytes().all(|b| b.is_ascii_digit())
-        })
-    })
+/// Count each stored answer by the message it answers. A prompt steered before dispatch has only a steer notice.
+async fn answers(
+    stream: &async_nats::jetstream::stream::Stream<()>,
+    inbox: &str,
+    token_of: &HashMap<&str, &str>,
+) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    let mut next = None;
+    while let Ok(message) = stream.direct_get_next_for_subject(inbox, next).await {
+        next = Some(message.sequence + 1);
+        let reply: Envelope = serde_json::from_slice(&message.payload).unwrap();
+        if let Some(id) = reply.in_reply_to
+            && let Some(&token) = token_of.get(id.to_string().as_str())
+            && reply.notice.is_none()
+        {
+            assert!(
+                reply.text.contains(token)
+                    || reply.text.contains("[ants] human interrupted the prompt to steer dev-a with a new message."),
+                "unexpected reply to {token}: {}",
+                reply.text
+            );
+            *counts.entry(token.to_owned()).or_insert(0) += 1;
+        }
+    }
+    counts
 }
 
 pub fn tail(text: &str, lines: usize) -> String {

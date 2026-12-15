@@ -321,17 +321,14 @@ async fn cancel_bounds_a_prompt_waiting_for_pool_capacity() {
             cancel(&bus, &thread).await
         })
         .await;
+        let cancelled = next_envelope(&mut replies).await;
+        assert_eq!(cancelled.thread_id, thread);
+        assert_eq!(cancelled.text, "[ants] The prompt was cancelled by human (ants cancel).");
+        assert_eq!(log.locked().prompted, 1, "the peer still occupies the only slot");
         gate.add_permits(1);
+        assert_eq!(next_reply(&mut replies).await, (peer, "hold the only slot".to_owned()));
         bus.send_ant(&thread, "after").await;
-        let mut seen = Vec::new();
-        for _ in 0..3 {
-            let reply = next_envelope(&mut replies).await;
-            seen.push((reply.thread_id, reply.text));
-        }
-        let notice = "[ants] The prompt was cancelled by human (ants cancel).";
-        assert!(seen.contains(&(thread.clone(), notice.to_owned())), "{seen:?}");
-        assert!(seen.iter().any(|(id, text)| id == &peer && text.ends_with(": hold the only slot")), "{seen:?}");
-        assert!(seen.iter().any(|(id, text)| id == &thread && text.ends_with(": after")), "{seen:?}");
+        assert_eq!(next_reply(&mut replies).await, (thread.clone(), "after".to_owned()));
         let ends: Vec<_> = ends_on(&bus, &thread, 2).await.into_iter().map(|(_, end)| end.how).collect();
         assert_eq!(ends, [PromptEnd::Cancelled, PromptEnd::Replied]);
         stop.add_permits(1);
