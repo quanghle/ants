@@ -62,6 +62,40 @@ The first poll comes within 10 minutes of the start, then about every 24 hours (
 
 The version the bus runs is the one `ants signer` records running in `ants_machines` (`_account`, with the machine holding the account key), each time it connects. The daemon's host connection ([host credentials](auth.md), `ants auth host`) reads it on connecting and every hour. Until 1.0 a release may change the wire, so a bus moves by its operator updating the hub and the signer's machine first, the other machines following: on a bus whose signer runs 0.4.0, `"install"` does not take 0.5.0, and takes it at the first poll after the signer runs it. A machine behind the bus catches up to the bus's version, even with a newer release out. Without host credentials, or before `ants signer` recorded a version, `"install"` installs nothing and says why in its warning. Both `"check"` and `"install"` log a warning at each poll while the machine runs behind or ahead of the bus.
 
+### Restoring a snapshot and rolling back
+
+Restoring the hub's stores from a snapshot, among them stream `ANTS_FORGE` and buckets `ants_tasks` and
+`ants_forge_cursors`, rewinds tasks, waits and forge cursors to the snapshot: every change stored after it is undone.
+A wait that fired after the snapshot is armed again in the restored `ants_tasks` and fires again on the next forge
+event that satisfies it. Its wake has the same id as the first time (`task:<id>:<attempt>:wait:<micros>`, from the
+task, the attempt and the time the wait was set), and the ant is prompted again: whatever recorded the first firing
+was either in memory or in the stores the restore rewound, so a second firing looks like a first one. Within the
+restored stores nothing is lost or duplicated. An external effect of a turn after the snapshot, such as a push, a
+comment on a forge outside the snapshot or a message to a human's device, is made again when the wait that started
+the turn fires again.
+
+To roll back to the previous release with a snapshot taken at a fence:
+
+1. Before the fence, pause every board (`ants board pause PREFIX`) and let the prompts in flight drain, then stop the
+   services and take the snapshot. A board paused at the fence is paused in the snapshot too: `ants board resume
+   PREFIX` once the restored colony runs.
+2. Before stopping the new release to restore, list the waits that fired after the fence, while the task histories
+   still hold them, with the fence's UTC time in `fence`:
+
+   ```sh
+   fence=2026-12-15T11:40:00Z
+   ants task list --all --json | jq -r .task.id | while read -r id; do
+     ants task history "$id" --json | jq -r --arg id "$id" --arg fence "$fence" \
+       'select(.event.change.op == "wait_fired" and .event.at > $fence) | "\($id) \(.event.at)"'
+   done
+   ```
+
+   For each task listed, `ants task history ID` names the wait and the attempt's thread, and `ants thread show THREAD`
+   what the turns after the firing did. Note the external effects of those turns: the restored colony wakes the same
+   ants again and the new turns redo that work.
+3. Stop the services, restore the snapshot's stores, credentials and executables together, and start the previous
+   release.
+
 ## Rehearsing a final release
 
 Run the GitHub mirror’s Release workflow manually on the candidate branch and verify the run SHA against the
