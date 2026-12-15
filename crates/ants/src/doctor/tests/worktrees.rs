@@ -265,7 +265,8 @@ fn a_disk_under_the_floor_warns_and_at_it_passes() {
     let under = floor_status("worktree disk floor".to_owned(), &space((150 << 30) - 1), SHARE, &["dev-a"], 1 << 30);
     assert_eq!(under.status, Status::Warn, "{under}");
     assert!(under.detail.starts_with("14% free"), "{}", under.detail);
-    let keeps = "under the 15% the daemon keeps by deleting idle build outputs and removing worktrees with nothing to lose";
+    let keeps =
+        "under the 15% the daemon keeps by deleting idle build outputs and removing worktrees with nothing to lose";
     assert!(under.detail.ends_with(keeps), "{}", under.detail);
     assert!(under.fix[0].contains("idlest first"), "{}", under.fix[0]);
 }

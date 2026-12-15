@@ -50,7 +50,14 @@ impl Homed {
         if on_disk.is_empty() && matches!(state, Ok(None)) {
             return None;
         }
-        Some(Self { name: ant.name.to_string(), home, cap: ant.worktree_cap, sweep: ant.worktree_sweep, state, on_disk })
+        Some(Self {
+            name: ant.name.to_string(),
+            home,
+            cap: ant.worktree_cap,
+            sweep: ant.worktree_sweep,
+            state,
+            on_disk,
+        })
     }
 
     fn worktrees(&self) -> PathBuf {

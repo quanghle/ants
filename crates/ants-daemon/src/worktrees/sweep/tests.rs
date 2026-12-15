@@ -769,6 +769,7 @@ fn freed_by_targets(watched: &Arc<Mutex<Vec<PathBuf>>>) -> Sweeper {
     })
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reclaims_the_target_dir_of_ended_worktrees_oldest_first_and_only_when_cold() {
     let Some(mut fx) = fixture("sweep-targets") else { return };
@@ -782,14 +783,14 @@ async fn reclaims_the_target_dir_of_ended_worktrees_oldest_first_and_only_when_c
     // The idlest are the ones that must keep their target/: live, a task staying with the ant, a link, a warm build.
     let live = rig.worktree("live", 9).await;
     rig.pool.work_on("live");
-    let owned = rig.task_worktree("owned", &open).await;
-    rig.worktrees.state().touch(&thread("owned"), ago(8));
+    let owned = rig.worktree("owned", 8).await;
+    rig.worktrees.works_on(&thread("owned"), &open.id).await;
     let linked = rig.worktree("linked", 7).await;
     let warm = rig.worktree("warm", 6).await;
     // An ended attempt holding unsaved work, kept, then two young threads.
-    let kept = rig.task_worktree("kept", &done).await;
+    let kept = rig.worktree("kept", 5).await;
+    rig.worktrees.works_on(&thread("kept"), &done.id).await;
     std::fs::write(kept.join("notes"), "unsaved").unwrap();
-    rig.worktrees.state().touch(&thread("kept"), ago(5));
     let young1 = rig.worktree("young1", 4).await;
     let young2 = rig.worktree("young2", 3).await;
     for worktree in [&live, &owned, &warm, &kept, &young1, &young2] {
@@ -837,7 +838,8 @@ async fn the_floor_holds_on_a_size_or_a_share_whichever_is_more() {
     let watched = home.clone();
     // 200 GiB, 40 GiB of it free (20 %), and 20 GiB more for each worktree gone of the two.
     fx.sweeper = Sweeper::reading_space(move |_| {
-        let left = watched.locked().as_ref().map_or(2, |home| std::fs::read_dir(home.join("worktrees")).unwrap().count());
+        let left =
+            watched.locked().as_ref().map_or(2, |home| std::fs::read_dir(home.join("worktrees")).unwrap().count());
         let gone = 2 - left as u64;
         Ok(disk::Space { volume: "disk".to_owned(), total: 200 << 30, free: (40 + 20 * gone) << 30 })
     });

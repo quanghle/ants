@@ -68,14 +68,19 @@ fn the_clocks_table_reaches_every_ant() {
 fn the_worktree_sweep_table_reaches_every_ant_with_its_defaults() {
     use crate::worktrees::sweep::Settings;
     let ant = "[[ant]]\nname = \"dev-a\"\nworkdir = \".\"";
-    let defaults = Settings { disk_floor_percent: 15, disk_floor: None, target_idle: std::time::Duration::from_hours(1) };
+    let defaults =
+        Settings { disk_floor_percent: 15, disk_floor: None, target_idle: std::time::Duration::from_hours(1) };
     assert_eq!(Settings::default(), defaults);
     assert!(parse_all(ant).unwrap().ants.iter().all(|ant| ant.worktree_sweep == defaults));
     let loaded = parse_all(&format!(
         "[worktree_sweep]\ndisk_floor = \"50GB\"\ndisk_floor_percent = 10\ntarget_idle = \"2h\"\n{ant}"
     ))
     .unwrap();
-    let set = Settings { disk_floor_percent: 10, disk_floor: Some(50 << 30), target_idle: std::time::Duration::from_hours(2) };
+    let set = Settings {
+        disk_floor_percent: 10,
+        disk_floor: Some(50 << 30),
+        target_idle: std::time::Duration::from_hours(2),
+    };
     assert!(loaded.ants.iter().all(|ant| ant.worktree_sweep == set));
     assert_eq!(config(loaded.ants[0].clone()).unwrap().worktrees.sweep, set);
     let err = |text: &str| format!("{:#}", parse_here(text).unwrap_err());
