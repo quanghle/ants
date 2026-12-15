@@ -33,6 +33,8 @@ pub struct Knobs {
     pub limited: Option<String>,
     /// Whether [`Knobs::limited`] ends the prompt as its reply instead, as Copilot CLI and Antigravity do.
     pub limited_reply: bool,
+    /// If set when a held prompt is released, fail the prompt with this error.
+    pub held_error: Option<String>,
     /// While set, the handshake fails, as with a broken install.
     pub broken: bool,
     /// While set, the handshake fails with this error, as when the daemon runs out of open files.
@@ -317,6 +319,10 @@ impl Fake {
         }
         if text.starts_with("hold") || text.lines().any(|line| line.starts_with("hold:")) {
             gate.acquire().await.unwrap().forget();
+            if let Some(error) = log.locked().knobs.held_error.clone() {
+                running.locked().remove(&session);
+                return responder.respond_with_error(Error::internal_error().data(error));
+            }
         }
         let steered = running.locked().remove(&session).unwrap_or_default();
         let text = steered.iter().fold(text, |text, steer| format!("{text}\n+ {steer}"));

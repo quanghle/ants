@@ -427,3 +427,192 @@ async fn a_model_unavailable_past_its_limit_is_escalated_once() {
     tokio::join!(bus.serve(&pool, &ctrl_c), check);
     assert!(dead::list(&bus.stream).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_model_outage_routes_to_a_fallback_then_holds_when_it_turns_away() {
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    // Keep both deliveries in one outage even when rebuilding the thread takes longer than 100 ms.
+    bus.model_backoff = ratelimit::Backoff { first: Duration::from_secs(2), max: Duration::from_secs(2) };
+    let (launch, log, _) = fake::launch();
+    let (spare, spare_log, _) = fake::launch();
+    log.locked().knobs.limited = Some("Execution failed: Model \"claude-opus-5.5\" is not available.".to_owned());
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE)
+        .with_fallbacks(vec![("spare".to_owned(), spare.named("spare"))]);
+    let thread = ThreadId::generate();
+    let (_, seq) = bus.send(&thread, "a").await;
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let notice = next_envelope(&mut replies).await;
+        assert_eq!(notice.notice, Some(NoticeKind::ModelUnavailable));
+        assert!(notice.text.contains("go to its fallback spare meanwhile"), "{notice:?}");
+        let reply = next_envelope(&mut replies).await;
+        assert!(reply.text.contains("Answered by fallback spare, harness test being without its model."), "{reply:?}");
+        bus.until_acked(seq).await;
+
+        spare_log.locked().knobs.signed_out = true;
+        let (_, held) = bus.send(&thread, "b").await;
+        assert_eq!(next_envelope(&mut replies).await.notice, Some(NoticeKind::NoFallback));
+        bus.until_unmarked(held).await;
+        assert_eq!(bus.consumer().await.num_redelivered, 0);
+        log.locked().knobs.limited = None;
+        let (answered, text) = next_reply(&mut replies).await;
+        assert_eq!(answered, thread);
+        assert!(text.ends_with("\n[ants message from human]\nb"), "{text}");
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert!(dead::list(&bus.stream).await.unwrap().is_empty());
+}
+
+#[test]
+fn dispatch_during_a_model_outage_depends_on_the_fallbacks_still_up() {
+    use crate::daemon::holds::Holds;
+    use crate::limits::ratelimit::{BACKOFFS, Limited};
+    use crate::tasks::dispatch::{Fallbacks, Held, Hold};
+
+    let holds = Holds::default();
+    let hit = |kind| {
+        let limited = Limited { kind, harness: "test".into(), retry_after: None, detail: String::new() };
+        holds.throttle.hit(&limited, &BACKOFFS);
+    };
+    let dispatch = || holds.task_hold(2, |i| i == 1);
+    let limited = |fallbacks| Hold { held: Some(Held::Limited), fallbacks };
+    hit(LimitKind::ModelUnavailable);
+    assert_eq!(holds.task_hold(0, |_| false), limited(Fallbacks::Down));
+    assert_eq!(dispatch(), limited(Fallbacks::Gating));
+    let until = tokio::time::Instant::now() + Duration::from_mins(1);
+    holds.failover.down(1, until);
+    assert_eq!(dispatch(), limited(Fallbacks::Plain));
+    holds.failover.down(0, until);
+    assert_eq!(dispatch(), limited(Fallbacks::Down));
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocking_limits_and_fallback_outages_expire_independently() {
+    use crate::daemon::holds::Holds;
+    use crate::limits::ratelimit::{BACKOFFS, Limited};
+    use crate::tasks::dispatch::{Fallbacks, Held, Hold};
+
+    for blocking in [LimitKind::RateLimit, LimitKind::OpenFiles] {
+        for outage in [LimitKind::ModelUnavailable, LimitKind::Quota] {
+            for (first, second) in [(blocking, outage), (outage, blocking)] {
+                for blocking_hint in [None, Some(Duration::from_mins(5))] {
+                    let holds = Holds::default();
+                    let hit = |kind| {
+                        let retry_after = if kind == blocking { blocking_hint } else { None };
+                        let limited = Limited { kind, harness: "test".into(), retry_after, detail: String::new() };
+                        holds.throttle.hit(&limited, &BACKOFFS)
+                    };
+                    let dispatch = || holds.task_hold(2, |i| i == 1);
+                    let held = |fallbacks| Hold { held: Some(Held::Limited), fallbacks };
+                    let start = tokio::time::Instant::now();
+                    hit(first);
+                    let mixed = hit(second);
+                    assert_eq!(mixed.shown.kind, blocking);
+                    if second == outage {
+                        assert_eq!(
+                            mixed.reported_until > mixed.shown.until,
+                            blocking_hint.is_none() || outage == LimitKind::Quota
+                        );
+                    }
+                    let blocking_until = start + blocking_hint.unwrap_or(BACKOFFS.rate_limit.first);
+                    let outage_until =
+                        start + if outage == LimitKind::Quota { BACKOFFS.quota.first } else { BACKOFFS.model.first };
+                    assert_eq!(holds.throttle.until(), Some(blocking_until.min(outage_until)));
+                    assert!(holds.throttle.blocks_fallbacks(), "the inbox holds messages");
+                    assert_eq!(holds.throttle.outage(), None);
+                    assert_eq!(dispatch(), held(Fallbacks::Down));
+
+                    if outage_until < blocking_until {
+                        tokio::time::sleep_until(outage_until).await;
+                        assert_eq!(holds.throttle.lift().unwrap().kind, blocking);
+                        assert_eq!(dispatch(), held(Fallbacks::Down));
+                    }
+                    tokio::time::sleep_until(blocking_until).await;
+                    let remaining = holds.throttle.lift();
+                    assert!(!holds.throttle.blocks_fallbacks());
+                    if blocking_until < outage_until {
+                        assert_eq!(remaining.unwrap().kind, outage);
+                        assert!(holds.throttle.outage().is_some(), "the inbox can use a fallback");
+                        assert_eq!(dispatch(), held(Fallbacks::Gating));
+                        holds.failover.down(1, outage_until);
+                        assert_eq!(dispatch(), held(Fallbacks::Plain));
+                        tokio::time::sleep_until(outage_until).await;
+                        assert!(holds.throttle.lift().is_none());
+                    } else {
+                        assert!(remaining.is_none());
+                    }
+                    assert_eq!(holds.throttle.outage(), None);
+                    assert_eq!(dispatch(), Hold::default());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quota_and_model_outages_keep_their_deadlines_in_both_orders() {
+    use crate::limits::ratelimit::{BACKOFFS, Limited, Throttle};
+
+    for (first, second) in
+        [(LimitKind::Quota, LimitKind::ModelUnavailable), (LimitKind::ModelUnavailable, LimitKind::Quota)]
+    {
+        let throttle = Throttle::default();
+        let now = tokio::time::Instant::now();
+        for kind in [first, second] {
+            let limited = Limited { kind, harness: "test".into(), retry_after: None, detail: String::new() };
+            let hold = throttle.hit(&limited, &BACKOFFS);
+            if kind == second {
+                assert_eq!(hold.shown.kind, LimitKind::Quota);
+            }
+        }
+        assert_eq!(throttle.until(), Some(now + BACKOFFS.model.first));
+        tokio::time::sleep_until(throttle.until().unwrap()).await;
+        assert_eq!(throttle.lift().unwrap().kind, LimitKind::Quota);
+        assert_eq!(throttle.outage(), Some("out of quota"));
+        assert_eq!(throttle.until(), Some(now + BACKOFFS.quota.first));
+        tokio::time::sleep_until(throttle.until().unwrap()).await;
+        assert!(throttle.lift().is_none());
+        assert!(!throttle.is_held());
+    }
+}
+
+#[tokio::test]
+async fn a_late_rate_limit_wakes_the_inbox_before_a_quota_wait_ends() {
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    bus.rate_backoff = ratelimit::Backoff { first: Duration::from_secs(1), max: Duration::from_secs(1) };
+    bus.quota_backoff = ratelimit::Backoff { first: Duration::from_secs(12), max: Duration::from_secs(12) };
+    let (launch, log, release) = fake::launch();
+    let (spare, _, spare_gate) = fake::launch();
+    spare_gate.add_permits(1);
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE)
+        .with_fallbacks(vec![("spare".to_owned(), spare.named("spare"))]);
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let held = ThreadId::generate();
+        bus.send(&held, "hold the prompt that will hit the rate limit").await;
+        until("the primary has a prompt in flight", || log.locked().prompted == 1).await;
+
+        log.locked().knobs.limited = Some("Error: insufficient_quota".into());
+        let quota = ThreadId::generate();
+        bus.send(&quota, "find the primary's quota exhausted").await;
+        assert_eq!(next_envelope(&mut replies).await.notice, Some(NoticeKind::Quota));
+        let reply = next_envelope(&mut replies).await;
+        assert_eq!(reply.thread_id, quota);
+        assert!(reply.text.contains("Answered by fallback spare"), "{reply:?}");
+        assert!(bus.workload.limited().is_some_and(|l| l.kind == LimitKind::Quota));
+
+        log.locked().knobs.held_error = Some("API Error: 429 Too Many Requests".into());
+        release.add_permits(1);
+        until("the inbox is rate limited", || bus.workload.limited().is_some_and(|l| l.kind == LimitKind::RateLimit))
+            .await;
+        assert!(timeout(Duration::from_millis(100), replies.next()).await.is_err());
+        let reply = timeout(Duration::from_secs(3), next_envelope(&mut replies)).await.unwrap();
+        assert_eq!(reply.thread_id, held);
+        assert!(reply.text.contains("Answered by fallback spare, harness test being out of quota."), "{reply:?}");
+        assert!(bus.workload.limited().is_some_and(|l| l.kind == LimitKind::Quota));
+        assert_eq!(log.locked().prompted, 2);
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+}

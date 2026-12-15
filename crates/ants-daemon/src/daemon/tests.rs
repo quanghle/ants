@@ -95,6 +95,9 @@ struct Bus {
     retry_delay: Duration,
     /// How often the messages the hub refused or did not answer are tried again.
     store_every: Duration,
+    rate_backoff: ratelimit::Backoff,
+    quota_backoff: ratelimit::Backoff,
+    model_backoff: ratelimit::Backoff,
     /// How long a model not available holds the messages before a human is told that it lasts.
     model_escalate_after: Duration,
     lifecycle: Option<crate::provider::events::Lifecycle>,
@@ -165,6 +168,9 @@ impl Bus {
             account: None,
             retry_delay: Duration::from_millis(300),
             store_every: STORE_EVERY,
+            rate_backoff: ratelimit::Backoff { first: Duration::from_millis(100), max: Duration::from_millis(300) },
+            quota_backoff: ratelimit::Backoff { first: Duration::from_millis(200), max: Duration::from_millis(400) },
+            model_backoff: ratelimit::Backoff { first: Duration::from_millis(100), max: Duration::from_millis(300) },
             model_escalate_after: Duration::from_hours(1),
             lifecycle: None,
             sense: None,
@@ -344,12 +350,9 @@ impl Bus {
                 timeline_every: Duration::from_millis(300),
                 sign_in_every: Duration::from_millis(300),
                 backoffs: Backoffs {
-                    rate_limit: ratelimit::Backoff {
-                        first: Duration::from_millis(100),
-                        max: Duration::from_millis(300),
-                    },
-                    quota: ratelimit::Backoff { first: Duration::from_millis(200), max: Duration::from_millis(400) },
-                    model: ratelimit::Backoff { first: Duration::from_millis(100), max: Duration::from_millis(300) },
+                    rate_limit: self.rate_backoff,
+                    quota: self.quota_backoff,
+                    model: self.model_backoff,
                     model_escalate_after: self.model_escalate_after,
                 },
                 fallback_retry: Duration::from_millis(300),

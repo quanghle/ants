@@ -106,6 +106,14 @@ const ERROR_MARKERS: &[&str] = &["Error:", "API Error:", "Info:", "⚠"];
 /// The longest piece of a reply read as an error rather than as part of an answer.
 const ERROR_CHARS: usize = 4096;
 
+fn fallback_outage(kind: LimitKind) -> Option<&'static str> {
+    match kind {
+        LimitKind::Quota => Some("out of quota"),
+        LimitKind::ModelUnavailable => Some("without its model"),
+        _ => None,
+    }
+}
+
 /// The most of what the harness said that a notice quotes.
 const DETAIL_CHARS: usize = 500;
 
@@ -303,8 +311,9 @@ pub struct Throttle(Mutex<Period>);
 
 #[derive(Default)]
 struct Period {
-    /// Prompts start again then; None while they run.
-    until: Option<(Instant, DateTime<Utc>)>,
+    blocking: Option<LimitWait>,
+    quota: Option<LimitWait>,
+    model: Option<LimitWait>,
     /// When the first limit came since a message got past one.
     since: Option<DateTime<Utc>>,
     /// The waits since then, each a step of the backoff.
@@ -313,8 +322,28 @@ struct Period {
     told: bool,
     /// A human has been told since then that a model stays not available.
     escalated: bool,
-    /// The wait is for an exhausted quota.
-    quota: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LimitWait {
+    kind: LimitKind,
+    deadline: Instant,
+    until: DateTime<Utc>,
+}
+
+impl Period {
+    fn current(&self) -> Option<LimitWait> {
+        self.blocking.or(self.quota).or(self.model)
+    }
+
+    fn waits(&self) -> impl Iterator<Item = LimitWait> {
+        [self.blocking, self.quota, self.model].into_iter().flatten()
+    }
+
+    fn shown(&self) -> Option<HarnessLimit> {
+        let wait = self.current()?;
+        Some(HarnessLimit { kind: wait.kind, since: self.since?, until: wait.until })
+    }
 }
 
 /// How a limit holds the messages.
@@ -322,6 +351,10 @@ struct Period {
 pub struct Hold {
     /// What the colony entry shows.
     pub shown: HarnessLimit,
+    /// When the reported limit can be retried, independently of the other wait.
+    pub reported_until: DateTime<Utc>,
+    /// When the wait that blocks fallbacks ends, if any.
+    pub blocked_until: Option<DateTime<Utc>>,
     /// Whether a human is to be told of it: an exhausted quota, or a model not available, first since a message got
     /// past a limit.
     pub tell: bool,
@@ -330,56 +363,80 @@ pub struct Hold {
 }
 
 impl Throttle {
-    /// Note that the harness reported `limited`: prompts wait out the backoff of `backoffs`. A limit met while they
-    /// wait already only makes them wait longer when its hint says so.
+    /// Blocking limits, quota and model outages wait independently. A retry hint can extend an active wait.
     pub fn hit(&self, limited: &Limited, backoffs: &Backoffs) -> Hold {
         let mut period = self.period();
         let (now, wall) = (Instant::now(), Utc::now());
         let since = *period.since.get_or_insert(wall);
-        let waiting = period.until.filter(|(at, _)| *at > now);
-        if waiting.is_none() {
+        if period.waits().all(|wait| wait.deadline <= now) {
             period.hits += 1;
         }
-        let wait = backoffs.of(limited.kind).wait(period.hits, limited.retry_after);
-        let next = (now + wait, wall + chrono::Duration::from_std(wait).unwrap_or(chrono::Duration::MAX));
-        let until = match waiting {
-            Some(waiting) if limited.retry_after.is_none_or(|_| waiting.0 >= next.0) => waiting,
+        let kind = limited.kind;
+        let delay = backoffs.of(kind).wait(period.hits, limited.retry_after);
+        let slot = match kind {
+            LimitKind::Quota => &mut period.quota,
+            LimitKind::ModelUnavailable => &mut period.model,
+            _ => &mut period.blocking,
+        };
+        let next = LimitWait {
+            kind,
+            deadline: now + delay,
+            until: wall + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::MAX),
+        };
+        let wait = match *slot {
+            Some(wait) if wait.deadline > now && (limited.retry_after.is_none() || wait.deadline >= next.deadline) => {
+                LimitWait { kind, ..wait }
+            }
             _ => next,
         };
-        period.until = Some(until);
-        period.quota = limited.kind == LimitKind::Quota || waiting.is_some() && period.quota;
+        *slot = Some(wait);
         let tell = matches!(limited.kind, LimitKind::Quota | LimitKind::ModelUnavailable)
             && !std::mem::replace(&mut period.told, true);
         let lasting = (wall - since).to_std().is_ok_and(|held| held >= backoffs.model_escalate_after);
         let escalate =
             limited.kind == LimitKind::ModelUnavailable && lasting && !std::mem::replace(&mut period.escalated, true);
-        Hold { shown: HarnessLimit { kind: limited.kind, since, until: until.1 }, tell, escalate }
-    }
-
-    /// Whether prompts wait.
-    pub fn is_held(&self) -> bool {
-        self.period().until.is_some()
-    }
-
-    /// Whether prompts wait out an exhausted quota, so they may go to a fallback ([`crate::limits::fallback`]) meanwhile.
-    pub fn is_quota_held(&self) -> bool {
-        let period = self.period();
-        period.until.is_some() && period.quota
-    }
-
-    /// When prompts start again, while they wait.
-    pub fn until(&self) -> Option<Instant> {
-        self.period().until.map(|(at, _)| at)
-    }
-
-    /// Let prompts start again if their wait is over. Returns whether they may.
-    pub fn lift(&self) -> bool {
-        let mut period = self.period();
-        if period.until.is_some_and(|(at, _)| at > Instant::now()) {
-            return false;
+        Hold {
+            shown: period.shown().expect("the reported wait is active"),
+            reported_until: wait.until,
+            blocked_until: period.blocking.map(|wait| wait.until),
+            tell,
+            escalate,
         }
-        period.until = None;
-        true
+    }
+
+    /// Whether the primary harness is held.
+    pub fn is_held(&self) -> bool {
+        self.period().current().is_some()
+    }
+
+    /// Rate limits and open-file exhaustion hold both messages and task dispatch.
+    pub fn blocks_fallbacks(&self) -> bool {
+        self.period().blocking.is_some()
+    }
+
+    /// Why prompts may go to a fallback during the current wait.
+    pub fn outage(&self) -> Option<&'static str> {
+        let period = self.period();
+        if period.blocking.is_some() {
+            return None;
+        }
+        fallback_outage(period.current()?.kind)
+    }
+
+    /// The next time a limit can lift, even when another wait remains.
+    pub fn until(&self) -> Option<Instant> {
+        let period = self.period();
+        period.waits().map(|wait| wait.deadline).min()
+    }
+
+    /// Remove elapsed waits and return the limit that still governs admission for the colony entry.
+    pub fn lift(&self) -> Option<HarnessLimit> {
+        let mut period = self.period();
+        let now = Instant::now();
+        period.blocking = period.blocking.filter(|wait| wait.deadline > now);
+        period.quota = period.quota.filter(|wait| wait.deadline > now);
+        period.model = period.model.filter(|wait| wait.deadline > now);
+        period.shown()
     }
 
     /// Telling a human failed: the next limit of the same kind tries again.
@@ -395,7 +452,7 @@ impl Throttle {
     /// A message was handled without a limit: the next one starts the backoff over and is told again.
     pub fn settled(&self) {
         let mut period = self.period();
-        if period.until.is_none() {
+        if period.current().is_none() {
             *period = Period::default();
         }
     }
@@ -423,17 +480,32 @@ fn span(span: Duration) -> String {
     }
 }
 
+fn outage_messages(to: &OutageNotice<'_>, hold: &Hold, back: &str, waiting: impl FnOnce(String) -> String) -> String {
+    if let Some(until) = hold.blocked_until {
+        if until >= hold.reported_until {
+            return waiting(until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        }
+        if let Some(fallbacks) = to.meanwhile(back) {
+            let until = until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            return format!("Until {until}, messages wait without spending attempts. {fallbacks}");
+        }
+    } else if let Some(fallbacks) = to.meanwhile(back) {
+        return fallbacks;
+    }
+    waiting(hold.reported_until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
 /// The notice `to` the owner of the thread whose message found the quota of the ant's harness exhausted
 /// ([`OutageNotice`]) that messages wait, or go to the ant's fallbacks ([`crate::limits::fallback`]), and when the harness is
 /// tried again, at most `max` apart.
-pub fn notice(to: &OutageNotice<'_>, limited: &Limited, shown: &HarnessLimit, max: Duration) -> Envelope {
+pub fn notice(to: &OutageNotice<'_>, limited: &Limited, hold: &Hold, max: Duration) -> Envelope {
     let (ant, machine) = (to.ant, to.machine);
     let detail = excerpt(&limited.detail);
     let harness = &limited.harness;
-    let until = shown.until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let until = hold.reported_until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let max = span(max);
     let back = format!("{harness} once its quota is back, tried at {until}, then at most {max} apart");
-    let meanwhile = to.meanwhile(&back).unwrap_or_else(|| {
+    let meanwhile = outage_messages(to, hold, &back, |until| {
         format!(
             "Messages to {ant} wait meanwhile, spending no attempts; they are tried again at {until}, then at most \
              {max} apart until the quota is back."
@@ -451,30 +523,28 @@ pub fn notice(to: &OutageNotice<'_>, limited: &Limited, shown: &HarnessLimit, ma
 /// messages wait, spending no attempts, and when the model is tried again, at most `max` apart. With `escalate`, the
 /// hold having lasted past its limit (`held` long), it carries a level-0 `harness` escalation, so `ants webhook serve`
 /// pushes it, and says a human has to look at the model.
-pub fn model_notice(
-    to: &OutageNotice<'_>,
-    limited: &Limited,
-    shown: &HarnessLimit,
-    max: Duration,
-    escalate: bool,
-) -> Envelope {
+pub fn model_notice(to: &OutageNotice<'_>, limited: &Limited, hold: &Hold, max: Duration, escalate: bool) -> Envelope {
     let (ant, machine) = (to.ant, to.machine);
     let (detail, harness) = (excerpt(&limited.detail), &limited.harness);
-    let until = shown.until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let (max, wait) = (span(max), "spending no attempts");
+    let until = hold.reported_until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let max = span(max);
+    let back = format!("{harness} once its model answers, tried at {until}, then at most {max} apart");
+    let meanwhile = outage_messages(to, hold, &back, |until| {
+        format!(
+            "Messages to {ant} wait meanwhile, spending no attempts; they are tried again at {until}, then at most {max} apart until the model answers."
+        )
+    });
     let text = if escalate {
-        let held = (Utc::now() - shown.since).to_std().unwrap_or_default();
+        let held = (Utc::now() - hold.shown.since).to_std().unwrap_or_default();
         let held = span(Duration::from_secs(held.as_secs() / 60 * 60));
         format!(
             "[ants] {ant} has been held for its model for {held}: harness {harness} on {machine} still reports it not \
-             available ({detail}).\nMessages to {ant} keep waiting, {wait}, tried again at {until}, then at most {max} \
-             apart. Check that the model is still offered to the account, or change the model in {ant}'s settings.",
+             available ({detail}).\n{meanwhile} Check that the model is still offered to the account, or change the model in {ant}'s settings.",
         )
     } else {
         format!(
             "[ants] {ant} is held for its model: harness {harness} on {machine} reports its model not available \
-             ({detail}).\nMessages to {ant} wait meanwhile, {wait}; they are tried again at {until}, then at most {max} \
-             apart until the model answers.",
+             ({detail}).\n{meanwhile}",
         )
     };
     let notice = to.with_text(text).as_notice(ants_proto::NoticeKind::ModelUnavailable);
@@ -798,6 +868,14 @@ mod tests {
         assert_eq!(retry_after("retry in 30 days", now), Some(MAX_HINT));
     }
 
+    fn expire_wait(throttle: &Throttle) {
+        let mut period = throttle.period();
+        let Period { blocking, quota, model, .. } = &mut *period;
+        for wait in [blocking, quota, model].into_iter().flatten() {
+            wait.deadline = Instant::now();
+        }
+    }
+
     #[test]
     fn waits_double_to_their_cap_and_a_quota_is_told_once() {
         let backoffs = Backoffs {
@@ -813,16 +891,16 @@ mod tests {
 
         let first = throttle.hit(&rate, &backoffs);
         assert!(throttle.is_held() && !first.tell, "a rate limit is waited out quietly");
-        assert!(!throttle.is_quota_held(), "a rate limit sends nothing to a fallback");
+        assert!(throttle.outage().is_none(), "a rate limit sends nothing to a fallback");
         assert!((28..=30).contains(&waited(&first)), "{first:?}");
         assert_eq!(throttle.hit(&rate, &backoffs).shown.until, first.shown.until, "met while waiting: no new step");
         let hinted = throttle.hit(&limited(LimitKind::RateLimit, Some(Duration::from_secs(50))), &backoffs);
         assert!((48..=50).contains(&waited(&hinted)), "a later hint waits longer");
-        assert!(!throttle.lift(), "not yet");
+        assert!(throttle.lift().is_some(), "not yet");
 
         let lifted = |throttle: &Throttle| {
-            throttle.0.locked().until = Some((Instant::now(), Utc::now()));
-            assert!(throttle.lift() && !throttle.is_held());
+            expire_wait(throttle);
+            assert!(throttle.lift().is_none() && !throttle.is_held());
         };
         lifted(&throttle);
         assert!((58..=60).contains(&waited(&throttle.hit(&rate, &backoffs))), "doubled");
@@ -833,9 +911,7 @@ mod tests {
         let quota = limited(LimitKind::Quota, None);
         let out = throttle.hit(&quota, &backoffs);
         assert!(out.tell && out.shown.kind == LimitKind::Quota && out.shown.since == first.shown.since);
-        assert!(throttle.is_quota_held());
-        throttle.hit(&rate, &backoffs);
-        assert!(throttle.is_quota_held(), "a rate limit met while the quota is waited out");
+        assert!(throttle.outage() == Some("out of quota"));
         assert!((3598..=3600).contains(&waited(&out)), "the fourth step, at most the quota's cap");
         assert!(!throttle.hit(&quota, &backoffs).tell, "told once");
         throttle.untold();
@@ -844,7 +920,7 @@ mod tests {
         throttle.settled();
         assert!(throttle.is_held(), "a message handled while waiting ends nothing");
         lifted(&throttle);
-        assert!(!throttle.is_quota_held());
+        assert!(throttle.outage().is_none());
         throttle.settled();
         let again = throttle.hit(&quota, &backoffs);
         assert!(again.tell && again.shown.since > first.shown.since, "a new period, told again");
@@ -868,13 +944,13 @@ mod tests {
         let throttle = Throttle::default();
         let waited = |hold: &Hold| (hold.shown.until - Utc::now()).num_seconds();
         let lifted = |throttle: &Throttle| {
-            throttle.0.locked().until = Some((Instant::now(), Utc::now()));
-            assert!(throttle.lift());
+            expire_wait(throttle);
+            assert!(throttle.lift().is_none());
         };
 
         let first = throttle.hit(&model, &backoffs);
         assert!(first.tell && !first.escalate, "told on the thread when the hold starts");
-        assert!(throttle.is_held() && !throttle.is_quota_held(), "no fallback answers for a model");
+        assert_eq!(throttle.outage(), Some("without its model"));
         assert!((58..=60).contains(&waited(&first)), "{first:?}");
         for step in [120, 240, 480, 600, 600] {
             lifted(&throttle);

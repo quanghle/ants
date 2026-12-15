@@ -28,7 +28,7 @@ pub(super) struct Holds {
     pub(super) breaker: Breaker,
     /// Whether messages wait out a provider limit.
     pub(super) throttle: Throttle,
-    /// Which fallbacks answer while the harness is signed out, out of quota or failing to start.
+    /// Which fallbacks answer while the harness is signed out, out of quota, without its model or failing to start.
     pub(super) failover: Failover,
     /// The sign-ins to MCP servers the harness's sessions made as they opened, until told.
     pub(super) mcp_sign_ins: mcp_sign_in::Untold,
@@ -40,6 +40,35 @@ pub(super) struct Holds {
     pub(super) junk: Junk,
     /// The deliveries of messages in hand that were no attempt.
     pub(super) uncounted: Uncounted,
+}
+
+impl Holds {
+    /// What holds the ant's harness from a task now, besides a pause, and which fallbacks answer meanwhile, so that the
+    /// dispatcher starts none, or only those a fallback can take ([`crate::tasks::dispatch::Hold`]): signed out, a
+    /// provider limit not yet over, or failing to start. A rate limit is waited out by every prompt, none going to a
+    /// fallback.
+    pub(super) fn task_hold(&self, count: usize, enforces_gate: impl Fn(usize) -> bool) -> Hold {
+        let held = if self.sign_in.is_out() {
+            Some(Held::SignedOut)
+        } else if self.throttle.is_held() {
+            Some(Held::Limited)
+        } else if self.breaker.is_open() {
+            Some(Held::Failing)
+        } else {
+            None
+        };
+        let now = tokio::time::Instant::now();
+        let fallbacks =
+            if held.is_none() || self.throttle.blocks_fallbacks() || self.failover.pick(count, now, |_| true).is_none()
+            {
+                Fallbacks::Down
+            } else if self.failover.pick(count, now, enforces_gate).is_some() {
+                Fallbacks::Gating
+            } else {
+                Fallbacks::Plain
+            };
+        Hold { held, fallbacks }
+    }
 }
 
 /// Messages never to be answered ([`Inbox::bury_unanswerable`]) whose dead letter the hub could not take, its store
@@ -238,34 +267,8 @@ impl Inbox<'_> {
         }
     }
 
-    /// What holds the ant's harness from a task now, besides a pause, and which fallbacks answer meanwhile, so that the
-    /// dispatcher starts none, or only those a fallback can take ([`crate::tasks::dispatch::Hold`]): signed out, a
-    /// provider limit not yet over, or failing to start. A rate limit is waited out by every prompt, none going to a
-    /// fallback.
     pub(super) fn task_hold(&self) -> Hold {
-        let held = if self.holds.sign_in.is_out() {
-            Some(Held::SignedOut)
-        } else if self.holds.throttle.is_held() {
-            Some(Held::Limited)
-        } else if self.holds.breaker.is_open() {
-            Some(Held::Failing)
-        } else {
-            None
-        };
-        let now = tokio::time::Instant::now();
-        let fallbacks = if held.is_none() || self.limit_blocks_fallbacks() || self.fallback(now).is_none() {
-            Fallbacks::Down
-        } else if self.fallback_for(now, true).is_some() {
-            Fallbacks::Gating
-        } else {
-            Fallbacks::Plain
-        };
-        Hold { held, fallbacks }
-    }
-
-    /// Keep the dispatcher and inbox on the same provider-limit rule.
-    pub(super) fn limit_blocks_fallbacks(&self) -> bool {
-        self.holds.throttle.is_held() && !self.holds.throttle.is_quota_held()
+        self.holds.task_hold(self.pool.fallback_count(), |i| self.pool.fallback_enforces_gate(i))
     }
 
     /// Why the ant's own harness cannot answer now, if it cannot: messages go to a fallback meanwhile, if one is up.
@@ -274,10 +277,8 @@ impl Inbox<'_> {
             Some("signed out")
         } else if self.holds.breaker.is_open() {
             Some("failing to start")
-        } else if self.holds.throttle.is_quota_held() {
-            Some("out of quota")
         } else {
-            None
+            self.holds.throttle.outage()
         }
     }
 
@@ -401,7 +402,7 @@ impl Inbox<'_> {
         status::state(self.client, self.ant, thread, State::Idle);
         let hold = self.holds.throttle.hit(limited, &self.pacing.backoffs);
         self.workload.set_limited(Some(hold.shown.clone()));
-        let until = hold.shown.until;
+        let until = hold.reported_until;
         if limited.kind == ants_proto::LimitKind::OpenFiles {
             tracing::warn!(%thread, error = %limited, %until, "the daemon is out of open files; messages wait");
             return;
@@ -417,7 +418,7 @@ impl Inbox<'_> {
         tracing::warn!(%thread, error = %limited, %until, "provider quota exhausted; messages wait");
         let fallbacks = self.pool.fallbacks();
         let max = self.pacing.backoffs.quota.max;
-        let notice = ratelimit::notice(&self.outage_notice(incoming, &fallbacks), limited, &hold.shown, max);
+        let notice = ratelimit::notice(&self.outage_notice(incoming, &fallbacks), limited, &hold, max);
         let id = format!("quota-{}-{}", self.ant, hold.shown.since.timestamp_millis());
         if let Err(e) = bus::publish_json(self.js, notice.subject(), &notice, Some(&id)).await {
             tracing::warn!(%thread, error = format!("{e:#}"), "telling a human of the exhausted quota");
@@ -429,7 +430,7 @@ impl Inbox<'_> {
     /// the hold starts, and one carrying an escalation when it has lasted past its limit.
     async fn wait_for_model(&self, incoming: &Incoming, limited: &Limited, hold: &ratelimit::Hold) {
         let thread = &incoming.envelope.thread_id;
-        let until = hold.shown.until;
+        let until = hold.reported_until;
         if !hold.tell && !hold.escalate {
             tracing::info!(%thread, error = %limited, %until, "model not available; messages wait");
             return;
@@ -443,7 +444,7 @@ impl Inbox<'_> {
             }
             tracing::warn!(%thread, error = %limited, %until, escalate, "model not available; messages wait");
             let to = self.outage_notice(incoming, &fallbacks);
-            let mut notice = ratelimit::model_notice(&to, limited, &hold.shown, max, escalate);
+            let mut notice = ratelimit::model_notice(&to, limited, hold, max, escalate);
             self.redactor.redact_string(&mut notice.text);
             let id = format!("{kind}-{}-{since}", self.ant);
             if let Err(e) = bus::publish_json(self.js, notice.subject(), &notice, Some(&id)).await {
@@ -506,17 +507,9 @@ impl Inbox<'_> {
         }
     }
 
-    /// Wait until the backoff of the provider limit passes, then clear the colony entry's limit and let the messages
-    /// go on.
-    pub(super) async fn limit_passed(&self) {
-        while let Some(until) = self.holds.throttle.until() {
-            tokio::time::sleep_until(until).await;
-            if self.holds.throttle.lift() {
-                break;
-            }
-        }
-        tracing::info!("provider limit waited out; trying the waiting messages again");
-        self.workload.set_limited(None);
+    /// Update the colony entry after the next deadline and let the queue reconsider waiting messages.
+    pub(super) fn limit_passed(&self) {
+        self.workload.set_limited(self.holds.throttle.lift());
     }
 
     /// Whether a fallback turned the message away with `e`, which then goes to the next one up.

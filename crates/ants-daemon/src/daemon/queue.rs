@@ -65,7 +65,6 @@ pub(super) struct Retry {
 /// What a message handed back waits for, first on its thread.
 enum Wait {
     SignIn,
-    Limit,
     Repair,
     Hub,
 }
@@ -76,7 +75,6 @@ type Waiting<'a> = Fuse<BoxFuture<'a, ()>>;
 /// What the messages handed back wait for ([`Wait`]), each wait under way once at most.
 struct Waits<'a> {
     signing_in: Waiting<'a>,
-    lifting: Waiting<'a>,
     repairing: Waiting<'a>,
     stalling: Waiting<'a>,
 }
@@ -84,7 +82,7 @@ struct Waits<'a> {
 impl<'a> Waits<'a> {
     fn new() -> Self {
         let none = Fuse::terminated;
-        Self { signing_in: none(), lifting: none(), repairing: none(), stalling: none() }
+        Self { signing_in: none(), repairing: none(), stalling: none() }
     }
 
     /// Start waiting for what `wait` names for the messages of `inbox`, unless that wait is under way.
@@ -96,19 +94,9 @@ impl<'a> Waits<'a> {
         }
         match wait {
             Wait::SignIn => begin(&mut self.signing_in, inbox.signed_in()),
-            Wait::Limit => begin(&mut self.lifting, inbox.limit_passed()),
             Wait::Repair => begin(&mut self.repairing, inbox.repaired()),
             Wait::Hub => begin(&mut self.stalling, inbox.hub_back()),
         }
-    }
-}
-
-/// The first of three waits to end.
-async fn any(a: &mut Waiting<'_>, b: &mut Waiting<'_>, c: &mut Waiting<'_>) {
-    tokio::select! {
-        () = a => {}
-        () = b => {}
-        () = c => {}
     }
 }
 
@@ -201,6 +189,7 @@ impl Inbox<'_> {
             // A fallback was turned away lately: the first to be tried again lets on the messages held for want of one.
             let now = tokio::time::Instant::now();
             let fallback_up = self.holds.failover.next_up(now).filter(|_| self.outage().is_some());
+            let limit_deadline = self.holds.throttle.until();
             let mut ready = Ready::None;
             tokio::select! {
                 () = &mut shutdown => break,
@@ -218,7 +207,12 @@ impl Inbox<'_> {
                     give_up_retries(&mut threads);
                     ready = Ready::All;
                 }
-                () = any(&mut waits.signing_in, &mut waits.lifting, &mut waits.repairing) => ready = Ready::All,
+                () = &mut waits.signing_in => ready = Ready::All,
+                () = &mut waits.repairing => ready = Ready::All,
+                () = sleep_until(limit_deadline), if limit_deadline.is_some() => {
+                    self.limit_passed();
+                    ready = Ready::All;
+                }
                 () = std::future::ready(()), if junk_waits => waits.start(self, Wait::Hub),
                 () = &mut waits.stalling => {
                     // The hub is tried again: so are the burials of the messages never to be answered held for it.
@@ -315,7 +309,7 @@ impl Inbox<'_> {
     /// from.
     fn holds_messages(&self, paused: bool) -> bool {
         paused
-            || self.limit_blocks_fallbacks()
+            || self.holds.throttle.blocks_fallbacks()
             || self.holds.stall.is_on()
             || self.outage().is_some() && self.fallback(tokio::time::Instant::now()).is_none()
     }
@@ -532,7 +526,7 @@ fn handed_back(
         }
         Handled::Limited(held) => {
             t.waiting.push_front(*held);
-            Some(Wait::Limit)
+            None
         }
         Handled::Broken(held) => {
             t.waiting.push_front(*held);
