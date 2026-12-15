@@ -637,15 +637,16 @@ impl<'a> Sweep<'a> {
             tracing::debug!(ant = %ant.ant, %thread, "keeping the worktree's target/: written to lately");
             return false;
         }
-        // Asked again just before, as work may have started since the worktree was classified.
-        if ant.threads.working(&thread).await != Some(false) {
-            return false;
-        }
-        let gone = target.clone();
-        let deleted = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&gone)).await;
-        if let Err(e) = deleted.map_err(std::io::Error::other).and_then(|deleted| deleted) {
-            tracing::warn!(ant = %ant.ant, %thread, error = %e, "deleting the worktree's target/");
-            return false;
+        // Asked again under the worktree lock, as work may have started since the worktree was classified: a prompt
+        // starting during the deletion waits for it.
+        let idle = async |thread: &ThreadId| ant.threads.working(thread).await == Some(false);
+        match ant.worktrees.delete_build_output(&thread, target.clone(), idle).await {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(e) => {
+                tracing::warn!(ant = %ant.ant, %thread, error = %e, "deleting the worktree's target/");
+                return false;
+            }
         }
         let before = self.rows[i].size;
         match disk::measure(path).await {

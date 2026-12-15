@@ -379,7 +379,8 @@ idlest first across the ants on the filesystem, re-reading free space after each
 A `target/` goes only when it is a real directory (not a symbolic link, never followed) inside the worktree that the
 repository ignores and tracks nothing in, and nothing under it was written within `target_idle` (default `1h`): a
 recent write is the only lock signal; no `lsof` or process listing is taken as proof of idleness. The pool is asked
-again for work in flight right before the deletion. Nothing goes for an ant whose board, queue or a task could not be
+again for work in flight under `Worktrees::changing` (`Worktrees::delete_build_output`), held through the deletion, so a
+prompt starting meanwhile waits in `checkout_for_prompt` until it ends. Nothing goes for an ant whose board, queue or a task could not be
 read. The source, `.git` file and branch stay; the size is measured again and `target_reclaimed_at` noted per
 worktree in `worktrees.json`.
 
