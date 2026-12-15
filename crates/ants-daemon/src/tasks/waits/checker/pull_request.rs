@@ -245,7 +245,7 @@ pub(crate) fn told<'h>(history: &'h TaskHistory, fence: u64, url: &str) -> Optio
                 let on = || waited_on(&history.task, wait.on.as_deref());
                 on_it = wait.kind == WaitKind::PullRequest && on().is_some_and(|on| same(&on, url));
             }
-            TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some(output) } if on_it => {
+            TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some(output), answered_by: None } if on_it => {
                 told = Some(output.as_str());
             }
             _ => {}

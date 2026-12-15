@@ -513,7 +513,7 @@ fn history(changes: &[(i64, TaskChange)]) -> TaskHistory {
 #[test]
 fn a_wake_has_its_turn_until_its_attempt_moves_past_what_it_is_for() {
     let set = || TaskChange::WaitSet { wait: WaitSpec { kind: WaitKind::Time, on: None, deadline: at(500) } };
-    let fired = || TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
+    let fired = || TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None };
     let noted = || TaskChange::Noted { note: crate::tasks::attempts::REMINDED.to_owned() };
     let wait = |minute: i64| AttemptWake::Wait { set_at: at(minute).timestamp_micros() };
     let current =

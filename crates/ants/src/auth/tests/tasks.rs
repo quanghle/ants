@@ -170,8 +170,11 @@ async fn the_signer_keeps_the_task_log_ants_and_humans_ask_it_to_change() {
     };
     applied(&a_client, &change(TaskChange::WaitSet { wait }, Some(fence))).await;
     assert_eq!(reason(&a_stores, &dev_a, &task).await, Some(DueReason::Parked));
-    applied(&a_client, &change(TaskChange::WaitFired { outcome: WaitOutcome::Deadline, output: None }, Some(fence)))
-        .await;
+    applied(
+        &a_client,
+        &change(TaskChange::WaitFired { outcome: WaitOutcome::Deadline, output: None, answered_by: None }, Some(fence)),
+    )
+    .await;
     assert_eq!(reason(&h_stores, &dev_a, &task).await, Some(DueReason::WaitFired));
     let run = TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() };
     applied(&a_client, &change(run, Some(fence))).await;

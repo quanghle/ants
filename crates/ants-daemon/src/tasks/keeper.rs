@@ -485,6 +485,7 @@ impl Keeper {
                             change: TaskChange::WaitFired {
                                 outcome: ants_proto::WaitOutcome::CannotFire,
                                 output: Some(reason.to_string()),
+                                answered_by: None,
                             },
                         });
                     }

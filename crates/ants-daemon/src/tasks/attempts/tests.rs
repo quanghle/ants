@@ -266,7 +266,8 @@ async fn a_turn_whose_declared_wait_fired_before_its_end_was_handled_declared_an
     let (task, fence, thread) = fx.started("Wait on quang", "m1").await;
     let started = SystemTime::now() - std::time::Duration::from_millis(5);
     applied(fx.ask(&task, fence, TaskChange::WaitSet { wait: person_wait() }).await);
-    let answered = TaskChange::WaitFired { outcome: ants_proto::WaitOutcome::Answered, output: None };
+    let answered =
+        TaskChange::WaitFired { outcome: ants_proto::WaitOutcome::Answered, output: None, answered_by: None };
     applied(fx.ask(&task, fence, answered).await);
 
     // The turn that declared the wait ends only now, its wait answered meanwhile: it declared.

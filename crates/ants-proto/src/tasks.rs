@@ -36,7 +36,7 @@ pub use blocker::{
     BlockerBatchDraft, BlockerBatchItem, BlockerBatchState, BlockerLedger, BlockerReceipt, BlockerReceiptKey,
     MAX_BLOCKER_BATCH_ITEMS, PendingBlockerBatch,
 };
-pub use event::{Resolution, TaskChange, TaskDraft, TaskEvent, TaskRecord, UNTRUSTED_CREATE};
+pub use event::{AnsweredFor, Resolution, TaskChange, TaskDraft, TaskEvent, TaskRecord, UNTRUSTED_CREATE};
 pub use ready::{NotReady, TaskSet, WaitCycle, WaitCycleEvidence, WaitEdgeEvidence, WaitEdgeKind, ready_order};
 pub use request::{DueReason, TaskDue, TaskOp, TaskOutcome, TaskReply, TaskRequest, due_order, task_due_key};
 pub use rights::{Requester, Rights};
@@ -827,7 +827,8 @@ impl Wait {
 pub struct WaitFiring {
     pub outcome: WaitOutcome,
     pub at: DateTime<Utc>,
-    /// Who supplied the input, for [`WaitOutcome::Supplied`].
+    /// Who supplied the input, for [`WaitOutcome::Supplied`]; for [`WaitOutcome::Answered`], who answered for the
+    /// person waited on, when not that person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supplier: Option<UserId>,
     /// What the check that fired it saw, as the daemon tells the ant: a pull request's state, from the saved trail

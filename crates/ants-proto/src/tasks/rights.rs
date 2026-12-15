@@ -54,6 +54,30 @@ impl Rights<'_> {
         }
     }
 
+    /// Whether `by` may make `change` of the live attempt at `task`: only its ant, recording no one but the board's
+    /// owner as answering a person wait for another.
+    fn may_change_attempt(&self, by: &Requester, task: &Task, change: &TaskChange) -> Result<(), TaskRefusal> {
+        let id = by.id();
+        let Some(live) = task.live_attempt().map(|a| &a.ant) else {
+            return Err(TaskRefusal::NoLiveAttempt { task: task.id.clone() });
+        };
+        if let TaskChange::WaitFired { answered_by: Some(answerer), .. } = change
+            && *answerer != self.board.owner
+        {
+            let what = format!("record {answerer} answering for another at {}: only the board's owner does", task.id);
+            return Err(not_allowed(id, &what));
+        }
+        if by.ant() == Some(live) {
+            return Ok(());
+        }
+        Err(not_allowed(id, &format!("change the attempt of {live}")))
+    }
+
+    /// Whether `by` answers a person or input wait at any task of the board, whoever it names: the board's owner.
+    pub fn answers_for_anyone(&self, by: &Requester) -> bool {
+        matches!(by, Requester::Human(human) if *human == self.board.owner)
+    }
+
     /// Whether `ant` may pull `task` from a pool: unassigned, it is of the board's team or a team beneath; assigned to
     /// a team, of that team or one beneath. Whether its capabilities name the task's area is its daemon's to tell.
     pub fn may_pull(&self, ant: &UserId, task: &Task) -> bool {
@@ -143,24 +167,22 @@ impl Rights<'_> {
             | TaskChange::AttemptTrailRun { .. }
             | TaskChange::AttemptNoTrail { .. }
             | TaskChange::WaitSet { .. }
-            | TaskChange::WaitFired { .. } => {
-                let Some(live) = live_ant else { return Err(TaskRefusal::NoLiveAttempt { task: task.id.clone() }) };
-                if by.ant() == Some(live) {
-                    return Ok(());
-                }
-                return Err(not_allowed(id, &format!("change the attempt of {live}")));
-            }
+            | TaskChange::WaitFired { .. } => return self.may_change_attempt(by, task, change),
             TaskChange::AttemptLost if by.ant().is_some() && by.ant() == live_ant => return Ok(()),
             TaskChange::InputSupplied { .. } => {
                 let wait = task.input_wait().ok_or_else(|| task.wrong_state("no delegable input wait is armed"))?;
                 if wait.on.as_deref() == Some(id.as_str())
                     || by.ant().is_some_and(|ant| self.directory.manages(ant, &self.board.team))
+                    || self.answers_for_anyone(by)
                 {
                     return Ok(());
                 }
                 return Err(not_allowed(
                     id,
-                    &format!("supply input to {}: only the named person or a lead of its board may", task.id),
+                    &format!(
+                        "supply input to {}: only the named person, a lead of its board or its owner may",
+                        task.id
+                    ),
                 ));
             }
             TaskChange::ReviewAsked { .. } => return Err(not_allowed(id, REVIEWS_KEPT)),

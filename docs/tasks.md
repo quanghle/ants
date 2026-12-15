@@ -81,7 +81,11 @@ the ants of a team), `wait_fired` (due again to the attempt's ant), `running` or
   request to another ant, and children only under a task of its own; it assigns to no team or human. The ant a request
   is assigned to may release it, with a reason, to the requester's lead (for a human's request, back to the pool).
 - **Attempts** are the daemon's: only the attempt's ant starts and changes it (its branch, its waits); a lead may also
-  end it as lost. Only the named person or a lead of the board can supply missing input to an `input` wait.
+  end it as lost. Only the named person, a lead of the board or the board's owner can supply missing input to an
+  `input` wait.
+- **The board's owner** answers a `person` or `input` wait at any task of the board, whoever it names
+  ([what ends a person wait](#what-ends-a-person-wait), [supplying missing input](#supplying-missing-input)). The
+  task's log records who answered for whom, and the person named still answers their own wait.
 - **A decision** assigned to an ant or a human is closed only by that assignee or a human.
 - **A webhook** naming a board only creates tasks there, always of untrusted origin
   ([webhooks.md](webhooks.md#tasks-on-a-board)).
@@ -281,10 +285,11 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 - `fired`: what it waited on happened.
 - `deadline`: its deadline passed first.
 - `cannot_fire`: what it names can never happen. This wakes the ant at once.
-- `answered`: the person waited on wrote on the attempt's thread (see [what ends a person wait](#what-ends-a-person-wait)).
-  That message is the ant's next prompt, with no wake.
-- `supplied`: the named person or a board lead explicitly supplied the missing input. The wake names the supplier and
-  carries the input as data.
+- `answered`: the person waited on, or the board's owner for them, wrote on the attempt's thread (see
+  [what ends a person wait](#what-ends-a-person-wait)). That message is the ant's next prompt, naming its sender, with
+  no wake.
+- `supplied`: the named person, a board lead or the board's owner explicitly supplied the missing input. The wake names
+  the supplier, and the person supplied for when another, and carries the input as data.
 
 The serving daemon records when a task wake is queued, delivered to its inbox, admitted to a harness slot, and first
 produces harness output, makes a tool call or completes successfully. The colony entry carries a bounded snapshot keyed by task,
@@ -454,6 +459,11 @@ the ant's next prompt. The keys:
 - **`ants reply TASK TEXT`**, by which the waited human replies on the thread of the task's live attempt to its ant;
   it fails, sending nothing, when the task has no live attempt waiting on that human ([cli.md](cli.md)).
 
+The board's owner answers a `person` wait on anyone of the board by the first and third keys, as if the person waited
+on had sent them: a message on the attempt's thread, or `ants reply TASK TEXT`. The firing names who answered, and
+`ants task history` and MCP `task show` mark the event `(answered for ganondorf by quang)`. The person named still
+answers their own wait, a lead its own included. Another human's message ends nothing.
+
 A message with none of these keys, on a new thread, another thread, or a direct message naming no task, ends no wait:
 the ant gets it as any other message and may end its own wait. A message sent before the wait was set ends nothing.
 An approval of an anthub pull request is not a person's answer: an ant waiting on one waits on the review.
@@ -466,12 +476,14 @@ notice on the attempt's thread. Open it for context or, for a `person` wait, rep
 
 - **Named human:** `ants task supply-input sq-1rm 'assets/menu icon.svg'` or `/task supply-input` in chat. Under Work,
   select the task on its board: `r` opens its thread, and `i` prepares **Supply input** with the displayed revision.
+- **The board's owner:** `ants task supply-input` as the named human does, whoever the wait names.
 - **Board lead or named ant:** call MCP `task` with `{"action": "supply_input", "task": "sq-1rm", "input":
   "assets/menu icon.svg"}` from a trusted thread. No reply from the named person is needed when a lead supplies it.
 
 The keeper applies the action only to the same live attempt and still-armed wait. To act on a particular notice
 instead of the current wait, include its `--wait-revision` (MCP `wait_revision`), also shown by `task show`.
-`ants task history` records the supplier and the input, and the same attempt resumes once with that data on its
+`ants task history` records the supplier and the input, with `(answered for ALICE by SUPPLIER)` when another
+supplied it, and the same attempt resumes once with that data on its
 original thread. Input is text of up to 2000 characters and stays in the task log; do not include secrets.
 
 ### CI runs through the trail ci-run

@@ -393,7 +393,7 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
   2026-12-10, ants-y7z, hub-p95.5.1; see [ants and anthub](product.md#ants-and-anthub)).
 - **Supplied input.** An `input` wait is met only when the named person, a lead of the board, or, as below, the board's
   owner or an admin explicitly supplies the input; an ordinary message does not meet it (ants-r0ilb.47; quang,
-  2026-12-10, ants-gt0, the owner and an admin planned).
+  2026-12-10, ants-gt0, ants-niz; an admin planned).
 - **A key, never content, answers a person.** A `person` wait ends as answered only on a message carrying an exact key
   to it; nothing reads a message's content to decide (quang, 2026-12-10, ants-gt0). Three keys answer it, and the
   message is the ant's next prompt (quang, 2026-12-10, ants-gt0; docs/tasks.md#what-ends-a-person-wait):
@@ -403,15 +403,15 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
     names its thread;
   - `ants reply TASK TEXT`, by which the waited human replies to the ant on the thread of the task's live attempt; it
     fails, sending nothing, when no attempt at the task waits on that human, or on anyone that human may answer for
-    (the latter planned, ants-niz).
+    (ants-niz).
 
   A message carrying none of these keys, on a new thread, another thread, or a direct message naming no task, ends no
   wait: the ant gets it as any other message and may end its own wait (quang, 2026-12-10, ants-gt0).
 - **The board's owner or an admin answers for anyone.** The human who owns the board, and an admin from a device
   carrying the admin role, may answer a `person` or `input` wait at any task of the board, whoever it names, so a task
   parked on a busy lead or worker does not wait on them for what the owner already knows: a person wait by the keys
-  above, as if the person waited on had sent them, and an input wait by supplying the input (planned; quang,
-  2026-12-10, ants-gt0, ants-niz). The task's log records who answered for whom ("answered for ganondorf by quang"),
+  above, as if the person waited on had sent them, and an input wait by supplying the input (quang, 2026-12-10,
+  ants-gt0, ants-niz; an admin planned, needing a signed admin proof on the wire). The task's log records who answered for whom ("answered for ganondorf by quang"),
   and the wake tells the ant who answered. The person named still answers their own wait, a lead its own included
   (quang, 2026-12-10, ants-gt0).
 - **Approvals are reviews, not persons.** An ant waiting on an approval of its anthub pull request waits on the review,
@@ -483,13 +483,13 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
 - **CLI.** `ants task`, `ants board` and `ants colony set --trails`, with a human's credentials
   (docs/tasks.md#where-it-shows); `ants reply TASK TEXT` answers a person wait on the CLI's human (quang, 2026-12-10,
   ants-gt0; docs/cli.md). For the board's owner or an admin, `ants reply` and `ants task supply-input` answer a wait on
-  anyone of the board (planned; quang, 2026-12-10, ants-gt0, ants-niz). `ants task close` as done of a task whose
+  anyone of the board (quang, 2026-12-10, ants-gt0, ants-niz; an admin planned). `ants task close` as done of a task whose
   result pull request has not landed is an override, its reason marked so (quang, 2026-12-10, ants-tcs; ants #74).
   Board and task views name blocked work ([above](#stalls-and-the-leads-digest); planned, ants-w62).
 - **`ants chat`.** Boards under Work, `/task`, `/board`, `/colony`, and Home (docs/tasks.md#where-it-shows). Under
   Work, the board's owner and an admin get **Reply on task** and **Supply input** on any person or input wait of the
-  board, as on their own, and a message they post on the attempt's thread answers its person wait (planned; quang,
-  2026-12-10, ants-gt0, ants-niz). Work names a board's blocked work, and Home a blocker escalated to the human
+  board, as on their own (planned; quang, 2026-12-10, ants-gt0, ants-niz), and a message they post on the attempt's
+  thread answers its person wait (ants-niz; an admin planned). Work names a board's blocked work, and Home a blocker escalated to the human
   (planned, ants-w62).
 - **Web client.** No board yet; a board view with the trail gate, references and supplied input comes with parity with
   `ants chat` (planned, ants-rix).
@@ -505,8 +505,8 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
   ([above](#stalls-and-the-leads-digest); planned, ants-w62). Nothing new for an
   answer for another: it is a person's choice, recorded in the task's log, not a fault of the colony.
 - **Docs and skills.** docs/tasks.md and `contrib/skills/ants-tasks`, which say who may answer each wait: the skill
-  tells an ant that the board's owner or an admin may answer for the person it waits on, named in the wake (planned;
-  ants-niz), and that `task_done` done waits on a result pull request not landed yet (quang, 2026-12-10, ants-tcs;
+  tells an ant that the board's owner or an admin may answer for the person it waits on, named in the wake (ants-niz;
+  an admin planned), and that `task_done` done waits on a result pull request not landed yet (quang, 2026-12-10, ants-tcs;
   ants #74). `ants chat`, admin orders and `ants doctor` need nothing new for it: the close goes through the keeper's
   rules wherever it is asked, and a waiting task is no fault of the colony.
 

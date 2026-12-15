@@ -275,13 +275,14 @@ struct Replied {
     channel: Option<ChannelId>,
 }
 
-/// The ant and thread of the live attempt at `task`, if it waits on `human` as a person: where a reply to it goes.
-fn awaited_by(task: &ants_proto::Task, human: &UserId) -> Result<(UserId, ThreadId)> {
+/// The ant and thread of the live attempt at `task`, if it waits on `human` as a person, or on anyone when `human`
+/// owns the task's board (`owner`): where a reply to it goes.
+fn awaited_by(task: &ants_proto::Task, human: &UserId, owner: bool) -> Result<(UserId, ThreadId)> {
     let id = &task.id;
     let Some(attempt) = task.live_attempt() else { bail!("task {id} has no live attempt to reply to") };
     let wait = task.wait.as_ref().filter(|w| w.is_armed() && w.fence == attempt.fence);
     match wait {
-        Some(w) if w.kind == ants_proto::WaitKind::Person && w.on.as_deref() == Some(human.as_str()) => {
+        Some(w) if w.kind == ants_proto::WaitKind::Person && (owner || w.on.as_deref() == Some(human.as_str())) => {
             Ok((attempt.ant.clone(), attempt.thread.clone()))
         }
         Some(w) if w.kind == ants_proto::WaitKind::Person => {
@@ -294,7 +295,8 @@ fn awaited_by(task: &ants_proto::Task, human: &UserId) -> Result<(UserId, Thread
 }
 
 /// `ants reply`: send the reply to the ant of the live attempt at the task, on the attempt's thread, as `ants ask
-/// --thread` does, once the attempt's wait is on the CLI's human; the message ends that wait as answered.
+/// --thread` does, once the attempt's wait is on the CLI's human, or on anyone for the board's owner; the message ends
+/// that wait as answered.
 pub(crate) async fn reply(nats: &Nats<'_>, args: ReplyArgs) -> Result<()> {
     let ReplyArgs { task, sending, replies, input, attach, mut words } = args;
     if !nats.me.role.is_human() {
@@ -303,7 +305,9 @@ pub(crate) async fn reply(nats: &Nats<'_>, args: ReplyArgs) -> Result<()> {
     let (_, js) = nats.connect("ants-cli").await?;
     let stores = ants_daemon::tasks::Stores::open(&js, nats.domain).await?;
     let history = stores.task(&task).await?.ok_or_else(|| anyhow!("no task {task}"))?;
-    let (ant, thread) = awaited_by(&history.task, &nats.me.id)?;
+    let board = stores.board(&task.board()).await?;
+    let owner = board.is_some_and(|b| b.owner == nats.me.id);
+    let (ant, thread) = awaited_by(&history.task, &nats.me.id, owner)?;
     words.insert(0, format!("@{ant}"));
     let ask_args = AskArgs {
         thread: Some(thread::Pick::Id(thread)),
@@ -804,16 +808,28 @@ mod tests {
     fn a_reply_goes_to_the_ant_and_thread_of_the_attempt_waiting_on_the_human() {
         use ants_proto::WaitKind::{Person, Time};
         let alice: UserId = "alice".parse().unwrap();
-        let (ant, thread) = awaited_by(&waiting(Person, "alice", false), &alice).unwrap();
+        let (ant, thread) = awaited_by(&waiting(Person, "alice", false), &alice, false).unwrap();
         assert_eq!((ant.as_str(), thread.to_string()), ("dev-a", "t-1".to_owned()));
-        let other = awaited_by(&waiting(Person, "bob", false), &alice).unwrap_err().to_string();
+        let other = awaited_by(&waiting(Person, "bob", false), &alice, false).unwrap_err().to_string();
         assert_eq!(other, "task sq-1 waits on bob, not on alice");
-        let answered = awaited_by(&waiting(Person, "alice", true), &alice).unwrap_err().to_string();
+        let answered = awaited_by(&waiting(Person, "alice", true), &alice, false).unwrap_err().to_string();
         assert!(answered.contains("no armed wait"), "{answered}");
-        let time = awaited_by(&waiting(Time, "alice", false), &alice).unwrap_err().to_string();
+        let time = awaited_by(&waiting(Time, "alice", false), &alice, false).unwrap_err().to_string();
         assert!(time.contains("not on a person"), "{time}");
         let mut idle = waiting(Person, "alice", false);
         idle.attempt = None;
-        assert!(awaited_by(&idle, &alice).unwrap_err().to_string().contains("no live attempt"));
+        assert!(awaited_by(&idle, &alice, false).unwrap_err().to_string().contains("no live attempt"));
+    }
+
+    #[test]
+    fn the_board_s_owner_replies_on_a_person_wait_on_anyone_but_not_on_another_kind() {
+        use ants_proto::WaitKind::{Person, Time};
+        let alice: UserId = "alice".parse().unwrap();
+        let (ant, thread) = awaited_by(&waiting(Person, "bob", false), &alice, true).unwrap();
+        assert_eq!((ant.as_str(), thread.to_string()), ("dev-a", "t-1".to_owned()));
+        let answered = awaited_by(&waiting(Person, "bob", true), &alice, true).unwrap_err().to_string();
+        assert!(answered.contains("no armed wait"), "{answered}");
+        let time = awaited_by(&waiting(Time, "bob", false), &alice, true).unwrap_err().to_string();
+        assert!(time.contains("not on a person"), "{time}");
     }
 }

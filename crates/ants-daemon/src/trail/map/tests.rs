@@ -26,7 +26,7 @@ fn wait(kind: WaitKind) -> TaskChange {
 }
 
 fn fired(output: &str) -> TaskChange {
-    TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some(output.to_owned()) }
+    TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some(output.to_owned()), answered_by: None }
 }
 
 fn closed(resolution: Resolution) -> TaskChange {

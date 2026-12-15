@@ -69,8 +69,11 @@ async fn a_task_waiting_on_review_gets_the_reviews_its_board_names() {
     let verdict = Some(ants_proto::ReviewVerdict::Changes);
     let close = TaskChange::Closed { resolution: Resolution::Done, reason: "rename it".to_owned(), verdict };
     applied(asker.ask(&change(&ant("dev-a"), &reviews[1].id, close)).await.unwrap());
-    let mut fired =
-        change(&ant("dev-b"), &task, TaskChange::WaitFired { outcome: ants_proto::WaitOutcome::Fired, output: None });
+    let mut fired = change(
+        &ant("dev-b"),
+        &task,
+        TaskChange::WaitFired { outcome: ants_proto::WaitOutcome::Fired, output: None, answered_by: None },
+    );
     fired.fence = Some(fence);
     applied(asker.ask(&fired).await.unwrap());
     applied(asker.ask(&on_review(&task, fence, "bbb2222")).await.unwrap());

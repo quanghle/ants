@@ -2,7 +2,8 @@
 //! wakes the ant from ants on the attempt's thread, with no message sent by anyone; of two daemons pulling one pool task
 //! one attempt starts and one ant is woken, and an ant joining a team pulls from its pool within a retry, nothing else
 //! changing on the queue; an ant with nothing due, or paused, is sent nothing; a fired wait wakes the
-//! ant again on its attempt's thread, once, and one the person waited on answered wakes it not at all; and a start
+//! ant again on its attempt's thread, once, and one the person waited on answered wakes it not at all; input the
+//! board's owner supplies for another wakes it naming both; and a start
 //! refused on a paused board leaves the board's tasks unstarted until it reads unpaused, within a retry, its queue entry
 //! unchanged; an attempt started while the colony's settings or the ant's own key say trails optional is exempt,
 //! closed done with neither a trail run nor a reason; and a new thread starts in the channel its board names, the ant
@@ -137,7 +138,7 @@ async fn fire_time_wait(keeper: &Asker, ant: &Daemon, task: &TaskId) -> String {
     let deadline = chrono::Utc::now() + chrono::TimeDelta::minutes(1);
     let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline };
     make(keeper, change(TaskChange::WaitSet { wait })).await;
-    make(keeper, change(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None })).await;
+    make(keeper, change(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None })).await;
     let record = ant.stores.last(task).await.unwrap().unwrap();
     waits::wake_id(task, fence, record.wait.as_ref().unwrap())
 }
@@ -282,7 +283,11 @@ async fn a_fired_wait_wakes_the_ant_again_on_its_thread_once() {
             make(&keeper, change(TaskChange::WaitSet { wait })).await;
             quiet().await;
             assert_eq!(dev_b.sent().len(), 1, "parked, nothing to wake");
-            make(&keeper, change(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None })).await;
+            make(
+                &keeper,
+                change(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None }),
+            )
+            .await;
             let sent = dev_b.until_sent(2).await;
             assert_eq!(sent[1].thread_id, started[0].thread_id, "on the attempt's thread");
             assert!(sent[1].text.contains("ci run ci-7") && sent[1].text.contains("it happened"), "{}", sent[1].text);
@@ -292,7 +297,11 @@ async fn a_fired_wait_wakes_the_ant_again_on_its_thread_once() {
             // A wait on a person that the person answered: the answer is the ant's prompt, so no wake follows.
             let wait = WaitSpec { kind: WaitKind::Person, on: Some("human".to_owned()), deadline };
             make(&keeper, change(TaskChange::WaitSet { wait })).await;
-            make(&keeper, change(TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None })).await;
+            make(
+                &keeper,
+                change(TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None, answered_by: None }),
+            )
+            .await;
             quiet().await;
             assert_eq!(dev_b.sent().len(), 2, "no wake for an answer: {:?}", dev_b.sent());
         })
@@ -319,7 +328,7 @@ async fn a_fired_wait_is_reconciled_once_across_dispatchers_and_keeps_its_starte
     let wait =
         WaitSpec { kind: WaitKind::Time, on: None, deadline: chrono::Utc::now() + chrono::TimeDelta::minutes(1) };
     make(&keeper, change(TaskChange::WaitSet { wait })).await;
-    let fire = || change(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None });
+    let fire = || change(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None });
     make(&keeper, fire()).await;
     let sent = ant.running(&running(), ant.until_sent(2)).await;
     let id = sent[1].wake_id().unwrap();
@@ -624,7 +633,11 @@ async fn a_lead_supplies_input_under_the_current_attempt_and_wait_and_wakes_it_o
             refused(keeper.ask(&expired_attempt).await.unwrap());
             refused(
                 keeper
-                    .ask(&change(TaskChange::WaitFired { outcome: WaitOutcome::Deadline, output: None }))
+                    .ask(&change(TaskChange::WaitFired {
+                        outcome: WaitOutcome::Deadline,
+                        output: None,
+                        answered_by: None,
+                    }))
                     .await
                     .unwrap(),
             );
@@ -650,6 +663,53 @@ async fn a_lead_supplies_input_under_the_current_attempt_and_wait_and_wakes_it_o
             assert_eq!(supplied[0].1.by, p("dev-a"));
             quiet().await;
             assert_eq!(dev_b.sent().len(), 2, "one start and one resumed turn");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn the_board_s_owner_supplies_input_waited_on_another_and_the_wake_and_log_name_both() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &[]).await;
+
+    dev_b
+        .running(&running(), async {
+            let id = make(&keeper, assigned_to("dev-b", "Use the SVG")).await;
+            dev_b.until_sent(1).await;
+            let fence = stores.last(&id).await.unwrap().unwrap().live_attempt().unwrap().fence;
+            let wait = WaitSpec {
+                kind: WaitKind::Input,
+                on: Some("bob".to_owned()),
+                deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+            };
+            let mut set = TaskRequest::new(
+                &Requester::Ant(p("dev-b")),
+                TaskOp::Change { task: id.clone(), change: TaskChange::WaitSet { wait } },
+            );
+            set.fence = Some(fence);
+            make(&keeper, set).await;
+            let parked = stores.last(&id).await.unwrap().unwrap();
+            let supply = |by: Requester| TaskRequest::supply_input(&by, &parked, None, "icon.svg".to_owned()).unwrap();
+
+            let denied = keeper.ask(&supply(Requester::Human(p("carol")))).await.unwrap();
+            assert!(
+                matches!(denied, Some(TaskOutcome::Refused { refusal: ants_proto::TaskRefusal::NotAllowed { .. } })),
+                "{denied:?}"
+            );
+            assert!(matches!(keeper.ask(&supply(human())).await.unwrap(), Some(TaskOutcome::Applied { .. })));
+            let sent = dev_b.until_sent(2).await;
+            assert!(sent[1].text.contains("Input supplied by human for bob"), "{sent:?}");
+            let history = stores.task(&id).await.unwrap().unwrap();
+            let mut answers = ants_proto::AnsweredFor::default();
+            let told: Vec<_> = history
+                .events
+                .iter()
+                .filter_map(|(_, e)| answers.next(e).map(|(on, by)| (on.to_owned(), by.clone())))
+                .collect();
+            assert_eq!(told, vec![("bob".to_owned(), ants_test_support::human())]);
         })
         .await;
 }

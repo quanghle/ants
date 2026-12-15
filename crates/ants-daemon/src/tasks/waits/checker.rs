@@ -234,8 +234,10 @@ impl Checker<'_> {
                 look => (None, look),
             };
             let change = match look {
-                Look::Fire(outcome) => TaskChange::WaitFired { outcome, output: None },
-                Look::Tell(outcome, output) => TaskChange::WaitFired { outcome, output: Some(output) },
+                Look::Fire(outcome) => TaskChange::WaitFired { outcome, output: None, answered_by: None },
+                Look::Tell(outcome, output) => {
+                    TaskChange::WaitFired { outcome, output: Some(output), answered_by: None }
+                }
                 Look::Close(reason) => pull_request::closed(reason),
                 Look::Recorded(..) => unreachable!("a look records one merge"),
                 Look::Waits => {

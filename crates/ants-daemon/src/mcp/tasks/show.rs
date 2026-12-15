@@ -283,12 +283,21 @@ fn show(
     if !task.acceptance.is_empty() {
         let _ = writeln!(text, "\nAcceptance: {}", task.acceptance);
     }
+    events(&mut text, history);
+    text
+}
+
+/// The latest [`MAX_EVENTS`] events of the task's log, each answer for another marked with who answered for whom.
+fn events(text: &mut String, history: &TaskHistory) {
     let skipped = history.events.len().saturating_sub(MAX_EVENTS);
     text.push_str(if skipped > 0 { "\nLatest events:" } else { "\nEvents:" });
-    for (_, event) in &history.events[skipped..] {
-        let _ = write!(text, "\n- {}", event_line(event));
+    let mut answers = ants_proto::AnsweredFor::default();
+    for (n, (_, event)) in history.events.iter().enumerate() {
+        let answered = answers.next(event).map_or_default(|(on, by)| format!(" (answered for {on} by {by})"));
+        if n >= skipped {
+            let _ = write!(text, "\n- {}{answered}", event_line(event));
+        }
     }
-    text
 }
 
 /// One event of a task's log, as `task show` lists it.

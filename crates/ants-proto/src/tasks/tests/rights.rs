@@ -140,3 +140,38 @@ fn only_a_human_exempts_a_task_from_the_trail_rule() {
     let untrusted = TaskDraft { untrusted: true, ..exempt };
     assert!(!allowed(rights.may_create(&webhook, &untrusted, None)), "a webhook exempts no task");
 }
+
+#[test]
+fn the_board_s_owner_supplies_input_waited_on_anyone_and_another_human_does_not() {
+    let (board, directory) = (board(), forest());
+    let rights = Rights { board: &board, directory: &directory };
+    let mine = task("sq-m", "alice", 1, 1, Some(ant("dev-c")));
+    let start = TaskChange::AttemptStarted {
+        ant: p("dev-c"),
+        thread: thread(),
+        machine: machine(),
+        trails: Default::default(),
+        channel: None,
+    };
+    let mut active = Task::apply(Some(&mine), &event("sq-m", "dev-c", 2, start)).unwrap();
+    active.attempt.as_mut().unwrap().fence = 9;
+    let wait = WaitSpec { kind: WaitKind::Input, on: Some("bob".to_owned()), deadline: at(40) };
+    let mut set = event("sq-m", "dev-c", 3, TaskChange::WaitSet { wait });
+    set.fence = Some(9);
+    let parked = Task::apply(Some(&active), &set).unwrap();
+    let supply = TaskChange::InputSupplied { revision: 12, input: "icon.svg".to_owned() };
+
+    assert!(rights.answers_for_anyone(&human()), "alice owns the board");
+    for who in [human(), Requester::Human(p("bob")), by("dev-a"), by("boss")] {
+        assert!(allowed(rights.may_change(&who, &parked, &supply)), "{who:?} supplies the input");
+    }
+    for who in [Requester::Human(p("carol")), by("dev-b"), by("dev-c"), by("alice")] {
+        assert!(!rights.answers_for_anyone(&who), "{who:?} owns nothing");
+        assert!(!allowed(rights.may_change(&who, &parked, &supply)), "{who:?} is refused");
+    }
+    let answered =
+        |by: &str| TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None, answered_by: Some(p(by)) };
+    assert!(allowed(rights.may_change(&by("dev-c"), &parked, &answered("alice"))), "the owner answered for another");
+    assert!(!allowed(rights.may_change(&by("dev-c"), &parked, &answered("carol"))), "carol owns nothing");
+    assert!(!allowed(rights.may_change(&human(), &parked, &answered("alice"))), "a firing stays the attempt's ant's");
+}

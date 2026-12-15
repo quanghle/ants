@@ -169,7 +169,15 @@ fn an_attempt_waits_wakes_and_closes_the_task_its_fence_the_sequence_of_its_star
         created("sq-a", "dev-a", None),
         started("dev-b", 2),
         fenced(event("sq-a", "dev-b", 3, TaskChange::WaitSet { wait }), 12),
-        fenced(event("sq-a", "dev-b", 4, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None }), 12),
+        fenced(
+            event(
+                "sq-a",
+                "dev-b",
+                4,
+                TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None },
+            ),
+            12,
+        ),
         fenced(event("sq-a", "dev-b", 4, TaskChange::AttemptTrailRun { run: run(1) }), 12),
         fenced(
             event(
@@ -351,8 +359,15 @@ fn each_change_takes_only_the_states_it_is_for() {
     };
     assert!(wrong(&open, TaskChange::Undeferred));
     assert!(wrong(&open, TaskChange::Reopened { reason: None }));
-    let fire =
-        fenced(event("sq-a", "dev-b", 9, TaskChange::WaitFired { outcome: WaitOutcome::Deadline, output: None }), 1);
+    let fire = fenced(
+        event(
+            "sq-a",
+            "dev-b",
+            9,
+            TaskChange::WaitFired { outcome: WaitOutcome::Deadline, output: None, answered_by: None },
+        ),
+        1,
+    );
     assert!(matches!(Task::apply(Some(&open), &fire), Err(TaskRefusal::Stale { .. })));
     let deferred =
         Task::apply(Some(&open), &event("sq-a", "alice", 2, TaskChange::Deferred { until: at(30) })).unwrap();
@@ -842,7 +857,7 @@ fn wait_cycle_evidence_rejects_stale_edges_and_marks_incomplete_sources_unknown(
     let set = TaskSet::new([stale, replay(&histories[1]), replay(&histories[2])]);
     assert!(evidence(&set, 5, &histories).is_empty());
     for change in [
-        TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None },
+        TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None },
         TaskChange::WaitSet {
             wait: WaitSpec {
                 kind: WaitKind::PullRequest,
@@ -912,4 +927,31 @@ fn wait_cycle_evidence_identifies_the_current_review_round() {
     ));
     let set = TaskSet::new(histories.iter().map(|history| replay(history)));
     assert!(evidence(&set, 10, &histories).is_empty());
+}
+
+#[test]
+fn a_person_wait_answered_for_its_person_names_who_answered_and_no_other_firing_does() {
+    let open = Task::apply(None, &created("sq-a", "dev-a", Some(ant("dev-b")))).unwrap();
+    let mut active = Task::apply(Some(&open), &started("dev-b", 2)).unwrap();
+    active.attempt.as_mut().unwrap().fence = 12;
+    let park = |kind: WaitKind| {
+        let on = if kind == WaitKind::Task { "sq-b" } else { "bob" };
+        let wait = WaitSpec { kind, on: Some(on.to_owned()), deadline: at(40) };
+        Task::apply(Some(&active), &fenced(event("sq-a", "dev-b", 3, TaskChange::WaitSet { wait }), 12)).unwrap()
+    };
+    let fire = |task: &Task, outcome, by: Option<&str>| {
+        let change = TaskChange::WaitFired { outcome, output: None, answered_by: by.map(p) };
+        Task::apply(Some(task), &fenced(event("sq-a", "dev-b", 4, change), 12))
+    };
+    let person = park(WaitKind::Person);
+    let answered = fire(&person, WaitOutcome::Answered, Some("alice")).unwrap();
+    let firing = answered.wait.as_ref().and_then(|w| w.fired.as_ref()).unwrap();
+    assert_eq!((firing.outcome, firing.supplier.clone()), (WaitOutcome::Answered, Some(p("alice"))));
+    let own = fire(&person, WaitOutcome::Answered, None).unwrap();
+    assert_eq!(own.wait.as_ref().and_then(|w| w.fired.as_ref()).unwrap().supplier, None, "bob answered himself");
+
+    let invalid = |result: Result<Task, TaskRefusal>| matches!(result, Err(TaskRefusal::Invalid { .. }));
+    assert!(invalid(fire(&person, WaitOutcome::Answered, Some("bob"))), "bob answers for no one");
+    assert!(invalid(fire(&person, WaitOutcome::Deadline, Some("alice"))), "only an answer names who answered");
+    assert!(invalid(fire(&park(WaitKind::Task), WaitOutcome::Answered, Some("alice"))), "only a person wait");
 }

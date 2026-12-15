@@ -538,7 +538,7 @@ fn attempt_text(task: &Task, attempt: &ants_proto::Attempt, now: DateTime<Utc>) 
 /// What a wait waits on: `pull_request https://…`, or `time`.
 pub fn waits_on(kind: WaitKind, on: Option<&str>) -> String {
     match on {
-        Some(on) if kind == WaitKind::Input => format!("input from {on} or a board lead"),
+        Some(on) if kind == WaitKind::Input => format!("input from {on}, a board lead or the board's owner"),
         Some(on) => format!("{} {on}", kind.as_str()),
         None => kind.as_str().to_owned(),
     }
@@ -548,10 +548,14 @@ fn wait_text(wait: &ants_proto::Wait, now: DateTime<Utc>) -> String {
     let what = waits_on(wait.kind, wait.on.as_deref());
     match &wait.fired {
         Some(fired) => {
-            let how = fired
-                .supplier
-                .as_ref()
-                .map_or_else(|| format!("fired ({:?})", fired.outcome), |by| format!("supplied by {by}"));
+            let how = match &fired.supplier {
+                Some(by) if fired.outcome == ants_proto::WaitOutcome::Answered => match &wait.on {
+                    Some(on) => format!("answered for {on} by {by}"),
+                    None => format!("answered by {by}"),
+                },
+                Some(by) => format!("supplied by {by}"),
+                None => format!("fired ({:?})", fired.outcome),
+            };
             format!("{what}, {how} {} ago", short(since(fired.at, now)))
         }
         None => {

@@ -226,7 +226,7 @@ async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
     let parked = entry(&stores, "dev-a", &task).await.unwrap();
     assert_eq!((parked.reason, parked.wait.map(|w| w.kind)), (DueReason::Parked, Some(WaitKind::Time)));
 
-    let fired = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
+    let fired = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None };
     let mut request =
         TaskRequest::new(&Requester::Ant(user("dev-a")), TaskOp::Change { task: task.clone(), change: fired });
     request.fence = parked.fence;
@@ -455,7 +455,8 @@ async fn a_pull_request_named_as_the_result_is_linked_and_one_named_by_none_is_t
     assert!(links.iter().any(|l| matches!(l, ants_proto::Link::PullRequest { url, .. } if url == pr)), "{links:?}");
 
     let parked = entry(&stores, "dev-a", &task).await.unwrap();
-    let fired = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some("CI failed".to_owned()) };
+    let fired =
+        TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some("CI failed".to_owned()), answered_by: None };
     let mut request =
         TaskRequest::new(&Requester::Ant(user("dev-a")), TaskOp::Change { task: task.clone(), change: fired });
     request.fence = parked.fence;

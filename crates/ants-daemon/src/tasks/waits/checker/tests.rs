@@ -2,7 +2,8 @@
 //! time fires at its deadline, and a wait on a task still open or a command with no watcher fires `deadline`; a wait
 //! on a task fires as the task closes, heard from the log, and one on no such task, or on the waiting task itself, can
 //! no longer fire; a message of the
-//! person waited on fires the strict wait as answered but a child task closing does not, and ordinary messages do
+//! person waited on, or of the board's owner for them, fires the strict wait as answered but another human's or a
+//! child task closing does not, and ordinary messages do
 //! not supply input (the waits checked by a trail are tested in [`super::pull_request`] and [`super::ci_run`]);
 //! a wait on a blocker on another board fires as it closes, which readies the task blocked by it, a dependency found
 //! after the task was created too;
@@ -241,6 +242,30 @@ async fn the_person_answering_on_the_thread_fires_the_wait_as_answered_and_anoth
 }
 
 #[tokio::test]
+async fn the_board_s_owner_answering_on_the_thread_answers_a_wait_on_another_and_another_human_does_not() {
+    let Some(fx) = Fixture::start().await else { return };
+    let (task, fence, thread) = fx.started("Ask the lead", "m1").await;
+    park(&fx, &task, fence, wait(WaitKind::Person, Some("dev-a"), TimeDelta::days(1))).await;
+
+    let attempts = fx.attempts();
+    let now = SystemTime::now() + Duration::from_millis(5);
+    prompted(&attempts, &thread, &p("carol"), now).await;
+    assert_eq!(fired(&fx.task(&task).await), None, "a human owning nothing answers for no one");
+    prompted(&attempts, &thread, &person(), now).await;
+    let history = fx.task(&task).await;
+    let firing = history.task.wait.as_ref().and_then(|w| w.fired.as_ref()).unwrap();
+    assert_eq!((firing.outcome, firing.supplier.clone()), (WaitOutcome::Answered, Some(person())));
+    assert!(crate::tasks::waits::answered(&history.task), "no wake follows: the owner's message is the prompt");
+    let mut answers = ants_proto::AnsweredFor::default();
+    let told: Vec<_> = history
+        .events
+        .iter()
+        .filter_map(|(_, e)| answers.next(e).map(|(on, by)| (on.to_owned(), by.clone())))
+        .collect();
+    assert_eq!(told, vec![("dev-a".to_owned(), person())], "the log says it answered for dev-a by its owner");
+}
+
+#[tokio::test]
 async fn a_child_task_closing_does_not_replace_a_personal_reply() {
     let Some(fx) = Fixture::start().await else { return };
     let none = BTreeMap::new();
@@ -271,7 +296,10 @@ async fn a_new_wait_replaces_the_wake_of_the_one_before_it_under_the_same_attemp
     let first_id = wake_id(&task, fence, first.task.wait.as_ref().unwrap());
     assert!(first_id.starts_with(&format!("task:{task}:{fence}:wait:")), "{first_id}");
 
-    applied(fx.ask(&task, fence, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None }).await);
+    applied(
+        fx.ask(&task, fence, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None })
+            .await,
+    );
     park(&fx, &task, fence, wait(WaitKind::Time, None, TimeDelta::hours(2))).await;
     let second = fx.task(&task).await;
     assert_eq!(replaced_wake(&second, fence).as_deref(), Some(first_id.as_str()));
@@ -306,7 +334,7 @@ async fn the_firing_of_a_wait_racing_its_replacement_is_dropped() {
     let (task, fence, thread) = fx.started("Replaced as it fires", "m1").await;
     park(&fx, &task, fence, wait(WaitKind::Time, None, TimeDelta::hours(1))).await;
     let attempts = fx.attempts();
-    let firing = || TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
+    let firing = || TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None };
     let read = attempts.held_on(&thread).await.unwrap();
     park(&fx, &task, fence, wait(WaitKind::Time, None, TimeDelta::hours(2))).await;
     assert_eq!(attempts.ask_of_wait(&read, firing()).await, None, "read before the wait was replaced");
@@ -328,7 +356,10 @@ async fn a_wait_s_wake_replaces_that_of_the_last_wait_fired_past_those_replaced_
     let second = fx.task(&task).await;
     assert_eq!(replaced_wake(&second, fence), None, "the first never fired, so it has no wake");
     let second_id = wake_id(&task, fence, second.task.wait.as_ref().unwrap());
-    applied(fx.ask(&task, fence, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None }).await);
+    applied(
+        fx.ask(&task, fence, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None })
+            .await,
+    );
     park(&fx, &task, fence, wait(WaitKind::Time, None, TimeDelta::hours(3))).await;
     park(&fx, &task, fence, wait(WaitKind::Time, None, TimeDelta::hours(4))).await;
     assert_eq!(replaced_wake(&fx.task(&task).await, fence), Some(second_id));

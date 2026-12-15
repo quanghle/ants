@@ -313,6 +313,7 @@ impl Engine {
                 Some(TaskChange::WaitFired {
                     outcome: WaitOutcome::CannotFire,
                     output: Some(fit(&why, &self.redactor)),
+                    answered_by: None,
                 })
             } else {
                 None
@@ -362,7 +363,11 @@ impl Engine {
         let (.., stored) = keeper.stores.tasks.lookup_stored(task.id.key()).await?;
         let Some(stored) = stored.map(DateTime::<Utc>::from) else { return Ok(None) };
         if covers(meta, target.account(), stored) && clock.fresh(meta).await? {
-            return Ok(Some(TaskChange::WaitFired { outcome: WaitOutcome::CannotFire, output: Some(why) }));
+            return Ok(Some(TaskChange::WaitFired {
+                outcome: WaitOutcome::CannotFire,
+                output: Some(why),
+                answered_by: None,
+            }));
         }
         Ok(None)
     }
@@ -378,7 +383,9 @@ impl Engine {
         requested: bool,
     ) -> Result<Option<TaskChange>> {
         let (url, repo, number) = (&round.3, pull.name(), pull.pull);
-        let fired = |output: String| Some(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some(output) });
+        let fired = |output: String| {
+            Some(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some(output), answered_by: None })
+        };
         match pull.state {
             ForgePullState::Landed => {
                 let commit = pull.merge_sha.as_deref().filter(|c| !c.is_empty() && c.len() <= 64);
@@ -457,7 +464,7 @@ impl Engine {
             }
         }
         let output = fit(&ci_run::told(run.state.as_str(), &output), &self.redactor);
-        Some(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some(output) })
+        Some(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: Some(output), answered_by: None })
     }
 
     /// Close the open review tasks whose reviewer reviewed the pull request on the forge: whether a change was lost to

@@ -249,13 +249,16 @@ pub enum TaskChange {
         wait: WaitSpec,
     },
     /// The wait fired: the task is active again under the same attempt. `output` is what the check that fired it
-    /// saw, for the ant ([`WaitFiring::output`]).
+    /// saw, for the ant ([`WaitFiring::output`]). `answered_by` is who answered a person wait for the person it names,
+    /// the board's owner ([`super::Rights::answers_for_anyone`]), as the ant's daemon saw the message's sender.
     WaitFired {
         outcome: WaitOutcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answered_by: Option<UserId>,
     },
-    /// The named person or a lead supplied the input requested by the armed wait of this revision.
+    /// The named person, a lead or the board's owner supplied the input requested by the armed wait of this revision.
     InputSupplied {
         revision: u64,
         input: String,
@@ -385,6 +388,29 @@ pub struct TaskEvent {
     pub change: TaskChange,
 }
 
+/// Follows a task's log in order to tell, of each event, who it answered for and who answered: input supplied, or a
+/// person wait answered, by someone other than the person the wait named ("answered for ganondorf by quang").
+#[derive(Debug, Default, Clone)]
+pub struct AnsweredFor {
+    waited: Option<String>,
+}
+
+impl AnsweredFor {
+    /// The person `event` answered for and who answered, when that is someone else; the next event of the log follows.
+    pub fn next<'a>(&'a mut self, event: &'a TaskEvent) -> Option<(&'a str, &'a UserId)> {
+        let by = match &event.change {
+            TaskChange::WaitSet { wait } => {
+                self.waited = wait.on.clone();
+                return None;
+            }
+            TaskChange::InputSupplied { .. } => &event.by,
+            TaskChange::WaitFired { answered_by: Some(by), .. } => by,
+            _ => return None,
+        };
+        self.waited.as_deref().filter(|on| *on != by.as_str()).map(|on| (on, by))
+    }
+}
+
 /// One message of a task's key in [`TASKS_BUCKET`]: an event, and the task as it left it. The last record of a key
 /// is the task's state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -458,7 +484,13 @@ impl Task {
         Ok((wait.fence, revision))
     }
 
-    fn fire_wait(&mut self, outcome: WaitOutcome, output: Option<&str>, at: DateTime<Utc>) -> Result<(), TaskRefusal> {
+    fn fire_wait(
+        &mut self,
+        outcome: WaitOutcome,
+        output: Option<&str>,
+        answered_by: Option<&UserId>,
+        at: DateTime<Utc>,
+    ) -> Result<(), TaskRefusal> {
         let invalid = |why: String| TaskRefusal::Invalid { why };
         if outcome == WaitOutcome::Supplied {
             return Err(invalid("input is supplied by an explicit supply-input request".to_owned()));
@@ -471,7 +503,16 @@ impl Task {
         if wait.kind == WaitKind::Input && (outcome != WaitOutcome::Deadline || at < wait.deadline) {
             return Err(invalid("an input wait takes an explicit supply-input request or its deadline".to_owned()));
         }
-        wait.fired = Some(WaitFiring { outcome, at, supplier: None, output: output.map(str::to_owned) });
+        if let Some(by) = answered_by {
+            if outcome != WaitOutcome::Answered || wait.kind != WaitKind::Person {
+                return Err(invalid("only a person wait answered names who answered".to_owned()));
+            }
+            if wait.on.as_deref() == Some(by.as_str()) {
+                return Err(invalid("the person waited on answers for no one".to_owned()));
+            }
+        }
+        let supplier = answered_by.cloned();
+        wait.fired = Some(WaitFiring { outcome, at, supplier, output: output.map(str::to_owned) });
         self.state = TaskState::Active;
         Ok(())
     }
@@ -849,8 +890,8 @@ impl Task {
                 });
                 self.state = TaskState::Waiting;
             }
-            TaskChange::WaitFired { outcome, output } => {
-                self.fire_wait(*outcome, output.as_deref(), at)?;
+            TaskChange::WaitFired { outcome, output, answered_by } => {
+                self.fire_wait(*outcome, output.as_deref(), answered_by.as_ref(), at)?;
             }
             TaskChange::InputSupplied { revision, input } => {
                 self.supply_input(*revision, input, &event.by, at)?;

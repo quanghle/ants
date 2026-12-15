@@ -1098,7 +1098,7 @@ async fn a_current_fired_wait_starts_once_after_a_saturated_harness_restart() {
             deadline,
         },
     };
-    let fired = || TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
+    let fired = || TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None };
     let stores = crate::tasks::Stores::served(&bus.js, None, &bus.dev).await.unwrap();
     let mut waits = Vec::new();
     for _ in 0..2 {
@@ -1202,7 +1202,7 @@ async fn only_success_or_observed_work_stamps_a_wait_wake_started() {
         let deadline = chrono::Utc::now() + chrono::TimeDelta::minutes(1);
         let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline };
         applied(keeping.ask(&request(TaskChange::WaitSet { wait }, Some(fence))).await.unwrap());
-        let fire = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
+        let fire = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None };
         applied(keeping.ask(&request(fire, Some(fence))).await.unwrap());
         let id = stores.last(&task).await.unwrap().unwrap().wait.unwrap().wake_id(&task);
         let envelope = Envelope::on_thread(thread, bus.dev.clone(), bus.dev.clone(), text)

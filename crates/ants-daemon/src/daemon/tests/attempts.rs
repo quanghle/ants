@@ -921,7 +921,7 @@ async fn a_fired_wake_waits_behind_a_copilot_watchdog_and_a_legitimate_detached_
         }
 
         let fence = review.task().await.live_attempt().unwrap().fence;
-        let change = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
+        let change = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None };
         let op = TaskOp::Change { task: review.task.clone(), change };
         let mut request = TaskRequest::new(&Requester::Ant(bus.dev.clone()), op);
         request.fence = Some(fence);

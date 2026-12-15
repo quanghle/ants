@@ -431,7 +431,7 @@ fn what_the_ant_was_told_of_a_pull_request_is_its_attempt_s_last_firing_on_it() 
     let mut events = Vec::new();
     let mut fires = |fence: u64, on: Option<&str>, outcome: WaitOutcome, output: Option<&str>| {
         let set = TaskChange::WaitSet { wait: wait(WaitKind::PullRequest, on, TimeDelta::days(3)) };
-        let fired = TaskChange::WaitFired { outcome, output: output.map(str::to_owned) };
+        let fired = TaskChange::WaitFired { outcome, output: output.map(str::to_owned), answered_by: None };
         for change in [set, fired] {
             let (task, by) = (task.id.clone(), p("dev-b"));
             let event = TaskEvent { task, by, at: Utc::now(), fence: Some(fence), request: None, change };

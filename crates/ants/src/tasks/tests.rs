@@ -1,8 +1,8 @@
 //! Tests of tasks as humans run them: a board as `ants board show` prints it, paused or not, with its triage, who `WHO`
 //! names, the tasks' lines and tables, a task's trail flag and its attempt's trail rule as shown and marked, the
-//! channels of a task's threads and of a board, a board's blockers and a task's, the refusals said as what to do (here);
-//! and `ants task` and `ants
-//! board` driven end to end on a server that enforces permissions (`commands`).
+//! channels of a task's threads and of a board, a board's blockers and a task's, who answered or supplied a fired
+//! wait, the refusals said as what to do (here); and `ants task` and `ants board` driven end to end on a server that
+//! enforces permissions (`commands`).
 
 mod commands;
 
@@ -594,4 +594,31 @@ fn a_member_counts_its_held_tasks_over_all_boards_and_at_its_cap_is_not_idle() {
     assert!(dev_b(&capped).at_cap());
     assert!(!capped.idle.contains(&p("dev-b")), "an ant at its cap starts nothing: not idle");
     assert!(capped.idle.contains(&p("dev-a")));
+}
+
+#[test]
+fn a_fired_wait_shows_who_answered_for_whom_and_who_supplied_input() {
+    let fired = |kind, outcome, supplier: Option<&str>| {
+        let mut task = started(task("a", "Port the button", 2, 30), "dev-a", 5);
+        task.wait = Some(Wait {
+            kind,
+            on: Some("bob".to_owned()),
+            deadline: now() + TimeDelta::hours(3),
+            fence: 7,
+            set_at: ago(4),
+            revision: None,
+            fired: Some(ants_proto::WaitFiring { outcome, at: ago(2), supplier: supplier.map(p), output: None }),
+        });
+        let set = TaskSet::new([task.clone()]);
+        let lines = show_lines(&set, &task, 3, &[], None, now());
+        lines.into_iter().find(|l| l.starts_with("  wait: ")).unwrap()
+    };
+    use ants_proto::WaitOutcome::{Answered, Supplied};
+    assert_eq!(
+        fired(WaitKind::Person, Answered, Some("alice")),
+        "  wait: person bob, answered for bob by alice 2m ago"
+    );
+    assert_eq!(fired(WaitKind::Person, Answered, None), "  wait: person bob, fired (Answered) 2m ago");
+    let supplied = fired(WaitKind::Input, Supplied, Some("alice"));
+    assert!(supplied.contains("supplied by alice") && supplied.contains("the board's owner"), "{supplied}");
 }

@@ -18,8 +18,8 @@
 //!
 //! One loop ([`checker::Checker`]) checks every armed wait's deadline, including command waits the pool did not see.
 //! Past the deadline a wait fires `deadline` (a wait on a time fires then). A command deadline wakes the ant through
-//! this module, like a command exit. A person answering on the attempt's thread fires its wait `answered` as
-//! the answer prompts the ant (`prompted`), no wake following. A wait on missing input fires only when supplied
+//! this module, like a command exit. A person answering on the attempt's thread, or the board's owner for
+//! them, fires its wait `answered` as the answer prompts the ant (`prompted`), no wake following. A wait on missing input fires only when supplied
 //! explicitly through the keeper or at its deadline. Every other firing is woken by the dispatcher on the
 //! attempt's thread, a wait that can no longer fire at once; a wait's wake replaces the wake of the wait before it under
 //! the same attempt while that one still waits in the ant's queue ([`wake_id`], [`replaced_wake`]).
@@ -296,7 +296,10 @@ pub(super) async fn own_turn(attempts: &Attempts<'_>, thread: &ThreadId, at: Sys
     if armed_on_commands(&held).is_none() || declared_since(&held, at) {
         return;
     }
-    if attempts.ask_of_wait(&held, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None }).await.is_some()
+    if attempts
+        .ask_of_wait(&held, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None })
+        .await
+        .is_some()
     {
         tracing::info!(task = %held.task().id, %thread, "the background commands waited on ended: a turn of the harness's own");
     }
@@ -346,27 +349,49 @@ async fn finish_command_wait(
     outcome: WaitOutcome,
     text: fn(&Held) -> String,
 ) {
-    if attempts.ask_of_wait(held, TaskChange::WaitFired { outcome, output: None }).await.is_some() {
+    if attempts.ask_of_wait(held, TaskChange::WaitFired { outcome, output: None, answered_by: None }).await.is_some() {
         wake(attempts, held, token, &text(held)).await;
     }
 }
 
 /// A message from `from` prompts the ant on `thread` at `at`: fire the attempt's wait on that person, if one was set
-/// there before, as answered, with no wake, the message being the ant's prompt.
+/// there before, as answered, with no wake, the message being the ant's prompt. The board's owner answers a wait on
+/// anyone of the board so, the firing naming who answered.
 pub(super) async fn prompted(attempts: &Attempts<'_>, thread: &ThreadId, from: &UserId, at: SystemTime) {
     let Some(held) = attempts.held_on(thread).await else { return };
-    let on_person = held.task().wait.as_ref().is_some_and(|w| {
-        w.is_armed() && w.fence == held.fence && w.kind == WaitKind::Person && w.on.as_deref() == Some(from.as_str())
-    });
-    if !on_person || declared_since(&held, at) {
+    let Some(on) = held
+        .task()
+        .wait
+        .as_ref()
+        .filter(|w| w.is_armed() && w.fence == held.fence && w.kind == WaitKind::Person)
+        .and_then(|w| w.on.clone())
+    else {
+        return;
+    };
+    let answered_by = if on == from.as_str() {
+        None
+    } else if owns_board(attempts, held.task(), from).await {
+        Some(from.clone())
+    } else {
+        return;
+    };
+    if declared_since(&held, at) {
         return;
     }
-    if attempts
-        .ask_of_wait(&held, TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None })
-        .await
-        .is_some()
-    {
-        tracing::info!(task = %held.task().id, %thread, %from, "the person waited on answered");
+    let change = TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None, answered_by };
+    if attempts.ask_of_wait(&held, change).await.is_some() {
+        tracing::info!(task = %held.task().id, %thread, %from, %on, "the person waited on, or the board's owner, answered");
+    }
+}
+
+/// Whether `from` owns the board of `task`.
+async fn owns_board(attempts: &Attempts<'_>, task: &Task, from: &UserId) -> bool {
+    match attempts.stores.board(&task.id.board()).await {
+        Ok(board) => board.is_some_and(|b| b.owner == *from),
+        Err(e) => {
+            tracing::warn!(task = %task.id, error = format!("{e:#}"), "reading the task's board");
+            false
+        }
     }
 }
 

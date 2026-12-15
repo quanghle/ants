@@ -119,6 +119,11 @@ expression: value
     "outcome": "fired"
   },
   {
+    "op": "wait_fired",
+    "outcome": "answered",
+    "answered_by": "quang"
+  },
+  {
     "op": "input_supplied",
     "revision": 32,
     "input": "assets/icon.svg"
