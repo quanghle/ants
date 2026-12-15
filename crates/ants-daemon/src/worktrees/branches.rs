@@ -220,11 +220,17 @@ impl Worktrees {
     /// the repository for one on the branch, which takes the longer the more worktrees it has: the others are the
     /// threads' worktrees, each on a branch of its own.
     pub(super) async fn delete_branch(&self, branch: &str) -> Result<()> {
+        self.delete_branch_at(branch, None).await
+    }
+
+    /// For an orphan, the branch may have advanced since its checkout was compared.
+    pub(super) async fn delete_branch_at(&self, branch: &str, expected: Option<&str>) -> Result<()> {
         let full = format!("refs/heads/{branch}");
         if git(&self.repo, ["symbolic-ref", "--quiet", "HEAD"]).await.is_ok_and(|head| head.trim() == full) {
             bail!("branch {branch} is checked out at {}", self.repo.display());
         }
-        git(&self.repo, ["update-ref", "-d", &full]).await?;
+        let args = ["update-ref", "--no-deref", "-d", &full].into_iter().chain(expected);
+        git(&self.repo, args).await?;
         // Fails when the branch has no config.
         let _ = git(&self.repo, ["config", "--remove-section", &format!("branch.{branch}")]).await;
         Ok(())

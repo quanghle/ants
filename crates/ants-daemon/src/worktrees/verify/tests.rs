@@ -641,3 +641,237 @@ fn the_changes_git_status_lists_are_counted() {
     assert_eq!(Changes::of(renamed).unwrap().to_string(), "2 uncommitted changes");
     assert_eq!(Changes::of("? one\0").unwrap().to_string(), "1 uncommitted change (1 untracked)");
 }
+
+fn lose_registration(path: &Path) {
+    let text = std::fs::read_to_string(path.join(".git")).unwrap();
+    std::fs::remove_dir_all(text.strip_prefix("gitdir:").unwrap().trim()).unwrap();
+}
+
+#[tokio::test]
+async fn a_pruned_checkout_is_compared_to_the_thread_branch_again_before_removal() {
+    let Some(fx) = fixture("verify-pruned", true).await else { return };
+    let w = fx.checkout("a").await;
+    let registered = fx.safe("a").await;
+    lose_registration(&w);
+    assert!(matches!(fx.remove("a", &registered).await, Outcome::Kept(_)));
+    let verified = fx.safe("a").await;
+    std::fs::write(w.join("late"), "work").unwrap();
+    assert!(matches!(fx.remove("a", &verified).await, Outcome::Kept(_)));
+    assert_eq!(std::fs::read_to_string(w.join("late")).unwrap(), "work");
+    std::fs::remove_file(w.join("late")).unwrap();
+    std::fs::write(w.join(".gitignore"), "edited").unwrap();
+    assert_eq!(fx.kept("a").await, "unregistered checkout: uncommitted changes");
+    std::fs::write(w.join(".gitignore"), "target/\n").unwrap();
+    assert_eq!(fx.remove("a", &verified).await, Outcome::Removed);
+    assert!(!w.exists());
+    assert!(run(&fx.repo, &["status", "--porcelain"]).is_empty());
+}
+
+#[tokio::test]
+async fn a_pruned_checkout_needs_a_known_and_pushed_thread_branch() {
+    let Some(fx) = fixture("verify-pruned-tip", true).await else { return };
+    let w = fx.checkout("a").await;
+    commit(&w, "work");
+    lose_registration(&w);
+    assert_eq!(fx.kept("a").await, "1 commit on branch ants/dev-a/a not on a remote");
+    run(&fx.repo, &["push", "--quiet", "origin", "ants/dev-a/a"]);
+    fx.safe("a").await;
+    run(&fx.repo, &["branch", "-D", "ants/dev-a/a"]);
+    assert_eq!(fx.kept("a").await, "missing worktree registration and thread branch");
+}
+
+#[tokio::test]
+async fn a_pruned_checkout_keeps_edits_ignored_on_the_thread_branch() {
+    let Some(fx) = fixture("verify-pruned-custom", true).await else { return };
+    for name in ["custom", "detached"] {
+        let w = fx.checkout(name).await;
+        if name == "custom" {
+            run(&w, &["switch", "-c", "side"]);
+        } else {
+            run(&w, &["switch", "--detach"]);
+        }
+        std::fs::create_dir(w.join("target")).unwrap();
+        let file = w.join("target/source.txt");
+        std::fs::write(&file, "tracked").unwrap();
+        run(&w, &["add", "-f", "target/source.txt"]);
+        commit(&w, "tracked even though ignored on main");
+        std::fs::write(&file, "edited").unwrap();
+        lose_registration(&w);
+        assert!(fx.kept(name).await.contains("extra or missing files"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "edited");
+    }
+}
+
+#[tokio::test]
+async fn a_pruned_checkout_rechecks_other_registrations_before_removal() {
+    let Some(fx) = fixture("verify-pruned-lock", true).await else { return };
+    let w = fx.checkout("a").await;
+    let text = std::fs::read_to_string(w.join(".git")).unwrap();
+    let admin = PathBuf::from(text.strip_prefix("gitdir:").unwrap().trim());
+    let saved = fx.home.join("saved");
+    std::fs::rename(&admin, &saved).unwrap();
+    let verified = fx.safe("a").await;
+    let other = admin.with_file_name("a1");
+    std::fs::rename(saved, &other).unwrap();
+    std::fs::write(other.join("locked"), "keep").unwrap();
+    assert!(matches!(fx.remove("a", &verified).await, Outcome::Kept(_)));
+    assert!(fx.kept("a").await.contains("another registration"));
+    assert!(w.exists() && other.join("locked").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pruned_checkout_keeps_unreadable_directories() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(fx) = fixture("verify-pruned-permission", true).await else { return };
+    let w = fx.checkout("a").await;
+    lose_registration(&w);
+    let private = w.join("private");
+    std::fs::create_dir(&private).unwrap();
+    std::fs::write(private.join("notes"), "work").unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let verdict = fx.verdict("a").await;
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(verdict, Verdict::Kept(_)));
+    assert_eq!(std::fs::read_to_string(private.join("notes")).unwrap(), "work");
+}
+
+#[tokio::test]
+async fn a_pruned_checkout_leaves_the_main_index_intact() {
+    let Some(fx) = fixture("verify-pruned-index", true).await else { return };
+    let w = fx.checkout("a").await;
+    lose_registration(&w);
+    std::fs::write(fx.repo.join("sub/file"), "only staged").unwrap();
+    run(&fx.repo, &["add", "sub/file"]);
+    std::fs::write(fx.repo.join("sub/file"), "one").unwrap();
+    let index = fx.repo.join(".git/index");
+    let before = std::fs::read(&index).unwrap();
+    let verified = fx.safe("a").await;
+    assert_eq!(fx.remove("a", &verified).await, Outcome::Removed);
+    assert_eq!(std::fs::read(index).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_pruned_checkout_keeps_a_branch_reused_after_verification() {
+    let Some(fx) = fixture("verify-pruned-reused", true).await else { return };
+    lose_registration(&fx.checkout("a").await);
+    let verified = fx.safe("a").await;
+    let live = fx.home.join("live");
+    run(&fx.repo, &["worktree", "add", "--lock", live.to_str().unwrap(), "ants/dev-a/a"]);
+    let before = head(&live);
+    assert!(matches!(fx.remove("a", &verified).await, Outcome::Kept(_)));
+    assert!(fx.kept("a").await.contains("another checkout uses"));
+    assert!(fx.home.join("worktrees/a").exists());
+    assert_eq!(head(&live), before);
+    assert!(run(&live, &["status", "--porcelain"]).is_empty());
+}
+
+#[tokio::test]
+async fn deletion_refuses_a_branch_advanced_during_comparison() {
+    let Some(fx) = fixture("verify-pruned-advanced", true).await else { return };
+    let w = fx.checkout("a").await;
+    let before = head(&w);
+    commit(&w, "late work");
+    let after = head(&w);
+    lose_registration(&w);
+    assert!(fx.worktrees.delete_branch_at("ants/dev-a/a", Some(&before)).await.is_err());
+    assert_eq!(run(&fx.repo, &["rev-parse", "ants/dev-a/a"]).trim(), after);
+}
+
+#[tokio::test]
+async fn unrelated_offline_registrations_survive_pruned_checkout_removal() {
+    let Some(fx) = fixture("verify-pruned-offline", true).await else { return };
+    lose_registration(&fx.checkout("a").await);
+    for name in ["locked", "offline"] {
+        let w = fx.checkout(name).await;
+        if name == "locked" {
+            run(&fx.repo, &["worktree", "lock", w.to_str().unwrap()]);
+        }
+        std::fs::rename(w, fx.home.join(name)).unwrap();
+    }
+    let verified = fx.safe("a").await;
+    assert_eq!(fx.remove("a", &verified).await, Outcome::Removed);
+    let admins = fx.repo.join(".git/worktrees");
+    assert!(admins.join("locked/locked").exists() && admins.join("offline/gitdir").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pruned_checkout_never_waits_for_a_writer_to_a_registration_fifo() {
+    let Some(fx) = fixture("verify-pruned-fifo", true).await else { return };
+    lose_registration(&fx.checkout("a").await);
+    let verified = fx.safe("a").await;
+    let stuck = fx.repo.join(".git/worktrees/stuck");
+    std::fs::create_dir_all(&stuck).unwrap();
+    assert!(Command::new("mkfifo").arg(stuck.join("gitdir")).status().unwrap().success());
+    let result = tokio::time::timeout(Duration::from_secs(30), fx.remove("a", &verified)).await;
+    assert!(matches!(result.unwrap(), Outcome::Kept(why) if why.contains("not a regular registration file")));
+    assert!(fx.home.join("worktrees/a").exists());
+}
+
+#[tokio::test]
+async fn a_pruned_checkout_keeps_the_branch_of_a_rebase_in_another_worktree() {
+    for backend in ["--merge", "--apply"] {
+        let Some(fx) = fixture(&format!("verify-pruned-rebase{backend}"), true).await else { return };
+        let w = fx.checkout("a").await;
+        let branch = "ants/dev-a/a";
+        std::fs::write(w.join("sub/file"), "thread").unwrap();
+        commit(&w, "thread");
+        run(&w, &["push", "--quiet", "origin", branch]);
+        let tip = head(&w);
+        lose_registration(&w);
+        let verified = fx.safe("a").await;
+
+        std::fs::write(fx.repo.join("sub/file"), "main").unwrap();
+        commit(&fx.repo, "main");
+        let live = fx.home.join("live");
+        run(&fx.repo, &["worktree", "add", "--lock", live.to_str().unwrap(), branch]);
+        stops(&live, &["rebase", backend, "main"]);
+        assert_eq!(run(&live, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "HEAD");
+        assert!(matches!(fx.remove("a", &verified).await, Outcome::Kept(why) if why.contains("rebase uses")));
+        assert!(w.exists());
+        assert_eq!(run(&fx.repo, &["rev-parse", branch]).trim(), tip);
+        run(&live, &["rebase", "--abort"]);
+        assert_eq!(head(&live), tip);
+        assert_eq!(run(&live, &["branch", "--show-current"]).trim(), branch);
+    }
+}
+
+#[tokio::test]
+async fn a_pruned_checkout_keeps_the_branch_of_a_bisect_in_the_main_worktree() {
+    let Some(fx) = fixture("verify-pruned-bisect", true).await else { return };
+    let branch = "ants/dev-a/a";
+    let w = fx.checkout("a").await;
+    let base = head(&w);
+    commit(&w, "first");
+    commit(&w, "second");
+    run(&w, &["push", "--quiet", "origin", branch]);
+    let tip = head(&w);
+    lose_registration(&w);
+    let verified = fx.safe("a").await;
+
+    run(&fx.repo, &["switch", branch]);
+    run(&fx.repo, &["bisect", "start", "HEAD", &base]);
+    assert_ne!(head(&fx.repo), tip);
+    assert!(matches!(fx.remove("a", &verified).await, Outcome::Kept(why) if why.contains("bisect uses")));
+    assert!(w.exists());
+    assert_eq!(run(&fx.repo, &["rev-parse", branch]).trim(), tip);
+    run(&fx.repo, &["bisect", "reset"]);
+    assert_eq!(head(&fx.repo), tip);
+    assert_eq!(run(&fx.repo, &["branch", "--show-current"]).trim(), branch);
+}
+
+#[tokio::test]
+async fn missing_operation_metadata_keeps_a_pruned_checkout() {
+    let Some(fx) = fixture("verify-pruned-ambiguous", true).await else { return };
+    let w = fx.checkout("a").await;
+    lose_registration(&w);
+    let verified = fx.safe("a").await;
+    let rebase = fx.repo.join(".git/rebase-merge");
+    std::fs::create_dir(&rebase).unwrap();
+    assert!(matches!(fx.remove("a", &verified).await, Outcome::Kept(_)));
+    std::fs::remove_dir(rebase).unwrap();
+    std::fs::write(fx.repo.join(".git/BISECT_LOG"), "incomplete").unwrap();
+    assert!(matches!(fx.remove("a", &verified).await, Outcome::Kept(_)));
+    assert!(w.exists());
+}

@@ -370,6 +370,29 @@ async fn an_idle_harness_is_stopped_before_its_worktree_goes_and_a_busy_one_keep
 }
 
 #[tokio::test]
+async fn pruned_checkouts_still_need_remote_proof_and_obey_idle_and_cap_rules() {
+    let Some(fx) = fixture("sweep-pruned") else { return };
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, 3 << 19).await;
+    for (name, days) in [("week", 8), ("young", 2), ("busy", 9), ("dirty", 10)] {
+        let path = rig.worktree(name, days).await;
+        let git = std::fs::read_to_string(path.join(".git")).unwrap();
+        std::fs::remove_dir_all(git.strip_prefix("gitdir:").unwrap().trim()).unwrap();
+    }
+    rig.pool.work_on("busy");
+    std::fs::write(rig.home.join("worktrees/dirty/notes"), "work").unwrap();
+    assert!(removed(&fx.sweeper.sweep_once().await).is_empty());
+
+    run(&fx.repo, &["init", "--quiet", "--bare", "../origin.git"]);
+    run(&fx.repo, &["remote", "add", "origin", "../origin.git"]);
+    run(&fx.repo, &["push", "--quiet", "origin", "main"]);
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/week"]);
+    std::fs::write(rig.home.join("worktrees/busy/big"), vec![7u8; 2 << 20]).unwrap();
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/young"]);
+    assert!(rig.exists("busy") && rig.exists("dirty"));
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn a_cap_exceeded_removes_the_idlest_young_worktrees_and_stops_at_what_is_live_or_unsaved() {
     let Some(fx) = fixture("sweep-cap") else { return };
     let board = Arc::new(FakeBoard::default());

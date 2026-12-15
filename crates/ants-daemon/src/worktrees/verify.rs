@@ -4,7 +4,8 @@
 //! comparison, keeps it, with the reason ([`Verdict::Kept`]). The checks:
 //!
 //! 1. It is a worktree registered with the repository, not locked, not a directory left by anything else. One whose
-//!    making was cut short, locked as `initializing`, has no work in it.
+//!    making was cut short, locked as `initializing`, has no work in it. If its registration disappeared, require
+//!    an exact copy of the thread branch, including a check for extra files even under ignored paths.
 //! 2. No merge, rebase, cherry-pick, revert or bisect is in progress, and `git status` shows nothing modified, staged
 //!    or untracked but ignored files, which go with the worktree (`target/`).
 //! 3. Every commit of its tips is accounted for: the commit its `HEAD` is on, and the thread's own branch when that
@@ -114,8 +115,7 @@ pub enum Verdict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
     tips: Vec<Tip>,
-    /// Whether it is a worktree whose making was cut short.
-    cut_short: bool,
+    kind: Kind,
 }
 
 /// What a removal did.
@@ -140,12 +140,21 @@ struct Local {
     /// The branch its `HEAD` is on, none when detached or on none with a commit.
     branch: Option<String>,
     detached: bool,
-    cut_short: bool,
+    kind: Kind,
+}
+
+/// Require the same removal procedure at both inspections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Registered,
+    Orphan,
+    CutShort,
 }
 
 /// How a directory in the worktrees is registered.
 enum Registration {
     Registered(PathBuf),
+    Orphan,
     CutShort,
 }
 
@@ -204,6 +213,9 @@ impl Worktrees {
             Ok(local) => local,
             Err(why) => return Verdict::Kept(why),
         };
+        if local.kind == Kind::Orphan && matches!(evidence.fetched.0, Remotes::None) {
+            return Verdict::Kept("cannot verify an unregistered checkout without a remote".to_owned());
+        }
         let mut proofs = Proofs::default();
         let mut lost = Vec::new();
         for tip in &local.tips {
@@ -214,7 +226,7 @@ impl Worktrees {
             }
         }
         if lost.is_empty() {
-            Verdict::Safe(Verified { tips: local.tips, cut_short: local.cut_short })
+            Verdict::Safe(Verified { tips: local.tips, kind: local.kind })
         } else {
             Verdict::Kept(lost.join("; "))
         }
@@ -233,29 +245,43 @@ impl Worktrees {
         if !idle(thread).await {
             return Ok(Outcome::Kept("work began on the thread".to_owned()));
         }
+        // A pruned checkout can be registered again while waiting for other worktree changes.
+        let mut alone = None;
+        if verified.kind == Kind::Orphan {
+            alone = Some(self.repository.changes.alone().await);
+        }
         let local = match self.inspect(thread).await {
             Ok(local) => local,
             Err(why) => return Ok(Outcome::Kept(why)),
         };
         let known = |tip: &Tip| verified.tips.iter().any(|v| v.sha == tip.sha);
-        if local.cut_short != verified.cut_short || !local.tips.iter().all(known) {
+        if local.kind != verified.kind || !local.tips.iter().all(known) {
             return Ok(Outcome::Kept("its commits changed since they were checked".to_owned()));
         }
         let own = self.branch(thread);
-        if !local.cut_short {
+        if local.kind != Kind::CutShort {
             let branch = local.branch.clone().filter(|_| !local.detached).unwrap_or_else(|| own.clone());
             self.state.record_removed(thread, Removed { branch, detached: local.detached, removed_at: Utc::now() });
             self.state.save_or_warn().await;
         }
         let path = self.path(thread);
-        let _alone = self.repository.changes.alone().await;
-        if let Err(e) = self.unlink(thread, &path).await {
+        let _alone = match alone {
+            Some(guard) => guard,
+            None => self.repository.changes.alone().await,
+        };
+        let result = if local.kind == Kind::Orphan {
+            std::fs::remove_dir_all(&path).map_err(anyhow::Error::from)
+        } else {
+            self.unlink(thread, &path).await
+        };
+        if let Err(e) = result {
             self.state.forget_removed(thread);
             self.state.save_or_warn().await;
             return Err(e);
         }
+        let expected = (local.kind == Kind::Orphan).then(|| local.tips[0].sha.as_str());
         if self.has_branch(&own).await
-            && let Err(e) = self.delete_branch(&own).await
+            && let Err(e) = self.delete_branch_at(&own, expected).await
         {
             tracing::info!(%thread, branch = own, error = format!("{e:#}"), "keeping the removed worktree's branch");
         }
@@ -271,7 +297,15 @@ impl Worktrees {
         let admin = match self.registration_of(&path)? {
             Registration::CutShort => {
                 let tips = self.branch_tip(&own, &format!("branch {own}")).await?.into_iter().collect();
-                return Ok(Local { tips, branch: None, detached: false, cut_short: true });
+                return Ok(Local { tips, branch: None, detached: false, kind: Kind::CutShort });
+            }
+            Registration::Orphan => {
+                let tip = self
+                    .branch_tip(&own, &format!("branch {own}"))
+                    .await?
+                    .ok_or("missing worktree registration and thread branch")?;
+                self.check_orphan(&path, &own, &tip.sha).await.map_err(|e| format!("unregistered checkout: {e:#}"))?;
+                return Ok(Local { tips: vec![tip], branch: Some(own), detached: false, kind: Kind::Orphan });
             }
             Registration::Registered(admin) => admin,
         };
@@ -300,7 +334,7 @@ impl Worktrees {
         let own_tip = self.branch_tip(&own, &format!("branch {own}")).await?;
         tips.extend(own_tip.filter(|own| tips.iter().all(|tip| tip.sha != own.sha)));
         let detached = branch.is_none();
-        Ok(Local { tips, branch, detached, cut_short: false })
+        Ok(Local { tips, branch, detached, kind: Kind::Registered })
     }
 
     /// The tip of `branch`, none when it does not exist.
@@ -332,7 +366,16 @@ impl Worktrees {
         let text =
             std::fs::read_to_string(&git_file).map_err(|e| format!("could not read {}: {e}", git_file.display()))?;
         let named = text.strip_prefix("gitdir:").ok_or(NOT)?;
-        let admin = path.join(named.trim()).canonicalize().map_err(|_| NOT.to_owned())?;
+        let named = path.join(named.trim());
+        if matches!(named.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            && named.parent() == Some(&self.common.join("worktrees"))
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && let Some(suffix) = named.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(name))
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Ok(Registration::Orphan);
+        }
+        let admin = named.canonicalize().map_err(|_| NOT.to_owned())?;
         if admin.parent() != Some(&self.common.join("worktrees")) {
             return Err(NOT.to_owned());
         }
@@ -598,6 +641,8 @@ impl std::fmt::Display for Changes {
         Ok(())
     }
 }
+
+mod orphan;
 
 #[cfg(test)]
 mod tests;
