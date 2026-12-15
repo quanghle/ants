@@ -844,7 +844,8 @@ impl Inbox<'_> {
         };
         drop(prompt);
         let state = cancel.borrow_and_update().clone();
-        let cut_by_cancel = state.cut_by_cancel;
+        let stall_cut = stall_cut.filter(|reason| !steered(&state) || ended_by_limit(&reply, reason));
+        let cut_by_cancel = state.cut_by_cancel && stall_cut.is_none();
         let (reply, cancelled_by) = match stall_cut {
             Some(reason) => (Ok(crate::harness::Reply { cut: Some(reason), ..reply.unwrap_or_default() }), None),
             None => (reply, state.first),
@@ -1098,6 +1099,17 @@ fn end_of<T, U>(cancelled_by: Option<&Cancel>, limit: &Option<T>, unanswered: &O
     }
 }
 
+/// Whether a steer was the first to interrupt the prompt.
+fn steered(state: &super::control::Cancellation) -> bool {
+    state.first.as_ref().is_some_and(|first| first.why == Why::Steer)
+}
+
+/// Whether the stop a limit sent for `reason` ended the prompt: checkout, startup or the check before dispatch return
+/// it as the cut, and an aborted harness fails. A steer that cut a running prompt first keeps its own end.
+fn ended_by_limit(reply: &Result<crate::harness::Reply>, reason: &str) -> bool {
+    reply.as_ref().map_or(true, |reply| reply.cut.as_deref() == Some(reason))
+}
+
 fn attempt_outcome(cancelled: Option<&Cancel>, capped: bool, reply: &Result<crate::harness::Reply>) -> PromptOutcome {
     match (cancelled.map(|cancel| &cancel.why), reply) {
         (Some(Why::Cancel | Why::CancelFor(_)), _) => PromptOutcome::Cancelled,
@@ -1255,6 +1267,25 @@ mod tests {
         let state = state.borrow_and_update();
         assert_eq!(state.first.as_ref().unwrap().why, Why::Steer);
         assert!(state.stop_deadline.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_limit_still_stops_a_steered_prompt_but_not_a_cancelled_one() {
+        let cancels = super::super::control::Cancels::default();
+        let thread = ThreadId::generate();
+        let send = |why| cancels.cancel(&thread, Cancel { by: "alice".parse().unwrap(), why });
+        let (stop, mut prepare) = tokio::sync::oneshot::channel();
+        let (steer_stop, _steer) = tokio::sync::oneshot::channel();
+        let (guard, _state) = cancels.register(&thread, Some(stop), Some(steer_stop), None);
+        assert!(send(Why::Steer));
+        assert!(guard.stop("No progress for 2s".to_owned()), "a steer leaves the stop to the limit");
+        assert_eq!(prepare.try_recv().unwrap(), "No progress for 2s");
+        drop(guard);
+
+        let (stop, _prepare) = tokio::sync::oneshot::channel();
+        let (guard, _state) = cancels.register(&thread, Some(stop), None, None);
+        assert!(send(Why::Cancel));
+        assert!(!guard.stop("No progress for 2s".to_owned()), "an explicit cancel took the stop first");
     }
 
     #[test]

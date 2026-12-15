@@ -313,6 +313,13 @@ impl Bus {
         (envelope, seq)
     }
 
+    /// Send `text` from ant dev-b, steering the prompt running on the thread.
+    async fn send_ant_steering(&self, thread: &ThreadId, text: &str) -> (Envelope, u64) {
+        let envelope = Envelope::on_thread(thread.clone(), "dev-b".parse().unwrap(), self.dev.clone(), text);
+        let seq = bus::publish_json(&self.js, envelope.subject(), &envelope, None).await.unwrap();
+        (envelope, seq)
+    }
+
     async fn replies(&self) -> async_nats::Subscriber {
         let replies = self.client.subscribe(subject::inbox_from(&self.dev)).await.unwrap();
         self.client.flush().await.unwrap();
