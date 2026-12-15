@@ -48,7 +48,7 @@ pub(crate) enum TaskCommand {
         id: TaskId,
         /// One JSON object: the task (its `no_trail` flag, and its attempt's `trails` rule, `trail_runs` and
         /// `no_trail` reason among its fields), the stream sequence of its last record as `last`, why it is not
-        /// ready as `why`, and `trail_gate` (the reason development is blocked, or null).
+        /// ready as `why`, `trail_gate` (the reason development is blocked, or null) and the `blockers` naming it.
         #[arg(long)]
         json: bool,
     },
@@ -79,8 +79,8 @@ pub(crate) enum TaskCommand {
     Why {
         /// The task.
         id: TaskId,
-        /// One JSON object: the task's `id`, whether it is `ready`, the `reasons` it is not, and `trail_gate`
-        /// (the reason development is blocked, or null).
+        /// One JSON object: the task's `id`, whether it is `ready`, the `reasons` it is not, `trail_gate`
+        /// (the reason development is blocked, or null) and the `blockers` naming it.
         #[arg(long)]
         json: bool,
     },
@@ -325,17 +325,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
             }
             return Ok(lines);
         }
-        TaskCommand::Why { id, json } => {
-            let (_, read) = tasks::read_all(&stores).await?;
-            let task = known(&stores, &read, &id).await?;
-            if json {
-                let reasons = read.set.why(&task, now);
-                let trail_gate = ants_client::tasks::trail_gate(&task);
-                let why = serde_json::json!({ "id": id, "ready": reasons.is_empty(), "reasons": reasons, "trail_gate": trail_gate });
-                return Ok(vec![why.to_string()]);
-            }
-            return Ok(tasks::why_lines(&read.set, &task, now));
-        }
+        TaskCommand::Why { id, json } => return why(nats, &js, &stores, &id, json, now).await,
         TaskCommand::History { id, json } => return history(&stores, id, json).await,
         TaskCommand::SupplyInput { id, input, wait_revision } => {
             let asker = tasks::asker(nats, &client, &js).await?;
@@ -462,6 +452,35 @@ async fn list(
     Ok(lines)
 }
 
+/// Why task `id` is not ready, as `ants task why` prints it at `now`, with the blockers naming it.
+async fn why(
+    nats: &Nats<'_>,
+    js: &async_nats::jetstream::Context,
+    stores: &Stores,
+    id: &TaskId,
+    json: bool,
+    now: DateTime<Utc>,
+) -> Result<Vec<String>> {
+    let (boards, read) = tasks::read_all(stores).await?;
+    let task = known(stores, &read, id).await?;
+    let found = tasks::blockers(js, nats.domain, stores, &boards, &read).await;
+    let blockers = found.naming(id);
+    if json {
+        let reasons = read.set.why(&task, now);
+        let trail_gate = ants_client::tasks::trail_gate(&task);
+        let why = serde_json::json!({
+            "id": id, "ready": reasons.is_empty(), "reasons": reasons, "trail_gate": trail_gate,
+            "blockers": blockers,
+        });
+        return Ok(vec![why.to_string()]);
+    }
+    let mut lines = tasks::why_lines(&read.set, &task, now);
+    if !blockers.is_empty() {
+        lines.extend(tasks::blocker_lines(&blockers, &[]));
+    }
+    Ok(lines)
+}
+
 async fn show(
     nats: &Nats<'_>,
     js: &async_nats::jetstream::Context,
@@ -470,7 +489,7 @@ async fn show(
     json: bool,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>> {
-    let (_, read) = tasks::read_all(stores).await?;
+    let (boards, read) = tasks::read_all(stores).await?;
     let Some(history) = stores.task(id).await? else {
         bail!(tasks::refusal(&TaskRefusal::NoSuchTask { task: id.clone() }))
     };
@@ -478,8 +497,10 @@ async fn show(
         if ants_client::tasks::Resume::needs_evidence(&history.task) { resume_colony(js).await } else { Vec::new() }
     };
     let (asked, colony) = tokio::join!(questions::open_for_humans(nats, js), colony);
+    let found = tasks::blockers(js, nats.domain, stores, &boards, &read).await;
     let asked = asked?.unwrap_or_default();
     let resume = ants_client::tasks::Resume::of(&history.task, &colony, now);
+    let blockers = found.naming(id);
     if json {
         let why = read.set.why(&history.task, now);
         let trail_gate = ants_client::tasks::trail_gate(&history.task);
@@ -487,14 +508,18 @@ async fn show(
         let asks = ants_client::questions::on_task(&asked, &history.task);
         let mut shown = serde_json::json!({
             "task": history.task, "last": history.last, "why": why, "trail_gate": trail_gate, "blocks": blocks,
-            "asks": asks,
+            "asks": asks, "blockers": blockers,
         });
         if let Some(resume) = resume {
             shown["resume"] = serde_json::to_value(resume)?;
         }
         return Ok(vec![shown.to_string()]);
     }
-    Ok(tasks::show_lines(&read.set, &history.task, history.last, &asked, resume.as_ref(), now))
+    let mut lines = tasks::show_lines(&read.set, &history.task, history.last, &asked, resume.as_ref(), now);
+    if !blockers.is_empty() {
+        lines.extend(tasks::blocker_lines(&blockers, &[]));
+    }
+    Ok(lines)
 }
 
 /// Resume evidence is optional, and an unreadable colony must not hide the task view.

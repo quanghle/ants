@@ -1,6 +1,7 @@
-//! Public worker settings and ability to take work at the time a client reads a heartbeat.
+//! Public worker settings and ability to take work at the time a client reads a heartbeat, and what holds an ant from
+//! the tasks due to it ([`hold_of`], [`at_cap`]), as the leads' digests and the blocker views share it.
 
-use ants_proto::ColonyEntry;
+use ants_proto::{ColonyEntry, DueReason, TaskDue, UserId};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -89,5 +90,177 @@ impl<'a> Readiness<'a> {
         self.accepting != Some(true)
             || self.drain_started_at.is_some()
             || self.requested.is_some_and(|requested| requested != self.effective)
+    }
+}
+
+/// What holds an ant from the tasks due to it, as its newest live colony entry shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// No live entry: no daemon serves it. `last_seen` is the newest heartbeat of a stale entry, if any.
+    Offline {
+        last_seen: Option<DateTime<Utc>>,
+    },
+    /// Its daemon cannot read its inbox: a serving error, or a config drain ([`Drain`]).
+    Unserved {
+        since: DateTime<Utc>,
+        drain: Option<Drain>,
+    },
+    Paused {
+        since: DateTime<Utc>,
+    },
+    SignedOut {
+        since: DateTime<Utc>,
+    },
+    Limited {
+        since: DateTime<Utc>,
+    },
+    Failing {
+        since: DateTime<Utc>,
+    },
+}
+
+/// A config drain an unserved entry reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drain {
+    /// A reload still within its deadline.
+    Reloading,
+    /// A reload past its deadline.
+    ReloadOverdue,
+    /// The ant was removed from its daemon's config.
+    Removal,
+}
+
+impl Hold {
+    /// The hold as a lead's digest says it: `ANT is …`.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Offline { .. } => "served by no daemon",
+            Self::Unserved { .. } => "not served: its daemon cannot read its inbox",
+            Self::Paused { .. } => "paused",
+            Self::SignedOut { .. } => "signed out",
+            Self::Limited { .. } => "held by a provider limit",
+            Self::Failing { .. } => "failing to start its harness",
+        }
+    }
+
+    /// A stable machine-readable name of the hold.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Offline { .. } => "served_by_no_daemon",
+            Self::Unserved { drain: Some(Drain::Reloading), .. } => "reload_draining",
+            Self::Unserved { drain: Some(Drain::ReloadOverdue), .. } => "reload_overdue",
+            Self::Unserved { drain: Some(Drain::Removal), .. } => "removal_draining",
+            Self::Unserved { drain: None, .. } => "not_served",
+            Self::Paused { .. } => "paused",
+            Self::SignedOut { .. } => "signed_out",
+            Self::Limited { .. } => "provider_limit",
+            Self::Failing { .. } => "harness_failing",
+        }
+    }
+
+    /// Since when it holds the ant, as far as the colony tells.
+    pub fn since(self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Offline { last_seen } => last_seen,
+            Self::Unserved { since, .. }
+            | Self::Paused { since }
+            | Self::SignedOut { since }
+            | Self::Limited { since }
+            | Self::Failing { since } => Some(since),
+        }
+    }
+}
+
+/// What holds `ant`, as the colony's `entries` show it at `now`: none while a daemon serves it and nothing holds it. A
+/// fallback answering for the ant's harness lifts a sign-out, a provider limit and a failing start.
+pub fn hold_of(ant: &UserId, entries: &[ColonyEntry], now: DateTime<Utc>) -> Option<Hold> {
+    let own = entries.iter().filter(|e| e.ant == *ant);
+    let Some(entry) = own.clone().filter(|e| is_live(e, now)).max_by_key(|e| e.heartbeat_at) else {
+        return Some(Hold::Offline { last_seen: own.map(|e| e.heartbeat_at).max() });
+    };
+    if let Some(unserved) = &entry.unserved {
+        let drain = unserved.reload.as_ref().map(|reload| match &reload.requested {
+            None => Drain::Removal,
+            Some(_) if now >= unserved.retry_at => Drain::ReloadOverdue,
+            Some(_) => Drain::Reloading,
+        });
+        Some(Hold::Unserved { since: unserved.since, drain })
+    } else if let Some(paused) = &entry.paused {
+        Some(Hold::Paused { since: paused.since })
+    } else if let Some(signed_out) = entry.signed_out.as_ref().filter(|_| entry.fallback.is_none()) {
+        Some(Hold::SignedOut { since: signed_out.since })
+    } else if let Some(limit) = entry.limited.as_ref().filter(|l| l.until > now && entry.fallback.is_none()) {
+        Some(Hold::Limited { since: limit.since })
+    } else {
+        entry.failing.as_ref().filter(|_| entry.fallback.is_none()).map(|f| Hold::Failing { since: f.since })
+    }
+}
+
+/// How many of an ant's queue entries `own` count against its `max_held`: its live attempts other than reviews.
+pub fn held_tasks(own: &[TaskDue]) -> usize {
+    own.iter()
+        .filter(|d| matches!(d.reason, DueReason::Running | DueReason::Parked | DueReason::WaitFired) && !d.is_review())
+        .count()
+}
+
+/// The tasks `ant` holds and its `max_held`, when it holds as many as that allows and so starts no new task, as the
+/// colony's `entries` name the cap and the `queue` counts what it holds at `now`.
+pub fn at_cap(ant: &UserId, entries: &[ColonyEntry], queue: &[TaskDue], now: DateTime<Utc>) -> Option<(usize, u32)> {
+    let live = entries.iter().filter(|e| e.ant == *ant && is_live(e, now));
+    let max = live.max_by_key(|e| e.heartbeat_at)?.max_held?;
+    let own: Vec<TaskDue> = queue.iter().filter(|d| d.holder.is_ant(ant)).cloned().collect();
+    let held = held_tasks(&own);
+    (held >= max as usize).then_some((held, max))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Tests of what holds an ant: the digest's words for each hold, a fallback lifting a sign-out, and a config drain
+    //! told apart by its deadline and whether the ant is being removed.
+
+    use chrono::TimeDelta;
+
+    use super::*;
+    use crate::p;
+
+    fn entry(now: DateTime<Utc>) -> ColonyEntry {
+        let entry = serde_json::json!({
+            "ant": "dev-a", "machine": "m1", "instance": "run-1", "harness": "claude", "started_at": now,
+            "heartbeat_at": now, "activity": "idle", "handling": 0, "harnesses": 0, "version": "0", "perms": 1,
+            "capabilities": [], "escalate_to": [],
+        });
+        serde_json::from_value(entry).unwrap()
+    }
+
+    #[test]
+    fn a_hold_is_named_as_the_digest_says_it_and_a_drain_by_its_deadline() {
+        let now = Utc::now();
+        let ant = p("dev-a");
+        let mut e = entry(now);
+        assert_eq!(hold_of(&ant, std::slice::from_ref(&e), now), None);
+        let stale = now + TimeDelta::hours(1);
+        let hold = hold_of(&ant, std::slice::from_ref(&e), stale).unwrap();
+        assert_eq!((hold.text(), hold.code(), hold.since()), ("served by no daemon", "served_by_no_daemon", Some(now)));
+        e.signed_out = Some(ants_proto::SignInNeeded { since: now, sign_in: None });
+        assert_eq!(hold_of(&ant, std::slice::from_ref(&e), now).map(Hold::text), Some("signed out"));
+        e.fallback = Some(ants_proto::ServingFallback { name: "codex".into(), since: now });
+        assert_eq!(hold_of(&ant, std::slice::from_ref(&e), now), None, "a fallback answers for it");
+        let requested = serde_json::from_value(serde_json::json!({ "harness": "claude" })).unwrap();
+        let retry_at = now + TimeDelta::seconds(20);
+        e.unserved = Some(ants_proto::Unserved {
+            since: now,
+            error: "reloading".into(),
+            retry_at,
+            reload: Some(ants_proto::ReloadDrain { requested: Some(requested) }),
+        });
+        let code = |e: &ColonyEntry, at| hold_of(&ant, std::slice::from_ref(e), at).map(Hold::code);
+        assert_eq!(code(&e, now), Some("reload_draining"));
+        assert_eq!(code(&e, retry_at), Some("reload_overdue"));
+        assert_eq!(
+            hold_of(&ant, std::slice::from_ref(&e), now).map(Hold::text),
+            Some("not served: its daemon cannot read its inbox")
+        );
+        e.unserved.as_mut().unwrap().reload = Some(ants_proto::ReloadDrain { requested: None });
+        assert_eq!(code(&e, now), Some("removal_draining"));
     }
 }

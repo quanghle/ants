@@ -23,6 +23,7 @@
 
 pub mod accounts;
 pub mod attachments;
+pub mod blockers;
 pub mod client;
 pub mod device;
 pub mod entry;

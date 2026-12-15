@@ -1,6 +1,6 @@
 //! `ants board`: create, change, pause, resume, list and show the boards, a board's entry in `ants_boards` written by
 //! a human by compare-and-set; `show` prints who on the board's team is on what
-//! ([`crate::tasks::board::BoardView`]). Naming a board's channel adds the ants under its team to the channel.
+//! ([`crate::tasks::board::BoardView`]) and `blockers` the blocked work of the boards ([`ants_client::blockers`]). Naming a board's channel adds the ants under its team to the channel.
 
 use ants_daemon::records::direct_kv::Lookup;
 use ants_daemon::tasks::Stores;
@@ -118,13 +118,23 @@ pub(crate) enum BoardCommand {
         /// The board's prefix.
         prefix: BoardPrefix,
         /// One JSON object: the board, its team's `lead`, `members` with the tasks `in_hand`, `triage`,
-        /// `unassigned`, `stalled` and `idle`.
+        /// `unassigned`, `stalled`, `idle`, the `blockers` naming its tasks and the `unknown_detectors`.
         #[arg(long)]
         json: bool,
         /// Follow the board until Ctrl-C, read again every 5 s: on a terminal, drawn again in place as it changes and
         /// every minute; otherwise, and with --json, printed again each time it changes.
         #[arg(long, short)]
         follow: bool,
+    },
+    /// List the blocked work of every board, or of board PREFIX, boards with no lead among them: wait cycles across
+    /// boards and workers that cannot take up the tasks they hold or are due, each with its task, owner, cause,
+    /// elapsed time and next safe action; then the detectors that could not judge, a read having failed.
+    Blockers {
+        /// Only the blockers naming a task of this board.
+        prefix: Option<BoardPrefix>,
+        /// One JSON object: `blockers`, `unknown_detectors` and the `clock` elapsed times are measured by.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -177,6 +187,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
     let now = Utc::now();
     match command {
         BoardCommand::List { json } => list(&stores, json, now).await,
+        BoardCommand::Blockers { prefix, json } => blockers(nats, &js, &stores, prefix.as_ref(), json).await,
         BoardCommand::Show { prefix, json, follow: _ } => {
             let view = view(nats, &js, &stores, &prefix, now).await?;
             if json {
@@ -271,6 +282,30 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
     }
 }
 
+/// The blocked work of every board, or of board `prefix`, as `ants board blockers` prints it: lines, or with `json` one
+/// object.
+async fn blockers(
+    nats: &Nats<'_>,
+    js: &async_nats::jetstream::Context,
+    stores: &Stores,
+    prefix: Option<&BoardPrefix>,
+    json: bool,
+) -> Result<Vec<String>> {
+    let (boards, read) = tasks::read_all(stores).await?;
+    let mut found = tasks::blockers(js, nats.domain, stores, &boards, &read).await;
+    if let Some(prefix) = prefix {
+        if !boards.iter().any(|b| b.prefix == *prefix) {
+            bail!(tasks::refusal(&TaskRefusal::NoSuchBoard { board: prefix.clone() }));
+        }
+        found = found.of_board(prefix);
+    }
+    if json {
+        return Ok(vec![serde_json::to_string(&found)?]);
+    }
+    let shown: Vec<_> = found.blockers.iter().collect();
+    Ok(tasks::blocker_lines(&shown, &found.unknown_detectors))
+}
+
 /// Board `prefix` as `ants board show` prints it at `now`.
 async fn view(
     nats: &Nats<'_>,
@@ -282,11 +317,16 @@ async fn view(
     let Some(board) = stores.board(prefix).await? else {
         bail!(tasks::refusal(&TaskRefusal::NoSuchBoard { board: prefix.clone() }))
     };
-    let (_, read) = tasks::read_all(stores).await?;
+    let (boards, read) = tasks::read_all(stores).await?;
     let view = BoardView::of(&board, &read.set, &directory(stores).await?, now);
     let asked = crate::messages::questions::open_for_humans(nats, js).await?.unwrap_or_default();
     let colony = crate::ants::colony::read(js).await.unwrap_or_default();
-    Ok(view.with_questions(&read.set, &asked).with_caps(&colony, now).with_resumes(&read.set, &colony, now))
+    let found = tasks::blockers(js, nats.domain, stores, &boards, &read).await;
+    Ok(view
+        .with_questions(&read.set, &asked)
+        .with_caps(&colony, now)
+        .with_resumes(&read.set, &colony, now)
+        .with_blockers(&found))
 }
 
 /// Follow board `prefix` until interrupted, read every [`FOLLOW_EVERY`]: on a terminal, drawn again in place as it
@@ -312,7 +352,7 @@ async fn follow(nats: &Nats<'_>, prefix: &BoardPrefix, json: bool) -> Result<()>
                 continue;
             }
         };
-        let changed = last.as_ref().is_none_or(|(shown, _)| *shown != view);
+        let changed = last.as_ref().is_none_or(|(shown, _)| !shown.same(&view));
         let stale = last.as_ref().is_some_and(|(_, at)| now - *at >= REDRAW_EVERY);
         if !changed && !(terminal && stale) {
             continue;

@@ -181,7 +181,10 @@ async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
         shown.contains(&format!("unassigned ready:\n  {docs}  P2  docs (team squid)  Write the docs\nstalled: none")),
         "{shown}"
     );
-    assert!(shown.ends_with("idle members: zelda, dev-a"), "{shown}");
+    assert!(
+        shown.contains("idle members: zelda, dev-a\nblockers:\n  [unserved worker] "),
+        "no daemon serves dev-a on this bus: {shown}"
+    );
     let absent = run_board(&nats, "show xx").await.unwrap_err();
     assert!(absent.starts_with("no board xx: `ants board list`"), "{absent}");
 
@@ -527,4 +530,160 @@ async fn a_task_s_no_trail_flag_is_set_at_its_creation_changed_by_update_and_sho
     let line = |args: &str| Cli::try_parse_from(shell_words(&format!("ants task {args}")));
     assert!(line(&format!("update {id}")).is_err(), "update names a change");
     assert!(line(&format!("update {id} --trail --no-trail")).is_err(), "not both");
+}
+
+/// A cross-board wait cycle with a task of untrusted origin in it, and a worker served by no daemon on a board with no
+/// lead: `board blockers`, `board show` and `task show`/`why` name each with its task, owner, cause, elapsed time and
+/// next safe action, in text and JSON, read with a human's credentials, the untrusted task by id alone.
+#[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one fixture, every surface checked against it")]
+async fn blocked_work_is_named_on_boards_tasks_and_the_colony_s_blockers() {
+    let Some(server) = Server::start() else { return };
+    let creds = server.creds_as(&p("alice"), Role::Human);
+    let nats = Nats::new(&server.url, Some(&creds), None, None).unwrap();
+    let js = nats.connect("test").await.unwrap().1;
+    identities(&js, &["zelda", "dev-a", "dev-c"]).await;
+    let create = |name: &str, lead: Option<&str>, member: &str| TeamCommand::Create {
+        team: p(name),
+        lead: lead.map(p),
+        members: vec![p(member)],
+        owner: None,
+        description: None,
+    };
+    Box::pin(team(&nats, create("squid", Some("zelda"), "dev-a"))).await.unwrap();
+    Box::pin(team(&nats, create("loose", None, "dev-c"))).await.unwrap();
+    let wait = Duration::from_secs(5);
+    let approver =
+        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
+            .await
+            .unwrap();
+    let signer = tokio::spawn(keeper::serve(approver.client.clone(), approver.hub().clone(), None));
+    run_board(&nats, "create sq --title 'Solid squid' --team squid").await.unwrap();
+    run_board(&nats, "create ot --title 'Odd tasks' --team loose").await.unwrap();
+
+    // dev-c creates `drop` from an untrusted thread; dev-a parks `port` on it; `drop` comes to need `port`.
+    let (a_client, _) = server.connect(&p("dev-a")).await;
+    let (c_client, _) = server.connect(&p("dev-c")).await;
+    let mut draft = TaskDraft::new("Drop the tables", 1);
+    draft.untrusted = true;
+    let request = TaskRequest::new(
+        &Requester::Ant(p("dev-c")),
+        TaskOp::Create { board: "ot".parse().unwrap(), parent: None, draft },
+    );
+    let TaskOutcome::Applied { task: drop, .. } = asked(&c_client, &request).await else { panic!("drop") };
+    let port = created(&run_task(&nats, "create 'Port the button' --board sq --assign dev-a").await.unwrap());
+    let change = |change, fence| {
+        let mut request =
+            TaskRequest::new(&Requester::Ant(p("dev-a")), TaskOp::Change { task: port.parse().unwrap(), change });
+        request.fence = fence;
+        request
+    };
+    let start = TaskChange::AttemptStarted {
+        ant: p("dev-a"),
+        thread: ants_proto::ThreadId::generate(),
+        machine: "m1".parse().unwrap(),
+        trails: Default::default(),
+        channel: None,
+    };
+    let TaskOutcome::Applied { last: fence, .. } = asked(&a_client, &change(start, None)).await else { panic!() };
+    let wait = ants_proto::WaitSpec {
+        kind: ants_proto::WaitKind::Task,
+        on: Some(drop.to_string()),
+        deadline: Utc::now() + chrono::TimeDelta::hours(1),
+    };
+    let parked = asked(&a_client, &change(TaskChange::WaitSet { wait }, Some(fence))).await;
+    assert!(matches!(parked, TaskOutcome::Applied { .. }), "{parked:?}");
+    // The keeper refuses a write closing a cycle; one stored meanwhile, as a race leaves it, is written as it would be.
+    let stores = ants_daemon::tasks::Stores::open(&js, None).await.unwrap();
+    let before = stores.task(&drop).await.unwrap().unwrap().task;
+    let dep = ants_proto::Dependency { kind: ants_proto::DepKind::Blocks, on: port.parse().unwrap() };
+    let event = ants_proto::TaskEvent {
+        task: drop.clone(),
+        by: p("alice"),
+        at: Utc::now(),
+        fence: None,
+        request: None,
+        change: TaskChange::DependencyAdded { dep },
+    };
+    let task = ants_proto::Task::apply(Some(&before), &event).unwrap();
+    let record = serde_json::to_vec(&ants_proto::TaskRecord { event, task }).unwrap();
+    let keeper_js = jetstream::new(approver.client.clone());
+    keeper_js
+        .publish(ants_proto::subject::kv(ants_proto::TASKS_BUCKET, drop.key()), record.into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    // dev-c, served by no daemon, is due a task of the board with no lead.
+    let odd = created(&run_task(&nats, "create 'Sort the odd ones' --board ot --assign dev-c").await.unwrap());
+
+    let text = run_board(&nats, "blockers").await.unwrap();
+    assert!(text.starts_with("blockers:\n"), "{text}");
+    assert!(
+        text.contains(&format!("  [wait cycle] {drop} (board ot, team loose, no lead) for ")),
+        "the first task by id is on the leadless board: {text}"
+    );
+    assert!(
+        text.contains(&format!("circular wait over 2 tasks: {drop} -> {port} -> {drop}; no lead on board ot")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "    next: `ants task remove-dependency {drop} {port}` breaks it; keep required reviews"
+        )),
+        "{text}"
+    );
+    assert!(text.contains(&format!("  [unserved worker] {odd} (board ot, team loose, no lead, assignee ")), "{text}");
+    assert!(
+        text.contains("dev-c is served by no daemon; 1 task of board ot waits on it (ready); no lead on board ot"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("    next: Start the daemon serving dev-c (`ants colony` lists its machines), or `ants task assign {odd} PEER`")), "{text}");
+    assert!(
+        text.contains(&format!("  [unserved worker] {port} (board sq, team squid, lead zelda, assignee ")),
+        "{text}"
+    );
+    assert!(!text.contains("Drop the tables"), "a task of untrusted origin by id alone: {text}");
+
+    let json: serde_json::Value = serde_json::from_str(&run_board(&nats, "blockers --json").await.unwrap()).unwrap();
+    assert_eq!(json["clock"], "server", "{json}");
+    assert_eq!(json["unknown_detectors"], serde_json::json!([]), "{json}");
+    let cycle = json["blockers"].as_array().unwrap().iter().find(|b| b["kind"] == "wait_cycle").unwrap();
+    assert_eq!(cycle["incident_id"], format!("wait_cycle:{drop}->{port}->{drop}"));
+    assert_eq!((&cycle["task"]["task"], &cycle["task"]["untrusted"]), (&drop.to_string().into(), &true.into()));
+    assert_eq!(cycle["task"].get("title"), None, "{cycle}");
+    assert_eq!(cycle["related_tasks"][0]["title"], "Port the button");
+    assert_eq!((&cycle["owner"]["board"], cycle["owner"].get("lead")), (&"ot".into(), None));
+    assert_eq!(cycle["cause_code"], "circular_wait_leadless");
+    assert!(cycle["episode_id"].is_string() && cycle["elapsed_secs"].is_u64(), "{cycle}");
+    assert!(cycle["next_safe_action"].as_str().unwrap().contains("remove-dependency"), "{cycle}");
+    assert!(!json.to_string().contains("Drop the tables"));
+
+    let sq = run_board(&nats, "blockers sq").await.unwrap();
+    assert!(sq.contains("[wait cycle]") && sq.contains(&format!("[unserved worker] {port}")), "{sq}");
+    assert!(!sq.contains(&odd), "{sq}");
+    let none = run_board(&nats, "blockers zz").await.unwrap_err();
+    assert!(none.contains("`ants board list` lists the boards"), "{none}");
+
+    let shown = run_board(&nats, "show ot").await.unwrap();
+    assert!(shown.contains("\nblockers:\n") && shown.contains(&format!("[unserved worker] {odd}")), "{shown}");
+    let shown: serde_json::Value = serde_json::from_str(&run_board(&nats, "show ot --json").await.unwrap()).unwrap();
+    let kinds: Vec<&str> = shown["blockers"].as_array().unwrap().iter().map(|b| b["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["wait_cycle", "unserved_worker"], "{shown}");
+    assert_eq!(shown["blockers"][0]["related_tasks"][0].get("title"), None, "a peer board's task: {shown}");
+    assert_eq!(shown["unknown_detectors"], serde_json::json!([]));
+
+    let task_shown = run_task(&nats, &format!("show {port}")).await.unwrap();
+    assert!(task_shown.contains(&format!("blockers:\n  [wait cycle] {drop} ")), "{task_shown}");
+    let why: serde_json::Value =
+        serde_json::from_str(&run_task(&nats, &format!("why {odd} --json")).await.unwrap()).unwrap();
+    assert_eq!(why["blockers"][0]["cause_code"], "served_by_no_daemon", "{why}");
+    assert_eq!(why["blockers"][0]["owner"]["board"], "ot");
+    let why = run_task(&nats, &format!("why {odd}")).await.unwrap();
+    assert!(why.contains(&format!("blockers:\n  [unserved worker] {odd} ")), "{why}");
+    let shown: serde_json::Value =
+        serde_json::from_str(&run_task(&nats, &format!("show {port} --json")).await.unwrap()).unwrap();
+    let kinds: Vec<&str> = shown["blockers"].as_array().unwrap().iter().map(|b| b["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["wait_cycle", "unserved_worker"], "{shown}");
+    signer.abort();
 }

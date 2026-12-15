@@ -130,6 +130,7 @@ const CLI: &[(&str, Chat)] = &[
         Shown("the nav's boards under Work, each with its open tasks, its pause, its stalled and its triage"),
     ),
     ("board show", Shown("a board's view, which a board of the nav opens, read again every while as --follow does")),
+    ("board blockers", Slash("board")),
     ("board pause", Press(View::Board, Key::Char('p'), "(un)pause")),
     ("board resume", Press(View::Board, Key::Char('p'), "(un)pause")),
     ("notes", Slash("notes")),

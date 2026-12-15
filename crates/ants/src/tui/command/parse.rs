@@ -176,8 +176,8 @@ pub const COMMANDS: &[Row] = &[
     row(
         "board",
         "create PREFIX --title TITLE --team TEAM | set PREFIX [--title TITLE] [--team TEAM] | pause PREFIX | resume \
-         PREFIX | list | show PREFIX",
-        "create, change, pause, resume, list or show the task boards as ants board does, with its flags (not \
+         PREFIX | list | show PREFIX | blockers [PREFIX]",
+        "create, change, pause, resume, list or show the task boards, or list their blockers, as ants board does, with its flags (not \
          --follow: the board's view under Work follows it)",
         Needs::Nothing,
     ),

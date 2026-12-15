@@ -270,33 +270,17 @@ pub fn chain(directory: &TeamDirectory, team: &UserId) -> Vec<UserId> {
     chain
 }
 
-/// What holds `ant`, as the colony's `entries` show it at `now`: none while a daemon serves it and nothing holds it.
+/// What holds `ant`, as the colony's `entries` show it at `now`: none while a daemon serves it and nothing holds it
+/// ([`ants_client::readiness::hold_of`]).
 pub fn hold_of(ant: &UserId, entries: &[ColonyEntry], now: DateTime<Utc>) -> Option<&'static str> {
-    let live = entries.iter().filter(|e| e.ant == *ant && ants_client::teams::is_live(e, now));
-    let Some(entry) = live.max_by_key(|e| e.heartbeat_at) else { return Some("served by no daemon") };
-    if entry.unserved.is_some() {
-        Some("not served: its daemon cannot read its inbox")
-    } else if entry.paused.is_some() {
-        Some("paused")
-    } else if entry.signed_out.is_some() && entry.fallback.is_none() {
-        Some("signed out")
-    } else if entry.limited.as_ref().is_some_and(|l| l.until > now) && entry.fallback.is_none() {
-        Some("held by a provider limit")
-    } else if entry.failing.is_some() && entry.fallback.is_none() {
-        Some("failing to start its harness")
-    } else {
-        None
-    }
+    ants_client::readiness::hold_of(ant, entries, now).map(ants_client::readiness::Hold::text)
 }
 
 /// Whether `ant` starts no new task as it holds as many as its `max_held` allows, as the colony's `entries` name the
 /// cap and the queue's `queue` count what it holds at `now`: what it is held by, as a digest says it.
 fn at_cap(ant: &UserId, colony: &[ColonyEntry], queue: &[TaskDue], now: DateTime<Utc>) -> Option<String> {
-    let live = colony.iter().filter(|e| e.ant == *ant && ants_client::teams::is_live(e, now));
-    let max = live.max_by_key(|e| e.heartbeat_at)?.max_held?;
-    let own: Vec<TaskDue> = queue.iter().filter(|d| d.holder.is_ant(ant)).cloned().collect();
-    let held = super::dispatch::held_tasks(&own);
-    (held >= max as usize).then(|| format!("at its cap, holding {held} of {max} tasks"))
+    let (held, max) = ants_client::readiness::at_cap(ant, colony, queue, now)?;
+    Some(format!("at its cap, holding {held} of {max} tasks"))
 }
 
 /// Whether `ant` is idle as the colony's `entries` and the queue's `entries` show it at `now`: served, held by

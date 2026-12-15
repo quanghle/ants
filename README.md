@@ -53,6 +53,7 @@ ants setup --ant dev-a --workdir ~/src/some-repo
 ants ask --wait @dev-a "summarize the open TODOs"
 ants inbox                                          # unread replies across devices
 ants colony                                         # active ants and harness status
+ants board blockers                                 # blocked work on every board: wait cycles, unserved workers
 ants channel create ops --member dev-a
 ants post --wait '#ops' "@dev-a check the failing build"
 ants trail save deploy.py                           # a trail: a Python script orchestrating ants

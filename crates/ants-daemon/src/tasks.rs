@@ -133,11 +133,16 @@ impl Stores {
     }
 
     /// Queue entries for decisions that require complete coverage of the holder.
-    async fn due_checked(&self, holder: &UserId) -> Result<Vec<TaskDue>> {
+    pub async fn due_checked(&self, holder: &UserId) -> Result<Vec<TaskDue>> {
         let latest = self.queue.lasts(&format!("{holder}.>")).await.context("reading what is due")?;
         let (entries, unreadable) = reading::due_snapshot(latest.messages);
         anyhow::ensure!(unreadable.is_empty(), "{} unreadable queue records", unreadable.len());
         Ok(entries)
+    }
+
+    /// The server's time, as the task log's stream tells it: the clock every reader of the tasks shares.
+    pub async fn server_now(&self) -> Result<chrono::DateTime<chrono::Utc>> {
+        self.tasks.server_now().await
     }
 
     /// Whether `ant` is an ant of the bus: it has an identity record.

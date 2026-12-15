@@ -215,9 +215,7 @@ pub fn parked_on_review(own: &[TaskDue]) -> usize {
 /// parked on any wait or with a wait fired, not closed yet; a task with a pull request counts until the task closes,
 /// which its pull request's merge does. A ready task assigned to the ant, not started, is due, not held.
 pub fn held_tasks(own: &[TaskDue]) -> usize {
-    own.iter()
-        .filter(|d| matches!(d.reason, DueReason::Running | DueReason::Parked | DueReason::WaitFired) && !d.is_review())
-        .count()
+    ants_client::readiness::held_tasks(own)
 }
 
 /// Whether an ant of `capabilities` pulls the pool task of `due`: one of them names its area, trimmed and ignoring

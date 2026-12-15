@@ -1,6 +1,7 @@
 //! Tests of tasks as humans run them: a board as `ants board show` prints it, paused or not, with its triage, who `WHO`
 //! names, the tasks' lines and tables, a task's trail flag and its attempt's trail rule as shown and marked, the
-//! channels of a task's threads and of a board, the refusals said as what to do (here); and `ants task` and `ants
+//! channels of a task's threads and of a board, a board's blockers and a task's, the refusals said as what to do (here);
+//! and `ants task` and `ants
 //! board` driven end to end on a server that enforces permissions (`commands`).
 
 mod commands;
@@ -216,6 +217,82 @@ fn an_empty_board_of_a_team_with_no_ant_says_so() {
         "idle members: none",
     ];
     assert_eq!(text.lines().collect::<Vec<_>>(), expected, "{text}");
+}
+
+/// A wait cycle from sq-a to ot-b, sq's lead zelda, ot-b of untrusted origin, for 2h.
+fn cycle() -> ants_client::blockers::Blocker {
+    use ants_client::blockers::{Blocker, BlockerKind, Owner, TaskRef};
+    let task = |id: &str, title: Option<&str>| TaskRef {
+        task: id.parse().unwrap(),
+        board: id.split('-').next().unwrap().parse().unwrap(),
+        state: TaskState::Waiting,
+        title: title.map(str::to_owned),
+        untrusted: title.is_none(),
+    };
+    Blocker {
+        kind: BlockerKind::WaitCycle,
+        incident_id: "wait_cycle:ot-b->sq-a->ot-b".into(),
+        episode_id: Some("0123456789abcdef".into()),
+        task: task("ot-b", None),
+        related_tasks: vec![task("sq-a", Some("Port the button"))],
+        owner: Owner {
+            board: "ot".parse().unwrap(),
+            team: p("loose"),
+            board_owner: p("alice"),
+            assignee: None,
+            lead: None,
+        },
+        cause_code: "circular_wait_leadless".into(),
+        cause: "circular wait over 2 tasks: ot-b -> sq-a -> ot-b; no lead on board ot".into(),
+        since: Some(ago(120)),
+        elapsed_secs: Some(7200),
+        next_safe_action: "`ants task remove-dependency ot-b sq-a` breaks it; keep required reviews".into(),
+    }
+}
+
+#[test]
+fn a_board_and_a_task_list_their_blockers_each_with_its_owner_elapsed_time_cause_and_next_action() {
+    let found = ants_client::blockers::Blockers { blockers: vec![cycle()], ..Default::default() };
+    let view = BoardView::of(&board(), &TaskSet::default(), &directory(), now()).with_blockers(&found);
+    let lines = view.lines(now());
+    let tail: Vec<_> =
+        lines.iter().rev().take(3).rev().map(|(id, line)| (id.as_ref().map(TaskId::as_str), line.as_str())).collect();
+    assert_eq!(
+        tail,
+        [
+            (None, "blockers:"),
+            (
+                Some("ot-b"),
+                "  [wait cycle] ot-b (board ot, team loose, no lead) for 2h: circular wait over 2 tasks: ot-b -> sq-a -> \
+                 ot-b; no lead on board ot"
+            ),
+            (Some("ot-b"), "    next: `ants task remove-dependency ot-b sq-a` breaks it; keep required reviews"),
+        ]
+    );
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(
+        json["blockers"][0]["task"],
+        serde_json::json!({ "task": "ot-b", "board": "ot", "state": "waiting", "untrusted": true })
+    );
+    assert_eq!(json["blockers"][0]["related_tasks"][0]["title"], "Port the button", "a task of the board");
+    assert_eq!(json["unknown_detectors"], serde_json::json!([]));
+
+    let mut later = view.clone();
+    later.blockers[0].elapsed_secs = Some(7260);
+    assert!(view.same(&later) && view != later, "--follow prints again only on a change other than the time");
+
+    let unknown = ants_client::blockers::UnknownDetector {
+        kind: ants_client::blockers::BlockerKind::UnservedWorker,
+        reason: ants_client::blockers::UnknownReason::SourceReadFailed,
+        board: None,
+        detail: "the colony's entries could not be read".into(),
+    };
+    let blocker = cycle();
+    assert_eq!(
+        blocker_lines(&[&blocker], std::slice::from_ref(&unknown))[3],
+        "  [unserved worker] unknown: the colony's entries could not be read"
+    );
+    assert_eq!(blocker_lines(&[], &[]), ["blockers: none"]);
 }
 
 #[test]

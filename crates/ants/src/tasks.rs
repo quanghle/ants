@@ -7,6 +7,7 @@
 
 use std::str::FromStr;
 
+use ants_client::blockers::{Blocker, UnknownDetector};
 use ants_client::questions::Open;
 use ants_client::tasks::{Resume, StoredTask};
 use ants_daemon::tasks::Stores;
@@ -65,6 +66,108 @@ pub async fn read_all(stores: &Stores) -> Result<(Vec<Board>, Tasks)> {
         unreadable.extend(read.unreadable);
     }
     Ok((boards, Tasks::new(stored, unreadable)))
+}
+
+/// The blocked work of every board read (`boards`, `read`), derived as every client derives it
+/// ([`ants_client::blockers`]): the histories of the tasks in a wait cycle, the queue entries of the ants holding the
+/// tasks, the colony's entries and the forge's state read here, a read that fails an unknown detector. Elapsed times are
+/// by the server's clock, else by this machine's.
+pub async fn blockers(
+    js: &async_nats::jetstream::Context,
+    domain: Option<&ants_proto::JsDomain>,
+    stores: &Stores,
+    boards: &[Board],
+    read: &Tasks,
+) -> ants_client::blockers::Blockers {
+    use ants_client::blockers::{self, Clock, Forge, Sources};
+    let (now, clock) = match stores.server_now().await {
+        Ok(now) => (now, Clock::Server),
+        Err(_) => (Utc::now(), Clock::Local),
+    };
+    let mut unreadable_boards = Vec::new();
+    for refusal in &read.unreadable {
+        if let TaskRefusal::Unreadable { key, .. } = refusal
+            && let Some(Ok(board)) = key.split('.').next().map(str::parse)
+        {
+            unreadable_boards.push((board, refusal.to_string()));
+        }
+    }
+    let mut histories = std::collections::BTreeMap::new();
+    for id in blockers::cycle_tasks(&read.set, now) {
+        let Some(stored) = read.get(&id) else { continue };
+        if let Ok(Some(history)) = stores.cycle_history(stored).await {
+            histories.insert(id, history.events);
+        }
+    }
+    let directory = match crate::teams::read(&stores.teams).await {
+        Ok(directory) => Some(directory.unwrap_or_default()),
+        Err(_) => None,
+    };
+    let colony = crate::ants::colony::read(js).await.ok();
+    let holders = blockers::holders(&read.set);
+    let dues = futures::future::join_all(holders.iter().map(|holder| stores.due_checked(holder))).await;
+    let (mut queue, mut failed_holders) = (Vec::new(), std::collections::BTreeSet::new());
+    for (holder, due) in holders.into_iter().zip(dues) {
+        match due {
+            Ok(due) => queue.extend(due),
+            Err(_) => {
+                failed_holders.insert(holder);
+            }
+        }
+    }
+    let forge = match ants_daemon::tasks::keeper::announcement(js, domain).await {
+        Ok(None) => Forge::None,
+        Ok(Some(_)) => Forge::Announced,
+        Err(e) => Forge::Unreadable(format!("{e:#}")),
+    };
+    blockers::derive(&Sources {
+        boards,
+        set: &read.set,
+        unreadable_boards: &unreadable_boards,
+        histories: &histories,
+        directory: directory.as_ref(),
+        colony: colony.as_deref(),
+        queue: &queue,
+        failed_holders: &failed_holders,
+        forge,
+        now,
+        clock,
+    })
+}
+
+/// `found` as lines under a `blockers:` heading ([`blocker_text`]), then the detectors of `unknown` that could not judge.
+pub fn blocker_lines(found: &[&Blocker], unknown: &[UnknownDetector]) -> Vec<String> {
+    let mut lines = vec![if found.is_empty() { "blockers: none" } else { "blockers:" }.to_owned()];
+    lines.extend(found.iter().flat_map(|b| blocker_text(b)));
+    lines.extend(unknown.iter().map(unknown_text));
+    lines
+}
+
+/// A blocker in two lines: its kind, task, owner, elapsed time and cause; then its next safe action.
+pub fn blocker_text(blocker: &Blocker) -> [String; 2] {
+    let owner = &blocker.owner;
+    let lead = owner.lead.as_ref().map_or_else(|| "no lead".to_owned(), |l| format!("lead {l}"));
+    let assignee = owner.assignee.as_ref().map_or_default(|a| format!(", assignee {a}"));
+    let elapsed = blocker.elapsed_secs.map_or_else(
+        || "for an unknown time".to_owned(),
+        |secs| format!("for {}", short(std::time::Duration::from_secs(secs))),
+    );
+    [
+        format!(
+            "  [{}] {} (board {}, team {}, {lead}{assignee}) {elapsed}: {}",
+            blocker.kind.as_str(),
+            blocker.task.task,
+            owner.board,
+            owner.team,
+            blocker.cause
+        ),
+        format!("    next: {}", blocker.next_safe_action),
+    ]
+}
+
+/// A detector that could not judge, in a line.
+pub fn unknown_text(detector: &UnknownDetector) -> String {
+    format!("  [{}] unknown: {}", detector.kind.as_str(), detector.detail)
 }
 
 /// Where the CLI asks for a change of the tasks: of `ants signer` with a human's credentials, which write nothing of

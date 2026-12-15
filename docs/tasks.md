@@ -560,6 +560,30 @@ incomplete task snapshot pauses judgments for that board, and an unavailable ser
 An unread digest stays queued if an incomplete read prevents a safe replacement. A board whose team has no lead, its
 own or above, gets no clocks, stalls, digest or notices. `ants doctor` warns of it.
 
+### Blocked work
+
+`ants board blockers [PREFIX]`, the end of `ants board show` and `ants task show`/`why` name the blocked work of the
+boards, derived on demand from the tasks, boards, teams, colony entries and queue the CLI reads, the same for every
+client (`ants_client::blockers`). A board whose team has no lead shows its blockers too.
+
+| Kind | What it is | `cause_code` |
+|---|---|---|
+| `wait_cycle` | Tasks waiting on each other in a circle, across boards: dependencies, open children, review waits, task waits and waits on another task's unlanded pull request, as the keeper's cycle check reads them. One blocker per cycle, its task the first by id. | `circular_wait`, `circular_wait_leadless` (a board in it has no lead), `circular_wait_unattributed` (a task's history could not be replayed: no episode or elapsed time) |
+| `unserved_worker` | An ant holding or due tasks of a board that it cannot take up: one blocker per board and ant, its task the highest priority. A fallback answering for the harness, a reload drain within its deadline, a healthy turn and a task assigned to a human are not blocked. | `served_by_no_daemon`, `not_served`, `reload_overdue`, `removal_draining`, `paused`, `signed_out`, `provider_limit`, `harness_failing`, `at_cap` (ready tasks only) |
+
+Each blocker carries an `incident_id` that stays the same across reads (`wait_cycle:A->B->A`,
+`unserved_worker:BOARD:ANT`), an `episode_id` for an attributed wait cycle, its `task` and up to 10 `related_tasks`
+(each with its board and state, and its title unless of untrusted origin or, in `ants board show`, of another board),
+its `owner` (`board`, `team`, `board_owner`, `assignee`, `lead`), a `cause` of at most 240 characters naming tasks by id
+alone, `since` and `elapsed_secs` by the server's clock, and a `next_safe_action` of at most 200 characters: the
+dependency to remove or the wait to replace with a timed one (never a required review), or the daemon to start, the
+pause to resume, the harness to sign in, and the task to assign elsewhere. A read that fails (a board's tasks, the
+colony, an ant's queue entries, the forge's state) lists the detector under `unknown_detectors` and makes no blocker.
+A team directory that cannot be read lists the wait-cycle and unserved-worker detectors there too: their blockers still
+show, naming no lead and no board as leadless.
+On a colony with a forge, idle eligible pull requests and recurring CI failures are listed there as not judged; with no
+forge they are left out. Overdue wakes are not detected yet.
+
 ## Tasks for a person
 
 A task assigned to a human enters no ant's queue. The human gets a notice (`task_assigned`, thread `task-<id>`) in the
@@ -600,8 +624,9 @@ one running.
 - **CLI:** `ants task` creates, updates, shows, lists, assigns, defers, closes, reopens, accepts and supplies input to tasks, says which
   are ready and why one is not, and prints a task's history; `ants board` creates, sets, pauses and resumes boards,
   lists them, and shows who on the team holds what, what waits on whom and for how long, the triage, the ready tasks no
-  one holds, the stalled tasks and the idle members, `-f`/`--follow` reading it again every 5 s
-  ([cli.md](cli.md#commands)). Changes need a human's credentials.
+  one holds, the stalled tasks, the idle members and the [blocked work](#blocked-work), `-f`/`--follow` reading it
+  again every 5 s; `ants board blockers` lists the blocked work of every board ([cli.md](cli.md#commands)). Changes need
+  a human's credentials.
 - **A board's channel:** `ants board create|set --channel` names it and `ants board set --no-channel` clears it;
   `ants board list` prints it (`CHANNEL`), `ants board show` and the board's view in `ants chat` name it on the team's
   line (`tasks' threads start in #CHANNEL`), and `--json` carries it as the board's `channel`. `ants task show` lists

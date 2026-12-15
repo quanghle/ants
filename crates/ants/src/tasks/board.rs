@@ -7,6 +7,7 @@
 
 use std::fmt::Write as _;
 
+use ants_client::blockers::{Blocker, Blockers, UnknownDetector};
 use ants_client::questions::{Open, on_task};
 use ants_client::tasks::{Resume, TrailMark, trail_mark};
 use ants_proto::{
@@ -36,6 +37,13 @@ pub struct BoardView {
     pub stalled: Vec<TaskBrief>,
     /// The members of the team holding no task.
     pub idle: Vec<UserId>,
+    /// The blocked work naming a task of the board ([`BoardView::with_blockers`]).
+    pub blockers: Vec<Blocker>,
+    /// The detectors that could not judge the board.
+    pub unknown_detectors: Vec<UnknownDetector>,
+    /// Whether the blockers were read: a view without them shows no blockers section.
+    #[serde(skip)]
+    pub blockers_read: bool,
 }
 
 /// A member and what it holds of the board.
@@ -217,7 +225,39 @@ impl BoardView {
             tasks.iter().filter(|t| t.state == TaskState::Stalled).map(|t| TaskBrief::of(t)).collect();
         stalled.sort_by(|a, b| (a.priority, a.since, &a.task).cmp(&(b.priority, b.since, &b.task)));
         let idle = members.iter().filter(|m| m.on_team && m.in_hand.is_empty()).map(|m| m.ant.clone()).collect();
-        Self { board: board.clone(), lead, members, triage, unassigned, stalled, idle }
+        Self {
+            board: board.clone(),
+            lead,
+            members,
+            triage,
+            unassigned,
+            stalled,
+            idle,
+            blockers: Vec::new(),
+            unknown_detectors: Vec::new(),
+            blockers_read: false,
+        }
+    }
+
+    /// The view with the blocked work of `found` naming a task of the board, and the detectors that could not judge
+    /// it ([`Blockers::of_board`]).
+    #[must_use]
+    pub fn with_blockers(mut self, found: &Blockers) -> Self {
+        let of_board = found.of_board(&self.board.prefix);
+        self.blockers = of_board.blockers;
+        self.unknown_detectors = of_board.unknown_detectors;
+        self.blockers_read = true;
+        self
+    }
+
+    /// Whether `other` shows the same, the blockers' elapsed times aside: what `--follow` prints again on.
+    pub fn same(&self, other: &Self) -> bool {
+        let strip = |view: &Self| {
+            let mut view = view.clone();
+            view.blockers.iter_mut().for_each(|b| b.elapsed_secs = None);
+            view
+        };
+        strip(self) == strip(other)
     }
 
     /// The view with each task in hand marked that has a question of `asked` on its threads, as `set` holds the task.
@@ -351,6 +391,20 @@ impl BoardView {
             self.idle.iter().map(UserId::as_str).collect::<Vec<_>>().join(", ")
         };
         lines.push((None, format!("idle members: {idle}")));
+        if self.blockers_read {
+            lines.extend(self.blocker_lines());
+        }
+        lines
+    }
+
+    /// The blockers section of [`Self::lines`], each blocker's lines naming its task.
+    fn blocker_lines(&self) -> Vec<(Option<TaskId>, String)> {
+        let head = if self.blockers.is_empty() { "blockers: none" } else { "blockers:" };
+        let mut lines = vec![(None, head.to_owned())];
+        for blocker in &self.blockers {
+            lines.extend(super::blocker_text(blocker).map(|line| (Some(blocker.task.task.clone()), line)));
+        }
+        lines.extend(self.unknown_detectors.iter().map(|u| (None, super::unknown_text(u))));
         lines
     }
 
