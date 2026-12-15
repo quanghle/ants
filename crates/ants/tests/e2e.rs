@@ -107,6 +107,7 @@ fn main() {
             a_trail_run_steps_through_a_served_ant_and_tells_its_owner_on_its_thread,
         ),
         ("a_flood_of_messages_is_answered_once_each", flood::a_flood_of_messages_is_answered_once_each),
+        ("queue_and_prompts_survive_repeated_reload", queue_and_prompts_survive_repeated_reload),
         ("reloads_under_traffic_lose_no_message", churn::reloads_under_traffic_lose_no_message),
         (
             "two_colonies_on_a_machine_share_no_file_or_socket",
@@ -670,6 +671,65 @@ fn a_daemon_exits_once_its_executable_was_replaced() {
     assert_eq!(status.code(), Some(75), "daemon log:\n{}", daemon.log());
     let log = daemon.log();
     assert!(log.contains("the executable was replaced") && log.contains("stopped"), "{log}");
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn queue_and_prompts_survive_repeated_reload() {
+    let Some(server) = NatsServer::start() else { return };
+    let fixture = Fixture::new("reload-queue", &server, "copilot");
+    assert!(run(fixture.ants(&["init"])).status.success());
+    let dir = &fixture.dir;
+    let config = dir.join("config.toml");
+    let gate = dir.join("gate");
+    let metrics = format!("127.0.0.1:{}", free_port());
+    let write =
+        |max_harnesses: usize| {
+            std::fs::write(&config, format!(
+            "messenger = false\nsage = \"none\"\nharness = \"copilot\"\nhuman = \"human\"\nmetrics = {metrics:?}\n\
+             [[ant]]\nname = \"dev-a\"\nworkdir = {dir:?}\nhome = {dir:?}\nmax_harnesses = {max_harnesses}\n"
+        )).unwrap();
+        };
+    write(1);
+    let mut command = fixture.ants(&["daemon", "--config"]);
+    command
+        .arg(&config)
+        .env("PATH", &fixture.bin)
+        .env("ANTS_TEST_PROMPT_GATE", &gate)
+        .env("NO_COLOR", "1")
+        .env("RUST_LOG", "info");
+    let daemon = fixture.spawn_daemon(&mut command, "daemon.log");
+    daemon.wait_log("serving inbox", 1);
+    let ask = fixture.ants(&["ask", "--wait", "@dev-a", "before reload"]);
+    let reply = std::thread::spawn(move || run(ask));
+    wait_until(WAIT, POLL, || gate.is_file().then_some(()).ok_or_else(|| daemon.log()));
+    for (reload, max_harnesses) in [2, 3].into_iter().enumerate() {
+        write(max_harnesses);
+        daemon.signal("-HUP");
+        daemon.wait_log("config reloaded on=\"SIGHUP\"", reload + 1);
+        daemon.wait_log("finishing prompts in flight", 1);
+        assert_eq!(get(&metrics, "/healthz").0, 200);
+        wait_until(WAIT, POLL, || {
+            let (_, body) = get(&metrics, "/metrics");
+            body.contains("ants_held{ant=\"dev-a\",hold=\"draining\"} 1").then_some(()).ok_or(body)
+        });
+        let queue = run(fixture.ants(&["queue", "dev-a", "--json"]));
+        assert!(queue.status.success(), "{queue:?}\n{}", daemon.log());
+        assert_eq!(daemon.log().matches("serving inbox").count(), 1);
+    }
+    std::fs::write(gate.with_extension("release"), "").unwrap();
+    assert!(reply.join().unwrap().status.success(), "{}", daemon.log());
+    daemon.wait_log("serving inbox", 2);
+    let log = daemon.log();
+    let latest = log.lines().rfind(|line| line.contains("serving inbox")).unwrap();
+    assert!(latest.contains("max_harnesses=3 "), "{log}");
+    let queue = run(fixture.ants(&["queue", "dev-a", "--json"]));
+    assert!(queue.status.success() && queue.stdout.is_empty(), "{queue:?}");
+    let fresh = run(fixture.ants(&["ask", "--wait", "@dev-a", "after reload"]));
+    let text = String::from_utf8_lossy(&fresh.stdout);
+    assert!(fresh.status.success() && text.contains("after reload"), "{fresh:?}");
+    assert_eq!(daemon.log().matches("serving inbox").count(), 2);
+    drop(daemon);
     drop(server);
     let _ = std::fs::remove_dir_all(dir);
 }

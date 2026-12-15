@@ -238,7 +238,10 @@ serve HTTP health and Prometheus metrics on `--metrics ADDR` (off by default). T
 or a top-level `metrics` config key, and the webhook server accepts a `metrics` key in its config. Addresses are read
 at startup. Use separate loopback ports for processes on the same host; the listeners have no authentication.
 
-- `GET /healthz`: `200 ok` when healthy (daemon: ≥ 1 ant served, one connected to NATS since the daemon started, and the connection of each ant served up, an ant counted from its first connection on, so an ant a reload starts or restarts leaves it at 200; webhook: all webhook and human connections up; bridge: running; dead watch: NATS connection up; signer: live reaction watch with NATS connected), else `503` with the reason: for a daemon `unhealthy: not connected to NATS: ANT, ...` naming the ants that lost their connection, `unhealthy: no ant connected to NATS yet` until the first connects, or `unhealthy: no ant served`.
+- `GET /healthz` returns `200 ok` for a healthy process and `503` with a reason otherwise.
+  - The daemon must serve at least one ant and have connected at least one ant to NATS since startup. Each ant counts toward connection health after the first connection. A normal [config reload](config.md#precedence-and-reload) keeps the process healthy. Check colony presence and `ants_held` for individual inbox availability during the drain.
+  - A failed inbox waiting to retry or a reload past the five-minute grace period returns `503` until reconnection. The response names the affected ants with `inbox unserved`, `reload grace expired` or `not connected to NATS`. Startup and shutdown can also report `no ant connected to NATS yet` or `no ant served`.
+  - The webhook needs all webhook and human connections up, the bridge must be running, dead watch needs a NATS connection, and the signer needs a live reaction watch with NATS connected.
 - `GET /metrics`: Prometheus text format (`text/plain; version=0.0.4`).
 
 For example, start the daemon with `ants daemon --metrics 127.0.0.1:9464` and, on the hub or the machine holding the
@@ -258,7 +261,7 @@ target per bus for reply feedback: two signers observing the same reaction both 
 | `ants_spend_tokens_total`, `ants_spend_cost_total` | counter | `ant` | Reported tokens and cost ([config.md](config/limits.md#spend-report)) |
 | `ants_daemon_cpu_seconds_total`, `ants_daemon_rss_bytes` | counter, gauge | — | Daemon user plus system CPU time and current resident memory on Linux, macOS and Windows |
 | `ants_harness_cpu_seconds_total`, `ants_harness_rss_bytes` | counter, gauge | `ant` | Observed CPU time and current sum of resident memory for the ant's direct harness processes on those platforms; excludes descendant processes |
-| `ants_held` | gauge | `ant`, `hold` | `1` while a hold keeps the ant back, else `0`, one sample per hold: `paused`, `signed_out` (the harness needs a sign-in), `limited` (rate-limited, out of quota or out of files), `failing`, `fallback` (a fallback harness answers), as `ants colony` shows them, and `capped` (its daily or pool spend cap found reached today, UTC, holding every thread; back to `0` at 00:00 UTC). Thread caps hold one thread and show in no sample |
+| `ants_held` | gauge | `ant`, `hold` | `1` while a hold keeps the ant back, else `0`, one sample per hold: `draining` (config reload), `paused`, `signed_out` (the harness needs a sign-in), `limited` (rate-limited, out of quota or out of files), `failing`, `fallback` (a fallback harness answers), as `ants colony` shows them, and `capped` (its daily or pool spend cap found reached today, UTC, holding every thread; back to `0` at 00:00 UTC). Thread caps hold one thread and show in no sample |
 | `ants_tool_requests_waiting` | gauge | `ant` | Tool requests waiting for a decision (`ants tools list`) |
 | `ants_questions_waiting` | gauge | `ant` | Questions the `human()` steps of the ant's trail runs asked, waiting for an answer. A question of `ask_human` waits on nothing: its answer comes as a message |
 | `ants_trail_runs` | gauge | `ant`, `state` | Trail runs the ant conducts, by `state`: `running`, `waiting` (only on humans) or `stopped` |

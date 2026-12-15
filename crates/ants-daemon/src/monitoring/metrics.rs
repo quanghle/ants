@@ -304,6 +304,8 @@ pub struct Ant {
     live: Mutex<Option<Live>>,
     /// Whether the ant was connected since it was last not served: until then it is starting, left out of health.
     connected_once: AtomicBool,
+    reload_expired: AtomicBool,
+    unserved: AtomicBool,
     prompts_in_flight: AtomicU64,
     prompts: AtomicU64,
     ended: Mutex<prompts::Prompts>,
@@ -397,6 +399,8 @@ impl Ant {
     /// Report `client`'s connection state and `workload` until the guard drops.
     pub fn connected(self: &Arc<Self>, client: async_nats::Client, workload: Arc<Workload>) -> Connected {
         *self.live.locked() = Some(Live { client, workload });
+        self.unserved.store(false, Ordering::Relaxed);
+        self.reload_expired.store(false, Ordering::Relaxed);
         self.connected_once.store(true, Ordering::Relaxed);
         CONNECTED_ONCE.store(true, Ordering::Relaxed);
         Connected(self.clone())
@@ -496,6 +500,14 @@ impl Ant {
         }
     }
 
+    pub(crate) fn unserved(&self) {
+        self.unserved.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn reload_expired(&self) {
+        self.reload_expired.store(true, Ordering::Relaxed);
+    }
+
     fn is_connected(&self) -> bool {
         self.live.locked().as_ref().is_some_and(|live| connected(&live.client))
     }
@@ -531,7 +543,12 @@ impl Source for Daemon {
 
     fn healthy(&self) -> bool {
         let serving = Self::serving();
-        !serving.is_empty() && CONNECTED_ONCE.load(Ordering::Relaxed) && Self::disconnected(&serving).is_empty()
+        !serving.is_empty()
+            && CONNECTED_ONCE.load(Ordering::Relaxed)
+            && Self::disconnected(&serving).is_empty()
+            && !serving
+                .iter()
+                .any(|(_, ant)| ant.reload_expired.load(Ordering::Relaxed) || ant.unserved.load(Ordering::Relaxed))
     }
 
     fn unhealthy(&self) -> String {
@@ -539,11 +556,31 @@ impl Source for Daemon {
         if serving.is_empty() {
             return "no ant served".to_owned();
         }
+        let mut reasons = Vec::new();
         let names: Vec<_> = Self::disconnected(&serving).iter().map(ToString::to_string).collect();
-        if names.is_empty() {
+        if !names.is_empty() {
+            reasons.push(format!("not connected to NATS: {}", names.join(", ")));
+        }
+        let unserved: Vec<_> = serving
+            .iter()
+            .filter(|(_, ant)| ant.unserved.load(Ordering::Relaxed))
+            .map(|(name, _)| name.to_string())
+            .collect();
+        if !unserved.is_empty() {
+            reasons.push(format!("inbox unserved: {}", unserved.join(", ")));
+        }
+        let draining: Vec<_> = serving
+            .iter()
+            .filter(|(_, ant)| ant.reload_expired.load(Ordering::Relaxed))
+            .map(|(name, _)| name.to_string())
+            .collect();
+        if !draining.is_empty() {
+            reasons.push(format!("reload grace expired: {}", draining.join(", ")));
+        }
+        if reasons.is_empty() {
             return "no ant connected to NATS yet".to_owned();
         }
-        format!("not connected to NATS: {}", names.join(", "))
+        reasons.join(". ")
     }
 
     fn render(&self, out: &mut Exposition) {
@@ -625,14 +662,15 @@ fn families() -> [Family; 13] {
 /// `ants_held`: each hold of each ant, 1 while it holds the ant back.
 fn render_holds(out: &mut Exposition, serving: &[(UserId, Arc<Ant>)]) {
     type Hold = (&'static str, fn(&Workload) -> bool);
-    const HOLDS: [Hold; 5] = [
+    const HOLDS: [Hold; 6] = [
+        ("draining", Workload::draining),
         ("paused", |w| w.paused().is_some()),
         ("signed_out", |w| w.signed_out().is_some()),
         ("limited", |w| w.limited().is_some()),
         ("failing", |w| w.failing().is_some()),
         ("fallback", |w| w.fallback().is_some()),
     ];
-    let help = "Whether a hold keeps the ant back: paused, signed_out, limited (rate-limited or out of quota), \
+    let help = "Whether a hold keeps the ant back: draining, paused, signed_out, limited (rate-limited or out of quota), \
                 failing, fallback (a fallback harness answers) or capped (a daily or pool spend cap reached today, UTC).";
     out.family("ants_held", Kind::Gauge, help);
     for (ant, counters) in serving {
@@ -791,7 +829,19 @@ mod tests {
         let (a, b) = (ant(&started), ant(&starting));
         let (serving_a, _serving_b) = (a.serving(), b.serving());
         let client = async_nats::connect(&server.url).await.unwrap();
+        let workload = Arc::new(Workload::default());
+        let connected = a.connected(client.clone(), workload.clone());
+        let now = chrono::Utc::now();
+        workload.drain(ants_proto::Unserved { since: now, error: "reload".to_owned(), retry_at: now });
+        assert!(!a.reload_expired.load(Ordering::Relaxed));
+        a.reload_expired();
+        assert!(!Daemon.healthy());
+        let body = route(&Method::GET, "/healthz", &Daemon);
+        assert_eq!(body.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.2.contains("reload grace expired") && body.2.contains("health-started"), "{body:?}");
+        drop(connected);
         let connected = a.connected(client.clone(), Arc::default());
+        assert!(!a.reload_expired.load(Ordering::Relaxed));
         let both = || vec![(started.clone(), a.clone()), (starting.clone(), b.clone())];
         assert_eq!(Daemon::disconnected(&both()), Vec::<UserId>::new(), "the one starting is left out");
 

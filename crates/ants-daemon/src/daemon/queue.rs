@@ -108,6 +108,18 @@ enum Ready {
 }
 
 impl Thread {
+    fn completed(&mut self, joiner: Option<Uuid>) {
+        match joiner {
+            Some(id) => self.joining.retain(|joiner| joiner.id != id),
+            None => {
+                self.busy = false;
+                self.in_flight = None;
+                self.running = None;
+                self.retry = None;
+            }
+        }
+    }
+
     /// Whether the message with stream sequence `seq` is in flight or waiting. The server redelivers one whose progress
     /// acks were lost, as on a link that went silent for longer than the ack wait.
     fn holds(&self, seq: Option<u64>) -> bool {
@@ -224,7 +236,7 @@ impl Inbox<'_> {
                 () = sleep_until(fallback_up), if fallback_up.is_some() => ready = Ready::All,
                 Some(ask) = asks.next() => {
                     if let Some(request) = queue_request(&ask) {
-                        answering.push(self.answer_queue(request, in_hand(&threads)));
+                        answering.push(self.answer_queue(request, in_hand(&threads)).boxed());
                     }
                 }
                 Some(()) = answering.next(), if !answering.is_empty() => {}
@@ -259,8 +271,61 @@ impl Inbox<'_> {
         }
 
         drop(messages);
-        hand_back_waiting(threads).await;
-        finish(running, stop).await;
+        self.finish(running, stop, threads, asks, answering).await;
+    }
+
+    /// Keep answering queue requests until the last prompt finishes or a second stop arrives.
+    async fn finish<'a, P, F>(
+        &'a self,
+        mut running: FuturesUnordered<P>,
+        mut stop: impl FnMut() -> F,
+        mut threads: HashMap<ThreadId, Thread>,
+        mut asks: impl Stream<Item = async_nats::Message> + Unpin,
+        mut answering: FuturesUnordered<BoxFuture<'a, ()>>,
+    ) where
+        P: Future<Output = (ThreadId, Handled, Option<Uuid>)>,
+        F: Future<Output = ()>,
+    {
+        hand_back_waiting(&mut threads).await;
+        if running.is_empty() {
+            return;
+        }
+        tracing::info!(prompts = running.len(), "finishing prompts in flight; Ctrl-C again stops now");
+        let force = stop();
+        tokio::pin!(force);
+        while !running.is_empty() {
+            let (thread, handled, joiner) = tokio::select! {
+                () = &mut force => {
+                    tracing::warn!("stopping mid-prompt; those messages are redelivered");
+                    break;
+                }
+                Some(ask) = asks.next() => {
+                    if let Some(request) = queue_request(&ask) {
+                        answering.push(self.answer_queue(request, in_hand(&threads)).boxed());
+                    }
+                    continue;
+                }
+                Some(()) = answering.next(), if !answering.is_empty() => continue,
+                Some(done) = running.next() => done,
+            };
+            if let Some(t) = threads.get_mut(&thread) {
+                t.completed(joiner);
+            }
+            // A refused steer has no queue to return to during drain.
+            match handled {
+                Handled::Done | Handled::Retry(_) => {}
+                Handled::Requeued(held)
+                | Handled::SignedOut(held)
+                | Handled::Limited(held)
+                | Handled::Broken(held)
+                | Handled::Failover(held)
+                | Handled::Gated(held)
+                | Handled::Stalled(held) => {
+                    tracing::info!(%thread, "returning a held message during inbox drain");
+                    bus::nak(&held.1, None).await;
+                }
+            }
+        }
     }
 
     /// The messages whose turn has come on the threads `ready` names, in the order they start, those behind them told
@@ -499,15 +564,7 @@ fn handed_back(
 ) -> Option<Wait> {
     stall.settled(&handled);
     let t = threads.entry(thread.clone()).or_default();
-    match joiner {
-        Some(id) => t.joining.retain(|joiner| joiner.id != id),
-        None => {
-            t.busy = false;
-            t.in_flight = None;
-            t.running = None;
-            t.retry = None;
-        }
-    }
+    t.completed(joiner);
     match handled {
         Handled::Done => None,
         Handled::Retry(retry) => {
@@ -658,43 +715,16 @@ fn queue_request(msg: &async_nats::Message) -> Option<QueueRequest> {
     Some(request)
 }
 
-/// Finish the prompts in flight, `running`, unless `stop` resolves first.
-async fn finish<P, F>(mut running: FuturesUnordered<P>, mut stop: impl FnMut() -> F)
-where
-    P: Future<Output = (ThreadId, Handled, Option<Uuid>)>,
-    F: Future<Output = ()>,
-{
-    if running.is_empty() {
-        return;
-    }
-    tracing::info!(prompts = running.len(), "finishing prompts in flight; Ctrl-C again stops now");
-    let drain = async {
-        while let Some((thread, handled, _)) = running.next().await {
-            // The queue is gone. A steer refused during the drain cannot wait there for its own prompt.
-            match handled {
-                Handled::Done | Handled::Retry(_) => {}
-                Handled::Requeued(held)
-                | Handled::SignedOut(held)
-                | Handled::Limited(held)
-                | Handled::Broken(held)
-                | Handled::Failover(held)
-                | Handled::Gated(held)
-                | Handled::Stalled(held) => {
-                    tracing::info!(%thread, "returning a held message during inbox drain");
-                    bus::nak(&held.1, None).await;
-                }
-            }
-        }
-    };
-    tokio::select! {
-        () = drain => {}
-        () = stop() => tracing::warn!("stopping mid-prompt; those messages are redelivered"),
-    }
-}
-
 /// Hand the messages waiting on `threads` back at once rather than after the ack wait, oldest first.
-async fn hand_back_waiting(threads: HashMap<ThreadId, Thread>) {
-    let mut waiting: Vec<_> = threads.into_values().flat_map(|t| t.waiting).map(|(_, msg)| msg).collect();
+async fn hand_back_waiting(threads: &mut HashMap<ThreadId, Thread>) {
+    let mut waiting: Vec<_> = threads
+        .values_mut()
+        .flat_map(|t| {
+            t.retry = None;
+            t.waiting.drain(..)
+        })
+        .map(|(_, msg)| msg)
+        .collect();
     waiting.sort_by_key(stream_seq);
     for msg in &waiting {
         bus::nak(msg, None).await;

@@ -32,6 +32,7 @@ pub struct Workload {
 /// The fields of a [`ColonyEntry`] a [`Workload`] holds as they are shown, each named as in the entry.
 #[derive(Debug, Default, Clone)]
 struct Shown {
+    draining: Option<ants_proto::Unserved>,
     agent: Option<HarnessAgent>,
     signed_out: Option<SignInNeeded>,
     limited: Option<HarnessLimit>,
@@ -47,8 +48,22 @@ struct Shown {
 impl Shown {
     /// Write every field into `entry`.
     fn stamp(self, entry: &mut ColonyEntry) {
-        let Self { agent, signed_out, limited, failing, fallback, memory_low, paused, drift, profile, sense_unkept } =
-            self;
+        let Self {
+            draining,
+            agent,
+            signed_out,
+            limited,
+            failing,
+            fallback,
+            memory_low,
+            paused,
+            drift,
+            profile,
+            sense_unkept,
+        } = self;
+        if draining.is_some() {
+            entry.unserved = draining;
+        }
         entry.agent = agent;
         entry.signed_out = signed_out;
         entry.limited = limited;
@@ -63,6 +78,14 @@ impl Shown {
 }
 
 impl Workload {
+    pub(crate) fn drain(&self, status: ants_proto::Unserved) {
+        self.set(|s| &mut s.draining, Some(status));
+    }
+
+    pub(crate) fn draining(&self) -> bool {
+        self.shown.locked().draining.is_some()
+    }
+
     /// Count a message as handled until the returned guard drops.
     pub fn working(&self) -> Working<'_> {
         if self.handling.fetch_add(1, Ordering::Relaxed) == 0 {

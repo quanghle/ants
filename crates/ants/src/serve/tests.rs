@@ -366,6 +366,11 @@ fn a_reload_starts_new_ants_and_stops_or_restarts_the_others() {
     assert_eq!(state(&running, "dev-b"), (true, None));
     assert_eq!(state(&running, "dev-c"), (false, None));
 
+    let latest = config("dev-a", Some("latest"));
+    assert!(names(reconcile(&mut running, vec![latest, config("dev-c", None)])).is_empty());
+    assert_eq!(state(&running, "dev-a"), (true, Some(Some("latest".to_owned()))));
+    assert_eq!(state(&running, "dev-c"), (false, None));
+
     // Listed again before it stopped, an ant is served again once it did.
     assert!(names(reconcile(&mut running, vec![a, b, config("dev-c", None)])).is_empty());
     assert_eq!((state(&running, "dev-a"), state(&running, "dev-b")), ((true, Some(None)), (true, Some(None))));

@@ -579,11 +579,15 @@ async fn ask_cancel(bus: &Bus, request: &ants_proto::CancelRequest, wait: Durati
 }
 
 async fn queue_with(bus: &Bus, request: QueueRequest) -> ants_proto::QueueReply {
-    let mut answers = bus.client.subscribe(request.reply_subject()).await.unwrap();
+    query_queue(&bus.client, request).await
+}
+
+async fn query_queue(client: &async_nats::Client, request: QueueRequest) -> ants_proto::QueueReply {
+    let mut answers = client.subscribe(request.reply_subject()).await.unwrap();
     timeout(WAIT, async {
         loop {
             let payload = serde_json::to_vec(&request).unwrap();
-            bus.client.publish(request.subject(), payload.into()).await.unwrap();
+            client.publish(request.subject(), payload.into()).await.unwrap();
             if let Ok(Some(msg)) = timeout(Duration::from_millis(200), answers.next()).await {
                 let answer: ants_proto::QueueReply = serde_json::from_slice(&msg.payload).unwrap();
                 assert_eq!(answer.check_subject(&msg.subject), Ok(()));

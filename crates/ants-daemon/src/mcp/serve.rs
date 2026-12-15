@@ -77,7 +77,7 @@ pub(super) async fn serve_http(listener: TcpListener, hub: Arc<Hub>) {
             }
         };
         let (service, hub) = (service.clone(), hub.clone());
-        tokio::spawn(async move {
+        spawn_connection(hub.clone(), async move {
             let handle = hyper::service::service_fn(move |mut request: Request<Incoming>| {
                 let mut service = service.clone();
                 let hub = hub.clone();
@@ -143,7 +143,7 @@ pub(super) async fn serve_socket(mut listener: ipc::Listener, hub: Arc<Hub>) {
             }
         };
         let hub = hub.clone();
-        tokio::spawn(async move {
+        spawn_connection(hub.clone(), async move {
             let (read, write) = tokio::io::split(stream);
             let mut read = BufReader::new(read);
             let mut line = String::new();
@@ -164,4 +164,14 @@ pub(super) async fn serve_socket(mut listener: ipc::Listener, hub: Arc<Hub>) {
             }
         });
     }
+}
+
+fn spawn_connection(hub: Arc<Hub>, connection: impl Future<Output = ()> + Send + 'static) {
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = hub.stopped() => {}
+            () = connection => {}
+        }
+    });
 }

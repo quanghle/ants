@@ -156,7 +156,7 @@ pub struct Mcp {
 
 impl Drop for Mcp {
     fn drop(&mut self) {
-        self.tasks.iter().for_each(JoinHandle::abort);
+        self.shutdown();
         if let Some(socket) = &self.socket {
             ipc::remove(socket);
         }
@@ -164,6 +164,12 @@ impl Drop for Mcp {
 }
 
 impl Mcp {
+    /// Close admission and interrupt calls even on connections that outlive their turn.
+    pub(crate) fn shutdown(&self) {
+        self.hub.shutdown.send_replace(true);
+        self.tasks.iter().for_each(JoinHandle::abort);
+    }
+
     /// Listen on a loopback port and on a local socket (`ipc::Listener`). What must survive a restart (asks waiting for a reply, late
     /// replies) lives in `<home>/mcp.json`. `humans` tells the humans the tools reach. Thread notes out of turns are
     /// escalated through `escalator`, without one straight to the thread's owner.
@@ -183,6 +189,7 @@ impl Mcp {
             Err(e) => return Err(e).with_context(|| format!("reading {}", state_path.display())),
         };
         let hub = Arc::new(Hub {
+            shutdown: Default::default(),
             ant,
             outbox,
             colony,
@@ -517,6 +524,7 @@ struct Provided {
 }
 
 struct Hub {
+    shutdown: tokio::sync::watch::Sender<bool>,
     ant: UserId,
     outbox: Outbox,
     colony: Colony,
@@ -554,6 +562,11 @@ struct Hub {
 }
 
 impl Hub {
+    async fn stopped(&self) {
+        let mut shutdown = self.shutdown.subscribe();
+        let _ = shutdown.wait_for(|stop| *stop).await;
+    }
+
     /// Note what `session` of `thread` is opened with, and return the token of the thread's sessions, made on first
     /// use.
     fn open(&self, thread: &ThreadId, session: &McpSession<'_>) -> String {

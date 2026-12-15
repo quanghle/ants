@@ -287,7 +287,12 @@ impl Running {
             return;
         }
         self.next = Some(self.config.clone());
-        self.ask_to_stop();
+        self.reload();
+    }
+
+    fn reload(&mut self) {
+        self.stop.reload(self.next.as_ref().map(|_| std::time::Duration::from_secs(300)));
+        self.stopping = true;
     }
 
     /// Ask a stopping ant to stop at once, abandoning the prompts it still finishes.
@@ -315,7 +320,7 @@ pub(super) fn reconcile(running: &mut HashMap<UserId, Running>, wanted: Vec<Conf
             tracing::info!(%ant, "stopping the ant no longer listed");
         }
         r.next = None;
-        r.ask_to_stop();
+        r.reload();
     }
     let mut start = Vec::new();
     for config in wanted {
@@ -328,14 +333,15 @@ pub(super) fn reconcile(running: &mut HashMap<UserId, Running>, wanted: Vec<Conf
         config.pause.carry(&r.config.pause);
         if r.stopping {
             r.next = Some(config);
+            r.reload();
         } else if r.config != config {
             tracing::info!(%ant, "restarting the ant: its entry changed");
             r.next = Some(config);
-            r.ask_to_stop();
+            r.reload();
         } else if r.creds != creds_snapshot(config.connection.creds.as_deref()) {
             tracing::info!(%ant, "restarting the ant: its credentials changed");
             r.next = Some(config);
-            r.ask_to_stop();
+            r.reload();
         } else {
             // Pool members, the pause and the drift are left out of the comparison: the running ant takes them as it
             // is.

@@ -105,6 +105,9 @@ fn echoing() -> Connector {
                     async move |prompt: PromptRequest, responder, cx| {
                         let ContentBlock::Text(t) = &prompt.prompt[0] else { unreachable!() };
                         let last = t.text.lines().last().unwrap_or_default();
+                        if last == "stall for reload" {
+                            std::future::pending::<()>().await;
+                        }
                         let text = ContentBlock::Text(TextContent::new(format!("echo: {last}")));
                         let chunk = SessionUpdate::AgentMessageChunk(ContentChunk::new(text));
                         cx.send_notification(SessionNotification::new(prompt.session_id, chunk))?;
@@ -306,4 +309,93 @@ async fn colony_entry(js: &jetstream::Context, ant: &UserId) -> Option<ants_prot
     let colony = bus::ensure_colony(js, ants_proto::COLONY_TTL).await.unwrap();
     let value = colony.get(ant.as_str()).await.unwrap()?;
     Some(serde_json::from_slice(&value).unwrap())
+}
+
+#[tokio::test]
+async fn stalled_reload_reports_unserved_until_restart_then_answers_queue_and_prompts() {
+    let Some(server) = Server::start() else { return };
+    let (client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+    crate::hub::init(&js, |_| true).await.unwrap();
+    let fake = crate::harness::fakes::install("reload-echo", echoing());
+    let [ant, peer] = ants(["reload-a", "reload-b"]);
+    let [config, other] =
+        <[Config; 2]>::try_from(configs(&server.url, fake.name(), server.dir(), &["reload-a", "reload-b"])).unwrap();
+    let mut replies = client.subscribe(subject::inbox_of(&ants_test_support::human())).await.unwrap();
+    client.flush().await.unwrap();
+    let (stop, restarts, providers) = (Stop::default(), Restarts::default(), crate::provider::Providers::default());
+    let sweeper = Sweeper::default();
+    let (peer_stop, next_stop) = (Stop::default(), Stop::default());
+    let stopped = tokio::sync::Notify::new();
+    let run = async {
+        crate::sync::boxed(|| run_until(config.clone(), &stop, &restarts, &providers, &sweeper)).await.unwrap();
+        stopped.notify_one();
+        crate::sync::boxed(|| run_until(config, &next_stop, &restarts, &providers, &sweeper)).await.unwrap();
+    };
+    let check = async {
+        let send = async |to: &UserId, text: &str| {
+            let message = Envelope::new(ants_test_support::human(), to.clone(), text.to_owned());
+            bus::publish_json(&js, message.subject(), &message, None).await.unwrap();
+        };
+        let queue = || query_queue(&client, QueueRequest::new(ant.clone(), ants_test_support::human()));
+        queue().await;
+        send(&ant, "stall for reload").await;
+        eventually_every(Duration::from_millis(20), WAIT, "a running prompt", async || {
+            queue().await.messages.iter().any(|m| m.running)
+        })
+        .await;
+        stop.reload(None);
+        eventually_every(Duration::from_millis(20), WAIT, "removal draining", async || {
+            colony_entry(&js, &ant).await.and_then(|e| e.unserved).is_some_and(|s| s.retry_at == s.since)
+        })
+        .await;
+        assert!(queue().await.messages.iter().any(|m| m.running));
+        send(&peer, "still serving").await;
+        assert!(next_envelope(&mut replies).await.text.ends_with("echo: still serving"));
+        stop.reload(Some(Duration::from_secs(2)));
+        stop.reload(Some(Duration::from_secs(300)));
+        eventually_every(Duration::from_millis(20), WAIT, "replacement draining", async || {
+            colony_entry(&js, &ant).await.and_then(|e| e.unserved).is_some_and(|s| s.retry_at > s.since)
+        })
+        .await;
+        assert!(restarts.is_listening(&ant));
+        assert!(queue().await.messages.iter().any(|m| m.running));
+        stopped.notified().await;
+        let after = queue().await;
+        assert!(after.messages.is_empty());
+        assert_eq!(after.inbox.unwrap().ack_pending, 1, "the abandoned message remains unacked");
+        assert!(colony_entry(&js, &ant).await.unwrap().unserved.is_none());
+        send(&ant, "after reload").await;
+        assert!(next_envelope(&mut replies).await.text.ends_with("echo: after reload"));
+        next_stop.request();
+        peer_stop.request();
+    };
+    timeout(
+        Duration::from_secs(45),
+        Box::pin(async {
+            let (_, peer_result, ()) = tokio::join!(
+                Box::pin(run),
+                crate::sync::boxed(|| run_until(other, &peer_stop, &restarts, &providers, &sweeper)),
+                Box::pin(check)
+            );
+            peer_result.unwrap();
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn removing_a_replacement_clears_the_reload_deadline_without_a_second_stop() {
+    let stop = Stop::default();
+    stop.reload(Some(Duration::from_secs(300)));
+    stop.requested.notified().await;
+    let deadline = || stop.reload.borrow().unwrap().deadline;
+    let first = deadline().unwrap();
+    stop.reload(Some(Duration::ZERO));
+    assert_eq!(deadline(), Some(first));
+    stop.reload(None);
+    assert_eq!(deadline(), None);
+    stop.reload(Some(Duration::ZERO));
+    assert!(deadline().unwrap() < first);
+    assert!(timeout(Duration::from_millis(10), stop.requested.notified()).await.is_err());
 }

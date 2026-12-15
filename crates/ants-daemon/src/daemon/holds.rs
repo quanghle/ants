@@ -268,6 +268,9 @@ impl Inbox<'_> {
     }
 
     pub(super) fn task_hold(&self) -> Hold {
+        if self.workload.draining() {
+            return Hold { held: Some(Held::Paused), fallbacks: Fallbacks::Down };
+        }
         self.holds.task_hold(self.pool.fallback_count(), |i| self.pool.fallback_enforces_gate(i))
     }
 

@@ -126,12 +126,69 @@ pub async fn run(config: Config) -> Result<()> {
 /// A request to stop serving one ant, as the first Ctrl-C does: it takes no more messages, hands back those waiting
 /// and finishes the prompts in flight; a later Ctrl-C or SIGTERM stops it at once.
 #[derive(Debug, Clone, Default)]
-pub struct Stop(std::sync::Arc<tokio::sync::Notify>);
+pub struct Stop {
+    requested: Arc<tokio::sync::Notify>,
+    reload: tokio::sync::watch::Sender<Option<Drain>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Drain {
+    since: chrono::DateTime<chrono::Utc>,
+    deadline: Option<tokio::time::Instant>,
+}
 
 impl Stop {
     /// Ask the daemon to stop, also before it started serving.
     pub fn request(&self) {
-        self.0.notify_one();
+        self.requested.notify_one();
+    }
+
+    /// Drain for a replacement within `grace`, or to completion for a removal. Only a change
+    /// between removal and replacement changes the deadline. Never send a second stop on another edit.
+    pub fn reload(&self, grace: Option<Duration>) {
+        self.reload.send_if_modified(|current| {
+            if current.is_some_and(|d| d.deadline.is_some() == grace.is_some()) {
+                return false;
+            }
+            if current.is_none() {
+                self.request();
+            }
+            *current = Some(Drain {
+                since: chrono::Utc::now(),
+                deadline: grace.map(|wait| tokio::time::Instant::now() + wait),
+            });
+            true
+        });
+    }
+
+    async fn reload_expired(&self, workload: &colony::Workload) {
+        let mut changes = self.reload.subscribe();
+        loop {
+            let drain = *changes.borrow_and_update();
+            let deadline = drain.and_then(|d| d.deadline);
+            if let Some(Drain { since, .. }) = drain {
+                let retry_at = deadline.map_or(since, |at| {
+                    chrono::Utc::now()
+                        + chrono::Duration::from_std(at.saturating_duration_since(tokio::time::Instant::now()))
+                            .unwrap_or_default()
+                });
+                workload.drain(ants_proto::Unserved {
+                    since,
+                    retry_at,
+                    error: if deadline.is_some() {
+                        "config reload draining the inbox"
+                    } else {
+                        "removed from config, finishing prompts"
+                    }
+                    .to_owned(),
+                });
+            }
+            tokio::select! {
+                biased;
+                _ = changes.changed() => {}
+                () = sleep_until(deadline) => return,
+            }
+        }
     }
 }
 
@@ -187,6 +244,7 @@ pub async fn run_until(
                 let error = format!("{e:#}");
                 tracing::warn!(error, retry_in = ?retry, "the ant could not be served; trying again");
                 let since = *failed_since.get_or_insert_with(chrono::Utc::now);
+                crate::monitoring::metrics::ant(&config.ant).unserved();
                 let js = connected.filter(|_| config.presence.builtin.is_none());
                 if !wait_unserved(&config, js.as_ref(), Unserved { since, error, retry_in: retry }, stop).await {
                     return Ok(());
@@ -588,6 +646,18 @@ struct Beside<'a> {
     before: &'a crate::tasks::attempts::lost::Before,
 }
 
+async fn watch_unserved(inbox: &Inbox<'_>, config: &Config) -> Result<unserved::Watch> {
+    Ok(unserved::Watch::new(
+        inbox.js,
+        config.connection.js_domain.as_ref(),
+        config.ant.clone(),
+        Role::Ant,
+        inbox.colony.clone(),
+    )
+    .await?
+    .reading(inbox.reading))
+}
+
 /// Serve the inbox, and the ant's watches beside it, until a stop, the hand-over or the move: which one ended it. A
 /// hand-over or a move drains the ant as a first stop does.
 async fn serve_inbox<S, E>(inbox: &Inbox<'_>, messages: S, channels: Channels, beside: Beside<'_>) -> Result<Served>
@@ -597,15 +667,7 @@ where
 {
     let Beside { config, stop, registration, storage, providers, sweeper, wakes, tasks, before } = beside;
     log_serving(config);
-    let mut unserved = unserved::Watch::new(
-        inbox.js,
-        config.connection.js_domain.as_ref(),
-        config.ant.clone(),
-        Role::Ant,
-        inbox.colony.clone(),
-    )
-    .await?
-    .reading(inbox.reading);
+    let mut unserved = watch_unserved(inbox, config).await?;
     let _sense_workdirs =
         inbox.provider.sense.zip(inbox.mcp).map(|(sense, mcp)| sense.workdirs(&config.ant, mcp.workdirs()));
     let scheduler = inbox.provider.sense.map(|sense| {
@@ -666,6 +728,11 @@ where
     let leads = tasks.map(|tasks| leads(inbox, config, tasks, wakes));
     let (_swept, answers) = sweeping(inbox, config, sweeper, tasks);
     tokio::select! {
+        () = stop.reload_expired(inbox.workload) => {
+            ended.set(Some(Served::Stopped));
+            inbox.metrics.reload_expired();
+            tracing::warn!(ant = %inbox.ant, "reload grace expired, stopping mid-prompt for redelivery");
+        }
         () = boxed(|| inbox.serve(messages, channels, config.pooling.idle_timeout, stop_or_hand_over)) => {}
         () = boxed(|| inbox.escalator.deadlines()) => {}
         () = answers.serve(inbox.pool) => {}
@@ -687,6 +754,9 @@ where
         () = or_pending(attempts.as_ref().zip(attempt_events).map(|(a, events)| Box::pin(a.run(events)))) => {}
         () = or_pending(waits.as_ref().map(|w| Box::pin(w.run()))) => {}
         () = or_pending(leads.as_ref().map(|l| Box::pin(l.run()))) => {}
+    }
+    if let Some(mcp) = inbox.mcp {
+        mcp.shutdown();
     }
     if let Some(scheduler) = &scheduler {
         scheduler.stop().await;
@@ -713,7 +783,7 @@ async fn stopped(stop: &Stop) {
     };
     tokio::select! {
         () = signal => {}
-        () = stop.0.notified() => {}
+        () = stop.requested.notified() => {}
     }
 }
 

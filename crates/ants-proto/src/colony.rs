@@ -92,7 +92,8 @@ pub struct ColonyEntry {
     pub failing: Option<HarnessFailing>,
     /// Set while the daemon cannot serve the ant, its serving failed on a passing error (the `ANTS` stream at its
     /// consumer limit, a server error): no inbox is read and messages to the ant wait queued until serving, tried again
-    /// at `retry_at`, succeeds. The workload fields are then empty. Missing while the ant is served.
+    /// at `retry_at`, succeeds. Also set during config drain, with workload counts still live and `retry_at`
+    /// the replacement deadline (equal to `since` for removal). Missing while accepting messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unserved: Option<Unserved>,
     /// Set while a fallback of the ant answers its messages, its own harness signed out, out of quota or failing to

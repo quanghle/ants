@@ -169,10 +169,11 @@ impl ServerHandler for Tools {
             }
             self.tool_router.call(ToolCallContext::new(self, request, context)).await
         };
-        let Some(ref mut signal) = restarting else { return call.await };
+
         tokio::select! {
             biased;
             () = async {
+                let Some(ref mut signal) = restarting else { return std::future::pending().await };
                 if signal.wait_for(|stop| *stop).await.is_err() {
                     std::future::pending::<()>().await;
                 }
@@ -180,6 +181,7 @@ impl ServerHandler for Tools {
                 tracing::warn!(%thread, %tool, "restart interrupted an MCP call");
                 Ok(text(Err("Harness restarting. Check for effects before repeating the call.".into())).into())
             }
+            () = self.hub.stopped() => Ok(text(Err("Ant stopping. Check for effects before repeating the call.".into())).into()),
             result = call => result,
         }
     }

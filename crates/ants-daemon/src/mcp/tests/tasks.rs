@@ -1457,3 +1457,38 @@ async fn restart_interrupts_a_stuck_tool_and_the_next_turn_can_read_tasks() {
     let (ok, text) = call(&client, "task", serde_json::json!({"action":"list","board":"sq"})).await;
     assert!(ok, "{text}");
 }
+
+#[tokio::test]
+async fn shutdown_interrupts_a_tool_even_after_its_turn_dropped() {
+    let Some(server) = NatsServer::start() else { return };
+    let (bus, js) = bus_with_board(&server).await;
+    let (started, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    let outbox: Outbox = Arc::new(move |_| {
+        let (running, dropped) = tokio::sync::oneshot::channel::<()>();
+        started.send(dropped).unwrap();
+        Box::pin(async move {
+            let _running = running;
+            std::future::pending().await
+        })
+    });
+    let home = home("reload");
+    let mcp = task_tools(&home, "dev-a", &bus, &js, outbox).await;
+    let current = from_human();
+    let turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let request = CallToolRequestParams::new("send_message")
+        .with_arguments(serde_json::from_value(serde_json::json!({"to":"dev-b","text":"hi"})).unwrap());
+    let shutdown = async {
+        let dropped = calls.recv().await.unwrap();
+        drop(turn);
+        mcp.shutdown();
+        assert!(dropped.await.is_err());
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (reply, ()) = tokio::join!(client.call_tool(request), shutdown);
+        assert!(reply.is_err() || reply.unwrap().is_error == Some(true));
+    })
+    .await
+    .unwrap();
+}
