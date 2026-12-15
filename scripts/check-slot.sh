@@ -191,6 +191,10 @@ slot_acquire() {
         if [ "$view" != "$shown" ]; then
             slot_say "waiting for a check slot ($taken of $slot_n taken), held by:"
             printf '%s\n' "$view" >&2
+            if [ -z "$shown" ] && [ ! -t 0 ]; then
+                slot_say "not on a terminal: if this is an agent's turn, run it as a background job that outlives"
+                slot_say "the turn instead (docs/operations.md#running-a-gated-check-in-the-background)"
+            fi
             shown=$view
         fi
         sleep "$slot_poll"

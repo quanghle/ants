@@ -84,6 +84,14 @@ skipped checks.
   `ANTS_CHECK_SLOTS=0` skips the wait. On a shared machine, run other builds and tests under a slot with
   `scripts/check-slot.sh cargo test …`; a command run that way takes no second slot. A slot is released on exit or
   signal, and a killed run's slot is reclaimed by the next waiter ([operations](docs/operations.md#check-slots-on-a-shared-machine)).
+- On a shared machine, an agent's turn never waits on `scripts/check.sh` or `scripts/check-slot.sh` in the
+  foreground: a turn showing no progress while queued for a slot is escalated and then cut. Run it as a job that
+  outlives the turn and writes an exit file (on macOS a one-shot launchd job, `KeepAlive` false, that unloads
+  itself, since a turn's detached children are killed when the turn's harness is evicted). A `command` wait sees
+  only the session's own background commands, so leave a background poll for the exit file running and park the
+  task with `task_wait` on that poll, its deadline sized to the queue `scripts/check-slot.sh --status` shows; a poll
+  an eviction kills ends the wait early, and the ant starts it again
+  ([operations](docs/operations.md#running-a-gated-check-in-the-background)).
 - The `ants` crate's `host` feature (`ants host`, off by default: the host services of a shared host) builds and tests
   apart: `cargo clippy --all-targets -p ants --features host`, `cargo doc -p ants --features host`, and `cargo test -p ants
   --features host host::`, which `scripts/check.sh` and CI run besides.

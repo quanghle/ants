@@ -398,3 +398,53 @@ reads them in UTC. Where `ps` cannot run (a sandbox refusing it), the gate stops
 slots it cannot check; `ANTS_CHECK_SLOTS=0` runs without it. A command run holding a slot (`ANTS_CHECK_SLOT_HELD`
 set), such as `scripts/check-slot.sh scripts/check.sh`, takes no second one. Waiters check the slots every
 `ANTS_CHECK_SLOT_POLL` seconds (default `2`). `scripts/test-check-slot.sh` tests the gate in a throwaway directory.
+
+### Running a gated check in the background
+
+A run waiting for a slot can wait as long as the queue ahead of it takes to build, which on a busy host is tens of
+minutes. An agent's turn waiting on it in the foreground shows no progress, so it is escalated and then cut. Run the
+check as a job that outlives the turn and writes its exit status to a file. A `command` wait sees only the session's
+own background commands, not that job, so the turn also leaves a background poll for the file running,
+`until [ -f "$dir/exit" ]; do sleep 60; done`, and parks the task with `task_wait` (`kind: "command"`) on that poll.
+Size the deadline to what `scripts/check-slot.sh --status` shows: about the build time of each run ahead in the queue,
+divided among the slots, plus the check's own. An eviction killing the poll ends the wait early, leaving the job
+running: the woken ant finds no exit file yet, starts the poll again and parks again.
+
+A background command of the turn is not enough on macOS: when the harness's pool evicts the turn, its detached
+children die with it. A one-shot `launchd` job survives. This one checks the commit out into a directory of its own,
+since a job whose working directory is the thread's worktree is stopped with the turn's processes and a worktree can
+be swept and recreated mid-check. Its plist sets `KeepAlive` to false, so that launchd never starts the check again
+after it exits or is killed, and passes the caller's full `PATH` (launchd's bare one lacks `gh` and `nats-server`).
+The job writes the exit file whole, so that a wait for it never reads it empty, then unloads itself:
+
+```sh
+label=ants.check.$(basename "$PWD").$(git rev-parse --short HEAD) dir=/tmp/$label
+git worktree add --detach "$dir/src" HEAD
+cat >"$dir/job.sh" <<EOF
+cd "$dir/src" && scripts/check-slot.sh scripts/check.sh
+echo \$? >"$dir/exit.tmp" && mv "$dir/exit.tmp" "$dir/exit"
+launchctl bootout "gui/$(id -u)/$label"
+EOF
+cat >"$dir/job.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$dir/job.sh</string></array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$PATH</string></dict>
+  <key>StandardInPath</key><string>/dev/null</string>
+  <key>StandardOutPath</key><string>$dir/check.log</string>
+  <key>StandardErrorPath</key><string>$dir/check.log</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><false/>
+</dict></plist>
+EOF
+launchctl bootstrap "gui/$(id -u)" "$dir/job.plist"
+```
+
+`launchctl print "gui/$(id -u)/$label"` shows whether it still runs and `tail "$dir/check.log"` how far it got.
+`$dir/exit` holds the check's exit status once it ends; then
+`git worktree remove --force "$dir/src" && rm -rf "$dir"` removes the checkout, its build and the job's files. A job
+killed before its end leaves no exit file and stays loaded: `launchctl bootout "gui/$(id -u)/$label"` unloads it. The
+checkout builds from scratch in its own `target/`. On Linux, `systemd-run --user --unit "$label" …` serves the same
+purpose.
