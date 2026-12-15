@@ -402,9 +402,10 @@ which the next waiter reclaims and `--status` marks `(dead)` without counting th
 
 The slot directory's internal lock (`lock/`, holding the file `owner` with its holder's PID and start time) is held
 for milliseconds at a time, and a waiter never gives up on it: it keeps trying until it has the lock or a signal ends
-it. A lock whose holder died is broken compare-and-break: renamed aside, then removed only if its owner is still the
-dead one read before, and put back otherwise, so that a lock taken since is never removed. An owner file that
-vanishes means the lock is changing hands, never that its holder died. A lock directory left without an owner file
-for 3 to 4 seconds is broken the same way, and a run that made the lock directory but could not link its owner file
-into it removes the directory at once. Owner files (`lock-owner.PID`) and broken locks left by dead processes are
-removed by the next waiter. `scripts/test-check-slot.sh` tests the gate in a throwaway directory.
+it. A lock whose holder died is broken by one waiter at a time: the waiter that links its own owner file to
+`lock.break.PID.START`, named for the dead holder, re-reads the lock's owner file and removes it only if it still names
+that holder, which cannot change meanwhile, so a lock taken since is never touched. An owner file that vanishes means
+the lock is changing hands, never that its holder died. A lock directory left without an owner file for about 4
+seconds is removed with `rmdir`, which fails once an owner file is linked into it, and a run that made the lock
+directory but could not link its owner file into it removes the directory at once. Owner files (`lock-owner.PID`) and
+`lock.break.*` claims left by dead processes are removed by the next waiter. `scripts/test-check-slot.sh` tests the gate in a throwaway directory.

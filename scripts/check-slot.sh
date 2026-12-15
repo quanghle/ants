@@ -10,8 +10,8 @@
 # shared by every run on the machine using the same directory. A slot is released on exit, a signal included; one
 # whose process died without releasing it (SIGKILL) is reclaimed by the next waiter. A command run under a slot
 # (ANTS_CHECK_SLOT_HELD set) takes no second one, so scripts/check-slot.sh scripts/check.sh takes one slot. A waiter
-# never gives up on the directory's internal lock: a lock whose holder died is broken, and one left without an owner
-# for 3 to 4 seconds too.
+# never gives up on the directory's internal lock: a lock whose holder died is broken by one waiter at a time, and one
+# left without an owner for about 4 seconds too.
 #
 # Sourced (as scripts/check.sh does), it defines slot_acquire DESCRIPTION, which waits for a slot and releases it when
 # the shell exits, and slot_status.
@@ -79,37 +79,53 @@ slot_alive() {
     return 0
 }
 
-# Breaks the lock, compare-and-break: it is renamed aside, then removed only if it is still the lock judged broken, the
-# one owned by $1 (PID and start time on two lines), or owner-less with $1 empty. A lock taken since is put back.
-slot_break() {
-    local aside="$slot_dir/lock.broken.$$"
-    rm -rf "$aside"
-    mv "$slot_dir/lock" "$aside" 2>/dev/null || return 0
-    if [ -z "$1" ]; then
-        if rmdir "$aside" 2>/dev/null; then
-            slot_say "broke a lock left without an owner"
-            return 0
-        fi
-    elif slot_read "$aside/owner" && [ "$slot_rpid"$'\n'"$slot_rlstart" = "$1" ]; then
-        rm -rf "$aside"
-        slot_say "broke the lock of dead pid ${1%%$'\n'*}"
-        return 0
-    fi
-    [ -e "$slot_dir/lock" ] || mv "$aside" "$slot_dir/lock" 2>/dev/null || true
+# The owner $1 (PID and start time on two lines) as part of a file name.
+slot_key() {
+    local k=${1//$'\n'/.}
+    k=${k// /_}
+    echo "${k//:/-}"
 }
 
-# The state is changed only under this lock, held for milliseconds. A waiter keeps trying until it has the lock: one
-# whose owner died is broken, and so is one left without an owner past slot_grace, but never one whose owner file has
-# just gone, as that is the lock changing hands.
+# Writes this shell's owner file, lock-owner.PID, unless it exists. It is written whole before it is linked anywhere,
+# and never rewritten while it is, so that no one reads a half-written owner.
+slot_owner() {
+    [ -n "$slot_me_lstart" ] || slot_me_lstart=$(slot_lstart $$) || true
+    [ -f "$slot_dir/lock-owner.$$" ] || printf '%s\n%s\n' "$$" "$slot_me_lstart" >"$slot_dir/lock-owner.$$"
+}
+
+# Removes owner file $1 if it still names the dead process $2 (PID and start time on two lines); fails where it does not,
+# or where another remover is at it. Removers take turns: the one that links this shell's owner file to
+# $3.<the dead process> holds that claim, and while it does, file $1 cannot change, as its owner is dead and only the
+# claim's holder removes it. A claim whose holder died is removed the same way, for the next try.
+slot_unlink_dead() {
+    local claim status=1
+    claim=$3.$(slot_key "$2")
+    slot_owner
+    if ! ln "$slot_dir/lock-owner.$$" "$claim" 2>/dev/null; then
+        if slot_read "$claim" && slot_dead "$slot_rpid" "$slot_rlstart"; then
+            slot_unlink_dead "$claim" "$slot_rpid"$'\n'"$slot_rlstart" "$claim" || true
+        fi
+        return 1
+    fi
+    if slot_read "$1" && [ "$slot_rpid"$'\n'"$slot_rlstart" = "$2" ]; then
+        rm -f "$1"
+        status=0
+    fi
+    rm -f "$claim"
+    return $status
+}
+
+# The state is changed only under this lock, the directory lock holding the file owner, held for milliseconds. A
+# waiter keeps trying until it has the lock. The owner file of a dead holder is removed by one waiter at a time (see
+# slot_unlink_dead), never because it is missing, as that is the lock changing hands; a directory left without an owner
+# file past slot_grace is removed with rmdir, which fails once an owner file is linked into it.
 slot_lock() {
     local owner="$slot_dir/lock-owner.$$" checked= checked_at=0 idle_ino= idle_since=0 ino
-    [ -n "$slot_me_lstart" ] || slot_me_lstart=$(slot_lstart $$) || true
     while :; do
-        # The owner file is linked into place whole, so that no one reads it half-written; a link, unlike a rename,
-        # never replaces the owner file of a lock taken since.
-        [ -f "$owner" ] || printf '%s\n%s\n' "$$" "$slot_me_lstart" >"$owner"
+        slot_owner
         # A signal is deferred between the mkdir and the link, as an exit there would leave a lock owned by no one,
-        # which the release on exit could not tell for its own.
+        # which the release on exit could not tell for its own. A link, unlike a rename, never replaces the owner file
+        # of a lock taken since.
         slot_locking=1
         if mkdir "$slot_dir/lock" 2>/dev/null; then
             if ln "$owner" "$slot_dir/lock/owner" 2>/dev/null; then
@@ -118,7 +134,7 @@ slot_lock() {
                 [ -z "$slot_pending" ] || exit "$slot_pending"
                 return 0
             fi
-            # The directory is this taker's, and empty: removed at once, not left for others to break.
+            # The directory, made by this taker, is empty: removed at once, not left for others to break.
             rmdir "$slot_dir/lock" 2>/dev/null || true
         fi
         slot_locking=
@@ -129,14 +145,22 @@ slot_lock() {
             # The same owner is checked at most once a second, as each check runs ps.
             if [ "$slot_rpid"$'\n'"$slot_rlstart" != "$checked" ] || [ $SECONDS -gt $checked_at ]; then
                 checked="$slot_rpid"$'\n'"$slot_rlstart" checked_at=$SECONDS
-                ! slot_dead "$slot_rpid" "$slot_rlstart" || slot_break "$checked"
+                if slot_dead "$slot_rpid" "$slot_rlstart"; then
+                    slot_locking=1
+                    if slot_unlink_dead "$slot_dir/lock/owner" "$checked" "$slot_dir/lock.break"; then
+                        rmdir "$slot_dir/lock" 2>/dev/null || true
+                        slot_say "broke the lock of dead pid ${checked%%$'\n'*}"
+                    fi
+                    slot_locking=
+                    [ -z "$slot_pending" ] || { rm -f "$owner"; exit "$slot_pending"; }
+                fi
             fi
         elif ino=$(ls -di "$slot_dir/lock" 2>/dev/null) && read -r ino _ <<<"$ino" && [ -n "$ino" ]; then
-            # Without an owner: the same directory, by its inode, past slot_grace is broken.
+            # Without an owner: the same directory, by its inode, past slot_grace is removed.
             if [ "$ino" != "$idle_ino" ]; then
                 idle_ino=$ino idle_since=$SECONDS
-            elif [ $((SECONDS - idle_since)) -gt "$slot_grace" ] && ! [ -e "$slot_dir/lock/owner" ]; then
-                slot_break ""
+            elif [ $((SECONDS - idle_since)) -gt "$slot_grace" ]; then
+                ! rmdir "$slot_dir/lock" 2>/dev/null || slot_say "broke a lock left without an owner"
                 idle_ino=
             fi
         else
@@ -158,9 +182,9 @@ slot_unlock() {
 }
 
 # Without the lock: collects the slots and queue entries of dead processes, for slot_reclaim, and removes the owner
-# files and broken locks that dead processes left.
+# files and claims to break a lock that dead processes left.
 slot_sweep() {
-    local f status pid
+    local f pid
     slot_dead_files=() slot_dead_texts=()
     for f in "$slot_dir"/slots/* "$slot_dir"/queue/*; do
         [ -f "$f" ] || continue
@@ -181,15 +205,9 @@ slot_sweep() {
         fi
         rm -f "$f"
     done
-    for f in "$slot_dir"/lock.broken.*; do
-        [ -d "$f" ] || continue
-        status=0
-        slot_alive "$f/owner" || status=$?
-        case $status in
-        0) continue ;;
-        2) slot_gone "${f##*.}" || continue ;;
-        esac
-        rm -rf "$f"
+    for f in "$slot_dir"/lock.break.*; do
+        slot_read "$f" && slot_dead "$slot_rpid" "$slot_rlstart" || continue
+        slot_unlink_dead "$f" "$slot_rpid"$'\n'"$slot_rlstart" "$f" || true
     done
     return 0
 }
