@@ -66,10 +66,13 @@ async fn escalations_go_to_the_owner_and_a_registered_human_renews_the_allowance
     let Some((mut bus, mut to_human)) = Bus::start().await else { return };
     bus.ledger = Arc::new(Ledger::memory(bus.dev.clone(), Caps { thread_cost: Some(1.0), ..Caps::default() }));
     let alice: UserId = "alice".parse().unwrap();
-    // The registry looks for the bucket before it exists, then finds it.
+    let (_tracing, retry) = observe_retry(
+        "ants_daemon::people::humans",
+        "no humans bucket; only the humans without an entry are known",
+        None,
+    );
     let _watching = bus.humans.watch(bus.js.clone(), Duration::from_millis(50));
-    // Nothing shows the registry's first lookup, which finds no bucket: the wait is as long as a few round trips.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    timeout(WAIT, retry.notified()).await.expect("the registry could not open the missing humans bucket");
     let config = jetstream::kv::Config { bucket: ants_proto::HUMANS_BUCKET.to_owned(), ..Default::default() };
     let humans = bus.js.create_key_value(config).await.unwrap();
     let entry = ants_proto::HumanEntry::new(alice.clone());

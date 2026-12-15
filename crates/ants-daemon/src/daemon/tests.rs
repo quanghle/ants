@@ -62,6 +62,62 @@ const IDLE: Duration = Duration::from_secs(60);
 /// The window of each consumer the inbox serves ([`Window`]), before it widens.
 const IN_HAND: i64 = 4;
 
+/// Observe a retry diagnostic on this test's current-thread runtime, including spawned tasks.
+fn observe_retry(
+    target: &'static str,
+    message: &'static str,
+    error_prefix: Option<&'static str>,
+) -> (tracing::subscriber::DefaultGuard, Arc<tokio::sync::Notify>) {
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::prelude::*;
+    use tracing_subscriber::{Layer, layer::Context};
+
+    struct Retry {
+        target: &'static str,
+        message: &'static str,
+        error_prefix: Option<&'static str>,
+        seen: Arc<tokio::sync::Notify>,
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for Retry {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if event.metadata().target() == self.target {
+                let mut fields = Fields { retry: self, message: false, error: self.error_prefix.is_none() };
+                event.record(&mut fields);
+                if fields.message && fields.error {
+                    self.seen.notify_one();
+                }
+            }
+        }
+    }
+
+    struct Fields<'a> {
+        retry: &'a Retry,
+        message: bool,
+        error: bool,
+    }
+
+    impl Visit for Fields<'_> {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            match field.name() {
+                "message" => self.message = value == self.retry.message,
+                "error" if let Some(prefix) = self.retry.error_prefix => self.error = value.starts_with(prefix),
+                _ => {}
+            }
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if matches!(field.name(), "message" | "error") {
+                self.record_str(field, &format!("{value:?}"));
+            }
+        }
+    }
+
+    let seen = Arc::new(tokio::sync::Notify::new());
+    let subscriber = tracing_subscriber::registry().with(Retry { target, message, error_prefix, seen: seen.clone() });
+    (tracing::subscriber::set_default(subscriber), seen)
+}
+
 /// dev-a's side of a server: it serves its inbox, and the human sends to it.
 struct Bus {
     _server: Server,
