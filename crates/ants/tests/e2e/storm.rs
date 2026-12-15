@@ -68,20 +68,28 @@ pub fn a_channel_storm_ends_at_the_turn_budget() {
     let mentioned: Vec<String> = (0..storms).map(|_| thread_of(ok(&["post", "#storm", &storm]))).collect();
     let triaged: Vec<String> = (0..storms).map(|_| thread_of(ok(&["post", "#storm", "who", "can", "help?"]))).collect();
 
-    // Quiet: no prompt started and no escalation sent for a while.
-    let activity = || {
-        let log = read_log();
-        log.matches("prompting thread=").count() + log.matches("escalated thread=").count()
-    };
+    let budget_escalations: Vec<_> = mentioned
+        .iter()
+        .chain(&triaged)
+        .map(|thread| (thread, format!("escalated thread={thread} why=\"Turn budget spent\"")))
+        .collect();
+    let activity = |log: &str| log.matches("prompting thread=").count() + log.matches("escalated thread=").count();
     let limit = Duration::from_secs(120 + 600 * stress as u64);
     let start = Instant::now();
-    let (mut last, mut quiet) = (activity(), 0);
+    let (mut last, mut quiet) = (activity(&read_log()), 0);
     while quiet < 3 {
-        assert!(start.elapsed() < limit, "the storms went on past {limit:?}\n{}", logs());
-        // The quiet is what is waited for: three looks a second apart that see no more activity.
+        if start.elapsed() >= limit {
+            let log = read_log();
+            let missing: Vec<_> =
+                budget_escalations.iter().filter(|(_, event)| !log.contains(event)).map(|(thread, _)| thread).collect();
+            panic!("the storms went on past {limit:?}; no turn-budget escalation on {missing:?}\n{}", logs());
+        }
         std::thread::sleep(Duration::from_secs(1));
-        let now = activity();
-        quiet = if now == last { quiet + 1 } else { 0 };
+        let log = read_log();
+        let now = activity(&log);
+        // Under load there can be seconds between prompts before a thread spends its budget.
+        quiet =
+            if now == last && budget_escalations.iter().all(|(_, event)| log.contains(event)) { quiet + 1 } else { 0 };
         last = now;
     }
     let took = start.elapsed();
