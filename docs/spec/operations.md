@@ -139,8 +139,10 @@ are [tasks.md](tasks.md).
   take a machine past the version the signer runs (docs/operations.md, Automatic updates).
 - **Updating.** `ants update` replaces the binary, and the NATS server beside it, with a release checked against its
   published digest, leaving the old one untouched on any failure; running services finish their work in flight and
-  restart on the new binary (docs/operations.md, Platforms and upgrades). `auto_update` lets a daemon check for, or
-  install, new stable releases: opt-in, off by default (docs/operations.md, Automatic updates).
+  restart on the new binary (docs/operations.md, Platforms and upgrades). A daemon restarting for a new binary drains
+  for at most a configurable time, as launchd's `ExitTimeOut` bounds a SIGTERM, then stops the prompts still running
+  and exits for its restart (quang, 2026-12-12, ants-vgf; planned, ants-vgf). `auto_update` lets a daemon check for,
+  or install, new stable releases: opt-in, off by default (docs/operations.md, Automatic updates).
 - **Where releases come from.** ants lives on anthub; GitHub quanghle/ants is a mirror pushed from anthub that builds
   releases from tags (quang, 2026-12-10, ants-lxj); installs come from the GitHub mirror (quang, 2026-12-10,
   ants-lxj). Each release publishes archives for every supported platform with
