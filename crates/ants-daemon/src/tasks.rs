@@ -20,6 +20,7 @@ use async_nats::jetstream;
 use crate::records::direct_kv::{DirectKv, Entry, Lookup};
 
 pub mod attempts;
+pub mod blockers;
 pub mod dispatch;
 pub(crate) mod gate;
 pub mod keeper;

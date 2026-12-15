@@ -187,6 +187,8 @@ pub struct Stuck {
     /// Stuck on a cap 00:00 UTC renews, a daily or pool one (the `daily` of [`crate::limits::caps::Limit`]).
     pub daily: bool,
     pub stall_report: Option<Box<StallReport>>,
+    /// The original stall report that this terminal cap replaces.
+    pub(crate) replaces_report: Option<String>,
 }
 
 impl Stuck {
@@ -196,7 +198,17 @@ impl Stuck {
         let carried = about.and_then(|e| e.escalation.as_deref().cloned());
         let stall_report =
             id.ends_with(STALLED_ID).then(|| Box::new(StallReport { id: id.clone(), earlier: Vec::new() }));
-        Self { reason, request_id: None, notice, stall_report, id, carried, channel: None, daily: false }
+        Self {
+            reason,
+            request_id: None,
+            notice,
+            stall_report,
+            id,
+            carried,
+            channel: None,
+            daily: false,
+            replaces_report: None,
+        }
     }
 
     /// Where the thread's escalation stands once `escalation` went out for it to `to`, about `summary`, under its
@@ -356,6 +368,24 @@ impl Escalator {
         };
         let channel = stuck.channel.clone().or_else(|| pending.as_ref().and_then(|p| p.channel.clone()));
         let stuck = Stuck { channel, ..stuck };
+        if let (Some(id), Some(current)) = (&stuck.replaces_report, pending.as_ref())
+            && (current.is_stall_report(id) || current.sent.as_ref().is_some_and(|sent| sent.id == stuck.id))
+        {
+            let mut terminal = current.clone();
+            terminal.escalation.reason = stuck.reason;
+            terminal.escalation.request_id = stuck.request_id;
+            terminal.stall_report = None;
+            terminal.summary = summary(&stuck.notice.text);
+            let mut stuck = stuck;
+            if terminal.at_owner() {
+                stuck.notice.to = self
+                    .ledger
+                    .escalation_recipient(&thread)
+                    .await?
+                    .unwrap_or_else(|| self.humans.owner_or_default(terminal.owner.as_ref()));
+            }
+            return self.send_pending(terminal, &stuck).await;
+        }
         let origin = self.humans.ant_creator(stuck.notice.creator.as_ref());
         let fresh = Fresh { ant: &self.ant, origin: origin.as_ref(), thread: &thread, reason: stuck.reason };
         let step = next_step(fresh, stuck.request_id, stuck.carried.as_ref(), pending.as_ref());
@@ -375,21 +405,25 @@ impl Escalator {
                 Ok((escalated, None))
             }
             Step::Again(pending) => {
-                // Stored before it is sent, as a climb is, so a retry sends it again and a later post does not.
-                let pending =
-                    Pending { stall_report: stuck.stall_report.clone(), sent: Some(Sent::now(&stuck.id)), ..*pending };
-                self.ledger.set_pending(&thread, Some(pending.clone())).await?;
-                if pending.at_owner() {
-                    return self.to_owner(&pending.escalation, None, &stuck).await;
-                }
-                self.to_chain(&pending.escalation, &pending.to, &stuck.notice.text, &stuck).await?;
-                Ok((chain_of(&pending.escalation, pending.to), None))
+                let pending = Pending { stall_report: stuck.stall_report.clone(), ..*pending };
+                self.send_pending(pending, &stuck).await
             }
             Step::Climb(from) => {
                 let summary = stuck.notice.text.clone();
                 self.climb(*from, &summary, &stuck, pending.is_some()).await
             }
         }
+    }
+
+    /// Store the escalation before delivery so a retry sends to the same recipients under the same id.
+    async fn send_pending(&self, mut pending: Pending, stuck: &Stuck) -> Result<(Escalated, Option<String>)> {
+        pending.sent = Some(Sent::now(&stuck.id));
+        self.ledger.set_pending(&stuck.notice.thread_id, Some(pending.clone())).await?;
+        if pending.at_owner() {
+            return self.to_owner(&pending.escalation, None, stuck).await;
+        }
+        self.to_chain(&pending.escalation, &pending.to, &stuck.notice.text, stuck).await?;
+        Ok((chain_of(&pending.escalation, pending.to), None))
     }
 
     /// End the thread's escalation if it went out under message id `id` and is still the thread's, as one that was
@@ -594,6 +628,7 @@ impl Escalator {
             carried: None,
             channel: pending.channel.clone(),
             daily: false,
+            replaces_report: None,
         }
     }
 

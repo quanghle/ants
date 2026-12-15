@@ -455,7 +455,7 @@ async fn a_prompt_past_its_limit_is_cancelled_and_the_human_told() {
 }
 
 #[tokio::test]
-async fn a_prompt_with_no_progress_is_reported_to_the_chain_then_cancelled_and_the_chain_told_again() {
+async fn cancelling_a_reported_stall_updates_the_escalation_at_level_two() {
     let Some((mut bus, mut to_human)) = Bus::start().await else { return };
     bus.limits = PromptLimits {
         timeout: None,
@@ -463,16 +463,12 @@ async fn a_prompt_with_no_progress_is_reported_to_the_chain_then_cancelled_and_t
         stall_cancel: Some(Duration::from_secs(3)),
         ..PromptLimits::default()
     };
-    let lead: UserId = "lead".parse().unwrap();
+    let [lead, boss, dev_b] = ants(["lead", "boss", "dev-b"]);
     bus.chain = Chain { escalate_to: vec![lead.clone()], after: None, ..Chain::default() };
+    bus.put_colony(&lead, std::slice::from_ref(&boss)).await;
+    let [mut to_lead, mut to_boss, mut to_dev_b] = inboxes(&bus, &[lead.clone(), boss.clone(), dev_b.clone()]).await;
     let (launch, log, _) = fake::launch();
     let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
-    let dev_b: UserId = "dev-b".parse().unwrap();
-    let (mut to_lead, mut to_dev_b) = (
-        bus.client.subscribe(subject::inbox_of(&lead)).await.unwrap(),
-        bus.client.subscribe(subject::inbox_of(&dev_b)).await.unwrap(),
-    );
-    bus.client.flush().await.unwrap();
     let t1 = ThreadId::generate();
     bus.send_from(dev_b.clone(), &t1, "stall").await;
     bus.send_from(dev_b.clone(), &t1, "after").await;
@@ -488,13 +484,28 @@ async fn a_prompt_with_no_progress_is_reported_to_the_chain_then_cancelled_and_t
             report.text
         );
         assert_eq!(log.locked().cancelled, 0, "reported, not cancelled yet");
+        let one = report.escalation.expect("a stall escalation");
+        let ants_proto::Hop::Chain { escalation: two, .. } = one.up(std::slice::from_ref(&boss), 2) else {
+            panic!("lead can climb to boss");
+        };
+        let climbed =
+            Envelope::on_thread(t1.clone(), lead, bus.dev.clone(), "[ants] lead escalated").with_escalation(Some(*two));
+        assert!(bus.escalator().took_climb(&climbed).await.unwrap());
+        assert_eq!(bus.ledger.pending(&t1).await.unwrap().unwrap().escalation.level, 2);
+
         let reply = next_envelope(&mut to_dev_b).await;
         assert_eq!(reply.text, "partial\n\n[ants] No progress for 3s; the prompt was cancelled.");
         assert_eq!(next_reply(&mut to_dev_b).await, (t1.clone(), "after".to_owned()), "the thread goes on");
-        let cancelled = next_envelope(&mut to_lead).await;
+        let pending = bus.ledger.pending(&t1).await.unwrap().expect("terminal cap");
+        assert_eq!((pending.escalation.level, &pending.escalation.leader, pending.to), (2, &boss, vec![boss.clone()]));
+        assert!(pending.stall_report.is_none(), "the cap replaces the report");
+        let cancelled = next_envelope(&mut to_boss).await;
+        assert_eq!(cancelled.escalation.as_deref().map(|e| (e.level, &e.leader)), Some((2, &boss)));
         assert!(cancelled.text.contains("No progress for 3s; needs a decision."), "{}", cancelled.text);
         let quiet = Duration::from_millis(300);
-        assert!(timeout(quiet, to_human.next()).await.is_err(), "the chain is told, no human yet");
+        assert!(timeout(quiet, to_lead.next()).await.is_err(), "no new level-one escalation or recovery notice");
+        assert!(timeout(quiet, to_boss.next()).await.is_err(), "no additional notice to boss");
+        assert!(timeout(quiet, to_human.next()).await.is_err(), "no escalation to the human");
         let ends: Vec<_> = ends_on(&bus, &t1, 2).await.into_iter().map(|(_, end)| end.how).collect();
         assert_eq!(ends, [PromptEnd::Capped, PromptEnd::Replied]);
         ctrl_c.add_permits(1);

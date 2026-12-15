@@ -600,6 +600,13 @@ show, naming no lead and no board as leadless.
 On a colony with a forge, idle eligible pull requests and recurring CI failures are listed there as not judged; with no
 forge they are left out. Overdue wakes are not detected yet.
 
+An ant's MCP `task` tool lists, at the end of its `show` and `why` actions, the blockers naming the task (as its task
+or a related one), each in a line with its kind, task, owner, elapsed time, cause and next safe action, and the
+detectors that could not judge the colony or the task's board. It reads with the ant's credentials, as the CLI does,
+but only what could name the task: the histories of the wait cycles through it and the queue entries of the ants
+holding it, within the tool's 3-second budget (`blockers: not read (timed out)` past it). Tasks are named by id
+alone, never by title; the forge's detectors are not read for a task.
+
 ## Tasks for a person
 
 A task assigned to a human enters no ant's queue. The human gets a notice (`task_assigned`, thread `task-<id>`) in the

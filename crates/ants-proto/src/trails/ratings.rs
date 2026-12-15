@@ -30,9 +30,9 @@ pub const MAX_RATING_TASK: usize = 300;
 pub const MAX_RATING_WHY: usize = 500;
 /// The fewest words of a search ([`Query`]) a text shares to match it, or all of a search of fewer.
 pub const RATING_MATCH_WORDS: usize = 2;
-/// The fewest words of a search a trail's name and description share for it to fit [`Fit::Close`], or all of a search
-/// of fewer.
-pub(crate) const CLOSE_MATCH_WORDS: usize = RATING_MATCH_WORDS + 1;
+/// The share of the best coverage of a search, among the trails matching it, that a trail's name and description cover
+/// for it to fit [`Fit::Close`].
+pub(crate) const CLOSE_COVERAGE: f64 = 0.6;
 /// How long a rating weighs fully: an older one, or one of another script than its trail's current one, weighs half.
 pub const RATING_FULL_WEIGHT: Duration = Duration::from_hours(90 * 24);
 /// Trails a search finds unless asked for another number.
@@ -155,7 +155,10 @@ pub(crate) enum Fit {
     Rated,
     /// Its name and description share [`RATING_MATCH_WORDS`] words, or all of a shorter search.
     Described,
-    /// Its name and description share [`CLOSE_MATCH_WORDS`] words, or all of a shorter search.
+    /// It is [`Fit::Described`], and the weight of the search's words its name and description share is at least
+    /// [`CLOSE_COVERAGE`] of the most any trail's does. A word weighs `ln(1 + N / df)` for `N` texts of which `df` hold
+    /// it, so the words most texts hold ("test", "fix", "run") weigh little and a long description of generic words is
+    /// no closer a fit than a short one, and a word no text holds weighs nothing.
     Close,
 }
 
@@ -190,17 +193,38 @@ impl Query {
         !self.is_empty() && shared >= words.min(self.words.len())
     }
 
-    /// How a trail's name and description fit it: [`Fit::Rated`] when they do not match, the trail then fitting by its
-    /// ratings' tasks if at all.
-    pub(crate) fn fit(&self, name: &TrailName, description: &str) -> Fit {
-        let shared = self.shared(&format!("{name} {description}"));
-        if self.matches_at_least(shared, CLOSE_MATCH_WORDS) {
-            Fit::Close
-        } else if self.matches_at_least(shared, RATING_MATCH_WORDS) {
-            Fit::Described
-        } else {
-            Fit::Rated
-        }
+    /// The stemmed words of a trail's name and description, which [`Query::fits`] weighs.
+    pub(crate) fn own_words(name: &TrailName, description: &str) -> BTreeSet<String> {
+        stemmed(&format!("{name} {description}"))
+    }
+
+    /// How the texts `owns` of trails (or places) fit it, one [`Fit`] each in their order: [`Fit::Rated`] when one
+    /// shares too few words, the trail then fitting by its ratings' tasks if at all.
+    pub(crate) fn fits<'a>(&self, owns: impl IntoIterator<Item = &'a BTreeSet<String>>) -> Vec<Fit> {
+        let owns: Vec<_> = owns.into_iter().collect();
+        let weight = |word: &String| {
+            let holding = owns.iter().filter(|own| own.contains(word)).count();
+            if holding == 0 { 0.0 } else { (1.0 + owns.len() as f64 / holding as f64).ln() }
+        };
+        let weights: BTreeMap<&String, f64> = self.words.iter().map(|word| (word, weight(word))).collect();
+        let shares: Vec<(usize, f64)> = owns
+            .iter()
+            .map(|own| {
+                let shared: Vec<_> = self.words.iter().filter(|word| own.contains(*word)).collect();
+                (shared.len(), shared.iter().map(|word| weights[word]).sum())
+            })
+            .collect();
+        let described = |count: usize| self.matches_at_least(count, RATING_MATCH_WORDS);
+        let best =
+            shares.iter().filter(|(count, _)| described(*count)).map(|(_, covered)| *covered).fold(0.0, f64::max);
+        shares
+            .iter()
+            .map(|&(count, covered)| match () {
+                () if !described(count) => Fit::Rated,
+                () if best > 0.0 && covered + 1e-9 >= CLOSE_COVERAGE * best => Fit::Close,
+                () => Fit::Described,
+            })
+            .collect()
     }
 
     /// Whether a trail's name, its words split on `-` and `_`, with its description, matches.
@@ -295,7 +319,7 @@ pub struct Finder<T> {
 struct Evidence<T> {
     item: T,
     script: Option<String>,
-    fit: Fit,
+    own: BTreeSet<String>,
     alpha: f64,
     beta: f64,
     matching: RatingSummary,
@@ -327,8 +351,8 @@ impl<T> Finder<T> {
 
     /// Add a saved trail, `script` the hash of its current script, and `item` what to find it with.
     pub fn trail(&mut self, name: TrailName, description: &str, script: Option<String>, item: T) {
-        let fit = self.query.fit(&name, description);
-        let evidence = Evidence { item, script, fit, alpha: 1.0, beta: 1.0, matching: RatingSummary::default() };
+        let own = Query::own_words(&name, description);
+        let evidence = Evidence { item, script, own, alpha: 1.0, beta: 1.0, matching: RatingSummary::default() };
         self.trails.insert(name, evidence);
     }
 
@@ -355,13 +379,15 @@ impl<T> Finder<T> {
     /// description fit it, then by their draws for a search on `thread`, highest first, at most `limit`.
     pub fn rank(self, thread: &ThreadId, limit: usize) -> Vec<Found<T>> {
         let seed = self.query.seed(thread);
+        let fits = self.query.fits(self.trails.values().map(|evidence| &evidence.own));
         let mut found: Vec<_> = self
             .trails
             .into_iter()
-            .filter(|(_, evidence)| evidence.fit > Fit::Rated || evidence.matching.counts.total() > 0)
-            .map(|(name, evidence)| {
+            .zip(fits)
+            .filter(|((_, evidence), fit)| *fit > Fit::Rated || evidence.matching.counts.total() > 0)
+            .map(|((name, evidence), fit)| {
                 let draw = beta_draw(&seed, name.as_str(), evidence.alpha, evidence.beta);
-                (evidence.fit, Found { name, item: evidence.item, draw, matching: evidence.matching })
+                (fit, Found { name, item: evidence.item, draw, matching: evidence.matching })
             })
             .collect();
         found.sort_by(|(fit_a, a), (fit_b, b)| {

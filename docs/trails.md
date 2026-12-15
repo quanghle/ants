@@ -1094,12 +1094,16 @@ or `-ly`, then a final `e`, each only when three letters or more remain), and a 
 query's stems, or all of them when the query has fewer; a query without such words (as `CI` or `do it`) matches none,
 and `find_trails` refuses it. Each trail's ratings on matching tasks are counted, a `partly`
 as half worked and half failed, a rating older than 90 days or of a script other than the trail's current one weighing
-half. The trails are ranked by their fit first: a trail whose name and description share three of the query's stems (or
-all of a shorter query) first, then one sharing two, then one found only through its ratings' tasks, whose generic words
-(`test`, `pull`, `request`) match nearly any task body. Within a fit they are ranked by a draw from each one's
-Beta(1 + worked, 1 + failed): proven trails mostly win, and those with few ratings get tried. A description that names
-what the trail is for, and the repository when it serves one only, fits the tasks it serves. The draws are seeded by
-the thread and the query, so a search repeated on a thread ranks alike.
+half. The trails are ranked by their fit first. A trail whose name and description share two of the query's stems (or
+all of a shorter query) fits closely when the weight of the stems it shares is at least three fifths of the most any
+such trail shares, a stem weighing `ln(1 + N/df)` for `N` saved trails of which `df` hold it: `test`, `fix` and `run`,
+which most trails hold, weigh little, `flaky` and `intermittent` much, so a long description of common words is no
+closer a fit than a short one naming what the trail is for. A trail sharing two stems but less weight fits less closely,
+and one found only through its ratings' tasks, whose generic words (`test`, `pull`, `request`) match nearly any task
+body, last. Within a fit they are ranked by a draw from each one's Beta(1 + worked, 1 + failed): proven trails mostly
+win, and those with few ratings get tried. A description that names what the trail is for, and the repository when it
+serves one only, fits the tasks it serves. The draws are seeded by the thread and the query, so a search repeated on a
+thread ranks alike.
 It lists `limit` trails (5 by default, at most 20), each with its description, saver, the share that worked over its
 matching ratings with the counts, how many of them are untrusted runs', or `worth exploring` without any, and its 3
 latest matching ratings with their outcome, `an untrusted run's` where it applies, age, task and reason; a rating dated

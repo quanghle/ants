@@ -453,28 +453,55 @@ mod assistant_first {
     }
 
     #[tokio::test]
-    async fn a_climbed_report_can_be_closed_on_restart_or_replaced_by_the_cancel_cap() {
-        for restart in [true, false] {
-            let (humans, _device) = humans();
-            let (escalator, sent) = escalator(&humans, vec![entry("pa")], Some(Duration::ZERO));
-            let id = "escalation-dev-a-7-1-stalled";
-            let cap = |id: &str| Stuck::new(EscalationReason::Cap, stuck().notice, id.to_owned(), None);
-            escalator.escalate(cap(id)).await.unwrap();
-            escalator.overdue().await.unwrap();
-            assert!(escalator.ledger.pending(&t()).await.unwrap().unwrap().at_owner());
-            take(&sent);
-            if restart {
-                assert!(escalator.withdraw_stale_report(&t()).await.unwrap());
-            } else {
-                assert!(escalator.withdraw(&t(), id, None).await.unwrap());
-            }
-            assert!(take(&sent).is_empty());
-            escalator.escalate(cap("escalation-dev-a-7")).await.unwrap();
-            assert_eq!(take(&sent).len(), 1);
-            assert!(!escalator.withdraw_stale_report(&t()).await.unwrap());
-            assert!(!escalator.withdraw(&t(), id, None).await.unwrap());
-            assert!(escalator.ledger.pending(&t()).await.unwrap().is_some());
+    async fn a_climbed_report_is_withdrawn_on_restart() {
+        let (humans, _device) = humans();
+        let (escalator, sent) = escalator(&humans, vec![entry("pa")], Some(Duration::ZERO));
+        let id = "escalation-dev-a-7-1-stalled";
+        escalator.escalate(Stuck::new(EscalationReason::Cap, stuck().notice, id.to_owned(), None)).await.unwrap();
+        escalator.overdue().await.unwrap();
+        assert!(escalator.ledger.pending(&t()).await.unwrap().unwrap().at_owner());
+        take(&sent);
+        assert!(escalator.withdraw_stale_report(&t()).await.unwrap());
+        assert!(take(&sent).is_empty());
+        assert!(escalator.ledger.pending(&t()).await.unwrap().is_none());
+        assert!(escalator.ledger.reminder(&t()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stall_cancel_replaces_a_climbed_report_at_the_owner_and_retries_there() {
+        let (humans, _device) = humans();
+        let (escalator, sent) = escalator(&humans, vec![entry("pa")], Some(Duration::ZERO));
+        let id = "escalation-dev-a-7-1-stalled";
+        escalator.escalate(Stuck::new(EscalationReason::Cap, stuck().notice, id.to_owned(), None)).await.unwrap();
+        escalator.overdue().await.unwrap();
+        let report = escalator.ledger.pending(&t()).await.unwrap().unwrap();
+        assert!(report.at_owner());
+        take(&sent);
+
+        let mut notice = stuck().notice;
+        notice.text = "No progress for 20m; needs a decision.".to_owned();
+        let mut cap = Stuck::new(EscalationReason::Cap, notice, "escalation-dev-a-7".to_owned(), None);
+        cap.replaces_report = Some("another-report".to_owned());
+        escalator.escalate(cap.clone()).await.unwrap();
+        assert!(take(&sent).is_empty());
+        assert_eq!(escalator.ledger.pending(&t()).await.unwrap(), Some(report.clone()));
+
+        cap.replaces_report = Some(id.to_owned());
+        for _ in 0..2 {
+            assert_eq!(escalator.escalate(cap.clone()).await.unwrap(), Escalated::Owner(p("alice")));
+            let [told] = take(&sent).try_into().unwrap();
+            assert_eq!(told.to, p("alice"));
+            assert_eq!(told.text, cap.notice.text);
+            assert_eq!(told.escalation.as_deref().unwrap().level, report.escalation.level);
+            let pending = escalator.ledger.pending(&t()).await.unwrap().unwrap();
+            assert_eq!(pending.escalation, report.escalation);
+            assert_eq!(pending.to, report.to);
+            assert_eq!(pending.sent.unwrap().id, cap.id);
+            assert!(pending.stall_report.is_none());
+            assert_eq!(escalator.ledger.reminder(&t()).await.unwrap().unwrap().summary, cap.notice.text);
         }
+        assert!(!escalator.withdraw_stale_report(&t()).await.unwrap());
+        assert!(!escalator.withdraw(&t(), id, None).await.unwrap());
     }
 
     #[tokio::test]

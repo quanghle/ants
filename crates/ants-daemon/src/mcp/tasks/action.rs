@@ -9,12 +9,16 @@ use ants_proto::{
     TaskRefusal, TaskRequest, ThreadId,
 };
 use chrono::Utc;
+use futures::FutureExt as _;
 
 use super::show::{
-    dependents, held_resumes, list_board, open_questions, queued, read_task, refused, show_with_details, why,
+    details, held_resumes, list_board, open_questions, queued, read_task, refused, show_with_details, why,
 };
 use super::{TaskAccess, TaskArgs, named, task_id};
 use crate::mcp::Hub;
+
+/// How long `task show` and `task why` wait on what they read beyond the task itself.
+const TASK_READ_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl Hub {
     /// What `task` does: `action` read or changed.
@@ -33,18 +37,20 @@ impl Hub {
             "show" => {
                 let id = needed()?;
                 let history = read_task(access, &id).await?;
+                let colony = self.read_colony().shared();
+                let resume = colony.clone().map(Option::unwrap_or_default);
                 Ok(show_with_details(
                     &history,
-                    dependents(access, &id),
+                    |deadline| Box::pin(details(access, &id, colony, deadline)),
                     Box::pin(open_questions(access, &history.task)),
-                    self.resume_colony(),
-                    std::time::Duration::from_secs(3),
+                    resume,
+                    TASK_READ_BUDGET,
                 )
                 .await)
             }
             "why" => {
                 let id = needed()?;
-                why(access, &id).await
+                why(access, &id, self.read_colony(), TASK_READ_BUDGET).await
             }
             "create" => {
                 let untrusted = self.may_create(thread).await?;
@@ -247,10 +253,12 @@ impl Hub {
         Ok(text)
     }
     async fn resume_colony(&self) -> Vec<ColonyEntry> {
-        tokio::time::timeout(std::time::Duration::from_secs(3), (self.colony)())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default()
+        self.read_colony().await.unwrap_or_default()
+    }
+
+    /// The colony's entries, None when they could not be read within [`TASK_READ_BUDGET`].
+    fn read_colony(&self) -> futures::future::BoxFuture<'static, Option<Vec<ColonyEntry>>> {
+        let read = (self.colony)();
+        Box::pin(async move { tokio::time::timeout(TASK_READ_BUDGET, read).await.ok().and_then(Result::ok) })
     }
 }

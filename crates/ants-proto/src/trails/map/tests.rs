@@ -586,3 +586,37 @@ fn a_start_sharing_more_words_with_the_goal_ranks_above_a_better_credited_one_sh
         assert_eq!(order, ["fix-flaky-test", "gate"]);
     }
 }
+
+#[test]
+fn a_start_whose_long_description_holds_only_common_words_is_no_closer_than_one_with_the_rare_ones() {
+    let mut map = TrailMap::new(day(10));
+    for _ in 0..8 {
+        let taken = took("dev-a", &edge(None, None, "gate"), day(1));
+        map.add(MapRecord::Credit(credit(&taken, RatingOutcome::Worked, CreditSource::Task, day(2))));
+        map.add(MapRecord::Move(taken));
+    }
+    let mut places = vec![
+        (place("gate"), "Check the diff, fix and test and run and review it"),
+        (place("fix-flaky-test"), "Fix a flaky test, find the race"),
+    ];
+    for filler in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+        places.push((place(&format!("{filler}-check")), "fix test run review"));
+    }
+    let query = Query::new("fix a flaky test: race, run review");
+    for _ in 0..30 {
+        let given = places.iter().map(|(place, description)| (place, *description));
+        let starts = map.starts(given, &query, &ThreadId::generate());
+        assert_eq!(starts[0].summary.edge.to.to_string(), "fix-flaky-test");
+    }
+}
+
+#[test]
+fn starts_count_each_place_once_with_its_last_description() {
+    let map = TrailMap::new(day(10));
+    let gate = place("gate");
+    let lint = place("lint");
+    let places = [(&gate, "fix test"), (&gate, "fix test"), (&lint, "fix test"), (&lint, "review diff")];
+    let starts = map.starts(places, &Query::new("fix test"), &ThreadId::generate());
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].summary.edge.to, gate);
+}
