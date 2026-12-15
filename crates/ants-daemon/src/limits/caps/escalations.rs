@@ -47,6 +47,28 @@ pub struct Pending {
     /// answered, or, out of a daily or pool cap's allowance, until the next UTC day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent: Option<Sent>,
+    /// Original stall report, retained across changes of level and delivery id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_report: Option<Box<StallReport>>,
+}
+
+/// Identity and earlier recipients of a report that can recover after climbing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StallReport {
+    pub id: String,
+    pub earlier: Vec<UserId>,
+}
+
+impl Pending {
+    pub fn report_for_climb(&self) -> Option<Box<StallReport>> {
+        let mut report = self.stall_report.clone()?;
+        for to in &self.to {
+            if !report.earlier.contains(to) {
+                report.earlier.push(to.clone());
+            }
+        }
+        Some(report)
+    }
 }
 
 /// A message id an escalation went out under ([`crate::escalation::Stuck::id`]), and on which UTC day.
@@ -85,6 +107,7 @@ impl Pending {
             summary,
             channel: None,
             question: notice.question.clone().map(Box::new),
+            stall_report: None,
             sent: None,
         }
     }
@@ -139,6 +162,27 @@ impl Ended {
 }
 
 impl Ledger {
+    /// End the thread's escalation if its stall report or last delivery has message id `id`, with its reminder and the human it
+    /// reached, and leave the thread's spend and allowance alone. What it ended is empty when the thread's escalation
+    /// is another's, or none.
+    pub async fn end_sent(&self, thread: &ThreadId, id: &str) -> Result<Ended> {
+        self.update(thread, |spent| {
+            if !spent.escalation.as_ref().is_some_and(|p| {
+                p.stall_report.as_ref().is_some_and(|report| report.id == id)
+                    || p.sent.as_ref().is_some_and(|sent| sent.id == id)
+            }) {
+                return (false, Ended::default());
+            }
+            let ended = Ended {
+                escalation: spent.escalation.take(),
+                reminder: spent.reminder.take(),
+                reached: spent.reached.take(),
+            };
+            (true, ended)
+        })
+        .await
+    }
+
     /// The reminder of the thread's escalation, if it has one.
     pub async fn reminder(&self, thread: &ThreadId) -> Result<Option<Reminder>> {
         Ok(self.thread(thread).await?.reminder)
@@ -263,6 +307,7 @@ impl Ledger {
     ) -> Result<bool> {
         self.update(thread, |spent| match &mut spent.escalation {
             Some(p) if escalation.level > p.escalation.level => {
+                p.stall_report = p.report_for_climb();
                 (p.escalation, p.to, p.renewed_by, p.deadline) = (escalation.clone(), to, None, deadline);
                 // A member sent this level, not the stuck ant: the ant's next stuck message sends it once.
                 p.sent = None;
@@ -314,6 +359,7 @@ mod tests {
             summary,
             channel: None,
             question: None,
+            stall_report: None,
             sent: None,
         }
     }

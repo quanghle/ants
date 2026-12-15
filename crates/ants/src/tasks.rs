@@ -8,12 +8,13 @@
 use std::str::FromStr;
 
 use ants_client::questions::Open;
-use ants_client::tasks::StoredTask;
+use ants_client::tasks::{Resume, StoredTask};
 use ants_daemon::tasks::Stores;
 use ants_daemon::tasks::keeper::Asker;
 use ants_proto::{
-    Assignee, Board, DepKind, Humans, Requester, TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskChange, TaskEvent, TaskId,
-    TaskKind, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskSet, TaskState, TeamDirectory, UserId, WaitKind,
+    Assignee, Board, ColonyEntry, DepKind, Humans, Requester, TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskChange,
+    TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskSet, TaskState, TeamDirectory,
+    UserId, WaitKind,
 };
 use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Utc};
@@ -268,13 +269,18 @@ pub fn assignee_label(task: &Task) -> String {
 }
 
 /// `tasks` as a table: id, priority, state at `now`, assignee, area and title.
-pub fn table<'a>(set: &TaskSet, tasks: impl IntoIterator<Item = &'a Task>, now: DateTime<Utc>) -> String {
+pub fn table<'a>(
+    set: &TaskSet,
+    tasks: impl IntoIterator<Item = &'a Task>,
+    colony: &[ColonyEntry],
+    now: DateTime<Utc>,
+) -> String {
     let mut rows = vec![["ID", "P", "STATE", "ASSIGNEE", "AREA", "TITLE"].map(str::to_owned).to_vec()];
     for task in tasks {
         rows.push(vec![
             task.id.to_string(),
             task.priority.to_string(),
-            status(set, task, now).to_owned(),
+            Resume::of(task, colony, now).map_or_else(|| status(set, task, now).to_owned(), |resume| resume.label(now)),
             assignee_label(task),
             task.area.clone().unwrap_or_else(|| "-".to_owned()),
             excerpt(&task.title, TITLE_WIDTH),
@@ -313,10 +319,20 @@ fn asks_text(question: &Open, now: DateTime<Utc>) -> String {
 
 /// Task `task`, its last record at stream sequence `last`, as `ants task show` prints it at `now`, with the questions of
 /// `asked` that are on its threads.
-pub fn show_lines(set: &TaskSet, task: &Task, last: u64, asked: &[Open], now: DateTime<Utc>) -> Vec<String> {
+pub fn show_lines(
+    set: &TaskSet,
+    task: &Task,
+    last: u64,
+    asked: &[Open],
+    resume: Option<&Resume>,
+    now: DateTime<Utc>,
+) -> Vec<String> {
     let mut lines = vec![format!("{} {}: {}", task.kind.as_str(), task.id, task.title)];
     let mut field = |label: &str, value: String| lines.push(format!("  {label}: {value}"));
     field("state", format!("{} (record {last})", status(set, task, now)));
+    if let Some(resume) = resume {
+        field("execution", resume.detail(now));
+    }
     field("priority", task.priority.to_string());
     field("assignee", task.assignee.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string));
     if let Some(area) = &task.area {
@@ -359,21 +375,7 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, asked: &[Open], now: Da
         field("children", children.join(", "));
     }
     if let Some(attempt) = &task.attempt {
-        let ended = attempt.ended.as_ref().map_or_else(
-            || format!("live for {}", short(since(attempt.started_at, now))),
-            |e| format!("ended {} {} ago", e.end.as_str(), short(since(e.at, now))),
-        );
-        let branch = attempt.branch.as_ref().map_or_default(|b| {
-            format!(", branch {}{}", b.name, if b.unpushed { " (commits not pushed)" } else { "" })
-        });
-        let place = task.thread_channel(&attempt.thread).map_or_default(|channel| format!(" in #{channel}"));
-        field(
-            "attempt",
-            format!(
-                "{} by {} on {}{place} from {}, {ended}{branch}",
-                attempt.fence, attempt.ant, attempt.thread, attempt.machine
-            ),
-        );
+        field("attempt", attempt_text(task, attempt, now));
         field("trail", crate::text::one_line(&ants_client::tasks::trail_text(attempt), TRAIL_WIDTH));
     }
     if let Some(why) = ants_client::tasks::trail_gate(task) {
@@ -412,6 +414,22 @@ pub fn show_lines(set: &TaskSet, task: &Task, last: u64, asked: &[Open], now: Da
         }
     }
     lines
+}
+
+fn attempt_text(task: &Task, attempt: &ants_proto::Attempt, now: DateTime<Utc>) -> String {
+    let ended = attempt.ended.as_ref().map_or_else(
+        || format!("live for {}", short(since(attempt.started_at, now))),
+        |e| format!("ended {} {} ago", e.end.as_str(), short(since(e.at, now))),
+    );
+    let branch = attempt
+        .branch
+        .as_ref()
+        .map_or_default(|b| format!(", branch {}{}", b.name, if b.unpushed { " (commits not pushed)" } else { "" }));
+    let place = task.thread_channel(&attempt.thread).map_or_default(|channel| format!(" in #{channel}"));
+    format!(
+        "{} by {} on {}{place} from {}, {ended}{branch}",
+        attempt.fence, attempt.ant, attempt.thread, attempt.machine
+    )
 }
 
 /// What a wait waits on: `pull_request https://…`, or `time`.
@@ -504,7 +522,7 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         TaskChange::Linked { link } => format!("linked {}", link_text(link)),
         TaskChange::Unlinked { link } => format!("unlinked {}", link_text(link)),
         TaskChange::ReferenceRemoved { url } => format!("removed reference {url}"),
-        TaskChange::Noted { note } => format!("note: {}", crate::text::one_line(note, REASON_WIDTH)),
+        TaskChange::Noted { note, .. } => format!("note: {}", crate::text::one_line(note, REASON_WIDTH)),
         TaskChange::Edited { no_trail: Some(true), .. } => "edited: no_trail set".to_owned(),
         TaskChange::Edited { no_trail: Some(false), .. } => "edited: no_trail cleared".to_owned(),
         change => change.name().replace('_', " "),

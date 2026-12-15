@@ -127,6 +127,55 @@ pub struct ColonyEntry {
     /// codex and copilot-sdk do. Missing when it does not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mcp: bool,
+    /// Recent task wakes as observed by the serving daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_telemetry: Option<WakeTelemetry>,
+}
+
+/// Most current task wakes advertised by a worker.
+pub const MAX_WAKE_RECORDS: usize = 32;
+
+/// Bounded wake lifecycle evidence, including receipts for current wakes that started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeTelemetry {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wakes: Vec<WakeRecord>,
+}
+
+/// The earliest observed times for one task wake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeRecord {
+    pub task: crate::TaskId,
+    pub fence: u64,
+    pub wake_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub reconcile_attempts: u8,
+    /// Most recent observed capacity hold before this wake was admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_hold: Option<WakeCapacityHold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciled_at: Option<DateTime<Utc>>,
+}
+
+/// Why the pool could not admit a delivered task wake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeCapacityHold {
+    /// No harness slot was available to the wake.
+    PoolAtCapacity,
+    /// At least one full slot was reserved for a parked attempt's watched background work.
+    WatchedBackground,
 }
 
 fn default_turn_budget() -> u32 {
@@ -387,6 +436,7 @@ mod tests {
             paused: None,
             drift: Vec::new(),
             mcp: false,
+            wake_telemetry: None,
         }
     }
 

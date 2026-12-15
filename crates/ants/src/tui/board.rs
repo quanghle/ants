@@ -67,7 +67,7 @@ impl Boards {
         now: DateTime<Utc>,
     ) -> Option<BoardView> {
         let view = BoardView::of(self.board(prefix)?, &self.set, directory, now);
-        Some(view.with_questions(&self.set, asked).with_caps(colony, now))
+        Some(view.with_questions(&self.set, asked).with_caps(colony, now).with_resumes(&self.set, colony, now))
     }
 
     /// How many tasks of the board `prefix` are open, and how many stalled.

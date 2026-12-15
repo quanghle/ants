@@ -142,6 +142,9 @@ async fn request_and_retire_ant_are_offered_to_managers_and_request_returns_once
     let offered = names(&http_client(&url, &token).await).await;
     assert!(!offered.contains(&"request_ant".to_owned()) && !offered.contains(&"retire_ant".to_owned()));
 
+    let held = crate::limits::held::Held::default();
+    mcp.with_held(held.clone());
+    let watch = held.watch(&thread);
     let asked = Arc::new(StdMutex::new(Vec::<AntAsk>::new()));
     let retired = Arc::new(StdMutex::new(Vec::<RetireAsk>::new()));
     let (seen, seen_retired) = (asked.clone(), retired.clone());
@@ -153,6 +156,7 @@ async fn request_and_retire_ant_are_offered_to_managers_and_request_returns_once
                 return Box::pin(async { Ok("Retired dev-a-docs.".to_owned()) });
             }
         };
+        assert!(held.watch(&ask.thread).is_held());
         seen.locked().push(ask.clone());
         Box::pin(async move {
             match ask.name.as_str() {
@@ -171,6 +175,7 @@ async fn request_and_retire_ant_are_offered_to_managers_and_request_returns_once
         "overrides": {"model": "gpt-5", "prompt_timeout": "10m"},
     });
     let (ok, text) = call(&client, "request_ant", args).await;
+    assert!(!watch.is_held());
     assert!(ok && text.starts_with("Added dev-a-docs.") && text.contains("is in the colony"), "{text}");
     let ask = asked.locked()[0].clone();
     assert_eq!(
@@ -182,10 +187,12 @@ async fn request_and_retire_ant_are_offered_to_managers_and_request_returns_once
 
     let args = serde_json::json!({"name": "dev-a-x", "template": "worker", "reason": "x", "timeout": "1m"});
     let (ok, text) = call(&client, "request_ant", args).await;
+    assert!(!watch.is_held());
     assert!(!ok && text.contains("the signer refused it"), "{text}");
     assert_eq!(asked.locked()[1].wait, Duration::from_mins(1));
     let args = serde_json::json!({"name": "dev-a-y", "template": "worker", "reason": "y", "overrides": {"x": 1}});
     let (ok, text) = call(&client, "request_ant", args).await;
+    assert!(!watch.is_held());
     assert!(!ok && text.contains("overrides"), "{text}");
     assert_eq!(asked.locked().len(), 2, "a malformed request goes nowhere");
 

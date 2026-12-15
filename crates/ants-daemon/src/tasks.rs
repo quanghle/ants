@@ -31,6 +31,7 @@ pub mod reviews;
 mod tests;
 mod view;
 pub mod waits;
+pub(crate) mod wake_progress;
 
 /// The stores of the tasks, and those the keeper checks a change against: the team directory, the ants' identity
 /// records and the humans' entries.

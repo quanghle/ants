@@ -583,11 +583,14 @@ async fn a_daemon_managing_the_nats_server_goes_on_with_no_ants() {
 
 #[test]
 fn duration_flags_need_a_unit() {
-    let p = args("--idle-timeout 90s --prompt-timeout 0 --approval-timeout 1h30m").options.apply(ant("dev-a"));
+    let p = args("--idle-timeout 90s --prompt-timeout 0 --approval-timeout 1h30m --stall-report 5m --stall-cancel 0")
+        .options
+        .apply(ant("dev-a"));
     assert_eq!(
         (p.idle_timeout, p.prompt_timeout, p.approval_timeout),
         (Duration::from_secs(90), Duration::ZERO, Duration::from_mins(90))
     );
+    assert_eq!((p.stall_report, p.stall_cancel), (Duration::from_mins(5), Duration::ZERO));
     for line in ["--idle-timeout 90", "--idle-timeout-secs 90", "--prompt-timeout 1.5h"] {
         assert!(Cmd::try_parse_from(std::iter::once("daemon").chain(line.split_whitespace())).is_err(), "{line}");
     }

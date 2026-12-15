@@ -32,6 +32,8 @@ Review changes for correctness."""
             worktrees = true
             idle_timeout = "1m"
             prompt_timeout = "0"
+            stall_report = "5m"
+            stall_cancel = "0"
             max_tool_calls = 50
             max_thread_cost = 2.5
             max_daily_tokens = 1000000
@@ -78,7 +80,16 @@ Review changes for correctness."""
              [ants memory]\nUse the memory MCP server.\n\n[ants tasks]\nUse the tracker CLI."
     );
     assert_eq!(config.harness.env.get("TRACKER_DB").map(String::as_str), Some("/srv/ants/dev-a/tasks.db"));
-    assert_eq!(config.harness.limits, PromptLimits { timeout: None, max_tool_calls: Some(50) }, "0 is no limit");
+    assert_eq!(
+        config.harness.limits,
+        PromptLimits {
+            timeout: None,
+            max_tool_calls: Some(50),
+            stall_report: Some(Duration::from_mins(5)),
+            stall_cancel: None
+        },
+        "0 is no limit"
+    );
     let caps = Caps { thread_cost: Some(2.5), daily_tokens: Some(1_000_000), ..Caps::default() };
     assert_eq!(config.spending.caps, caps);
     assert_eq!(config.spending.warn_percent, 90);

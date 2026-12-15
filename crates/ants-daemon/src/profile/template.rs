@@ -11,7 +11,7 @@
 //! models = { "claude-sonnet-4-5" = "high", "claude-haiku-4-5" = "max" }   # model ID -> highest reasoning effort
 //! contexts = ["default"]                 # allowlist; none: the harness default only
 //! max_daily_cost = 10.0                  # ceilings, also the defaults: max_thread_tokens/cost, max_daily_tokens/cost,
-//! max_harnesses = 2                      # max_harnesses, prompt_timeout, max_tool_calls
+//! max_harnesses = 2                      # max_harnesses, prompt_timeout, stall_report, stall_cancel, max_tool_calls
 //! allow = ["read", "search"]             # rules every ant from it has
 //! allow_sets = { build = ["execute:cargo build*", "execute:cargo test*"] }   # named sets a request picks from
 //! pool_daily_cost = 40.0                 # all its ants together in a UTC day; also pool_daily_tokens
@@ -41,7 +41,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config::{
     Ant, DEFAULT_APPROVAL_TIMEOUT, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_HARNESSES, DEFAULT_MAX_TOOL_CALLS,
-    DEFAULT_PROMPT_TIMEOUT, DEFAULT_SPEND_WARN_PERCENT,
+    DEFAULT_PROMPT_TIMEOUT, DEFAULT_SPEND_WARN_PERCENT, DEFAULT_STALL_CANCEL, DEFAULT_STALL_REPORT,
 };
 use crate::publish::Publish;
 use crate::worktrees::Base;
@@ -134,6 +134,10 @@ pub struct AntTemplate {
     pub turn_budget: Option<u32>,
     #[serde(default = "default_prompt_timeout", deserialize_with = "ants_proto::duration::deserialize")]
     pub prompt_timeout: Duration,
+    #[serde(default = "default_stall_report", deserialize_with = "ants_proto::duration::deserialize")]
+    pub stall_report: Duration,
+    #[serde(default = "default_stall_cancel", deserialize_with = "ants_proto::duration::deserialize")]
+    pub stall_cancel: Duration,
     #[serde(default = "default_max_tool_calls")]
     pub max_tool_calls: usize,
     /// Tool rules every ant from it has.
@@ -207,6 +211,14 @@ fn default_prompt_timeout() -> Duration {
     DEFAULT_PROMPT_TIMEOUT
 }
 
+fn default_stall_report() -> Duration {
+    DEFAULT_STALL_REPORT
+}
+
+fn default_stall_cancel() -> Duration {
+    DEFAULT_STALL_CANCEL
+}
+
 fn default_max_tool_calls() -> usize {
     DEFAULT_MAX_TOOL_CALLS
 }
@@ -270,12 +282,26 @@ pub struct Request {
         skip_serializing_if = "Option::is_none"
     )]
     pub prompt_timeout: Option<Duration>,
+    #[serde(
+        default,
+        deserialize_with = "optional_duration",
+        serialize_with = "format_duration",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stall_report: Option<Duration>,
+    #[serde(
+        default,
+        deserialize_with = "optional_duration",
+        serialize_with = "format_duration",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stall_cancel: Option<Duration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tool_calls: Option<usize>,
 }
 
 /// The keys of a [`Request`].
-pub const REQUEST_KEYS: [&str; 17] = [
+pub const REQUEST_KEYS: [&str; 19] = [
     "workdir",
     "harness",
     "model",
@@ -292,6 +318,8 @@ pub const REQUEST_KEYS: [&str; 17] = [
     "max_daily_cost",
     "max_harnesses",
     "prompt_timeout",
+    "stall_report",
+    "stall_cancel",
     "max_tool_calls",
 ];
 
@@ -464,6 +492,8 @@ impl AntTemplate {
             worktrees: self.worktrees,
             idle_timeout: self.idle_timeout,
             prompt_timeout: ceiling.limit("prompt_timeout", request.prompt_timeout, self.prompt_timeout)?,
+            stall_report: ceiling.limit("stall_report", request.stall_report, self.stall_report)?,
+            stall_cancel: ceiling.limit("stall_cancel", request.stall_cancel, self.stall_cancel)?,
             max_tool_calls: ceiling.limit("max_tool_calls", request.max_tool_calls, self.max_tool_calls)?,
             max_thread_tokens: ceiling.cap("max_thread_tokens", request.max_thread_tokens, self.max_thread_tokens)?,
             max_thread_cost: ceiling.cap("max_thread_cost", request.max_thread_cost, self.max_thread_cost)?,
@@ -667,6 +697,7 @@ mod tests {
             max_thread_tokens = 1000
             max_harnesses = 2
             prompt_timeout = "20m"
+            stall_report = "5m"
             max_tool_calls = 0
             allow = ["read"]
             allow_sets = { build = ["execute:cargo build*", "read"] }
@@ -709,6 +740,7 @@ mod tests {
         assert_eq!((ant.max_daily_cost, ant.max_thread_tokens, ant.max_thread_cost), (Some(10.0), Some(1000), None));
         assert_eq!((ant.max_harnesses, ant.max_tool_calls), (2, 0));
         assert_eq!(ant.prompt_timeout, Duration::from_mins(20));
+        assert_eq!((ant.stall_report, ant.stall_cancel), (Duration::from_mins(5), DEFAULT_STALL_CANCEL));
         assert_eq!((ant.allow, ant.escalate_to), (vec!["read".to_owned()], vec![id("lead")]));
         assert_eq!((ant.whoami.as_deref(), ant.worktrees, ant.env.len()), (Some("Work."), Some(true), 1));
         assert_eq!(ant.fallback, ["copilot", ":haiku"], "whichever harness and model the ant runs");
@@ -747,6 +779,8 @@ mod tests {
             max_thread_cost: Some(99.0),
             max_harnesses: Some(1),
             prompt_timeout: Some(Duration::from_mins(5)),
+            stall_report: Some(Duration::from_mins(2)),
+            stall_cancel: Some(Duration::from_mins(9)),
             max_tool_calls: Some(50),
             allow_sets: vec!["build".to_owned()],
             whoami: Some("Review.".to_owned()),
@@ -755,6 +789,7 @@ mod tests {
         let ant = t.resolve(&id("lead"), &id("lead-b"), &less).unwrap();
         assert_eq!((ant.max_daily_cost, ant.max_thread_cost), (Some(2.5), Some(99.0)), "no ceiling, no bound");
         assert_eq!((ant.max_harnesses, ant.max_tool_calls, ant.prompt_timeout), (1, 50, Duration::from_mins(5)));
+        assert_eq!((ant.stall_report, ant.stall_cancel), (Duration::from_mins(2), Duration::from_mins(9)));
         assert_eq!(ant.allow, ["read", "execute:cargo build*"]);
         assert_eq!(ant.whoami.as_deref(), Some("Review."));
 
@@ -780,6 +815,8 @@ mod tests {
                 "prompt_timeout 0 (no limit) is above 20m",
             ),
             (Request { prompt_timeout: Some(Duration::from_hours(1)), ..sonnet.clone() }, "prompt_timeout 1h is above"),
+            (Request { stall_report: Some(Duration::from_mins(6)), ..sonnet.clone() }, "stall_report 6m is above 5m"),
+            (Request { stall_cancel: Some(Duration::ZERO), ..sonnet.clone() }, "stall_cancel 0 (no limit) is above"),
             (Request { allow_sets: vec!["all".to_owned()], ..sonnet.clone() }, "has no allow set all (it has: build)"),
             (Request { workdir: Some("/".into()), ..sonnet.clone() }, "workdir / is not in the workdirs"),
         ] {

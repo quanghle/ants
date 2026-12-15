@@ -112,6 +112,14 @@ pub struct AntOptions {
     /// goes to the human (a duration such as 90s, 10m or 1h; 0 for no limit; default: 30m).
     #[arg(long, value_name = "DURATION", value_parser = ants_proto::duration::parse)]
     prompt_timeout: Option<Duration>,
+    /// How long a prompt may show no progress (no tool call starting or changing status, no text) before the thread's
+    /// chain is told, the prompt going on (a duration such as 90s, 10m or 1h; 0 for never; default: 10m).
+    #[arg(long, value_name = "DURATION", value_parser = ants_proto::duration::parse)]
+    stall_report: Option<Duration>,
+    /// How long a prompt may show no progress before it is cancelled (a duration such as 90s, 10m or 1h; 0 for never;
+    /// default: 20m).
+    #[arg(long, value_name = "DURATION", value_parser = ants_proto::duration::parse)]
+    stall_cancel: Option<Duration>,
     /// Tool calls a prompt may start before it is cancelled and the thread goes to the human; 0 for no limit
     /// (default: 300).
     #[arg(long)]
@@ -160,6 +168,8 @@ impl AntOptions {
             || self.no_worktrees
             || self.idle_timeout.is_some()
             || self.prompt_timeout.is_some()
+            || self.stall_report.is_some()
+            || self.stall_cancel.is_some()
             || self.max_tool_calls.is_some()
             || self.max_thread_tokens.is_some()
             || self.max_thread_cost.is_some()
@@ -218,6 +228,12 @@ impl AntOptions {
         }
         if let Some(timeout) = self.prompt_timeout {
             p.prompt_timeout = timeout;
+        }
+        if let Some(timeout) = self.stall_report {
+            p.stall_report = timeout;
+        }
+        if let Some(timeout) = self.stall_cancel {
+            p.stall_cancel = timeout;
         }
         if let Some(n) = self.max_tool_calls {
             p.max_tool_calls = n;

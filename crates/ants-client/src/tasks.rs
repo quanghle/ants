@@ -6,11 +6,15 @@
 //! daemon's (`ants_daemon::tasks`) for an ant, the CLI and `ants signer`, both by batched direct gets naming no
 //! subject, skipping the messages a stream relayed.
 
+use std::fmt::Write as _;
+
 use ants_proto::{
-    Attempt, AttemptTrails, Board, Task, TaskDue, TaskEvent, TaskId, TaskRecord, TaskRefusal, TrailExemption, due_order,
+    Attempt, AttemptTrails, Board, ColonyEntry, Task, TaskDue, TaskEvent, TaskId, TaskRecord, TaskRefusal, TaskState,
+    TrailExemption, Wait, WaitFiring, WaitKind, WaitOutcome, WakeCapacityHold, due_order,
 };
 #[cfg(doc)]
 use ants_proto::{BOARDS_BUCKET, TASK_QUEUE_BUCKET, TASKS_BUCKET};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// A message a writer put under a key of a bucket, read back: its stream sequence, its key, and its value, None for a
@@ -44,6 +48,163 @@ pub struct BoardTasks {
     pub tasks: Vec<StoredTask>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreadable: Vec<TaskRefusal>,
+}
+
+/// Execution evidence of the live attempt's fired wait, shared by board readers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Resume {
+    pub state: ResumeState,
+    pub attempt_fence: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_id: Option<String>,
+    pub fired_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admitted_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_started_at: Option<DateTime<Utc>>,
+    pub kind: WaitKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    pub outcome: WaitOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity_hold: Option<WakeCapacityHold>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeState {
+    Queued,
+    Delivered,
+    Admitted,
+    Started,
+    Unknown,
+}
+
+impl Resume {
+    /// Whether reading the worker's colony entry can contribute evidence for this task.
+    pub fn needs_evidence(task: &Task) -> bool {
+        Self::firing(task).is_some_and(|(_, _, fired)| fired.outcome != WaitOutcome::Answered)
+    }
+
+    fn firing(task: &Task) -> Option<(&Attempt, &Wait, &WaitFiring)> {
+        let attempt = task.live_attempt()?;
+        let wait = task.wait.as_ref().filter(|w| w.fence == attempt.fence && task.state == TaskState::Active)?;
+        Some((attempt, wait, wait.fired.as_ref()?))
+    }
+
+    /// Project the most advanced observed milestone of the live attempt's current fired wait.
+    ///
+    /// A current firing without matching evidence is unknown. Ownership and readiness are unchanged.
+    pub fn of(task: &Task, colony: &[ColonyEntry], now: DateTime<Utc>) -> Option<Self> {
+        let (attempt, wait, fired) = Self::firing(task)?;
+        let wake_id = (fired.outcome != WaitOutcome::Answered).then(|| wait.wake_id(&task.id));
+        let observation = wake_id.as_ref().and_then(|id| {
+            let worker = colony
+                .iter()
+                .filter(|entry| entry.ant == attempt.ant && crate::teams::is_live(entry, now))
+                .max_by_key(|entry| entry.heartbeat_at)?;
+            let telemetry = worker.wake_telemetry.as_ref().filter(|evidence| evidence.version == 1)?;
+            telemetry
+                .wakes
+                .iter()
+                .find(|record| record.task == task.id && record.fence == attempt.fence && record.wake_id == *id)
+        });
+        let queued_at = observation.and_then(|record| record.queued_at);
+        let delivered_at = observation.and_then(|record| record.delivered_at);
+        let admitted_at = observation.and_then(|record| record.admitted_at);
+        let turn_started_at = observation.and_then(|record| record.started_at);
+        let state = match (turn_started_at, admitted_at, delivered_at, queued_at) {
+            (Some(_), _, _, _) => ResumeState::Started,
+            (_, Some(_), _, _) => ResumeState::Admitted,
+            (_, _, Some(_), _) => ResumeState::Delivered,
+            (_, _, _, Some(_)) => ResumeState::Queued,
+            _ => ResumeState::Unknown,
+        };
+        Some(Self {
+            state,
+            attempt_fence: wait.fence,
+            wake_id: observation.map(|record| record.wake_id.clone()),
+            fired_at: fired.at,
+            queued_at,
+            delivered_at,
+            admitted_at,
+            turn_started_at,
+            kind: wait.kind,
+            on: wait.on.clone(),
+            outcome: fired.outcome,
+            capacity_hold: observation
+                .filter(|_| admitted_at.is_none() && turn_started_at.is_none())
+                .and_then(|record| record.capacity_hold),
+        })
+    }
+
+    /// A compact description for a task row, including the age of the current pending stage.
+    pub fn label(&self, now: DateTime<Utc>) -> String {
+        let reason = match self.outcome {
+            WaitOutcome::Fired => "finished",
+            WaitOutcome::Answered => "answered",
+            WaitOutcome::Supplied => "supplied",
+            WaitOutcome::Deadline => "deadline reached",
+            WaitOutcome::CannotFire => "unable to fire",
+        };
+        let status = match self.state {
+            ResumeState::Queued => format!("queued for {}", age(self.queued_at, now)),
+            ResumeState::Delivered => format!("delivered {} ago", age(self.delivered_at, now)),
+            ResumeState::Admitted => format!("admitted {} ago", age(self.admitted_at, now)),
+            ResumeState::Started => "started".to_owned(),
+            ResumeState::Unknown => "status unknown".to_owned(),
+        };
+        let hold = match self.capacity_hold {
+            Some(WakeCapacityHold::PoolAtCapacity) => ", held for harness capacity",
+            Some(WakeCapacityHold::WatchedBackground) => ", held for watched background work",
+            None => "",
+        };
+        format!("resume {status}{hold} ({} {reason})", self.kind.as_str().replace('_', " "))
+    }
+
+    /// The execution label and elapsed intervals for stages with observations at both ends.
+    pub fn detail(&self, now: DateTime<Utc>) -> String {
+        let mut label = self.label(now);
+        if let Some(at) = self.turn_started_at {
+            let _ = write!(label, " at {}", at.to_rfc3339());
+        } else if matches!(self.state, ResumeState::Delivered | ResumeState::Admitted)
+            && let Some(at) = self.queued_at
+        {
+            let _ = write!(label, ", queued {} ago", age(Some(at), now));
+        }
+        for (stage, from, until) in [
+            ("queue to delivery", self.queued_at, self.delivered_at),
+            ("delivery to admission", self.delivered_at, self.admitted_at),
+            ("admission to observed start", self.admitted_at, self.turn_started_at),
+            ("queue to observed start", self.queued_at, self.turn_started_at),
+        ] {
+            if let (Some(from), Some(until)) = (from, until)
+                && until >= from
+            {
+                let _ = write!(label, ", {stage} {}", short_delay(until - from));
+            }
+        }
+        label
+    }
+}
+
+fn age(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
+    short_delay(at.map_or_else(chrono::TimeDelta::zero, |at| (now - at).max(chrono::TimeDelta::zero())))
+}
+
+fn short_delay(elapsed: chrono::TimeDelta) -> String {
+    let seconds = elapsed.num_seconds();
+    match seconds {
+        0 if elapsed.num_milliseconds() > 0 => format!("{}ms", elapsed.num_milliseconds()),
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86400),
+    }
 }
 
 /// The history of the task whose key's messages are `messages`, oldest first: None when it has none. Refused as

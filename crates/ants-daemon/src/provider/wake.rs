@@ -7,7 +7,7 @@
 //! [`WAKES_PER_HOUR`] times an hour. A request replacing an earlier one withdraws that one's message first, and a
 //! watcher's wake names the message only when the withdrawal won ([`ants_proto::WatchWake::replaces`]).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -23,6 +23,8 @@ use crate::pool::SessionStore;
 use crate::records::direct_kv::{DirectKv, Lookup};
 use crate::records::owners::Owners;
 use crate::sync::MutexExt as _;
+use crate::tasks::dispatch::{AttemptWake, wake_attempt};
+use crate::tasks::wake_progress::{Progress, Stage};
 
 /// The most wake requests that wake an ant within an hour; repeats of one already sent do not count.
 pub const WAKES_PER_HOUR: usize = 60;
@@ -139,6 +141,12 @@ impl OwnWakes {
         text: &str,
         replaces: Option<&str>,
     ) -> Result<ThreadId, RpcError> {
+        let wait_wake = is_wait_wake(id);
+        let publishing = if wait_wake {
+            Some(self.0.begin_wait_publish(id).ok_or_else(|| unavailable("the wait wake publish is in progress"))?)
+        } else {
+            None
+        };
         let request = WakeRequest {
             ant: self.0.ant.clone(),
             thread: Some(thread),
@@ -147,7 +155,110 @@ impl OwnWakes {
             replaces: replaces.map(str::to_owned),
             watcher: None,
         };
-        Ok(self.0.wake_as(ANTS, request, false).await?.thread)
+        if wake_attempt(id).is_some() {
+            self.progress().discover(id).await;
+        }
+        let woken = self.0.wake_as(ANTS, request, false).await;
+        // Let the wake monitor acquire the publish guard when the interruption receipt wakes it.
+        drop(publishing);
+        if woken.is_err()
+            && wait_wake
+            && let Ok((Some((mark, _)), _)) = self.0.read_mark(&mark_key(&self.0.ant, ANTS, id)).await
+            && !mark.sent
+        {
+            self.progress().note(id, Stage::Interrupted, chrono::Utc::now()).await;
+        }
+        woken.map(|woken| woken.thread)
+    }
+
+    pub(crate) fn progress(&self) -> Progress {
+        self.0.progress.clone()
+    }
+
+    pub(crate) fn wait_publish_active(&self, id: &str) -> bool {
+        self.0.publishing_waits.locked().contains(id)
+    }
+
+    /// Retry a confirmed absent envelope within the stream's deduplication window. Claim the retry only at the
+    /// point of publishing. Return whether reconciliation is complete, with transient read failures returned as
+    /// errors.
+    pub(crate) async fn recover_wait(
+        &self,
+        id: &str,
+        thread: ThreadId,
+        text: &str,
+        replaces: Option<&str>,
+        js: &jetstream::Context,
+        claim_retry: impl AsyncFnOnce() -> anyhow::Result<bool>,
+    ) -> Result<bool, RpcError> {
+        let Some(_publishing) = self.0.begin_wait_publish(id) else { return Ok(false) };
+        let key = mark_key(&self.0.ant, ANTS, id);
+        let (mark, _) = self.0.read_mark(&key).await?;
+        let request = WakeRequest {
+            ant: self.0.ant.clone(),
+            thread: Some(thread.clone()),
+            text: text.to_owned(),
+            id: id.to_owned(),
+            replaces: replaces.map(str::to_owned),
+            watcher: None,
+        };
+        let Some((mark, stored_at)) = mark else {
+            if self.progress().get(id).await.map_err(storing)?.is_some_and(|wake| {
+                wake.queued_at.is_some() || wake.delivered_at.is_some() || wake.admitted_at.is_some()
+            }) {
+                return Ok(true);
+            }
+            if claim_retry().await.map_err(storing)? {
+                self.0.wake_as(ANTS, request, false).await?;
+                return Ok(true);
+            }
+            return Ok(false);
+        };
+        let recent = mark.message.get_timestamp().is_some_and(|at| {
+            let (secs, nanos) = at.to_unix();
+            let made = SystemTime::UNIX_EPOCH + Duration::new(secs, nanos);
+            SystemTime::now().duration_since(made).is_ok_and(|age| age < crate::bus::DUPLICATE_WINDOW / 2)
+        });
+        if !recent || mark.thread != thread {
+            return Ok(true);
+        }
+        let message_key = ants_proto::message_mark_key(&self.0.ant, &mark.message);
+        if self.0.marks.get(&message_key).await.map_err(storing)?.is_some() {
+            return Ok(true);
+        }
+        // An unsent mark was stored before any publish. A sent mark may have been updated after the publish.
+        let since = if mark.sent { stored_at - Duration::from_mins(1) } else { stored_at };
+        let stored = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::stream::reading::task_wake_stored(js, &self.0.ant, since, mark.message),
+        )
+        .await
+        .map_err(|_| unavailable("timed out verifying the original wake"))?
+        .map_err(storing)?;
+        if let Some(at) = stored {
+            self.progress().note(id, Stage::Queued, at.into()).await;
+            return Ok(true);
+        }
+        if mark.sent {
+            // An accepted wake may still be in the leaf outbox.
+            return Ok(true);
+        }
+        // A delivery can have reached the inbox while the stream read was underway.
+        if self.0.marks.get(message_key).await.map_err(storing)?.is_some()
+            || self
+                .progress()
+                .get(id)
+                .await
+                .map_err(storing)?
+                .is_some_and(|wake| wake.delivered_at.is_some() || wake.admitted_at.is_some())
+        {
+            return Ok(true);
+        }
+        if claim_retry().await.map_err(storing)? {
+            self.0.send(ANTS, &key, mark, &request).await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Whether a new wake would be within [`WAKES_PER_HOUR`] now.
@@ -170,9 +281,27 @@ struct Waker {
     outbox: Outbox,
     sessions: SessionStore,
     marks: DirectKv,
+    progress: Progress,
     owners: Owners,
+    /// Wait publishes whose local publisher has yet to finish.
+    publishing_waits: Mutex<BTreeSet<String>>,
     /// When the ant was woken within the last hour.
     woken: Mutex<VecDeque<Instant>>,
+}
+
+struct WaitPublish<'a> {
+    active: &'a Mutex<BTreeSet<String>>,
+    id: &'a str,
+}
+
+impl Drop for WaitPublish<'_> {
+    fn drop(&mut self) {
+        self.active.locked().remove(self.id);
+    }
+}
+
+fn is_wait_wake(id: &str) -> bool {
+    wake_attempt(id).is_some_and(|(_, _, what)| matches!(what, AttemptWake::Wait { .. } | AttemptWake::Input { .. }))
 }
 
 /// A wake request's record in [`ants_proto::ATTEMPTS_BUCKET`], under [`mark_key`].
@@ -208,7 +337,22 @@ impl Waker {
         owners: Owners,
     ) -> Self {
         let provider = provider.into().map(str::to_owned);
-        Self { ant, provider, outbox, sessions, marks, owners, woken: Mutex::default() }
+        let progress = Progress::new(marks.clone(), ant.clone());
+        Self {
+            ant,
+            provider,
+            outbox,
+            sessions,
+            marks,
+            progress,
+            owners,
+            publishing_waits: Mutex::default(),
+            woken: Mutex::default(),
+        }
+    }
+
+    fn begin_wait_publish<'a>(&'a self, id: &'a str) -> Option<WaitPublish<'a>> {
+        self.publishing_waits.locked().insert(id.to_owned()).then(|| WaitPublish { active: &self.publishing_waits, id })
     }
 
     /// Wake the ant as `provider` asks with `request`.
@@ -239,6 +383,9 @@ impl Waker {
         for _ in 0..2 {
             let (mark, last) = self.mark(&key).await?;
             if let Some(mark) = mark {
+                if by == ANTS && !mark.sent && is_wait_wake(&request.id) {
+                    return Err(unavailable("the prior wait wake publish is awaiting reconciliation"));
+                }
                 return self.send(by, &key, mark, &request).await;
             }
             if let Some(thread) = request.thread.as_ref().filter(|_| known_thread) {
@@ -257,14 +404,23 @@ impl Waker {
 
     /// The mark under `key`, unless older than [`WAKE_DEDUP`], and the stream sequence of the key's last message.
     async fn mark(&self, key: &str) -> Result<(Option<Mark>, u64), RpcError> {
+        let (mark, last) = self.read_mark(key).await?;
+        let recent = mark.and_then(|(mark, at)| {
+            (SystemTime::now().duration_since(at).unwrap_or_default() < WAKE_DEDUP).then_some(mark)
+        });
+        Ok((recent, last))
+    }
+
+    async fn read_mark(&self, key: &str) -> Result<(Option<(Mark, SystemTime)>, u64), RpcError> {
         let (found, last, stored) = self.marks.lookup_stored(key).await.map_err(storing)?;
         let value = match found {
             Lookup::Value(value) => value,
             Lookup::NoValue => return Ok((None, last)),
             Lookup::NoBucket => return Err(unavailable("the attempts bucket is missing")),
         };
-        let age = stored.and_then(|at| SystemTime::now().duration_since(at).ok()).unwrap_or_default();
-        Ok((serde_json::from_slice(&value).ok().filter(|_| age < WAKE_DEDUP), last))
+        let stored = stored.ok_or_else(|| unavailable("the original wake mark has no stored timestamp"))?;
+        let mark = serde_json::from_slice(&value).map_err(|e| storing(e.into()))?;
+        Ok((Some((mark, stored)), last))
     }
 
     /// Refuse `thread` unless the ant has a session for it.
@@ -342,6 +498,9 @@ impl Waker {
         crate::monitoring::metrics::ant(&self.ant).woken();
         if let Err(e) = self.put_mark(key, &Mark { sent: true, ..mark }).await {
             tracing::warn!(%thread, error = e.message, "recording the wake sent");
+        }
+        if by == ANTS && crate::tasks::dispatch::wake_attempt(&request.id).is_some() {
+            self.progress.note(&request.id, Stage::Queued, chrono::Utc::now()).await;
         }
         Ok(Woken { thread })
     }

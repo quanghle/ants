@@ -804,6 +804,19 @@ pub struct Wait {
 }
 
 impl Wait {
+    /// Stable ID of this wait's wake, shared by the dispatcher and task status readers.
+    pub fn wake_id(&self, task: &TaskId) -> String {
+        Self::wake_id_for(task, self.fence, self.set_at, self.revision)
+    }
+
+    /// Stable wake ID derived from a wait declaration in task history.
+    pub fn wake_id_for(task: &TaskId, fence: u64, set_at: DateTime<Utc>, revision: Option<u64>) -> String {
+        match revision {
+            Some(revision) => format!("task:{task}:{fence}:input:{revision}"),
+            None => format!("task:{task}:{fence}:wait:{}", set_at.timestamp_micros()),
+        }
+    }
+
     pub fn is_armed(&self) -> bool {
         self.fired.is_none()
     }

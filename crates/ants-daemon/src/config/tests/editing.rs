@@ -36,6 +36,8 @@ fn entries_read_back_as_written() {
     full.max_harnesses = 1;
     full.worktrees = Some(false);
     full.prompt_timeout = Duration::ZERO;
+    full.stall_report = Duration::from_mins(3);
+    full.stall_cancel = Duration::from_mins(45);
     full.idle_timeout = Duration::from_mins(90);
     full.max_thread_cost = Some(2.5);
     full.max_daily_tokens = Some(1000);
@@ -44,7 +46,12 @@ fn entries_read_back_as_written() {
     full.worktree_cap = 250 << 30;
     full.publish = Publish::DraftPr;
     let text = entry(&full).unwrap();
-    assert!(text.contains("\nidle_timeout = \"1h30m\"\nprompt_timeout = \"0\"\n"), "{text}");
+    assert!(
+        text.contains(
+            "\nidle_timeout = \"1h30m\"\nprompt_timeout = \"0\"\nstall_report = \"3m\"\nstall_cancel = \"45m\"\n"
+        ),
+        "{text}"
+    );
     assert!(text.contains("\nworktree_cap = \"250GB\"\n"), "{text}");
     let read: Vec<_> = parse_here(&text).unwrap().into_iter().filter(|ant| ant.builtin.is_none()).collect();
     assert_eq!(read, [full]);

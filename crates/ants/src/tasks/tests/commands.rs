@@ -284,7 +284,7 @@ async fn dependencies_with_human_credentials(nats: &Nats<'_>) {
 
 async fn supply_input_with_human_credentials(nats: &Nats<'_>, as_ant: &Nats<'_>) {
     let waiting = created(&run_task(nats, "create 'Use the SVG' --board sq --assign dev-a").await.unwrap());
-    let (client, _) = as_ant.connect("test").await.unwrap();
+    let (client, js) = as_ant.connect("test").await.unwrap();
     let ask = keeper::Asker::signer(client);
     let change = |change, fence| {
         let mut request =
@@ -321,6 +321,62 @@ async fn supply_input_with_human_credentials(nats: &Nats<'_>, as_ant: &Nats<'_>)
         history.contains(&format!("alice (attempt {fence}): input supplied: \"assets/the icon.svg\"")),
         "{history}"
     );
+
+    let shown = run_task(nats, &format!("show {waiting} --json")).await.unwrap();
+    let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(shown["task"]["state"], "active");
+    assert_eq!(shown["resume"]["state"], "unknown");
+    let (_, human_js) = nats.connect("test").await.unwrap();
+    ants_daemon::bus::ensure_colony(&human_js, ants_proto::COLONY_TTL).await.unwrap();
+    let colony = js.get_key_value(ants_proto::COLONY_BUCKET).await.unwrap();
+    let mut entry = ants_test_support::colony_entry("dev-a", "mac");
+    entry.wake_telemetry = Some(ants_proto::WakeTelemetry {
+        version: 1,
+        truncated: false,
+        wakes: vec![ants_proto::WakeRecord {
+            task: waiting.parse().unwrap(),
+            fence,
+            wake_id: format!("task:{waiting}:{fence}:input:{revision}"),
+            queued_at: Some(Utc::now()),
+            delivered_at: None,
+            admitted_at: None,
+            started_at: None,
+            reconcile_attempts: 0,
+            capacity_hold: None,
+            reconciled_at: None,
+        }],
+    });
+    colony.put("dev-a", serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+    let listed = run_task(nats, "list --board sq --state active --json").await.unwrap();
+    let row = listed
+        .lines()
+        .find_map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            (value["task"]["id"] == waiting).then_some(value)
+        })
+        .unwrap();
+    assert_eq!(row["task"]["state"], "active");
+    assert_eq!(row["resume"]["state"], "queued");
+    assert_eq!(row["resume"]["attempt_fence"], fence);
+    let board = run_board(nats, "show sq").await.unwrap();
+    assert!(board.contains("resume queued for"), "{board}");
+
+    let wake = &mut entry.wake_telemetry.as_mut().unwrap().wakes[0];
+    wake.delivered_at = Some(Utc::now());
+    wake.capacity_hold = Some(ants_proto::WakeCapacityHold::WatchedBackground);
+    colony.put("dev-a", serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+    let shown = run_task(nats, &format!("show {waiting} --json")).await.unwrap();
+    let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(shown["resume"]["state"], "delivered");
+    assert_eq!(shown["resume"]["capacity_hold"], "watched_background");
+    let board = run_board(nats, "show sq").await.unwrap();
+    assert!(board.contains("held for watched background work"), "{board}");
+
+    entry.wake_telemetry.as_mut().unwrap().wakes[0].started_at = Some(Utc::now());
+    colony.put("dev-a", serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+    let shown = run_task(nats, &format!("show {waiting}")).await.unwrap();
+    assert!(shown.contains("execution: resume started (input supplied)"), "{shown}");
+    assert!(!shown.contains("held for watched background work"), "{shown}");
 }
 
 /// What the keeper answers `request` asked on `client`.

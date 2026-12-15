@@ -578,6 +578,18 @@ pub fn parse_trail_run_key(key: &str) -> Option<(UserId, RunId)> {
     Some((conductor.parse().ok()?, run.parse().ok()?))
 }
 
+/// Exact key of a worker's task wake lifecycle record in the attempts bucket.
+pub fn wake_record_key(ant: &UserId, wake_id: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let hash = Sha256::digest(wake_id.as_bytes());
+    format!("{ant}.wake.{}", data_encoding::HEXLOWER.encode(&hash[..16]))
+}
+
+/// Exact key of a worker's bounded task wake index in the attempts bucket.
+pub fn wake_index_key(ant: &UserId) -> String {
+    format!("{ant}.wake_index")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

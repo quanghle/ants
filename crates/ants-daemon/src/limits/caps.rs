@@ -39,7 +39,7 @@ use crate::sync::{MutexExt as _, RwLockExt as _};
 mod escalations;
 mod warning;
 
-pub use escalations::{Ended, Pending, Reminder, Sent};
+pub use escalations::{Ended, Pending, Reminder, Sent, StallReport};
 pub use warning::Warning;
 
 /// Spend caps; None is no cap.

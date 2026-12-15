@@ -118,6 +118,8 @@ publish = "off"                            # default; "draft-pr" pushes a branch
 idle_timeout = "10m"                       # default; a harness whose turn left work running in the
                                            # background is kept while it runs, up to prompt_timeout
 prompt_timeout = "30m"                     # default; "0" disables
+stall_report = "10m"                       # default; no progress this long is reported (chain or human); "0" disables
+stall_cancel = "20m"                       # default; no progress this long cancels the prompt; "0" disables
 max_tool_calls = 300                       # default; 0 disables
 max_thread_cost = 5.0                      # optional; also max_thread_tokens
 max_daily_cost = 50.0                      # optional; also max_daily_tokens

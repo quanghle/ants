@@ -711,4 +711,7 @@ impl NativeSession for CopilotSession {
 }
 
 #[cfg(all(test, unix))]
+pub(crate) use tests::ParkedCopilot;
+
+#[cfg(all(test, unix))]
 mod tests;

@@ -194,6 +194,8 @@ impl Slot {
     }
 }
 
+pub(crate) type CapacityReporter = tokio::sync::watch::Sender<Option<ants_proto::WakeCapacityHold>>;
+
 enum Claim {
     /// The session, the directory its harness works in, and the harness's number.
     Live(Arc<Session>, PathBuf, u64),
@@ -201,7 +203,7 @@ enum Claim {
     /// A harness must stop for it: first read again what these run in the background.
     Reread(Vec<Work>),
     /// Until a harness frees, starts or stops, or until the time given, when an idle one is no longer kept.
-    Wait(Option<Instant>),
+    Wait(Option<Instant>, Option<ants_proto::WakeCapacityHold>),
 }
 
 pub struct Pool {
@@ -483,7 +485,7 @@ impl Pool {
 
     /// [`Pool::run`] on `fallback`, `None` for the ant's own harness. An error on a fallback carries `OnFallback`.
     pub async fn run_on(&self, thread: &ThreadId, prompt: Prompt, fallback: Option<usize>) -> Result<Reply> {
-        self.run_for(thread, prompt, fallback, None).await
+        self.run_for(thread, prompt, fallback, None, None).await
     }
 
     pub(crate) async fn run_for(
@@ -492,6 +494,7 @@ impl Pool {
         mut prompt: Prompt,
         fallback: Option<usize>,
         attempt: Option<Arc<crate::tasks::gate::AttemptGate>>,
+        waiting: Option<CapacityReporter>,
     ) -> Result<Reply> {
         let on = |e: anyhow::Error| match fallback.and_then(|i| Some((i, self.fallbacks.get(i)?))) {
             Some((index, (name, _))) => e.context(OnFallback { index, name: name.clone() }),
@@ -511,15 +514,23 @@ impl Pool {
         }
         let review = self.launch.policy().reviewing(thread);
         let (began, human) = (prompt.began.take(), prompt.from_human);
-        let lease = self.checkout(thread, fallback, (review, human), began, gate).await.map_err(on)?;
+        let prepare = crate::sync::boxed(|| async {
+            let lease = self.checkout(thread, fallback, (review, human), (began, waiting), gate).await?;
+            if let Some(worktrees) = self.shared_worktrees().filter(|worktrees| worktrees.holds(&lease.cwd)) {
+                let thread = thread.clone();
+                tokio::spawn(async move { worktrees.touched(&thread).await }).await?;
+            }
+            Ok(lease)
+        });
+        let lease = match Prompt::prepare(&mut prompt.stop, prepare).await {
+            Ok(lease) => lease.map_err(on)?,
+            Err(cut) => return Ok(Reply { cut: Some(cut), ..Reply::default() }),
+        };
         if let Some(line) = self.interrupted.locked().get(thread) {
             prompt.text = format!("{line}\n\n{}", prompt.text);
         }
         if let Some(line) = self.recreated.locked().remove(thread) {
             prompt.text = format!("{line}\n\n{}", prompt.text);
-        }
-        if let Some(worktrees) = self.worktrees().filter(|worktrees| worktrees.holds(&lease.cwd)) {
-            worktrees.touched(thread).await;
         }
         let before = lease.session.id();
         let mut reply = lease.session.run(prompt).await.map_err(on);
@@ -694,11 +705,15 @@ impl Pool {
         Restarting { stopped: idle.len(), working }
     }
 
-    pub(crate) fn abort_restarting(&self, thread: &ThreadId) {
-        if let Some(Slot::Ready(live)) = self.slots().get(thread)
-            && live.restarts != self.restarts.load(Ordering::Relaxed)
+    /// A cancelled checkout releases its own starting slot. Evict a busy session before the next checkout
+    /// can reuse it, since aborting the task closes its channel asynchronously.
+    pub(crate) fn abort_prompt(&self, thread: &ThreadId) {
+        let mut slots = self.slots();
+        if let Some(Slot::Ready(live)) = slots.get(thread)
+            && live.busy > 0
         {
             live.session.abort();
+            slots.remove(thread);
         }
     }
 
@@ -741,7 +756,7 @@ impl Pool {
         thread: &ThreadId,
         fallback: Option<usize>,
         (review, human): (bool, bool),
-        began: Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>,
+        (began, waiting): (Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>, Option<CapacityReporter>),
         gate: Option<Arc<crate::tasks::gate::AttemptGate>>,
     ) -> Result<Lease<'_>> {
         let tell = |began: Option<tokio::sync::oneshot::Sender<_>>| {
@@ -767,9 +782,15 @@ impl Pool {
                     }
                     *self.reread.locked() = Some(Instant::now());
                 }
-                Claim::Wait(None) => changed.await,
-                Claim::Wait(Some(until)) => {
-                    let _ = tokio::time::timeout_at(tokio::time::Instant::from_std(until), changed).await;
+                Claim::Wait(until, reason) => {
+                    if let Some(waiting) = &waiting {
+                        waiting.send_if_modified(|known| (*known != reason).then(|| *known = reason).is_some());
+                    }
+                    if let Some(until) = until {
+                        let _ = tokio::time::timeout_at(tokio::time::Instant::from_std(until), changed).await;
+                    } else {
+                        changed.await;
+                    }
                 }
             }
         }
@@ -802,7 +823,7 @@ impl Pool {
                 return Claim::Live(live.session.clone(), live.cwd.clone(), live.number);
             }
             // A dead harness with a prompt in flight is about to fail it; take over once it has.
-            Some(Slot::Ready(Live { busy: 1.., .. }) | Slot::Starting) => return Claim::Wait(None),
+            Some(Slot::Ready(Live { busy: 1.., .. }) | Slot::Starting) => return Claim::Wait(None, None),
             // Dead, idle on another harness or for another kind of prompt, or started before a restart.
             Some(Slot::Ready(_)) => {
                 slots.remove(thread);
@@ -820,8 +841,8 @@ impl Pool {
             }
         }
         while slots.len() >= cap {
-            if let Err(until) = self.evict_least_recently_used(&mut slots, human, now) {
-                return Claim::Wait(until);
+            if let Err((until, reason)) = self.evict_least_recently_used(&mut slots, human, now) {
+                return Claim::Wait(until, Some(reason));
             }
         }
         slots.insert(thread.clone(), Slot::Starting);
@@ -838,7 +859,8 @@ impl Pool {
         slots: &mut HashMap<ThreadId, Slot>,
         human: bool,
         now: Instant,
-    ) -> Result<(), Option<Instant>> {
+    ) -> Result<(), (Option<Instant>, ants_proto::WakeCapacityHold)> {
+        use ants_proto::WakeCapacityHold;
         let in_hand = self.in_hand.locked();
         let mut oldest: Option<(&ThreadId, (bool, Instant))> = None;
         let mut parked: Option<(&ThreadId, (bool, Instant))> = None;
@@ -873,7 +895,12 @@ impl Pool {
         }
         let last_resort = parked.filter(|_| human && kept_until.is_none());
         let Some((oldest, (working, _))) = oldest.or(last_resort) else {
-            return Err(kept_until.into_iter().chain(parked_until).min());
+            let reason = if parked_until.is_some() {
+                WakeCapacityHold::WatchedBackground
+            } else {
+                WakeCapacityHold::PoolAtCapacity
+            };
+            return Err((kept_until.into_iter().chain(parked_until).min(), reason));
         };
         let oldest = oldest.clone();
         if working && let Some(Slot::Ready(live)) = slots.get(&oldest) {
@@ -927,7 +954,7 @@ impl Pool {
         let reviewed = self.checkouts.as_ref().map(|checkouts| checkouts.review_dir(thread));
         let was = was.filter(|was| reviewed.as_deref() != Some(*was));
         let stays = was.is_some_and(|was| same_dir(was, workdir));
-        let dir = match self.worktrees() {
+        let dir = match self.shared_worktrees() {
             Some(_) if stays => {
                 tracing::info!(%thread, workdir = %workdir.display(), "the thread stays in the shared workdir");
                 workdir.to_owned()
@@ -937,7 +964,7 @@ impl Pool {
                 if let Some(was) = was {
                     worktrees.gone(thread, was);
                 }
-                match worktrees.checkout(thread).await {
+                match worktrees.checkout_for_prompt(thread.clone()).await {
                     Ok(checkout) => {
                         if let Some(recreated) = checkout.recreated {
                             self.recreated.locked().insert(thread.clone(), recreated.line());

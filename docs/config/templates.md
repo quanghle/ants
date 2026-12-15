@@ -16,6 +16,8 @@ max_thread_cost = 2.0                      # ceilings + defaults: max_thread_tok
 max_daily_cost = 10.0
 max_harnesses = 2                          # ceiling + default (default 4)
 prompt_timeout = "20m"                     # ceiling + default (default "30m"; "0" = unlimited)
+stall_report = "5m"                        # ceiling + default (default "10m"; "0" = never)
+stall_cancel = "15m"                       # ceiling + default (default "20m"; "0" = never)
 max_tool_calls = 300                       # ceiling + default (default 300; 0 = unlimited)
 turn_budget = 20                           # the turn_budget of its ants (default: the top-level one)
 allow = ["read", "search"]                 # base tool rules for every ant from this template
@@ -40,7 +42,7 @@ Allowed per-ant overrides within template bounds:
 - `workdir` (in `workdirs`), `harness` (in `harnesses`), `context` (in `contexts`), `allow_sets` (keys of `allow_sets`, appended to `allow`).
 - `model` (required when `models` is non-empty, forbidden when empty) and `reasoning_effort` (`low` < `medium` < `high` < `xhigh` < `max`, at most the model's ceiling).
 - `whoami`, `memory`, `tasks`, `capabilities`, `paused`, `dispatch`, `trails`, `max_building`, `max_parked_on_review`, `max_held` (set in the added ant's `[[ant]]` table, as `paused`; without them, `dispatch`, `trails`, `max_building`, `max_parked_on_review` and `max_held` are the template's).
-- `max_thread_tokens`, `max_thread_cost`, `max_daily_tokens`, `max_daily_cost`, `max_harnesses`, `prompt_timeout`, `max_tool_calls` — each at most the template ceiling (unset caps have no ceiling; `0` for `prompt_timeout` or `max_tool_calls` is allowed only when the template's is `0`).
+- `max_thread_tokens`, `max_thread_cost`, `max_daily_tokens`, `max_daily_cost`, `max_harnesses`, `prompt_timeout`, `stall_report`, `stall_cancel`, `max_tool_calls` — each at most the template ceiling (unset caps have no ceiling; `0` for `prompt_timeout`, `stall_report`, `stall_cancel` or `max_tool_calls` is allowed only when the template's is `0`).
 
 A template's `fallback` list ([Fallbacks](harnesses.md#fallbacks)) is the fallback list of every ant added from it: a request cannot set or change it, and the template's `harnesses` and `models` bound what a manager picks, not the fallbacks. Its entries must name a known harness, name a model after a colon and appear once; anything else fails config loading. Each ant leaves out an entry naming the harness and model it runs (such as `":claude-haiku-4-5"` for an ant whose manager picked that model) or a fallback an earlier entry names for its harness, and keeps the rest in order.
 

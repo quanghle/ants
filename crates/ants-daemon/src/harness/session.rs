@@ -25,6 +25,10 @@ use crate::sync::MutexExt as _;
 pub const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_mins(30);
 /// Tool calls a prompt may start by default.
 pub const DEFAULT_MAX_TOOL_CALLS: usize = 300;
+/// How long a prompt may report no progress before the ant's escalation chain is told, by default.
+pub const DEFAULT_STALL_REPORT: Duration = Duration::from_mins(10);
+/// How long a prompt may report no progress before it is cancelled, by default.
+pub const DEFAULT_STALL_CANCEL: Duration = Duration::from_mins(20);
 
 /// How long [`Session::close`] waits for the harness to finish a prompt still running and exit before killing it.
 const CLOSE_GRACE: Duration = Duration::from_secs(10);
@@ -36,11 +40,22 @@ pub struct PromptLimits {
     pub timeout: Option<Duration>,
     /// Tool calls the prompt may start; the one past it cancels the prompt.
     pub max_tool_calls: Option<usize>,
+    /// Time without progress (a tool call starting or changing status, text, a thought or a plan) after which the
+    /// ant's escalation chain is told the prompt stalled; the prompt goes on. The daemon enforces it
+    /// ([`crate::daemon`]), not the harness's connection.
+    pub stall_report: Option<Duration>,
+    /// Time without progress after which the prompt is cancelled.
+    pub stall_cancel: Option<Duration>,
 }
 
 impl Default for PromptLimits {
     fn default() -> Self {
-        Self { timeout: Some(DEFAULT_PROMPT_TIMEOUT), max_tool_calls: Some(DEFAULT_MAX_TOOL_CALLS) }
+        Self {
+            timeout: Some(DEFAULT_PROMPT_TIMEOUT),
+            max_tool_calls: Some(DEFAULT_MAX_TOOL_CALLS),
+            stall_report: Some(DEFAULT_STALL_REPORT),
+            stall_cancel: Some(DEFAULT_STALL_CANCEL),
+        }
     }
 }
 
@@ -68,6 +83,8 @@ pub struct Prompt {
     pub spend: Option<mpsc::UnboundedSender<Spend>>,
     /// Cancels the prompt, with the reason sent.
     pub stop: Option<oneshot::Receiver<String>>,
+    /// An automatic steer interrupts only after dispatch.
+    pub(crate) steer_stop: Option<oneshot::Receiver<String>>,
     /// Receives the reply text, thoughts, tool calls and plan as the harness streams them. An update that finds the
     /// channel full is dropped rather than hold up the harness.
     pub progress: Option<mpsc::Sender<StatusUpdate>>,
@@ -115,6 +132,26 @@ pub struct Steer {
 }
 
 impl Prompt {
+    /// Wait for preparation or a stop. A dropped sender leaves preparation running.
+    pub(crate) async fn prepare<T>(
+        stop: &mut Option<oneshot::Receiver<String>>,
+        work: impl Future<Output = T>,
+    ) -> Result<T, String> {
+        let Some(receiver) = stop.as_mut() else { return Ok(work.await) };
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            reason = receiver => match reason {
+                Ok(reason) => Err(reason),
+                Err(_) => {
+                    *stop = None;
+                    Ok(work.await)
+                }
+            },
+            done = &mut work => Ok(done),
+        }
+    }
+
     /// `text` under the default limits.
     pub fn new(text: impl Into<String>) -> Self {
         Self {
@@ -124,6 +161,7 @@ impl Prompt {
             limits: PromptLimits::default(),
             spend: None,
             stop: None,
+            steer_stop: None,
             progress: None,
             first_output: None,
             history: None,

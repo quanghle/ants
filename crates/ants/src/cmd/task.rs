@@ -308,27 +308,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
     let op = match command {
         TaskCommand::Show { id, json } => return show(nats, &js, &stores, &id, json, now).await,
         TaskCommand::List { filter, all, state, json } => {
-            let (_, read) = tasks::read_all(&stores).await?;
-            let shown: Vec<_> = read
-                .tasks
-                .iter()
-                .filter(|s| filter.keeps(&s.task))
-                .filter(|s| match state {
-                    Some(state) => s.task.state == state,
-                    None => all || !s.task.state.is_closed(),
-                })
-                .collect();
-            let mut lines = unreadable(&read);
-            if json {
-                for stored in shown {
-                    lines.push(serde_json::to_string(stored)?);
-                }
-            } else if shown.is_empty() {
-                lines.push("no tasks".to_owned());
-            } else {
-                lines.push(tasks::table(&read.set, shown.iter().map(|s| &s.task), now));
-            }
-            return Ok(lines);
+            return list(&js, &stores, filter, all, state, json, now).await;
         }
         TaskCommand::Ready { filter, json } => {
             let (_, read) = tasks::read_all(&stores).await?;
@@ -341,7 +321,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
             } else if ready.is_empty() {
                 lines.push("no ready tasks".to_owned());
             } else {
-                lines.push(tasks::table(&read.set, ready, now));
+                lines.push(tasks::table(&read.set, ready, &[], now));
             }
             return Ok(lines);
         }
@@ -437,6 +417,51 @@ async fn known(stores: &Stores, read: &tasks::Tasks, id: &TaskId) -> Result<ants
     }
 }
 
+async fn list(
+    js: &async_nats::jetstream::Context,
+    stores: &Stores,
+    filter: Filter,
+    all: bool,
+    state: Option<TaskState>,
+    json: bool,
+    now: DateTime<Utc>,
+) -> Result<Vec<String>> {
+    use ants_client::tasks::Resume;
+
+    let (_, read) = tasks::read_all(stores).await?;
+    let shown: Vec<_> = read
+        .tasks
+        .iter()
+        .filter(|s| filter.keeps(&s.task))
+        .filter(|s| match state {
+            Some(state) => s.task.state == state,
+            None => all || !s.task.state.is_closed(),
+        })
+        .collect();
+    let mut lines = unreadable(&read);
+    let colony = if shown.iter().any(|stored| Resume::needs_evidence(&stored.task)) {
+        resume_colony(js).await
+    } else {
+        Vec::new()
+    };
+    if shown.is_empty() {
+        if !json {
+            lines.push("no tasks".to_owned());
+        }
+    } else if json {
+        for stored in shown {
+            let mut row = serde_json::to_value(stored)?;
+            if let Some(resume) = Resume::of(&stored.task, &colony, now) {
+                row["resume"] = serde_json::to_value(resume)?;
+            }
+            lines.push(row.to_string());
+        }
+    } else {
+        lines.push(tasks::table(&read.set, shown.iter().map(|s| &s.task), &colony, now));
+    }
+    Ok(lines)
+}
+
 async fn show(
     nats: &Nats<'_>,
     js: &async_nats::jetstream::Context,
@@ -449,19 +474,36 @@ async fn show(
     let Some(history) = stores.task(id).await? else {
         bail!(tasks::refusal(&TaskRefusal::NoSuchTask { task: id.clone() }))
     };
-    let asked = questions::open_for_humans(nats, js).await?.unwrap_or_default();
+    let colony = async {
+        if ants_client::tasks::Resume::needs_evidence(&history.task) { resume_colony(js).await } else { Vec::new() }
+    };
+    let (asked, colony) = tokio::join!(questions::open_for_humans(nats, js), colony);
+    let asked = asked?.unwrap_or_default();
+    let resume = ants_client::tasks::Resume::of(&history.task, &colony, now);
     if json {
         let why = read.set.why(&history.task, now);
         let trail_gate = ants_client::tasks::trail_gate(&history.task);
         let blocks: Vec<&TaskId> = read.set.dependents(id, DepKind::Blocks).into_iter().map(|t| &t.id).collect();
         let asks = ants_client::questions::on_task(&asked, &history.task);
-        let shown = serde_json::json!({
+        let mut shown = serde_json::json!({
             "task": history.task, "last": history.last, "why": why, "trail_gate": trail_gate, "blocks": blocks,
             "asks": asks,
         });
+        if let Some(resume) = resume {
+            shown["resume"] = serde_json::to_value(resume)?;
+        }
         return Ok(vec![shown.to_string()]);
     }
-    Ok(tasks::show_lines(&read.set, &history.task, history.last, &asked, now))
+    Ok(tasks::show_lines(&read.set, &history.task, history.last, &asked, resume.as_ref(), now))
+}
+
+/// Resume evidence is optional, and an unreadable colony must not hide the task view.
+async fn resume_colony(js: &async_nats::jetstream::Context) -> Vec<ants_proto::ColonyEntry> {
+    tokio::time::timeout(std::time::Duration::from_secs(3), crate::ants::colony::read(js))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
 }
 
 async fn history(stores: &Stores, id: TaskId, json: bool) -> Result<Vec<String>> {

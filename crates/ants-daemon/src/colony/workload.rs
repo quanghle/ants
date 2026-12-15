@@ -44,6 +44,7 @@ struct Shown {
     drift: Vec<String>,
     profile: Option<String>,
     sense_unkept: Option<String>,
+    wake_telemetry: Option<ants_proto::WakeTelemetry>,
 }
 
 impl Shown {
@@ -62,6 +63,7 @@ impl Shown {
             drift,
             profile,
             sense_unkept,
+            wake_telemetry,
         } = self;
         entry.accepting = Some(accepting && draining.is_none());
         if draining.is_some() {
@@ -77,10 +79,15 @@ impl Shown {
         entry.drift = drift;
         entry.profile = profile;
         entry.sense_unkept = sense_unkept;
+        entry.wake_telemetry = wake_telemetry;
     }
 }
 
 impl Workload {
+    pub(crate) fn wake_telemetry(&self, telemetry: Option<ants_proto::WakeTelemetry>) {
+        self.set(|s| &mut s.wake_telemetry, telemetry);
+    }
+
     pub(crate) fn drain(&self, status: ants_proto::Unserved) {
         self.set(|s| &mut s.draining, Some(status));
     }
@@ -268,6 +275,32 @@ impl Drop for Working<'_> {
 mod tests {
     use super::*;
     use crate::colony::tests::entry;
+
+    #[test]
+    fn drain_health_and_wake_evidence_share_the_heartbeat() {
+        let workload = Workload::default();
+        let mut stamped = entry("dev-a", &[]);
+        let telemetry = ants_proto::WakeTelemetry { version: 1, truncated: false, wakes: Vec::new() };
+        workload.wake_telemetry(Some(telemetry.clone()));
+        let since = Utc::now();
+        let drain = ants_proto::Unserved {
+            since,
+            error: "draining for config reload".to_owned(),
+            retry_at: since + chrono::TimeDelta::minutes(5),
+            reload: Some(ants_proto::ReloadDrain { requested: None }),
+        };
+        workload.drain(drain.clone());
+        workload.stamp(&mut stamped);
+        assert_eq!(stamped.wake_telemetry, Some(telemetry));
+        assert_eq!(stamped.unserved.as_ref(), Some(&drain));
+        assert!(workload.shown_by(&stamped));
+
+        workload.wake_telemetry(None);
+        assert!(!workload.shown_by(&stamped));
+        workload.stamp(&mut stamped);
+        assert!(stamped.wake_telemetry.is_none());
+        assert_eq!(stamped.unserved, Some(drain));
+    }
 
     #[test]
     fn workload_counts_messages_in_hand_and_signals_turns() {

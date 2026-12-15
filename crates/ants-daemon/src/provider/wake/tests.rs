@@ -337,3 +337,114 @@ async fn a_watcher_s_wake_with_more_output_than_a_wake_carries_is_refused() {
     assert_eq!(waker.wake("clock", untitled).await.unwrap_err().code, RpcError::INVALID_PARAMS);
     assert!(setup.sent().is_empty());
 }
+
+#[tokio::test]
+async fn recovery_leaves_a_local_wait_publish_in_progress() {
+    let Some(setup) = Setup::start().await else { return };
+    let ant = p("wake-dev");
+    let id = "task:sq-a:1:wait:2";
+    let thread = &setup.thread;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let waker = setup.waker(&ant).await;
+    let outbox = {
+        let (started, release, original) = (started.clone(), release.clone(), waker.outbox.clone());
+        Arc::new(move |envelope| {
+            let (started, release, original) = (started.clone(), release.clone(), original.clone());
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                original(envelope).await
+            }) as BoxFuture<'static, anyhow::Result<()>>
+        })
+    };
+    let wakes = OwnWakes(Arc::new(Waker { outbox, ..waker }));
+    let first = wakes.wake(id, thread.clone(), "fired");
+    let check = async {
+        started.notified().await;
+        assert!(wakes.wake(id, thread.clone(), "fired").await.is_err());
+        let recovered = wakes
+            .recover_wait(id, thread.clone(), "fired", None, &setup.js, async || {
+                panic!("an in-flight local publish must not claim the retry")
+            })
+            .await
+            .unwrap();
+        assert!(!recovered);
+        assert_eq!(setup.stored().await, 0);
+        release.notify_one();
+    };
+    let (sent, ()) = tokio::join!(first, check);
+    sent.unwrap();
+    assert_eq!(setup.stored().await, 1);
+}
+
+#[tokio::test]
+async fn recovering_a_task_wait_keeps_its_message_and_position_after_a_lost_publish_ack() {
+    let Some(setup) = Setup::start().await else { return };
+    let ant = p("wake-dev");
+    let id = "task:sq-a:1:wait:2";
+    let thread = &setup.thread;
+    let wakes = OwnWakes(Arc::new(setup.waker(&ant).await));
+    setup.fail_after_storing.store(true, Ordering::SeqCst);
+    assert!(wakes.wake(id, thread.clone(), "fired").await.is_err());
+    assert_eq!(setup.stored().await, 1);
+
+    let restarted = OwnWakes(Arc::new(setup.waker(&ant).await));
+    assert!(restarted.wake(id, thread.clone(), "fired").await.is_err());
+    assert_eq!(setup.sent().len(), 1, "ordinary dispatch defers an ambiguous publish to reconciliation");
+    let progress = restarted.progress();
+    let now = chrono::Utc::now();
+    assert!(progress.record(id, Stage::Reconciled, now).await.unwrap());
+    restarted.recover_wait(id, thread.clone(), "fired", None, &setup.js, async || Ok(true)).await.unwrap();
+    assert_eq!(setup.stored().await, 1, "the stream kept the original envelope");
+    let sent = setup.sent();
+    assert_eq!(sent.len(), 1, "an envelope already in the stream is not republished");
+    assert!(!wakes.progress().record(id, Stage::Reconciled, now).await.unwrap());
+    let record = progress.get(id).await.unwrap().unwrap();
+    assert_eq!(record.reconcile_attempts, 1);
+    assert!(record.queued_at.is_some());
+}
+
+#[tokio::test]
+async fn a_recovery_stores_a_wake_when_the_original_publish_never_reached_jetstream() {
+    let Some(setup) = Setup::start().await else { return };
+    let ant = p("wake-dev");
+    let id = "task:sq-a:1:wait:2";
+    let thread = &setup.thread;
+    let waker = setup.waker(&ant).await;
+    let original = Arc::new(Mutex::new(None));
+    let capture = original.clone();
+    let missing = OwnWakes(Arc::new(Waker {
+        outbox: Arc::new(move |envelope| {
+            *capture.locked() = Some(envelope.id);
+            Box::pin(async { anyhow::bail!("publish interrupted before reaching the server") })
+        }),
+        ..waker
+    }));
+    assert!(missing.wake(id, thread.clone(), "fired").await.is_err());
+    assert_eq!(setup.stored().await, 0);
+
+    let unavailable = NatsServer::start().expect("a second isolated server");
+    let (_, unknown) = bus::connect(&unavailable.url, None, None, &ant, "unavailable hub").await.unwrap();
+    let restarted = OwnWakes(Arc::new(setup.waker(&ant).await));
+    let progress = restarted.progress();
+    assert!(progress.record(id, Stage::Reconciled, chrono::Utc::now()).await.unwrap());
+    assert!(restarted.recover_wait(id, thread.clone(), "fired", None, &unknown, async || Ok(true)).await.is_err());
+    assert_eq!(setup.stored().await, 0, "an uncertain probe cannot authorize publishing");
+    restarted.recover_wait(id, thread.clone(), "fired", None, &setup.js, async || Ok(true)).await.unwrap();
+    assert_eq!(setup.stored().await, 1);
+    assert_eq!(Some(setup.sent()[0].id), *original.locked());
+}
+
+#[tokio::test]
+async fn the_sent_shortcut_does_not_create_queue_evidence() {
+    let Some(setup) = Setup::start().await else { return };
+    let ant = p("wake-dev");
+    let id = "task:sq-a:1:wait:2";
+    let wakes = OwnWakes(Arc::new(setup.waker(&ant).await));
+    wakes.wake(id, setup.thread.clone(), "fired").await.unwrap();
+    wakes.0.marks.delete(ants_proto::wake_record_key(&ant, id)).await.unwrap();
+    wakes.wake(id, setup.thread.clone(), "fired").await.unwrap();
+    assert_eq!(setup.stored().await, 1);
+    assert!(wakes.progress().get(id).await.unwrap().is_none_or(|wake| wake.queued_at.is_none()));
+}

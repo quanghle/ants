@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 
 use ants_client::questions::{Open, on_task};
-use ants_client::tasks::{TrailMark, trail_mark};
+use ants_client::tasks::{Resume, TrailMark, trail_mark};
 use ants_proto::{
     Assignee, Board, Branch, ColonyEntry, Task, TaskId, TaskKind, TaskSet, TaskState, TeamDirectory, UserId, Uuid,
     WaitKind,
@@ -76,6 +76,8 @@ pub struct InHand {
     pub since: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Resume>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<Branch>,
     /// Its live trail gate, skip or exemption ([`trail_mark`]).
@@ -180,7 +182,7 @@ impl BoardView {
                 let mut in_hand: Vec<InHand> = tasks
                     .iter()
                     .filter(|t| t.live_attempt().is_some_and(|a| a.ant == ant))
-                    .map(|t| in_hand(t))
+                    .map(|t| in_hand(t, now))
                     .collect();
                 in_hand.sort_by(|a, b| (a.since, &a.task).cmp(&(b.since, &b.task)));
                 let ready = ready
@@ -239,6 +241,15 @@ impl BoardView {
         }
         let capped: Vec<&UserId> = self.members.iter().filter(|m| m.at_cap()).map(|m| &m.ant).collect();
         self.idle.retain(|ant| !capped.contains(&ant));
+        self
+    }
+
+    /// Attach resume evidence from the same colony snapshot used for member capacity.
+    #[must_use]
+    pub fn with_resumes(mut self, set: &TaskSet, entries: &[ColonyEntry], now: DateTime<Utc>) -> Self {
+        for hand in self.members.iter_mut().flat_map(|member| &mut member.in_hand) {
+            hand.resume = set.get(&hand.task).and_then(|task| Resume::of(task, entries, now));
+        }
         self
     }
 
@@ -356,7 +367,7 @@ impl BoardView {
     }
 }
 
-fn in_hand(task: &Task) -> InHand {
+fn in_hand(task: &Task, now: DateTime<Utc>) -> InHand {
     let attempt = task.live_attempt().expect("a task in hand has a live attempt");
     let wait = task.wait.as_ref().filter(|w| w.fence == attempt.fence);
     let since = match (task.state, wait) {
@@ -371,6 +382,7 @@ fn in_hand(task: &Task) -> InHand {
         state: task.state,
         since,
         wait: waiting.map(|w| WaitView { kind: w.kind, on: w.on.clone(), deadline: w.deadline }),
+        resume: Resume::of(task, &[], now),
         branch: attempt.branch.clone(),
         trail: trail_mark(task),
         asking: Vec::new(),
@@ -381,6 +393,7 @@ fn in_hand(task: &Task) -> InHand {
 /// marked before the title as [`trail_mark`] says.
 fn in_hand_text(hand: &InHand, now: DateTime<Utc>) -> String {
     let long = short(since(hand.since, now));
+    let status = hand.resume.as_ref().map_or_else(|| format!("{} for {long}", hand.state.as_str()), |r| r.label(now));
     let wait = hand.wait.as_ref().map_or_default(|w| {
         format!(" on {} (deadline in {})", waits_on(w.kind, w.on.as_deref()), left(w.deadline, now))
     });
@@ -393,12 +406,7 @@ fn in_hand_text(hand: &InHand, now: DateTime<Utc>) -> String {
             format!(" [asks a human, unanswered: message {}]", ids.join(", "))
         }
     };
-    format!(
-        "{} {} for {long}{wait}{branch}{trail}{asking}: {}",
-        hand.task,
-        hand.state.as_str(),
-        excerpt(&hand.title, TITLE_WIDTH)
-    )
+    format!("{} {status}{wait}{branch}{trail}{asking}: {}", hand.task, excerpt(&hand.title, TITLE_WIDTH))
 }
 
 /// A row of the board's lists: id, priority, area or assignee, and for a stalled task how long and why; its title

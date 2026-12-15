@@ -269,6 +269,8 @@ pub(super) struct Bus<'a> {
 pub(super) struct Services {
     pub(super) redactor: std::sync::Arc<Redactor>,
     pub(super) approver: NatsApprover,
+    /// The prompts the approver and the MCP server hold, waiting on a decision or a reply.
+    pub(super) held: crate::limits::held::Held,
     pub(super) colony: Colony,
     /// Where the ant's MCP tools, its trails and its wakes send messages, redacted.
     pub(super) outbox: crate::mcp::Outbox,
@@ -324,7 +326,8 @@ pub(super) async fn services(
     let account = crate::people::humans::account(config.connection.creds.as_deref());
     let records = Records::new(js.clone(), config.connection.js_domain.clone(), account);
     let assistants = AssistantFirst::with_records(humans.clone(), colony.clone(), records);
-    let approver = approver(bus).with_assistants(assistants.clone());
+    let held = crate::limits::held::Held::default();
+    let approver = approver(bus).with_assistants(assistants.clone()).with_held(held.clone());
     let policy =
         PermissionPolicy::new(allow, Some(std::sync::Arc::new(approver.clone()))).with_redactor(redactor.clone());
     let outbox = redacting_outbox(crate::mcp::jetstream_outbox(js.clone()), redactor.clone());
@@ -358,6 +361,7 @@ pub(super) async fn services(
         Some(escalator.clone()),
     )
     .await?;
+    mcp.with_held(held.clone());
     let tasks = connect_mcp(&mut mcp, bus, &redactor).await?;
     if let Some(sense) = sense {
         mcp.with_dreams(sense.dreams());
@@ -381,6 +385,7 @@ pub(super) async fn services(
     let services = Services {
         redactor,
         approver,
+        held,
         colony,
         outbox,
         reading,

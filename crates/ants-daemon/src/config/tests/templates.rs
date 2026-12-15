@@ -240,6 +240,8 @@ fn a_request_is_checked_and_its_entry_loads_as_the_ant_checked() {
         max_thread_tokens: Some(500),
         max_harnesses: Some(1),
         prompt_timeout: Some(Duration::from_mins(10)),
+        stall_report: Some(Duration::from_mins(3)),
+        stall_cancel: Some(Duration::from_mins(6)),
         max_tool_calls: Some(40),
         ..Request::default()
     };

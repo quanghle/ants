@@ -77,8 +77,9 @@ pub use behalf::{ASSISTANT_RECORD, Acting, AssistantRecord, RecordError, assista
 pub use chanadm::{ChannelAdminOutcome, ChannelAdminReply, ChannelAdminRequest, ChannelOp, Refusal};
 pub use channels::{ChannelEntry, ChannelPost, TeamMention, TeamPostRefusal, ThreadOrigin};
 pub use colony::{
-    Activity, AntModel, ColonyEntry, ColonySettings, HarnessAgent, HarnessFailing, HarnessLimit, LimitKind, MemoryLow,
-    Paused, ReloadDrain, RequestedWorker, ServingFallback, SignInNeeded, TrailRule, Unserved,
+    Activity, AntModel, ColonyEntry, ColonySettings, HarnessAgent, HarnessFailing, HarnessLimit, LimitKind,
+    MAX_WAKE_RECORDS, MemoryLow, Paused, ReloadDrain, RequestedWorker, ServingFallback, SignInNeeded, TrailRule,
+    Unserved, WakeCapacityHold, WakeRecord, WakeTelemetry,
 };
 pub use consent::{
     Act, ActAnswer, CONFIRMATIONS, Confirmations, ConfirmedAct, ConsentApplied, ConsentError, ConsentKey, Consents,
@@ -132,6 +133,7 @@ pub use keys::{
     TIP_RETIRED, TRAIL_STEPS_ON, trail_rating_key, trail_thread_step_key, trail_thread_steps_prefix, trail_tip_key,
     trail_tip_retired_key, trail_tip_vote_key,
 };
+pub use keys::{wake_index_key, wake_record_key};
 pub use login::{
     BOOTSTRAP_MAX_PAYLOAD, BOOTSTRAP_USER, LOGIN_REPEAT, LOGIN_TTL, LoginAnswer, LoginReply, LoginRequest,
     MAX_REGISTRATIONS, REGISTERED_TAG, tagged_registered,

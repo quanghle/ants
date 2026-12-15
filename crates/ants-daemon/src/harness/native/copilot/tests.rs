@@ -34,11 +34,12 @@ struct Answer {
     result: Result<Value, String>,
     then: Vec<Value>,
     close: bool,
+    wait_for: Option<PathBuf>,
 }
 
 impl Answer {
     fn ok(result: Value) -> Self {
-        Self { result: Ok(result), then: Vec::new(), close: false }
+        Self { result: Ok(result), then: Vec::new(), close: false, wait_for: None }
     }
 
     fn then(mut self, notifications: Vec<Value>) -> Self {
@@ -138,6 +139,11 @@ async fn serve(dir: PathBuf, run: usize, script: Arc<Mutex<Script>>, requests: R
             Err(message) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": message } }),
         };
         write_frame(&mut sender, &response).await;
+        if let Some(gate) = answer.wait_for {
+            while !gate.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
         for notification in &answer.then {
             write_frame(&mut sender, notification).await;
         }
@@ -166,12 +172,21 @@ impl Drop for Played {
 impl Played {
     /// `[harnesses.native]` of protocol copilot-sdk with `table` added, its CLI answering as `script` says.
     fn new(name: &str, table: &str, script: impl FnMut(&str, &Value) -> Option<Answer> + Send + 'static) -> Self {
+        Self::with_prelude(name, table, "", script)
+    }
+
+    fn with_prelude(
+        name: &str,
+        table: &str,
+        prelude: &str,
+        script: impl FnMut(&str, &Value) -> Option<Answer> + Send + 'static,
+    ) -> Self {
         let dir = scratch_dir(name).canonicalize().unwrap();
         let relay = dir.join("copilot");
         let text = format!(
             "#!/bin/sh\nd='{}'\nn=$(($(cat \"$d/runs\" 2>/dev/null || echo 0) + 1))\necho $n > \"$d/runs\"\n\
              printf '%s\\n' \"$@\" > \"$d/args.$n\"\n[ -f \"$d/stderr\" ] && cat \"$d/stderr\" >&2 && exit 1\n\
-             mkfifo \"$d/in.$n\" \"$d/out.$n\"\n\
+             {prelude}\nmkfifo \"$d/in.$n\" \"$d/out.$n\"\n\
              exec 3>\"$d/in.$n\"\ncat \"$d/out.$n\" 3>&- &\nexec cat >&3\n",
             dir.display()
         );
@@ -605,6 +620,7 @@ async fn a_copilot_prompt_is_cancelled_at_once_when_the_cli_refuses_a_permission
                 result: Err("ENOSPC: no space left on device, append events.jsonl".into()),
                 then: Vec::new(),
                 close: false,
+                wait_for: None,
             }),
             "session.abort" => {
                 let mut events = vec![event(id, "abort", json!({ "reason": "user_initiated" }))];
@@ -630,7 +646,12 @@ async fn a_copilot_prompt_is_cancelled_at_once_when_the_cli_refuses_a_permission
 
 #[tokio::test]
 async fn a_copilot_prompt_fails_when_the_cli_refuses_a_permission_decision_and_the_abort() {
-    let refuse = || Answer { result: Err("ENOSPC: no space left on device".into()), then: Vec::new(), close: false };
+    let refuse = || Answer {
+        result: Err("ENOSPC: no space left on device".into()),
+        then: Vec::new(),
+        close: false,
+        wait_for: None,
+    };
     let played = Played::new("copilot-undelivered-abort", "", move |method, params| {
         let id = &params["sessionId"];
         let ask = json!({ "kind": "shell", "toolCallId": "t1", "fullCommandText": "cargo test" });
@@ -857,6 +878,79 @@ fn backgrounding(id: &Value) -> Vec<Value> {
         event_of(id, "assistant.idle", json!({}), &ephemeral),
         event_of(id, "session.idle", json!({ "mode": "interactive" }), &ephemeral),
     ]
+}
+
+/// Plays Copilot's async Bash notifications and leaves a gated detached job from each holder's harness.
+pub(crate) struct ParkedCopilot(Played);
+
+impl ParkedCopilot {
+    pub(crate) fn new(gates: &std::path::Path) -> Self {
+        // Both holders leave a same-shaped detached Bash job with report.out open. The timer has no useful output.
+        // The control produces a result when released. Neither job is ended by the fixture's process inspection.
+        let prelude = format!(
+            r#"if [ "$n" -le 2 ]; then
+  perl -MPOSIX -e '
+    open my $launcher, ">", "$ARGV[0]/launcher.$ARGV[1]" or die $!;
+    print $launcher "$$\n";
+    close $launcher;
+    defined(my $job = fork) or die $!;
+    exit 0 if $job;
+    POSIX::setsid() or die $!;
+    exec "/bin/bash", "-c", $ARGV[2], "ants-fixture", @ARGV[0,1];
+  ' "{}" "$n" '
+    cd "$1" || exit 1
+    exec 9>>report.out
+    echo "$$" > "pid.$2"
+    for (( ticks=0; ticks<1200; ticks++ )); do
+      if [ -f "release.$2" ]; then
+        if [ "$2" = 2 ]; then echo "legitimate result" >&9; fi
+        echo finished > "completed.$2"
+        exit
+      fi
+      sleep .05
+    done
+  ' </dev/null >/dev/null 2>&1
+  while [ ! -s "{}/pid.$n" ]; do sleep .05; done
+fi"#,
+            gates.display(),
+            gates.display()
+        );
+        let gates = gates.to_owned();
+        Self(Played::with_prelude("copilot-parked", "", &prelude, move |method, params| {
+            if method != "session.send" {
+                return None;
+            }
+            let id = &params["sessionId"];
+            let prompt = params["prompt"].as_str().unwrap_or_default();
+            if let Some(holder) = ["1", "2"].into_iter().find(|holder| prompt.contains(&format!("run holder {holder}")))
+            {
+                let mut answer = default_answer(method, params).then(backgrounding(id));
+                answer.wait_for = Some(gates.join(format!("idle.{holder}")));
+                Some(answer)
+            } else {
+                let mut events =
+                    vec![event(id, "assistant.message", json!({ "messageId": "answer", "content": "Picked up." }))];
+                events.extend(idle(id, false));
+                let mut answer = default_answer(method, params).then(events);
+                if prompt.contains("resume the review") {
+                    answer.wait_for = Some(gates.join("review-output"));
+                }
+                Some(answer)
+            }
+        }))
+    }
+
+    pub(crate) fn launch(&self, home: &std::path::Path) -> Launch {
+        launch(&self.0.harness, home, &[], ModelSettings::default())
+    }
+
+    pub(crate) fn prompts(&self) -> Vec<String> {
+        self.0
+            .requests("session.send")
+            .iter()
+            .filter_map(|params| params["prompt"].as_str().map(str::to_owned))
+            .collect()
+    }
 }
 
 #[tokio::test]

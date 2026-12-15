@@ -62,6 +62,14 @@ const IDLE: Duration = Duration::from_secs(60);
 /// The window of each consumer the inbox serves ([`Window`]), before it widens.
 const IN_HAND: i64 = 4;
 
+async fn until_wake_started(progress: &crate::tasks::wake_progress::Progress, id: &str) -> ants_proto::WakeRecord {
+    eventually_every(Duration::from_millis(10), WAIT, "the wake has a durable start receipt", async || {
+        progress.get(id).await.unwrap().is_some_and(|wake| wake.started_at.is_some())
+    })
+    .await;
+    progress.get(id).await.unwrap().unwrap()
+}
+
 /// Observe a retry diagnostic on this test's current-thread runtime, including spawned tasks.
 fn observe_retry(
     target: &'static str,
@@ -369,6 +377,7 @@ impl Bus {
         let escalator = self.escalator();
         let notes = crate::stream::notes::JetStreamNotes::new(self.js.clone(), self.dev.clone());
         let home = self._server.dir().join("dev-a");
+        let wake_progress = crate::tasks::wake_progress::Progress::new(self.markers.clone(), self.dev.clone());
         let inbox = Inbox {
             client: &self.client,
             js: &self.js,
@@ -387,6 +396,7 @@ impl Bus {
             running: Running::default(),
             restarts: &self.restarts,
             marks: &self.marks,
+            wake_progress: Some(&wake_progress),
             mcp: self.mcp.as_ref(),
             approvals: None,
             publisher: self.publisher.as_ref(),
@@ -433,6 +443,7 @@ impl Bus {
         };
         tokio::select! {
             () = inbox.serve(messages, channels, IDLE, stop) => {}
+            () = wake_progress.persist_starts() => {}
             () = escalator.deadlines() => {}
             () = inbox.hear_cancels() => {}
             () = inbox.hear_restarts() => {}

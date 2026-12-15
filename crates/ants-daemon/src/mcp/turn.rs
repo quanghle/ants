@@ -108,10 +108,8 @@ impl Mcp {
         Turn { hub: self.hub.clone(), thread: envelope.thread_id.clone() }
     }
 
-    pub(crate) fn interrupt_tools(&self, thread: &ThreadId) {
-        if let Some(turn) = self.hub.sessions.locked().turns.get(thread) {
-            turn.restarting.send_replace(true);
-        }
+    pub(crate) fn tool_interruption(&self, thread: &ThreadId) -> Option<tokio::sync::watch::Sender<bool>> {
+        self.hub.sessions.locked().turns.get(thread).map(|turn| turn.interrupted.clone())
     }
 
     pub(crate) fn task_attempt(&self, thread: &ThreadId) -> Option<Arc<AttemptGate>> {

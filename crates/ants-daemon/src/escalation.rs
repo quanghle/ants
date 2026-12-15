@@ -56,7 +56,7 @@ use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 use crate::bus;
-use crate::limits::caps::{Ended, Ledger, Pending, Reminder, Sent, today};
+use crate::limits::caps::{Ended, Ledger, Pending, Reminder, Sent, StallReport, today};
 use crate::mcp::Colony;
 use crate::monitoring::status;
 use crate::people::assistant_first::AssistantFirst;
@@ -186,6 +186,7 @@ pub struct Stuck {
     pub channel: Option<ChannelId>,
     /// Stuck on a cap 00:00 UTC renews, a daily or pool one (the `daily` of [`crate::limits::caps::Limit`]).
     pub daily: bool,
+    pub stall_report: Option<Box<StallReport>>,
 }
 
 impl Stuck {
@@ -193,14 +194,21 @@ impl Stuck {
     /// escalation.
     pub fn new(reason: EscalationReason, notice: Envelope, id: String, about: Option<&Envelope>) -> Self {
         let carried = about.and_then(|e| e.escalation.as_deref().cloned());
-        Self { reason, request_id: None, notice, id, carried, channel: None, daily: false }
+        let stall_report =
+            id.ends_with(STALLED_ID).then(|| Box::new(StallReport { id: id.clone(), earlier: Vec::new() }));
+        Self { reason, request_id: None, notice, stall_report, id, carried, channel: None, daily: false }
     }
 
     /// Where the thread's escalation stands once `escalation` went out for it to `to`, about `summary`, under its
     /// message id.
     fn pending(&self, escalation: Escalation, to: Vec<UserId>, deadline: Option<i64>, summary: String) -> Pending {
         let (channel, sent) = (self.channel.clone(), Some(Sent::now(&self.id)));
-        Pending { channel, sent, ..Pending::of(escalation, to, deadline, &self.notice, summary) }
+        Pending {
+            channel,
+            sent,
+            stall_report: self.stall_report.clone(),
+            ..Pending::of(escalation, to, deadline, &self.notice, summary)
+        }
     }
 }
 
@@ -250,6 +258,9 @@ pub struct Escalator {
     /// A deadline was set.
     deadline_set: Notify,
 }
+
+/// The end of the message id of the report of a prompt showing no progress.
+pub(crate) const STALLED_ID: &str = "-stalled";
 
 impl Escalator {
     /// Escalations of `ant` up `chain`, the chains of others read from `colony`, kept in `ledger`.
@@ -365,7 +376,8 @@ impl Escalator {
             }
             Step::Again(pending) => {
                 // Stored before it is sent, as a climb is, so a retry sends it again and a later post does not.
-                let pending = Pending { sent: Some(Sent::now(&stuck.id)), ..*pending };
+                let pending =
+                    Pending { stall_report: stuck.stall_report.clone(), sent: Some(Sent::now(&stuck.id)), ..*pending };
                 self.ledger.set_pending(&thread, Some(pending.clone())).await?;
                 if pending.at_owner() {
                     return self.to_owner(&pending.escalation, None, &stuck).await;
@@ -377,6 +389,54 @@ impl Escalator {
                 let summary = stuck.notice.text.clone();
                 self.climb(*from, &summary, &stuck, pending.is_some()).await
             }
+        }
+    }
+
+    /// End the thread's escalation if it went out under message id `id` and is still the thread's, as one that was
+    /// only to be heard while it lasted, such as the report of a prompt showing no progress: the allowance the thread
+    /// has is left alone. Those it reached are told `recovered` in a [`ants_proto::NoticeKind::Stalled`] notice, if
+    /// there is one. Returns whether it ended one.
+    pub async fn withdraw(&self, thread: &ThreadId, id: &str, recovered: Option<&str>) -> Result<bool> {
+        let _busy = self.busy.lock().await;
+        let Some(pending) = self.ledger.end_sent(thread, id).await?.escalation else { return Ok(false) };
+        let Some(text) = recovered else { return Ok(true) };
+        let mut reached =
+            if pending.at_owner() { vec![self.humans.owner_or_default(pending.owner.as_ref())] } else { pending.to };
+        if let Some(report) = pending.stall_report {
+            for to in report.earlier {
+                if !reached.contains(&to) {
+                    reached.push(to);
+                }
+            }
+        }
+        for to in reached {
+            let mut notice = Envelope::on_thread(thread.clone(), self.ant.clone(), to.clone(), text.to_owned())
+                .as_notice(ants_proto::NoticeKind::Stalled);
+            if self.humans.is_human(&to) {
+                notice = notice.with_owner(Some(to.clone()));
+            }
+            match (self.send)(notice, format!("{id}-recovered-{to}")).await {
+                Ok(_) => tracing::info!(%thread, %to, "told that a reported prompt recovered"),
+                Err(e) => {
+                    tracing::warn!(%thread, %to, error = format!("{e:#}"), "telling that a reported prompt recovered");
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// End the thread's escalation if it is the report of a prompt showing no progress ([`Self::withdraw`]) that no
+    /// prompt closes any more, as one left by a daemon that stopped while the prompt was reported. Returns whether it
+    /// ended one.
+    pub async fn withdraw_stale_report(&self, thread: &ThreadId) -> Result<bool> {
+        let id = {
+            let _busy = self.busy.lock().await;
+            let pending = self.ledger.pending(thread).await?;
+            pending.and_then(|p| p.stall_report).map(|report| report.id)
+        };
+        match id {
+            Some(id) => self.withdraw(thread, &id, None).await,
+            None => Ok(false),
         }
     }
 
@@ -526,7 +586,11 @@ impl Escalator {
             reason: escalation.reason,
             request_id: escalation.request_id,
             notice,
-            id,
+            id: match &pending.stall_report {
+                Some(report) => format!("{}-{id}", report.id),
+                None => id,
+            },
+            stall_report: pending.report_for_climb(),
             carried: None,
             channel: pending.channel.clone(),
             daily: false,

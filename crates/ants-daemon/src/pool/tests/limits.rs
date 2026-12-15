@@ -5,7 +5,8 @@ use super::*;
 #[tokio::test]
 async fn a_prompt_past_its_time_limit_is_cancelled_and_the_session_goes_on() {
     let (pool, log, _) = fake_pool(1, Sessions::Loadable);
-    let limits = PromptLimits { timeout: Some(Duration::from_millis(50)), max_tool_calls: None };
+    let limits =
+        PromptLimits { timeout: Some(Duration::from_millis(50)), max_tool_calls: None, ..PromptLimits::default() };
     let reply = pool.run(&thread(1), Prompt { limits, ..Prompt::new("stall") }).await.unwrap();
     let cut = "Prompt time limit reached (50ms)".to_owned();
     assert_eq!(
@@ -26,7 +27,7 @@ async fn a_prompt_past_its_time_limit_is_cancelled_and_the_session_goes_on() {
 #[tokio::test]
 async fn a_prompt_past_its_tool_call_limit_is_cancelled() {
     let (pool, log, _) = fake_pool(1, Sessions::Loadable);
-    let limits = PromptLimits { timeout: None, max_tool_calls: Some(2) };
+    let limits = PromptLimits { timeout: None, max_tool_calls: Some(2), ..PromptLimits::default() };
     let reply = pool.run(&thread(1), Prompt { limits, ..Prompt::new("tools 2") }).await.unwrap();
     assert_eq!(reply.cut, None, "up to the limit is fine");
     let reply = pool.run(&thread(1), Prompt { limits, ..Prompt::new("tools 3 stall") }).await.unwrap();

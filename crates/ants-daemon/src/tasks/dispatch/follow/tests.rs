@@ -24,7 +24,7 @@ use crate::bus;
 use crate::pool::SessionStore;
 use crate::tasks::attempts::tests::{Sent, quiet};
 use crate::tasks::keeper::Asker;
-use crate::tasks::keeper::tests::{applied, bus_with_board, create, human};
+use crate::tasks::keeper::tests::{add_board, applied, bus_with_board, create, create_on, human};
 
 /// How often the dispatchers of the tests read the queue again at least: short, so that what they do on a retry, and
 /// what they leave undone within a [`quiet`] moment, takes many of them.
@@ -82,7 +82,15 @@ impl Daemon {
     }
 
     async fn run_while<T>(&self, pause: crate::pause::Pause, body: impl Future<Output = T>) -> T {
-        let dispatcher = Dispatcher {
+        let dispatcher = self.dispatcher(pause);
+        tokio::select! {
+            () = dispatcher.run(|| self.hold.get()) => unreachable!("the dispatcher runs until dropped"),
+            out = body => out,
+        }
+    }
+
+    fn dispatcher(&self, pause: crate::pause::Pause) -> Dispatcher<'_> {
+        Dispatcher {
             ant: &self.ant,
             js: &self.js,
             stores: self.stores.clone(),
@@ -95,10 +103,6 @@ impl Daemon {
             retry: RETRY,
             entries: None,
             channels: crate::chanadm::nats_admin(self.client.clone(), self.js.clone()),
-        };
-        tokio::select! {
-            () = dispatcher.run(|| self.hold.get()) => unreachable!("the dispatcher runs until dropped"),
-            out = body => out,
         }
     }
 
@@ -119,6 +123,34 @@ async fn make(asker: &Asker, ask: TaskRequest) -> TaskId {
 
 fn assigned_to(ant: &str, title: &str) -> TaskRequest {
     create(&human(), title, |d| d.assignee = Some(Assignee::Ant { ant: p(ant) }))
+}
+
+async fn fire_time_wait(keeper: &Asker, ant: &Daemon, task: &TaskId) -> String {
+    let fence = ant.stores.last(task).await.unwrap().unwrap().live_attempt().unwrap().fence;
+    let change = |change| {
+        let mut request =
+            TaskRequest::new(&Requester::Ant(ant.ant.clone()), TaskOp::Change { task: task.clone(), change });
+        request.fence = Some(fence);
+        request
+    };
+    let deadline = chrono::Utc::now() + chrono::TimeDelta::minutes(1);
+    let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline };
+    make(keeper, change(TaskChange::WaitSet { wait })).await;
+    make(keeper, change(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None })).await;
+    let record = ant.stores.last(task).await.unwrap().unwrap();
+    waits::wake_id(task, fence, record.wait.as_ref().unwrap())
+}
+
+fn recording_outbox(js: &jetstream::Context, sent: &Sent) -> crate::mcp::Outbox {
+    let publish = crate::mcp::jetstream_outbox(js.clone());
+    let capture = sent.outbox();
+    Arc::new(move |envelope: Envelope| {
+        let (publish, capture) = (publish.clone(), capture.clone());
+        Box::pin(async move {
+            publish(envelope.clone()).await?;
+            capture(envelope).await
+        })
+    })
 }
 
 fn running() -> crate::pause::Pause {
@@ -264,6 +296,274 @@ async fn a_fired_wait_wakes_the_ant_again_on_its_thread_once() {
             assert_eq!(dev_b.sent().len(), 2, "no wake for an answer: {:?}", dev_b.sent());
         })
         .await;
+}
+
+#[tokio::test]
+async fn a_fired_wait_is_reconciled_once_across_dispatchers_and_keeps_its_started_receipt() {
+    use crate::tasks::wake_progress::Stage;
+
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let ant = Daemon::of(&server, "dev-b", &[]).await;
+    let task = make(&keeper, assigned_to("dev-b", "Await CI")).await;
+    ant.running(&running(), ant.until_sent(1)).await;
+    let fence = ant.stores.last(&task).await.unwrap().unwrap().live_attempt().unwrap().fence;
+    let change = |change| {
+        let mut request =
+            TaskRequest::new(&Requester::Ant(ant.ant.clone()), TaskOp::Change { task: task.clone(), change });
+        request.fence = Some(fence);
+        request
+    };
+    let wait =
+        WaitSpec { kind: WaitKind::Time, on: None, deadline: chrono::Utc::now() + chrono::TimeDelta::minutes(1) };
+    make(&keeper, change(TaskChange::WaitSet { wait })).await;
+    let fire = || change(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None });
+    make(&keeper, fire()).await;
+    let sent = ant.running(&running(), ant.until_sent(2)).await;
+    let id = sent[1].wake_id().unwrap();
+    bus::ensure_stream(&js).await.unwrap();
+    bus::publish(&js, &sent[1]).await.unwrap();
+    let progress = ant.wakes.progress();
+    let now = chrono::Utc::now();
+    let old = now - chrono::TimeDelta::minutes(6);
+    progress.record(id, Stage::Queued, old).await.unwrap();
+
+    let due = ant.stores.due(&ant.ant).await.unwrap();
+    let workload = crate::colony::Workload::default();
+    let dispatcher = ant.dispatcher(running());
+    dispatcher.observe_wakes(&due, Hold { held: Some(Held::Paused), ..Hold::default() }, &workload).await.unwrap();
+    assert_eq!(ant.sent().len(), 2);
+    assert_eq!(progress.get(id).await.unwrap().unwrap().reconcile_attempts, 0);
+    crate::tasks::keeper::tests::guards::set_paused(&ant.stores, true).await;
+    dispatcher.observe_wakes(&due, Hold::default(), &workload).await.unwrap();
+    assert_eq!(progress.get(id).await.unwrap().unwrap().reconcile_attempts, 1);
+    crate::tasks::keeper::tests::guards::set_paused(&ant.stores, false).await;
+    dispatcher.observe_wakes(&due, Hold::default(), &workload).await.unwrap();
+    assert_eq!(ant.sent().len(), 2, "the accepted publish is left alone even without delivery evidence");
+
+    let mut resumed = ant.dispatcher(running());
+    resumed.observe_wakes(&due, Hold::default(), &workload).await.unwrap();
+    assert_eq!(ant.sent().len(), 2, "the replacement dispatcher uses the durable reconciliation receipt");
+    let view = || {
+        let mut entry = ants_test_support::colony_entry("dev-b", "m1");
+        workload.stamp(&mut entry);
+        entry.wake_telemetry.unwrap().wakes
+    };
+    resumed.retry = Duration::from_hours(1);
+    resumed.entries = Some(tokio::sync::watch::channel(due.clone()).0);
+    let observe_start = async {
+        quiet().await;
+        progress.record(id, Stage::Delivered, now).await.unwrap();
+        progress.record(id, Stage::Admitted, now).await.unwrap();
+        progress.record(id, Stage::Started, now).await.unwrap();
+        ants_test_support::eventually_every(
+            Duration::from_millis(10),
+            Duration::from_secs(5),
+            "fresh start receipt without a task update or dispatcher timer",
+            async || view().first().is_some_and(|wake| wake.started_at == Some(now)),
+        )
+        .await;
+    };
+    tokio::select! {
+        () = resumed.monitor_wakes(&Hold::default, &workload) => unreachable!("the monitor runs until dropped"),
+        () = observe_start => {}
+    }
+    assert_eq!(view()[0].reconcile_attempts, 1);
+
+    let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline: now + chrono::TimeDelta::minutes(1) };
+    make(&keeper, change(TaskChange::WaitSet { wait })).await;
+    let replaced = ant.stores.due(&ant.ant).await.unwrap();
+    resumed.observe_wakes(&replaced, Hold::default(), &workload).await.unwrap();
+    assert!(view().is_empty(), "the receipt ceases to be current when a new wait is armed");
+    assert!(progress.get(id).await.unwrap().is_none(), "the obsolete record is removed by exact key");
+    assert_eq!(ant.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn overdue_waits_recover_in_order_across_a_disconnect_and_board_pause() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    add_board(&js, "zz").await;
+    let mut stream = bus::ensure_stream(&js).await.unwrap();
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let mut ant = Daemon::of(&server, "dev-b", &[]).await;
+    ant.settings.max_building = 2;
+    let paused = make(&keeper, assigned_to("dev-b", "Wait on the first board")).await;
+    let first_start = ant.running(&running(), ant.until_sent(1)).await;
+    let task = make(
+        &keeper,
+        create_on("zz", &human(), "Wait on the second board", |d| {
+            d.assignee = Some(Assignee::Ant { ant: ant.ant.clone() });
+        }),
+    )
+    .await;
+    let starts = ant.running(&running(), ant.until_sent(2)).await;
+    let paused_id = fire_time_wait(&keeper, &ant, &paused).await;
+    let id = fire_time_wait(&keeper, &ant, &task).await;
+    crate::tasks::keeper::tests::guards::set_paused(&ant.stores, true).await;
+    let marks = bus::ensure_attempts(&js, None, &ant.ant).await.unwrap();
+    let capture = Sent::default();
+    let captured = capture.outbox();
+    let interrupted: crate::mcp::Outbox = Arc::new(move |envelope| {
+        let future = captured(envelope);
+        Box::pin(async move {
+            future.await?;
+            anyhow::bail!("publish interrupted before reaching the stream")
+        })
+    });
+    let first = OwnWakes::of(&ant.ant, &js, interrupted, SessionStore::memory(), marks.clone());
+    assert!(first.wake(&paused_id, first_start[0].thread_id.clone(), "paused").await.is_err());
+    assert!(first.wake(&id, starts[1].thread_id.clone(), "fired").await.is_err());
+    let original: Vec<_> = capture.all().into_iter().map(|envelope| envelope.id).collect();
+    marks.delete(ants_proto::wake_record_key(&ant.ant, &id)).await.unwrap();
+    let stored = stream.info().await.unwrap().state.messages;
+
+    let unavailable = NatsServer::start().expect("a second isolated server");
+    let (_, unknown) = bus::connect(&unavailable.url, None, None, &ant.ant, "unavailable hub").await.unwrap();
+    let mut due = ant.stores.due(&ant.ant).await.unwrap();
+    assert_eq!(due.iter().map(|entry| &entry.task).collect::<Vec<_>>(), [&paused, &task]);
+    // A known interruption is immediately eligible. The second wait still exercises discovery after a long hold.
+    due[0].since = chrono::Utc::now();
+    due[1].since -= chrono::TimeDelta::hours(13);
+    let workload = crate::colony::Workload::default();
+    let mut disconnected = ant.dispatcher(running());
+    disconnected.js = &unknown;
+    disconnected.wakes = first;
+    disconnected.observe_wakes(&due, Hold::default(), &workload).await.unwrap();
+    assert_eq!(capture.all().len(), 2, "the inconclusive probe sent nothing");
+    for id in [&paused_id, &id] {
+        assert_eq!(disconnected.wakes.progress().get(id).await.unwrap().unwrap().reconcile_attempts, 0);
+    }
+
+    let recovered = Sent::default();
+    let mut resumed = ant.dispatcher(running());
+    resumed.wakes = OwnWakes::of(&ant.ant, &js, recording_outbox(&js, &recovered), SessionStore::memory(), marks);
+    resumed.observe_wakes(&due, Hold::default(), &workload).await.unwrap();
+    resumed.observe_wakes(&due, Hold::default(), &workload).await.unwrap();
+    resumed.observe_wakes(&due, Hold::default(), &workload).await.unwrap();
+    let sent: Vec<_> = recovered.all().into_iter().map(|envelope| envelope.id).collect();
+    assert_eq!(sent, original, "both live waits resume once in order, including the paused board");
+    assert_eq!(stream.info().await.unwrap().state.messages, stored + 2);
+    assert_eq!(resumed.wakes.progress().get(&id).await.unwrap().unwrap().reconcile_attempts, 1);
+    assert_eq!(resumed.wakes.progress().get(&paused_id).await.unwrap().unwrap().reconcile_attempts, 1);
+}
+
+#[tokio::test]
+async fn dispatch_after_a_kill_during_publish_reaches_the_next_wait_and_ready_work() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let mut stream = bus::ensure_stream(&js).await.unwrap();
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let mut ant = Daemon::of(&server, "dev-b", &[]).await;
+    ant.settings.max_harnesses = 3;
+    ant.settings.max_building = 2;
+    let first = make(&keeper, assigned_to("dev-b", "First wait")).await;
+    ant.running(&running(), ant.until_sent(1)).await;
+    let second = make(&keeper, assigned_to("dev-b", "Second wait")).await;
+    let starts = ant.running(&running(), ant.until_sent(2)).await;
+    let id = fire_time_wait(&keeper, &ant, &first).await;
+    let follower = fire_time_wait(&keeper, &ant, &second).await;
+    let ready = make(&keeper, assigned_to("dev-b", "Ready work")).await;
+
+    // Cancel after the mark is persisted, while the outbox still has the envelope.
+    let blocked = Sent::default();
+    let capture = blocked.outbox();
+    let interrupted: crate::mcp::Outbox = Arc::new(move |envelope| {
+        let future = capture(envelope);
+        Box::pin(async move {
+            future.await?;
+            std::future::pending().await
+        })
+    });
+    let marks = bus::ensure_attempts(&js, None, &ant.ant).await.unwrap();
+    let before = OwnWakes::of(&ant.ant, &js, interrupted, SessionStore::memory(), marks.clone());
+    let original = tokio::select! {
+        _ = before.wake(&id, starts[0].thread_id.clone(), "fired") => unreachable!("outbox blocked"),
+        seen = blocked.until(1) => seen[0].id,
+    };
+    let (record, publish_interrupted) = before.progress().for_recovery(&id).await.unwrap().unwrap();
+    assert!(!publish_interrupted && record.queued_at.is_none() && record.reconcile_attempts == 0);
+    drop(before);
+
+    let recovered = Sent::default();
+    let mut after = ant.dispatcher(running());
+    after.retry = super::RETRY;
+    after.wakes = OwnWakes::of(&ant.ant, &js, recording_outbox(&js, &recovered), SessionStore::memory(), marks);
+    after.entries = Some(tokio::sync::watch::channel(Vec::new()).0);
+    let workload = crate::colony::Workload::default();
+    let initial_messages = stream.info().await.unwrap().state.messages;
+    let check = async {
+        recovered.until(3).await;
+        quiet().await;
+        let [first, second, third]: [Envelope; 3] = recovered.all().try_into().unwrap();
+        assert_eq!(first.id, original);
+        assert_eq!(first.wake_id(), Some(id.as_str()));
+        assert_eq!(second.wake_id(), Some(follower.as_str()));
+        assert!(third.text.contains(ready.as_str()));
+        assert_eq!(stream.info().await.unwrap().state.messages, initial_messages + 3);
+        assert_eq!(after.wakes.progress().get(&id).await.unwrap().unwrap().reconcile_attempts, 1);
+    };
+    tokio::select! {
+        () = after.run_monitored(Hold::default, &workload) => unreachable!("the dispatcher runs until dropped"),
+        () = check => {}
+    }
+}
+
+#[tokio::test]
+async fn a_start_observed_during_a_storage_outage_survives_a_quiet_live_turn() {
+    use crate::tasks::wake_progress::Stage;
+
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let ant = Daemon::of(&server, "dev-b", &[]).await;
+    let task = make(&keeper, assigned_to("dev-b", "Await CI")).await;
+    ant.running(&running(), ant.until_sent(1)).await;
+    let id = fire_time_wait(&keeper, &ant, &task).await;
+    let progress = ant.wakes.progress();
+    let started = chrono::Utc::now() - chrono::TimeDelta::minutes(6);
+    let admitted = started - chrono::TimeDelta::seconds(1);
+    progress.record(&id, Stage::Admitted, admitted).await.unwrap();
+
+    let mut stream = js.get_stream(format!("KV_{}", ants_proto::ATTEMPTS_BUCKET)).await.unwrap();
+    let mut config = stream.info().await.unwrap().config.clone();
+    config.allow_direct = false;
+    js.update_stream(&config).await.unwrap();
+    assert!(progress.get(&id).await.is_err(), "the initial KV lookup cannot reach the wake record");
+    progress.observe_start(&id, started);
+    let mut writer = Box::pin(progress.persist_starts());
+    assert!(tokio::time::timeout(Duration::from_millis(1250), &mut writer).await.is_err());
+    assert!(progress.start_pending(&id));
+
+    config.allow_direct = true;
+    js.update_stream(&config).await.unwrap();
+    let due = ant.stores.due(&ant.ant).await.unwrap();
+    let workload = crate::colony::Workload::default();
+    let dispatcher = ant.dispatcher(running());
+    dispatcher.observe_wakes(&due, Hold::default(), &workload).await.unwrap();
+    let pending = progress.get(&id).await.unwrap().unwrap();
+    assert!(pending.started_at.is_none(), "the initial write did not reach storage");
+    assert_eq!(pending.reconcile_attempts, 0, "an observed start precludes escalation while its write is pending");
+
+    let stored = async {
+        ants_test_support::eventually_every(
+            Duration::from_millis(10),
+            Duration::from_secs(5),
+            "the first observation to be persisted without more harness output",
+            async || !progress.start_pending(&id),
+        )
+        .await;
+    };
+    tokio::select! {
+        () = &mut writer => unreachable!("the start writer runs until dropped"),
+        () = stored => {}
+    }
+    dispatcher.observe_wakes(&due, Hold::default(), &workload).await.unwrap();
+    let receipt = progress.get(&id).await.unwrap().unwrap();
+    assert_eq!(receipt.started_at, Some(started));
+    assert_eq!(receipt.reconcile_attempts, 0);
+    assert_eq!(ant.sent().len(), 1, "only the initial attempt start sent a wake");
 }
 
 #[tokio::test]

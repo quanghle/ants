@@ -3,12 +3,13 @@
 
 use std::fmt::Write as _;
 
-use ants_client::tasks::TaskHistory;
+use ants_client::tasks::{Resume, TaskHistory};
 use ants_proto::{
-    BoardPrefix, DepKind, DueReason, Link, NotReady, TASKADM_WAIT, Task, TaskChange, TaskDue, TaskEvent, TaskId,
-    TaskRefusal, TaskSet, WaitKind, WaitSpec,
+    BoardPrefix, ColonyEntry, DepKind, DueReason, Link, NotReady, TASKADM_WAIT, Task, TaskChange, TaskDue, TaskEvent,
+    TaskId, TaskRefusal, TaskSet, WaitKind, WaitSpec,
 };
 use chrono::Utc;
+use futures::StreamExt as _;
 
 use super::{QuestionReads, TaskAccess};
 use crate::tasks::note::UNTRUSTED_TEXT;
@@ -30,7 +31,12 @@ pub(super) async fn read_task(access: &TaskAccess, id: &TaskId) -> Result<TaskHi
 }
 
 /// `task list` of `board`: its open tasks, all with `all`, in id order.
-pub(super) async fn list_board(access: &TaskAccess, board: &BoardPrefix, all: bool) -> Result<String, String> {
+pub(super) async fn list_board(
+    access: &TaskAccess,
+    board: &BoardPrefix,
+    all: bool,
+    colony: impl Future<Output = Vec<ColonyEntry>>,
+) -> Result<String, String> {
     let read = access.stores.board_tasks(board).await.map_err(|e| format!("cannot read board {board}: {e:#}"))?;
     if read.tasks.is_empty() && access.stores.board(board).await.ok().flatten().is_none() {
         return Err(format!("there is no board {board}: `task list` without a board lists them"));
@@ -42,6 +48,7 @@ pub(super) async fn list_board(access: &TaskAccess, board: &BoardPrefix, all: bo
     if shown.is_empty() {
         return Ok(format!("Board {board} has no {}task.", if all { "" } else { "open " }));
     }
+    let colony = if shown.iter().any(|task| Resume::needs_evidence(task)) { colony.await } else { Vec::new() };
     let mut text = format!("Board {board}, {} {}tasks:", shown.len(), if all { "" } else { "open " });
     for task in shown.iter().take(MAX_LISTED) {
         let status = match task.state {
@@ -49,6 +56,7 @@ pub(super) async fn list_board(access: &TaskAccess, board: &BoardPrefix, all: bo
             ants_proto::TaskState::Open => "blocked",
             state => state.as_str(),
         };
+        let status = Resume::of(task, &colony, now).map_or_else(|| status.to_owned(), |resume| resume.label(now));
         let assignee = task.assignee.as_ref().map_or_else(|| "unassigned".to_owned(), ToString::to_string);
         let _ = write!(text, "\n- {} [{status}] P{} {assignee}: {}", task.id, task.priority, task.title);
     }
@@ -159,14 +167,19 @@ pub(super) async fn show_with_details(
     history: &TaskHistory,
     dependencies: impl Future<Output = Result<Dependents, String>>,
     questions: impl Future<Output = Result<Vec<ants_client::questions::Open>, String>>,
+    colony: impl Future<Output = Vec<ColonyEntry>>,
     budget: std::time::Duration,
 ) -> String {
     let deadline = tokio::time::Instant::now() + budget;
-    let (deps, asked) =
-        tokio::join!(tokio::time::timeout_at(deadline, dependencies), tokio::time::timeout_at(deadline, questions));
+    let colony = async { if Resume::needs_evidence(&history.task) { colony.await } else { Vec::new() } };
+    let (deps, asked, colony) = tokio::join!(
+        tokio::time::timeout_at(deadline, dependencies),
+        tokio::time::timeout_at(deadline, questions),
+        tokio::time::timeout_at(deadline, colony),
+    );
     let deps = deps.unwrap_or_else(|_| Err("timed out".into()));
     let asked = asked.unwrap_or_else(|_| Err("timed out".into()));
-    show(history, &deps, &asked)
+    show(history, &deps, &asked, &colony.unwrap_or_default())
 }
 
 /// A task with its latest events, as `task show` shows it, what depends on it (`dependents`) and the questions to
@@ -175,6 +188,7 @@ fn show(
     history: &TaskHistory,
     dependents: &Result<Dependents, String>,
     asked: &Result<Vec<ants_client::questions::Open>, String>,
+    colony: &[ColonyEntry],
 ) -> String {
     let task = &history.task;
     let mut text = format!("Task {}: {}\n", task.id, task.title);
@@ -259,6 +273,10 @@ fn show(
             let _ = writeln!(text, "input wait revision: {revision}");
         }
     }
+    let now = Utc::now();
+    if let Some(resume) = Resume::of(task, colony, now) {
+        let _ = writeln!(text, "execution: {}", resume.detail(now));
+    }
     if !task.body.is_empty() {
         let _ = writeln!(text, "\n{}", task.body);
     }
@@ -302,7 +320,7 @@ fn event_line(event: &TaskEvent) -> String {
 }
 
 /// An entry of the ant's queue, as `task list` lists it.
-pub(super) fn queued(entry: &TaskDue) -> String {
+pub(super) fn queued(entry: &TaskDue, resume: Option<&str>) -> String {
     let on = entry.thread.as_ref().map_or_default(|t| format!(" on thread {t}"));
     let state = match entry.reason {
         DueReason::Ready => "ready".to_owned(),
@@ -312,9 +330,28 @@ pub(super) fn queued(entry: &TaskDue) -> String {
             let wait = entry.wait.as_ref().map_or_else(|| "something".to_owned(), waited);
             format!("parked{on}, waiting on {wait}")
         }
-        DueReason::WaitFired => format!("its wait is over{on}"),
+        DueReason::WaitFired => format!("{}{on}", resume.unwrap_or("resume status unknown")),
     };
     format!("{} (priority {}): {state}", entry.task, entry.priority)
+}
+
+/// Read the current log records of entries whose wait fired. A replaced entry contributes no execution evidence.
+pub(super) async fn held_resumes(access: &TaskAccess, due: &[TaskDue]) -> Vec<Task> {
+    let waiting: Vec<_> = due
+        .iter()
+        .filter(|entry| entry.reason == DueReason::WaitFired)
+        .map(|entry| (entry.task.clone(), entry.fence))
+        .collect();
+    let stores = &access.stores;
+    let read = futures::stream::iter(waiting)
+        .map(|(id, fence)| async move {
+            let task = stores.last(&id).await.ok()??;
+            task.attempt.as_ref().is_some_and(|attempt| Some(attempt.fence) == fence).then_some(task)
+        })
+        .buffer_unordered(8)
+        .filter_map(std::future::ready)
+        .collect();
+    tokio::time::timeout(std::time::Duration::from_secs(3), read).await.unwrap_or_default()
 }
 
 /// What a wait waits on, and until when.
@@ -398,7 +435,7 @@ mod tests {
         let history = TaskHistory { task, last: 1, events: vec![] };
         let budget = Duration::ZERO;
         tokio::time::timeout(Duration::from_secs(1), async {
-            let text = show_with_details(&history, pending(), pending(), budget).await;
+            let text = show_with_details(&history, pending(), pending(), pending(), budget).await;
             for line in [
                 "Read the report",
                 "Acceptance: Verified",
@@ -408,7 +445,7 @@ mod tests {
                 assert!(text.contains(line), "{text}");
             }
             let deps = Dependents { blocks: vec!["sq-b2 (active)".into()], related: vec![] };
-            let text = show_with_details(&history, ready(Ok(deps)), pending(), budget).await;
+            let text = show_with_details(&history, ready(Ok(deps)), pending(), pending(), budget).await;
             assert!(text.contains("blocks: sq-b2 (active)"), "{text}");
         })
         .await

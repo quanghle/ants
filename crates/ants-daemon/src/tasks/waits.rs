@@ -37,7 +37,7 @@ use ants_client::tasks::TaskHistory;
 use ants_proto::{
     DueReason, Task, TaskChange, TaskDue, TaskId, ThreadId, UserId, Wait, WaitKind, WaitOutcome, WaitSpec,
 };
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{TimeDelta, Utc};
 use serde::Deserialize;
 
 use super::attempts::{Attempts, Event, Events, Held, asked_since, fit};
@@ -123,14 +123,8 @@ impl Deadlines {
 /// The id of the wake of the wait `wait` of `task` under the attempt of fence `fence`: one per wait, whichever part
 /// of the daemon sends it, the same across restarts and machines.
 pub fn wake_id(task: &TaskId, fence: u64, wait: &Wait) -> String {
-    wait_wake_id(task, fence, wait.set_at, wait.revision)
-}
-
-fn wait_wake_id(task: &TaskId, fence: u64, set_at: DateTime<Utc>, revision: Option<u64>) -> String {
-    match revision {
-        Some(revision) => format!("task:{task}:{fence}:input:{revision}"),
-        None => format!("task:{task}:{fence}:wait:{}", set_at.timestamp_micros()),
-    }
+    debug_assert_eq!(fence, wait.fence);
+    wait.wake_id(task)
 }
 
 /// The id of the wake of the wait that fired last before the task's current one was set, under the attempt of fence
@@ -143,7 +137,7 @@ pub fn replaced_wake(history: &TaskHistory, fence: u64) -> Option<String> {
     changes.find_map(|(seq, event)| match &event.change {
         TaskChange::WaitSet { wait } => {
             let revision = (wait.kind == WaitKind::Input).then_some(*seq);
-            Some(wait_wake_id(&history.task.id, fence, event.at, revision))
+            Some(Wait::wake_id_for(&history.task.id, fence, event.at, revision))
         }
         _ => None,
     })

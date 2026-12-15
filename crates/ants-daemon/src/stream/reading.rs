@@ -11,7 +11,7 @@ use std::ops::ControlFlow;
 use std::time::{Duration, SystemTime};
 
 use ants_client::requests::{Position, Stored};
-use ants_proto::{Role, STREAM, Uuid, spare_readers};
+use ants_proto::{Envelope, Role, STREAM, UserId, Uuid, sent_reader, spare_readers, subject};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::stream::{ConsumerCreateStrictError, ConsumerCreateStrictErrorKind};
 use async_nats::jetstream::{self, consumer};
@@ -150,7 +150,7 @@ async fn read_back_with(
         Reading::Consumer => (reader.to_owned(), create_reader(js, STREAM, reader, config).await?),
         Reading::Spare => take_spare(js, reader, config).await?,
     };
-    let read = read_through(&consumer, take).await;
+    let read = read_through(&consumer, take, false).await;
     if let Err(e) = js.delete_consumer_from_stream(&name, STREAM).await {
         tracing::debug!(error = %e, consumer = name, "deleting the reader");
     }
@@ -244,7 +244,46 @@ async fn take_spare(
     }
 }
 
-async fn read_through(consumer: &consumer::PullConsumer, mut take: impl Take) -> Result<()> {
+/// Find an exact self-wake through the worker's existing sent reader, bounded to one batch. Only a complete
+/// read can prove absence. The wait declaration predates every publish of its wake.
+pub(crate) async fn task_wake_stored(
+    js: &jetstream::Context,
+    ant: &UserId,
+    since: SystemTime,
+    message: Uuid,
+) -> Result<Option<SystemTime>> {
+    let _turn = super::history::sent_turn(Reading::Consumer).await;
+    let reader = sent_reader(ant);
+    let filter = subject::inbox_from(ant);
+    let expected_subject = subject::inbox(ant, ant);
+    let start = consumer::DeliverPolicy::ByStartTime { start_time: since.into() };
+    let consumer = create_reader(js, STREAM, &reader, reader_config(&filter, start)).await?;
+    let mut found = None;
+    let take = Now(|_, stored, msg: async_nats::Message| {
+        if msg.subject.as_str() == expected_subject
+            && serde_json::from_slice::<Envelope>(&msg.payload).is_ok_and(|envelope| envelope.id == message)
+        {
+            found = Some(stored);
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    let result = if consumer.cached_info().num_pending > BATCH {
+        Err(anyhow::anyhow!("too many sent messages to verify the wake"))
+    } else {
+        tokio::time::timeout(Duration::from_secs(5), read_through(&consumer, take, true))
+            .await
+            .context("timed out verifying the wake in the stream")
+            .and_then(|read| read)
+    };
+    if let Err(e) = js.delete_consumer_from_stream(&reader, STREAM).await {
+        tracing::debug!(error = %e, consumer = reader, "deleting the wake reader");
+    }
+    result.map(|()| found)
+}
+
+async fn read_through(consumer: &consumer::PullConsumer, mut take: impl Take, complete: bool) -> Result<()> {
     let mut left = consumer.cached_info().num_pending;
     while left > 0 {
         let mut batch = consumer.fetch().max_messages(left.min(BATCH) as usize).messages().await?;
@@ -252,7 +291,10 @@ async fn read_through(consumer: &consumer::PullConsumer, mut take: impl Take) ->
         while let Some(msg) = batch.next().await {
             let msg = msg.map_err(|e| anyhow::anyhow!(e))?;
             got += 1;
-            let Ok(info) = msg.info() else { continue };
+            let Ok(info) = msg.info() else {
+                anyhow::ensure!(!complete, "a candidate wake had no stream metadata");
+                continue;
+            };
             let (seq, stored) = (info.stream_sequence, SystemTime::from(info.published));
             if relayed::stored_relayed(msg.headers.as_ref(), &msg.payload, Read::Consumer) {
                 tracing::warn!(subject = %msg.subject, seq, "skipping a message a stream relayed");
@@ -264,6 +306,7 @@ async fn read_through(consumer: &consumer::PullConsumer, mut take: impl Take) ->
             }
         }
         if got == 0 {
+            anyhow::ensure!(!complete, "the wake reader ended before its snapshot was exhausted");
             break;
         }
         left = left.saturating_sub(got);

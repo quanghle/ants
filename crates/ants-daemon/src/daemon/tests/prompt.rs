@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod stall_cancel;
+
 #[tokio::test]
 async fn replies_are_redacted() {
     let Some((mut bus, mut replies)) = Bus::start().await else { return };
@@ -445,6 +447,142 @@ async fn a_prompt_past_its_limit_is_cancelled_and_the_human_told() {
         let ends: Vec<_> = ends_on(&bus, &t1, 2).await.into_iter().map(|(_, end)| end).collect();
         assert_eq!(ends.iter().map(|end| end.how).collect::<Vec<_>>(), [PromptEnd::Capped, PromptEnd::Replied]);
         assert!(ends[0].duration_ms >= 100, "{ends:?}");
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(log.locked().cancelled, 1);
+    assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
+async fn a_prompt_with_no_progress_is_reported_to_the_chain_then_cancelled_and_the_chain_told_again() {
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    bus.limits = PromptLimits {
+        timeout: None,
+        stall_report: Some(Duration::from_secs(1)),
+        stall_cancel: Some(Duration::from_secs(3)),
+        ..PromptLimits::default()
+    };
+    let lead: UserId = "lead".parse().unwrap();
+    bus.chain = Chain { escalate_to: vec![lead.clone()], after: None, ..Chain::default() };
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let dev_b: UserId = "dev-b".parse().unwrap();
+    let (mut to_lead, mut to_dev_b) = (
+        bus.client.subscribe(subject::inbox_of(&lead)).await.unwrap(),
+        bus.client.subscribe(subject::inbox_of(&dev_b)).await.unwrap(),
+    );
+    bus.client.flush().await.unwrap();
+    let t1 = ThreadId::generate();
+    bus.send_from(dev_b.clone(), &t1, "stall").await;
+    bus.send_from(dev_b.clone(), &t1, "after").await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let report = next_envelope(&mut to_lead).await;
+        let silent = "The prompt shows no progress for 1s (no tool call started or changed, no text)";
+        assert_eq!(report.thread_id, t1, "on the thread");
+        assert!(
+            report.text.contains(&format!("{silent}; it is cancelled after 3s; needs a decision.")),
+            "{}",
+            report.text
+        );
+        assert_eq!(log.locked().cancelled, 0, "reported, not cancelled yet");
+        let reply = next_envelope(&mut to_dev_b).await;
+        assert_eq!(reply.text, "partial\n\n[ants] No progress for 3s; the prompt was cancelled.");
+        assert_eq!(next_reply(&mut to_dev_b).await, (t1.clone(), "after".to_owned()), "the thread goes on");
+        let cancelled = next_envelope(&mut to_lead).await;
+        assert!(cancelled.text.contains("No progress for 3s; needs a decision."), "{}", cancelled.text);
+        let quiet = Duration::from_millis(300);
+        assert!(timeout(quiet, to_human.next()).await.is_err(), "the chain is told, no human yet");
+        let ends: Vec<_> = ends_on(&bus, &t1, 2).await.into_iter().map(|(_, end)| end.how).collect();
+        assert_eq!(ends, [PromptEnd::Capped, PromptEnd::Replied]);
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(log.locked().cancelled, 1);
+    assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
+async fn a_prompt_reported_that_goes_on_closes_the_report_and_tells_the_chain() {
+    let Some((mut bus, _to_human)) = Bus::start().await else { return };
+    bus.limits = PromptLimits {
+        timeout: None,
+        stall_report: Some(Duration::from_secs(1)),
+        stall_cancel: Some(Duration::from_secs(60)),
+        ..PromptLimits::default()
+    };
+    let lead: UserId = "lead".parse().unwrap();
+    bus.chain = Chain { escalate_to: vec![lead.clone()], after: None, ..Chain::default() };
+    let (launch, _, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let dev_b: UserId = "dev-b".parse().unwrap();
+    let (mut to_lead, mut to_dev_b) = (
+        bus.client.subscribe(subject::inbox_of(&lead)).await.unwrap(),
+        bus.client.subscribe(subject::inbox_of(&dev_b)).await.unwrap(),
+    );
+    bus.client.flush().await.unwrap();
+    let t1 = ThreadId::generate();
+    bus.send_from(dev_b.clone(), &t1, "hold tools 1 hold-again").await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        for _ in 0..2 {
+            let report = next_envelope(&mut to_lead).await;
+            assert!(report.text.contains("The prompt shows no progress for 1s"), "{}", report.text);
+            assert!(report.escalation.is_some(), "an escalation");
+            assert!(bus.ledger.pending(&t1).await.unwrap().is_some());
+            gate.add_permits(1);
+            let recovered = next_envelope(&mut to_lead).await;
+            assert_eq!(recovered.notice, Some(ants_proto::NoticeKind::Stalled));
+            assert!(recovered.text.contains("made progress again"), "{}", recovered.text);
+            assert_eq!(recovered.escalation, None, "nothing to decide");
+        }
+        let (thread, reply) = next_reply(&mut to_dev_b).await;
+        assert_eq!(thread, t1);
+        assert!(reply.ends_with("hold tools 1 hold-again"), "{reply}");
+        assert_eq!(bus.ledger.pending(&t1).await.unwrap(), None, "the report is closed, holding back no later one");
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
+async fn a_human_whose_prompt_shows_no_progress_is_told_in_a_notice_and_the_chain_is_not() {
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    bus.limits = PromptLimits {
+        timeout: None,
+        stall_report: Some(Duration::from_secs(1)),
+        stall_cancel: Some(Duration::from_secs(3)),
+        ..PromptLimits::default()
+    };
+    let lead: UserId = "lead".parse().unwrap();
+    bus.chain = Chain { escalate_to: vec![lead.clone()], after: None, ..Chain::default() };
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let mut to_lead = bus.client.subscribe(subject::inbox_of(&lead)).await.unwrap();
+    bus.client.flush().await.unwrap();
+    let t1 = ThreadId::generate();
+    bus.send(&t1, "stall").await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let notice = next_envelope(&mut to_human).await;
+        assert_eq!((notice.notice, notice.escalation.is_none()), (Some(ants_proto::NoticeKind::Stalled), true));
+        assert_eq!(notice.thread_id, t1, "on the thread");
+        assert!(
+            notice.text.contains("no progress for 1s") && notice.text.contains("cancelled after 3s"),
+            "{}",
+            notice.text
+        );
+        assert_eq!(log.locked().cancelled, 0, "reported, not cancelled yet");
+        let reply = next_envelope(&mut to_human).await;
+        assert_eq!(reply.text, "partial\n\n[ants] No progress for 3s; the prompt was cancelled.");
+        let quiet = Duration::from_millis(300);
+        assert!(timeout(quiet, to_lead.next()).await.is_err(), "no escalation on a human's thread");
+        assert_eq!(bus.ledger.pending(&t1).await.unwrap(), None);
         ctrl_c.add_permits(1);
     };
     tokio::join!(bus.serve(&pool, &ctrl_c), check);

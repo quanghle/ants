@@ -210,6 +210,56 @@ async fn a_harness_asking_an_ant_mid_prompt_gets_its_reply_through_the_daemon() 
     timeout(WAIT, daemon).await.expect("the daemon stops").unwrap();
 }
 
+/// A prompt waiting for the reply of an ant it asked is held by the daemon, not silent through its harness's fault: it
+/// is neither reported nor cancelled for its silence however long the reply takes, and answers once the reply comes.
+#[tokio::test]
+async fn a_prompt_waiting_for_an_ant_s_reply_is_not_reported_or_cancelled_for_its_silence() {
+    let Some(server) = Server::start() else { return };
+    let (client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+    crate::hub::init(&js, |_| true).await.unwrap();
+    let prompts = Arc::new(StdMutex::new(Vec::new()));
+    let fake = crate::harness::fakes::install("asking", asking(prompts.clone()));
+    let [dev_a, dev_b] = ants(["dev-a", "dev-b"]);
+    let [mut config, peer] =
+        <[Config; 2]>::try_from(configs(&server.url, fake.name(), server.dir(), &["dev-a", "dev-b"]))
+            .unwrap_or_else(|_| panic!("two ants"));
+    config.harness.limits.stall_report = Some(Duration::from_millis(500));
+    config.harness.limits.stall_cancel = Some(Duration::from_secs(1));
+    let colony = bus::ensure_colony(&js, ants_proto::COLONY_TTL).await.unwrap();
+    let entry = colony::entry(&peer).await;
+    colony.put(entry.key(), serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+    let mut asked = client.subscribe(subject::inbox_of(&dev_b)).await.unwrap();
+    let mut replies = client.subscribe(subject::inbox_of(&ants_test_support::human())).await.unwrap();
+    client.flush().await.unwrap();
+
+    let (stop, restarts, providers) = (Stop::default(), Restarts::default(), crate::provider::Providers::default());
+    let sweeper = Sweeper::default();
+    let mut daemon = crate::sync::boxed(|| run_until(config, &stop, &restarts, &providers, &sweeper));
+    let stream = bus::open_stream(&js, &dev_a).await.unwrap();
+    let talk = async {
+        eventually_every(Duration::from_millis(5), WAIT, "the daemon to read its inbox", async || {
+            stream.get_consumer::<jetstream::consumer::pull::Config>(&ants_proto::inbox_consumer(&dev_a)).await.is_ok()
+        })
+        .await;
+        let message = Envelope::new(ants_test_support::human(), dev_a.clone(), "ask dev-b 6*7?");
+        bus::publish_json(&js, message.subject(), &message, None).await.unwrap();
+        let ask = next_envelope(&mut asked).await;
+        let held_for = Duration::from_secs(3);
+        assert!(timeout(held_for, replies.next()).await.is_err(), "no notice, no cancel, while the prompt is held");
+        let reply = ask.reply(dev_b.clone(), "42", Role::Ant).unwrap();
+        bus::publish_json(&js, reply.subject(), &reply, None).await.unwrap();
+        let answer = next_envelope(&mut replies).await;
+        assert_eq!((answer.notice, answer.thread_id), (None, message.thread_id));
+        assert!(answer.text.ends_with("42") && !answer.text.contains("cancelled"), "{}", answer.text);
+    };
+    tokio::select! {
+        served = &mut daemon => panic!("the daemon stopped: {served:?}"),
+        talked = timeout(WAIT, talk) => talked.expect("the ask is answered"),
+    }
+    stop.request();
+    timeout(WAIT, daemon).await.expect("the daemon stops").unwrap();
+}
+
 /// An ant whose start fails because the `ANTS` stream holds as many consumers as it may, the error naming the stream
 /// and its limit, is listed in the colony as unserved, with why and when it is tried again, until it is served once
 /// consumers are freed, without a reload, and answers its messages.

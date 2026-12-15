@@ -1064,7 +1064,7 @@ async fn the_wake_of_an_attempt_the_takeover_ends_waits_for_it_and_is_acked_unpr
 /// leaves them: the start wake once the ant set a wait, and the wake of a wait it set again since, are acked
 /// unprompted; the wake of its last wait, fired, prompts the ant.
 #[tokio::test]
-async fn the_wakes_of_a_live_attempt_whose_turn_passed_are_acked_unprompted() {
+async fn a_current_fired_wait_starts_once_after_a_saturated_harness_restart() {
     use ants_proto::{Assignee, Requester, TaskChange, TaskOp, TaskRequest, WaitKind, WaitOutcome, WaitSpec};
 
     use crate::tasks::keeper::tests::{applied, create, human, with_board};
@@ -1091,7 +1091,13 @@ async fn the_wakes_of_a_live_attempt_whose_turn_passed_are_acked_unprompted() {
     };
     let (_, fence) = applied(keeping.ask(&as_dev(started, None)).await.unwrap());
     let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
-    let set = || TaskChange::WaitSet { wait: WaitSpec { kind: WaitKind::Time, on: None, deadline } };
+    let set = || TaskChange::WaitSet {
+        wait: WaitSpec {
+            kind: WaitKind::PullRequest,
+            on: Some("https://anthub.quangle.net/quang/solid-squid#239".to_owned()),
+            deadline,
+        },
+    };
     let fired = || TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
     let stores = crate::tasks::Stores::served(&bus.js, None, &bus.dev).await.unwrap();
     let mut waits = Vec::new();
@@ -1110,23 +1116,119 @@ async fn the_wakes_of_a_live_attempt_whose_turn_passed_are_acked_unprompted() {
         wake(crate::tasks::waits::wake_id(&task, fence, &waits[0]), "the first wait fired"),
         wake(crate::tasks::waits::wake_id(&task, fence, &waits[1]), "the last wait fired"),
     ];
-    for envelope in wakes {
-        bus::publish_json(&bus.js, envelope.subject(), &envelope, None).await.unwrap();
-    }
-    let last = bus.stream.get_info().await.unwrap().state.last_sequence;
-    let (launch, log, _) = fake::launch();
+    let (launch, log, gate) = fake::launch();
     let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let peers = [ThreadId::generate(), ThreadId::generate()];
+    for peer in &peers {
+        bus.send(peer, "hold: the slot").await;
+    }
+    let progress = crate::tasks::wake_progress::Progress::new(bus.markers.clone(), bus.dev.clone());
+    let current_id = wakes[2].wake_id().unwrap().to_owned();
+    let superseded_id = wakes[1].wake_id().unwrap().to_owned();
 
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
+        until("both peers to occupy their slots", || log.locked().prompted == 2).await;
+        let mut draining = pool.restart().working;
+        draining.sort();
+        let mut expected = peers.clone();
+        expected.sort();
+        assert_eq!(draining, expected, "{:?}", log.locked().prompts);
+        for envelope in wakes {
+            crate::bus::publish(&bus.js, &envelope).await.unwrap();
+        }
+        bus.send(&thread, "follow the current wake").await;
+        let last = bus.stream.get_info().await.unwrap().state.last_sequence;
+        eventually_every(Duration::from_millis(10), WAIT, "the current wake to reach the full pool", async || {
+            progress.get(&current_id).await.unwrap().is_some_and(|wake| {
+                wake.delivered_at.is_some() && wake.capacity_hold == Some(ants_proto::WakeCapacityHold::PoolAtCapacity)
+            })
+        })
+        .await;
+        let waiting = progress.get(&current_id).await.unwrap().unwrap();
+        assert!(waiting.queued_at.is_some());
+        assert!(waiting.admitted_at.is_none());
+        assert!(waiting.started_at.is_none());
+        assert_eq!(log.locked().prompted, 2, "waiting for the existing prompts to drain");
+
+        gate.add_permits(2);
         bus.until_acked(last).await;
+        let ran = until_wake_started(&progress, &current_id).await;
+        assert!(ran.queued_at <= ran.delivered_at && ran.delivered_at <= ran.admitted_at);
+        assert!(ran.admitted_at.is_some() && ran.admitted_at <= ran.started_at);
+        assert_eq!(ran.capacity_hold, None, "admission cleared the capacity hold");
+        assert!(progress.get(&superseded_id).await.unwrap().unwrap().started_at.is_none());
         ctrl_c.add_permits(1);
     };
     tokio::join!(bus.serve(&pool, &ctrl_c), check);
     let prompts = log.locked().prompts.clone();
-    assert_eq!(prompts.len(), 1, "the last wait's wake alone: {prompts:?}");
-    assert!(prompts[0].contains("the last wait fired"), "{prompts:?}");
+    assert_eq!(prompts.len(), 4, "both held turns, the current wake, and its follower: {prompts:?}");
+    assert!(prompts[2].contains("the last wait fired"), "{prompts:?}");
+    assert!(prompts[3].contains("follow the current wake"), "{prompts:?}");
+    assert_eq!(log.locked().cancelled, 0);
     assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
+async fn only_success_or_observed_work_stamps_a_wait_wake_started() {
+    use ants_proto::{Assignee, Requester, TaskChange, TaskOp, TaskRequest, WaitKind, WaitOutcome, WaitSpec};
+
+    use crate::tasks::keeper::tests::{applied, create, human, with_board};
+
+    let Some((bus, _)) = Bus::start().await else { return };
+    with_board(&bus.js).await;
+    let keeping = crate::tasks::keeper::Keeping::local(bus.client.clone(), bus.js.clone(), None);
+    let stores = crate::tasks::Stores::served(&bus.js, None, &bus.dev).await.unwrap();
+    let mut wakes = Vec::new();
+    for (text, should_start) in [("silent-cancel", false), ("silent-end", true), ("tools 1 silent-cancel", true)] {
+        let assigned = create(&human(), text, |d| d.assignee = Some(Assignee::Ant { ant: bus.dev.clone() }));
+        let (task, _) = applied(keeping.ask(&assigned).await.unwrap());
+        let thread = ThreadId::generate();
+        let request = |change, fence| {
+            let op = TaskOp::Change { task: task.clone(), change };
+            let mut request = TaskRequest::new(&Requester::Ant(bus.dev.clone()), op);
+            request.fence = fence;
+            request.thread_id = Some(thread.clone());
+            request
+        };
+        let start = TaskChange::AttemptStarted {
+            ant: bus.dev.clone(),
+            thread: thread.clone(),
+            machine: "m".parse().unwrap(),
+            trails: Default::default(),
+            channel: None,
+        };
+        let (_, fence) = applied(keeping.ask(&request(start, None)).await.unwrap());
+        let deadline = chrono::Utc::now() + chrono::TimeDelta::minutes(1);
+        let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline };
+        applied(keeping.ask(&request(TaskChange::WaitSet { wait }, Some(fence))).await.unwrap());
+        let fire = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
+        applied(keeping.ask(&request(fire, Some(fence))).await.unwrap());
+        let id = stores.last(&task).await.unwrap().unwrap().wait.unwrap().wake_id(&task);
+        let envelope = Envelope::on_thread(thread, bus.dev.clone(), bus.dev.clone(), text)
+            .woken_by(crate::provider::ANTS)
+            .waking(id.clone());
+        let seq = bus::publish_json(&bus.js, envelope.subject(), &envelope, None).await.unwrap();
+        wakes.push((id, seq, should_start));
+    }
+    let (launch, _, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let progress = crate::tasks::wake_progress::Progress::new(bus.markers.clone(), bus.dev.clone());
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        bus.until_acked(wakes.last().unwrap().1).await;
+        for (id, _, should_start) in &wakes {
+            if *should_start {
+                let record = until_wake_started(&progress, id).await;
+                assert!(record.admitted_at.is_some());
+            }
+        }
+        tokio::time::sleep(QUIET).await;
+        let cancelled = progress.get(&wakes[0].0).await.unwrap().unwrap();
+        assert!(cancelled.admitted_at.is_some() && cancelled.started_at.is_none());
+        stop.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &stop), check);
 }
 
 /// Ants' start wake of a task's attempt on a thread the task records as started in #ops: the prompt tells that the

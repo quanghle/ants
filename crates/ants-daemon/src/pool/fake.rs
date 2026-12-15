@@ -37,6 +37,8 @@ pub struct Knobs {
     pub held_error: Option<String>,
     /// While set, the handshake fails, as with a broken install.
     pub broken: bool,
+    /// Leave the next initialization unanswered.
+    pub hang_init: bool,
     /// While set, the handshake fails with this error, as when the daemon runs out of open files.
     pub broken_with: Option<String>,
     /// While set, harnesses starting advertise that they take images in prompts.
@@ -83,6 +85,7 @@ pub struct Log {
 /// `flaky` fails the first time; one with the word `doomed` waits for a permit too, then fails, every time. Words
 /// in a prompt make it report spend and work: `tools N` starts N tool calls, `cost X` reports X as the session's
 /// cost, `tokens N` reports N tokens in the response, and `stall` replies `partial` and waits for session/cancel.
+/// `hold with progress` sends thoughts until the permit arrives.
 /// `plans` reports a plan of two steps before anything else, a held prompt's before it waits. `overflows` fails as a
 /// prompt that outgrew the context window, and so does `overflow` unless the session was
 /// rebuilt for it. While [`Knobs::signed_out`] is set, sessions and prompts fail as with a harness that is not signed
@@ -132,7 +135,12 @@ pub fn launch_with(sessions: Sessions) -> (Launch, Arc<Mutex<Log>>, Arc<Semaphor
                     agent_client_protocol::on_receive_notification!(),
                 )
                 .on_receive_request(
-                    async move |init: InitializeRequest, responder, _cx| on_init.initialize(init, responder),
+                    async move |init: InitializeRequest, responder, _cx| {
+                        if std::mem::take(&mut on_init.log.locked().knobs.hang_init) {
+                            std::future::pending::<()>().await;
+                        }
+                        on_init.initialize(init, responder)
+                    },
                     agent_client_protocol::on_receive_request!(),
                 )
                 .on_receive_request(
@@ -317,7 +325,9 @@ impl Fake {
             let plan = SessionUpdate::Plan(Plan::new(entries.into()));
             sender.send_notification(SessionNotification::new(session.clone(), plan))?;
         }
-        if text.starts_with("hold") || text.lines().any(|line| line.starts_with("hold:")) {
+        if text.starts_with("hold with progress") {
+            hold_with_progress(&gate, &sender, &session).await?;
+        } else if text.starts_with("hold") || text.lines().any(|line| line.starts_with("hold:")) {
             gate.acquire().await.unwrap().forget();
             if let Some(error) = log.locked().knobs.held_error.clone() {
                 running.locked().remove(&session);
@@ -357,6 +367,15 @@ impl Fake {
             let call = SessionUpdate::ToolCall(ToolCall::new(format!("call-{i}"), "tool"));
             sender.send_notification(SessionNotification::new(session.clone(), call))?;
         }
+        if words.contains(&"hold-again") {
+            gate.acquire().await.unwrap().forget();
+        }
+        if words.contains(&"silent-cancel") {
+            return responder.respond(PromptResponse::new(StopReason::Cancelled));
+        }
+        if words.contains(&"silent-end") {
+            return responder.respond(PromptResponse::new(StopReason::EndTurn));
+        }
         if let Some(total) = arg("cost") {
             let cost = Cost::new(total, "USD");
             let usage = SessionUpdate::UsageUpdate(UsageUpdate::new(1, 100).cost(cost));
@@ -395,6 +414,26 @@ async fn ask(sender: &ConnectionTo<Client>, session: &SessionId, tool: &str) -> 
         RequestPermissionOutcome::Selected(selected) => selected.option_id.0.to_string(),
         _ => "cancelled".to_owned(),
     })
+}
+
+async fn hold_with_progress(gate: &Semaphore, sender: &ConnectionTo<Client>, session: &SessionId) -> Result<(), Error> {
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    let wait = gate.acquire();
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            permit = &mut wait => {
+                permit.unwrap().forget();
+                return Ok(());
+            }
+            _ = tick.tick() => {
+                let update = SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new("working"),
+                )));
+                sender.send_notification(SessionNotification::new(session.clone(), update))?;
+            }
+        }
+    }
 }
 
 fn chunk(session: &SessionId, text: &str) -> SessionNotification {

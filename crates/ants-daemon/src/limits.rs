@@ -6,6 +6,7 @@ pub(crate) mod breaker;
 pub mod caps;
 pub(crate) mod fallback;
 pub mod files;
+pub mod held;
 pub(crate) mod overflow;
 pub(crate) mod pressure;
 pub(crate) mod ratelimit;

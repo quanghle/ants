@@ -103,6 +103,7 @@ impl Hub {
             asks.stored.forget(envelope.id);
             return Err(e);
         }
+        let _held = self.held.get().map(|held| held.hold(&envelope.thread_id));
         tokio::select! {
             reply = &mut rx => if let Ok(reply) = reply { return Ok(reply) },
             () = tokio::time::sleep(wait) => {}

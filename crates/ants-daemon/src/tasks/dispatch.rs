@@ -400,7 +400,19 @@ pub fn wake_attempt(id: &str) -> Option<(TaskId, u64, AttemptWake)> {
 /// while the attempt has set no wait since it was noted, a failing checks' wake while that wait is still armed. One whose turn passed is the redelivery of a wake a stopped
 /// daemon took up, whose turn the ant acted on already, or of the wake of an attempt ended since.
 pub fn wake_is_current(history: &TaskHistory, fence: u64, what: AttemptWake) -> bool {
-    let task = &history.task;
+    let reminded_at = if what == AttemptWake::Remind {
+        history.events.iter().rev().find_map(|(_, e)| {
+            (e.fence == Some(fence) && matches!(&e.change, TaskChange::Noted { note } if note == REMINDED))
+                .then_some(e.at)
+        })
+    } else {
+        None
+    };
+    wake_is_current_at(&history.task, fence, what, reminded_at)
+}
+
+/// Check the current wake from the latest task record and, for reminders, its note's time when known.
+fn wake_is_current_at(task: &Task, fence: u64, what: AttemptWake, reminded_at: Option<DateTime<Utc>>) -> bool {
     if task.live_attempt().is_none_or(|a| a.fence != fence) {
         return false;
     }
@@ -410,14 +422,8 @@ pub fn wake_is_current(history: &TaskHistory, fence: u64, what: AttemptWake) -> 
         AttemptWake::Wait { set_at } => wait.is_some_and(|w| !w.is_armed() && w.set_at.timestamp_micros() == set_at),
         AttemptWake::Checks { set_at } => wait.is_some_and(|w| w.is_armed() && w.set_at.timestamp_micros() == set_at),
         AttemptWake::Input { revision } => wait.is_some_and(|w| !w.is_armed() && w.revision == Some(revision)),
-        AttemptWake::Remind => {
-            let reminded = history.events.iter().rev().find(|(_, e)| {
-                e.fence == Some(fence) && matches!(&e.change, TaskChange::Noted { note } if note == REMINDED)
-            });
-            // Failing to find its note, the wake is taken as current.
-            let Some((_, noted)) = reminded else { return true };
-            wait.is_none_or(|w| w.set_at < noted.at)
-        }
+        // Failing to find its note, the wake is taken as current.
+        AttemptWake::Remind => reminded_at.is_none_or(|noted| wait.is_none_or(|w| w.set_at < noted)),
     }
 }
 

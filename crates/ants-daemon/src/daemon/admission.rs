@@ -184,6 +184,16 @@ impl Inbox<'_> {
             self.bury_unanswerable(msg, &format!("sender mismatch: {e}")).await;
             return None;
         }
+        if let Some(progress) = self.wake_progress
+            && let Some(id) = progress.envelope_id(&envelope)
+        {
+            use crate::tasks::wake_progress::Stage;
+            let delivered = chrono::Utc::now();
+            if let Some(queued) = crate::files::stored(msg) {
+                progress.note(id, Stage::Queued, queued.min(delivered)).await;
+            }
+            progress.note(id, Stage::Delivered, delivered).await;
+        }
         self.check_behalf(&mut envelope).await;
         if envelope.approval.is_some() {
             if let Some(approvals) = self.approvals {

@@ -75,7 +75,7 @@ async fn a_run_stopped_while_its_detour_runs_stops_it_and_resumed_hands_the_step
     let Some(server) = NatsServer::start() else { return };
     init(&server).await;
     let dir = scratch_dir("trail-detour-stop");
-    let (mut lead, run, linting) = detouring(&server, &dir).await;
+    let (mut lead, run, linting) = Box::pin(detouring(&server, &dir)).await;
     let child = linting.trail_step.as_ref().unwrap().run.clone();
     lead.detour_stored(&run, &child, &linting).await;
 
@@ -115,7 +115,7 @@ async fn a_conductor_restarted_while_a_detour_runs_takes_its_end_and_hands_the_s
     let Some(server) = NatsServer::start() else { return };
     init(&server).await;
     let dir = scratch_dir("trail-detour-restart");
-    let (lead, run, linting) = detouring(&server, &dir).await;
+    let (lead, run, linting) = Box::pin(detouring(&server, &dir)).await;
     let child = linting.trail_step.as_ref().unwrap().run.clone();
     lead.detour_stored(&run, &child, &linting).await;
     drop(lead);
@@ -133,7 +133,7 @@ async fn a_detour_that_ended_unanswered_while_its_conductor_was_down_hands_the_s
     let Some(server) = NatsServer::start() else { return };
     init(&server).await;
     let dir = scratch_dir("trail-detour-reconcile");
-    let (lead, run, linting) = detouring(&server, &dir).await;
+    let (lead, run, linting) = Box::pin(detouring(&server, &dir)).await;
     let child = linting.trail_step.as_ref().unwrap().run.clone();
     lead.detour_stored(&run, &child, &linting).await;
     let mut ended = lead.header(&child).await;

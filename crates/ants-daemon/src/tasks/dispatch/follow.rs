@@ -22,6 +22,8 @@ use anyhow::{Context as _, Result};
 use async_nats::jetstream::{self, kv};
 use futures::{FutureExt as _, StreamExt as _};
 
+mod wake_recovery;
+
 use super::{Held, Hold, Idle, Next, Settings, next, same, start_wake_id, wake_text};
 use crate::provider::wake::OwnWakes;
 use crate::tasks::Stores;
@@ -125,6 +127,14 @@ impl Dispatcher<'_> {
         }
     }
 
+    /// Dispatch tasks and publish their wake progress alongside the worker's inbox.
+    pub(crate) async fn run_monitored(&self, held: impl Fn() -> Hold, workload: &crate::colony::Workload) {
+        tokio::select! {
+            () = self.run(&held) => {}
+            () = self.monitor_wakes(&held, workload) => {}
+        }
+    }
+
     /// Follow the queue's keys of the ant and of the teams it is under, until those teams change (Ok), as read again
     /// at least every [`Dispatcher::retry`], or the watch fails.
     async fn follow(
@@ -134,6 +144,7 @@ impl Dispatcher<'_> {
         pause: &mut tokio::sync::watch::Receiver<Option<ants_proto::Paused>>,
     ) -> Result<()> {
         let stores = &self.stores;
+        let progress = self.wakes.progress();
         let teams = self.teams(stores).await;
         let kv = self.js.get_key_value(TASK_QUEUE_BUCKET).await.context("opening the task queue")?;
         let filters = std::iter::once(self.ant).chain(&teams).map(|holder| format!("{holder}.>"));
@@ -169,6 +180,7 @@ impl Dispatcher<'_> {
                         }
                     }
                     () = paused => {}
+                    () = progress.reconciled() => {}
                     () = tokio::time::sleep(self.retry) => if !later { continue },
                 }
                 break;
@@ -199,14 +211,14 @@ impl Dispatcher<'_> {
             for team in teams {
                 pool.extend(stores.due(team).await?);
             }
-            memory.forget_gone(&own, &pool);
-            memory.skip_paused(&mut own);
-            memory.skip_paused(&mut pool);
-            let later = later || !memory.paused.is_empty() || !memory.ungated.is_empty();
             let mut hold = held();
             if self.pause.get().is_some() {
                 hold.held = Some(Held::Paused);
             }
+            memory.forget_gone(&own, &pool);
+            memory.skip_paused(&mut own);
+            memory.skip_paused(&mut pool);
+            let later = later || !memory.paused.is_empty() || !memory.ungated.is_empty();
             let held = hold.any();
             // A fired wait on background commands is the ant's prompt already, or woken by the attempts' events.
             let woken = |d: &TaskDue| memory.woken.iter().any(|w| same(w, d)) || waits::is_watched_here(d);
@@ -275,6 +287,16 @@ impl Dispatcher<'_> {
                 Ok(Step::Again)
             }
             Err(e) => {
+                let reconciled = self
+                    .wakes
+                    .progress()
+                    .get(&id)
+                    .await
+                    .is_ok_and(|record| record.is_some_and(|record| record.reconcile_attempts != 0));
+                if reconciled && !self.wakes.wait_publish_active(&id) {
+                    memory.woken.push(due.clone());
+                    return Ok(Step::Again);
+                }
                 tracing::warn!(task = %due.task, error = %e, "waking the ant for its fired wait");
                 Ok(Step::Later)
             }

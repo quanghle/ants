@@ -113,6 +113,8 @@ fn entry_limits(ant: &Ant, out: &mut String) {
         ("approval_timeout", ant.approval_timeout, default.approval_timeout),
         ("idle_timeout", ant.idle_timeout, default.idle_timeout),
         ("prompt_timeout", ant.prompt_timeout, default.prompt_timeout),
+        ("stall_report", ant.stall_report, default.stall_report),
+        ("stall_cancel", ant.stall_cancel, default.stall_cancel),
         ("escalate_after", ant.escalate_after, default.escalate_after),
         ("escalation_reminder", ant.escalation_reminder, default.escalation_reminder),
     ];
@@ -211,8 +213,14 @@ pub fn template_entry(
             set(key, toml_float(value));
         }
     }
-    if let Some(timeout) = request.prompt_timeout {
-        set("prompt_timeout", toml_string(&ants_proto::duration::format(timeout)));
+    for (key, timeout) in [
+        ("prompt_timeout", request.prompt_timeout),
+        ("stall_report", request.stall_report),
+        ("stall_cancel", request.stall_cancel),
+    ] {
+        if let Some(timeout) = timeout {
+            set(key, toml_string(&ants_proto::duration::format(timeout)));
+        }
     }
     Ok(out)
 }

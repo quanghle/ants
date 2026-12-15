@@ -161,6 +161,22 @@ fn run_source(name: Option<String>, script: Option<String>, goal: Option<String>
     })
 }
 
+async fn wait_for_run(
+    held: Option<&crate::limits::held::Held>,
+    thread: &ThreadId,
+    ended: impl Future<Output = Option<TrailRun>>,
+    wait: Duration,
+    cancelled: impl Future<Output = ()>,
+) -> Result<Option<TrailRun>, String> {
+    let _held = held.map(|held| held.hold(thread));
+    tokio::select! {
+        biased;
+        ended = ended => Ok(ended),
+        () = tokio::time::sleep(wait) => Err(format!("It had not ended after {}.", ants_proto::duration::format(wait))),
+        () = cancelled => Err("The wait was cancelled.".to_owned()),
+    }
+}
+
 impl Hub {
     /// Start the run `args` asks for on `thread`, and wait for its end when they say so.
     async fn run_trail(
@@ -244,13 +260,9 @@ impl Hub {
         );
         let suggested = well_rated(trails, described.as_deref()).await;
         let unended = |why: String| format!("{started} {why} Its end invites this ant's rating of it.{suggested}");
-        let ended = tokio::select! {
-            biased;
-            ended = waiting.ended() => ended,
-            () = tokio::time::sleep(wait) => {
-                return Ok(unended(format!("It had not ended after {}.", ants_proto::duration::format(wait))));
-            }
-            () = cancelled => return Ok(unended("The wait was cancelled.".to_owned())),
+        let ended = match wait_for_run(self.held.get(), thread, waiting.ended(), wait, cancelled).await {
+            Ok(ended) => ended,
+            Err(why) => return Ok(unended(why)),
         };
         let Some(header) = ended else { return Ok(unended("Its end cannot be waited on.".to_owned())) };
         Ok(match &header.state {
@@ -673,5 +685,33 @@ impl Tools {
     ) -> Result<CallToolResult, ErrorData> {
         let thread = self.thread(&cx)?;
         Ok(text(self.hub.change_route(&thread, args).await))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_a_run_releases_the_prompt_on_timeout_cancellation_and_completion() {
+        let held = crate::limits::held::Held::default();
+        let thread = ThreadId::generate();
+        let watch = held.watch(&thread);
+        let wait = Duration::from_secs(10);
+        let ending = async {
+            assert!(watch.is_held());
+            None
+        };
+        assert!(wait_for_run(Some(&held), &thread, ending, wait, pending()).await.is_ok());
+        assert!(!watch.is_held());
+        let cancel = async {
+            assert!(watch.is_held());
+        };
+        assert!(wait_for_run(Some(&held), &thread, pending(), wait, cancel).await.is_err());
+        assert!(!watch.is_held());
+        assert!(wait_for_run(Some(&held), &thread, pending(), wait, pending()).await.is_err());
+        assert!(!watch.is_held());
     }
 }

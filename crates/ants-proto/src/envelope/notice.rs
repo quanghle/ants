@@ -61,6 +61,9 @@ pub enum NoticeKind {
     /// ([`Envelope::step_notice`]), tells that the step waits on the human, the ant's answer after the human's
     /// answering it.
     Asked,
+    /// A prompt of the ant showed no progress for a while, or went on after it was reported: told to the human whose
+    /// thread it runs on, or to whoever the report reached.
+    Stalled,
     /// A task of a board was assigned to the human and is ready: the human's step, which no ant's queue takes
     /// ([`NoticeKind::is_task`]).
     TaskAssigned,
@@ -97,6 +100,7 @@ impl NoticeKind {
             Self::Navigate => "navigate",
             Self::Unanswered => "unanswered",
             Self::Asked => "asked",
+            Self::Stalled => "stalled",
             Self::TaskAssigned => "task_assigned",
             Self::TaskWaiting => "task_waiting",
             Self::TaskStalled => "task_stalled",

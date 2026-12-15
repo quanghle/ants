@@ -187,6 +187,8 @@ fn resolved(ant: &config::Ant) -> Map<String, Value> {
         "worktrees": ant.worktrees,
         "idle_timeout": duration(ant.idle_timeout),
         "prompt_timeout": duration(ant.prompt_timeout),
+        "stall_report": duration(ant.stall_report),
+        "stall_cancel": duration(ant.stall_cancel),
         "max_tool_calls": ant.max_tool_calls,
         "max_thread_tokens": ant.max_thread_tokens,
         "max_thread_cost": ant.max_thread_cost,

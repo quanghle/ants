@@ -21,7 +21,7 @@ pub(in crate::daemon) struct Measured {
     message: Uuid,
     /// When the prompt began: when it got its thread's harness, once told so through `harnessed`.
     began: tokio::time::Instant,
-    harnessed: tokio::sync::oneshot::Receiver<tokio::time::Instant>,
+    pub(super) harnessed: tokio::sync::oneshot::Receiver<tokio::time::Instant>,
     pub(super) first_output: Arc<OnceLock<tokio::time::Instant>>,
     /// How long the prompt ran, once it ended.
     pub(super) took: std::time::Duration,
@@ -56,6 +56,14 @@ impl Measured {
             },
             tx,
         )
+    }
+
+    pub(super) fn admitted(&mut self, at: tokio::time::Instant) {
+        self.began = at;
+    }
+
+    pub(super) fn first_progress(&self, worked: bool) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.first_output.get().copied().map(super::wall_time_of).or_else(|| worked.then(chrono::Utc::now))
     }
 
     /// Note that the prompt ended now, with the tool calls `calls` collected. A wait for a free harness is not the

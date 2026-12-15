@@ -280,6 +280,24 @@ impl Worktrees {
     /// repository has no commit: whoever asks keeps a thread that started there in it.
     pub async fn checkout(&self, thread: &ThreadId) -> Result<Checkout> {
         let _changing = self.changing.lock().await;
+        self.checkout_locked(thread).await
+    }
+
+    /// Keep the worktree lock until Git and its cleanup finish, even if the prompt is cancelled.
+    pub(crate) async fn checkout_for_prompt(self: Arc<Self>, thread: ThreadId) -> Result<Checkout> {
+        let (mut answer, result) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _changing = tokio::select! {
+                biased;
+                () = answer.closed() => return,
+                lock = self.changing.lock() => lock,
+            };
+            let _ = answer.send(self.checkout_locked(&thread).await);
+        });
+        result.await?
+    }
+
+    async fn checkout_locked(&self, thread: &ThreadId) -> Result<Checkout> {
         let path = self.path(thread);
         let mut recreated = None;
         if !path.join(".git").is_file() {

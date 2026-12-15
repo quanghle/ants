@@ -153,7 +153,7 @@ impl ServerHandler for Tools {
             return Ok(refused.into());
         }
         let thread = self.thread(&context)?;
-        let mut restarting = self.hub.sessions.locked().turns.get(&thread).map(|turn| turn.restarting.subscribe());
+        let mut interrupted = self.hub.sessions.locked().turns.get(&thread).map(|turn| turn.interrupted.subscribe());
         let tool = request.name.clone();
         let call = async {
             let action =
@@ -169,17 +169,16 @@ impl ServerHandler for Tools {
             }
             self.tool_router.call(ToolCallContext::new(self, request, context)).await
         };
-
         tokio::select! {
             biased;
             () = async {
-                let Some(ref mut signal) = restarting else { return std::future::pending().await };
+                let Some(ref mut signal) = interrupted else { return std::future::pending().await };
                 if signal.wait_for(|stop| *stop).await.is_err() {
                     std::future::pending::<()>().await;
                 }
             } => {
-                tracing::warn!(%thread, %tool, "restart interrupted an MCP call");
-                Ok(text(Err("Harness restarting. Check for effects before repeating the call.".into())).into())
+                tracing::warn!(%thread, %tool, "cancellation interrupted an MCP call");
+                Ok(text(Err("Prompt interrupted. Check for effects before repeating the call.".into())).into())
             }
             () = self.hub.stopped() => Ok(text(Err("Ant stopping. Check for effects before repeating the call.".into())).into()),
             result = call => result,

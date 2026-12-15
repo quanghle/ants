@@ -258,3 +258,211 @@ async fn restart_now_recovers_a_prompt_ignoring_cancel_during_reload() {
     assert_eq!(log.locked().prompted, 2);
     assert_eq!(bus.unacked().await, 0);
 }
+
+#[tokio::test]
+async fn cancel_bounds_a_silent_prompt_and_preserves_the_peer_session() {
+    crate::sync::boxed(|| check_cancel(false)).await;
+}
+
+#[tokio::test]
+async fn cancel_bounds_a_hung_handshake_before_the_prompt_starts() {
+    crate::sync::boxed(|| check_cancel(true)).await;
+}
+
+async fn check_cancel(hang_init: bool) {
+    let Some((bus, _)) = Bus::start().await else { return };
+    let mut replies = bus.replies().await;
+    let (launch, log, _gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let (thread, peer) = (ThreadId::generate(), ThreadId::generate());
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        bus.send(&peer, "before").await;
+        assert_eq!(next_reply(&mut replies).await, (peer.clone(), "before".to_owned()));
+        log.locked().knobs.hang_init = hang_init;
+        bus.send(&thread, "hold forever").await;
+        if hang_init {
+            until("the handshake to hang", || !log.locked().knobs.hang_init).await;
+        } else {
+            until("the held prompt", || log.locked().prompted == 2).await;
+        }
+        bus.send_ant(&thread, "after").await;
+        assert!(cancel(&bus, &thread).await);
+        assert_eq!(next_envelope(&mut replies).await.text, "[ants] The prompt was cancelled by human (ants cancel).");
+        assert_eq!(next_reply(&mut replies).await, (thread.clone(), "after".to_owned()));
+        bus.send(&peer, "again").await;
+        assert_eq!(next_reply(&mut replies).await, (peer, "again".to_owned()));
+        let ends: Vec<_> = ends_on(&bus, &thread, 2).await.into_iter().map(|(_, end)| end.how).collect();
+        assert_eq!(ends, [PromptEnd::Cancelled, PromptEnd::Replied]);
+        stop.add_permits(1);
+    };
+    timeout(WAIT, async {
+        tokio::join!(bus.serve(&pool, &stop), check);
+    })
+    .await
+    .unwrap();
+    let log = log.locked();
+    assert_eq!((log.starts, log.prompted), (3, if hang_init { 3 } else { 4 }));
+}
+
+#[tokio::test]
+async fn cancel_bounds_a_prompt_waiting_for_pool_capacity() {
+    let Some((bus, _)) = Bus::start().await else { return };
+    let mut replies = bus.replies().await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 1, IDLE);
+    let (thread, peer) = (ThreadId::generate(), ThreadId::generate());
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        bus.send(&peer, "hold the only slot").await;
+        until("the peer to hold the only harness", || log.locked().prompted == 1).await;
+        bus.send(&thread, "cancel before startup").await;
+        eventually_every(Duration::from_millis(10), WAIT, "the waiting prompt to accept cancel", async || {
+            cancel(&bus, &thread).await
+        })
+        .await;
+        gate.add_permits(1);
+        bus.send_ant(&thread, "after").await;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let reply = next_envelope(&mut replies).await;
+            seen.push((reply.thread_id, reply.text));
+        }
+        let notice = "[ants] The prompt was cancelled by human (ants cancel).";
+        assert!(seen.contains(&(thread.clone(), notice.to_owned())), "{seen:?}");
+        assert!(seen.iter().any(|(id, text)| id == &peer && text.ends_with(": hold the only slot")), "{seen:?}");
+        assert!(seen.iter().any(|(id, text)| id == &thread && text.ends_with(": after")), "{seen:?}");
+        let ends: Vec<_> = ends_on(&bus, &thread, 2).await.into_iter().map(|(_, end)| end.how).collect();
+        assert_eq!(ends, [PromptEnd::Cancelled, PromptEnd::Replied]);
+        stop.add_permits(1);
+    };
+    timeout(WAIT, async {
+        tokio::join!(bus.serve(&pool, &stop), check);
+    })
+    .await
+    .unwrap();
+    let log = log.locked();
+    assert_eq!((log.starts, log.prompted), (2, 2));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_during_worktree_checkout_keeps_follow_up_out_of_the_partial_tree() {
+    use crate::test_support::{commit, repo, run};
+
+    let Some(repo) = repo("cancel-worktree-checkout") else { return };
+    let Some((bus, _)) = Bus::start().await else { return };
+    let mut replies = bus.replies().await;
+    let root = repo.parent().unwrap();
+    let home = root.join("home");
+    let thread = ThreadId::generate();
+    std::fs::write(repo.join(".gitattributes"), "sub/file filter=cancel-test\n").unwrap();
+    run(&repo, &["add", ".gitattributes"]);
+    commit(&repo, "add checkout filter");
+    let branch = ants_proto::worker_branch(&bus.dev, &thread);
+    run(&repo, &["branch", &branch]);
+    let filter = root.join("smudge");
+    std::fs::write(
+        &filter,
+        r#"root=$(dirname "$0")
+touch "$root/checkout-started"
+for i in $(seq 200); do
+    if test -f "$root/checkout-release"; then
+        exec cat
+    fi
+    sleep 0.05
+done
+exit 1
+"#,
+    )
+    .unwrap();
+    let command = format!("sh '{}'", filter.display().to_string().replace('\'', "'\\''"));
+    run(&repo, &["config", "filter.cancel-test.smudge", &command]);
+    run(&repo, &["config", "filter.cancel-test.required", "true"]);
+    let worktrees = Worktrees::find(&bus.dev, &repo, &home).await.unwrap();
+    let path = home.join("worktrees").join(thread.as_str());
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch.in_dir(repo.clone()), SessionStore::memory(), 1, IDLE).with_worktrees(worktrees);
+    let stop = Arc::new(Semaphore::new(0));
+
+    bus.send(&thread, "cancel during checkout").await;
+    let check = async {
+        until("Git checkout to enter the filter", || root.join("checkout-started").exists()).await;
+        assert!(path.join(".git").is_file() && !path.join("sub/file").is_file());
+        assert!(cancel(&bus, &thread).await);
+        bus.send_ant(&thread, "after").await;
+        let reply = next_envelope(&mut replies).await;
+        assert_eq!(reply.text, "[ants] The prompt was cancelled by human (ants cancel).");
+        assert!(timeout(Duration::from_millis(250), replies.next()).await.is_err());
+        assert_eq!(log.locked().starts, 0);
+        std::fs::write(root.join("checkout-release"), "").unwrap();
+        assert_eq!(next_reply(&mut replies).await, (thread.clone(), "after".to_owned()));
+        assert_eq!(std::fs::read_to_string(path.join("sub/file")).unwrap(), "one");
+        assert!(!run(&repo, &["worktree", "list", "--porcelain"]).lines().any(|line| line.starts_with("locked")));
+        let ends: Vec<_> = ends_on(&bus, &thread, 2).await.into_iter().map(|(_, end)| end.how).collect();
+        assert_eq!(ends, [PromptEnd::Cancelled, PromptEnd::Replied]);
+        stop.add_permits(1);
+    };
+    timeout(WAIT, async {
+        tokio::join!(bus.serve(&pool, &stop), check);
+    })
+    .await
+    .unwrap();
+    assert_eq!(log.locked().prompted, 1);
+}
+
+#[tokio::test]
+async fn fast_cancel_interrupts_a_pending_tool_and_the_next_turn_can_send() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let mut replies = bus.replies().await;
+    let entered = Arc::new(Semaphore::new(0));
+    let signal = entered.clone();
+    let outbox: crate::mcp::Outbox = Arc::new(move |message| {
+        if message.text == "pending" {
+            signal.add_permits(1);
+            Box::pin(std::future::pending())
+        } else {
+            Box::pin(async { Ok(()) })
+        }
+    });
+    let home = bus._server.dir().join("fast-cancel");
+    std::fs::create_dir_all(&home).unwrap();
+    let colony = crate::mcp::jetstream_colony(bus.js.clone());
+    let notes = Arc::new(crate::stream::notes::JetStreamNotes::new(bus.js.clone(), bus.dev.clone()));
+    bus.mcp = Some(Mcp::start(bus.dev.clone(), &home, outbox, colony, notes, bus.humans.clone(), None).await.unwrap());
+    let mcp = bus.mcp.as_ref().unwrap();
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 1, IDLE);
+    let thread = ThreadId::generate();
+    let stop = Arc::new(Semaphore::new(0));
+    bus.send(&thread, "stall").await;
+    let check = async {
+        until("the first prompt to run", || log.locked().prompted == 1).await;
+        let pending = crate::sync::boxed(|| {
+            call_tool(mcp, &thread, "send_message", serde_json::json!({"to":"dev-b","text":"pending"}))
+        });
+        let cancel_running = async {
+            entered.acquire().await.unwrap().forget();
+            assert!(cancel(&bus, &thread).await);
+            assert!(next_envelope(&mut replies).await.text.contains("cancelled by human"));
+        };
+        let (result, ()) = tokio::join!(pending, cancel_running);
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(format!("{result:?}").contains("Prompt interrupted"));
+        bus.send(&thread, "hold next turn").await;
+        until("the next prompt to run", || log.locked().prompted == 2).await;
+        let result = crate::sync::boxed(|| {
+            call_tool(mcp, &thread, "send_message", serde_json::json!({"to":"dev-b","text":"next"}))
+        })
+        .await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        gate.add_permits(1);
+        assert_eq!(next_reply(&mut replies).await, (thread, "hold next turn".to_owned()));
+        stop.add_permits(1);
+    };
+    timeout(WAIT, async {
+        tokio::join!(bus.serve(&pool, &stop), check);
+    })
+    .await
+    .unwrap();
+}

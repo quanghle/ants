@@ -222,6 +222,7 @@ impl Connected<'_> {
             limits,
             spend,
             mut stop,
+            mut steer_stop,
             progress,
             first_output,
             mut history,
@@ -250,8 +251,18 @@ impl Connected<'_> {
             let content = std::iter::once(ContentBlock::Text(TextContent::new(text))).chain(images.iter().cloned());
             let request =
                 PromptRequest::new(id.clone(), content.collect()).meta(own_turn.as_deref().map(super::own_turn::meta));
+            if let Some(cut) = stop.as_mut().and_then(|stop| stop.try_recv().ok()) {
+                let _ = reply.send(Ok(Reply { cut: Some(cut), ..Reply::default() }));
+                return Ok(ControlFlow::Break(()));
+            }
             let request = self.cx.send_request(request).block_task();
-            let bounds = Bounds { limits, too_many: &too_many, stop: &mut stop, steers: &mut steers };
+            let bounds = Bounds {
+                limits,
+                too_many: &too_many,
+                stop: &mut stop,
+                steer_stop: &mut steer_stop,
+                steers: &mut steers,
+            };
             let (done, cut) = bounded(self.cx, id, request, bounds, self.cancelled).await;
             let ended = self.ended(done, cut);
             let overflowed = |e: &agent_client_protocol::Error| overflows(&self.launch.harness, &e.to_string());
@@ -452,6 +463,7 @@ struct Bounds<'a> {
     limits: PromptLimits,
     too_many: &'a Notify,
     stop: &'a mut Option<oneshot::Receiver<String>>,
+    steer_stop: &'a mut Option<oneshot::Receiver<String>>,
     steers: &'a mut Option<mpsc::Receiver<Steer>>,
 }
 
@@ -465,7 +477,7 @@ async fn bounded(
     bounds: Bounds<'_>,
     cancelled: &watch::Sender<u64>,
 ) -> (Option<Result<PromptResponse, agent_client_protocol::Error>>, Option<String>) {
-    let Bounds { limits, too_many, stop, steers } = bounds;
+    let Bounds { limits, too_many, stop, steer_stop, steers } = bounds;
     tokio::pin!(request);
     let timeout = async {
         match limits.timeout {
@@ -473,18 +485,10 @@ async fn bounded(
             None => std::future::pending().await,
         }
     };
-    let stopped = async {
-        let reason = match stop.as_mut() {
-            Some(rx) => Some(rx.await.unwrap_or_else(|_| "prompt abandoned".to_owned())),
-            None => None,
-        };
-        // Spent: a prompt retried in a new session must not wait on it again.
-        *stop = None;
-        reason
-    }
-    .fuse();
+    let stop = stopped(stop).fuse();
+    let steered = stopped(steer_stop).fuse();
     let too_many = too_many.notified();
-    tokio::pin!(timeout, stopped, too_many);
+    tokio::pin!(timeout, stop, steered, too_many);
     let mut sending = FuturesUnordered::new();
     let cut = loop {
         tokio::select! {
@@ -499,7 +503,10 @@ async fn bounded(
                 "Tool call limit reached ({} tool calls in one prompt)",
                 limits.max_tool_calls.unwrap_or_default()
             ),
-            reason = &mut stopped, if !stopped.is_terminated() => if let Some(reason) = reason {
+            reason = &mut stop, if !stop.is_terminated() => if let Some(reason) = reason {
+                break reason;
+            },
+            reason = &mut steered, if !steered.is_terminated() => if let Some(reason) = reason {
                 break reason;
             },
             Some(steer) = next_steer(steers) => sending.push(send_steer(cx, id, steer)),
@@ -515,6 +522,13 @@ async fn bounded(
     }
     cancelled.send_modify(|n| *n += 1);
     (tokio::time::timeout(CANCEL_GRACE, request).await.ok(), Some(cut))
+}
+
+/// A consumed receiver is cleared before any retry in a new session.
+async fn stopped(stop: &mut Option<oneshot::Receiver<String>>) -> Option<String> {
+    let reason = stop.as_mut()?.await.unwrap_or_else(|_| "prompt abandoned".to_owned());
+    *stop = None;
+    Some(reason)
 }
 
 /// The next steer for the running prompt, if it takes any.

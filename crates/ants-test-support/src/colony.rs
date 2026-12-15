@@ -51,5 +51,6 @@ pub fn colony_entry(ant: &str, machine: &str) -> ColonyEntry {
         paused: None,
         drift: Vec::new(),
         mcp: false,
+        wake_telemetry: None,
     }
 }

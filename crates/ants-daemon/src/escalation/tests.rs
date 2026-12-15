@@ -21,6 +21,7 @@ fn pending(escalation: Escalation, to: &[&str], renewed: bool) -> Pending {
         summary: String::new(),
         channel: None,
         question: None,
+        stall_report: None,
         sent: None,
     }
 }
@@ -413,6 +414,67 @@ mod assistant_first {
 
     fn take(sent: &Sent) -> Vec<Envelope> {
         std::mem::take(&mut *sent.lock().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_report_of_no_progress_no_prompt_closes_any_more_is_withdrawn_and_another_escalation_is_not() {
+        let (humans, _device) = humans();
+        let (escalator, _sent) = escalator(&humans, vec![entry("pa")], None);
+        let report = |id: &str| {
+            let notice = Envelope::on_thread(t(), p("dev-a"), p("alice"), "no progress").with_owner(Some(p("alice")));
+            Stuck::new(EscalationReason::Cap, notice, id.to_owned(), None)
+        };
+        escalator.escalate(report("stuck-1")).await.unwrap();
+        assert!(!escalator.withdraw_stale_report(&t()).await.unwrap(), "a cap's escalation is not a report");
+        assert!(escalator.ledger().pending(&t()).await.unwrap().is_some());
+        escalator.withdraw(&t(), "stuck-1", None).await.unwrap();
+        escalator.escalate(report(&format!("escalation-dev-a-7{STALLED_ID}"))).await.unwrap();
+        assert!(escalator.ledger().pending(&t()).await.unwrap().is_some());
+        assert!(escalator.withdraw_stale_report(&t()).await.unwrap(), "a report no prompt closes is withdrawn");
+        assert_eq!(escalator.ledger().pending(&t()).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_report_that_climbed_recovers_at_both_levels() {
+        let (humans, _device) = humans();
+        let (escalator, sent) = escalator(&humans, vec![entry("pa")], Some(Duration::ZERO));
+        let id = "escalation-dev-a-7-1-stalled";
+        escalator.escalate(Stuck::new(EscalationReason::Cap, stuck().notice, id.to_owned(), None)).await.unwrap();
+        escalator.overdue().await.unwrap();
+        assert!(escalator.ledger.pending(&t()).await.unwrap().unwrap().at_owner());
+        take(&sent);
+        assert!(!escalator.withdraw(&t(), "another-report", None).await.unwrap());
+        assert!(escalator.withdraw(&t(), id, Some("recovered")).await.unwrap());
+        let notices = take(&sent);
+        assert_eq!(notices.iter().map(|e| e.to.clone()).collect::<Vec<_>>(), [p("alice"), p("pa")]);
+        assert!(notices.iter().all(|e| e.notice == Some(ants_proto::NoticeKind::Stalled)));
+        assert!(escalator.ledger.pending(&t()).await.unwrap().is_none());
+        assert!(escalator.ledger.reminder(&t()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_climbed_report_can_be_closed_on_restart_or_replaced_by_the_cancel_cap() {
+        for restart in [true, false] {
+            let (humans, _device) = humans();
+            let (escalator, sent) = escalator(&humans, vec![entry("pa")], Some(Duration::ZERO));
+            let id = "escalation-dev-a-7-1-stalled";
+            let cap = |id: &str| Stuck::new(EscalationReason::Cap, stuck().notice, id.to_owned(), None);
+            escalator.escalate(cap(id)).await.unwrap();
+            escalator.overdue().await.unwrap();
+            assert!(escalator.ledger.pending(&t()).await.unwrap().unwrap().at_owner());
+            take(&sent);
+            if restart {
+                assert!(escalator.withdraw_stale_report(&t()).await.unwrap());
+            } else {
+                assert!(escalator.withdraw(&t(), id, None).await.unwrap());
+            }
+            assert!(take(&sent).is_empty());
+            escalator.escalate(cap("escalation-dev-a-7")).await.unwrap();
+            assert_eq!(take(&sent).len(), 1);
+            assert!(!escalator.withdraw_stale_report(&t()).await.unwrap());
+            assert!(!escalator.withdraw(&t(), id, None).await.unwrap());
+            assert!(escalator.ledger.pending(&t()).await.unwrap().is_some());
+        }
     }
 
     #[tokio::test]

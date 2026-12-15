@@ -14,7 +14,8 @@ use serde::Deserialize;
 use super::sage::Sage;
 use super::{
     DEFAULT_APPROVAL_TIMEOUT, DEFAULT_ESCALATE_AFTER, DEFAULT_ESCALATION_REMINDER, DEFAULT_IDLE_TIMEOUT,
-    DEFAULT_MAX_HARNESSES, DEFAULT_MAX_TOOL_CALLS, DEFAULT_PROMPT_TIMEOUT, DEFAULT_SPEND_WARN_PERCENT, Dirs, home_dir,
+    DEFAULT_MAX_HARNESSES, DEFAULT_MAX_TOOL_CALLS, DEFAULT_PROMPT_TIMEOUT, DEFAULT_SPEND_WARN_PERCENT,
+    DEFAULT_STALL_CANCEL, DEFAULT_STALL_REPORT, Dirs, home_dir,
 };
 use crate::daemon::{
     Config, Connection, Dispatch, HarnessSettings, Policy, Pooling, Presence, Spending, Storage, WorktreeSettings,
@@ -100,6 +101,13 @@ pub struct Ant {
     /// How long a prompt may run before it is cancelled; 0 for no limit.
     #[serde(default = "default_prompt_timeout", deserialize_with = "ants_proto::duration::deserialize")]
     pub prompt_timeout: Duration,
+    /// How long a prompt may show no progress (no tool call starting or changing status, no text) before the ant's
+    /// escalation chain is told it stalled; 0 for never.
+    #[serde(default = "default_stall_report", deserialize_with = "ants_proto::duration::deserialize")]
+    pub stall_report: Duration,
+    /// How long a prompt may show no progress before it is cancelled; 0 for never.
+    #[serde(default = "default_stall_cancel", deserialize_with = "ants_proto::duration::deserialize")]
+    pub stall_cancel: Duration,
     /// Tool calls a prompt may start before it is cancelled; 0 for no limit.
     #[serde(default = "default_max_tool_calls")]
     pub max_tool_calls: usize,
@@ -240,6 +248,14 @@ fn default_prompt_timeout() -> Duration {
     DEFAULT_PROMPT_TIMEOUT
 }
 
+fn default_stall_report() -> Duration {
+    DEFAULT_STALL_REPORT
+}
+
+fn default_stall_cancel() -> Duration {
+    DEFAULT_STALL_CANCEL
+}
+
 fn default_max_tool_calls() -> usize {
     DEFAULT_MAX_TOOL_CALLS
 }
@@ -294,6 +310,8 @@ impl Ant {
             worktrees: None,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             prompt_timeout: DEFAULT_PROMPT_TIMEOUT,
+            stall_report: DEFAULT_STALL_REPORT,
+            stall_cancel: DEFAULT_STALL_CANCEL,
             max_tool_calls: DEFAULT_MAX_TOOL_CALLS,
             max_thread_tokens: None,
             max_thread_cost: None,
@@ -333,8 +351,20 @@ impl Ant {
         }
     }
 
+    /// The limits every prompt of the ant runs under; a setting of 0 is no limit.
+    fn prompt_limits(&self) -> PromptLimits {
+        let some = |t: Duration| Some(t).filter(|t| !t.is_zero());
+        PromptLimits {
+            timeout: some(self.prompt_timeout),
+            max_tool_calls: Some(self.max_tool_calls).filter(|n| *n > 0),
+            stall_report: some(self.stall_report),
+            stall_cancel: some(self.stall_cancel),
+        }
+    }
+
     /// The daemon config, with `default_nats` as the server when none is set and the harness from `harnesses`.
     pub fn into_config(self, default_nats: &str, harnesses: &Harnesses) -> Result<Config> {
+        let limits = self.prompt_limits();
         harness::validate_env(&self.env)?;
         self.validate()?;
         let instructions = self.prompt_instructions();
@@ -390,10 +420,7 @@ impl Ant {
                 env: self.env,
                 instructions,
                 core,
-                limits: PromptLimits {
-                    timeout: Some(self.prompt_timeout).filter(|t| !t.is_zero()),
-                    max_tool_calls: Some(self.max_tool_calls).filter(|n| *n > 0),
-                },
+                limits,
             },
             pooling: Pooling {
                 max_harnesses: self.max_harnesses,

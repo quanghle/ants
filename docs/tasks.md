@@ -286,6 +286,15 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 - `supplied`: the named person or a board lead explicitly supplied the missing input. The wake names the supplier and
   carries the input as data.
 
+The serving daemon records when a task wake is queued, delivered to its inbox, admitted to a harness slot, and first
+produces harness output, makes a tool call or completes successfully. The colony entry carries a bounded snapshot keyed by task,
+attempt fence and wake ID. A delivered wake can also report an observed full pool or a slot held by watched background
+work until admission. An interrupted publish is eligible for reconciliation once the daemon observes its unsent wake
+mark. Recovery checks the stream for the original envelope before retrying an interrupted publish or an overdue wake.
+An absent wake can receive one retry with its original envelope ID while the stream can deduplicate it. A wake with
+uncertain transport state or one already in the stream keeps its place while waiting for delivery, capacity or startup.
+The daemon logs overdue reconciliation and exposes it in the colony snapshot so lead monitoring can route it.
+
 | Kind | `on` | Default deadline | Fires |
 |---|---|---|---|
 | `task` | a task's id | 3 d | as the task closes, done or failed; `cannot_fire` for a task the log lacks or the waiting task itself |
@@ -338,6 +347,33 @@ deadline. At the third failed check of a `pull_request` wait in a row the daemon
 thread with the last error (redacted, as data), the wait staying armed so a later success fires it as usual, and a
 check that does not fail starts the count again: the ant can choose another wait instead of learning nothing until
 the deadline. A wake that fails is sent again at the next failed check.
+
+### Resume execution status
+
+A fired wait returns the live attempt to `active`. The attempt keeps its owner and thread while its wake waits to
+be taken up. `ants task show`, `ants task list`, `ants board show`, the board in `ants chat`, and MCP task views
+show the resume separately from task state:
+
+- **Queued** means the daemon observed the wake enter the queue. The age starts at the observed queue time.
+- **Delivered** means the daemon observed delivery of the matching wake. The age starts at delivery.
+- **Admitted** means the wake reached an available harness slot. The age starts at admission.
+- **Started** means the daemon observed turn activity or successful completion for the matching wake. The time is
+  an observation of that turn and carries no claim about whether the turn is still running.
+- **Unknown** means the worker's current snapshot has no usable evidence for this wait. This includes older
+  daemons, expired or omitted observations, and person replies with no matching synthetic wake.
+
+Task details show time since queueing for a delivered or admitted wake and delays between milestones with
+timestamps at both ends. A confirmed capacity hold on the matching wake is shown before admission, including when
+a slot remains reserved for watched background work. The wait outcome explains why the wait fired. Elapsed times
+alone establish no cause for a delay.
+
+For the current fired wait, the optional `resume` object in task and board JSON carries `state`, the
+`attempt_fence`, `fired_at`, the wait `kind`, `outcome`, and `on` when set. It includes `wake_id` for a matching
+record and `queued_at`, `delivered_at`, `admitted_at`, and `turn_started_at` only when observed.
+`capacity_hold` is present while the matching wake has a reported hold and neither admission nor start has been
+observed. Its values are `pool_at_capacity` and `watched_background`. A replacement
+wait or the attempt ending removes the previous resume from the view. The `active` state and `--state active`
+filter still describe ownership.
 
 ### Waits on the forge's own pull requests and runs
 

@@ -159,6 +159,15 @@ async fn call(client: &Client, tool: &'static str, args: serde_json::Value) -> (
     (result.is_error != Some(true), text)
 }
 
+/// Declare a wait through the same thread-scoped tool endpoint used by a harness.
+#[cfg(unix)]
+pub(crate) async fn wait_on_command(mcp: &Mcp, thread: &ThreadId, command: &str) {
+    let (url, token) = http_server(mcp, thread);
+    let client = http_client(&url, &token).await;
+    let (ok, text) = call(&client, "task_wait", serde_json::json!({"kind": "command", "on": command})).await;
+    assert!(ok, "{text}");
+}
+
 fn channels(entries: Vec<ChannelEntry>, posted: Arc<StdMutex<Vec<ChannelPost>>>) -> ChannelAccess {
     ChannelAccess {
         entry: Arc::new(move |channel| {

@@ -211,6 +211,7 @@ impl Mcp {
             dreams: OnceLock::new(),
             worktrees: OnceLock::new(),
             trigger_commands: OnceLock::new(),
+            held: OnceLock::new(),
             served: Mutex::default(),
             settling: tokio::sync::Mutex::default(),
             state_path,
@@ -349,6 +350,12 @@ impl Mcp {
         let _ = self.hub.dreams.set(dreams);
     }
 
+    /// Hold in `held` the prompt of a thread during a blocking tool wait, so its
+    /// silence is not counted meanwhile ([`crate::limits::held`]).
+    pub fn with_held(&self, held: crate::limits::held::Held) {
+        let _ = self.hub.held.set(held);
+    }
+
     /// Refuse through `commands` a sense_remind call creating a trigger whose command its checks could not run
     /// ([`crate::sense::TriggerCommands::refusal`]).
     pub(crate) fn with_triggers(&self, commands: crate::sense::TriggerCommands) {
@@ -435,8 +442,8 @@ struct Opened {
 
 /// The turn of a thread's session, from [`Mcp::begin`] until its guard drops.
 struct TurnState {
-    /// Wake outstanding tool calls when an immediate restart interrupts this turn.
-    restarting: tokio::sync::watch::Sender<bool>,
+    /// Wake outstanding tool calls when an explicit cancel or immediate restart interrupts this turn.
+    interrupted: tokio::sync::watch::Sender<bool>,
     /// The message the thread is handling.
     current: Envelope,
     /// The task attempt this turn started under, unchanged when another message joins.
@@ -460,7 +467,7 @@ impl TurnState {
     fn of(current: Envelope) -> Self {
         Self {
             current,
-            restarting: tokio::sync::watch::Sender::new(false),
+            interrupted: tokio::sync::watch::Sender::new(false),
             attempt: None,
             title: None,
             completed: None,
@@ -552,6 +559,8 @@ struct Hub {
     worktrees: OnceLock<Arc<crate::worktrees::Worktrees>>,
     /// What decides the commands of the ant's sense triggers, when its provider is sense ([`Mcp::with_triggers`]).
     trigger_commands: OnceLock<crate::sense::TriggerCommands>,
+    /// What holds a thread's prompt while a call waits for a reply ([`Mcp::with_held`]).
+    held: OnceLock<crate::limits::held::Held>,
     /// The provider's tools as listed last.
     served: Mutex<provider::Served>,
     /// Held while a thread's origin is settled or read back, so none is lost to another.
@@ -612,4 +621,4 @@ impl Hub {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

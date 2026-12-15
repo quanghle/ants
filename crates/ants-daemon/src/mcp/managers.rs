@@ -84,7 +84,7 @@ struct RequestAnt {
     /// Settings within the template's bounds, each left out taking the template's: workdir, harness, model,
     /// reasoning_effort, context, whoami, memory, tasks, capabilities, allow_sets, max_thread_tokens,
     /// max_thread_cost, max_daily_tokens, max_daily_cost, max_harnesses, prompt_timeout (such as `10m`),
-    /// max_tool_calls.
+    /// stall_report, stall_cancel, max_tool_calls.
     #[serde(default)]
     overrides: Option<serde_json::Map<String, serde_json::Value>>,
     /// How long to wait for the credentials, a human's approval included: a duration such as `10m` (default 15m,
@@ -124,6 +124,7 @@ impl Hub {
             reason: args.reason,
             wait,
         };
+        let _held = self.held.get().map(|held| held.hold(thread));
         let added = requester(ManagerAsk::Add(Box::new(ask))).await?;
         let Some(lookup) = self.lookup.get() else { return Ok(added) };
         let deadline = tokio::time::Instant::now() + LISTED_WAIT;

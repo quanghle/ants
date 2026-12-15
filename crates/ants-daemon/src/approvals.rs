@@ -177,6 +177,8 @@ pub struct NatsApprover {
     /// The team directory a team in escalate_to is looked up in; None takes escalate_to as it is.
     teams: Option<Teams>,
     waiting: Waiting,
+    /// What holds a thread's prompt while a request of it waits ([`crate::limits::held`]).
+    held: crate::limits::held::Held,
     /// Who is a human, and who is told of an expired request on a thread with no owner.
     humans: Registry,
     answering: Answering,
@@ -231,11 +233,18 @@ impl NatsApprover {
             chain,
             teams: None,
             waiting,
+            held: Default::default(),
             humans,
             answering,
             assistants: None,
             recheck: RECHECK,
         }
+    }
+
+    /// The same, holding the prompt of a request's thread in `held` while the request waits.
+    #[must_use]
+    pub fn with_held(self, held: crate::limits::held::Held) -> Self {
+        Self { held, ..self }
     }
 
     /// The same, also sending each request to the assistant of the human it waits for, which `assistants` finds.
@@ -486,6 +495,7 @@ impl NatsApprover {
     }
 
     async fn ask(&self, thread: ThreadId, tool: ToolCall, (options, labels): Offer) -> Result<Verdict> {
+        let _held = self.held.hold(&thread);
         let owner = self.answering(&thread, |e| e.owner.clone()).flatten();
         let human = self.humans.owner_or_default(owner.as_ref());
         let request = ApprovalRequest::new(self.ant.clone(), thread, tool, options, self.timeout)

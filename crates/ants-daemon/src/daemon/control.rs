@@ -17,13 +17,21 @@ use super::{IDLE_CHECK, Inbox};
 
 /// The prompt running on each thread, and where to send the human who cancels it.
 #[derive(Default)]
-pub(super) struct Cancels(std::sync::Mutex<HashMap<ThreadId, tokio::sync::watch::Sender<Cancellation>>>);
+pub(super) struct Cancels(std::sync::Mutex<HashMap<ThreadId, ActivePrompt>>);
 
-/// The first interruption determines the attempt outcome. A restart independently bounds teardown.
+struct ActivePrompt {
+    state: tokio::sync::watch::Sender<Cancellation>,
+    interrupt_tools: Option<tokio::sync::watch::Sender<bool>>,
+    stop: Option<tokio::sync::oneshot::Sender<String>>,
+    steer_stop: Option<tokio::sync::oneshot::Sender<String>>,
+}
+
+/// The first interruption determines the attempt outcome. An explicit cancel or restart independently bounds teardown.
 #[derive(Clone, Default)]
 pub(super) struct Cancellation {
     pub(super) first: Option<Cancel>,
-    pub(super) restart_deadline: Option<tokio::time::Instant>,
+    pub(super) cut_by_cancel: bool,
+    pub(super) stop_deadline: Option<tokio::time::Instant>,
 }
 
 /// A cancel of a running prompt: a human's, or a steering message's.
@@ -63,31 +71,56 @@ impl Cancel {
     }
 }
 
+/// Allow the connection its 30 s to return partial output before forcing teardown.
+pub(super) fn prompt_stop_deadline() -> tokio::time::Instant {
+    let grace = if cfg!(test) { 2 } else { 35 };
+    tokio::time::Instant::now() + std::time::Duration::from_secs(grace)
+}
+
 impl Cancels {
     /// Make the prompt about to run on `thread` cancellable until the guard drops; the cancels arrive on the receiver.
     pub(super) fn register<'a>(
         &'a self,
         thread: &ThreadId,
+        stop: Option<tokio::sync::oneshot::Sender<String>>,
+        steer_stop: Option<tokio::sync::oneshot::Sender<String>>,
+        interrupt_tools: Option<tokio::sync::watch::Sender<bool>>,
     ) -> (Cancellable<'a>, tokio::sync::watch::Receiver<Cancellation>) {
         let (tx, rx) = tokio::sync::watch::channel(Cancellation::default());
-        self.0.locked().insert(thread.clone(), tx);
+        self.0.locked().insert(thread.clone(), ActivePrompt { state: tx, stop, steer_stop, interrupt_tools });
         (Cancellable { cancels: self, thread: thread.clone() }, rx)
     }
 
     /// Cancel the prompt running on `thread`, if one is; one cancelled already stays so.
     pub(super) fn cancel(&self, thread: &ThreadId, cancel: Cancel) -> bool {
-        let cancels = self.0.locked();
-        let Some(tx) = cancels.get(thread) else { return false };
+        let mut cancels = self.0.locked();
+        let Some(ActivePrompt { state: tx, stop, steer_stop, interrupt_tools }) = cancels.get_mut(thread) else {
+            return false;
+        };
         tx.send_if_modified(|state| {
-            let restart = cancel.why == Why::Restart && state.restart_deadline.is_none();
-            if restart {
-                // Allow the connection its 30 s to return partial output before forcing teardown.
-                let grace = if cfg!(test) { 2 } else { 35 };
-                state.restart_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(grace));
+            let arm = cancel.why != Why::Steer && state.stop_deadline.is_none();
+            if arm {
+                state.stop_deadline = Some(prompt_stop_deadline());
+                if let Some(interrupt) = interrupt_tools {
+                    interrupt.send_replace(true);
+                }
             }
             let first = state.first.is_none();
-            state.first.get_or_insert(cancel);
-            first || restart
+            let signal = if arm {
+                stop.take()
+            } else if first && cancel.why == Why::Steer && stop.is_some() {
+                steer_stop.take()
+            } else {
+                None
+            };
+            if let Some(signal) = signal {
+                let _ = signal.send(format!("Cancelled by {}", cancel.by));
+                state.cut_by_cancel |= first;
+            }
+            if first {
+                state.first = Some(cancel);
+            }
+            first || arm
         });
         !tx.is_closed()
     }
@@ -96,6 +129,21 @@ impl Cancels {
 pub(super) struct Cancellable<'a> {
     cancels: &'a Cancels,
     thread: ThreadId,
+}
+
+impl Cancellable<'_> {
+    /// Return whether this limit won the stop.
+    pub(super) fn stop(&self, why: String) -> bool {
+        if let Some(active) = self.cancels.0.locked().get_mut(&self.thread)
+            && active.state.borrow().first.is_none()
+            && let Some(stop) = active.stop.take()
+        {
+            let _ = stop.send(why);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Drop for Cancellable<'_> {

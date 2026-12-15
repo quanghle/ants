@@ -14,6 +14,9 @@ the attempt alive, watches what the task waits on and wakes the ant on the task'
 - **Poll nothing:** no `pr-blocked --wait`, no watcher, no reminder for a task's pull request, CI run or reviews; a
   `task_wait` covers each.
 - **Ask in messages, record in tasks:** questions and discussion stay messages; work, reviews and rulings are tasks.
+- **Check resume evidence:** after a wait fires, `task show` and `task list` report queued, delivered, admitted,
+  started or unknown alongside the live attempt. Queue age comes from confirmed publication. A start observation
+  is historical. See [Resume execution status](../../../docs/tasks.md#resume-execution-status).
 
 ## A task arrives
 

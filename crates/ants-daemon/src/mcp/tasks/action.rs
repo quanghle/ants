@@ -1,13 +1,18 @@
 //! The actions of the `task` tool: the reads of the boards and the changes asked of the keeper outside a declaration.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use ants_client::tasks::Resume;
 use ants_proto::{
-    BoardPrefix, DepKind, Dependency, Link, Requester, TaskChange, TaskDraft, TaskKind, TaskOp, TaskRefusal,
-    TaskRequest, ThreadId,
+    BoardPrefix, ColonyEntry, DepKind, Dependency, DueReason, Link, Requester, TaskChange, TaskDraft, TaskKind, TaskOp,
+    TaskRefusal, TaskRequest, ThreadId,
 };
+use chrono::Utc;
 
-use super::show::{dependents, list_board, open_questions, queued, read_task, refused, show_with_details, why};
+use super::show::{
+    dependents, held_resumes, list_board, open_questions, queued, read_task, refused, show_with_details, why,
+};
 use super::{TaskAccess, TaskArgs, named, task_id};
 use crate::mcp::Hub;
 
@@ -22,7 +27,7 @@ impl Hub {
                 None => self.held_and_due(access).await,
                 Some(board) => {
                     let board: BoardPrefix = board.trim().parse().map_err(|e| format!("{e}"))?;
-                    list_board(access, &board, args.all).await
+                    list_board(access, &board, args.all, self.resume_colony()).await
                 }
             },
             "show" => {
@@ -32,6 +37,7 @@ impl Hub {
                     &history,
                     dependents(access, &id),
                     Box::pin(open_questions(access, &history.task)),
+                    self.resume_colony(),
                     std::time::Duration::from_secs(3),
                 )
                 .await)
@@ -210,8 +216,23 @@ impl Hub {
             format!("{} holds no task, and none is due to it.", self.ant)
         } else {
             let mut text = format!("{} holds, or has due:", self.ant);
+            let now = Utc::now();
+            let fired = due.iter().any(|entry| entry.reason == DueReason::WaitFired);
+            let resumes: BTreeMap<_, _> = if fired {
+                let (colony, tasks) = tokio::join!(self.resume_colony(), held_resumes(access, &due));
+                tasks
+                    .into_iter()
+                    .map(|task| {
+                        let state = Resume::of(&task, &colony, now)
+                            .map_or_else(|| task.state.as_str().to_owned(), |resume| resume.label(now));
+                        (task.id, state)
+                    })
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
             for entry in &due {
-                let _ = write!(text, "\n- {}", queued(entry));
+                let _ = write!(text, "\n- {}", queued(entry, resumes.get(&entry.task).map(String::as_str)));
             }
             text
         };
@@ -224,5 +245,12 @@ impl Hub {
             }
         }
         Ok(text)
+    }
+    async fn resume_colony(&self) -> Vec<ColonyEntry> {
+        tokio::time::timeout(std::time::Duration::from_secs(3), (self.colony)())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
     }
 }

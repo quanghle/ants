@@ -410,6 +410,7 @@ async fn serve(
     let enter =
         || enter_colony(&js, &config.connection.nats_url, entry.clone(), claimed, &workload, provider.sense, open);
     let registration = boxed(enter).await?;
+    let wake_progress = waking.own().progress();
     let inbox = Inbox {
         client: &client,
         js: &js,
@@ -419,9 +420,10 @@ async fn serve(
         reading: *reading,
         machine: &entry.machine,
         pool: &pool,
-        running: Running::default(),
+        running: Running { held: services.held.clone(), ..Running::default() },
         restarts,
         marks: &marks,
+        wake_progress: Some(&wake_progress),
         mcp: Some(&services.mcp),
         approvals: Some(&services.approver),
         publisher: publisher.as_ref(),
@@ -752,6 +754,7 @@ where
             tracing::warn!(ant = %inbox.ant, "reload grace expired, stopping mid-prompt for redelivery");
         }
         () = boxed(|| inbox.serve(messages, channels, config.pooling.idle_timeout, stop_or_hand_over)) => {}
+        () = or_pending(inbox.wake_progress.map(|progress| boxed(|| progress.persist_starts()))) => {}
         () = boxed(|| inbox.escalator.deadlines()) => {}
         () = answers.serve(inbox.pool) => {}
         () = boxed(|| inbox.hear_cancels()) => {}
@@ -768,7 +771,7 @@ where
         () = events::done::hear(inbox.js, inbox.ant, inbox.provider.identity, inbox.provider.lifecycle, async |thread| {
             inbox.pool.has_session(thread).await
         }) => {}
-        () = or_pending(dispatcher.as_ref().map(|d| Box::pin(d.run(|| inbox.task_hold())))) => {}
+        () = or_pending(dispatcher.as_ref().map(|d| Box::pin(d.run_monitored(|| inbox.task_hold(), inbox.workload)))) => {}
         () = or_pending(attempts.as_ref().zip(attempt_events).map(|(a, events)| Box::pin(a.run(events)))) => {}
         () = or_pending(waits.as_ref().map(|w| Box::pin(w.run()))) => {}
         () = or_pending(leads.as_ref().map(|l| Box::pin(l.run()))) => {}
@@ -871,6 +874,8 @@ struct Running {
     steers: steering::Steers,
     /// The senders whose narrowing the harness, running its tools unasked, was warned not to apply.
     unnarrowed: Unnarrowed,
+    /// The prompts the daemon itself holds, which are not silent meanwhile.
+    held: crate::limits::held::Held,
 }
 
 /// What is kept of the deliveries of the ant's messages: the attempts on the bus, and on the machine the answers and
@@ -938,6 +943,7 @@ struct Inbox<'a> {
     restarts: &'a Restarts,
     /// What is kept of the deliveries of the ant's messages.
     marks: &'a Marks,
+    wake_progress: Option<&'a crate::tasks::wake_progress::Progress>,
     mcp: Option<&'a Mcp>,
     /// Takes the decisions ants of the ant's chain send on its tool requests.
     approvals: Option<&'a NatsApprover>,

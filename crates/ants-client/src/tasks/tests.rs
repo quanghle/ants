@@ -29,6 +29,139 @@ fn stored(seq: u64, record: &TaskRecord) -> KeyMessage {
     message(seq, &record.task.id.key(), Some(serde_json::to_vec(record).unwrap()))
 }
 
+fn fired_review() -> (Task, ColonyEntry, ants_proto::WakeRecord) {
+    use ants_proto::{Attempt, Wait, WaitFiring, WakeRecord};
+    let mut task = record(None, "sq-a", 1, TaskChange::Created { draft: TaskDraft::new("A", 2) }).task;
+    task.state = TaskState::Active;
+    task.attempt = Some(Attempt {
+        fence: 7,
+        ant: p("dev-a"),
+        thread: "t-1".parse().unwrap(),
+        machine: "m1".parse().unwrap(),
+        started_at: at(2),
+        branch: None,
+        ended: None,
+        trails: Default::default(),
+        trail_runs: Vec::new(),
+        no_trail: None,
+    });
+    let wait = Wait {
+        kind: WaitKind::Review,
+        on: Some("head".to_owned()),
+        deadline: at(50),
+        fence: 7,
+        set_at: at(3),
+        revision: None,
+        fired: Some(WaitFiring {
+            at: at(4),
+            outcome: WaitOutcome::Fired,
+            supplier: None,
+            output: Some("unrelated review text".to_owned()),
+        }),
+    };
+    task.wait = Some(wait.clone());
+    let now = at(30);
+    let worker: ColonyEntry = serde_json::from_value(serde_json::json!({
+        "ant": "dev-a", "machine": "m1", "instance": "run-1", "harness": "claude",
+        "started_at": at(1), "heartbeat_at": now, "activity": "idle", "handling": 0, "harnesses": 0,
+        "version": "0", "perms": 1, "capabilities": [],
+    }))
+    .unwrap();
+    let queued = WakeRecord {
+        task: task.id.clone(),
+        fence: 7,
+        wake_id: wait.wake_id(&task.id),
+        queued_at: Some(at(7)),
+        delivered_at: None,
+        admitted_at: None,
+        started_at: None,
+        reconcile_attempts: 0,
+        capacity_hold: None,
+        reconciled_at: None,
+    };
+    (task, worker, queued)
+}
+
+#[test]
+fn resume_requires_current_wake_evidence_and_keeps_each_milestone_independent() {
+    use ants_proto::{AttemptEnd, Ending, WakeRecord, WakeTelemetry};
+
+    let (mut task, mut worker, queued) = fired_review();
+    let wait = task.wait.clone();
+    let now = at(30);
+    let observe = |task: &Task, worker: &ColonyEntry| Resume::of(task, std::slice::from_ref(worker), now);
+
+    let unknown = observe(&task, &worker).unwrap();
+    assert_eq!(unknown.state, ResumeState::Unknown);
+    assert_eq!(unknown.fired_at, at(4));
+    assert!(unknown.queued_at.is_none());
+    worker.wake_telemetry = Some(WakeTelemetry { version: 1, truncated: false, wakes: vec![queued.clone()] });
+    let resume = observe(&task, &worker).unwrap();
+    assert_eq!(resume.state, ResumeState::Queued);
+    assert_eq!(resume.label(now), "resume queued for 23m (review finished)");
+    worker.wake_telemetry.as_mut().unwrap().wakes[0].delivered_at = Some(at(8));
+    let delivered = observe(&task, &worker).unwrap();
+    assert_eq!(delivered.label(now), "resume delivered 22m ago (review finished)");
+    assert!(delivered.detail(now).ends_with("queued 23m ago, queue to delivery 1m"));
+    for (hold, text) in [
+        (ants_proto::WakeCapacityHold::PoolAtCapacity, "held for harness capacity"),
+        (ants_proto::WakeCapacityHold::WatchedBackground, "held for watched background work"),
+    ] {
+        worker.wake_telemetry.as_mut().unwrap().wakes[0].capacity_hold = Some(hold);
+        let delivered = observe(&task, &worker).unwrap();
+        assert_eq!(delivered.capacity_hold, Some(hold));
+        assert!(delivered.label(now).contains(text));
+    }
+
+    for (record, expected) in [
+        (WakeRecord { delivered_at: Some(at(8)), ..queued.clone() }, ResumeState::Delivered),
+        (
+            WakeRecord {
+                admitted_at: Some(at(9)),
+                capacity_hold: Some(ants_proto::WakeCapacityHold::WatchedBackground),
+                ..queued.clone()
+            },
+            ResumeState::Admitted,
+        ),
+        (WakeRecord { queued_at: None, started_at: Some(at(10)), ..queued.clone() }, ResumeState::Started),
+    ] {
+        worker.wake_telemetry.as_mut().unwrap().wakes[0] = record;
+        let resume = observe(&task, &worker).unwrap();
+        assert_eq!(resume.state, expected);
+        assert!(resume.capacity_hold.is_none());
+    }
+    let started = serde_json::to_value(observe(&task, &worker).unwrap()).unwrap();
+    assert_eq!(started["state"], "started");
+    assert_eq!(started["turn_started_at"], "2026-12-01T12:10:00Z");
+    assert!(started.get("queued_at").is_none());
+    assert!(started.get("reason").is_none(), "the wait's output is not a capacity hold report");
+
+    worker.wake_telemetry.as_mut().unwrap().wakes[0] =
+        WakeRecord { delivered_at: Some(at(8)), admitted_at: Some(at(9)), started_at: Some(at(10)), ..queued };
+    assert!(observe(&task, &worker).unwrap().detail(now).ends_with(
+        "queue to delivery 1m, delivery to admission 1m, admission to observed start 1m, queue to observed start 3m"
+    ));
+
+    let mut stale = worker.clone();
+    stale.heartbeat_at = at(28);
+    assert_eq!(observe(&task, &stale).unwrap().state, ResumeState::Unknown);
+    let mut unsupported = worker.clone();
+    unsupported.wake_telemetry.as_mut().unwrap().version = 2;
+    assert_eq!(observe(&task, &unsupported).unwrap().state, ResumeState::Unknown);
+    let mut wrong_fence = worker.clone();
+    wrong_fence.wake_telemetry.as_mut().unwrap().wakes[0].fence = 6;
+    assert_eq!(observe(&task, &wrong_fence).unwrap().state, ResumeState::Unknown);
+    task.wait.as_mut().unwrap().set_at = at(20);
+    assert_eq!(observe(&task, &worker).unwrap().state, ResumeState::Unknown, "a replacement cannot use the old wake");
+    task.wait.as_mut().unwrap().fired = None;
+    task.state = TaskState::Waiting;
+    assert!(observe(&task, &worker).is_none());
+    task.wait = wait;
+    task.state = TaskState::Done;
+    task.attempt.as_mut().unwrap().ended = Some(Ending { at: now, end: AttemptEnd::Done });
+    assert!(observe(&task, &worker).is_none());
+}
+
 #[test]
 fn a_task_s_history_is_its_key_s_records_and_its_state_the_last() {
     let created = record(None, "sq-a", 1, TaskChange::Created { draft: TaskDraft::new("A", 2) });

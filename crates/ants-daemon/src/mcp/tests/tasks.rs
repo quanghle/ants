@@ -1447,11 +1447,11 @@ async fn restart_interrupts_a_stuck_tool_and_the_next_turn_can_read_tasks() {
     let stuck = call(&client, "send_message", serde_json::json!({"to":"dev-b","text":"hi"}));
     let restart = async {
         started.notified().await;
-        mcp.interrupt_tools(&current.thread_id);
+        mcp.tool_interruption(&current.thread_id).unwrap().send_replace(true);
     };
     let ((ok, text), ()) =
         tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(stuck, restart) }).await.unwrap();
-    assert!(!ok && text.contains("restarting"), "{text}");
+    assert!(!ok && text.contains("Prompt interrupted"), "{text}");
     drop(turn);
     let _next = mcp.begin(&current);
     let (ok, text) = call(&client, "task", serde_json::json!({"action":"list","board":"sq"})).await;

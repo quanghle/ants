@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use agent_client_protocol::v1::schema::StopReason;
 use ants_proto::{
@@ -15,7 +16,7 @@ use async_nats::jetstream;
 use crate::bus;
 use crate::channel::{Context, Earlier};
 use crate::delivery::attempts::{Given, GivenFiles, Marker, Reply};
-use crate::escalation::Stuck;
+use crate::escalation::{STALLED_ID, Stuck};
 use crate::files::Attached;
 use crate::harness::{Prompt, SignedOut, Spend, Steering};
 use crate::limits::breaker::StartFailed;
@@ -31,16 +32,18 @@ use crate::tasks::attempts::Event;
 use crate::tasks::gate::UnsupportedGate;
 use crate::worktrees::{Branch, WorktreeFailed};
 
-use super::control::{Cancel, Why};
+use super::control::{Cancel, Cancellable, Why};
 use super::delivery::{fit_to, reply_room};
 use super::steering::{Join, next_join, steer};
 use super::{Handling, Inbox, Incoming, Steered};
 
 mod measured;
 mod mentions;
+mod stall;
 pub(super) mod text;
 
 use measured::{Measured, stored_every};
+use stall::{Stall, Stalled};
 
 /// How many steers wait at most for the harness to take them into the running prompt.
 const STEERS: usize = 8;
@@ -50,6 +53,7 @@ struct Taps {
     spend: tokio::sync::mpsc::UnboundedReceiver<Spend>,
     /// Stops the prompt, once, with why.
     stop: Option<tokio::sync::oneshot::Sender<String>>,
+    steer_stop: Option<tokio::sync::oneshot::Sender<String>>,
     updates: tokio::sync::mpsc::Receiver<StatusUpdate>,
     /// Fires as the prompt starts in a session whose harness takes steers.
     ready: futures::future::Fuse<tokio::sync::oneshot::Receiver<()>>,
@@ -76,6 +80,14 @@ impl Streamed<'_> {
             in_flight.planned(plan);
         }
         self.status.push(update);
+    }
+    fn drain(&mut self, updates: &mut tokio::sync::mpsc::Receiver<StatusUpdate>, stall: &mut Stall) -> bool {
+        let mut went_on = false;
+        while let Ok(update) = updates.try_recv() {
+            went_on |= stall.saw(&update);
+            self.take(update);
+        }
+        went_on
     }
 }
 
@@ -684,6 +696,7 @@ impl Inbox<'_> {
         let envelope = &incoming.envelope;
         let (spend_tx, spend) = tokio::sync::mpsc::unbounded_channel();
         let (stop_tx, stop) = tokio::sync::oneshot::channel();
+        let (steer_stop_tx, steer_stop) = tokio::sync::oneshot::channel();
         let (progress_tx, updates) = tokio::sync::mpsc::channel(status::BUFFER);
         let history = self.history_of(incoming, seq);
         let (brief, channel) = tokio::join!(self.briefing(incoming), self.channel_note(incoming));
@@ -697,6 +710,7 @@ impl Inbox<'_> {
             limits: self.settings.limits,
             spend: Some(spend_tx),
             stop: Some(stop),
+            steer_stop: Some(steer_stop),
             progress: Some(progress_tx),
             first_output: Some(measured.first_output.clone()),
             history: Some(history.history()),
@@ -717,20 +731,20 @@ impl Inbox<'_> {
             own_turn: self.holds.own_turns.take(envelope, self.ant),
         };
         let ready = futures::FutureExt::fuse(ready);
-        (prompt, Taps { spend, stop: Some(stop_tx), updates, ready, steer: steer_tx }, measured)
+        (
+            prompt,
+            Taps { spend, stop: Some(stop_tx), steer_stop: Some(steer_stop_tx), updates, ready, steer: steer_tx },
+            measured,
+        )
     }
 
-    /// Run the prompt `text` for `incoming`, streaming its status, recording its spend, renewing the message's ack wait
-    /// and cancelling it on request or at a cap.
-    async fn run_prompt(&self, handling: Handling<'_>, text: String, mut flush: tokio::time::Interval) -> Ran {
-        let Handling { incoming, msg, .. } = handling;
-        let envelope = &incoming.envelope;
+    fn start_stream<'a>(&'a self, envelope: &'a Envelope) -> (Streamed<'a>, tokio::time::Interval) {
         let thread = &envelope.thread_id;
         let in_flight = self
             .provider
             .sense
             .map(|sense| sense.prompting(self.ant, thread, &envelope.from, &self.redactor.redact(&envelope.text)));
-        let mut streamed = Streamed {
+        let streamed = Streamed {
             status: Status::new(self.client, self.ant, thread, self.redactor),
             calls: crate::monitoring::timeline::Collector::new(self.ant, thread, envelope.id, self.redactor),
             in_flight,
@@ -739,31 +753,57 @@ impl Inbox<'_> {
         let every = self.pacing.timeline_every;
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        (streamed, tick)
+    }
+
+    async fn finish_stream(&self, thread: &ThreadId, streamed: &mut Streamed<'_>) {
+        if let (Some(lifecycle), Some(plan)) = (self.provider.lifecycle, streamed.calls.plan()) {
+            lifecycle.thread_planned(thread, plan).await;
+        }
+        streamed.status.flush();
+        while let Some(record) = streamed.calls.take() {
+            crate::monitoring::timeline::store(self.js, record);
+        }
+    }
+
+    /// Run the prompt `text` for `incoming`, streaming its status, recording its spend, renewing the message's ack wait
+    /// and cancelling it on request or at a cap.
+    async fn run_prompt(&self, handling: Handling<'_>, text: String, mut flush: tokio::time::Interval) -> Ran {
+        let Handling { incoming, msg, seq } = handling;
+        let envelope = &incoming.envelope;
+        let thread = &envelope.thread_id;
+        let (mut streamed, mut tick) = self.start_stream(envelope);
         let (prompt, taps, mut measured) = self.tapped(handling, text).await;
-        let Taps { mut spend, stop: mut stop_tx, mut updates, mut ready, steer: steer_tx } = taps;
+        let Taps { mut spend, stop: stop_tx, steer_stop, mut updates, mut ready, steer: steer_tx } = taps;
         let mut joins = None;
         let mut taking = futures::stream::FuturesUnordered::new();
         let mut joined = Vec::new();
-        let (cancellable, mut cancel) = self.running.cancels.register(thread);
-        let (mut cancelled_by, mut cut_by_cancel, mut reached) = (None, false, None);
+        let interrupt_tools = self.mcp.and_then(|mcp| mcp.tool_interruption(thread));
+        let (cancellable, mut cancel) = self.running.cancels.register(thread, stop_tx, steer_stop, interrupt_tools);
+        let mut reached = None;
         let prompting = self.metrics.prompting();
+        let (mut stall, mut held) = self.watching_stall(thread).await;
+        let mut reported = None;
         let attempt = self.mcp.and_then(|mcp| mcp.task_attempt(thread));
-        let gated = attempt.as_ref().is_some_and(|attempt| attempt.required);
-        let now = tokio::time::Instant::now();
-        // With none up that enforces the gate, the own harness is tried, as with every fallback passed over: a plain
-        // fallback would turn the attempt's prompt away as unsupported and stall the task.
-        let fallback = self.fallback_for(now, gated);
-        if let Some(i) = fallback {
-            tracing::info!(%thread, fallback = self.pool.fallbacks().get(i).map(String::as_str), "prompting a fallback");
-        }
-        let prompt = self.telling_mcp_sign_ins(incoming, self.pool.run_for(thread, prompt, fallback, attempt));
+        let fallback = self.prompt_fallback(thread, attempt.as_deref());
+        let (mut wake, waiting) = WakePrompt::new(self.wake_progress, envelope);
+        let run = self.pool.run_for(thread, prompt, fallback, attempt, waiting);
+        let prompt = self.telling_mcp_sign_ins(incoming, run);
         let mut prompt = Box::pin(prompt);
-        let mut restart_deadline = None;
+        let (mut stop_deadline, mut stall_cut) = (None, None);
         let mut progress = self.progress();
         let reply = loop {
             tokio::select! {
                 r = &mut prompt => break r,
-                Some(update) = updates.recv() => streamed.take(update),
+                observation = wake.event(&mut measured) => wake.report(observation).await,
+                Some(update) = updates.recv() => {
+                    if stall.saw(&update)
+                        && let Some(report) = reported.take()
+                    {
+                        self.recovered(thread, report, Some("made progress again")).await;
+                    }
+                    streamed.take(update);
+                }
                 _ = flush.tick() => streamed.status.flush_settled(),
                 () = stored_every(&streamed.calls, &mut tick) => {
                     if let Some(record) = streamed.calls.take() {
@@ -773,56 +813,65 @@ impl Inbox<'_> {
                 Ok(()) = &mut ready => joins = Some(self.running.steers.register(thread)),
                 Some(join) = next_join(&mut joins) => taking.extend(steer(&steer_tx, join, envelope)),
                 Some((took, join)) = futures::StreamExt::next(&mut taking) => self.took(took, join, &mut joined),
-                () = super::sleep_until(restart_deadline) => {
-                    tracing::warn!(%thread, "restart timed out waiting for the prompt; aborting the harness");
-                    self.pool.abort_restarting(thread);
-                    break Err(anyhow::anyhow!("harness unresponsive during restart"));
+                () = super::sleep_until(stop_deadline) => {
+                    tracing::warn!(%thread, "prompt ignored cancellation, aborting the harness");
+                    self.pool.abort_prompt(thread);
+                    break Err(anyhow::anyhow!("harness unresponsive during cancellation"));
                 }
                 Ok(()) = cancel.changed() => {
                     let state = cancel.borrow_and_update().clone();
-                    restart_deadline = state.restart_deadline;
-                    if restart_deadline.is_some() && let Some(mcp) = self.mcp {
-                        mcp.interrupt_tools(thread);
+                    stop_deadline = stop_deadline.or(state.stop_deadline);
+                    if let Some(by) = &state.first {
+                        tracing::info!(%thread, by = %by.by, why = ?by.why, "cancelling the prompt");
                     }
-                    if cancelled_by.is_some() { continue; }
-                    let Some(by) = state.first else { continue };
-                    tracing::info!(%thread, by = %by.by, why = ?by.why, "cancelling the prompt");
-                    if let Some(stop) = stop_tx.take() {
-                        let _ = stop.send(format!("Cancelled by {}", by.by));
-                        cut_by_cancel = true;
-                    }
-                    cancelled_by = Some(by);
                 }
                 Some(spent) = spend.recv() => {
                     if let Some(cap) = self.record(envelope, &spent, &mut measured).await {
-                        if let Some(stop) = stop_tx.take() {
-                            let _ = stop.send(cap.why.clone());
-                        }
+                        cancellable.stop(cap.why.clone());
                         reached = Some(cap);
                     }
                 }
                 _ = progress.tick() => bus::progress(msg).await,
+                () = held.changed() => stall.hold(held.is_held()),
+                stalled = stall.next(), if reached.is_none() && stop_deadline.is_none() => match stalled {
+                    Stalled::Report(after, n) => reported = self.report_stall(incoming, seq, after, n).await,
+                    Stalled::Cancel(after) => {
+                        stall_cut = self.stop_stalled(thread, after, &cancellable, &mut stop_deadline);
+                    }
+                },
             }
+            wake.report_start(&mut measured, streamed.worked).await;
         };
         drop(prompt);
-        while let Ok(update) = updates.try_recv() {
-            streamed.take(update);
+        let state = cancel.borrow_and_update().clone();
+        let cut_by_cancel = state.cut_by_cancel;
+        let (reply, cancelled_by) = match stall_cut {
+            Some(reason) => (Ok(crate::harness::Reply { cut: Some(reason), ..reply.unwrap_or_default() }), None),
+            None => (reply, state.first),
+        };
+        let went_on = streamed.drain(&mut updates, &mut stall);
+        if let Some(report) = reported {
+            self.report_ended(thread, report, &stall, &reply, went_on).await;
         }
-        measured.end(&streamed.calls);
         let cancelled = cancelled_by.as_ref().filter(|_| cut_by_cancel);
         let outcome = attempt_outcome(cancelled, reached.is_some(), &reply);
+        wake.report_start(&mut measured, streamed.worked || matches!(outcome, PromptOutcome::Succeeded)).await;
+        measured.end(&streamed.calls);
         self.metrics.prompt_ended(outcome, measured.took, measured.time_to_first_output());
-        if let (Some(lifecycle), Some(plan)) = (self.provider.lifecycle, streamed.calls.plan()) {
-            lifecycle.thread_planned(thread, plan).await;
-        }
-        streamed.status.flush();
-        while let Some(record) = streamed.calls.take() {
-            crate::monitoring::timeline::store(self.js, record);
-        }
+        self.finish_stream(thread, &mut streamed).await;
         drop(steer_tx);
         self.joins_ended(joins, taking, &mut joined).await;
-        drop((cancellable, prompting));
+        drop((cancellable, prompting, held));
         Ran { reply, cancelled_by, cut_by_cancel, worked: streamed.worked, reached, spend, fallback, measured, joined }
+    }
+
+    fn prompt_fallback(&self, thread: &ThreadId, attempt: Option<&crate::tasks::gate::AttemptGate>) -> Option<usize> {
+        let gated = attempt.is_some_and(|attempt| attempt.required);
+        let fallback = self.fallback_for(tokio::time::Instant::now(), gated);
+        if let Some(i) = fallback {
+            tracing::info!(%thread, fallback = self.pool.fallbacks().get(i).map(String::as_str), "prompting a fallback");
+        }
+        fallback
     }
 
     /// The history of the thread of `incoming` before stream sequence `seq`, for a harness rebuilding a lost session.
@@ -850,14 +899,131 @@ impl Inbox<'_> {
         seq: u64,
         unposted: Option<&str>,
     ) -> Result<()> {
-        let stuck = self.stuck(incoming, why, reason, seq, unposted);
+        let stuck = self.stuck(incoming, why, reason, self.escalation_id(seq), unposted);
         self.escalate_stuck(incoming, why, stuck).await
+    }
+
+    /// The message id of the escalation for the message at stream sequence `seq`.
+    fn escalation_id(&self, seq: u64) -> String {
+        format!("escalation-{}-{seq}", self.ant)
+    }
+
+    /// Close the report of a prompt that ended with `reply`: whoever got it is told, unless the prompt was cut or
+    /// cancelled for its silence, that the prompt `went_on` or ended.
+    async fn report_ended(
+        &self,
+        thread: &ThreadId,
+        report: Reported,
+        stall: &Stall,
+        reply: &Result<crate::harness::Reply>,
+        went_on: bool,
+    ) {
+        let ended = reply.as_ref().is_ok_and(|reply| reply.cut.is_none()) && !stall.cancelled();
+        let went = if went_on { "made progress again" } else { "ended" };
+        self.recovered(thread, report, (ended || went_on).then_some(went)).await;
+    }
+
+    /// The watch for silence of a prompt starting on `thread`, and what holds the prompt meanwhile. A report left by an
+    /// earlier prompt, which no prompt closes any more, is closed.
+    async fn watching_stall(&self, thread: &ThreadId) -> (Stall, crate::limits::held::Watch) {
+        if let Err(e) = self.escalator.withdraw_stale_report(thread).await {
+            tracing::warn!(%thread, error = format!("{e:#}"), "closing a report left by an earlier prompt");
+        }
+        let (mut stall, held) = (Stall::new(self.settings.limits), self.running.held.watch(thread));
+        stall.hold(held.is_held());
+        (stall, held)
+    }
+
+    /// Stop a silent prompt even if checkout or harness startup has yet to consume the stop.
+    fn stop_stalled(
+        &self,
+        thread: &ThreadId,
+        after: Duration,
+        cancellable: &Cancellable<'_>,
+        deadline: &mut Option<tokio::time::Instant>,
+    ) -> Option<String> {
+        let reason = format!("No progress for {}", ants_proto::duration::format(after));
+        if !cancellable.stop(reason.clone()) {
+            return None;
+        }
+        tracing::warn!(%thread, "the prompt shows no progress; cancelling it");
+        *deadline = Some(super::control::prompt_stop_deadline());
+        if let Some(interrupt) = self.mcp.and_then(|mcp| mcp.tool_interruption(thread)) {
+            interrupt.send_replace(true);
+        }
+        Some(reason)
+    }
+
+    /// Tell that the prompt shows no progress for `after`: the human whose thread it is, in a notice, else the ant's
+    /// escalation chain, and so the thread. The prompt goes on, and is cancelled after `stall_cancel` without
+    /// progress, if the ant cancels such prompts. A failure only warns, and tells of nothing.
+    async fn report_stall(&self, incoming: &Incoming, seq: u64, after: Duration, n: u64) -> Option<Reported> {
+        let envelope = &incoming.envelope;
+        let thread = &envelope.thread_id;
+        let silent = ants_proto::duration::format(after);
+        let mut why = format!("The prompt shows no progress for {silent} (no tool call started or changed, no text)");
+        if let Some(cancel) = self.settings.limits.stall_cancel.filter(|cancel| *cancel > after) {
+            let _ = write!(why, "; it is cancelled after {}", ants_proto::duration::format(cancel));
+        }
+        let id = format!("{}-{n}{STALLED_ID}", self.escalation_id(seq));
+        if self.humans.sender_role(envelope).is_human() {
+            let human = self.humans.owner_of(envelope);
+            let text = format!("[ants] {}: {why}.", self.ant);
+            self.tell_stalled(thread, human.clone(), text, &id).await?;
+            return Some(Reported { id, human: Some(human) });
+        }
+        let stuck = self.stuck(incoming, &why, EscalationReason::Cap, id.clone(), None);
+        match self.escalate_stuck(incoming, &why, stuck).await {
+            Ok(()) => Some(Reported { id, human: None }),
+            Err(e) => {
+                tracing::warn!(%thread, error = format!("{e:#}"), "escalating a stalled prompt");
+                None
+            }
+        }
+    }
+
+    /// Tell `human`, on `thread`, `text` in a notice stored under `id`; None, with a warning, if it is not stored.
+    async fn tell_stalled(&self, thread: &ThreadId, human: UserId, text: String, id: &str) -> Option<()> {
+        let notice = Envelope::on_thread(thread.clone(), self.ant.clone(), human.clone(), text)
+            .with_owner(Some(human))
+            .as_notice(NoticeKind::Stalled);
+        match bus::store(self.js, notice.subject(), &notice, id).await {
+            Ok(_) => Some(()),
+            Err(e) => {
+                tracing::warn!(%thread, error = format!("{e:#}"), "telling a human of a stalled prompt");
+                None
+            }
+        }
+    }
+
+    /// End what the report of a prompt `report` told: the escalation it was, closed so that it neither climbs, nor
+    /// reminds nor holds back the thread's later ones, and the human it told. What the prompt did since, `went` (made
+    /// progress again, ended), is told to whoever got the report, if anything is.
+    async fn recovered(&self, thread: &ThreadId, report: Reported, went: Option<&str>) {
+        let told = went.map(|went| {
+            format!(
+                "[ants] The prompt of {} on thread {thread} {went} after it was reported; no decision is needed.",
+                self.ant
+            )
+        });
+        match report.human {
+            Some(human) => {
+                if let Some(text) = told {
+                    self.tell_stalled(thread, human, text, &format!("{}-recovered", report.id)).await;
+                }
+            }
+            None => {
+                if let Err(e) = self.escalator.withdraw(thread, &report.id, told.as_deref()).await {
+                    tracing::warn!(%thread, error = format!("{e:#}"), "closing the report of a stalled prompt");
+                }
+            }
+        }
     }
 
     /// [`Self::escalate`] for `cap`, the limit or cap the thread reached ([`EscalationReason::Cap`]), telling the
     /// escalation whether 00:00 UTC renews it.
     pub(super) async fn escalate_cap(&self, incoming: &Incoming, cap: &Limit, seq: u64) -> Result<()> {
-        let stuck = self.stuck(incoming, &cap.why, EscalationReason::Cap, seq, None);
+        let stuck = self.stuck(incoming, &cap.why, EscalationReason::Cap, self.escalation_id(seq), None);
         self.escalate_stuck(incoming, &cap.why, Stuck { daily: cap.daily, ..stuck }).await
     }
 
@@ -873,7 +1039,7 @@ impl Inbox<'_> {
         incoming: &Incoming,
         why: &str,
         reason: EscalationReason,
-        seq: u64,
+        id: String,
         unposted: Option<&str>,
     ) -> Stuck {
         let envelope = &incoming.envelope;
@@ -888,11 +1054,17 @@ impl Inbox<'_> {
         }
         let mut notice = envelope.follow_up(self.ant.clone(), human, text);
         notice.in_reply_to = Some(envelope.id);
-        let id = format!("escalation-{}-{seq}", self.ant);
         let stuck = Stuck::new(reason, notice, id, Some(envelope));
         let channel = incoming.post.as_ref().map(|posted| posted.post.channel.clone());
         Stuck { channel, ..stuck }
     }
+}
+
+/// What the report of a prompt showing no progress told, and under which message id.
+struct Reported {
+    id: String,
+    /// The human it went to in a notice rather than up the chain, when the thread is a human's.
+    human: Option<UserId>,
 }
 
 /// Why a turn that ended sends no reply, if it sends none: the session asked a human answering a trail step, called
@@ -963,6 +1135,76 @@ fn limit_of(cut: Option<String>, reached: Option<Limit>) -> Option<Limit> {
     }
 }
 
+struct WakePrompt<'a> {
+    wake: Option<(&'a crate::tasks::wake_progress::Progress, &'a str)>,
+    capacity: Option<tokio::sync::watch::Receiver<Option<ants_proto::WakeCapacityHold>>>,
+    admission_seen: bool,
+    start_seen: bool,
+}
+
+impl<'a> WakePrompt<'a> {
+    fn new(
+        progress: Option<&'a crate::tasks::wake_progress::Progress>,
+        envelope: &'a Envelope,
+    ) -> (Self, Option<crate::pool::CapacityReporter>) {
+        let wake = progress.and_then(|progress| Some((progress, progress.envelope_id(envelope)?)));
+        let (sender, capacity) = wake.map(|_| tokio::sync::watch::channel(None)).unzip();
+        (Self { wake, capacity, admission_seen: false, start_seen: false }, sender)
+    }
+
+    async fn event(
+        &mut self,
+        measured: &mut Measured,
+    ) -> Option<(crate::tasks::wake_progress::Stage, chrono::DateTime<chrono::Utc>)> {
+        use crate::tasks::wake_progress::Stage;
+        if self.wake.is_none() || self.admission_seen {
+            return std::future::pending().await;
+        }
+        let admission = loop {
+            let Some(capacity) = self.capacity.as_mut() else { break (&mut measured.harnessed).await };
+            tokio::select! {
+                result = &mut measured.harnessed => break result,
+                changed = capacity.changed() => {
+                    if changed.is_ok() {
+                        return Some((Stage::Capacity(*capacity.borrow_and_update()), chrono::Utc::now()));
+                    }
+                    self.capacity = None;
+                }
+            }
+        };
+        self.admission_seen = true;
+        let at = admission.ok()?;
+        measured.admitted(at);
+        Some((Stage::Admitted, wall_time_of(at)))
+    }
+
+    async fn report(&self, observation: Option<(crate::tasks::wake_progress::Stage, chrono::DateTime<chrono::Utc>)>) {
+        if let (Some((progress, id)), Some((stage, at))) = (self.wake, observation) {
+            progress.note(id, stage, at).await;
+        }
+    }
+
+    async fn report_start(&mut self, measured: &mut Measured, worked: bool) {
+        use crate::tasks::wake_progress::Stage;
+        let Some((progress, id)) = self.wake.filter(|_| !self.start_seen) else { return };
+        if let Some(at) = measured.first_progress(worked) {
+            self.start_seen = true;
+            progress.observe_start(id, at);
+        }
+        if !self.admission_seen
+            && let Ok(at) = measured.harnessed.try_recv()
+        {
+            self.admission_seen = true;
+            measured.admitted(at);
+            progress.note(id, Stage::Admitted, wall_time_of(at)).await;
+        }
+    }
+}
+
+fn wall_time_of(at: tokio::time::Instant) -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() - chrono::TimeDelta::from_std(at.elapsed()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -973,6 +1215,7 @@ mod tests {
         use crate::tasks::attempts::TurnEnd;
 
         for (first, second, expected) in [
+            (Why::Cancel, Why::Cancel, TurnEnd::Cancelled),
             (Why::Cancel, Why::Restart, TurnEnd::Cancelled),
             (Why::Steer, Why::Restart, TurnEnd::Steered),
             (Why::Restart, Why::Steer, TurnEnd::Ended),
@@ -980,7 +1223,7 @@ mod tests {
         ] {
             let cancels = Cancels::default();
             let thread = ThreadId::generate();
-            let (_guard, mut rx) = cancels.register(&thread);
+            let (_guard, mut rx) = cancels.register(&thread, None, None, None);
             let send = |why| cancels.cancel(&thread, Cancel { by: "alice".parse().unwrap(), why });
             let before = tokio::time::Instant::now();
             assert!(send(first));
@@ -988,12 +1231,30 @@ mod tests {
             rx.changed().await.unwrap();
             let state = rx.borrow_and_update().clone();
             assert_eq!(turn_end(state.first.as_ref(), None), expected);
-            let deadline = state.restart_deadline.expect("restart armed the deadline");
+            let deadline = state.stop_deadline.expect("explicit stop armed the deadline");
             assert!(deadline <= tokio::time::Instant::now() + std::time::Duration::from_secs(2));
             assert!(deadline > before);
             assert!(send(Why::Restart));
-            assert_eq!(rx.borrow().restart_deadline, Some(deadline));
+            assert_eq!(rx.borrow().stop_deadline, Some(deadline));
         }
+    }
+
+    #[tokio::test]
+    async fn steering_interrupts_only_after_dispatch_but_an_explicit_cancel_stops_preparation() {
+        let cancels = super::super::control::Cancels::default();
+        let thread = ThreadId::generate();
+        let (stop, mut prepare) = tokio::sync::oneshot::channel();
+        let (steer_stop, steer) = tokio::sync::oneshot::channel();
+        let (_guard, mut state) = cancels.register(&thread, Some(stop), Some(steer_stop), None);
+        let send = |why| cancels.cancel(&thread, Cancel { by: "alice".parse().unwrap(), why });
+        assert!(send(Why::Steer));
+        assert!(matches!(prepare.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        assert_eq!(steer.await.unwrap(), "Cancelled by alice");
+        assert!(send(Why::Cancel));
+        assert_eq!(prepare.try_recv().unwrap(), "Cancelled by alice");
+        let state = state.borrow_and_update();
+        assert_eq!(state.first.as_ref().unwrap().why, Why::Steer);
+        assert!(state.stop_deadline.is_some());
     }
 
     #[test]

@@ -37,6 +37,12 @@ impl Attempted {
     /// attempts, arriving where returned.
     async fn on(bus: &mut Bus) -> (Self, tokio::sync::mpsc::UnboundedReceiver<Event>) {
         with_board(&bus.js).await;
+        let (sender, events) = Events::channel();
+        bus.attempts = sender;
+        (Self::new_on_board(bus).await, events)
+    }
+
+    async fn new_on_board(bus: &Bus) -> Self {
         let keeping = Keeping::local(bus.client.clone(), bus.js.clone(), None);
         let assigned = create(&human(), "Run the checks", |d| {
             d.assignee = Some(ants_proto::Assignee::Ant { ant: bus.dev.clone() });
@@ -56,10 +62,8 @@ impl Attempted {
         let wakes =
             crate::provider::wake::OwnWakes::of(&bus.dev, &bus.js, outbox, SessionStore::memory(), bus.markers.clone());
         let stores = crate::tasks::Stores::served(&bus.js, None, &bus.dev).await.unwrap();
-        let (sender, events) = Events::channel();
-        bus.attempts = sender;
         let before = attempts::lost::Before::none("test-run");
-        (Self { task, thread, stores, keeping, wakes, sent, before }, events)
+        Self { task, thread, stores, keeping, wakes, sent, before }
     }
 
     fn attempts<'a>(&'a self, bus: &'a Bus, pool: &'a Pool) -> Attempts<'a> {
@@ -839,6 +843,136 @@ async fn a_human_s_answer_to_a_question_on_the_attempt_s_thread_ends_a_person_wa
     let kept = attempted.attempts(&bus, &pool);
     tokio::select! {
         ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
+}
+
+async fn serve_attempt_tools(bus: &mut Bus, attempted: &Attempted, home: &std::path::Path) {
+    let mcp = Mcp::start(
+        bus.dev.clone(),
+        home,
+        crate::mcp::jetstream_outbox(bus.js.clone()),
+        crate::mcp::jetstream_colony(bus.js.clone()),
+        Arc::new(crate::stream::notes::JetStreamNotes::new(bus.js.clone(), bus.dev.clone())),
+        bus.humans.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    mcp.with_tasks(crate::mcp::TaskAccess::new(attempted.stores.clone(), attempted.keeping.clone()));
+    bus.mcp = Some(mcp);
+}
+
+/// Observe that the short-lived launcher has gone and the job it forked is still present.
+fn assert_reparented(dir: &std::path::Path, n: usize, pid: i32) {
+    let launcher = std::fs::read_to_string(dir.join(format!("launcher.{n}"))).unwrap();
+    let status = std::process::Command::new("ps").args(["-o", "ppid=", "-p", &pid.to_string()]).output().unwrap();
+    assert!(status.status.success(), "job {pid} must still be alive");
+    let parent = String::from_utf8(status.stdout).unwrap();
+    assert_ne!(parent.trim().parse::<i32>().unwrap(), launcher.trim().parse::<i32>().unwrap());
+}
+
+#[tokio::test]
+async fn a_fired_wake_waits_behind_a_copilot_watchdog_and_a_legitimate_detached_job() {
+    use crate::harness::native::ParkedCopilot;
+    use ants_proto::WakeCapacityHold;
+
+    if !ants_test_support::have("perl") {
+        return;
+    }
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    let (review, events) = Attempted::on(&mut bus).await;
+    let holders = [Attempted::new_on_board(&bus).await, Attempted::new_on_board(&bus).await];
+    let gates = bus._server.dir().join("copilot-capacity");
+    std::fs::create_dir(&gates).unwrap();
+    serve_attempt_tools(&mut bus, &review, &gates).await;
+    let copilot = ParkedCopilot::new(&gates);
+    let pool = Pool::new(copilot.launch(&gates), SessionStore::memory(), 2, IDLE);
+    let stopping = Arc::new(Semaphore::new(0));
+    let publisher = crate::provider::wake::OwnWakes::of(
+        &bus.dev,
+        &bus.js,
+        crate::mcp::jetstream_outbox(bus.js.clone()),
+        SessionStore::memory(),
+        bus.markers.clone(),
+    );
+    let progress = publisher.progress();
+
+    let check = async {
+        review.start_settled(&bus.dev).await;
+        review.declare_wait(&bus.dev, WaitKind::PullRequest, "https://anthub.quangle.net/quang/solid-squid#239").await;
+        let mut children = Vec::new();
+        for (idx, holder) in holders.iter().enumerate() {
+            let n = idx + 1;
+            let prompt = format!("run holder {n}");
+            holder.start(&bus.dev).await;
+            bus.send(&holder.thread, &prompt).await;
+            until("Copilot receives the holder prompt", || copilot.prompts().iter().any(|text| text.contains(&prompt)))
+                .await;
+            let pid: i32 = std::fs::read_to_string(gates.join(format!("pid.{n}"))).unwrap().trim().parse().unwrap();
+            assert_reparented(&gates, n, pid);
+            children.push(pid);
+            crate::mcp::tests::wait_on_command(bus.mcp.as_ref().unwrap(), &holder.thread, &format!("(pid {pid})"))
+                .await;
+            std::fs::write(gates.join(format!("idle.{n}")), "").unwrap();
+            assert_eq!(next_envelope(&mut replies).await.thread_id, holder.thread);
+            holder.until_handled(&bus).await;
+            assert_eq!(holder.task().await.state, TaskState::Waiting);
+        }
+
+        let fence = review.task().await.live_attempt().unwrap().fence;
+        let change = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None };
+        let op = TaskOp::Change { task: review.task.clone(), change };
+        let mut request = TaskRequest::new(&Requester::Ant(bus.dev.clone()), op);
+        request.fence = Some(fence);
+        request.thread_id = Some(review.thread.clone());
+        applied(review.keeping.ask(&request).await.unwrap());
+        let id = review.task().await.wait.unwrap().wake_id(&review.task);
+        publisher.wake(&id, review.thread.clone(), "resume the review").await.unwrap();
+        let wake_seq = bus.stream.get_info().await.unwrap().state.last_sequence;
+
+        eventually_every(Duration::from_millis(10), WAIT, "the delivered wake sees watched Bash work", async || {
+            progress.get(&id).await.unwrap().is_some_and(|wake| {
+                wake.delivered_at.is_some() && wake.capacity_hold == Some(WakeCapacityHold::WatchedBackground)
+            })
+        })
+        .await;
+        // Both jobs must retain their slots beyond the ordinary grace period for unwatched background work.
+        tokio::time::sleep(crate::pool::KEEP_FOR + Duration::from_millis(100)).await;
+        let held = progress.get(&id).await.unwrap().unwrap();
+        assert_eq!(held.capacity_hold, Some(WakeCapacityHold::WatchedBackground));
+        assert!(held.queued_at.is_some() && held.admitted_at.is_none() && held.started_at.is_none());
+        assert_eq!(held.reconcile_attempts, 0);
+        let queue = queue_with(&bus, QueueRequest::new(bus.dev.clone(), ants_test_support::human())).await;
+        assert!(queue.messages.iter().any(|message| message.seq == wake_seq && message.running));
+        assert_eq!(copilot.prompts().len(), 2);
+        let running = pool.background().await;
+        assert!(children.iter().all(|pid| running.iter().any(|job| job.pid == *pid)));
+        assert_eq!(std::fs::read_to_string(gates.join("report.out")).unwrap(), "");
+
+        std::fs::write(gates.join("release.1"), "").unwrap();
+        eventually_every(Duration::from_millis(10), WAIT, "the released slot admits the review wake", async || {
+            pool.evict_idle(std::time::Instant::now());
+            progress.get(&id).await.unwrap().is_some_and(|wake| wake.admitted_at.is_some())
+        })
+        .await;
+        let admitted = progress.get(&id).await.unwrap().unwrap();
+        assert!(admitted.started_at.is_none() && admitted.capacity_hold.is_none());
+        std::fs::write(gates.join("review-output"), "").unwrap();
+        bus.until_acked(wake_seq).await;
+        let picked_up = until_wake_started(&progress, &id).await;
+        assert!(picked_up.started_at.is_some() && admitted.admitted_at <= picked_up.started_at);
+        assert_eq!(copilot.prompts().iter().filter(|text| text.contains("resume the review")).count(), 1);
+        assert_eq!(std::fs::read_to_string(gates.join("completed.1")).unwrap().trim(), "finished");
+        assert!(pool.background().await.iter().any(|job| job.pid == children[1]));
+        std::fs::write(gates.join("release.2"), "").unwrap();
+        until_written(&gates.join("completed.2")).await;
+        assert_eq!(std::fs::read_to_string(gates.join("report.out")).unwrap().trim(), "legitimate result");
+        stopping.add_permits(1);
+    };
+    let kept = review.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &stopping), check) } => {}
         () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
     }
 }
